@@ -50,9 +50,18 @@ pub struct JarScanStats {
     pub mixin_class_count: u64
     pub class_bytes_total: u64
     pub nested_jar_count: u64
+    pub nested_class_count: u64
+    pub nested_mod_count: u64
     pub max_class_major: u16
     pub elapsed_ns: u64
     pub mods: Vec<ModMetadata>
+}
+
+pub struct LoadedJarBundle {
+    pub classes: Vec<ClassFile>
+    pub mods: Vec<ModMetadata>
+    pub nested_jar_count: u64
+    pub nested_class_count: u64
 }
 
 /// Generous ZIP limits suitable for Minecraft server/client & large modpack JARs.
@@ -243,10 +252,11 @@ priv fn parse_manifest_main_class(raw: [u8]) -> str {
     ""
 }
 
-/// Scan an entire `.jar` archive in pure Blood: parses mod metadata (`fabric.mod.json`,
-/// `META-INF/neoforge.mods.toml`, `META-INF/mods.toml`, `plugin.yml`, `MANIFEST.MF`)
-/// and decodes every `.class` entry using a single reused `zip.DecodeScratch` + buffer.
-pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError } {
+priv fn is_jij_path(path: str) -> bool {
+    path.starts_with("META-INF/jars/") && path.ends_with(".jar")
+}
+
+priv fn scan_jar_bytes_depth(data: [u8], label: str, depth: u32, max_depth: u32) -> JarScanStats fails { JarError } {
     let t0 = std.perf.now_ns()
     let opts = jar_zip_options()
     let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
@@ -256,6 +266,7 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
     let scratch = zip.DecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
 
+    let entries_total: u64 = entries.len()
     let class_count: u64 = 0u64
     let method_count: u64 = 0u64
     let code_method_count: u64 = 0u64
@@ -266,6 +277,8 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
     let mixin_class_count: u64 = 0u64
     let class_bytes_total: u64 = 0u64
     let nested_jar_count: u64 = 0u64
+    let nested_class_count: u64 = 0u64
+    let nested_mod_count: u64 = 0u64
     let max_class_major: u16 = 0u16
     let mods: Vec<ModMetadata> = []
     let main_class: str = ""
@@ -323,6 +336,51 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
             main_class = parse_manifest_main_class(buf.view_of())
         } else if path == "plugin.yml" || path == "paper-plugin.yml" {
             has_paper_yml = true
+        } else if is_jij_path(path) && depth < max_depth {
+            nested_jar_count += 1u64
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let child_label = "$label!$path"
+            let child = scan_jar_bytes_depth(buf.view_of(), child_label, depth + 1u32, max_depth)?
+            entries_total += child.entries_total
+            class_count += child.class_count
+            nested_class_count += child.class_count
+            method_count += child.method_count
+            code_method_count += child.code_method_count
+            field_count += child.field_count
+            cp_entries_total += child.cp_entries_total
+            bytecode_bytes += child.bytecode_bytes
+            annotation_count += child.annotation_count
+            mixin_class_count += child.mixin_class_count
+            class_bytes_total += child.class_bytes_total
+            nested_jar_count += child.nested_jar_count
+            nested_mod_count += child.mods.len()
+            if child.max_class_major > max_class_major {
+                max_class_major = child.max_class_major
+            }
+            for cm in child.mods.view_of() {
+                let eps: Vec<str> = Vec.with_capacity(cm.entrypoints.len())
+                for e in cm.entrypoints.view_of() { eps.push(e.clone()) }
+                let mxs: Vec<str> = Vec.with_capacity(cm.mixins.len())
+                for mx in cm.mixins.view_of() { mxs.push(mx.clone()) }
+                let deps: Vec<str> = Vec.with_capacity(cm.depends.len())
+                for d in cm.depends.view_of() { deps.push(d.clone()) }
+                mods.push(ModMetadata {
+                    loader: cm.loader,
+                    mod_id: cm.mod_id.clone(),
+                    version: cm.version.clone(),
+                    name: cm.name.clone(),
+                    description: cm.description.clone(),
+                    environment: cm.environment.clone(),
+                    entrypoints: move eps,
+                    mixins: move mxs,
+                    access_widener: cm.access_widener.clone(),
+                    depends: move deps,
+                    manifest_main_class: cm.manifest_main_class.clone(),
+                })
+            }
         } else if path.ends_with(".jar") {
             nested_jar_count += 1u64
         }
@@ -354,7 +412,7 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
     let elapsed_ns = std.perf.now_ns() - t0
     JarScanStats {
         label: label.clone(),
-        entries_total: entries.len(),
+        entries_total,
         class_count,
         method_count,
         code_method_count,
@@ -365,10 +423,18 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
         mixin_class_count,
         class_bytes_total,
         nested_jar_count,
+        nested_class_count,
+        nested_mod_count,
         max_class_major,
         elapsed_ns,
         mods: move mods,
     }
+}
+
+/// Scan an entire `.jar` archive in pure Blood, recursively unpacking nested
+/// Jar-in-Jar (`META-INF/jars/*.jar`) archives up to depth 8.
+pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError } {
+    scan_jar_bytes_depth(data, label, 0u32, 8u32)?
 }
 
 /// Load a single `.class` entry by internal JVM name (e.g. `"net/minecraft/util/Mth"`) from a `.jar`.
@@ -386,8 +452,14 @@ pub fn load_class_from_jar(data: [u8], internal_name: str) -> ClassFile fails { 
     }
 }
 
-/// Load all `.class` files matching a prefix (or all classes when `prefix == ""`) from a `.jar`.
-pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarError } {
+priv fn load_jar_bundle_depth(
+    data: [u8],
+    prefix: str,
+    depth: u32,
+    max_depth: u32,
+    mut classes: Vec<ClassFile>,
+    mut mods: Vec<ModMetadata>,
+) -> (u64, u64) fails { JarError } {
     let opts = jar_zip_options()
     let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
         err => fail .Zip { err }
@@ -395,7 +467,9 @@ pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarEr
     let entries = archive.entries()
     let scratch = zip.DecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(32_768u64)
-    let out: Vec<ClassFile> = []
+    let nested_jars: u64 = 0u64
+    let nested_classes: u64 = 0u64
+
     for i in 0u64..entries.len() {
         let path = entries[i].path
         if path.ends_with(".class") && (prefix.is_empty() || path.starts_with(prefix)) {
@@ -406,10 +480,81 @@ pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarEr
             let cf = try { parse_class(buf.view_of())? } catch {
                 err => fail .Class { path: path.clone(), err }
             }
-            out.push(move cf)
+            classes.push(move cf)
+            if depth > 0u32 {
+                nested_classes += 1u64
+            }
+        } else if path == "fabric.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let m = parse_fabric_mod_json(buf.view_of())?
+            mods.push(move m)
+        } else if path == "META-INF/neoforge.mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_mods_toml_into(buf.view_of(), path, .NeoForge, mut mods)?
+        } else if path == "META-INF/mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_mods_toml_into(buf.view_of(), path, .Forge, mut mods)?
+        } else if is_jij_path(path) && depth < max_depth {
+            nested_jars += 1u64
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let sub = load_jar_bundle_depth(buf.view_of(), prefix, depth + 1u32, max_depth, mut classes, mut mods)?
+            nested_jars += sub.0
+            nested_classes += sub.1
         }
     }
-    out
+    (nested_jars, nested_classes)
+}
+
+/// Load all `.class` files (recursing into `META-INF/jars/*.jar`) plus mod metadata.
+pub fn load_jar_bundle(data: [u8], prefix: str) -> LoadedJarBundle fails { JarError } {
+    let classes: Vec<ClassFile> = []
+    let mods: Vec<ModMetadata> = []
+    let counts = load_jar_bundle_depth(data, prefix, 0u32, 8u32, mut classes, mut mods)?
+    LoadedJarBundle {
+        classes: move classes,
+        mods: move mods,
+        nested_jar_count: counts.0,
+        nested_class_count: counts.1,
+    }
+}
+
+/// Load all `.class` files matching a prefix (or all classes when `prefix == ""`) from a `.jar`
+/// including nested `META-INF/jars/*.jar` dependencies.
+pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarError } {
+    let bundle = load_jar_bundle(data, prefix)?
+    bundle.classes
+}
+
+/// Load a specific nested `.jar` entry (e.g. `META-INF/libraries/org/joml/.../joml-1.10.9.jar`)
+/// matching `jar_substring` from a bundler JAR, and extract `internal_name`.
+pub fn load_class_from_nested_jar(data: [u8], jar_substring: str, internal_name: str) -> ClassFile fails { JarError } {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if path.ends_with(".jar") && path.contains(jar_substring) {
+            let nested = try { archive.bytes(path, opts)? } catch {
+                err => fail .Zip { err }
+            }
+            return load_class_from_jar(nested.view_of(), internal_name)?
+        }
+    }
+    fail .Metadata { path: jar_substring.clone(), detail: "nested jar not found" }
 }
 
 /// Read a `.jar` file from disk and scan it.

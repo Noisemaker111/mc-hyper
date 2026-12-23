@@ -1,7 +1,10 @@
 /// CLI entrypoint for `blood-jvm`:
-/// - `scan <jar1> [jar2 ...]` — scan real Fabric/NeoForge/Vanilla JARs and report classes/sec & metadata
-/// - `run <class_or_jar> <class> <method> <desc> [int_args...]` — execute a real JVM method
+/// - `scan <jar1> [jar2 ...]` — scan real Fabric/NeoForge/Vanilla JARs (with recursive Jar-in-Jar)
+/// - `run <class|jar> <class> <method> <desc> [int_args...]` — execute a real JVM method
+/// - `run-jar <jar> <class> <method> <desc> [int_args...]` — load full JAR (+ META-INF/jars) and run
 /// - `bench <jar_path>` — run real javac-compiled bytecode benchmarks + World host bridge benchmark
+/// - `mc-proof <extracted_server.jar> <bundler_server.jar>` — run unmodified MC 26.3 classes (<clinit> chains + BlockPos/ChunkPos/Mth)
+/// - `mod-run <mod.jar>` — load Fabric mod JAR (+ Jar-in-Jar), run `fabric.mod.json` entrypoints & fire host events
 namespace jvm
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -20,7 +23,7 @@ priv fn fmt_loader(k: ModLoaderKind) -> str {
     }
 }
 
-priv fn fmt_val(v: Option<JvmVal>) -> str {
+priv fn fmt_val(v: Option<JvmVal>, heap: JvmHeap) -> str {
     match v {
         .None => "void"
         .Some(.Int { v: x }) => "int($x)"
@@ -33,7 +36,19 @@ priv fn fmt_val(v: Option<JvmVal>) -> str {
             let d = std.f64.from_bits(bits)
             "double($d)"
         }
-        .Some(.Ref { id }) => "ref(#$id)"
+        .Some(.Ref { id }) => {
+            if id == 0u32 {
+                "null"
+            } else {
+                match heap.kinds.view_of()[id.to_u64() - 1u64] {
+                    .StringObj { idx: sidx } => {
+                        let s = heap.strings.view_of()[sidx.to_u64()]
+                        "str(\"$s\")"
+                    }
+                    _ => "ref(#$id)"
+                }
+            }
+        }
     }
 }
 
@@ -75,6 +90,7 @@ priv fn fmt_jvm_err(e: JvmError) -> str {
         .StackOverflow { pc } => "StackOverflow(pc=$pc)"
         .TypeMismatch { detail } => "TypeMismatch($detail)"
         .UnsupportedOpcode { opcode, pc } => "UnsupportedOpcode(op=$opcode pc=$pc)"
+        .UnsupportedInvokeDynamic { owner, name } => "UnsupportedInvokeDynamic($owner.$name)"
         .ClassFormat { err } => {
             let ce = fmt_class_err(err)
             "ClassFormat($ce)"
@@ -90,6 +106,9 @@ priv fn cmd_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
         return 1u8
     }
     let total_classes: u64 = 0u64
+    let total_nested_jars: u64 = 0u64
+    let total_nested_classes: u64 = 0u64
+    let total_nested_mods: u64 = 0u64
     let total_methods: u64 = 0u64
     let total_code_methods: u64 = 0u64
     let total_fields: u64 = 0u64
@@ -112,6 +131,9 @@ priv fn cmd_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
         }
         jar_count += 1u64
         total_classes += stats.class_count
+        total_nested_jars += stats.nested_jar_count
+        total_nested_classes += stats.nested_class_count
+        total_nested_mods += stats.nested_mod_count
         total_methods += stats.method_count
         total_code_methods += stats.code_method_count
         total_fields += stats.field_count
@@ -133,9 +155,9 @@ priv fn cmd_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
         } else {
             let m0 = stats.mods.view_of()[0u64]
             let ldr = fmt_loader(m0.loader)
-            "$ldr:${m0.mod_id}@${m0.version}(ep=${m0.entrypoints.len()},mx=${m0.mixins.len()})"
+            "$ldr:${m0.mod_id}@${m0.version}(mods=${stats.mods.len()},ep=${m0.entrypoints.len()},mx=${m0.mixins.len()})"
         }
-        write_line("JAR ${stats.label} | mod=$mod_summary | classes=${stats.class_count} methods=${stats.method_count} code_methods=${stats.code_method_count} bc=${stats.bytecode_bytes}B anns=${stats.annotation_count} mixins=${stats.mixin_class_count} nested_jars=${stats.nested_jar_count} max_major=${stats.max_class_major} | ${ms} ms (${cps} classes/s)")?
+        write_line("JAR ${stats.label} | mod=$mod_summary | classes=${stats.class_count}(nested=${stats.nested_class_count}) nested_jars=${stats.nested_jar_count} nested_mods=${stats.nested_mod_count} methods=${stats.method_count} bc=${stats.bytecode_bytes}B anns=${stats.annotation_count} mixins=${stats.mixin_class_count} max_major=${stats.max_class_major} | ${ms} ms (${cps} classes/s)")?
     }
 
     let total_ms = total_ns.to_f64() / 1_000_000.0f64
@@ -149,7 +171,7 @@ priv fn cmd_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     } else {
         0.0f64
     }
-    write_line("TOTAL jars=$jar_count classes=$total_classes methods=$total_methods code_methods=$total_code_methods fields=$total_fields cp=$total_cp bc=${total_bc}B anns=$total_anns mixins=$total_mixins class_bytes=$total_bytes | ${total_ms} ms | ${total_cps} classes/s | ${mb_s} MB/s")?
+    write_line("TOTAL jars=$jar_count nested_jars=$total_nested_jars classes=$total_classes nested_classes=$total_nested_classes nested_mods=$total_nested_mods methods=$total_methods code_methods=$total_code_methods fields=$total_fields cp=$total_cp bc=${total_bc}B anns=$total_anns mixins=$total_mixins class_bytes=$total_bytes | ${total_ms} ms | ${total_cps} classes/s | ${mb_s} MB/s")?
     0u8
 }
 
@@ -158,7 +180,6 @@ priv fn load_input_into_vm(mut vm: Vm, path: str, target_class: str) needs { std
         err => fail .Io { err }
     }
     if path.ends_with(".jar") {
-        // Load requested class (or all classes if target_class is empty)
         if target_class.is_empty() {
             let classes = load_jar_classes(raw.view_of(), "")?
             for cf in classes.view_of() {
@@ -180,7 +201,7 @@ priv fn load_input_into_vm(mut vm: Vm, path: str, target_class: str) needs { std
     }
 }
 
-priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 5u64 {
         write_line("usage: blood-jvm run <file.class|file.jar> <class_name> <method> <descriptor> [int_args...]")?
         return 1u8
@@ -191,7 +212,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { s
     let descriptor = args[4u64]
 
     let vm = Vm.new()
-    let load_target = if path.ends_with(".jar") { class_name.clone() } else { "" }
+    let load_target = if path.ends_with(".jar") && !load_all_jar { class_name.clone() } else { "" }
     try { load_input_into_vm(mut vm, path, load_target)? } catch {
         err => {
             let msg = fmt_jar_err(err)
@@ -219,8 +240,200 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { s
     }
     let dt = std.perf.now_ns() - t0
     let ms = dt.to_f64() / 1_000_000.0f64
-    let rv = fmt_val(res)
-    write_line("RESULT $class_name.$method_name$descriptor => $rv | ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
+    let rv = fmt_val(res, vm.state.heap)
+    write_line("RESULT $class_name.$method_name$descriptor => $rv | clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
+    0u8
+}
+
+priv fn load_mc_proof_classes(mut vm: Vm, extracted_path: str, bundler_path: str) needs { std.sys.Fs } fails { JarError } {
+    let ext_raw = try { std.sys.Fs.read(extracted_path)? } catch { err => fail .Io { err } }
+    let bun_raw = try { std.sys.Fs.read(bundler_path)? } catch { err => fail .Io { err } }
+
+    // Deliberately load BlockPos BEFORE Vec3i to prove topological linking + superclass-first <clinit>!
+    let mc_names: Vec<str> = [
+        "net/minecraft/core/BlockPos",
+        "net/minecraft/core/BlockPos$$1",
+        "net/minecraft/core/Vec3i",
+        "net/minecraft/core/SectionPos",
+        "net/minecraft/world/level/ChunkPos",
+        "net/minecraft/world/level/ChunkPos$$1",
+        "net/minecraft/util/Mth",
+    ]
+    for cn in mc_names.view_of() {
+        let cf = load_class_from_jar(ext_raw.view_of(), cn)?
+        let _cid = try { vm.load_class(cf)? } catch {
+            err => fail .Metadata { path: extracted_path.clone(), detail: fmt_jvm_err(err) }
+        }
+    }
+    // Load real org/joml/Vector3f from nested library inside minecraft-server.jar!
+    let v3f = load_class_from_nested_jar(bun_raw.view_of(), "joml", "org/joml/Vector3f")?
+    let _vcid = try { vm.load_class(v3f)? } catch {
+        err => fail .Metadata { path: bundler_path.clone(), detail: fmt_jvm_err(err) }
+    }
+}
+
+priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3u64 {
+        write_line("usage: blood-jvm mc-proof <extracted_server.jar> <bundler_server.jar>")?
+        return 1u8
+    }
+    let extracted_path = args[1u64]
+    let bundler_path = args[2u64]
+    let t_start = std.perf.now_ns()
+
+    let vm = Vm.new()
+    try {
+        load_mc_proof_classes(mut vm, extracted_path, bundler_path)?
+    } catch {
+        err => {
+            write_line("MC_LOAD_FAIL: ${fmt_jar_err(err)}")?
+            return 1u8
+        }
+    }
+    let t_loaded = std.perf.now_ns()
+
+    let report: Vec<str> = try {
+        let out: Vec<str> = []
+
+        // 1. Trigger full lazy <clinit> chain: BlockPos -> Vec3i -> Mth (65,536-entry SIN via LambdaMetafactory + Vector3f!)
+        let a_bp: Vec<JvmVal> = [jval_int(123456i32), jval_int(-64i32), jval_int(-789012i32)]
+        let packed_v = vm.invoke_static("net/minecraft/core/BlockPos", "asLong", "(III)J", a_bp.view_of())?
+        let packed = match packed_v { .Some(.Long { v }) => v, _ => 0i64 }
+        let pa: Vec<JvmVal> = [jval_long(packed)]
+        let ux = vm.invoke_static("net/minecraft/core/BlockPos", "getX", "(J)I", pa.view_of())?
+        let uy = vm.invoke_static("net/minecraft/core/BlockPos", "getY", "(J)I", pa.view_of())?
+        let uz = vm.invoke_static("net/minecraft/core/BlockPos", "getZ", "(J)I", pa.view_of())?
+        out.push("BlockPos.asLong(123456,-64,-789012)=$packed | unpack=(${fmt_val(ux, vm.state.heap)},${fmt_val(uy, vm.state.heap)},${fmt_val(uz, vm.state.heap)})")
+
+        // 2. Construct a real BlockPos instance (inherits Vec3i fields x,y,z) and call virtual asLong()
+        let bp_ref = vm.new_instance("net/minecraft/core/BlockPos", "(III)V", a_bp.view_of())?
+        let empty_args: Vec<JvmVal> = []
+        let inst_packed = vm.invoke_instance(bp_ref, "asLong", "()J", empty_args.view_of())?
+        out.push("new BlockPos(123456,-64,-789012).asLong()=${fmt_val(inst_packed, vm.state.heap)}")
+
+        // 3. Real ChunkPos (Java record extending java/lang/Record) + ChunkPos.containing(BlockPos)
+        let a_cp: Vec<JvmVal> = [jval_int(-37i32), jval_int(512i32)]
+        let cp_packed_v = vm.invoke_static("net/minecraft/world/level/ChunkPos", "pack", "(II)J", a_cp.view_of())?
+        let cp_packed = match cp_packed_v { .Some(.Long { v }) => v, _ => 0i64 }
+        let cpa: Vec<JvmVal> = [jval_long(cp_packed)]
+        let cpx = vm.invoke_static("net/minecraft/world/level/ChunkPos", "getX", "(J)I", cpa.view_of())?
+        let cpz = vm.invoke_static("net/minecraft/world/level/ChunkPos", "getZ", "(J)I", cpa.view_of())?
+        let cph = vm.invoke_static("net/minecraft/world/level/ChunkPos", "hash", "(II)I", a_cp.view_of())?
+        let cont_args: Vec<JvmVal> = [.Ref { id: bp_ref }]
+        let cp_obj = vm.invoke_static("net/minecraft/world/level/ChunkPos", "containing", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/ChunkPos;", cont_args.view_of())?
+        let cp_obj_ref = match cp_obj { .Some(.Ref { id }) => id, _ => 0u32 }
+        let cp_obj_long = vm.invoke_instance(cp_obj_ref, "pack", "()J", empty_args.view_of())?
+        out.push("ChunkPos.pack(-37,512)=$cp_packed | getX=${fmt_val(cpx, vm.state.heap)} getZ=${fmt_val(cpz, vm.state.heap)} hash=${fmt_val(cph, vm.state.heap)} | containing(bp).pack()=${fmt_val(cp_obj_long, vm.state.heap)}")
+
+        // 4. Real Mth methods powered by Mth.<clinit> (SIN table built via LambdaMetafactory + De Bruijn log2 + atan2!)
+        let a_sin: Vec<JvmVal> = [jval_double(1.0f64)]
+        let m_sin = vm.invoke_static("net/minecraft/util/Mth", "sin", "(D)F", a_sin.view_of())?
+        let m_cos = vm.invoke_static("net/minecraft/util/Mth", "cos", "(D)F", a_sin.view_of())?
+        let a_log2: Vec<JvmVal> = [jval_int(30_000_000i32)]
+        let m_log2 = vm.invoke_static("net/minecraft/util/Mth", "log2", "(I)I", a_log2.view_of())?
+        let a_atan2: Vec<JvmVal> = [jval_double(1.0f64), jval_double(2.0f64)]
+        let m_atan2 = vm.invoke_static("net/minecraft/util/Mth", "atan2", "(DD)D", a_atan2.view_of())?
+        let m_sin_bits = match m_sin { .Some(.Float { bits }) => bits, _ => 0u32 }
+        let m_cos_bits = match m_cos { .Some(.Float { bits }) => bits, _ => 0u32 }
+        let m_atan2_bits = match m_atan2 { .Some(.Double { bits }) => bits, _ => 0u64 }
+        out.push("Mth.sin(1.0f)=${fmt_val(m_sin, vm.state.heap)} (bits=$m_sin_bits) | Mth.cos(1.0f)=${fmt_val(m_cos, vm.state.heap)} (bits=$m_cos_bits)")
+        out.push("Mth.log2(30000000)=${fmt_val(m_log2, vm.state.heap)} | Mth.atan2(1.0,2.0)=${fmt_val(m_atan2, vm.state.heap)} (bits=$m_atan2_bits)")
+
+        let clinit_chain = std.text.join(vm.state.clinit_order, " -> ")
+        out.push("CLINIT_CHAIN(${vm.state.clinit_count}): $clinit_chain")
+        out
+    } catch {
+        err => {
+            write_line("MC_RUN_FAIL: ${fmt_jvm_err(err)}")?
+            return 1u8
+        }
+    }
+
+    let t_done = std.perf.now_ns()
+    let load_ms = (t_loaded - t_start).to_f64() / 1_000_000.0f64
+    let exec_ms = (t_done - t_loaded).to_f64() / 1_000_000.0f64
+    for line in report.view_of() {
+        write_line(line)?
+    }
+    write_line("MC_STATS ops=${vm.state.ops_executed} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
+    0u8
+}
+
+priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        write_line("usage: blood-jvm mod-run <fabric_mod.jar>")?
+        return 1u8
+    }
+    let jar_path = args[1u64]
+    let t0 = std.perf.now_ns()
+    let raw = try { std.sys.Fs.read(jar_path)? } catch {
+        _err => {
+            write_line("MOD_READ_FAIL: $jar_path")?
+            return 1u8
+        }
+    }
+    let bundle = try { load_jar_bundle(raw.view_of(), "")? } catch {
+        err => {
+            write_line("MOD_LOAD_FAIL: ${fmt_jar_err(err)}")?
+            return 1u8
+        }
+    }
+    let vm = Vm.new()
+    for cf in bundle.classes.view_of() {
+        let _cid = try { vm.load_class(cf)? } catch {
+            err => {
+                write_line("MOD_CLASS_FAIL: ${fmt_jvm_err(err)}")?
+                return 1u8
+            }
+        }
+    }
+    let t_loaded = std.perf.now_ns()
+
+    // Discover and invoke Fabric `main:` entrypoints from `fabric.mod.json`
+    let ep_count: u64 = 0u64
+    let run_res: Vec<str> = try {
+        let out: Vec<str> = []
+        for m in bundle.mods.view_of() {
+            for ep in m.entrypoints.view_of() {
+                if ep.starts_with("main:") {
+                    let dot_cls = ep[5u64..ep.len()].clone()
+                    let internal_cls = dot_cls.replace(".", "/")
+                    let empty_args: Vec<JvmVal> = []
+                    let inst_ref = vm.new_instance(internal_cls, "()V", empty_args.view_of())?
+                    let _r = vm.invoke_instance(inst_ref, "onInitialize", "()V", empty_args.view_of())?
+                    ep_count += 1u64
+                    out.push("ENTRYPOINT_OK ${m.mod_id}@${m.version} -> $internal_cls.onInitialize()")
+                }
+            }
+        }
+        // Fire registered mod lifecycle events from Blood into Java lambda callbacks!
+        let tick_payload = vm.state.heap.alloc_string("overworld:tick=1")
+        let tick_fired = vm.fire_event("server_tick", .Ref { id: tick_payload })?
+        let tick_payload2 = vm.state.heap.alloc_string("overworld:tick=2")
+        let tick_fired2 = vm.fire_event("server_tick", .Ref { id: tick_payload2 })?
+        let score_out = vm.fire_int_hook("block_score", 10i32)?
+        out.push("EVENTS_FIRED tick_hooks=${tick_fired + tick_fired2} block_score(10)=$score_out")
+        out
+    } catch {
+        err => {
+            write_line("MOD_EXEC_FAIL: ${fmt_jvm_err(err)}")?
+            return 1u8
+        }
+    }
+
+    let t_done = std.perf.now_ns()
+    let load_ms = (t_loaded - t0).to_f64() / 1_000_000.0f64
+    let exec_ms = (t_done - t_loaded).to_f64() / 1_000_000.0f64
+
+    write_line("MOD_BUNDLE classes=${bundle.classes.len()}(nested=${bundle.nested_class_count}) nested_jars=${bundle.nested_jar_count} mods=${bundle.mods.len()} entrypoints_run=$ep_count")?
+    for line in run_res.view_of() {
+        write_line(line)?
+    }
+    for log_line in vm.state.world.event_log.view_of() {
+        write_line("MOD_LOG: $log_line")?
+    }
+    write_line("MOD_WORLD non_air=${vm.state.world.non_air_count()} hooks=${vm.state.world.hooks.len()} set_calls=${vm.state.world.set_calls} get_calls=${vm.state.world.get_calls} block(10,64,-5)=${vm.state.world.peek_block(10i32, 64i32, -5i32)}")?
+    write_line("MOD_STATS clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
     0u8
 }
 
@@ -254,7 +467,7 @@ priv fn run_bench_case(
     } else {
         0.0f64
     }
-    let rv = fmt_val(last)
+    let rv = fmt_val(last, vm.state.heap)
     "BENCH ${target.label} | result=$rv | ops=${vm.state.ops_executed} | native=${vm.state.native_calls} | ${ms} ms | ${mops} Mops/s"
 }
 
@@ -291,6 +504,13 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
         let a_world: Vec<JvmVal> = [jval_int(16i32)]
         let t_world = BenchTarget { label: "mc_world_mod_tick(16x16)", class_name: "bench/JvmBench", method_name: "worldCarveTick", desc: "(I)I" }
         out.push(run_bench_case(mut vm, t_world, a_world.view_of(), 10u64)?)
+
+        // Optional Phase 2 lambda + string concat + collections benchmark if present
+        if vm.class_map.lookup("bench/Phase2Bench") is .Some(_) {
+            let a_lam: Vec<JvmVal> = [jval_int(20_000i32)]
+            let t_lam = BenchTarget { label: "lambda_capture_loop(20k)", class_name: "bench/Phase2Bench", method_name: "lambdaCaptureBench", desc: "(I)I" }
+            out.push(run_bench_case(mut vm, t_lam, a_lam.view_of(), 5u64)?)
+        }
         out
     } catch {
         err => {
@@ -312,16 +532,22 @@ pub fn main() -> u8 {
         try {
             if args.is_empty() {
                 write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + bytecode interpreter")?
-                write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] | bench <bench.jar>")?
+                write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] | run-jar <jar> <class> <method> <desc> [args...] | bench <bench.jar> | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar>")?
                 return 0u8
             }
             let cmd = args[0u64]
             if cmd == "scan" {
                 cmd_scan(args.view_of())?
             } else if cmd == "run" {
-                cmd_run(args.view_of())?
+                cmd_run(args.view_of(), false)?
+            } else if cmd == "run-jar" {
+                cmd_run(args.view_of(), true)?
             } else if cmd == "bench" {
                 cmd_bench(args.view_of())?
+            } else if cmd == "mc-proof" {
+                cmd_mc_proof(args.view_of())?
+            } else if cmd == "mod-run" {
+                cmd_mod_run(args.view_of())?
             } else {
                 write_line("unknown command: $cmd")?
                 1u8

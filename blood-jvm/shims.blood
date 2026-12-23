@@ -1,0 +1,1503 @@
+/// Pure-Blood JDK shims, StringConcatFactory, boxing/unboxing, and Minecraft host bridge helpers.
+namespace jvm
+
+// ── Host stub tags (for framework objects like DFU Codec / StreamCodec / PrintStream) ──
+
+pub const HOST_STUB_GENERIC: u32 = 1u32
+pub const HOST_STUB_CODEC: u32 = 2u32
+pub const HOST_STUB_STREAM_CODEC: u32 = 3u32
+pub const HOST_STUB_PRINTSTREAM: u32 = 4u32
+
+// ── Descriptor parsing helpers ──────────────────────────────────────────────
+
+/// Parse all parameter descriptor tokens from a JVM method descriptor `(args)ret`.
+pub fn parse_method_param_descs(desc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = desc.len()
+    let i: u64 = 1u64
+    while i < n {
+        let b = desc.byte(i)
+        if b == 41u8 {
+            // ')'
+            break
+        }
+        let start = i
+        if b == 91u8 {
+            // '[' array descriptor
+            while i < n && desc.byte(i) == 91u8 {
+                i += 1u64
+            }
+            if i < n && desc.byte(i) == 76u8 {
+                i += 1u64
+                while i < n && desc.byte(i) != 59u8 {
+                    i += 1u64
+                }
+                if i < n {
+                    i += 1u64
+                }
+            } else if i < n {
+                i += 1u64
+            }
+            out.push(desc[start..i].clone())
+        } else if b == 76u8 {
+            // 'L...;'
+            i += 1u64
+            while i < n && desc.byte(i) != 59u8 {
+                i += 1u64
+            }
+            if i < n {
+                i += 1u64
+            }
+            out.push(desc[start..i].clone())
+        } else {
+            i += 1u64
+            out.push(desc[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Extract the return type descriptor after `)` in a JVM method descriptor.
+pub fn parse_method_return_desc(desc: str) -> str {
+    let n = desc.len()
+    for i in 0u64..n {
+        if desc.byte(i) == 41u8 && i + 1u64 < n {
+            return desc[i + 1u64..n].clone()
+        }
+    }
+    "V"
+}
+
+// ── Value equality, hashing, string formatting, and boxing/unboxing ─────────
+
+pub fn heap_read_string(heap: JvmHeap, rid: u32) -> str fails { JvmError } {
+    if rid == 0u32 {
+        fail .NullPointer { pc: 0u64 }
+    }
+    match heap.kinds.view_of()[rid.to_u64() - 1u64] {
+        .StringObj { idx: sidx } => heap.strings.view_of()[sidx.to_u64()].clone()
+        .StringBuilderObj { idx: sbidx } => heap.string_builders.view_of()[sbidx.to_u64()].clone()
+        _ => fail .TypeMismatch { detail: "expected String object" }
+    }
+}
+
+/// Format a `JvmVal` to Java's string representation (used by `StringConcatFactory`,
+/// `StringBuilder.append`, `String.valueOf`, `Objects.toString`, and `Arrays.toString`).
+pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [LoadedClass]) -> str {
+    let tag: u8 = if desc.is_empty() { 0u8 } else { desc.byte(0u64) }
+    match v {
+        .Int { v: x } => {
+            if tag == 90u8 {
+                // 'Z' boolean
+                if x != 0i32 { "true" } else { "false" }
+            } else if tag == 67u8 {
+                // 'C' char
+                let b = std.text.Builder.new()
+                let _n = b.push_scalar(x.to_u16().to_u32())
+                b.finish()
+            } else {
+                "$x"
+            }
+        }
+        .Long { v: x } => "$x"
+        .Float { bits } => {
+            let f = std.f32.from_bits(bits)
+            let s = "$f"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") && !s.contains("NaN") && !s.contains("inf") && !s.contains("Inf") {
+                "$s.0"
+            } else {
+                s
+            }
+        }
+        .Double { bits } => {
+            let d = std.f64.from_bits(bits)
+            let s = "$d"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") && !s.contains("NaN") && !s.contains("inf") && !s.contains("Inf") {
+                "$s.0"
+            } else {
+                s
+            }
+        }
+        .Ref { id } => {
+            if id == 0u32 {
+                return "null"
+            }
+            match heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => heap.strings.view_of()[sidx.to_u64()].clone()
+                .StringBuilderObj { idx: sbidx } => heap.string_builders.view_of()[sbidx.to_u64()].clone()
+                .BoxedInt { value } => "$value"
+                .BoxedLong { value } => "$value"
+                .BoxedFloat { bits } => format_jval_with_desc(.Float { bits }, "F", heap, classes)
+                .BoxedDouble { bits } => format_jval_with_desc(.Double { bits }, "D", heap, classes)
+                .BoxedBool { value } => if value { "true" } else { "false" }
+                .BoxedChar { value } => {
+                    let b = std.text.Builder.new()
+                    let _n = b.push_scalar(value.to_u32())
+                    b.finish()
+                }
+                .Instance { idx: iidx } => {
+                    let cid = heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
+                    if cid < classes.len() {
+                        "${classes[cid].name}@$id"
+                    } else {
+                        "Object@$id"
+                    }
+                }
+                .LambdaObj { .. } => "Lambda@$id"
+                .ArrayListObj { idx: lidx } => {
+                    let items = heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                    let b = std.text.Builder.new()
+                    b.push_str("[")
+                    for i in 0u64..items.len() {
+                        if i > 0u64 { b.push_str(", ") }
+                        b.push_str(format_jval_with_desc(items[i], "Ljava/lang/Object;", heap, classes))
+                    }
+                    b.push_str("]")
+                    b.finish()
+                }
+                .HashMapObj { idx: midx } => {
+                    let m = heap.hash_maps.view_of()[midx.to_u64()]
+                    let b = std.text.Builder.new()
+                    b.push_str("{")
+                    for i in 0u64..m.keys.len() {
+                        if i > 0u64 { b.push_str(", ") }
+                        b.push_str(format_jval_with_desc(m.keys.view_of()[i], "Ljava/lang/Object;", heap, classes))
+                        b.push_str("=")
+                        b.push_str(format_jval_with_desc(m.vals.view_of()[i], "Ljava/lang/Object;", heap, classes))
+                    }
+                    b.push_str("}")
+                    b.finish()
+                }
+                _ => "Ref@$id"
+            }
+        }
+    }
+}
+
+/// Java-compatible `String.hashCode()` (31 * h + char).
+pub fn java_string_hash(s: str) -> i32 {
+    let h: i32 = 0i32
+    let n = s.len()
+    for i in 0u64..n {
+        let c = s.byte(i).to_i32()
+        h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), c)
+    }
+    h
+}
+
+/// Semantic Java equality used by `Objects.equals`, `String.equals`, `ArrayList.contains`, `HashMap`.
+pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
+    if a == b {
+        return true
+    }
+    let .Ref { id: ra } = a else { return false }
+    let .Ref { id: rb } = b else { return false }
+    if ra == 0u32 || rb == 0u32 {
+        return ra == rb
+    }
+    let ka = heap.kinds.view_of()[ra.to_u64() - 1u64]
+    let kb = heap.kinds.view_of()[rb.to_u64() - 1u64]
+    match ka {
+        .StringObj { idx: ia } => {
+            if kb is .StringObj { idx: ib } {
+                return heap.strings.view_of()[ia.to_u64()] == heap.strings.view_of()[ib.to_u64()]
+            }
+            false
+        }
+        .BoxedInt { value: va } => {
+            if kb is .BoxedInt { value: vb } { va == vb } else { false }
+        }
+        .BoxedLong { value: va } => {
+            if kb is .BoxedLong { value: vb } { va == vb } else { false }
+        }
+        .BoxedFloat { bits: ba } => {
+            if kb is .BoxedFloat { bits: bb } { ba == bb } else { false }
+        }
+        .BoxedDouble { bits: ba } => {
+            if kb is .BoxedDouble { bits: bb } { ba == bb } else { false }
+        }
+        .BoxedBool { value: va } => {
+            if kb is .BoxedBool { value: vb } { va == vb } else { false }
+        }
+        .BoxedChar { value: va } => {
+            if kb is .BoxedChar { value: vb } { va == vb } else { false }
+        }
+        _ => false
+    }
+}
+
+pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
+    match v {
+        .Int { v: x } => x
+        .Long { v: x } => {
+            let u = x.to_u64()
+            ((u ^ (u >> 32u64)).to_u32()).to_i32()
+        }
+        .Float { bits } => bits.to_i32()
+        .Double { bits } => ((bits ^ (bits >> 32u64)).to_u32()).to_i32()
+        .Ref { id } => {
+            if id == 0u32 {
+                return 0i32
+            }
+            match heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => java_string_hash(heap.strings.view_of()[sidx.to_u64()])
+                .BoxedInt { value } => value
+                .BoxedLong { value } => {
+                    let u = value.to_u64()
+                    ((u ^ (u >> 32u64)).to_u32()).to_i32()
+                }
+                .BoxedFloat { bits } => bits.to_i32()
+                .BoxedDouble { bits } => ((bits ^ (bits >> 32u64)).to_u32()).to_i32()
+                .BoxedBool { value } => if value { 1231i32 } else { 1237i32 }
+                .BoxedChar { value } => value.to_i32()
+                _ => id.to_i32()
+            }
+        }
+    }
+}
+
+/// Adapt `val` to match `expected_desc` (auto-boxing or auto-unboxing for lambda/SAM bridges).
+pub fn adapt_jval_for_desc(val: JvmVal, src_desc: str, expected_desc: str, mut heap: JvmHeap) -> JvmVal {
+    if expected_desc.is_empty() {
+        return val
+    }
+    let eb = expected_desc.byte(0u64)
+    let is_exp_ref = eb == 76u8 || eb == 91u8
+    if is_exp_ref {
+        // Expected a reference type: box primitive if needed
+        let sb: u8 = if src_desc.is_empty() { 0u8 } else { src_desc.byte(0u64) }
+        match val {
+            .Ref { .. } => val
+            .Int { v } => {
+                if sb == 90u8 || expected_desc == "Ljava/lang/Boolean;" {
+                    .Ref { id: heap.alloc_boxed_bool(v != 0i32) }
+                } else if sb == 67u8 || expected_desc == "Ljava/lang/Character;" {
+                    .Ref { id: heap.alloc_boxed_char(v.to_u16()) }
+                } else {
+                    .Ref { id: heap.alloc_boxed_int(v) }
+                }
+            }
+            .Long { v } => .Ref { id: heap.alloc_boxed_long(v) }
+            .Float { bits } => .Ref { id: heap.alloc_boxed_float(bits) }
+            .Double { bits } => .Ref { id: heap.alloc_boxed_double(bits) }
+        }
+    } else {
+        // Expected a primitive type: unbox boxed ref if needed
+        match val {
+            .Ref { id } => {
+                if id == 0u32 {
+                    return default_val_for_desc(expected_desc)
+                }
+                match heap.kinds.view_of()[id.to_u64() - 1u64] {
+                    .BoxedInt { value } => jval_int(value)
+                    .BoxedLong { value } => jval_long(value)
+                    .BoxedFloat { bits } => .Float { bits }
+                    .BoxedDouble { bits } => .Double { bits }
+                    .BoxedBool { value } => jval_int(if value { 1i32 } else { 0i32 })
+                    .BoxedChar { value } => jval_int(value.to_i32())
+                    _ => val
+                }
+            }
+            _ => val
+        }
+    }
+}
+
+// ── StringConcatFactory (Java 9–25 `javac` string `+` lowering) ─────────────
+
+/// Execute `java/lang/invoke/StringConcatFactory.makeConcatWithConstants` or `makeConcat`.
+pub fn eval_string_concat(
+    bsm: ResolvedBsm,
+    indy_desc: str,
+    dyn_args: [JvmVal],
+    heap: JvmHeap,
+    classes: [LoadedClass],
+) -> str {
+    let param_descs = parse_method_param_descs(indy_desc)
+    let out = std.text.Builder.new()
+    if bsm.name == "makeConcat" || bsm.args.is_empty() {
+        for i in 0u64..dyn_args.len() {
+            let pd = if i < param_descs.len() { param_descs.view_of()[i] } else { "" }
+            out.push_str(format_jval_with_desc(dyn_args[i], pd, heap, classes))
+        }
+        return out.finish()
+    }
+
+    // makeConcatWithConstants: bsm.args[0] is the recipe string
+    // '\u0001' consumes the next dynamic arg; '\u0002' consumes the next BSM constant arg (bsm.args[1..]).
+    let recipe: str = match bsm.args.view_of()[0u64] {
+        .StringLit { text } => text.clone()
+        _ => ""
+    }
+    let dyn_i: u64 = 0u64
+    let const_i: u64 = 1u64
+    let n = recipe.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = recipe.byte(i)
+        if b == 1u8 || b == 2u8 {
+            if i > seg_start {
+                out.push_str_range(recipe, seg_start, i - seg_start)
+            }
+            if b == 1u8 {
+                if dyn_i < dyn_args.len() {
+                    let pd = if dyn_i < param_descs.len() { param_descs.view_of()[dyn_i] } else { "" }
+                    out.push_str(format_jval_with_desc(dyn_args[dyn_i], pd, heap, classes))
+                    dyn_i += 1u64
+                }
+            } else {
+                if const_i < bsm.args.len() {
+                    let cs: str = match bsm.args.view_of()[const_i] {
+                        .StringLit { text } => text.clone()
+                        .Int { v } => "$v"
+                        .Long { v } => "$v"
+                        .Float { bits } => format_jval_with_desc(.Float { bits }, "F", heap, classes)
+                        .Double { bits } => format_jval_with_desc(.Double { bits }, "D", heap, classes)
+                        .ClassRef { name } => name.clone()
+                        _ => ""
+                    }
+                    out.push_str(cs)
+                    const_i += 1u64
+                }
+            }
+            i += 1u64
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if n > seg_start {
+        out.push_str_range(recipe, seg_start, n - seg_start)
+    }
+    out.finish()
+}
+
+// ── String ASCII case helpers ───────────────────────────────────────────────
+
+priv fn ascii_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_to_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn compare_str_lex(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let m = if al < bl { al } else { bl }
+    for i in 0u64..m {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            return ca.to_i32() - cb.to_i32()
+        }
+    }
+    al.to_i32() - bl.to_i32()
+}
+
+// ── System.arraycopy (all 8 primitive array kinds + reference arrays) ───────
+
+priv fn native_arraycopy(
+    src_ref: u32,
+    src_pos: i32,
+    dst_ref: u32,
+    dst_pos: i32,
+    length: i32,
+    mut heap: JvmHeap,
+) fails { JvmError } {
+    if src_ref == 0u32 || dst_ref == 0u32 {
+        fail .NullPointer { pc: 0u64 }
+    }
+    if src_pos < 0i32 || dst_pos < 0i32 || length < 0i32 {
+        fail .ArrayIndexOutOfBounds { index: length, len: 0u64 }
+    }
+    let n = length.to_u64()
+    if n == 0u64 {
+        return
+    }
+    let sp = src_pos.to_u64()
+    let dp = dst_pos.to_u64()
+    let sk = heap.kinds.view_of()[src_ref.to_u64() - 1u64]
+    let dk = heap.kinds.view_of()[dst_ref.to_u64() - 1u64]
+    match sk {
+        .IntArray { idx: si } => {
+            let .IntArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.int_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.int_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<i32> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.int_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.int_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .LongArray { idx: si } => {
+            let .LongArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.long_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.long_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<i64> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.long_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.long_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .FloatArray { idx: si } => {
+            let .FloatArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.float_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.float_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<f32> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.float_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.float_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .DoubleArray { idx: si } => {
+            let .DoubleArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.double_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.double_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<f64> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.double_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.double_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .ByteArray { idx: si } => {
+            let .ByteArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.byte_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.byte_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<i8> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.byte_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.byte_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .CharArray { idx: si } => {
+            let .CharArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.char_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.char_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<u16> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.char_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.char_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .ShortArray { idx: si } => {
+            let .ShortArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.short_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.short_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<i16> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.short_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.short_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        .RefArray { idx: si } => {
+            let .RefArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
+            let slen = heap.ref_arrays.view_of()[si.to_u64()].len()
+            let dlen = heap.ref_arrays.view_of()[di.to_u64()].len()
+            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
+            let tmp: Vec<u32> = Vec.with_capacity(n)
+            for k in 0u64..n { tmp.push(heap.ref_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
+            for k in 0u64..n { heap.ref_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+        }
+        _ => fail .TypeMismatch { detail: "arraycopy on non-array" }
+    }
+}
+
+// ── External static field bridge (JDK constants & MC framework singletons) ──
+
+pub fn try_host_static_field(owner: str, name: str, mut state: VmState) -> Option<JvmVal> {
+    if owner == "com/mojang/serialization/Codec" || owner == "com/mojang/serialization/codecs/PrimitiveCodec" {
+        return .Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_CODEC) })
+    }
+    if owner == "net/minecraft/network/codec/ByteBufCodecs" {
+        return .Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_STREAM_CODEC) })
+    }
+    if owner == "java/lang/System" && (name == "out" || name == "err") {
+        return .Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_PRINTSTREAM) })
+    }
+    if owner == "java/lang/Boolean" {
+        if name == "TRUE" { return .Some(.Ref { id: state.heap.alloc_boxed_bool(true) }) }
+        if name == "FALSE" { return .Some(.Ref { id: state.heap.alloc_boxed_bool(false) }) }
+    }
+    if owner == "java/lang/Integer" {
+        if name == "MAX_VALUE" { return .Some(jval_int(2147483647i32)) }
+        if name == "MIN_VALUE" { return .Some(jval_int(-2147483648i32)) }
+    }
+    if owner == "java/lang/Long" {
+        if name == "MAX_VALUE" { return .Some(jval_long(9223372036854775807i64)) }
+        if name == "MIN_VALUE" { return .Some(jval_long(-9223372036854775808i64)) }
+    }
+    if owner == "java/lang/Math" {
+        if name == "PI" { return .Some(jval_double(3.141592653589793f64)) }
+        if name == "E" { return .Some(jval_double(2.718281828459045f64)) }
+    }
+    if owner == "java/lang/Float" {
+        if name == "NaN" { return .Some(.Float { bits: 0x7fc0_0000u32 }) }
+        if name == "POSITIVE_INFINITY" { return .Some(.Float { bits: 0x7f80_0000u32 }) }
+        if name == "NEGATIVE_INFINITY" { return .Some(.Float { bits: 0xff80_0000u32 }) }
+        if name == "MAX_VALUE" { return .Some(.Float { bits: 0x7f7f_ffffu32 }) }
+    }
+    if owner == "java/lang/Double" {
+        if name == "NaN" { return .Some(.Double { bits: 0x7ff8_0000_0000_0000u64 }) }
+        if name == "POSITIVE_INFINITY" { return .Some(.Double { bits: 0x7ff0_0000_0000_0000u64 }) }
+        if name == "NEGATIVE_INFINITY" { return .Some(.Double { bits: 0xfff0_0000_0000_0000u64 }) }
+    }
+    .None
+}
+
+// ── Extended JDK + MC Host Bridge Dispatch ──────────────────────────────────
+
+pub fn try_extended_host_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    // ── Minecraft Event & Mod Bridge (`mc/World` / `mc/ModBridge`) ──
+    if owner == "mc/World" || owner == "mc/ModBridge" || owner == "net/minecraft/world/World" {
+        if name == "registerHook" && (desc == "(Ljava/lang/String;Ljava/util/function/Consumer;)V" || desc == "(Ljava/lang/String;Ljava/util/function/IntUnaryOperator;)V" || desc == "(Ljava/lang/String;Ljava/lang/Object;)V") {
+            state.native_calls += 1u64
+            let ev_ref = jval_as_ref(args[0u64])?
+            let cb_ref = jval_as_ref(args[1u64])?
+            let ev_name = heap_read_string(state.heap, ev_ref)?
+            state.world.register_hook(move ev_name, cb_ref)
+            return .Some(.None)
+        }
+        if name == "log" && desc == "(Ljava/lang/String;)V" {
+            state.native_calls += 1u64
+            let sref = jval_as_ref(args[0u64])?
+            let msg = if sref == 0u32 { "null" } else { heap_read_string(state.heap, sref)? }
+            state.world.event_log.push(move msg)
+            return .Some(.None)
+        }
+        if name == "getHookCount" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(state.world.hooks.len().to_i32())))
+        }
+        if name == "getLogCount" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(state.world.event_log.len().to_i32())))
+        }
+    }
+
+    // ── DFU Codec / StreamCodec lightweight host stubs (for MC <clinit> chains) ──
+    if owner == "com/mojang/serialization/Codec" || owner == "com/mojang/serialization/codecs/PrimitiveCodec" {
+        state.native_calls += 1u64
+        if name == "comapFlatMap" || name == "stable" || name == "xmap" || name == "flatXmap" || name == "validate" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_CODEC) }))
+        }
+    }
+    if owner == "net/minecraft/network/codec/StreamCodec" {
+        state.native_calls += 1u64
+        if name == "composite" || name == "map" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_STREAM_CODEC) }))
+        }
+    }
+    if owner == "java/io/PrintStream" {
+        state.native_calls += 1u64
+        if name == "println" {
+            if args.len() >= 2u64 {
+                let pdescs = parse_method_param_descs(desc)
+                let pd = if !pdescs.is_empty() { pdescs.view_of()[0u64] } else { "" }
+                let text = format_jval_with_desc(args[1u64], pd, state.heap, classes)
+                state.world.event_log.push(move text)
+            } else {
+                state.world.event_log.push("")
+            }
+            return .Some(.None)
+        }
+    }
+
+    // ── java/lang/Record & Object & Exception ctors/methods ──
+    if name == "<init>" && (owner == "java/lang/Record" || owner == "java/lang/IllegalArgumentException" || owner == "java/lang/IllegalStateException" || owner == "java/lang/UnsupportedOperationException" || owner == "java/lang/IndexOutOfBoundsException" || owner == "java/lang/NullPointerException") {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+
+    if owner == "java/lang/Object" {
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" {
+            state.native_calls += 1u64
+            let eq = jval_equals(args[0u64], args[1u64], state.heap)
+            return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+        }
+        if name == "hashCode" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(jval_hashcode(args[0u64], state.heap))))
+        }
+        if name == "toString" && desc == "()Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+    }
+
+    // ── java/lang/System ──
+    if owner == "java/lang/System" {
+        if name == "arraycopy" && desc == "(Ljava/lang/Object;ILjava/lang/Object;II)V" {
+            state.native_calls += 1u64
+            let sr = jval_as_ref(args[0u64])?
+            let sp = jval_as_int(args[1u64])?
+            let dr = jval_as_ref(args[2u64])?
+            let dp = jval_as_int(args[3u64])?
+            let ln = jval_as_int(args[4u64])?
+            native_arraycopy(sr, sp, dr, dp, ln, mut state.heap)?
+            return .Some(.None)
+        }
+        if name == "identityHashCode" && desc == "(Ljava/lang/Object;)I" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            return .Some(.Some(jval_int(r.to_i32())))
+        }
+        if name == "nanoTime" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(std.perf.now_ns().to_i64())))
+        }
+        if name == "currentTimeMillis" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long((std.perf.now_ns() / 1_000_000u64).to_i64())))
+        }
+    }
+
+    // ── java/util/Objects ──
+    if owner == "java/util/Objects" {
+        state.native_calls += 1u64
+        if name == "requireNonNull" {
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            return .Some(.Some(.Ref { id: r }))
+        }
+        if name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
+            let eq = jval_equals(args[0u64], args[1u64], state.heap)
+            return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+        }
+        if name == "hashCode" && desc == "(Ljava/lang/Object;)I" {
+            return .Some(.Some(jval_int(jval_hashcode(args[0u64], state.heap))))
+        }
+        if name == "isNull" && desc == "(Ljava/lang/Object;)Z" {
+            let r = jval_as_ref(args[0u64])?
+            return .Some(.Some(jval_int(if r == 0u32 { 1i32 } else { 0i32 })))
+        }
+        if name == "nonNull" && desc == "(Ljava/lang/Object;)Z" {
+            let r = jval_as_ref(args[0u64])?
+            return .Some(.Some(jval_int(if r != 0u32 { 1i32 } else { 0i32 })))
+        }
+        if name == "toString" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" {
+            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+        if name == "toString" && desc == "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;" {
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 {
+                return .Some(.Some(args[1u64]))
+            }
+            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+    }
+
+    // ── Extended java/lang/Math (trig, exp, log, pow, clamp, round, signum) ──
+    if owner == "java/lang/Math" {
+        if name == "sin" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.sin(jval_as_double(args[0u64])?))))
+        }
+        if name == "cos" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.cos(jval_as_double(args[0u64])?))))
+        }
+        if name == "tan" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.tan(jval_as_double(args[0u64])?))))
+        }
+        if name == "asin" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.asin(jval_as_double(args[0u64])?))))
+        }
+        if name == "acos" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.acos(jval_as_double(args[0u64])?))))
+        }
+        if name == "atan" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.atan(jval_as_double(args[0u64])?))))
+        }
+        if name == "atan2" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.atan2(jval_as_double(args[0u64])?, jval_as_double(args[1u64])?))))
+        }
+        if name == "pow" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.pow(jval_as_double(args[0u64])?, jval_as_double(args[1u64])?))))
+        }
+        if name == "exp" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.exp(jval_as_double(args[0u64])?))))
+        }
+        if name == "log" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.ln(jval_as_double(args[0u64])?))))
+        }
+        if name == "log10" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.log10(jval_as_double(args[0u64])?))))
+        }
+        if name == "cbrt" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.cbrt(jval_as_double(args[0u64])?))))
+        }
+        if name == "hypot" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(std.f64.hypot(jval_as_double(args[0u64])?, jval_as_double(args[1u64])?))))
+        }
+        if name == "round" && desc == "(F)I" {
+            state.native_calls += 1u64
+            let x = jval_as_float(args[0u64])?
+            return .Some(.Some(jval_int(f64_to_jint(std.f64.floor(x.to_f64() + 0.5f64)))))
+        }
+        if name == "round" && desc == "(D)J" {
+            state.native_calls += 1u64
+            let x = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_long(f64_to_jlong(std.f64.floor(x + 0.5f64)))))
+        }
+        if name == "clamp" && desc == "(III)I" {
+            state.native_calls += 1u64
+            let v = jval_as_int(args[0u64])?
+            let lo = jval_as_int(args[1u64])?
+            let hi = jval_as_int(args[2u64])?
+            let r = if v < lo { lo } else if v > hi { hi } else { v }
+            return .Some(.Some(jval_int(r)))
+        }
+        if name == "clamp" && desc == "(JJJ)J" {
+            state.native_calls += 1u64
+            let v = jval_as_long(args[0u64])?
+            let lo = jval_as_long(args[1u64])?
+            let hi = jval_as_long(args[2u64])?
+            let r = if v < lo { lo } else if v > hi { hi } else { v }
+            return .Some(.Some(jval_long(r)))
+        }
+        if name == "clamp" && desc == "(DDD)D" {
+            state.native_calls += 1u64
+            let v = jval_as_double(args[0u64])?
+            let lo = jval_as_double(args[1u64])?
+            let hi = jval_as_double(args[2u64])?
+            let r = if v < lo { lo } else if v > hi { hi } else { v }
+            return .Some(.Some(jval_double(r)))
+        }
+        if name == "clamp" && desc == "(FFF)F" {
+            state.native_calls += 1u64
+            let v = jval_as_float(args[0u64])?
+            let lo = jval_as_float(args[1u64])?
+            let hi = jval_as_float(args[2u64])?
+            let r = if v < lo { lo } else if v > hi { hi } else { v }
+            return .Some(.Some(jval_float(r)))
+        }
+        if name == "signum" && desc == "(D)D" {
+            state.native_calls += 1u64
+            let x = jval_as_double(args[0u64])?
+            let r = if x > 0.0f64 { 1.0f64 } else if x < 0.0f64 { -1.0f64 } else { x }
+            return .Some(.Some(jval_double(r)))
+        }
+        if name == "signum" && desc == "(F)F" {
+            state.native_calls += 1u64
+            let x = jval_as_float(args[0u64])?
+            let r = if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { x }
+            return .Some(.Some(jval_float(r)))
+        }
+        if name == "toRadians" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(jval_as_double(args[0u64])? * 0.017453292519943295f64)))
+        }
+        if name == "toDegrees" && desc == "(D)D" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_double(jval_as_double(args[0u64])? * 57.29577951308232f64)))
+        }
+    }
+
+    // ── Boxed primitives (Integer, Long, Float, Double, Boolean, Character) ──
+    if owner == "java/lang/Integer" {
+        if name == "valueOf" && desc == "(I)Ljava/lang/Integer;" {
+            state.native_calls += 1u64
+            let v = jval_as_int(args[0u64])?
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_int(v) }))
+        }
+        if name == "intValue" && desc == "()I" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedInt { value } => return .Some(.Some(jval_int(value)))
+                _ => fail .TypeMismatch { detail: "Integer.intValue" }
+            }
+        }
+        if name == "parseInt" && desc == "(Ljava/lang/String;)I" {
+            state.native_calls += 1u64
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let v = std.num.parse_i64(s) catch {
+                std.Malformed { .. } => fail .Arithmetic { detail: "NumberFormatException" }
+                std.Overflow { .. } => fail .Arithmetic { detail: "NumberFormatException" }
+            }
+            return .Some(.Some(jval_int(v.to_i32())))
+        }
+        if name == "toString" && desc == "(I)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let v = jval_as_int(args[0u64])?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string("$v") }))
+        }
+        if name == "compare" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })))
+        }
+        if name == "hashCode" && desc == "(I)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(args[0u64]))
+        }
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" {
+            state.native_calls += 1u64
+            let eq = jval_equals(args[0u64], args[1u64], state.heap)
+            return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+        }
+        if name == "toString" && desc == "()Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Integer;", state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+    }
+
+    if owner == "java/lang/Long" {
+        if name == "valueOf" && desc == "(J)Ljava/lang/Long;" {
+            state.native_calls += 1u64
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_long(jval_as_long(args[0u64])?) }))
+        }
+        if name == "longValue" && desc == "()J" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedLong { value } => return .Some(.Some(jval_long(value)))
+                _ => fail .TypeMismatch { detail: "Long.longValue" }
+            }
+        }
+        if name == "toString" && desc == "(J)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let v = jval_as_long(args[0u64])?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string("$v") }))
+        }
+        if name == "hashCode" && desc == "(J)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(jval_hashcode(args[0u64], state.heap))))
+        }
+        if name == "compare" && desc == "(JJ)I" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })))
+        }
+    }
+
+    if owner == "java/lang/Float" {
+        if name == "valueOf" && desc == "(F)Ljava/lang/Float;" {
+            state.native_calls += 1u64
+            let .Float { bits } = args[0u64] else { fail .TypeMismatch { detail: "Float.valueOf" } }
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_float(bits) }))
+        }
+        if name == "floatValue" && desc == "()F" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedFloat { bits } => return .Some(.Some(.Float { bits }))
+                _ => fail .TypeMismatch { detail: "Float.floatValue" }
+            }
+        }
+        if name == "isNaN" && desc == "(F)Z" {
+            state.native_calls += 1u64
+            let x = jval_as_float(args[0u64])?
+            return .Some(.Some(jval_int(if x != x { 1i32 } else { 0i32 })))
+        }
+    }
+
+    if owner == "java/lang/Double" {
+        if name == "valueOf" && desc == "(D)Ljava/lang/Double;" {
+            state.native_calls += 1u64
+            let .Double { bits } = args[0u64] else { fail .TypeMismatch { detail: "Double.valueOf" } }
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_double(bits) }))
+        }
+        if name == "doubleValue" && desc == "()D" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedDouble { bits } => return .Some(.Some(.Double { bits }))
+                _ => fail .TypeMismatch { detail: "Double.doubleValue" }
+            }
+        }
+        if name == "isNaN" && desc == "(D)Z" {
+            state.native_calls += 1u64
+            let x = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_int(if x != x { 1i32 } else { 0i32 })))
+        }
+    }
+
+    if owner == "java/lang/Boolean" {
+        if name == "valueOf" && desc == "(Z)Ljava/lang/Boolean;" {
+            state.native_calls += 1u64
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_bool(jval_as_int(args[0u64])? != 0i32) }))
+        }
+        if name == "booleanValue" && desc == "()Z" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedBool { value } => return .Some(.Some(jval_int(if value { 1i32 } else { 0i32 })))
+                _ => fail .TypeMismatch { detail: "Boolean.booleanValue" }
+            }
+        }
+    }
+
+    if owner == "java/lang/Character" {
+        if name == "valueOf" && desc == "(C)Ljava/lang/Character;" {
+            state.native_calls += 1u64
+            return .Some(.Some(.Ref { id: state.heap.alloc_boxed_char(jval_as_int(args[0u64])?.to_u16()) }))
+        }
+        if name == "charValue" && desc == "()C" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+                .BoxedChar { value } => return .Some(.Some(jval_int(value.to_i32())))
+                _ => fail .TypeMismatch { detail: "Character.charValue" }
+            }
+        }
+    }
+
+    // ── Extended java/lang/String ──
+    if owner == "java/lang/String" {
+        state.native_calls += 1u64
+        if name == "isEmpty" && desc == "()Z" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(jval_int(if s.is_empty() { 1i32 } else { 0i32 })))
+        }
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" {
+            let eq = jval_equals(args[0u64], args[1u64], state.heap)
+            return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+        }
+        if name == "equalsIgnoreCase" && desc == "(Ljava/lang/String;)Z" {
+            let a = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let br = jval_as_ref(args[1u64])?
+            if br == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            let b = heap_read_string(state.heap, br)?
+            return .Some(.Some(jval_int(if ascii_to_lower(a) == ascii_to_lower(b) { 1i32 } else { 0i32 })))
+        }
+        if name == "compareTo" && desc == "(Ljava/lang/String;)I" {
+            let a = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let b = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            return .Some(.Some(jval_int(compare_str_lex(a, b))))
+        }
+        if name == "hashCode" && desc == "()I" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(jval_int(java_string_hash(s))))
+        }
+        if name == "concat" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            let a = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let b = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string("$a$b") }))
+        }
+        if name == "substring" && desc == "(I)Ljava/lang/String;" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let start = jval_as_int(args[1u64])?
+            if start < 0i32 || start.to_u64() > s.len() { fail .ArrayIndexOutOfBounds { index: start, len: s.len() } }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(s[start.to_u64()..s.len()].clone()) }))
+        }
+        if name == "substring" && desc == "(II)Ljava/lang/String;" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let start = jval_as_int(args[1u64])?
+            let end = jval_as_int(args[2u64])?
+            if start < 0i32 || end < start || end.to_u64() > s.len() { fail .ArrayIndexOutOfBounds { index: end, len: s.len() } }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(s[start.to_u64()..end.to_u64()].clone()) }))
+        }
+        if name == "startsWith" && desc == "(Ljava/lang/String;)Z" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let p = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            return .Some(.Some(jval_int(if s.starts_with(p) { 1i32 } else { 0i32 })))
+        }
+        if name == "endsWith" && desc == "(Ljava/lang/String;)Z" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let p = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            return .Some(.Some(jval_int(if s.ends_with(p) { 1i32 } else { 0i32 })))
+        }
+        if name == "contains" && desc == "(Ljava/lang/CharSequence;)Z" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let p = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            return .Some(.Some(jval_int(if s.contains(p) { 1i32 } else { 0i32 })))
+        }
+        if name == "indexOf" && desc == "(I)I" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let ch = jval_as_int(args[1u64])?.to_u8()
+            for i in 0u64..s.len() {
+                if s.byte(i) == ch { return .Some(.Some(jval_int(i.to_i32()))) }
+            }
+            return .Some(.Some(jval_int(-1i32)))
+        }
+        if name == "indexOf" && desc == "(Ljava/lang/String;)I" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let sub = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let pos = s.find(sub) catch { NotFound => return .Some(.Some(jval_int(-1i32))) }
+            return .Some(.Some(jval_int(pos.to_i32())))
+        }
+        if name == "replace" && desc == "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let from = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let to = heap_read_string(state.heap, jval_as_ref(args[2u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(s.replace(from, to)) }))
+        }
+        if name == "toLowerCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(ascii_to_lower(s)) }))
+        }
+        if name == "toUpperCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(ascii_to_upper(s)) }))
+        }
+        if name == "trim" && desc == "()Ljava/lang/String;" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(s.trim()) }))
+        }
+        if name == "toString" && desc == "()Ljava/lang/String;" {
+            return .Some(.Some(args[0u64]))
+        }
+        if name == "toCharArray" && desc == "()[C" {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let arr: Vec<u16> = Vec.with_capacity(s.len())
+            for i in 0u64..s.len() { arr.push(s.byte(i).to_u16()) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move arr) }))
+        }
+        if name == "valueOf" {
+            let pdescs = parse_method_param_descs(desc)
+            let pd = if !pdescs.is_empty() { pdescs.view_of()[0u64] } else { "" }
+            let out = format_jval_with_desc(args[0u64], pd, state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move out) }))
+        }
+    }
+
+    // ── java/lang/StringBuilder ──
+    if owner == "java/lang/StringBuilder" {
+        state.native_calls += 1u64
+        let sb_ref = jval_as_ref(args[0u64])?
+        if sb_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let .StringBuilderObj { idx: sbidx } = state.heap.kinds.view_of()[sb_ref.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "StringBuilder on non-StringBuilder" }
+        }
+        if name == "<init>" {
+            if desc == "(Ljava/lang/String;)V" {
+                let s = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+                state.heap.string_builders[sbidx.to_u64()] = move s
+            }
+            return .Some(.None)
+        }
+        if name == "append" {
+            let pdescs = parse_method_param_descs(desc)
+            let pd = if !pdescs.is_empty() { pdescs.view_of()[0u64] } else { "" }
+            let part = format_jval_with_desc(args[1u64], pd, state.heap, classes)
+            state.heap.string_builders[sbidx.to_u64()].push(part)
+            return .Some(.Some(.Ref { id: sb_ref }))
+        }
+        if name == "toString" && desc == "()Ljava/lang/String;" {
+            let s = state.heap.string_builders.view_of()[sbidx.to_u64()].clone()
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+        if name == "length" && desc == "()I" {
+            let ln = state.heap.string_builders.view_of()[sbidx.to_u64()].len().to_i32()
+            return .Some(.Some(jval_int(ln)))
+        }
+        if name == "setLength" && desc == "(I)V" {
+            let new_len = jval_as_int(args[1u64])?
+            if new_len <= 0i32 {
+                state.heap.string_builders[sbidx.to_u64()] = ""
+            } else {
+                let cur = state.heap.string_builders.view_of()[sbidx.to_u64()]
+                let cap = if new_len.to_u64() < cur.len() { new_len.to_u64() } else { cur.len() }
+                state.heap.string_builders[sbidx.to_u64()] = cur[0u64..cap].clone()
+            }
+            return .Some(.None)
+        }
+    }
+
+    // ── java/util/ArrayList & java/util/List ──
+    if owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/lang/Iterable" {
+        if owner == "java/util/List" && name == "of" {
+            state.native_calls += 1u64
+            let lid = state.heap.alloc_array_list()
+            let .ArrayListObj { idx: lidx } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "List.of" }
+            }
+            for a in args {
+                state.heap.array_lists[lidx.to_u64()].push(a)
+            }
+            return .Some(.Some(.Ref { id: lid }))
+        }
+        if !args.is_empty() {
+            let lr = jval_as_ref(args[0u64])?
+            if lr != 0u32 {
+                if state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
+                    state.native_calls += 1u64
+                    if name == "<init>" {
+                        return .Some(.None)
+                    }
+                    if name == "add" && desc == "(Ljava/lang/Object;)Z" {
+                        state.heap.array_lists[lidx.to_u64()].push(args[1u64])
+                        return .Some(.Some(jval_int(1i32)))
+                    }
+                    if name == "add" && desc == "(ILjava/lang/Object;)V" {
+                        let pos = jval_as_int(args[1u64])?
+                        let ln = state.heap.array_lists.view_of()[lidx.to_u64()].len()
+                        if pos < 0i32 || pos.to_u64() > ln { fail .ArrayIndexOutOfBounds { index: pos, len: ln } }
+                        let old = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let rebuilt: Vec<JvmVal> = Vec.with_capacity(ln + 1u64)
+                        for k in 0u64..pos.to_u64() { rebuilt.push(old[k]) }
+                        rebuilt.push(args[2u64])
+                        for k in pos.to_u64()..ln { rebuilt.push(old[k]) }
+                        state.heap.array_lists[lidx.to_u64()] = move rebuilt
+                        return .Some(.None)
+                    }
+                    if name == "get" && desc == "(I)Ljava/lang/Object;" {
+                        let idx = jval_as_int(args[1u64])?
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= items.len() { fail .ArrayIndexOutOfBounds { index: idx, len: items.len() } }
+                        return .Some(.Some(items[idx.to_u64()]))
+                    }
+                    if name == "set" && desc == "(ILjava/lang/Object;)Ljava/lang/Object;" {
+                        let idx = jval_as_int(args[1u64])?
+                        let ln = state.heap.array_lists.view_of()[lidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                        let prev = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()[idx.to_u64()]
+                        state.heap.array_lists[lidx.to_u64()][idx.to_u64()] = args[2u64]
+                        return .Some(.Some(prev))
+                    }
+                    if name == "remove" && desc == "(I)Ljava/lang/Object;" {
+                        let idx = jval_as_int(args[1u64])?
+                        let ln = state.heap.array_lists.view_of()[lidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                        let old = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let removed = old[idx.to_u64()]
+                        let rebuilt: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+                        for k in 0u64..ln {
+                            if k != idx.to_u64() { rebuilt.push(old[k]) }
+                        }
+                        state.heap.array_lists[lidx.to_u64()] = move rebuilt
+                        return .Some(.Some(removed))
+                    }
+                    if name == "size" && desc == "()I" {
+                        return .Some(.Some(jval_int(state.heap.array_lists.view_of()[lidx.to_u64()].len().to_i32())))
+                    }
+                    if name == "isEmpty" && desc == "()Z" {
+                        return .Some(.Some(jval_int(if state.heap.array_lists.view_of()[lidx.to_u64()].is_empty() { 1i32 } else { 0i32 })))
+                    }
+                    if name == "clear" && desc == "()V" {
+                        state.heap.array_lists[lidx.to_u64()].clear()
+                        return .Some(.None)
+                    }
+                    if name == "contains" && desc == "(Ljava/lang/Object;)Z" {
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let found = for it in items {
+                            if jval_equals(it, args[1u64], state.heap) { break true }
+                        } else { false }
+                        return .Some(.Some(jval_int(if found { 1i32 } else { 0i32 })))
+                    }
+                    if name == "indexOf" && desc == "(Ljava/lang/Object;)I" {
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        for k in 0u64..items.len() {
+                            if jval_equals(items[k], args[1u64], state.heap) {
+                                return .Some(.Some(jval_int(k.to_i32())))
+                            }
+                        }
+                        return .Some(.Some(jval_int(-1i32)))
+                    }
+                    if name == "iterator" && desc == "()Ljava/util/Iterator;" {
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
+                        for it in items { snap.push(it) }
+                        let iid = state.heap.alloc_iterator(move snap)
+                        return .Some(.Some(.Ref { id: iid }))
+                    }
+                    if name == "toArray" && desc == "()[Ljava/lang/Object;" {
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let refs: Vec<u32> = Vec.with_capacity(items.len())
+                        for it in items {
+                            let r = match it {
+                                .Ref { id } => id
+                                _ => 0u32
+                            }
+                            refs.push(r)
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                    }
+                    if name == "toString" && desc == "()Ljava/lang/String;" {
+                        let s = format_jval_with_desc(args[0u64], "Ljava/util/ArrayList;", state.heap, classes)
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/util/Iterator ──
+    if owner == "java/util/Iterator" {
+        state.native_calls += 1u64
+        let ir = jval_as_ref(args[0u64])?
+        if ir == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let .IteratorObj { idx: iidx } = state.heap.kinds.view_of()[ir.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "Iterator method on non-Iterator" }
+        }
+        if name == "hasNext" && desc == "()Z" {
+            let it = state.heap.iterators.view_of()[iidx.to_u64()]
+            return .Some(.Some(jval_int(if it.pos < it.items.len() { 1i32 } else { 0i32 })))
+        }
+        if name == "next" && desc == "()Ljava/lang/Object;" {
+            let pos = state.heap.iterators.view_of()[iidx.to_u64()].pos
+            let ln = state.heap.iterators.view_of()[iidx.to_u64()].items.len()
+            if pos >= ln { fail .ArrayIndexOutOfBounds { index: pos.to_i32(), len: ln } }
+            let val = state.heap.iterators.view_of()[iidx.to_u64()].items.view_of()[pos]
+            state.heap.iterators[iidx.to_u64()].pos = pos + 1u64
+            return .Some(.Some(val))
+        }
+    }
+
+    // ── java/util/HashMap & java/util/Map ──
+    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map" {
+        if !args.is_empty() {
+            let mr = jval_as_ref(args[0u64])?
+            if mr != 0u32 {
+                if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+                    state.native_calls += 1u64
+                    if name == "<init>" {
+                        return .Some(.None)
+                    }
+                    if name == "put" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let k = args[1u64]
+                        let v = args[2u64]
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        for i in 0u64..keys.len() {
+                            if jval_equals(keys[i], k, state.heap) {
+                                let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
+                                state.heap.hash_maps[midx.to_u64()].vals[i] = v
+                                return .Some(.Some(prev))
+                            }
+                        }
+                        state.heap.hash_maps[midx.to_u64()].keys.push(k)
+                        state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "get" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let k = args[1u64]
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        for i in 0u64..keys.len() {
+                            if jval_equals(keys[i], k, state.heap) {
+                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
+                            }
+                        }
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "getOrDefault" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let k = args[1u64]
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        for i in 0u64..keys.len() {
+                            if jval_equals(keys[i], k, state.heap) {
+                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
+                            }
+                        }
+                        return .Some(.Some(args[2u64]))
+                    }
+                    if name == "containsKey" && desc == "(Ljava/lang/Object;)Z" {
+                        let k = args[1u64]
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        for i in 0u64..keys.len() {
+                            if jval_equals(keys[i], k, state.heap) {
+                                return .Some(.Some(jval_int(1i32)))
+                            }
+                        }
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                    if name == "remove" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let k = args[1u64]
+                        let ln = state.heap.hash_maps.view_of()[midx.to_u64()].keys.len()
+                        let found_idx: Option<u64> = for i in 0u64..ln {
+                            if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i], k, state.heap) {
+                                break .Some(i)
+                            }
+                        } else { .None }
+                        if found_idx is .Some(fi) {
+                            let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
+                            let nk: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+                            let nv: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+                            for i in 0u64..ln {
+                                if i != fi {
+                                    nk.push(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i])
+                                    nv.push(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i])
+                                }
+                            }
+                            state.heap.hash_maps[midx.to_u64()].keys = move nk
+                            state.heap.hash_maps[midx.to_u64()].vals = move nv
+                            return .Some(.Some(prev))
+                        }
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "size" && desc == "()I" {
+                        return .Some(.Some(jval_int(state.heap.hash_maps.view_of()[midx.to_u64()].keys.len().to_i32())))
+                    }
+                    if name == "isEmpty" && desc == "()Z" {
+                        return .Some(.Some(jval_int(if state.heap.hash_maps.view_of()[midx.to_u64()].keys.is_empty() { 1i32 } else { 0i32 })))
+                    }
+                    if name == "clear" && desc == "()V" {
+                        state.heap.hash_maps[midx.to_u64()].keys.clear()
+                        state.heap.hash_maps[midx.to_u64()].vals.clear()
+                        return .Some(.None)
+                    }
+                    if name == "keySet" && desc == "()Ljava/util/Set;" {
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        let lid = state.heap.alloc_array_list()
+                        let .ArrayListObj { idx: lidx } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else {
+                            fail .TypeMismatch { detail: "HashMap.keySet" }
+                        }
+                        for k in keys { state.heap.array_lists[lidx.to_u64()].push(k) }
+                        return .Some(.Some(.Ref { id: lid }))
+                    }
+                    if name == "values" && desc == "()Ljava/util/Collection;" {
+                        let vals = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()
+                        let lid = state.heap.alloc_array_list()
+                        let .ArrayListObj { idx: lidx } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else {
+                            fail .TypeMismatch { detail: "HashMap.values" }
+                        }
+                        for v in vals { state.heap.array_lists[lidx.to_u64()].push(v) }
+                        return .Some(.Some(.Ref { id: lid }))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/util/Arrays ──
+    if owner == "java/util/Arrays" {
+        state.native_calls += 1u64
+        if name == "fill" && desc == "([II)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .IntArray { idx: ai } {
+                let ln = state.heap.int_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.int_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([JJ)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_long(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .LongArray { idx: ai } {
+                let ln = state.heap.long_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.long_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([BB)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_int(args[1u64])?.to_i8()
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .ByteArray { idx: ai } {
+                let ln = state.heap.byte_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.byte_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "copyOf" && desc == "([II)[I" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "Arrays.copyOf" }
+            }
+            let src = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<i32> = Vec.with_capacity(n)
+            for k in 0u64..n {
+                dst.push(if k < src.len() { src[k] } else { 0i32 })
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_int_array(move dst) }))
+        }
+        if name == "copyOf" && desc == "([Ljava/lang/Object;I)[Ljava/lang/Object;" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .RefArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "Arrays.copyOf(Object[])" }
+            }
+            let src = state.heap.ref_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<u32> = Vec.with_capacity(n)
+            for k in 0u64..n {
+                dst.push(if k < src.len() { src[k] } else { 0u32 })
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move dst) }))
+        }
+        if name == "equals" && desc == "([I[I)Z" {
+            let a = jval_as_ref(args[0u64])?
+            let b = jval_as_ref(args[1u64])?
+            if a == b { return .Some(.Some(jval_int(1i32))) }
+            if a == 0u32 || b == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            let .IntArray { idx: ia } = state.heap.kinds.view_of()[a.to_u64() - 1u64] else { return .Some(.Some(jval_int(0i32))) }
+            let .IntArray { idx: ib } = state.heap.kinds.view_of()[b.to_u64() - 1u64] else { return .Some(.Some(jval_int(0i32))) }
+            let sa = state.heap.int_arrays.view_of()[ia.to_u64()].view_of()
+            let sb = state.heap.int_arrays.view_of()[ib.to_u64()].view_of()
+            if sa.len() != sb.len() { return .Some(.Some(jval_int(0i32))) }
+            for k in 0u64..sa.len() {
+                if sa[k] != sb[k] { return .Some(.Some(jval_int(0i32))) }
+            }
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "sort" && desc == "([I)V" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "Arrays.sort(int[])" }
+            }
+            state.heap.int_arrays[ai.to_u64()].sort()
+            return .Some(.None)
+        }
+        if name == "toString" && desc == "([I)Ljava/lang/String;" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { return .Some(.Some(.Ref { id: state.heap.alloc_string("null") })) }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "Arrays.toString(int[])" }
+            }
+            let data = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+            let b = std.text.Builder.new()
+            b.push_str("[")
+            for k in 0u64..data.len() {
+                if k > 0u64 { b.push_str(", ") }
+                b.push_i64(data[k].to_i64())
+            }
+            b.push_str("]")
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(b.finish()) }))
+        }
+    }
+
+    .None
+}

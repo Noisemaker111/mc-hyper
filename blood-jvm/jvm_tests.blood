@@ -589,3 +589,351 @@ test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
     let rc = vm.invoke_static("test/ModDriver", "testCatch", "()I", empty.view_of())?
     assert(rc == .Some(jval_int(99i32)))
 }
+
+// ── Test 6: Automatic JVMS §5.5 <clinit> superclass-first chain & reverse-order load linking ──
+
+test "clinit_chain_superclass_first_and_reverse_load_order" {
+    // Base class with static field BASE_VAL initialized in <clinit> to 40, plus instance field x
+    let base_cb = ClassBuilder.new()
+    base_cb.this_class_idx = base_cb.add_class("test/BaseInit")
+    base_cb.super_class_idx = base_cb.add_class("java/lang/Object")
+    base_cb.add_field(ACC_PUBLIC | ACC_STATIC, "BASE_VAL", "I")
+    base_cb.add_field(ACC_PUBLIC, "x", "I")
+    let base_val_ref = base_cb.add_member_ref(CP_FIELDREF, "test/BaseInit", "BASE_VAL", "I")
+    let base_clinit_bc: Vec<u8> = [
+        0x10u8, 40u8,                                                             // bipush 40
+        0xb3u8, (base_val_ref >> 8u16).to_u8(), (base_val_ref & 0xffu16).to_u8(), // putstatic BASE_VAL
+        0xb1u8,                                                                   // return
+    ]
+    base_cb.add_method(ACC_STATIC, "<clinit>", "()V", 2u16, 0u16, base_clinit_bc.view_of())
+
+    // Subclass extending BaseInit; <clinit> computes SUB_VAL = BaseInit.BASE_VAL + 2
+    let sub_cb = ClassBuilder.new()
+    sub_cb.this_class_idx = sub_cb.add_class("test/SubInit")
+    sub_cb.super_class_idx = sub_cb.add_class("test/BaseInit")
+    sub_cb.add_field(ACC_PUBLIC | ACC_STATIC, "SUB_VAL", "I")
+    let ref_base_val = sub_cb.add_member_ref(CP_FIELDREF, "test/BaseInit", "BASE_VAL", "I")
+    let ref_sub_val = sub_cb.add_member_ref(CP_FIELDREF, "test/SubInit", "SUB_VAL", "I")
+    let sub_clinit_bc: Vec<u8> = [
+        0xb2u8, (ref_base_val >> 8u16).to_u8(), (ref_base_val & 0xffu16).to_u8(), // getstatic BaseInit.BASE_VAL
+        0x05u8,                                                                   // iconst_2
+        0x60u8,                                                                   // iadd
+        0xb3u8, (ref_sub_val >> 8u16).to_u8(), (ref_sub_val & 0xffu16).to_u8(),   // putstatic SUB_VAL
+        0xb1u8,                                                                   // return
+    ]
+    sub_cb.add_method(ACC_STATIC, "<clinit>", "()V", 3u16, 0u16, sub_clinit_bc.view_of())
+    let get_sub_bc: Vec<u8> = [
+        0xb2u8, (ref_sub_val >> 8u16).to_u8(), (ref_sub_val & 0xffu16).to_u8(),
+        0xacu8,
+    ]
+    sub_cb.add_method(ACC_PUBLIC | ACC_STATIC, "getSubVal", "()I", 2u16, 0u16, get_sub_bc.view_of())
+
+    // Deliberately load SubInit BEFORE BaseInit (as happens in alphabetical JAR order)
+    let vm = Vm.new()
+    let _c_sub = vm.load_class_bytes(sub_cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+    let _c_base = vm.load_class_bytes(base_cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+
+    let empty: Vec<JvmVal> = []
+    let r = vm.invoke_static("test/SubInit", "getSubVal", "()I", empty.view_of())?
+    assert(r == .Some(jval_int(42i32)))
+    assert(vm.state.clinit_count == 2u64)
+    assert(vm.state.clinit_order.view_of()[0u64] == "test/BaseInit")
+    assert(vm.state.clinit_order.view_of()[1u64] == "test/SubInit")
+    // Calling again must NOT re-run <clinit>
+    let r2 = vm.invoke_static("test/SubInit", "getSubVal", "()I", empty.view_of())?
+    assert(r2 == .Some(jval_int(42i32)))
+    assert(vm.state.clinit_count == 2u64)
+}
+
+// ── Test 7: invokedynamic LambdaMetafactory + StringConcatFactory + multianewarray ──
+
+test "invokedynamic_lambda_string_concat_and_multianewarray" {
+    let cb = ClassBuilder.new()
+    cb.this_class_idx = cb.add_class("test/IndyDemo")
+    cb.super_class_idx = cb.add_class("java/lang/Object")
+
+    // Helper static lambda target: lambda$mulAdd(int captured, int x) -> x * 3 + captured
+    let impl_ref = cb.add_member_ref(CP_METHODREF, "test/IndyDemo", "lambda$$mulAdd", "(II)I")
+    let impl_bc: Vec<u8> = [
+        0x1bu8, 0x06u8, 0x68u8, 0x1au8, 0x60u8, 0xacu8, // iload_1; iconst_3; imul; iload_0; iadd; ireturn
+    ]
+    cb.add_method(ACC_PRIVATE | ACC_STATIC, "lambda$$mulAdd", "(II)I", 3u16, 2u16, impl_bc.view_of())
+
+    // BSM 0: LambdaMetafactory.metafactory
+    let lmf_mref = cb.add_member_ref(
+        CP_METHODREF,
+        "java/lang/invoke/LambdaMetafactory",
+        "metafactory",
+        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+    )
+    let lmf_mh = cb.cp_count
+    let mh0 = std.bytes.Bytes.new()
+    mh0.push_byte(CP_METHOD_HANDLE)
+    mh0.push_byte(6u8) // REF_invokeStatic
+    mh0.push_u16_be(lmf_mref)
+    cb.cp.push(move mh0)
+    cb.cp_count += 1u16
+
+    let sam_desc_u = cb.add_utf8("(I)I")
+    let sam_mt = cb.cp_count
+    let mt0 = std.bytes.Bytes.new()
+    mt0.push_byte(CP_METHOD_TYPE)
+    mt0.push_u16_be(sam_desc_u)
+    cb.cp.push(move mt0)
+    cb.cp_count += 1u16
+
+    let impl_mh = cb.cp_count
+    let mh1 = std.bytes.Bytes.new()
+    mh1.push_byte(CP_METHOD_HANDLE)
+    mh1.push_byte(6u8) // REF_invokeStatic
+    mh1.push_u16_be(impl_ref)
+    cb.cp.push(move mh1)
+    cb.cp_count += 1u16
+
+    let indy_lambda_nat = cb.add_nat("applyAsInt", "(I)Ljava/util/function/IntUnaryOperator;")
+    let indy_lambda = cb.cp_count
+    let id0 = std.bytes.Bytes.new()
+    id0.push_byte(CP_INVOKE_DYNAMIC)
+    id0.push_u16_be(0u16) // BSM index 0
+    id0.push_u16_be(indy_lambda_nat)
+    cb.cp.push(move id0)
+    cb.cp_count += 1u16
+
+    // BSM 1: StringConcatFactory.makeConcatWithConstants with recipe "k=\u0001,v=\u0001\u0002" + const "!"
+    let scf_mref = cb.add_member_ref(
+        CP_METHODREF,
+        "java/lang/invoke/StringConcatFactory",
+        "makeConcatWithConstants",
+        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+    )
+    let scf_mh = cb.cp_count
+    let mh2 = std.bytes.Bytes.new()
+    mh2.push_byte(CP_METHOD_HANDLE)
+    mh2.push_byte(6u8)
+    mh2.push_u16_be(scf_mref)
+    cb.cp.push(move mh2)
+    cb.cp_count += 1u16
+
+    // Build recipe bytes: "k=" + 0x01 + ",v=" + 0x01 + 0x02
+    let recipe_bytes: Vec<u8> = [107u8, 61u8, 1u8, 44u8, 118u8, 61u8, 1u8, 2u8]
+    let recipe_utf = cb.add_utf8_raw(recipe_bytes.view_of())
+    let recipe_str = cb.cp_count
+    let rs = std.bytes.Bytes.new()
+    rs.push_byte(CP_STRING)
+    rs.push_u16_be(recipe_utf)
+    cb.cp.push(move rs)
+    cb.cp_count += 1u16
+    let bang_str = cb.add_string("!")
+    let hello_str = cb.add_string("mc")
+
+    let indy_concat_nat = cb.add_nat("makeConcatWithConstants", "(Ljava/lang/String;I)Ljava/lang/String;")
+    let indy_concat = cb.cp_count
+    let id1 = std.bytes.Bytes.new()
+    id1.push_byte(CP_INVOKE_DYNAMIC)
+    id1.push_u16_be(1u16) // BSM index 1
+    id1.push_u16_be(indy_concat_nat)
+    cb.cp.push(move id1)
+    cb.cp_count += 1u16
+
+    let apply_if = cb.add_member_ref(CP_INTERFACE_METHODREF, "java/util/function/IntUnaryOperator", "applyAsInt", "(I)I")
+    let mat_cls = cb.add_class("[[I")
+
+    // BootstrapMethods attribute (2 entries)
+    let bsm_name = cb.add_utf8("BootstrapMethods")
+    let bsm = std.bytes.Bytes.new()
+    bsm.push_u16_be(bsm_name)
+    bsm.push_u32_be(20u32) // 2 + (2+2+6) + (2+2+4) = 20
+    bsm.push_u16_be(2u16)
+    // Entry 0: LambdaMetafactory(sam, impl, inst)
+    bsm.push_u16_be(lmf_mh)
+    bsm.push_u16_be(3u16)
+    bsm.push_u16_be(sam_mt)
+    bsm.push_u16_be(impl_mh)
+    bsm.push_u16_be(sam_mt)
+    // Entry 1: StringConcatFactory(recipe, "!")
+    bsm.push_u16_be(scf_mh)
+    bsm.push_u16_be(2u16)
+    bsm.push_u16_be(recipe_str)
+    bsm.push_u16_be(bang_str)
+    cb.class_attrs.push(move bsm)
+
+    // Method testLambda(int cap, int x): captures cap, invokes applyAsInt(x) -> x*3 + cap
+    let lam_bc: Vec<u8> = [
+        0x1au8, // iload_0 (cap)
+        0xbau8, (indy_lambda >> 8u16).to_u8(), (indy_lambda & 0xffu16).to_u8(), 0u8, 0u8, // invokedynamic
+        0x1bu8, // iload_1 (x)
+        0xb9u8, (apply_if >> 8u16).to_u8(), (apply_if & 0xffu16).to_u8(), 2u8, 0u8,       // invokeinterface applyAsInt
+        0xacu8,
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "testLambda", "(II)I", 4u16, 2u16, lam_bc.view_of())
+
+    // Method testConcat(int n): returns "k=mc,v=" + n + "!"
+    let cat_bc: Vec<u8> = [
+        0x13u8, (hello_str >> 8u16).to_u8(), (hello_str & 0xffu16).to_u8(), // ldc_w "mc"
+        0x1au8,                                                             // iload_0
+        0xbau8, (indy_concat >> 8u16).to_u8(), (indy_concat & 0xffu16).to_u8(), 0u8, 0u8,
+        0xb0u8,                                                             // areturn
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "testConcat", "(I)Ljava/lang/String;", 4u16, 1u16, cat_bc.view_of())
+
+    // Method testMultiArray(): int[][] m = new int[2][3]; m[1][2] = 77; return m[1][2] + m[0].length; -> 80
+    let multi_bc: Vec<u8> = [
+        0x05u8, 0x06u8, // iconst_2; iconst_3
+        0xc5u8, (mat_cls >> 8u16).to_u8(), (mat_cls & 0xffu16).to_u8(), 2u8, // multianewarray [[I, 2
+        0x4bu8,         // astore_0
+        0x2au8, 0x04u8, 0x32u8, 0x05u8, 0x10u8, 77u8, 0x4fu8, // aload_0; iconst_1; aaload; iconst_2; bipush 77; iastore
+        0x2au8, 0x04u8, 0x32u8, 0x05u8, 0x2eu8,               // aload_0; iconst_1; aaload; iconst_2; iaload (77)
+        0x2au8, 0x03u8, 0x32u8, 0xbeu8,                       // aload_0; iconst_0; aaload; arraylength (3)
+        0x60u8, 0xacu8,                                       // iadd; ireturn
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "testMultiArray", "()I", 6u16, 1u16, multi_bc.view_of())
+
+    let vm = Vm.new()
+    let _cid = vm.load_class_bytes(cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+
+    let a_lam: Vec<JvmVal> = [jval_int(10i32), jval_int(7i32)]
+    let r_lam = vm.invoke_static("test/IndyDemo", "testLambda", "(II)I", a_lam.view_of())?
+    assert(r_lam == .Some(jval_int(31i32))) // 7 * 3 + 10
+    assert(vm.state.indy_calls >= 1u64)
+    assert(vm.state.lambda_calls >= 1u64)
+
+    let a_cat: Vec<JvmVal> = [jval_int(42i32)]
+    let r_cat = vm.invoke_static("test/IndyDemo", "testConcat", "(I)Ljava/lang/String;", a_cat.view_of())?
+    let .Some(.Ref { id: sref }) = r_cat else { assert(false); return }
+    assert(heap_read_string(vm.state.heap, sref)? == "k=mc,v=42!")
+
+    let empty: Vec<JvmVal> = []
+    let r_multi = vm.invoke_static("test/IndyDemo", "testMultiArray", "()I", empty.view_of())?
+    assert(r_multi == .Some(jval_int(80i32)))
+}
+
+// ── Test 8: Recursive Jar-in-Jar (META-INF/jars/*.jar) scanning & class loading ──
+
+test "recursive_jar_in_jar_scan_and_load" {
+    // Inner helper class
+    let icb = ClassBuilder.new()
+    icb.this_class_idx = icb.add_class("lib/InnerHelper")
+    icb.super_class_idx = icb.add_class("java/lang/Object")
+    let ibc: Vec<u8> = [0x1au8, 0x05u8, 0x68u8, 0xacu8] // iload_0; iconst_2; imul; ireturn
+    icb.add_method(ACC_PUBLIC | ACC_STATIC, "twice", "(I)I", 2u16, 1u16, ibc.view_of())
+    let inner_cls = icb.build(ACC_PUBLIC | ACC_SUPER)
+
+    let inner_jar = zip.Archive.new()
+    let inner_json = "{\"schemaVersion\":1,\"id\":\"innerlib\",\"version\":\"0.5.0\"}"
+    inner_jar.put("fabric.mod.json", std.bytes.of_str(inner_json).view_of(), .Deflated)?
+    inner_jar.put("lib/InnerHelper.class", inner_cls.view_of(), .Deflated)?
+    let inner_bytes = inner_jar.to_bytes()
+
+    // Outer mod class calling lib/InnerHelper.twice
+    let ocb = ClassBuilder.new()
+    ocb.this_class_idx = ocb.add_class("mod/OuterMod")
+    ocb.super_class_idx = ocb.add_class("java/lang/Object")
+    let twice_ref = ocb.add_member_ref(CP_METHODREF, "lib/InnerHelper", "twice", "(I)I")
+    let obc: Vec<u8> = [
+        0x1au8,
+        0xb8u8, (twice_ref >> 8u16).to_u8(), (twice_ref & 0xffu16).to_u8(),
+        0x04u8, 0x60u8, 0xacu8,
+    ]
+    ocb.add_method(ACC_PUBLIC | ACC_STATIC, "compute", "(I)I", 3u16, 1u16, obc.view_of())
+    let outer_cls = ocb.build(ACC_PUBLIC | ACC_SUPER)
+
+    let outer_jar = zip.Archive.new()
+    let outer_json = "{\"schemaVersion\":1,\"id\":\"outermod\",\"version\":\"1.0.0\"}"
+    outer_jar.put("fabric.mod.json", std.bytes.of_str(outer_json).view_of(), .Deflated)?
+    outer_jar.put("mod/OuterMod.class", outer_cls.view_of(), .Deflated)?
+    outer_jar.put("META-INF/jars/innerlib-0.5.0.jar", inner_bytes.view_of(), .Stored)?
+    let outer_bytes = outer_jar.to_bytes()
+
+    let stats = scan_jar_bytes(outer_bytes.view_of(), "outermod.jar")?
+    assert(stats.nested_jar_count == 1u64)
+    assert(stats.class_count == 2u64)
+    assert(stats.nested_class_count == 1u64)
+    assert(stats.nested_mod_count == 1u64)
+    assert(stats.mods.len() == 2u64)
+
+    let bundle = load_jar_bundle(outer_bytes.view_of(), "")?
+    assert(bundle.classes.len() == 2u64)
+    let vm = Vm.new()
+    for cf in bundle.classes.view_of() {
+        let _cid = vm.load_class(cf)?
+    }
+    let a: Vec<JvmVal> = [jval_int(21i32)]
+    let r = vm.invoke_static("mod/OuterMod", "compute", "(I)I", a.view_of())?
+    assert(r == .Some(jval_int(43i32)))
+}
+
+// ── Test 9: JDK shims (StringBuilder, ArrayList, HashMap, System.arraycopy) & Event Hooks ──
+
+test "jdk_shims_and_event_hooks" {
+    let cb = ClassBuilder.new()
+    cb.this_class_idx = cb.add_class("test/ShimsDemo")
+    cb.super_class_idx = cb.add_class("java/lang/Object")
+
+    let sb_cls = cb.add_class("java/lang/StringBuilder")
+    let sb_init = cb.add_member_ref(CP_METHODREF, "java/lang/StringBuilder", "<init>", "()V")
+    let sb_app_s = cb.add_member_ref(CP_METHODREF, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    let sb_app_i = cb.add_member_ref(CP_METHODREF, "java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;")
+    let sb_tostr = cb.add_member_ref(CP_METHODREF, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    let al_cls = cb.add_class("java/util/ArrayList")
+    let al_init = cb.add_member_ref(CP_METHODREF, "java/util/ArrayList", "<init>", "()V")
+    let al_add = cb.add_member_ref(CP_METHODREF, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z")
+    let al_size = cb.add_member_ref(CP_METHODREF, "java/util/ArrayList", "size", "()I")
+    let hm_cls = cb.add_class("java/util/HashMap")
+    let hm_init = cb.add_member_ref(CP_METHODREF, "java/util/HashMap", "<init>", "()V")
+    let hm_put = cb.add_member_ref(CP_METHODREF, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+    let hm_get = cb.add_member_ref(CP_METHODREF, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    let acopy = cb.add_member_ref(CP_METHODREF, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    let str_len = cb.add_member_ref(CP_METHODREF, "java/lang/String", "length", "()I")
+    let k_str = cb.add_string("stone")
+
+    // run(): builds "stone9" in StringBuilder, puts into ArrayList & HashMap, copies int array, returns total
+    let bc: Vec<u8> = [
+        0xbbu8, (sb_cls >> 8u16).to_u8(), (sb_cls & 0xffu16).to_u8(),
+        0x59u8,
+        0xb7u8, (sb_init >> 8u16).to_u8(), (sb_init & 0xffu16).to_u8(),
+        0x13u8, (k_str >> 8u16).to_u8(), (k_str & 0xffu16).to_u8(),
+        0xb6u8, (sb_app_s >> 8u16).to_u8(), (sb_app_s & 0xffu16).to_u8(),
+        0x10u8, 9u8,
+        0xb6u8, (sb_app_i >> 8u16).to_u8(), (sb_app_i & 0xffu16).to_u8(),
+        0xb6u8, (sb_tostr >> 8u16).to_u8(), (sb_tostr & 0xffu16).to_u8(),
+        0x4bu8, // astore_0 = "stone9"
+
+        0xbbu8, (al_cls >> 8u16).to_u8(), (al_cls & 0xffu16).to_u8(),
+        0x59u8,
+        0xb7u8, (al_init >> 8u16).to_u8(), (al_init & 0xffu16).to_u8(),
+        0x4cu8, // astore_1 = ArrayList
+        0x2bu8, 0x2au8, 0xb6u8, (al_add >> 8u16).to_u8(), (al_add & 0xffu16).to_u8(), 0x57u8,
+
+        0xbbu8, (hm_cls >> 8u16).to_u8(), (hm_cls & 0xffu16).to_u8(),
+        0x59u8,
+        0xb7u8, (hm_init >> 8u16).to_u8(), (hm_init & 0xffu16).to_u8(),
+        0x4du8, // astore_2 = HashMap
+        0x2cu8, 0x13u8, (k_str >> 8u16).to_u8(), (k_str & 0xffu16).to_u8(), 0x2au8,
+        0xb6u8, (hm_put >> 8u16).to_u8(), (hm_put & 0xffu16).to_u8(), 0x57u8,
+
+        // int[] src = new int[2]; src[0]=10; src[1]=20; int[] dst = new int[2]; System.arraycopy(src,0,dst,0,2);
+        0x05u8, 0xbcu8, 10u8, 0x4eu8, // astore_3 = src
+        0x2du8, 0x03u8, 0x10u8, 10u8, 0x4fu8,
+        0x2du8, 0x04u8, 0x10u8, 20u8, 0x4fu8,
+        0x05u8, 0xbcu8, 10u8, 0x3au8, 4u8, // astore 4 = dst
+        0x2du8, 0x03u8, 0x19u8, 4u8, 0x03u8, 0x05u8,
+        0xb8u8, (acopy >> 8u16).to_u8(), (acopy & 0xffu16).to_u8(),
+
+        // return list.size() (1) + ((String)map.get("stone")).length() (6) + dst[0] (10) + dst[1] (20) = 37
+        0x2bu8, 0xb6u8, (al_size >> 8u16).to_u8(), (al_size & 0xffu16).to_u8(),
+        0x2cu8, 0x13u8, (k_str >> 8u16).to_u8(), (k_str & 0xffu16).to_u8(),
+        0xb6u8, (hm_get >> 8u16).to_u8(), (hm_get & 0xffu16).to_u8(),
+        0xb6u8, (str_len >> 8u16).to_u8(), (str_len & 0xffu16).to_u8(),
+        0x60u8,
+        0x19u8, 4u8, 0x03u8, 0x2eu8, 0x60u8,
+        0x19u8, 4u8, 0x04u8, 0x2eu8, 0x60u8,
+        0xacu8,
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "run", "()I", 8u16, 5u16, bc.view_of())
+
+    let vm = Vm.new()
+    let _cid = vm.load_class_bytes(cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+    let empty: Vec<JvmVal> = []
+    let r = vm.invoke_static("test/ShimsDemo", "run", "()I", empty.view_of())?
+    assert(r == .Some(jval_int(37i32)))
+}

@@ -421,6 +421,33 @@ pub fn cp_string_val(cp: [CpEntry], index: u16) -> str fails { ClassError } {
     }
 }
 
+/// Resolve a `MethodHandle` constant pool entry into `(reference_kind, owner, name, descriptor)`.
+pub fn cp_method_handle(cp: [CpEntry], index: u16) -> (u8, str, str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .MethodHandle { reference_kind, reference_index } => {
+            let mr = cp_member_ref(cp, reference_index)?
+            (reference_kind, move mr.0, move mr.1, move mr.2)
+        }
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+/// Resolve a `MethodType` constant pool entry into its descriptor string.
+pub fn cp_method_type(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .MethodType { descriptor_index } => cp_utf8(cp, descriptor_index)?
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
 // ── Annotation parser (JVMS §4.7.16) ────────────────────────────────────────
 
 priv fn parse_element_value(data: [u8], mut r: Reader, cp: [CpEntry], depth: u32) -> str fails { ClassError } {
