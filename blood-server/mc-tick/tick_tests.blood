@@ -206,3 +206,52 @@ test "MobPool Phase 4 real block collision, 1-block step-up, water buoyancy, and
     assert mv2.fuse_ticks[2] >= 1u16
     assert pool.disk_entities_loaded == 2u64
 }
+
+test "MobPool Phase 13 Enderman entity_type 33, 40 HP, hit-teleport+aggro, and zero-alloc water-teleport" {
+    assert mob_kind_entity_type(MOB_KIND_ENDERMAN) == 33
+    assert mob_kind_default_health(MOB_KIND_ENDERMAN) == 40.0f32
+    assert parse_mob_kind("minecraft:enderman") == .Some(MOB_KIND_ENDERMAN)
+    assert parse_mob_kind("enderman") == .Some(MOB_KIND_ENDERMAN)
+    assert mob_kind_name(MOB_KIND_ENDERMAN) == "enderman"
+    assert !mob_kind_is_hostile(MOB_KIND_ENDERMAN)
+
+    let pool = MobPool.new(4u64, 1313u64)
+    let eid: i32 = pool.spawn(MOB_KIND_ENDERMAN, 10.5, 65.0, 10.5)
+    let .Some(idx) = pool.find_index_by_id(eid) else { assert false; return }
+    assert pool.mobs.view_of().health[idx] == 40.0f32
+    assert pool.mobs.view_of().hostile[idx] == 0u8
+
+    // 1. Hit Enderman -> survives with 33 HP, becomes provoked (hostile=1), teleports >=8 blocks
+    let hit_res = pool.damage_mob(idx, 7.0f32, 0.4, 0.36, 0.0)
+    assert hit_res == .Some(false)
+    let mv_hit = pool.mobs.view_of()
+    assert mv_hit.health[idx] == 33.0f32
+    assert mv_hit.hostile[idx] == 1u8
+    assert mv_hit.moved[idx] == 1u8
+    let dx_hit: f64 = mv_hit.x[idx] - 10.5
+    let adx_hit: f64 = if dx_hit < 0.0 { -dx_hit } else { dx_hit }
+    assert adx_hit >= 8.0
+    assert pool.entities.view_of().x[idx] == mv_hit.x[idx]
+
+    // 2. Water touch during zero-alloc tick -> takes 1.0 water damage and teleports away with 0 heap allocs
+    let x_before_water: f64 = mv_hit.x[idx]
+    let mv_mut = pool.mobs.view_of_mut()
+    mv_mut.hurt_cooldown[idx] = 0u8
+    mv_mut.wall_flags[idx] = WALL_FLAG_HAS_GROUND | WALL_FLAG_IN_WATER
+    mv_mut.ground_y[idx] = 63.0
+
+    let px: Vec<f64> = [0.0]
+    let py: Vec<f64> = [65.0]
+    let pz: Vec<f64> = [0.0]
+    let a0: u64 = std.perf.heap_allocs()
+    let moved: u64 = pool.tick_zero_alloc(px.view_of(), py.view_of(), pz.view_of(), 42u64, true)
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert moved >= 1u64
+
+    let mv_w = pool.mobs.view_of()
+    assert mv_w.health[idx] == 32.0f32
+    let dx_w: f64 = mv_w.x[idx] - x_before_water
+    let adx_w: f64 = if dx_w < 0.0 { -dx_w } else { dx_w }
+    assert adx_w >= 8.0
+}

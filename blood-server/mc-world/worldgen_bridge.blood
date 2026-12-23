@@ -135,14 +135,15 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     (move chunk, move raw_nbt)
 }
 
-/// Converts `blood-worldgen` `ChunkScratch.block_entities` (structure loot chests & furnaces)
-/// into `DiskBlockEntity` records carrying authentic `LootTable` & `LootTableSeed` metadata.
+/// Converts `blood-worldgen` `ChunkScratch.block_entities` (structure loot chests, furnaces,
+/// and brewing stands) into `DiskBlockEntity` records carrying authentic `LootTable` &
+/// `LootTableSeed` metadata.
 priv fn collect_worldgen_block_entities(scratch: worldgen.ChunkScratch) -> Vec<DiskBlockEntity> {
     let out: Vec<DiskBlockEntity> = []
     let lim: u64 = scratch.block_entities.len()
     for i in 0u64..lim {
         let be = scratch.block_entities[i]
-        if be.kind != worldgen.BE_CHEST && be.kind != worldgen.BE_FURNACE {
+        if be.kind != worldgen.BE_CHEST && be.kind != worldgen.BE_FURNACE && be.kind != worldgen.BE_BREWING_STAND {
             continue
         }
         let lt_name: str = if be.kind == worldgen.BE_CHEST && be.loot_table_id != worldgen.LOOT_NONE {
@@ -426,6 +427,10 @@ pub fn locate_overworld_structure(
         "mineshaft" | "abandoned_mineshaft" => (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 24, 6i32),
         "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
         "ancient_city" => (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, -51, 20i32),
+        "trial_chamber" | "trial_chambers" => (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, -26, 8i32),
+        "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
+        "igloo" => (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 68, 16i32),
+        "swamp_hut" | "witch_hut" => (worldgen.SWAMP_HUT_SPACING, worldgen.SWAMP_HUT_SEPARATION, worldgen.SWAMP_HUT_SALT, 66, 16i32),
         "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
         "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
         "jungle_pyramid" | "jungle_temple" => (32i32, 8i32, 14357619i64, 68, 12i32),
@@ -451,13 +456,29 @@ pub fn locate_overworld_structure(
                 let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
                 let wx: i32 = cx * 16 + 8
                 let wz: i32 = cz * 16 + 8
-                let sample_y: i32 = if kind == "ancient_city" { -51i32 } else { 64i32 }
+                let sample_y: i32 = if kind == "ancient_city" {
+                    -51i32
+                } else if kind == "trial_chamber" || kind == "trial_chambers" {
+                    -24i32
+                } else {
+                    64i32
+                }
                 let pt = worldgen.sample_climate(router, wx, sample_y, wz)
                 let bio: u8 = worldgen.classify_biome(pt)
                 let biome_ok: bool = if kind == "monument" || kind == "ocean_monument" {
                     worldgen.is_deep_ocean_biome(bio)
                 } else if kind == "ancient_city" {
                     worldgen.classify_biome_3d(pt, -51i32, bio) == worldgen.BIOME_DEEP_DARK
+                } else if kind == "trial_chamber" || kind == "trial_chambers" {
+                    worldgen.classify_biome_3d(pt, -24i32, bio) != worldgen.BIOME_DEEP_DARK
+                } else if kind == "woodland_mansion" || kind == "mansion" {
+                    bio == worldgen.BIOME_DARK_FOREST
+                } else if kind == "igloo" {
+                    bio == worldgen.BIOME_SNOWY_PLAINS
+                        || bio == worldgen.BIOME_SNOWY_TAIGA
+                        || bio == worldgen.BIOME_SNOWY_SLOPES
+                } else if kind == "swamp_hut" || kind == "witch_hut" {
+                    bio == worldgen.BIOME_SWAMP || bio == worldgen.BIOME_MANGROVE_SWAMP
                 } else if kind == "desert_pyramid" || kind == "desert_temple" {
                     worldgen.biome_name(bio) == "minecraft:desert"
                 } else if kind == "jungle_pyramid" || kind == "jungle_temple" {
@@ -481,12 +502,15 @@ pub fn locate_overworld_structure(
                         39i32
                     } else if kind == "ancient_city" {
                         -51i32
+                    } else if kind == "trial_chamber" || kind == "trial_chambers" {
+                        let th: u64 = worldgen.pos_hash_10(world_seed, wx, -24i32, wz)
+                        -28i32 + (th % 4u64).to_i32()
                     } else if kind == "mineshaft" || kind == "abandoned_mineshaft" {
                         24i32
                     } else {
                         let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
                         let sy: i32 = ty.to_i32()
-                        if sy < 63 { 63 } else { sy }
+                        if sy < 63 { 63 } else if sy > 220 { 220 } else { sy }
                     }
                     best_z = wz
                     found = true

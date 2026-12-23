@@ -2618,3 +2618,177 @@ test "Phase 12 Optional.orElseThrow(Supplier), FabricLoader config Path/Files VF
         rt.close()
     }
 }
+
+priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if hay.len() < nlen { return false }
+    let lim: u64 = hay.len() - nlen + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Chamber/Mansion/Igloo LootTables" {
+    provide { std.sys.Host, jvm.AotBridgeC } {
+        // 1. Verify Brigadier CommandsS2C wire payload exposes enderman + all 4 Phase 6 structures
+        let cmd_tree = encode_commands_packet()
+        let (node_cnt, _) = read_varint(cmd_tree.view_of(), 0u64)?
+        assert node_cnt >= 80
+        assert bytes_contains_ascii(cmd_tree.view_of(), "enderman")
+        assert bytes_contains_ascii(cmd_tree.view_of(), "trial_chamber")
+        assert bytes_contains_ascii(cmd_tree.view_of(), "woodland_mansion")
+        assert bytes_contains_ascii(cmd_tree.view_of(), "igloo")
+        assert bytes_contains_ascii(cmd_tree.view_of(), "swamp_hut")
+
+        // 2. Verify deterministic Vanilla 1.21.1 loot resolution for all 3 new Phase 6 loot tables
+        let p0 = mc_world.BlockPos { x: 16, y: -26, z: -12 }
+        let (tc1, _) = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
+        let (tc2, _) = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
+        assert tc1.len() >= 3u64 && tc1.len() == tc2.len()
+        let (wm1, _) = roll_vanilla_1211_loot_table("minecraft:chests/woodland_mansion", 13002i64, p0, 42u64)
+        assert wm1.len() >= 5u64
+        let (ig1, _) = roll_vanilla_1211_loot_table("minecraft:chests/igloo_chest", 13003i64, p0, 42u64)
+        let has_gapple = false
+        for si in 0u64..ig1.len() {
+            if ig1[si].item_id == ITEM_GOLDEN_APPLE { has_gapple = true }
+        }
+        assert ig1.len() >= 3u64 && has_gapple
+
+        // 3. Live /summon minecraft:enderman + melee attack teleport + Ender Pearl loot check
+        let cfg = ServerConfig.default()
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(1, 42u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        drive_client_to_play(mut slots, 0u64, "EndHunter", 96u8, cfg, shared, mut host)
+
+        let (sum_rep, _) = execute_admin_command(.Some(0u64), "/summon minecraft:enderman 2.5 66.0 0.5", cfg, mut slots, mut host)
+        assert sum_rep.contains("Summoned new enderman")
+        assert host.mobs.len() == 1u64
+        let em_eid: i32 = host.mobs.mobs.view_of().id[0]
+        assert host.mobs.mobs.view_of().kind[0] == mc_tick.MOB_KIND_ENDERMAN
+        assert mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[0]) == 33
+        assert host.mobs.mobs.view_of().health[0] == 40.0f32
+
+        // Give player a diamond sword and attack Enderman -> provokes + teleports >=8 blocks + emits TeleportEntity
+        slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+        slots[0].conn.held_slot = 0i16
+        slots[0].conn.tx.clear()
+        handle_player_attack_entity(mut slots, 0u64, em_eid, mut host)
+        let mv_after = host.mobs.mobs.view_of()
+        assert mv_after.health[0] == 33.0f32
+        assert mv_after.hostile[0] == 1u8
+        let dx_em: f64 = mv_after.x[0] - 2.5
+        let adx_em: f64 = if dx_em < 0.0 { -dx_em } else { dx_em }
+        assert adx_em >= 8.0
+        assert slots[0].conn.tx.len() > 0u64
+        let (em_drop1, em_drop2, em_xp) = mob_death_loot(mc_tick.MOB_KIND_ENDERMAN)
+        assert em_drop1 == ITEM_ENDER_PEARL && em_drop2 == 0 && em_xp == 5
+
+        // 4. Verify /locate structure for all 4 Phase 6 structures and hydrate real generated LootTable chests!
+        let (rep_tc, _) = execute_admin_command(.Some(0u64), "/locate structure trial_chamber", cfg, mut slots, mut host)
+        let (rep_wm, _) = execute_admin_command(.Some(0u64), "/locate structure woodland_mansion", cfg, mut slots, mut host)
+        let (rep_ig, _) = execute_admin_command(.Some(0u64), "/locate structure igloo", cfg, mut slots, mut host)
+        let (rep_sh, _) = execute_admin_command(.Some(0u64), "/locate structure swamp_hut", cfg, mut slots, mut host)
+        assert rep_tc.contains("The nearest trial_chamber is at [")
+        assert rep_wm.contains("The nearest woodland_mansion is at [")
+        assert rep_ig.contains("The nearest igloo is at [")
+        assert rep_sh.contains("The nearest swamp_hut is at [")
+
+        let tc_ok = false
+        if mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "trial_chamber", 0, 0) is .Some((tx, ty, tz)) {
+            let tcx: i32 = mc_world.floor_div_16(tx)
+            let tcz: i32 = mc_world.floor_div_16(tz)
+            for dz in -2i32..=2i32 {
+                for dx in -2i32..=2i32 {
+                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: tcx + dx, z: tcz + dz })
+                }
+            }
+            let tc_chest = mc_world.BlockPos { x: tx - 21, y: ty + 1, z: tz - 2 }
+            if host.block_entities.get_index(tc_chest) is .Some(be_idx) {
+                let lt_ok = host.block_entities.entries[be_idx].loot_table == "minecraft:chests/trial_chambers/reward"
+                let n_loot: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
+                tc_ok = lt_ok && n_loot >= 3u64 && host.block_entities.entries[be_idx].loot_table == ""
+            }
+        }
+
+        let wm_ok = false
+        if mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "woodland_mansion", 0, 0) is .Some((wx, wy, wz)) {
+            let wcx: i32 = mc_world.floor_div_16(wx)
+            let wcz: i32 = mc_world.floor_div_16(wz)
+            for dz in -2i32..=2i32 {
+                for dx in -2i32..=2i32 {
+                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: wcx + dx, z: wcz + dz })
+                }
+            }
+            let wm_chest = mc_world.BlockPos { x: wx - 12, y: wy + 1, z: wz - 9 }
+            if host.block_entities.get_index(wm_chest) is .Some(be_idx) {
+                let lt_ok = host.block_entities.entries[be_idx].loot_table == "minecraft:chests/woodland_mansion"
+                let n_loot: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
+                wm_ok = lt_ok && n_loot >= 5u64 && host.block_entities.entries[be_idx].loot_table == ""
+            }
+        }
+
+        let ig_ok = false
+        if mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "igloo", 0, 0) is .Some((ix, iy, iz)) {
+            let icx: i32 = mc_world.floor_div_16(ix)
+            let icz: i32 = mc_world.floor_div_16(iz)
+            for dz in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: icx + dx, z: icz + dz })
+                }
+            }
+            let ig_chest = mc_world.BlockPos { x: ix + 2, y: iy - 15, z: iz - 2 }
+            let ig_brew = mc_world.BlockPos { x: ix - 2, y: iy - 15, z: iz - 2 }
+            let has_brew = host.block_entities.get_index(ig_brew).is_some()
+            if host.block_entities.get_index(ig_chest) is .Some(be_idx) {
+                let lt_ok = host.block_entities.entries[be_idx].loot_table == "minecraft:chests/igloo_chest"
+                let n_loot: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
+                let found_ga = false
+                for si in 0u64..host.block_entities.entries[be_idx].slots.len() {
+                    if host.block_entities.entries[be_idx].slots[si].item_id == ITEM_GOLDEN_APPLE {
+                        found_ga = true
+                    }
+                }
+                ig_ok = lt_ok && has_brew && n_loot >= 3u64 && found_ga
+            }
+        }
+
+        let sh_ok = false
+        if mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "swamp_hut", 0, 0) is .Some((sx, sy, sz)) {
+            let scx: i32 = mc_world.floor_div_16(sx)
+            let scz: i32 = mc_world.floor_div_16(sz)
+            for dz in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: scx + dx, z: scz + dz })
+                }
+            }
+            // Swamp hut has crafting_table or cauldron inside [sx-3..sx+3, sy+2..sy+4, sz-3..sz+3]
+            for dy in 1i32..=5i32 {
+                for dz in -3i32..=3i32 {
+                    for dx in -3i32..=3i32 {
+                        if (try host.get_block(mc_world.BlockPos { x: sx + dx, y: sy + dy, z: sz + dz })) is .Ok(st) {
+                            if st == STATE_CRAFTING_TABLE { sh_ok = true }
+                        }
+                    }
+                }
+            }
+        }
+
+        host.release()
+        assert tc_ok
+        assert wm_ok
+        assert ig_ok
+        assert sh_ok
+    }
+}

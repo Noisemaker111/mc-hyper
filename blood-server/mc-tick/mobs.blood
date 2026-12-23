@@ -1,6 +1,6 @@
 /// Zero-allocation `@derive(std.SoA)` mob AI pool for MC 1.21.1 Overworld entities
 /// (cows, sheep, pigs, chickens, zombies, skeletons, creepers, villagers, wolves,
-/// horses, rabbits, armadillos, turtles, parrots, cats).
+/// horses, rabbits, armadillos, turtles, parrots, cats, endermen).
 ///
 /// Steps wandering, real block-backed gravity/wall-collision/1-block-step-up/water-buoyancy,
 /// and hostile player aggro at 20 TPS under `@budget(max_heap_allocs: 0)` while mirroring
@@ -22,6 +22,7 @@ pub const MOB_KIND_ARMADILLO: u8 = 11u8
 pub const MOB_KIND_TURTLE: u8 = 12u8
 pub const MOB_KIND_PARROT: u8 = 13u8
 pub const MOB_KIND_CAT: u8 = 14u8
+pub const MOB_KIND_ENDERMAN: u8 = 15u8
 
 // Exact Vanilla 1.21.1 minecraft:entity_type protocol IDs
 pub const MOB_ENTITY_TYPE_ARMADILLO: i32 = 2
@@ -29,6 +30,7 @@ pub const MOB_ENTITY_TYPE_CAT: i32 = 15
 pub const MOB_ENTITY_TYPE_CHICKEN: i32 = 19
 pub const MOB_ENTITY_TYPE_COW: i32 = 22
 pub const MOB_ENTITY_TYPE_CREEPER: i32 = 23
+pub const MOB_ENTITY_TYPE_ENDERMAN: i32 = 33
 pub const MOB_ENTITY_TYPE_HORSE: i32 = 53
 pub const MOB_ENTITY_TYPE_PARROT: i32 = 75
 pub const MOB_ENTITY_TYPE_PIG: i32 = 77
@@ -73,6 +75,7 @@ pub fn mob_kind_entity_type(kind: u8) -> i32 {
         12u8 => MOB_ENTITY_TYPE_TURTLE,
         13u8 => MOB_ENTITY_TYPE_PARROT,
         14u8 => MOB_ENTITY_TYPE_CAT,
+        15u8 => MOB_ENTITY_TYPE_ENDERMAN,
         _ => MOB_ENTITY_TYPE_COW,
     }
 }
@@ -102,6 +105,7 @@ pub fn mob_kind_default_health(kind: u8) -> f32 {
         12u8 => 30.0f32, // turtle
         13u8 => 6.0f32, // parrot
         14u8 => 10.0f32, // cat
+        15u8 => 40.0f32, // enderman
         _ => 10.0f32,
     }
 }
@@ -129,6 +133,7 @@ pub fn parse_mob_kind(raw_name: str) -> Option<u8> {
         "turtle" => .Some(MOB_KIND_TURTLE),
         "parrot" => .Some(MOB_KIND_PARROT),
         "cat" => .Some(MOB_KIND_CAT),
+        "enderman" => .Some(MOB_KIND_ENDERMAN),
         _ => .None,
     }
 }
@@ -151,6 +156,7 @@ pub fn mob_kind_name(kind: u8) -> str {
         12u8 => "turtle",
         13u8 => "parrot",
         14u8 => "cat",
+        15u8 => "enderman",
         _ => "cow",
     }
 }
@@ -279,11 +285,48 @@ pub fn MobPool.damage_mob(
         return .Some(true)
     }
     mv.health[idx] = next_hp
+    if mv.kind[idx] == MOB_KIND_ENDERMAN {
+        // Enderman becomes provoked and teleports 8..16 blocks away on hit
+        let (ns, tdx, tdz) = enderman_teleport_delta(mv.ai_seed[idx])
+        let tx: f64 = mv.x[idx] + tdx
+        let tz: f64 = mv.z[idx] + tdz
+        mv.ai_seed[idx] = ns
+        mv.hostile[idx] = 1u8
+        mv.x[idx] = tx
+        mv.z[idx] = tz
+        mv.vx[idx] = 0.0
+        mv.vy[idx] = 0.0
+        mv.vz[idx] = 0.0
+        mv.moved[idx] = 1u8
+        let ev = pool.entities.view_of_mut()
+        ev.x[idx] = tx
+        ev.z[idx] = tz
+        ev.vx[idx] = 0.0
+        ev.vy[idx] = 0.0
+        ev.vz[idx] = 0.0
+        return .Some(false)
+    }
     mv.vx[idx] = kb_x
     mv.vy[idx] = kb_y
     mv.vz[idx] = kb_z
     mv.on_ground[idx] = 0u8
     .Some(false)
+}
+
+/// Deterministic zero-alloc Enderman horizontal teleport offset (`8..=15` X, `4..=15` Z)
+/// so teleports clear water/attackers and emit `TeleportEntity (0x70)`.
+@inline(always)
+@overflow(wrap)
+priv fn enderman_teleport_delta(seed: u64) -> (u64, f64, f64) {
+    let s: u64 = if seed == 0u64 { 0xE1D3_4A11_5EED_0033u64 } else { seed }
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    let sx: f64 = if (s & 1u64) == 0u64 { 1.0 } else { -1.0 }
+    let sz: f64 = if ((s >> 1u64) & 1u64) == 0u64 { 1.0 } else { -1.0 }
+    let dist_x: f64 = 8.0 + ((s >> 8u64) & 7u64).to_f64()
+    let dist_z: f64 = 4.0 + (((s >> 16u64) % 12u64)).to_f64()
+    (s, sx * dist_x, sz * dist_z)
 }
 
 @inline(always)
@@ -579,6 +622,48 @@ pub fn MobPool.tick_zero_alloc(
         let timer: u16 = mv.ai_timer[i]
         let s: u64 = mv.ai_seed[i]
 
+        // Enderman hates water: take 1.0 water damage and teleport away to dry terrain
+        if kind == MOB_KIND_ENDERMAN && use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8 {
+            if hc == 0u8 {
+                let nhp: f32 = mv.health[i] - 1.0f32
+                mv.hurt_cooldown[i] = 10u8
+                if nhp <= 0.0f32 {
+                    mv.health[i] = 0.0f32
+                    mv.alive[i] = 0u8
+                    mv.moved[i] = 0u8
+                    ev.x[i] = 1.0e9
+                    ev.z[i] = 1.0e9
+                    ev.flags[i] = 0u16
+                    continue
+                }
+                mv.health[i] = nhp
+            }
+            let (ns, tdx, tdz) = enderman_teleport_delta(s)
+            let tx: f64 = x + tdx
+            let tz: f64 = z + tdz
+            let h_tp: i32 = mc_world.rich_surface_height(floor_f64_to_i64(tx), floor_f64_to_i64(tz), world_seed)
+            let g_tp: i32 = if h_tp < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_tp }
+            let ty: f64 = (g_tp + 1i32).to_f64()
+            mv.x[i] = tx
+            mv.y[i] = ty
+            mv.z[i] = tz
+            mv.vx[i] = 0.0
+            mv.vy[i] = 0.0
+            mv.vz[i] = 0.0
+            mv.on_ground[i] = 1u8
+            mv.moved[i] = 1u8
+            mv.ai_seed[i] = ns
+            mv.wall_flags[i] = 0u8
+            ev.x[i] = tx
+            ev.y[i] = ty
+            ev.z[i] = tz
+            ev.vx[i] = 0.0
+            ev.vy[i] = 0.0
+            ev.vz[i] = 0.0
+            moved_count += 1u64
+            continue
+        }
+
         let chased = false
         let chased_py: f64 = y
         if in_knockback {
@@ -608,11 +693,15 @@ pub fn MobPool.tick_zero_alloc(
                     5.5
                 } else if kind == MOB_KIND_CREEPER {
                     2.5
+                } else if kind == MOB_KIND_ENDERMAN {
+                    1.8
                 } else {
                     1.4
                 }
                 if dist > stop_dist {
-                    let speed: f64 = if kind == MOB_KIND_ZOMBIE {
+                    let speed: f64 = if kind == MOB_KIND_ENDERMAN {
+                        0.150
+                    } else if kind == MOB_KIND_ZOMBIE {
                         0.115
                     } else if kind == MOB_KIND_CREEPER {
                         0.100

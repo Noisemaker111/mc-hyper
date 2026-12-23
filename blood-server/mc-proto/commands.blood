@@ -85,10 +85,12 @@ pub fn encode_commands_packet() -> Vec<u8> {
 }
 
 /// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
-/// including Phase 5 structure literals (`fortress`, `bastion_remnant`, `monument`,
-/// `ancient_city`) under `/locate structure` and any live mod-registered commands.
+/// including Phase 5 & Phase 6 structure literals (`fortress`, `bastion_remnant`, `monument`,
+/// `ancient_city`, `trial_chamber`, `woodland_mansion`, `igloo`, `swamp_hut`) under
+/// `/locate structure`, live mob completions (incl. `enderman`) under `/summon`, and any
+/// live mod-registered commands.
 pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec<u8> {
-    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(96u64)
+    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(112u64)
     // Node 0: root
     nodes.push(CmdNodeSpec {
         flags: CMD_NODE_ROOT,
@@ -129,13 +131,28 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     link_child(mut nodes, n_give_target, n_give_item)
     link_child(mut nodes, n_give_item, n_give_cnt)
 
-    // /summon <entity> [<pos>]
+    // /summon <entity|enderman|...> [<pos>]
     let n_sum = add_literal_node(mut nodes, "summon", false)
     let n_sum_ent = add_arg_node(mut nodes, "entity", ARG_RESOURCE_LOCATION, true, 0, 0u8)
     let n_sum_pos = add_arg_node(mut nodes, "pos", ARG_VEC3, true, 0, 0u8)
     link_child(mut nodes, 0, n_sum)
     link_child(mut nodes, n_sum, n_sum_ent)
     link_child(mut nodes, n_sum_ent, n_sum_pos)
+    let summon_lits: [str; 8] = [
+        "enderman",
+        "zombie",
+        "skeleton",
+        "creeper",
+        "cow",
+        "sheep",
+        "pig",
+        "villager",
+    ]
+    for smi in 0u64..8u64 {
+        let n_sl = add_literal_node(mut nodes, summon_lits[smi], true)
+        link_child(mut nodes, n_sum, n_sl)
+        link_child(mut nodes, n_sl, n_sum_pos)
+    }
 
     // /time (set <time>|day|noon|night|midnight | add <time> | query [daytime|gametime|day])
     let n_time = add_literal_node(mut nodes, "time", false)
@@ -198,7 +215,7 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     link_child(mut nodes, n_mods_mth, n_mods_dsc)
     link_child(mut nodes, n_mods_dsc, n_mods_args)
 
-    // /locate (structure <id|fortress|bastion_remnant|monument|ancient_city|...> | biome <id>)
+    // /locate (structure <id|trial_chamber|woodland_mansion|igloo|swamp_hut|fortress|...> | biome <id>)
     let n_loc = add_literal_node(mut nodes, "locate", false)
     let n_loc_s = add_literal_node(mut nodes, "structure", false)
     let n_loc_s_id = add_arg_node(mut nodes, "structure", ARG_RESOURCE_LOCATION, true, 0, 0u8)
@@ -207,7 +224,11 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     link_child(mut nodes, 0, n_loc)
     link_child(mut nodes, n_loc, n_loc_s)
     link_child(mut nodes, n_loc_s, n_loc_s_id)
-    let struct_lits: [str; 11] = [
+    let struct_lits: [str; 15] = [
+        "trial_chamber",
+        "woodland_mansion",
+        "igloo",
+        "swamp_hut",
         "fortress",
         "bastion_remnant",
         "monument",
@@ -220,7 +241,7 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
         "pillager_outpost",
         "end_city",
     ]
-    for si in 0u64..11u64 {
+    for si in 0u64..15u64 {
         link_child(mut nodes, n_loc_s, add_literal_node(mut nodes, struct_lits[si], true))
     }
     link_child(mut nodes, n_loc, n_loc_b)
@@ -870,10 +891,10 @@ pub fn execute_admin_command(
                 host.entities_dirty = true
                 reply = "Spawned ${count}x mixed mobs (total mobs=${host.mobs.len()})"
             } else {
-                reply = "Unknown mob '${tokens[1]}'. Use: cow, sheep, pig, zombie, skeleton, mixed"
+                reply = "Unknown mob '${tokens[1]}'. Use: cow, sheep, pig, zombie, skeleton, creeper, enderman, villager, mixed"
             }
         } else {
-            reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|mixed> [count]"
+            reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|creeper|enderman|villager|mixed> [count]"
         }
     } else if host.mods.api.has_command(head) {
         let rest_args: str = if clean.len() > head.len() + 1u64 {

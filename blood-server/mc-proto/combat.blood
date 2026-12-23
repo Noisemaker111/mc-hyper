@@ -41,6 +41,7 @@ pub fn mob_death_loot(kind: u8) -> (i32, i32, i32) {
         4u8 => (ITEM_BONE, ITEM_ARROW, 5), // skeleton
         5u8 => (ITEM_GUNPOWDER, 0, 5), // creeper
         6u8 => (ITEM_CHICKEN, ITEM_FEATHER, 2), // chicken
+        15u8 => (ITEM_ENDER_PEARL, 0, 5), // enderman
         _ => (0, 0, 2),
     }
 }
@@ -270,6 +271,39 @@ pub fn handle_player_attack_entity(
                 broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch)
             }
             award_player_xp(mut slots[actor_idx].conn, xp)
+        } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
+            // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
+            let mv_ro = host.mobs.mobs.view_of()
+            let tx: f64 = mv_ro.x[mi]
+            let ty_cur: f64 = mv_ro.y[mi]
+            let tz: f64 = mv_ro.z[mi]
+            let tyaw: f32 = mv_ro.yaw[mi]
+            let tpitch: f32 = mv_ro.pitch[mi]
+            let tcx: i32 = mc_world.floor_div_16(floor_f64_i32(tx))
+            let tcz: i32 = mc_world.floor_div_16(floor_f64_i32(tz))
+            let ty: f64 = if host.chunk_index.lookup(mc_world.ChunkPos { x: tcx, z: tcz }).is_some() {
+                (host.surface_y_at(floor_f64_i32(tx), floor_f64_i32(tz)) + 1).to_f64()
+            } else {
+                ty_cur
+            }
+            let mv_tp = host.mobs.mobs.view_of_mut()
+            mv_tp.y[mi] = ty
+            mv_tp.last_sent_x[mi] = tx
+            mv_tp.last_sent_y[mi] = ty
+            mv_tp.last_sent_z[mi] = tz
+            mv_tp.moved[mi] = 0u8
+            let ev_tp = host.mobs.entities.view_of_mut()
+            ev_tp.y[mi] = ty
+            let tp_pkt = encode_teleport_entity(
+                target_eid,
+                tx,
+                ty,
+                tz,
+                tyaw,
+                tpitch,
+                true,
+            )
+            broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, tp_pkt.view_of())
         } else {
             let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
             broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
@@ -488,6 +522,8 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             144.0 // 12 blocks
         } else if mkind == mc_tick.MOB_KIND_CREEPER {
             12.25 // 3.5 blocks
+        } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
+            6.25 // 2.5 blocks (tall mob)
         } else {
             5.29 // 2.3 blocks (zombie)
         }
@@ -543,6 +579,17 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             )
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 40u8
+        } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
+            let _ = apply_damage_to_player(
+                mut slots,
+                best_si,
+                7.0f32,
+                DAMAGE_TYPE_MOB_ATTACK,
+                meid,
+                "was slain by Enderman",
+            )
+            let mv_mut = host.mobs.mobs.view_of_mut()
+            mv_mut.attack_cooldown[mi] = 20u8
         } else {
             let _ = apply_damage_to_player(
                 mut slots,
