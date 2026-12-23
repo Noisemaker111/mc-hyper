@@ -431,27 +431,36 @@ priv fn relight_chunk_checksum(c: RelightChunk) -> u64 {
     h
 }
 
-/// Encodes a relit chunk (Overworld, Nether, or End) directly into standard named-root
-/// Minecraft 1.21.1 binary NBT inside `out` (cleared first), including 2048-byte
-/// `SkyLight`/`BlockLight` nibble arrays and structure `block_entities` (chests with
-/// `LootTable`, furnaces, bells, and `mob_spawner`s with `SpawnData`).
-priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
+/// Shared zero-DOM binary NBT chunk encoder used by both single-chunk (`ChunkScratch`) and
+/// cross-chunk border-relit (`RelightChunk`) outputs.
+priv fn encode_chunk_fields_nbt_into(
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: i32,
+    section_count: u64,
+    has_sky_light: bool,
+    blocks_ro: [u16],
+    biomes_ro: [u8],
+    sky_ro: [u8],
+    blk_ro: [u8],
+    bes: [ChunkBlockEntity],
+    mut out: Vec<u8>,
+) {
     out.clear()
     out.push(TAG_COMPOUND)
     out.push_u16_be(0u16)
 
-    let min_sec_y: i32 = c.min_y / 16i32
+    let min_sec_y: i32 = min_y / 16i32
     nbt_write_int("DataVersion", DATA_VERSION_1_21_1, mut out)
-    nbt_write_int("xPos", c.chunk_x, mut out)
-    nbt_write_int("zPos", c.chunk_z, mut out)
+    nbt_write_int("xPos", chunk_x, mut out)
+    nbt_write_int("zPos", chunk_z, mut out)
     nbt_write_int("yPos", min_sec_y, mut out)
     nbt_write_string("Status", "minecraft:full", mut out)
     nbt_write_byte("isLightOn", 1i8, mut out)
     nbt_write_long("LastUpdate", 0i64, mut out)
     nbt_write_long("InhabitedTime", 0i64, mut out)
 
-    let blocks_ro = c.blocks.view_of()
-    let (ws, mb, of) = compute_heightmaps_from_blocks(blocks_ro, c.section_count)
+    let (ws, mb, of) = compute_heightmaps_from_blocks(blocks_ro, section_count)
     nbt_write_tag_hdr(TAG_COMPOUND, "Heightmaps", mut out)
     nbt_write_long_array("WORLD_SURFACE", ws.view_of(), mut out)
     nbt_write_long_array("MOTION_BLOCKING", mb.view_of(), mut out)
@@ -460,11 +469,8 @@ priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
 
     nbt_write_tag_hdr(TAG_LIST, "sections", mut out)
     out.push(TAG_COMPOUND)
-    out.push_u32_be(c.section_count.to_u32())
-    let biomes_ro = c.biomes.view_of()
-    let sky_ro = c.sky_light.view_of()
-    let blk_ro = c.block_light.view_of()
-    for si in 0u64..c.section_count {
+    out.push_u32_be(section_count.to_u32())
+    for si in 0u64..section_count {
         let sy: i8 = (min_sec_y + si.to_i32()).to_i8()
         let b_start: u64 = si * SECTION_VOLUME
         let bm_start: u64 = si * BIOME_SECTION_VOLUME
@@ -472,13 +478,12 @@ priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
         nbt_write_block_states_compound(blocks_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
         nbt_write_biomes_compound(biomes_ro[bm_start..(bm_start + BIOME_SECTION_VOLUME)], mut out)
         nbt_write_light_nibble_array("BlockLight", blk_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
-        if c.has_sky_light {
+        if has_sky_light {
             nbt_write_light_nibble_array("SkyLight", sky_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
         }
         out.push(TAG_END)
     }
 
-    let bes = c.block_entities.view_of()
     nbt_write_tag_hdr(TAG_LIST, "block_entities", mut out)
     out.push(TAG_COMPOUND)
     out.push_u32_be(bes.len().to_u32())
@@ -504,6 +509,44 @@ priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
     }
 
     out.push(TAG_END)
+}
+
+/// Encodes a generated [[ChunkScratch]] directly into standard named-root Minecraft 1.21.1
+/// binary NBT inside `out` (used by `blood-server` on-demand chunk generation).
+pub fn encode_chunk_nbt_into(scratch: ChunkScratch, mut out: Vec<u8>) {
+    encode_chunk_fields_nbt_into(
+        scratch.chunk_x,
+        scratch.chunk_z,
+        scratch.min_y,
+        scratch.section_count,
+        scratch.has_sky_light,
+        scratch.blocks.view_of(),
+        scratch.biomes.view_of(),
+        scratch.sky_light.view_of(),
+        scratch.block_light.view_of(),
+        scratch.block_entities.view_of(),
+        mut out,
+    )
+}
+
+/// Encodes a relit chunk (Overworld, Nether, or End) directly into standard named-root
+/// Minecraft 1.21.1 binary NBT inside `out` (cleared first), including 2048-byte
+/// `SkyLight`/`BlockLight` nibble arrays and structure `block_entities` (chests with
+/// `LootTable`, furnaces, bells, and `mob_spawner`s with `SpawnData`).
+priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
+    encode_chunk_fields_nbt_into(
+        c.chunk_x,
+        c.chunk_z,
+        c.min_y,
+        c.section_count,
+        c.has_sky_light,
+        c.blocks.view_of(),
+        c.biomes.view_of(),
+        c.sky_light.view_of(),
+        c.block_light.view_of(),
+        c.block_entities.view_of(),
+        mut out,
+    )
 }
 
 /// Encodes a valid Vanilla 1.21.1 GZip-compressed `level.dat` for `seed`.

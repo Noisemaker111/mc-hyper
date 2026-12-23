@@ -98,10 +98,10 @@ test "simd_4x4x4_cell_interpolation_matches_scalar_reference" {
 test "overworld_climate_produces_diverse_surface_and_subterranean_biomes" {
     let router = OverworldNoiseRouter.new(987654321i64)
     let seen: u64 = 0u64
-    let gx: i32 = -6000i32
-    while gx <= 6000i32 {
-        let gz: i32 = -6000i32
-        while gz <= 6000i32 {
+    let gx: i32 = -12000i32
+    while gx <= 12000i32 {
+        let gz: i32 = -12000i32
+        while gz <= 12000i32 {
             let pt = sample_climate(router, gx, 64i32, gz)
             let sb: u8 = classify_biome(pt)
             seen |= 1u64 << sb.to_u64()
@@ -111,14 +111,34 @@ test "overworld_climate_produces_diverse_surface_and_subterranean_biomes" {
         }
         gx += 256i32
     }
-    assert std.u64.popcount(seen) >= 15u64
+    // All 53 Overworld biomes (50 surface + 3 cave) must be reachable across real climate space!
+    assert std.u64.popcount(seen) == OVERWORLD_BIOME_COUNT
     assert (seen & (1u64 << BIOME_OCEAN.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_DEEP_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_WARM_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_LUKEWARM_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_FROZEN_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_BEACH.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_STONY_SHORE.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_SNOWY_BEACH.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_CHERRY_GROVE.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_MEADOW.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_MANGROVE_SWAMP.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_SNOWY_TAIGA.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_RIVER.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_PLAINS.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_DRIPSTONE_CAVES.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_LUSH_CAVES.to_u64())) != 0u64
     assert (seen & (1u64 << BIOME_DEEP_DARK.to_u64())) != 0u64
+
+    // Every biome ID 0..63 must have a unique minecraft:* resource ID.
+    let names: Set<str> = Set.new()
+    for id in 0u64..BIOME_COUNT {
+        let nm: str = biome_name(id.to_u8())
+        assert nm.starts_with("minecraft:")
+        assert names.insert(nm)
+    }
+    assert names.len() == BIOME_COUNT
 }
 
 test "terrain_invariants_caves_subterranean_geodes_ores_trees_and_zero_alloc" {
@@ -924,4 +944,130 @@ test "cross_chunk_border_relight_spills_seamlessly_across_x_z_and_corners" {
     assert c11.block_light[block_index(0u64, 64u64, 0u64)] == 12u8
     assert c11.block_light[block_index(1u64, 64u64, 0u64)] == 11u8
     assert c11.block_light[block_index(0u64, 64u64, 1u64)] == 11u8
+}
+
+test "overworld_53_biome_sub_variants_features_and_zero_alloc" {
+    let router = OverworldNoiseRouter.new(123456789i64)
+    let scratch = ChunkScratch.new()
+
+    // Also verify single-chunk `encode_chunk_nbt_into` (used by `blood-server` on-demand worldgen).
+    generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut scratch)
+    let nbt_out: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    encode_chunk_nbt_into(scratch, mut nbt_out)
+    assert nbt_out.len() > 2048u64
+    assert nbt_out[0] == 10u8
+    assert nbt_out[nbt_out.len() - 1u64] == 0u8
+
+    // Locate real chunks for key 1.21.1 sub-biomes and verify authentic surface blocks + 0 hot allocs.
+    let need_cherry: u64 = 0u64
+    let need_mangrove: u64 = 0u64
+    let need_warm_ocean: u64 = 0u64
+    let need_frozen_ocean: u64 = 0u64
+    let need_meadow: u64 = 0u64
+    let need_snowy_taiga: u64 = 0u64
+    let need_beach: u64 = 0u64
+    let need_stony_shore: u64 = 0u64
+    let need_snowy_beach: u64 = 0u64
+
+    let seen_cherry_log: bool = false
+    let seen_cherry_leaves: bool = false
+    let seen_pink_petals: bool = false
+    let seen_mud: bool = false
+    let seen_mangrove_roots: bool = false
+    let seen_muddy_roots: bool = false
+    let seen_mangrove_log: bool = false
+    let seen_mangrove_leaves: bool = false
+    let seen_coral: bool = false
+    let seen_sea_pickle: bool = false
+    let seen_sea_pickle_lit: bool = false
+    let seen_iceberg_ice: bool = false
+    let seen_meadow_flower: bool = false
+    let seen_snowy_taiga_spruce: bool = false
+    let seen_beach_sand: bool = false
+    let seen_stony_shore_stone: bool = false
+    let seen_snowy_beach_snow: bool = false
+
+    let cx: i32 = -400i32
+    while cx <= 400i32 {
+        let cz: i32 = -400i32
+        while cz <= 400i32 {
+            let b: u8 = classify_biome(sample_climate(router, cx * 16i32 + 8i32, 64i32, cz * 16i32 + 8i32))
+            let take: bool = (b == BIOME_CHERRY_GROVE && need_cherry < 4u64)
+                || (b == BIOME_MANGROVE_SWAMP && need_mangrove < 4u64)
+                || (b == BIOME_WARM_OCEAN && need_warm_ocean < 4u64)
+                || ((b == BIOME_FROZEN_OCEAN || b == BIOME_DEEP_FROZEN_OCEAN) && need_frozen_ocean < 12u64)
+                || (b == BIOME_MEADOW && need_meadow < 4u64)
+                || (b == BIOME_SNOWY_TAIGA && need_snowy_taiga < 4u64)
+                || (b == BIOME_BEACH && need_beach < 2u64)
+                || (b == BIOME_STONY_SHORE && need_stony_shore < 2u64)
+                || (b == BIOME_SNOWY_BEACH && need_snowy_beach < 2u64)
+            if take {
+                let a0: u64 = std.perf.heap_allocs()
+                generate_chunk_into_zero_alloc(router, cx, cz, mut scratch)
+                let a1: u64 = std.perf.heap_allocs()
+                assert a1 == a0
+
+                let blks = scratch.blocks.view_of()
+                let bl = scratch.block_light.view_of()
+                if b == BIOME_CHERRY_GROVE { need_cherry += 1u64 }
+                else if b == BIOME_MANGROVE_SWAMP { need_mangrove += 1u64 }
+                else if b == BIOME_WARM_OCEAN { need_warm_ocean += 1u64 }
+                else if b == BIOME_FROZEN_OCEAN || b == BIOME_DEEP_FROZEN_OCEAN { need_frozen_ocean += 1u64 }
+                else if b == BIOME_MEADOW { need_meadow += 1u64 }
+                else if b == BIOME_SNOWY_TAIGA { need_snowy_taiga += 1u64 }
+                else if b == BIOME_BEACH { need_beach += 1u64 }
+                else if b == BIOME_STONY_SHORE { need_stony_shore += 1u64 }
+                else if b == BIOME_SNOWY_BEACH { need_snowy_beach += 1u64 }
+
+                for i in 0u64..CHUNK_VOLUME {
+                    let id: u16 = blks[i]
+                    if id == BLOCK_CHERRY_LOG { seen_cherry_log = true }
+                    else if id == BLOCK_CHERRY_LEAVES { seen_cherry_leaves = true }
+                    else if id == BLOCK_PINK_PETALS { seen_pink_petals = true }
+                    else if id == BLOCK_MUD { seen_mud = true }
+                    else if id == BLOCK_MANGROVE_ROOTS { seen_mangrove_roots = true }
+                    else if id == BLOCK_MUDDY_MANGROVE_ROOTS { seen_muddy_roots = true }
+                    else if id == BLOCK_MANGROVE_LOG { seen_mangrove_log = true }
+                    else if id == BLOCK_MANGROVE_LEAVES { seen_mangrove_leaves = true }
+                    else if id == BLOCK_TUBE_CORAL_BLOCK || id == BLOCK_BRAIN_CORAL_BLOCK || id == BLOCK_BUBBLE_CORAL_BLOCK || id == BLOCK_FIRE_CORAL_BLOCK || id == BLOCK_HORN_CORAL_BLOCK {
+                        seen_coral = true
+                    }
+                    else if id == BLOCK_SEA_PICKLE {
+                        seen_sea_pickle = true
+                        if bl[i] == 6u8 { seen_sea_pickle_lit = true }
+                    }
+                    else if (b == BIOME_FROZEN_OCEAN || b == BIOME_DEEP_FROZEN_OCEAN) && (id == BLOCK_PACKED_ICE || id == BLOCK_BLUE_ICE) {
+                        seen_iceberg_ice = true
+                    }
+                    else if b == BIOME_MEADOW && (id == BLOCK_ALLIUM || id == BLOCK_AZURE_BLUET || id == BLOCK_CORNFLOWER || id == BLOCK_OXEYE_DAISY) {
+                        seen_meadow_flower = true
+                    }
+                    else if b == BIOME_SNOWY_TAIGA && id == BLOCK_SPRUCE_LOG {
+                        seen_snowy_taiga_spruce = true
+                    }
+                    else if b == BIOME_BEACH && id == BLOCK_SAND {
+                        seen_beach_sand = true
+                    }
+                    else if b == BIOME_STONY_SHORE && id == BLOCK_STONE {
+                        seen_stony_shore_stone = true
+                    }
+                    else if b == BIOME_SNOWY_BEACH && id == BLOCK_SNOW {
+                        seen_snowy_beach_snow = true
+                    }
+                }
+            }
+            cz += 13i32
+        }
+        cx += 13i32
+    }
+
+    assert need_cherry > 0u64 && seen_cherry_log && seen_cherry_leaves && seen_pink_petals
+    assert need_mangrove > 0u64 && seen_mud && seen_mangrove_roots && seen_muddy_roots && seen_mangrove_log && seen_mangrove_leaves
+    assert need_warm_ocean > 0u64 && seen_coral && seen_sea_pickle && seen_sea_pickle_lit
+    assert need_frozen_ocean > 0u64 && seen_iceberg_ice
+    assert need_meadow > 0u64 && seen_meadow_flower
+    assert need_snowy_taiga > 0u64 && seen_snowy_taiga_spruce
+    assert need_beach > 0u64 && seen_beach_sand
+    assert need_stony_shore > 0u64 && seen_stony_shore_stone
+    assert need_snowy_beach > 0u64 && seen_snowy_beach_snow
 }
