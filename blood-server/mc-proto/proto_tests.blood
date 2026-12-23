@@ -2244,3 +2244,276 @@ test "Phase 10 composite BLAKE3 modpack cache key, /mods Brigadier + RCON + chat
         assert rcon_replies[1].contains("Mod hooks")
     }
 }
+
+test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvents, ServerTickEvents, Registry, commands)" {
+    provide { std.sys.Host, jvm.AotBridgeC } {
+        let rt = ModRuntimeHost.empty()
+        rt.enabled = true
+        rt.mods.push(LoadedModInfo {
+            mod_id: "lithium",
+            name: "Lithium",
+            version: "0.15.2+mc1.21.1",
+            loader: "fabric",
+            jar_file: "lithium-fabric-0.15.2+mc1.21.1.jar",
+            jar_blake3: "1111",
+            entrypoints: [],
+            mixins: ["lithium.mixins.json"],
+            access_widener: "",
+            aot_status: ModAotStatus.WarmAot,
+            native_symbols: 1200u64,
+            total_methods: 1400u64,
+        })
+        rt.mods.push(LoadedModInfo {
+            mod_id: "waystones",
+            name: "Waystones",
+            version: "21.1.19",
+            loader: "fabric",
+            jar_file: "waystones-fabric-1.21.1-21.1.19.jar",
+            jar_blake3: "2222",
+            entrypoints: [],
+            mixins: [],
+            access_widener: "",
+            aot_status: ModAotStatus.WarmAot,
+            native_symbols: 1500u64,
+            total_methods: 1700u64,
+        })
+
+        install_fabric_neoforge_shims(mut rt.vm, mut rt.api, rt.mods.view_of(), "/tmp/p11-config")
+        assert rt.api.shims_installed
+        assert rt.api.is_mod_loaded("lithium")
+        assert rt.api.is_mod_loaded("waystones")
+        assert !rt.api.is_mod_loaded("nonexistent_mod")
+        assert rt.api.get_config_dir() == "/tmp/p11-config"
+        let .Some(lit_mc) = rt.api.get_mod_container("lithium") else {
+            assert false
+            return
+        }
+        assert lit_mc.version == "0.15.2+mc1.21.1"
+
+        // Invoke in-VM `FabricLoader.getInstance()` + `isModLoaded("lithium")` + `getConfigDir()`
+        let empty_args: Vec<jvm.JvmVal> = []
+        let fl_ret = rt.vm.invoke_static(
+            "net/fabricmc/loader/api/FabricLoader",
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+            empty_args.view_of(),
+        )?
+        let .Some(jvm.JvmVal.Ref { id: fl_ref }) = fl_ret else {
+            assert false
+            return
+        }
+        assert fl_ref != 0u32
+
+        let s_lit = rt.vm.state.heap.alloc_string("lithium")
+        let loaded_ret = rt.vm.invoke_instance(
+            fl_ref,
+            "isModLoaded",
+            "(Ljava/lang/String;)Z",
+            [jvm.JvmVal.Ref { id: s_lit }],
+        )?
+        assert loaded_ret == .Some(jvm.jval_int(1i32))
+
+        let s_no = rt.vm.state.heap.alloc_string("missing_mod")
+        let missing_ret = rt.vm.invoke_instance(
+            fl_ref,
+            "isModLoaded",
+            "(Ljava/lang/String;)Z",
+            [jvm.JvmVal.Ref { id: s_no }],
+        )?
+        assert missing_ret == .Some(jvm.jval_int(0i32))
+
+        let cfg_ret = rt.vm.invoke_instance(fl_ref, "getConfigDir", "()Ljava/nio/file/Path;", empty_args.view_of())?
+        let .Some(jvm.JvmVal.Ref { id: cfg_ref }) = cfg_ret else {
+            assert false
+            return
+        }
+        let cfg_str_ret = rt.vm.invoke_instance(cfg_ref, "toString", "()Ljava/lang/String;", empty_args.view_of())?
+        let .Some(jvm.JvmVal.Ref { id: cfg_sref }) = cfg_str_ret else {
+            assert false
+            return
+        }
+        assert jvm.heap_read_string(rt.vm.state.heap, cfg_sref)? == "/tmp/p11-config"
+
+        // Register custom item, block, and command via in-VM `Identifier.of` + `Registry.register` + `CommandDispatcher`
+        let ns_ref = rt.vm.state.heap.alloc_string("hypermod")
+        let p_item = rt.vm.state.heap.alloc_string("hyper_ruby")
+        let id_item_ret = rt.vm.invoke_static(
+            "net/minecraft/util/Identifier",
+            "of",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/util/Identifier;",
+            [jvm.JvmVal.Ref { id: ns_ref }, jvm.JvmVal.Ref { id: p_item }],
+        )?
+        let .Some(id_item_val) = id_item_ret else {
+            assert false
+            return
+        }
+        let reg_item_cid = rt.vm.class_map.lookup("net/minecraft/registry/Registries") ?? 0u32
+        let reg_item_val = rt.vm.state.statics[reg_item_cid.to_u64()][0u64]
+        let ruby_name = rt.vm.state.heap.alloc_string("Hyper Ruby")
+        let _reg_r = rt.vm.invoke_static(
+            "net/minecraft/registry/Registry",
+            "register",
+            "(Lnet/minecraft/registry/Registry;Lnet/minecraft/util/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            [reg_item_val, id_item_val, jvm.JvmVal.Ref { id: ruby_name }],
+        )?
+
+        let p_blk = rt.vm.state.heap.alloc_string("hyper_altar")
+        let id_blk_ret = rt.vm.invoke_static(
+            "net/minecraft/util/Identifier",
+            "of",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/util/Identifier;",
+            [jvm.JvmVal.Ref { id: ns_ref }, jvm.JvmVal.Ref { id: p_blk }],
+        )?
+        let .Some(id_blk_val) = id_blk_ret else {
+            assert false
+            return
+        }
+        let reg_blk_val = rt.vm.state.statics[reg_item_cid.to_u64()][1u64]
+        let altar_name = rt.vm.state.heap.alloc_string("Hyper Altar")
+        let _reg_b = rt.vm.invoke_static(
+            "net/minecraft/registry/Registry",
+            "register",
+            "(Lnet/minecraft/registry/Registry;Lnet/minecraft/util/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            [reg_blk_val, id_blk_val, jvm.JvmVal.Ref { id: altar_name }],
+        )?
+
+        let cmd_lit = rt.vm.state.heap.alloc_string("waystone_ping")
+        let cmd_rep = rt.vm.state.heap.alloc_string("Waystones OK (Zero-JVM)")
+        let _cmd_r = rt.vm.invoke_instance(
+            rt.api.dispatcher_obj_ref,
+            "registerLiteral",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            [jvm.JvmVal.Ref { id: cmd_lit }, jvm.JvmVal.Ref { id: cmd_rep }],
+        )?
+
+        sync_mod_api_registrations(rt.vm, mut rt.api)
+        assert rt.api.lookup_item("hypermod:hyper_ruby").is_some()
+        assert rt.api.lookup_block("hypermod:hyper_altar").is_some()
+        assert rt.api.has_command("waystone_ping")
+
+        // Verify ServerLifecycleEvents phase transitions & Brigadier command tree inclusion
+        let _s0 = rt.fire_server_init()
+        let _s1 = rt.fire_server_started()
+        assert rt.api.phase == ServerLifecyclePhase.Started
+        let cmds_vec = rt.api.collect_commands()
+        let tree = encode_commands_packet_with_mods(cmds_vec.view_of())
+        let (node_cnt, _) = read_varint(tree.view_of(), 0u64)?
+        assert node_cnt >= 70
+
+        let cfg = ServerConfig.default()
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(1, 42u64)
+        host.mods = move rt
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        drive_client_to_play(mut slots, 0u64, "ApiTester", 94u8, cfg, shared, mut host)
+
+        let (ping_reply, _) = execute_admin_command(.Some(0u64), "/waystone_ping", cfg, mut slots, mut host)
+        assert ping_reply == "Waystones OK (Zero-JVM)"
+        let (give_reply, _) = execute_admin_command(.Some(0u64), "/give hypermod:hyper_ruby 3", cfg, mut slots, mut host)
+        assert give_reply.contains("hypermod:hyper_ruby")
+        let (api_reply, _) = execute_admin_command(.Some(0u64), "/mods api", cfg, mut slots, mut host)
+        assert api_reply.contains("phase=STARTED") && api_reply.contains("hypermod:hyper_ruby") && api_reply.contains("waystone_ping")
+
+        let _st1 = host.mods.fire_server_stopping()
+        let _st2 = host.mods.fire_server_stopped()
+        assert host.mods.api.phase == ServerLifecyclePhase.Stopped
+        host.mods.close()
+        host.release()
+    }
+}
+
+test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monument, Ancient City) & LootTable chests" {
+    provide { std.sys.Host, jvm.AotBridgeC } {
+        let cfg = ServerConfig.default()
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(1, 42u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        drive_client_to_play(mut slots, 0u64, "Explorer", 95u8, cfg, shared, mut host)
+
+        // 1. Verify /locate structure finds all 4 Phase 5 structures deterministically
+        let (rep_fort, _) = execute_admin_command(.Some(0u64), "/locate structure fortress", cfg, mut slots, mut host)
+        let (rep_bast, _) = execute_admin_command(.Some(0u64), "/locate structure bastion_remnant", cfg, mut slots, mut host)
+        let (rep_mon, _) = execute_admin_command(.Some(0u64), "/locate structure monument", cfg, mut slots, mut host)
+        let (rep_anc, _) = execute_admin_command(.Some(0u64), "/locate structure ancient_city", cfg, mut slots, mut host)
+
+        assert rep_fort.contains("The nearest fortress is at [")
+        assert rep_bast.contains("The nearest bastion_remnant is at [")
+        assert rep_mon.contains("The nearest monument is at [")
+        assert rep_anc.contains("The nearest ancient_city is at [")
+
+        // 2. Generate exact located Nether Fortress & Bastion chunks and verify hydrated LootTable chests resolve cleanly!
+        let fort_loc = mc_world.locate_nether_structure(42i64, host.nether_gen.router, "fortress", 0, 0)
+        let fort_ok = false
+        if fort_loc is .Some((fx, fy, fz)) {
+            let fcx: i32 = mc_world.floor_div_16(fx)
+            let fcz: i32 = mc_world.floor_div_16(fz)
+            for dz in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let _ = host.ensure_chunk_loaded_in_dim(DIM_NETHER, mc_world.ChunkPos { x: fcx + dx, z: fcz + dz })
+                }
+            }
+            let fort_chest_pos = mc_world.BlockPos { x: fx - 3, y: fy + 1, z: fz + 3 }
+            if host.nether.block_entities.get_index(fort_chest_pos) is .Some(f_be_idx) {
+                let lt_ok = host.nether.block_entities.entries[f_be_idx].loot_table == "minecraft:chests/nether_bridge"
+                let f_loot_n: u64 = resolve_chest_loot_table_if_pending(mut host.nether.block_entities.entries[f_be_idx], host.seed)
+                let cleared = host.nether.block_entities.entries[f_be_idx].loot_table == ""
+                fort_ok = lt_ok && f_loot_n >= 2u64 && cleared
+            }
+        }
+
+        let bast_loc = mc_world.locate_nether_structure(42i64, host.nether_gen.router, "bastion_remnant", 0, 0)
+        let bast_ok = false
+        if bast_loc is .Some((bx, by, bz)) {
+            let bcx: i32 = mc_world.floor_div_16(bx)
+            let bcz: i32 = mc_world.floor_div_16(bz)
+            for dz in -1i32..=1i32 {
+                for dx in -1i32..=1i32 {
+                    let _ = host.ensure_chunk_loaded_in_dim(DIM_NETHER, mc_world.ChunkPos { x: bcx + dx, z: bcz + dz })
+                }
+            }
+            let bast_chest_pos = mc_world.BlockPos { x: bx - 2, y: by + 2, z: bz }
+            if host.nether.block_entities.get_index(bast_chest_pos) is .Some(b_be_idx) {
+                let lt_ok = host.nether.block_entities.entries[b_be_idx].loot_table == "minecraft:chests/bastion_treasure"
+                let b_loot_n: u64 = resolve_chest_loot_table_if_pending(mut host.nether.block_entities.entries[b_be_idx], host.seed)
+                bast_ok = lt_ok && b_loot_n >= 6u64
+            }
+        }
+
+        // 3. Generate exact located Ocean Monument & Ancient City chunks and verify signature blocks + Ancient City LootTable!
+        let mon_loc = mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "monument", 0, 0)
+        let mon_ok = false
+        if mon_loc is .Some((mx, my, mz)) {
+            let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: mc_world.floor_div_16(mx), z: mc_world.floor_div_16(mz) })
+            let gold_opt: Option<u16> = try host.get_block(mc_world.BlockPos { x: mx, y: my + 2, z: mz })
+            mon_ok = gold_opt == .Some(2091u16)
+        }
+
+        let anc_loc = mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "ancient_city", 0, 0)
+        let anc_ok = false
+        if anc_loc is .Some((ax, ay, az)) {
+            let acx: i32 = mc_world.floor_div_16(ax)
+            let acz: i32 = mc_world.floor_div_16(az)
+            for dz in -2i32..=2i32 {
+                for dx in -2i32..=2i32 {
+                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: acx + dx, z: acz + dz })
+                }
+            }
+            let anc_chest_pos = mc_world.BlockPos { x: ax, y: ay + 1, z: az - 15 }
+            if host.block_entities.get_index(anc_chest_pos) is .Some(a_be_idx) {
+                let lt_ok = host.block_entities.entries[a_be_idx].loot_table == "minecraft:chests/ancient_city"
+                let a_loot_n: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[a_be_idx], host.seed)
+                anc_ok = lt_ok && a_loot_n >= 5u64
+            }
+        }
+
+        host.release()
+        assert fort_ok
+        assert bast_ok
+        assert mon_ok
+        assert anc_ok
+    }
+}

@@ -78,9 +78,17 @@ priv fn link_child(mut nodes: Vec<CmdNodeSpec>, parent: i32, child: i32) {
 }
 
 /// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
-/// so stock Minecraft 1.21.1 clients get full command syntax highlighting & tab completion.
+/// with no extra mod commands (for unit tests and unmodded boots).
 pub fn encode_commands_packet() -> Vec<u8> {
-    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(64u64)
+    let empty: Vec<ModRegisteredCommand> = []
+    encode_commands_packet_with_mods(empty.view_of())
+}
+
+/// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
+/// including Phase 5 structure literals (`fortress`, `bastion_remnant`, `monument`,
+/// `ancient_city`) under `/locate structure` and any live mod-registered commands.
+pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec<u8> {
+    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(96u64)
     // Node 0: root
     nodes.push(CmdNodeSpec {
         flags: CMD_NODE_ROOT,
@@ -172,8 +180,9 @@ pub fn encode_commands_packet() -> Vec<u8> {
     link_child(mut nodes, 0, add_literal_node(mut nodes, "stop", true))
     link_child(mut nodes, 0, add_literal_node(mut nodes, "tps", true))
 
-    // /mods [hooks | call <class> <method> <desc> [args...]]
+    // /mods [api | hooks | call <class> <method> <desc> [args...]]
     let n_mods = add_literal_node(mut nodes, "mods", true)
+    let n_mods_api = add_literal_node(mut nodes, "api", true)
     let n_mods_hooks = add_literal_node(mut nodes, "hooks", true)
     let n_mods_call = add_literal_node(mut nodes, "call", false)
     let n_mods_cls = add_arg_node(mut nodes, "class", ARG_STRING, false, 0, 0u8)
@@ -181,6 +190,7 @@ pub fn encode_commands_packet() -> Vec<u8> {
     let n_mods_dsc = add_arg_node(mut nodes, "desc", ARG_STRING, true, 0, 0u8)
     let n_mods_args = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
     link_child(mut nodes, 0, n_mods)
+    link_child(mut nodes, n_mods, n_mods_api)
     link_child(mut nodes, n_mods, n_mods_hooks)
     link_child(mut nodes, n_mods, n_mods_call)
     link_child(mut nodes, n_mods_call, n_mods_cls)
@@ -188,7 +198,7 @@ pub fn encode_commands_packet() -> Vec<u8> {
     link_child(mut nodes, n_mods_mth, n_mods_dsc)
     link_child(mut nodes, n_mods_dsc, n_mods_args)
 
-    // /locate (structure <id> | biome <id>)
+    // /locate (structure <id|fortress|bastion_remnant|monument|ancient_city|...> | biome <id>)
     let n_loc = add_literal_node(mut nodes, "locate", false)
     let n_loc_s = add_literal_node(mut nodes, "structure", false)
     let n_loc_s_id = add_arg_node(mut nodes, "structure", ARG_RESOURCE_LOCATION, true, 0, 0u8)
@@ -197,6 +207,22 @@ pub fn encode_commands_packet() -> Vec<u8> {
     link_child(mut nodes, 0, n_loc)
     link_child(mut nodes, n_loc, n_loc_s)
     link_child(mut nodes, n_loc_s, n_loc_s_id)
+    let struct_lits: [str; 11] = [
+        "fortress",
+        "bastion_remnant",
+        "monument",
+        "ancient_city",
+        "village",
+        "stronghold",
+        "mineshaft",
+        "ruined_portal",
+        "desert_pyramid",
+        "pillager_outpost",
+        "end_city",
+    ]
+    for si in 0u64..11u64 {
+        link_child(mut nodes, n_loc_s, add_literal_node(mut nodes, struct_lits[si], true))
+    }
     link_child(mut nodes, n_loc, n_loc_b)
     link_child(mut nodes, n_loc_b, n_loc_b_id)
 
@@ -227,6 +253,16 @@ pub fn encode_commands_packet() -> Vec<u8> {
     let n_cr_r = add_arg_node(mut nodes, "recipe", ARG_STRING, true, 0, 0u8)
     link_child(mut nodes, 0, n_cr)
     link_child(mut nodes, n_cr, n_cr_r)
+
+    // Live mod-registered commands from `CommandRegistrationCallback` / `ModApiHost`
+    for mi in 0u64..mod_cmds.len() {
+        let lit = mod_cmds[mi].literal
+        if lit.is_empty() { continue }
+        let n_mc = add_literal_node(mut nodes, lit, true)
+        let n_mc_arg = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
+        link_child(mut nodes, 0, n_mc)
+        link_child(mut nodes, n_mc, n_mc_arg)
+    }
 
     // Serialize Protocol 767 CommandsS2C wire bytes
     let out = std.bytes.Bytes.with_capacity(1024u64)
@@ -381,7 +417,9 @@ pub fn execute_admin_command(
         let p99: str = format_mspt(host.metrics.percentile_mspt_us(99u64))
         reply = "${base_tps} | p95=${p95}ms p99=${p99}ms | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} end_wg=${host.end_worldgen_chunks_generated} dragon_hp=${host.end_boss.hp.to_i32()} crystals=${host.end_boss.alive_crystal_count()} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} hoppers=${host.mech.hopper_transfers_total} pistons=${host.mech.piston_moves_total} disp=${host.mech.dispenser_fires_total} carts=${host.mech.minecarts.len()} loot=${host.loot_chests_resolved} rcon=${host.rcon_commands_executed} mods=${host.mods.mods.len()} mod_ticks=${host.mods.tick_hook_calls} switches=${host.dimension_switches}"
     } else if head == "mods" {
-        if tokens.len() >= 2u64 && tokens[1] == "hooks" {
+        if tokens.len() >= 2u64 && tokens[1] == "api" {
+            reply = host.mods.api.format_api_summary()
+        } else if tokens.len() >= 2u64 && tokens[1] == "hooks" {
             reply = host.mods.format_hooks_list()
         } else if tokens.len() >= 5u64 && tokens[1] == "call" {
             let cls = tokens[2]
@@ -442,7 +480,20 @@ pub fn execute_admin_command(
         }
         if tokens.len() >= 3u64 && tokens[1] == "structure" {
             let skind = tokens[2]
-            if mc_world.locate_overworld_structure(host.seed.to_i64(), host.overworld_gen.router, skind, ox, oz) is .Some((sx, sy, sz)) {
+            let is_nether_struct: bool = skind == "fortress"
+                || skind == "minecraft:fortress"
+                || skind == "nether_fortress"
+                || skind == "minecraft:nether_fortress"
+                || skind == "bastion_remnant"
+                || skind == "minecraft:bastion_remnant"
+                || skind == "bastion"
+                || skind == "minecraft:bastion"
+            let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
+                mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
+            } else {
+                mc_world.locate_overworld_structure(host.seed.to_i64(), host.overworld_gen.router, skind, ox, oz)
+            }
+            if loc_res is .Some((sx, sy, sz)) {
                 let ddx: f64 = (sx - ox).to_f64()
                 let ddz: f64 = (sz - oz).to_f64()
                 let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
@@ -694,11 +745,19 @@ pub fn execute_admin_command(
             let item_tok: str = tokens[1]
             let count_idx: u64 = 2u64
             let parsed_item: Option<i32> = parse_item_name(item_tok)
-            if parsed_item.is_none() && tokens.len() >= 3u64 {
+            let mod_item_opt: Option<ModRegisteredItem> = if parsed_item.is_none() {
+                host.mods.api.lookup_item(item_tok)
+            } else {
+                .None
+            }
+            if parsed_item.is_none() && mod_item_opt.is_none() && tokens.len() >= 3u64 {
                 target_opt = find_player_slot_by_name(slots.view_of(), tokens[1])
                 item_tok = tokens[2]
                 count_idx = 3u64
                 parsed_item = parse_item_name(item_tok)
+                if parsed_item.is_none() {
+                    mod_item_opt = host.mods.api.lookup_item(item_tok)
+                }
             }
             if parsed_item is .Some(item_id) {
                 if target_opt is .Some(tidx) {
@@ -712,6 +771,22 @@ pub fn execute_admin_command(
                         1
                     }
                     reply = give_item_to_slot(mut slots, tidx, item_id, count)
+                } else {
+                    reply = "Target player not found (usage: /give <player> <item> [count])"
+                }
+            } else if mod_item_opt is .Some(mi) {
+                if target_opt is .Some(tidx) {
+                    let count: i32 = if count_idx < tokens.len() {
+                        let c: i64 = std.num.parse_i64(tokens[count_idx]) catch {
+                            std.Malformed { .. } => 1i64,
+                            std.Overflow { .. } => 64i64,
+                        }
+                        if c < 1i64 { 1 } else if c > mi.max_stack.to_i64() { mi.max_stack } else { c.to_i32() }
+                    } else {
+                        1
+                    }
+                    let _g = give_item_to_slot(mut slots, tidx, mi.base_item_id, count)
+                    reply = "Gave ${count}x ${mi.id} (mod_item#${mi.numeric_id}) to ${slots[tidx].conn.username}"
                 } else {
                     reply = "Target player not found (usage: /give <player> <item> [count])"
                 }
@@ -800,6 +875,14 @@ pub fn execute_admin_command(
         } else {
             reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|mixed> [count]"
         }
+    } else if host.mods.api.has_command(head) {
+        let rest_args: str = if clean.len() > head.len() + 1u64 {
+            clean[head.len() + 1u64..clean.len()].clone()
+        } else {
+            ""
+        }
+        let mod_res = execute_mod_registered_command(mut host.mods.vm, mut host.mods.api, head, rest_args, mut host.mods.hook_errors)
+        reply = mod_res ?? "Executed /${head}"
     } else {
         let tps_line = host.metrics.format_tps_report(
             online,

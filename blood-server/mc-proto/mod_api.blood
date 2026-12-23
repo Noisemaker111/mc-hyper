@@ -1,0 +1,1715 @@
+/// Phase 11 Fabric / NeoForge Mod Lifecycle & Registry Shim Layer inside `blood-server/`.
+///
+/// Exposes clean host-side `FabricLoader` (`getInstance`, `isModLoaded`, `getModContainer`,
+/// `getConfigDir`), NeoForge `ModList` / `FMLPaths`, `ServerLifecycleEvents`,
+/// `ServerTickEvents`, `CommandRegistrationCallback`, and `Registry` / `Registries` /
+/// `BuiltInRegistries` registration tables directly inside `mchyper-blood`.
+///
+/// Installs real in-VM JVM shim classes (`net/fabricmc/loader/api/FabricLoader`,
+/// `net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents`,
+/// `net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents`,
+/// `net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback`,
+/// `net/minecraft/registry/Registry`, `net/minecraft/registry/Registries`,
+/// `net/minecraft/core/Registry`, `net/minecraft/core/registries/BuiltInRegistries`,
+/// `net/minecraft/util/Identifier`, `net/minecraft/resources/ResourceLocation`,
+/// `net/neoforged/fml/ModList`, `net/neoforged/fml/loading/FMLPaths`,
+/// `net/minecraft/server/MinecraftServer`, `net/minecraft/server/world/ServerWorld`,
+/// `com/mojang/brigadier/CommandDispatcher`, `java/nio/file/Path`) into `blood-jvm`
+/// so unmodified Fabric & NeoForge mod `onInitialize()` / `onInitializeServer()`
+/// entrypoints discovered in `--mods-dir` can query loaded mods, register custom items,
+/// blocks, and commands into `mchyper-blood`, and fire server lifecycle & tick events cleanly.
+namespace mc_proto
+
+// ── Event Channel Identifiers ───────────────────────────────────────────────
+
+pub const EV_SERVER_STARTING: str = "fabric:SERVER_STARTING"
+pub const EV_SERVER_STARTED: str = "fabric:SERVER_STARTED"
+pub const EV_SERVER_STOPPING: str = "fabric:SERVER_STOPPING"
+pub const EV_SERVER_STOPPED: str = "fabric:SERVER_STOPPED"
+pub const EV_START_SERVER_TICK: str = "fabric:START_SERVER_TICK"
+pub const EV_END_SERVER_TICK: str = "fabric:END_SERVER_TICK"
+pub const EV_START_WORLD_TICK: str = "fabric:START_WORLD_TICK"
+pub const EV_END_WORLD_TICK: str = "fabric:END_WORLD_TICK"
+pub const EV_COMMAND_REGISTRATION: str = "fabric:COMMAND_REGISTRATION"
+
+pub const REG_PREFIX_ITEM: str = "minecraft:item"
+pub const REG_PREFIX_BLOCK: str = "minecraft:block"
+pub const REG_PREFIX_ENTITY: str = "minecraft:entity_type"
+
+// ── Host-Side Mod API Data Structures ───────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum ServerLifecyclePhase {
+    PreInit,
+    Starting,
+    Started,
+    Stopping,
+    Stopped,
+}
+
+pub fn lifecycle_phase_name(p: ServerLifecyclePhase) -> str {
+    match p {
+        ServerLifecyclePhase.PreInit => "PRE_INIT",
+        ServerLifecyclePhase.Starting => "STARTING",
+        ServerLifecyclePhase.Started => "STARTED",
+        ServerLifecyclePhase.Stopping => "STOPPING",
+        ServerLifecyclePhase.Stopped => "STOPPED",
+    }
+}
+
+pub struct ModContainerEntry {
+    pub mod_id: str
+    pub name: str
+    pub version: str
+    pub loader: str
+    pub jar_file: str
+    pub entrypoints: Vec<str>
+}
+
+pub struct ModRegisteredItem {
+    pub id: str
+    pub mod_id: str
+    pub numeric_id: i32
+    pub base_item_id: i32
+    pub max_stack: i32
+    pub display_name: str
+}
+
+pub struct ModRegisteredBlock {
+    pub id: str
+    pub mod_id: str
+    pub block_state_id: u16
+    pub hardness: f32
+    pub display_name: str
+}
+
+pub struct ModRegisteredCommand {
+    pub literal: str
+    pub mod_id: str
+    pub description: str
+    pub static_reply: str
+    pub has_vm_callback: bool
+    pub calls: u64
+}
+
+/// Host-side Fabric/NeoForge Mod Lifecycle & Registry state owned by `ModRuntimeHost`.
+pub struct ModApiHost {
+    pub config_dir: str
+    pub phase: ServerLifecyclePhase
+    pub shims_installed: bool
+    pub mods_by_id: Map<str, ModContainerEntry>
+    pub mod_order: Vec<str>
+    pub items_by_id: Map<str, ModRegisteredItem>
+    pub item_order: Vec<str>
+    pub blocks_by_id: Map<str, ModRegisteredBlock>
+    pub block_order: Vec<str>
+    pub commands_by_literal: Map<str, ModRegisteredCommand>
+    pub command_order: Vec<str>
+    pub next_custom_item_id: i32
+    pub next_custom_block_state: u16
+    pub server_obj_ref: u32
+    pub world_obj_ref: u32
+    pub dispatcher_obj_ref: u32
+    pub event_log_cursor: u64
+    pub entrypoints_invoked: u64
+    pub entrypoints_succeeded: u64
+    pub entrypoints_failed: u64
+    pub last_entrypoint_error: str
+    pub starting_events_fired: u64
+    pub started_events_fired: u64
+    pub stopping_events_fired: u64
+    pub stopped_events_fired: u64
+    pub start_server_tick_fired: u64
+    pub end_server_tick_fired: u64
+    pub start_world_tick_fired: u64
+    pub end_world_tick_fired: u64
+    pub command_reg_events_fired: u64
+    pub has_start_server_tick_listeners: bool
+    pub has_end_server_tick_listeners: bool
+    pub has_start_world_tick_listeners: bool
+    pub has_end_world_tick_listeners: bool
+}
+
+pub fn ModApiHost.new(config_dir: str) -> ModApiHost {
+    ModApiHost {
+        config_dir: if config_dir.is_empty() { "config" } else { config_dir.clone() },
+        phase: ServerLifecyclePhase.PreInit,
+        shims_installed: false,
+        mods_by_id: Map.new(),
+        mod_order: [],
+        items_by_id: Map.new(),
+        item_order: [],
+        blocks_by_id: Map.new(),
+        block_order: [],
+        commands_by_literal: Map.new(),
+        command_order: [],
+        next_custom_item_id: 20_000,
+        next_custom_block_state: 30_000u16,
+        server_obj_ref: 0u32,
+        world_obj_ref: 0u32,
+        dispatcher_obj_ref: 0u32,
+        event_log_cursor: 0u64,
+        entrypoints_invoked: 0u64,
+        entrypoints_succeeded: 0u64,
+        entrypoints_failed: 0u64,
+        last_entrypoint_error: "",
+        starting_events_fired: 0u64,
+        started_events_fired: 0u64,
+        stopping_events_fired: 0u64,
+        stopped_events_fired: 0u64,
+        start_server_tick_fired: 0u64,
+        end_server_tick_fired: 0u64,
+        start_world_tick_fired: 0u64,
+        end_world_tick_fired: 0u64,
+        command_reg_events_fired: 0u64,
+        has_start_server_tick_listeners: false,
+        has_end_server_tick_listeners: false,
+        has_start_world_tick_listeners: false,
+        has_end_world_tick_listeners: false,
+    }
+}
+
+/// Host-side `FabricLoader.getInstance().isModLoaded(mod_id)`.
+pub fn ModApiHost.is_mod_loaded(api: ModApiHost, mod_id: str) -> bool {
+    api.mods_by_id.contains(mod_id)
+}
+
+/// Host-side `FabricLoader.getInstance().getModContainer(mod_id)`.
+pub fn ModApiHost.get_mod_container(api: ModApiHost, mod_id: str) -> Option<ModContainerEntry> {
+    if api.mods_by_id.get_view(mod_id) is .Some(mc) {
+        let eps: Vec<str> = Vec.with_capacity(mc.entrypoints.len())
+        for e in mc.entrypoints.view_of() {
+            eps.push(e.clone())
+        }
+        return .Some(ModContainerEntry {
+            mod_id: mc.mod_id.clone(),
+            name: mc.name.clone(),
+            version: mc.version.clone(),
+            loader: mc.loader.clone(),
+            jar_file: mc.jar_file.clone(),
+            entrypoints: move eps,
+        })
+    }
+    .None
+}
+
+/// Host-side `FabricLoader.getInstance().getConfigDir()`.
+pub fn ModApiHost.get_config_dir(api: ModApiHost) -> str {
+    api.config_dir.clone()
+}
+
+pub fn ModApiHost.register_mod_container(mut api: ModApiHost, info: LoadedModInfo) {
+    if info.mod_id.is_empty() {
+        return
+    }
+    if !api.mods_by_id.contains(info.mod_id) {
+        api.mod_order.push(info.mod_id.clone())
+    }
+    let eps: Vec<str> = Vec.with_capacity(info.entrypoints.len())
+    for e in info.entrypoints.view_of() {
+        eps.push(e.clone())
+    }
+    api.mods_by_id.insert(info.mod_id.clone(), ModContainerEntry {
+        mod_id: info.mod_id.clone(),
+        name: info.name.clone(),
+        version: info.version.clone(),
+        loader: info.loader.clone(),
+        jar_file: info.jar_file.clone(),
+        entrypoints: move eps,
+    })
+}
+
+priv fn split_namespace_id(raw_id: str) -> (str, str) {
+    let colon_opt: Option<u64> = try { .Some(raw_id.find(":")?) } catch { NotFound => .None }
+    if colon_opt is .Some(pos) {
+        (raw_id[0u64..pos].clone(), raw_id[pos + 1u64..raw_id.len()].clone())
+    } else {
+        ("minecraft", raw_id.clone())
+    }
+}
+
+/// Registers a custom mod item into `mchyper-blood`'s live item registry table.
+pub fn ModApiHost.register_item(
+    mut api: ModApiHost,
+    raw_id: str,
+    display_name: str,
+    max_stack: i32,
+    base_item_id: i32,
+) -> ModRegisteredItem {
+    let (ns, path) = split_namespace_id(raw_id)
+    let full_id = "${ns}:${path}"
+    if api.items_by_id.get_view(full_id) is .Some(ex) {
+        return ModRegisteredItem {
+            id: ex.id.clone(),
+            mod_id: ex.mod_id.clone(),
+            numeric_id: ex.numeric_id,
+            base_item_id: ex.base_item_id,
+            max_stack: ex.max_stack,
+            display_name: ex.display_name.clone(),
+        }
+    }
+    let num_id: i32 = api.next_custom_item_id
+    api.next_custom_item_id += 1
+    let eff_base: i32 = if base_item_id > 0 { base_item_id } else { ITEM_DIAMOND }
+    let eff_stack: i32 = if max_stack <= 0 { 64 } else if max_stack > 64 { 64 } else { max_stack }
+    let dname: str = if display_name.is_empty() { full_id.clone() } else { display_name.clone() }
+    let entry = ModRegisteredItem {
+        id: full_id.clone(),
+        mod_id: ns,
+        numeric_id: num_id,
+        base_item_id: eff_base,
+        max_stack: eff_stack,
+        display_name: dname,
+    }
+    api.item_order.push(full_id.clone())
+    api.items_by_id.insert(full_id, ModRegisteredItem {
+        id: entry.id.clone(),
+        mod_id: entry.mod_id.clone(),
+        numeric_id: entry.numeric_id,
+        base_item_id: entry.base_item_id,
+        max_stack: entry.max_stack,
+        display_name: entry.display_name.clone(),
+    })
+    entry
+}
+
+/// Registers a custom mod block into `mchyper-blood`'s live block registry table.
+pub fn ModApiHost.register_block(
+    mut api: ModApiHost,
+    raw_id: str,
+    display_name: str,
+    hardness: f32,
+) -> ModRegisteredBlock {
+    let (ns, path) = split_namespace_id(raw_id)
+    let full_id = "${ns}:${path}"
+    if api.blocks_by_id.get_view(full_id) is .Some(ex) {
+        return ModRegisteredBlock {
+            id: ex.id.clone(),
+            mod_id: ex.mod_id.clone(),
+            block_state_id: ex.block_state_id,
+            hardness: ex.hardness,
+            display_name: ex.display_name.clone(),
+        }
+    }
+    let st_id: u16 = api.next_custom_block_state
+    api.next_custom_block_state += 1u16
+    let dname: str = if display_name.is_empty() { full_id.clone() } else { display_name.clone() }
+    let entry = ModRegisteredBlock {
+        id: full_id.clone(),
+        mod_id: ns,
+        block_state_id: st_id,
+        hardness: if hardness < 0.0f32 { 1.5f32 } else { hardness },
+        display_name: dname,
+    }
+    api.block_order.push(full_id.clone())
+    api.blocks_by_id.insert(full_id, ModRegisteredBlock {
+        id: entry.id.clone(),
+        mod_id: entry.mod_id.clone(),
+        block_state_id: entry.block_state_id,
+        hardness: entry.hardness,
+        display_name: entry.display_name.clone(),
+    })
+    entry
+}
+
+/// Registers a custom mod slash-command literal into `mchyper-blood`'s command dispatcher & Brigadier tree.
+pub fn ModApiHost.register_command(mut api: ModApiHost, spec: ModRegisteredCommand) -> ModRegisteredCommand {
+    let trimmed = spec.literal.trim()
+    let lit: str = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if !api.commands_by_literal.contains(lit) {
+        api.command_order.push(lit.clone())
+    }
+    let mod_id: str = if spec.mod_id.is_empty() { "mod" } else { spec.mod_id.clone() }
+    let entry = ModRegisteredCommand {
+        literal: lit.clone(),
+        mod_id: mod_id.clone(),
+        description: spec.description.clone(),
+        static_reply: spec.static_reply.clone(),
+        has_vm_callback: spec.has_vm_callback,
+        calls: 0u64,
+    }
+    api.commands_by_literal.insert(lit, ModRegisteredCommand {
+        literal: entry.literal.clone(),
+        mod_id: entry.mod_id.clone(),
+        description: entry.description.clone(),
+        static_reply: entry.static_reply.clone(),
+        has_vm_callback: entry.has_vm_callback,
+        calls: 0u64,
+    })
+    entry
+}
+
+pub fn ModApiHost.lookup_item(api: ModApiHost, raw_id: str) -> Option<ModRegisteredItem> {
+    if api.items_by_id.get_view(raw_id) is .Some(it) {
+        return .Some(ModRegisteredItem {
+            id: it.id.clone(),
+            mod_id: it.mod_id.clone(),
+            numeric_id: it.numeric_id,
+            base_item_id: it.base_item_id,
+            max_stack: it.max_stack,
+            display_name: it.display_name.clone(),
+        })
+    }
+    for key in api.item_order.view_of() {
+        let (_, path) = split_namespace_id(key)
+        if path == raw_id {
+            if api.items_by_id.get_view(key) is .Some(it) {
+                return .Some(ModRegisteredItem {
+                    id: it.id.clone(),
+                    mod_id: it.mod_id.clone(),
+                    numeric_id: it.numeric_id,
+                    base_item_id: it.base_item_id,
+                    max_stack: it.max_stack,
+                    display_name: it.display_name.clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn ModApiHost.lookup_block(api: ModApiHost, raw_id: str) -> Option<ModRegisteredBlock> {
+    if api.blocks_by_id.get_view(raw_id) is .Some(bk) {
+        return .Some(ModRegisteredBlock {
+            id: bk.id.clone(),
+            mod_id: bk.mod_id.clone(),
+            block_state_id: bk.block_state_id,
+            hardness: bk.hardness,
+            display_name: bk.display_name.clone(),
+        })
+    }
+    .None
+}
+
+pub fn ModApiHost.has_command(api: ModApiHost, literal: str) -> bool {
+    api.commands_by_literal.contains(literal)
+}
+
+pub fn ModApiHost.collect_commands(api: ModApiHost) -> Vec<ModRegisteredCommand> {
+    let out: Vec<ModRegisteredCommand> = Vec.with_capacity(api.command_order.len())
+    for lit in api.command_order.view_of() {
+        if api.commands_by_literal.get_view(lit) is .Some(c) {
+            out.push(ModRegisteredCommand {
+                literal: c.literal.clone(),
+                mod_id: c.mod_id.clone(),
+                description: c.description.clone(),
+                static_reply: c.static_reply.clone(),
+                has_vm_callback: c.has_vm_callback,
+                calls: c.calls,
+            })
+        }
+    }
+    out
+}
+
+pub fn ModApiHost.format_api_summary(api: ModApiHost) -> str {
+    let mod_ids = std.text.join(api.mod_order, ",")
+    let item_ids = std.text.join(api.item_order, ",")
+    let block_ids = std.text.join(api.block_order, ",")
+    let cmd_ids = std.text.join(api.command_order, ",")
+    let ph = lifecycle_phase_name(api.phase)
+    "ModAPI [phase=${ph} shims=${api.shims_installed} config_dir=${api.config_dir} mods=${api.mod_order.len()}(${mod_ids}) entrypoints=${api.entrypoints_succeeded}/${api.entrypoints_invoked} items=${api.item_order.len()}(${item_ids}) blocks=${api.block_order.len()}(${block_ids}) cmds=${api.command_order.len()}(${cmd_ids}) lifecycle=(starting=${api.starting_events_fired},started=${api.started_events_fired},stopping=${api.stopping_events_fired},stopped=${api.stopped_events_fired}) ticks=(start=${api.start_server_tick_fired},end=${api.end_server_tick_fired},world_start=${api.start_world_tick_fired},world_end=${api.end_world_tick_fired}) cmd_reg=${api.command_reg_events_fired}]"
+}
+
+// ── Pure-Blood JVM ClassFile Builder for Fabric / NeoForge / MC API Shims ───
+
+priv struct JvmClassBuilder {
+    priv this_name: str
+    priv super_name: str
+    priv access_flags: u16
+    priv interface_names: Vec<str>
+    priv cp: Vec<jvm.CpEntry>
+    priv fields: Vec<jvm.FieldInfo>
+    priv methods: Vec<jvm.MethodInfo>
+}
+
+priv fn JvmClassBuilder.new(this_name: str, super_name: str, access_flags: u16) -> JvmClassBuilder {
+    let cp: Vec<jvm.CpEntry> = [jvm.CpEntry.Empty]
+    JvmClassBuilder {
+        this_name: this_name.clone(),
+        super_name: super_name.clone(),
+        access_flags,
+        interface_names: [],
+        cp: move cp,
+        fields: [],
+        methods: [],
+    }
+}
+
+priv fn JvmClassBuilder.add_utf8(mut b: JvmClassBuilder, text: str) -> u16 {
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.Utf8 { text: text.clone() })
+    idx
+}
+
+priv fn JvmClassBuilder.add_class(mut b: JvmClassBuilder, name: str) -> u16 {
+    let ni = b.add_utf8(name)
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.Class { name_index: ni })
+    idx
+}
+
+priv fn JvmClassBuilder.add_string(mut b: JvmClassBuilder, text: str) -> u16 {
+    let ui = b.add_utf8(text)
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.StringRef { string_index: ui })
+    idx
+}
+
+priv fn JvmClassBuilder.add_nat(mut b: JvmClassBuilder, name: str, desc: str) -> u16 {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.NameAndType { name_index: ni, descriptor_index: di })
+    idx
+}
+
+priv fn JvmClassBuilder.add_fieldref(mut b: JvmClassBuilder, owner: str, name: str, desc: str) -> u16 {
+    let ci = b.add_class(owner)
+    let nti = b.add_nat(name, desc)
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.Fieldref { class_index: ci, name_and_type_index: nti })
+    idx
+}
+
+priv fn JvmClassBuilder.add_methodref(mut b: JvmClassBuilder, owner: str, name: str, desc: str) -> u16 {
+    let ci = b.add_class(owner)
+    let nti = b.add_nat(name, desc)
+    let idx = b.cp.len().to_u16()
+    b.cp.push(jvm.CpEntry.Methodref { class_index: ci, name_and_type_index: nti })
+    idx
+}
+
+priv fn JvmClassBuilder.add_field(mut b: JvmClassBuilder, flags: u16, name: str, desc: str) {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    b.fields.push(jvm.FieldInfo {
+        access_flags: flags,
+        name_index: ni,
+        descriptor_index: di,
+        name: name.clone(),
+        descriptor: desc.clone(),
+        constant_value_index: .None,
+        signature: "",
+        annotations: [],
+    })
+}
+
+priv fn JvmClassBuilder.add_method(
+    mut b: JvmClassBuilder,
+    flags: u16,
+    name: str,
+    desc: str,
+    max_stack: u16,
+    max_locals: u16,
+    move bytecode: Vec<u8>,
+) {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    b.methods.push(jvm.MethodInfo {
+        access_flags: flags,
+        name_index: ni,
+        descriptor_index: di,
+        name: name.clone(),
+        descriptor: desc.clone(),
+        code: .Some(jvm.CodeAttr {
+            max_stack,
+            max_locals,
+            bytecode: move bytecode,
+            exception_table: [],
+            nested_attr_count: 0u16,
+        }),
+        signature: "",
+        exceptions: [],
+        annotations: [],
+    })
+}
+
+priv fn JvmClassBuilder.build(mut b: JvmClassBuilder) -> jvm.ClassFile {
+    let this_idx = b.add_class(b.this_name.clone())
+    let super_idx = if b.super_name.is_empty() { 0u16 } else { b.add_class(b.super_name.clone()) }
+    let ifaces: Vec<u16> = Vec.with_capacity(b.interface_names.len())
+    for iname in b.interface_names.view_of() {
+        ifaces.push(b.add_class(iname.clone()))
+    }
+    let cp = std.mem.replace(mut b.cp, [])
+    let this_name = std.mem.replace(mut b.this_name, "")
+    let super_name = std.mem.replace(mut b.super_name, "")
+    let interface_names = std.mem.replace(mut b.interface_names, [])
+    let fields = std.mem.replace(mut b.fields, [])
+    let methods = std.mem.replace(mut b.methods, [])
+    jvm.ClassFile {
+        minor_version: 0u16,
+        major_version: 61u16,
+        cp: move cp,
+        access_flags: b.access_flags,
+        this_class: this_idx,
+        super_class: super_idx,
+        this_name: move this_name,
+        super_name: move super_name,
+        interfaces: move ifaces,
+        interface_names: move interface_names,
+        fields: move fields,
+        methods: move methods,
+        source_file: "ModApiShim.java",
+        signature: "",
+        bootstrap_methods: [],
+        annotations: [],
+        inner_class_count: 0u16,
+    }
+}
+
+priv fn emit_u16_op(mut bc: Vec<u8>, op: u8, idx: u16) {
+    bc.push(op)
+    bc.push(((idx >> 8u16) & 0xffu16).to_u8())
+    bc.push((idx & 0xffu16).to_u8())
+}
+
+priv fn emit_i16_op(mut bc: Vec<u8>, op: u8, off: i16) {
+    let u: u16 = off.to_u16()
+    bc.push(op)
+    bc.push(((u >> 8u16) & 0xffu16).to_u8())
+    bc.push((u & 0xffu16).to_u8())
+}
+
+// JVM opcode constants used in generated shim bytecode
+priv const OP_ICONST_0: u8 = 0x03u8
+priv const OP_ICONST_1: u8 = 0x04u8
+priv const OP_LDC_W: u8 = 0x13u8
+priv const OP_ALOAD_0: u8 = 0x2au8
+priv const OP_ALOAD_1: u8 = 0x2bu8
+priv const OP_ALOAD_2: u8 = 0x2cu8
+priv const OP_ASTORE_3: u8 = 0x4eu8
+priv const OP_ALOAD_3: u8 = 0x2du8
+priv const OP_POP: u8 = 0x57u8
+priv const OP_DUP: u8 = 0x59u8
+priv const OP_IRETURN: u8 = 0xacu8
+priv const OP_ARETURN: u8 = 0xb0u8
+priv const OP_RETURN: u8 = 0xb1u8
+priv const OP_GETSTATIC: u8 = 0xb2u8
+priv const OP_GETFIELD: u8 = 0xb4u8
+priv const OP_PUTFIELD: u8 = 0xb5u8
+priv const OP_INVOKEVIRTUAL: u8 = 0xb6u8
+priv const OP_INVOKESPECIAL: u8 = 0xb7u8
+priv const OP_INVOKESTATIC: u8 = 0xb8u8
+priv const OP_NEW: u8 = 0xbbu8
+priv const OP_IFNULL: u8 = 0xc6u8
+
+priv fn build_getter_ref_code(fieldref: u16) -> Vec<u8> {
+    let bc: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut bc, OP_GETFIELD, fieldref)
+    bc.push(OP_ARETURN)
+    bc
+}
+
+priv fn build_getter_int_code(fieldref: u16) -> Vec<u8> {
+    let bc: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut bc, OP_GETFIELD, fieldref)
+    bc.push(OP_IRETURN)
+    bc
+}
+
+priv fn build_static_getter_ref_code(fieldref: u16) -> Vec<u8> {
+    let bc: Vec<u8> = []
+    emit_u16_op(mut bc, OP_GETSTATIC, fieldref)
+    bc.push(OP_ARETURN)
+    bc
+}
+
+priv fn build_marker_interface(name: str) -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(name, "java/lang/Object", jvm.ACC_PUBLIC | jvm.ACC_INTERFACE | jvm.ACC_ABSTRACT)
+    b.build()
+}
+
+// ── Individual Fabric / NeoForge / Minecraft API Shim Classes ───────────────
+
+priv fn build_path_shim_class() -> jvm.ClassFile {
+    let cls = "java/nio/file/Path"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "raw", "Ljava/lang/String;")
+    let f_raw = b.add_fieldref(cls, "raw", "Ljava/lang/String;")
+    let c_path = b.add_class(cls)
+    let m_obj_init = b.add_methodref("java/lang/Object", "<init>", "()V")
+    let c_sb = b.add_class("java/lang/StringBuilder")
+    let m_sb_init = b.add_methodref("java/lang/StringBuilder", "<init>", "()V")
+    let m_sb_app = b.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    let m_sb_str = b.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    let s_slash = b.add_string("/")
+
+    // <init>(String)
+    let c_init: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_init, OP_INVOKESPECIAL, m_obj_init)
+    c_init.push(OP_ALOAD_0)
+    c_init.push(OP_ALOAD_1)
+    emit_u16_op(mut c_init, OP_PUTFIELD, f_raw)
+    c_init.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", 4u16, 2u16, move c_init)
+
+    // toString() -> raw
+    b.add_method(jvm.ACC_PUBLIC, "toString", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_raw))
+
+    // resolve(String child) -> new Path(this.raw + "/" + child)
+    let m_path_init = b.add_methodref(cls, "<init>", "(Ljava/lang/String;)V")
+    let c_res: Vec<u8> = []
+    emit_u16_op(mut c_res, OP_NEW, c_path)
+    c_res.push(OP_DUP)
+    emit_u16_op(mut c_res, OP_NEW, c_sb)
+    c_res.push(OP_DUP)
+    emit_u16_op(mut c_res, OP_INVOKESPECIAL, m_sb_init)
+    c_res.push(OP_ALOAD_0)
+    emit_u16_op(mut c_res, OP_GETFIELD, f_raw)
+    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_res, OP_LDC_W, s_slash)
+    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
+    c_res.push(OP_ALOAD_1)
+    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c_res, OP_INVOKESPECIAL, m_path_init)
+    c_res.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC, "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", 6u16, 2u16, move c_res)
+
+    b.build()
+}
+
+priv fn build_version_shim_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/loader/api/Version"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "friendly", "Ljava/lang/String;")
+    let f_fr = b.add_fieldref(cls, "friendly", "Ljava/lang/String;")
+    b.add_method(jvm.ACC_PUBLIC, "getFriendlyString", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_fr))
+    b.add_method(jvm.ACC_PUBLIC, "toString", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_fr))
+    b.build()
+}
+
+priv fn build_mod_metadata_shim_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/loader/api/metadata/ModMetadata"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "id", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "name", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "version", "Lnet/fabricmc/loader/api/Version;")
+    let f_id = b.add_fieldref(cls, "id", "Ljava/lang/String;")
+    let f_name = b.add_fieldref(cls, "name", "Ljava/lang/String;")
+    let f_ver = b.add_fieldref(cls, "version", "Lnet/fabricmc/loader/api/Version;")
+    b.add_method(jvm.ACC_PUBLIC, "getId", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_id))
+    b.add_method(jvm.ACC_PUBLIC, "getName", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_name))
+    b.add_method(jvm.ACC_PUBLIC, "getVersion", "()Lnet/fabricmc/loader/api/Version;", 2u16, 1u16, build_getter_ref_code(f_ver))
+    b.build()
+}
+
+priv fn build_mod_container_shim_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/loader/api/ModContainer"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "metadata", "Lnet/fabricmc/loader/api/metadata/ModMetadata;")
+    b.add_field(jvm.ACC_PUBLIC, "rootPath", "Ljava/nio/file/Path;")
+    let f_meta = b.add_fieldref(cls, "metadata", "Lnet/fabricmc/loader/api/metadata/ModMetadata;")
+    let f_root = b.add_fieldref(cls, "rootPath", "Ljava/nio/file/Path;")
+    b.add_method(jvm.ACC_PUBLIC, "getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;", 2u16, 1u16, build_getter_ref_code(f_meta))
+    b.add_method(jvm.ACC_PUBLIC, "getRootPath", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_root))
+    b.build()
+}
+
+priv fn build_fabric_loader_shim_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/loader/api/FabricLoader"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "INSTANCE", "Lnet/fabricmc/loader/api/FabricLoader;")
+    b.add_field(jvm.ACC_PUBLIC, "modMap", "Ljava/util/HashMap;")
+    b.add_field(jvm.ACC_PUBLIC, "allMods", "Ljava/util/ArrayList;")
+    b.add_field(jvm.ACC_PUBLIC, "configDir", "Ljava/nio/file/Path;")
+
+    let f_inst = b.add_fieldref(cls, "INSTANCE", "Lnet/fabricmc/loader/api/FabricLoader;")
+    let f_map = b.add_fieldref(cls, "modMap", "Ljava/util/HashMap;")
+    let f_all = b.add_fieldref(cls, "allMods", "Ljava/util/ArrayList;")
+    let f_cfg = b.add_fieldref(cls, "configDir", "Ljava/nio/file/Path;")
+    let m_contains = b.add_methodref("java/util/HashMap", "containsKey", "(Ljava/lang/Object;)Z")
+    let m_get = b.add_methodref("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    let m_opt_nullable = b.add_methodref("java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;")
+
+    // getInstance() -> INSTANCE
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;", 2u16, 0u16, build_static_getter_ref_code(f_inst))
+
+    // isModLoaded(String id) -> this.modMap.containsKey(id)
+    let c_loaded: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_loaded, OP_GETFIELD, f_map)
+    c_loaded.push(OP_ALOAD_1)
+    emit_u16_op(mut c_loaded, OP_INVOKEVIRTUAL, m_contains)
+    c_loaded.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "isModLoaded", "(Ljava/lang/String;)Z", 4u16, 2u16, move c_loaded)
+
+    // getModContainer(String id) -> Optional.ofNullable(this.modMap.get(id))
+    let c_cont: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_cont, OP_GETFIELD, f_map)
+    c_cont.push(OP_ALOAD_1)
+    emit_u16_op(mut c_cont, OP_INVOKEVIRTUAL, m_get)
+    emit_u16_op(mut c_cont, OP_INVOKESTATIC, m_opt_nullable)
+    c_cont.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC, "getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;", 4u16, 2u16, move c_cont)
+
+    // getConfigDir() -> this.configDir
+    b.add_method(jvm.ACC_PUBLIC, "getConfigDir", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_cfg))
+
+    // getAllMods() -> this.allMods
+    b.add_method(jvm.ACC_PUBLIC, "getAllMods", "()Ljava/util/Collection;", 2u16, 1u16, build_getter_ref_code(f_all))
+
+    // isDevelopmentEnvironment() -> false
+    let c_dev: Vec<u8> = [OP_ICONST_0, OP_IRETURN]
+    b.add_method(jvm.ACC_PUBLIC, "isDevelopmentEnvironment", "()Z", 1u16, 1u16, move c_dev)
+
+    b.build()
+}
+
+priv fn build_neoforge_modlist_shim_class() -> jvm.ClassFile {
+    let cls = "net/neoforged/fml/ModList"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "INSTANCE", "Lnet/neoforged/fml/ModList;")
+    b.add_field(jvm.ACC_PUBLIC, "modMap", "Ljava/util/HashMap;")
+    let f_inst = b.add_fieldref(cls, "INSTANCE", "Lnet/neoforged/fml/ModList;")
+    let f_map = b.add_fieldref(cls, "modMap", "Ljava/util/HashMap;")
+    let m_contains = b.add_methodref("java/util/HashMap", "containsKey", "(Ljava/lang/Object;)Z")
+    let m_get = b.add_methodref("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    let m_size = b.add_methodref("java/util/HashMap", "size", "()I")
+    let m_opt_nullable = b.add_methodref("java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;")
+
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "get", "()Lnet/neoforged/fml/ModList;", 2u16, 0u16, build_static_getter_ref_code(f_inst))
+
+    let c_loaded: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_loaded, OP_GETFIELD, f_map)
+    c_loaded.push(OP_ALOAD_1)
+    emit_u16_op(mut c_loaded, OP_INVOKEVIRTUAL, m_contains)
+    c_loaded.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "isLoaded", "(Ljava/lang/String;)Z", 4u16, 2u16, move c_loaded)
+
+    let c_cont: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_cont, OP_GETFIELD, f_map)
+    c_cont.push(OP_ALOAD_1)
+    emit_u16_op(mut c_cont, OP_INVOKEVIRTUAL, m_get)
+    emit_u16_op(mut c_cont, OP_INVOKESTATIC, m_opt_nullable)
+    c_cont.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC, "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", 4u16, 2u16, move c_cont)
+
+    let c_sz: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_sz, OP_GETFIELD, f_map)
+    emit_u16_op(mut c_sz, OP_INVOKEVIRTUAL, m_size)
+    c_sz.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "size", "()I", 2u16, 1u16, move c_sz)
+
+    b.build()
+}
+
+priv fn build_fml_paths_shim_class() -> jvm.ClassFile {
+    let cls = "net/neoforged/fml/loading/FMLPaths"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "CONFIGDIR", "Lnet/neoforged/fml/loading/FMLPaths;")
+    b.add_field(jvm.ACC_PUBLIC, "path", "Ljava/nio/file/Path;")
+    let f_p = b.add_fieldref(cls, "path", "Ljava/nio/file/Path;")
+    b.add_method(jvm.ACC_PUBLIC, "get", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_p))
+    b.build()
+}
+
+priv fn build_fabric_event_shim_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/fabric/api/event/Event"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "eventName", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "listeners", "Ljava/util/ArrayList;")
+
+    let f_name = b.add_fieldref(cls, "eventName", "Ljava/lang/String;")
+    let f_list = b.add_fieldref(cls, "listeners", "Ljava/util/ArrayList;")
+    let m_add = b.add_methodref("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z")
+    let m_size = b.add_methodref("java/util/ArrayList", "size", "()I")
+    let m_reg_hook = b.add_methodref("mc/World", "registerHook", "(Ljava/lang/String;Ljava/lang/Object;)V")
+
+    // register(Object listener) -> this.listeners.add(listener); mc/World.registerHook(this.eventName, listener);
+    let c_reg: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_reg, OP_GETFIELD, f_list)
+    c_reg.push(OP_ALOAD_1)
+    emit_u16_op(mut c_reg, OP_INVOKEVIRTUAL, m_add)
+    c_reg.push(OP_POP)
+    c_reg.push(OP_ALOAD_0)
+    emit_u16_op(mut c_reg, OP_GETFIELD, f_name)
+    c_reg.push(OP_ALOAD_1)
+    emit_u16_op(mut c_reg, OP_INVOKESTATIC, m_reg_hook)
+    c_reg.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "register", "(Ljava/lang/Object;)V", 4u16, 2u16, move c_reg)
+
+    let c_cnt: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_cnt, OP_GETFIELD, f_list)
+    emit_u16_op(mut c_cnt, OP_INVOKEVIRTUAL, m_size)
+    c_cnt.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "getListenerCount", "()I", 2u16, 1u16, move c_cnt)
+
+    b.build()
+}
+
+priv fn build_server_lifecycle_events_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    let ev_desc = "Lnet/fabricmc/fabric/api/event/Event;"
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "SERVER_STARTING", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "SERVER_STARTED", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "SERVER_STOPPING", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "SERVER_STOPPED", ev_desc)
+    b.build()
+}
+
+priv fn build_server_tick_events_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    let ev_desc = "Lnet/fabricmc/fabric/api/event/Event;"
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "START_SERVER_TICK", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "END_SERVER_TICK", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "START_WORLD_TICK", ev_desc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "END_WORLD_TICK", ev_desc)
+    b.build()
+}
+
+priv fn build_command_registration_callback_class() -> jvm.ClassFile {
+    let cls = "net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "EVENT", "Lnet/fabricmc/fabric/api/event/Event;")
+    b.build()
+}
+
+priv fn build_identifier_shim_class(cls: str) -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "namespace", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "path", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "full", "Ljava/lang/String;")
+
+    let f_ns = b.add_fieldref(cls, "namespace", "Ljava/lang/String;")
+    let f_path = b.add_fieldref(cls, "path", "Ljava/lang/String;")
+    let f_full = b.add_fieldref(cls, "full", "Ljava/lang/String;")
+    let c_self = b.add_class(cls)
+    let m_obj_init = b.add_methodref("java/lang/Object", "<init>", "()V")
+    let c_sb = b.add_class("java/lang/StringBuilder")
+    let m_sb_init = b.add_methodref("java/lang/StringBuilder", "<init>", "()V")
+    let m_sb_app = b.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    let m_sb_str = b.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    let s_colon = b.add_string(":")
+    let s_mc = b.add_string("minecraft")
+    let m_init2 = b.add_methodref(cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")
+    let m_init1 = b.add_methodref(cls, "<init>", "(Ljava/lang/String;)V")
+
+    // <init>(String ns, String path)
+    let c2: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c2, OP_INVOKESPECIAL, m_obj_init)
+    c2.push(OP_ALOAD_0)
+    c2.push(OP_ALOAD_1)
+    emit_u16_op(mut c2, OP_PUTFIELD, f_ns)
+    c2.push(OP_ALOAD_0)
+    c2.push(OP_ALOAD_2)
+    emit_u16_op(mut c2, OP_PUTFIELD, f_path)
+    c2.push(OP_ALOAD_0)
+    emit_u16_op(mut c2, OP_NEW, c_sb)
+    c2.push(OP_DUP)
+    emit_u16_op(mut c2, OP_INVOKESPECIAL, m_sb_init)
+    c2.push(OP_ALOAD_1)
+    emit_u16_op(mut c2, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c2, OP_LDC_W, s_colon)
+    emit_u16_op(mut c2, OP_INVOKEVIRTUAL, m_sb_app)
+    c2.push(OP_ALOAD_2)
+    emit_u16_op(mut c2, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c2, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c2, OP_PUTFIELD, f_full)
+    c2.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V", 6u16, 3u16, move c2)
+
+    // <init>(String full) -> namespace="minecraft", path=full, full=full
+    let c1: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c1, OP_INVOKESPECIAL, m_obj_init)
+    c1.push(OP_ALOAD_0)
+    emit_u16_op(mut c1, OP_LDC_W, s_mc)
+    emit_u16_op(mut c1, OP_PUTFIELD, f_ns)
+    c1.push(OP_ALOAD_0)
+    c1.push(OP_ALOAD_1)
+    emit_u16_op(mut c1, OP_PUTFIELD, f_path)
+    c1.push(OP_ALOAD_0)
+    c1.push(OP_ALOAD_1)
+    emit_u16_op(mut c1, OP_PUTFIELD, f_full)
+    c1.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", 4u16, 2u16, move c1)
+
+    let factory_desc2 = "(Ljava/lang/String;Ljava/lang/String;)L${cls};"
+    let factory_desc1 = "(Ljava/lang/String;)L${cls};"
+
+    // Static factories: of(ns, path) & fromNamespaceAndPath(ns, path)
+    let f2: Vec<u8> = []
+    emit_u16_op(mut f2, OP_NEW, c_self)
+    f2.push(OP_DUP)
+    f2.push(OP_ALOAD_0)
+    f2.push(OP_ALOAD_1)
+    emit_u16_op(mut f2, OP_INVOKESPECIAL, m_init2)
+    f2.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "of", factory_desc2, 4u16, 2u16, f2.clone())
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "fromNamespaceAndPath", factory_desc2, 4u16, 2u16, move f2)
+
+    // Static factories: of(full), tryParse(full), parse(full)
+    let f1: Vec<u8> = []
+    emit_u16_op(mut f1, OP_NEW, c_self)
+    f1.push(OP_DUP)
+    f1.push(OP_ALOAD_0)
+    emit_u16_op(mut f1, OP_INVOKESPECIAL, m_init1)
+    f1.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "of", factory_desc1, 4u16, 1u16, f1.clone())
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "tryParse", factory_desc1, 4u16, 1u16, f1.clone())
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "parse", factory_desc1, 4u16, 1u16, move f1)
+
+    b.add_method(jvm.ACC_PUBLIC, "getNamespace", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_ns))
+    b.add_method(jvm.ACC_PUBLIC, "getPath", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_path))
+    b.add_method(jvm.ACC_PUBLIC, "toString", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_full))
+
+    b.build()
+}
+
+priv fn build_registry_shim_class(cls: str, id_cls: str) -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "registryName", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "entries", "Ljava/util/HashMap;")
+
+    let f_rname = b.add_fieldref(cls, "registryName", "Ljava/lang/String;")
+    let f_entries = b.add_fieldref(cls, "entries", "Ljava/util/HashMap;")
+    let m_id_str = b.add_methodref(id_cls, "toString", "()Ljava/lang/String;")
+    let m_put = b.add_methodref("java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+    let m_get = b.add_methodref("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    let m_has = b.add_methodref("java/util/HashMap", "containsKey", "(Ljava/lang/Object;)Z")
+    let m_size = b.add_methodref("java/util/HashMap", "size", "()I")
+    let m_valof = b.add_methodref("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;")
+    let c_sb = b.add_class("java/lang/StringBuilder")
+    let m_sb_init = b.add_methodref("java/lang/StringBuilder", "<init>", "()V")
+    let m_sb_app = b.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    let m_sb_str = b.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    let m_wlog = b.add_methodref("mc/World", "log", "(Ljava/lang/String;)V")
+    let s_prefix = b.add_string("MC_REG:")
+    let s_bar = b.add_string("|")
+
+    // static Object register(Registry reg, Identifier/ResourceLocation id, Object entry)
+    //   String key = id.toString();
+    //   reg.entries.put(key, entry);
+    //   mc/World.log("MC_REG:" + reg.registryName + "|" + key + "|" + String.valueOf(entry));
+    //   return entry;
+    let c_reg_id: Vec<u8> = [OP_ALOAD_1]
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_id_str)
+    c_reg_id.push(OP_ASTORE_3)
+    c_reg_id.push(OP_ALOAD_0)
+    emit_u16_op(mut c_reg_id, OP_GETFIELD, f_entries)
+    c_reg_id.push(OP_ALOAD_3)
+    c_reg_id.push(OP_ALOAD_2)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_put)
+    c_reg_id.push(OP_POP)
+    emit_u16_op(mut c_reg_id, OP_NEW, c_sb)
+    c_reg_id.push(OP_DUP)
+    emit_u16_op(mut c_reg_id, OP_INVOKESPECIAL, m_sb_init)
+    emit_u16_op(mut c_reg_id, OP_LDC_W, s_prefix)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_id.push(OP_ALOAD_0)
+    emit_u16_op(mut c_reg_id, OP_GETFIELD, f_rname)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_id, OP_LDC_W, s_bar)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_id.push(OP_ALOAD_3)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_id, OP_LDC_W, s_bar)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_id.push(OP_ALOAD_2)
+    emit_u16_op(mut c_reg_id, OP_INVOKESTATIC, m_valof)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_id, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c_reg_id, OP_INVOKESTATIC, m_wlog)
+    c_reg_id.push(OP_ALOAD_2)
+    c_reg_id.push(OP_ARETURN)
+    let reg_id_desc = "(L${cls};L${id_cls};Ljava/lang/Object;)Ljava/lang/Object;"
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "register", reg_id_desc, 6u16, 4u16, move c_reg_id)
+
+    // static Object register(Registry reg, String id, Object entry)
+    let c_reg_str: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_reg_str, OP_GETFIELD, f_entries)
+    c_reg_str.push(OP_ALOAD_1)
+    c_reg_str.push(OP_ALOAD_2)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_put)
+    c_reg_str.push(OP_POP)
+    emit_u16_op(mut c_reg_str, OP_NEW, c_sb)
+    c_reg_str.push(OP_DUP)
+    emit_u16_op(mut c_reg_str, OP_INVOKESPECIAL, m_sb_init)
+    emit_u16_op(mut c_reg_str, OP_LDC_W, s_prefix)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_str.push(OP_ALOAD_0)
+    emit_u16_op(mut c_reg_str, OP_GETFIELD, f_rname)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_str, OP_LDC_W, s_bar)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_str.push(OP_ALOAD_1)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_str, OP_LDC_W, s_bar)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    c_reg_str.push(OP_ALOAD_2)
+    emit_u16_op(mut c_reg_str, OP_INVOKESTATIC, m_valof)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_reg_str, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c_reg_str, OP_INVOKESTATIC, m_wlog)
+    c_reg_str.push(OP_ALOAD_2)
+    c_reg_str.push(OP_ARETURN)
+    let reg_str_desc = "(L${cls};Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;"
+    b.add_method(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "register", reg_str_desc, 6u16, 3u16, move c_reg_str)
+
+    // Object get(Identifier id) -> this.entries.get(id.toString())
+    let c_get: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_get, OP_GETFIELD, f_entries)
+    c_get.push(OP_ALOAD_1)
+    emit_u16_op(mut c_get, OP_INVOKEVIRTUAL, m_id_str)
+    emit_u16_op(mut c_get, OP_INVOKEVIRTUAL, m_get)
+    c_get.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC, "get", "(L${id_cls};)Ljava/lang/Object;", 4u16, 2u16, move c_get)
+
+    // boolean containsId(Identifier id) -> this.entries.containsKey(id.toString())
+    let c_has: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_has, OP_GETFIELD, f_entries)
+    c_has.push(OP_ALOAD_1)
+    emit_u16_op(mut c_has, OP_INVOKEVIRTUAL, m_id_str)
+    emit_u16_op(mut c_has, OP_INVOKEVIRTUAL, m_has)
+    c_has.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "containsId", "(L${id_cls};)Z", 4u16, 2u16, c_has.clone())
+    b.add_method(jvm.ACC_PUBLIC, "containsKey", "(L${id_cls};)Z", 4u16, 2u16, move c_has)
+
+    // int size()
+    let c_sz: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_sz, OP_GETFIELD, f_entries)
+    emit_u16_op(mut c_sz, OP_INVOKEVIRTUAL, m_size)
+    c_sz.push(OP_IRETURN)
+    b.add_method(jvm.ACC_PUBLIC, "size", "()I", 2u16, 1u16, move c_sz)
+
+    b.build()
+}
+
+priv fn build_registries_holder_class(cls: str, reg_cls: str) -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    let rdesc = "L${reg_cls};"
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "ITEM", rdesc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "BLOCK", rdesc)
+    b.add_field(jvm.ACC_PUBLIC | jvm.ACC_STATIC, "ENTITY_TYPE", rdesc)
+    b.build()
+}
+
+priv fn build_command_dispatcher_shim_class() -> jvm.ClassFile {
+    let cls = "com/mojang/brigadier/CommandDispatcher"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    let c_sb = b.add_class("java/lang/StringBuilder")
+    let m_sb_init = b.add_methodref("java/lang/StringBuilder", "<init>", "()V")
+    let m_sb_app = b.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+    let m_sb_str = b.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    let m_wlog = b.add_methodref("mc/World", "log", "(Ljava/lang/String;)V")
+    let m_reghook = b.add_methodref("mc/World", "registerHook", "(Ljava/lang/String;Ljava/lang/Object;)V")
+    let s_cmd = b.add_string("MC_REG_CMD:")
+    let s_cmd_cb = b.add_string("MC_REG_CMD_CB:")
+    let s_hk_pre = b.add_string("cmd:")
+    let s_bar = b.add_string("|")
+
+    // registerLiteral(String literal, String staticReply) -> mc/World.log("MC_REG_CMD:" + lit + "|" + reply)
+    let c_lit: Vec<u8> = []
+    emit_u16_op(mut c_lit, OP_NEW, c_sb)
+    c_lit.push(OP_DUP)
+    emit_u16_op(mut c_lit, OP_INVOKESPECIAL, m_sb_init)
+    emit_u16_op(mut c_lit, OP_LDC_W, s_cmd)
+    emit_u16_op(mut c_lit, OP_INVOKEVIRTUAL, m_sb_app)
+    c_lit.push(OP_ALOAD_1)
+    emit_u16_op(mut c_lit, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_lit, OP_LDC_W, s_bar)
+    emit_u16_op(mut c_lit, OP_INVOKEVIRTUAL, m_sb_app)
+    c_lit.push(OP_ALOAD_2)
+    emit_u16_op(mut c_lit, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_lit, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c_lit, OP_INVOKESTATIC, m_wlog)
+    c_lit.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "registerLiteral", "(Ljava/lang/String;Ljava/lang/String;)V", 6u16, 3u16, move c_lit)
+
+    // registerCallback(String literal, Object handler)
+    let c_cb: Vec<u8> = []
+    emit_u16_op(mut c_cb, OP_NEW, c_sb)
+    c_cb.push(OP_DUP)
+    emit_u16_op(mut c_cb, OP_INVOKESPECIAL, m_sb_init)
+    emit_u16_op(mut c_cb, OP_LDC_W, s_hk_pre)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_app)
+    c_cb.push(OP_ALOAD_1)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_str)
+    c_cb.push(OP_ALOAD_2)
+    emit_u16_op(mut c_cb, OP_INVOKESTATIC, m_reghook)
+    emit_u16_op(mut c_cb, OP_NEW, c_sb)
+    c_cb.push(OP_DUP)
+    emit_u16_op(mut c_cb, OP_INVOKESPECIAL, m_sb_init)
+    emit_u16_op(mut c_cb, OP_LDC_W, s_cmd_cb)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_app)
+    c_cb.push(OP_ALOAD_1)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_app)
+    emit_u16_op(mut c_cb, OP_INVOKEVIRTUAL, m_sb_str)
+    emit_u16_op(mut c_cb, OP_INVOKESTATIC, m_wlog)
+    c_cb.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "registerCallback", "(Ljava/lang/String;Ljava/lang/Object;)V", 6u16, 3u16, move c_cb)
+
+    b.build()
+}
+
+priv fn build_minecraft_server_shim_class() -> jvm.ClassFile {
+    let cls = "net/minecraft/server/MinecraftServer"
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "ticks", "I")
+    b.add_field(jvm.ACC_PUBLIC, "motd", "Ljava/lang/String;")
+    let f_ticks = b.add_fieldref(cls, "ticks", "I")
+    let f_motd = b.add_fieldref(cls, "motd", "Ljava/lang/String;")
+    b.add_method(jvm.ACC_PUBLIC, "getTicks", "()I", 2u16, 1u16, build_getter_int_code(f_ticks))
+    b.add_method(jvm.ACC_PUBLIC, "getServerMotd", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_motd))
+    b.build()
+}
+
+priv fn build_server_world_shim_class(cls: str) -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.add_field(jvm.ACC_PUBLIC, "dimension", "Ljava/lang/String;")
+    b.add_field(jvm.ACC_PUBLIC, "ticks", "I")
+    let f_dim = b.add_fieldref(cls, "dimension", "Ljava/lang/String;")
+    let f_ticks = b.add_fieldref(cls, "ticks", "I")
+    b.add_method(jvm.ACC_PUBLIC, "getDimensionName", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_dim))
+    b.add_method(jvm.ACC_PUBLIC, "getTicks", "()I", 2u16, 1u16, build_getter_int_code(f_ticks))
+    b.build()
+}
+
+// ── Live VM Shim Installation & Hydration ───────────────────────────────────
+
+priv fn set_static_field(mut vm: jvm.Vm, cls_name: str, field_name: str, val: jvm.JvmVal) {
+    let .Some(cid) = vm.class_map.lookup(cls_name) else { return }
+    let ci = cid.to_u64()
+    if ci >= vm.classes.len() || ci >= vm.state.statics.len() { return }
+    let .Some(slot) = vm.classes[ci].static_field_slots.lookup(field_name) else { return }
+    if slot < vm.state.statics[ci].len() {
+        vm.state.statics[ci][slot] = val
+    }
+    if ci < vm.state.class_init_state.len() {
+        vm.state.class_init_state[ci] = jvm.ClassInitState.Initialized
+    }
+}
+
+priv fn alloc_vm_event_obj(mut vm: jvm.Vm, event_cid: u32, ev_name: str) -> u32 {
+    let name_ref = vm.state.heap.alloc_string(ev_name.clone())
+    let list_ref = vm.state.heap.alloc_array_list()
+    let fields: Vec<jvm.JvmVal> = [
+        jvm.JvmVal.Ref { id: name_ref },
+        jvm.JvmVal.Ref { id: list_ref },
+    ]
+    vm.state.heap.alloc_instance(event_cid, move fields)
+}
+
+priv fn alloc_vm_registry_obj(mut vm: jvm.Vm, reg_cid: u32, reg_name: str) -> u32 {
+    let name_ref = vm.state.heap.alloc_string(reg_name.clone())
+    let map_ref = vm.state.heap.alloc_hash_map()
+    let fields: Vec<jvm.JvmVal> = [
+        jvm.JvmVal.Ref { id: name_ref },
+        jvm.JvmVal.Ref { id: map_ref },
+    ]
+    vm.state.heap.alloc_instance(reg_cid, move fields)
+}
+
+priv fn alloc_vm_path_obj(mut vm: jvm.Vm, path_cid: u32, raw_path: str) -> u32 {
+    let sref = vm.state.heap.alloc_string(raw_path.clone())
+    let fields: Vec<jvm.JvmVal> = [jvm.JvmVal.Ref { id: sref }]
+    vm.state.heap.alloc_instance(path_cid, move fields)
+}
+
+priv fn push_hashmap_entry(mut heap: jvm.JvmHeap, map_ref: u32, key_ref: u32, val: jvm.JvmVal) {
+    if map_ref == 0u32 { return }
+    if heap.kinds.view_of()[map_ref.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+        heap.hash_maps[midx.to_u64()].keys.push(jvm.JvmVal.Ref { id: key_ref })
+        heap.hash_maps[midx.to_u64()].vals.push(val)
+    }
+}
+
+priv fn push_arraylist_entry(mut heap: jvm.JvmHeap, list_ref: u32, val: jvm.JvmVal) {
+    if list_ref == 0u32 { return }
+    if heap.kinds.view_of()[list_ref.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
+        heap.array_lists[lidx.to_u64()].push(val)
+    }
+}
+
+/// Installs all Fabric/NeoForge/Minecraft lifecycle & registry shim classes into `vm`,
+/// populates `FabricLoader.INSTANCE` & `ModList.INSTANCE` with every real mod discovered
+/// in `--mods-dir`, wires `ServerLifecycleEvents`, `ServerTickEvents`,
+/// `CommandRegistrationCallback`, `Registries`, and `BuiltInRegistries`, and hydrates `api`.
+pub fn install_fabric_neoforge_shims(
+    mut vm: jvm.Vm,
+    mut api: ModApiHost,
+    mods: [LoadedModInfo],
+    config_dir: str,
+) {
+    if !config_dir.is_empty() {
+        api.config_dir = config_dir.clone()
+    }
+    for i in 0u64..mods.len() {
+        api.register_mod_container(mods[i])
+    }
+
+    // 1. Load all shim classes into `vm` (skips any already loaded).
+    let _c0 = try vm.load_class(build_path_shim_class())
+    let _c1 = try vm.load_class(build_marker_interface("net/fabricmc/api/ModInitializer"))
+    let _c2 = try vm.load_class(build_marker_interface("net/fabricmc/api/DedicatedServerModInitializer"))
+    let _c3 = try vm.load_class(build_version_shim_class())
+    let _c4 = try vm.load_class(build_mod_metadata_shim_class())
+    let _c5 = try vm.load_class(build_mod_container_shim_class())
+    let _c6 = try vm.load_class(build_fabric_loader_shim_class())
+    let _c7 = try vm.load_class(build_neoforge_modlist_shim_class())
+    let _c8 = try vm.load_class(build_fml_paths_shim_class())
+    let _c9 = try vm.load_class(build_fabric_event_shim_class())
+    let _c10 = try vm.load_class(build_server_lifecycle_events_class())
+    let _c11 = try vm.load_class(build_server_tick_events_class())
+    let _c12 = try vm.load_class(build_command_registration_callback_class())
+    let _c13 = try vm.load_class(build_identifier_shim_class("net/minecraft/util/Identifier"))
+    let _c14 = try vm.load_class(build_identifier_shim_class("net/minecraft/resources/ResourceLocation"))
+    let _c15 = try vm.load_class(build_registry_shim_class("net/minecraft/registry/Registry", "net/minecraft/util/Identifier"))
+    let _c16 = try vm.load_class(build_registry_shim_class("net/minecraft/core/Registry", "net/minecraft/resources/ResourceLocation"))
+    let _c17 = try vm.load_class(build_registries_holder_class("net/minecraft/registry/Registries", "net/minecraft/registry/Registry"))
+    let _c18 = try vm.load_class(build_registries_holder_class("net/minecraft/core/registries/BuiltInRegistries", "net/minecraft/core/Registry"))
+    let _c19 = try vm.load_class(build_command_dispatcher_shim_class())
+    let _c20 = try vm.load_class(build_minecraft_server_shim_class())
+    let _c21 = try vm.load_class(build_server_world_shim_class("net/minecraft/server/world/ServerWorld"))
+    let _c22 = try vm.load_class(build_server_world_shim_class("net/minecraft/server/level/ServerLevel"))
+
+    vm.link_classes()
+
+    // 2. Hydrate FabricLoader.INSTANCE, ModList.INSTANCE, and FMLPaths.CONFIGDIR with real mod containers
+    let path_cid = vm.class_map.lookup("java/nio/file/Path") ?? 0u32
+    let ver_cid = vm.class_map.lookup("net/fabricmc/loader/api/Version") ?? 0u32
+    let meta_cid = vm.class_map.lookup("net/fabricmc/loader/api/metadata/ModMetadata") ?? 0u32
+    let cont_cid = vm.class_map.lookup("net/fabricmc/loader/api/ModContainer") ?? 0u32
+    let fl_cid = vm.class_map.lookup("net/fabricmc/loader/api/FabricLoader") ?? 0u32
+    let ml_cid = vm.class_map.lookup("net/neoforged/fml/ModList") ?? 0u32
+    let fml_cid = vm.class_map.lookup("net/neoforged/fml/loading/FMLPaths") ?? 0u32
+
+    let mod_map_ref = vm.state.heap.alloc_hash_map()
+    let all_mods_ref = vm.state.heap.alloc_array_list()
+    let cfg_path_ref = alloc_vm_path_obj(mut vm, path_cid, api.config_dir)
+
+    // Always register built-in `minecraft` + `fabricloader` containers alongside all loaded mods
+    let builtin_ids: [str; 2] = ["minecraft", "fabricloader"]
+    let builtin_names: [str; 2] = ["Minecraft", "Fabric Loader (MC Hyper)"]
+    let builtin_vers: [str; 2] = ["1.21.1", "0.16.9"]
+    for bi in 0u64..2u64 {
+        let bid = builtin_ids[bi]
+        let v_sref = vm.state.heap.alloc_string(builtin_vers[bi].clone())
+        let v_obj = vm.state.heap.alloc_instance(ver_cid, [jvm.JvmVal.Ref { id: v_sref }])
+        let id_sref = vm.state.heap.alloc_string(bid.clone())
+        let nm_sref = vm.state.heap.alloc_string(builtin_names[bi].clone())
+        let meta_obj = vm.state.heap.alloc_instance(meta_cid, [
+            jvm.JvmVal.Ref { id: id_sref },
+            jvm.JvmVal.Ref { id: nm_sref },
+            jvm.JvmVal.Ref { id: v_obj },
+        ])
+        let root_p = alloc_vm_path_obj(mut vm, path_cid, api.config_dir)
+        let cont_obj = vm.state.heap.alloc_instance(cont_cid, [
+            jvm.JvmVal.Ref { id: meta_obj },
+            jvm.JvmVal.Ref { id: root_p },
+        ])
+        let k_ref = vm.state.heap.alloc_string(bid.clone())
+        push_hashmap_entry(mut vm.state.heap, mod_map_ref, k_ref, jvm.JvmVal.Ref { id: cont_obj })
+        push_arraylist_entry(mut vm.state.heap, all_mods_ref, jvm.JvmVal.Ref { id: cont_obj })
+    }
+
+    for i in 0u64..mods.len() {
+        let m = mods[i]
+        let v_sref = vm.state.heap.alloc_string(m.version.clone())
+        let v_obj = vm.state.heap.alloc_instance(ver_cid, [jvm.JvmVal.Ref { id: v_sref }])
+        let id_sref = vm.state.heap.alloc_string(m.mod_id.clone())
+        let nm_sref = vm.state.heap.alloc_string(m.name.clone())
+        let meta_obj = vm.state.heap.alloc_instance(meta_cid, [
+            jvm.JvmVal.Ref { id: id_sref },
+            jvm.JvmVal.Ref { id: nm_sref },
+            jvm.JvmVal.Ref { id: v_obj },
+        ])
+        let root_p = alloc_vm_path_obj(mut vm, path_cid, m.jar_file)
+        let cont_obj = vm.state.heap.alloc_instance(cont_cid, [
+            jvm.JvmVal.Ref { id: meta_obj },
+            jvm.JvmVal.Ref { id: root_p },
+        ])
+        let k_ref = vm.state.heap.alloc_string(m.mod_id.clone())
+        push_hashmap_entry(mut vm.state.heap, mod_map_ref, k_ref, jvm.JvmVal.Ref { id: cont_obj })
+        push_arraylist_entry(mut vm.state.heap, all_mods_ref, jvm.JvmVal.Ref { id: cont_obj })
+    }
+
+    let fl_inst = vm.state.heap.alloc_instance(fl_cid, [
+        jvm.JvmVal.Ref { id: mod_map_ref },
+        jvm.JvmVal.Ref { id: all_mods_ref },
+        jvm.JvmVal.Ref { id: cfg_path_ref },
+    ])
+    set_static_field(mut vm, "net/fabricmc/loader/api/FabricLoader", "INSTANCE", jvm.JvmVal.Ref { id: fl_inst })
+
+    let ml_inst = vm.state.heap.alloc_instance(ml_cid, [jvm.JvmVal.Ref { id: mod_map_ref }])
+    set_static_field(mut vm, "net/neoforged/fml/ModList", "INSTANCE", jvm.JvmVal.Ref { id: ml_inst })
+
+    let fml_inst = vm.state.heap.alloc_instance(fml_cid, [jvm.JvmVal.Ref { id: cfg_path_ref }])
+    set_static_field(mut vm, "net/neoforged/fml/loading/FMLPaths", "CONFIGDIR", jvm.JvmVal.Ref { id: fml_inst })
+
+    // 3. Hydrate ServerLifecycleEvents, ServerTickEvents, and CommandRegistrationCallback static Events
+    let ev_cid = vm.class_map.lookup("net/fabricmc/fabric/api/event/Event") ?? 0u32
+    let ev_starting = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STARTING)
+    let ev_started = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STARTED)
+    let ev_stopping = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STOPPING)
+    let ev_stopped = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STOPPED)
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents", "SERVER_STARTING", jvm.JvmVal.Ref { id: ev_starting })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents", "SERVER_STARTED", jvm.JvmVal.Ref { id: ev_started })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents", "SERVER_STOPPING", jvm.JvmVal.Ref { id: ev_stopping })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents", "SERVER_STOPPED", jvm.JvmVal.Ref { id: ev_stopped })
+
+    let ev_st = alloc_vm_event_obj(mut vm, ev_cid, EV_START_SERVER_TICK)
+    let ev_et = alloc_vm_event_obj(mut vm, ev_cid, EV_END_SERVER_TICK)
+    let ev_swt = alloc_vm_event_obj(mut vm, ev_cid, EV_START_WORLD_TICK)
+    let ev_ewt = alloc_vm_event_obj(mut vm, ev_cid, EV_END_WORLD_TICK)
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", "START_SERVER_TICK", jvm.JvmVal.Ref { id: ev_st })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", "END_SERVER_TICK", jvm.JvmVal.Ref { id: ev_et })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", "START_WORLD_TICK", jvm.JvmVal.Ref { id: ev_swt })
+    set_static_field(mut vm, "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", "END_WORLD_TICK", jvm.JvmVal.Ref { id: ev_ewt })
+
+    let ev_cmd = alloc_vm_event_obj(mut vm, ev_cid, EV_COMMAND_REGISTRATION)
+    set_static_field(mut vm, "net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback", "EVENT", jvm.JvmVal.Ref { id: ev_cmd })
+
+    // 4. Hydrate Registries (Fabric/Yarn) & BuiltInRegistries (NeoForge/Mojmap)
+    let reg_y_cid = vm.class_map.lookup("net/minecraft/registry/Registry") ?? 0u32
+    let reg_m_cid = vm.class_map.lookup("net/minecraft/core/Registry") ?? 0u32
+    let y_item = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_ITEM)
+    let y_block = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_BLOCK)
+    let y_ent = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_ENTITY)
+    set_static_field(mut vm, "net/minecraft/registry/Registries", "ITEM", jvm.JvmVal.Ref { id: y_item })
+    set_static_field(mut vm, "net/minecraft/registry/Registries", "BLOCK", jvm.JvmVal.Ref { id: y_block })
+    set_static_field(mut vm, "net/minecraft/registry/Registries", "ENTITY_TYPE", jvm.JvmVal.Ref { id: y_ent })
+
+    let m_item = alloc_vm_registry_obj(mut vm, reg_m_cid, REG_PREFIX_ITEM)
+    let m_block = alloc_vm_registry_obj(mut vm, reg_m_cid, REG_PREFIX_BLOCK)
+    let m_ent = alloc_vm_registry_obj(mut vm, reg_m_cid, REG_PREFIX_ENTITY)
+    set_static_field(mut vm, "net/minecraft/core/registries/BuiltInRegistries", "ITEM", jvm.JvmVal.Ref { id: m_item })
+    set_static_field(mut vm, "net/minecraft/core/registries/BuiltInRegistries", "BLOCK", jvm.JvmVal.Ref { id: m_block })
+    set_static_field(mut vm, "net/minecraft/core/registries/BuiltInRegistries", "ENTITY_TYPE", jvm.JvmVal.Ref { id: m_ent })
+
+    // 5. Allocate live MinecraftServer, ServerWorld, and CommandDispatcher host objects
+    let srv_cid = vm.class_map.lookup("net/minecraft/server/MinecraftServer") ?? 0u32
+    let motd_ref = vm.state.heap.alloc_string("MC Hyper Pure-Blood 1.21.1 Server")
+    api.server_obj_ref = vm.state.heap.alloc_instance(srv_cid, [
+        jvm.jval_int(0i32),
+        jvm.JvmVal.Ref { id: motd_ref },
+    ])
+
+    let sw_cid = vm.class_map.lookup("net/minecraft/server/world/ServerWorld") ?? 0u32
+    let dim_ref = vm.state.heap.alloc_string("minecraft:overworld")
+    api.world_obj_ref = vm.state.heap.alloc_instance(sw_cid, [
+        jvm.JvmVal.Ref { id: dim_ref },
+        jvm.jval_int(0i32),
+    ])
+
+    let disp_cid = vm.class_map.lookup("com/mojang/brigadier/CommandDispatcher") ?? 0u32
+    let empty_f: Vec<jvm.JvmVal> = []
+    api.dispatcher_obj_ref = vm.state.heap.alloc_instance(disp_cid, move empty_f)
+    api.shims_installed = true
+}
+
+// ── Registration Log Sync & Lifecycle/Tick Event Dispatch ───────────────────
+
+/// Consumes any new structured `MC_REG:` / `MC_REG_CMD:` / `MC_REG_CMD_CB:` records emitted
+/// by Java mods inside `vm.state.world.event_log` and updates `api`'s live host registries
+/// plus fast tick-listener flags.
+pub fn sync_mod_api_registrations(vm: jvm.Vm, mut api: ModApiHost) {
+    let logs = vm.state.world.event_log.view_of()
+    while api.event_log_cursor < logs.len() {
+        let line = logs[api.event_log_cursor]
+        api.event_log_cursor += 1u64
+        if line.starts_with("MC_REG:") {
+            let body = line[7u64..line.len()].clone()
+            let parts = body.split("|")
+            if parts.len() >= 2u64 {
+                let reg_name = parts[0]
+                let entry_id = parts[1]
+                let display = if parts.len() >= 3u64 { parts[2] } else { entry_id }
+                if reg_name == REG_PREFIX_ITEM {
+                    let _it = api.register_item(entry_id, display, 64, ITEM_DIAMOND)
+                } else if reg_name == REG_PREFIX_BLOCK {
+                    let _bk = api.register_block(entry_id, display, 1.5f32)
+                }
+            }
+        } else if line.starts_with("MC_REG_CMD:") {
+            let body = line[11u64..line.len()].clone()
+            let parts = body.split("|")
+            if parts.len() >= 1u64 && !parts[0].is_empty() {
+                let lit = parts[0]
+                let reply = if parts.len() >= 2u64 { parts[1] } else { "OK" }
+                let _c = api.register_command(ModRegisteredCommand {
+                    literal: lit.clone(),
+                    mod_id: "mod",
+                    description: "Mod command /${lit}",
+                    static_reply: reply.clone(),
+                    has_vm_callback: false,
+                    calls: 0u64,
+                })
+            }
+        } else if line.starts_with("MC_REG_CMD_CB:") {
+            let lit = line[14u64..line.len()].clone()
+            if !lit.is_empty() {
+                let _c = api.register_command(ModRegisteredCommand {
+                    literal: lit.clone(),
+                    mod_id: "mod",
+                    description: "Mod dynamic command /${lit}",
+                    static_reply: "",
+                    has_vm_callback: true,
+                    calls: 0u64,
+                })
+            }
+        }
+    }
+
+    // Refresh zero-alloc fast-path listener presence flags
+    let has_st = false
+    let has_et = false
+    let has_swt = false
+    let has_ewt = false
+    for h in vm.state.world.hooks.view_of() {
+        if h.event_name == EV_START_SERVER_TICK { has_st = true }
+        else if h.event_name == EV_END_SERVER_TICK { has_et = true }
+        else if h.event_name == EV_START_WORLD_TICK { has_swt = true }
+        else if h.event_name == EV_END_WORLD_TICK { has_ewt = true }
+    }
+    api.has_start_server_tick_listeners = has_st
+    api.has_end_server_tick_listeners = has_et
+    api.has_start_world_tick_listeners = has_swt
+    api.has_end_world_tick_listeners = has_ewt
+}
+
+priv fn update_vm_server_ticks(mut vm: jvm.Vm, api: ModApiHost, world_age: i64) {
+    let t_i32 = (world_age & 0x7FFF_FFFFi64).to_i32()
+    if api.server_obj_ref != 0u32 {
+        if vm.state.heap.kinds.view_of()[api.server_obj_ref.to_u64() - 1u64] is .Instance { idx: ii } {
+            if vm.state.heap.instances[ii.to_u64()].fields.len() > 0u64 {
+                vm.state.heap.instances[ii.to_u64()].fields[0u64] = jvm.jval_int(t_i32)
+            }
+        }
+    }
+    if api.world_obj_ref != 0u32 {
+        if vm.state.heap.kinds.view_of()[api.world_obj_ref.to_u64() - 1u64] is .Instance { idx: ii } {
+            if vm.state.heap.instances[ii.to_u64()].fields.len() > 1u64 {
+                vm.state.heap.instances[ii.to_u64()].fields[1u64] = jvm.jval_int(t_i32)
+            }
+        }
+    }
+}
+
+priv fn fire_event_channel(
+    mut vm: jvm.Vm,
+    event_name: str,
+    method_name: str,
+    descriptor: str,
+    arg_val: jvm.JvmVal,
+    mut hook_errors: u64,
+) -> u64 needs { jvm.AotBridgeC } {
+    let targets: Vec<u32> = []
+    for h in vm.state.world.hooks.view_of() {
+        if h.event_name == event_name {
+            targets.push(h.callback_ref)
+        }
+    }
+    let fired: u64 = 0u64
+    let args: Vec<jvm.JvmVal> = [arg_val]
+    for cb_ref in targets.view_of() {
+        let res = try vm.invoke_instance(cb_ref, method_name, descriptor, args.view_of())
+        match res {
+            .Ok(_) => { fired += 1u64 },
+            .Err(_) => { hook_errors += 1u64 },
+        }
+    }
+    fired
+}
+
+/// Fires `CommandRegistrationCallback.EVENT` listeners passing the live `CommandDispatcher`
+/// and syncs all newly registered commands into `api`.
+pub fn fire_command_registration_callbacks(
+    mut vm: jvm.Vm,
+    mut api: ModApiHost,
+    mut hook_errors: u64,
+) -> u64 needs { jvm.AotBridgeC } {
+    if !api.shims_installed || api.dispatcher_obj_ref == 0u32 {
+        return 0u64
+    }
+    let fired = fire_event_channel(
+        mut vm,
+        EV_COMMAND_REGISTRATION,
+        "register",
+        "(Lcom/mojang/brigadier/CommandDispatcher;)V",
+        jvm.JvmVal.Ref { id: api.dispatcher_obj_ref },
+        mut hook_errors,
+    )
+    api.command_reg_events_fired += fired
+    sync_mod_api_registrations(vm, mut api)
+    fired
+}
+
+/// Fires a `ServerLifecycleEvents` transition (`Starting`, `Started`, `Stopping`, `Stopped`).
+pub fn fire_server_lifecycle_phase(
+    mut vm: jvm.Vm,
+    mut api: ModApiHost,
+    phase: ServerLifecyclePhase,
+    mut hook_errors: u64,
+) -> u64 needs { jvm.AotBridgeC } {
+    api.phase = phase
+    if !api.shims_installed || api.server_obj_ref == 0u32 {
+        return 0u64
+    }
+    let (ev_name, method_name): (str, str) = match phase {
+        ServerLifecyclePhase.Starting => (EV_SERVER_STARTING, "onServerStarting"),
+        ServerLifecyclePhase.Started => (EV_SERVER_STARTED, "onServerStarted"),
+        ServerLifecyclePhase.Stopping => (EV_SERVER_STOPPING, "onServerStopping"),
+        ServerLifecyclePhase.Stopped => (EV_SERVER_STOPPED, "onServerStopped"),
+        ServerLifecyclePhase.PreInit => return 0u64,
+    }
+    let fired = fire_event_channel(
+        mut vm,
+        ev_name,
+        method_name,
+        "(Lnet/minecraft/server/MinecraftServer;)V",
+        jvm.JvmVal.Ref { id: api.server_obj_ref },
+        mut hook_errors,
+    )
+    match phase {
+        ServerLifecyclePhase.Starting => { api.starting_events_fired += fired },
+        ServerLifecyclePhase.Started => { api.started_events_fired += fired },
+        ServerLifecyclePhase.Stopping => { api.stopping_events_fired += fired },
+        ServerLifecyclePhase.Stopped => { api.stopped_events_fired += fired },
+        ServerLifecyclePhase.PreInit => {},
+    }
+    sync_mod_api_registrations(vm, mut api)
+    fired
+}
+
+/// Fires `ServerTickEvents` (`START_SERVER_TICK`, `START_WORLD_TICK`, `END_WORLD_TICK`,
+/// `END_SERVER_TICK`) only when at least one mod registered a listener on that channel.
+pub fn fire_fabric_tick_events(
+    mut vm: jvm.Vm,
+    mut api: ModApiHost,
+    world_age: i64,
+    is_end_of_tick: bool,
+    mut hook_errors: u64,
+) -> u64 needs { jvm.AotBridgeC } {
+    if !api.shims_installed {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    if !is_end_of_tick {
+        if !api.has_start_server_tick_listeners && !api.has_start_world_tick_listeners {
+            return 0u64
+        }
+        update_vm_server_ticks(mut vm, api, world_age)
+        if api.has_start_server_tick_listeners {
+            let n = fire_event_channel(
+                mut vm,
+                EV_START_SERVER_TICK,
+                "onStartTick",
+                "(Lnet/minecraft/server/MinecraftServer;)V",
+                jvm.JvmVal.Ref { id: api.server_obj_ref },
+                mut hook_errors,
+            )
+            api.start_server_tick_fired += n
+            fired += n
+        }
+        if api.has_start_world_tick_listeners {
+            let n = fire_event_channel(
+                mut vm,
+                EV_START_WORLD_TICK,
+                "onStartTick",
+                "(Lnet/minecraft/server/world/ServerWorld;)V",
+                jvm.JvmVal.Ref { id: api.world_obj_ref },
+                mut hook_errors,
+            )
+            api.start_world_tick_fired += n
+            fired += n
+        }
+    } else {
+        if !api.has_end_server_tick_listeners && !api.has_end_world_tick_listeners {
+            return 0u64
+        }
+        update_vm_server_ticks(mut vm, api, world_age)
+        if api.has_end_world_tick_listeners {
+            let n = fire_event_channel(
+                mut vm,
+                EV_END_WORLD_TICK,
+                "onEndTick",
+                "(Lnet/minecraft/server/world/ServerWorld;)V",
+                jvm.JvmVal.Ref { id: api.world_obj_ref },
+                mut hook_errors,
+            )
+            api.end_world_tick_fired += n
+            fired += n
+        }
+        if api.has_end_server_tick_listeners {
+            let n = fire_event_channel(
+                mut vm,
+                EV_END_SERVER_TICK,
+                "onEndTick",
+                "(Lnet/minecraft/server/MinecraftServer;)V",
+                jvm.JvmVal.Ref { id: api.server_obj_ref },
+                mut hook_errors,
+            )
+            api.end_server_tick_fired += n
+            fired += n
+        }
+    }
+    fired
+}
+
+/// Executes a mod-registered slash command (`/literal [args...]`) either via its live JVM
+/// callback (`cmd:<literal>`) or its registered reply string, returning `Option<str>`.
+pub fn execute_mod_registered_command(
+    mut vm: jvm.Vm,
+    mut api: ModApiHost,
+    literal: str,
+    arg_text: str,
+    mut hook_errors: u64,
+) -> Option<str> needs { jvm.AotBridgeC } {
+    if !api.commands_by_literal.contains(literal) {
+        return .None
+    }
+    let reply: str = ""
+    let has_cb = false
+    if api.commands_by_literal.get_view(literal) is .Some(cmd) {
+        reply = cmd.static_reply.clone()
+        has_cb = cmd.has_vm_callback
+    }
+    if has_cb {
+        let hk_name = "cmd:${literal}"
+        let targets: Vec<u32> = []
+        for h in vm.state.world.hooks.view_of() {
+            if h.event_name == hk_name {
+                targets.push(h.callback_ref)
+            }
+        }
+        let arg_ref = vm.state.heap.alloc_string(arg_text.clone())
+        let cargs: Vec<jvm.JvmVal> = [jvm.JvmVal.Ref { id: arg_ref }]
+        for cb_ref in targets.view_of() {
+            let res = try vm.invoke_instance(cb_ref, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cargs.view_of())
+            match res {
+                .Ok(.Some(v)) => {
+                    reply = jvm.format_jval_with_desc(v, "Ljava/lang/String;", vm.state.heap, vm.classes.view_of())
+                },
+                .Ok(.None) => {
+                    if reply.is_empty() { reply = "Executed /${literal}" }
+                },
+                .Err(_) => {
+                    hook_errors += 1u64
+                    if reply.is_empty() { reply = "Command /${literal} error" }
+                },
+            }
+        }
+    }
+    // Increment call count
+    if api.commands_by_literal.get_view(literal) is .Some(prev) {
+        let updated = ModRegisteredCommand {
+            literal: prev.literal.clone(),
+            mod_id: prev.mod_id.clone(),
+            description: prev.description.clone(),
+            static_reply: prev.static_reply.clone(),
+            has_vm_callback: prev.has_vm_callback,
+            calls: prev.calls + 1u64,
+        }
+        api.commands_by_literal.insert(literal.clone(), move updated)
+    }
+    .Some(if reply.is_empty() { "Executed /${literal}" } else { move reply })
+}

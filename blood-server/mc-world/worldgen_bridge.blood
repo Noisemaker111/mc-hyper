@@ -241,7 +241,12 @@ pub fn NetherGenEngine.generate_chunk(mut eng: NetherGenEngine, pos: ChunkPos) -
         revision: 1u64,
         item_count: 0i64,
     }
-    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 0i64))
+    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 0i64)
+    let wg_bes = collect_worldgen_block_entities(eng.scratch)
+    if wg_bes.len() > 0u64 {
+        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
+    }
+    let raw_nbt = anvil.encode_nbt(root)
     (move chunk, move raw_nbt)
 }
 
@@ -413,14 +418,17 @@ pub fn locate_overworld_structure(
         return if found { .Some((best_x, 62, best_z)) } else { .None }
     }
 
-    let (spacing, separation, salt, y_hint): (i32, i32, i64, i32) = match kind {
-        "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68),
-        "ruined_portal" => (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 66),
-        "desert_pyramid" | "desert_temple" => (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 66),
-        "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68),
-        "mineshaft" | "abandoned_mineshaft" => (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 24),
-        "fortress" | "nether_fortress" => (27i32, 4i32, 30084232i64, 64),
-        "jungle_pyramid" | "jungle_temple" => (32i32, 8i32, 14357619i64, 68),
+    let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
+        "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68, 8i32),
+        "ruined_portal" => (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 66, 8i32),
+        "desert_pyramid" | "desert_temple" => (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 66, 12i32),
+        "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68, 8i32),
+        "mineshaft" | "abandoned_mineshaft" => (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 24, 6i32),
+        "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
+        "ancient_city" => (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, -51, 20i32),
+        "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
+        "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
+        "jungle_pyramid" | "jungle_temple" => (32i32, 8i32, 14357619i64, 68, 12i32),
         _ => return .None,
     }
 
@@ -434,15 +442,23 @@ pub fn locate_overworld_structure(
     let best_z: i32 = 0
     let found = false
 
-    for r in 0i32..=6i32 {
+    for r in 0i32..=max_r {
         for dz in -r..=r {
             for dx in -r..=r {
+                if r > 0i32 && dx != -r && dx != r && dz != -r && dz != r {
+                    continue
+                }
                 let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
                 let wx: i32 = cx * 16 + 8
                 let wz: i32 = cz * 16 + 8
-                let pt = worldgen.sample_climate(router, wx, 64, wz)
+                let sample_y: i32 = if kind == "ancient_city" { -51i32 } else { 64i32 }
+                let pt = worldgen.sample_climate(router, wx, sample_y, wz)
                 let bio: u8 = worldgen.classify_biome(pt)
-                let biome_ok: bool = if kind == "desert_pyramid" || kind == "desert_temple" {
+                let biome_ok: bool = if kind == "monument" || kind == "ocean_monument" {
+                    worldgen.is_deep_ocean_biome(bio)
+                } else if kind == "ancient_city" {
+                    worldgen.classify_biome_3d(pt, -51i32, bio) == worldgen.BIOME_DEEP_DARK
+                } else if kind == "desert_pyramid" || kind == "desert_temple" {
                     worldgen.biome_name(bio) == "minecraft:desert"
                 } else if kind == "jungle_pyramid" || kind == "jungle_temple" {
                     let bn = worldgen.biome_name(bio)
@@ -459,13 +475,97 @@ pub fn locate_overworld_structure(
                 let ddz: i64 = (wz - origin_z).to_i64()
                 let d2: i64 = ddx * ddx + ddz * ddz
                 if d2 < best_dist2 {
-                    let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
                     best_dist2 = d2
                     best_x = wx
-                    best_y = if kind == "mineshaft" || kind == "abandoned_mineshaft" { 24 } else {
+                    best_y = if kind == "monument" || kind == "ocean_monument" {
+                        39i32
+                    } else if kind == "ancient_city" {
+                        -51i32
+                    } else if kind == "mineshaft" || kind == "abandoned_mineshaft" {
+                        24i32
+                    } else {
+                        let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
                         let sy: i32 = ty.to_i32()
                         if sy < 63 { 63 } else { sy }
                     }
+                    best_z = wz
+                    found = true
+                }
+            }
+        }
+        if found {
+            break
+        }
+    }
+    if found { .Some((best_x, best_y, best_z)) } else { .None }
+}
+
+/// Locates the nearest authentic `blood-worldgen` Phase 5 Nether complex (`fortress` /
+/// `nether_fortress` or `bastion_remnant` / `bastion`) using exact `nether_complexes`
+/// spacing (`27`), separation (`4`), salt (`30084232`), 5-biome Nether climate check,
+/// and exact deterministic deck/courtyard elevation matching `place_nether_structures`.
+pub fn locate_nether_structure(
+    world_seed: i64,
+    router: worldgen.NetherNoiseRouter,
+    raw_kind: str,
+    origin_x: i32,
+    origin_z: i32,
+) -> Option<(i32, i32, i32)> {
+    let kind: str = if raw_kind.starts_with("minecraft:") {
+        raw_kind[10u64..raw_kind.len()].clone()
+    } else {
+        raw_kind.clone()
+    }
+    let want_kind: u8 = match kind {
+        "fortress" | "nether_fortress" => worldgen.NETHER_COMPLEX_FORTRESS,
+        "bastion_remnant" | "bastion" => worldgen.NETHER_COMPLEX_BASTION,
+        _ => return .None,
+    }
+
+    let spacing: i32 = worldgen.NETHER_COMPLEX_SPACING
+    let separation: i32 = worldgen.NETHER_COMPLEX_SEPARATION
+    let salt: i64 = worldgen.NETHER_COMPLEX_SALT
+    let ocx: i32 = floor_div_16(origin_x)
+    let ocz: i32 = floor_div_16(origin_z)
+    let gx0: i32 = wg_floor_div(ocx, spacing)
+    let gz0: i32 = wg_floor_div(ocz, spacing)
+
+    let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    let best_x: i32 = 0
+    let best_y: i32 = 56
+    let best_z: i32 = 0
+    let found = false
+
+    for r in 0i32..=10i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if r > 0i32 && dx != -r && dx != r && dz != -r && dz != r {
+                    continue
+                }
+                let cgx: i32 = gx0 + dx
+                let cgz: i32 = gz0 + dz
+                let (cx, cz) = worldgen.potential_structure_chunk(world_seed, cgx, cgz, spacing, separation, salt)
+                let wx: i32 = cx * 16 + 8
+                let wz: i32 = cz * 16 + 8
+                let bio: u8 = worldgen.sample_nether_biome(router, wx, wz)
+                let ck: u8 = worldgen.nether_complex_kind(world_seed, cgx, cgz, bio)
+                if ck != want_kind {
+                    continue
+                }
+                let ddx: i64 = (wx - origin_x).to_i64()
+                let ddz: i64 = (wz - origin_z).to_i64()
+                let d2: i64 = ddx * ddx + ddz * ddz
+                if d2 < best_dist2 {
+                    let ay: i32 = if want_kind == worldgen.NETHER_COMPLEX_FORTRESS {
+                        let h: u64 = worldgen.pos_hash_10(world_seed, wx, 59i32, wz)
+                        56i32 + (h % 11u64).to_i32()
+                    } else {
+                        let h: u64 = worldgen.pos_hash_10(world_seed, wx, 47i32, wz)
+                        44i32 + (h % 11u64).to_i32()
+                    }
+                    best_dist2 = d2
+                    best_x = wx
+                    best_y = ay
                     best_z = wz
                     found = true
                 }

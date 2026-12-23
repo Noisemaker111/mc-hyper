@@ -123,6 +123,7 @@ pub struct ModRuntimeHost {
     pub direct_hooks: Vec<DirectAotHook>
     pub bridged_hooks: Vec<VmBridgedHook>
     pub vm: jvm.Vm
+    pub api: ModApiHost
     pub jar_paths: Vec<str>
     pub warm_dl_handle: u64
     pub full_aot_loaded: bool
@@ -162,6 +163,7 @@ pub fn ModRuntimeHost.empty() -> ModRuntimeHost {
         direct_hooks: [],
         bridged_hooks: [],
         vm: jvm.Vm.new(),
+        api: ModApiHost.new("config"),
         jar_paths: [],
         warm_dl_handle: 0u64,
         full_aot_loaded: false,
@@ -815,13 +817,32 @@ priv fn fire_vm_event_if_present(mut rt: ModRuntimeHost, event_name: str, payloa
     }
 }
 
-/// Fires `onServerInit`: executes any runnable Fabric `main:`/`server:` entrypoints,
-/// invokes all bound `OnServerInit` direct & bridged AOT hooks, and triggers `"onServerInit"` hooks.
+/// Derives the server mod config directory adjacent to `--mods-dir` (`<parent>/config`).
+priv fn derive_mod_config_dir(mods_dir: str) -> str {
+    if mods_dir.is_empty() {
+        return "config"
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(mods_dir)?) } catch { NotFound => .None }
+    match parent_opt {
+        .Some(p) => if p.is_empty() { "config" } else { std.path.join(p, "config") },
+        .None => "config",
+    }
+}
+
+/// Fires `onServerInit`: installs Fabric/NeoForge JVM shims, executes runnable Fabric/NeoForge
+/// `main:`/`server:` entrypoints, syncs registered items/blocks/commands, fires
+/// `CommandRegistrationCallback` & `ServerLifecycleEvents.SERVER_STARTING`, invokes bound
+/// `OnServerInit` direct & bridged AOT hooks, and triggers `"onServerInit"` hooks.
 pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jvm.AotBridgeC } {
     if !rt.enabled {
         return 0u64
     }
-    // 1. Run any Fabric entrypoints whose classes are present in `rt.vm`
+    if !rt.api.shims_installed {
+        let cfg_dir = derive_mod_config_dir(rt.mods_dir)
+        install_fabric_neoforge_shims(mut rt.vm, mut rt.api, rt.mods.view_of(), cfg_dir)
+    }
+
+    // 1. Run any Fabric/NeoForge entrypoints whose classes are present in `rt.vm`
     for mi in 0u64..rt.mods.len() {
         let eps = rt.mods[mi].entrypoints.view_of()
         for ei in 0u64..eps.len() {
@@ -836,14 +857,33 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
             if dot_cls.is_empty() { continue }
             let internal = dot_cls.replace(".", "/")
             if rt.vm.class_map.lookup(internal).is_none() { continue }
+            rt.api.entrypoints_invoked += 1u64
             let empty_args: Vec<jvm.JvmVal> = []
             let inst_res = try rt.vm.new_instance(internal, "()V", empty_args.view_of())
-            if inst_res is .Ok(obj_ref) {
-                let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
-                let _inv = try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
+            match inst_res {
+                .Ok(obj_ref) => {
+                    let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
+                    let inv_res = try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
+                    match inv_res {
+                        .Ok(_) => { rt.api.entrypoints_succeeded += 1u64 },
+                        .Err(_) => {
+                            rt.api.entrypoints_failed += 1u64
+                            rt.api.last_entrypoint_error = "entrypoint failed: ${internal}.${mname}"
+                        },
+                    }
+                },
+                .Err(_) => {
+                    rt.api.entrypoints_failed += 1u64
+                    rt.api.last_entrypoint_error = "entrypoint ctor failed: ${internal}"
+                },
             }
         }
     }
+
+    // Sync any Registry.register / CommandDispatcher registrations performed inside entrypoints
+    sync_mod_api_registrations(rt.vm, mut rt.api)
+    let _cmd_reg_n = fire_command_registration_callbacks(mut rt.vm, mut rt.api, mut rt.hook_errors)
+    let _starting_n = fire_server_lifecycle_phase(mut rt.vm, mut rt.api, ServerLifecyclePhase.Starting, mut rt.hook_errors)
 
     // Track if any mod registered a VM lambda tick hook so warm ticks skip VM overhead when empty
     rt.has_vm_tick_hooks = for h in rt.vm.state.world.hooks.view_of() {
@@ -867,6 +907,30 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
     fired += fire_vm_event_if_present(mut rt, "onServerInit", "server_init")
     rt.init_hook_calls += fired
     fired
+}
+
+/// Fires `ServerLifecycleEvents.SERVER_STARTED` once the world and network sockets are ready.
+pub fn ModRuntimeHost.fire_server_started(mut rt: ModRuntimeHost) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    fire_server_lifecycle_phase(mut rt.vm, mut rt.api, ServerLifecyclePhase.Started, mut rt.hook_errors)
+}
+
+/// Fires `ServerLifecycleEvents.SERVER_STOPPING` when shutdown begins.
+pub fn ModRuntimeHost.fire_server_stopping(mut rt: ModRuntimeHost) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    fire_server_lifecycle_phase(mut rt.vm, mut rt.api, ServerLifecyclePhase.Stopping, mut rt.hook_errors)
+}
+
+/// Fires `ServerLifecycleEvents.SERVER_STOPPED` after world flush completes.
+pub fn ModRuntimeHost.fire_server_stopped(mut rt: ModRuntimeHost) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    fire_server_lifecycle_phase(mut rt.vm, mut rt.api, ServerLifecyclePhase.Stopped, mut rt.hook_errors)
 }
 
 /// Strict zero-allocation (`@budget(max_heap_allocs: 0)`) warm 20 TPS native AOT tick dispatch.
@@ -902,18 +966,38 @@ pub fn ModRuntimeHost.step_world_tick_zero_alloc(
 }
 
 /// Fires `onWorldTick` every server tick: runs `@budget(max_heap_allocs: 0)` direct native AOT
-/// tick hooks first, and only touches `blood-jvm` if a mod registered a VM tick lambda hook.
+/// tick hooks first, and only touches `blood-jvm` if a mod registered a VM or `ServerTickEvents`
+/// start-tick listener.
 pub fn ModRuntimeHost.fire_world_tick(mut rt: ModRuntimeHost, world_age: i64) -> u64 needs { jvm.AotBridgeC } {
     if !rt.enabled {
         return 0u64
     }
     let fired: u64 = rt.step_world_tick_zero_alloc(world_age)
+    if rt.api.has_start_server_tick_listeners || rt.api.has_start_world_tick_listeners {
+        let ev_n = fire_fabric_tick_events(mut rt.vm, mut rt.api, world_age, false, mut rt.hook_errors)
+        rt.tick_hook_calls += ev_n
+        fired += ev_n
+    }
     if rt.has_vm_tick_hooks {
         let vm_fired = fire_vm_event_if_present(mut rt, "onWorldTick", "tick=${world_age}")
         rt.tick_hook_calls += vm_fired
         fired += vm_fired
     }
     fired
+}
+
+/// Fires `ServerTickEvents.END_WORLD_TICK` and `END_SERVER_TICK` at the end of a server tick
+/// (zero-cost fast check when no mod registered end-tick listeners).
+pub fn ModRuntimeHost.fire_world_tick_end(mut rt: ModRuntimeHost, world_age: i64) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    if !rt.api.has_end_server_tick_listeners && !rt.api.has_end_world_tick_listeners {
+        return 0u64
+    }
+    let ev_n = fire_fabric_tick_events(mut rt.vm, mut rt.api, world_age, true, mut rt.hook_errors)
+    rt.tick_hook_calls += ev_n
+    ev_n
 }
 
 /// Fires `onPlayerJoin` hooks when a player enters Play state.

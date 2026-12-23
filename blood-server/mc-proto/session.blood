@@ -599,7 +599,8 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
     let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8())
     send_packet(mut conn, S2C_LOGIN, login.view_of())
-    let cmd_tree = encode_commands_packet()
+    let mod_cmds = host.mods.api.collect_commands()
+    let cmd_tree = encode_commands_packet_with_mods(mod_cmds.view_of())
     send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
 
     // 2. SetDefaultSpawnPositionS2C (0x56)
@@ -2549,6 +2550,7 @@ pub fn step_server_tick(
         broadcast_to_all_play(mut slots, S2C_KEEP_ALIVE, ka.view_of())
     }
 
+    let _mod_end_ticks: u64 = host.mods.fire_world_tick_end(host.world_age)
     let work_ns: u64 = std.perf.now_ns() - t0
     host.metrics.record(work_ns, interval_ns, visible_pairs)
 }
