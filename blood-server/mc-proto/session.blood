@@ -1087,7 +1087,7 @@ priv fn handle_slash_command(
     actor_idx: u64,
     cmd: str,
     mut host: WorldHost,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC } {
     let cfg = ServerConfig.default()
     cfg.max_players = host.max_players
     let (reply, need_vis) = execute_admin_command(.Some(actor_idx), cmd, cfg, mut slots, mut host)
@@ -1108,12 +1108,13 @@ priv fn complete_block_break(
     held_item_id: i32,
     enforce_harvest: bool,
     mut host: WorldHost,
-) {
+) needs { jvm.AotBridgeC } {
     let gm: i32 = slots[actor_idx].conn.game_mode
     let dim: u8 = slots[actor_idx].conn.dimension
     let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
     if res is .Ok(old_state) {
         host.metrics.blocks_broken += 1u64
+        let _mod_brk = host.mods.fire_block_break(pos, old_state)
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
         if dim == DIM_OVERWORLD {
             // Resolve any unopened loot table chest before dropping contents on break
@@ -1203,12 +1204,16 @@ pub fn dispatch_client_actions(
     actor_idx: u64,
     actions: [ClientAction],
     mut host: WorldHost,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC } {
     let need_vis_sync = false
     for ai in 0u64..actions.len() {
         match actions[ai] {
             ClientAction.EnteredPlay => {
                 announce_player_join(mut slots, actor_idx)
+                let _mod_join = host.mods.fire_player_join(
+                    slots[actor_idx].conn.entity_id,
+                    slots[actor_idx].conn.username,
+                )
                 need_vis_sync = true
             },
             ClientAction.ChunkBoundaryCrossed { cx, cz } => {
@@ -1235,6 +1240,7 @@ pub fn dispatch_client_actions(
             },
             ClientAction.ChatMessage { msg } => {
                 let sender: str = slots[actor_idx].conn.username.clone()
+                let _mod_chat = host.mods.fire_chat(sender, msg)
                 let pkt = encode_system_chat("<$sender> $msg")
                 broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, pkt.view_of())
             },
@@ -2501,11 +2507,12 @@ pub fn step_server_tick(
     mut host: WorldHost,
     interval_ns: u64,
     send_keepalive: bool,
-) {
+) needs { jvm.AotBridgeC } {
     let t0: u64 = std.perf.now_ns()
 
     host.world_age += 1i64
     host.day_time = (host.day_time + 1i64) % 24_000i64
+    let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
 
     for si in 0u64..slots.len() {
         if slots[si].active && slots[si].conn.portal_cooldown_ticks > 0u16 {

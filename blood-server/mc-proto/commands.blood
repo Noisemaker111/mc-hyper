@@ -172,6 +172,22 @@ pub fn encode_commands_packet() -> Vec<u8> {
     link_child(mut nodes, 0, add_literal_node(mut nodes, "stop", true))
     link_child(mut nodes, 0, add_literal_node(mut nodes, "tps", true))
 
+    // /mods [hooks | call <class> <method> <desc> [args...]]
+    let n_mods = add_literal_node(mut nodes, "mods", true)
+    let n_mods_hooks = add_literal_node(mut nodes, "hooks", true)
+    let n_mods_call = add_literal_node(mut nodes, "call", false)
+    let n_mods_cls = add_arg_node(mut nodes, "class", ARG_STRING, false, 0, 0u8)
+    let n_mods_mth = add_arg_node(mut nodes, "method", ARG_STRING, false, 0, 0u8)
+    let n_mods_dsc = add_arg_node(mut nodes, "desc", ARG_STRING, true, 0, 0u8)
+    let n_mods_args = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
+    link_child(mut nodes, 0, n_mods)
+    link_child(mut nodes, n_mods, n_mods_hooks)
+    link_child(mut nodes, n_mods, n_mods_call)
+    link_child(mut nodes, n_mods_call, n_mods_cls)
+    link_child(mut nodes, n_mods_cls, n_mods_mth)
+    link_child(mut nodes, n_mods_mth, n_mods_dsc)
+    link_child(mut nodes, n_mods_dsc, n_mods_args)
+
     // /locate (structure <id> | biome <id>)
     let n_loc = add_literal_node(mut nodes, "locate", false)
     let n_loc_s = add_literal_node(mut nodes, "structure", false)
@@ -332,7 +348,7 @@ pub fn execute_admin_command(
     cfg: ServerConfig,
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
-) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC } {
     let trimmed: str = raw_cmd.trim()
     let clean: str = if trimmed.starts_with("/") {
         trimmed[1u64..trimmed.len()].clone()
@@ -363,7 +379,26 @@ pub fn execute_admin_command(
         }
         let p95: str = format_mspt(host.metrics.percentile_mspt_us(95u64))
         let p99: str = format_mspt(host.metrics.percentile_mspt_us(99u64))
-        reply = "${base_tps} | p95=${p95}ms p99=${p99}ms | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} end_wg=${host.end_worldgen_chunks_generated} dragon_hp=${host.end_boss.hp.to_i32()} crystals=${host.end_boss.alive_crystal_count()} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} hoppers=${host.mech.hopper_transfers_total} pistons=${host.mech.piston_moves_total} disp=${host.mech.dispenser_fires_total} carts=${host.mech.minecarts.len()} loot=${host.loot_chests_resolved} rcon=${host.rcon_commands_executed} switches=${host.dimension_switches}"
+        reply = "${base_tps} | p95=${p95}ms p99=${p99}ms | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} end_wg=${host.end_worldgen_chunks_generated} dragon_hp=${host.end_boss.hp.to_i32()} crystals=${host.end_boss.alive_crystal_count()} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} hoppers=${host.mech.hopper_transfers_total} pistons=${host.mech.piston_moves_total} disp=${host.mech.dispenser_fires_total} carts=${host.mech.minecarts.len()} loot=${host.loot_chests_resolved} rcon=${host.rcon_commands_executed} mods=${host.mods.mods.len()} mod_ticks=${host.mods.tick_hook_calls} switches=${host.dimension_switches}"
+    } else if head == "mods" {
+        if tokens.len() >= 2u64 && tokens[1] == "hooks" {
+            reply = host.mods.format_hooks_list()
+        } else if tokens.len() >= 5u64 && tokens[1] == "call" {
+            let cls = tokens[2]
+            let mth = tokens[3]
+            let dsc = tokens[4]
+            let call_args: Vec<i32> = []
+            for ti in 5u64..tokens.len() {
+                let v: i64 = std.num.parse_i64(tokens[ti]) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                }
+                call_args.push(v.to_i32())
+            }
+            reply = host.mods.invoke_live_method(cls, mth, dsc, call_args.view_of())
+        } else {
+            reply = host.mods.format_mods_list()
+        }
     } else if head == "seed" {
         reply = "Seed: [${host.seed.to_i64()}]"
     } else if head == "list" {

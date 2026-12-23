@@ -234,7 +234,7 @@ pub fn serve_live_20tps(
     cfg: ServerConfig,
     shared: SharedPayloads,
     move host: WorldHost,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } fails { std.sys.IoError } {
     serve_live_20tps_with_rcon(listener, -1, cfg, shared, move host)?
 }
 
@@ -244,7 +244,7 @@ pub fn serve_live_20tps_with_rcon(
     cfg: ServerConfig,
     shared: SharedPayloads,
     move host: WorldHost,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -571,13 +571,14 @@ pub fn serve_live_20tps_with_rcon(
         poll_close_rcon_slot(mut poller, mut rslots, rj)
     }
     flush_dirty_world_logged(mut host, "shutdown")
+    host.mods.close()
     host.release()
     let _sc = try std.sys.Signals.close(move sig_watcher)
     let _pc = try std.sys.Poll.close(mut poller)
 }
 
 /// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
-pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC } {
     let args = std.os.args()
     let cfg = ServerConfig.default()
     let i: u64 = 0u64
@@ -626,6 +627,15 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
             i += 2u64
         } else if a == "--world" && i + 1u64 < args.len() {
             cfg.world_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--mods-dir" && i + 1u64 < args.len() {
+            cfg.mods_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--aot-cache" && i + 1u64 < args.len() {
+            cfg.aot_cache_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--target-jar" && i + 1u64 < args.len() {
+            cfg.target_jar = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--autosave-ticks" && i + 1u64 < args.len() {
             let at: u64 = std.num.parse_u64(args[i + 1u64]) catch {
@@ -704,12 +714,21 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     if cfg.initial_mobs > 0u64 {
         host.mobs.spawn_mixed_around(cfg.initial_mobs, host.spawn_x, host.spawn_z, cfg.mob_spread, cfg.seed)
     }
+    if cfg.mods_dir != "" {
+        host.mods = ModRuntimeHost.load_mods_dir(cfg.mods_dir, cfg.aot_cache_dir, cfg.target_jar)
+        if host.mods.last_error != "" {
+            std.sys.Stdio.eprintln("mchyper-blood: mods warning: ${host.mods.last_error}")
+        }
+    }
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()
     let n_mobs: u64 = host.mobs.len()
     let gen_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let mod_boot_us: u64 = host.mods.boot_load_ns / 1000u64
+    let mod_dlopen_us: u64 = host.mods.aot_dlopen_ns / 1000u64
+    let mod_status: str = mod_aot_status_name(host.mods.aot_status)
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} aot_mode=${mod_status} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

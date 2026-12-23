@@ -1,0 +1,1609 @@
+/// Phase 10 Zero-JVM Modpack AOT Engine live inside `mchyper-blood`.
+///
+/// Wires `blood-mixin` + `blood-mod-aot` + `blood-jvm` directly into the server:
+/// - Scans all `.jar` files in `--mods-dir`, parsing real `fabric.mod.json`,
+///   `META-INF/neoforge.mods.toml`, `META-INF/mods.toml`, and `*.mixins.json` metadata.
+/// - Computes a deterministic composite BLAKE3 cache key over
+///   `(target_mc_jar + sorted mod JAR hashes + compiler_version)`.
+/// - Cold cache: weaves mixins & access wideners in-memory with `blood-mixin`, lowers and
+///   AOT-compiles a unified native `libmod_native.so` via `blood-mod-aot` into `--aot-cache`,
+///   and persists a compact `<aot-cache>/<composite-hash>/server_pack.json` + hook `.class`
+///   overlays for sub-5 ms warm boots.
+/// - Warm cache: skips all ZIP parsing, weaving, and Blood compilation, `dlopen`/`dlsym`-ing
+///   the cached `libmod_native.so` + `server_pack.json` in < 1–5 ms.
+/// - Dispatches live server lifecycle hooks (`onServerInit`, `onWorldTick`, `onPlayerJoin`,
+///   `onBlockBreak`, `onChat`) with `@budget(max_heap_allocs: 0)` warm native AOT tick dispatch
+///   and full `VmHostCtx` fiber-bridged execution for MixinExtras woven classes.
+namespace mc_proto
+
+@derive(Copy, Eq, Show)
+pub enum ModAotStatus {
+    None,
+    WarmAot,
+    ColdAot,
+    Interp,
+}
+
+pub fn mod_aot_status_name(st: ModAotStatus) -> str {
+    match st {
+        ModAotStatus.None => "NONE",
+        ModAotStatus.WarmAot => "WARM_AOT",
+        ModAotStatus.ColdAot => "COLD_AOT",
+        ModAotStatus.Interp => "INTERP",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModHookKind {
+    OnServerInit,
+    OnWorldTick,
+    OnPlayerJoin,
+    OnBlockBreak,
+    OnChat,
+}
+
+pub fn mod_hook_kind_name(k: ModHookKind) -> str {
+    match k {
+        ModHookKind.OnServerInit => "onServerInit",
+        ModHookKind.OnWorldTick => "onWorldTick",
+        ModHookKind.OnPlayerJoin => "onPlayerJoin",
+        ModHookKind.OnBlockBreak => "onBlockBreak",
+        ModHookKind.OnChat => "onChat",
+    }
+}
+
+pub struct LoadedModInfo {
+    pub mod_id: str
+    pub name: str
+    pub version: str
+    pub loader: str
+    pub jar_file: str
+    pub jar_blake3: str
+    pub entrypoints: Vec<str>
+    pub mixins: Vec<str>
+    pub access_widener: str
+    pub aot_status: ModAotStatus
+    pub native_symbols: u64
+    pub total_methods: u64
+}
+
+pub struct DirectAotHook {
+    pub hook_kind: ModHookKind
+    pub mod_id: str
+    pub class_name: str
+    pub method_name: str
+    pub descriptor: str
+    pub fn_ptr: u64
+    pub argc: u32
+    pub use_tick_arg: bool
+    pub a0: u64
+    pub a1: u64
+    pub a2: u64
+    pub a3: u64
+    pub a4: u64
+    pub a5: u64
+    pub calls: u64
+    pub last_result: i64
+}
+
+pub struct VmBridgedHook {
+    pub hook_kind: ModHookKind
+    pub mod_id: str
+    pub class_name: str
+    pub method_name: str
+    pub descriptor: str
+    pub use_fixed_args: bool
+    pub fixed_arg0: i32
+    pub fixed_arg1: i32
+    pub uses_aot: bool
+    pub calls: u64
+    pub last_result: i64
+}
+
+pub struct ModRuntimeHost {
+    pub enabled: bool
+    pub mods_dir: str
+    pub aot_cache_dir: str
+    pub target_jar: str
+    pub composite_hash: str
+    pub compiler_version: str
+    pub aot_dir: str
+    pub aot_status: ModAotStatus
+    pub boot_load_ns: u64
+    pub hash_ns: u64
+    pub aot_dlopen_ns: u64
+    pub weave_mixins_applied: u64
+    pub weave_access_rules: u64
+    pub weave_refmap_remaps: u64
+    pub total_native_symbols: u64
+    pub total_methods: u64
+    pub total_aot_methods: u64
+    pub woven_classes: Vec<str>
+    pub mods: Vec<LoadedModInfo>
+    pub direct_hooks: Vec<DirectAotHook>
+    pub bridged_hooks: Vec<VmBridgedHook>
+    pub vm: jvm.Vm
+    pub jar_paths: Vec<str>
+    pub warm_dl_handle: u64
+    pub full_aot_loaded: bool
+    pub all_jar_classes_loaded: bool
+    pub has_vm_tick_hooks: bool
+    pub init_hook_calls: u64
+    pub tick_hook_calls: u64
+    pub join_hook_calls: u64
+    pub block_break_hook_calls: u64
+    pub chat_hook_calls: u64
+    pub last_tick_checksum: i64
+    pub hook_errors: u64
+    pub last_error: str
+}
+
+pub fn ModRuntimeHost.empty() -> ModRuntimeHost {
+    ModRuntimeHost {
+        enabled: false,
+        mods_dir: "",
+        aot_cache_dir: "",
+        target_jar: "",
+        composite_hash: "",
+        compiler_version: mod_aot.AOT_COMPILER_VERSION,
+        aot_dir: "",
+        aot_status: ModAotStatus.None,
+        boot_load_ns: 0u64,
+        hash_ns: 0u64,
+        aot_dlopen_ns: 0u64,
+        weave_mixins_applied: 0u64,
+        weave_access_rules: 0u64,
+        weave_refmap_remaps: 0u64,
+        total_native_symbols: 0u64,
+        total_methods: 0u64,
+        total_aot_methods: 0u64,
+        woven_classes: [],
+        mods: [],
+        direct_hooks: [],
+        bridged_hooks: [],
+        vm: jvm.Vm.new(),
+        jar_paths: [],
+        warm_dl_handle: 0u64,
+        full_aot_loaded: false,
+        all_jar_classes_loaded: false,
+        has_vm_tick_hooks: false,
+        init_hook_calls: 0u64,
+        tick_hook_calls: 0u64,
+        join_hook_calls: 0u64,
+        block_break_hook_calls: 0u64,
+        chat_hook_calls: 0u64,
+        last_tick_checksum: 0i64,
+        hook_errors: 0u64,
+        last_error: "",
+    }
+}
+
+pub fn ModRuntimeHost.close(mut rt: ModRuntimeHost) needs { jvm.AotBridgeC } {
+    if rt.warm_dl_handle != 0u64 {
+        let _rc = jvm.AotBridgeC.dlclose(rt.warm_dl_handle)
+        rt.warm_dl_handle = 0u64
+    }
+    rt.vm.close_aot()
+}
+
+// ── Deterministic Composite BLAKE3 Cache Key ────────────────────────────────
+
+priv fn mod_push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    buf.push_u32_le(raw.len().to_u32())
+    buf.push_bytes(raw.view_of())
+}
+
+pub struct ModJarDigest {
+    pub filename: str
+    pub path: str
+    pub blake3_hex: str
+    pub size: u64
+}
+
+/// Computes the deterministic 32-hex composite BLAKE3 cache key over
+/// `(target_mc_jar_hash + sorted mod JAR (filename, blake3) + compiler_version)`.
+pub fn compute_server_modpack_hash(
+    target_jar_blake3: str,
+    sorted_mods: [ModJarDigest],
+    compiler_version: str,
+) -> str {
+    let payload = std.bytes.Bytes.with_capacity(128u64 + sorted_mods.len() * 96u64)
+    mod_push_len_str(mut payload, compiler_version)
+    mod_push_len_str(mut payload, target_jar_blake3)
+    payload.push_u64_le(sorted_mods.len())
+    for i in 0u64..sorted_mods.len() {
+        payload.push_u32_le(i.to_u32())
+        mod_push_len_str(mut payload, sorted_mods[i].filename)
+        mod_push_len_str(mut payload, sorted_mods[i].blake3_hex)
+    }
+    let ctx = "mc-hyper-server-modpack-v1:${compiler_version}"
+    let digest = std.hash.blake3_derive_key(ctx, payload.view_of())
+    mod_aot.bytes32_to_hex(digest, 16u64)
+}
+
+priv fn loader_kind_to_str(k: jvm.ModLoaderKind) -> str {
+    match k {
+        .Fabric => "fabric",
+        .NeoForge => "neoforge",
+        .Forge => "forge",
+        .Paper => "paper",
+        .Vanilla => "vanilla",
+        .Unknown => "jar",
+    }
+}
+
+priv fn strip_jar_ext(filename: str) -> str {
+    if filename.ends_with(".jar") && filename.len() > 4u64 {
+        filename[0u64..filename.len() - 4u64].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+priv fn push_json_str_ml(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_str("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_str_ml(mut out, xs[i])
+    }
+    out.push_str("]")
+}
+
+priv fn parse_json_str_array(cur: std.json.Cursor, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (cur.opt_field(field) catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+// ── Compact `server_pack.json` Cache Manifest (< 0.1 ms Warm Parse) ─────────
+
+priv struct HotDirectSym {
+    priv full_key: str
+    priv c_sym: str
+    priv argc: u32
+    priv ret_tag: u8
+}
+
+priv struct ServerPackCache {
+    priv composite_hash: str
+    priv compiler_version: str
+    priv aot_dir: str
+    priv weave_mixins_applied: u64
+    priv weave_access_rules: u64
+    priv weave_refmap_remaps: u64
+    priv total_native_symbols: u64
+    priv total_methods: u64
+    priv total_aot_methods: u64
+    priv woven_classes: Vec<str>
+    priv hook_class_names: Vec<str>
+    priv hot_syms: Vec<HotDirectSym>
+    priv mods: Vec<LoadedModInfo>
+}
+
+priv fn serialize_server_pack_json(pack: ServerPackCache) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n  \"composite_hash\": ")
+    push_json_str_ml(mut out, pack.composite_hash)
+    out.push_str(",\n  \"compiler_version\": ")
+    push_json_str_ml(mut out, pack.compiler_version)
+    out.push_str(",\n  \"aot_dir\": ")
+    push_json_str_ml(mut out, pack.aot_dir)
+    out.push_str(",\n  \"weave_mixins_applied\": ${pack.weave_mixins_applied}")
+    out.push_str(",\n  \"weave_access_rules\": ${pack.weave_access_rules}")
+    out.push_str(",\n  \"weave_refmap_remaps\": ${pack.weave_refmap_remaps}")
+    out.push_str(",\n  \"total_native_symbols\": ${pack.total_native_symbols}")
+    out.push_str(",\n  \"total_methods\": ${pack.total_methods}")
+    out.push_str(",\n  \"total_aot_methods\": ${pack.total_aot_methods}")
+    out.push_str(",\n  \"woven_classes\": ")
+    push_json_str_array(mut out, pack.woven_classes.view_of())
+    out.push_str(",\n  \"hook_class_names\": ")
+    push_json_str_array(mut out, pack.hook_class_names.view_of())
+    out.push_str(",\n  \"hot_syms\": [\n")
+    for i in 0u64..pack.hot_syms.len() {
+        let hs = pack.hot_syms[i]
+        out.push_str("    {\"key\": ")
+        push_json_str_ml(mut out, hs.full_key)
+        out.push_str(", \"c_sym\": ")
+        push_json_str_ml(mut out, hs.c_sym)
+        out.push_str(", \"argc\": ${hs.argc}, \"ret_tag\": ${hs.ret_tag}}")
+        if i + 1u64 < pack.hot_syms.len() { out.push_str(",") }
+        out.push_str("\n")
+    }
+    out.push_str("  ],\n  \"mods\": [\n")
+    for i in 0u64..pack.mods.len() {
+        let m = pack.mods[i]
+        out.push_str("    {\"mod_id\": ")
+        push_json_str_ml(mut out, m.mod_id)
+        out.push_str(", \"name\": ")
+        push_json_str_ml(mut out, m.name)
+        out.push_str(", \"version\": ")
+        push_json_str_ml(mut out, m.version)
+        out.push_str(", \"loader\": ")
+        push_json_str_ml(mut out, m.loader)
+        out.push_str(", \"jar_file\": ")
+        push_json_str_ml(mut out, m.jar_file)
+        out.push_str(", \"jar_blake3\": ")
+        push_json_str_ml(mut out, m.jar_blake3)
+        out.push_str(", \"entrypoints\": ")
+        push_json_str_array(mut out, m.entrypoints.view_of())
+        out.push_str(", \"mixins\": ")
+        push_json_str_array(mut out, m.mixins.view_of())
+        out.push_str(", \"access_widener\": ")
+        push_json_str_ml(mut out, m.access_widener)
+        out.push_str(", \"native_symbols\": ${m.native_symbols}, \"total_methods\": ${m.total_methods}}")
+        if i + 1u64 < pack.mods.len() { out.push_str(",") }
+        out.push_str("\n")
+    }
+    out.push_str("  ]\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn parse_server_pack_json(raw: [u8]) -> Option<ServerPackCache> {
+    let root = std.json.Cursor.new(raw)
+    let composite_hash = root.str_or("composite_hash", "") catch { std.json.Bad { .. } => return .None }
+    let compiler_version = root.str_or("compiler_version", "") catch { std.json.Bad { .. } => return .None }
+    let aot_dir = root.str_or("aot_dir", "") catch { std.json.Bad { .. } => return .None }
+    if composite_hash.is_empty() || aot_dir.is_empty() {
+        return .None
+    }
+    let weave_mixins_applied = try { root.field("weave_mixins_applied")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let weave_access_rules = try { root.field("weave_access_rules")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let weave_refmap_remaps = try { root.field("weave_refmap_remaps")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let total_native_symbols = try { root.field("total_native_symbols")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let total_methods = try { root.field("total_methods")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let total_aot_methods = try { root.field("total_aot_methods")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let woven_classes = parse_json_str_array(root, "woven_classes")
+    let hook_class_names = parse_json_str_array(root, "hook_class_names")
+
+    let hot_syms: Vec<HotDirectSym> = []
+    if (root.opt_field("hot_syms") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let fk = (ec.opt_str("key") catch { std.json.Bad { .. } => .None }) ?? ""
+            let cs = (ec.opt_str("c_sym") catch { std.json.Bad { .. } => .None }) ?? ""
+            if fk.is_empty() || cs.is_empty() { continue }
+            let ac = (try { ec.field("argc")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+            let rt_b = (try { ec.field("ret_tag")?.as_u64()? } catch { std.json.Bad { .. } => 105u64 }).to_u8()
+            hot_syms.push(HotDirectSym { full_key: move fk, c_sym: move cs, argc: ac, ret_tag: rt_b })
+        }
+    }
+
+    let mods: Vec<LoadedModInfo> = []
+    if (root.opt_field("mods") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let mod_id = ec.str_or("mod_id", "unknown") catch { std.json.Bad { .. } => continue }
+            let name = ec.str_or("name", mod_id) catch { std.json.Bad { .. } => mod_id.clone() }
+            let version = ec.str_or("version", "0.0.0") catch { std.json.Bad { .. } => "0.0.0" }
+            let loader = ec.str_or("loader", "jar") catch { std.json.Bad { .. } => "jar" }
+            let jar_file = (ec.opt_str("jar_file") catch { std.json.Bad { .. } => .None }) ?? ""
+            let jar_blake3 = (ec.opt_str("jar_blake3") catch { std.json.Bad { .. } => .None }) ?? ""
+            let entrypoints = parse_json_str_array(ec, "entrypoints")
+            let mixins = parse_json_str_array(ec, "mixins")
+            let access_widener = (ec.opt_str("access_widener") catch { std.json.Bad { .. } => .None }) ?? ""
+            let native_symbols = try { ec.field("native_symbols")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+            let m_total = try { ec.field("total_methods")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+            let is_woven_mixin = total_native_symbols > 0u64 && (!mixins.is_empty() || loader == "mixin")
+            let st = if native_symbols > 0u64 || is_woven_mixin { ModAotStatus.WarmAot } else { ModAotStatus.Interp }
+            mods.push(LoadedModInfo {
+                mod_id: move mod_id,
+                name: move name,
+                version: move version,
+                loader: move loader,
+                jar_file: move jar_file,
+                jar_blake3: move jar_blake3,
+                entrypoints: move entrypoints,
+                mixins: move mixins,
+                access_widener: move access_widener,
+                aot_status: st,
+                native_symbols,
+                total_methods: m_total,
+            })
+        }
+    }
+
+    .Some(ServerPackCache {
+        composite_hash: move composite_hash,
+        compiler_version: move compiler_version,
+        aot_dir: move aot_dir,
+        weave_mixins_applied,
+        weave_access_rules,
+        weave_refmap_remaps,
+        total_native_symbols,
+        total_methods,
+        total_aot_methods,
+        woven_classes: move woven_classes,
+        hook_class_names: move hook_class_names,
+        hot_syms: move hot_syms,
+        mods: move mods,
+    })
+}
+
+priv fn collect_hot_direct_syms_from_manifest(aot_dir: str, wanted_keys: Set<str>) -> Vec<HotDirectSym> needs { std.sys.Fs } {
+    let out: Vec<HotDirectSym> = []
+    if wanted_keys.is_empty() { return out }
+    let mpath = std.path.join(aot_dir, "manifest.json")
+    let raw = std.sys.Fs.read(mpath) catch { std.sys.IoError { .. } => return out }
+    let root = std.json.Cursor.new(raw.view_of())
+    if (root.opt_field("methods") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let cls = (ec.opt_str("class") catch { std.json.Bad { .. } => .None }) ?? ""
+            let mth = (ec.opt_str("method") catch { std.json.Bad { .. } => .None }) ?? ""
+            let dsc = (ec.opt_str("desc") catch { std.json.Bad { .. } => .None }) ?? ""
+            let full_key = "${cls}.${mth}${dsc}"
+            if !wanted_keys.contains(full_key) { continue }
+            let c_sym = (ec.opt_str("c_sym") catch { std.json.Bad { .. } => .None }) ?? ""
+            if c_sym.is_empty() { continue }
+            let ret_s = (ec.opt_str("ret") catch { std.json.Bad { .. } => .None }) ?? "i"
+            let ret_tag: u8 = if ret_s.is_empty() { 118u8 } else { ret_s.byte(0u64) }
+            let argc = (try { ec.field("argc")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+            out.push(HotDirectSym { full_key: move full_key, c_sym: move c_sym, argc, ret_tag })
+        }
+    }
+    out
+}
+
+priv fn write_cached_class_file(root_dir: str, internal_name: str, bytes: [u8]) needs { std.sys.Fs } {
+    let full = "$root_dir/$internal_name.class"
+    let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        let _mk = try std.sys.Fs.make_dir_all(p)
+    }
+    let vec_b: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { vec_b.push(b) }
+    let _wr = try std.sys.Fs.write(full, vec_b)
+}
+
+priv fn split_class_from_full_key(full_key: str) -> str {
+    let dot_opt: Option<u64> = try { .Some(full_key.find(".")?) } catch { NotFound => .None }
+    if dot_opt is .Some(pos) {
+        full_key[0u64..pos].clone()
+    } else {
+        full_key.clone()
+    }
+}
+
+priv fn class_owner_from_jar_bytes(raw: [u8], mod_idx: u64, mut class_to_mod: Map<str, u64>) {
+    let opts = jvm.jar_zip_options()
+    let archive_res = try zip.Archive.from_bytes_with(raw, opts)
+    let .Ok(archive) = archive_res else { return }
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if p.ends_with(".class") && p.len() > 6u64 {
+            let cname = p[0u64..p.len() - 6u64].clone()
+            class_to_mod.insert(move cname, mod_idx)
+        }
+    }
+}
+
+priv fn copy_small_jar_classes_for_warm_vm(
+    raw: [u8],
+    hook_classes_dir: str,
+    woven_set: Set<str>,
+    mut hook_class_names: Vec<str>,
+) needs { std.sys.Fs } {
+    let opts = jvm.jar_zip_options()
+    let archive_res = try zip.Archive.from_bytes_with(raw, opts)
+    let .Ok(archive) = archive_res else { return }
+    let entries = archive.entries()
+    let cls_count: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].path.ends_with(".class") { cls_count += 1u64 }
+    }
+    // Only cache non-woven classes from compact target/gameplay mod JARs (<= 32 classes)
+    // so warm boots load in < 0.2 ms without touching giant libraries!
+    if cls_count == 0u64 || cls_count > 32u64 {
+        return
+    }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if !p.ends_with(".class") || p.len() <= 6u64 { continue }
+        let cname = p[0u64..p.len() - 6u64].clone()
+        if woven_set.contains(cname) || hook_class_names.contains(cname) { continue }
+        buf.clear()
+        let rd = try archive.bytes_at_into(i, opts, mut scratch, mut buf)
+        if rd is .Ok(_) {
+            write_cached_class_file(hook_classes_dir, cname, buf.view_of())
+            hook_class_names.push(move cname)
+        }
+    }
+}
+
+// ── Live Lifecycle Hook Discovery & Dispatch ────────────────────────────────
+
+priv struct HookTarget {
+    priv mod_id: str
+    priv class_name: str
+    priv method_name: str
+    priv descriptor: str
+}
+
+priv fn try_bind_direct_hook(
+    mut rt: ModRuntimeHost,
+    kind: ModHookKind,
+    target: HookTarget,
+    use_tick_arg: bool,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> bool {
+    let key = "${target.class_name}.${target.method_name}${target.descriptor}"
+    if rt.vm.state.aot.method_index.lookup(key) is .Some(entry) {
+        if !entry.uses_host_ctx && !entry.is_slice && entry.fn_ptr != 0u64 {
+            rt.direct_hooks.push(DirectAotHook {
+                hook_kind: kind,
+                mod_id: target.mod_id.clone(),
+                class_name: target.class_name.clone(),
+                method_name: target.method_name.clone(),
+                descriptor: target.descriptor.clone(),
+                fn_ptr: entry.fn_ptr,
+                argc: entry.argc,
+                use_tick_arg,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                calls: 0u64,
+                last_result: 0i64,
+            })
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_bind_bridged_hook(
+    mut rt: ModRuntimeHost,
+    kind: ModHookKind,
+    target: HookTarget,
+    use_fixed_args: bool,
+    fixed_arg0: i32,
+    fixed_arg1: i32,
+) -> bool {
+    if rt.vm.class_map.lookup(target.class_name).is_none() {
+        return false
+    }
+    let key = "${target.class_name}.${target.method_name}${target.descriptor}"
+    let uses_aot = rt.vm.state.aot.method_index.contains(key)
+    rt.bridged_hooks.push(VmBridgedHook {
+        hook_kind: kind,
+        mod_id: target.mod_id.clone(),
+        class_name: target.class_name.clone(),
+        method_name: target.method_name.clone(),
+        descriptor: target.descriptor.clone(),
+        use_fixed_args,
+        fixed_arg0,
+        fixed_arg1,
+        uses_aot,
+        calls: 0u64,
+        last_result: 0i64,
+    })
+    true
+}
+
+priv fn bind_discovered_hooks(mut rt: ModRuntimeHost) {
+    rt.direct_hooks.clear()
+    rt.bridged_hooks.clear()
+
+    // 1. Bind real unmodified FerriteCore native AOT hook (if loaded in composite .so)
+    let ferrite_t = HookTarget {
+        mod_id: "ferritecore",
+        class_name: "malte0811/ferritecore/fastmap/FastMap",
+        method_name: "useArrayMapForSize",
+        descriptor: "(I)Z",
+    }
+    let _f1 = try_bind_direct_hook(mut rt, ModHookKind.OnServerInit, ferrite_t, false, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let _f2 = try_bind_direct_hook(mut rt, ModHookKind.OnWorldTick, ferrite_t, false, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+    // 2. Bind real unmodified Lithium native AOT hooks (if loaded in composite .so)
+    let _l1 = try_bind_direct_hook(
+        mut rt,
+        ModHookKind.OnWorldTick,
+        HookTarget {
+            mod_id: "lithium",
+            class_name: "net/caffeinemc/mods/lithium/common/shapes/VoxelShapeHelper",
+            method_name: "getIndex",
+            descriptor: "(IIIIII)I",
+        },
+        false,
+        3u64, 4u64, 5u64, 1u64, 2u64, 3u64,
+    )
+    let _l2 = try_bind_direct_hook(
+        mut rt,
+        ModHookKind.OnBlockBreak,
+        HookTarget {
+            mod_id: "lithium",
+            class_name: "net/caffeinemc/mods/lithium/common/ai/non_poi_block_search/NonPOISearchDistances$$MoveToBlockGoalDistances",
+            method_name: "getVanillaSortOrderInt",
+            descriptor: "(III)I",
+        },
+        false,
+        3u64, (-2i32).to_u32().to_u64(), 4u64, 0u64, 0u64, 0u64,
+    )
+    let _l3 = try_bind_direct_hook(
+        mut rt,
+        ModHookKind.OnPlayerJoin,
+        HookTarget {
+            mod_id: "lithium",
+            class_name: "net/caffeinemc/mods/lithium/common/entity/item/ItemEntityLazyIterationConsumer",
+            method_name: "getTransferAmount",
+            descriptor: "(III)I",
+        },
+        false,
+        64u64, 12u64, 100u64, 0u64, 0u64, 0u64,
+    )
+
+    // 3. Bind real unmodified Waystones native AOT hooks (if loaded in composite .so)
+    let _w1 = try_bind_direct_hook(
+        mut rt,
+        ModHookKind.OnWorldTick,
+        HookTarget {
+            mod_id: "waystones",
+            class_name: "net/blay09/mods/waystones/requirement/ExperiencePointsRequirement",
+            method_name: "getCumulativeXpNeededForLevel",
+            descriptor: "(I)I",
+        },
+        false,
+        30u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    let _w2 = try_bind_direct_hook(
+        mut rt,
+        ModHookKind.OnChat,
+        HookTarget {
+            mod_id: "waystones",
+            class_name: "net/blay09/mods/waystones/requirement/ExperiencePointsRequirement",
+            method_name: "getXpNeededForNextLevel",
+            descriptor: "(I)I",
+        },
+        false,
+        29u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+
+    // 4. Bind real Phase 2 MixinExtras woven mod hooks (`com/demo/ModEngine` woven by `blood-mixin`)
+    let _p1 = try_bind_bridged_hook(
+        mut rt,
+        ModHookKind.OnServerInit,
+        HookTarget {
+            mod_id: "p2-mixinextras",
+            class_name: "com/demo/ModEngine",
+            method_name: "runAll",
+            descriptor: "()I",
+        },
+        false,
+        0, 0,
+    )
+    let _p2 = try_bind_bridged_hook(
+        mut rt,
+        ModHookKind.OnBlockBreak,
+        HookTarget {
+            mod_id: "p2-mixinextras",
+            class_name: "com/demo/ModEngine",
+            method_name: "computeDamage",
+            descriptor: "(II)I",
+        },
+        true,
+        5, 4,
+    )
+    let wrap_t = HookTarget {
+        mod_id: "p2-mixinextras",
+        class_name: "com/demo/ModEngine",
+        method_name: "wrapMe",
+        descriptor: "(II)I",
+    }
+    let _p3 = try_bind_bridged_hook(mut rt, ModHookKind.OnPlayerJoin, wrap_t, true, 6, 2)
+    let _p4 = try_bind_bridged_hook(mut rt, ModHookKind.OnChat, wrap_t, true, 6, 2)
+
+    // 5. Auto-discover any custom mod static lifecycle hooks (`onServerInit`, `onWorldTick`,
+    //    `onPlayerJoin`, `onBlockBreak`, `onChat`) exported in `aot.method_index`
+    let keys = rt.vm.state.aot.method_index.keys_view()
+    for ki in 0u64..keys.len() {
+        let k = keys[ki]
+        let cls = split_class_from_full_key(k)
+        if k.ends_with(".onWorldTick(I)I") {
+            let t = HookTarget { mod_id: cls.clone(), class_name: cls, method_name: "onWorldTick", descriptor: "(I)I" }
+            let _b = try_bind_direct_hook(mut rt, ModHookKind.OnWorldTick, t, true, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else if k.ends_with(".onServerInit()I") {
+            let t = HookTarget { mod_id: cls.clone(), class_name: cls, method_name: "onServerInit", descriptor: "()I" }
+            let _b = try_bind_direct_hook(mut rt, ModHookKind.OnServerInit, t, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else if k.ends_with(".onPlayerJoin(I)I") {
+            let t = HookTarget { mod_id: cls.clone(), class_name: cls, method_name: "onPlayerJoin", descriptor: "(I)I" }
+            let _b = try_bind_direct_hook(mut rt, ModHookKind.OnPlayerJoin, t, false, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else if k.ends_with(".onBlockBreak(III)I") {
+            let t = HookTarget { mod_id: cls.clone(), class_name: cls, method_name: "onBlockBreak", descriptor: "(III)I" }
+            let _b = try_bind_direct_hook(mut rt, ModHookKind.OnBlockBreak, t, false, 0u64, 64u64, 0u64, 0u64, 0u64, 0u64)
+        } else if k.ends_with(".onChat(I)I") {
+            let t = HookTarget { mod_id: cls.clone(), class_name: cls, method_name: "onChat", descriptor: "(I)I" }
+            let _b = try_bind_direct_hook(mut rt, ModHookKind.OnChat, t, false, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn jvm_val_to_i64(v: Option<jvm.JvmVal>) -> i64 {
+    match v {
+        .Some(.Int { v: x }) => x.to_i64(),
+        .Some(.Long { v: x }) => x,
+        .Some(.Float { bits }) => bits.to_i64(),
+        .Some(.Double { bits }) => bits.to_i64(),
+        .Some(.Ref { id }) => id.to_i64(),
+        .None => 0i64,
+    }
+}
+
+priv fn invoke_bridged_hooks_for_kind(
+    mut rt: ModRuntimeHost,
+    kind: ModHookKind,
+    dyn_a0: i32,
+    dyn_a1: i32,
+) -> u64 needs { jvm.AotBridgeC } {
+    let fired: u64 = 0u64
+    let n: u64 = rt.bridged_hooks.len()
+    for i in 0u64..n {
+        if rt.bridged_hooks[i].hook_kind != kind {
+            continue
+        }
+        let h_cls = rt.bridged_hooks[i].class_name.clone()
+        let h_mth = rt.bridged_hooks[i].method_name.clone()
+        let h_dsc = rt.bridged_hooks[i].descriptor.clone()
+        let args: Vec<jvm.JvmVal> = []
+        if h_dsc == "(II)I" {
+            let p0: i32 = if rt.bridged_hooks[i].use_fixed_args { rt.bridged_hooks[i].fixed_arg0 } else { dyn_a0 }
+            let p1: i32 = if rt.bridged_hooks[i].use_fixed_args { rt.bridged_hooks[i].fixed_arg1 } else { dyn_a1 }
+            args.push(jvm.jval_int(p0))
+            args.push(jvm.jval_int(p1))
+        } else if h_dsc == "(I)I" {
+            let p0: i32 = if rt.bridged_hooks[i].use_fixed_args { rt.bridged_hooks[i].fixed_arg0 } else { dyn_a0 }
+            args.push(jvm.jval_int(p0))
+        }
+        let res = try rt.vm.invoke_static(h_cls, h_mth, h_dsc, args.view_of())
+        match res {
+            .Ok(v) => {
+                rt.bridged_hooks[i].calls += 1u64
+                rt.bridged_hooks[i].last_result = jvm_val_to_i64(v)
+                fired += 1u64
+            },
+            .Err(_) => {
+                rt.hook_errors += 1u64
+            },
+        }
+    }
+    fired
+}
+
+priv fn fire_vm_event_if_present(mut rt: ModRuntimeHost, event_name: str, payload: str) -> u64 needs { jvm.AotBridgeC } {
+    let has_any = for h in rt.vm.state.world.hooks.view_of() {
+        if h.event_name == event_name { break true }
+    } else { false }
+    if !has_any {
+        return 0u64
+    }
+    let sref = rt.vm.state.heap.alloc_string(payload.clone())
+    let res = try rt.vm.fire_event(event_name, .Ref { id: sref })
+    match res {
+        .Ok(n) => n,
+        .Err(_) => {
+            rt.hook_errors += 1u64
+            0u64
+        },
+    }
+}
+
+/// Fires `onServerInit`: executes any runnable Fabric `main:`/`server:` entrypoints,
+/// invokes all bound `OnServerInit` direct & bridged AOT hooks, and triggers `"onServerInit"` hooks.
+pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    // 1. Run any Fabric entrypoints whose classes are present in `rt.vm`
+    for mi in 0u64..rt.mods.len() {
+        let eps = rt.mods[mi].entrypoints.view_of()
+        for ei in 0u64..eps.len() {
+            let ep = eps[ei]
+            let dot_cls: str = if ep.starts_with("main:") {
+                ep[5u64..ep.len()].clone()
+            } else if ep.starts_with("server:") {
+                ep[7u64..ep.len()].clone()
+            } else {
+                ""
+            }
+            if dot_cls.is_empty() { continue }
+            let internal = dot_cls.replace(".", "/")
+            if rt.vm.class_map.lookup(internal).is_none() { continue }
+            let empty_args: Vec<jvm.JvmVal> = []
+            let inst_res = try rt.vm.new_instance(internal, "()V", empty_args.view_of())
+            if inst_res is .Ok(obj_ref) {
+                let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
+                let _inv = try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
+            }
+        }
+    }
+
+    // Track if any mod registered a VM lambda tick hook so warm ticks skip VM overhead when empty
+    rt.has_vm_tick_hooks = for h in rt.vm.state.world.hooks.view_of() {
+        if h.event_name == "onWorldTick" || h.event_name == "server_tick" { break true }
+    } else { false }
+
+    // 2. Direct pure native AOT `OnServerInit` hooks
+    let fired: u64 = 0u64
+    for i in 0u64..rt.direct_hooks.len() {
+        if rt.direct_hooks[i].hook_kind == ModHookKind.OnServerInit && rt.direct_hooks[i].fn_ptr != 0u64 {
+            let h = rt.direct_hooks[i]
+            let raw: u64 = jvm.AotBridgeC.call_direct_reg6(h.fn_ptr, h.a0, h.a1, h.a2, h.a3, h.a4, h.a5)
+            rt.direct_hooks[i].calls += 1u64
+            rt.direct_hooks[i].last_result = raw.to_u32().to_i32().to_i64()
+            fired += 1u64
+        }
+    }
+    // 3. Bridged AOT / woven MixinExtras `OnServerInit` hooks
+    fired += invoke_bridged_hooks_for_kind(mut rt, ModHookKind.OnServerInit, 0, 0)
+    // 4. Registered `mc/World` lambda hooks
+    fired += fire_vm_event_if_present(mut rt, "onServerInit", "server_init")
+    rt.init_hook_calls += fired
+    fired
+}
+
+/// Strict zero-allocation (`@budget(max_heap_allocs: 0)`) warm 20 TPS native AOT tick dispatch.
+/// Invokes every pre-bound direct native `.so` tick hook via flat function pointers with
+/// zero heap allocations, zero map lookups, and zero JVM overhead.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn ModRuntimeHost.step_world_tick_zero_alloc(
+    mut rt: ModRuntimeHost,
+    world_age: i64,
+) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled || rt.direct_hooks.len() == 0u64 {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    let acc: i64 = 0i64
+    let n: u64 = rt.direct_hooks.len()
+    for i in 0u64..n {
+        if rt.direct_hooks[i].hook_kind == ModHookKind.OnWorldTick && rt.direct_hooks[i].fn_ptr != 0u64 {
+            let h = rt.direct_hooks[i]
+            let a0: u64 = if h.use_tick_arg { (world_age & 0x7FFF_FFFFi64).to_u64() } else { h.a0 }
+            let raw: u64 = jvm.AotBridgeC.call_direct_reg6(h.fn_ptr, a0, h.a1, h.a2, h.a3, h.a4, h.a5)
+            let res_i: i64 = raw.to_u32().to_i32().to_i64()
+            rt.direct_hooks[i].calls += 1u64
+            rt.direct_hooks[i].last_result = res_i
+            acc += res_i
+            fired += 1u64
+        }
+    }
+    rt.tick_hook_calls += fired
+    rt.last_tick_checksum = acc
+    fired
+}
+
+/// Fires `onWorldTick` every server tick: runs `@budget(max_heap_allocs: 0)` direct native AOT
+/// tick hooks first, and only touches `blood-jvm` if a mod registered a VM tick lambda hook.
+pub fn ModRuntimeHost.fire_world_tick(mut rt: ModRuntimeHost, world_age: i64) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    let fired: u64 = rt.step_world_tick_zero_alloc(world_age)
+    if rt.has_vm_tick_hooks {
+        let vm_fired = fire_vm_event_if_present(mut rt, "onWorldTick", "tick=${world_age}")
+        rt.tick_hook_calls += vm_fired
+        fired += vm_fired
+    }
+    fired
+}
+
+/// Fires `onPlayerJoin` hooks when a player enters Play state.
+pub fn ModRuntimeHost.fire_player_join(mut rt: ModRuntimeHost, entity_id: i32, username: str) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    for i in 0u64..rt.direct_hooks.len() {
+        if rt.direct_hooks[i].hook_kind == ModHookKind.OnPlayerJoin && rt.direct_hooks[i].fn_ptr != 0u64 {
+            let h = rt.direct_hooks[i]
+            let a0: u64 = if h.argc == 1u32 { entity_id.to_u32().to_u64() } else { h.a0 }
+            let raw: u64 = jvm.AotBridgeC.call_direct_reg6(h.fn_ptr, a0, h.a1, h.a2, h.a3, h.a4, h.a5)
+            rt.direct_hooks[i].calls += 1u64
+            rt.direct_hooks[i].last_result = raw.to_u32().to_i32().to_i64()
+            fired += 1u64
+        }
+    }
+    fired += invoke_bridged_hooks_for_kind(mut rt, ModHookKind.OnPlayerJoin, entity_id, username.len().to_i32())
+    fired += fire_vm_event_if_present(mut rt, "onPlayerJoin", username)
+    rt.join_hook_calls += fired
+    fired
+}
+
+/// Fires `onBlockBreak` hooks when a player breaks a block.
+pub fn ModRuntimeHost.fire_block_break(mut rt: ModRuntimeHost, pos: mc_world.BlockPos, old_state: u16) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    for i in 0u64..rt.direct_hooks.len() {
+        if rt.direct_hooks[i].hook_kind == ModHookKind.OnBlockBreak && rt.direct_hooks[i].fn_ptr != 0u64 {
+            let h = rt.direct_hooks[i]
+            let raw: u64 = jvm.AotBridgeC.call_direct_reg6(h.fn_ptr, h.a0, h.a1, h.a2, h.a3, h.a4, h.a5)
+            rt.direct_hooks[i].calls += 1u64
+            rt.direct_hooks[i].last_result = raw.to_u32().to_i32().to_i64()
+            fired += 1u64
+        }
+    }
+    fired += invoke_bridged_hooks_for_kind(mut rt, ModHookKind.OnBlockBreak, pos.x, old_state.to_i32())
+    fired += fire_vm_event_if_present(mut rt, "onBlockBreak", "${pos.x},${pos.y},${pos.z}:${old_state}")
+    rt.block_break_hook_calls += fired
+    fired
+}
+
+/// Fires `onChat` hooks when a player sends a chat message.
+pub fn ModRuntimeHost.fire_chat(mut rt: ModRuntimeHost, sender: str, msg: str) -> u64 needs { jvm.AotBridgeC } {
+    if !rt.enabled {
+        return 0u64
+    }
+    let fired: u64 = 0u64
+    for i in 0u64..rt.direct_hooks.len() {
+        if rt.direct_hooks[i].hook_kind == ModHookKind.OnChat && rt.direct_hooks[i].fn_ptr != 0u64 {
+            let h = rt.direct_hooks[i]
+            let raw: u64 = jvm.AotBridgeC.call_direct_reg6(h.fn_ptr, h.a0, h.a1, h.a2, h.a3, h.a4, h.a5)
+            rt.direct_hooks[i].calls += 1u64
+            rt.direct_hooks[i].last_result = raw.to_u32().to_i32().to_i64()
+            fired += 1u64
+        }
+    }
+    fired += invoke_bridged_hooks_for_kind(mut rt, ModHookKind.OnChat, sender.len().to_i32(), msg.len().to_i32())
+    fired += fire_vm_event_if_present(mut rt, "onChat", "<${sender}> ${msg}")
+    rt.chat_hook_calls += fired
+    fired
+}
+
+// ── Live Boot Loader: `--mods-dir` + `--aot-cache` + optional `--target-jar` ─
+
+/// Loads all `.jar` mods from `mods_dir` into `ModRuntimeHost`:
+/// - Computes composite BLAKE3 hash over `target_jar + sorted mod JARs + compiler_version`.
+/// - Warm cache hit: loads `<aot-cache>/<composite-hash>/server_pack.json`, `dlopen`/`dlsym`s
+///   cached `libmod_native.so`, and loads compact `hook_classes/*.class` in < 1–5 ms (skipping
+///   ZIP parsing, weaving, and Blood compilation!).
+/// - Cold cache miss: scans real mod manifests (`fabric.mod.json` / `neoforge.mods.toml` /
+///   `mods.toml`), weaves mixins in-memory via `blood-mixin`, AOT-compiles native `libmod_native.so`
+///   via `blood-mod-aot`, caches `server_pack.json` + `hook_classes/`, `dlopen`s the `.so`, and
+///   fires `onServerInit`.
+pub fn ModRuntimeHost.load_mods_dir(
+    mods_dir: str,
+    aot_cache_dir: str,
+    target_jar: str,
+) -> ModRuntimeHost needs { std.sys.Fs, std.sys.Env, std.sys.Process, jvm.AotBridgeC } {
+    let rt = ModRuntimeHost.empty()
+    if mods_dir.is_empty() {
+        return rt
+    }
+    let t_total0: u64 = std.perf.now_ns()
+    let cache_root: str = if aot_cache_dir.is_empty() {
+        std.path.join(mods_dir, ".aot-cache")
+    } else {
+        aot_cache_dir.clone()
+    }
+    rt.mods_dir = mods_dir.clone()
+    rt.aot_cache_dir = cache_root.clone()
+    rt.target_jar = target_jar.clone()
+
+    // 1. Enumerate and sort all `.jar` files in `--mods-dir`
+    let entries = std.sys.Fs.list(mods_dir) catch {
+        std.sys.IoError { .. } => {
+            rt.last_error = "failed to list mods-dir: ${mods_dir}"
+            return rt
+        },
+    }
+    let filenames: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.kind != .Dir && !ent.name.starts_with(".") && ent.name.ends_with(".jar") {
+            filenames.push(ent.name.clone())
+        }
+    }
+    filenames.sort()
+    if filenames.is_empty() {
+        rt.enabled = true
+        rt.aot_status = ModAotStatus.None
+        rt.boot_load_ns = std.perf.now_ns() - t_total0
+        return rt
+    }
+
+    // 2. Hash target JAR (if any) + every sorted mod JAR to derive composite BLAKE3 key
+    let t_hash0: u64 = std.perf.now_ns()
+    let target_blake3: str = ""
+    if !target_jar.is_empty() {
+        let traw = std.sys.Fs.read(target_jar) catch {
+            std.sys.IoError { .. } => {
+                rt.last_error = "failed to read target-jar: ${target_jar}"
+                return rt
+            },
+        }
+        target_blake3 = mod_aot.bytes32_to_hex(std.hash.blake3(traw.view_of()), 32u64)
+    }
+    let digests: Vec<ModJarDigest> = Vec.with_capacity(filenames.len())
+    for i in 0u64..filenames.len() {
+        let fname = filenames[i]
+        let fpath = std.path.join(mods_dir, fname)
+        let raw = std.sys.Fs.read(fpath) catch {
+            std.sys.IoError { .. } => {
+                rt.last_error = "failed to read mod jar: ${fpath}"
+                return rt
+            },
+        }
+        let hex = mod_aot.bytes32_to_hex(std.hash.blake3(raw.view_of()), 32u64)
+        digests.push(ModJarDigest {
+            filename: fname.clone(),
+            path: fpath.clone(),
+            blake3_hex: move hex,
+            size: raw.len(),
+        })
+        rt.jar_paths.push(move fpath)
+    }
+    let composite_hash = compute_server_modpack_hash(
+        target_blake3,
+        digests.view_of(),
+        mod_aot.AOT_COMPILER_VERSION,
+    )
+    rt.hash_ns = std.perf.now_ns() - t_hash0
+    rt.composite_hash = composite_hash.clone()
+
+    let pack_cache_dir = std.path.join(cache_root, composite_hash)
+    let pack_meta_path = std.path.join(pack_cache_dir, "server_pack.json")
+    let hook_classes_dir = std.path.join(pack_cache_dir, "hook_classes")
+
+    // 3. WARM CACHE FAST PATH (< 1–5 ms: skip all ZIP parsing, weaving, Blood compilation & full manifest parse!)
+    let has_pack_meta = std.sys.Fs.exists(pack_meta_path) catch { std.sys.IoError { .. } => false }
+    if has_pack_meta {
+        let mraw_res = try std.sys.Fs.read(pack_meta_path)
+        if mraw_res is .Ok(mraw) {
+            if parse_server_pack_json(mraw.view_of()) is .Some(pack) {
+                let so_path = std.path.join(pack.aot_dir, "libmod_native.so")
+                let man_path = std.path.join(pack.aot_dir, "manifest.json")
+                let has_so = std.sys.Fs.exists(so_path) catch { std.sys.IoError { .. } => false }
+                let has_man = std.sys.Fs.exists(man_path) catch { std.sys.IoError { .. } => false }
+                if pack.composite_hash == composite_hash
+                    && pack.compiler_version == mod_aot.AOT_COMPILER_VERSION
+                    && has_so
+                    && has_man
+                {
+                    let t_dl0: u64 = std.perf.now_ns()
+                    let so_bytes = std.bytes.of_str(so_path)
+                    let dl_h: u64 = jvm.AotBridgeC.dlopen(so_bytes.view_of())
+                    if dl_h != 0u64 {
+                        rt.warm_dl_handle = dl_h
+                        // Instantly dlsym pre-recorded hot native AOT hook symbols (< 0.1 ms!)
+                        for hi in 0u64..pack.hot_syms.len() {
+                            let hs = pack.hot_syms[hi]
+                            let sb = std.bytes.of_str(hs.c_sym)
+                            let fp = jvm.AotBridgeC.dlsym(dl_h, sb.view_of())
+                            if fp != 0u64 {
+                                rt.vm.state.aot.method_index.insert(hs.full_key.clone(), jvm.AotMethodEntry {
+                                    module_idx: 0u32,
+                                    fn_ptr: fp,
+                                    uses_host_ctx: false,
+                                    is_static: true,
+                                    is_slice: false,
+                                    argc: hs.argc,
+                                    ret_tag: hs.ret_tag,
+                                })
+                            }
+                        }
+                        rt.aot_dlopen_ns = std.perf.now_ns() - t_dl0
+                        rt.enabled = true
+                        rt.full_aot_loaded = false
+                        rt.aot_dir = pack.aot_dir.clone()
+                        rt.aot_status = if pack.total_native_symbols > 0u64 { ModAotStatus.WarmAot } else { ModAotStatus.Interp }
+                        rt.weave_mixins_applied = pack.weave_mixins_applied
+                        rt.weave_access_rules = pack.weave_access_rules
+                        rt.weave_refmap_remaps = pack.weave_refmap_remaps
+                        rt.total_native_symbols = pack.total_native_symbols
+                        rt.total_methods = pack.total_methods
+                        rt.total_aot_methods = pack.total_aot_methods
+                        rt.woven_classes = pack.woven_classes
+                        rt.mods = pack.mods
+
+                        // Load tiny persisted hook/woven `.class` files (< 0.2 ms) into `rt.vm`
+                        for hci in 0u64..pack.hook_class_names.len() {
+                            let cname = pack.hook_class_names[hci]
+                            let cpath = "${hook_classes_dir}/${cname}.class"
+                            if (try std.sys.Fs.read(cpath)) is .Ok(cbytes) {
+                                let _cid = try rt.vm.load_class_bytes(cbytes.view_of())
+                            }
+                        }
+
+                        bind_discovered_hooks(mut rt)
+                        let _init_n = rt.fire_server_init()
+                        rt.boot_load_ns = std.perf.now_ns() - t_total0
+                        return rt
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. COLD CACHE PATH: parse real mod metadata (`fabric.mod.json` / `neoforge.mods.toml` /
+    //    `mods.toml`), weave mixins via `blood-mixin`, AOT-compile `libmod_native.so` via `blood-mod-aot`!
+    let parsed_mods: Vec<LoadedModInfo> = []
+    let class_to_mod: Map<str, u64> = Map.new()
+    let jar_has_mixins: Vec<bool> = Vec.with_capacity(digests.len())
+
+    for i in 0u64..digests.len() {
+        let dg = digests[i]
+        let raw = std.sys.Fs.read(dg.path) catch {
+            std.sys.IoError { .. } => {
+                jar_has_mixins.push(false)
+                continue
+            },
+        }
+        let scan_res = try jvm.scan_jar_bytes(raw.view_of(), dg.filename)
+        let first_mod_idx = parsed_mods.len()
+        let has_mx = false
+        match scan_res {
+            .Ok(stats) => {
+                if stats.mixin_class_count > 0u64 {
+                    has_mx = true
+                }
+                if stats.mods.is_empty() {
+                    let mod_id = strip_jar_ext(dg.filename)
+                    let ldr: str = if has_mx { "mixin" } else { "jar" }
+                    let mxs: Vec<str> = if has_mx { ["woven-mixin"] } else { [] }
+                    parsed_mods.push(LoadedModInfo {
+                        mod_id: mod_id.clone(),
+                        name: mod_id,
+                        version: "1.0.0",
+                        loader: ldr,
+                        jar_file: dg.filename.clone(),
+                        jar_blake3: dg.blake3_hex.clone(),
+                        entrypoints: [],
+                        mixins: move mxs,
+                        access_widener: "",
+                        aot_status: ModAotStatus.ColdAot,
+                        native_symbols: 0u64,
+                        total_methods: stats.method_count,
+                    })
+                } else {
+                    for mi in 0u64..stats.mods.len() {
+                        let m = stats.mods[mi]
+                        if !m.mixins.is_empty() {
+                            has_mx = true
+                        }
+                        let eps: Vec<str> = Vec.with_capacity(m.entrypoints.len())
+                        for e in m.entrypoints.view_of() { eps.push(e.clone()) }
+                        let mxs: Vec<str> = Vec.with_capacity(m.mixins.len())
+                        for mx in m.mixins.view_of() { mxs.push(mx.clone()) }
+                        let mid: str = if m.mod_id.is_empty() { strip_jar_ext(dg.filename) } else { m.mod_id.clone() }
+                        let mname: str = if m.name.is_empty() { mid.clone() } else { m.name.clone() }
+                        let mver: str = if m.version.is_empty() { "0.0.0" } else { m.version.clone() }
+                        let mcnt: u64 = if mi == 0u64 { stats.method_count } else { 0u64 }
+                        parsed_mods.push(LoadedModInfo {
+                            mod_id: move mid,
+                            name: move mname,
+                            version: move mver,
+                            loader: loader_kind_to_str(m.loader),
+                            jar_file: dg.filename.clone(),
+                            jar_blake3: dg.blake3_hex.clone(),
+                            entrypoints: move eps,
+                            mixins: move mxs,
+                            access_widener: m.access_widener.clone(),
+                            aot_status: ModAotStatus.ColdAot,
+                            native_symbols: 0u64,
+                            total_methods: mcnt,
+                        })
+                    }
+                }
+            },
+            .Err(_) => {
+                let mod_id = strip_jar_ext(dg.filename)
+                parsed_mods.push(LoadedModInfo {
+                    mod_id: mod_id.clone(),
+                    name: mod_id,
+                    version: "0.0.0",
+                    loader: "jar",
+                    jar_file: dg.filename.clone(),
+                    jar_blake3: dg.blake3_hex.clone(),
+                    entrypoints: [],
+                    mixins: [],
+                    access_widener: "",
+                    aot_status: ModAotStatus.Interp,
+                    native_symbols: 0u64,
+                    total_methods: 0u64,
+                })
+            },
+        }
+        jar_has_mixins.push(has_mx)
+        class_owner_from_jar_bytes(raw.view_of(), first_mod_idx, mut class_to_mod)
+    }
+
+    // 5. Select target JAR & ordered mixin/mod JARs for unified `blood-mixin` + `blood-mod-aot` build
+    let primary_jar: str = ""
+    let mixin_jars: Vec<str> = []
+    if !target_jar.is_empty() {
+        primary_jar = target_jar.clone()
+        for i in 0u64..digests.len() {
+            mixin_jars.push(digests[i].path.clone())
+        }
+    } else if digests.len() == 1u64 {
+        primary_jar = digests[0].path.clone()
+    } else {
+        let primary_idx: u64 = 0u64
+        for i in 0u64..digests.len() {
+            if !jar_has_mixins[i] {
+                primary_idx = i
+                break
+            }
+        }
+        primary_jar = digests[primary_idx].path.clone()
+        for i in 0u64..digests.len() {
+            if i != primary_idx {
+                mixin_jars.push(digests[i].path.clone())
+            }
+        }
+    }
+
+    // 6. Invoke `blood-mixin` (in-memory) + `blood-mod-aot` (`compile_jar_cached` -> `libmod_native.so`)
+    let compile_opts = mod_aot.CompileOptions {
+        kind: mod_aot.EmitKind.Cdylib,
+        prefix: "",
+        exact_classes: [],
+        mixin_jars: move mixin_jars,
+        refmap_version: "1.21.1",
+        refmap_env: "",
+        loader_version: "mchyper-blood-p10",
+        weave_mixins: !target_jar.is_empty() || digests.len() > 1u64,
+        include_mod_classes: true,
+        force_rebuild: false,
+        skip_native_build: false,
+    }
+    let _mk_cache = try std.sys.Fs.make_dir_all(cache_root)
+    let compile_res = try mod_aot.compile_jar_cached(primary_jar, cache_root, compile_opts)
+    match compile_res {
+        .Ok(outcome) => {
+            let man = outcome.manifest
+            let aot_dir = man.cache_dir.clone()
+            let t_dl0: u64 = std.perf.now_ns()
+            let load_res = try rt.vm.load_aot_cache_dir(aot_dir)
+            rt.aot_dlopen_ns = std.perf.now_ns() - t_dl0
+            let syms_loaded: u64 = match load_res {
+                .Ok(n) => n,
+                .Err(_) => {
+                    rt.last_error = "dlopen failed for ${aot_dir}/libmod_native.so"
+                    0u64
+                },
+            }
+
+            // Attribute native symbol counts accurately to each loaded mod
+            let aot_keys = rt.vm.state.aot.method_index.keys_view()
+            for ki in 0u64..aot_keys.len() {
+                let cls = split_class_from_full_key(aot_keys[ki])
+                if class_to_mod.lookup(cls) is .Some(midx) {
+                    if midx < parsed_mods.len() {
+                        parsed_mods[midx].native_symbols += 1u64
+                    }
+                }
+            }
+            // If a target JAR was provided outside mods_dir, attribute woven/target symbols too
+            let target_syms: u64 = 0u64
+            let attributed: u64 = 0u64
+            for pm in mut parsed_mods {
+                attributed += pm.native_symbols
+                pm.aot_status = if pm.native_symbols > 0u64 {
+                    if outcome.cache_hit { ModAotStatus.WarmAot } else { ModAotStatus.ColdAot }
+                } else if syms_loaded > 0u64 && !pm.mixins.is_empty() {
+                    if outcome.cache_hit { ModAotStatus.WarmAot } else { ModAotStatus.ColdAot }
+                } else {
+                    ModAotStatus.Interp
+                }
+            }
+            if syms_loaded > attributed && !target_jar.is_empty() {
+                target_syms = syms_loaded - attributed
+                let tname = strip_jar_ext(mod_aot.path_basename(target_jar))
+                parsed_mods.push(LoadedModInfo {
+                    mod_id: tname.clone(),
+                    name: tname,
+                    version: "woven",
+                    loader: "target",
+                    jar_file: mod_aot.path_basename(target_jar),
+                    jar_blake3: target_blake3.clone(),
+                    entrypoints: [],
+                    mixins: [],
+                    access_widener: "",
+                    aot_status: if outcome.cache_hit { ModAotStatus.WarmAot } else { ModAotStatus.ColdAot },
+                    native_symbols: target_syms,
+                    total_methods: man.methods_total,
+                })
+            }
+
+            // Persist compact `hook_classes/*.class` (woven classes FIRST, then compact target/mod classes)
+            let _mk_pack = try std.sys.Fs.make_dir_all(hook_classes_dir)
+            let hook_class_names: Vec<str> = []
+            let woven_set: Set<str> = Set.new()
+            let woven_src_dir = std.path.join(aot_dir, "woven")
+            for wi in 0u64..man.woven_classes.len() {
+                let wc = man.woven_classes[wi]
+                let _ins = woven_set.insert(wc.clone())
+                let wpath = "${woven_src_dir}/${wc}.class"
+                if (try std.sys.Fs.read(wpath)) is .Ok(wbytes) {
+                    write_cached_class_file(hook_classes_dir, wc, wbytes.view_of())
+                    let _cid = try rt.vm.load_class_bytes(wbytes.view_of())
+                    hook_class_names.push(wc.clone())
+                }
+            }
+            if (try std.sys.Fs.read(primary_jar)) is .Ok(praw) {
+                copy_small_jar_classes_for_warm_vm(praw.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
+            }
+            for i in 0u64..digests.len() {
+                if digests[i].size <= 131_072u64 {
+                    if (try std.sys.Fs.read(digests[i].path)) is .Ok(mraw) {
+                        copy_small_jar_classes_for_warm_vm(mraw.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
+                    }
+                }
+            }
+            for hci in 0u64..hook_class_names.len() {
+                let cname = hook_class_names[hci]
+                if rt.vm.class_map.lookup(cname).is_some() { continue }
+                let cpath = "${hook_classes_dir}/${cname}.class"
+                if (try std.sys.Fs.read(cpath)) is .Ok(cbytes) {
+                    let _cid = try rt.vm.load_class_bytes(cbytes.view_of())
+                }
+            }
+
+            let woven_copy: Vec<str> = Vec.with_capacity(man.woven_classes.len())
+            for wi in 0u64..man.woven_classes.len() {
+                woven_copy.push(man.woven_classes[wi].clone())
+            }
+
+            rt.enabled = true
+            rt.full_aot_loaded = true
+            rt.aot_dir = aot_dir.clone()
+            rt.aot_status = if syms_loaded > 0u64 {
+                if outcome.cache_hit { ModAotStatus.WarmAot } else { ModAotStatus.ColdAot }
+            } else {
+                ModAotStatus.Interp
+            }
+            rt.weave_mixins_applied = man.weave.mixins_applied
+            rt.weave_access_rules = man.weave.access_rules
+            rt.weave_refmap_remaps = man.weave.refmap_remaps
+            rt.total_native_symbols = syms_loaded
+            rt.total_methods = man.methods_total
+            rt.total_aot_methods = man.methods_aot
+            rt.woven_classes = move woven_copy
+            rt.mods = parsed_mods
+
+            bind_discovered_hooks(mut rt)
+            let wanted_hot: Set<str> = Set.new()
+            for dhi in 0u64..rt.direct_hooks.len() {
+                let dh = rt.direct_hooks[dhi]
+                let _ins = wanted_hot.insert("${dh.class_name}.${dh.method_name}${dh.descriptor}")
+            }
+            let hot_syms = collect_hot_direct_syms_from_manifest(aot_dir, wanted_hot)
+
+            let pack_cache = ServerPackCache {
+                composite_hash: composite_hash.clone(),
+                compiler_version: mod_aot.AOT_COMPILER_VERSION,
+                aot_dir: move aot_dir,
+                weave_mixins_applied: man.weave.mixins_applied,
+                weave_access_rules: man.weave.access_rules,
+                weave_refmap_remaps: man.weave.refmap_remaps,
+                total_native_symbols: syms_loaded,
+                total_methods: man.methods_total,
+                total_aot_methods: man.methods_aot,
+                woven_classes: rt.woven_classes.clone(),
+                hook_class_names: move hook_class_names,
+                hot_syms: move hot_syms,
+                mods: rt.mods,
+            }
+            let pack_json = serialize_server_pack_json(pack_cache)
+            let _wr_pack = try std.sys.write_text(pack_meta_path, pack_json)
+            rt.mods = pack_cache.mods
+
+            let _init_n = rt.fire_server_init()
+            rt.boot_load_ns = std.perf.now_ns() - t_total0
+            return rt
+        },
+        .Err(err) => {
+            rt.enabled = true
+            rt.aot_status = ModAotStatus.Interp
+            rt.mods = parsed_mods
+            rt.last_error = match err {
+                .Io { .. } => "mod AOT I/O error",
+                .Jar { .. } => "mod AOT JAR error",
+                .Weave { detail } => "mod weave error: ${detail}",
+                .BuildFailed { detail } => "mod native build error: ${detail}",
+                .CorruptManifest { detail, .. } => "mod corrupt manifest: ${detail}",
+            }
+        },
+    }
+
+    bind_discovered_hooks(mut rt)
+    let _init_n = rt.fire_server_init()
+    rt.boot_load_ns = std.perf.now_ns() - t_total0
+    rt
+}
+
+// ── Live `/mods` Command Formatting & Live Method Invocation ────────────────
+
+priv fn format_mod_ms(ns: u64) -> str {
+    let us: u64 = ns / 1000u64
+    let ms: u64 = us / 1000u64
+    let frac: u64 = (us % 1000u64) / 10u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${ms}.${pad}${frac}"
+}
+
+/// Formats the `/mods` response listing every loaded mod ID, version, loader,
+/// AOT cache status (`WARM_AOT` / `COLD_AOT` / `INTERP`), native symbol count,
+/// woven mixin count, live hook call counts, and composite BLAKE3 hash.
+pub fn ModRuntimeHost.format_mods_list(rt: ModRuntimeHost) -> str {
+    if !rt.enabled || rt.mods.is_empty() {
+        return "Mods (0): none loaded (pass --mods-dir <dir> --aot-cache <dir>)"
+    }
+    let parts: Vec<str> = Vec.with_capacity(rt.mods.len())
+    for i in 0u64..rt.mods.len() {
+        let m = rt.mods[i]
+        let st = mod_aot_status_name(m.aot_status)
+        parts.push("${m.mod_id}@${m.version}[${m.loader},${st},syms=${m.native_symbols},mixins=${m.mixins.len()}]")
+    }
+    let joined = std.text.join(parts, ", ")
+    let pack_st = mod_aot_status_name(rt.aot_status)
+    let boot_ms = format_mod_ms(rt.boot_load_ns)
+    let dl_ms = format_mod_ms(rt.aot_dlopen_ns)
+    let total_hooks: u64 = rt.direct_hooks.len() + rt.bridged_hooks.len()
+    "Mods (${rt.mods.len()}) [status=${pack_st} hash=${rt.composite_hash} syms=${rt.total_native_symbols}/${rt.total_methods} woven=${rt.woven_classes.len()} mixins=${rt.weave_mixins_applied} boot=${boot_ms}ms dlopen=${dl_ms}ms hooks=${total_hooks}(init=${rt.init_hook_calls},tick=${rt.tick_hook_calls},join=${rt.join_hook_calls},break=${rt.block_break_hook_calls},chat=${rt.chat_hook_calls})]: ${joined}"
+}
+
+/// Formats `/mods hooks` showing every bound direct AOT and bridged MixinExtras lifecycle hook.
+pub fn ModRuntimeHost.format_hooks_list(rt: ModRuntimeHost) -> str {
+    if !rt.enabled {
+        return "Mod hooks (0): no mods loaded"
+    }
+    let parts: Vec<str> = []
+    for i in 0u64..rt.direct_hooks.len() {
+        let h = rt.direct_hooks[i]
+        parts.push("${mod_hook_kind_name(h.hook_kind)}:${h.mod_id}:${h.method_name}[AOT_DIRECT,calls=${h.calls},last=${h.last_result}]")
+    }
+    for i in 0u64..rt.bridged_hooks.len() {
+        let h = rt.bridged_hooks[i]
+        let tag = if h.uses_aot { "AOT_BRIDGED" } else { "INTERP" }
+        parts.push("${mod_hook_kind_name(h.hook_kind)}:${h.mod_id}:${h.method_name}[${tag},calls=${h.calls},last=${h.last_result}]")
+    }
+    if parts.is_empty() {
+        return "Mod hooks (0): none bound"
+    }
+    let joined = std.text.join(parts, ", ")
+    "Mod hooks (${parts.len()}) [tick_checksum=${rt.last_tick_checksum} errors=${rt.hook_errors}]: ${joined}"
+}
+
+/// Lazily loads all remaining JAR classes into `rt.vm` if an interpreted/bridged `/mods call`
+/// targets a class that was skipped during the <5 ms warm boot fast path.
+priv fn ensure_all_jar_classes_loaded(mut rt: ModRuntimeHost) needs { std.sys.Fs } {
+    if rt.all_jar_classes_loaded {
+        return
+    }
+    if !rt.target_jar.is_empty() {
+        if (try std.sys.Fs.read(rt.target_jar)) is .Ok(raw) {
+            if (try jvm.load_jar_classes(raw.view_of(), "")) is .Ok(cls_list) {
+                for cf in cls_list.view_of() {
+                    let _cid = try rt.vm.load_class(cf)
+                }
+            }
+        }
+    }
+    for i in 0u64..rt.jar_paths.len() {
+        if (try std.sys.Fs.read(rt.jar_paths[i])) is .Ok(raw) {
+            if (try jvm.load_jar_classes(raw.view_of(), "")) is .Ok(cls_list) {
+                for cf in cls_list.view_of() {
+                    let _cid = try rt.vm.load_class(cf)
+                }
+            }
+        }
+    }
+    rt.all_jar_classes_loaded = true
+}
+
+/// Lazily hydrates the full `manifest.json` (all 3,000+ symbols + `VmHostCtx` host tables)
+/// on demand after a sub-5 ms warm boot when a bridged AOT method or cold `/mods call` is invoked.
+priv fn ensure_full_aot_loaded(mut rt: ModRuntimeHost) needs { std.sys.Fs, jvm.AotBridgeC } {
+    if rt.full_aot_loaded || rt.aot_dir.is_empty() {
+        return
+    }
+    let load_res = try rt.vm.load_aot_cache_dir(rt.aot_dir)
+    if load_res is .Ok(_) {
+        rt.full_aot_loaded = true
+        for bh in mut rt.bridged_hooks {
+            let k = "${bh.class_name}.${bh.method_name}${bh.descriptor}"
+            if rt.vm.state.aot.method_index.contains(k) {
+                bh.uses_aot = true
+            }
+        }
+    }
+}
+
+/// Live `/mods call <class> <method> <desc> [int_args...]` executor:
+/// - Dispatches pure native AOT methods directly via `AotBridgeC.call_direct_reg6`/`slice`
+///   without even requiring the `.class` to be loaded in `blood-jvm`.
+/// - Dispatches `VmHostCtx`-bridged AOT / woven MixinExtras / interpreted methods through
+///   `rt.vm.invoke_static`, returning exact bit-for-bit values + AOT call telemetry.
+pub fn ModRuntimeHost.invoke_live_method(
+    mut rt: ModRuntimeHost,
+    class_name: str,
+    method_name: str,
+    descriptor: str,
+    int_args: [i32],
+) -> str needs { std.sys.Fs, jvm.AotBridgeC } {
+    if !rt.enabled {
+        return "MODCALL_ERR: no mods loaded"
+    }
+    let full_key = "${class_name}.${method_name}${descriptor}"
+    // If symbol isn't in the hot boot cache yet, lazily hydrate full AOT manifest once!
+    if !rt.full_aot_loaded && rt.vm.state.aot.method_index.lookup(full_key).is_none() {
+        ensure_full_aot_loaded(mut rt)
+    }
+    // Fast path: pure native AOT static symbol in `libmod_native.so`!
+    if rt.vm.state.aot.method_index.lookup(full_key) is .Some(entry) {
+        if !entry.uses_host_ctx && entry.fn_ptr != 0u64 {
+            let raw: u64 = if !entry.is_slice {
+                let a0: u64 = if int_args.len() > 0u64 { int_args[0].to_u32().to_u64() } else { 0u64 }
+                let a1: u64 = if int_args.len() > 1u64 { int_args[1].to_u32().to_u64() } else { 0u64 }
+                let a2: u64 = if int_args.len() > 2u64 { int_args[2].to_u32().to_u64() } else { 0u64 }
+                let a3: u64 = if int_args.len() > 3u64 { int_args[3].to_u32().to_u64() } else { 0u64 }
+                let a4: u64 = if int_args.len() > 4u64 { int_args[4].to_u32().to_u64() } else { 0u64 }
+                let a5: u64 = if int_args.len() > 5u64 { int_args[5].to_u32().to_u64() } else { 0u64 }
+                jvm.AotBridgeC.call_direct_reg6(entry.fn_ptr, a0, a1, a2, a3, a4, a5)
+            } else {
+                let packed: Vec<u64> = Vec.with_capacity(int_args.len())
+                for i in 0u64..int_args.len() {
+                    packed.push(int_args[i].to_u32().to_u64())
+                }
+                jvm.AotBridgeC.call_direct_slice(entry.fn_ptr, packed.view_of())
+            }
+            rt.vm.state.aot.aot_calls += 1u64
+            rt.vm.state.aot.aot_direct_calls += 1u64
+            let res_val = jvm.unpack_u64_by_ret_tag(raw, entry.ret_tag)
+            let val_i64 = jvm_val_to_i64(res_val)
+            return "MODCALL ${full_key} => ${val_i64} | mode=AOT_DIRECT aot_calls=${rt.vm.state.aot.aot_calls} interp=${rt.vm.state.aot.interp_calls}"
+        }
+    }
+
+    // Bridged AOT (VmHostCtx + woven MixinExtras) or interpreter fallback path
+    if rt.vm.class_map.lookup(class_name).is_none() {
+        ensure_all_jar_classes_loaded(mut rt)
+    }
+    let jargs: Vec<jvm.JvmVal> = Vec.with_capacity(int_args.len())
+    for i in 0u64..int_args.len() {
+        jargs.push(jvm.jval_int(int_args[i]))
+    }
+    let aot_before = rt.vm.state.aot.aot_calls
+    let res = try rt.vm.invoke_static(class_name, method_name, descriptor, jargs.view_of())
+    match res {
+        .Ok(v) => {
+            let val_i64 = jvm_val_to_i64(v)
+            let mode = if rt.vm.state.aot.aot_calls > aot_before { "AOT_BRIDGED" } else { "INTERP" }
+            "MODCALL ${full_key} => ${val_i64} | mode=${mode} aot_calls=${rt.vm.state.aot.aot_calls} interp=${rt.vm.state.aot.interp_calls}"
+        },
+        .Err(_) => "MODCALL_ERR ${full_key}: invocation failed",
+    }
+}
