@@ -1,0 +1,310 @@
+/// Spike 3A: `pkg/verify` DPOR model check of sharded `Mutex` region-bucket chunk locking
+/// for bidirectional cross-chunk pipe transfers (`Chunk 0 <-> Chunk 1`) + concurrent auditor.
+///
+/// Protocols tested:
+/// - `.Ordered`: canonical lock order `min(src, dst)` -> `max(src, dst)` (PROVED: 0 deadlocks, 0 dupes/losses)
+/// - `.DeadlockBug`: 1-line bug acquiring `(src, dst)` without sorting (CAUGHT: AB/BA deadlock + shrunk trace)
+/// - `.RaceDupeBug`: 1-line bug locking only `src` chunk and skipping `dst` lock across chunk boundary
+///   (CAUGHT: real permanent item duplication/loss at end of run + shrunk replayable trace)
+namespace spike3
+
+pub const INITIAL_CHUNK_0: i64 = 10i64
+pub const INITIAL_CHUNK_1: i64 = 10i64
+pub const INITIAL_TOTAL: i64 = 20i64
+pub const PIPE_0_TO_1_AMT: i64 = 3i64
+pub const PIPE_1_TO_0_AMT: i64 = 4i64
+
+// Shared object IDs for DPOR conflict detection (`verify.ConcEvent.conflicts`).
+priv const OBJ_LOCK_0: u64 = 1u64
+priv const OBJ_LOCK_1: u64 = 2u64
+priv const OBJ_CHUNK_0: u64 = 3u64
+priv const OBJ_CHUNK_1: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+pub enum LockMode {
+    Ordered,
+    DeadlockBug,
+    RaceDupeBug,
+}
+
+@derive(Copy, Eq)
+priv enum LockActorPc {
+    LockFirst,
+    LockSecond,
+    ReadSrc,
+    DebitSrc,
+    ReadDst,
+    CreditDst,
+    UnlockSecond,
+    UnlockFirst,
+    AuditRead,
+    Done,
+}
+
+@derive(Copy)
+priv struct LockWorld {
+    priv mode: LockMode
+    priv pc: [LockActorPc; 3]
+    priv lock_owner: [i32; 2]
+    priv items: [i64; 2]
+    priv local_val: [i64; 3]
+    priv observed_bad_total: bool
+}
+
+priv fn lock_world_init(mode: LockMode) -> LockWorld {
+    LockWorld {
+        mode,
+        pc: [.LockFirst, .LockFirst, .LockFirst],
+        lock_owner: [-1i32, -1i32],
+        items: [INITIAL_CHUNK_0, INITIAL_CHUNK_1],
+        local_val: [0i64, 0i64, 0i64],
+        observed_bad_total: false,
+    }
+}
+
+priv fn first_lock_for(mode: LockMode, actor: u16) -> u64 {
+    if actor == 2u16 {
+        // Auditor always locks 0 then 1.
+        return 0u64
+    }
+    if (mode is .DeadlockBug) || (mode is .RaceDupeBug) {
+        // Lock `src` first (DeadlockBug then locks `dst` in reverse order; RaceDupeBug skips `dst` lock!).
+        if actor == 0u16 { 0u64 } else { 1u64 }
+    } else {
+        // Fixed canonical order: min(0, 1) = 0.
+        0u64
+    }
+}
+
+priv fn second_lock_for(mode: LockMode, actor: u16) -> u64 {
+    if first_lock_for(mode, actor) == 0u64 { 1u64 } else { 0u64 }
+}
+
+priv fn lock_obj(id: u64) -> u64 {
+    if id == 0u64 { OBJ_LOCK_0 } else { OBJ_LOCK_1 }
+}
+
+priv fn chunk_obj(id: u64) -> u64 {
+    if id == 0u64 { OBJ_CHUNK_0 } else { OBJ_CHUNK_1 }
+}
+
+priv fn src_chunk(actor: u16) -> u64 {
+    if actor == 0u16 { 0u64 } else { 1u64 }
+}
+
+priv fn dst_chunk(actor: u16) -> u64 {
+    if actor == 0u16 { 1u64 } else { 0u64 }
+}
+
+priv fn transfer_amt(actor: u16) -> i64 {
+    if actor == 0u16 { PIPE_0_TO_1_AMT } else { PIPE_1_TO_0_AMT }
+}
+
+priv fn is_enabled(w: LockWorld, actor: u16) -> bool {
+    let idx: u64 = actor.to_u64()
+    match w.pc[idx] {
+        .LockFirst => w.lock_owner[first_lock_for(w.mode, actor)] == -1i32,
+        .LockSecond => w.lock_owner[second_lock_for(w.mode, actor)] == -1i32,
+        .Done => false,
+        _ => true,
+    }
+}
+
+priv fn ready_lock_actors(w: LockWorld) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in 0u64..3u64 {
+        let actor: u16 = a.to_u16()
+        if is_enabled(w, actor) {
+            out.push(actor)
+        }
+    }
+    out
+}
+
+priv fn blocked_lock_events(w: LockWorld) -> Vec<verify.ConcEvent> {
+    let out: Vec<verify.ConcEvent> = []
+    for a in 0u64..3u64 {
+        let actor: u16 = a.to_u16()
+        match w.pc[a] {
+            .LockFirst => {
+                let lid = first_lock_for(w.mode, actor)
+                out.push(verify.ConcEvent { actor, obj: lock_obj(lid), access: .Rmw, site: 1u32, value: lid, progress: 0u64 })
+            },
+            .LockSecond => {
+                let lid = second_lock_for(w.mode, actor)
+                out.push(verify.ConcEvent { actor, obj: lock_obj(lid), access: .Rmw, site: 2u32, value: lid, progress: 0u64 })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn all_done(w: LockWorld) -> bool {
+    (w.pc[0] is .Done) && (w.pc[1] is .Done) && (w.pc[2] is .Done)
+}
+
+priv fn step_lock_actor(mut w: LockWorld, actor: u16) -> verify.ConcEvent {
+    let idx: u64 = actor.to_u64()
+    let l1: u64 = first_lock_for(w.mode, actor)
+    let l2: u64 = second_lock_for(w.mode, actor)
+    let s: u64 = src_chunk(actor)
+    let d: u64 = dst_chunk(actor)
+    let amt: i64 = transfer_amt(actor)
+
+    match w.pc[idx] {
+        .LockFirst => {
+            w.lock_owner[l1] = actor.to_i32()
+            // 1-line race bug: pipe actor locks only `src` and skips acquiring `dst` lock!
+            w.pc[idx] = if (w.mode is .RaceDupeBug) && actor != 2u16 { .ReadSrc } else { .LockSecond }
+            verify.ConcEvent { actor, obj: lock_obj(l1), access: .Rmw, site: 1u32, value: l1, progress: 0u64 }
+        },
+        .LockSecond => {
+            w.lock_owner[l2] = actor.to_i32()
+            w.pc[idx] = if actor == 2u16 { .AuditRead } else { .ReadSrc }
+            verify.ConcEvent { actor, obj: lock_obj(l2), access: .Rmw, site: 2u32, value: l2, progress: 0u64 }
+        },
+        .AuditRead => {
+            let total: i64 = w.items[0] + w.items[1]
+            if total != INITIAL_TOTAL {
+                w.observed_bad_total = true
+            }
+            w.pc[idx] = .UnlockSecond
+            verify.ConcEvent { actor, obj: OBJ_CHUNK_0, access: .Read, site: 9u32, value: total.to_u64(), progress: 0u64 }
+        },
+        .ReadSrc => {
+            w.local_val[idx] = w.items[s]
+            w.pc[idx] = .DebitSrc
+            verify.ConcEvent { actor, obj: chunk_obj(s), access: .Read, site: 3u32, value: w.local_val[idx].to_u64(), progress: 0u64 }
+        },
+        .DebitSrc => {
+            let next_src: i64 = w.local_val[idx] - amt
+            w.items[s] = next_src
+            w.pc[idx] = .ReadDst
+            verify.ConcEvent { actor, obj: chunk_obj(s), access: .Write, site: 4u32, value: next_src.to_u64(), progress: 0u64 }
+        },
+        .ReadDst => {
+            w.local_val[idx] = w.items[d]
+            w.pc[idx] = .CreditDst
+            verify.ConcEvent { actor, obj: chunk_obj(d), access: .Read, site: 5u32, value: w.local_val[idx].to_u64(), progress: 0u64 }
+        },
+        .CreditDst => {
+            let next_dst: i64 = w.local_val[idx] + amt
+            w.items[d] = next_dst
+            w.pc[idx] = .UnlockSecond
+            verify.ConcEvent { actor, obj: chunk_obj(d), access: .Write, site: 6u32, value: next_dst.to_u64(), progress: 0u64 }
+        },
+        .UnlockSecond => {
+            if w.lock_owner[l2] == actor.to_i32() {
+                w.lock_owner[l2] = -1i32
+            }
+            w.pc[idx] = .UnlockFirst
+            verify.ConcEvent { actor, obj: lock_obj(l2), access: .Write, site: 7u32, value: l2, progress: 0u64 }
+        },
+        .UnlockFirst => {
+            if w.lock_owner[l1] == actor.to_i32() {
+                w.lock_owner[l1] = -1i32
+            }
+            w.pc[idx] = .Done
+            verify.ConcEvent { actor, obj: lock_obj(l1), access: .Write, site: 8u32, value: l1, progress: 1u64 }
+        },
+        .Done => verify.ConcEvent { actor, obj: 0u64, access: .Read, site: 0u32, value: 0u64, progress: 0u64 },
+    }
+}
+
+/// Prefer continuing the last actor when enabled so default runs add 0 preemptions (DPOR contract).
+priv fn pick_choice(prefix: Vec<u16>, choices: Vec<u16>, enabled: Vec<u16>) -> u16 {
+    let step_idx: u64 = choices.len()
+    if step_idx < prefix.len() {
+        let want: u16 = prefix[step_idx]
+        if enabled.contains(want) {
+            return want
+        }
+    }
+    if step_idx > 0u64 {
+        let prev: u16 = choices[step_idx - 1u64]
+        if enabled.contains(prev) {
+            return prev
+        }
+    }
+    enabled[0]
+}
+
+/// Deterministic schedule replay harness for sharded Mutex chunk locking.
+pub fn run_lock_schedule(mode: LockMode, prefix: Vec<u16>) -> verify.ConcRunResult {
+    let w = lock_world_init(mode)
+    let events: Vec<verify.ConcEvent> = []
+    let choices: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+
+    while choices.len() < 64u64 {
+        if w.observed_bad_total {
+            return verify.ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: .Failed {
+                    tag: "conservation-violation-midflight",
+                    message: "auditor observed chunk0=${w.items[0]} + chunk1=${w.items[1]} != ${INITIAL_TOTAL}",
+                },
+            }
+        }
+        let enabled = ready_lock_actors(w)
+        if enabled.len() == 0u64 {
+            if !all_done(w) {
+                return verify.ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end: .Failed {
+                        tag: "deadlock",
+                        message: "AB/BA region lock deadlock (lock0 owner=${w.lock_owner[0]}, lock1 owner=${w.lock_owner[1]})",
+                    },
+                    pending: blocked_lock_events(w),
+                }
+            }
+            let total: i64 = w.items[0] + w.items[1]
+            let expect_0: i64 = INITIAL_CHUNK_0 - PIPE_0_TO_1_AMT + PIPE_1_TO_0_AMT
+            let expect_1: i64 = INITIAL_CHUNK_1 + PIPE_0_TO_1_AMT - PIPE_1_TO_0_AMT
+            if total != INITIAL_TOTAL || w.items[0] != expect_0 || w.items[1] != expect_1 {
+                return verify.ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end: .Failed {
+                        tag: "item-conservation-race",
+                        message: "item dupe/loss: final=(${w.items[0]}, ${w.items[1]}) total=${total}, expected=(${expect_0}, ${expect_1}) total=${INITIAL_TOTAL}",
+                    },
+                }
+            }
+            return verify.ConcRunResult { events, choices, enabled_at, end: .Ok }
+        }
+        let c: u16 = pick_choice(prefix, choices, enabled)
+        let ev = step_lock_actor(mut w, c)
+        events.push(ev)
+        choices.push(c)
+        enabled_at.push(enabled)
+    }
+
+    verify.ConcRunResult { events, choices, enabled_at, end: .StepLimit }
+}
+
+pub fn check_locking_dpor(mode: LockMode, max_preemptions: u32) -> verify.ConcVerdict {
+    let cfg = verify.ConcConfig {
+        max_actors: 3u16,
+        max_preemptions,
+        max_schedules: 50_000u64,
+        max_steps: 64u64,
+    }
+    verify.explore_dpor(cfg, { p => run_lock_schedule(mode, p) })
+}
+
+pub fn check_locking_dfs(mode: LockMode, max_preemptions: u32) -> verify.ConcVerdict {
+    let cfg = verify.ConcConfig {
+        max_actors: 3u16,
+        max_preemptions,
+        max_schedules: 50_000u64,
+        max_steps: 64u64,
+    }
+    verify.explore_dfs(cfg, { p => run_lock_schedule(mode, p) })
+}

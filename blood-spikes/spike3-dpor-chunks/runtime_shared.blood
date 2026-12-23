@@ -1,0 +1,81 @@
+/// Real runtime stress test of Blood's linear `Shared<Mutex<ChunkBucket>>` and
+/// immutable `Shared<ChunkSnapshot>` across `std.tasks.PoolTasks` threads.
+/// Exercises real lock ordering, atomic RC sharing inside `fork { ... }`, and clean
+/// linear `Shared.release` / `Shared.release_mutex` under `BLOOD_RT_SCRUB=1`.
+namespace spike3
+
+@derive(Copy, Eq)
+pub struct ChunkBucket {
+    pub chunk_id: u64
+    pub items: i64
+}
+
+@derive(Copy, Eq)
+pub struct RegionSnapshot {
+    pub version: u64
+    pub chunk0_items: i64
+    pub chunk1_items: i64
+}
+
+/// Named helper for `fork { ... }` (closure calls like `Shared.with_mutex` directly
+/// inside `fork` hit `unsupported:closure`, so move them into a named `fn` per `traps.md`).
+priv fn transfer_worker(
+    move b0: Shared<Mutex<ChunkBucket>>,
+    move b1: Shared<Mutex<ChunkBucket>>,
+    rounds: u64,
+    delta0: i64,
+    delta1: i64,
+) -> u64 {
+    for _ in 0u64..rounds {
+        // Canonical lock order: always b0 then b1 (matches DPOR-proved LockMode.Ordered).
+        Shared.with_mutex(b0) { mut c0 =>
+            Shared.with_mutex(b1) { mut c1 =>
+                c0.items += delta0
+                c1.items += delta1
+            }
+        }
+    }
+    Shared.release_mutex(move b0)
+    Shared.release_mutex(move b1)
+    rounds
+}
+
+priv fn snapshot_reader(move snap: Shared<RegionSnapshot>, reads: u64) -> i64 {
+    let ok: i64 = 0i64
+    for _ in 0u64..reads {
+        let sum: i64 = Shared.with(snap) { r => r.chunk0_items + r.chunk1_items }
+        if sum == INITIAL_TOTAL {
+            ok += 1i64
+        }
+    }
+    Shared.release(move snap)
+    ok
+}
+
+/// Runs concurrent bidirectional cross-chunk transfers across real `PoolTasks` threads
+/// and verifies exact item conservation + clean linear handle release.
+pub fn run_live_pool_conservation(rounds: u64) -> (i64, i64, i64) needs { std.tasks.Tasks } {
+    let b0 = Shared.new_mutex(ChunkBucket { chunk_id: 0u64, items: INITIAL_CHUNK_0 })
+    let b1 = Shared.new_mutex(ChunkBucket { chunk_id: 1u64, items: INITIAL_CHUNK_1 })
+    let snap = Shared.new(RegionSnapshot {
+        version: 1u64,
+        chunk0_items: INITIAL_CHUNK_0,
+        chunk1_items: INITIAL_CHUNK_1,
+    })
+
+    let reader_hits: i64 = scope {
+        let t0 = fork { transfer_worker(move b0.share(), move b1.share(), rounds, -1i64, 1i64) }
+        let t1 = fork { transfer_worker(move b0.share(), move b1.share(), rounds, 1i64, -1i64) }
+        let t2 = fork { snapshot_reader(move snap.share(), rounds) }
+        let _ = t0.join_ok()
+        let _ = t1.join_ok()
+        t2.join_ok()
+    }
+
+    let final0: i64 = Shared.with_mutex(b0) { mut c0 => c0.items }
+    let final1: i64 = Shared.with_mutex(b1) { mut c1 => c1.items }
+    Shared.release_mutex(move b0)
+    Shared.release_mutex(move b1)
+    Shared.release(move snap)
+    (final0, final1, reader_hits)
+}

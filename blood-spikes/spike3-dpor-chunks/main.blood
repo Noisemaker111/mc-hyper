@@ -1,0 +1,152 @@
+/// CLI runner for Spike 3 (`pkg/verify` DPOR model check of chunk locking & RCU swap).
+namespace spike3
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn format_ms(ns: u64) -> str {
+    let us: u64 = ns / 1000u64
+    let whole: u64 = us / 1000u64
+    let frac: u64 = us % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+priv fn choices_str(xs: Vec<u16>) -> str {
+    let out: str = "["
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push(", ") }
+        std.text.push_u64(mut out, xs[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
+priv fn report_verdict(label: str, v: verify.ConcVerdict, elapsed_ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ms = format_ms(elapsed_ns)
+    match v {
+        .Proved { schedules, steps } => {
+            write_line("DPOR ${label}: PROVED schedules=${schedules} steps=${steps} ms=${ms}")?
+        },
+        .Bounded { schedules, steps } => {
+            write_line("DPOR ${label}: BOUNDED schedules=${schedules} steps=${steps} ms=${ms}")?
+        },
+        .Failed { failure } => {
+            write_line("DPOR ${label}: FAILED tag=${failure.tag} preemptions=${failure.preemptions} choices=${choices_str(failure.choices)} ms=${ms}")?
+            write_line("  msg: ${failure.message}")?
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p_bound: u32 = 8u32
+
+        // 1A. Sharded Mutex Locking — Fixed canonical lock ordering (DPOR + DFS comparison)
+        let t0 = std.perf.now_ns()
+        let v_lock_ok = check_locking_dpor(.Ordered, p_bound)
+        let dt_lock_ok = std.perf.now_ns() - t0
+        report_verdict("mutex-ordered(dpor)", v_lock_ok, dt_lock_ok)?
+
+        let t_dfs = std.perf.now_ns()
+        let v_lock_dfs = check_locking_dfs(.Ordered, p_bound)
+        let dt_lock_dfs = std.perf.now_ns() - t_dfs
+        report_verdict("mutex-ordered(dfs)", v_lock_dfs, dt_lock_dfs)?
+
+        // 1B. Sharded Mutex Locking — Injected 1-line AB/BA deadlock bug + shrink + replay
+        let t1 = std.perf.now_ns()
+        let v_dead = check_locking_dpor(.DeadlockBug, p_bound)
+        let dt_dead = std.perf.now_ns() - t1
+        match v_dead {
+            .Failed { failure } => {
+                let shrunk = verify.shrink_choices(failure, { p => run_lock_schedule(.DeadlockBug, p) })
+                let replay = run_lock_schedule(.DeadlockBug, shrunk.choices)
+                let replayed_ok: bool = replay.end is .Failed { .. }
+                write_line("DPOR mutex-deadlock-mutant: CAUGHT tag=${shrunk.tag} raw_preempt=${shrunk.preemptions} shrunk_choices=${choices_str(shrunk.choices)} replayed=${replayed_ok} ms=${format_ms(dt_dead)}")?
+                write_line(verify.format_conc_failure(shrunk))?
+            },
+            _ => {
+                write_line("ERROR: deadlock mutant was not caught!")?
+                return 1u8
+            },
+        }
+
+        // 1C. Sharded Mutex Locking — Injected 1-line early-unlock item dupe/loss bug + shrink + replay
+        let t2 = std.perf.now_ns()
+        let v_race = check_locking_dpor(.RaceDupeBug, p_bound)
+        let dt_race = std.perf.now_ns() - t2
+        match v_race {
+            .Failed { failure } => {
+                let shrunk = verify.shrink_choices(failure, { p => run_lock_schedule(.RaceDupeBug, p) })
+                let replay = run_lock_schedule(.RaceDupeBug, shrunk.choices)
+                let replayed_ok: bool = replay.end is .Failed { .. }
+                write_line("DPOR mutex-race-mutant: CAUGHT tag=${shrunk.tag} shrunk_choices=${choices_str(shrunk.choices)} replayed=${replayed_ok} ms=${format_ms(dt_race)}")?
+                write_line(verify.format_conc_failure(shrunk))?
+            },
+            _ => {
+                write_line("ERROR: race mutant was not caught!")?
+                return 1u8
+            },
+        }
+
+        // 2A. Immutable Shared<Chunk> RCU Swap — Fixed versioned CAS root (DPOR + DFS)
+        let t3 = std.perf.now_ns()
+        let v_rcu_ok = check_rcu_dpor(.VersionedCasRcu, p_bound)
+        let dt_rcu_ok = std.perf.now_ns() - t3
+        report_verdict("rcu-cas-fixed(dpor)", v_rcu_ok, dt_rcu_ok)?
+
+        let t3d = std.perf.now_ns()
+        let v_rcu_dfs = check_rcu_dfs(.VersionedCasRcu, p_bound)
+        let dt_rcu_dfs = std.perf.now_ns() - t3d
+        report_verdict("rcu-cas-fixed(dfs)", v_rcu_dfs, dt_rcu_dfs)?
+
+        // 2B. RCU Swap — Injected 1-line blind-store lost-update bug + shrink + replay
+        let t4 = std.perf.now_ns()
+        let v_rcu_blind = check_rcu_dpor(.BlindStoreRace, p_bound)
+        let dt_rcu_blind = std.perf.now_ns() - t4
+        match v_rcu_blind {
+            .Failed { failure } => {
+                let shrunk = verify.shrink_choices(failure, { p => run_rcu_schedule(.BlindStoreRace, p) })
+                let replay = run_rcu_schedule(.BlindStoreRace, shrunk.choices)
+                let replayed_ok: bool = replay.end is .Failed { .. }
+                write_line("DPOR rcu-blind-store-mutant: CAUGHT tag=${shrunk.tag} shrunk_choices=${choices_str(shrunk.choices)} replayed=${replayed_ok} ms=${format_ms(dt_rcu_blind)}")?
+                write_line(verify.format_conc_failure(shrunk))?
+            },
+            _ => {
+                write_line("ERROR: rcu blind-store mutant was not caught!")?
+                return 1u8
+            },
+        }
+
+        // 2C. RCU Swap — Architectural split-chunk CAS torn-read bug + shrink + replay
+        let t5 = std.perf.now_ns()
+        let v_rcu_torn = check_rcu_dpor(.SplitChunkCasBug, p_bound)
+        let dt_rcu_torn = std.perf.now_ns() - t5
+        match v_rcu_torn {
+            .Failed { failure } => {
+                let shrunk = verify.shrink_choices(failure, { p => run_rcu_schedule(.SplitChunkCasBug, p) })
+                let replay = run_rcu_schedule(.SplitChunkCasBug, shrunk.choices)
+                let replayed_ok: bool = replay.end is .Failed { .. }
+                write_line("DPOR rcu-split-cas-mutant: CAUGHT tag=${shrunk.tag} shrunk_choices=${choices_str(shrunk.choices)} replayed=${replayed_ok} ms=${format_ms(dt_rcu_torn)}")?
+                write_line(verify.format_conc_failure(shrunk))?
+            },
+            _ => {
+                write_line("ERROR: rcu split-cas mutant was not caught!")?
+                return 1u8
+            },
+        }
+
+        // 3. Real PoolTasks runtime stress test of linear Shared<Mutex<ChunkBucket>> + Shared<RegionSnapshot>
+        let (f0, f1, hits) = run_live_pool_conservation(2000u64)
+        assert f0 == INITIAL_CHUNK_0
+        assert f1 == INITIAL_CHUNK_1
+        assert f0 + f1 == INITIAL_TOTAL
+        assert hits == 2000i64
+        write_line("LIVE PoolTasks Shared<Mutex> + Shared<Snapshot>: ok rounds=2000 final=(${f0}, ${f1}) total=${f0 + f1} reader_ok=${hits}/2000")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}

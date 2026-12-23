@@ -1,0 +1,119 @@
+/// CLI benchmark runner for Spike 1 (SoA `f64x4` trackXZ + PoolTasks parallel 256-chunk meshing).
+namespace spike1
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled: u64 = (v * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let mode: str = if args.len() > 0u64 { args[0] } else { "all" }
+        let pool_w: u64 = std.tasks.Tasks.width()
+
+        if mode == "all" || mode == "track" {
+            let np: u64 = 100u64
+            let ne: u64 = 5000u64
+            let (players, entities) = make_track_scene(42u64, np, ne)
+            let w: u64 = bitset_words(ne)
+            let out_scalar: Vec<u64> = Vec.with_capacity<u64>(np * w)
+            let out_simd: Vec<u64> = Vec.with_capacity<u64>(np * w)
+            for _ in 0u64..(np * w) {
+                out_scalar.push(0u64)
+                out_simd.push(0u64)
+            }
+            let scratch = TrackScratch.new(ne)
+
+            // Parity + zero-alloc check before timing.
+            let ref_bits: u64 = sweep_scalar(players, entities, mut out_scalar.slice_mut(0u64, np * w))
+            let simd_bits_warm: u64 = sweep_simd(players, entities, mut out_simd.slice_mut(0u64, np * w), mut scratch)
+            assert ref_bits == simd_bits_warm
+            for k in 0u64..(np * w) {
+                assert out_scalar[k] == out_simd[k]
+            }
+            let alloc0: u64 = std.perf.heap_allocs()
+            let simd_bits_z: u64 = sweep_simd_zero_alloc(players, entities, mut out_simd.slice_mut(0u64, np * w), mut scratch)
+            let alloc1: u64 = std.perf.heap_allocs()
+            assert simd_bits_z == ref_bits
+            assert alloc1 == alloc0
+
+            // Warmup & best-of-100 timing (matching native/mchyper/examples/bench.rs).
+            let reps_scalar: u64 = 40u64
+            for _ in 0u64..5u64 {
+                let _ = sweep_scalar(players, entities, mut out_scalar.slice_mut(0u64, np * w)).black_box()
+            }
+            let best_scalar_ns: u64 = std.u64.MAX
+            for _ in 0u64..reps_scalar {
+                let t0: u64 = std.perf.now_ns()
+                let bits: u64 = sweep_scalar(players, entities, mut out_scalar.slice_mut(0u64, np * w))
+                let _ = bits.black_box()
+                let dt: u64 = std.perf.now_ns() - t0
+                if dt < best_scalar_ns { best_scalar_ns = dt }
+            }
+
+            let reps_simd: u64 = 100u64
+            for _ in 0u64..10u64 {
+                let _ = sweep_simd(players, entities, mut out_simd.slice_mut(0u64, np * w), mut scratch).black_box()
+            }
+            let best_simd_ns: u64 = std.u64.MAX
+            let sum_simd_ns: u64 = 0u64
+            for _ in 0u64..reps_simd {
+                let t0: u64 = std.perf.now_ns()
+                let bits: u64 = sweep_simd(players, entities, mut out_simd.slice_mut(0u64, np * w), mut scratch)
+                let _ = bits.black_box()
+                let dt: u64 = std.perf.now_ns() - t0
+                if dt < best_simd_ns { best_simd_ns = dt }
+                sum_simd_ns += dt
+            }
+
+            let pairs: f64 = (np * ne).to_f64()
+            let scalar_ns_pair = format_f64_3(best_scalar_ns.to_f64() / pairs)
+            let simd_ns_pair = format_f64_3(best_simd_ns.to_f64() / pairs)
+            let simd_mean_ns_pair = format_f64_3((sum_simd_ns / reps_simd).to_f64() / pairs)
+            write_line("TRACK blood-scalar np=${np} ne=${ne} bits=${ref_bits} best_ns=${best_scalar_ns} ns_per_pair=${scalar_ns_pair}")?
+            write_line("TRACK blood-f64x4  np=${np} ne=${ne} bits=${simd_bits_z} best_ns=${best_simd_ns} ns_per_pair=${simd_ns_pair} mean_ns_per_pair=${simd_mean_ns_pair} heap_allocs=${alloc1 - alloc0}")?
+        }
+
+        if mode == "all" || mode == "mesh" {
+            let chunks = generate_world_chunks(NUM_CHUNKS)
+            let workers = make_mesh_workers(pool_w)
+
+            // Warmup pass
+            let warm = mesh_all_parallel(chunks.view_of(), mut workers.slice_mut(0u64, pool_w))
+            assert warm.max_worker_allocs == 0u64
+
+            let reps: u64 = 15u64
+            let best_ns: u64 = std.u64.MAX
+            let sum_ns: u64 = 0u64
+            let last = warm
+            for _ in 0u64..reps {
+                let t0: u64 = std.perf.now_ns()
+                let res = mesh_all_parallel(chunks.view_of(), mut workers.slice_mut(0u64, pool_w))
+                let _ = res.checksum.black_box()
+                let dt: u64 = std.perf.now_ns() - t0
+                if dt < best_ns { best_ns = dt }
+                sum_ns += dt
+                last = res
+            }
+            assert last.total_quads == warm.total_quads
+            assert last.checksum == warm.checksum
+            assert last.max_worker_allocs == 0u64
+
+            let best_ms = format_f64_3(best_ns.to_f64() / 1_000_000.0)
+            let mean_ms = format_f64_3((sum_ns / reps).to_f64() / 1_000_000.0)
+            write_line("MESH blood-pool threads=${pool_w} chunks=${NUM_CHUNKS} quads=${last.total_quads} checksum=${last.checksum} best_ms=${best_ms} mean_ms=${mean_ms} max_worker_allocs=${last.max_worker_allocs}")?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}

@@ -1,0 +1,227 @@
+/// Spike 3B: `pkg/verify` DPOR model check of immutable `Shared<Chunk>` RCU swap
+/// for cross-chunk pipe transfers + lock-free snapshot reader.
+///
+/// Protocols tested:
+/// - `.VersionedCasRcu`: writers read immutable `Shared<RegionSnapshot>` `(ver, c0, c1)`,
+///   privately construct new immutable chunk copies `(c0', c1')`, and atomically CAS-swap
+///   the root pointer iff `current.ver == observed.ver` (retrying on mismatch). Lock-free
+///   readers read `root` with zero locks and always observe strict conservation.
+///   (PROVED: 0 deadlocks, 0 dupes, 0 losses, 0 torn reads!)
+/// - `.BlindStoreRace`: 1-line bug replacing the version-checked CAS with a blind store
+///   (skipping `root_ver == expected_ver`), allowing concurrent pipe transfers to overwrite
+///   each other or tear chunk snapshots (CAUGHT: lost transfer / conservation race + shrunk trace).
+/// - `.SplitChunkCasBug`: 1-line architectural bug doing two separate per-chunk CAS swaps
+///   instead of one atomic region-snapshot swap (CAUGHT: lock-free reader observes torn
+///   in-flight total = 17 != 20!).
+namespace spike3
+
+priv const OBJ_RCU_ROOT: u64 = 10u64
+priv const OBJ_RCU_SLOT_0: u64 = 11u64
+priv const OBJ_RCU_SLOT_1: u64 = 12u64
+
+@derive(Copy, Eq, Show)
+pub enum RcuMode {
+    VersionedCasRcu,
+    BlindStoreRace,
+    SplitChunkCasBug,
+}
+
+@derive(Copy, Eq)
+priv enum RcuPc {
+    ReadSnapshot,
+    PublishFirst,
+    PublishSecond,
+    ReaderSnapshot,
+    Done,
+}
+
+priv struct RcuWorld {
+    priv mode: RcuMode
+    priv pc: [RcuPc; 3]
+    priv root_ver: u64
+    priv slot_ver: [u64; 2]
+    priv items: [i64; 2]
+    priv obs_ver: [u64; 2]
+    priv obs_items_0: [i64; 2]
+    priv obs_items_1: [i64; 2]
+    priv reader_saw_torn: bool
+    priv reader_total: i64
+}
+
+priv fn rcu_world_init(mode: RcuMode) -> RcuWorld {
+    RcuWorld {
+        mode,
+        pc: [.ReadSnapshot, .ReadSnapshot, .ReaderSnapshot],
+        root_ver: 1u64,
+        slot_ver: [1u64, 1u64],
+        items: [INITIAL_CHUNK_0, INITIAL_CHUNK_1],
+        obs_ver: [0u64, 0u64],
+        obs_items_0: [0i64, 0i64],
+        obs_items_1: [0i64, 0i64],
+        reader_saw_torn: false,
+        reader_total: INITIAL_TOTAL,
+    }
+}
+
+priv fn rcu_ready_actors(w: RcuWorld) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in 0u64..3u64 {
+        if !(w.pc[a] is .Done) {
+            out.push(a.to_u16())
+        }
+    }
+    out
+}
+
+priv fn step_rcu_actor(mut w: RcuWorld, actor: u16) -> verify.ConcEvent {
+    let idx: u64 = actor.to_u64()
+    if actor == 2u16 {
+        // Lock-free reader loads immutable snapshot(s) and checks cross-chunk item conservation.
+        let total: i64 = w.items[0] + w.items[1]
+        w.reader_total = total
+        if total != INITIAL_TOTAL {
+            w.reader_saw_torn = true
+        }
+        w.pc[2] = .Done
+        let obj: u64 = if w.mode is .SplitChunkCasBug { OBJ_RCU_SLOT_0 } else { OBJ_RCU_ROOT }
+        return verify.ConcEvent { actor, obj, access: .Read, site: 20u32, value: total.to_u64(), progress: 1u64 }
+    }
+
+    let delta0: i64 = if actor == 0u16 { -PIPE_0_TO_1_AMT } else { PIPE_1_TO_0_AMT }
+    let delta1: i64 = if actor == 0u16 { PIPE_0_TO_1_AMT } else { -PIPE_1_TO_0_AMT }
+
+    match w.pc[idx] {
+        .ReadSnapshot => {
+            w.obs_ver[idx] = w.root_ver
+            w.obs_items_0[idx] = w.items[0]
+            w.obs_items_1[idx] = w.items[1]
+            w.pc[idx] = .PublishFirst
+            let obj: u64 = if w.mode is .SplitChunkCasBug { OBJ_RCU_SLOT_0 } else { OBJ_RCU_ROOT }
+            verify.ConcEvent { actor, obj, access: .Read, site: 10u32, value: w.root_ver, progress: 0u64 }
+        },
+        .PublishFirst => {
+            match w.mode {
+                .VersionedCasRcu => {
+                    // Atomic CAS on immutable Shared<RegionSnapshot> pointer.
+                    if w.root_ver == w.obs_ver[idx] {
+                        w.items[0] = w.obs_items_0[idx] + delta0
+                        w.items[1] = w.obs_items_1[idx] + delta1
+                        w.root_ver += 1u64
+                        w.pc[idx] = .Done
+                        verify.ConcEvent { actor, obj: OBJ_RCU_ROOT, access: .Rmw, site: 11u32, value: w.root_ver, progress: 1u64 }
+                    } else {
+                        // Version changed concurrently: discard private copy and retry from fresh snapshot.
+                        w.pc[idx] = .ReadSnapshot
+                        verify.ConcEvent { actor, obj: OBJ_RCU_ROOT, access: .Rmw, site: 12u32, value: 0u64, progress: 0u64 }
+                    }
+                },
+                .BlindStoreRace => {
+                    // 1-line race bug: blind store without checking `w.root_ver == w.obs_ver[idx]`!
+                    w.items[0] = w.obs_items_0[idx] + delta0
+                    w.items[1] = w.obs_items_1[idx] + delta1
+                    w.root_ver += 1u64
+                    w.pc[idx] = .Done
+                    verify.ConcEvent { actor, obj: OBJ_RCU_ROOT, access: .Write, site: 13u32, value: w.root_ver, progress: 1u64 }
+                },
+                .SplitChunkCasBug => {
+                    // Architectural bug: swap chunk 0 first, then chunk 1 in a second step.
+                    w.items[0] = w.items[0] + delta0
+                    w.slot_ver[0] += 1u64
+                    w.pc[idx] = .PublishSecond
+                    verify.ConcEvent { actor, obj: OBJ_RCU_SLOT_0, access: .Rmw, site: 14u32, value: w.slot_ver[0], progress: 0u64 }
+                },
+            }
+        },
+        .PublishSecond => {
+            w.items[1] = w.items[1] + delta1
+            w.slot_ver[1] += 1u64
+            w.pc[idx] = .Done
+            verify.ConcEvent { actor, obj: OBJ_RCU_SLOT_1, access: .Rmw, site: 15u32, value: w.slot_ver[1], progress: 1u64 }
+        },
+        .ReaderSnapshot | .Done => verify.ConcEvent { actor, obj: 0u64, access: .Read, site: 0u32, value: 0u64, progress: 0u64 },
+    }
+}
+
+priv fn pick_rcu_choice(prefix: Vec<u16>, choices: Vec<u16>, enabled: Vec<u16>) -> u16 {
+    let step_idx: u64 = choices.len()
+    if step_idx < prefix.len() {
+        let want: u16 = prefix[step_idx]
+        if enabled.contains(want) {
+            return want
+        }
+    }
+    if step_idx > 0u64 {
+        let prev: u16 = choices[step_idx - 1u64]
+        if enabled.contains(prev) {
+            return prev
+        }
+    }
+    enabled[0]
+}
+
+/// Deterministic schedule replay harness for immutable `Shared<Chunk>` RCU swap.
+pub fn run_rcu_schedule(mode: RcuMode, prefix: Vec<u16>) -> verify.ConcRunResult {
+    let w = rcu_world_init(mode)
+    let events: Vec<verify.ConcEvent> = []
+    let choices: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+
+    while choices.len() < 48u64 {
+        if w.reader_saw_torn {
+            return verify.ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: .Failed {
+                    tag: "rcu-torn-snapshot",
+                    message: "lock-free reader observed torn cross-chunk total=${w.reader_total} != ${INITIAL_TOTAL}",
+                },
+            }
+        }
+        let enabled = rcu_ready_actors(w)
+        if enabled.len() == 0u64 {
+            let total: i64 = w.items[0] + w.items[1]
+            let expect_0: i64 = INITIAL_CHUNK_0 - PIPE_0_TO_1_AMT + PIPE_1_TO_0_AMT
+            let expect_1: i64 = INITIAL_CHUNK_1 + PIPE_0_TO_1_AMT - PIPE_1_TO_0_AMT
+            if total != INITIAL_TOTAL || w.items[0] != expect_0 || w.items[1] != expect_1 {
+                return verify.ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end: .Failed {
+                        tag: "rcu-lost-update",
+                        message: "RCU blind-swap lost pipe transfer: final=(${w.items[0]}, ${w.items[1]}) total=${total}, expected=(${expect_0}, ${expect_1})",
+                    },
+                }
+            }
+            return verify.ConcRunResult { events, choices, enabled_at, end: .Ok }
+        }
+        let c: u16 = pick_rcu_choice(prefix, choices, enabled)
+        let ev = step_rcu_actor(mut w, c)
+        events.push(ev)
+        choices.push(c)
+        enabled_at.push(enabled)
+    }
+
+    verify.ConcRunResult { events, choices, enabled_at, end: .StepLimit }
+}
+
+pub fn check_rcu_dpor(mode: RcuMode, max_preemptions: u32) -> verify.ConcVerdict {
+    let cfg = verify.ConcConfig {
+        max_actors: 3u16,
+        max_preemptions,
+        max_schedules: 50_000u64,
+        max_steps: 48u64,
+    }
+    verify.explore_dpor(cfg, { p => run_rcu_schedule(mode, p) })
+}
+
+pub fn check_rcu_dfs(mode: RcuMode, max_preemptions: u32) -> verify.ConcVerdict {
+    let cfg = verify.ConcConfig {
+        max_actors: 3u16,
+        max_preemptions,
+        max_schedules: 50_000u64,
+        max_steps: 48u64,
+    }
+    verify.explore_dfs(cfg, { p => run_rcu_schedule(mode, p) })
+}

@@ -1,0 +1,275 @@
+/// Spike 1B: Parallel 16x16x256 Voxel Chunk Meshing via `std.tasks.PoolTasks`
+/// into reusable per-worker buffers, verified with `@budget(max_heap_allocs: 0)`
+/// and `BLOOD_RT_SCRUB=1`.
+namespace spike1
+
+pub const CHUNK_X: u64 = 16u64
+pub const CHUNK_Z: u64 = 16u64
+pub const CHUNK_Y: u64 = 256u64
+pub const CHUNK_VOXELS: u64 = 65536u64
+pub const NUM_CHUNKS: u64 = 256u64
+
+/// Pre-allocated per-worker quad buffer capacity (131,072 quads = 1 MiB per worker).
+/// Reused across chunks via `.clear()` so steady-state meshing does 0 heap allocations.
+pub const WORKER_QUAD_CAP: u64 = 131072u64
+
+/// Compact packed face quad:
+///   bits 0..4   = x (0..15)
+///   bits 4..12  = y (0..255)
+///   bits 12..16 = z (0..15)
+///   bits 16..19 = face (0..5: -X,+X,-Z,+Z,-Y,+Y)
+///   bits 19..27 = block id (1..255)
+@derive(Copy, Eq)
+pub struct Quad {
+    pub packed: u64
+}
+
+pub struct VoxelChunk {
+    pub cx: i32
+    pub cz: i32
+    pub blocks: Vec<u8>
+}
+
+pub struct MeshWorker {
+    pub quads: Vec<Quad>
+    pub quad_count: u64
+    pub checksum: u64
+    pub heap_alloc_delta: u64
+}
+
+@derive(Copy, Eq)
+pub struct MeshSummary {
+    pub total_quads: u64
+    pub checksum: u64
+    pub max_worker_allocs: u64
+}
+
+pub fn MeshWorker.new() -> MeshWorker {
+    MeshWorker {
+        quads: Vec.with_capacity<Quad>(WORKER_QUAD_CAP),
+        quad_count: 0u64,
+        checksum: 0u64,
+        heap_alloc_delta: 0u64,
+    }
+}
+
+pub fn make_mesh_workers(count: u64) -> Vec<MeshWorker> {
+    let ws: Vec<MeshWorker> = Vec.with_capacity<MeshWorker>(count)
+    for _ in 0u64..count {
+        ws.push(MeshWorker.new())
+    }
+    ws
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3(x: u64, y: u64, z: u64) -> u64 {
+    let h: u64 = x * 0x9E37_79B9_7F4A_7C15u64
+    h ^= y * 0xBF58_476D_1CE4_E5B9u64
+    h ^= z * 0x94D0_49BB_1331_11EBu64
+    h ^= h >> 30u64
+    h *= 0xBF58_476D_1CE4_E5B9u64
+    h ^= h >> 27u64
+    h *= 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31u64)
+}
+
+/// Deterministic integer-only 16x16x256 terrain generator (identical in Blood and Rust):
+/// - y = 0..4: bedrock (id 4)
+/// - y = 4..height-4: stone (id 1), with 3D cave pockets carved out & ore veins (id 5)
+/// - y = height-4..height-1: dirt (id 2)
+/// - y = height-1: grass (id 3)
+/// - y >= height: air (id 0)
+@overflow(wrap)
+pub fn generate_chunk(cx: i32, cz: i32) -> VoxelChunk {
+    let blocks: Vec<u8> = Vec.with_capacity<u8>(CHUNK_VOXELS)
+    for _ in 0u64..CHUNK_VOXELS {
+        blocks.push(0u8)
+    }
+    let bs: [u8] = blocks.view_of()
+    let _ = bs
+    let bmut = blocks.slice_mut(0u64, CHUNK_VOXELS)
+
+    // Precompute 16x16 surface heights in [48, 127].
+    let heights: [u64; 256] = [64u64; 256]
+    let base_wx: u64 = (cx.to_i64() * 16i64).to_u64()
+    let base_wz: u64 = (cz.to_i64() * 16i64).to_u64()
+    for z in 0u64..CHUNK_Z {
+        for x in 0u64..CHUNK_X {
+            let wx: u64 = base_wx + x
+            let wz: u64 = base_wz + z
+            let coarse: u64 = hash3(wx >> 3u64, 0u64, wz >> 3u64) & 63u64
+            let fine: u64 = hash3(wx >> 1u64, 1u64, wz >> 1u64) & 15u64
+            let h: u64 = 48u64 + ((coarse + fine) & 63u64) + ((wx + wz) & 7u64)
+            heights[(z << 4u64) | x] = h
+        }
+    }
+
+    for y in 0u64..CHUNK_Y {
+        let y_off: u64 = y << 8u64
+        for z in 0u64..CHUNK_Z {
+            let yz_off: u64 = y_off | (z << 4u64)
+            let wz: u64 = base_wz + z
+            for x in 0u64..CHUNK_X {
+                let h: u64 = heights[(z << 4u64) | x]
+                let id: u8 = 0u8
+                if y < 4u64 {
+                    id = 4u8
+                } else if y < h {
+                    let wx: u64 = base_wx + x
+                    // Carve smooth-ish 2x2x2 cave cells in stone band for realistic interior faces.
+                    let cave_h: u64 = hash3(wx >> 1u64, y >> 1u64, wz >> 1u64) & 31u64
+                    if y < h - 4u64 && cave_h < 6u64 {
+                        id = 0u8
+                    } else if y == h - 1u64 {
+                        id = 3u8
+                    } else if y + 4u64 >= h {
+                        id = 2u8
+                    } else {
+                        let ore: u64 = hash3(wx, y, wz) & 63u64
+                        id = if ore == 0u64 { 5u8 } else { 1u8 }
+                    }
+                }
+                bmut[yz_off | x] = id
+            }
+        }
+    }
+
+    VoxelChunk { cx, cz, blocks }
+}
+
+pub fn generate_world_chunks(n: u64) -> Vec<VoxelChunk> {
+    let chunks: Vec<VoxelChunk> = Vec.with_capacity<VoxelChunk>(n)
+    for i in 0u64..n {
+        let cx: i32 = (i & 15u64).to_i32() - 8i32
+        let cz: i32 = (i >> 4u64).to_i32() - 8i32
+        chunks.push(generate_chunk(cx, cz))
+    }
+    chunks
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_quad(x: u64, y: u64, z: u64, face: u64, block: u8) -> Quad {
+    Quad {
+        packed: x | (y << 4u64) | (z << 12u64) | (face << 16u64) | (block.to_u64() << 19u64)
+    }
+}
+
+/// Meshes one 16x16x256 chunk by face-culling all 6 cardinal neighbors into `out`.
+/// Caller clears `out` before calling; with capacity >= WORKER_QUAD_CAP, this does 0 heap allocs.
+/// Returns a deterministic checksum of emitted quads.
+@overflow(wrap)
+pub fn mesh_chunk_into(blocks: [u8], mut out: Vec<Quad>) -> u64 requires blocks.len() == CHUNK_VOXELS {
+    out.clear()
+    let csum: u64 = 0u64
+    for y in 0u64..CHUNK_Y {
+        let y_off: u64 = y << 8u64
+        for z in 0u64..CHUNK_Z {
+            let yz_off: u64 = y_off | (z << 4u64)
+            for x in 0u64..CHUNK_X {
+                let idx: u64 = yz_off | x
+                let b: u8 = blocks[idx]
+                if b == 0u8 {
+                    continue
+                }
+                let base_bits: u64 = x | (y << 4u64) | (z << 12u64) | (b.to_u64() << 19u64)
+                // -X
+                if x == 0u64 || blocks[idx - 1u64] == 0u8 {
+                    let q: u64 = base_bits
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // +X
+                if x == 15u64 || blocks[idx + 1u64] == 0u8 {
+                    let q: u64 = base_bits | (1u64 << 16u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // -Z
+                if z == 0u64 || blocks[idx - 16u64] == 0u8 {
+                    let q: u64 = base_bits | (2u64 << 16u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // +Z
+                if z == 15u64 || blocks[idx + 16u64] == 0u8 {
+                    let q: u64 = base_bits | (3u64 << 16u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // -Y
+                if y == 0u64 || blocks[idx - 256u64] == 0u8 {
+                    let q: u64 = base_bits | (4u64 << 16u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // +Y
+                if y == 255u64 || blocks[idx + 256u64] == 0u8 {
+                    let q: u64 = base_bits | (5u64 << 16u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+            }
+        }
+    }
+    csum
+}
+
+/// Zero-allocation budget-checked single-chunk meshing wrapper (for sibling tests).
+@budget(max_heap_allocs: 0)
+priv fn mesh_chunk_zero_alloc(blocks: [u8], mut out: Vec<Quad>) -> u64 {
+    mesh_chunk_into(blocks, mut out)
+}
+
+/// Meshes a range `[start..end)` of chunks into one worker's reusable buffer,
+/// enforcing `@budget(max_heap_allocs: 0)` for the worker's entire batch.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mesh_worker_range_zero_alloc(
+    chunks: [VoxelChunk],
+    start: u64,
+    end: u64,
+    mut worker: MeshWorker,
+) {
+    let q_total: u64 = 0u64
+    let c_total: u64 = 0u64
+    for i in start..end {
+        let c: u64 = mesh_chunk_into(chunks[i].blocks.view_of(), mut worker.quads)
+        q_total += worker.quads.len()
+        c_total ^= c
+    }
+    worker.quad_count = q_total
+    worker.checksum = c_total
+}
+
+/// Parallel chunk meshing over `std.tasks.PoolTasks` using `par_for_chunks_mut`
+/// so every worker reuses its own pre-allocated `MeshWorker.quads` buffer with zero heap allocations.
+@overflow(wrap)
+pub fn mesh_all_parallel(
+    chunks: [VoxelChunk],
+    mut workers: [MeshWorker],
+) -> MeshSummary needs { std.tasks.Tasks } {
+    let n_chunks: u64 = chunks.len()
+    let n_workers: u64 = workers.len()
+    std.tasks.par_for_chunks_mut(mut workers, 1u64, { w, mut slot =>
+        let start: u64 = (w * n_chunks) / n_workers
+        let end: u64 = ((w + 1u64) * n_chunks) / n_workers
+        let a0: u64 = std.perf.heap_allocs()
+        mesh_worker_range_zero_alloc(chunks, start, end, mut slot[0])
+        let a1: u64 = std.perf.heap_allocs()
+        slot[0].heap_alloc_delta = a1 - a0
+    })
+
+    let total_quads: u64 = 0u64
+    let checksum: u64 = 0u64
+    let max_allocs: u64 = 0u64
+    for w in 0u64..n_workers {
+        total_quads += workers[w].quad_count
+        checksum ^= workers[w].checksum
+        if workers[w].heap_alloc_delta > max_allocs {
+            max_allocs = workers[w].heap_alloc_delta
+        }
+    }
+    MeshSummary { total_quads, checksum, max_worker_allocs: max_allocs }
+}
