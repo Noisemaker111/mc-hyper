@@ -1,0 +1,114 @@
+/// Benchmark & verification CLI for `blood-server/mc-tick`:
+/// - Verifies determinism between single-threaded and `PoolTasks` execution.
+/// - Verifies `@budget(max_heap_allocs: 0)` on the warm 20 TPS tick step.
+/// - Measures exact tick latency for 5,000 entities + 256 real 1.21.1 paletted chunks.
+namespace mc_tick
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled: u64 = (v * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool_w: u64 = std.tasks.Tasks.width()
+        let np: u64 = 100u64
+        let ne: u64 = 5000u64
+        let nc: u64 = 256u64
+
+        // Build deterministic world: 100 players, 5,000 entities, 256 real 16x384x16 chunks.
+        let world = TickWorld.generate_scene(42u64, np, ne, nc)
+        let state = TickState.new(np, ne, nc, pool_w)
+
+        // 1. Warmup + strict @budget(max_heap_allocs: 0) check (all 256 chunks dirty).
+        let warm = step_tick_warm_zero_alloc(mut world, mut state)
+        assert warm.dirty_chunks_meshed == nc
+        assert warm.entities_stepped == ne
+        assert warm.worker_max_allocs == 0u64
+        assert warm.total_heap_allocs == 0u64
+
+        // Exercise `mc-proto` integration hooks (`set_chunk_block` + `is_visible`) before timing.
+        let hook_edit = try world.set_chunk_block(0u64, 4u8, 80i32, 4u8, mc_world.STONE_STATE)
+        assert hook_edit is .Ok(_)
+        let hook_tick = step_tick_warm_zero_alloc(mut world, mut state)
+        assert hook_tick.dirty_chunks_meshed == 1u64
+        let _ = state.is_visible(ne, 0u64, 0u64)
+
+        // 2. Benchmark A: steady-state 20 TPS warm tick (5,000 entities + trackXZ + 0 dirty chunks).
+        let reps_idle: u64 = 100u64
+        let best_idle_ns: u64 = std.u64.MAX
+        let sum_idle_ns: u64 = 0u64
+        let idle_vis: u64 = 0u64
+        let idle_allocs: u64 = 0u64
+        for _ in 0u64..reps_idle {
+            let st = step_tick_warm_zero_alloc(mut world, mut state)
+            assert st.total_heap_allocs == 0u64
+            if st.elapsed_ns < best_idle_ns { best_idle_ns = st.elapsed_ns }
+            sum_idle_ns += st.elapsed_ns
+            idle_vis = st.visible_pairs
+            idle_allocs = st.total_heap_allocs
+        }
+
+        // 3. Benchmark B: active 20 TPS warm tick (5,000 entities + trackXZ + 16 dirty chunks/tick).
+        let reps_active: u64 = 40u64
+        let best_active_ns: u64 = std.u64.MAX
+        let sum_active_ns: u64 = 0u64
+        let active_quads: u64 = 0u64
+        let active_vis: u64 = 0u64
+        let active_allocs: u64 = 0u64
+        for r in 0u64..reps_active {
+            world.mark_dirty_window(16u64, r * 16u64)
+            let st = step_tick_warm_zero_alloc(mut world, mut state)
+            assert st.dirty_chunks_meshed == 16u64
+            assert st.total_heap_allocs == 0u64
+            if st.elapsed_ns < best_active_ns { best_active_ns = st.elapsed_ns }
+            sum_active_ns += st.elapsed_ns
+            active_quads = st.quads_emitted
+            active_vis = st.visible_pairs
+            active_allocs = st.total_heap_allocs
+        }
+
+        // 4. Benchmark C: worst-case burst tick (5,000 entities + trackXZ + all 256 chunks dirty).
+        let reps_full: u64 = 15u64
+        let best_full_ns: u64 = std.u64.MAX
+        let sum_full_ns: u64 = 0u64
+        let full_quads: u64 = 0u64
+        let full_checksum: u64 = 0u64
+        let full_vis: u64 = 0u64
+        let full_allocs: u64 = 0u64
+        for _ in 0u64..reps_full {
+            world.mark_all_chunks_dirty()
+            let st = step_tick_warm_zero_alloc(mut world, mut state)
+            assert st.dirty_chunks_meshed == nc
+            assert st.total_heap_allocs == 0u64
+            if st.elapsed_ns < best_full_ns { best_full_ns = st.elapsed_ns }
+            sum_full_ns += st.elapsed_ns
+            full_quads = st.quads_emitted
+            full_checksum = st.mesh_checksum
+            full_vis = st.visible_pairs
+            full_allocs = st.total_heap_allocs
+        }
+
+        let idle_best = format_f64_3(best_idle_ns.to_f64() / 1_000_000.0)
+        let idle_mean = format_f64_3((sum_idle_ns / reps_idle).to_f64() / 1_000_000.0)
+        let active_best = format_f64_3(best_active_ns.to_f64() / 1_000_000.0)
+        let active_mean = format_f64_3((sum_active_ns / reps_active).to_f64() / 1_000_000.0)
+        let full_best = format_f64_3(best_full_ns.to_f64() / 1_000_000.0)
+        let full_mean = format_f64_3((sum_full_ns / reps_full).to_f64() / 1_000_000.0)
+
+        write_line("TICK_STEADY threads=${pool_w} entities=${ne} chunks=${nc} dirty=0 best_ms=${idle_best} mean_ms=${idle_mean} vis_pairs=${idle_vis} allocs=${idle_allocs}")?
+        write_line("TICK_ACTIVE threads=${pool_w} entities=${ne} chunks=${nc} dirty=16 best_ms=${active_best} mean_ms=${active_mean} quads=${active_quads} vis_pairs=${active_vis} allocs=${active_allocs}")?
+        write_line("TICK_BURST  threads=${pool_w} entities=${ne} chunks=${nc} dirty=256 best_ms=${full_best} mean_ms=${full_mean} quads=${full_quads} checksum=${full_checksum} vis_pairs=${full_vis} allocs=${full_allocs}")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}

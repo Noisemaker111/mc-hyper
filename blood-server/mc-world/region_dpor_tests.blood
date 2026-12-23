@@ -1,0 +1,454 @@
+/// Sibling `pkg/verify` DPOR model tests + live `PoolTasks` stress test proving that
+/// `mc_world`'s canonically ordered `Shared<Mutex<Region>>` protocol has:
+/// 1. Zero AB/BA deadlocks on bidirectional cross-region updates.
+/// 2. Exact item AND non-air block conservation across all interleavings.
+/// 3. Immediate detection + shrinking of 1-line unordered-lock and missing-lock mutants.
+namespace mc_world
+
+priv const MODEL_INIT_ITEMS_0: i64 = 12i64
+priv const MODEL_INIT_ITEMS_1: i64 = 12i64
+priv const MODEL_INIT_ITEMS_TOTAL: i64 = 24i64
+priv const MODEL_INIT_BLOCKS_0: i64 = 5i64
+priv const MODEL_INIT_BLOCKS_1: i64 = 3i64
+priv const MODEL_INIT_BLOCKS_TOTAL: i64 = 8i64
+
+priv const MODEL_AMT_0_TO_1: i64 = 3i64
+priv const MODEL_AMT_1_TO_0: i64 = 5i64
+
+priv const OBJ_REG_LOCK_0: u64 = 1u64
+priv const OBJ_REG_LOCK_1: u64 = 2u64
+priv const OBJ_REG_DATA_0: u64 = 3u64
+priv const OBJ_REG_DATA_1: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+priv enum RegionLockMode {
+    CanonicalOrdered,
+    UnorderedDeadlockBug,
+    MissingDstLockDupeBug,
+}
+
+@derive(Copy, Eq)
+priv enum ActorPc {
+    LockFirst,
+    LockSecond,
+    ReadSrc,
+    WriteSrc,
+    ReadDst,
+    WriteDst,
+    UnlockSecond,
+    UnlockFirst,
+    AuditRead,
+    Done,
+}
+
+priv struct RegionModel {
+    priv mode: RegionLockMode
+    priv pc: [ActorPc; 3]
+    priv owner: [i32; 2]
+    priv items: [i64; 2]
+    priv non_air: [i64; 2]
+    priv saved_items: [i64; 3]
+    priv saved_blocks: [i64; 3]
+    priv bad_audit: bool
+}
+
+priv fn region_model_init(mode: RegionLockMode) -> RegionModel {
+    RegionModel {
+        mode,
+        pc: [.LockFirst, .LockFirst, .LockFirst],
+        owner: [-1i32, -1i32],
+        items: [MODEL_INIT_ITEMS_0, MODEL_INIT_ITEMS_1],
+        non_air: [MODEL_INIT_BLOCKS_0, MODEL_INIT_BLOCKS_1],
+        saved_items: [0i64, 0i64, 0i64],
+        saved_blocks: [0i64, 0i64, 0i64],
+        bad_audit: false,
+    }
+}
+
+priv fn model_first_lock(mode: RegionLockMode, actor: u16) -> u64 {
+    if actor == 2u16 {
+        return 0u64
+    }
+    if (mode is .UnorderedDeadlockBug) || (mode is .MissingDstLockDupeBug) {
+        if actor == 0u16 { 0u64 } else { 1u64 }
+    } else {
+        // Canonical order: min(key_0, key_1) = 0
+        0u64
+    }
+}
+
+priv fn model_second_lock(mode: RegionLockMode, actor: u16) -> u64 {
+    if model_first_lock(mode, actor) == 0u64 { 1u64 } else { 0u64 }
+}
+
+priv fn lock_obj_id(lid: u64) -> u64 {
+    if lid == 0u64 { OBJ_REG_LOCK_0 } else { OBJ_REG_LOCK_1 }
+}
+
+priv fn data_obj_id(rid: u64) -> u64 {
+    if rid == 0u64 { OBJ_REG_DATA_0 } else { OBJ_REG_DATA_1 }
+}
+
+priv fn actor_enabled(m: RegionModel, actor: u16) -> bool {
+    let idx: u64 = actor.to_u64()
+    match m.pc[idx] {
+        .LockFirst => m.owner[model_first_lock(m.mode, actor)] == -1i32,
+        .LockSecond => m.owner[model_second_lock(m.mode, actor)] == -1i32,
+        .Done => false,
+        _ => true,
+    }
+}
+
+priv fn ready_actors(m: RegionModel) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in 0u64..3u64 {
+        let actor: u16 = a.to_u16()
+        if actor_enabled(m, actor) {
+            out.push(actor)
+        }
+    }
+    out
+}
+
+priv fn blocked_events(m: RegionModel) -> Vec<verify.ConcEvent> {
+    let out: Vec<verify.ConcEvent> = []
+    for a in 0u64..3u64 {
+        let actor: u16 = a.to_u16()
+        match m.pc[a] {
+            .LockFirst => {
+                let lid: u64 = model_first_lock(m.mode, actor)
+                out.push(verify.ConcEvent { actor, obj: lock_obj_id(lid), access: .Rmw, site: 1u32, value: lid, progress: 0u64 })
+            },
+            .LockSecond => {
+                let lid: u64 = model_second_lock(m.mode, actor)
+                out.push(verify.ConcEvent { actor, obj: lock_obj_id(lid), access: .Rmw, site: 2u32, value: lid, progress: 0u64 })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn model_all_done(m: RegionModel) -> bool {
+    (m.pc[0] is .Done) && (m.pc[1] is .Done) && (m.pc[2] is .Done)
+}
+
+priv fn step_model_actor(mut m: RegionModel, actor: u16) -> verify.ConcEvent {
+    let idx: u64 = actor.to_u64()
+    let l1: u64 = model_first_lock(m.mode, actor)
+    let l2: u64 = model_second_lock(m.mode, actor)
+    let src: u64 = if actor == 0u16 { 0u64 } else { 1u64 }
+    let dst: u64 = if actor == 0u16 { 1u64 } else { 0u64 }
+    let amt: i64 = if actor == 0u16 { MODEL_AMT_0_TO_1 } else { MODEL_AMT_1_TO_0 }
+
+    match m.pc[idx] {
+        .LockFirst => {
+            m.owner[l1] = actor.to_i32()
+            m.pc[idx] = if (m.mode is .MissingDstLockDupeBug) && actor != 2u16 { .ReadSrc } else { .LockSecond }
+            verify.ConcEvent { actor, obj: lock_obj_id(l1), access: .Rmw, site: 1u32, value: l1, progress: 0u64 }
+        },
+        .LockSecond => {
+            m.owner[l2] = actor.to_i32()
+            m.pc[idx] = if actor == 2u16 { .AuditRead } else { .ReadSrc }
+            verify.ConcEvent { actor, obj: lock_obj_id(l2), access: .Rmw, site: 2u32, value: l2, progress: 0u64 }
+        },
+        .AuditRead => {
+            let items_sum: i64 = m.items[0] + m.items[1]
+            let blocks_sum: i64 = m.non_air[0] + m.non_air[1]
+            if items_sum != MODEL_INIT_ITEMS_TOTAL || blocks_sum != MODEL_INIT_BLOCKS_TOTAL {
+                m.bad_audit = true
+            }
+            m.pc[idx] = .UnlockSecond
+            verify.ConcEvent { actor, obj: OBJ_REG_DATA_0, access: .Read, site: 9u32, value: (items_sum + blocks_sum).to_u64(), progress: 0u64 }
+        },
+        .ReadSrc => {
+            m.saved_items[idx] = m.items[src]
+            m.saved_blocks[idx] = m.non_air[src]
+            m.pc[idx] = .WriteSrc
+            verify.ConcEvent { actor, obj: data_obj_id(src), access: .Read, site: 3u32, value: m.saved_items[idx].to_u64(), progress: 0u64 }
+        },
+        .WriteSrc => {
+            m.items[src] = m.saved_items[idx] - amt
+            // Model moving 1 non-air block out of src into dst
+            m.non_air[src] = m.saved_blocks[idx] - 1i64
+            m.pc[idx] = .ReadDst
+            verify.ConcEvent { actor, obj: data_obj_id(src), access: .Write, site: 4u32, value: m.items[src].to_u64(), progress: 0u64 }
+        },
+        .ReadDst => {
+            m.saved_items[idx] = m.items[dst]
+            m.saved_blocks[idx] = m.non_air[dst]
+            m.pc[idx] = .WriteDst
+            verify.ConcEvent { actor, obj: data_obj_id(dst), access: .Read, site: 5u32, value: m.saved_items[idx].to_u64(), progress: 0u64 }
+        },
+        .WriteDst => {
+            m.items[dst] = m.saved_items[idx] + amt
+            m.non_air[dst] = m.saved_blocks[idx] + 1i64
+            m.pc[idx] = .UnlockSecond
+            verify.ConcEvent { actor, obj: data_obj_id(dst), access: .Write, site: 6u32, value: m.items[dst].to_u64(), progress: 0u64 }
+        },
+        .UnlockSecond => {
+            if m.owner[l2] == actor.to_i32() {
+                m.owner[l2] = -1i32
+            }
+            m.pc[idx] = .UnlockFirst
+            verify.ConcEvent { actor, obj: lock_obj_id(l2), access: .Write, site: 7u32, value: l2, progress: 0u64 }
+        },
+        .UnlockFirst => {
+            if m.owner[l1] == actor.to_i32() {
+                m.owner[l1] = -1i32
+            }
+            m.pc[idx] = .Done
+            verify.ConcEvent { actor, obj: lock_obj_id(l1), access: .Write, site: 8u32, value: l1, progress: 1u64 }
+        },
+        .Done => verify.ConcEvent { actor, obj: 0u64, access: .Read, site: 0u32, value: 0u64, progress: 0u64 },
+    }
+}
+
+priv fn pick_choice(prefix: Vec<u16>, choices: Vec<u16>, enabled: Vec<u16>) -> u16 {
+    let step_idx: u64 = choices.len()
+    if step_idx < prefix.len() {
+        let want: u16 = prefix[step_idx]
+        if enabled.contains(want) {
+            return want
+        }
+    }
+    if step_idx > 0u64 {
+        let prev: u16 = choices[step_idx - 1u64]
+        if enabled.contains(prev) {
+            return prev
+        }
+    }
+    enabled[0]
+}
+
+priv fn run_region_schedule(mode: RegionLockMode, prefix: Vec<u16>) -> verify.ConcRunResult {
+    let m = region_model_init(mode)
+    let events: Vec<verify.ConcEvent> = []
+    let choices: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+
+    while choices.len() < 64u64 {
+        if m.bad_audit {
+            return verify.ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: .Failed {
+                    tag: "conservation-violation-midflight",
+                    message: "auditor observed items=${m.items[0] + m.items[1]} blocks=${m.non_air[0] + m.non_air[1]}",
+                },
+            }
+        }
+        let enabled = ready_actors(m)
+        if enabled.len() == 0u64 {
+            if !model_all_done(m) {
+                return verify.ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end: .Failed {
+                        tag: "deadlock",
+                        message: "AB/BA region lock deadlock (owner0=${m.owner[0]}, owner1=${m.owner[1]})",
+                    },
+                    pending: blocked_events(m),
+                }
+            }
+            let items_sum: i64 = m.items[0] + m.items[1]
+            let blocks_sum: i64 = m.non_air[0] + m.non_air[1]
+            let exp_i0: i64 = MODEL_INIT_ITEMS_0 - MODEL_AMT_0_TO_1 + MODEL_AMT_1_TO_0
+            let exp_i1: i64 = MODEL_INIT_ITEMS_1 + MODEL_AMT_0_TO_1 - MODEL_AMT_1_TO_0
+            if items_sum != MODEL_INIT_ITEMS_TOTAL || blocks_sum != MODEL_INIT_BLOCKS_TOTAL || m.items[0] != exp_i0 || m.items[1] != exp_i1 {
+                return verify.ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end: .Failed {
+                        tag: "conservation-violation",
+                        message: "items=(${m.items[0]},${m.items[1]}) blocks=(${m.non_air[0]},${m.non_air[1]})",
+                    },
+                }
+            }
+            return verify.ConcRunResult { events, choices, enabled_at, end: .Ok }
+        }
+        let c: u16 = pick_choice(prefix, choices, enabled)
+        let ev = step_model_actor(mut m, c)
+        events.push(ev)
+        choices.push(c)
+        enabled_at.push(enabled)
+    }
+    verify.ConcRunResult { events, choices, enabled_at, end: .StepLimit }
+}
+
+priv fn check_region_dpor(mode: RegionLockMode) -> verify.ConcVerdict {
+    let cfg = verify.ConcConfig {
+        max_actors: 3u16,
+        max_preemptions: 8u32,
+        max_schedules: 50_000u64,
+        max_steps: 64u64,
+    }
+    verify.explore_dpor(cfg, { p => run_region_schedule(mode, p) })
+}
+
+test "DPOR proves canonically ordered RegionBucket locks have 0 deadlocks and conserve items & blocks" {
+    let v = check_region_dpor(.CanonicalOrdered)
+    assert v is .Proved { .. }
+    if v is .Proved { schedules, .. } {
+        assert schedules > 0u64
+    } else {
+        assert false
+    }
+}
+
+test "DPOR catches and shrinks AB/BA unordered region lock deadlock mutant" {
+    let v = check_region_dpor(.UnorderedDeadlockBug)
+    match v {
+        .Failed { failure } => {
+            assert failure.tag == "deadlock"
+            let shrunk = verify.shrink_choices(failure, { p => run_region_schedule(.UnorderedDeadlockBug, p) })
+            assert shrunk.tag == "deadlock"
+            let replay = run_region_schedule(.UnorderedDeadlockBug, shrunk.choices)
+            assert replay.end is .Failed { tag: "deadlock", .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "DPOR catches and shrinks missing-destination-lock item/block conservation bug" {
+    let v = check_region_dpor(.MissingDstLockDupeBug)
+    match v {
+        .Failed { failure } => {
+            assert failure.tag == "conservation-violation" || failure.tag == "conservation-violation-midflight"
+            let shrunk = verify.shrink_choices(failure, { p => run_region_schedule(.MissingDstLockDupeBug, p) })
+            let replay = run_region_schedule(.MissingDstLockDupeBug, shrunk.choices)
+            assert replay.end is .Failed { .. }
+        },
+        _ => assert false,
+    }
+}
+
+// --- Live multi-threaded `PoolTasks` stress test on real `Shared<Mutex<Region>>` buckets ---
+
+priv fn cross_region_worker(
+    move b_src: RegionBucket,
+    src_chunk: ChunkPos,
+    src_block: BlockPos,
+    move b_dst: RegionBucket,
+    dst_chunk: ChunkPos,
+    dst_block: BlockPos,
+    rounds: u64,
+) -> u64 {
+    let ok_ops: u64 = 0u64
+    for _ in 0u64..rounds {
+        if transfer_items_ordered(b_src, src_chunk, b_dst, dst_chunk, 1i64) {
+            ok_ops += 1u64
+        }
+        let swapped = try swap_blocks_ordered(b_src, src_block, b_dst, dst_block)
+        if swapped is .Ok(true) {
+            ok_ops += 1u64
+        }
+    }
+    b_src.release()
+    b_dst.release()
+    ok_ops
+}
+
+priv fn region_auditor_worker(
+    move b0: RegionBucket,
+    move b1: RegionBucket,
+    rounds: u64,
+    expect_items: i64,
+    expect_blocks: u64,
+) -> u64 {
+    let good: u64 = 0u64
+    for _ in 0u64..rounds {
+        let (items, blocks) = audit_two_regions_ordered(b0, b1)
+        if items == expect_items && blocks == expect_blocks {
+            good += 1u64
+        }
+    }
+    b0.release()
+    b1.release()
+    good
+}
+
+test "live PoolTasks cross-region item transfers and block swaps conserve totals under canonical locks" {
+    let cp0 = ChunkPos { x: 0i32, z: 0i32 }
+    let cp1 = ChunkPos { x: -1i32, z: 0i32 }
+    let c0 = Chunk.new_empty(cp0)
+    let c1 = Chunk.new_empty(cp1)
+    c0.item_count = 1000i64
+    c1.item_count = 1000i64
+
+    let pos0 = BlockPos { x: 1i32, y: 64i32, z: 1i32 }
+    let pos1 = BlockPos { x: -1i32, y: 64i32, z: 1i32 }
+    let _ = c0.set_block(1u8, 64i32, 1u8, STONE_STATE)?
+    let _ = c1.set_block(15u8, 64i32, 1u8, AIR_STATE)?
+
+    let r0 = Region.new(cp0.region_pos())
+    let r1 = Region.new(cp1.region_pos())
+    assert r0.insert_chunk(move c0)
+    assert r1.insert_chunk(move c1)
+    // Region (-1, 0) has strictly smaller canonical_key than Region (0, 0)
+    assert r1.key < r0.key
+
+    let world = WorldRegions.new()
+    world.add_region(move r0)
+    world.add_region(move r1)
+    assert world.len() == 2u64
+
+    let .Some(b0) = world.share_bucket(cp0.region_pos()) else { assert false; world.release(); return }
+    let .Some(b1) = world.share_bucket(cp1.region_pos()) else { b0.release(); world.release(); assert false; return }
+
+    let rounds: u64 = 300u64
+    let (rp0, _, h0) = b0.into_parts()
+    let (rp1, _, h1) = b1.into_parts()
+    let (ops0, ops1, audits_ok) = provide { std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork {
+                cross_region_worker(
+                    move RegionBucket.from_shared(rp0, move h0.share()),
+                    cp0,
+                    pos0,
+                    move RegionBucket.from_shared(rp1, move h1.share()),
+                    cp1,
+                    pos1,
+                    rounds,
+                )
+            }
+            let t1 = fork {
+                cross_region_worker(
+                    move RegionBucket.from_shared(rp1, move h1.share()),
+                    cp1,
+                    pos1,
+                    move RegionBucket.from_shared(rp0, move h0.share()),
+                    cp0,
+                    pos0,
+                    rounds,
+                )
+            }
+            let t2 = fork {
+                region_auditor_worker(
+                    move RegionBucket.from_shared(rp0, move h0.share()),
+                    move RegionBucket.from_shared(rp1, move h1.share()),
+                    rounds,
+                    2000i64,
+                    1u64,
+                )
+            }
+            (t0.join_ok(), t1.join_ok(), t2.join_ok())
+        }
+    }
+
+    let rb0 = RegionBucket.from_shared(rp0, move h0)
+    let rb1 = RegionBucket.from_shared(rp1, move h1)
+    let (final_items, final_blocks) = audit_two_regions_ordered(rb0, rb1)
+    rb0.release()
+    rb1.release()
+    world.release()
+
+    assert ops0 == rounds * 2u64
+    assert ops1 == rounds * 2u64
+    assert audits_ok == rounds
+    assert final_items == 2000i64
+    assert final_blocks == 1u64
+}

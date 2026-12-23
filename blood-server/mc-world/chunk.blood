@@ -1,0 +1,377 @@
+/// Minecraft 1.21.1 `16x16x16` chunk sections and `16x384x16` Overworld chunks (`Y = -64..=319`).
+///
+/// Tracks exact per-section `non_air_count`, `dirty_mesh` flags, chunk `revision`, and
+/// container `item_count`, and exposes MC 1.21.1 wire section encoding so `mc-proto` can
+/// serialize chunks directly to clients.
+namespace mc_world
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ChunkPos {
+    pub x: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RegionPos {
+    pub rx: i32
+    pub rz: i32
+}
+
+/// Arithmetic floor division by 16 (handles negative Minecraft coordinates accurately).
+pub fn floor_div_16(v: i32) -> i32 {
+    if v >= 0i32 {
+        v / 16i32
+    } else {
+        (v - 15i32) / 16i32
+    }
+}
+
+/// Euclidean modulo 16 (`0..=15`) for any signed block coordinate.
+pub fn floor_mod_16(v: i32) -> u8 {
+    let rem: i32 = v - floor_div_16(v) * 16i32
+    rem.to_u8()
+}
+
+/// Arithmetic floor division by 32 for chunk-to-region coordinates.
+pub fn floor_div_32(v: i32) -> i32 {
+    if v >= 0i32 {
+        v / 32i32
+    } else {
+        (v - 31i32) / 32i32
+    }
+}
+
+/// Euclidean modulo 32 (`0..=31`) for chunk slot inside a 32x32 Anvil region.
+pub fn floor_mod_32(v: i32) -> u64 {
+    let rem: i32 = v - floor_div_32(v) * 32i32
+    rem.to_u64()
+}
+
+pub fn BlockPos.chunk_pos(pos: BlockPos) -> ChunkPos {
+    ChunkPos { x: floor_div_16(pos.x), z: floor_div_16(pos.z) }
+}
+
+pub fn BlockPos.region_pos(pos: BlockPos) -> RegionPos {
+    pos.chunk_pos().region_pos()
+}
+
+pub fn ChunkPos.region_pos(pos: ChunkPos) -> RegionPos {
+    RegionPos { rx: floor_div_32(pos.x), rz: floor_div_32(pos.z) }
+}
+
+/// Anvil `.mca` slot index `0..1024` (`local_x + 32 * local_z`).
+pub fn ChunkPos.region_slot(pos: ChunkPos) -> u64 {
+    floor_mod_32(pos.x) + floor_mod_32(pos.z) * 32u64
+}
+
+/// Strictly total, lexicographical canonical lock-ordering key for `(rx, rz)`.
+/// Biases signed `i32` coordinates by `+2^31` so `key(a) < key(b)` iff `(a.rx, a.rz) < (b.rx, b.rz)`.
+pub fn RegionPos.canonical_key(rp: RegionPos) -> u64 {
+    let ux: u64 = (rp.rx.to_i64() + 2147483648i64).to_u64()
+    let uz: u64 = (rp.rz.to_i64() + 2147483648i64).to_u64()
+    (ux << 32u64) | (uz & 0xFFFF_FFFFu64)
+}
+
+/// One `16x16x16` Minecraft 1.21.1 chunk section (`section_y` in `-4..=19`).
+pub struct ChunkSection {
+    pub section_y: i8
+    pub blocks: BlockPalette
+    pub non_air_count: u16
+    pub dirty_mesh: bool
+    pub biome_id: u16
+}
+
+pub fn ChunkSection.new_air(section_y: i8) -> ChunkSection {
+    ChunkSection {
+        section_y,
+        blocks: BlockPalette.new_single(AIR_STATE),
+        non_air_count: 0u16,
+        dirty_mesh: false,
+        biome_id: 0u16,
+    }
+}
+
+pub fn ChunkSection.new_filled(section_y: i8, state_id: u16) -> ChunkSection {
+    let non_air: u16 = if is_air_state(state_id) { 0u16 } else { SECTION_VOLUME.to_u16() }
+    ChunkSection {
+        section_y,
+        blocks: BlockPalette.new_single(state_id),
+        non_air_count: non_air,
+        dirty_mesh: non_air > 0u16,
+        biome_id: 0u16,
+    }
+}
+
+pub fn ChunkSection.from_states(section_y: i8, states: [u16]) -> ChunkSection requires states.len() == SECTION_VOLUME {
+    let non_air: u64 = 0u64
+    for i in 0u64..SECTION_VOLUME {
+        if !is_air_state(states[i]) {
+            non_air += 1u64
+        }
+    }
+    ChunkSection {
+        section_y,
+        blocks: BlockPalette.from_states(states),
+        non_air_count: non_air.to_u16(),
+        dirty_mesh: non_air > 0u64,
+        biome_id: 0u16,
+    }
+}
+
+/// Fast O(1) check used by meshers and lighting to skip empty air sections completely.
+@inline
+pub fn ChunkSection.is_empty_air(s: ChunkSection) -> bool {
+    s.non_air_count == 0u16
+}
+
+pub fn ChunkSection.get_block(s: ChunkSection, x: u8, y: u8, z: u8) -> u16 fails { WorldError } {
+    let idx: u64 = pack_local(x, y, z)?
+    s.blocks.get(idx)
+}
+
+/// Sets the block state at local `(x, y, z)`, maintaining exact `non_air_count` and setting
+/// `dirty_mesh = true` whenever the state actually changes. Returns the previous state ID.
+pub fn ChunkSection.set_block(mut s: ChunkSection, x: u8, y: u8, z: u8, state_id: u16) -> u16 fails { WorldError } {
+    let idx: u64 = pack_local(x, y, z)?
+    let old: u16 = s.blocks.set(idx, state_id)
+    if old != state_id {
+        let was_air: bool = is_air_state(old)
+        let now_air: bool = is_air_state(state_id)
+        if was_air && !now_air {
+            s.non_air_count += 1u16
+        } else if !was_air && now_air {
+            s.non_air_count -= 1u16
+        }
+        s.dirty_mesh = true
+    }
+    old
+}
+
+pub fn ChunkSection.clear_dirty_mesh(mut s: ChunkSection) {
+    s.dirty_mesh = false
+}
+
+/// Encodes one `ChunkSection` in Minecraft 1.21.1 `ClientboundLevelChunkWithLightPacket` format:
+/// - `i16_be` `non_air_count`
+/// - `PalettedContainer` block states
+/// - `PalettedContainer` biomes (single-value `biome_id`)
+pub fn ChunkSection.encode_wire_into(s: ChunkSection, mut out: std.bytes.Bytes) {
+    out.push_u16_be(s.non_air_count)
+    s.blocks.encode_wire_into(mut out)
+    // Biome paletted container: SingleValue (`bits = 0`, `VarInt(biome_id)`, `VarInt(0)` longs).
+    out.push_byte(0u8)
+    write_var_int(mut out, s.biome_id.to_i32())
+    write_var_int(mut out, 0i32)
+}
+
+/// A full `16x384x16` Minecraft 1.21.1 Overworld chunk (`24` sections covering `Y = -64..=319`).
+pub struct Chunk {
+    pub pos: ChunkPos
+    pub sections: Vec<ChunkSection>
+    pub dirty_mesh: bool
+    pub dirty_save: bool
+    pub revision: u64
+    pub item_count: i64
+}
+
+pub fn Chunk.new_empty(pos: ChunkPos) -> Chunk {
+    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
+    for si in 0u64..SECTIONS_PER_CHUNK {
+        let sy: i8 = (si.to_i32() - 4i32).to_i8()
+        sections.push(ChunkSection.new_air(sy))
+    }
+    Chunk {
+        pos,
+        sections,
+        dirty_mesh: false,
+        dirty_save: false,
+        revision: 0u64,
+        item_count: 0i64,
+    }
+}
+
+priv fn section_index_for_y(y: i32) -> u64 fails { WorldError } {
+    if y < CHUNK_MIN_Y || y > CHUNK_MAX_Y {
+        fail .OutOfBounds
+    }
+    ((y - CHUNK_MIN_Y) / 16i32).to_u64()
+}
+
+pub fn Chunk.get_block(c: Chunk, x: u8, y: i32, z: u8) -> u16 fails { WorldError } {
+    let si: u64 = section_index_for_y(y)?
+    let ly: u8 = floor_mod_16(y)
+    c.sections[si].get_block(x, ly, z)?
+}
+
+/// Sets block state at chunk-local `x in 0..16`, world `y in -64..=319`, `z in 0..16`.
+/// Updates section `non_air_count`, `dirty_mesh`, `dirty_save`, and chunk `revision`.
+pub fn Chunk.set_block(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u16) -> u16 fails { WorldError } {
+    let si: u64 = section_index_for_y(y)?
+    let ly: u8 = floor_mod_16(y)
+    let old: u16 = c.sections[si].set_block(x, ly, z, state_id)?
+    if old != state_id {
+        c.dirty_mesh = true
+        c.dirty_save = true
+        c.revision += 1u64
+    }
+    old
+}
+
+pub fn Chunk.non_air_count(c: Chunk) -> u64 {
+    let total: u64 = 0u64
+    for si in 0u64..c.sections.len() {
+        total += c.sections[si].non_air_count.to_u64()
+    }
+    total
+}
+
+/// 24-bit bitmask of sections currently marked `dirty_mesh`.
+pub fn Chunk.dirty_section_mask(c: Chunk) -> u32 {
+    let mask: u32 = 0u32
+    for si in 0u64..c.sections.len() {
+        if c.sections[si].dirty_mesh {
+            mask |= 1u32 << si.to_u32()
+        }
+    }
+    mask
+}
+
+/// Marks the chunk and every non-empty section dirty for meshing.
+pub fn Chunk.mark_dirty_mesh(mut c: Chunk) {
+    c.dirty_mesh = true
+    for si in 0u64..c.sections.len() {
+        if !c.sections[si].is_empty_air() {
+            c.sections[si].dirty_mesh = true
+        }
+    }
+}
+
+/// Clears `dirty_mesh` on the chunk and all 24 sections after meshing completes.
+pub fn Chunk.clear_dirty_mesh(mut c: Chunk) {
+    c.dirty_mesh = false
+    for sec in mut c.sections {
+        sec.dirty_mesh = false
+    }
+}
+
+/// Encodes all 24 sections into the exact byte buffer expected by MC 1.21.1 chunk data packets.
+pub fn Chunk.encode_wire_data(c: Chunk) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    for si in 0u64..c.sections.len() {
+        c.sections[si].encode_wire_into(mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn terrain_hash3(x: u64, y: u64, z: u64) -> u64 {
+    let h: u64 = x * 0x9E37_79B9_7F4A_7C15u64
+    h ^= y * 0xBF58_476D_1CE4_E5B9u64
+    h ^= z * 0x94D0_49BB_1331_11EBu64
+    h ^= h >> 30u64
+    h *= 0xBF58_476D_1CE4_E5B9u64
+    h ^= h >> 27u64
+    h *= 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31u64)
+}
+
+/// Deterministic Minecraft 1.21.1 Overworld terrain generator (`Y = -64..=319`):
+/// - `y in -64..-60`: bedrock
+/// - `y in -60..0`: deepslate with 3D cave pockets and iron ore veins
+/// - `y in 0..height-4`: stone with 3D cave pockets and iron ore veins
+/// - `y in height-4..height-1`: dirt
+/// - `y == height-1`: grass block
+/// - `y >= height`: air (upper sections stay `SingleValue(AIR_STATE)` with 0 data longs)
+@overflow(wrap)
+pub fn Chunk.generate_overworld(pos: ChunkPos) -> Chunk {
+    let heights: [i32; 256] = [64i32; 256]
+    let max_h: i32 = 64i32
+    let base_wx: i64 = pos.x.to_i64() * 16i64
+    let base_wz: i64 = pos.z.to_i64() * 16i64
+
+    for z in 0u64..SECTION_DIM {
+        for x in 0u64..SECTION_DIM {
+            let wx: u64 = (base_wx + x.to_i64()).to_u64()
+            let wz: u64 = (base_wz + z.to_i64()).to_u64()
+            let coarse: u64 = terrain_hash3(wx >> 3u64, 0u64, wz >> 3u64) & 31u64
+            let fine: u64 = terrain_hash3(wx >> 1u64, 1u64, wz >> 1u64) & 15u64
+            let h: i32 = 56i32 + ((coarse + fine) & 31u64).to_i32() + ((wx + wz) & 7u64).to_i32()
+            heights[(z << 4u64) | x] = h
+            if h > max_h {
+                max_h = h
+            }
+        }
+    }
+
+    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
+    let buf: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for _ in 0u64..SECTION_VOLUME {
+        buf.push(AIR_STATE)
+    }
+
+    for si in 0u64..SECTIONS_PER_CHUNK {
+        let sy_i32: i32 = si.to_i32() - 4i32
+        let sy: i8 = sy_i32.to_i8()
+        let sec_min_y: i32 = sy_i32 * 16i32
+        if sec_min_y >= max_h {
+            sections.push(ChunkSection.new_air(sy))
+            continue
+        }
+
+        let bmut = buf.slice_mut(0u64, SECTION_VOLUME)
+        for ly in 0u64..SECTION_DIM {
+            let wy: i32 = sec_min_y + ly.to_i32()
+            let wy_u: u64 = (wy + 64i32).to_u64()
+            let y_off: u64 = ly << 8u64
+            for lz in 0u64..SECTION_DIM {
+                let wz_u: u64 = (base_wz + lz.to_i64()).to_u64()
+                let yz_off: u64 = y_off | (lz << 4u64)
+                for lx in 0u64..SECTION_DIM {
+                    let h: i32 = heights[(lz << 4u64) | lx]
+                    let id: u16 = AIR_STATE
+                    if wy < -60i32 {
+                        id = BEDROCK_STATE
+                    } else if wy < h {
+                        let wx_u: u64 = (base_wx + lx.to_i64()).to_u64()
+                        let cave_h: u64 = terrain_hash3(wx_u >> 1u64, wy_u >> 1u64, wz_u >> 1u64) & 31u64
+                        if wy < h - 4i32 && cave_h < 5u64 {
+                            id = AIR_STATE
+                        } else if wy == h - 1i32 {
+                            id = GRASS_BLOCK_STATE
+                        } else if wy + 4i32 >= h {
+                            id = DIRT_STATE
+                        } else {
+                            let ore: u64 = terrain_hash3(wx_u, wy_u, wz_u) & 63u64
+                            if ore == 0u64 {
+                                id = IRON_ORE_STATE
+                            } else if wy < 0i32 {
+                                id = DEEPSLATE_STATE
+                            } else {
+                                id = STONE_STATE
+                            }
+                        }
+                    }
+                    bmut[yz_off | lx] = id
+                }
+            }
+        }
+        sections.push(ChunkSection.from_states(sy, buf.view_of()))
+    }
+
+    Chunk {
+        pos,
+        sections,
+        dirty_mesh: true,
+        dirty_save: false,
+        revision: 1u64,
+        item_count: 0i64,
+    }
+}

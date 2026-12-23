@@ -1,0 +1,113 @@
+/// Zero-allocation face-culling mesher for real `mc_world.Chunk` (`16x384x16`, 24 paletted sections).
+///
+/// Exploits `ChunkSection.is_empty_air()` for O(1) skipping of empty sky/cave sections and
+/// unpacks each non-air paletted section into a caller-owned 4,096-entry L1-resident scratch
+/// buffer (`8 KiB`) with zero heap allocations.
+namespace mc_tick
+
+/// Pre-allocated per-worker quad buffer capacity (131,072 quads = 1 MiB per worker).
+pub const WORKER_QUAD_CAP: u64 = 131072u64
+
+/// Compact packed face quad:
+///   bits 0..4   = lx (0..15)
+///   bits 4..8   = ly (0..15)
+///   bits 8..12  = lz (0..15)
+///   bits 12..17 = section_idx (0..23)
+///   bits 17..20 = face (0..5: -X,+X,-Z,+Z,-Y,+Y)
+///   bits 20..36 = block state ID (`u16`)
+@derive(Copy, Eq)
+pub struct Quad {
+    pub packed: u64
+}
+
+@derive(Copy, Eq)
+pub struct ChunkMeshResult {
+    pub quad_count: u64
+    pub checksum: u64
+}
+
+/// Face-culls one unpacked `16x16x16` section (`4,096` block states in `(y<<8)|(z<<4)|x` order)
+/// into `out`, returning a deterministic FNV/mix checksum over emitted quads.
+@overflow(wrap)
+pub fn mesh_section_into(
+    section_idx: u64,
+    blocks: [u16],
+    mut out: Vec<Quad>,
+) -> u64 requires blocks.len() == mc_world.SECTION_VOLUME {
+    let sec_bits: u64 = section_idx << 12u64
+    let csum: u64 = 0u64
+    for ly in 0u64..16u64 {
+        let y_off: u64 = ly << 8u64
+        let y_bits: u64 = sec_bits | (ly << 4u64)
+        for lz in 0u64..16u64 {
+            let yz_off: u64 = y_off | (lz << 4u64)
+            let yz_bits: u64 = y_bits | (lz << 8u64)
+            for lx in 0u64..16u64 {
+                let idx: u64 = yz_off | lx
+                let b: u16 = blocks[idx]
+                if mc_world.is_air_state(b) {
+                    continue
+                }
+                let base: u64 = yz_bits | lx | (b.to_u64() << 20u64)
+                // -X
+                if lx == 0u64 || mc_world.is_air_state(blocks[idx - 1u64]) {
+                    out.push(Quad { packed: base })
+                    csum = (csum * 1315423911u64) ^ base
+                }
+                // +X
+                if lx == 15u64 || mc_world.is_air_state(blocks[idx + 1u64]) {
+                    let q: u64 = base | (1u64 << 17u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // -Z
+                if lz == 0u64 || mc_world.is_air_state(blocks[idx - 16u64]) {
+                    let q: u64 = base | (2u64 << 17u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // +Z
+                if lz == 15u64 || mc_world.is_air_state(blocks[idx + 16u64]) {
+                    let q: u64 = base | (3u64 << 17u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // -Y
+                if ly == 0u64 || mc_world.is_air_state(blocks[idx - 256u64]) {
+                    let q: u64 = base | (4u64 << 17u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+                // +Y
+                if ly == 15u64 || mc_world.is_air_state(blocks[idx + 256u64]) {
+                    let q: u64 = base | (5u64 << 17u64)
+                    out.push(Quad { packed: q })
+                    csum = (csum * 1315423911u64) ^ q
+                }
+            }
+        }
+    }
+    csum
+}
+
+/// Meshes all non-empty paletted sections of a `16x384x16` `mc_world.Chunk` using reusable
+/// `sec_buf` (`4,096` entries) and `out` quad buffer with zero heap allocations.
+@overflow(wrap)
+pub fn mesh_chunk_into(
+    chunk: mc_world.Chunk,
+    mut sec_buf: [u16],
+    mut out: Vec<Quad>,
+) -> ChunkMeshResult requires sec_buf.len() == mc_world.SECTION_VOLUME {
+    out.clear()
+    let csum: u64 = 0u64
+    let n_sec: u64 = chunk.sections.len()
+    for si in 0u64..n_sec {
+        if chunk.sections[si].is_empty_air() {
+            continue
+        }
+        chunk.sections[si].blocks.unpack_into(mut sec_buf)
+        let sc: u64 = mesh_section_into(si, sec_buf, mut out)
+        csum ^= sc
+    }
+    ChunkMeshResult { quad_count: out.len(), checksum: csum }
+}

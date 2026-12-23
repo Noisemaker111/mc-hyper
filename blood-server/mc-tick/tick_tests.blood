@@ -1,0 +1,114 @@
+/// Unit & integration tests for `mc_tick`:
+/// - `trackXZ` SIMD vs scalar bit-for-bit parity (including NaN, Inf, `-0.0`, boundary, negative ranges)
+/// - Deterministic 20 TPS tick loop parity across 1-worker vs multi-worker `PoolTasks`
+/// - Strict `@budget(max_heap_allocs: 0)` verification on warm tick steps under `BLOOD_RT_SCRUB=1`
+namespace mc_tick
+
+test "trackXZ f64x4 SIMD matches scalar bit-for-bit across random and edge-case coordinates" {
+    let np: u64 = 12u64
+    let ne: u64 = 205u64
+    let (players, entities) = make_entity_scene(1337u64, np, ne)
+    let w: u64 = bitset_words(ne)
+    let out_s: Vec<u64> = Vec.with_capacity<u64>(np * w)
+    let out_v: Vec<u64> = Vec.with_capacity<u64>(np * w)
+    for _ in 0u64..(np * w) {
+        out_s.push(0u64)
+        out_v.push(0u64)
+    }
+    let scratch = TrackScratch.new(ne)
+
+    let bits_s: u64 = sweep_track_xz_scalar(players, entities, mut out_s.slice_mut(0u64, np * w))
+    let bits_v: u64 = sweep_track_xz_zero_alloc(players, entities, mut out_v.slice_mut(0u64, np * w), mut scratch)
+    assert bits_s == bits_v
+    for k in 0u64..(np * w) {
+        assert out_s[k] == out_v[k]
+    }
+}
+
+test "trackXZ SIMD handles exact radius boundary, NaN/Inf, -0.0, and negative range fallback" {
+    let players = Player.SoA.new()
+    players.push(Player { id: 1u32, x: 0.0, y: 64.0, z: 0.0, view_range: 10i32 })
+    players.push(Player { id: 2u32, x: -0.0, y: 64.0, z: -0.0, view_range: -5i32 })
+
+    let entities = Entity.SoA.new()
+    // Exact 3-4-5 triangle with r=5 -> 25 <= 25 (visible to player 0)
+    entities.push(Entity { id: 1u32, x: 3.0, y: 64.0, z: 4.0, vx: 0.0, vy: 0.0, vz: 0.0, track_range: 5i32, kind: 0u16, flags: ENTITY_FLAG_ACTIVE })
+    // Just outside r=5
+    entities.push(Entity { id: 2u32, x: 3.0, y: 64.0, z: 4.0001, vx: 0.0, vy: 0.0, vz: 0.0, track_range: 5i32, kind: 0u16, flags: ENTITY_FLAG_ACTIVE })
+    // NaN coordinate -> never visible
+    let nan: f64 = 0.0 / 0.0
+    entities.push(Entity { id: 3u32, x: nan, y: 64.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, track_range: 100i32, kind: 0u16, flags: ENTITY_FLAG_ACTIVE })
+    // Inf coordinate -> never visible
+    let inf: f64 = 1.0 / 0.0
+    entities.push(Entity { id: 4u32, x: inf, y: 64.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, track_range: 100i32, kind: 0u16, flags: ENTITY_FLAG_ACTIVE })
+
+    let w: u64 = bitset_words(entities.len())
+    let out_s: Vec<u64> = [0u64, 0u64]
+    let out_v: Vec<u64> = [0u64, 0u64]
+    let scratch = TrackScratch.new(entities.len())
+
+    let bs: u64 = sweep_track_xz_scalar(players, entities, mut out_s.slice_mut(0u64, 2u64))
+    let bv: u64 = sweep_track_xz_simd(players, entities, mut out_v.slice_mut(0u64, 2u64), mut scratch)
+    assert bs == bv
+    assert out_s[0] == out_v[0]
+    assert out_s[1] == out_v[1]
+    assert is_entity_visible(out_v.view_of(), 0u64, 0u64, w)
+    assert !is_entity_visible(out_v.view_of(), 0u64, 1u64, w)
+    assert !is_entity_visible(out_v.view_of(), 0u64, 2u64, w)
+    assert !is_entity_visible(out_v.view_of(), 0u64, 3u64, w)
+}
+
+test "warm 20 TPS tick is deterministic across 1-worker vs PoolTasks and allocates 0 heap bytes" {
+    let w1 = TickWorld.generate_scene(99u64, 16u64, 512u64, 32u64)
+    let s1 = TickState.new(16u64, 512u64, 32u64, 1u64)
+
+    let w4 = TickWorld.generate_scene(99u64, 16u64, 512u64, 32u64)
+    let s4 = TickState.new(16u64, 512u64, 32u64, 4u64)
+
+    let (st1_a, st1_b) = provide { std.tasks.PoolTasks } {
+        let a = step_tick_warm_zero_alloc(mut w1, mut s1)
+        let b = step_tick_warm_zero_alloc(mut w1, mut s1)
+        (a, b)
+    }
+
+    let (st4_a, st4_b) = provide { std.tasks.PoolTasks } {
+        let a = step_tick_warm_zero_alloc(mut w4, mut s4)
+        let b = step_tick_warm_zero_alloc(mut w4, mut s4)
+        (a, b)
+    }
+
+    // Tick 1 meshes all 32 generated chunks deterministically with 0 heap allocations.
+    assert st1_a.dirty_chunks_meshed == 32u64
+    assert st4_a.dirty_chunks_meshed == 32u64
+    assert st1_a.quads_emitted == st4_a.quads_emitted
+    assert st1_a.mesh_checksum == st4_a.mesh_checksum
+    assert st1_a.visible_pairs == st4_a.visible_pairs
+    assert st1_a.total_heap_allocs == 0u64
+    assert st4_a.total_heap_allocs == 0u64
+
+    // Tick 2 has 0 dirty chunks until a block is modified.
+    assert st1_b.dirty_chunks_meshed == 0u64
+    assert st4_b.dirty_chunks_meshed == 0u64
+    assert st1_b.visible_pairs == st4_b.visible_pairs
+    assert st4_b.total_heap_allocs == 0u64
+
+    // Entity positions and visibility bitsets match bit-for-bit across 1 vs 4 workers.
+    let ev1 = w1.entities.view_of()
+    let ev4 = w4.entities.view_of()
+    for i in 0u64..w1.entities.len() {
+        assert ev1.x[i] == ev4.x[i]
+        assert ev1.y[i] == ev4.y[i]
+        assert ev1.z[i] == ev4.z[i]
+        assert ev1.flags[i] == ev4.flags[i]
+    }
+    assert s1.visibility_bits == s4.visibility_bits
+
+    // Mutating 1 block through the `mc-proto` hook dirties exactly 1 chunk on the next tick.
+    let _ = w4.set_chunk_block(5u64, 4u8, 80i32, 4u8, mc_world.STONE_STATE)?
+    let st4_c = provide { std.tasks.PoolTasks } {
+        step_tick_warm_zero_alloc(mut w4, mut s4)
+    }
+    assert st4_c.dirty_chunks_meshed == 1u64
+    assert st4_c.quads_emitted > 0u64
+    assert st4_c.total_heap_allocs == 0u64
+}

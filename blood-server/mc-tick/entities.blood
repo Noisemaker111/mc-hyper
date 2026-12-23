@@ -1,0 +1,311 @@
+/// `@derive(std.SoA)` entity/player tables and checked-slice `std.simd.f64x4`
+/// Minecraft 1.21.1 `trackXZ` visibility sweep (zero `unsafe`, zero heap allocations).
+///
+/// Mirrors Minecraft 1.18+ `ChunkMap.TrackedEntity.updatePlayer` CIRCLE check:
+///   dx = px - ex; dz = pz - ez; r = (double) min(entityRange, playerRange);
+///   dx * dx + dz * dz <= r * r
+/// Uses separate multiplies + add (no FMA) to match Java/Rust IEEE-754 results bit-for-bit.
+namespace mc_tick
+
+pub const ENTITY_FLAG_ACTIVE: u16 = 1u16
+pub const ENTITY_FLAG_ON_GROUND: u16 = 2u16
+
+/// Entities per L1 tile: x, z, and r^2 of 1,024 entities = 24 KiB resident in L1d across players.
+priv const TRACK_TILE: u64 = 1024u64
+
+@derive(Copy, Eq, std.SoA)
+pub struct Entity {
+    pub id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub track_range: i32
+    pub kind: u16
+    pub flags: u16
+}
+
+@derive(Copy, Eq, std.SoA)
+pub struct Player {
+    pub id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub view_range: i32
+}
+
+/// Reusable scratch for squared entity tracking ranges (`r^2`), avoiding per-tick allocations.
+pub struct TrackScratch {
+    pub r2: Vec<f64>
+}
+
+pub fn TrackScratch.new(cap: u64) -> TrackScratch {
+    TrackScratch { r2: Vec.with_capacity<f64>(cap) }
+}
+
+/// Deterministic xorshift64 PRNG for reproducible benchmark scenes and tests.
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let s: u64 = r.state
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    r.state = s
+    s
+}
+
+pub fn Rng.unit_f64(mut r: Rng) -> f64 {
+    let bits: u64 = r.next() >> 11u64
+    bits.to_f64() / 9007199254740992.0
+}
+
+pub fn bitset_words(ne: u64) -> u64 {
+    (ne + 63u64) / 64u64
+}
+
+/// Clean query interface for `mc-proto` to test whether `entity_idx` is visible to `player_idx`.
+@inline
+pub fn is_entity_visible(bits: [u64], player_idx: u64, entity_idx: u64, words_per_player: u64) -> bool {
+    let word: u64 = bits[player_idx * words_per_player + (entity_idx >> 6u64)]
+    ((word >> (entity_idx & 63u64)) & 1u64) != 0u64
+}
+
+/// Generates deterministic players and moving entities for benchmarks and tests.
+pub fn make_entity_scene(seed: u64, np: u64, ne: u64) -> (Player.SoA, Entity.SoA) {
+    let r = Rng { state: seed }
+    let players = Player.SoA.with_capacity(np)
+    for i in 0u64..np {
+        let px: f64 = (r.unit_f64() - 0.5) * 2000.0
+        let pz: f64 = (r.unit_f64() - 0.5) * 2000.0
+        players.push(Player {
+            id: (i + 1u64).to_u32(),
+            x: px,
+            y: 72.0,
+            z: pz,
+            view_range: 160i32,
+        })
+    }
+
+    let ranges: [i32; 5] = [48i32, 64i32, 80i32, 128i32, 160i32]
+    let entities = Entity.SoA.with_capacity(ne)
+    for i in 0u64..ne {
+        let ex: f64 = (r.unit_f64() - 0.5) * 2000.0
+        let ez: f64 = (r.unit_f64() - 0.5) * 2000.0
+        let er: i32 = ranges[r.next() % 5u64]
+        let vx: f64 = (r.unit_f64() - 0.5) * 0.4
+        let vz: f64 = (r.unit_f64() - 0.5) * 0.4
+        let ey: f64 = 64.0 + r.unit_f64() * 24.0
+        entities.push(Entity {
+            id: (1000u64 + i).to_u32(),
+            x: ex,
+            y: ey,
+            z: ez,
+            vx,
+            vy: 0.0,
+            vz,
+            track_range: er,
+            kind: (i % 16u64).to_u16(),
+            flags: ENTITY_FLAG_ACTIVE,
+        })
+    }
+    (players, entities)
+}
+
+@inline
+pub fn pair_circle(px: f64, pz: f64, pr: i32, ex: f64, ez: f64, er: i32) -> bool {
+    let dx: f64 = px - ex
+    let dz: f64 = pz - ez
+    let ri: i32 = if er < pr { er } else { pr }
+    let r: f64 = ri.to_f64()
+    dx * dx + dz * dz <= r * r
+}
+
+/// Scalar parity reference for CIRCLE `trackXZ`.
+@overflow(wrap)
+pub fn sweep_track_xz_scalar(players: Player.SoA, entities: Entity.SoA, mut out: [u64]) -> u64 {
+    let pv = players.view_of()
+    let ev = entities.view_of()
+    let np: u64 = players.len()
+    let ne: u64 = entities.len()
+    let w: u64 = bitset_words(ne)
+    let total: u64 = 0u64
+    for p in 0u64..np {
+        let row_base: u64 = p * w
+        for k in 0u64..w {
+            out[row_base + k] = 0u64
+        }
+        let px: f64 = pv.x[p]
+        let pz: f64 = pv.z[p]
+        let pr: i32 = pv.view_range[p]
+        for e in 0u64..ne {
+            if pair_circle(px, pz, pr, ev.x[e], ev.z[e], ev.track_range[e]) {
+                out[row_base + (e >> 6u64)] |= 1u64 << (e & 63u64)
+            }
+        }
+        for k in 0u64..w {
+            total += std.u64.popcount(out[row_base + k])
+        }
+    }
+    total
+}
+
+@inline(always)
+priv fn lanes4_circle_precomp(
+    pxv: simd<f64, 4>,
+    pzv: simd<f64, 4>,
+    pr2v: simd<f64, 4>,
+    ex: [f64],
+    ez: [f64],
+    er2: [f64],
+    idx: u64,
+) -> u64 {
+    let dx = pxv - std.simd.f64x4.load_slice(ex, idx)
+    let dz = pzv - std.simd.f64x4.load_slice(ez, idx)
+    let rr = std.simd.f64x4.min(std.simd.f64x4.load_slice(er2, idx), pr2v)
+    let d1 = dx * dx + dz * dz
+    std.simd.boolx4.bitmask(d1 <= rr).to_u64()
+}
+
+/// Checked-slice 64-entity unrolled `std.simd.f64x4` tile sweep.
+/// Intentionally omits `@overflow(wrap)` so LLVM preserves `nuw` and hoists all 48 SIMD
+/// bounds checks outside the 64-element window slice.
+priv fn sweep_tile_precomp(
+    px: f64,
+    pz: f64,
+    pr: i32,
+    ex: [f64],
+    ez: [f64],
+    er: [i32],
+    er2: [f64],
+    t: u64,
+    te: u64,
+    mut out: [u64],
+    row_base: u64,
+) requires te <= ex.len() && te <= ez.len() && te <= er.len() && te <= er2.len() {
+    let pxv = std.simd.f64x4.splat(px)
+    let pzv = std.simd.f64x4.splat(pz)
+    let prf: f64 = pr.to_f64()
+    let pr2v = std.simd.f64x4.splat(prf * prf)
+    let i: u64 = t
+    while i + 64u64 <= te {
+        let ex64: [f64] = ex[i..i + 64u64]
+        let ez64: [f64] = ez[i..i + 64u64]
+        let er64: [f64] = er2[i..i + 64u64]
+        let word: u64 = 0u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 0u64)
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 4u64) << 4u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 8u64) << 8u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 12u64) << 12u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 16u64) << 16u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 20u64) << 20u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 24u64) << 24u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 28u64) << 28u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 32u64) << 32u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 36u64) << 36u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 40u64) << 40u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 44u64) << 44u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 48u64) << 48u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 52u64) << 52u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 56u64) << 56u64
+        word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex64, ez64, er64, 60u64) << 60u64
+        out[row_base + (i >> 6u64)] = word
+        i += 64u64
+    }
+    if i < te {
+        let word: u64 = 0u64
+        while i + 4u64 <= te {
+            word |= lanes4_circle_precomp(pxv, pzv, pr2v, ex, ez, er2, i) << (i & 63u64)
+            i += 4u64
+        }
+        while i < te {
+            if pair_circle(px, pz, pr, ex[i], ez[i], er[i]) {
+                word |= 1u64 << (i & 63u64)
+            }
+            i += 1u64
+        }
+        out[row_base + (te >> 6u64)] = word
+    }
+}
+
+/// Checked-slice `f64x4` SIMD `trackXZ` sweep with L1 tiling and zero heap allocations
+/// once `scratch` is sized to `>= entities.len()`.
+pub fn sweep_track_xz_simd(
+    players: Player.SoA,
+    entities: Entity.SoA,
+    mut out: [u64],
+    mut scratch: TrackScratch,
+) -> u64 {
+    let pv = players.view_of()
+    let ev = entities.view_of()
+    let np: u64 = players.len()
+    let ne: u64 = entities.len()
+    let w: u64 = bitset_words(ne)
+    if np == 0u64 || ne == 0u64 {
+        return 0u64
+    }
+
+    let nonneg_e: bool = for i in 0u64..ne {
+        if ev.track_range[i] < 0i32 { break false }
+    } else { true }
+    let nonneg: bool = if nonneg_e {
+        for p in 0u64..np {
+            if pv.view_range[p] < 0i32 { break false }
+        } else { true }
+    } else { false }
+    if !nonneg {
+        return sweep_track_xz_scalar(players, entities, mut out)
+    }
+
+    scratch.r2.clear()
+    for i in 0u64..ne {
+        let rf: f64 = ev.track_range[i].to_f64()
+        scratch.r2.push(rf * rf)
+    }
+    let er2: [f64] = scratch.r2.view_of()
+
+    let t: u64 = 0u64
+    while t < ne {
+        let te: u64 = if t + TRACK_TILE < ne { t + TRACK_TILE } else { ne }
+        for p in 0u64..np {
+            sweep_tile_precomp(
+                pv.x[p],
+                pv.z[p],
+                pv.view_range[p],
+                ev.x,
+                ev.z,
+                ev.track_range,
+                er2,
+                t,
+                te,
+                mut out,
+                p * w,
+            )
+        }
+        t = te
+    }
+
+    let total: u64 = 0u64
+    let words_total: u64 = np * w
+    for k in 0u64..words_total {
+        total += std.u64.popcount(out[k])
+    }
+    total
+}
+
+/// Zero-allocation budget-enforced `trackXZ` SIMD wrapper.
+@budget(max_heap_allocs: 0)
+pub fn sweep_track_xz_zero_alloc(
+    players: Player.SoA,
+    entities: Entity.SoA,
+    mut out: [u64],
+    mut scratch: TrackScratch,
+) -> u64 {
+    sweep_track_xz_simd(players, entities, mut out, mut scratch)
+}

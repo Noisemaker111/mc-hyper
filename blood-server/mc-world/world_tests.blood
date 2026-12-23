@@ -1,0 +1,133 @@
+/// Unit tests for Minecraft 1.21.1 paletted sections, `16x384x16` chunks, wire encoding,
+/// and Anvil `.mca` / NBT round-trips.
+namespace mc_world
+
+test "BlockPalette promotes SingleValue -> Indirect(4..8) -> Direct(15) and compacts back" {
+    let p = BlockPalette.new_single(AIR_STATE)
+    assert p.mode is .SingleValue
+    assert p.bits_per_entry == 0u8
+    assert p.data.len() == 0u64
+
+    // Set 1 non-air block -> Indirect 4-bit (256 longs)
+    let prev = p.set(0u64, STONE_STATE)
+    assert prev == AIR_STATE
+    assert p.mode is .Indirect
+    assert p.bits_per_entry == 4u8
+    assert p.data.len() == 256u64
+    assert p.get(0u64) == STONE_STATE
+    assert p.get(1u64) == AIR_STATE
+
+    // Fill 17 distinct states (indices 0..16 + AIR = 17 entries) -> Indirect 5-bit (342 longs)
+    for i in 1u64..17u64 {
+        let _ = p.set(i, (100u64 + i).to_u16())
+    }
+    assert p.mode is .Indirect
+    assert p.bits_per_entry == 5u8
+    assert p.data.len() == packed_long_count(5u8)
+    for i in 1u64..17u64 {
+        assert p.get(i) == (100u64 + i).to_u16()
+    }
+
+    // Push past 256 unique states -> Direct 15-bit (1024 longs)
+    for i in 17u64..300u64 {
+        let _ = p.set(i, (200u64 + i).to_u16())
+    }
+    assert p.mode is .Direct
+    assert p.bits_per_entry == DIRECT_BITS
+    assert p.data.len() == packed_long_count(DIRECT_BITS)
+    assert p.get(0u64) == STONE_STATE
+    assert p.get(299u64) == 499u16
+    assert p.get(4095u64) == AIR_STATE
+
+    // Overwrite all non-air entries back to STONE_STATE and compact -> SingleValue
+    for i in 0u64..SECTION_VOLUME {
+        let _ = p.set(i, STONE_STATE)
+    }
+    p.compact()
+    assert p.mode is .SingleValue
+    assert p.single_state == STONE_STATE
+    assert p.data.len() == 0u64
+}
+
+test "16x384x16 Chunk get/set tracks negative Y, non_air_count, dirty_mesh, and wire encoding" {
+    let c = Chunk.new_empty(ChunkPos { x: -3i32, z: 5i32 })
+    assert c.sections.len() == SECTIONS_PER_CHUNK
+    assert c.non_air_count() == 0u64
+    assert !c.dirty_mesh
+    assert c.dirty_section_mask() == 0u32
+
+    // Bedrock at bottom-most Overworld Y=-64 (section 0, section_y=-4)
+    let prev0 = c.set_block(0u8, -64i32, 0u8, BEDROCK_STATE)?
+    assert prev0 == AIR_STATE
+    // Stone at Y=64 (section 8, section_y=4)
+    let prev1 = c.set_block(7u8, 64i32, 9u8, STONE_STATE)?
+    assert prev1 == AIR_STATE
+    // Grass at top-most Overworld Y=319 (section 23, section_y=19)
+    let prev2 = c.set_block(15u8, 319i32, 15u8, GRASS_BLOCK_STATE)?
+    assert prev2 == AIR_STATE
+
+    assert c.get_block(0u8, -64i32, 0u8)? == BEDROCK_STATE
+    assert c.get_block(7u8, 64i32, 9u8)? == STONE_STATE
+    assert c.get_block(15u8, 319i32, 15u8)? == GRASS_BLOCK_STATE
+    assert c.non_air_count() == 3u64
+    assert c.dirty_mesh
+    assert c.dirty_section_mask() == ((1u32 << 0u32) | (1u32 << 8u32) | (1u32 << 23u32))
+
+    // Replacing stone with air decrements non_air_count accurately
+    let prev3 = c.set_block(7u8, 64i32, 9u8, AIR_STATE)?
+    assert prev3 == STONE_STATE
+    assert c.non_air_count() == 2u64
+
+    // Out-of-bounds Y fails closed
+    let oob_res = try c.get_block(0u8, -65i32, 0u8)
+    assert oob_res is .Err(.OutOfBounds)
+
+    c.clear_dirty_mesh()
+    assert !c.dirty_mesh
+    assert c.dirty_section_mask() == 0u32
+
+    // Wire section encoding for MC 1.21.1 Chunk Data packet is non-empty and deterministic
+    let wire1 = c.encode_wire_data()
+    let wire2 = c.encode_wire_data()
+    assert wire1.len() > 24u64 * 8u64
+    assert wire1 == wire2
+}
+
+test "Anvil .mca Zlib + 1.21.1 NBT round-trip preserves every block across SingleValue, Indirect, and Direct" {
+    let c = Chunk.generate_overworld(ChunkPos { x: -1i32, z: 2i32 })
+    // Force section 10 (y=96..111) into Direct mode (>256 unique states) to test all 3 palette modes!
+    for i in 0u64..280u64 {
+        let lx: u8 = (i & 15u64).to_u8()
+        let lz: u8 = ((i >> 4u64) & 15u64).to_u8()
+        let ly: i32 = 96i32 + (i >> 8u64).to_i32()
+        let _ = c.set_block(lx, ly, lz, (500u64 + i).to_u16())?
+    }
+    assert c.sections[10].blocks.mode is .Direct
+    assert c.sections[23].blocks.mode is .SingleValue
+
+    let orig_non_air: u64 = c.non_air_count()
+    let mca_chunks: Vec<Chunk> = [c]
+    let mca_bytes = encode_region_mca(mca_chunks.view_of(), 1700000000u32)
+    assert mca_bytes.len() >= MCA_SECTOR_BYTES * 3u64
+    assert mca_bytes.len() % MCA_SECTOR_BYTES == 0u64
+
+    let decoded = decode_chunk_from_mca(mca_bytes.view_of(), ChunkPos { x: -1i32, z: 2i32 })?
+    assert decoded.pos == ChunkPos { x: -1i32, z: 2i32 }
+    assert decoded.non_air_count() == orig_non_air
+    assert decoded.sections[10].blocks.mode is .Direct
+    assert decoded.sections[23].blocks.mode is .SingleValue
+
+    // Verify sampled bedrock, deepslate/stone, Direct-mode states, and upper air bit-for-bit
+    assert decoded.get_block(0u8, -64i32, 0u8)? == BEDROCK_STATE
+    for i in 0u64..280u64 {
+        let lx: u8 = (i & 15u64).to_u8()
+        let lz: u8 = ((i >> 4u64) & 15u64).to_u8()
+        let ly: i32 = 96i32 + (i >> 8u64).to_i32()
+        assert decoded.get_block(lx, ly, lz)? == (500u64 + i).to_u16()
+    }
+    assert decoded.get_block(8u8, 300i32, 8u8)? == AIR_STATE
+
+    // Missing chunk slot fails closed with ChunkNotFound
+    let missing_res = try decode_chunk_from_mca(mca_bytes.view_of(), ChunkPos { x: -2i32, z: 2i32 })
+    assert missing_res is .Err(.ChunkNotFound)
+}

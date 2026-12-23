@@ -1,0 +1,307 @@
+/// Canonically ordered region-bucket storage (`Shared<Mutex<Region>>`).
+///
+/// Every multi-region operation locks buckets in strict ascending `RegionPos.canonical_key()`
+/// order (`min(key) -> max(key)`), eliminating AB/BA deadlocks and guaranteeing atomic item
+/// and block conservation across chunk and region boundaries (proved via `pkg/verify` DPOR
+/// in `region_dpor_tests.blood`).
+namespace mc_world
+
+pub const REGION_SLOTS: u64 = 1024u64
+
+/// One 32x32-chunk Anvil region protected by a `Shared<Mutex<Region>>` bucket.
+pub struct Region {
+    pub pos: RegionPos
+    pub key: u64
+    pub chunks: Vec<Chunk>
+    priv slot_to_idx: Vec<i32>
+}
+
+pub fn Region.new(pos: RegionPos) -> Region {
+    let slots: Vec<i32> = Vec.with_capacity<i32>(REGION_SLOTS)
+    for _ in 0u64..REGION_SLOTS {
+        slots.push(-1i32)
+    }
+    Region {
+        pos,
+        key: pos.canonical_key(),
+        chunks: [],
+        slot_to_idx: slots,
+    }
+}
+
+/// Inserts or replaces a chunk in this region (ignoring chunks outside this region's 32x32 bounds).
+pub fn Region.insert_chunk(mut r: Region, move chunk: Chunk) -> bool {
+    let rp = chunk.pos.region_pos()
+    if rp != r.pos {
+        return false
+    }
+    let slot: u64 = chunk.pos.region_slot()
+    let existing: i32 = r.slot_to_idx[slot]
+    if existing >= 0i32 {
+        r.chunks[existing.to_u64()] = chunk
+    } else {
+        let idx: i32 = r.chunks.len().to_i32()
+        r.chunks.push(chunk)
+        r.slot_to_idx[slot] = idx
+    }
+    true
+}
+
+pub fn Region.has_chunk(r: Region, pos: ChunkPos) -> bool {
+    if pos.region_pos() != r.pos {
+        return false
+    }
+    r.slot_to_idx[pos.region_slot()] >= 0i32
+}
+
+pub fn Region.get_block(r: Region, pos: BlockPos) -> u16 fails { WorldError } {
+    let cp = pos.chunk_pos()
+    if cp.region_pos() != r.pos {
+        fail .ChunkNotFound
+    }
+    let idx: i32 = r.slot_to_idx[cp.region_slot()]
+    if idx < 0i32 {
+        fail .ChunkNotFound
+    }
+    r.chunks[idx.to_u64()].get_block(floor_mod_16(pos.x), pos.y, floor_mod_16(pos.z))?
+}
+
+pub fn Region.set_block(mut r: Region, pos: BlockPos, state_id: u16) -> u16 fails { WorldError } {
+    let cp = pos.chunk_pos()
+    if cp.region_pos() != r.pos {
+        fail .ChunkNotFound
+    }
+    let idx: i32 = r.slot_to_idx[cp.region_slot()]
+    if idx < 0i32 {
+        fail .ChunkNotFound
+    }
+    r.chunks[idx.to_u64()].set_block(floor_mod_16(pos.x), pos.y, floor_mod_16(pos.z), state_id)?
+}
+
+pub fn Region.chunk_items(r: Region, pos: ChunkPos) -> Option<i64> {
+    if pos.region_pos() != r.pos {
+        return .None
+    }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 {
+        return .None
+    }
+    .Some(r.chunks[idx.to_u64()].item_count)
+}
+
+pub fn Region.adjust_chunk_items(mut r: Region, pos: ChunkPos, delta: i64) -> bool {
+    if pos.region_pos() != r.pos {
+        return false
+    }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 {
+        return false
+    }
+    r.chunks[idx.to_u64()].item_count += delta
+    r.chunks[idx.to_u64()].revision += 1u64
+    true
+}
+
+pub fn Region.total_items(r: Region) -> i64 {
+    let sum: i64 = 0i64
+    for i in 0u64..r.chunks.len() {
+        sum += r.chunks[i].item_count
+    }
+    sum
+}
+
+pub fn Region.total_non_air(r: Region) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..r.chunks.len() {
+        sum += r.chunks[i].non_air_count()
+    }
+    sum
+}
+
+/// Linear handle to one `Shared<Mutex<Region>>` bucket paired with its immutable canonical key.
+pub linear struct RegionBucket {
+    pub pos: RegionPos
+    pub key: u64
+    pub handle: Shared<Mutex<Region>>
+}
+
+pub fn RegionBucket.new(move r: Region) -> RegionBucket {
+    let pos = r.pos
+    let key = r.key
+    RegionBucket { pos, key, handle: Shared.new_mutex(move r) }
+}
+
+/// Wraps a `Shared<Mutex<Region>>` handle (e.g. `h.share()` inside `fork { ... }`) into a `RegionBucket`.
+pub fn RegionBucket.from_shared(pos: RegionPos, move handle: Shared<Mutex<Region>>) -> RegionBucket {
+    RegionBucket { pos, key: pos.canonical_key(), handle }
+}
+
+/// Unpacks a `RegionBucket` into `(pos, key, handle)` so callers can call `handle.share()` directly inside `fork { ... }`.
+pub fn RegionBucket.into_parts(move b: RegionBucket) -> (RegionPos, u64, Shared<Mutex<Region>>) {
+    let RegionBucket { pos, key, handle } = move b
+    (pos, key, handle)
+}
+
+pub fn RegionBucket.share(b: RegionBucket) -> RegionBucket {
+    RegionBucket { pos: b.pos, key: b.key, handle: b.handle.share() }
+}
+
+pub fn RegionBucket.release(move b: RegionBucket) {
+    let RegionBucket { handle, .. } = move b
+    Shared.release_mutex(move handle)
+}
+
+/// Atomically transfers `amount` items from `src_chunk` in `src_bucket` to `dst_chunk` in
+/// `dst_bucket`, locking in strict canonical order `min(key) -> max(key)` (or once if same region).
+pub fn transfer_items_ordered(
+    src_bucket: RegionBucket,
+    src_chunk: ChunkPos,
+    dst_bucket: RegionBucket,
+    dst_chunk: ChunkPos,
+    amount: i64,
+) -> bool {
+    if amount <= 0i64 {
+        return false
+    }
+    if src_bucket.key == dst_bucket.key {
+        return Shared.with_mutex(src_bucket.handle) { mut r =>
+            let .Some(cur) = r.chunk_items(src_chunk) else { return false }
+            if cur < amount || !r.has_chunk(dst_chunk) {
+                return false
+            }
+            let _ = r.adjust_chunk_items(src_chunk, -amount)
+            let _ = r.adjust_chunk_items(dst_chunk, amount)
+            true
+        }
+    }
+    if src_bucket.key < dst_bucket.key {
+        Shared.with_mutex(src_bucket.handle) { mut r_src =>
+            Shared.with_mutex(dst_bucket.handle) { mut r_dst =>
+                let .Some(cur) = r_src.chunk_items(src_chunk) else { return false }
+                if cur < amount || !r_dst.has_chunk(dst_chunk) {
+                    return false
+                }
+                let _ = r_src.adjust_chunk_items(src_chunk, -amount)
+                let _ = r_dst.adjust_chunk_items(dst_chunk, amount)
+                true
+            }
+        }
+    } else {
+        Shared.with_mutex(dst_bucket.handle) { mut r_dst =>
+            Shared.with_mutex(src_bucket.handle) { mut r_src =>
+                let .Some(cur) = r_src.chunk_items(src_chunk) else { return false }
+                if cur < amount || !r_dst.has_chunk(dst_chunk) {
+                    return false
+                }
+                let _ = r_src.adjust_chunk_items(src_chunk, -amount)
+                let _ = r_dst.adjust_chunk_items(dst_chunk, amount)
+                true
+            }
+        }
+    }
+}
+
+/// Atomically swaps the blocks at `pos_a` (in `bucket_a`) and `pos_b` (in `bucket_b`),
+/// locking strictly in canonical key order so global non-air block count is always conserved.
+pub fn swap_blocks_ordered(
+    bucket_a: RegionBucket,
+    pos_a: BlockPos,
+    bucket_b: RegionBucket,
+    pos_b: BlockPos,
+) -> bool fails { WorldError } {
+    if bucket_a.key == bucket_b.key {
+        let res: Result<bool, WorldError> = Shared.with_mutex(bucket_a.handle) { mut r =>
+            try {
+                let sa: u16 = r.get_block(pos_a)?
+                let sb: u16 = r.get_block(pos_b)?
+                let _ = r.set_block(pos_a, sb)?
+                let _ = r.set_block(pos_b, sa)?
+                true
+            }
+        }
+        return res?
+    }
+    if bucket_a.key < bucket_b.key {
+        let res: Result<bool, WorldError> = Shared.with_mutex(bucket_a.handle) { mut ra =>
+            Shared.with_mutex(bucket_b.handle) { mut rb =>
+                try {
+                    let sa: u16 = ra.get_block(pos_a)?
+                    let sb: u16 = rb.get_block(pos_b)?
+                    let _ = ra.set_block(pos_a, sb)?
+                    let _ = rb.set_block(pos_b, sa)?
+                    true
+                }
+            }
+        }
+        res?
+    } else {
+        let res: Result<bool, WorldError> = Shared.with_mutex(bucket_b.handle) { mut rb =>
+            Shared.with_mutex(bucket_a.handle) { mut ra =>
+                try {
+                    let sa: u16 = ra.get_block(pos_a)?
+                    let sb: u16 = rb.get_block(pos_b)?
+                    let _ = ra.set_block(pos_a, sb)?
+                    let _ = rb.set_block(pos_b, sa)?
+                    true
+                }
+            }
+        }
+        res?
+    }
+}
+
+/// Atomically reads `(total_items, total_non_air_blocks)` across two regions in canonical lock order.
+pub fn audit_two_regions_ordered(bucket_a: RegionBucket, bucket_b: RegionBucket) -> (i64, u64) {
+    if bucket_a.key == bucket_b.key {
+        return Shared.with_mutex(bucket_a.handle) { mut r =>
+            (r.total_items(), r.total_non_air())
+        }
+    }
+    if bucket_a.key < bucket_b.key {
+        Shared.with_mutex(bucket_a.handle) { mut ra =>
+            Shared.with_mutex(bucket_b.handle) { mut rb =>
+                (ra.total_items() + rb.total_items(), ra.total_non_air() + rb.total_non_air())
+            }
+        }
+    } else {
+        Shared.with_mutex(bucket_b.handle) { mut rb =>
+            Shared.with_mutex(bucket_a.handle) { mut ra =>
+                (ra.total_items() + rb.total_items(), ra.total_non_air() + rb.total_non_air())
+            }
+        }
+    }
+}
+
+/// Collection of canonically keyed `RegionBucket`s owned by the server.
+pub linear struct WorldRegions {
+    priv buckets: Vec<RegionBucket>
+}
+
+pub fn WorldRegions.new() -> WorldRegions {
+    WorldRegions { buckets: Vec.new_linear<RegionBucket>() }
+}
+
+pub fn WorldRegions.len(w: WorldRegions) -> u64 {
+    w.buckets.len()
+}
+
+pub fn WorldRegions.add_region(mut w: WorldRegions, move r: Region) {
+    w.buckets.push_linear(move RegionBucket.new(move r))
+}
+
+/// Returns a cloned linear `RegionBucket` handle for `rp`, if loaded.
+pub fn WorldRegions.share_bucket(w: WorldRegions, rp: RegionPos) -> Option<RegionBucket> {
+    let target: u64 = rp.canonical_key()
+    for i in 0u64..w.buckets.len() {
+        if w.buckets[i].key == target {
+            return .Some(w.buckets[i].share())
+        }
+    }
+    .None
+}
+
+/// Releases every linear `Shared<Mutex<Region>>` handle cleanly.
+pub fn WorldRegions.release(move w: WorldRegions) {
+    let WorldRegions { buckets } = move w
+    buckets.drain_with({ move b => b.release() })
+}

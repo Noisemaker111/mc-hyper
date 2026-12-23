@@ -1,0 +1,510 @@
+/// Minecraft 1.21.1 paletted block-state container (`16x16x16` = 4,096 voxels).
+///
+/// Supports all three Minecraft 1.21.1 palette encodings:
+/// - `SingleValue` (`bits_per_entry == 0`, 0 data words)
+/// - `Indirect` (`bits_per_entry` in `4..=8`, palette of 2..=256 global state IDs)
+/// - `Direct` (`bits_per_entry == 15`, direct global state IDs, >256 unique states)
+///
+/// Bit packing is non-spanning (Minecraft 1.16+ padded layout): no entry crosses a 64-bit
+/// word boundary, matching both Anvil disk format and MC 1.21.1 Chunk Data wire encoding.
+namespace mc_world
+
+pub const SECTION_DIM: u64 = 16u64
+pub const SECTION_VOLUME: u64 = 4096u64
+pub const CHUNK_MIN_Y: i32 = -64i32
+pub const CHUNK_MAX_Y: i32 = 319i32
+pub const CHUNK_HEIGHT: u64 = 384u64
+pub const SECTIONS_PER_CHUNK: u64 = 24u64
+
+pub const MIN_INDIRECT_BITS: u8 = 4u8
+pub const MAX_INDIRECT_BITS: u8 = 8u8
+pub const MAX_INDIRECT_PALETTE: u64 = 256u64
+pub const DIRECT_BITS: u8 = 15u8
+
+/// Common Minecraft 1.21.1 global block state IDs.
+pub const AIR_STATE: u16 = 0u16
+pub const STONE_STATE: u16 = 1u16
+pub const GRASS_BLOCK_STATE: u16 = 9u16
+pub const DIRT_STATE: u16 = 10u16
+pub const OAK_PLANKS_STATE: u16 = 15u16
+pub const BEDROCK_STATE: u16 = 85u16
+pub const IRON_ORE_STATE: u16 = 112u16
+pub const CHEST_STATE: u16 = 2345u16
+pub const VOID_AIR_STATE: u16 = 12958u16
+pub const CAVE_AIR_STATE: u16 = 12959u16
+pub const DEEPSLATE_STATE: u16 = 23456u16
+
+@derive(Copy, Eq, Show)
+pub enum WorldError {
+    OutOfBounds,
+    EmptyPalette,
+    TruncatedData,
+    InvalidPaletteIndex,
+    InvalidNbt,
+    InvalidMca,
+    ChunkNotFound,
+    UnsupportedCompression,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteMode {
+    SingleValue,
+    Indirect,
+    Direct,
+}
+
+/// Whether `state_id` is one of Minecraft's three air block states.
+@inline(always)
+pub fn is_air_state(state_id: u16) -> bool {
+    state_id == AIR_STATE || state_id == CAVE_AIR_STATE || state_id == VOID_AIR_STATE
+}
+
+/// Packs local section coordinates `(x, y, z)` in `0..16` into `0..4096` (`(y << 8) | (z << 4) | x`).
+pub fn pack_local(x: u8, y: u8, z: u8) -> u64 fails { WorldError } {
+    if x >= 16u8 || y >= 16u8 || z >= 16u8 {
+        fail .OutOfBounds
+    }
+    (y.to_u64() << 8u64) | (z.to_u64() << 4u64) | x.to_u64()
+}
+
+/// Bits per entry for a Minecraft 1.21.1 block palette of `palette_len` entries:
+/// `0` for single-valued, `4..=8` for indirect (2..=256), `15` for direct (>256).
+pub fn bits_per_entry_for_palette(palette_len: u64) -> u8 {
+    if palette_len <= 1u64 {
+        0u8
+    } else if palette_len <= 16u64 {
+        4u8
+    } else if palette_len <= 32u64 {
+        5u8
+    } else if palette_len <= 64u64 {
+        6u8
+    } else if palette_len <= 128u64 {
+        7u8
+    } else if palette_len <= 256u64 {
+        8u8
+    } else {
+        DIRECT_BITS
+    }
+}
+
+/// Bits per entry for Anvil NBT `block_states` (which always uses an explicit palette list,
+/// even if `palette_len > 256`, so `bits = max(4, ceil(log2(palette_len)))`).
+pub fn nbt_bits_per_entry_for_palette(palette_len: u64) -> u8 {
+    if palette_len <= 1u64 {
+        return 0u8
+    }
+    let b: u8 = 4u8
+    let cap: u64 = 16u64
+    while cap < palette_len && b < 16u8 {
+        b += 1u8
+        cap <<= 1u64
+    }
+    b
+}
+
+/// Number of 64-bit words required for 4,096 non-spanning entries at `bits_per_entry`.
+pub fn packed_long_count(bits_per_entry: u8) -> u64 {
+    if bits_per_entry == 0u8 {
+        return 0u64
+    }
+    let epl: u64 = 64u64 / bits_per_entry.to_u64()
+    (SECTION_VOLUME + epl - 1u64) / epl
+}
+
+/// Packs 4,096 entries into non-spanning 64-bit words at `bits_per_entry`.
+pub fn pack_non_spanning(entries: [u16], bits_per_entry: u8) -> Vec<u64> requires entries.len() == SECTION_VOLUME {
+    if bits_per_entry == 0u8 {
+        return []
+    }
+    let bpe: u64 = bits_per_entry.to_u64()
+    let epl: u64 = 64u64 / bpe
+    let n_words: u64 = (SECTION_VOLUME + epl - 1u64) / epl
+    let words: Vec<u64> = Vec.with_capacity<u64>(n_words)
+    for _ in 0u64..n_words {
+        words.push(0u64)
+    }
+    let wmut = words.slice_mut(0u64, n_words)
+    let mask: u64 = (1u64 << bpe) - 1u64
+    for pos in 0u64..SECTION_VOLUME {
+        let word_idx: u64 = pos / epl
+        let shift: u64 = (pos % epl) * bpe
+        let val: u64 = entries[pos].to_u64() & mask
+        wmut[word_idx] |= val << shift
+    }
+    words
+}
+
+/// Unpacks 4,096 non-spanning entries from 64-bit words into `out`, validating `val < max_value`.
+pub fn unpack_non_spanning_into(
+    bits_per_entry: u8,
+    words: [u64],
+    max_value: u64,
+    mut out: [u16],
+) fails { WorldError } requires out.len() == SECTION_VOLUME {
+    if bits_per_entry == 0u8 {
+        for pos in 0u64..SECTION_VOLUME {
+            out[pos] = 0u16
+        }
+        return
+    }
+    if bits_per_entry > 16u8 {
+        fail .InvalidPaletteIndex
+    }
+    let bpe: u64 = bits_per_entry.to_u64()
+    let epl: u64 = 64u64 / bpe
+    let need: u64 = (SECTION_VOLUME + epl - 1u64) / epl
+    if words.len() < need {
+        fail .TruncatedData
+    }
+    let mask: u64 = (1u64 << bpe) - 1u64
+    for pos in 0u64..SECTION_VOLUME {
+        let word: u64 = words[pos / epl]
+        let shift: u64 = (pos % epl) * bpe
+        let val: u64 = (word >> shift) & mask
+        if val >= max_value {
+            fail .InvalidPaletteIndex
+        }
+        out[pos] = val.to_u16()
+    }
+}
+
+/// Writes a Minecraft protocol VarInt (7-bit LEB128 groups) into `out`.
+@overflow(wrap)
+pub fn write_var_int(mut out: std.bytes.Bytes, value: i32) {
+    let rem: u32 = value.to_u32()
+    loop {
+        let b: u8 = (rem & 0x7Fu32).to_u8()
+        rem >>= 7u32
+        if rem != 0u32 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+/// Minecraft 1.21.1 `PalettedContainer<BlockState>` storing real non-spanning packed 64-bit words.
+pub struct BlockPalette {
+    pub mode: PaletteMode
+    pub single_state: u16
+    pub bits_per_entry: u8
+    pub palette: Vec<u16>
+    pub data: Vec<u64>
+}
+
+pub fn BlockPalette.new_single(state_id: u16) -> BlockPalette {
+    BlockPalette {
+        mode: .SingleValue,
+        single_state: state_id,
+        bits_per_entry: 0u8,
+        palette: [],
+        data: [],
+    }
+}
+
+/// Builds a `BlockPalette` from an already-unpacked 4,096-entry array of global block state IDs,
+/// automatically choosing `SingleValue`, `Indirect` (`4..=8` bits), or `Direct` (`15` bits).
+pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.len() == SECTION_VOLUME {
+    let first: u16 = states[0]
+    let uniform: bool = for i in 1u64..SECTION_VOLUME {
+        if states[i] != first { break false }
+    } else { true }
+    if uniform {
+        return BlockPalette.new_single(first)
+    }
+
+    let pal: Vec<u16> = Vec.with_capacity<u16>(16u64)
+    let id_to_slot: Map<u16, u16> = Map.new()
+    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+
+    let use_direct: bool = for i in 0u64..SECTION_VOLUME {
+        let s: u16 = states[i]
+        if id_to_slot.lookup(s) is .Some(slot) {
+            indices.push(slot)
+        } else {
+            let next_slot: u64 = pal.len()
+            if next_slot >= MAX_INDIRECT_PALETTE {
+                break true
+            }
+            pal.push(s)
+            id_to_slot.insert(s, next_slot.to_u16())
+            indices.push(next_slot.to_u16())
+        }
+    } else { false }
+
+    if use_direct {
+        let words = pack_non_spanning(states, DIRECT_BITS)
+        return BlockPalette {
+            mode: .Direct,
+            single_state: 0u16,
+            bits_per_entry: DIRECT_BITS,
+            palette: [],
+            data: words,
+        }
+    }
+
+    let bpe: u8 = bits_per_entry_for_palette(pal.len())
+    let words = pack_non_spanning(indices.view_of(), bpe)
+    BlockPalette {
+        mode: .Indirect,
+        single_state: 0u16,
+        bits_per_entry: bpe,
+        palette: pal,
+        data: words,
+    }
+}
+
+@inline
+priv fn read_packed_slot(words: [u64], bits_per_entry: u8, idx: u64) -> u16 {
+    let bpe: u64 = bits_per_entry.to_u64()
+    let epl: u64 = 64u64 / bpe
+    let word: u64 = words[idx / epl]
+    let shift: u64 = (idx % epl) * bpe
+    let mask: u64 = (1u64 << bpe) - 1u64
+    ((word >> shift) & mask).to_u16()
+}
+
+@inline
+priv fn write_packed_slot(mut words: [u64], bits_per_entry: u8, idx: u64, value: u16) {
+    let bpe: u64 = bits_per_entry.to_u64()
+    let epl: u64 = 64u64 / bpe
+    let word_idx: u64 = idx / epl
+    let shift: u64 = (idx % epl) * bpe
+    let mask: u64 = (1u64 << bpe) - 1u64
+    let cleared: u64 = words[word_idx] & ((mask << shift) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    words[word_idx] = cleared | ((value.to_u64() & mask) << shift)
+}
+
+/// Returns the global 1.21.1 block state ID at local index `idx` (`0..4096`).
+pub fn BlockPalette.get(p: BlockPalette, idx: u64) -> u16 requires idx < SECTION_VOLUME {
+    match p.mode {
+        .SingleValue => p.single_state,
+        .Indirect => {
+            let slot: u64 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx).to_u64()
+            p.palette[slot]
+        },
+        .Direct => read_packed_slot(p.data.view_of(), DIRECT_BITS, idx),
+    }
+}
+
+/// Unpacks all 4,096 global block state IDs into caller-provided `out` with zero heap allocations.
+pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u16]) requires out.len() == SECTION_VOLUME {
+    match p.mode {
+        .SingleValue => {
+            let s: u16 = p.single_state
+            for i in 0u64..SECTION_VOLUME {
+                out[i] = s
+            }
+        },
+        .Indirect => {
+            let bpe: u64 = p.bits_per_entry.to_u64()
+            let words = p.data.view_of()
+            let pal = p.palette.view_of()
+            if bpe == 4u64 && words.len() >= 256u64 {
+                for wi in 0u64..256u64 {
+                    let w: u64 = words[wi]
+                    let base: u64 = wi << 4u64
+                    out[base] = pal[w & 15u64]
+                    out[base + 1u64] = pal[(w >> 4u64) & 15u64]
+                    out[base + 2u64] = pal[(w >> 8u64) & 15u64]
+                    out[base + 3u64] = pal[(w >> 12u64) & 15u64]
+                    out[base + 4u64] = pal[(w >> 16u64) & 15u64]
+                    out[base + 5u64] = pal[(w >> 20u64) & 15u64]
+                    out[base + 6u64] = pal[(w >> 24u64) & 15u64]
+                    out[base + 7u64] = pal[(w >> 28u64) & 15u64]
+                    out[base + 8u64] = pal[(w >> 32u64) & 15u64]
+                    out[base + 9u64] = pal[(w >> 36u64) & 15u64]
+                    out[base + 10u64] = pal[(w >> 40u64) & 15u64]
+                    out[base + 11u64] = pal[(w >> 44u64) & 15u64]
+                    out[base + 12u64] = pal[(w >> 48u64) & 15u64]
+                    out[base + 13u64] = pal[(w >> 52u64) & 15u64]
+                    out[base + 14u64] = pal[(w >> 56u64) & 15u64]
+                    out[base + 15u64] = pal[(w >> 60u64) & 15u64]
+                }
+            } else {
+                let epl: u64 = 64u64 / bpe
+                let mask: u64 = (1u64 << bpe) - 1u64
+                let n_words: u64 = words.len()
+                let pos: u64 = 0u64
+                for wi in 0u64..n_words {
+                    let w: u64 = words[wi]
+                    let k: u64 = 0u64
+                    while k < epl && pos < SECTION_VOLUME {
+                        let slot: u64 = (w >> (k * bpe)) & mask
+                        out[pos] = pal[slot]
+                        pos += 1u64
+                        k += 1u64
+                    }
+                }
+            }
+        },
+        .Direct => {
+            let bpe: u64 = DIRECT_BITS.to_u64()
+            let epl: u64 = 64u64 / bpe
+            let mask: u64 = (1u64 << bpe) - 1u64
+            let words = p.data.view_of()
+            let n_words: u64 = words.len()
+            let pos: u64 = 0u64
+            for wi in 0u64..n_words {
+                let w: u64 = words[wi]
+                let k: u64 = 0u64
+                while k < epl && pos < SECTION_VOLUME {
+                    out[pos] = ((w >> (k * bpe)) & mask).to_u16()
+                    pos += 1u64
+                    k += 1u64
+                }
+            }
+        },
+    }
+}
+
+priv fn repacked_indirect_words(old_words: [u64], old_bpe: u8, new_bpe: u8) -> Vec<u64> {
+    let entries: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let obpe: u64 = old_bpe.to_u64()
+    let oepl: u64 = 64u64 / obpe
+    let omask: u64 = (1u64 << obpe) - 1u64
+    let n_words: u64 = old_words.len()
+    let pos: u64 = 0u64
+    for wi in 0u64..n_words {
+        let w: u64 = old_words[wi]
+        let k: u64 = 0u64
+        while k < oepl && pos < SECTION_VOLUME {
+            entries.push(((w >> (k * obpe)) & omask).to_u16())
+            pos += 1u64
+            k += 1u64
+        }
+    }
+    pack_non_spanning(entries.view_of(), new_bpe)
+}
+
+priv fn promote_indirect_to_direct(mut p: BlockPalette) {
+    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for _ in 0u64..SECTION_VOLUME {
+        states.push(0u16)
+    }
+    p.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
+    p.data = pack_non_spanning(states.view_of(), DIRECT_BITS)
+    p.palette.clear()
+    p.bits_per_entry = DIRECT_BITS
+    p.mode = .Direct
+}
+
+/// Sets the block state ID at local index `idx` (`0..4096`), returning the previous state ID.
+/// Automatically upgrades `SingleValue -> Indirect(4..=8) -> Direct(15)` as distinct states grow.
+pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 requires idx < SECTION_VOLUME {
+    match p.mode {
+        .SingleValue => {
+            let old: u16 = p.single_state
+            if old == state_id {
+                return old
+            }
+            p.mode = .Indirect
+            p.bits_per_entry = MIN_INDIRECT_BITS
+            p.palette.clear()
+            p.palette.push(old)
+            p.palette.push(state_id)
+            let n_words: u64 = packed_long_count(MIN_INDIRECT_BITS)
+            p.data = Vec.with_capacity<u64>(n_words)
+            for _ in 0u64..n_words {
+                p.data.push(0u64)
+            }
+            write_packed_slot(mut p.data.slice_mut(0u64, n_words), MIN_INDIRECT_BITS, idx, 1u16)
+            old
+        },
+        .Indirect => {
+            let old_slot: u64 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx).to_u64()
+            let old_state: u16 = p.palette[old_slot]
+            if old_state == state_id {
+                return old_state
+            }
+            let pal_len: u64 = p.palette.len()
+            let found_slot: u64 = for i in 0u64..pal_len {
+                if p.palette[i] == state_id { break i }
+            } else { pal_len }
+
+            if found_slot < pal_len {
+                let dlen: u64 = p.data.len()
+                write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, found_slot.to_u16())
+                return old_state
+            }
+
+            if pal_len >= MAX_INDIRECT_PALETTE {
+                promote_indirect_to_direct(mut p)
+                let dlen: u64 = p.data.len()
+                write_packed_slot(mut p.data.slice_mut(0u64, dlen), DIRECT_BITS, idx, state_id)
+                return old_state
+            }
+
+            let new_slot: u16 = pal_len.to_u16()
+            p.palette.push(state_id)
+            let need_bpe: u8 = bits_per_entry_for_palette(p.palette.len())
+            if need_bpe > p.bits_per_entry {
+                p.data = repacked_indirect_words(p.data.view_of(), p.bits_per_entry, need_bpe)
+                p.bits_per_entry = need_bpe
+            }
+            let dlen: u64 = p.data.len()
+            write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, new_slot)
+            old_state
+        },
+        .Direct => {
+            let old_state: u16 = read_packed_slot(p.data.view_of(), DIRECT_BITS, idx)
+            if old_state != state_id {
+                let dlen: u64 = p.data.len()
+                write_packed_slot(mut p.data.slice_mut(0u64, dlen), DIRECT_BITS, idx, state_id)
+            }
+            old_state
+        },
+    }
+}
+
+/// Compacts a `BlockPalette` if entries have been overwritten (e.g. collapsing back to
+/// `SingleValue` or a tighter `Indirect` bit width).
+pub fn BlockPalette.compact(mut p: BlockPalette) {
+    if p.mode is .SingleValue {
+        return
+    }
+    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for _ in 0u64..SECTION_VOLUME {
+        states.push(0u16)
+    }
+    p.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
+    let rebuilt = BlockPalette.from_states(states.view_of())
+    p.mode = rebuilt.mode
+    p.single_state = rebuilt.single_state
+    p.bits_per_entry = rebuilt.bits_per_entry
+    p.palette = rebuilt.palette
+    p.data = rebuilt.data
+}
+
+/// Encodes `BlockPalette` in the exact Minecraft 1.21.1 Chunk Data packet wire format:
+/// - `SingleValue`: `u8(0)`, `VarInt(state_id)`, `VarInt(0)`
+/// - `Indirect`: `u8(4..=8)`, `VarInt(palette.len)`, `VarInt(state_id)...`, `VarInt(data.len)`, `u64_be...`
+/// - `Direct`: `u8(15)`, `VarInt(data.len)`, `u64_be...`
+pub fn BlockPalette.encode_wire_into(p: BlockPalette, mut out: std.bytes.Bytes) {
+    match p.mode {
+        .SingleValue => {
+            out.push_byte(0u8)
+            write_var_int(mut out, p.single_state.to_i32())
+            write_var_int(mut out, 0i32)
+        },
+        .Indirect => {
+            out.push_byte(p.bits_per_entry)
+            write_var_int(mut out, p.palette.len().to_i32())
+            for i in 0u64..p.palette.len() {
+                write_var_int(mut out, p.palette[i].to_i32())
+            }
+            write_var_int(mut out, p.data.len().to_i32())
+            for i in 0u64..p.data.len() {
+                out.push_u64_be(p.data[i])
+            }
+        },
+        .Direct => {
+            out.push_byte(DIRECT_BITS)
+            write_var_int(mut out, p.data.len().to_i32())
+            for i in 0u64..p.data.len() {
+                out.push_u64_be(p.data[i])
+            }
+        },
+    }
+}

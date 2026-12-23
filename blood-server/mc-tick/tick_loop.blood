@@ -1,0 +1,451 @@
+/// Deterministic 20 TPS server tick loop stepping `@derive(std.SoA)` entities,
+/// parallel dirty `mc_world.Chunk` meshing via `std.tasks.PoolTasks`, and checked-slice
+/// `std.simd.f64x4` `trackXZ` player-entity visibility sweeps.
+///
+/// Designed as a clean, zero-allocation warm-tick core ready for `mc-proto` to plug in
+/// before/after `step_tick_warm`.
+namespace mc_tick
+
+pub const TPS_TARGET: u64 = 20u64
+pub const TICK_BUDGET_NS: u64 = 50_000_000u64
+
+@derive(Copy, Eq)
+pub struct TickConfig {
+    pub tps: u64
+    pub tick_budget_ns: u64
+    pub gravity: f64
+    pub drag: f64
+    pub ground_y: f64
+    pub world_half_extent: f64
+}
+
+pub fn TickConfig.default_20tps() -> TickConfig {
+    TickConfig {
+        tps: TPS_TARGET,
+        tick_budget_ns: TICK_BUDGET_NS,
+        gravity: 0.08,
+        drag: 0.98,
+        ground_y: 64.0,
+        world_half_extent: 1000.0,
+    }
+}
+
+@derive(Eq)
+pub struct TickStats {
+    pub tick: u64
+    pub entities_stepped: u64
+    pub dirty_chunks_meshed: u64
+    pub quads_emitted: u64
+    pub mesh_checksum: u64
+    pub visible_pairs: u64
+    pub worker_max_allocs: u64
+    pub total_heap_allocs: u64
+    pub elapsed_ns: u64
+}
+
+/// Server world state owned by `mc-tick` and exposed cleanly for `mc-proto` packet handlers.
+pub struct TickWorld {
+    pub config: TickConfig
+    pub players: Player.SoA
+    pub entities: Entity.SoA
+    pub chunks: Vec<mc_world.Chunk>
+}
+
+pub fn TickWorld.new(
+    config: TickConfig,
+    move players: Player.SoA,
+    move entities: Entity.SoA,
+    move chunks: Vec<mc_world.Chunk>,
+) -> TickWorld {
+    TickWorld { config, players, entities, chunks }
+}
+
+/// Generates a deterministic benchmark/simulation world with `np` players, `ne` moving
+/// entities, and `n_chunks` real 1.21.1 paletted `16x384x16` Overworld chunks.
+pub fn TickWorld.generate_scene(seed: u64, np: u64, ne: u64, n_chunks: u64) -> TickWorld {
+    let (players, entities) = make_entity_scene(seed, np, ne)
+    let chunks: Vec<mc_world.Chunk> = Vec.with_capacity<mc_world.Chunk>(n_chunks)
+    for i in 0u64..n_chunks {
+        let cx: i32 = (i & 15u64).to_i32() - 8i32
+        let cz: i32 = (i >> 4u64).to_i32() - 8i32
+        chunks.push(mc_world.Chunk.generate_overworld(mc_world.ChunkPos { x: cx, z: cz }))
+    }
+    TickWorld {
+        config: TickConfig.default_20tps(),
+        players,
+        entities,
+        chunks,
+    }
+}
+
+/// Clean `mc-proto` hook: updates a player's world coordinates from a client movement packet.
+pub fn TickWorld.set_player_position(mut w: TickWorld, player_idx: u64, x: f64, y: f64, z: f64) {
+    let n: u64 = w.players.len()
+    if player_idx < n {
+        let pv = w.players.view_of_mut()
+        pv.x[player_idx] = x
+        pv.y[player_idx] = y
+        pv.z[player_idx] = z
+    }
+}
+
+/// Clean `mc-proto` hook: mutates a block in a loaded chunk and marks it dirty for the next tick.
+pub fn TickWorld.set_chunk_block(
+    mut w: TickWorld,
+    chunk_idx: u64,
+    lx: u8,
+    y: i32,
+    lz: u8,
+    state_id: u16,
+) -> u16 fails { mc_world.WorldError } {
+    if chunk_idx >= w.chunks.len() {
+        fail .ChunkNotFound
+    }
+    w.chunks[chunk_idx].set_block(lx, y, lz, state_id)?
+}
+
+/// Marks every loaded chunk dirty (useful for worst-case parallel meshing benchmarks).
+pub fn TickWorld.mark_all_chunks_dirty(mut w: TickWorld) {
+    for c in mut w.chunks {
+        c.mark_dirty_mesh()
+    }
+}
+
+/// Deterministically marks `count` chunks dirty starting at `offset` (wrapping around `chunks.len()`).
+pub fn TickWorld.mark_dirty_window(mut w: TickWorld, count: u64, offset: u64) {
+    let n: u64 = w.chunks.len()
+    if n == 0u64 {
+        return
+    }
+    let lim: u64 = if count < n { count } else { n }
+    for k in 0u64..lim {
+        let idx: u64 = (offset + k) % n
+        w.chunks[idx].mark_dirty_mesh()
+    }
+}
+
+/// Pre-allocated per-worker scratch buffers so steady-state parallel ticks allocate 0 bytes.
+pub struct TickWorker {
+    pub sec_buf: Vec<u16>
+    pub quads: Vec<Quad>
+    pub ent_x: Vec<f64>
+    pub ent_y: Vec<f64>
+    pub ent_z: Vec<f64>
+    pub ent_vx: Vec<f64>
+    pub ent_vy: Vec<f64>
+    pub ent_vz: Vec<f64>
+    pub ent_flags: Vec<u16>
+    pub ent_start: u64
+    pub ent_end: u64
+    pub chunks_meshed: u64
+    pub quads_emitted: u64
+    pub mesh_checksum: u64
+    pub heap_alloc_delta: u64
+}
+
+pub fn TickWorker.new(max_entities_per_worker: u64) -> TickWorker {
+    let sec_buf: Vec<u16> = Vec.with_capacity<u16>(mc_world.SECTION_VOLUME)
+    for _ in 0u64..mc_world.SECTION_VOLUME {
+        sec_buf.push(mc_world.AIR_STATE)
+    }
+    TickWorker {
+        sec_buf,
+        quads: Vec.with_capacity<Quad>(WORKER_QUAD_CAP),
+        ent_x: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_y: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_z: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_vx: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_vy: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_vz: Vec.with_capacity<f64>(max_entities_per_worker),
+        ent_flags: Vec.with_capacity<u16>(max_entities_per_worker),
+        ent_start: 0u64,
+        ent_end: 0u64,
+        chunks_meshed: 0u64,
+        quads_emitted: 0u64,
+        mesh_checksum: 0u64,
+        heap_alloc_delta: 0u64,
+    }
+}
+
+/// Pre-allocated reusable tick runner state (zero per-tick heap allocations once created).
+pub struct TickState {
+    pub tick_counter: u64
+    pub track_scratch: TrackScratch
+    pub visibility_bits: Vec<u64>
+    pub dirty_indices: Vec<u64>
+    pub workers: Vec<TickWorker>
+}
+
+pub fn TickState.new(n_players: u64, n_entities: u64, n_chunks: u64, n_workers: u64) -> TickState {
+    let w: u64 = if n_workers == 0u64 { 1u64 } else { n_workers }
+    let vis_len: u64 = n_players * bitset_words(n_entities)
+    let visibility_bits: Vec<u64> = Vec.with_capacity<u64>(vis_len)
+    for _ in 0u64..vis_len {
+        visibility_bits.push(0u64)
+    }
+    // Each worker gets capacity for all entities so resizing worker count never allocates.
+    let workers: Vec<TickWorker> = Vec.with_capacity<TickWorker>(w)
+    for _ in 0u64..w {
+        workers.push(TickWorker.new(n_entities))
+    }
+    TickState {
+        tick_counter: 0u64,
+        track_scratch: TrackScratch.new(n_entities),
+        visibility_bits,
+        dirty_indices: Vec.with_capacity<u64>(n_chunks),
+        workers,
+    }
+}
+
+/// Clean `mc-proto` query: whether `entity_idx` is currently tracked by `player_idx`.
+pub fn TickState.is_visible(state: TickState, n_entities: u64, player_idx: u64, entity_idx: u64) -> bool {
+    is_entity_visible(state.visibility_bits.view_of(), player_idx, entity_idx, bitset_words(n_entities))
+}
+
+/// Computes the monotonic nanosecond deadline for tick `tick_num` at 20 TPS (50 ms intervals).
+pub fn next_tick_deadline_ns(origin_ns: u64, tick_num: u64, budget_ns: u64) -> u64 {
+    origin_ns + tick_num * budget_ns
+}
+
+/// Deterministic per-worker entity + dirty-chunk step (enforces `@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn run_worker_batch_zero_alloc(
+    cfg: TickConfig,
+    ex: [f64],
+    ey: [f64],
+    ez: [f64],
+    evx: [f64],
+    evy: [f64],
+    evz: [f64],
+    eflags: [u16],
+    e_start: u64,
+    e_end: u64,
+    chunks: [mc_world.Chunk],
+    dirty_indices: [u64],
+    d_start: u64,
+    d_end: u64,
+    mut worker: TickWorker,
+) {
+    // 1. Deterministic 20 TPS entity physics integration into worker's pre-allocated columns.
+    worker.ent_x.clear()
+    worker.ent_y.clear()
+    worker.ent_z.clear()
+    worker.ent_vx.clear()
+    worker.ent_vy.clear()
+    worker.ent_vz.clear()
+    worker.ent_flags.clear()
+    worker.ent_start = e_start
+    worker.ent_end = e_end
+
+    let limit: f64 = cfg.world_half_extent
+    let drag: f64 = cfg.drag
+    let grav: f64 = cfg.gravity
+    let ground: f64 = cfg.ground_y
+
+    for i in e_start..e_end {
+        let fl: u16 = eflags[i]
+        let x: f64 = ex[i]
+        let y: f64 = ey[i]
+        let z: f64 = ez[i]
+        let vx: f64 = evx[i]
+        let vy: f64 = evy[i]
+        let vz: f64 = evz[i]
+
+        if (fl & ENTITY_FLAG_ACTIVE) != 0u16 {
+            let nx: f64 = x + vx
+            let nvx: f64 = vx * drag
+            if nx > limit {
+                nx = limit
+                nvx = -nvx
+            } else if nx < -limit {
+                nx = -limit
+                nvx = -nvx
+            }
+
+            let nz: f64 = z + vz
+            let nvz: f64 = vz * drag
+            if nz > limit {
+                nz = limit
+                nvz = -nvz
+            } else if nz < -limit {
+                nz = -limit
+                nvz = -nvz
+            }
+
+            let nvy: f64 = (vy - grav) * drag
+            let ny: f64 = y + nvy
+            let nfl: u16 = fl
+            if ny <= ground {
+                ny = ground
+                nvy = 0.0
+                nfl |= ENTITY_FLAG_ON_GROUND
+            } else {
+                nfl &= ENTITY_FLAG_ON_GROUND ^ 0xFFFFu16
+            }
+
+            x = nx
+            y = ny
+            z = nz
+            vx = nvx
+            vy = nvy
+            vz = nvz
+            fl = nfl
+        }
+
+        worker.ent_x.push(x)
+        worker.ent_y.push(y)
+        worker.ent_z.push(z)
+        worker.ent_vx.push(vx)
+        worker.ent_vy.push(vy)
+        worker.ent_vz.push(vz)
+        worker.ent_flags.push(fl)
+    }
+
+    // 2. Parallel dirty chunk meshing over this worker's slice of dirty chunks.
+    let q_total: u64 = 0u64
+    let c_total: u64 = 0u64
+    let meshed: u64 = 0u64
+    let sbuf = worker.sec_buf.slice_mut(0u64, mc_world.SECTION_VOLUME)
+    for k in d_start..d_end {
+        let cidx: u64 = dirty_indices[k]
+        let res = mesh_chunk_into(chunks[cidx], mut sbuf, mut worker.quads)
+        q_total += res.quad_count
+        c_total ^= res.checksum
+        meshed += 1u64
+    }
+    worker.chunks_meshed = meshed
+    worker.quads_emitted = q_total
+    worker.mesh_checksum = c_total
+}
+
+/// Commits each worker's deterministic entity batch back into the SoA table (0 heap allocs).
+@budget(max_heap_allocs: 0)
+priv fn commit_worker_entities(mut entities: Entity.SoA, workers: [TickWorker]) {
+    let ev = entities.view_of_mut()
+    let nw: u64 = workers.len()
+    for w in 0u64..nw {
+        let start: u64 = workers[w].ent_start
+        let count: u64 = workers[w].ent_x.len()
+        let wx = workers[w].ent_x.view_of()
+        let wy = workers[w].ent_y.view_of()
+        let wz = workers[w].ent_z.view_of()
+        let wvx = workers[w].ent_vx.view_of()
+        let wvy = workers[w].ent_vy.view_of()
+        let wvz = workers[w].ent_vz.view_of()
+        let wfl = workers[w].ent_flags.view_of()
+        for j in 0u64..count {
+            let dst: u64 = start + j
+            ev.x[dst] = wx[j]
+            ev.y[dst] = wy[j]
+            ev.z[dst] = wz[j]
+            ev.vx[dst] = wvx[j]
+            ev.vy[dst] = wvy[j]
+            ev.vz[dst] = wvz[j]
+            ev.flags[dst] = wfl[j]
+        }
+    }
+}
+
+/// Executes one warm 20 TPS server tick:
+/// 1. Gathers dirty chunks (0 allocs into `state.dirty_indices`).
+/// 2. Steps entities AND meshes dirty chunks in parallel via `std.tasks.PoolTasks`.
+/// 3. Commits deterministic entity positions and clears dirty chunk flags.
+/// 4. Runs checked-slice `std.simd.f64x4` `trackXZ` player-entity visibility sweep.
+@overflow(wrap)
+pub fn step_tick_warm(mut world: TickWorld, mut state: TickState) -> TickStats needs { std.tasks.Tasks } {
+    let t0: u64 = std.perf.now_ns()
+    let alloc0: u64 = std.perf.heap_allocs()
+
+    state.tick_counter += 1u64
+    let ne: u64 = world.entities.len()
+    let nc: u64 = world.chunks.len()
+
+    state.dirty_indices.clear()
+    for i in 0u64..nc {
+        if world.chunks[i].dirty_mesh {
+            state.dirty_indices.push(i)
+        }
+    }
+    let n_dirty: u64 = state.dirty_indices.len()
+    let n_workers: u64 = state.workers.len()
+    let cfg = world.config
+    let ev_ro = world.entities.view_of()
+    let chunks_ro = world.chunks.view_of()
+    let dirty_ro = state.dirty_indices.view_of()
+
+    std.tasks.par_for_chunks_mut(mut state.workers.slice_mut(0u64, n_workers), 1u64, { w, mut slot =>
+        let e_start: u64 = (w * ne) / n_workers
+        let e_end: u64 = ((w + 1u64) * ne) / n_workers
+        let d_start: u64 = (w * n_dirty) / n_workers
+        let d_end: u64 = ((w + 1u64) * n_dirty) / n_workers
+        let wa0: u64 = std.perf.heap_allocs()
+        run_worker_batch_zero_alloc(
+            cfg,
+            ev_ro.x,
+            ev_ro.y,
+            ev_ro.z,
+            ev_ro.vx,
+            ev_ro.vy,
+            ev_ro.vz,
+            ev_ro.flags,
+            e_start,
+            e_end,
+            chunks_ro,
+            dirty_ro,
+            d_start,
+            d_end,
+            mut slot[0],
+        )
+        let wa1: u64 = std.perf.heap_allocs()
+        slot[0].heap_alloc_delta = wa1 - wa0
+    })
+
+    commit_worker_entities(mut world.entities, state.workers.view_of())
+
+    for k in 0u64..n_dirty {
+        let cidx: u64 = state.dirty_indices[k]
+        world.chunks[cidx].clear_dirty_mesh()
+    }
+
+    let vis_len: u64 = state.visibility_bits.len()
+    let visible_pairs: u64 = sweep_track_xz_zero_alloc(
+        world.players,
+        world.entities,
+        mut state.visibility_bits.slice_mut(0u64, vis_len),
+        mut state.track_scratch,
+    )
+
+    let total_quads: u64 = 0u64
+    let checksum: u64 = 0u64
+    let meshed_total: u64 = 0u64
+    let max_worker_allocs: u64 = 0u64
+    for w in 0u64..n_workers {
+        total_quads += state.workers[w].quads_emitted
+        checksum ^= state.workers[w].mesh_checksum
+        meshed_total += state.workers[w].chunks_meshed
+        if state.workers[w].heap_alloc_delta > max_worker_allocs {
+            max_worker_allocs = state.workers[w].heap_alloc_delta
+        }
+    }
+
+    let alloc1: u64 = std.perf.heap_allocs()
+    let dt: u64 = std.perf.now_ns() - t0
+    TickStats {
+        tick: state.tick_counter,
+        entities_stepped: ne,
+        dirty_chunks_meshed: meshed_total,
+        quads_emitted: total_quads,
+        mesh_checksum: checksum,
+        visible_pairs,
+        worker_max_allocs: max_worker_allocs,
+        total_heap_allocs: alloc1 - alloc0,
+        elapsed_ns: dt,
+    }
+}
+
+/// Strict zero-allocation warm tick gate enforced via `@budget(max_heap_allocs: 0)`.
+@budget(max_heap_allocs: 0)
+pub fn step_tick_warm_zero_alloc(mut world: TickWorld, mut state: TickState) -> TickStats needs { std.tasks.Tasks } {
+    step_tick_warm(mut world, mut state)
+}

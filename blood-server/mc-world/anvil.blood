@@ -1,0 +1,544 @@
+/// Minecraft 1.21.1 Anvil `.mca` & binary NBT section/chunk serialization helper.
+///
+/// Produces and parses standard Java Edition 1.18+/1.21.1 Anvil chunks:
+/// - Root NBT compound: `DataVersion` (3955), `xPos`, `zPos`, `yPos` (-4), `Status`,
+///   and `sections: List<Compound>` where each section holds `Y` (`Byte`) and
+///   `block_states: { palette: List<Compound[{ Name: String }]>, data?: LongArray }`.
+/// - Region `.mca` container: 4096-byte location table + 4096-byte timestamp table +
+///   4096-byte-aligned Zlib-compressed (`std.compress.deflate`) chunk payloads.
+namespace mc_world
+
+pub const DATA_VERSION_1_21_1: i32 = 3955i32
+pub const MCA_SECTOR_BYTES: u64 = 4096u64
+pub const MCA_CHUNK_SLOTS: u64 = 1024u64
+pub const MCA_COMPRESSION_ZLIB: u8 = 2u8
+pub const MCA_COMPRESSION_NONE: u8 = 3u8
+
+priv const TAG_END: u8 = 0u8
+priv const TAG_BYTE: u8 = 1u8
+priv const TAG_SHORT: u8 = 2u8
+priv const TAG_INT: u8 = 3u8
+priv const TAG_LONG: u8 = 4u8
+priv const TAG_STRING: u8 = 8u8
+priv const TAG_LIST: u8 = 9u8
+priv const TAG_COMPOUND: u8 = 10u8
+priv const TAG_LONG_ARRAY: u8 = 12u8
+
+/// Maps a global 1.21.1 block state ID to its Anvil NBT block name (lossless for all `u16` IDs).
+pub fn state_id_to_nbt_name(state_id: u16) -> str {
+    match state_id {
+        0u16 => "minecraft:air",
+        1u16 => "minecraft:stone",
+        9u16 => "minecraft:grass_block",
+        10u16 => "minecraft:dirt",
+        15u16 => "minecraft:oak_planks",
+        85u16 => "minecraft:bedrock",
+        112u16 => "minecraft:iron_ore",
+        2345u16 => "minecraft:chest",
+        12958u16 => "minecraft:void_air",
+        12959u16 => "minecraft:cave_air",
+        23456u16 => "minecraft:deepslate",
+        _ => "minecraft:state_${state_id}",
+    }
+}
+
+/// Maps an Anvil NBT block name back to its global 1.21.1 block state ID.
+pub fn nbt_name_to_state_id(name: str) -> u16 fails { WorldError } {
+    if name == "minecraft:air" { return AIR_STATE }
+    if name == "minecraft:stone" { return STONE_STATE }
+    if name == "minecraft:grass_block" { return GRASS_BLOCK_STATE }
+    if name == "minecraft:dirt" { return DIRT_STATE }
+    if name == "minecraft:oak_planks" { return OAK_PLANKS_STATE }
+    if name == "minecraft:bedrock" { return BEDROCK_STATE }
+    if name == "minecraft:iron_ore" { return IRON_ORE_STATE }
+    if name == "minecraft:chest" { return CHEST_STATE }
+    if name == "minecraft:void_air" { return VOID_AIR_STATE }
+    if name == "minecraft:cave_air" { return CAVE_AIR_STATE }
+    if name == "minecraft:deepslate" { return DEEPSLATE_STATE }
+    if name.starts_with("minecraft:state_") {
+        let suffix: str = name[16u64..name.len()].clone()
+        let parsed: u64 = std.num.parse_u64(suffix) catch {
+            std.Malformed { .. } => fail .InvalidNbt,
+            std.Overflow { .. } => fail .InvalidNbt,
+        }
+        if parsed > 65535u64 {
+            fail .InvalidNbt
+        }
+        return parsed.to_u16()
+    }
+    fail .InvalidNbt
+}
+
+// --- Binary NBT write helpers ---
+
+priv fn nbt_write_string_payload(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn nbt_write_named_header(mut out: std.bytes.Bytes, tag: u8, name: str) {
+    out.push_byte(tag)
+    nbt_write_string_payload(mut out, name)
+}
+
+priv fn nbt_write_byte(mut out: std.bytes.Bytes, name: str, v: i8) {
+    nbt_write_named_header(mut out, TAG_BYTE, name)
+    out.push_byte(v.to_u8())
+}
+
+priv fn nbt_write_int(mut out: std.bytes.Bytes, name: str, v: i32) {
+    nbt_write_named_header(mut out, TAG_INT, name)
+    out.push_u32_be(v.to_u32())
+}
+
+priv fn nbt_write_string(mut out: std.bytes.Bytes, name: str, v: str) {
+    nbt_write_named_header(mut out, TAG_STRING, name)
+    nbt_write_string_payload(mut out, v)
+}
+
+priv fn nbt_write_long_array(mut out: std.bytes.Bytes, name: str, words: [u64]) {
+    nbt_write_named_header(mut out, TAG_LONG_ARRAY, name)
+    out.push_u32_be(words.len().to_u32())
+    for i in 0u64..words.len() {
+        out.push_u64_be(words[i])
+    }
+}
+
+/// Encodes one `ChunkSection` as the payload of an Anvil 1.21.1 section NBT compound
+/// (everything inside the compound up to and including its `TAG_END`).
+pub fn encode_section_nbt_payload(s: ChunkSection, mut out: std.bytes.Bytes) {
+    nbt_write_byte(mut out, "Y", s.section_y)
+
+    // `block_states` compound
+    nbt_write_named_header(mut out, TAG_COMPOUND, "block_states")
+
+    match s.blocks.mode {
+        .SingleValue => {
+            nbt_write_named_header(mut out, TAG_LIST, "palette")
+            out.push_byte(TAG_COMPOUND)
+            out.push_u32_be(1u32)
+            nbt_write_string(mut out, "Name", state_id_to_nbt_name(s.blocks.single_state))
+            out.push_byte(TAG_END)
+        },
+        .Indirect => {
+            nbt_write_named_header(mut out, TAG_LIST, "palette")
+            out.push_byte(TAG_COMPOUND)
+            out.push_u32_be(s.blocks.palette.len().to_u32())
+            for i in 0u64..s.blocks.palette.len() {
+                nbt_write_string(mut out, "Name", state_id_to_nbt_name(s.blocks.palette[i]))
+                out.push_byte(TAG_END)
+            }
+            nbt_write_long_array(mut out, "data", s.blocks.data.view_of())
+        },
+        .Direct => {
+            // Anvil NBT always stores an explicit `palette` list + `data` LongArray,
+            // even when a section has >256 unique states.
+            let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+            for _ in 0u64..SECTION_VOLUME {
+                states.push(0u16)
+            }
+            s.blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
+
+            let pal: Vec<u16> = []
+            let id_to_slot: Map<u16, u16> = Map.new()
+            let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+            for i in 0u64..SECTION_VOLUME {
+                let st: u16 = states[i]
+                if id_to_slot.lookup(st) is .Some(slot) {
+                    indices.push(slot)
+                } else {
+                    let next_slot: u16 = pal.len().to_u16()
+                    pal.push(st)
+                    id_to_slot.insert(st, next_slot)
+                    indices.push(next_slot)
+                }
+            }
+
+            nbt_write_named_header(mut out, TAG_LIST, "palette")
+            out.push_byte(TAG_COMPOUND)
+            out.push_u32_be(pal.len().to_u32())
+            for i in 0u64..pal.len() {
+                nbt_write_string(mut out, "Name", state_id_to_nbt_name(pal[i]))
+                out.push_byte(TAG_END)
+            }
+            if pal.len() > 1u64 {
+                let bpe: u8 = nbt_bits_per_entry_for_palette(pal.len())
+                let packed = pack_non_spanning(indices.view_of(), bpe)
+                nbt_write_long_array(mut out, "data", packed.view_of())
+            }
+        },
+    }
+
+    // End `block_states` compound
+    out.push_byte(TAG_END)
+    // End section compound
+    out.push_byte(TAG_END)
+}
+
+/// Encodes a full `Chunk` into a Minecraft 1.21.1 Anvil NBT root compound.
+pub fn encode_chunk_nbt(c: Chunk) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    nbt_write_named_header(mut out, TAG_COMPOUND, "")
+    nbt_write_int(mut out, "DataVersion", DATA_VERSION_1_21_1)
+    nbt_write_int(mut out, "xPos", c.pos.x)
+    nbt_write_int(mut out, "zPos", c.pos.z)
+    nbt_write_int(mut out, "yPos", -4i32)
+    nbt_write_string(mut out, "Status", "minecraft:full")
+
+    nbt_write_named_header(mut out, TAG_LIST, "sections")
+    out.push_byte(TAG_COMPOUND)
+    out.push_u32_be(c.sections.len().to_u32())
+    for si in 0u64..c.sections.len() {
+        encode_section_nbt_payload(c.sections[si], mut out)
+    }
+
+    out.push_byte(TAG_END)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Binary NBT read helpers ---
+
+@derive(Copy)
+priv struct NbtReader {
+    priv pos: u64
+}
+
+priv fn read_u8(bytes: [u8], mut r: NbtReader) -> u8 fails { WorldError } {
+    if r.pos >= bytes.len() {
+        fail .TruncatedData
+    }
+    let b: u8 = bytes[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn read_u16_be(bytes: [u8], mut r: NbtReader) -> u16 fails { WorldError } {
+    if r.pos + 2u64 > bytes.len() {
+        fail .TruncatedData
+    }
+    let hi: u16 = bytes[r.pos].to_u16()
+    let lo: u16 = bytes[r.pos + 1u64].to_u16()
+    r.pos += 2u64
+    (hi << 8u16) | lo
+}
+
+priv fn read_u32_be(bytes: [u8], mut r: NbtReader) -> u32 fails { WorldError } {
+    if r.pos + 4u64 > bytes.len() {
+        fail .TruncatedData
+    }
+    let b0: u32 = bytes[r.pos].to_u32()
+    let b1: u32 = bytes[r.pos + 1u64].to_u32()
+    let b2: u32 = bytes[r.pos + 2u64].to_u32()
+    let b3: u32 = bytes[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn read_u64_be(bytes: [u8], mut r: NbtReader) -> u64 fails { WorldError } {
+    let hi: u64 = read_u32_be(bytes, mut r)?.to_u64()
+    let lo: u64 = read_u32_be(bytes, mut r)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn read_string(bytes: [u8], mut r: NbtReader) -> str fails { WorldError } {
+    let len: u64 = read_u16_be(bytes, mut r)?.to_u64()
+    if r.pos + len > bytes.len() {
+        fail .TruncatedData
+    }
+    let slice: [u8] = bytes[r.pos..r.pos + len]
+    r.pos += len
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail .InvalidNbt,
+    }
+}
+
+priv fn skip_nbt_payload(bytes: [u8], mut r: NbtReader, tag: u8, depth: u32) fails { WorldError } {
+    if depth > 64u32 {
+        fail .InvalidNbt
+    }
+    match tag {
+        1u8 => { let _ = read_u8(bytes, mut r)? },
+        2u8 => { let _ = read_u16_be(bytes, mut r)? },
+        3u8 => { let _ = read_u32_be(bytes, mut r)? },
+        4u8 => { let _ = read_u64_be(bytes, mut r)? },
+        5u8 => { let _ = read_u32_be(bytes, mut r)? },
+        6u8 => { let _ = read_u64_be(bytes, mut r)? },
+        7u8 => {
+            let n: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if n < 0i32 || r.pos + n.to_u64() > bytes.len() { fail .TruncatedData }
+            r.pos += n.to_u64()
+        },
+        8u8 => { let _ = read_string(bytes, mut r)? },
+        9u8 => {
+            let elem_tag: u8 = read_u8(bytes, mut r)?
+            let count: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if count < 0i32 { fail .InvalidNbt }
+            for _ in 0u64..count.to_u64() {
+                skip_nbt_payload(bytes, mut r, elem_tag, depth + 1u32)?
+            }
+        },
+        10u8 => {
+            loop {
+                let child_tag: u8 = read_u8(bytes, mut r)?
+                if child_tag == TAG_END { break }
+                let _ = read_string(bytes, mut r)?
+                skip_nbt_payload(bytes, mut r, child_tag, depth + 1u32)?
+            }
+        },
+        11u8 => {
+            let n: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if n < 0i32 || r.pos + n.to_u64() * 4u64 > bytes.len() { fail .TruncatedData }
+            r.pos += n.to_u64() * 4u64
+        },
+        12u8 => {
+            let n: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if n < 0i32 || r.pos + n.to_u64() * 8u64 > bytes.len() { fail .TruncatedData }
+            r.pos += n.to_u64() * 8u64
+        },
+        _ => fail .InvalidNbt,
+    }
+}
+
+priv fn decode_palette_entry_compound(bytes: [u8], mut r: NbtReader) -> u16 fails { WorldError } {
+    let found_name: Option<str> = .None
+    loop {
+        let tag: u8 = read_u8(bytes, mut r)?
+        if tag == TAG_END { break }
+        let field: str = read_string(bytes, mut r)?
+        if tag == TAG_STRING && field == "Name" {
+            found_name = .Some(read_string(bytes, mut r)?)
+        } else {
+            skip_nbt_payload(bytes, mut r, tag, 1u32)?
+        }
+    }
+    let .Some(name) = found_name else { fail .InvalidNbt }
+    nbt_name_to_state_id(name)?
+}
+
+priv fn decode_block_states_compound(bytes: [u8], mut r: NbtReader) -> (Vec<u16>, Vec<u64>) fails { WorldError } {
+    let palette: Vec<u16> = []
+    let data: Vec<u64> = []
+    loop {
+        let tag: u8 = read_u8(bytes, mut r)?
+        if tag == TAG_END { break }
+        let field: str = read_string(bytes, mut r)?
+        if tag == TAG_LIST && field == "palette" {
+            let elem_tag: u8 = read_u8(bytes, mut r)?
+            let count: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if count <= 0i32 || elem_tag != TAG_COMPOUND { fail .EmptyPalette }
+            for _ in 0u64..count.to_u64() {
+                palette.push(decode_palette_entry_compound(bytes, mut r)?)
+            }
+        } else if tag == TAG_LONG_ARRAY && field == "data" {
+            let count: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if count < 0i32 { fail .InvalidNbt }
+            for _ in 0u64..count.to_u64() {
+                data.push(read_u64_be(bytes, mut r)?)
+            }
+        } else {
+            skip_nbt_payload(bytes, mut r, tag, 1u32)?
+        }
+    }
+    if palette.is_empty() {
+        fail .EmptyPalette
+    }
+    (palette, data)
+}
+
+priv fn decode_section_nbt_payload(bytes: [u8], mut r: NbtReader) -> ChunkSection fails { WorldError } {
+    let has_y: bool = false
+    let sy: i8 = 0i8
+    let has_blocks: bool = false
+    let palette: Vec<u16> = []
+    let data: Vec<u64> = []
+
+    loop {
+        let tag: u8 = read_u8(bytes, mut r)?
+        if tag == TAG_END { break }
+        let field: str = read_string(bytes, mut r)?
+        if tag == TAG_BYTE && field == "Y" {
+            sy = read_u8(bytes, mut r)?.to_i8()
+            has_y = true
+        } else if tag == TAG_COMPOUND && field == "block_states" {
+            let (p, d) = decode_block_states_compound(bytes, mut r)?
+            palette = p
+            data = d
+            has_blocks = true
+        } else {
+            skip_nbt_payload(bytes, mut r, tag, 1u32)?
+        }
+    }
+
+    if !has_y || !has_blocks {
+        fail .InvalidNbt
+    }
+    if palette.len() == 1u64 {
+        return ChunkSection.new_filled(sy, palette[0])
+    }
+    let bpe: u8 = nbt_bits_per_entry_for_palette(palette.len())
+    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for _ in 0u64..SECTION_VOLUME {
+        indices.push(0u16)
+    }
+    unpack_non_spanning_into(bpe, data.view_of(), palette.len(), mut indices.slice_mut(0u64, SECTION_VOLUME))?
+    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for i in 0u64..SECTION_VOLUME {
+        states.push(palette[indices[i].to_u64()])
+    }
+    ChunkSection.from_states(sy, states.view_of())
+}
+
+/// Decodes a Minecraft 1.21.1 Anvil chunk NBT root compound back into a `Chunk`.
+pub fn decode_chunk_nbt(bytes: [u8]) -> Chunk fails { WorldError } {
+    let r = NbtReader { pos: 0u64 }
+    let root_tag: u8 = read_u8(bytes, mut r)?
+    if root_tag != TAG_COMPOUND {
+        fail .InvalidNbt
+    }
+    let _ = read_string(bytes, mut r)?
+
+    let has_x: bool = false
+    let has_z: bool = false
+    let cx: i32 = 0i32
+    let cz: i32 = 0i32
+    let decoded_sections: Vec<ChunkSection> = []
+
+    loop {
+        let tag: u8 = read_u8(bytes, mut r)?
+        if tag == TAG_END { break }
+        let field: str = read_string(bytes, mut r)?
+        if tag == TAG_INT && field == "xPos" {
+            cx = read_u32_be(bytes, mut r)?.to_i32()
+            has_x = true
+        } else if tag == TAG_INT && field == "zPos" {
+            cz = read_u32_be(bytes, mut r)?.to_i32()
+            has_z = true
+        } else if tag == TAG_LIST && field == "sections" {
+            let elem_tag: u8 = read_u8(bytes, mut r)?
+            let count: i32 = read_u32_be(bytes, mut r)?.to_i32()
+            if count < 0i32 || (count > 0i32 && elem_tag != TAG_COMPOUND) {
+                fail .InvalidNbt
+            }
+            for _ in 0u64..count.to_u64() {
+                decoded_sections.push(decode_section_nbt_payload(bytes, mut r)?)
+            }
+        } else {
+            skip_nbt_payload(bytes, mut r, tag, 1u32)?
+        }
+    }
+
+    if !has_x || !has_z {
+        fail .InvalidNbt
+    }
+
+    let chunk = Chunk.new_empty(ChunkPos { x: cx, z: cz })
+    while !decoded_sections.is_empty() {
+        let sec = decoded_sections.pop() catch {
+            NotFound { .. } => break,
+        }
+        let sy: i32 = sec.section_y.to_i32()
+        if sy >= -4i32 && sy <= 19i32 {
+            let si: u64 = (sy + 4i32).to_u64()
+            chunk.sections[si] = sec
+        }
+    }
+    chunk.dirty_mesh = true
+    chunk
+}
+
+/// Encodes one or more chunks into a valid Anvil `.mca` region binary (4096-byte location
+/// table + 4096-byte timestamp table + 4096-byte-aligned Zlib-compressed chunk payloads).
+pub fn encode_region_mca(chunks: [Chunk], timestamp: u32) -> Vec<u8> {
+    let locations: Vec<u32> = Vec.with_capacity<u32>(MCA_CHUNK_SLOTS)
+    let timestamps: Vec<u32> = Vec.with_capacity<u32>(MCA_CHUNK_SLOTS)
+    for _ in 0u64..MCA_CHUNK_SLOTS {
+        locations.push(0u32)
+        timestamps.push(0u32)
+    }
+    let loc_mut = locations.slice_mut(0u64, MCA_CHUNK_SLOTS)
+    let ts_mut = timestamps.slice_mut(0u64, MCA_CHUNK_SLOTS)
+
+    let body = std.bytes.Bytes.new()
+    let next_sector: u32 = 2u32
+
+    for i in 0u64..chunks.len() {
+        let slot: u64 = chunks[i].pos.region_slot()
+        let nbt = encode_chunk_nbt(chunks[i])
+        let compressed = std.compress.deflate.deflate_zlib(nbt.view_of())
+        let payload_len: u64 = 1u64 + compressed.len()
+        let total_bytes: u64 = 4u64 + payload_len
+        let sectors: u64 = (total_bytes + MCA_SECTOR_BYTES - 1u64) / MCA_SECTOR_BYTES
+        let padded_bytes: u64 = sectors * MCA_SECTOR_BYTES
+
+        loc_mut[slot] = (next_sector << 8u32) | (sectors.to_u32() & 0xFFu32)
+        ts_mut[slot] = timestamp
+        next_sector += sectors.to_u32()
+
+        body.push_u32_be(payload_len.to_u32())
+        body.push_byte(MCA_COMPRESSION_ZLIB)
+        body.push_bytes(compressed.view_of())
+        let pad: u64 = padded_bytes - total_bytes
+        for _ in 0u64..pad {
+            body.push_byte(0u8)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(MCA_SECTOR_BYTES * 2u64 + body.len())
+    for i in 0u64..MCA_CHUNK_SLOTS {
+        out.push_u32_be(locations[i])
+    }
+    for i in 0u64..MCA_CHUNK_SLOTS {
+        out.push_u32_be(timestamps[i])
+    }
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mca_read_u32_be(bytes: [u8], off: u64) -> u32 {
+    let b0: u32 = bytes[off].to_u32()
+    let b1: u32 = bytes[off + 1u64].to_u32()
+    let b2: u32 = bytes[off + 2u64].to_u32()
+    let b3: u32 = bytes[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Decodes the chunk at `pos` from an Anvil `.mca` region binary.
+pub fn decode_chunk_from_mca(mca: [u8], pos: ChunkPos) -> Chunk fails { WorldError } {
+    if mca.len() < MCA_SECTOR_BYTES * 2u64 {
+        fail .TruncatedData
+    }
+    let slot: u64 = pos.region_slot()
+    let entry: u32 = mca_read_u32_be(mca, slot * 4u64)
+    let sector_offset: u64 = (entry >> 8u32).to_u64()
+    let sector_count: u64 = (entry & 0xFFu32).to_u64()
+    if sector_offset == 0u64 || sector_count == 0u64 {
+        fail .ChunkNotFound
+    }
+    if sector_offset < 2u64 {
+        fail .InvalidMca
+    }
+    let byte_off: u64 = sector_offset * MCA_SECTOR_BYTES
+    let cap: u64 = sector_count * MCA_SECTOR_BYTES
+    if byte_off + cap > mca.len() {
+        fail .TruncatedData
+    }
+    let payload_len: u64 = mca_read_u32_be(mca, byte_off).to_u64()
+    if payload_len == 0u64 || 4u64 + payload_len > cap {
+        fail .InvalidMca
+    }
+    let comp: u8 = mca[byte_off + 4u64]
+    let payload_start: u64 = byte_off + 5u64
+    let payload_end: u64 = byte_off + 4u64 + payload_len
+    let payload: [u8] = mca[payload_start..payload_end]
+
+    if comp == MCA_COMPRESSION_ZLIB {
+        let raw = std.compress.deflate.inflate_zlib(payload, std.compress.deflate.Options.default()) catch {
+            _ => fail .InvalidMca,
+        }
+        decode_chunk_nbt(raw.view_of())?
+    } else if comp == MCA_COMPRESSION_NONE {
+        decode_chunk_nbt(payload)?
+    } else {
+        fail .UnsupportedCompression
+    }
+}
