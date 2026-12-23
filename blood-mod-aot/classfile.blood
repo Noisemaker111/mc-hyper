@@ -357,6 +357,31 @@ pub fn cp_member_ref(cp: [CpEntry], index: u16) -> (str, str, str) fails { Class
     (owner, nt.0, nt.1)
 }
 
+pub fn cp_string_val(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .StringRef { string_index } => cp_utf8(cp, string_index)?
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_invoke_dynamic(cp: [CpEntry], index: u16) -> (u16, str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+            let nt = cp_name_and_type(cp, name_and_type_index)?
+            (bootstrap_method_attr_index, nt.0, nt.1)
+        }
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
 // ── Code attribute parser ───────────────────────────────────────────────────
 
 priv fn parse_code_attr(data: [u8], mut r: Reader, end_pos: u64) -> CodeAttr fails { ClassError } {

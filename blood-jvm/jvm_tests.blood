@@ -402,6 +402,7 @@ test "jar_scan_fabric_and_neoforge_metadata" {
 // ── Test 4: Interpreter arithmetic, loops, switches, arrays, recursion ──
 
 test "interp_loops_recursion_arrays_and_switches" {
+    provide { AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/MathOps")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -491,11 +492,13 @@ test "interp_loops_recursion_arrays_and_switches" {
     // 10 + 3*(0+1+...+9) = 10 + 135 = 145
     let r_arr = vm.invoke_static("test/MathOps", "arraySum", "(I)I", a10.view_of())?
     assert(r_arr == .Some(jval_int(145i32)))
+    }
 }
 
 // ── Test 5: Objects, inheritance, virtual dispatch, exceptions & mc/World host bridge ──
 
 test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
+    provide { AotBridgeC } {
     // Base class: test/BlockRule { int bonus; int score(int x) { return x + bonus; } }
     let base_cb = ClassBuilder.new()
     base_cb.this_class_idx = base_cb.add_class("test/BlockRule")
@@ -588,11 +591,13 @@ test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
 
     let rc = vm.invoke_static("test/ModDriver", "testCatch", "()I", empty.view_of())?
     assert(rc == .Some(jval_int(99i32)))
+    }
 }
 
 // ── Test 6: Automatic JVMS §5.5 <clinit> superclass-first chain & reverse-order load linking ──
 
 test "clinit_chain_superclass_first_and_reverse_load_order" {
+    provide { AotBridgeC } {
     // Base class with static field BASE_VAL initialized in <clinit> to 40, plus instance field x
     let base_cb = ClassBuilder.new()
     base_cb.this_class_idx = base_cb.add_class("test/BaseInit")
@@ -643,11 +648,13 @@ test "clinit_chain_superclass_first_and_reverse_load_order" {
     let r2 = vm.invoke_static("test/SubInit", "getSubVal", "()I", empty.view_of())?
     assert(r2 == .Some(jval_int(42i32)))
     assert(vm.state.clinit_count == 2u64)
+    }
 }
 
 // ── Test 7: invokedynamic LambdaMetafactory + StringConcatFactory + multianewarray ──
 
 test "invokedynamic_lambda_string_concat_and_multianewarray" {
+    provide { AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/IndyDemo")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -805,11 +812,13 @@ test "invokedynamic_lambda_string_concat_and_multianewarray" {
     let empty: Vec<JvmVal> = []
     let r_multi = vm.invoke_static("test/IndyDemo", "testMultiArray", "()I", empty.view_of())?
     assert(r_multi == .Some(jval_int(80i32)))
+    }
 }
 
 // ── Test 8: Recursive Jar-in-Jar (META-INF/jars/*.jar) scanning & class loading ──
 
 test "recursive_jar_in_jar_scan_and_load" {
+    provide { AotBridgeC } {
     // Inner helper class
     let icb = ClassBuilder.new()
     icb.this_class_idx = icb.add_class("lib/InnerHelper")
@@ -860,11 +869,13 @@ test "recursive_jar_in_jar_scan_and_load" {
     let a: Vec<JvmVal> = [jval_int(21i32)]
     let r = vm.invoke_static("mod/OuterMod", "compute", "(I)I", a.view_of())?
     assert(r == .Some(jval_int(43i32)))
+    }
 }
 
 // ── Test 9: JDK shims (StringBuilder, ArrayList, HashMap, System.arraycopy) & Event Hooks ──
 
 test "jdk_shims_and_event_hooks" {
+    provide { AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/ShimsDemo")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -936,4 +947,37 @@ test "jdk_shims_and_event_hooks" {
     let empty: Vec<JvmVal> = []
     let r = vm.invoke_static("test/ShimsDemo", "run", "()I", empty.view_of())?
     assert(r == .Some(jval_int(37i32)))
+    }
+}
+
+// ── Test 10: Hybrid AOT Runtime Cache Key, Value Pack/Unpack & Fiber Pool ───
+
+test "aot_runtime_cache_key_value_packing_and_fiber_pool" {
+    provide { AotBridgeC } {
+        let b1 = std.bytes.of_str("sample-mod-jar-v1")
+        let b2 = std.bytes.of_str("sample-mod-jar-v2")
+        let k1 = compute_jar_cdylib_cache_key(b1.view_of())
+        let k1b = compute_jar_cdylib_cache_key(b1.view_of())
+        let k2 = compute_jar_cdylib_cache_key(b2.view_of())
+        assert(k1.len() == 32u64)
+        assert(k1 == k1b)
+        assert(k1 != k2)
+
+        // Value pack/unpack round-trip across 64-bit C ABI
+        assert(unpack_u64_by_ret_tag(pack_jval_u64(jval_int(-123456i32)), 105u8) == .Some(jval_int(-123456i32)))
+        assert(unpack_u64_by_ret_tag(pack_jval_u64(jval_long(-9876543210123i64)), 108u8) == .Some(jval_long(-9876543210123i64)))
+        assert(unpack_u64_by_ret_tag(pack_jval_u64(jval_float(3.14159f32)), 102u8) == .Some(jval_float(3.14159f32)))
+        assert(unpack_u64_by_ret_tag(pack_jval_u64(jval_double(-2.718281828f64)), 100u8) == .Some(jval_double(-2.718281828f64)))
+        assert(unpack_u64_by_ret_tag(pack_jval_u64(.Ref { id: 42u32 }), 114u8) == .Some(.Ref { id: 42u32 }))
+        assert(unpack_u64_by_ret_tag(0u64, 118u8).is_none())
+
+        // Reentrant fiber pool alloc/free & dlopen missing-path safety
+        let f0 = AotBridgeC.fiber_alloc()
+        let f1 = AotBridgeC.fiber_alloc()
+        assert(f0 >= 0i32 && f1 >= 0i32 && f0 != f1)
+        AotBridgeC.fiber_free(f1)
+        AotBridgeC.fiber_free(f0)
+        let missing = std.bytes.of_str("/nonexistent/libmod_native.so")
+        assert(AotBridgeC.dlopen(missing.view_of()) == 0u64)
+    }
 }

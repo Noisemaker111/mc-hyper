@@ -77,7 +77,7 @@ priv fn make_single_method_class(
 }
 
 test "descriptor_parser_and_mangling" {
-    let p1 = parse_method_desc("(IIJFD[I)J")
+    let p1 = parse_method_desc_pure("(IIJFD[I)J")
     assert(p1.is_some())
     if p1 is .Some(d) {
         assert(d.params.len() == 6u64)
@@ -88,8 +88,20 @@ test "descriptor_parser_and_mangling" {
         assert(d.params[5u64] == ValType.ArrI32)
         assert(d.ret == ValType.I64)
     }
-    let bad = parse_method_desc("(Ljava/lang/String;)I")
-    assert(bad.is_none())
+    let bad_pure = parse_method_desc_pure("(Ljava/lang/String;)I")
+    assert(bad_pure.is_none())
+
+    // Phase 2 full descriptor parser maps all L...; and [... types to ValType.ObjRef
+    let p_obj = parse_method_desc("(Ljava/lang/String;[Ljava/lang/Object;[[II)Lnet/minecraft/core/BlockPos;")
+    assert(p_obj.is_some())
+    if p_obj is .Some(d) {
+        assert(d.params.len() == 4u64)
+        assert(d.params[0u64] == ValType.ObjRef)
+        assert(d.params[1u64] == ValType.ObjRef)
+        assert(d.params[2u64] == ValType.ObjRef)
+        assert(d.params[3u64] == ValType.I32)
+        assert(d.ret == ValType.ObjRef)
+    }
 
     let mname = mangle_method_name("net/minecraft/util/Mth", "murmurHash3Mixer", "(I)I")
     assert(mname.starts_with("jfn_net_minecraft_util_Mth__murmurHash3Mixer__"))
@@ -164,27 +176,38 @@ test "lower_array_and_fallback_classification" {
     ]
     let cf_arr = parse_class(make_single_method_class("bench/ArrMod", "arrOp", "(I)I", 4u16, 2u16, arr_code.view_of()).view_of())?
 
-    // Method 2: contains invokedynamic (0xba) -> MUST classify as FALLBACK_INTERP(.InvokeDynamic)
-    let indy_code: Vec<u8> = [0xbau8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xacu8]
-    let cf_indy = parse_class(make_single_method_class("bench/IndyMod", "badIndy", "()I", 2u16, 1u16, indy_code.view_of()).view_of())?
+    // Method 2: contains monitorenter/monitorexit (0xc2/0xc3) -> MUST classify as FALLBACK_INTERP(.SynchronizedOrMonitor)
+    let sync_code: Vec<u8> = [0x01u8, 0xc2u8, 0x03u8, 0xacu8]
+    let cf_sync = parse_class(make_single_method_class("bench/SyncMod", "badSync", "()I", 2u16, 1u16, sync_code.view_of()).view_of())?
+
+    // Method 3: takes ObjRef + ifnull branch -> lowers cleanly via VmHostCtx / ObjRef ABI!
+    //   0: aload_0; 1: ifnull +6 (7); 4: iconst_1; 5: ireturn; 7: iconst_0; 8: ireturn
+    let obj_code: Vec<u8> = [0x2au8, 0xc6u8, 0x00u8, 0x06u8, 0x04u8, 0xacu8, 0x00u8, 0x03u8, 0xacu8]
+    let cf_obj = parse_class(make_single_method_class("bench/ObjMod", "isNonNull", "(Ljava/lang/Object;)I", 2u16, 1u16, obj_code.view_of()).view_of())?
 
     let bundle = LoadedJarBundle {
-        classes: [move cf_arr, move cf_indy],
+        classes: [move cf_arr, move cf_sync, move cf_obj],
         mods: [],
         nested_jar_count: 0u64,
         nested_class_count: 0u64,
         max_class_major: 69u16,
     }
     let lowered = lower_jar_bundle(bundle, "mixed")
-    assert(lowered.methods_total == 2u64)
-    assert(lowered.methods_aot == 1u64)
+    assert(lowered.methods_total == 3u64)
+    assert(lowered.methods_aot == 2u64)
+    assert(lowered.methods_pure_aot == 1u64)
+    assert(lowered.methods_host_aot == 1u64)
     assert(lowered.methods_fallback == 1u64)
-    assert(lowered.reason_counts[reason_index(.InvokeDynamic)] == 1u64)
+    assert(lowered.reason_counts[reason_index(.SynchronizedOrMonitor)] == 1u64)
 
     let emitted = emit_blood_module(lowered, .Cdylib)
-    assert(emitted.emitted_methods == 1u64)
+    assert(emitted.emitted_methods == 2u64)
+    assert(emitted.emitted_pure_methods == 1u64)
+    assert(emitted.emitted_host_methods == 1u64)
+    assert(emitted.c_bridge.is_some())
     assert(emitted.source.contains("jvm_new_i8_arr"))
     assert(emitted.source.contains("@export("))
+    assert(emitted.source.contains("AotHostC"))
 }
 
 test "manifest_json_roundtrip" {

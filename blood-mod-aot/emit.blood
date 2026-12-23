@@ -15,13 +15,58 @@ pub enum EmitKind {
     Cdylib
 }
 
+pub const EMIT_SHARD_SIZE: u64 = 48u64
+
+pub struct EmitFile {
+    pub filename: str
+    pub content: str
+}
+
 pub struct EmitResult {
+    pub files: Vec<EmitFile>
+    pub c_bridge: Option<EmitFile>
     pub source: str
     pub structured_methods: u64
     pub state_machine_methods: u64
     pub emitted_methods: u64
+    pub emitted_pure_methods: u64
+    pub emitted_host_methods: u64
     pub emitted_clinits: u64
     pub exported_symbols: Vec<str>
+}
+
+pub fn method_total_abi_args(lm: LoweredMethod) -> u64 {
+    lm.params.len() + (if lm.is_static { 0u64 } else { 1u64 })
+}
+
+pub fn is_cdylib_exportable(lm: LoweredMethod, has_array_statics: bool) -> bool {
+    if !lm.active || lm.is_clinit {
+        return false
+    }
+    if lm.uses_host_ctx {
+        // Every param and return in host_mode is a scalar (I32/I64/F32/F64/ObjRef/Void)
+        return true
+    }
+    if !lm.is_static {
+        return false
+    }
+    if lm.uses_statics && has_array_statics {
+        return false
+    }
+    for pt in lm.params.view_of() {
+        if !val_type_is_primitive(pt) {
+            return false
+        }
+    }
+    lm.ret == .Void || val_type_is_primitive(lm.ret)
+}
+
+pub fn method_c_symbol(lm: LoweredMethod) -> str {
+    "aot_${lm.blood_fn}"
+}
+
+pub fn method_abi_kind(lm: LoweredMethod) -> str {
+    if method_total_abi_args(lm) <= 6u64 { "reg6" } else { "slice" }
 }
 
 // ── Helper Emission ─────────────────────────────────────────────────────────
@@ -309,8 +354,10 @@ priv fn emit_stmt(
             let call_str = "$target_fn(${std.text.join(arg_parts, ", ")})"
             if result_type == .Void || result_var.is_empty() {
                 push_line(mut out, depth, call_str)
-            } else {
+            } else if val_type_is_array(result_type) {
                 push_line(mut out, depth, "let $result_var: ${val_type_blood(result_type)} = $call_str")
+            } else {
+                push_line(mut out, depth, "$result_var = $call_str")
             }
         }
         .SelfCall { target_key, target_fn, result_var, result_type, args } => {
@@ -340,8 +387,10 @@ priv fn emit_stmt(
             let call_str = "$target_fn(${std.text.join(arg_parts, ", ")})"
             if result_type == .Void || result_var.is_empty() {
                 push_line(mut out, depth, call_str)
-            } else {
+            } else if val_type_is_array(result_type) {
                 push_line(mut out, depth, "let $result_var: ${val_type_blood(result_type)} = $call_str")
+            } else {
+                push_line(mut out, depth, "$result_var = $call_str")
             }
         }
     }
@@ -500,7 +549,7 @@ priv fn try_emit_region(
     rec_depth: u32,
     mut out: std.bytes.Bytes,
 ) -> bool {
-    if rec_depth > 32u32 {
+    if rec_depth > 14u32 {
         return false
     }
     let cur = start_bb
@@ -781,7 +830,12 @@ priv fn emit_method_fn(
     let sig_params: Vec<str> = []
     let param_var_names: Set<str> = Set.new()
 
-    if !lm.is_static {
+    if lm.uses_host_ctx {
+        sig_params.push("ctx: u64")
+        if !lm.is_static {
+            sig_params.push("p0_r: u32")
+        }
+    } else if !lm.is_static {
         if lm.mutates_self {
             sig_params.push("mut self_obj: ${lm.owner_struct}")
         } else {
@@ -801,16 +855,20 @@ priv fn emit_method_fn(
         }
         slot += if val_type_is_wide(pt) { 2i32 } else { 1i32 }
     }
-    if lm.uses_statics {
+    if lm.uses_statics && !lm.uses_host_ctx {
         sig_params.push("mut statics: ModStatics")
     }
 
     let ret_sig = if lm.ret == .Void { "" } else { " -> ${val_type_blood(lm.ret)}" }
-    out.push_str("pub fn ${lm.blood_fn}(${std.text.join(sig_params, ", ")})$ret_sig {\n")
+    let needs_sig = if lm.uses_host_ctx { " needs { AotHostC }" } else { "" }
+    out.push_str("pub fn ${lm.blood_fn}(${std.text.join(sig_params, ", ")})$ret_sig$needs_sig {\n")
 
-    // Declare non-param local slots and initialize primitive params into mutable locals
-    let p_slot: i32 = if lm.is_static { 0i32 } else { 1i32 }
+    // Declare non-param local slots and initialize primitive/ObjRef params into mutable locals
     let param_init: Map<str, str> = Map.new()
+    if lm.uses_host_ctx && !lm.is_static {
+        param_init.insert("l0_r", "p0_r")
+    }
+    let p_slot: i32 = if lm.is_static { 0i32 } else { 1i32 }
     for pt in lm.params.view_of() {
         if !val_type_is_array(pt) {
             let lvar = "l${p_slot}_${val_type_tag(pt)}"
@@ -832,6 +890,10 @@ priv fn emit_method_fn(
     }
     for pd in lm.phi_vars.view_of() {
         push_line(mut out, 1u64, "let ${pd.var_name}: ${val_type_blood(pd.val_type)} = ${val_type_default(pd.val_type)}")
+    }
+    if lm.uses_host_ctx {
+        push_line(mut out, 1u64, "let _hraw: u64 = 0u64")
+        push_line(mut out, 1u64, "let _hargs: Vec<u64> = []")
     }
 
     // Try structured emission first; fall back to dense match state machine if irreducible
@@ -885,10 +947,10 @@ priv fn emit_method_fn(
     used_structured
 }
 
-// ── CLI Runner & Benchmark Harness Emission ─────────────────────────────────
+// ── Sharded CLI Runner & Benchmark Harness Emission ─────────────────────────
 
 priv fn is_cli_callable_static(lm: LoweredMethod) -> bool {
-    if !lm.active || !lm.is_static || lm.is_clinit {
+    if !lm.active || !lm.is_static || lm.is_clinit || lm.uses_host_ctx {
         return false
     }
     if lm.params.len() > 6u64 {
@@ -912,12 +974,152 @@ priv fn parse_arg_expr(arg_idx: u64, ty: ValType) -> str {
     }
 }
 
-priv fn emit_cli_runner(
-    module: LoweredModule,
-    mut out: std.bytes.Bytes,
-) {
-    out.push_str("// ── Native CLI & Benchmark Harness ──────────────────────────────────────────\n\n")
-    out.push_str("priv fn parse_i64_or(args: [str], idx: u64) -> i64 {\n")
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00$n" } else if n < 100u64 { "0$n" } else { "$n" }
+}
+
+priv fn emit_cli_shard(
+    shard_id: u64,
+    methods: [LoweredMethod],
+    indices: [u64],
+) -> EmitFile {
+    let tag = pad3(shard_id)
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("/// Auto-generated CLI dispatch shard $tag\n")
+    out.push_str("namespace mod_aot_gen\n\n")
+
+    out.push_str("pub fn cli_list_shard_$tag() needs { std.sys.Stdio } {\n")
+    for idx in indices {
+        let lm = methods[idx]
+        let ec = escape_blood_str(lm.class_name)
+        let em = escape_blood_str(lm.method_name)
+        let ed = escape_blood_str(lm.descriptor)
+        out.push_str("    std.sys.Stdio.write_out(\"$ec $em $ed\\n\") catch { std.sys.IoError { .. } => {} }\n")
+    }
+    out.push_str("}\n\n")
+
+    out.push_str("pub fn cli_bench_shard_$tag(key: str, iters: u64, args: [str], mut statics: ModStatics) -> Option<str> {\n")
+    out.push_str("    match key {\n")
+    for idx in indices {
+        let lm = methods[idx]
+        let ekey = escape_blood_str(lm.key)
+        out.push_str("        \"$ekey\" => {\n")
+        for pi in 0u64..lm.params.len() {
+            let pt = lm.params[pi]
+            out.push_str("            let a$pi: ${val_type_blood(pt)} = ${parse_arg_expr(5u64 + pi, pt)}\n")
+        }
+        let call_args: Vec<str> = []
+        for pi in 0u64..lm.params.len() {
+            call_args.push("a$pi")
+        }
+        if lm.uses_statics {
+            call_args.push("mut statics")
+        }
+        let arg_csv = std.text.join(call_args, ", ")
+        match lm.ret {
+            .I32 => {
+                out.push_str("            let acc: i32 = 0i32\n")
+                out.push_str("            let single: i32 = 0i32\n")
+                out.push_str("            for _ in 0u64..iters {\n")
+                out.push_str("                single = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("                acc = acc ^ single\n")
+                out.push_str("            }\n")
+                out.push_str("            .Some(\"single=$$single acc=$$acc\")\n")
+            }
+            .I64 => {
+                out.push_str("            let acc: i64 = 0i64\n")
+                out.push_str("            let single: i64 = 0i64\n")
+                out.push_str("            for _ in 0u64..iters {\n")
+                out.push_str("                single = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("                acc = acc ^ single\n")
+                out.push_str("            }\n")
+                out.push_str("            .Some(\"single=$$single acc=$$acc\")\n")
+            }
+            .F32 => {
+                out.push_str("            let acc: f32 = 0.0f32\n")
+                out.push_str("            let single: f32 = 0.0f32\n")
+                out.push_str("            for _ in 0u64..iters {\n")
+                out.push_str("                single = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("                acc = acc + single\n")
+                out.push_str("            }\n")
+                out.push_str("            let bits = std.f32.to_bits(single)\n")
+                out.push_str("            .Some(\"single=$$single bits=$$bits acc=$$acc\")\n")
+            }
+            .F64 => {
+                out.push_str("            let acc: f64 = 0.0f64\n")
+                out.push_str("            let single: f64 = 0.0f64\n")
+                out.push_str("            for _ in 0u64..iters {\n")
+                out.push_str("                single = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("                acc = acc + single\n")
+                out.push_str("            }\n")
+                out.push_str("            let bits = std.f64.to_bits(single)\n")
+                out.push_str("            .Some(\"single=$$single bits=$$bits acc=$$acc\")\n")
+            }
+            _ => {
+                out.push_str("            for _ in 0u64..iters {\n")
+                out.push_str("                ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("            }\n")
+                out.push_str("            .Some(\"void\")\n")
+            }
+        }
+        out.push_str("        }\n")
+    }
+    out.push_str("        _ => .None\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("pub fn cli_call_shard_$tag(key: str, args: [str], mut statics: ModStatics) -> bool needs { std.sys.Stdio } {\n")
+    out.push_str("    match key {\n")
+    for idx in indices {
+        let lm = methods[idx]
+        let ekey = escape_blood_str(lm.key)
+        out.push_str("        \"$ekey\" => {\n")
+        let call_args: Vec<str> = []
+        for pi in 0u64..lm.params.len() {
+            let pt = lm.params[pi]
+            out.push_str("            let a$pi: ${val_type_blood(pt)} = ${parse_arg_expr(3u64 + pi, pt)}\n")
+            call_args.push("a$pi")
+        }
+        if lm.uses_statics {
+            call_args.push("mut statics")
+        }
+        let arg_csv = std.text.join(call_args, ", ")
+        match lm.ret {
+            .I32 | .I64 => {
+                out.push_str("            let r = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("            std.sys.Stdio.write_out(\"$$r\\n\") catch { std.sys.IoError { .. } => {} }\n")
+            }
+            .F32 => {
+                out.push_str("            let r = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("            let b = std.f32.to_bits(r)\n")
+                out.push_str("            std.sys.Stdio.write_out(\"$$r (bits=$$b)\\n\") catch { std.sys.IoError { .. } => {} }\n")
+            }
+            .F64 => {
+                out.push_str("            let r = ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("            let b = std.f64.to_bits(r)\n")
+                out.push_str("            std.sys.Stdio.write_out(\"$$r (bits=$$b)\\n\") catch { std.sys.IoError { .. } => {} }\n")
+            }
+            _ => {
+                out.push_str("            ${lm.blood_fn}($arg_csv)\n")
+                out.push_str("            std.sys.Stdio.write_out(\"void\\n\") catch { std.sys.IoError { .. } => {} }\n")
+            }
+        }
+        out.push_str("            true\n")
+        out.push_str("        }\n")
+    }
+    out.push_str("        _ => false\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+
+    let content = out.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+    EmitFile { filename: "mod_aot_cli_$tag.blood", content: move content }
+}
+
+priv fn emit_cli_main_file(cli_shard_count: u64) -> EmitFile {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("/// Auto-generated sharded CLI entrypoint\n")
+    out.push_str("namespace mod_aot_gen\n\n")
+    out.push_str("pub fn parse_i64_or(args: [str], idx: u64) -> i64 {\n")
     out.push_str("    if idx >= args.len() { return 0i64 }\n")
     out.push_str("    std.num.parse_i64(args[idx]) catch {\n")
     out.push_str("        std.Malformed { .. } => 0i64\n")
@@ -925,7 +1127,7 @@ priv fn emit_cli_runner(
     out.push_str("    }\n")
     out.push_str("}\n\n")
 
-    out.push_str("priv fn parse_f64_or(args: [str], idx: u64) -> f64 {\n")
+    out.push_str("pub fn parse_f64_or(args: [str], idx: u64) -> f64 {\n")
     out.push_str("    if idx >= args.len() { return 0.0f64 }\n")
     out.push_str("    std.num.parse_f64(args[idx]) catch {\n")
     out.push_str("        std.Malformed { .. } => 0.0f64\n")
@@ -938,18 +1140,11 @@ priv fn emit_cli_runner(
     out.push_str("        let args = args_vec.view_of()\n")
     out.push_str("        let statics = init_statics()\n")
     out.push_str("        if args.len() == 0u64 || args[0u64] == \"--list\" {\n")
-    for lm in module.methods.view_of() {
-        if is_cli_callable_static(lm) {
-            let ec = escape_blood_str(lm.class_name)
-            let em = escape_blood_str(lm.method_name)
-            let ed = escape_blood_str(lm.descriptor)
-            out.push_str("            std.sys.Stdio.write_out(\"$ec $em $ed\\n\") catch { std.sys.IoError { .. } => {} }\n")
-        }
+    for s in 0u64..cli_shard_count {
+        out.push_str("            cli_list_shard_${pad3(s)}()\n")
     }
     out.push_str("            return 0u8\n")
     out.push_str("        }\n")
-
-    // --bench <class> <method> <desc> <iters> [args...]
     out.push_str("        if args[0u64] == \"--bench\" && args.len() >= 5u64 {\n")
     out.push_str("            let cls = args[1u64]\n")
     out.push_str("            let mth = args[2u64]\n")
@@ -957,148 +1152,287 @@ priv fn emit_cli_runner(
     out.push_str("            let iters = parse_i64_or(args, 4u64).to_u64()\n")
     out.push_str("            let key = \"$$cls.$$mth$$dsc\"\n")
     out.push_str("            let t0 = std.perf.now_ns()\n")
-    out.push_str("            let out_str: str = \"\"\n")
-    out.push_str("            match key {\n")
-    for lm in module.methods.view_of() {
-        if !is_cli_callable_static(lm) { continue }
-        let ekey = escape_blood_str(lm.key)
-        out.push_str("                \"$ekey\" => {\n")
-        for pi in 0u64..lm.params.len() {
-            let pt = lm.params[pi]
-            out.push_str("                    let a$pi: ${val_type_blood(pt)} = ${parse_arg_expr(5u64 + pi, pt)}\n")
-        }
-        let call_args: Vec<str> = []
-        for pi in 0u64..lm.params.len() {
-            call_args.push("a$pi")
-        }
-        if lm.uses_statics {
-            call_args.push("mut statics")
-        }
-        let arg_csv = std.text.join(call_args, ", ")
-        match lm.ret {
-            .I32 => {
-                out.push_str("                    let acc: i32 = 0i32\n")
-                out.push_str("                    let single: i32 = 0i32\n")
-                out.push_str("                    for _ in 0u64..iters {\n")
-                out.push_str("                        single = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                        acc = acc ^ single\n")
-                out.push_str("                    }\n")
-                out.push_str("                    out_str = \"single=$$single acc=$$acc\"\n")
-            }
-            .I64 => {
-                out.push_str("                    let acc: i64 = 0i64\n")
-                out.push_str("                    let single: i64 = 0i64\n")
-                out.push_str("                    for _ in 0u64..iters {\n")
-                out.push_str("                        single = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                        acc = acc ^ single\n")
-                out.push_str("                    }\n")
-                out.push_str("                    out_str = \"single=$$single acc=$$acc\"\n")
-            }
-            .F32 => {
-                out.push_str("                    let acc: f32 = 0.0f32\n")
-                out.push_str("                    let single: f32 = 0.0f32\n")
-                out.push_str("                    for _ in 0u64..iters {\n")
-                out.push_str("                        single = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                        acc = acc + single\n")
-                out.push_str("                    }\n")
-                out.push_str("                    let bits = std.f32.to_bits(single)\n")
-                out.push_str("                    out_str = \"single=$$single bits=$$bits acc=$$acc\"\n")
-            }
-            .F64 => {
-                out.push_str("                    let acc: f64 = 0.0f64\n")
-                out.push_str("                    let single: f64 = 0.0f64\n")
-                out.push_str("                    for _ in 0u64..iters {\n")
-                out.push_str("                        single = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                        acc = acc + single\n")
-                out.push_str("                    }\n")
-                out.push_str("                    let bits = std.f64.to_bits(single)\n")
-                out.push_str("                    out_str = \"single=$$single bits=$$bits acc=$$acc\"\n")
-            }
-            _ => {
-                out.push_str("                    for _ in 0u64..iters {\n")
-                out.push_str("                        ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                    }\n")
-                out.push_str("                    out_str = \"void\"\n")
-            }
-        }
-        out.push_str("                }\n")
+    for s in 0u64..cli_shard_count {
+        out.push_str("            if cli_bench_shard_${pad3(s)}(key, iters, args, mut statics) is .Some(out_str) {\n")
+        out.push_str("                let dt = std.perf.now_ns() - t0\n")
+        out.push_str("                std.sys.Stdio.write_out(\"BENCH $$key iters=$$iters $$out_str elapsed_ns=$$dt\\n\") catch { std.sys.IoError { .. } => {} }\n")
+        out.push_str("                return 0u8\n")
+        out.push_str("            }\n")
     }
-    out.push_str("                _ => {\n")
-    out.push_str("                    std.sys.Stdio.eprintln(\"unknown AOT function: $$key\")\n")
-    out.push_str("                    return 2u8\n")
-    out.push_str("                }\n")
-    out.push_str("            }\n")
-    out.push_str("            let dt = std.perf.now_ns() - t0\n")
-    out.push_str("            std.sys.Stdio.write_out(\"BENCH $$key iters=$$iters $$out_str elapsed_ns=$$dt\\n\") catch { std.sys.IoError { .. } => {} }\n")
-    out.push_str("            return 0u8\n")
+    out.push_str("            std.sys.Stdio.eprintln(\"unknown AOT function: $$key\")\n")
+    out.push_str("            return 2u8\n")
     out.push_str("        }\n")
-
-    // Direct call: <class> <method> <desc> [args...]
     out.push_str("        if args.len() >= 3u64 {\n")
     out.push_str("            let cls = args[0u64]\n")
     out.push_str("            let mth = args[1u64]\n")
     out.push_str("            let dsc = args[2u64]\n")
     out.push_str("            let key = \"$$cls.$$mth$$dsc\"\n")
-    out.push_str("            match key {\n")
-    for lm in module.methods.view_of() {
-        if !is_cli_callable_static(lm) { continue }
-        let ekey = escape_blood_str(lm.key)
-        out.push_str("                \"$ekey\" => {\n")
-        let call_args: Vec<str> = []
-        for pi in 0u64..lm.params.len() {
-            let pt = lm.params[pi]
-            out.push_str("                    let a$pi: ${val_type_blood(pt)} = ${parse_arg_expr(3u64 + pi, pt)}\n")
-            call_args.push("a$pi")
-        }
-        if lm.uses_statics {
-            call_args.push("mut statics")
-        }
-        let arg_csv = std.text.join(call_args, ", ")
-        match lm.ret {
-            .I32 | .I64 => {
-                out.push_str("                    let r = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                    std.sys.Stdio.write_out(\"$$r\\n\") catch { std.sys.IoError { .. } => {} }\n")
-            }
-            .F32 => {
-                out.push_str("                    let r = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                    let b = std.f32.to_bits(r)\n")
-                out.push_str("                    std.sys.Stdio.write_out(\"$$r (bits=$$b)\\n\") catch { std.sys.IoError { .. } => {} }\n")
-            }
-            .F64 => {
-                out.push_str("                    let r = ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                    let b = std.f64.to_bits(r)\n")
-                out.push_str("                    std.sys.Stdio.write_out(\"$$r (bits=$$b)\\n\") catch { std.sys.IoError { .. } => {} }\n")
-            }
-            _ => {
-                out.push_str("                    ${lm.blood_fn}($arg_csv)\n")
-                out.push_str("                    std.sys.Stdio.write_out(\"void\\n\") catch { std.sys.IoError { .. } => {} }\n")
-            }
-        }
-        out.push_str("                    return 0u8\n")
-        out.push_str("                }\n")
+    for s in 0u64..cli_shard_count {
+        out.push_str("            if cli_call_shard_${pad3(s)}(key, args, mut statics) { return 0u8 }\n")
     }
-    out.push_str("                _ => {\n")
-    out.push_str("                    std.sys.Stdio.eprintln(\"method not AOT-lowered (use blood-jvm fallback): $$key\")\n")
-    out.push_str("                    return 2u8\n")
-    out.push_str("                }\n")
-    out.push_str("            }\n")
+    out.push_str("            std.sys.Stdio.eprintln(\"method not AOT-lowered (use blood-jvm fallback): $$key\")\n")
+    out.push_str("            return 2u8\n")
     out.push_str("        }\n")
     out.push_str("        0u8\n")
     out.push_str("    }\n")
     out.push_str("}\n")
+    let content = out.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+    EmitFile { filename: "mod_aot_main.blood", content: move content }
 }
 
-// ── Top-Level Module Emitter ────────────────────────────────────────────────
+// ── Cdylib C Bridge & Sharded @export Emission ──────────────────────────────
 
-/// Emit a complete standalone Blood source file for `module`.
-pub fn emit_blood_module(module: LoweredModule, kind: EmitKind) -> EmitResult {
-    let out = std.bytes.Bytes.with_capacity(65_536u64)
-    out.push_str("/// Auto-generated by blood-mod-aot (DO NOT HAND-EDIT)\n")
-    out.push_str("/// Mod: ${module.mod_id} (${loader_kind_name(module.loader)})\n")
-    out.push_str("/// Coverage: ${module.methods_aot}/${module.methods_total} methods AOT-lowered\n")
+priv fn emit_aot_host_bridge_c(num_statics: u64) -> EmitFile {
+    let stat_cap = if num_statics == 0u64 { 1u64 } else { num_statics }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("// Auto-generated VmHostCtx C-ABI bridge for blood-mod-aot cdylib\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdint.h>\n\n")
+    out.push_str("typedef uint64_t (*aot_host_dispatch_fn)(\n")
+    out.push_str("    uint64_t ctx,\n")
+    out.push_str("    uint32_t op,\n")
+    out.push_str("    uint32_t a0,\n")
+    out.push_str("    uint32_t a1,\n")
+    out.push_str("    uint64_t v0,\n")
+    out.push_str("    const uint64_t *extra_args,\n")
+    out.push_str("    uint32_t extra_argc\n")
+    out.push_str(");\n\n")
+    out.push_str("typedef struct VmHostCtx {\n")
+    out.push_str("    aot_host_dispatch_fn dispatch;\n")
+    out.push_str("    uint32_t has_exception;\n")
+    out.push_str("    uint32_t _pad;\n")
+    out.push_str("} VmHostCtx;\n\n")
+    out.push_str("static uint64_t g_mod_statics[$stat_cap];\n\n")
+    out.push_str("uint64_t aot_static_get(uint32_t idx) {\n")
+    out.push_str("    return idx < ${stat_cap}u ? g_mod_statics[idx] : 0ULL;\n")
+    out.push_str("}\n\n")
+    out.push_str("void aot_static_set(uint32_t idx, uint64_t val) {\n")
+    out.push_str("    if (idx < ${stat_cap}u) g_mod_statics[idx] = val;\n")
+    out.push_str("}\n\n")
+    out.push_str("uint32_t aot_host_has_exc(uint64_t ctx) {\n")
+    out.push_str("    if (!ctx) return 0u;\n")
+    out.push_str("    return ((const VmHostCtx *)(uintptr_t)ctx)->has_exception;\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_op(uint64_t ctx, uint32_t op, uint32_t a0, uint32_t a1, uint64_t v0) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return h->dispatch(ctx, op, a0, a1, v0, NULL, 0u);\n")
+    out.push_str("}\n\n")
+    out.push_str("void aot_host_arr_set(uint64_t ctx, uint32_t arr, uint32_t idx, uint32_t kind, uint64_t val) {\n")
+    out.push_str("    if (!ctx) return;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t extra = (uint64_t)kind;\n")
+    out.push_str("    (void)h->dispatch(ctx, 9u, arr, idx, val, &extra, 1u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke0(uint64_t ctx, uint32_t site_id) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 0u, 0ULL, NULL, 0u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke1(uint64_t ctx, uint32_t site_id, uint64_t p0) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[1] = { p0 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 1u, 0ULL, args, 1u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke2(uint64_t ctx, uint32_t site_id, uint64_t p0, uint64_t p1) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[2] = { p0, p1 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 2u, 0ULL, args, 2u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke3(uint64_t ctx, uint32_t site_id, uint64_t p0, uint64_t p1, uint64_t p2) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[3] = { p0, p1, p2 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 3u, 0ULL, args, 3u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke4(uint64_t ctx, uint32_t site_id, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[4] = { p0, p1, p2, p3 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 4u, 0ULL, args, 4u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke5(uint64_t ctx, uint32_t site_id, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[5] = { p0, p1, p2, p3, p4 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 5u, 0ULL, args, 5u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke6(uint64_t ctx, uint32_t site_id, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4, uint64_t p5) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    uint64_t args[6] = { p0, p1, p2, p3, p4, p5 };\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, 6u, 0ULL, args, 6u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_invoke_n(uint64_t ctx, uint32_t site_id, const uint64_t *args, size_t len) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return h->dispatch(ctx, 13u, site_id, (uint32_t)len, 0ULL, args, (uint32_t)len);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_indy0(uint64_t ctx, uint32_t indy_id) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return h->dispatch(ctx, 14u, indy_id, 0u, 0ULL, NULL, 0u);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint64_t aot_host_indy_n(uint64_t ctx, uint32_t indy_id, const uint64_t *args, size_t len) {\n")
+    out.push_str("    if (!ctx) return 0ULL;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return h->dispatch(ctx, 14u, indy_id, (uint32_t)len, 0ULL, args, (uint32_t)len);\n")
+    out.push_str("}\n\n")
+    out.push_str("uint32_t aot_host_multianew(uint64_t ctx, uint32_t type_id, const uint64_t *dims, size_t len) {\n")
+    out.push_str("    if (!ctx) return 0u;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    return (uint32_t)h->dispatch(ctx, 17u, type_id, (uint32_t)len, 0ULL, dims, (uint32_t)len);\n")
+    out.push_str("}\n")
+    let content = out.to_str() catch { std.Malformed { .. } => "/* utf8 error */\n" }
+    EmitFile { filename: "aot_host_bridge.c", content: move content }
+}
+
+priv fn emit_cdylib_host_service(mut out: std.bytes.Bytes, static_fields: [StaticFieldDecl], has_array_statics: bool) {
+    out.push_str("// ── VmHostCtx External C Bridge Service ───────────────────────────────────\n\n")
+    out.push_str("pub extern service AotHostC {\n")
+    out.push_str("    fn op(ctx: u64, op: u32, a0: u32, a1: u32, v0: u64) -> u64 = \"aot_host_op\";\n")
+    out.push_str("    fn arr_set(ctx: u64, arr: u32, idx: u32, kind: u32, val: u64) = \"aot_host_arr_set\";\n")
+    out.push_str("    fn invoke0(ctx: u64, site_id: u32) -> u64 = \"aot_host_invoke0\";\n")
+    out.push_str("    fn invoke1(ctx: u64, site_id: u32, p0: u64) -> u64 = \"aot_host_invoke1\";\n")
+    out.push_str("    fn invoke2(ctx: u64, site_id: u32, p0: u64, p1: u64) -> u64 = \"aot_host_invoke2\";\n")
+    out.push_str("    fn invoke3(ctx: u64, site_id: u32, p0: u64, p1: u64, p2: u64) -> u64 = \"aot_host_invoke3\";\n")
+    out.push_str("    fn invoke4(ctx: u64, site_id: u32, p0: u64, p1: u64, p2: u64, p3: u64) -> u64 = \"aot_host_invoke4\";\n")
+    out.push_str("    fn invoke5(ctx: u64, site_id: u32, p0: u64, p1: u64, p2: u64, p3: u64, p4: u64) -> u64 = \"aot_host_invoke5\";\n")
+    out.push_str("    fn invoke6(ctx: u64, site_id: u32, p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64) -> u64 = \"aot_host_invoke6\";\n")
+    out.push_str("    fn invoke_n(ctx: u64, site_id: u32, args: [u64]) -> u64 = \"aot_host_invoke_n\";\n")
+    out.push_str("    fn indy0(ctx: u64, indy_id: u32) -> u64 = \"aot_host_indy0\";\n")
+    out.push_str("    fn indy_n(ctx: u64, indy_id: u32, args: [u64]) -> u64 = \"aot_host_indy_n\";\n")
+    out.push_str("    fn multianew(ctx: u64, type_id: u32, dims: [u64]) -> u32 = \"aot_host_multianew\";\n")
+    out.push_str("    fn has_exc(ctx: u64) -> u32 = \"aot_host_has_exc\";\n")
+    out.push_str("    fn static_get(idx: u32) -> u64 = \"aot_static_get\";\n")
+    out.push_str("    fn static_set(idx: u32, val: u64) = \"aot_static_set\";\n")
+    out.push_str("}\n\n")
+
+    if !has_array_statics {
+        out.push_str("pub fn aot_load_statics() -> ModStatics needs { AotHostC } {\n")
+        out.push_str("    ModStatics {\n")
+        if static_fields.is_empty() {
+            out.push_str("        _unused: 0u8,\n")
+        } else {
+            for sf in static_fields {
+                let raw_e = "AotHostC.static_get(${sf.slot_idx}u32)"
+                out.push_str("        ${sf.field_ident}: ${val_type_unpack_u64(sf.val_type, raw_e)},\n")
+            }
+        }
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+
+        out.push_str("pub fn aot_store_statics(s: ModStatics) needs { AotHostC } {\n")
+        for sf in static_fields {
+            out.push_str("    AotHostC.static_set(${sf.slot_idx}u32, ${val_type_pack_u64(sf.val_type, "s.${sf.field_ident}")})\n")
+        }
+        out.push_str("}\n\n")
+
+        out.push_str("@export(\"aot_init_statics\")\n")
+        out.push_str("pub fn cwrap_aot_init_statics() -> u32 {\n")
+        out.push_str("    provide { AotHostC } {\n")
+        out.push_str("        let s = init_statics()\n")
+        out.push_str("        aot_store_statics(s)\n")
+        out.push_str("        1u32\n")
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+    } else {
+        out.push_str("@export(\"aot_init_statics\")\n")
+        out.push_str("pub fn cwrap_aot_init_statics() -> u32 { 1u32 }\n\n")
+    }
+}
+
+priv fn emit_export_shard(
+    shard_id: u64,
+    methods: [LoweredMethod],
+    indices: [u64],
+    mut exported_symbols: Vec<str>,
+) -> EmitFile {
+    let tag = pad3(shard_id)
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("/// Auto-generated C-ABI @export trampoline shard $tag\n")
     out.push_str("namespace mod_aot_gen\n\n")
 
-    emit_runtime_helpers(mut out)
+    for idx in indices {
+        let lm = methods[idx]
+        let csym = method_c_symbol(lm)
+        exported_symbols.push(csym.clone())
+        let total_args = method_total_abi_args(lm)
+        let is_reg6 = total_args <= 6u64
+
+        out.push_str("@export(\"$csym\")\n")
+        if is_reg6 {
+            out.push_str("pub fn cwrap_${lm.blood_fn}(ctx: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {\n")
+        } else {
+            out.push_str("pub fn cwrap_${lm.blood_fn}(ctx: u64, args: [u64]) -> u64 {\n")
+        }
+
+        let need_provide = lm.uses_host_ctx || lm.uses_statics
+        let ind = if need_provide { "        " } else { "    " }
+        if need_provide {
+            out.push_str("    provide { AotHostC } {\n")
+        }
+        if !lm.uses_host_ctx && lm.uses_statics {
+            out.push_str("${ind}let statics = aot_load_statics()\n")
+        }
+
+        let call_args: Vec<str> = []
+        if lm.uses_host_ctx {
+            call_args.push("ctx")
+        }
+        let arg_pos: u64 = 0u64
+        if !lm.is_static {
+            let src_expr = if is_reg6 { "a0" } else { "args[0u64]" }
+            call_args.push("($src_expr).to_u32()")
+            arg_pos = 1u64
+        }
+        for pt in lm.params.view_of() {
+            let src_expr = if is_reg6 { "a$arg_pos" } else { "args[${arg_pos}u64]" }
+            call_args.push(val_type_unpack_u64(pt, src_expr))
+            arg_pos += 1u64
+        }
+        if !lm.uses_host_ctx && lm.uses_statics {
+            call_args.push("mut statics")
+        }
+
+        let call_expr = "${lm.blood_fn}(${std.text.join(call_args, ", ")})"
+        if lm.ret == .Void {
+            out.push_str("${ind}$call_expr\n")
+            if !lm.uses_host_ctx && lm.uses_statics {
+                out.push_str("${ind}aot_store_statics(statics)\n")
+            }
+            out.push_str("${ind}0u64\n")
+        } else {
+            out.push_str("${ind}let _r = $call_expr\n")
+            if !lm.uses_host_ctx && lm.uses_statics {
+                out.push_str("${ind}aot_store_statics(statics)\n")
+            }
+            out.push_str("${ind}${val_type_pack_u64(lm.ret, "_r")}\n")
+        }
+        if need_provide {
+            out.push_str("    }\n")
+        }
+        out.push_str("}\n\n")
+    }
+
+    let content = out.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+    EmitFile { filename: "mod_aot_exports_$tag.blood", content: move content }
+}
+
+// ── Top-Level Sharded Module Emitter ────────────────────────────────────────
+
+/// Emit a sharded Blood package for `module`:
+/// - `mod_aot_common.blood` (helpers, `ModStatics`, `init_statics`, `AotHostC` for `Cdylib`)
+/// - `mod_aot_shard_000.blood` .. `mod_aot_shard_NNN.blood` (<= 48 methods/shard)
+/// - `Exe`: `mod_aot_cli_000.blood`.. + tiny `mod_aot_main.blood`
+/// - `Cdylib`: `mod_aot_exports_000.blood`.. + `aot_host_bridge.c`
+pub fn emit_blood_module(module: LoweredModule, kind: EmitKind) -> EmitResult {
+    let files: Vec<EmitFile> = []
+    let has_array_statics = for sf in module.static_fields.view_of() {
+        if val_type_is_array(sf.val_type) { break true }
+    } else { false }
 
     // Build call-site metadata map
     let call_meta: Map<str, CallMeta> = Map.new()
@@ -1115,58 +1449,26 @@ pub fn emit_blood_module(module: LoweredModule, kind: EmitKind) -> EmitResult {
         })
     }
 
-    // Emit ModStatics struct
-    out.push_str("// ── Static Fields State ───────────────────────────────────────────────────\n\n")
-    out.push_str("pub struct ModStatics {\n")
-    if module.static_fields.is_empty() {
-        out.push_str("    pub _unused: u8\n")
-    } else {
-        for sf in module.static_fields.view_of() {
-            out.push_str("    pub ${sf.field_ident}: ${val_type_blood(sf.val_type)}\n")
-        }
-    }
-    out.push_str("}\n\n")
-
-    // Emit primitive-field class structs
-    if !module.prim_classes.is_empty() {
-        out.push_str("// ── Primitive-Field Class Structs ─────────────────────────────────────────\n\n")
-        for pc in module.prim_classes.view_of() {
-            out.push_str("pub struct ${pc.struct_name} {\n")
-            if pc.fields.is_empty() {
-                out.push_str("    pub _unused: u8\n")
-            } else {
-                for f in pc.fields.view_of() {
-                    out.push_str("    pub ${f.field_ident}: ${val_type_blood(f.val_type)}\n")
-                }
-            }
-            out.push_str("}\n\n")
-        }
-    }
-
-    // Emit all active lowered methods
-    out.push_str("// ── AOT-Lowered JVM Methods ───────────────────────────────────────────────\n\n")
-    let structured_methods: u64 = 0u64
-    let state_machine_methods: u64 = 0u64
-    let emitted_methods: u64 = 0u64
+    // Select methods to emit for this EmitKind
+    let emit_indices: Vec<u64> = []
     let clinit_indices: Vec<u64> = []
-
+    let need_prim_structs = false
     for i in 0u64..module.methods.len() {
         let lm = module.methods[i]
         if !lm.active { continue }
-        let is_struct = emit_method_fn(lm, call_meta, mut out)
-        emitted_methods += 1u64
-        if is_struct {
-            structured_methods += 1u64
-        } else {
-            state_machine_methods += 1u64
+        if kind == .Exe && lm.uses_host_ctx {
+            continue
         }
+        emit_indices.push(i)
         if lm.is_clinit {
             clinit_indices.push(i)
         }
+        if !lm.is_static && !lm.uses_host_ctx {
+            need_prim_structs = true
+        }
     }
 
-    // Emit init_statics() calling lowered <clinit>s in topological order
-    // (classes with zero callee dependencies first, e.g. Mth before BlockPos)
+    // Topological ordering for pure <clinit>s
     let ordered_clinits: Vec<u64> = []
     let clinit_emitted: Set<str> = Set.new()
     for _pass in 0u64..clinit_indices.len() + 1u64 {
@@ -1202,60 +1504,169 @@ pub fn emit_blood_module(module: LoweredModule, kind: EmitKind) -> EmitResult {
         }
     }
 
-    out.push_str("pub fn init_statics() -> ModStatics {\n")
-    out.push_str("    let statics = ModStatics {\n")
+    // 1. Emit `mod_aot_common.blood`
+    let common = std.bytes.Bytes.with_capacity(16_384u64)
+    common.push_str("/// Auto-generated by blood-mod-aot v2.0 (DO NOT HAND-EDIT)\n")
+    common.push_str("/// Mod: ${module.mod_id} (${loader_kind_name(module.loader)})\n")
+    common.push_str("/// Coverage: ${module.methods_aot}/${module.methods_total} methods (pure=${module.methods_pure_aot}, host_bridged=${module.methods_host_aot})\n")
+    common.push_str("namespace mod_aot_gen\n\n")
+    emit_runtime_helpers(mut common)
+
+    common.push_str("// ── Static Fields State ───────────────────────────────────────────────────\n\n")
+    common.push_str("pub struct ModStatics {\n")
     if module.static_fields.is_empty() {
-        out.push_str("        _unused: 0u8,\n")
+        common.push_str("    pub _unused: u8\n")
     } else {
         for sf in module.static_fields.view_of() {
-            out.push_str("        ${sf.field_ident}: ${val_type_default(sf.val_type)},\n")
+            common.push_str("    pub ${sf.field_ident}: ${val_type_blood(sf.val_type)}\n")
         }
     }
-    out.push_str("    }\n")
+    common.push_str("}\n\n")
+
+    if need_prim_structs && !module.prim_classes.is_empty() {
+        common.push_str("// ── Primitive-Field Class Structs ─────────────────────────────────────────\n\n")
+        for pc in module.prim_classes.view_of() {
+            common.push_str("pub struct ${pc.struct_name} {\n")
+            if pc.fields.is_empty() {
+                common.push_str("    pub _unused: u8\n")
+            } else {
+                for f in pc.fields.view_of() {
+                    common.push_str("    pub ${f.field_ident}: ${val_type_blood(f.val_type)}\n")
+                }
+            }
+            common.push_str("}\n\n")
+        }
+    }
+
+    common.push_str("pub fn init_statics() -> ModStatics {\n")
+    common.push_str("    let statics = ModStatics {\n")
+    if module.static_fields.is_empty() {
+        common.push_str("        _unused: 0u8,\n")
+    } else {
+        for sf in module.static_fields.view_of() {
+            common.push_str("        ${sf.field_ident}: ${val_type_default(sf.val_type)},\n")
+        }
+    }
+    common.push_str("    }\n")
     for ci in ordered_clinits.view_of() {
         let lm = module.methods[ci]
         if lm.uses_statics {
-            out.push_str("    ${lm.blood_fn}(mut statics)\n")
+            common.push_str("    ${lm.blood_fn}(mut statics)\n")
         } else {
-            out.push_str("    ${lm.blood_fn}()\n")
+            common.push_str("    ${lm.blood_fn}()\n")
         }
     }
-    out.push_str("    statics\n")
-    out.push_str("}\n\n")
+    common.push_str("    statics\n")
+    common.push_str("}\n\n")
 
-    let exported_symbols: Vec<str> = []
-    match kind {
-        .Exe => {
-            emit_cli_runner(module, mut out)
-        }
-        .Cdylib => {
-            // Export C ABI entrypoints for pure primitive static functions (no statics)
-            out.push_str("// ── C ABI Exports (cdylib) ────────────────────────────────────────────────\n\n")
-            for lm in module.methods.view_of() {
-                if !is_cli_callable_static(lm) || lm.uses_statics { continue }
-                let p_list: Vec<str> = []
-                let a_list: Vec<str> = []
-                for pi in 0u64..lm.params.len() {
-                    let pt = lm.params[pi]
-                    p_list.push("a$pi: ${val_type_blood(pt)}")
-                    a_list.push("a$pi")
-                }
-                let ret_sig = if lm.ret == .Void { "" } else { " -> ${val_type_blood(lm.ret)}" }
-                exported_symbols.push(lm.blood_fn.clone())
-                out.push_str("@export(\"${lm.blood_fn}\")\n")
-                out.push_str("pub fn cwrap_${lm.blood_fn}(${std.text.join(p_list, ", ")})$ret_sig {\n")
-                out.push_str("    ${lm.blood_fn}(${std.text.join(a_list, ", ")})\n")
-                out.push_str("}\n\n")
+    if kind == .Cdylib {
+        emit_cdylib_host_service(mut common, module.static_fields.view_of(), has_array_statics)
+    }
+
+    let common_str = common.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+    files.push(EmitFile { filename: "mod_aot_common.blood", content: move common_str })
+
+    // 2. Emit sharded method files (`mod_aot_shard_NNN.blood`, <= EMIT_SHARD_SIZE methods per file)
+    let structured_methods: u64 = 0u64
+    let state_machine_methods: u64 = 0u64
+    let emitted_methods: u64 = 0u64
+    let emitted_pure_methods: u64 = 0u64
+    let emitted_host_methods: u64 = 0u64
+
+    let shard_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < emit_indices.len() {
+        let end = if pos + EMIT_SHARD_SIZE < emit_indices.len() { pos + EMIT_SHARD_SIZE } else { emit_indices.len() }
+        let tag = pad3(shard_idx)
+        let sbuf = std.bytes.Bytes.with_capacity(16_384u64)
+        sbuf.push_str("/// Auto-generated method shard $tag\n")
+        sbuf.push_str("namespace mod_aot_gen\n\n")
+        for k in pos..end {
+            let lm = module.methods[emit_indices[k]]
+            let is_struct = emit_method_fn(lm, call_meta, mut sbuf)
+            emitted_methods += 1u64
+            if lm.uses_host_ctx {
+                emitted_host_methods += 1u64
+            } else {
+                emitted_pure_methods += 1u64
+            }
+            if is_struct {
+                structured_methods += 1u64
+            } else {
+                state_machine_methods += 1u64
             }
         }
+        let scontent = sbuf.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+        files.push(EmitFile { filename: "mod_aot_shard_$tag.blood", content: move scontent })
+        shard_idx += 1u64
+        pos = end
     }
 
-    let source = out.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+    // 3. Emit sharded CLI dispatch (Exe) or sharded @export trampolines + C bridge (Cdylib)
+    let exported_symbols: Vec<str> = []
+    let c_bridge: Option<EmitFile> = .None
+    match kind {
+        .Exe => {
+            let cli_indices: Vec<u64> = []
+            for i in 0u64..module.methods.len() {
+                if is_cli_callable_static(module.methods[i]) {
+                    cli_indices.push(i)
+                }
+            }
+            let cshard: u64 = 0u64
+            let cpos: u64 = 0u64
+            while cpos < cli_indices.len() {
+                let cend = if cpos + EMIT_SHARD_SIZE < cli_indices.len() { cpos + EMIT_SHARD_SIZE } else { cli_indices.len() }
+                let slice_ids: Vec<u64> = []
+                for k in cpos..cend { slice_ids.push(cli_indices[k]) }
+                files.push(emit_cli_shard(cshard, module.methods.view_of(), slice_ids.view_of()))
+                cshard += 1u64
+                cpos = cend
+            }
+            files.push(emit_cli_main_file(cshard))
+        }
+        .Cdylib => {
+            exported_symbols.push("aot_init_statics")
+            let exp_indices: Vec<u64> = []
+            for i in 0u64..module.methods.len() {
+                if is_cdylib_exportable(module.methods[i], has_array_statics) {
+                    exp_indices.push(i)
+                }
+            }
+            let eshard: u64 = 0u64
+            let epos: u64 = 0u64
+            while epos < exp_indices.len() {
+                let eend = if epos + EMIT_SHARD_SIZE < exp_indices.len() { epos + EMIT_SHARD_SIZE } else { exp_indices.len() }
+                let slice_ids: Vec<u64> = []
+                for k in epos..eend { slice_ids.push(exp_indices[k]) }
+                files.push(emit_export_shard(eshard, module.methods.view_of(), slice_ids.view_of(), mut exported_symbols))
+                eshard += 1u64
+                epos = eend
+            }
+            c_bridge = .Some(emit_aot_host_bridge_c(module.static_fields.len()))
+        }
+    }
+
+    // Build compact combined preview for small unit tests (bounded so large mods don't double-alloc)
+    let preview = std.bytes.Bytes.with_capacity(4096u64)
+    if emitted_methods <= 16u64 {
+        for f in files.view_of() {
+            preview.push_str(f.content)
+        }
+    } else if !files.is_empty() {
+        preview.push_str(files[0u64].content)
+    }
+    let source = preview.to_str() catch { std.Malformed { .. } => "// utf8 error\n" }
+
     EmitResult {
+        files: move files,
+        c_bridge: move c_bridge,
         source: move source,
         structured_methods,
         state_machine_methods,
         emitted_methods,
+        emitted_pure_methods,
+        emitted_host_methods,
         emitted_clinits: ordered_clinits.len(),
         exported_symbols: move exported_symbols,
     }

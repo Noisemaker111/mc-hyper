@@ -201,17 +201,43 @@ priv fn load_input_into_vm(mut vm: Vm, path: str, target_class: str) needs { std
     }
 }
 
-priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn fmt_aot_err(e: AotLoadError) -> str {
+    match e {
+        .Io { .. } => "AotIoError"
+        .Manifest { detail } => "AotManifestError($detail)"
+        .DlopenFailed { path } => "AotDlopenFailed($path)"
+        .CompileFailed { detail } => "AotCompileFailed($detail)"
+    }
+}
+
+priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
     if args.len() < 5u64 {
-        write_line("usage: blood-jvm run <file.class|file.jar> <class_name> <method> <descriptor> [int_args...]")?
+        write_line("usage: blood-jvm run <file.class|file.jar> <class_name> <method> <descriptor> [int_args...] [--aot-cache DIR]")?
         return 1u8
     }
     let path = args[1u64]
     let class_name = args[2u64]
     let method_name = args[3u64]
     let descriptor = args[4u64]
+    let aot_cache: str = ""
+    let jargs: Vec<JvmVal> = []
+    let i: u64 = 5u64
+    while i < args.len() {
+        if args[i] == "--aot-cache" && i + 1u64 < args.len() {
+            aot_cache = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            let v = std.num.parse_i64(args[i]) catch {
+                std.Malformed { .. } => 0i64
+                std.Overflow { .. } => 0i64
+            }
+            jargs.push(jval_int(v.to_i32()))
+            i += 1u64
+        }
+    }
 
     let vm = Vm.new()
+    defer { vm.close_aot() }
     let load_target = if path.ends_with(".jar") && !load_all_jar { class_name.clone() } else { "" }
     try { load_input_into_vm(mut vm, path, load_target)? } catch {
         err => {
@@ -221,13 +247,19 @@ priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.s
         }
     }
 
-    let jargs: Vec<JvmVal> = []
-    for i in 5u64..args.len() {
-        let v = std.num.parse_i64(args[i]) catch {
-            std.Malformed { .. } => 0i64
-            std.Overflow { .. } => 0i64
+    let aot_info: str = "off"
+    if !aot_cache.is_empty() && path.ends_with(".jar") {
+        let aot_bin = find_aot_compiler_bin()
+        let t_aot0 = std.perf.now_ns()
+        let loaded = try { vm.load_or_compile_jar_aot(path, aot_cache, aot_bin)? } catch {
+            err => {
+                write_line("AOT_LOAD_FAIL: ${fmt_aot_err(err)}")?
+                return 1u8
+            }
         }
-        jargs.push(jval_int(v.to_i32()))
+        let aot_ms = (std.perf.now_ns() - t_aot0).to_f64() / 1_000_000.0f64
+        let hit_s = if loaded.0 { "hit" } else { "compiled" }
+        aot_info = "$hit_s(${loaded.1} syms,${aot_ms}ms)"
     }
 
     let t0 = std.perf.now_ns()
@@ -241,7 +273,7 @@ priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.s
     let dt = std.perf.now_ns() - t0
     let ms = dt.to_f64() / 1_000_000.0f64
     let rv = fmt_val(res, vm.state.heap)
-    write_line("RESULT $class_name.$method_name$descriptor => $rv | clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
+    write_line("RESULT $class_name.$method_name$descriptor => $rv | aot=$aot_info aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
     0u8
 }
 
@@ -272,7 +304,7 @@ priv fn load_mc_proof_classes(mut vm: Vm, extracted_path: str, bundler_path: str
     }
 }
 
-priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
     if args.len() < 3u64 {
         write_line("usage: blood-jvm mc-proof <extracted_server.jar> <bundler_server.jar>")?
         return 1u8
@@ -359,12 +391,22 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
     0u8
 }
 
-priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
     if args.len() < 2u64 {
-        write_line("usage: blood-jvm mod-run <fabric_mod.jar>")?
+        write_line("usage: blood-jvm mod-run <fabric_mod.jar> [--aot-cache DIR]")?
         return 1u8
     }
     let jar_path = args[1u64]
+    let aot_cache: str = ""
+    let ai: u64 = 2u64
+    while ai < args.len() {
+        if args[ai] == "--aot-cache" && ai + 1u64 < args.len() {
+            aot_cache = args[ai + 1u64].clone()
+            ai += 2u64
+        } else {
+            ai += 1u64
+        }
+    }
     let t0 = std.perf.now_ns()
     let raw = try { std.sys.Fs.read(jar_path)? } catch {
         _err => {
@@ -379,6 +421,7 @@ priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
         }
     }
     let vm = Vm.new()
+    defer { vm.close_aot() }
     for cf in bundle.classes.view_of() {
         let _cid = try { vm.load_class(cf)? } catch {
             err => {
@@ -386,6 +429,20 @@ priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
                 return 1u8
             }
         }
+    }
+    let aot_summary: str = "off"
+    if !aot_cache.is_empty() {
+        let aot_bin = find_aot_compiler_bin()
+        let t_aot0 = std.perf.now_ns()
+        let loaded = try { vm.load_or_compile_jar_aot(jar_path, aot_cache, aot_bin)? } catch {
+            err => {
+                write_line("MOD_AOT_FAIL: ${fmt_aot_err(err)}")?
+                return 1u8
+            }
+        }
+        let aot_ms = (std.perf.now_ns() - t_aot0).to_f64() / 1_000_000.0f64
+        let hit_s = if loaded.0 { "CACHE_HIT" } else { "COMPILED" }
+        aot_summary = "$hit_s syms=${loaded.1} load=${aot_ms}ms"
     }
     let t_loaded = std.perf.now_ns()
 
@@ -433,7 +490,7 @@ priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
         write_line("MOD_LOG: $log_line")?
     }
     write_line("MOD_WORLD non_air=${vm.state.world.non_air_count()} hooks=${vm.state.world.hooks.len()} set_calls=${vm.state.world.set_calls} get_calls=${vm.state.world.get_calls} block(10,64,-5)=${vm.state.world.peek_block(10i32, 64i32, -5i32)}")?
-    write_line("MOD_STATS clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
+    write_line("MOD_STATS aot=[$aot_summary] aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
     0u8
 }
 
@@ -449,11 +506,16 @@ priv fn run_bench_case(
     target: BenchTarget,
     args: [JvmVal],
     iters: u64,
-) -> str fails { JvmError } {
+) -> str needs { AotBridgeC } fails { JvmError } {
     // Warmup
     let _warm = vm.invoke_static(target.class_name, target.method_name, target.desc, args)?
     vm.state.ops_executed = 0u64
     vm.state.native_calls = 0u64
+    vm.state.aot.aot_calls = 0u64
+    vm.state.aot.aot_direct_calls = 0u64
+    vm.state.aot.aot_bridged_calls = 0u64
+    vm.state.aot.host_callbacks = 0u64
+    vm.state.aot.interp_calls = 0u64
 
     let t0 = std.perf.now_ns()
     let last: Option<JvmVal> = .None
@@ -468,22 +530,43 @@ priv fn run_bench_case(
         0.0f64
     }
     let rv = fmt_val(last, vm.state.heap)
-    "BENCH ${target.label} | result=$rv | ops=${vm.state.ops_executed} | native=${vm.state.native_calls} | ${ms} ms | ${mops} Mops/s"
+    "BENCH ${target.label} | result=$rv | aot=${vm.state.aot.aot_calls}(dir=${vm.state.aot.aot_direct_calls},br=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} | ops=${vm.state.ops_executed} | native=${vm.state.native_calls} | ${ms} ms | ${mops} Mops/s"
 }
 
-priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
     if args.len() < 2u64 {
-        write_line("usage: blood-jvm bench <bench.jar>")?
+        write_line("usage: blood-jvm bench <bench.jar> [--aot-cache DIR]")?
         return 1u8
     }
     let jar_path = args[1u64]
+    let aot_cache: str = ""
+    let ai: u64 = 2u64
+    while ai < args.len() {
+        if args[ai] == "--aot-cache" && ai + 1u64 < args.len() {
+            aot_cache = args[ai + 1u64].clone()
+            ai += 2u64
+        } else {
+            ai += 1u64
+        }
+    }
     let vm = Vm.new()
+    defer { vm.close_aot() }
     try { load_input_into_vm(mut vm, jar_path, "")? } catch {
         err => {
             let msg = fmt_jar_err(err)
             write_line("BENCH_LOAD_FAIL: $msg")?
             return 1u8
         }
+    }
+    if !aot_cache.is_empty() {
+        let aot_bin = find_aot_compiler_bin()
+        let loaded = try { vm.load_or_compile_jar_aot(jar_path, aot_cache, aot_bin)? } catch {
+            err => {
+                write_line("BENCH_AOT_FAIL: ${fmt_aot_err(err)}")?
+                return 1u8
+            }
+        }
+        write_line("AOT_ATTACHED hit=${loaded.0} syms=${loaded.1}")?
     }
     write_line("Loaded ${vm.classes.len()} classes from $jar_path")?
 
@@ -528,32 +611,34 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        try {
-            if args.is_empty() {
-                write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + bytecode interpreter")?
-                write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] | run-jar <jar> <class> <method> <desc> [args...] | bench <bench.jar> | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar>")?
-                return 0u8
+        provide { AotBridgeC } {
+            let args = std.os.args()
+            try {
+                if args.is_empty() {
+                    write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + hybrid AOT/bytecode runtime")?
+                    write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
+                    return 0u8
+                }
+                let cmd = args[0u64]
+                if cmd == "scan" {
+                    cmd_scan(args.view_of())?
+                } else if cmd == "run" {
+                    cmd_run(args.view_of(), false)?
+                } else if cmd == "run-jar" {
+                    cmd_run(args.view_of(), true)?
+                } else if cmd == "bench" {
+                    cmd_bench(args.view_of())?
+                } else if cmd == "mc-proof" {
+                    cmd_mc_proof(args.view_of())?
+                } else if cmd == "mod-run" {
+                    cmd_mod_run(args.view_of())?
+                } else {
+                    write_line("unknown command: $cmd")?
+                    1u8
+                }
+            } catch {
+                std.sys.IoError { .. } => 2u8
             }
-            let cmd = args[0u64]
-            if cmd == "scan" {
-                cmd_scan(args.view_of())?
-            } else if cmd == "run" {
-                cmd_run(args.view_of(), false)?
-            } else if cmd == "run-jar" {
-                cmd_run(args.view_of(), true)?
-            } else if cmd == "bench" {
-                cmd_bench(args.view_of())?
-            } else if cmd == "mc-proof" {
-                cmd_mc_proof(args.view_of())?
-            } else if cmd == "mod-run" {
-                cmd_mod_run(args.view_of())?
-            } else {
-                write_line("unknown command: $cmd")?
-                1u8
-            }
-        } catch {
-            std.sys.IoError { .. } => 2u8
         }
     }
 }

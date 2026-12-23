@@ -1,0 +1,443 @@
+/// Live Hybrid AOT + Interpreter Dynamic Dispatch Runtime for `blood-jvm`.
+///
+/// Loads `<cache-dir>/<mod-hash>/libmod_native.so` + `manifest.json` compiled by
+/// `blood-mod-aot`, resolves every `AOT_LOWERED` method via `dlsym`, and bridges
+/// `VmHostCtx` object-graph callbacks directly into `blood-jvm`'s live `JvmHeap`.
+namespace jvm
+
+pub const AOT_CACHE_COMPILER_VERSION: str = "blood-mod-aot-v2.0"
+
+// ── Native C Bridge Service (`aot_bridge.c`) ────────────────────────────────
+
+pub extern service AotBridgeC {
+    fn dlopen(path: [u8]) -> u64 = "jvm_aot_dlopen";
+    fn dlsym(handle: u64, sym: [u8]) -> u64 = "jvm_aot_dlsym";
+    fn dlclose(handle: u64) -> i32 = "jvm_aot_dlclose";
+    fn call_direct_reg6(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 = "jvm_aot_call_direct_reg6";
+    fn call_direct_slice(fp: u64, args: [u64]) -> u64 = "jvm_aot_call_direct_slice";
+    fn fiber_alloc() -> i32 = "jvm_aot_fiber_alloc";
+    fn fiber_free(fid: i32) = "jvm_aot_fiber_free";
+    fn fiber_start_reg6(fid: i32, fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i32 = "jvm_aot_fiber_start_reg6";
+    fn fiber_start_slice(fid: i32, fp: u64, args: [u64]) -> i32 = "jvm_aot_fiber_start_slice";
+    fn fiber_resume(fid: i32, resp: u64, set_exc: u32) -> i32 = "jvm_aot_fiber_resume";
+    fn req_op(fid: i32) -> u32 = "jvm_aot_fiber_req_op";
+    fn req_a0(fid: i32) -> u32 = "jvm_aot_fiber_req_a0";
+    fn req_a1(fid: i32) -> u32 = "jvm_aot_fiber_req_a1";
+    fn req_v0(fid: i32) -> u64 = "jvm_aot_fiber_req_v0";
+    fn req_extra_argc(fid: i32) -> u32 = "jvm_aot_fiber_req_extra_argc";
+    fn req_extra_at(fid: i32, idx: u32) -> u64 = "jvm_aot_fiber_req_extra_at";
+    fn fiber_ret(fid: i32) -> u64 = "jvm_aot_fiber_ret";
+    fn fiber_has_exc(fid: i32) -> u32 = "jvm_aot_fiber_has_exc";
+}
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+pub enum AotLoadError {
+    Io { err: std.sys.IoError }
+    Manifest { detail: str }
+    DlopenFailed { path: str }
+    CompileFailed { detail: str }
+}
+
+// ── Pre-Resolved Host Site Metadata ─────────────────────────────────────────
+
+pub struct AotHostField {
+    pub owner: str
+    pub name: str
+    pub desc: str
+}
+
+pub struct AotHostCall {
+    pub op: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub key: str
+    pub param_descs: Vec<str>
+    pub ret_desc: str
+}
+
+pub struct AotHostConst {
+    /// 1 = String literal, 2 = Class ref
+    pub kind: u8
+    pub value: str
+    pub cached_ref: u32
+}
+
+pub struct AotHostIndy {
+    pub owner: str
+    pub bsm_idx: u16
+    pub name: str
+    pub desc: str
+    pub param_descs: Vec<str>
+    pub ret_desc: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct AotMethodEntry {
+    pub module_idx: u32
+    pub fn_ptr: u64
+    pub uses_host_ctx: bool
+    pub is_static: bool
+    pub is_slice: bool
+    pub argc: u32
+    /// 'v', 'i', 'l', 'f', 'd', 'r'
+    pub ret_tag: u8
+}
+
+pub struct AotModule {
+    pub dl_handle: u64
+    pub cache_key: str
+    pub mod_id: str
+    pub native_path: str
+    pub methods_total: u64
+    pub methods_aot: u64
+    pub methods_loaded: u64
+    pub host_fields: Vec<AotHostField>
+    pub host_calls: Vec<AotHostCall>
+    pub host_consts: Vec<AotHostConst>
+    pub host_types: Vec<str>
+    pub host_indys: Vec<AotHostIndy>
+}
+
+pub struct AotRuntime {
+    pub modules: Vec<AotModule>
+    /// Maps `"owner.name(desc)"` -> resolved native symbol entry
+    pub method_index: Map<str, AotMethodEntry>
+    pub aot_calls: u64
+    pub aot_direct_calls: u64
+    pub aot_bridged_calls: u64
+    pub host_callbacks: u64
+    pub interp_calls: u64
+    pub pending_exc_ref: u32
+}
+
+pub fn AotRuntime.new() -> AotRuntime {
+    AotRuntime {
+        modules: [],
+        method_index: Map.new(),
+        aot_calls: 0u64,
+        aot_direct_calls: 0u64,
+        aot_bridged_calls: 0u64,
+        host_callbacks: 0u64,
+        interp_calls: 0u64,
+        pending_exc_ref: 0u32,
+    }
+}
+
+pub fn AotRuntime.has_aot(rt: AotRuntime) -> bool {
+    !rt.method_index.is_empty()
+}
+
+pub fn AotRuntime.close_all(mut rt: AotRuntime) needs { AotBridgeC } {
+    for i in 0u64..rt.modules.len() {
+        let h = rt.modules[i].dl_handle
+        if h != 0u64 {
+            let _rc = AotBridgeC.dlclose(h)
+            rt.modules[i].dl_handle = 0u64
+        }
+    }
+    rt.modules.clear()
+    rt.method_index = Map.new()
+}
+
+// ── Value Pack / Unpack Across 64-bit C ABI ─────────────────────────────────
+
+pub fn pack_jval_u64(v: JvmVal) -> u64 {
+    match v {
+        .Int { v: x } => x.to_u32().to_u64()
+        .Long { v: x } => x.to_u64()
+        .Float { bits } => bits.to_u64()
+        .Double { bits } => bits
+        .Ref { id } => id.to_u64()
+    }
+}
+
+pub fn unpack_u64_by_desc(raw: u64, desc: str) -> Option<JvmVal> {
+    if desc.is_empty() || desc == "V" {
+        return .None
+    }
+    let b = desc.byte(0u64)
+    if b == 74u8 {
+        .Some(.Long { v: raw.to_i64() })
+    } else if b == 70u8 {
+        .Some(.Float { bits: raw.to_u32() })
+    } else if b == 68u8 {
+        .Some(.Double { bits: raw })
+    } else if b == 76u8 || b == 91u8 {
+        .Some(.Ref { id: raw.to_u32() })
+    } else {
+        .Some(.Int { v: raw.to_u32().to_i32() })
+    }
+}
+
+pub fn unpack_u64_by_ret_tag(raw: u64, ret_tag: u8) -> Option<JvmVal> {
+    if ret_tag == 118u8 { // 'v'
+        return .None
+    }
+    if ret_tag == 108u8 { // 'l'
+        return .Some(.Long { v: raw.to_i64() })
+    }
+    if ret_tag == 102u8 { // 'f'
+        return .Some(.Float { bits: raw.to_u32() })
+    }
+    if ret_tag == 100u8 { // 'd'
+        return .Some(.Double { bits: raw })
+    }
+    if ret_tag == 114u8 { // 'r'
+        return .Some(.Ref { id: raw.to_u32() })
+    }
+    .Some(.Int { v: raw.to_u32().to_i32() })
+}
+
+// ── BLAKE3 Mod Hash Computation (Matches `blood-mod-aot` `compute_mod_hash`) ─
+
+priv fn bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
+    let limit = if max_bytes < 32u64 { max_bytes } else { 32u64 }
+    let out = std.bytes.Bytes.with_capacity(limit * 2u64)
+    for i in 0u64..limit {
+        let b = digest[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xfu64))
+        out.push_byte(std.enc.hex_digit_lower(b & 0xfu64))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+pub fn compute_jar_cdylib_cache_key(jar_bytes: [u8]) -> str {
+    let ctx = "mc-hyper:$AOT_CACHE_COMPILER_VERSION:cdylib:all"
+    let key_digest = std.hash.blake3_derive_key(ctx, jar_bytes)
+    bytes32_to_hex(key_digest, 16u64)
+}
+
+// ── Manifest & `libmod_native.so` Loader ────────────────────────────────────
+
+priv fn json_req_str(cur: std.json.Cursor, field: str) -> str fails { AotLoadError } {
+    try { cur.str_or(field, "missing")? } catch {
+        std.json.Bad { .. } => fail .Manifest { detail: "bad field $field" }
+    }
+}
+
+/// Load an already-compiled `<mod-cache-dir>/manifest.json` + `libmod_native.so`
+/// into `rt`, `dlsym`-ing every exported `AOT_LOWERED` method for O(1) dispatch.
+pub fn AotRuntime.load_from_cache_dir(
+    mut rt: AotRuntime,
+    mod_cache_dir: str,
+) -> u64 needs { std.sys.Fs, AotBridgeC } fails { AotLoadError } {
+    let manifest_path = std.path.join(mod_cache_dir, "manifest.json")
+    let mraw = try { std.sys.Fs.read(manifest_path)? } catch {
+        err => fail .Io { err }
+    }
+    let root = std.json.Cursor.new(mraw.view_of())
+
+    let cache_key = json_req_str(root, "cache_key")?
+    let mod_id = root.str_or("mod_id", "unknown") catch { std.json.Bad { .. } => "unknown" }
+    let native_path = root.str_or("native_path", std.path.join(mod_cache_dir, "libmod_native.so")) catch {
+        std.json.Bad { .. } => std.path.join(mod_cache_dir, "libmod_native.so")
+    }
+    let methods_total = try { root.field("methods_total")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    let methods_aot = try { root.field("methods_aot")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+
+    // 1. Parse host_fields
+    let host_fields: Vec<AotHostField> = []
+    if (root.opt_field("host_fields") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let owner = json_req_str(ec, "owner")?
+            let name = json_req_str(ec, "name")?
+            let desc = json_req_str(ec, "desc")?
+            host_fields.push(AotHostField { owner: move owner, name: move name, desc: move desc })
+        }
+    }
+
+    // 2. Parse host_calls
+    let host_calls: Vec<AotHostCall> = []
+    if (root.opt_field("host_calls") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let op = (try { ec.field("op")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u8()
+            let owner = json_req_str(ec, "owner")?
+            let name = json_req_str(ec, "name")?
+            let desc = json_req_str(ec, "desc")?
+            let key = "$name$desc"
+            let param_descs = parse_method_param_descs(desc)
+            let ret_desc = parse_method_return_desc(desc)
+            host_calls.push(AotHostCall {
+                op,
+                owner: move owner,
+                name: move name,
+                desc: move desc,
+                key: move key,
+                param_descs: move param_descs,
+                ret_desc: move ret_desc,
+            })
+        }
+    }
+
+    // 3. Parse host_consts
+    let host_consts: Vec<AotHostConst> = []
+    if (root.opt_field("host_consts") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let kind = (try { ec.field("kind")?.as_u64()? } catch { std.json.Bad { .. } => 1u64 }).to_u8()
+            let value = try { ec.str_or("value", "")? } catch {
+                std.json.Bad { .. } => fail .Manifest { detail: "bad host_const value" }
+            }
+            host_consts.push(AotHostConst { kind, value: move value, cached_ref: 0u32 })
+        }
+    }
+
+    // 4. Parse host_types
+    let host_types: Vec<str> = []
+    if (root.opt_field("host_types") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let tname = try { ec.as_str()? } catch {
+                std.json.Bad { .. } => fail .Manifest { detail: "bad host_type" }
+            }
+            host_types.push(move tname)
+        }
+    }
+
+    // 5. Parse host_indys
+    let host_indys: Vec<AotHostIndy> = []
+    if (root.opt_field("host_indys") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let owner = json_req_str(ec, "owner")?
+            let bsm_idx = (try { ec.field("bsm_idx")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u16()
+            let name = json_req_str(ec, "name")?
+            let desc = json_req_str(ec, "desc")?
+            let param_descs = parse_method_param_descs(desc)
+            let ret_desc = parse_method_return_desc(desc)
+            host_indys.push(AotHostIndy {
+                owner: move owner,
+                bsm_idx,
+                name: move name,
+                desc: move desc,
+                param_descs: move param_descs,
+                ret_desc: move ret_desc,
+            })
+        }
+    }
+
+    // 6. dlopen `libmod_native.so`
+    let np_bytes = std.bytes.of_str(native_path)
+    let dl_handle = AotBridgeC.dlopen(np_bytes.view_of())
+    if dl_handle == 0u64 {
+        fail .DlopenFailed { path: move native_path }
+    }
+
+    let mod_idx = rt.modules.len().to_u32()
+    let loaded_count: u64 = 0u64
+
+    // 7. Parse `methods` array and `dlsym` every AOT_LOWERED entry
+    if (root.opt_field("methods") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let status = ec.str_or("status", "") catch { std.json.Bad { .. } => continue }
+            if status != "AOT_LOWERED" { continue }
+            let c_sym = ec.str_or("c_sym", "") catch { std.json.Bad { .. } => continue }
+            if c_sym.is_empty() { continue }
+            let cls = ec.str_or("class", "") catch { std.json.Bad { .. } => continue }
+            let mth = ec.str_or("method", "") catch { std.json.Bad { .. } => continue }
+            let dsc = ec.str_or("desc", "") catch { std.json.Bad { .. } => continue }
+            let abi = ec.str_or("abi", "reg6") catch { std.json.Bad { .. } => "reg6" }
+            let ret_s = ec.str_or("ret", "v") catch { std.json.Bad { .. } => "v" }
+            let uses_host_ctx = try { ec.field("uses_host_ctx")?.as_bool()? } catch { std.json.Bad { .. } => false }
+            let is_static = try { ec.field("is_static")?.as_bool()? } catch { std.json.Bad { .. } => true }
+            let argc = (try { ec.field("argc")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+
+            let sym_bytes = std.bytes.of_str(c_sym)
+            let fn_ptr = AotBridgeC.dlsym(dl_handle, sym_bytes.view_of())
+            if fn_ptr == 0u64 { continue }
+
+            let ret_tag: u8 = if ret_s.is_empty() { 118u8 } else { ret_s.byte(0u64) }
+            let full_key = "$cls.$mth$dsc"
+            rt.method_index.insert(move full_key, AotMethodEntry {
+                module_idx: mod_idx,
+                fn_ptr,
+                uses_host_ctx,
+                is_static,
+                is_slice: abi == "slice",
+                argc,
+                ret_tag,
+            })
+            loaded_count += 1u64
+        }
+    }
+
+    rt.modules.push(AotModule {
+        dl_handle,
+        cache_key: move cache_key,
+        mod_id: move mod_id,
+        native_path: move native_path,
+        methods_total,
+        methods_aot,
+        methods_loaded: loaded_count,
+        host_fields: move host_fields,
+        host_calls: move host_calls,
+        host_consts: move host_consts,
+        host_types: move host_types,
+        host_indys: move host_indys,
+    })
+    loaded_count
+}
+
+/// Resolve `blood-mod-aot` binary path from `$BLOOD_MOD_AOT_BIN` or default `"blood-mod-aot"`.
+pub fn find_aot_compiler_bin() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_MOD_AOT_BIN") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    "blood-mod-aot"
+}
+
+/// Hash `jar_path` -> look up `<cache_root>/<mod-hash>/libmod_native.so` (warm hit < 2 ms)
+/// or invoke `blood-mod-aot compile <jar> --emit cdylib --cache <cache_root>` on cache miss,
+/// then `dlopen` and register all native symbols into `rt`!
+pub fn AotRuntime.load_or_compile_jar(
+    mut rt: AotRuntime,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    let raw_jar = try { std.sys.Fs.read(jar_path)? } catch {
+        err => fail .Io { err }
+    }
+    let key = compute_jar_cdylib_cache_key(raw_jar.view_of())
+    let mod_dir = std.path.join(cache_root, key)
+    let manifest_path = std.path.join(mod_dir, "manifest.json")
+    let so_path = std.path.join(mod_dir, "libmod_native.so")
+
+    let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+    let has_so = std.sys.Fs.exists(so_path) catch { std.sys.IoError { .. } => false }
+    let cache_hit = has_manifest && has_so
+
+    if !cache_hit {
+        let cmd = std.sys.command(aot_bin)
+        std.sys.arg(mut cmd, "compile")
+        std.sys.arg(mut cmd, jar_path)
+        std.sys.arg(mut cmd, "--emit")
+        std.sys.arg(mut cmd, "cdylib")
+        std.sys.arg(mut cmd, "--cache")
+        std.sys.arg(mut cmd, cache_root)
+        let _out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => fail .CompileFailed { detail: "${output.stderr}${output.stdout}" }
+            err => fail .Io { err }
+        }
+    }
+
+    let count = rt.load_from_cache_dir(mod_dir)?
+    (cache_hit, count)
+}

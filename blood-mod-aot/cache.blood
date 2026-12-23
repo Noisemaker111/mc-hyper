@@ -5,7 +5,7 @@
 /// ZIP decompression, zero classfile parsing, zero bytecode lowering, and zero recompilation.
 namespace mod_aot
 
-pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v1.0"
+pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v2.0"
 
 pub enum CacheError {
     Io { err: std.sys.IoError }
@@ -26,9 +26,12 @@ pub struct ModCacheManifest {
     pub classes_total: u64
     pub methods_total: u64
     pub methods_aot: u64
+    pub methods_pure_aot: u64
+    pub methods_host_aot: u64
     pub methods_fallback: u64
     pub structured_methods: u64
     pub state_machine_methods: u64
+    pub shard_count: u64
     pub source_path: str
     pub native_path: str
     pub cache_dir: str
@@ -118,7 +121,17 @@ priv fn serialize_manifest_json(
     m: ModCacheManifest,
     module: LoweredModule,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(16_384u64)
+    let has_array_statics = for sf in module.static_fields.view_of() {
+        if val_type_is_array(sf.val_type) { break true }
+    } else { false }
+    let lm_by_key: Map<str, u64> = Map.new()
+    for i in 0u64..module.methods.len() {
+        if module.methods[i].active {
+            lm_by_key.insert(module.methods[i].key.clone(), i)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32_768u64)
     out.push_str("{\n")
     out.push_str("  \"cache_key\": ")
     push_json_str(mut out, m.cache_key)
@@ -138,9 +151,12 @@ priv fn serialize_manifest_json(
     out.push_str("  \"classes_total\": ${m.classes_total},\n")
     out.push_str("  \"methods_total\": ${m.methods_total},\n")
     out.push_str("  \"methods_aot\": ${m.methods_aot},\n")
+    out.push_str("  \"methods_pure_aot\": ${m.methods_pure_aot},\n")
+    out.push_str("  \"methods_host_aot\": ${m.methods_host_aot},\n")
     out.push_str("  \"methods_fallback\": ${m.methods_fallback},\n")
     out.push_str("  \"structured_methods\": ${m.structured_methods},\n")
     out.push_str("  \"state_machine_methods\": ${m.state_machine_methods},\n")
+    out.push_str("  \"shard_count\": ${m.shard_count},\n")
     out.push_str("  \"source_path\": ")
     push_json_str(mut out, m.source_path)
     out.push_str(",\n  \"native_path\": ")
@@ -152,7 +168,58 @@ priv fn serialize_manifest_json(
         let comma = if ridx + 1u64 < 11u64 { "," } else { "" }
         out.push_str("    \"$rname\": $cnt$comma\n")
     }
-    out.push_str("  },\n  \"methods\": [\n")
+    out.push_str("  },\n  \"host_fields\": [\n")
+    for i in 0u64..module.host_fields.len() {
+        let hf = module.host_fields[i]
+        out.push_str("    {\"owner\": ")
+        push_json_str(mut out, hf.owner)
+        out.push_str(", \"name\": ")
+        push_json_str(mut out, hf.name)
+        out.push_str(", \"desc\": ")
+        push_json_str(mut out, hf.descriptor)
+        let comma = if i + 1u64 < module.host_fields.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ],\n  \"host_calls\": [\n")
+    for i in 0u64..module.host_calls.len() {
+        let hc = module.host_calls[i]
+        out.push_str("    {\"op\": ${hc.op}, \"owner\": ")
+        push_json_str(mut out, hc.owner)
+        out.push_str(", \"name\": ")
+        push_json_str(mut out, hc.name)
+        out.push_str(", \"desc\": ")
+        push_json_str(mut out, hc.descriptor)
+        let comma = if i + 1u64 < module.host_calls.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ],\n  \"host_consts\": [\n")
+    for i in 0u64..module.host_consts.len() {
+        let hc = module.host_consts[i]
+        out.push_str("    {\"kind\": ${hc.kind}, \"value\": ")
+        push_json_str(mut out, hc.value)
+        let comma = if i + 1u64 < module.host_consts.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ],\n  \"host_types\": [\n")
+    for i in 0u64..module.host_types.len() {
+        out.push_str("    ")
+        push_json_str(mut out, module.host_types[i])
+        let comma = if i + 1u64 < module.host_types.len() { "," } else { "" }
+        out.push_str("$comma\n")
+    }
+    out.push_str("  ],\n  \"host_indys\": [\n")
+    for i in 0u64..module.host_indys.len() {
+        let hi = module.host_indys[i]
+        out.push_str("    {\"owner\": ")
+        push_json_str(mut out, hi.owner)
+        out.push_str(", \"bsm_idx\": ${hi.bsm_idx}, \"name\": ")
+        push_json_str(mut out, hi.name)
+        out.push_str(", \"desc\": ")
+        push_json_str(mut out, hi.descriptor)
+        let comma = if i + 1u64 < module.host_indys.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ],\n  \"methods\": [\n")
     let reps = module.reports.view_of()
     for i in 0u64..reps.len() {
         let r = reps[i]
@@ -161,15 +228,35 @@ priv fn serialize_manifest_json(
             .Some(fr) => fallback_reason_name(fr)
             .None => ""
         }
+        let c_sym: str = ""
+        let abi: str = ""
+        let argc: u64 = 0u64
+        let ret_tag: str = "v"
+        let rkey = method_key(r.class_name, r.method_name, r.descriptor)
+        if r.is_aot {
+            if lm_by_key.lookup(rkey) is .Some(lidx) {
+                let lm = module.methods[lidx]
+                if is_cdylib_exportable(lm, has_array_statics) {
+                    c_sym = method_c_symbol(lm)
+                    abi = method_abi_kind(lm)
+                    argc = method_total_abi_args(lm)
+                    ret_tag = val_type_tag(lm.ret)
+                }
+            }
+        }
         out.push_str("    {\"class\": ")
         push_json_str(mut out, r.class_name)
         out.push_str(", \"method\": ")
         push_json_str(mut out, r.method_name)
         out.push_str(", \"desc\": ")
         push_json_str(mut out, r.descriptor)
-        out.push_str(", \"status\": \"$status\", \"blood_fn\": ")
+        out.push_str(", \"status\": \"$status\", \"is_static\": ${r.is_static}, \"uses_host_ctx\": ${r.uses_host_ctx}, \"uses_statics\": ${r.uses_statics}, \"blood_fn\": ")
         push_json_str(mut out, r.blood_fn)
-        out.push_str(", \"reason\": ")
+        out.push_str(", \"c_sym\": ")
+        push_json_str(mut out, c_sym)
+        out.push_str(", \"abi\": ")
+        push_json_str(mut out, abi)
+        out.push_str(", \"argc\": $argc, \"ret\": \"$ret_tag\", \"reason\": ")
         push_json_str(mut out, reason_str)
         out.push_str(", \"detail\": ")
         push_json_str(mut out, r.detail)
@@ -215,6 +302,12 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
     let methods_aot = try { root.field("methods_aot")?.as_u64()? } catch {
         std.json.Bad { .. } => 0u64
     }
+    let methods_pure_aot = try { root.field("methods_pure_aot")?.as_u64()? } catch {
+        std.json.Bad { .. } => methods_aot
+    }
+    let methods_host_aot = try { root.field("methods_host_aot")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
     let methods_fallback = try { root.field("methods_fallback")?.as_u64()? } catch {
         std.json.Bad { .. } => 0u64
     }
@@ -224,7 +317,10 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
     let state_machine_methods = try { root.field("state_machine_methods")?.as_u64()? } catch {
         std.json.Bad { .. } => 0u64
     }
-    let source_path = try { root.str_or("source_path", "mod_aot_gen.blood")? } catch {
+    let shard_count = try { root.field("shard_count")?.as_u64()? } catch {
+        std.json.Bad { .. } => 1u64
+    }
+    let source_path = try { root.str_or("source_path", "mod_aot_common.blood")? } catch {
         std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad source_path" }
     }
     let native_path = try { root.str_or("native_path", "mod_native")? } catch {
@@ -252,9 +348,12 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
         classes_total,
         methods_total,
         methods_aot,
+        methods_pure_aot,
+        methods_host_aot,
         methods_fallback,
         structured_methods,
         state_machine_methods,
+        shard_count,
         source_path: move source_path,
         native_path: move native_path,
         cache_dir: cache_dir.clone(),
@@ -401,7 +500,7 @@ pub fn compile_jar_cached(
 
     let mod_dir = std.path.join(cache_root, cache_key)
     let manifest_path = std.path.join(mod_dir, "manifest.json")
-    let source_path = std.path.join(mod_dir, "mod_aot_gen.blood")
+    let source_path = std.path.join(mod_dir, "mod_aot_common.blood")
     let native_name: str = match kind {
         .Exe => "mod_native"
         .Cdylib => "libmod_native.so"
@@ -455,30 +554,29 @@ pub fn compile_jar_cached(
     let emitted = emit_blood_module(module, kind)
     let emit_ns = std.perf.now_ns() - t_emit0
 
-    // 6. Write package.blood + mod_aot_gen.blood into `<cache-root>/<mod-hash>/`
+    // 6. Write package.blood + sharded `.blood` files (+ `aot_host_bridge.c` for Cdylib)
     try { std.sys.Fs.make_dir_all(mod_dir)? } catch {
         err => fail .Io { err }
     }
     let pkg_blood: str = match kind {
         .Exe => "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.main\"\n}\n"
-        .Cdylib => {
-            let sym_parts: Vec<str> = Vec.with_capacity(emitted.exported_symbols.len())
-            for sym in emitted.exported_symbols.view_of() {
-                sym_parts.push("\"$sym\"")
-            }
-            if sym_parts.is_empty() {
-                "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.init_statics\"\n}\n"
-            } else {
-                "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.init_statics\"\n    ffi: Ffi { symbols: [${std.text.join(sym_parts, ", ")}] }\n}\n"
-            }
-        }
+        .Cdylib => "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.init_statics\"\n    ffi: Ffi {\n        symbols: [\"aot_*\"]\n        common: Link {\n            c_sources: [\"aot_host_bridge.c\"]\n        }\n    }\n}\n"
     }
     let pkg_path = std.path.join(mod_dir, "package.blood")
     try { std.sys.write_text(pkg_path, pkg_blood)? } catch {
         err => fail .Io { err }
     }
-    try { std.sys.write_text(source_path, emitted.source)? } catch {
-        err => fail .Io { err }
+    for ef in emitted.files.view_of() {
+        let fpath = std.path.join(mod_dir, ef.filename)
+        try { std.sys.write_text(fpath, ef.content)? } catch {
+            err => fail .Io { err }
+        }
+    }
+    if emitted.c_bridge is .Some(cf) {
+        let cpath = std.path.join(mod_dir, cf.filename)
+        try { std.sys.write_text(cpath, cf.content)? } catch {
+            err => fail .Io { err }
+        }
     }
 
     // 7. Invoke `blood build` to compile generated Blood -> native binary / cdylib
@@ -526,9 +624,12 @@ pub fn compile_jar_cached(
         classes_total: module.classes_total,
         methods_total: module.methods_total,
         methods_aot: module.methods_aot,
+        methods_pure_aot: module.methods_pure_aot,
+        methods_host_aot: module.methods_host_aot,
         methods_fallback: module.methods_fallback,
         structured_methods: emitted.structured_methods,
         state_machine_methods: emitted.state_machine_methods,
+        shard_count: emitted.files.len(),
         source_path: move source_path,
         native_path: move native_path,
         cache_dir: move mod_dir,

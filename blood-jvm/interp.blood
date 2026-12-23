@@ -461,6 +461,7 @@ pub struct OwnFieldSpec {
 pub struct LoadedMethod {
     pub name: str
     pub descriptor: str
+    pub full_key: str
     pub access_flags: u16
     pub has_code: bool
     pub max_stack: u16
@@ -505,6 +506,7 @@ pub struct VmState {
     pub native_calls: u64
     pub call_depth: u32
     pub max_steps: u64
+    pub aot: AotRuntime
 }
 
 pub struct Vm {
@@ -542,8 +544,26 @@ pub fn Vm.new() -> Vm {
             native_calls: 0u64,
             call_depth: 0u32,
             max_steps: 500_000_000u64,
+            aot: AotRuntime.new(),
         },
     }
+}
+
+pub fn Vm.load_aot_cache_dir(mut vm: Vm, mod_cache_dir: str) -> u64 needs { std.sys.Fs, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_from_cache_dir(mod_cache_dir)?
+}
+
+pub fn Vm.load_or_compile_jar_aot(
+    mut vm: Vm,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_or_compile_jar(jar_path, cache_root, aot_bin)?
+}
+
+pub fn Vm.close_aot(mut vm: Vm) needs { AotBridgeC } {
+    vm.state.aot.close_all()
 }
 
 priv fn resolve_bsm_arg(cp_view: [CpEntry], idx: u16) -> BsmArg fails { ClassError } {
@@ -683,6 +703,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
     for m in cf.methods.view_of() {
         let midx = methods.len()
         let key = "${m.name}${m.descriptor}"
+        let full_key = "$name.${m.name}${m.descriptor}"
         method_map.insert(move key, midx)
         let lm = match m.code {
             .Some(ca) => {
@@ -693,6 +714,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
                 LoadedMethod {
                     name: m.name.clone(),
                     descriptor: m.descriptor.clone(),
+                    full_key: move full_key,
                     access_flags: m.access_flags,
                     has_code: true,
                     max_stack: ca.max_stack,
@@ -704,6 +726,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
             .None => LoadedMethod {
                 name: m.name.clone(),
                 descriptor: m.descriptor.clone(),
+                full_key: move full_key,
                 access_flags: m.access_flags,
                 has_code: false,
                 max_stack: 0u16,
@@ -799,7 +822,7 @@ pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
 
 /// Invoke a static method on a loaded class by name & JVM descriptor,
 /// automatically triggering the JVMS §5.5 `<clinit>` chain first.
-pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> fails { JvmError } {
+pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     let .Some(cid) = vm.class_map.lookup(class_name) else {
         fail .ClassNotFound { name: class_name.clone() }
@@ -818,7 +841,7 @@ pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descripto
 }
 
 /// Allocate and construct an instance of a loaded class, triggering `<clinit>` first.
-pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 fails { JvmError } {
+pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     let .Some(cid) = vm.class_map.lookup(class_name) else {
         fail .ClassNotFound { name: class_name.clone() }
@@ -843,7 +866,7 @@ pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVa
 }
 
 /// Invoke a virtual/interface method on a live heap object reference (instance or lambda).
-pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> fails { JvmError } {
+pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     if obj_ref == 0u32 {
         fail .NullPointer { pc: 0u64 }
@@ -855,7 +878,7 @@ pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor
 }
 
 /// Fire all Java lambda hooks registered via `mc/World.registerHook(eventName, consumer)` with `payload`.
-pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 fails { JvmError } {
+pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     let targets: Vec<u32> = []
     for h in vm.state.world.hooks.view_of() {
@@ -873,7 +896,7 @@ pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 fails 
 }
 
 /// Pipe an integer through all `IntUnaryOperator` lambda hooks registered for `event_name`.
-pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 fails { JvmError } {
+pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     let targets: Vec<u32> = []
     for h in vm.state.world.hooks.view_of() {
@@ -893,7 +916,7 @@ pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 fails { 
 }
 
 /// Explicitly trigger JVMS §5.5 class initialization (`<clinit>` chain) for `class_name`.
-pub fn Vm.init_class(mut vm: Vm, class_name: str) fails { JvmError } {
+pub fn Vm.init_class(mut vm: Vm, class_name: str) needs { AotBridgeC } fails { JvmError } {
     vm.link_classes()
     let .Some(cid) = vm.class_map.lookup(class_name) else {
         fail .ClassNotFound { name: class_name.clone() }
@@ -1382,7 +1405,7 @@ priv fn ensure_class_init(
     cid: u32,
     sp: u64,
     next_local_base: u64,
-) fails { JvmError } {
+) needs { AotBridgeC } fails { JvmError } {
     let cidx = cid.to_u64()
     if cidx >= state.class_init_state.len() {
         return
@@ -1414,7 +1437,7 @@ priv fn alloc_object_by_name(
     cname: str,
     sp: u64,
     next_local_base: u64,
-) -> u32 fails { JvmError } {
+) -> u32 needs { AotBridgeC } fails { JvmError } {
     if class_map.lookup(cname) is .Some(cid) {
         ensure_class_init(classes, class_map, mut state, cid, sp, next_local_base)?
         let defs = classes[cid.to_u64()].instance_field_defaults.view_of()
@@ -1517,7 +1540,7 @@ priv fn invoke_lambda_closure(
     invoke_args: [JvmVal],
     sp: u64,
     next_local_base: u64,
-) -> Option<JvmVal> fails { JvmError } {
+) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
     state.lambda_calls += 1u64
     let lc_view = state.heap.lambdas.view_of()[lambda_idx.to_u64()]
     let impl_ref_kind = lc_view.impl_ref_kind
@@ -1639,7 +1662,7 @@ priv fn invoke_receiver_dispatch(
     call_args: [JvmVal],
     sp: u64,
     next_local_base: u64,
-) -> Option<JvmVal> fails { JvmError } {
+) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
     let recv_ref = jval_as_ref(call_args[0u64])?
     if recv_ref == 0u32 {
         fail .NullPointer { pc: 0u64 }
@@ -1700,6 +1723,704 @@ priv fn find_exception_handler(
     .None
 }
 
+// ── Live Hybrid AOT + VmHostCtx Execution Engine ────────────────────────────
+
+priv fn handle_aot_host_req(
+    classes: [LoadedClass],
+    class_map: Map<str, u32>,
+    mut state: VmState,
+    mod_idx: u32,
+    fid: i32,
+    sp: u64,
+    next_local_base: u64,
+) -> u64 needs { AotBridgeC } fails { JvmError } {
+    state.aot.host_callbacks += 1u64
+    let op = AotBridgeC.req_op(fid)
+    let a0 = AotBridgeC.req_a0(fid)
+    let a1 = AotBridgeC.req_a1(fid)
+    let v0 = AotBridgeC.req_v0(fid)
+    let mi = mod_idx.to_u64()
+
+    // 1 = GET_FIELD (a0=obj_ref, a1=field_id)
+    if op == 1u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let owner = state.aot.modules[mi].host_fields[a1.to_u64()].owner.clone()
+        let fname = state.aot.modules[mi].host_fields[a1.to_u64()].name.clone()
+        let .Instance { idx: iidx } = state.heap.kinds.view_of()[a0.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "aot getfield on non-instance" }
+        }
+        let inst = state.heap.instances.view_of()[iidx.to_u64()]
+        let .Some(slot) = classes[inst.class_id.to_u64()].instance_field_slots.lookup(fname) else {
+            fail .FieldNotFound { class_name: move owner, name: move fname }
+        }
+        return pack_jval_u64(inst.fields.view_of()[slot])
+    }
+    // 2 = PUT_FIELD (a0=obj_ref, a1=field_id, v0=val_bits)
+    if op == 2u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let owner = state.aot.modules[mi].host_fields[a1.to_u64()].owner.clone()
+        let fname = state.aot.modules[mi].host_fields[a1.to_u64()].name.clone()
+        let fdesc = state.aot.modules[mi].host_fields[a1.to_u64()].desc.clone()
+        let .Instance { idx: iidx } = state.heap.kinds.view_of()[a0.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "aot putfield on non-instance" }
+        }
+        let ocid = state.heap.instances[iidx.to_u64()].class_id
+        let .Some(slot) = classes[ocid.to_u64()].instance_field_slots.lookup(fname) else {
+            fail .FieldNotFound { class_name: move owner, name: move fname }
+        }
+        let jv = unpack_u64_by_desc(v0, fdesc) ?? jval_int(0i32)
+        state.heap.instances[iidx.to_u64()].fields[slot] = jv
+        return 0u64
+    }
+    // 3 = GET_STATIC (a0=field_id)
+    if op == 3u32 {
+        let owner = state.aot.modules[mi].host_fields[a0.to_u64()].owner.clone()
+        let fname = state.aot.modules[mi].host_fields[a0.to_u64()].name.clone()
+        if class_map.lookup(owner) is .Some(target_cid) {
+            let .Some(found) = resolve_static_field_walk(classes, target_cid, fname) else {
+                fail .FieldNotFound { class_name: move owner, name: move fname }
+            }
+            ensure_class_init(classes, class_map, mut state, found.0, sp, next_local_base)?
+            let v = state.statics.view_of()[found.0.to_u64()].view_of()[found.1]
+            return pack_jval_u64(v)
+        }
+        if try_host_static_field(owner, fname, mut state) is .Some(hv) {
+            return pack_jval_u64(hv)
+        }
+        fail .ClassNotFound { name: move owner }
+    }
+    // 4 = PUT_STATIC (a0=field_id, v0=val_bits)
+    if op == 4u32 {
+        let owner = state.aot.modules[mi].host_fields[a0.to_u64()].owner.clone()
+        let fname = state.aot.modules[mi].host_fields[a0.to_u64()].name.clone()
+        let fdesc = state.aot.modules[mi].host_fields[a0.to_u64()].desc.clone()
+        let .Some(target_cid) = class_map.lookup(owner) else {
+            fail .ClassNotFound { name: move owner }
+        }
+        let .Some(found) = resolve_static_field_walk(classes, target_cid, fname) else {
+            fail .FieldNotFound { class_name: move owner, name: move fname }
+        }
+        ensure_class_init(classes, class_map, mut state, found.0, sp, next_local_base)?
+        let jv = unpack_u64_by_desc(v0, fdesc) ?? jval_int(0i32)
+        state.statics[found.0.to_u64()][found.1] = jv
+        return 0u64
+    }
+    // 5 = NEW_OBJ (a0=type_id)
+    if op == 5u32 {
+        let cname = state.aot.modules[mi].host_types[a0.to_u64()].clone()
+        let id = alloc_object_by_name(classes, class_map, mut state, cname, sp, next_local_base)?
+        return id.to_u64()
+    }
+    // 6 = NEW_REF_ARR (a0=type_id, a1=len)
+    if op == 6u32 {
+        let count = a1.to_i32()
+        if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+        let n = count.to_u64()
+        let data: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0u64..n { data.push(0u32) }
+        return state.heap.alloc_ref_array(move data).to_u64()
+    }
+    // 7 = ARR_LEN (a0=arr_ref)
+    if op == 7u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let alen: u64 = match state.heap.kinds.view_of()[a0.to_u64() - 1u64] {
+            .IntArray { idx: aidx } => state.heap.int_arrays.view_of()[aidx.to_u64()].len()
+            .LongArray { idx: aidx } => state.heap.long_arrays.view_of()[aidx.to_u64()].len()
+            .FloatArray { idx: aidx } => state.heap.float_arrays.view_of()[aidx.to_u64()].len()
+            .DoubleArray { idx: aidx } => state.heap.double_arrays.view_of()[aidx.to_u64()].len()
+            .ByteArray { idx: aidx } => state.heap.byte_arrays.view_of()[aidx.to_u64()].len()
+            .CharArray { idx: aidx } => state.heap.char_arrays.view_of()[aidx.to_u64()].len()
+            .ShortArray { idx: aidx } => state.heap.short_arrays.view_of()[aidx.to_u64()].len()
+            .RefArray { idx: aidx } => state.heap.ref_arrays.view_of()[aidx.to_u64()].len()
+            _ => fail .TypeMismatch { detail: "aot arraylength on non-array" }
+        }
+        return alen.to_u32().to_u64()
+    }
+    // 8 = ARR_GET (a0=arr_ref, a1=index, v0=elem_kind)
+    if op == 8u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let idx = a1.to_i32()
+        let kind = state.heap.kinds.view_of()[a0.to_u64() - 1u64]
+        if v0 == 0u64 {
+            let .IntArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot iaload" } }
+            let arr = state.heap.int_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return arr[idx.to_u64()].to_u32().to_u64()
+        }
+        if v0 == 1u64 {
+            let .LongArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot laload" } }
+            let arr = state.heap.long_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return arr[idx.to_u64()].to_u64()
+        }
+        if v0 == 2u64 {
+            let .FloatArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot faload" } }
+            let arr = state.heap.float_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return std.f32.to_bits(arr[idx.to_u64()]).to_u64()
+        }
+        if v0 == 3u64 {
+            let .DoubleArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot daload" } }
+            let arr = state.heap.double_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return std.f64.to_bits(arr[idx.to_u64()])
+        }
+        if v0 == 4u64 {
+            let .ByteArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot baload" } }
+            let arr = state.heap.byte_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return arr[idx.to_u64()].to_i32().to_u32().to_u64()
+        }
+        if v0 == 5u64 {
+            let .CharArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot caload" } }
+            let arr = state.heap.char_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return arr[idx.to_u64()].to_i32().to_u32().to_u64()
+        }
+        if v0 == 6u64 {
+            let .ShortArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot saload" } }
+            let arr = state.heap.short_arrays.view_of()[aidx.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+            return arr[idx.to_u64()].to_i32().to_u32().to_u64()
+        }
+        let .RefArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot aaload" } }
+        let arr = state.heap.ref_arrays.view_of()[aidx.to_u64()].view_of()
+        if idx < 0i32 || idx.to_u64() >= arr.len() { fail .ArrayIndexOutOfBounds { index: idx, len: arr.len() } }
+        return arr[idx.to_u64()].to_u64()
+    }
+    // 9 = ARR_SET (a0=arr_ref, a1=index, v0=val_bits, extra[0]=elem_kind)
+    if op == 9u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let idx = a1.to_i32()
+        let ek = AotBridgeC.req_extra_at(fid, 0u32)
+        let kind = state.heap.kinds.view_of()[a0.to_u64() - 1u64]
+        if ek == 0u64 {
+            let .IntArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot iastore" } }
+            let alen = state.heap.int_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.int_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_u32().to_i32()
+            return 0u64
+        }
+        if ek == 1u64 {
+            let .LongArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot lastore" } }
+            let alen = state.heap.long_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.long_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_i64()
+            return 0u64
+        }
+        if ek == 2u64 {
+            let .FloatArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot fastore" } }
+            let alen = state.heap.float_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.float_arrays[aidx.to_u64()][idx.to_u64()] = std.f32.from_bits(v0.to_u32())
+            return 0u64
+        }
+        if ek == 3u64 {
+            let .DoubleArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot dastore" } }
+            let alen = state.heap.double_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.double_arrays[aidx.to_u64()][idx.to_u64()] = std.f64.from_bits(v0)
+            return 0u64
+        }
+        if ek == 4u64 {
+            let .ByteArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot bastore" } }
+            let alen = state.heap.byte_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.byte_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_u32().to_i32().to_i8()
+            return 0u64
+        }
+        if ek == 5u64 {
+            let .CharArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot castore" } }
+            let alen = state.heap.char_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.char_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_u32().to_i32().to_u16()
+            return 0u64
+        }
+        if ek == 6u64 {
+            let .ShortArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot sastore" } }
+            let alen = state.heap.short_arrays[aidx.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+            state.heap.short_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_u32().to_i32().to_i16()
+            return 0u64
+        }
+        let .RefArray { idx: aidx } = kind else { fail .TypeMismatch { detail: "aot aastore" } }
+        let alen = state.heap.ref_arrays[aidx.to_u64()].len()
+        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+        state.heap.ref_arrays[aidx.to_u64()][idx.to_u64()] = v0.to_u32()
+        return 0u64
+    }
+    // 10 = LDC_CONST (a0=const_id)
+    if op == 10u32 {
+        let cached = state.aot.modules[mi].host_consts[a0.to_u64()].cached_ref
+        if cached != 0u32 {
+            return cached.to_u64()
+        }
+        let val = state.aot.modules[mi].host_consts[a0.to_u64()].value.clone()
+        let sid = state.heap.alloc_string(move val)
+        state.aot.modules[mi].host_consts[a0.to_u64()].cached_ref = sid
+        return sid.to_u64()
+    }
+    // 11 = INSTANCEOF (a0=obj_ref, a1=type_id)
+    if op == 11u32 {
+        if a0 == 0u32 { return 0u64 }
+        let target = state.aot.modules[mi].host_types[a1.to_u64()].clone()
+        if state.heap.kinds.view_of()[a0.to_u64() - 1u64] is .Instance { idx: iidx } {
+            let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+            return if is_subclass_of(classes, ocid, target) { 1u64 } else { 0u64 }
+        }
+        return if target == "java/lang/Object" { 1u64 } else { 0u64 }
+    }
+    // 12 = CHECKCAST (a0=obj_ref, a1=type_id)
+    if op == 12u32 {
+        if a0 != 0u32 {
+            let target = state.aot.modules[mi].host_types[a1.to_u64()].clone()
+            if state.heap.kinds.view_of()[a0.to_u64() - 1u64] is .Instance { idx: iidx } {
+                let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                if !is_subclass_of(classes, ocid, target) {
+                    fail .TypeMismatch { detail: "ClassCastException" }
+                }
+            }
+        }
+        return a0.to_u64()
+    }
+    // 13 = INVOKE (a0=call_site_id, a1=argc, extra[0..argc]=packed_args)
+    if op == 13u32 {
+        let hc_op = state.aot.modules[mi].host_calls[a0.to_u64()].op
+        let owner = state.aot.modules[mi].host_calls[a0.to_u64()].owner.clone()
+        let mname = state.aot.modules[mi].host_calls[a0.to_u64()].name.clone()
+        let mdesc = state.aot.modules[mi].host_calls[a0.to_u64()].desc.clone()
+        let mkey = state.aot.modules[mi].host_calls[a0.to_u64()].key.clone()
+        let has_recv = hc_op != 0xb8u8
+        let argc = a1.to_u64()
+        let call_args: Vec<JvmVal> = Vec.with_capacity(argc)
+        for i in 0u64..argc {
+            let raw = AotBridgeC.req_extra_at(fid, i.to_u32())
+            if has_recv && i == 0u64 {
+                call_args.push(.Ref { id: raw.to_u32() })
+            } else {
+                let pidx = if has_recv { i - 1u64 } else { i }
+                let pdesc = state.aot.modules[mi].host_calls[a0.to_u64()].param_descs[pidx]
+                call_args.push(unpack_u64_by_desc(raw, pdesc) ?? jval_int(0i32))
+            }
+        }
+
+        // Higher-order callback shims
+        if hc_op == 0xb8u8 && owner == "java/lang/String" && mname == "valueOf" && mdesc == "(Ljava/lang/Object;)Ljava/lang/String;" {
+            let av = call_args[0u64]
+            if av is .Ref { id } && id != 0u32 {
+                if state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx: iidx } {
+                    let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                    if resolve_method_walk(classes, ocid, "toString()Ljava/lang/String;") is .Some(rm) {
+                        state.native_calls += 1u64
+                        state.locals_buf[next_local_base] = av
+                        let ts = exec_frame(classes, class_map, mut state, rm.0, rm.1, sp, next_local_base)?
+                        let rv = ts ?? .Ref { id: state.heap.alloc_string("null") }
+                        return pack_jval_u64(rv)
+                    }
+                }
+            }
+        }
+        if hc_op == 0xb8u8 && owner == "net/minecraft/util/Util" && mname == "make" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;" {
+            state.native_calls += 1u64
+            let target_obj = call_args[0u64]
+            let consumer_val = call_args[1u64]
+            let cb_args: Vec<JvmVal> = [consumer_val, target_obj]
+            let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+            return pack_jval_u64(target_obj)
+        }
+        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
+            let lr = jval_as_ref(call_args[0u64])?
+            if lr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
+                state.native_calls += 1u64
+                let consumer_val = call_args[1u64]
+                let snap_src = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                let snap: Vec<JvmVal> = Vec.with_capacity(snap_src.len())
+                for it in snap_src { snap.push(it) }
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [consumer_val, it]
+                    let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return 0u64
+            }
+        }
+        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+            let mr = jval_as_ref(call_args[0u64])?
+            if mr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+                state.native_calls += 1u64
+                let bic_val = call_args[1u64]
+                let ks_src = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                let vs_src = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()
+                let ks: Vec<JvmVal> = Vec.with_capacity(ks_src.len())
+                let vs: Vec<JvmVal> = Vec.with_capacity(vs_src.len())
+                for k in ks_src { ks.push(k) }
+                for v in vs_src { vs.push(v) }
+                for i in 0u64..ks.len() {
+                    let cb_args: Vec<JvmVal> = [bic_val, ks[i], vs[i]]
+                    let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return 0u64
+            }
+        }
+        if has_recv && mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+            let mr = jval_as_ref(call_args[0u64])?
+            if mr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+                state.native_calls += 1u64
+                let key_val = call_args[1u64]
+                let fn_val = call_args[2u64]
+                let existing: Option<JvmVal> = for i in 0u64..state.heap.hash_maps.view_of()[midx.to_u64()].keys.len() {
+                    if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i], key_val, state.heap) {
+                        break .Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i])
+                    }
+                } else { .None }
+                let out_val = match existing {
+                    .Some(ev) => ev
+                    .None => {
+                        let cb_args: Vec<JvmVal> = [fn_val, key_val]
+                        let computed = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                        state.heap.hash_maps[midx.to_u64()].keys.push(key_val)
+                        state.heap.hash_maps[midx.to_u64()].vals.push(computed)
+                        computed
+                    }
+                }
+                return pack_jval_u64(out_val)
+            }
+        }
+
+        // Native Blood host bridge & JDK shims
+        if try_host_native(owner, mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
+            return match ret_opt {
+                .Some(rv) => pack_jval_u64(rv)
+                .None => 0u64
+            }
+        }
+
+        // Lambda / HostStub / String / Boxed receiver dispatch
+        if hc_op == 0xb6u8 || hc_op == 0xb9u8 {
+            let recv_ref = jval_as_ref(call_args[0u64])?
+            if recv_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
+                .LambdaObj { idx: lidx } => {
+                    let sub_args = call_args.view_of()[1u64..argc]
+                    let lres = invoke_lambda_closure(classes, class_map, mut state, lidx, mdesc, sub_args, sp, next_local_base)?
+                    return match lres { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
+                }
+                .HostStub { tag } => {
+                    state.native_calls += 1u64
+                    let ret_desc = parse_method_return_desc(mdesc)
+                    return if ret_desc != "V" { state.heap.alloc_host_stub(tag).to_u64() } else { 0u64 }
+                }
+                .StringObj { .. } => {
+                    if try_host_native("java/lang/String", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
+                        return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
+                    }
+                }
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } => {
+                    if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
+                        return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Loaded class method dispatch (re-enters exec_frame -> hybrid AOT or interpreter!)
+        let target_cid: u32 = if hc_op == 0xb6u8 || hc_op == 0xb9u8 {
+            let recv_ref = jval_as_ref(call_args[0u64])?
+            if recv_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .Instance { idx: iidx } = state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "aot invokevirtual on non-instance" }
+            }
+            state.heap.instances.view_of()[iidx.to_u64()].class_id
+        } else {
+            let .Some(cid) = class_map.lookup(owner) else {
+                fail .ClassNotFound { name: move owner }
+            }
+            if hc_op == 0xb8u8 {
+                ensure_class_init(classes, class_map, mut state, cid, sp, next_local_base)?
+            }
+            cid
+        }
+
+        let .Some(resolved) = resolve_method_walk(classes, target_cid, mkey) else {
+            if hc_op == 0xb6u8 {
+                if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
+                    return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
+                }
+            }
+            fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
+        }
+
+        let lslot: u64 = next_local_base
+        for av in call_args.view_of() {
+            state.locals_buf[lslot] = av
+            lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+        }
+        let res = exec_frame(classes, class_map, mut state, resolved.0, resolved.1, sp, next_local_base)?
+        return match res {
+            .Some(rv) => pack_jval_u64(rv)
+            .None => 0u64
+        }
+    }
+    // 14 = INVOKE_DYNAMIC (a0=indy_site_id, a1=argc, extra[0..argc]=packed_args)
+    if op == 14u32 {
+        let owner = state.aot.modules[mi].host_indys[a0.to_u64()].owner.clone()
+        let bsm_idx = state.aot.modules[mi].host_indys[a0.to_u64()].bsm_idx
+        let indy_name = state.aot.modules[mi].host_indys[a0.to_u64()].name.clone()
+        let indy_desc = state.aot.modules[mi].host_indys[a0.to_u64()].desc.clone()
+        let .Some(ocid) = class_map.lookup(owner) else {
+            fail .ClassNotFound { name: move owner }
+        }
+        let bsm = classes[ocid.to_u64()].bootstrap_methods.view_of()[bsm_idx.to_u64()]
+        let argc = a1.to_u64()
+        let dyn_args: Vec<JvmVal> = Vec.with_capacity(argc)
+        for i in 0u64..argc {
+            let raw = AotBridgeC.req_extra_at(fid, i.to_u32())
+            let pdesc = state.aot.modules[mi].host_indys[a0.to_u64()].param_descs[i]
+            dyn_args.push(unpack_u64_by_desc(raw, pdesc) ?? jval_int(0i32))
+        }
+        state.indy_calls += 1u64
+        if bsm.owner == "java/lang/invoke/LambdaMetafactory" && (bsm.name == "metafactory" || bsm.name == "altMetafactory") {
+            let sam_desc: str = match bsm.args.view_of()[0u64] {
+                .MethodType { desc: d } => d.clone()
+                _ => fail .TypeMismatch { detail: "LambdaMetafactory samMethodType" }
+            }
+            let impl_mh = match bsm.args.view_of()[1u64] {
+                .MethodHandle { ref_kind, owner: io, name: iname, desc: idesc } => (ref_kind, io.clone(), iname.clone(), idesc.clone())
+                _ => fail .TypeMismatch { detail: "LambdaMetafactory implMethod" }
+            }
+            let inst_desc: str = match bsm.args.view_of()[2u64] {
+                .MethodType { desc: d } => d.clone()
+                _ => sam_desc.clone()
+            }
+            let lid = state.heap.alloc_lambda(LambdaClosure {
+                sam_name: move indy_name,
+                sam_desc: move sam_desc,
+                instantiated_desc: move inst_desc,
+                impl_ref_kind: impl_mh.0,
+                impl_owner: move impl_mh.1,
+                impl_name: move impl_mh.2,
+                impl_desc: move impl_mh.3,
+                captures: move dyn_args,
+            })
+            return lid.to_u64()
+        }
+        if bsm.owner == "java/lang/invoke/StringConcatFactory" && (bsm.name == "makeConcatWithConstants" || bsm.name == "makeConcat") {
+            let resolved_vals: Vec<JvmVal> = Vec.with_capacity(argc)
+            for av in dyn_args.view_of() {
+                let rv: JvmVal = match av {
+                    .Ref { id } if id != 0u32 => {
+                        if state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx: iidx } {
+                            let icid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                            if resolve_method_walk(classes, icid, "toString()Ljava/lang/String;") is .Some(rm) {
+                                state.locals_buf[next_local_base] = av
+                                let ts = exec_frame(classes, class_map, mut state, rm.0, rm.1, sp, next_local_base)?
+                                ts ?? av
+                            } else {
+                                av
+                            }
+                        } else {
+                            av
+                        }
+                    }
+                    _ => av
+                }
+                resolved_vals.push(rv)
+            }
+            let text = eval_string_concat(bsm, indy_desc, resolved_vals.view_of(), state.heap, classes)
+            return state.heap.alloc_string(move text).to_u64()
+        }
+        if bsm.owner == "java/lang/runtime/ObjectMethods" && bsm.name == "bootstrap" {
+            if indy_name == "toString" {
+                let s = format_jval_with_desc(dyn_args[0u64], "Ljava/lang/Object;", state.heap, classes)
+                return state.heap.alloc_string(move s).to_u64()
+            }
+            if indy_name == "hashCode" {
+                return jval_hashcode(dyn_args[0u64], state.heap).to_u32().to_u64()
+            }
+            if indy_name == "equals" {
+                return if jval_equals(dyn_args[0u64], dyn_args[1u64], state.heap) { 1u64 } else { 0u64 }
+            }
+        }
+        fail .UnsupportedInvokeDynamic { owner: bsm.owner.clone(), name: move indy_name }
+    }
+    // 15 = ATHROW (a0=exc_obj_ref)
+    if op == 15u32 {
+        if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        fail .UncaughtException { ref_id: a0, pc: 0u64 }
+    }
+    // 16 = NEW_PRIM_ARR (a0=atype, a1=len)
+    if op == 16u32 {
+        let count = a1.to_i32()
+        if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+        let n = count.to_u64()
+        let id: u32 = match a0.to_u8() {
+            4u8 | 8u8 => {
+                let v: Vec<i8> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i8) }
+                state.heap.alloc_byte_array(move v)
+            }
+            5u8 => {
+                let v: Vec<u16> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0u16) }
+                state.heap.alloc_char_array(move v)
+            }
+            6u8 => {
+                let v: Vec<f32> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0.0f32) }
+                state.heap.alloc_float_array(move v)
+            }
+            7u8 => {
+                let v: Vec<f64> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0.0f64) }
+                state.heap.alloc_double_array(move v)
+            }
+            9u8 => {
+                let v: Vec<i16> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i16) }
+                state.heap.alloc_short_array(move v)
+            }
+            10u8 => {
+                let v: Vec<i32> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i32) }
+                state.heap.alloc_int_array(move v)
+            }
+            11u8 => {
+                let v: Vec<i64> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i64) }
+                state.heap.alloc_long_array(move v)
+            }
+            _ => fail .TypeMismatch { detail: "aot unknown newarray atype" }
+        }
+        return id.to_u64()
+    }
+    // 17 = MULTIANEWARRAY (a0=type_id, a1=dims, extra[0..dims]=counts)
+    if op == 17u32 {
+        let adesc = state.aot.modules[mi].host_types[a0.to_u64()].clone()
+        let dims = a1.to_u64()
+        let counts: Vec<i32> = Vec.with_capacity(dims)
+        for di in 0u64..dims {
+            counts.push(AotBridgeC.req_extra_at(fid, di.to_u32()).to_u32().to_i32())
+        }
+        return alloc_multi_array(mut state.heap, adesc, 0u64, counts.view_of())?.to_u64()
+    }
+    fail .TypeMismatch { detail: "unknown AOT host op $op" }
+}
+
+/// Execute a resolved native AOT method from `libmod_native.so`:
+/// - Pure methods (`!uses_host_ctx`): zero-overhead direct native `call` (no fiber switch)
+/// - Object-graph methods (`uses_host_ctx`): reentrant stackful fiber with `VmHostCtx` bridge
+priv fn exec_aot_entry(
+    classes: [LoadedClass],
+    class_map: Map<str, u32>,
+    mut state: VmState,
+    entry: AotMethodEntry,
+    base_sp: u64,
+    base_local: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
+    state.aot.aot_calls += 1u64
+    let argc = entry.argc.to_u64()
+
+    // Extract arguments from `state.locals_buf[base_local..]` respecting cat2 2-slot locals
+    if !entry.uses_host_ctx {
+        state.aot.aot_direct_calls += 1u64
+        let raw_ret: u64 = if !entry.is_slice {
+            let a0: u64 = 0u64
+            let a1: u64 = 0u64
+            let a2: u64 = 0u64
+            let a3: u64 = 0u64
+            let a4: u64 = 0u64
+            let a5: u64 = 0u64
+            let lpos = base_local
+            for i in 0u64..argc {
+                let v = state.locals_buf.view_of()[lpos]
+                let pk = pack_jval_u64(v)
+                if i == 0u64 { a0 = pk }
+                else if i == 1u64 { a1 = pk }
+                else if i == 2u64 { a2 = pk }
+                else if i == 3u64 { a3 = pk }
+                else if i == 4u64 { a4 = pk }
+                else if i == 5u64 { a5 = pk }
+                lpos += if jval_is_cat2(v) { 2u64 } else { 1u64 }
+            }
+            AotBridgeC.call_direct_reg6(entry.fn_ptr, a0, a1, a2, a3, a4, a5)
+        } else {
+            let packed: Vec<u64> = Vec.with_capacity(argc)
+            let lpos = base_local
+            for _ in 0u64..argc {
+                let v = state.locals_buf.view_of()[lpos]
+                packed.push(pack_jval_u64(v))
+                lpos += if jval_is_cat2(v) { 2u64 } else { 1u64 }
+            }
+            AotBridgeC.call_direct_slice(entry.fn_ptr, packed.view_of())
+        }
+        return unpack_u64_by_ret_tag(raw_ret, entry.ret_tag)
+    }
+
+    // Object-graph / VmHostCtx bridged AOT method via reentrant fiber pool
+    state.aot.aot_bridged_calls += 1u64
+    let fid = AotBridgeC.fiber_alloc()
+    if fid < 0i32 {
+        fail .StackOverflow { pc: 0u64 }
+    }
+    defer { AotBridgeC.fiber_free(fid) }
+
+    let done: i32 = if !entry.is_slice {
+        let a0: u64 = 0u64
+        let a1: u64 = 0u64
+        let a2: u64 = 0u64
+        let a3: u64 = 0u64
+        let a4: u64 = 0u64
+        let a5: u64 = 0u64
+        let lpos = base_local
+        for i in 0u64..argc {
+            let v = state.locals_buf.view_of()[lpos]
+            let pk = pack_jval_u64(v)
+            if i == 0u64 { a0 = pk }
+            else if i == 1u64 { a1 = pk }
+            else if i == 2u64 { a2 = pk }
+            else if i == 3u64 { a3 = pk }
+            else if i == 4u64 { a4 = pk }
+            else if i == 5u64 { a5 = pk }
+            lpos += if jval_is_cat2(v) { 2u64 } else { 1u64 }
+        }
+        AotBridgeC.fiber_start_reg6(fid, entry.fn_ptr, a0, a1, a2, a3, a4, a5)
+    } else {
+        let packed: Vec<u64> = Vec.with_capacity(argc)
+        let lpos = base_local
+        for _ in 0u64..argc {
+            let v = state.locals_buf.view_of()[lpos]
+            packed.push(pack_jval_u64(v))
+            lpos += if jval_is_cat2(v) { 2u64 } else { 1u64 }
+        }
+        AotBridgeC.fiber_start_slice(fid, entry.fn_ptr, packed.view_of())
+    }
+
+    let pending_err: Option<JvmError> = .None
+    while done == 0i32 {
+        let resp: u64 = 0u64
+        let set_exc: u32 = 0u32
+        try {
+            resp = handle_aot_host_req(classes, class_map, mut state, entry.module_idx, fid, base_sp, next_local_base)?
+        } catch {
+            err => {
+                pending_err = .Some(move err)
+                set_exc = 1u32
+            }
+        }
+        done = AotBridgeC.fiber_resume(fid, resp, set_exc)
+    }
+
+    if pending_err is .Some(err) {
+        fail err
+    }
+    let raw_ret = AotBridgeC.fiber_ret(fid)
+    unpack_u64_by_ret_tag(raw_ret, entry.ret_tag)
+}
+
 // ── Core Bytecode Dispatch Loop ─────────────────────────────────────────────
 
 priv fn exec_frame(
@@ -1710,7 +2431,7 @@ priv fn exec_frame(
     method_idx: u64,
     base_sp: u64,
     base_local: u64,
-) -> Option<JvmVal> fails { JvmError } {
+) -> Option<JvmVal> needs { AotBridgeC } fails { JvmError } {
     if state.call_depth >= 256u32 {
         fail .StackOverflow { pc: 0u64 }
     }
@@ -1730,10 +2451,19 @@ priv fn exec_frame(
     state.call_depth += 1u32
     defer { state.call_depth -= 1u32 }
 
+    let next_local_base = base_local + max_locals
+
+    // Live Hybrid AOT Dispatch: route `AOT_LOWERED` methods straight to `libmod_native.so`!
+    if !state.aot.method_index.is_empty() {
+        if state.aot.method_index.lookup(method.full_key) is .Some(aot_entry) {
+            return exec_aot_entry(classes, class_map, mut state, aot_entry, base_sp, base_local, next_local_base)?
+        }
+        state.aot.interp_calls += 1u64
+    }
+
     let pc: u64 = 0u64
     let sp: u64 = base_sp
     let cp = cls.cp_resolved.view_of()
-    let next_local_base = base_local + max_locals
     let local_ops: u64 = 0u64
     let limit = state.max_steps
 
