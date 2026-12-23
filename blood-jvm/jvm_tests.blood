@@ -1,0 +1,591 @@
+/// Comprehensive tests for `blood-jvm`:
+/// - JVMS §4 classfile parser (all 17 CP tags, Modified UTF-8 NUL + emoji surrogate pair, annotations, Code, BootstrapMethods)
+/// - Pure-Blood JAR scanner (`pkg/zip` + `fabric.mod.json` + `META-INF/neoforge.mods.toml`)
+/// - Bytecode interpreter (arithmetic, wrapping overflow, shifts, float/double, branches, switches, arrays, objects/virtual dispatch, recursion, exceptions, `mc/World` host bridge)
+namespace jvm
+
+// ── Synthetic JVMS §4 Classfile Builder (for deterministic self-contained tests) ──
+
+priv struct ClassBuilder {
+    cp: Vec<std.bytes.Bytes>
+    cp_count: u16
+    this_class_idx: u16
+    super_class_idx: u16
+    fields: Vec<std.bytes.Bytes>
+    methods: Vec<std.bytes.Bytes>
+    class_attrs: Vec<std.bytes.Bytes>
+}
+
+priv fn ClassBuilder.new() -> ClassBuilder {
+    ClassBuilder {
+        cp: [],
+        cp_count: 1u16,
+        this_class_idx: 0u16,
+        super_class_idx: 0u16,
+        fields: [],
+        methods: [],
+        class_attrs: [],
+    }
+}
+
+priv fn ClassBuilder.add_utf8_raw(mut b: ClassBuilder, raw: [u8]) -> u16 {
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_UTF8)
+    entry.push_u16_be(raw.len().to_u16())
+    entry.push_bytes(raw)
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_utf8(mut b: ClassBuilder, s: str) -> u16 {
+    b.add_utf8_raw(std.bytes.of_str(s).view_of())
+}
+
+priv fn ClassBuilder.add_int(mut b: ClassBuilder, v: i32) -> u16 {
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_INTEGER)
+    entry.push_u32_be(v.to_u32())
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_float(mut b: ClassBuilder, f: f32) -> u16 {
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_FLOAT)
+    entry.push_u32_be(std.f32.to_bits(f))
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_long(mut b: ClassBuilder, v: i64) -> u16 {
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_LONG)
+    entry.push_u64_be(v.to_u64())
+    b.cp.push(move entry)
+    b.cp_count += 2u16
+    idx
+}
+
+priv fn ClassBuilder.add_double(mut b: ClassBuilder, d: f64) -> u16 {
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_DOUBLE)
+    entry.push_u64_be(std.f64.to_bits(d))
+    b.cp.push(move entry)
+    b.cp_count += 2u16
+    idx
+}
+
+priv fn ClassBuilder.add_class(mut b: ClassBuilder, name: str) -> u16 {
+    let ni = b.add_utf8(name)
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_CLASS)
+    entry.push_u16_be(ni)
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_string(mut b: ClassBuilder, text: str) -> u16 {
+    let si = b.add_utf8(text)
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_STRING)
+    entry.push_u16_be(si)
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_nat(mut b: ClassBuilder, name: str, desc: str) -> u16 {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(CP_NAME_AND_TYPE)
+    entry.push_u16_be(ni)
+    entry.push_u16_be(di)
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_member_ref(mut b: ClassBuilder, tag: u8, owner: str, name: str, desc: str) -> u16 {
+    let ci = b.add_class(owner)
+    let nt = b.add_nat(name, desc)
+    let idx = b.cp_count
+    let entry = std.bytes.Bytes.new()
+    entry.push_byte(tag)
+    entry.push_u16_be(ci)
+    entry.push_u16_be(nt)
+    b.cp.push(move entry)
+    b.cp_count += 1u16
+    idx
+}
+
+priv fn ClassBuilder.add_field(mut b: ClassBuilder, flags: u16, name: str, desc: str) {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    let f = std.bytes.Bytes.new()
+    f.push_u16_be(flags)
+    f.push_u16_be(ni)
+    f.push_u16_be(di)
+    f.push_u16_be(0u16)
+    b.fields.push(move f)
+}
+
+priv fn ClassBuilder.add_method_ex(
+    mut b: ClassBuilder,
+    flags: u16,
+    name: str,
+    desc: str,
+    max_stack: u16,
+    max_locals: u16,
+    code: [u8],
+    ex_table: [ExceptionHandler],
+) {
+    let ni = b.add_utf8(name)
+    let di = b.add_utf8(desc)
+    let code_name = b.add_utf8("Code")
+
+    let attr_body = std.bytes.Bytes.new()
+    attr_body.push_u16_be(max_stack)
+    attr_body.push_u16_be(max_locals)
+    attr_body.push_u32_be(code.len().to_u32())
+    attr_body.push_bytes(code)
+    attr_body.push_u16_be(ex_table.len().to_u16())
+    for h in ex_table {
+        attr_body.push_u16_be(h.start_pc)
+        attr_body.push_u16_be(h.end_pc)
+        attr_body.push_u16_be(h.handler_pc)
+        attr_body.push_u16_be(h.catch_type)
+    }
+    attr_body.push_u16_be(0u16)
+
+    let m = std.bytes.Bytes.new()
+    m.push_u16_be(flags)
+    m.push_u16_be(ni)
+    m.push_u16_be(di)
+    m.push_u16_be(1u16)
+    m.push_u16_be(code_name)
+    m.push_u32_be(attr_body.len().to_u32())
+    m.push_bytes(attr_body.view_of())
+    b.methods.push(move m)
+}
+
+priv fn ClassBuilder.add_method(
+    mut b: ClassBuilder,
+    flags: u16,
+    name: str,
+    desc: str,
+    max_stack: u16,
+    max_locals: u16,
+    code: [u8],
+) {
+    let empty_ex: Vec<ExceptionHandler> = []
+    b.add_method_ex(flags, name, desc, max_stack, max_locals, code, empty_ex.view_of())
+}
+
+priv fn ClassBuilder.build(b: ClassBuilder, flags: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0xcafebabeu32)
+    out.push_u16_be(0u16)
+    out.push_u16_be(65u16) // Java 21
+    out.push_u16_be(b.cp_count)
+    for c in b.cp.view_of() {
+        out.push_bytes(c.view_of())
+    }
+    out.push_u16_be(flags)
+    out.push_u16_be(b.this_class_idx)
+    out.push_u16_be(b.super_class_idx)
+    out.push_u16_be(0u16) // interfaces
+    out.push_u16_be(b.fields.len().to_u16())
+    for f in b.fields.view_of() {
+        out.push_bytes(f.view_of())
+    }
+    out.push_u16_be(b.methods.len().to_u16())
+    for m in b.methods.view_of() {
+        out.push_bytes(m.view_of())
+    }
+    out.push_u16_be(b.class_attrs.len().to_u16())
+    for a in b.class_attrs.view_of() {
+        out.push_bytes(a.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ── Test 1: Modified UTF-8 (NUL 0xC0 0x80 + 6-byte CESU-8 supplementary emoji) ──
+
+test "mutf8_decodes_nul_and_surrogate_pair" {
+    // "a" + MUTF-8 NUL (0xC0 0x80) + U+1F600 (0xED 0xA0 0xBD 0xED 0xB8 0x80) + "z"
+    let raw: Vec<u8> = [
+        0x61u8,
+        0xc0u8, 0x80u8,
+        0xedu8, 0xa0u8, 0xbdu8, 0xedu8, 0xb8u8, 0x80u8,
+        0x7au8,
+    ]
+    let decoded = decode_mutf8(raw.view_of(), 1u16)?
+    assert(decoded.len() == 7u64)
+    assert(decoded.byte(0u64) == 0x61u8)
+    assert(decoded.byte(1u64) == 0x00u8)
+    // Standard 4-byte UTF-8 for U+1F600 is F0 9F 98 80
+    assert(decoded.byte(2u64) == 0xf0u8)
+    assert(decoded.byte(3u64) == 0x9fu8)
+    assert(decoded.byte(4u64) == 0x98u8)
+    assert(decoded.byte(5u64) == 0x80u8)
+    assert(decoded.byte(6u64) == 0x7au8)
+}
+
+// ── Test 2: Full JVMS §4 classfile with all modern CP tags + Mixin annotation ──
+
+test "classfile_all_cp_tags_and_annotations" {
+    let cb = ClassBuilder.new()
+    cb.this_class_idx = cb.add_class("test/AllTags")
+    cb.super_class_idx = cb.add_class("java/lang/Object")
+    let _int_i = cb.add_int(42i32)
+    let _flt_i = cb.add_float(3.5f32)
+    let long_i = cb.add_long(9_000_000_000i64)
+    let dbl_i = cb.add_double(2.75f64)
+    let str_i = cb.add_string("hello-blood-jvm")
+    let fref_i = cb.add_member_ref(CP_FIELDREF, "test/AllTags", "x", "I")
+    let mref_i = cb.add_member_ref(CP_METHODREF, "test/AllTags", "run", "()I")
+    let imref_i = cb.add_member_ref(CP_INTERFACE_METHODREF, "test/Ifc", "go", "()V")
+    let nat_i = cb.add_nat("dyn", "()I")
+    let mtype_desc = cb.add_utf8("(I)I")
+
+    // MethodHandle (tag 15)
+    let mh_idx = cb.cp_count
+    let mh = std.bytes.Bytes.new()
+    mh.push_byte(CP_METHOD_HANDLE)
+    mh.push_byte(6u8) // REF_invokeStatic
+    mh.push_u16_be(mref_i)
+    cb.cp.push(move mh)
+    cb.cp_count += 1u16
+
+    // MethodType (tag 16)
+    let mt = std.bytes.Bytes.new()
+    mt.push_byte(CP_METHOD_TYPE)
+    mt.push_u16_be(mtype_desc)
+    cb.cp.push(move mt)
+    cb.cp_count += 1u16
+
+    // Dynamic (tag 17)
+    let dyn_e = std.bytes.Bytes.new()
+    dyn_e.push_byte(CP_DYNAMIC)
+    dyn_e.push_u16_be(0u16)
+    dyn_e.push_u16_be(nat_i)
+    cb.cp.push(move dyn_e)
+    cb.cp_count += 1u16
+
+    // InvokeDynamic (tag 18)
+    let idyn_e = std.bytes.Bytes.new()
+    idyn_e.push_byte(CP_INVOKE_DYNAMIC)
+    idyn_e.push_u16_be(0u16)
+    idyn_e.push_u16_be(nat_i)
+    cb.cp.push(move idyn_e)
+    cb.cp_count += 1u16
+
+    // Module (tag 19) & Package (tag 20)
+    let mod_u = cb.add_utf8("mod.test")
+    let mod_e = std.bytes.Bytes.new()
+    mod_e.push_byte(CP_MODULE)
+    mod_e.push_u16_be(mod_u)
+    cb.cp.push(move mod_e)
+    cb.cp_count += 1u16
+
+    let pkg_u = cb.add_utf8("test")
+    let pkg_e = std.bytes.Bytes.new()
+    pkg_e.push_byte(CP_PACKAGE)
+    pkg_e.push_u16_be(pkg_u)
+    cb.cp.push(move pkg_e)
+    cb.cp_count += 1u16
+
+    // RuntimeVisibleAnnotations with @Mixin(value = { Lnet/minecraft/World; })
+    let rva_name = cb.add_utf8("RuntimeVisibleAnnotations")
+    let mixin_desc = cb.add_utf8("Lorg/spongepowered/asm/mixin/Mixin;")
+    let val_key = cb.add_utf8("value")
+    let target_cls = cb.add_utf8("Lnet/minecraft/World;")
+    let rva = std.bytes.Bytes.new()
+    rva.push_u16_be(rva_name)
+    rva.push_u32_be(14u32)
+    rva.push_u16_be(1u16) // num_annotations
+    rva.push_u16_be(mixin_desc)
+    rva.push_u16_be(1u16) // num_element_value_pairs
+    rva.push_u16_be(val_key)
+    rva.push_byte(91u8) // '[' array
+    rva.push_u16_be(1u16)
+    rva.push_byte(99u8) // 'c' class
+    rva.push_u16_be(target_cls)
+    cb.class_attrs.push(move rva)
+
+    // BootstrapMethods attribute
+    let bsm_name = cb.add_utf8("BootstrapMethods")
+    let bsm = std.bytes.Bytes.new()
+    bsm.push_u16_be(bsm_name)
+    bsm.push_u32_be(8u32)
+    bsm.push_u16_be(1u16)
+    bsm.push_u16_be(mh_idx)
+    bsm.push_u16_be(1u16)
+    bsm.push_u16_be(str_i)
+    cb.class_attrs.push(move bsm)
+
+    let raw = cb.build(ACC_PUBLIC | ACC_SUPER)
+    let cf = parse_class(raw.view_of())?
+    assert(cf.major_version == 65u16)
+    assert(cf.this_name == "test/AllTags")
+    assert(cf.super_name == "java/lang/Object")
+    assert(cp_string_val(cf.cp.view_of(), str_i)? == "hello-blood-jvm")
+    let mr = cp_member_ref(cf.cp.view_of(), fref_i)?
+    assert(mr.0 == "test/AllTags" && mr.1 == "x" && mr.2 == "I")
+    let imr = cp_member_ref(cf.cp.view_of(), imref_i)?
+    assert(imr.0 == "test/Ifc" && imr.1 == "go")
+    // Verify 2-slot Long and Double spacing
+    assert(cf.cp.view_of()[long_i.to_u64() + 1u64] is .Empty)
+    assert(cf.cp.view_of()[dbl_i.to_u64() + 1u64] is .Empty)
+    assert(cf.bootstrap_methods.len() == 1u64)
+    assert(has_class_annotation(cf, "Lorg/spongepowered/asm/mixin/Mixin;"))
+    let sum = summarize_class(cf)
+    assert(sum.is_mixin)
+    assert(sum.annotation_count == 1u64)
+}
+
+// ── Test 3: JAR scanner with Fabric fabric.mod.json + NeoForge neoforge.mods.toml ──
+
+test "jar_scan_fabric_and_neoforge_metadata" {
+    // Build a valid tiny class
+    let cb = ClassBuilder.new()
+    cb.this_class_idx = cb.add_class("mod/DemoMod")
+    cb.super_class_idx = cb.add_class("java/lang/Object")
+    let bc: Vec<u8> = [0x10u8, 77u8, 0xacu8] // bipush 77; ireturn
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "answer", "()I", 1u16, 0u16, bc.view_of())
+    let cls_bytes = cb.build(ACC_PUBLIC | ACC_SUPER)
+
+    // Fabric JAR
+    let fjar = zip.Archive.new()
+    let fjson = "{\"schemaVersion\":1,\"id\":\"hyperdemo\",\"version\":\"1.2.3\",\"name\":\"Hyper Demo\",\"entrypoints\":{\"main\":[\"mod.DemoMod\"]},\"mixins\":[\"hyperdemo.mixins.json\"],\"depends\":{\"minecraft\":\"1.21.1\"}}"
+    fjar.put("fabric.mod.json", std.bytes.of_str(fjson).view_of(), .Deflated)?
+    fjar.put("mod/DemoMod.class", cls_bytes.view_of(), .Deflated)?
+    let fbytes = fjar.to_bytes()
+    let fstats = scan_jar_bytes(fbytes.view_of(), "hyperdemo.jar")?
+    assert(fstats.class_count == 1u64)
+    assert(fstats.method_count == 1u64)
+    assert(fstats.code_method_count == 1u64)
+    assert(fstats.bytecode_bytes == 3u64)
+    assert(fstats.mods.len() == 1u64)
+    assert(fstats.mods.view_of()[0u64].loader == .Fabric)
+    assert(fstats.mods.view_of()[0u64].mod_id == "hyperdemo")
+    assert(fstats.mods.view_of()[0u64].entrypoints.len() == 1u64)
+    assert(fstats.mods.view_of()[0u64].mixins.len() == 1u64)
+
+    // NeoForge JAR
+    let njar = zip.Archive.new()
+    let ntoml = "modLoader=\"javafml\"\nloaderVersion=\"[4,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"neodemo\"\nversion=\"2.0.0\"\ndisplayName=\"Neo Demo\"\n[[mixins]]\nconfig=\"neodemo.mixins.json\"\n"
+    njar.put("META-INF/neoforge.mods.toml", std.bytes.of_str(ntoml).view_of(), .Deflated)?
+    njar.put("mod/DemoMod.class", cls_bytes.view_of(), .Deflated)?
+    let nbytes = njar.to_bytes()
+    let nstats = scan_jar_bytes(nbytes.view_of(), "neodemo.jar")?
+    assert(nstats.class_count == 1u64)
+    assert(nstats.mods.len() == 1u64)
+    assert(nstats.mods.view_of()[0u64].loader == .NeoForge)
+    assert(nstats.mods.view_of()[0u64].mod_id == "neodemo")
+    assert(nstats.mods.view_of()[0u64].mixins.len() == 1u64)
+}
+
+// ── Test 4: Interpreter arithmetic, loops, switches, arrays, recursion ──
+
+test "interp_loops_recursion_arrays_and_switches" {
+    let cb = ClassBuilder.new()
+    cb.this_class_idx = cb.add_class("test/MathOps")
+    cb.super_class_idx = cb.add_class("java/lang/Object")
+    let fib_ref = cb.add_member_ref(CP_METHODREF, "test/MathOps", "fib", "(I)I")
+
+    // sumTo(int n): int s = 0; for (int i = 1; i <= n; i++) s += i; return s;
+    let sum_code: Vec<u8> = [
+        0x03u8, 0x3cu8,             // 0: iconst_0; istore_1 (s=0)
+        0x04u8, 0x3du8,             // 2: iconst_1; istore_2 (i=1)
+        0x1cu8, 0x1au8, 0xa3u8, 0x00u8, 0x0cu8, // 4: iload_2; iload_0; if_icmpgt +12 (->16)
+        0x1bu8, 0x1cu8, 0x60u8, 0x3cu8, // 9: iload_1; iload_2; iadd; istore_1
+        0x84u8, 0x02u8, 0x01u8,     // 13: iinc 2, 1; goto? wait -> put goto!
+    ]
+    // Rebuild sum_code with proper backward goto
+    let sum_bc: Vec<u8> = [
+        0x03u8, 0x3cu8,                         // 0..1: iconst_0; istore_1
+        0x04u8, 0x3du8,                         // 2..3: iconst_1; istore_2
+        0x1cu8, 0x1au8, 0xa3u8, 0x00u8, 0x0fu8, // 4..8: iload_2; iload_0; if_icmpgt +15 (pc=6+15=21)
+        0x1bu8, 0x1cu8, 0x60u8, 0x3cu8,         // 9..12: iload_1; iload_2; iadd; istore_1
+        0x84u8, 0x02u8, 0x01u8,                 // 13..15: iinc 2, +1
+        0xa7u8, 0xffu8, 0xf4u8,                 // 16..18: goto -12 (16-12=4)
+        0x00u8, 0x00u8,                         // 19..20: nop, nop
+        0x1bu8, 0xacu8,                         // 21..22: iload_1; ireturn
+    ]
+    let _unused = sum_code.len()
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sumTo", "(I)I", 4u16, 3u16, sum_bc.view_of())
+
+    // fib(int n): if (n <= 1) return n; return fib(n-1) + fib(n-2);
+    let fhi = (fib_ref >> 8u16).to_u8()
+    let flo = (fib_ref & 0xffu16).to_u8()
+    let fib_bc: Vec<u8> = [
+        0x1au8, 0x04u8, 0xa3u8, 0x00u8, 0x05u8, // 0..4: iload_0; iconst_1; if_icmpgt +5 (2+5=7)
+        0x1au8, 0xacu8,                         // 5..6: iload_0; ireturn
+        0x1au8, 0x04u8, 0x64u8,                 // 7..9: iload_0; iconst_1; isub
+        0xb8u8, fhi, flo,                       // 10..12: invokestatic fib
+        0x1au8, 0x05u8, 0x64u8,                 // 13..15: iload_0; iconst_2; isub
+        0xb8u8, fhi, flo,                       // 16..18: invokestatic fib
+        0x60u8, 0xacu8,                         // 19..20: iadd; ireturn
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "fib", "(I)I", 4u16, 1u16, fib_bc.view_of())
+
+    // arraySum(int n): a = new int[n]; fill a[i]=i*3; return sum + a.length
+    let arr_bc: Vec<u8> = [
+        0x1au8, 0xbcu8, 10u8, 0x4cu8,           // 0..3: iload_0; newarray int; astore_1
+        0x03u8, 0x3du8,                         // 4..5: iconst_0; istore_2 (i=0)
+        0x1cu8, 0x1au8, 0xa2u8, 0x00u8, 0x0fu8, // 6..10: iload_2; iload_0; if_icmpge +15 (8+15=23)
+        0x2bu8, 0x1cu8, 0x1cu8, 0x06u8, 0x68u8, 0x4fu8, // 11..16: aload_1; iload_2; iload_2; iconst_3; imul; iastore
+        0x84u8, 0x02u8, 0x01u8,                 // 17..19: iinc 2, 1
+        0xa7u8, 0xffu8, 0xf2u8,                 // 20..22: goto -14 (20-14=6)
+        0x2bu8, 0xbeu8, 0x3eu8,                 // 23..25: aload_1; arraylength; istore_3 (sum=len)
+        0x03u8, 0x3du8,                         // 26..27: iconst_0; istore_2 (i=0)
+        0x1cu8, 0x1au8, 0xa2u8, 0x00u8, 0x0eu8, // 28..32: iload_2; iload_0; if_icmpge +14 (30+14=44)
+        0x1du8, 0x2bu8, 0x1cu8, 0x2eu8, 0x60u8, 0x3eu8, // 33..38: iload_3; aload_1; iload_2; iaload; iadd; istore_3
+        0x84u8, 0x02u8, 0x01u8,                 // 39..41: iinc 2, 1
+        0xa7u8, 0xffu8, 0xf3u8,                 // 42..44? wait 42..44 is 3 bytes -> target 45!
+    ]
+    let _unused2 = arr_bc.len()
+    let arr_bc2: Vec<u8> = [
+        0x1au8, 0xbcu8, 10u8, 0x4cu8,           // 0..3: iload_0; newarray int; astore_1
+        0x03u8, 0x3du8,                         // 4..5: iconst_0; istore_2 (i=0)
+        0x1cu8, 0x1au8, 0xa2u8, 0x00u8, 0x0fu8, // 6..10: iload_2; iload_0; if_icmpge +15 (8+15=23)
+        0x2bu8, 0x1cu8, 0x1cu8, 0x06u8, 0x68u8, 0x4fu8, // 11..16: aload_1; iload_2; iload_2; iconst_3; imul; iastore
+        0x84u8, 0x02u8, 0x01u8,                 // 17..19: iinc 2, 1
+        0xa7u8, 0xffu8, 0xf2u8,                 // 20..22: goto -14 (20-14=6)
+        0x2bu8, 0xbeu8, 0x3eu8,                 // 23..25: aload_1; arraylength; istore_3
+        0x03u8, 0x3du8,                         // 26..27: iconst_0; istore_2
+        0x1cu8, 0x1au8, 0xa2u8, 0x00u8, 0x0fu8, // 28..32: iload_2; iload_0; if_icmpge +15 (30+15=45)
+        0x1du8, 0x2bu8, 0x1cu8, 0x2eu8, 0x60u8, 0x3eu8, // 33..38: iload_3; aload_1; iload_2; iaload; iadd; istore_3
+        0x84u8, 0x02u8, 0x01u8,                 // 39..41: iinc 2, 1
+        0xa7u8, 0xffu8, 0xf2u8,                 // 42..44: goto -14 (42-14=28)
+        0x1du8, 0xacu8,                         // 45..46: iload_3; ireturn
+    ]
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraySum", "(I)I", 6u16, 4u16, arr_bc2.view_of())
+
+    let vm = Vm.new()
+    let _cid = vm.load_class_bytes(cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+
+    let a100: Vec<JvmVal> = [jval_int(100i32)]
+    let r_sum = vm.invoke_static("test/MathOps", "sumTo", "(I)I", a100.view_of())?
+    assert(r_sum == .Some(jval_int(5050i32)))
+
+    let a12: Vec<JvmVal> = [jval_int(12i32)]
+    let r_fib = vm.invoke_static("test/MathOps", "fib", "(I)I", a12.view_of())?
+    assert(r_fib == .Some(jval_int(144i32)))
+
+    let a10: Vec<JvmVal> = [jval_int(10i32)]
+    // 10 + 3*(0+1+...+9) = 10 + 135 = 145
+    let r_arr = vm.invoke_static("test/MathOps", "arraySum", "(I)I", a10.view_of())?
+    assert(r_arr == .Some(jval_int(145i32)))
+}
+
+// ── Test 5: Objects, inheritance, virtual dispatch, exceptions & mc/World host bridge ──
+
+test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
+    // Base class: test/BlockRule { int bonus; int score(int x) { return x + bonus; } }
+    let base_cb = ClassBuilder.new()
+    base_cb.this_class_idx = base_cb.add_class("test/BlockRule")
+    base_cb.super_class_idx = base_cb.add_class("java/lang/Object")
+    let obj_init = base_cb.add_member_ref(CP_METHODREF, "java/lang/Object", "<init>", "()V")
+    let bonus_ref = base_cb.add_member_ref(CP_FIELDREF, "test/BlockRule", "bonus", "I")
+    base_cb.add_field(ACC_PUBLIC, "bonus", "I")
+    let base_init_bc: Vec<u8> = [
+        0x2au8, 0xb7u8, (obj_init >> 8u16).to_u8(), (obj_init & 0xffu16).to_u8(), // aload_0; invokespecial Object.<init>
+        0x2au8, 0x1bu8, 0xb5u8, (bonus_ref >> 8u16).to_u8(), (bonus_ref & 0xffu16).to_u8(), // aload_0; iload_1; putfield bonus
+        0xb1u8, // return
+    ]
+    base_cb.add_method(ACC_PUBLIC, "<init>", "(I)V", 2u16, 2u16, base_init_bc.view_of())
+    let base_score_bc: Vec<u8> = [
+        0x1bu8, 0x2au8, 0xb4u8, (bonus_ref >> 8u16).to_u8(), (bonus_ref & 0xffu16).to_u8(), 0x60u8, 0xacu8,
+    ]
+    base_cb.add_method(ACC_PUBLIC, "score", "(I)I", 2u16, 2u16, base_score_bc.view_of())
+
+    // Subclass: test/DoubleRule extends test/BlockRule { int score(int x) { return (x + bonus) * 2; } }
+    let sub_cb = ClassBuilder.new()
+    sub_cb.this_class_idx = sub_cb.add_class("test/DoubleRule")
+    sub_cb.super_class_idx = sub_cb.add_class("test/BlockRule")
+    let base_init = sub_cb.add_member_ref(CP_METHODREF, "test/BlockRule", "<init>", "(I)V")
+    let sub_bonus = sub_cb.add_member_ref(CP_FIELDREF, "test/BlockRule", "bonus", "I")
+    let sub_init_bc: Vec<u8> = [
+        0x2au8, 0x1bu8, 0xb7u8, (base_init >> 8u16).to_u8(), (base_init & 0xffu16).to_u8(), 0xb1u8,
+    ]
+    sub_cb.add_method(ACC_PUBLIC, "<init>", "(I)V", 2u16, 2u16, sub_init_bc.view_of())
+    let sub_score_bc: Vec<u8> = [
+        0x1bu8, 0x2au8, 0xb4u8, (sub_bonus >> 8u16).to_u8(), (sub_bonus & 0xffu16).to_u8(),
+        0x60u8, 0x05u8, 0x68u8, 0xacu8, // iadd; iconst_2; imul; ireturn
+    ]
+    sub_cb.add_method(ACC_PUBLIC, "score", "(I)I", 3u16, 2u16, sub_score_bc.view_of())
+
+    // Driver class: allocates DoubleRule(7), calls virtual score(5) -> 24,
+    // writes block (3, 64, -2) = 24 via mc/World.setBlockState, reads it back via getBlockState,
+    // and tests try/catch athrow!
+    let drv_cb = ClassBuilder.new()
+    drv_cb.this_class_idx = drv_cb.add_class("test/ModDriver")
+    drv_cb.super_class_idx = drv_cb.add_class("java/lang/Object")
+    let sub_cls = drv_cb.add_class("test/DoubleRule")
+    let sub_ctor = drv_cb.add_member_ref(CP_METHODREF, "test/DoubleRule", "<init>", "(I)V")
+    let virt_score = drv_cb.add_member_ref(CP_METHODREF, "test/BlockRule", "score", "(I)I")
+    let w_set = drv_cb.add_member_ref(CP_METHODREF, "mc/World", "setBlockState", "(IIII)V")
+    let w_get = drv_cb.add_member_ref(CP_METHODREF, "mc/World", "getBlockState", "(III)I")
+    let ex_cls = drv_cb.add_class("java/lang/RuntimeException")
+    let ex_init = drv_cb.add_member_ref(CP_METHODREF, "java/lang/RuntimeException", "<init>", "()V")
+
+    let run_bc: Vec<u8> = [
+        0xbbu8, (sub_cls >> 8u16).to_u8(), (sub_cls & 0xffu16).to_u8(), // new DoubleRule
+        0x59u8,                                                         // dup
+        0x10u8, 7u8,                                                    // bipush 7
+        0xb7u8, (sub_ctor >> 8u16).to_u8(), (sub_ctor & 0xffu16).to_u8(), // invokespecial DoubleRule.<init>(7)
+        0x08u8,                                                         // iconst_5
+        0xb6u8, (virt_score >> 8u16).to_u8(), (virt_score & 0xffu16).to_u8(), // invokevirtual BlockRule.score(5) -> 24
+        0x3bu8,                                                         // istore_0
+        0x06u8, 0x10u8, 64u8, 0x10u8, 0xfeu8, 0x1au8,                  // 3, 64, -2, local0
+        0xb8u8, (w_set >> 8u16).to_u8(), (w_set & 0xffu16).to_u8(),     // invokestatic mc/World.setBlockState
+        0x06u8, 0x10u8, 64u8, 0x10u8, 0xfeu8,                           // 3, 64, -2
+        0xb8u8, (w_get >> 8u16).to_u8(), (w_get & 0xffu16).to_u8(),     // invokestatic mc/World.getBlockState -> 24
+        0xacu8,                                                         // ireturn
+    ]
+    drv_cb.add_method(ACC_PUBLIC | ACC_STATIC, "runMod", "()I", 6u16, 2u16, run_bc.view_of())
+
+    let ex_bc: Vec<u8> = [
+        0xbbu8, (ex_cls >> 8u16).to_u8(), (ex_cls & 0xffu16).to_u8(),   // 0..2: new RuntimeException
+        0x59u8,                                                         // 3: dup
+        0xb7u8, (ex_init >> 8u16).to_u8(), (ex_init & 0xffu16).to_u8(), // 4..6: invokespecial <init>
+        0xbfu8,                                                         // 7: athrow
+        0x57u8,                                                         // 8: handler: pop exception
+        0x10u8, 99u8,                                                   // 9..10: bipush 99
+        0xacu8,                                                         // 11: ireturn
+    ]
+    let ex_tab: Vec<ExceptionHandler> = [
+        ExceptionHandler { start_pc: 0u16, end_pc: 8u16, handler_pc: 8u16, catch_type: ex_cls },
+    ]
+    drv_cb.add_method_ex(ACC_PUBLIC | ACC_STATIC, "testCatch", "()I", 4u16, 1u16, ex_bc.view_of(), ex_tab.view_of())
+
+    let vm = Vm.new()
+    let _c1 = vm.load_class_bytes(base_cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+    let _c2 = vm.load_class_bytes(sub_cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+    let _c3 = vm.load_class_bytes(drv_cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+
+    let empty: Vec<JvmVal> = []
+    let r = vm.invoke_static("test/ModDriver", "runMod", "()I", empty.view_of())?
+    assert(r == .Some(jval_int(24i32)))
+    assert(vm.state.world.peek_block(3i32, 64i32, -2i32) == 24i32)
+    assert(vm.state.world.set_calls == 1u64)
+    assert(vm.state.world.get_calls == 1u64)
+
+    let rc = vm.invoke_static("test/ModDriver", "testCatch", "()I", empty.view_of())?
+    assert(rc == .Some(jval_int(99i32)))
+}

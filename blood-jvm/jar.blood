@@ -1,0 +1,421 @@
+/// Pure-Blood `.jar` container scanner & Minecraft mod metadata extractor.
+///
+/// Built on Blood's `pkg/zip`, `std.json.Cursor`, and `pkg/toml`.
+/// Extracts Fabric (`fabric.mod.json`), NeoForge (`META-INF/neoforge.mods.toml`),
+/// Forge (`META-INF/mods.toml`), Paper/Bukkit (`plugin.yml`/`paper-plugin.yml`),
+/// and `META-INF/MANIFEST.MF`, and parses every `.class` entry via `classfile.blood`.
+namespace jvm
+
+@derive(Copy, Eq, Show)
+pub enum ModLoaderKind {
+    Fabric
+    NeoForge
+    Forge
+    Paper
+    Vanilla
+    Unknown
+}
+
+pub enum JarError {
+    Zip { err: zip.Error }
+    Class { path: str, err: ClassError }
+    Metadata { path: str, detail: str }
+    Io { err: std.sys.IoError }
+}
+
+pub struct ModMetadata {
+    pub loader: ModLoaderKind
+    pub mod_id: str
+    pub version: str
+    pub name: str
+    pub description: str
+    pub environment: str
+    pub entrypoints: Vec<str>
+    pub mixins: Vec<str>
+    pub access_widener: str
+    pub depends: Vec<str>
+    pub manifest_main_class: str
+}
+
+pub struct JarScanStats {
+    pub label: str
+    pub entries_total: u64
+    pub class_count: u64
+    pub method_count: u64
+    pub code_method_count: u64
+    pub field_count: u64
+    pub cp_entries_total: u64
+    pub bytecode_bytes: u64
+    pub annotation_count: u64
+    pub mixin_class_count: u64
+    pub class_bytes_total: u64
+    pub nested_jar_count: u64
+    pub max_class_major: u16
+    pub elapsed_ns: u64
+    pub mods: Vec<ModMetadata>
+}
+
+/// Generous ZIP limits suitable for Minecraft server/client & large modpack JARs.
+pub fn jar_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_535u64,
+        max_archive_bytes: 512u64 * 1024u64 * 1024u64,
+        max_entry_bytes: 64u64 * 1024u64 * 1024u64,
+        max_inflated_bytes: 512u64 * 1024u64 * 1024u64,
+        max_inflate_bytes: 64u64 * 1024u64 * 1024u64,
+    }
+}
+
+priv fn push_entrypoint_value(c: std.json.Cursor, group: str, mut out: Vec<str>) {
+    let kind = c.kind() catch { std.json.Bad { .. } => return }
+    match kind {
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => return }
+            out.push("$group:$s")
+        }
+        .Object => {
+            let val = c.opt_str("value") catch { std.json.Bad { .. } => .None }
+            if val is .Some(v) {
+                out.push("$group:$v")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse Fabric `fabric.mod.json` bytes using `std.json.Cursor`.
+pub fn parse_fabric_mod_json(raw: [u8]) -> ModMetadata fails { JarError } {
+    let root = std.json.Cursor.new(raw)
+    let mod_id = try { root.str_or("id", "")? } catch {
+        std.json.Bad { .. } => fail .Metadata { path: "fabric.mod.json", detail: "invalid json" }
+    }
+    let version = try { root.opt_str("version")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? ""
+    let name = try { root.opt_str("name")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? mod_id.clone()
+    let description = try { root.opt_str("description")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? ""
+    let environment = try { root.opt_str("environment")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? "*"
+    let access_widener = try { root.opt_str("accessWidener")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? ""
+
+    let entrypoints: Vec<str> = []
+    let ep_opt = root.opt_field("entrypoints") catch { std.json.Bad { .. } => .None }
+    if ep_opt is .Some(ep_cur) {
+        let cur = ep_cur
+        loop {
+            let f_opt = cur.next_field() catch { std.json.Bad { .. } => .None }
+            let .Some(f) = f_opt else { break }
+            let group = f.key_str() catch { std.json.Bad { .. } => continue }
+            let val_cur = f.value
+            let vk = val_cur.kind() catch { std.json.Bad { .. } => continue }
+            if vk is .Array {
+                let arr = val_cur
+                loop {
+                    let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(ec) = e_opt else { break }
+                    push_entrypoint_value(ec, group, mut entrypoints)
+                }
+            } else {
+                push_entrypoint_value(val_cur, group, mut entrypoints)
+            }
+        }
+    }
+
+    let mixins: Vec<str> = []
+    let mx_opt = root.opt_field("mixins") catch { std.json.Bad { .. } => .None }
+    if mx_opt is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    mixins.push(move s)
+                } else if ek is .Object {
+                    let cfg = ec.opt_str("config") catch { std.json.Bad { .. } => .None }
+                    if cfg is .Some(cs) {
+                        mixins.push(move cs)
+                    }
+                }
+            }
+        }
+    }
+
+    let depends: Vec<str> = []
+    let dep_opt = root.opt_field("depends") catch { std.json.Bad { .. } => .None }
+    if dep_opt is .Some(dep_cur) {
+        let dk = dep_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if dk is .Object {
+            let obj = dep_cur
+            loop {
+                let f_opt = obj.next_field() catch { std.json.Bad { .. } => .None }
+                let .Some(f) = f_opt else { break }
+                let k = f.key_str() catch { std.json.Bad { .. } => continue }
+                depends.push(move k)
+            }
+        }
+    }
+
+    ModMetadata {
+        loader: .Fabric,
+        mod_id: move mod_id,
+        version: move version,
+        name: move name,
+        description: move description,
+        environment: move environment,
+        entrypoints: move entrypoints,
+        mixins: move mixins,
+        access_widener: move access_widener,
+        depends: move depends,
+        manifest_main_class: "",
+    }
+}
+
+/// Parse NeoForge (`META-INF/neoforge.mods.toml`) or Forge (`META-INF/mods.toml`) via `pkg/toml`.
+pub fn parse_mods_toml_into(raw: [u8], path: str, loader: ModLoaderKind, mut out: Vec<ModMetadata>) fails { JarError } {
+    let doc = toml.parse_bytes(raw) catch {
+        toml.Error { .. } => fail .Metadata { path: path.clone(), detail: "invalid toml" }
+    }
+    let mixins: Vec<str> = []
+    if doc.get_array("mixins") is .Some(marr) {
+        for mv in marr.view_of() {
+            if mv.get_str("config") is .Some(cfg) {
+                mixins.push(move cfg)
+            }
+        }
+    }
+    if doc.get_array("mods") is .Some(mods_arr) {
+        for m in mods_arr.view_of() {
+            let mod_id = m.get_str("modId") ?? ""
+            let version = m.get_str("version") ?? ""
+            let name = m.get_str("displayName") ?? mod_id.clone()
+            let description = m.get_str("description") ?? ""
+            let depends: Vec<str> = []
+            if doc.get_table("dependencies") is .Some(dep_tbl) {
+                if dep_tbl.get_array(mod_id) is .Some(darr) {
+                    for dv in darr.view_of() {
+                        if dv.get_str("modId") is .Some(did) {
+                            depends.push(move did)
+                        }
+                    }
+                }
+            }
+            let mx_copy: Vec<str> = Vec.with_capacity(mixins.len())
+            for mx in mixins.view_of() {
+                mx_copy.push(mx.clone())
+            }
+            out.push(ModMetadata {
+                loader,
+                mod_id: move mod_id,
+                version: move version,
+                name: move name,
+                description: move description,
+                environment: "*",
+                entrypoints: [],
+                mixins: move mx_copy,
+                access_widener: "",
+                depends: move depends,
+                manifest_main_class: "",
+            })
+        }
+    }
+}
+
+priv fn parse_manifest_main_class(raw: [u8]) -> str {
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return "" }
+    let lines = text.lines()
+    for line in lines.view_of() {
+        if line.starts_with("Main-Class:") {
+            let rest = line[11u64..line.len()].trim()
+            return rest
+        }
+    }
+    ""
+}
+
+/// Scan an entire `.jar` archive in pure Blood: parses mod metadata (`fabric.mod.json`,
+/// `META-INF/neoforge.mods.toml`, `META-INF/mods.toml`, `plugin.yml`, `MANIFEST.MF`)
+/// and decodes every `.class` entry using a single reused `zip.DecodeScratch` + buffer.
+pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError } {
+    let t0 = std.perf.now_ns()
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
+
+    let class_count: u64 = 0u64
+    let method_count: u64 = 0u64
+    let code_method_count: u64 = 0u64
+    let field_count: u64 = 0u64
+    let cp_entries_total: u64 = 0u64
+    let bytecode_bytes: u64 = 0u64
+    let annotation_count: u64 = 0u64
+    let mixin_class_count: u64 = 0u64
+    let class_bytes_total: u64 = 0u64
+    let nested_jar_count: u64 = 0u64
+    let max_class_major: u16 = 0u16
+    let mods: Vec<ModMetadata> = []
+    let main_class: str = ""
+    let has_paper_yml = false
+
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if path.ends_with(".class") {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            class_bytes_total += buf.len()
+            let cf = try { parse_class(buf.view_of())? } catch {
+                err => fail .Class { path: path.clone(), err }
+            }
+            let sum = summarize_class(cf)
+            class_count += 1u64
+            method_count += sum.method_count
+            code_method_count += sum.code_method_count
+            field_count += sum.field_count
+            cp_entries_total += sum.cp_count
+            bytecode_bytes += sum.bytecode_bytes
+            annotation_count += sum.annotation_count
+            if sum.is_mixin {
+                mixin_class_count += 1u64
+            }
+            if sum.major_version > max_class_major {
+                max_class_major = sum.major_version
+            }
+        } else if path == "fabric.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let m = parse_fabric_mod_json(buf.view_of())?
+            mods.push(move m)
+        } else if path == "META-INF/neoforge.mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_mods_toml_into(buf.view_of(), path, .NeoForge, mut mods)?
+        } else if path == "META-INF/mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_mods_toml_into(buf.view_of(), path, .Forge, mut mods)?
+        } else if path == "META-INF/MANIFEST.MF" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            main_class = parse_manifest_main_class(buf.view_of())
+        } else if path == "plugin.yml" || path == "paper-plugin.yml" {
+            has_paper_yml = true
+        } else if path.ends_with(".jar") {
+            nested_jar_count += 1u64
+        }
+    }
+
+    if mods.is_empty() && (has_paper_yml || !main_class.is_empty()) {
+        let loader: ModLoaderKind = if has_paper_yml {
+            .Paper
+        } else if main_class.contains("net.minecraft") {
+            .Vanilla
+        } else {
+            .Unknown
+        }
+        mods.push(ModMetadata {
+            loader,
+            mod_id: label.clone(),
+            version: "",
+            name: label.clone(),
+            description: "",
+            environment: "*",
+            entrypoints: [],
+            mixins: [],
+            access_widener: "",
+            depends: [],
+            manifest_main_class: move main_class,
+        })
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    JarScanStats {
+        label: label.clone(),
+        entries_total: entries.len(),
+        class_count,
+        method_count,
+        code_method_count,
+        field_count,
+        cp_entries_total,
+        bytecode_bytes,
+        annotation_count,
+        mixin_class_count,
+        class_bytes_total,
+        nested_jar_count,
+        max_class_major,
+        elapsed_ns,
+        mods: move mods,
+    }
+}
+
+/// Load a single `.class` entry by internal JVM name (e.g. `"net/minecraft/util/Mth"`) from a `.jar`.
+pub fn load_class_from_jar(data: [u8], internal_name: str) -> ClassFile fails { JarError } {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entry_path = "$internal_name.class"
+    let raw = try { archive.bytes(entry_path, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    try { parse_class(raw.view_of())? } catch {
+        err => fail .Class { path: move entry_path, err }
+    }
+}
+
+/// Load all `.class` files matching a prefix (or all classes when `prefix == ""`) from a `.jar`.
+pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarError } {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(32_768u64)
+    let out: Vec<ClassFile> = []
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if path.ends_with(".class") && (prefix.is_empty() || path.starts_with(prefix)) {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let cf = try { parse_class(buf.view_of())? } catch {
+                err => fail .Class { path: path.clone(), err }
+            }
+            out.push(move cf)
+        }
+    }
+    out
+}
+
+/// Read a `.jar` file from disk and scan it.
+pub fn scan_jar_file(path: str) -> JarScanStats needs { std.sys.Fs } fails { JarError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        err => fail .Io { err }
+    }
+    scan_jar_bytes(raw.view_of(), path)?
+}

@@ -1,0 +1,333 @@
+/// CLI entrypoint for `blood-jvm`:
+/// - `scan <jar1> [jar2 ...]` — scan real Fabric/NeoForge/Vanilla JARs and report classes/sec & metadata
+/// - `run <class_or_jar> <class> <method> <desc> [int_args...]` — execute a real JVM method
+/// - `bench <jar_path>` — run real javac-compiled bytecode benchmarks + World host bridge benchmark
+namespace jvm
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+priv fn fmt_loader(k: ModLoaderKind) -> str {
+    match k {
+        .Fabric => "Fabric"
+        .NeoForge => "NeoForge"
+        .Forge => "Forge"
+        .Paper => "Paper"
+        .Vanilla => "Vanilla"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn fmt_val(v: Option<JvmVal>) -> str {
+    match v {
+        .None => "void"
+        .Some(.Int { v: x }) => "int($x)"
+        .Some(.Long { v: x }) => "long($x)"
+        .Some(.Float { bits }) => {
+            let f = std.f32.from_bits(bits)
+            "float($f)"
+        }
+        .Some(.Double { bits }) => {
+            let d = std.f64.from_bits(bits)
+            "double($d)"
+        }
+        .Some(.Ref { id }) => "ref(#$id)"
+    }
+}
+
+priv fn fmt_class_err(e: ClassError) -> str {
+    match e {
+        .BadMagic { found } => "BadMagic($found)"
+        .Truncated { offset, needed, len } => "Truncated(off=$offset needed=$needed len=$len)"
+        .InvalidCpTag { index, tag } => "InvalidCpTag(idx=$index tag=$tag)"
+        .InvalidCpIndex { index } => "InvalidCpIndex($index)"
+        .InvalidCpKind { index } => "InvalidCpKind($index)"
+        .InvalidUtf8 { index } => "InvalidUtf8($index)"
+        .InvalidAnnotationTag { tag } => "InvalidAnnotationTag($tag)"
+        .AttributeOverflow { offset } => "AttributeOverflow($offset)"
+    }
+}
+
+priv fn fmt_jar_err(e: JarError) -> str {
+    match e {
+        .Zip { .. } => "ZipError"
+        .Class { path, err } => {
+            let ce = fmt_class_err(err)
+            "ClassError($path: $ce)"
+        }
+        .Metadata { path, detail } => "MetadataError($path: $detail)"
+        .Io { .. } => "IoError"
+    }
+}
+
+priv fn fmt_jvm_err(e: JvmError) -> str {
+    match e {
+        .ClassNotFound { name } => "ClassNotFound($name)"
+        .MethodNotFound { class_name, name, descriptor } => "MethodNotFound($class_name.$name$descriptor)"
+        .FieldNotFound { class_name, name } => "FieldNotFound($class_name.$name)"
+        .NoCode { class_name, name } => "NoCode($class_name.$name)"
+        .NullPointer { pc } => "NullPointer(pc=$pc)"
+        .ArrayIndexOutOfBounds { index, len } => "ArrayIndexOutOfBounds(idx=$index len=$len)"
+        .Arithmetic { detail } => "Arithmetic($detail)"
+        .StackUnderflow { pc } => "StackUnderflow(pc=$pc)"
+        .StackOverflow { pc } => "StackOverflow(pc=$pc)"
+        .TypeMismatch { detail } => "TypeMismatch($detail)"
+        .UnsupportedOpcode { opcode, pc } => "UnsupportedOpcode(op=$opcode pc=$pc)"
+        .ClassFormat { err } => {
+            let ce = fmt_class_err(err)
+            "ClassFormat($ce)"
+        }
+        .UncaughtException { ref_id, pc } => "UncaughtException(ref=$ref_id pc=$pc)"
+        .StepLimitExceeded { steps } => "StepLimitExceeded($steps)"
+    }
+}
+
+priv fn cmd_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        write_line("usage: blood-jvm scan <jar1> [jar2 ...]")?
+        return 1u8
+    }
+    let total_classes: u64 = 0u64
+    let total_methods: u64 = 0u64
+    let total_code_methods: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let total_cp: u64 = 0u64
+    let total_bc: u64 = 0u64
+    let total_anns: u64 = 0u64
+    let total_mixins: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let total_ns: u64 = 0u64
+    let jar_count: u64 = 0u64
+
+    for i in 1u64..args.len() {
+        let path = args[i]
+        let stats = try { scan_jar_file(path)? } catch {
+            err => {
+                let msg = fmt_jar_err(err)
+                write_line("SCAN_FAIL $path: $msg")?
+                return 1u8
+            }
+        }
+        jar_count += 1u64
+        total_classes += stats.class_count
+        total_methods += stats.method_count
+        total_code_methods += stats.code_method_count
+        total_fields += stats.field_count
+        total_cp += stats.cp_entries_total
+        total_bc += stats.bytecode_bytes
+        total_anns += stats.annotation_count
+        total_mixins += stats.mixin_class_count
+        total_bytes += stats.class_bytes_total
+        total_ns += stats.elapsed_ns
+
+        let ms = stats.elapsed_ns.to_f64() / 1_000_000.0f64
+        let cps = if stats.elapsed_ns > 0u64 {
+            stats.class_count.to_f64() * 1_000_000_000.0f64 / stats.elapsed_ns.to_f64()
+        } else {
+            0.0f64
+        }
+        let mod_summary: str = if stats.mods.is_empty() {
+            "none"
+        } else {
+            let m0 = stats.mods.view_of()[0u64]
+            let ldr = fmt_loader(m0.loader)
+            "$ldr:${m0.mod_id}@${m0.version}(ep=${m0.entrypoints.len()},mx=${m0.mixins.len()})"
+        }
+        write_line("JAR ${stats.label} | mod=$mod_summary | classes=${stats.class_count} methods=${stats.method_count} code_methods=${stats.code_method_count} bc=${stats.bytecode_bytes}B anns=${stats.annotation_count} mixins=${stats.mixin_class_count} nested_jars=${stats.nested_jar_count} max_major=${stats.max_class_major} | ${ms} ms (${cps} classes/s)")?
+    }
+
+    let total_ms = total_ns.to_f64() / 1_000_000.0f64
+    let total_cps = if total_ns > 0u64 {
+        total_classes.to_f64() * 1_000_000_000.0f64 / total_ns.to_f64()
+    } else {
+        0.0f64
+    }
+    let mb_s = if total_ns > 0u64 {
+        (total_bytes.to_f64() / (1024.0f64 * 1024.0f64)) * 1_000_000_000.0f64 / total_ns.to_f64()
+    } else {
+        0.0f64
+    }
+    write_line("TOTAL jars=$jar_count classes=$total_classes methods=$total_methods code_methods=$total_code_methods fields=$total_fields cp=$total_cp bc=${total_bc}B anns=$total_anns mixins=$total_mixins class_bytes=$total_bytes | ${total_ms} ms | ${total_cps} classes/s | ${mb_s} MB/s")?
+    0u8
+}
+
+priv fn load_input_into_vm(mut vm: Vm, path: str, target_class: str) needs { std.sys.Fs } fails { JarError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        err => fail .Io { err }
+    }
+    if path.ends_with(".jar") {
+        // Load requested class (or all classes if target_class is empty)
+        if target_class.is_empty() {
+            let classes = load_jar_classes(raw.view_of(), "")?
+            for cf in classes.view_of() {
+                let _cid = try { vm.load_class(cf)? } catch {
+                    err => fail .Metadata { path: path.clone(), detail: fmt_jvm_err(err) }
+                }
+            }
+        } else {
+            let cf = load_class_from_jar(raw.view_of(), target_class)?
+            let _cid = try { vm.load_class(cf)? } catch {
+                err => fail .Metadata { path: path.clone(), detail: fmt_jvm_err(err) }
+            }
+        }
+    } else {
+        let _cid = try { vm.load_class_bytes(raw.view_of())? } catch {
+            JvmError.ClassFormat { err } => fail .Class { path: path.clone(), err }
+            err => fail .Metadata { path: path.clone(), detail: fmt_jvm_err(err) }
+        }
+    }
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 5u64 {
+        write_line("usage: blood-jvm run <file.class|file.jar> <class_name> <method> <descriptor> [int_args...]")?
+        return 1u8
+    }
+    let path = args[1u64]
+    let class_name = args[2u64]
+    let method_name = args[3u64]
+    let descriptor = args[4u64]
+
+    let vm = Vm.new()
+    let load_target = if path.ends_with(".jar") { class_name.clone() } else { "" }
+    try { load_input_into_vm(mut vm, path, load_target)? } catch {
+        err => {
+            let msg = fmt_jar_err(err)
+            write_line("LOAD_FAIL: $msg")?
+            return 1u8
+        }
+    }
+
+    let jargs: Vec<JvmVal> = []
+    for i in 5u64..args.len() {
+        let v = std.num.parse_i64(args[i]) catch {
+            std.Malformed { .. } => 0i64
+            std.Overflow { .. } => 0i64
+        }
+        jargs.push(jval_int(v.to_i32()))
+    }
+
+    let t0 = std.perf.now_ns()
+    let res = try { vm.invoke_static(class_name, method_name, descriptor, jargs.view_of())? } catch {
+        err => {
+            let msg = fmt_jvm_err(err)
+            write_line("RUN_FAIL: $msg")?
+            return 1u8
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    let ms = dt.to_f64() / 1_000_000.0f64
+    let rv = fmt_val(res)
+    write_line("RESULT $class_name.$method_name$descriptor => $rv | ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
+    0u8
+}
+
+priv struct BenchTarget {
+    label: str
+    class_name: str
+    method_name: str
+    desc: str
+}
+
+priv fn run_bench_case(
+    mut vm: Vm,
+    target: BenchTarget,
+    args: [JvmVal],
+    iters: u64,
+) -> str fails { JvmError } {
+    // Warmup
+    let _warm = vm.invoke_static(target.class_name, target.method_name, target.desc, args)?
+    vm.state.ops_executed = 0u64
+    vm.state.native_calls = 0u64
+
+    let t0 = std.perf.now_ns()
+    let last: Option<JvmVal> = .None
+    for _ in 0u64..iters {
+        last = vm.invoke_static(target.class_name, target.method_name, target.desc, args)?
+    }
+    let dt = std.perf.now_ns() - t0
+    let ms = dt.to_f64() / 1_000_000.0f64
+    let mops = if dt > 0u64 {
+        (vm.state.ops_executed.to_f64() * 1_000.0f64) / dt.to_f64()
+    } else {
+        0.0f64
+    }
+    let rv = fmt_val(last)
+    "BENCH ${target.label} | result=$rv | ops=${vm.state.ops_executed} | native=${vm.state.native_calls} | ${ms} ms | ${mops} Mops/s"
+}
+
+priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        write_line("usage: blood-jvm bench <bench.jar>")?
+        return 1u8
+    }
+    let jar_path = args[1u64]
+    let vm = Vm.new()
+    try { load_input_into_vm(mut vm, jar_path, "")? } catch {
+        err => {
+            let msg = fmt_jar_err(err)
+            write_line("BENCH_LOAD_FAIL: $msg")?
+            return 1u8
+        }
+    }
+    write_line("Loaded ${vm.classes.len()} classes from $jar_path")?
+
+    let lines: Vec<str> = try {
+        let out: Vec<str> = []
+        let a_loop: Vec<JvmVal> = [jval_int(500_000i32)]
+        let t_loop = BenchTarget { label: "tight_int_loop(500k)", class_name: "bench/JvmBench", method_name: "tightIntLoop", desc: "(I)I" }
+        out.push(run_bench_case(mut vm, t_loop, a_loop.view_of(), 10u64)?)
+
+        let a_sieve: Vec<JvmVal> = [jval_int(10_000i32)]
+        let t_sieve = BenchTarget { label: "array_sieve(10k)", class_name: "bench/JvmBench", method_name: "sieveCount", desc: "(I)I" }
+        out.push(run_bench_case(mut vm, t_sieve, a_sieve.view_of(), 20u64)?)
+
+        let a_virt: Vec<JvmVal> = [jval_int(50_000i32)]
+        let t_virt = BenchTarget { label: "virtual_dispatch(50k)", class_name: "bench/JvmBench", method_name: "virtualDispatchSum", desc: "(I)I" }
+        out.push(run_bench_case(mut vm, t_virt, a_virt.view_of(), 5u64)?)
+
+        let a_world: Vec<JvmVal> = [jval_int(16i32)]
+        let t_world = BenchTarget { label: "mc_world_mod_tick(16x16)", class_name: "bench/JvmBench", method_name: "worldCarveTick", desc: "(I)I" }
+        out.push(run_bench_case(mut vm, t_world, a_world.view_of(), 10u64)?)
+        out
+    } catch {
+        err => {
+            let msg = fmt_jvm_err(err)
+            write_line("BENCH_FAIL: $msg")?
+            return 1u8
+        }
+    }
+    for line in lines.view_of() {
+        write_line(line)?
+    }
+    write_line("WORLD_HOST non_air=${vm.state.world.non_air_count()} get_calls=${vm.state.world.get_calls} set_calls=${vm.state.world.set_calls} block(0,64,0)=${vm.state.world.peek_block(0i32, 64i32, 0i32)}")?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() {
+                write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + bytecode interpreter")?
+                write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] | bench <bench.jar>")?
+                return 0u8
+            }
+            let cmd = args[0u64]
+            if cmd == "scan" {
+                cmd_scan(args.view_of())?
+            } else if cmd == "run" {
+                cmd_run(args.view_of())?
+            } else if cmd == "bench" {
+                cmd_bench(args.view_of())?
+            } else {
+                write_line("unknown command: $cmd")?
+                1u8
+            }
+        } catch {
+            std.sys.IoError { .. } => 2u8
+        }
+    }
+}

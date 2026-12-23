@@ -1,0 +1,2317 @@
+/// Pure-Blood JVM Bytecode Interpreter & Native Blood Host Bridge.
+///
+/// Executes real JVMS §6 bytecode directly from parsed `ClassFile`s with:
+/// - Zero-allocation call frames (pre-allocated flat eval stack + locals arena)
+/// - Split immutable `LoadedClass` store vs mutable `VmState` (zero bytecode cloning)
+/// - Full int/long/float/double math, shifts, conversions, branches, switches
+/// - Arrays (all 8 primitive types + reference arrays), objects, inheritance, virtual dispatch
+/// - Exception throwing (`athrow`) and `exception_table` unwinding
+/// - Clean native Blood host bridge (`mc/World.getBlockState`/`setBlockState`/`fillBox` + `java/lang/Math`/`Float`/`Double`/`Integer`/`System`)
+namespace jvm
+
+// ── Tagged JVM runtime value ────────────────────────────────────────────────
+
+/// Compact tagged JVM stack/local/field value.
+/// Floats/doubles store raw IEEE-754 bits so `Eq` and NaN preservation match JVMS.
+@derive(Copy, Eq, Show)
+pub enum JvmVal {
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { bits: u32 }
+    Double { bits: u64 }
+    /// `id == 0` is `null`; `id >= 1` indexes `heap.objects[id - 1]`.
+    Ref { id: u32 }
+}
+
+pub fn jval_null() -> JvmVal { .Ref { id: 0u32 } }
+pub fn jval_int(v: i32) -> JvmVal { .Int { v } }
+pub fn jval_long(v: i64) -> JvmVal { .Long { v } }
+pub fn jval_float(f: f32) -> JvmVal { .Float { bits: std.f32.to_bits(f) } }
+pub fn jval_double(d: f64) -> JvmVal { .Double { bits: std.f64.to_bits(d) } }
+
+priv fn jval_is_cat2(v: JvmVal) -> bool {
+    match v {
+        .Long { .. } | .Double { .. } => true
+        _ => false
+    }
+}
+
+pub fn jval_as_int(v: JvmVal) -> i32 fails { JvmError } {
+    match v {
+        .Int { v: x } => x
+        _ => fail .TypeMismatch { detail: "expected int" }
+    }
+}
+
+pub fn jval_as_long(v: JvmVal) -> i64 fails { JvmError } {
+    match v {
+        .Long { v: x } => x
+        _ => fail .TypeMismatch { detail: "expected long" }
+    }
+}
+
+pub fn jval_as_float(v: JvmVal) -> f32 fails { JvmError } {
+    match v {
+        .Float { bits } => std.f32.from_bits(bits)
+        _ => fail .TypeMismatch { detail: "expected float" }
+    }
+}
+
+pub fn jval_as_double(v: JvmVal) -> f64 fails { JvmError } {
+    match v {
+        .Double { bits } => std.f64.from_bits(bits)
+        _ => fail .TypeMismatch { detail: "expected double" }
+    }
+}
+
+pub fn jval_as_ref(v: JvmVal) -> u32 fails { JvmError } {
+    match v {
+        .Ref { id } => id
+        _ => fail .TypeMismatch { detail: "expected ref" }
+    }
+}
+
+priv fn default_val_for_desc(desc: str) -> JvmVal {
+    if desc.is_empty() {
+        return jval_int(0i32)
+    }
+    let b = desc.byte(0u64)
+    if b == 74u8 {
+        // 'J'
+        jval_long(0i64)
+    } else if b == 70u8 {
+        // 'F'
+        jval_float(0.0f32)
+    } else if b == 68u8 {
+        // 'D'
+        jval_double(0.0f64)
+    } else if b == 76u8 || b == 91u8 {
+        // 'L' or '['
+        jval_null()
+    } else {
+        jval_int(0i32)
+    }
+}
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+pub enum JvmError {
+    ClassNotFound { name: str }
+    MethodNotFound { class_name: str, name: str, descriptor: str }
+    FieldNotFound { class_name: str, name: str }
+    NoCode { class_name: str, name: str }
+    NullPointer { pc: u64 }
+    ArrayIndexOutOfBounds { index: i32, len: u64 }
+    Arithmetic { detail: str }
+    StackUnderflow { pc: u64 }
+    StackOverflow { pc: u64 }
+    TypeMismatch { detail: str }
+    UnsupportedOpcode { opcode: u8, pc: u64 }
+    ClassFormat { err: ClassError }
+    UncaughtException { ref_id: u32, pc: u64 }
+    StepLimitExceeded { steps: u64 }
+}
+
+// ── Heap objects (typed SoA arenas for zero-copy in-place mutation) ─────────
+
+@derive(Copy, Eq, Show)
+pub enum HeapKind {
+    Instance { idx: u32 }
+    IntArray { idx: u32 }
+    LongArray { idx: u32 }
+    FloatArray { idx: u32 }
+    DoubleArray { idx: u32 }
+    ByteArray { idx: u32 }
+    CharArray { idx: u32 }
+    ShortArray { idx: u32 }
+    RefArray { idx: u32 }
+    StringObj { idx: u32 }
+}
+
+pub struct HeapInstance {
+    pub class_id: u32
+    pub fields: Vec<JvmVal>
+}
+
+pub struct JvmHeap {
+    pub kinds: Vec<HeapKind>
+    pub instances: Vec<HeapInstance>
+    pub int_arrays: Vec<Vec<i32>>
+    pub long_arrays: Vec<Vec<i64>>
+    pub float_arrays: Vec<Vec<f32>>
+    pub double_arrays: Vec<Vec<f64>>
+    pub byte_arrays: Vec<Vec<i8>>
+    pub char_arrays: Vec<Vec<u16>>
+    pub short_arrays: Vec<Vec<i16>>
+    pub ref_arrays: Vec<Vec<u32>>
+    pub strings: Vec<str>
+}
+
+pub fn JvmHeap.new() -> JvmHeap {
+    JvmHeap {
+        kinds: Vec.with_capacity(64u64),
+        instances: [],
+        int_arrays: [],
+        long_arrays: [],
+        float_arrays: [],
+        double_arrays: [],
+        byte_arrays: [],
+        char_arrays: [],
+        short_arrays: [],
+        ref_arrays: [],
+        strings: [],
+    }
+}
+
+pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<JvmVal>) -> u32 {
+    let idx = h.instances.len().to_u32()
+    h.instances.push(HeapInstance { class_id, fields: move fields })
+    h.kinds.push(.Instance { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
+    let idx = h.strings.len().to_u32()
+    h.strings.push(move text)
+    h.kinds.push(.StringObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_int_array(mut h: JvmHeap, move data: Vec<i32>) -> u32 {
+    let idx = h.int_arrays.len().to_u32()
+    h.int_arrays.push(move data)
+    h.kinds.push(.IntArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_long_array(mut h: JvmHeap, move data: Vec<i64>) -> u32 {
+    let idx = h.long_arrays.len().to_u32()
+    h.long_arrays.push(move data)
+    h.kinds.push(.LongArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_float_array(mut h: JvmHeap, move data: Vec<f32>) -> u32 {
+    let idx = h.float_arrays.len().to_u32()
+    h.float_arrays.push(move data)
+    h.kinds.push(.FloatArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_double_array(mut h: JvmHeap, move data: Vec<f64>) -> u32 {
+    let idx = h.double_arrays.len().to_u32()
+    h.double_arrays.push(move data)
+    h.kinds.push(.DoubleArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_byte_array(mut h: JvmHeap, move data: Vec<i8>) -> u32 {
+    let idx = h.byte_arrays.len().to_u32()
+    h.byte_arrays.push(move data)
+    h.kinds.push(.ByteArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_char_array(mut h: JvmHeap, move data: Vec<u16>) -> u32 {
+    let idx = h.char_arrays.len().to_u32()
+    h.char_arrays.push(move data)
+    h.kinds.push(.CharArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_short_array(mut h: JvmHeap, move data: Vec<i16>) -> u32 {
+    let idx = h.short_arrays.len().to_u32()
+    h.short_arrays.push(move data)
+    h.kinds.push(.ShortArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, move data: Vec<u32>) -> u32 {
+    let idx = h.ref_arrays.len().to_u32()
+    h.ref_arrays.push(move data)
+    h.kinds.push(.RefArray { idx })
+    h.kinds.len().to_u32()
+}
+
+// ── Native Blood Minecraft World Host Bridge ────────────────────────────────
+
+/// Mojang 1.14+ 26/12/26-bit BlockPos packing: `((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)`.
+pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
+    let xu = (x.to_i64().to_u64() & 0x3ff_ffffu64) << 38u64
+    let zu = (z.to_i64().to_u64() & 0x3ff_ffffu64) << 12u64
+    let yu = y.to_i64().to_u64() & 0xfffu64
+    (xu | zu | yu).to_i64()
+}
+
+/// Pure-Blood host world state exposed to Java mod bytecode via `mc/World`.
+pub struct WorldHost {
+    pub blocks: Map<i64, i32>
+    pub get_calls: u64
+    pub set_calls: u64
+}
+
+pub fn WorldHost.new() -> WorldHost {
+    WorldHost {
+        blocks: Map.new(),
+        get_calls: 0u64,
+        set_calls: 0u64,
+    }
+}
+
+pub fn WorldHost.get_block(mut w: WorldHost, x: i32, y: i32, z: i32) -> i32 {
+    w.get_calls += 1u64
+    let key = pack_block_pos(x, y, z)
+    w.blocks.lookup(key) ?? 0i32
+}
+
+pub fn WorldHost.set_block(mut w: WorldHost, x: i32, y: i32, z: i32, state: i32) {
+    w.set_calls += 1u64
+    let key = pack_block_pos(x, y, z)
+    if state == 0i32 {
+        let _old = w.blocks.remove(key)
+    } else {
+        w.blocks.insert(key, state)
+    }
+}
+
+pub fn WorldHost.peek_block(w: WorldHost, x: i32, y: i32, z: i32) -> i32 {
+    let key = pack_block_pos(x, y, z)
+    w.blocks.lookup(key) ?? 0i32
+}
+
+pub fn WorldHost.non_air_count(w: WorldHost) -> u64 {
+    w.blocks.len()
+}
+
+// ── Pre-indexed loaded class representation ─────────────────────────────────
+
+pub enum ResolvedCp {
+    None
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { bits: u32 }
+    Double { bits: u64 }
+    StringLit { text: str }
+    ClassRef { name: str }
+    MemberRef { owner: str, name: str, descriptor: str, key: str }
+}
+
+pub struct LoadedMethod {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+    pub has_code: bool
+    pub max_stack: u16
+    pub max_locals: u16
+    pub bytecode: Vec<u8>
+    pub exception_table: Vec<ExceptionHandler>
+}
+
+pub struct LoadedClass {
+    pub class_id: u32
+    pub name: str
+    pub super_name: str
+    pub super_id: Option<u32>
+    pub access_flags: u16
+    pub cp_resolved: Vec<ResolvedCp>
+    pub instance_field_count: u64
+    pub instance_field_slots: Map<str, u64>
+    pub instance_field_defaults: Vec<JvmVal>
+    pub static_field_slots: Map<str, u64>
+    pub static_field_defaults: Vec<JvmVal>
+    pub methods: Vec<LoadedMethod>
+    pub method_map: Map<str, u64>
+}
+
+// ── Mutable VM execution state ──────────────────────────────────────────────
+
+pub struct VmState {
+    pub eval_stack: Vec<JvmVal>
+    pub locals_buf: Vec<JvmVal>
+    pub heap: JvmHeap
+    pub statics: Vec<Vec<JvmVal>>
+    pub world: WorldHost
+    pub ops_executed: u64
+    pub native_calls: u64
+    pub call_depth: u32
+    pub max_steps: u64
+}
+
+pub struct Vm {
+    pub classes: Vec<LoadedClass>
+    pub class_map: Map<str, u32>
+    pub state: VmState
+}
+
+pub fn Vm.new() -> Vm {
+    let eval_stack: Vec<JvmVal> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 {
+        eval_stack.push(jval_int(0i32))
+    }
+    let locals_buf: Vec<JvmVal> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 {
+        locals_buf.push(jval_int(0i32))
+    }
+    Vm {
+        classes: [],
+        class_map: Map.new(),
+        state: VmState {
+            eval_stack: move eval_stack,
+            locals_buf: move locals_buf,
+            heap: JvmHeap.new(),
+            statics: [],
+            world: WorldHost.new(),
+            ops_executed: 0u64,
+            native_calls: 0u64,
+            call_depth: 0u32,
+            max_steps: 500_000_000u64,
+        },
+    }
+}
+
+/// Load a parsed `ClassFile` into the VM, pre-resolving constant pool refs,
+/// inherited instance field layout, static fields, and O(1) method lookup table.
+pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
+    let class_id = vm.classes.len().to_u32()
+    let name = cf.this_name.clone()
+    let super_name = cf.super_name.clone()
+    let super_id = vm.class_map.lookup(super_name)
+
+    // Build instance field layout (inheriting superclass fields first if loaded)
+    let inst_slots: Map<str, u64> = Map.new()
+    let inst_defaults: Vec<JvmVal> = []
+    if super_id is .Some(sid) {
+        let sc = vm.classes.view_of()[sid.to_u64()]
+        for d in sc.instance_field_defaults.view_of() {
+            inst_defaults.push(d)
+        }
+        let skeys = sc.instance_field_slots.keys_view()
+        for k in skeys {
+            if sc.instance_field_slots.lookup(k) is .Some(slot) {
+                inst_slots.insert(k.clone(), slot)
+            }
+        }
+    }
+
+    let static_slots: Map<str, u64> = Map.new()
+    let static_defaults: Vec<JvmVal> = []
+    let cp_view = cf.cp.view_of()
+    for f in cf.fields.view_of() {
+        let def_v = if f.constant_value_index is .Some(cvi) {
+            let idx = cvi.to_u64()
+            if idx > 0u64 && idx < cp_view.len() {
+                match cp_view[idx] {
+                    .Integer { value } => jval_int(value)
+                    .Long { value } => jval_long(value)
+                    .Float { bits } => JvmVal.Float { bits }
+                    .Double { bits } => JvmVal.Double { bits }
+                    _ => default_val_for_desc(f.descriptor)
+                }
+            } else {
+                default_val_for_desc(f.descriptor)
+            }
+        } else {
+            default_val_for_desc(f.descriptor)
+        }
+        if (f.access_flags & ACC_STATIC) != 0u16 {
+            let slot = static_defaults.len()
+            static_slots.insert(f.name.clone(), slot)
+            static_defaults.push(def_v)
+        } else {
+            let slot = inst_defaults.len()
+            inst_slots.insert(f.name.clone(), slot)
+            inst_defaults.push(def_v)
+        }
+    }
+
+    // Pre-resolve constant pool entries for zero-parse dispatch
+    let cp_resolved: Vec<ResolvedCp> = Vec.with_capacity(cp_view.len())
+    for i in 0u64..cp_view.len() {
+        let idx16 = i.to_u16()
+        let entry: ResolvedCp = try {
+            match cp_view[i] {
+                .Integer { value } => .Int { v: value }
+                .Long { value } => .Long { v: value }
+                .Float { bits } => .Float { bits }
+                .Double { bits } => .Double { bits }
+                .StringRef { .. } => {
+                    let s = cp_string_val(cp_view, idx16)?
+                    .StringLit { text: move s }
+                }
+                .Class { name_index } => {
+                    let cn = cp_utf8(cp_view, name_index)?
+                    .ClassRef { name: move cn }
+                }
+                .Fieldref { .. } | .Methodref { .. } | .InterfaceMethodref { .. } => {
+                    let mr = cp_member_ref(cp_view, idx16)?
+                    let key = "${mr.1}${mr.2}"
+                    .MemberRef { owner: move mr.0, name: move mr.1, descriptor: move mr.2, key: move key }
+                }
+                _ => .None
+            }
+        } catch {
+            err => fail .ClassFormat { err }
+        }
+        cp_resolved.push(move entry)
+    }
+
+    // Index methods
+    let methods: Vec<LoadedMethod> = Vec.with_capacity(cf.methods.len())
+    let method_map: Map<str, u64> = Map.new()
+    for m in cf.methods.view_of() {
+        let midx = methods.len()
+        let key = "${m.name}${m.descriptor}"
+        method_map.insert(move key, midx)
+        let lm = match m.code {
+            .Some(ca) => {
+                let bc: Vec<u8> = Vec.with_capacity(ca.bytecode.len())
+                for b in ca.bytecode.view_of() { bc.push(b) }
+                let exs: Vec<ExceptionHandler> = Vec.with_capacity(ca.exception_table.len())
+                for eh in ca.exception_table.view_of() { exs.push(eh) }
+                LoadedMethod {
+                    name: m.name.clone(),
+                    descriptor: m.descriptor.clone(),
+                    access_flags: m.access_flags,
+                    has_code: true,
+                    max_stack: ca.max_stack,
+                    max_locals: ca.max_locals,
+                    bytecode: move bc,
+                    exception_table: move exs,
+                }
+            }
+            .None => LoadedMethod {
+                name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                access_flags: m.access_flags,
+                has_code: false,
+                max_stack: 0u16,
+                max_locals: 0u16,
+                bytecode: [],
+                exception_table: [],
+            }
+        }
+        methods.push(move lm)
+    }
+
+    let static_live: Vec<JvmVal> = Vec.with_capacity(static_defaults.len())
+    for sv in static_defaults.view_of() {
+        static_live.push(sv)
+    }
+    vm.state.statics.push(move static_live)
+
+    let inst_count = inst_defaults.len()
+    let lc = LoadedClass {
+        class_id,
+        name: name.clone(),
+        super_name: move super_name,
+        super_id,
+        access_flags: cf.access_flags,
+        cp_resolved: move cp_resolved,
+        instance_field_count: inst_count,
+        instance_field_slots: move inst_slots,
+        instance_field_defaults: move inst_defaults,
+        static_field_slots: move static_slots,
+        static_field_defaults: move static_defaults,
+        methods: move methods,
+        method_map: move method_map,
+    }
+    vm.classes.push(move lc)
+    vm.class_map.insert(move name, class_id)
+    class_id
+}
+
+/// Parse raw `.class` bytes and load into `vm`.
+pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
+    let cf = try { parse_class(data)? } catch {
+        err => fail .ClassFormat { err }
+    }
+    vm.load_class(cf)?
+}
+
+/// Invoke a static method on a loaded class by name & JVM descriptor.
+pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> fails { JvmError } {
+    let .Some(cid) = vm.class_map.lookup(class_name) else {
+        fail .ClassNotFound { name: class_name.clone() }
+    }
+    let key = "$method_name$descriptor"
+    let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else {
+        fail .MethodNotFound { class_name: class_name.clone(), name: method_name.clone(), descriptor: descriptor.clone() }
+    }
+    let slot: u64 = 0u64
+    for a in args {
+        vm.state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+    exec_frame(vm.classes.view_of(), vm.class_map, mut vm.state, cid, midx, 0u64, 0u64)?
+}
+
+/// Run a class's `<clinit>()V` static initializer if present.
+pub fn Vm.init_class(mut vm: Vm, class_name: str) fails { JvmError } {
+    let .Some(cid) = vm.class_map.lookup(class_name) else {
+        fail .ClassNotFound { name: class_name.clone() }
+    }
+    if vm.classes.view_of()[cid.to_u64()].method_map.lookup("<clinit>()V") is .Some(midx) {
+        let _r = exec_frame(vm.classes.view_of(), vm.class_map, mut vm.state, cid, midx, 0u64, 0u64)?
+    }
+}
+
+// ── Descriptor parsing helpers ──────────────────────────────────────────────
+
+/// Count argument values (number of `JvmVal` pops from operand stack) in a JVM method descriptor.
+priv fn count_method_args(desc: str) -> u64 {
+    let n = desc.len()
+    let i: u64 = 1u64
+    let count: u64 = 0u64
+    while i < n {
+        let b = desc.byte(i)
+        if b == 41u8 {
+            // ')'
+            break
+        }
+        if b == 76u8 {
+            // 'L...;'
+            i += 1u64
+            while i < n && desc.byte(i) != 59u8 {
+                i += 1u64
+            }
+            i += 1u64
+            count += 1u64
+        } else if b == 91u8 {
+            // '[' array prefix
+            i += 1u64
+        } else {
+            i += 1u64
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ── JVMS numeric conversion helpers ─────────────────────────────────────────
+
+priv fn f32_to_jint(x: f32) -> i32 {
+    if x != x {
+        return 0i32
+    }
+    if x >= 2147483648.0f32 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f32 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn f32_to_jlong(x: f32) -> i64 {
+    if x != x {
+        return 0i64
+    }
+    if x >= 9223372036854775808.0f32 {
+        return 9223372036854775807i64
+    }
+    if x <= -9223372036854775808.0f32 {
+        return -9223372036854775808i64
+    }
+    x.to_i64()
+}
+
+priv fn f64_to_jint(x: f64) -> i32 {
+    if x != x {
+        return 0i32
+    }
+    if x >= 2147483647.0f64 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f64 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn f64_to_jlong(x: f64) -> i64 {
+    if x != x {
+        return 0i64
+    }
+    if x >= 9223372036854775808.0f64 {
+        return 9223372036854775807i64
+    }
+    if x <= -9223372036854775808.0f64 {
+        return -9223372036854775808i64
+    }
+    x.to_i64()
+}
+
+priv fn j_idiv(a: i32, b: i32) -> i32 fails { JvmError } {
+    if b == 0i32 {
+        fail .Arithmetic { detail: "int division by zero" }
+    }
+    if a == -2147483648i32 && b == -1i32 {
+        return -2147483648i32
+    }
+    a / b
+}
+
+priv fn j_irem(a: i32, b: i32) -> i32 fails { JvmError } {
+    if b == 0i32 {
+        fail .Arithmetic { detail: "int remainder by zero" }
+    }
+    if a == -2147483648i32 && b == -1i32 {
+        return 0i32
+    }
+    a % b
+}
+
+priv fn j_ldiv(a: i64, b: i64) -> i64 fails { JvmError } {
+    if b == 0i64 {
+        fail .Arithmetic { detail: "long division by zero" }
+    }
+    if a == -9223372036854775808i64 && b == -1i64 {
+        return -9223372036854775808i64
+    }
+    a / b
+}
+
+priv fn j_lrem(a: i64, b: i64) -> i64 fails { JvmError } {
+    if b == 0i64 {
+        fail .Arithmetic { detail: "long remainder by zero" }
+    }
+    if a == -9223372036854775808i64 && b == -1i64 {
+        return 0i64
+    }
+    a % b
+}
+
+priv fn popcount_u32(v: u32) -> i32 {
+    let x = v
+    let c: i32 = 0i32
+    while x != 0u32 {
+        x = x & (x - 1u32)
+        c += 1i32
+    }
+    c
+}
+
+priv fn read_be_i16(code: [u8], pos: u64) -> i32 {
+    let u = (code[pos].to_u16() << 8u16) | code[pos + 1u64].to_u16()
+    u.to_i16().to_i32()
+}
+
+priv fn read_be_u16(code: [u8], pos: u64) -> u64 {
+    ((code[pos].to_u64() << 8u64) | code[pos + 1u64].to_u64())
+}
+
+priv fn read_be_i32(code: [u8], pos: u64) -> i32 {
+    let u = (code[pos].to_u32() << 24u32)
+        | (code[pos + 1u64].to_u32() << 16u32)
+        | (code[pos + 2u64].to_u32() << 8u32)
+        | code[pos + 3u64].to_u32()
+    u.to_i32()
+}
+
+priv fn branch_target(pc: u64, offset: i32) -> u64 {
+    (pc.to_i64() + offset.to_i64()).to_u64()
+}
+
+// ── Native Blood Host Bridge dispatch ───────────────────────────────────────
+
+/// Attempt to satisfy a method invocation via a pure-Blood host function.
+/// Returns `.Some(Option<JvmVal>)` if handled natively (inner `Option` is the Java return value),
+/// or `.None` if this call should resolve to loaded JVM bytecode.
+priv fn try_host_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    // ── Minecraft World Host Bridge (`mc/World` / `net/minecraft/world/World`) ──
+    if owner == "mc/World" || owner == "net/minecraft/world/World" {
+        state.native_calls += 1u64
+        if name == "getBlockState" && desc == "(III)I" {
+            let x = jval_as_int(args[0u64])?
+            let y = jval_as_int(args[1u64])?
+            let z = jval_as_int(args[2u64])?
+            let st = state.world.get_block(x, y, z)
+            return .Some(.Some(jval_int(st)))
+        }
+        if name == "setBlockState" && desc == "(IIII)V" {
+            let x = jval_as_int(args[0u64])?
+            let y = jval_as_int(args[1u64])?
+            let z = jval_as_int(args[2u64])?
+            let st = jval_as_int(args[3u64])?
+            state.world.set_block(x, y, z, st)
+            return .Some(.None)
+        }
+        if name == "fillBox" && desc == "(IIIIIII)I" {
+            let x0 = jval_as_int(args[0u64])?
+            let y0 = jval_as_int(args[1u64])?
+            let z0 = jval_as_int(args[2u64])?
+            let x1 = jval_as_int(args[3u64])?
+            let y1 = jval_as_int(args[4u64])?
+            let z1 = jval_as_int(args[5u64])?
+            let st = jval_as_int(args[6u64])?
+            let count: i32 = 0i32
+            let x = x0
+            while x <= x1 {
+                let y = y0
+                while y <= y1 {
+                    let z = z0
+                    while z <= z1 {
+                        state.world.set_block(x, y, z, st)
+                        count += 1i32
+                        z += 1i32
+                    }
+                    y += 1i32
+                }
+                x += 1i32
+            }
+            return .Some(.Some(jval_int(count)))
+        }
+        if name == "getBlockCount" && desc == "()I" {
+            return .Some(.Some(jval_int(state.world.non_air_count().to_i32())))
+        }
+        if name == "getSetCalls" && desc == "()J" {
+            return .Some(.Some(jval_long(state.world.set_calls.to_i64())))
+        }
+        if name == "getGetCalls" && desc == "()J" {
+            return .Some(.Some(jval_long(state.world.get_calls.to_i64())))
+        }
+    }
+
+    // ── Standard Java JDK core methods ──
+    if name == "<init>" && (owner == "java/lang/Object" || owner == "java/lang/Throwable" || owner == "java/lang/Exception" || owner == "java/lang/RuntimeException") {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+
+    if owner == "java/lang/Math" {
+        state.native_calls += 1u64
+        if name == "abs" && desc == "(I)I" {
+            let a = jval_as_int(args[0u64])?
+            return .Some(.Some(jval_int(if a < 0i32 { std.i32.wrapping_sub(0i32, a) } else { a })))
+        }
+        if name == "abs" && desc == "(J)J" {
+            let a = jval_as_long(args[0u64])?
+            return .Some(.Some(jval_long(if a < 0i64 { std.i64.wrapping_sub(0i64, a) } else { a })))
+        }
+        if name == "abs" && desc == "(F)F" {
+            let bits = match args[0u64] {
+                .Float { bits: b } => b & 0x7fff_ffffu32
+                _ => fail .TypeMismatch { detail: "Math.abs(F)" }
+            }
+            return .Some(.Some(.Float { bits }))
+        }
+        if name == "abs" && desc == "(D)D" {
+            let bits = match args[0u64] {
+                .Double { bits: b } => b & 0x7fff_ffff_ffff_ffffu64
+                _ => fail .TypeMismatch { detail: "Math.abs(D)" }
+            }
+            return .Some(.Some(.Double { bits }))
+        }
+        if name == "min" && desc == "(II)I" {
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(II)I" {
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(JJ)J" {
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(JJ)J" {
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(FF)F" {
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            return .Some(.Some(jval_float(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(FF)F" {
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            return .Some(.Some(jval_float(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(DD)D" {
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            return .Some(.Some(jval_double(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(DD)D" {
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            return .Some(.Some(jval_double(if a > b { a } else { b })))
+        }
+        if name == "sqrt" && desc == "(D)D" {
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.sqrt(a))))
+        }
+        if name == "floor" && desc == "(D)D" {
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.floor(a))))
+        }
+        if name == "ceil" && desc == "(D)D" {
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.ceil(a))))
+        }
+        if name == "floorDiv" && desc == "(II)I" {
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let r = j_idiv(a, b)?
+            let adj = if (a ^ b) < 0i32 && (r * b != a) { r - 1i32 } else { r }
+            return .Some(.Some(jval_int(adj)))
+        }
+        if name == "floorMod" && desc == "(II)I" {
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let q = j_idiv(a, b)?
+            let fdiv = if (a ^ b) < 0i32 && (q * b != a) { q - 1i32 } else { q }
+            return .Some(.Some(jval_int(std.i32.wrapping_sub(a, std.i32.wrapping_mul(fdiv, b)))))
+        }
+    }
+
+    if owner == "java/lang/Float" {
+        state.native_calls += 1u64
+        if (name == "floatToRawIntBits" || name == "floatToIntBits") && desc == "(F)I" {
+            let bits = match args[0u64] {
+                .Float { bits: b } => b
+                _ => fail .TypeMismatch { detail: "Float.floatToRawIntBits" }
+            }
+            return .Some(.Some(jval_int(bits.to_i32())))
+        }
+        if name == "intBitsToFloat" && desc == "(I)F" {
+            let bits = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(.Float { bits }))
+        }
+    }
+
+    if owner == "java/lang/Double" {
+        state.native_calls += 1u64
+        if (name == "doubleToRawLongBits" || name == "doubleToLongBits") && desc == "(D)J" {
+            let bits = match args[0u64] {
+                .Double { bits: b } => b
+                _ => fail .TypeMismatch { detail: "Double.doubleToRawLongBits" }
+            }
+            return .Some(.Some(jval_long(bits.to_i64())))
+        }
+        if name == "longBitsToDouble" && desc == "(J)D" {
+            let bits = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(.Double { bits }))
+        }
+    }
+
+    if owner == "java/lang/Integer" {
+        state.native_calls += 1u64
+        if name == "numberOfLeadingZeros" && desc == "(I)I" {
+            let x = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(std.u32.leading_zeros(x).to_i32())))
+        }
+        if name == "bitCount" && desc == "(I)I" {
+            let x = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(popcount_u32(x))))
+        }
+    }
+
+    if owner == "java/lang/String" {
+        state.native_calls += 1u64
+        if name == "length" && desc == "()I" {
+            let rid = jval_as_ref(args[0u64])?
+            if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => {
+                    let text = state.heap.strings.view_of()[sidx.to_u64()]
+                    return .Some(.Some(jval_int(text.len().to_i32())))
+                }
+                _ => fail .TypeMismatch { detail: "String.length" }
+            }
+        }
+        if name == "charAt" && desc == "(I)C" {
+            let rid = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => {
+                    let text = state.heap.strings.view_of()[sidx.to_u64()]
+                    if idx < 0i32 || idx.to_u64() >= text.len() {
+                        fail .ArrayIndexOutOfBounds { index: idx, len: text.len() }
+                    }
+                    return .Some(.Some(jval_int(text.byte(idx.to_u64()).to_i32())))
+                }
+                _ => fail .TypeMismatch { detail: "String.charAt" }
+            }
+        }
+    }
+
+    .None
+}
+
+// ── Class / Method resolution helpers ───────────────────────────────────────
+
+priv fn resolve_method_walk(
+    classes: [LoadedClass],
+    start_cid: u32,
+    key: str,
+) -> Option<(u32, u64)> {
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let cls = classes[cid.to_u64()]
+        if cls.method_map.lookup(key) is .Some(midx) {
+            return .Some((cid, midx))
+        }
+        cur = cls.super_id
+    }
+    .None
+}
+
+priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -> bool {
+    if target_name == "java/lang/Object" {
+        return true
+    }
+    let cur: Option<u32> = .Some(sub_cid)
+    while cur is .Some(cid) {
+        let cls = classes[cid.to_u64()]
+        if cls.name == target_name {
+            return true
+        }
+        cur = cls.super_id
+    }
+    false
+}
+
+priv fn find_exception_handler(
+    classes: [LoadedClass],
+    cls: LoadedClass,
+    table: [ExceptionHandler],
+    pc: u64,
+    ex_ref: u32,
+    heap: JvmHeap,
+) -> Option<u64> {
+    for h in table {
+        if pc >= h.start_pc.to_u64() && pc < h.end_pc.to_u64() {
+            if h.catch_type == 0u16 {
+                return .Some(h.handler_pc.to_u64())
+            }
+            let cidx = h.catch_type.to_u64()
+            if cidx < cls.cp_resolved.len() {
+                if cls.cp_resolved.view_of()[cidx] is .ClassRef { name: catch_name } {
+                    if catch_name == "java/lang/Throwable" || catch_name == "java/lang/Exception" || catch_name == "java/lang/RuntimeException" || catch_name == "java/lang/Object" {
+                        return .Some(h.handler_pc.to_u64())
+                    }
+                    if ex_ref > 0u32 {
+                        if heap.kinds.view_of()[ex_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                            let ex_cid = heap.instances.view_of()[iidx.to_u64()].class_id
+                            if is_subclass_of(classes, ex_cid, catch_name) {
+                                return .Some(h.handler_pc.to_u64())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ── Core Bytecode Dispatch Loop ─────────────────────────────────────────────
+
+priv fn exec_frame(
+    classes: [LoadedClass],
+    class_map: Map<str, u32>,
+    mut state: VmState,
+    class_id: u32,
+    method_idx: u64,
+    base_sp: u64,
+    base_local: u64,
+) -> Option<JvmVal> fails { JvmError } {
+    if state.call_depth >= 256u32 {
+        fail .StackOverflow { pc: 0u64 }
+    }
+    let cls = classes[class_id.to_u64()]
+    let method = cls.methods.view_of()[method_idx]
+    if !method.has_code {
+        fail .NoCode { class_name: cls.name.clone(), name: method.name.clone() }
+    }
+    let code = method.bytecode.view_of()
+    let code_len = code.len()
+    let max_locals = method.max_locals.to_u64()
+    let max_stack = method.max_stack.to_u64()
+    if base_local + max_locals > state.locals_buf.len() || base_sp + max_stack + 8u64 > state.eval_stack.len() {
+        fail .StackOverflow { pc: 0u64 }
+    }
+
+    state.call_depth += 1u32
+    defer { state.call_depth -= 1u32 }
+
+    let pc: u64 = 0u64
+    let sp: u64 = base_sp
+    let cp = cls.cp_resolved.view_of()
+    let next_local_base = base_local + max_locals
+    let local_ops: u64 = 0u64
+    let limit = state.max_steps
+
+    while pc < code_len {
+        let op = code[pc]
+        local_ops += 1u64
+        if (local_ops & 0xffffu64) == 0u64 {
+            state.ops_executed += 0x10000u64
+            local_ops = 0u64
+            if state.ops_executed > limit {
+                fail .StepLimitExceeded { steps: state.ops_executed }
+            }
+        }
+
+        match op {
+            // ── Constants ───────────────────────────────────────────────────
+            0x00u8 => { pc += 1u64 } // nop
+            0x01u8 => { // aconst_null
+                state.eval_stack[sp] = jval_null()
+                sp += 1u64
+                pc += 1u64
+            }
+            0x02u8 => { // iconst_m1
+                state.eval_stack[sp] = jval_int(-1i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x03u8 => { // iconst_0
+                state.eval_stack[sp] = jval_int(0i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x04u8 => { // iconst_1
+                state.eval_stack[sp] = jval_int(1i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x05u8 => { // iconst_2
+                state.eval_stack[sp] = jval_int(2i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x06u8 => { // iconst_3
+                state.eval_stack[sp] = jval_int(3i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x07u8 => { // iconst_4
+                state.eval_stack[sp] = jval_int(4i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x08u8 => { // iconst_5
+                state.eval_stack[sp] = jval_int(5i32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x09u8 => { // lconst_0
+                state.eval_stack[sp] = jval_long(0i64)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0au8 => { // lconst_1
+                state.eval_stack[sp] = jval_long(1i64)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0bu8 => { // fconst_0
+                state.eval_stack[sp] = jval_float(0.0f32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0cu8 => { // fconst_1
+                state.eval_stack[sp] = jval_float(1.0f32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0du8 => { // fconst_2
+                state.eval_stack[sp] = jval_float(2.0f32)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0eu8 => { // dconst_0
+                state.eval_stack[sp] = jval_double(0.0f64)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x0fu8 => { // dconst_1
+                state.eval_stack[sp] = jval_double(1.0f64)
+                sp += 1u64
+                pc += 1u64
+            }
+            0x10u8 => { // bipush
+                let v = code[pc + 1u64].to_i8().to_i32()
+                state.eval_stack[sp] = jval_int(v)
+                sp += 1u64
+                pc += 2u64
+            }
+            0x11u8 => { // sipush
+                let v = read_be_i16(code, pc + 1u64)
+                state.eval_stack[sp] = jval_int(v)
+                sp += 1u64
+                pc += 3u64
+            }
+            0x12u8 | 0x13u8 | 0x14u8 => { // ldc / ldc_w / ldc2_w
+                let idx: u64 = if op == 0x12u8 {
+                    let i = code[pc + 1u64].to_u64()
+                    pc += 2u64
+                    i
+                } else {
+                    let i = read_be_u16(code, pc + 1u64)
+                    pc += 3u64
+                    i
+                }
+                let v: JvmVal = match cp[idx] {
+                    .Int { v: x } => jval_int(x)
+                    .Long { v: x } => jval_long(x)
+                    .Float { bits } => JvmVal.Float { bits }
+                    .Double { bits } => JvmVal.Double { bits }
+                    .StringLit { text } => {
+                        let id = state.heap.alloc_string(text.clone())
+                        .Ref { id }
+                    }
+                    _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
+                }
+                state.eval_stack[sp] = v
+                sp += 1u64
+            }
+
+            // ── Local loads ─────────────────────────────────────────────────
+            0x15u8 | 0x16u8 | 0x17u8 | 0x18u8 | 0x19u8 => { // iload/lload/fload/dload/aload
+                let idx = code[pc + 1u64].to_u64()
+                let v = state.locals_buf.view_of()[base_local + idx]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 2u64
+            }
+            0x1au8 | 0x1eu8 | 0x22u8 | 0x26u8 | 0x2au8 => { // *load_0
+                let v = state.locals_buf.view_of()[base_local]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+            0x1bu8 | 0x1fu8 | 0x23u8 | 0x27u8 | 0x2bu8 => { // *load_1
+                let v = state.locals_buf.view_of()[base_local + 1u64]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+            0x1cu8 | 0x20u8 | 0x24u8 | 0x28u8 | 0x2cu8 => { // *load_2
+                let v = state.locals_buf.view_of()[base_local + 2u64]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+            0x1du8 | 0x21u8 | 0x25u8 | 0x29u8 | 0x2du8 => { // *load_3
+                let v = state.locals_buf.view_of()[base_local + 3u64]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+
+            // ── Array loads ─────────────────────────────────────────────────
+            0x2eu8 | 0x2fu8 | 0x30u8 | 0x31u8 | 0x32u8 | 0x33u8 | 0x34u8 | 0x35u8 => {
+                sp -= 2u64
+                let arr_ref = jval_as_ref(state.eval_stack.view_of()[sp])?
+                let idx = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                if arr_ref == 0u32 { fail .NullPointer { pc } }
+                let kind = state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64]
+                let v: JvmVal = match kind {
+                    .IntArray { idx: aidx } => {
+                        let data = state.heap.int_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_int(data[idx.to_u64()])
+                    }
+                    .LongArray { idx: aidx } => {
+                        let data = state.heap.long_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_long(data[idx.to_u64()])
+                    }
+                    .FloatArray { idx: aidx } => {
+                        let data = state.heap.float_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_float(data[idx.to_u64()])
+                    }
+                    .DoubleArray { idx: aidx } => {
+                        let data = state.heap.double_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_double(data[idx.to_u64()])
+                    }
+                    .ByteArray { idx: aidx } => {
+                        let data = state.heap.byte_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_int(data[idx.to_u64()].to_i32())
+                    }
+                    .CharArray { idx: aidx } => {
+                        let data = state.heap.char_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_int(data[idx.to_u64()].to_i32())
+                    }
+                    .ShortArray { idx: aidx } => {
+                        let data = state.heap.short_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        jval_int(data[idx.to_u64()].to_i32())
+                    }
+                    .RefArray { idx: aidx } => {
+                        let data = state.heap.ref_arrays.view_of()[aidx.to_u64()].view_of()
+                        if idx < 0i32 || idx.to_u64() >= data.len() { fail .ArrayIndexOutOfBounds { index: idx, len: data.len() } }
+                        .Ref { id: data[idx.to_u64()] }
+                    }
+                    _ => fail .TypeMismatch { detail: "array load on non-array" }
+                }
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+
+            // ── Local stores ────────────────────────────────────────────────
+            0x36u8 | 0x37u8 | 0x38u8 | 0x39u8 | 0x3au8 => { // istore/lstore/fstore/dstore/astore
+                let idx = code[pc + 1u64].to_u64()
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                state.locals_buf[base_local + idx] = v
+                pc += 2u64
+            }
+            0x3bu8 | 0x3fu8 | 0x43u8 | 0x47u8 | 0x4bu8 => { // *store_0
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                state.locals_buf[base_local] = v
+                pc += 1u64
+            }
+            0x3cu8 | 0x40u8 | 0x44u8 | 0x48u8 | 0x4cu8 => { // *store_1
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                state.locals_buf[base_local + 1u64] = v
+                pc += 1u64
+            }
+            0x3du8 | 0x41u8 | 0x45u8 | 0x49u8 | 0x4du8 => { // *store_2
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                state.locals_buf[base_local + 2u64] = v
+                pc += 1u64
+            }
+            0x3eu8 | 0x42u8 | 0x46u8 | 0x4au8 | 0x4eu8 => { // *store_3
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                state.locals_buf[base_local + 3u64] = v
+                pc += 1u64
+            }
+
+            // ── Array stores ────────────────────────────────────────────────
+            0x4fu8 | 0x50u8 | 0x51u8 | 0x52u8 | 0x53u8 | 0x54u8 | 0x55u8 | 0x56u8 => {
+                sp -= 3u64
+                let arr_ref = jval_as_ref(state.eval_stack.view_of()[sp])?
+                let idx = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                let val = state.eval_stack.view_of()[sp + 2u64]
+                if arr_ref == 0u32 { fail .NullPointer { pc } }
+                let kind = state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64]
+                match kind {
+                    .IntArray { idx: aidx } => {
+                        let alen = state.heap.int_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.int_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_int(val)?
+                    }
+                    .LongArray { idx: aidx } => {
+                        let alen = state.heap.long_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.long_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_long(val)?
+                    }
+                    .FloatArray { idx: aidx } => {
+                        let alen = state.heap.float_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.float_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_float(val)?
+                    }
+                    .DoubleArray { idx: aidx } => {
+                        let alen = state.heap.double_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.double_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_double(val)?
+                    }
+                    .ByteArray { idx: aidx } => {
+                        let alen = state.heap.byte_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.byte_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_int(val)?.to_i8()
+                    }
+                    .CharArray { idx: aidx } => {
+                        let alen = state.heap.char_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.char_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_int(val)?.to_u16()
+                    }
+                    .ShortArray { idx: aidx } => {
+                        let alen = state.heap.short_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.short_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_int(val)?.to_i16()
+                    }
+                    .RefArray { idx: aidx } => {
+                        let alen = state.heap.ref_arrays[aidx.to_u64()].len()
+                        if idx < 0i32 || idx.to_u64() >= alen { fail .ArrayIndexOutOfBounds { index: idx, len: alen } }
+                        state.heap.ref_arrays[aidx.to_u64()][idx.to_u64()] = jval_as_ref(val)?
+                    }
+                    _ => fail .TypeMismatch { detail: "array store on non-array" }
+                }
+                pc += 1u64
+            }
+
+            // ── Stack manipulation ──────────────────────────────────────────
+            0x57u8 => { sp -= 1u64; pc += 1u64 } // pop
+            0x58u8 => { // pop2
+                let top = state.eval_stack.view_of()[sp - 1u64]
+                sp -= if jval_is_cat2(top) { 1u64 } else { 2u64 }
+                pc += 1u64
+            }
+            0x59u8 => { // dup
+                let v = state.eval_stack.view_of()[sp - 1u64]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 1u64
+            }
+            0x5au8 => { // dup_x1
+                let v1 = state.eval_stack.view_of()[sp - 1u64]
+                let v2 = state.eval_stack.view_of()[sp - 2u64]
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                s[sp - 2u64] = v1
+                s[sp - 1u64] = v2
+                s[sp] = v1
+                sp += 1u64
+                pc += 1u64
+            }
+            0x5bu8 => { // dup_x2
+                let v1 = state.eval_stack.view_of()[sp - 1u64]
+                let v2 = state.eval_stack.view_of()[sp - 2u64]
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                if jval_is_cat2(v2) {
+                    s[sp - 2u64] = v1
+                    s[sp - 1u64] = v2
+                    s[sp] = v1
+                } else {
+                    let v3 = s[sp - 3u64]
+                    s[sp - 3u64] = v1
+                    s[sp - 2u64] = v3
+                    s[sp - 1u64] = v2
+                    s[sp] = v1
+                }
+                sp += 1u64
+                pc += 1u64
+            }
+            0x5cu8 => { // dup2
+                let v1 = state.eval_stack.view_of()[sp - 1u64]
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                if jval_is_cat2(v1) {
+                    s[sp] = v1
+                    sp += 1u64
+                } else {
+                    let v2 = s[sp - 2u64]
+                    s[sp] = v2
+                    s[sp + 1u64] = v1
+                    sp += 2u64
+                }
+                pc += 1u64
+            }
+            0x5du8 => { // dup2_x1
+                let v1 = state.eval_stack.view_of()[sp - 1u64]
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                if jval_is_cat2(v1) {
+                    let v2 = s[sp - 2u64]
+                    s[sp - 2u64] = v1
+                    s[sp - 1u64] = v2
+                    s[sp] = v1
+                    sp += 1u64
+                } else {
+                    let v2 = s[sp - 2u64]
+                    let v3 = s[sp - 3u64]
+                    s[sp - 3u64] = v2
+                    s[sp - 2u64] = v1
+                    s[sp - 1u64] = v3
+                    s[sp] = v2
+                    s[sp + 1u64] = v1
+                    sp += 2u64
+                }
+                pc += 1u64
+            }
+            0x5eu8 => { // dup2_x2
+                let v1 = state.eval_stack.view_of()[sp - 1u64]
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                if jval_is_cat2(v1) {
+                    let v2 = s[sp - 2u64]
+                    if jval_is_cat2(v2) {
+                        s[sp - 2u64] = v1
+                        s[sp - 1u64] = v2
+                        s[sp] = v1
+                    } else {
+                        let v3 = s[sp - 3u64]
+                        s[sp - 3u64] = v1
+                        s[sp - 2u64] = v3
+                        s[sp - 1u64] = v2
+                        s[sp] = v1
+                    }
+                    sp += 1u64
+                } else {
+                    let v2 = s[sp - 2u64]
+                    let v3 = s[sp - 3u64]
+                    if jval_is_cat2(v3) {
+                        s[sp - 3u64] = v2
+                        s[sp - 2u64] = v1
+                        s[sp - 1u64] = v3
+                        s[sp] = v2
+                        s[sp + 1u64] = v1
+                    } else {
+                        let v4 = s[sp - 4u64]
+                        s[sp - 4u64] = v2
+                        s[sp - 3u64] = v1
+                        s[sp - 2u64] = v4
+                        s[sp - 1u64] = v3
+                        s[sp] = v2
+                        s[sp + 1u64] = v1
+                    }
+                    sp += 2u64
+                }
+                pc += 1u64
+            }
+            0x5fu8 => { // swap
+                let s = state.eval_stack.items.slice_mut(0u64, state.eval_stack.len())
+                let v1 = s[sp - 1u64]
+                let v2 = s[sp - 2u64]
+                s[sp - 2u64] = v1
+                s[sp - 1u64] = v2
+                pc += 1u64
+            }
+
+            // ── Arithmetic & Bitwise ────────────────────────────────────────
+            0x60u8 => { // iadd
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(std.i32.wrapping_add(a, b))
+                pc += 1u64
+            }
+            0x61u8 => { // ladd
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(std.i64.wrapping_add(a, b))
+                pc += 1u64
+            }
+            0x62u8 => { // fadd
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_float(a + b)
+                pc += 1u64
+            }
+            0x63u8 => { // dadd
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_double(a + b)
+                pc += 1u64
+            }
+            0x64u8 => { // isub
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(std.i32.wrapping_sub(a, b))
+                pc += 1u64
+            }
+            0x65u8 => { // lsub
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(std.i64.wrapping_sub(a, b))
+                pc += 1u64
+            }
+            0x66u8 => { // fsub
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_float(a - b)
+                pc += 1u64
+            }
+            0x67u8 => { // dsub
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_double(a - b)
+                pc += 1u64
+            }
+            0x68u8 => { // imul
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(std.i32.wrapping_mul(a, b))
+                pc += 1u64
+            }
+            0x69u8 => { // lmul
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(std.i64.wrapping_mul(a, b))
+                pc += 1u64
+            }
+            0x6au8 => { // fmul
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_float(a * b)
+                pc += 1u64
+            }
+            0x6bu8 => { // dmul
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_double(a * b)
+                pc += 1u64
+            }
+            0x6cu8 => { // idiv
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(j_idiv(a, b)?)
+                pc += 1u64
+            }
+            0x6du8 => { // ldiv
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(j_ldiv(a, b)?)
+                pc += 1u64
+            }
+            0x6eu8 => { // fdiv
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_float(a / b)
+                pc += 1u64
+            }
+            0x6fu8 => { // ddiv
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_double(a / b)
+                pc += 1u64
+            }
+            0x70u8 => { // irem
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(j_irem(a, b)?)
+                pc += 1u64
+            }
+            0x71u8 => { // lrem
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(j_lrem(a, b)?)
+                pc += 1u64
+            }
+            0x72u8 => { // frem
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_float(a % b)
+                pc += 1u64
+            }
+            0x73u8 => { // drem
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_double(a % b)
+                pc += 1u64
+            }
+            0x74u8 => { // ineg
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(std.i32.wrapping_sub(0i32, a))
+                pc += 1u64
+            }
+            0x75u8 => { // lneg
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_long(std.i64.wrapping_sub(0i64, a))
+                pc += 1u64
+            }
+            0x76u8 => { // fneg
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_float(-a)
+                pc += 1u64
+            }
+            0x77u8 => { // dneg
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_double(-a)
+                pc += 1u64
+            }
+            0x78u8 => { // ishl
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?.to_u32()
+                let s = jval_as_int(state.eval_stack.view_of()[sp])?.to_u32() & 31u32
+                state.eval_stack[sp - 1u64] = jval_int((a << s).to_i32())
+                pc += 1u64
+            }
+            0x79u8 => { // lshl
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?.to_u64()
+                let s = jval_as_int(state.eval_stack.view_of()[sp])?.to_u64() & 63u64
+                state.eval_stack[sp - 1u64] = jval_long((a << s).to_i64())
+                pc += 1u64
+            }
+            0x7au8 => { // ishr (arithmetic right shift)
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let s = (jval_as_int(state.eval_stack.view_of()[sp])? & 31i32)
+                state.eval_stack[sp - 1u64] = jval_int(a >> s)
+                pc += 1u64
+            }
+            0x7bu8 => { // lshr (arithmetic right shift)
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let s = (jval_as_int(state.eval_stack.view_of()[sp])? & 63i32).to_i64()
+                state.eval_stack[sp - 1u64] = jval_long(a >> s)
+                pc += 1u64
+            }
+            0x7cu8 => { // iushr (logical right shift)
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?.to_u32()
+                let s = jval_as_int(state.eval_stack.view_of()[sp])?.to_u32() & 31u32
+                state.eval_stack[sp - 1u64] = jval_int((a >> s).to_i32())
+                pc += 1u64
+            }
+            0x7du8 => { // lushr (logical right shift)
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?.to_u64()
+                let s = jval_as_int(state.eval_stack.view_of()[sp])?.to_u64() & 63u64
+                state.eval_stack[sp - 1u64] = jval_long((a >> s).to_i64())
+                pc += 1u64
+            }
+            0x7eu8 => { // iand
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(a & b)
+                pc += 1u64
+            }
+            0x7fu8 => { // land
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(a & b)
+                pc += 1u64
+            }
+            0x80u8 => { // ior
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(a | b)
+                pc += 1u64
+            }
+            0x81u8 => { // lor
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(a | b)
+                pc += 1u64
+            }
+            0x82u8 => { // ixor
+                sp -= 1u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_int(a ^ b)
+                pc += 1u64
+            }
+            0x83u8 => { // lxor
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                state.eval_stack[sp - 1u64] = jval_long(a ^ b)
+                pc += 1u64
+            }
+            0x84u8 => { // iinc
+                let idx = code[pc + 1u64].to_u64()
+                let delta = code[pc + 2u64].to_i8().to_i32()
+                let cur = jval_as_int(state.locals_buf.view_of()[base_local + idx])?
+                state.locals_buf[base_local + idx] = jval_int(std.i32.wrapping_add(cur, delta))
+                pc += 3u64
+            }
+
+            // ── Conversions ─────────────────────────────────────────────────
+            0x85u8 => { // i2l
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_long(v.to_i64())
+                pc += 1u64
+            }
+            0x86u8 => { // i2f
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_float(v.to_f32())
+                pc += 1u64
+            }
+            0x87u8 => { // i2d
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_double(v.to_f64())
+                pc += 1u64
+            }
+            0x88u8 => { // l2i
+                let v = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(v.to_i32())
+                pc += 1u64
+            }
+            0x89u8 => { // l2f
+                let v = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_float(v.to_f32())
+                pc += 1u64
+            }
+            0x8au8 => { // l2d
+                let v = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_double(v.to_f64())
+                pc += 1u64
+            }
+            0x8bu8 => { // f2i
+                let v = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(f32_to_jint(v))
+                pc += 1u64
+            }
+            0x8cu8 => { // f2l
+                let v = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_long(f32_to_jlong(v))
+                pc += 1u64
+            }
+            0x8du8 => { // f2d
+                let v = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_double(v.to_f64())
+                pc += 1u64
+            }
+            0x8eu8 => { // d2i
+                let v = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(f64_to_jint(v))
+                pc += 1u64
+            }
+            0x8fu8 => { // d2l
+                let v = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_long(f64_to_jlong(v))
+                pc += 1u64
+            }
+            0x90u8 => { // d2f
+                let v = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_float(v.to_f32())
+                pc += 1u64
+            }
+            0x91u8 => { // i2b
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(v.to_i8().to_i32())
+                pc += 1u64
+            }
+            0x92u8 => { // i2c
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(v.to_u16().to_i32())
+                pc += 1u64
+            }
+            0x93u8 => { // i2s
+                let v = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                state.eval_stack[sp - 1u64] = jval_int(v.to_i16().to_i32())
+                pc += 1u64
+            }
+
+            // ── Comparisons ─────────────────────────────────────────────────
+            0x94u8 => { // lcmp
+                sp -= 1u64
+                let a = jval_as_long(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_long(state.eval_stack.view_of()[sp])?
+                let res: i32 = if a > b { 1i32 } else if a < b { -1i32 } else { 0i32 }
+                state.eval_stack[sp - 1u64] = jval_int(res)
+                pc += 1u64
+            }
+            0x95u8 | 0x96u8 => { // fcmpl / fcmpg
+                sp -= 1u64
+                let a = jval_as_float(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_float(state.eval_stack.view_of()[sp])?
+                let res: i32 = if a > b {
+                    1i32
+                } else if a < b {
+                    -1i32
+                } else if a == b {
+                    0i32
+                } else if op == 0x96u8 {
+                    1i32
+                } else {
+                    -1i32
+                }
+                state.eval_stack[sp - 1u64] = jval_int(res)
+                pc += 1u64
+            }
+            0x97u8 | 0x98u8 => { // dcmpl / dcmpg
+                sp -= 1u64
+                let a = jval_as_double(state.eval_stack.view_of()[sp - 1u64])?
+                let b = jval_as_double(state.eval_stack.view_of()[sp])?
+                let res: i32 = if a > b {
+                    1i32
+                } else if a < b {
+                    -1i32
+                } else if a == b {
+                    0i32
+                } else if op == 0x98u8 {
+                    1i32
+                } else {
+                    -1i32
+                }
+                state.eval_stack[sp - 1u64] = jval_int(res)
+                pc += 1u64
+            }
+
+            // ── Conditional branches ────────────────────────────────────────
+            0x99u8 => { // ifeq
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v == 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9au8 => { // ifne
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v != 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9bu8 => { // iflt
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v < 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9cu8 => { // ifge
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v >= 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9du8 => { // ifgt
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v > 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9eu8 => { // ifle
+                sp -= 1u64
+                let v = jval_as_int(state.eval_stack.view_of()[sp])?
+                pc = if v <= 0i32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0x9fu8 => { // if_icmpeq
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a == b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa0u8 => { // if_icmpne
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a != b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa1u8 => { // if_icmplt
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a < b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa2u8 => { // if_icmpge
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a >= b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa3u8 => { // if_icmpgt
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a > b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa4u8 => { // if_icmple
+                sp -= 2u64
+                let a = jval_as_int(state.eval_stack.view_of()[sp])?
+                let b = jval_as_int(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a <= b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa5u8 => { // if_acmpeq
+                sp -= 2u64
+                let a = jval_as_ref(state.eval_stack.view_of()[sp])?
+                let b = jval_as_ref(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a == b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa6u8 => { // if_acmpne
+                sp -= 2u64
+                let a = jval_as_ref(state.eval_stack.view_of()[sp])?
+                let b = jval_as_ref(state.eval_stack.view_of()[sp + 1u64])?
+                pc = if a != b { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xa7u8 => { // goto
+                pc = branch_target(pc, read_be_i16(code, pc + 1u64))
+            }
+            0xaau8 => { // tableswitch
+                sp -= 1u64
+                let index = jval_as_int(state.eval_stack.view_of()[sp])?
+                let aligned = (pc + 4u64) & 0xffff_ffff_ffff_fffcu64
+                let def_off = read_be_i32(code, aligned)
+                let low = read_be_i32(code, aligned + 4u64)
+                let high = read_be_i32(code, aligned + 8u64)
+                let off = if index >= low && index <= high {
+                    let entry = (index - low).to_u64()
+                    read_be_i32(code, aligned + 12u64 + entry * 4u64)
+                } else {
+                    def_off
+                }
+                pc = branch_target(pc, off)
+            }
+            0xabu8 => { // lookupswitch
+                sp -= 1u64
+                let key = jval_as_int(state.eval_stack.view_of()[sp])?
+                let aligned = (pc + 4u64) & 0xffff_ffff_ffff_fffcu64
+                let def_off = read_be_i32(code, aligned)
+                let npairs = read_be_i32(code, aligned + 4u64).to_u64()
+                let chosen = def_off
+                for pi in 0u64..npairs {
+                    let m = read_be_i32(code, aligned + 8u64 + pi * 8u64)
+                    if m == key {
+                        chosen = read_be_i32(code, aligned + 12u64 + pi * 8u64)
+                        break
+                    }
+                }
+                pc = branch_target(pc, chosen)
+            }
+
+            // ── Returns ─────────────────────────────────────────────────────
+            0xacu8 | 0xadu8 | 0xaeu8 | 0xafu8 | 0xb0u8 => { // ireturn/lreturn/freturn/dreturn/areturn
+                state.ops_executed += local_ops
+                return .Some(state.eval_stack.view_of()[sp - 1u64])
+            }
+            0xb1u8 => { // return (void)
+                state.ops_executed += local_ops
+                return .None
+            }
+
+            // ── Fields ──────────────────────────────────────────────────────
+            0xb2u8 => { // getstatic
+                let idx = read_be_u16(code, pc + 1u64)
+                let .MemberRef { owner, name: fname, .. } = cp[idx] else {
+                    fail .TypeMismatch { detail: "getstatic non-Fieldref" }
+                }
+                let .Some(target_cid) = class_map.lookup(owner) else {
+                    fail .ClassNotFound { name: owner.clone() }
+                }
+                let .Some(slot) = classes[target_cid.to_u64()].static_field_slots.lookup(fname) else {
+                    fail .FieldNotFound { class_name: owner.clone(), name: fname.clone() }
+                }
+                let v = state.statics.view_of()[target_cid.to_u64()].view_of()[slot]
+                state.eval_stack[sp] = v
+                sp += 1u64
+                pc += 3u64
+            }
+            0xb3u8 => { // putstatic
+                let idx = read_be_u16(code, pc + 1u64)
+                sp -= 1u64
+                let v = state.eval_stack.view_of()[sp]
+                let .MemberRef { owner, name: fname, .. } = cp[idx] else {
+                    fail .TypeMismatch { detail: "putstatic non-Fieldref" }
+                }
+                let .Some(target_cid) = class_map.lookup(owner) else {
+                    fail .ClassNotFound { name: owner.clone() }
+                }
+                let .Some(slot) = classes[target_cid.to_u64()].static_field_slots.lookup(fname) else {
+                    fail .FieldNotFound { class_name: owner.clone(), name: fname.clone() }
+                }
+                state.statics[target_cid.to_u64()][slot] = v
+                pc += 3u64
+            }
+            0xb4u8 => { // getfield
+                let idx = read_be_u16(code, pc + 1u64)
+                let obj_ref = jval_as_ref(state.eval_stack.view_of()[sp - 1u64])?
+                if obj_ref == 0u32 { fail .NullPointer { pc } }
+                let .MemberRef { owner, name: fname, .. } = cp[idx] else {
+                    fail .TypeMismatch { detail: "getfield non-Fieldref" }
+                }
+                let .Instance { idx: iidx } = state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else {
+                    fail .TypeMismatch { detail: "getfield on non-instance" }
+                }
+                let inst = state.heap.instances.view_of()[iidx.to_u64()]
+                let .Some(slot) = classes[inst.class_id.to_u64()].instance_field_slots.lookup(fname) else {
+                    fail .FieldNotFound { class_name: owner.clone(), name: fname.clone() }
+                }
+                state.eval_stack[sp - 1u64] = inst.fields.view_of()[slot]
+                pc += 3u64
+            }
+            0xb5u8 => { // putfield
+                let idx = read_be_u16(code, pc + 1u64)
+                sp -= 2u64
+                let obj_ref = jval_as_ref(state.eval_stack.view_of()[sp])?
+                let v = state.eval_stack.view_of()[sp + 1u64]
+                if obj_ref == 0u32 { fail .NullPointer { pc } }
+                let .MemberRef { owner, name: fname, .. } = cp[idx] else {
+                    fail .TypeMismatch { detail: "putfield non-Fieldref" }
+                }
+                let .Instance { idx: iidx } = state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else {
+                    fail .TypeMismatch { detail: "putfield on non-instance" }
+                }
+                let ocid = state.heap.instances[iidx.to_u64()].class_id
+                let .Some(slot) = classes[ocid.to_u64()].instance_field_slots.lookup(fname) else {
+                    fail .FieldNotFound { class_name: owner.clone(), name: fname.clone() }
+                }
+                state.heap.instances[iidx.to_u64()].fields[slot] = v
+                pc += 3u64
+            }
+
+            // ── Method invocations ──────────────────────────────────────────
+            0xb6u8 | 0xb7u8 | 0xb8u8 | 0xb9u8 => { // invokevirtual / invokespecial / invokestatic / invokeinterface
+                let idx = read_be_u16(code, pc + 1u64)
+                let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
+                let .MemberRef { owner, name: mname, descriptor: mdesc, key: mkey } = cp[idx] else {
+                    fail .TypeMismatch { detail: "invoke non-Methodref" }
+                }
+                let has_receiver = op != 0xb8u8
+                let arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
+                sp -= arg_count
+
+                // Fast check for native Blood host bridge first
+                let call_args: [JvmVal] = state.eval_stack.view_of()[sp..sp + arg_count]
+                let native_res = try_host_native(owner, mname, mdesc, call_args, mut state)?
+                if native_res is .Some(ret_opt) {
+                    if ret_opt is .Some(rv) {
+                        state.eval_stack[sp] = rv
+                        sp += 1u64
+                    }
+                    pc += step_len
+                } else {
+                    // Resolve target class + method
+                    let target_cid: u32 = if op == 0xb6u8 || op == 0xb9u8 {
+                        // Virtual / interface dispatch using runtime receiver class
+                        let recv_ref = jval_as_ref(state.eval_stack.view_of()[sp])?
+                        if recv_ref == 0u32 { fail .NullPointer { pc } }
+                        let .Instance { idx: iidx } = state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] else {
+                            fail .TypeMismatch { detail: "invokevirtual on non-instance" }
+                        }
+                        state.heap.instances.view_of()[iidx.to_u64()].class_id
+                    } else {
+                        let .Some(cid) = class_map.lookup(owner) else {
+                            fail .ClassNotFound { name: owner.clone() }
+                        }
+                        cid
+                    }
+
+                    let .Some(resolved) = resolve_method_walk(classes, target_cid, mkey) else {
+                        fail .MethodNotFound { class_name: owner.clone(), name: mname.clone(), descriptor: mdesc.clone() }
+                    }
+
+                    // Copy arguments from eval_stack into callee's locals_buf slice (respecting 2-slot J/D locals)
+                    let lslot: u64 = next_local_base
+                    for ai in 0u64..arg_count {
+                        let av = state.eval_stack.view_of()[sp + ai]
+                        state.locals_buf[lslot] = av
+                        lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+                    }
+
+                    state.ops_executed += local_ops
+                    local_ops = 0u64
+                    let res = try {
+                        exec_frame(classes, class_map, mut state, resolved.0, resolved.1, sp, next_local_base)?
+                    } catch {
+                        JvmError.UncaughtException { ref_id, pc: _epc } => {
+                            if find_exception_handler(classes, cls, method.exception_table.view_of(), pc, ref_id, state.heap) is .Some(hpc) {
+                                sp = base_sp
+                                state.eval_stack[sp] = .Ref { id: ref_id }
+                                sp += 1u64
+                                pc = hpc
+                                continue
+                            }
+                            fail .UncaughtException { ref_id, pc }
+                        }
+                        err => fail err
+                    }
+                    if res is .Some(rv) {
+                        state.eval_stack[sp] = rv
+                        sp += 1u64
+                    }
+                    pc += step_len
+                }
+            }
+
+            // ── Object & Array allocation / inspection ──────────────────────
+            0xbbu8 => { // new
+                let idx = read_be_u16(code, pc + 1u64)
+                let .ClassRef { name: cname } = cp[idx] else {
+                    fail .TypeMismatch { detail: "new non-Class" }
+                }
+                let id: u32 = if class_map.lookup(cname) is .Some(cid) {
+                    let defs = classes[cid.to_u64()].instance_field_defaults.view_of()
+                    let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                    for d in defs {
+                        fields.push(d)
+                    }
+                    state.heap.alloc_instance(cid, move fields)
+                } else if cname == "java/lang/Object" || cname == "java/lang/RuntimeException" || cname == "java/lang/Exception" || cname == "java/lang/Throwable" {
+                    state.heap.alloc_instance(0u32, [])
+                } else {
+                    fail .ClassNotFound { name: cname.clone() }
+                }
+                state.eval_stack[sp] = .Ref { id }
+                sp += 1u64
+                pc += 3u64
+            }
+            0xbcu8 => { // newarray (primitive array)
+                let atype = code[pc + 1u64]
+                let count = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+                let n = count.to_u64()
+                let id: u32 = match atype {
+                    4u8 | 8u8 => { // T_BOOLEAN / T_BYTE
+                        let v: Vec<i8> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0i8) }
+                        state.heap.alloc_byte_array(move v)
+                    }
+                    5u8 => { // T_CHAR
+                        let v: Vec<u16> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0u16) }
+                        state.heap.alloc_char_array(move v)
+                    }
+                    6u8 => { // T_FLOAT
+                        let v: Vec<f32> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0.0f32) }
+                        state.heap.alloc_float_array(move v)
+                    }
+                    7u8 => { // T_DOUBLE
+                        let v: Vec<f64> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0.0f64) }
+                        state.heap.alloc_double_array(move v)
+                    }
+                    9u8 => { // T_SHORT
+                        let v: Vec<i16> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0i16) }
+                        state.heap.alloc_short_array(move v)
+                    }
+                    10u8 => { // T_INT
+                        let v: Vec<i32> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0i32) }
+                        state.heap.alloc_int_array(move v)
+                    }
+                    11u8 => { // T_LONG
+                        let v: Vec<i64> = Vec.with_capacity(n)
+                        for _ in 0u64..n { v.push(0i64) }
+                        state.heap.alloc_long_array(move v)
+                    }
+                    _ => fail .TypeMismatch { detail: "unknown newarray atype" }
+                }
+                state.eval_stack[sp - 1u64] = .Ref { id }
+                pc += 2u64
+            }
+            0xbdu8 => { // anewarray
+                let _idx = read_be_u16(code, pc + 1u64)
+                let count = jval_as_int(state.eval_stack.view_of()[sp - 1u64])?
+                if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+                let n = count.to_u64()
+                let data: Vec<u32> = Vec.with_capacity(n)
+                for _ in 0u64..n { data.push(0u32) }
+                let id = state.heap.alloc_ref_array(move data)
+                state.eval_stack[sp - 1u64] = .Ref { id }
+                pc += 3u64
+            }
+            0xbeu8 => { // arraylength
+                let arr_ref = jval_as_ref(state.eval_stack.view_of()[sp - 1u64])?
+                if arr_ref == 0u32 { fail .NullPointer { pc } }
+                let alen: u64 = match state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] {
+                    .IntArray { idx: aidx } => state.heap.int_arrays.view_of()[aidx.to_u64()].len()
+                    .LongArray { idx: aidx } => state.heap.long_arrays.view_of()[aidx.to_u64()].len()
+                    .FloatArray { idx: aidx } => state.heap.float_arrays.view_of()[aidx.to_u64()].len()
+                    .DoubleArray { idx: aidx } => state.heap.double_arrays.view_of()[aidx.to_u64()].len()
+                    .ByteArray { idx: aidx } => state.heap.byte_arrays.view_of()[aidx.to_u64()].len()
+                    .CharArray { idx: aidx } => state.heap.char_arrays.view_of()[aidx.to_u64()].len()
+                    .ShortArray { idx: aidx } => state.heap.short_arrays.view_of()[aidx.to_u64()].len()
+                    .RefArray { idx: aidx } => state.heap.ref_arrays.view_of()[aidx.to_u64()].len()
+                    _ => fail .TypeMismatch { detail: "arraylength on non-array" }
+                }
+                state.eval_stack[sp - 1u64] = jval_int(alen.to_i32())
+                pc += 1u64
+            }
+            0xbfu8 => { // athrow
+                sp -= 1u64
+                let ex_ref = jval_as_ref(state.eval_stack.view_of()[sp])?
+                if ex_ref == 0u32 { fail .NullPointer { pc } }
+                if find_exception_handler(classes, cls, method.exception_table.view_of(), pc, ex_ref, state.heap) is .Some(hpc) {
+                    sp = base_sp
+                    state.eval_stack[sp] = .Ref { id: ex_ref }
+                    sp += 1u64
+                    pc = hpc
+                } else {
+                    state.ops_executed += local_ops
+                    fail .UncaughtException { ref_id: ex_ref, pc }
+                }
+            }
+            0xc0u8 => { // checkcast
+                let idx = read_be_u16(code, pc + 1u64)
+                let obj_ref = jval_as_ref(state.eval_stack.view_of()[sp - 1u64])?
+                if obj_ref != 0u32 {
+                    if cp[idx] is .ClassRef { name: target } {
+                        if state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                            let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                            if !is_subclass_of(classes, ocid, target) {
+                                fail .TypeMismatch { detail: "ClassCastException" }
+                            }
+                        }
+                    }
+                }
+                pc += 3u64
+            }
+            0xc1u8 => { // instanceof
+                let idx = read_be_u16(code, pc + 1u64)
+                let obj_ref = jval_as_ref(state.eval_stack.view_of()[sp - 1u64])?
+                let matched: i32 = if obj_ref == 0u32 {
+                    0i32
+                } else if cp[idx] is .ClassRef { name: target } {
+                    if state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                        let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                        if is_subclass_of(classes, ocid, target) { 1i32 } else { 0i32 }
+                    } else {
+                        0i32
+                    }
+                } else {
+                    0i32
+                }
+                state.eval_stack[sp - 1u64] = jval_int(matched)
+                pc += 3u64
+            }
+            0xc2u8 | 0xc3u8 => { // monitorenter / monitorexit
+                sp -= 1u64
+                let r = jval_as_ref(state.eval_stack.view_of()[sp])?
+                if r == 0u32 { fail .NullPointer { pc } }
+                pc += 1u64
+            }
+            0xc4u8 => { // wide
+                let wop = code[pc + 1u64]
+                let widx = read_be_u16(code, pc + 2u64)
+                if wop == 0x84u8 {
+                    let delta = read_be_i16(code, pc + 4u64)
+                    let cur = jval_as_int(state.locals_buf.view_of()[base_local + widx])?
+                    state.locals_buf[base_local + widx] = jval_int(std.i32.wrapping_add(cur, delta))
+                    pc += 6u64
+                } else if wop >= 0x15u8 && wop <= 0x19u8 {
+                    let v = state.locals_buf.view_of()[base_local + widx]
+                    state.eval_stack[sp] = v
+                    sp += 1u64
+                    pc += 4u64
+                } else if wop >= 0x36u8 && wop <= 0x3au8 {
+                    sp -= 1u64
+                    let v = state.eval_stack.view_of()[sp]
+                    state.locals_buf[base_local + widx] = v
+                    pc += 4u64
+                } else {
+                    fail .UnsupportedOpcode { opcode: wop, pc }
+                }
+            }
+            0xc6u8 => { // ifnull
+                sp -= 1u64
+                let r = jval_as_ref(state.eval_stack.view_of()[sp])?
+                pc = if r == 0u32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xc7u8 => { // ifnonnull
+                sp -= 1u64
+                let r = jval_as_ref(state.eval_stack.view_of()[sp])?
+                pc = if r != 0u32 { branch_target(pc, read_be_i16(code, pc + 1u64)) } else { pc + 3u64 }
+            }
+            0xc8u8 => { // goto_w
+                pc = branch_target(pc, read_be_i32(code, pc + 1u64))
+            }
+            _ => fail .UnsupportedOpcode { opcode: op, pc }
+        }
+    }
+
+    state.ops_executed += local_ops
+    .None
+}
