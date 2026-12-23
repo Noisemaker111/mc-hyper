@@ -40,6 +40,14 @@ pub const MINESHAFT_SPACING: i32 = 12i32
 pub const MINESHAFT_SEPARATION: i32 = 4i32
 pub const MINESHAFT_SALT: i64 = 29482711i64
 
+pub const OCEAN_MONUMENT_SPACING: i32 = 32i32
+pub const OCEAN_MONUMENT_SEPARATION: i32 = 5i32
+pub const OCEAN_MONUMENT_SALT: i64 = 10387313i64
+
+pub const ANCIENT_CITY_SPACING: i32 = 24i32
+pub const ANCIENT_CITY_SEPARATION: i32 = 8i32
+pub const ANCIENT_CITY_SALT: i64 = 20083232i64
+
 pub const STRONGHOLD_RING_DISTANCE: i32 = 32i32
 pub const STRONGHOLD_RING_COUNT: u64 = 8u64
 pub const STRONGHOLD_TOTAL_COUNT: u64 = 128u64
@@ -1095,6 +1103,345 @@ priv fn place_mineshaft(
 }
 
 // ---------------------------------------------------------------------------
+// 7. Ocean Monuments (Deep Ocean: Prismarine Pyramid, Arches, Sponge Room, Gold Core)
+// ---------------------------------------------------------------------------
+
+priv fn place_ocean_monument(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    az: i32,
+) {
+    // Authentic Vanilla 1.21.1 Ocean Monument elevation: base at y=39, crown at y=60 (submerged under sea level 63).
+    let ay: i32 = 39i32
+
+    // 1. Prismarine Seabed Support Pillars under the 29x29 monument footprint.
+    let px_step: i32 = -12i32
+    while px_step <= 12i32 {
+        let pz_step: i32 = -12i32
+        while pz_step <= 12i32 {
+            for ox in 0i32..=1i32 {
+                for oz in 0i32..=1i32 {
+                    fill_foundation_down(mut scratch, base_wx, base_wz, ax + px_step + ox, ay - 1i32, az + pz_step + oz, BLOCK_PRISMARINE, 26i32)
+                }
+            }
+            pz_step += 6i32
+        }
+        px_step += 6i32
+    }
+
+    // 2. Stepped 29x29 Prismarine / Prismarine Bricks / Dark Prismarine Pyramid (`dy = 0..=18`).
+    for dy in 0i32..=18i32 {
+        let half: i32 = 14i32 - (dy / 2i32)
+        for dx in -half..=half {
+            for dz in -half..=half {
+                let wx: i32 = ax + dx
+                let wz: i32 = az + dz
+                let adx: i32 = abs_i32(dx)
+                let adz: i32 = abs_i32(dz)
+                let shell: bool = adx == half || adz == half || dy == 0i32 || dy == 18i32
+                let blk: u16 = if !shell {
+                    BLOCK_WATER
+                } else if dy == 0i32 {
+                    BLOCK_PRISMARINE
+                } else if dy == 18i32 {
+                    if adx <= 1i32 && adz <= 1i32 { BLOCK_SEA_LANTERN } else { BLOCK_DARK_PRISMARINE }
+                } else if (adx == half && adz == half) && (dy == 4i32 || dy == 10i32 || dy == 16i32) {
+                    BLOCK_SEA_LANTERN
+                } else if dy == 1i32 || dy == 8i32 || dy == 15i32 {
+                    BLOCK_DARK_PRISMARINE
+                } else if ((dx + dz) & 3i32) == 0i32 {
+                    BLOCK_PRISMARINE
+                } else {
+                    BLOCK_PRISMARINE_BRICKS
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // 3. Crown Archway Pillars (`dy = 19..=21`) topped with glowing Sea Lanterns.
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=4i32 {
+            let adx: i32 = abs_i32(dx)
+            let adz: i32 = abs_i32(dz)
+            if (adx == 4i32 || adz == 4i32) && ((adx == 4i32 && (adz == 4i32 || adz == 0i32)) || (adz == 4i32 && adx == 0i32)) {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 19i32, az + dz, BLOCK_PRISMARINE_BRICKS)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 20i32, az + dz, BLOCK_DARK_PRISMARINE)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 21i32, az + dz, BLOCK_SEA_LANTERN)
+            } else if adx == 4i32 || adz == 4i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 21i32, az + dz, BLOCK_PRISMARINE_BRICKS)
+            }
+        }
+    }
+
+    // 4. Monumental Front Entrance Archway (`-Z` face, `dz in -16..=-13`).
+    for dx in -4i32..=4i32 {
+        for dy in 1i32..=7i32 {
+            let adx: i32 = abs_i32(dx)
+            if adx <= 2i32 && dy <= 5i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az - 14i32, BLOCK_WATER)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az - 13i32, BLOCK_WATER)
+            } else if adx == 3i32 || adx == 4i32 || dy >= 6i32 {
+                let ab: u16 = if dy == 6i32 && adx == 3i32 { BLOCK_SEA_LANTERN } else { BLOCK_PRISMARINE_BRICKS }
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az - 15i32, ab)
+            }
+        }
+    }
+    // Side decorative arches (`+-X` mid-wings).
+    for side in 0i32..2i32 {
+        let sx: i32 = if side == 0i32 { ax - 15i32 } else { ax + 15i32 }
+        for dz in -3i32..=3i32 {
+            for dy in 1i32..=5i32 {
+                if abs_i32(dz) == 3i32 || dy == 5i32 {
+                    let blk: u16 = if dy == 5i32 && dz == 0i32 { BLOCK_SEA_LANTERN } else { BLOCK_DARK_PRISMARINE }
+                    set_struct_block(mut scratch, base_wx, base_wz, sx, ay + dy, az + dz, blk)
+                }
+            }
+        }
+    }
+
+    // 5. Central Dark-Prismarine Treasure Chamber & Iconic 2x2x2 (8-Block) Gold Block Core!
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=4i32 {
+            for dy in 1i32..=7i32 {
+                let adx: i32 = abs_i32(dx)
+                let adz: i32 = abs_i32(dz)
+                let wall: bool = adx == 4i32 || adz == 4i32 || dy == 7i32
+                let door: bool = dz == -4i32 && adx <= 1i32 && dy <= 3i32
+                if door {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WATER)
+                } else if wall {
+                    let wb: u16 = if (adx == 4i32 && adz == 4i32) && dy == 4i32 {
+                        BLOCK_SEA_LANTERN
+                    } else {
+                        BLOCK_PRISMARINE_BRICKS
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, wb)
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WATER)
+                }
+            }
+        }
+    }
+    // 4x4x4 Dark Prismarine casing encapsulating the exact 2x2x2 Gold Block core (`dx, dz in -1..=0`, `dy in 2..=3`).
+    for dx in -2i32..=1i32 {
+        for dz in -2i32..=1i32 {
+            for dy in 1i32..=4i32 {
+                let core: bool = (dx == -1i32 || dx == 0i32) && (dz == -1i32 || dz == 0i32) && (dy == 2i32 || dy == 3i32)
+                let blk: u16 = if core { BLOCK_GOLD_BLOCK } else { BLOCK_DARK_PRISMARINE }
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, blk)
+            }
+        }
+    }
+    // 4 Sea Lantern pedestals illuminating the gold core chamber.
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az - 3i32, BLOCK_SEA_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az - 3i32, BLOCK_SEA_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az + 3i32, BLOCK_SEA_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az + 3i32, BLOCK_SEA_LANTERN)
+
+    // 6. Upper West Wing Sponge Room (`dx in -9..=-4`, `dz in -3..=3`, `dy in 8..=13`) with Wet Sponge Ceiling!
+    for dx in -9i32..=-4i32 {
+        for dz in -3i32..=3i32 {
+            for dy in 8i32..=13i32 {
+                let wall: bool = dx == -9i32 || dx == -4i32 || abs_i32(dz) == 3i32 || dy == 8i32 || dy == 13i32
+                let entry: bool = dx == -4i32 && abs_i32(dz) <= 1i32 && dy >= 9i32 && dy <= 11i32
+                if entry {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WATER)
+                } else if wall {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_PRISMARINE_BRICKS)
+                } else if dy == 12i32 {
+                    // Authentic Vanilla Ocean Monument Wet Sponge ceiling cluster!
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WET_SPONGE)
+                } else if dy == 11i32 && ((dx + dz) & 1i32) == 0i32 && dx >= -8i32 && dx <= -5i32 && abs_i32(dz) <= 2i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WET_SPONGE)
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, BLOCK_WATER)
+                }
+            }
+        }
+    }
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 8i32, ay + 9i32, az, BLOCK_SEA_LANTERN)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Ancient Cities (Deep Dark `y = -51`: Reinforced Deepslate Portal, Corridors, Sculk, Chests)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn ancient_city_brick(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
+    let h: u64 = pos_hash_10(seed, wx, wy, wz)
+    if h < 480u64 {
+        BLOCK_DEEPSLATE_BRICKS
+    } else if h < 700u64 {
+        BLOCK_CRACKED_DEEPSLATE_BRICKS
+    } else if h < 860u64 {
+        BLOCK_DEEPSLATE_TILES
+    } else if h < 940u64 {
+        BLOCK_CRACKED_DEEPSLATE_TILES
+    } else {
+        BLOCK_POLISHED_DEEPSLATE
+    }
+}
+
+priv fn place_ancient_city(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    az: i32,
+) {
+    let seed: i64 = router.seed
+    // Exact Vanilla 1.21.1 Ancient City floor elevation: `y = -51` (above bedrock floor at `y = -64..-60`).
+    let ay: i32 = -51i32
+
+    // 1. Vaulted Underground City Hall & Corridors (`dx in -20..=20, dz in -16..=16, dy in 0..=15`).
+    for dx in -20i32..=20i32 {
+        for dz in -16i32..=16i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let adx: i32 = abs_i32(dx)
+            let adz: i32 = abs_i32(dz)
+
+            // Cross-shaped grand city plaza + East-West & North-South deepslate corridors.
+            let in_plaza: bool = adx <= 13i32 && adz <= 11i32
+            let in_ew_corr: bool = adx <= 20i32 && adz <= 4i32
+            let in_ns_corr: bool = adz <= 16i32 && adx <= 4i32
+            if !in_plaza && !in_ew_corr && !in_ns_corr {
+                continue
+            }
+
+            let h_floor: u64 = pos_hash_10(seed, wx, ay, wz)
+            let on_wool_path: bool = (adz <= 1i32 && adx <= 18i32) || (adx <= 1i32 && adz <= 14i32)
+            let floor_blk: u16 = if on_wool_path {
+                BLOCK_GRAY_WOOL
+            } else if h_floor < 220u64 && (adx > 4i32 || adz > 4i32) {
+                BLOCK_SCULK
+            } else {
+                ancient_city_brick(seed, wx, ay, wz)
+            }
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_DEEPSLATE_TILES)
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, floor_blk)
+
+            let ceil_h: i32 = if in_plaza { 14i32 } else { 7i32 }
+            for dy in 1i32..=ceil_h {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_CAVE_AIR)
+            }
+            // Ribbed deepslate ceiling cap.
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay + ceil_h + 1i32, wz, ancient_city_brick(seed, wx, ay + ceil_h + 1i32, wz))
+
+            // Organic sculk sensors, shriekers, catalysts, and veins along the city floor edges.
+            if !on_wool_path && adx >= 3i32 && adz >= 3i32 {
+                if floor_blk == BLOCK_SCULK {
+                    if h_floor < 14u64 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_SCULK_SHRIEKER)
+                    } else if h_floor < 38u64 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_SCULK_SENSOR)
+                    } else if h_floor < 52u64 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_SCULK_CATALYST)
+                    } else if h_floor < 110u64 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_SCULK_VEIN)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Iconic Central Reinforced Deepslate Portal Frame (Warden Statue Monument at `dz = 0`, `dx in -10..=10`).
+    //    Stepped polished/chiseled deepslate pedestal (`dz in -2..=2`, `dx in -11..=11`).
+    for dx in -11i32..=11i32 {
+        for dz in -2i32..=2i32 {
+            let edge: bool = abs_i32(dx) == 11i32 || abs_i32(dz) == 2i32
+            let blk: u16 = if edge { BLOCK_CHISELED_DEEPSLATE } else { BLOCK_POLISHED_DEEPSLATE }
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az + dz, blk)
+            if abs_i32(dx) <= 10i32 && abs_i32(dz) <= 1i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + dz, BLOCK_DEEPSLATE_BRICKS)
+            }
+        }
+    }
+    // Reinforced Deepslate inner rectangular portal frame (`dx in -9..=9`, `dy in 3..=10`) + outer deepslate silhouette.
+    for dx in -10i32..=10i32 {
+        for dy in 3i32..=11i32 {
+            let adx: i32 = abs_i32(dx)
+            let is_reinf: bool = (adx <= 9i32 && (dy == 3i32 || dy == 10i32)) || (adx == 9i32 && dy >= 3i32 && dy <= 10i32)
+            let is_outer: bool = (adx == 10i32 && dy >= 3i32 && dy <= 11i32) || (dy == 11i32 && adx <= 10i32)
+            if is_reinf {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az, BLOCK_REINFORCED_DEEPSLATE)
+            } else if is_outer {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az, BLOCK_DEEPSLATE_BRICKS)
+            } else {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az, BLOCK_CAVE_AIR)
+            }
+        }
+    }
+    // Warden-horn silhouette ears rising on top corners (`dx = +-10, dy = 12..13`).
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 10i32, ay + 12i32, az, BLOCK_CHISELED_DEEPSLATE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 10i32, ay + 12i32, az, BLOCK_CHISELED_DEEPSLATE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 11i32, ay + 13i32, az, BLOCK_DEEPSLATE_BRICKS)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 11i32, ay + 13i32, az, BLOCK_DEEPSLATE_BRICKS)
+
+    // 4 Soul-Fire Braziers & Soul Lantern Pillars flanking the portal dais!
+    let bz_x: [i32; 4] = [-11i32, 11i32, -11i32, 11i32]
+    let bz_z: [i32; 4] = [-3i32, -3i32, 3i32, 3i32]
+    for bi in 0u64..4u64 {
+        let bx: i32 = ax + bz_x[bi]
+        let bz: i32 = az + bz_z[bi]
+        set_struct_block(mut scratch, base_wx, base_wz, bx, ay + 1i32, bz, BLOCK_CHISELED_DEEPSLATE)
+        set_struct_block(mut scratch, base_wx, base_wz, bx, ay + 2i32, bz, BLOCK_SOUL_SAND)
+        set_struct_block(mut scratch, base_wx, base_wz, bx, ay + 3i32, bz, BLOCK_SOUL_FIRE)
+    }
+
+    // 3. Corridor Arches, Hanging Soul Lanterns, Guaranteed Sculk Shriekers/Sensors, and Ice Box!
+    let col_x: [i32; 8] = [-16i32, -16i32, 16i32, 16i32, -3i32, 3i32, -3i32, 3i32]
+    let col_z: [i32; 8] = [-3i32, 3i32, -3i32, 3i32, -13i32, -13i32, 13i32, 13i32]
+    for ci in 0u64..8u64 {
+        let px: i32 = ax + col_x[ci]
+        let pz: i32 = az + col_z[ci]
+        for dy in 1i32..=7i32 {
+            let blk: u16 = if dy == 1i32 || dy == 7i32 { BLOCK_CHISELED_DEEPSLATE } else { BLOCK_DEEPSLATE_BRICKS }
+            set_struct_block(mut scratch, base_wx, base_wz, px, ay + dy, pz, blk)
+        }
+    }
+    // Hanging chains & Soul Lanterns along the corridors & plaza.
+    let sl_x: [i32; 6] = [-16i32, 16i32, 0i32, 0i32, -7i32, 7i32]
+    let sl_z: [i32; 6] = [0i32, 0i32, -13i32, 13i32, -8i32, 8i32]
+    for si in 0u64..6u64 {
+        let lx: i32 = ax + sl_x[si]
+        let lz: i32 = az + sl_z[si]
+        let top_y: i32 = if si >= 4u64 { ay + 14i32 } else { ay + 7i32 }
+        set_struct_block(mut scratch, base_wx, base_wz, lx, top_y, lz, BLOCK_CHAIN)
+        set_struct_block(mut scratch, base_wx, base_wz, lx, top_y - 1i32, lz, BLOCK_CHAIN)
+        set_struct_block(mut scratch, base_wx, base_wz, lx, top_y - 2i32, lz, BLOCK_SOUL_LANTERN)
+    }
+
+    // North Ice-Box Chamber accent (`blue_ice` + `polished_deepslate`).
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 2i32, ay + 1i32, az - 15i32, BLOCK_BLUE_ICE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 2i32, ay + 1i32, az - 15i32, BLOCK_BLUE_ICE)
+
+    // Guaranteed Sculk Shriekers & Sculk Sensors guarding the Ancient City corridors!
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 6i32, ay, az - 6i32, BLOCK_SCULK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 6i32, ay + 1i32, az - 6i32, BLOCK_SCULK_SHRIEKER)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 6i32, ay, az + 6i32, BLOCK_SCULK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 6i32, ay + 1i32, az + 6i32, BLOCK_SCULK_SHRIEKER)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 6i32, ay, az + 6i32, BLOCK_SCULK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 6i32, ay + 1i32, az + 6i32, BLOCK_SCULK_SENSOR)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 6i32, ay, az - 6i32, BLOCK_SCULK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 6i32, ay + 1i32, az - 6i32, BLOCK_SCULK_SENSOR)
+
+    // 4. Four Ancient City Loot Chests (`minecraft:chests/ancient_city`) across the 4 city wings!
+    let ac1: i64 = mth_get_seed(ax - 18i32, ay + 1i32, az - 2i32) ^ seed
+    let ac2: i64 = mth_get_seed(ax + 18i32, ay + 1i32, az + 2i32) ^ seed
+    let ac3: i64 = mth_get_seed(ax, ay + 1i32, az - 15i32) ^ seed
+    let ac4: i64 = mth_get_seed(ax, ay + 1i32, az + 15i32) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax - 18i32, ay + 1i32, az - 2i32, LOOT_ANCIENT_CITY, ac1)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 18i32, ay + 1i32, az + 2i32, LOOT_ANCIENT_CITY, ac2)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax, ay + 1i32, az - 15i32, LOOT_ANCIENT_CITY, ac3)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax, ay + 1i32, az + 15i32, LOOT_ANCIENT_CITY, ac4)
+}
+
+// ---------------------------------------------------------------------------
 // Public Multi-Chunk Structure Dispatcher (Zero-Alloc, Order-Independent)
 // ---------------------------------------------------------------------------
 
@@ -1229,7 +1576,54 @@ pub fn place_overworld_structures(
         gx += 1i32
     }
 
-    // 6. Concentric-Ring Strongholds (8 rings, 128 total; fast O(1) radial reject outside ring bands).
+    // 6. Ocean Monuments (`reach = 2` chunks around anchor; Deep Ocean biomes only).
+    let omx0: i32 = floor_div_i32(chunk_x - 2i32, OCEAN_MONUMENT_SPACING)
+    let omx1: i32 = floor_div_i32(chunk_x + 2i32, OCEAN_MONUMENT_SPACING)
+    let omz0: i32 = floor_div_i32(chunk_z - 2i32, OCEAN_MONUMENT_SPACING)
+    let omz1: i32 = floor_div_i32(chunk_z + 2i32, OCEAN_MONUMENT_SPACING)
+    gx = omx0
+    while gx <= omx1 {
+        let gz: i32 = omz0
+        while gz <= omz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, OCEAN_MONUMENT_SPACING, OCEAN_MONUMENT_SEPARATION, OCEAN_MONUMENT_SALT)
+            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (_, b) = structure_anchor_surface(router, awx, awz)
+                if is_deep_ocean_biome(b) {
+                    place_ocean_monument(mut scratch, base_wx, base_wz, awx, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 7. Ancient Cities (`reach = 2` chunks around anchor; Deep Dark biome at `y = -51`).
+    let acx0: i32 = floor_div_i32(chunk_x - 2i32, ANCIENT_CITY_SPACING)
+    let acx1: i32 = floor_div_i32(chunk_x + 2i32, ANCIENT_CITY_SPACING)
+    let acz0: i32 = floor_div_i32(chunk_z - 2i32, ANCIENT_CITY_SPACING)
+    let acz1: i32 = floor_div_i32(chunk_z + 2i32, ANCIENT_CITY_SPACING)
+    gx = acx0
+    while gx <= acx1 {
+        let gz: i32 = acz0
+        while gz <= acz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
+            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let pt = sample_climate(router, awx, -51i32, awz)
+                let sb: u8 = classify_biome(pt)
+                if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                    place_ancient_city(router, mut scratch, base_wx, base_wz, awx, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 8. Concentric-Ring Strongholds (8 rings, 128 total; fast O(1) radial reject outside ring bands).
     let cx64: i64 = chunk_x.to_i64()
     let cz64: i64 = chunk_z.to_i64()
     let r2_c: i64 = cx64 * cx64 + cz64 * cz64

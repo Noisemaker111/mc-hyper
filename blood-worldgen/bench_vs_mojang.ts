@@ -71,8 +71,8 @@ function extractNbtStatus(rawNbt: Buffer): string {
   return rawNbt.subarray(start, start + strLen).toString("utf8");
 }
 
-function auditWorldMca(worldDir: string): McaAudit {
-  const regionDir = join(worldDir, "region");
+function auditWorldMca(worldDir: string, dim: "overworld" | "nether"): McaAudit {
+  const regionDir = dim === "nether" ? join(worldDir, "DIM-1", "region") : join(worldDir, "region");
   const levelPath = join(worldDir, "level.dat");
   const levelDatBytes = existsSync(levelPath) ? statSync(levelPath).size : 0;
 
@@ -131,20 +131,27 @@ function parseMaxRssMiB(stderrText: string): number {
   return m ? Number((Number(m[1]) / 1024).toFixed(2)) : 0;
 }
 
-function buildForceloadTiles(radius: number): string[] {
+function buildForceloadTilesBounds(
+  minCx: number,
+  maxCx: number,
+  minCz: number,
+  maxCz: number,
+  dim: "overworld" | "nether",
+): string[] {
   // Vanilla 1.21.1 `forceload add` caps each command at 256 chunks (`16x16`).
-  // Tile `[-radius .. +radius]` in chunks cleanly in `<= 14x14` (196-chunk) rectangles.
+  // Tile `[minCx..maxCx] x [minCz..maxCz]` cleanly in `<= 14x14` (196-chunk) rectangles.
   const cmds: string[] = [];
   const step = 14;
-  for (let cx0 = -radius; cx0 <= radius; cx0 += step) {
-    const cx1 = Math.min(radius, cx0 + step - 1);
-    for (let cz0 = -radius; cz0 <= radius; cz0 += step) {
-      const cz1 = Math.min(radius, cz0 + step - 1);
+  const prefix = dim === "nether" ? "execute in minecraft:the_nether run " : "";
+  for (let cx0 = minCx; cx0 <= maxCx; cx0 += step) {
+    const cx1 = Math.min(maxCx, cx0 + step - 1);
+    for (let cz0 = minCz; cz0 <= maxCz; cz0 += step) {
+      const cz1 = Math.min(maxCz, cz0 + step - 1);
       const x0 = cx0 * 16;
       const z0 = cz0 * 16;
       const x1 = cx1 * 16 + 15;
       const z1 = cz1 * 16 + 15;
-      cmds.push(`forceload add ${x0} ${z0} ${x1} ${z1}`);
+      cmds.push(`${prefix}forceload add ${x0} ${z0} ${x1} ${z1}`);
     }
   }
   return cmds;
@@ -154,37 +161,38 @@ function benchBloodWorldgen(
   bloodBin: string,
   seed: number,
   radius: number,
+  size: number,
+  dim: "overworld" | "nether",
+  threads: number,
   workRoot: string,
 ): WorldgenBenchRow {
-  const outDir = join(workRoot, "blood-world");
+  const outDir = join(workRoot, `blood-world-${dim}`);
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
 
   const binMiB = Number((statSync(bloodBin).size / (1024 * 1024)).toFixed(2));
-  const targetChunks = (2 * radius + 1) * (2 * radius + 1);
+  const side = size > 0 ? size : 2 * radius + 1;
+  const targetChunks = side * side;
+
+  const bloodArgs = [
+    "-v",
+    bloodBin,
+    "gen-world",
+    "--seed",
+    String(seed),
+    ...(size > 0 ? ["--size", String(size)] : ["--radius", String(radius)]),
+    "--out",
+    outDir,
+    "--dimension",
+    dim,
+  ];
 
   const t0 = performance.now();
-  const proc = spawnSync(
-    "/usr/bin/time",
-    [
-      "-v",
-      bloodBin,
-      "gen-world",
-      "--seed",
-      String(seed),
-      "--radius",
-      String(radius),
-      "--out",
-      outDir,
-      "--dimension",
-      "overworld",
-    ],
-    {
-      env: { ...process.env, BLOOD_RT_SCRUB: "0" },
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
+  const proc = spawnSync("/usr/bin/time", bloodArgs, {
+    env: { ...process.env, BLOOD_RT_SCRUB: "0", BLOOD_THREADS: String(threads) },
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   const totalWallMs = Number((performance.now() - t0).toFixed(1));
   if (proc.status !== 0) {
     throw new Error(`mchyper-worldgen failed (${proc.status}):\n${proc.stdout}\n${proc.stderr}`);
@@ -198,14 +206,14 @@ function benchBloodWorldgen(
   const elapsedM = genLine.match(/elapsed_ms=([\d.]+)/);
   const internalGenMs = elapsedM ? Number(elapsedM[1]) : totalWallMs;
 
-  const audit = auditWorldMca(outDir);
+  const audit = auditWorldMca(outDir, dim);
   const wallSec = Math.max(0.001, totalWallMs / 1000);
   const genSec = Math.max(0.001, internalGenMs / 1000);
 
   return {
-    engine: "mchyper-worldgen (Pure Blood 0.0.19, 8 threads, release)",
+    engine: `mchyper-worldgen (Pure Blood 0.0.19, BLOOD_THREADS=${threads}, ${dim}, release)`,
     seed,
-    targetRadius: radius,
+    targetRadius: size > 0 ? Math.floor(size / 2) : radius,
     targetChunks,
     totalWallMs,
     jvmBootMs: Number(Math.max(0, totalWallMs - internalGenMs).toFixed(1)),
@@ -226,9 +234,11 @@ async function benchMojangWorldgen(
   mojangJar: string,
   seed: number,
   radius: number,
+  size: number,
+  dim: "overworld" | "nether",
   workRoot: string,
 ): Promise<WorldgenBenchRow> {
-  const srvDir = join(workRoot, "mojang-server");
+  const srvDir = join(workRoot, `mojang-server-${dim}`);
   const worldDir = join(srvDir, "world");
   rmSync(srvDir, { recursive: true, force: true });
   mkdirSync(srvDir, { recursive: true });
@@ -258,8 +268,13 @@ async function benchMojangWorldgen(
     stdio: "ignore",
   });
 
-  const targetChunks = (2 * radius + 1) * (2 * radius + 1);
-  const forceloadCmds = buildForceloadTiles(radius);
+  const minCx = size > 0 ? 0 : -radius;
+  const maxCx = size > 0 ? size - 1 : radius;
+  const minCz = size > 0 ? 0 : -radius;
+  const maxCz = size > 0 ? size - 1 : radius;
+  const side = maxCx - minCx + 1;
+  const targetChunks = side * side;
+  const forceloadCmds = buildForceloadTilesBounds(minCx, maxCx, minCz, maxCz, dim);
 
   const t0 = performance.now();
   let tPrepStart: number | null = null;
@@ -284,7 +299,7 @@ async function benchMojangWorldgen(
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error(`Mojang worldgen timeout:\n${stdoutAll.slice(-1200)}`));
-    }, 240_000);
+    }, 300_000);
 
     child.stdout.on("data", (d: Buffer) => {
       const s = d.toString("utf8");
@@ -326,19 +341,21 @@ async function benchMojangWorldgen(
 
   const tEnd = performance.now();
   const totalWallMs = Number((tEnd - t0).toFixed(1));
-  const jvmBootMs = tPrepStart !== null ? Number((tPrepStart - t0).toFixed(1)) : 0;
-  const genAndFlushMs = tPrepStart !== null ? Number((tEnd - tPrepStart).toFixed(1)) : totalWallMs;
+  // For Nether, measure pure Nether forceload + flush time from `Done (` (excluding Overworld start region + JVM boot).
+  const genStart = dim === "nether" ? (tDone ?? tPrepStart ?? t0) : (tPrepStart ?? t0);
+  const jvmBootMs = Number((genStart - t0).toFixed(1));
+  const genAndFlushMs = Number((tEnd - genStart).toFixed(1));
   const peakRssMiB = parseMaxRssMiB(stderrAll);
-  const audit = auditWorldMca(worldDir);
+  const audit = auditWorldMca(worldDir, dim);
 
   const wallSec = Math.max(0.001, totalWallMs / 1000);
   const genSec = Math.max(0.001, genAndFlushMs / 1000);
   const doneLine = stdoutAll.split("\n").find((l) => l.includes("Done ("))?.trim() ?? "";
 
   return {
-    engine: "Stock Mojang 1.21.1/server.jar (OpenJDK 25, -Xms512M -Xmx2G)",
+    engine: `Stock Mojang 1.21.1/server.jar (${dim}, OpenJDK 25, -Xms512M -Xmx2G)`,
     seed,
-    targetRadius: radius,
+    targetRadius: size > 0 ? Math.floor(size / 2) : radius,
     targetChunks,
     totalWallMs,
     jvmBootMs,
@@ -360,14 +377,20 @@ function parseArgs() {
   let bloodBin = "./mchyper-worldgen";
   let mojangJar = "/srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar";
   let seed = 123456789;
-  let radius = 9;
+  let radius = 12;
+  let size = 0;
+  let dim: "overworld" | "nether" = "overworld";
+  let threads = 8;
   for (let i = 0; i < a.length; i++) {
     if (a[i] === "--blood-bin") bloodBin = a[++i];
     else if (a[i] === "--mojang-jar") mojangJar = a[++i];
     else if (a[i] === "--seed") seed = Number(a[++i]);
     else if (a[i] === "--radius") radius = Number(a[++i]);
+    else if (a[i] === "--size") size = Number(a[++i]);
+    else if (a[i] === "--dimension") dim = a[++i] === "nether" ? "nether" : "overworld";
+    else if (a[i] === "--threads") threads = Number(a[++i]);
   }
-  return { bloodBin, mojangJar, seed, radius };
+  return { bloodBin, mojangJar, seed, radius, size, dim, threads };
 }
 
 async function main() {
@@ -375,20 +398,20 @@ async function main() {
   if (!existsSync(opts.bloodBin)) throw new Error(`Missing blood-worldgen binary: ${opts.bloodBin}`);
   if (!existsSync(opts.mojangJar)) throw new Error(`Missing Mojang server.jar: ${opts.mojangJar}`);
 
-  const side = 2 * opts.radius + 1;
+  const side = opts.size > 0 ? opts.size : 2 * opts.radius + 1;
   const targetChunks = side * side;
-  const workRoot = `/tmp/bench-worldgen-paired-${Date.now()}`;
+  const workRoot = `/tmp/bench-worldgen-paired-${opts.dim}-${Date.now()}`;
   mkdirSync(workRoot, { recursive: true });
 
   try {
     console.log("=== PAIRED SAME-MACHINE MINECRAFT 1.21.1 WORLDGEN BENCHMARK ===");
-    console.log(`seed=${opts.seed} radius=${opts.radius} (${side}x${side} = ${targetChunks} target chunks)`);
+    console.log(`dim=${opts.dim} seed=${opts.seed} threads=${opts.threads} area=${side}x${side} (${targetChunks} target chunks)`);
 
     // 1. Run `mchyper-worldgen` first, then stock Mojang sequentially on the same machine.
-    const blood = benchBloodWorldgen(opts.bloodBin, opts.seed, opts.radius, workRoot);
+    const blood = benchBloodWorldgen(opts.bloodBin, opts.seed, opts.radius, opts.size, opts.dim, opts.threads, workRoot);
     console.log("\n[1] mchyper-worldgen:", JSON.stringify(blood, null, 2));
 
-    const mojang = await benchMojangWorldgen(opts.mojangJar, opts.seed, opts.radius, workRoot);
+    const mojang = await benchMojangWorldgen(opts.mojangJar, opts.seed, opts.radius, opts.size, opts.dim, workRoot);
     console.log("\n[2] Stock Mojang 1.21.1:", JSON.stringify(mojang, null, 2));
 
     // Also run a matched-full-chunk blood-worldgen pass if Mojang generated extra full chunks
@@ -412,7 +435,7 @@ async function main() {
     console.log(`Binary / runtime size:   Blood ${blood.binaryOrJarMiB} MiB native binary (0 JVM)  vs  Mojang ${mojang.binaryOrJarMiB} MiB server.jar + OpenJDK 25 (${binRatio}x smaller JAR alone)`);
     console.log("\n=== HONEST SCOPE DIFFERENCES ===");
     console.log("- Stock Mojang 1.21.1 runs the full Java server (JVM + registry/datapack bootstrap, full Jigsaw structure pools, entity/mob spawning, block/fluid scheduled ticks, full Mojang DensityFunction noise router, and writes an extra ~12-chunk proto-chunk border halo around forced full chunks).");
-    console.log("- mchyper-worldgen is a standalone pure-Blood native world generator (SIMD 4-lane f64x4 3D terrain/caves/aquifers, all 53 Overworld biomes + subterranean caves, 7 ores, 6 multi-chunk structures with loot chests/spawners, SkyLight/BlockLight + cross-chunk border relight, heightmaps, Zlib .mca + level.dat; no JVM, no entity spawning, no Jigsaw pools).");
+    console.log("- mchyper-worldgen is a standalone pure-Blood native world generator (SIMD 4-lane f64x4 3D terrain/caves/aquifers, all 53 Overworld + 5 Nether + 5 End biomes, 7+3 ores, 10+ multi-chunk structures incl. Nether Fortresses, Bastions, Ocean Monuments & Ancient Cities with LootTable chests/spawners, SkyLight/BlockLight + deterministic PoolTasks cross-chunk border relight, heightmaps, Zlib .mca + level.dat; no JVM, no entity spawning, no Jigsaw pools).");
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
   }

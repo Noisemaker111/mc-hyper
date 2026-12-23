@@ -379,6 +379,7 @@ pub fn main() -> u8 {
         } else if cmd == "gen-world" {
             let seed: i64 = 123456789i64
             let radius: i32 = 16i32
+            let size: i32 = 0i32
             let center_cx: i32 = 0i32
             let center_cz: i32 = 0i32
             let out_dir: str = "out_world"
@@ -391,6 +392,9 @@ pub fn main() -> u8 {
                     i += 2u64
                 } else if args[i] == "--radius" && i + 1u64 < args.len() {
                     radius = parse_i64_or(args[i + 1u64], 16i64).to_i32()
+                    i += 2u64
+                } else if args[i] == "--size" && i + 1u64 < args.len() {
+                    size = parse_i64_or(args[i + 1u64], 0i64).to_i32()
                     i += 2u64
                 } else if args[i] == "--center-cx" && i + 1u64 < args.len() {
                     center_cx = parse_i64_or(args[i + 1u64], 0i64).to_i32()
@@ -412,7 +416,10 @@ pub fn main() -> u8 {
                 }
             }
 
-            let rep = if center_cx == 0i32 && center_cz == 0i32 {
+            let threads: u64 = std.tasks.Tasks.width()
+            let rep = if size > 0i32 {
+                generate_world_mca_bounds(seed, center_cx, center_cx + size - 1i32, center_cz, center_cz + size - 1i32, out_dir, dim)?
+            } else if center_cx == 0i32 && center_cz == 0i32 {
                 generate_world_mca_dim(seed, radius, out_dir, dim)?
             } else {
                 generate_world_mca_centered(seed, center_cx, center_cz, radius, out_dir, dim)?
@@ -425,7 +432,7 @@ pub fn main() -> u8 {
                 0.0
             }
             let dlabel: str = dimension_label(dim)
-            write_line("GEN_WORLD dim=${dlabel} seed=${rep.seed} center=(${center_cx},${center_cz}) radius=${rep.radius} chunks=${rep.chunks_generated} regions=${rep.regions_written} mca_bytes=${rep.total_mca_bytes} biomes=${rep.distinct_biomes} block_entities=${rep.block_entities_written} border_relight=${rep.border_light_updates} elapsed_ms=${format_f64_1(rep.elapsed_ns.to_f64() / 1_000_000.0)} chunks_per_sec=${format_f64_1(cps)} ms_per_chunk=${format_f64_3(ms_per)} checksum=${rep.checksum}")?
+            write_line("GEN_WORLD dim=${dlabel} seed=${rep.seed} threads=${threads} center=(${center_cx},${center_cz}) radius=${rep.radius} chunks=${rep.chunks_generated} regions=${rep.regions_written} mca_bytes=${rep.total_mca_bytes} biomes=${rep.distinct_biomes} block_entities=${rep.block_entities_written} border_relight=${rep.border_light_updates} elapsed_ms=${format_f64_1(rep.elapsed_ns.to_f64() / 1_000_000.0)} chunks_per_sec=${format_f64_1(cps)} ms_per_chunk=${format_f64_3(ms_per)} checksum=${rep.checksum} mca_blake3=${rep.mca_blake3_hex}")?
 
             if do_verify {
                 let v = verify_world_mca_dim(out_dir, dim)?

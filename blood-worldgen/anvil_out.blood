@@ -21,6 +21,69 @@ pub const DEFAULT_ZLIB_LEVEL: u8 = 4u8
 
 pub const HEIGHTMAP_BITS: u8 = 9u8
 pub const HEIGHTMAP_LONGS: u64 = 37u64
+priv const PAL_LUT_SIZE: u64 = 32_768u64
+priv const PAL_LUT_EMPTY: u16 = 0xFFFFu16
+
+/// Reusable per-worker zero-alloc NBT serialization scratch (eliminates per-section `Map`/`Vec`
+/// heap churn during parallel multi-region `.mca` generation).
+priv struct NbtPackScratch {
+    priv pal_lut: Vec<u16>
+    priv pal_states: Vec<u16>
+    priv indices: Vec<u16>
+    priv packed: Vec<i64>
+    priv biome_pal: Vec<u8>
+    priv biome_indices: Vec<u16>
+    priv hm_ws: Vec<u16>
+    priv hm_mb: Vec<u16>
+    priv hm_of: Vec<u16>
+}
+
+priv fn NbtPackScratch.new() -> NbtPackScratch {
+    NbtPackScratch {
+        pal_lut: Vec.filled<u16>(PAL_LUT_SIZE, PAL_LUT_EMPTY),
+        pal_states: Vec.with_capacity<u16>(64u64),
+        indices: Vec.filled<u16>(SECTION_VOLUME, 0u16),
+        packed: Vec.with_capacity<i64>(512u64),
+        biome_pal: Vec.with_capacity<u8>(16u64),
+        biome_indices: Vec.filled<u16>(BIOME_SECTION_VOLUME, 0u16),
+        hm_ws: Vec.filled<u16>(256u64, 0u16),
+        hm_mb: Vec.filled<u16>(256u64, 0u16),
+        hm_of: Vec.filled<u16>(256u64, 0u16),
+    }
+}
+
+priv fn pack_paletted_indices_into(indices: [u16], bits_per_entry: u8, mut out: Vec<i64>) {
+    out.clear()
+    if bits_per_entry == 0u8 || indices.len() == 0u64 { return }
+    let bits: u64 = bits_per_entry.to_u64()
+    let per_long: u64 = 64u64 / bits
+    let num_longs: u64 = (indices.len() + per_long - 1u64) / per_long
+    let idx: u64 = 0u64
+    for _ in 0u64..num_longs {
+        let word: u64 = 0u64
+        let shift: u64 = 0u64
+        let take: u64 = if indices.len() - idx < per_long { indices.len() - idx } else { per_long }
+        for _ in 0u64..take {
+            word |= indices[idx].to_u64() << shift
+            shift += bits
+            idx += 1u64
+        }
+        out.push(word.to_i64())
+    }
+}
+
+priv fn format_blake3_hex(digest: [u8; 32]) -> str {
+    let hex: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..32u64 {
+        let b: u8 = digest[i]
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 0x0Fu8).to_u64()
+        out.push(hex[hi..(hi + 1u64)])
+        out.push(hex[lo..(lo + 1u64)])
+    }
+    out
+}
 
 // Java Edition binary NBT tag IDs.
 priv const TAG_END: u8 = 0u8
@@ -46,24 +109,6 @@ pub enum AnvilWriteError {
     RegionBuildFailed,
 }
 
-@derive(Copy, Eq, Show)
-pub enum PaletteKind {
-    SingleValue,
-    Indirect,
-    Direct,
-}
-
-/// Minecraft 1.21.1 `PalettedContainer<BlockState>` compatible with `blood-server` & `blood-anvil`.
-pub struct PalettedSection {
-    pub section_y: i8
-    pub kind: PaletteKind
-    pub single_state: u16
-    pub bits_per_entry: u8
-    pub non_air_count: u16
-    pub palette: Vec<u16>
-    pub data: Vec<i64>
-}
-
 @inline(always)
 pub fn ceil_log2(n: u64) -> u8 {
     if n <= 1u64 { return 0u8 }
@@ -86,93 +131,22 @@ pub fn biome_bits_per_entry(palette_len: u64) -> u8 {
     ceil_log2(palette_len)
 }
 
-/// Packs flat indices into Minecraft 1.16+/1.21.1 non-spanning 64-bit longs.
-pub fn pack_paletted_indices(indices: [u16], bits_per_entry: u8) -> Vec<i64> {
-    if bits_per_entry == 0u8 || indices.len() == 0u64 { return [] }
-    let bits: u64 = bits_per_entry.to_u64()
-    let per_long: u64 = 64u64 / bits
-    let num_longs: u64 = (indices.len() + per_long - 1u64) / per_long
-    let out: Vec<i64> = Vec.with_capacity<i64>(num_longs)
-    let idx: u64 = 0u64
-    for _ in 0u64..num_longs {
-        let word: u64 = 0u64
-        let shift: u64 = 0u64
-        let take: u64 = if indices.len() - idx < per_long { indices.len() - idx } else { per_long }
-        for _ in 0u64..take {
-            word |= indices[idx].to_u64() << shift
-            shift += bits
-            idx += 1u64
-        }
-        out.push(word.to_i64())
-    }
-    out
-}
-
-/// Encodes one 4,096-block section slice into a `PalettedSection` using exact 1.21.1 packing.
-pub fn pack_block_section(section_y: i8, states: [u16]) -> PalettedSection requires states.len() == SECTION_VOLUME {
-    let first: u16 = states[0]
-    let uniform: bool = for i in 1u64..SECTION_VOLUME {
-        if states[i] != first { break false }
-    } else { true }
-
-    if uniform {
-        let na: u16 = if is_air_state(first) { 0u16 } else { SECTION_VOLUME.to_u16() }
-        return PalettedSection {
-            section_y,
-            kind: .SingleValue,
-            single_state: first,
-            bits_per_entry: 0u8,
-            non_air_count: na,
-            palette: [],
-            data: [],
-        }
-    }
-
-    let pal: Vec<u16> = Vec.with_capacity<u16>(16u64)
-    let id_to_slot: Map<u16, u16> = Map.new()
-    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
-    let non_air: u64 = 0u64
-
-    for i in 0u64..SECTION_VOLUME {
-        let st: u16 = states[i]
-        if !is_air_state(st) {
-            non_air += 1u64
-        }
-        if id_to_slot.lookup(st) is .Some(slot) {
-            indices.push(slot)
-        } else {
-            let slot: u16 = pal.len().to_u16()
-            pal.push(st)
-            id_to_slot.insert(st, slot)
-            indices.push(slot)
-        }
-    }
-
-    let bpe: u8 = block_bits_per_entry(pal.len())
-    let kind: PaletteKind = if pal.len() > 256u64 { .Direct } else { .Indirect }
-    let packed: Vec<i64> = pack_paletted_indices(indices.view_of(), bpe)
-
-    PalettedSection {
-        section_y,
-        kind,
-        single_state: 0u16,
-        bits_per_entry: bpe,
-        non_air_count: non_air.to_u16(),
-        palette: move pal,
-        data: move packed,
-    }
-}
-
 /// Computes Minecraft 1.21.1 `WORLD_SURFACE`, `MOTION_BLOCKING`, and `OCEAN_FLOOR`
-/// heightmaps (256 columns packed at 9 bits/entry into 37 non-spanning `i64` longs).
-priv fn compute_heightmaps_from_blocks(blocks: [u16], section_count: u64) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
-    let ws: Vec<u16> = Vec.with_capacity<u16>(256u64)
-    let mb: Vec<u16> = Vec.with_capacity<u16>(256u64)
-    let of: Vec<u16> = Vec.with_capacity<u16>(256u64)
+/// heightmaps directly into `pack` and writes the `Heightmaps` NBT compound with zero allocs.
+priv fn nbt_write_heightmaps_compound_fast(
+    blocks: [u16],
+    section_count: u64,
+    mut pack: NbtPackScratch,
+    mut out: Vec<u8>,
+) {
     let max_y_rel: i32 = (section_count * 16u64).to_i32() - 1i32
+    let ws = pack.hm_ws.slice_mut(0u64, 256u64)
+    let mb = pack.hm_mb.slice_mut(0u64, 256u64)
+    let of = pack.hm_of.slice_mut(0u64, 256u64)
 
     for lz in 0u64..16u64 {
         for lx in 0u64..16u64 {
+            let cidx: u64 = lz * 16u64 + lx
             let h_ws: u16 = 0u16
             let h_mb: u16 = 0u16
             let h_of: u16 = 0u16
@@ -190,16 +164,20 @@ priv fn compute_heightmaps_from_blocks(blocks: [u16], section_count: u64) -> (Ve
                 }
                 y -= 1i32
             }
-            ws.push(h_ws)
-            mb.push(h_mb)
-            of.push(h_of)
+            ws[cidx] = h_ws
+            mb[cidx] = h_mb
+            of[cidx] = h_of
         }
     }
 
-    let ws_packed = pack_paletted_indices(ws.view_of(), HEIGHTMAP_BITS)
-    let mb_packed = pack_paletted_indices(mb.view_of(), HEIGHTMAP_BITS)
-    let of_packed = pack_paletted_indices(of.view_of(), HEIGHTMAP_BITS)
-    (move ws_packed, move mb_packed, move of_packed)
+    nbt_write_tag_hdr(TAG_COMPOUND, "Heightmaps", mut out)
+    pack_paletted_indices_into(pack.hm_ws.view_of(), HEIGHTMAP_BITS, mut pack.packed)
+    nbt_write_long_array("WORLD_SURFACE", pack.packed.view_of(), mut out)
+    pack_paletted_indices_into(pack.hm_mb.view_of(), HEIGHTMAP_BITS, mut pack.packed)
+    nbt_write_long_array("MOTION_BLOCKING", pack.packed.view_of(), mut out)
+    pack_paletted_indices_into(pack.hm_of.view_of(), HEIGHTMAP_BITS, mut pack.packed)
+    nbt_write_long_array("OCEAN_FLOOR", pack.packed.view_of(), mut out)
+    out.push(TAG_END)
 }
 
 // ---------------------------------------------------------------------------
@@ -258,32 +236,87 @@ priv fn nbt_write_light_nibble_array(name: str, light4096: [u8], mut out: Vec<u8
     pack_light_nibbles_into(light4096, mut out)
 }
 
-priv fn nbt_write_block_states_compound(states: [u16], mut out: Vec<u8>) requires states.len() == SECTION_VOLUME {
-    let sec = pack_block_section(0i8, states)
+priv fn nbt_write_block_states_compound_fast(
+    states: [u16],
+    mut pack: NbtPackScratch,
+    mut out: Vec<u8>,
+) requires states.len() == SECTION_VOLUME {
+    let first: u16 = states[0]
+    let uniform: bool = for i in 1u64..SECTION_VOLUME {
+        if states[i] != first { break false }
+    } else { true }
+
     nbt_write_tag_hdr(TAG_COMPOUND, "block_states", mut out)
-    match sec.kind {
-        .SingleValue => {
-            nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
-            out.push(TAG_COMPOUND)
-            out.push_u32_be(1u32)
-            nbt_write_string("Name", state_id_to_block_name(sec.single_state), mut out)
-            out.push(TAG_END)
-        },
-        .Indirect | .Direct => {
-            nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
-            out.push(TAG_COMPOUND)
-            out.push_u32_be(sec.palette.len().to_u32())
-            for i in 0u64..sec.palette.len() {
-                nbt_write_string("Name", state_id_to_block_name(sec.palette[i]), mut out)
-                out.push(TAG_END)
-            }
-            nbt_write_long_array("data", sec.data.view_of(), mut out)
-        },
+    if uniform {
+        nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
+        out.push(TAG_COMPOUND)
+        out.push_u32_be(1u32)
+        nbt_write_string("Name", state_id_to_block_name(first), mut out)
+        out.push(TAG_END)
+        out.push(TAG_END)
+        return
     }
+
+    pack.pal_states.clear()
+    let lut = pack.pal_lut.slice_mut(0u64, PAL_LUT_SIZE)
+    let idxs = pack.indices.slice_mut(0u64, SECTION_VOLUME)
+
+    for i in 0u64..SECTION_VOLUME {
+        let st: u16 = states[i]
+        let st_u: u64 = st.to_u64()
+        let slot: u16 = if st_u < PAL_LUT_SIZE {
+            let existing: u16 = lut[st_u]
+            if existing != PAL_LUT_EMPTY {
+                existing
+            } else {
+                let ns: u16 = pack.pal_states.len().to_u16()
+                pack.pal_states.push(st)
+                lut[st_u] = ns
+                ns
+            }
+        } else {
+            let found: u64 = for j in 0u64..pack.pal_states.len() {
+                if pack.pal_states[j] == st { break j }
+            } else { pack.pal_states.len() }
+            if found < pack.pal_states.len() {
+                found.to_u16()
+            } else {
+                let ns: u16 = pack.pal_states.len().to_u16()
+                pack.pal_states.push(st)
+                ns
+            }
+        }
+        idxs[i] = slot
+    }
+
+    // Reset only the LUT entries touched by this section (O(palette_len)).
+    let pal_len: u64 = pack.pal_states.len()
+    for j in 0u64..pal_len {
+        let st_u: u64 = pack.pal_states[j].to_u64()
+        if st_u < PAL_LUT_SIZE {
+            lut[st_u] = PAL_LUT_EMPTY
+        }
+    }
+
+    nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
+    out.push(TAG_COMPOUND)
+    out.push_u32_be(pal_len.to_u32())
+    for j in 0u64..pal_len {
+        nbt_write_string("Name", state_id_to_block_name(pack.pal_states[j]), mut out)
+        out.push(TAG_END)
+    }
+
+    let bpe: u8 = block_bits_per_entry(pal_len)
+    pack_paletted_indices_into(pack.indices.view_of(), bpe, mut pack.packed)
+    nbt_write_long_array("data", pack.packed.view_of(), mut out)
     out.push(TAG_END)
 }
 
-priv fn nbt_write_biomes_compound(biomes64: [u8], mut out: Vec<u8>) requires biomes64.len() == BIOME_SECTION_VOLUME {
+priv fn nbt_write_biomes_compound_fast(
+    biomes64: [u8],
+    mut pack: NbtPackScratch,
+    mut out: Vec<u8>,
+) requires biomes64.len() == BIOME_SECTION_VOLUME {
     let first: u8 = biomes64[0]
     let uniform: bool = for i in 1u64..BIOME_SECTION_VOLUME {
         if biomes64[i] != first { break false }
@@ -299,32 +332,32 @@ priv fn nbt_write_biomes_compound(biomes64: [u8], mut out: Vec<u8>) requires bio
         return
     }
 
-    let pal: Vec<u8> = Vec.with_capacity<u8>(8u64)
-    let indices: Vec<u16> = Vec.with_capacity<u16>(BIOME_SECTION_VOLUME)
+    pack.biome_pal.clear()
+    let b_idxs = pack.biome_indices.slice_mut(0u64, BIOME_SECTION_VOLUME)
     for i in 0u64..BIOME_SECTION_VOLUME {
         let b: u8 = biomes64[i]
-        let found: u64 = for j in 0u64..pal.len() {
-            if pal[j] == b { break j }
-        } else { pal.len() }
-        if found < pal.len() {
-            indices.push(found.to_u16())
+        let found: u64 = for j in 0u64..pack.biome_pal.len() {
+            if pack.biome_pal[j] == b { break j }
+        } else { pack.biome_pal.len() }
+        if found < pack.biome_pal.len() {
+            b_idxs[i] = found.to_u16()
         } else {
-            let slot: u16 = pal.len().to_u16()
-            pal.push(b)
-            indices.push(slot)
+            let slot: u16 = pack.biome_pal.len().to_u16()
+            pack.biome_pal.push(b)
+            b_idxs[i] = slot
         }
     }
 
     nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
     out.push(TAG_STRING)
-    out.push_u32_be(pal.len().to_u32())
-    for i in 0u64..pal.len() {
-        nbt_write_str(biome_name(pal[i]), mut out)
+    out.push_u32_be(pack.biome_pal.len().to_u32())
+    for i in 0u64..pack.biome_pal.len() {
+        nbt_write_str(biome_name(pack.biome_pal[i]), mut out)
     }
-    let bpe: u8 = biome_bits_per_entry(pal.len())
+    let bpe: u8 = biome_bits_per_entry(pack.biome_pal.len())
     if bpe > 0u8 {
-        let packed = pack_paletted_indices(indices.view_of(), bpe)
-        nbt_write_long_array("data", packed.view_of(), mut out)
+        pack_paletted_indices_into(pack.biome_indices.view_of(), bpe, mut pack.packed)
+        nbt_write_long_array("data", pack.packed.view_of(), mut out)
     }
     out.push(TAG_END)
 }
@@ -444,6 +477,7 @@ priv fn encode_chunk_fields_nbt_into(
     sky_ro: [u8],
     blk_ro: [u8],
     bes: [ChunkBlockEntity],
+    mut pack: NbtPackScratch,
     mut out: Vec<u8>,
 ) {
     out.clear()
@@ -460,12 +494,7 @@ priv fn encode_chunk_fields_nbt_into(
     nbt_write_long("LastUpdate", 0i64, mut out)
     nbt_write_long("InhabitedTime", 0i64, mut out)
 
-    let (ws, mb, of) = compute_heightmaps_from_blocks(blocks_ro, section_count)
-    nbt_write_tag_hdr(TAG_COMPOUND, "Heightmaps", mut out)
-    nbt_write_long_array("WORLD_SURFACE", ws.view_of(), mut out)
-    nbt_write_long_array("MOTION_BLOCKING", mb.view_of(), mut out)
-    nbt_write_long_array("OCEAN_FLOOR", of.view_of(), mut out)
-    out.push(TAG_END)
+    nbt_write_heightmaps_compound_fast(blocks_ro, section_count, mut pack, mut out)
 
     nbt_write_tag_hdr(TAG_LIST, "sections", mut out)
     out.push(TAG_COMPOUND)
@@ -475,8 +504,8 @@ priv fn encode_chunk_fields_nbt_into(
         let b_start: u64 = si * SECTION_VOLUME
         let bm_start: u64 = si * BIOME_SECTION_VOLUME
         nbt_write_byte("Y", sy, mut out)
-        nbt_write_block_states_compound(blocks_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
-        nbt_write_biomes_compound(biomes_ro[bm_start..(bm_start + BIOME_SECTION_VOLUME)], mut out)
+        nbt_write_block_states_compound_fast(blocks_ro[b_start..(b_start + SECTION_VOLUME)], mut pack, mut out)
+        nbt_write_biomes_compound_fast(biomes_ro[bm_start..(bm_start + BIOME_SECTION_VOLUME)], mut pack, mut out)
         nbt_write_light_nibble_array("BlockLight", blk_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
         if has_sky_light {
             nbt_write_light_nibble_array("SkyLight", sky_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
@@ -514,6 +543,7 @@ priv fn encode_chunk_fields_nbt_into(
 /// Encodes a generated [[ChunkScratch]] directly into standard named-root Minecraft 1.21.1
 /// binary NBT inside `out` (used by `blood-server` on-demand chunk generation).
 pub fn encode_chunk_nbt_into(scratch: ChunkScratch, mut out: Vec<u8>) {
+    let pack = NbtPackScratch.new()
     encode_chunk_fields_nbt_into(
         scratch.chunk_x,
         scratch.chunk_z,
@@ -525,15 +555,14 @@ pub fn encode_chunk_nbt_into(scratch: ChunkScratch, mut out: Vec<u8>) {
         scratch.sky_light.view_of(),
         scratch.block_light.view_of(),
         scratch.block_entities.view_of(),
+        mut pack,
         mut out,
     )
 }
 
 /// Encodes a relit chunk (Overworld, Nether, or End) directly into standard named-root
-/// Minecraft 1.21.1 binary NBT inside `out` (cleared first), including 2048-byte
-/// `SkyLight`/`BlockLight` nibble arrays and structure `block_entities` (chests with
-/// `LootTable`, furnaces, bells, and `mob_spawner`s with `SpawnData`).
-priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
+/// Minecraft 1.21.1 binary NBT inside `out` (cleared first), using persistent `pack` scratch.
+priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut pack: NbtPackScratch, mut out: Vec<u8>) {
     encode_chunk_fields_nbt_into(
         c.chunk_x,
         c.chunk_z,
@@ -545,6 +574,7 @@ priv fn encode_relight_chunk_nbt_into(c: RelightChunk, mut out: Vec<u8>) {
         c.sky_light.view_of(),
         c.block_light.view_of(),
         c.block_entities.view_of(),
+        mut pack,
         mut out,
     )
 }
@@ -600,7 +630,7 @@ pub fn dimension_region_dir(world_dir: str, dim: Dimension) -> str {
     }
 }
 
-/// Summary returned by [[generate_world_mca_dim]] and [[generate_world_mca_centered]].
+/// Summary returned by [[generate_world_mca_bounds]], [[generate_world_mca_centered]], and [[generate_world_mca_dim]].
 @derive(Eq, Show)
 pub struct WorldGenReport {
     pub seed: i64
@@ -613,6 +643,7 @@ pub struct WorldGenReport {
     pub border_light_updates: u64
     pub elapsed_ns: u64
     pub checksum: u64
+    pub mca_blake3_hex: str
 }
 
 /// Summary returned by [[verify_world_mca_dim]].
@@ -779,61 +810,141 @@ priv fn exchange_z_seam_in_pair(
     total
 }
 
-/// Runs parallel even-pair then odd-pair E/W border relight across `grid[0..row_w]`.
-priv fn relight_row_ew_parallel(
-    mut grid: [RowPair],
-    row_w: u64,
-    threads: u64,
+/// Persistent per-worker column band owning its own `ChunkScratch`, relight buffers,
+/// zero-alloc `NbtPackScratch`, and Zlib `CompressScratch` for the entire world run.
+/// Every band starts at an even global column index so global even-pair / odd-pair cross-chunk
+/// border relighting is 100% bit-identical across any `BLOOD_THREADS` worker count.
+priv struct GenBand {
+    priv col_start: u64
+    priv cols: Vec<RowPair>
+    priv scratch: ChunkScratch
+    priv face_a: Vec<u8>
+    priv face_b: Vec<u8>
+    priv queue: Vec<u32>
+    priv nbt_buf: Vec<u8>
+    priv comp_scratch: std.compress.deflate.CompressScratch
+    priv pack: NbtPackScratch
+}
+
+priv fn GenBand.new(col_start: u64, band_len: u64, sec_cnt: u64, has_sky: bool) -> GenBand {
+    let cols: Vec<RowPair> = Vec.with_capacity<RowPair>(band_len)
+    for _ in 0u64..band_len {
+        cols.push(RowPair.new(sec_cnt, has_sky))
+    }
+    GenBand {
+        col_start,
+        cols: move cols,
+        scratch: ChunkScratch.new(),
+        face_a: Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8),
+        face_b: Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8),
+        queue: Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32),
+        nbt_buf: Vec.with_capacity_u8(131_072u64),
+        comp_scratch: std.compress.deflate.CompressScratch.new(),
+        pack: NbtPackScratch.new(),
+    }
+}
+
+/// Bidirectional X-seam light exchange between the last column of `bands[b]` and the first
+/// column of `bands[b + 1]` (alias-free via separate face extract + apply).
+priv fn exchange_interband_x_seam(
+    mut bands: [GenBand],
+    b: u64,
+    use_slot1: bool,
+    mut face_l: [u8],
+    mut face_r: [u8],
+    mut queue: [u32],
+) -> u64 {
+    let last_l: u64 = bands[b].cols.len() - 1u64
+    let sc: u64 = bands[b].cols[last_l].slot0.section_count
+    let has_sky: bool = bands[b].cols[last_l].slot0.has_sky_light
+    let total: u64 = 0u64
+
+    if use_slot1 {
+        extract_light_face_x(bands[b].cols[last_l].slot1.block_light.view_of(), sc, 15u64, mut face_l)
+        extract_light_face_x(bands[b + 1u64].cols[0].slot1.block_light.view_of(), sc, 0u64, mut face_r)
+        total += apply_relight_face_x(face_l, mut bands[b + 1u64].cols[0].slot1, false, mut queue, 0u64)
+        total += apply_relight_face_x(face_r, mut bands[b].cols[last_l].slot1, false, mut queue, 15u64)
+        if has_sky {
+            extract_light_face_x(bands[b].cols[last_l].slot1.sky_light.view_of(), sc, 15u64, mut face_l)
+            extract_light_face_x(bands[b + 1u64].cols[0].slot1.sky_light.view_of(), sc, 0u64, mut face_r)
+            total += apply_relight_face_x(face_l, mut bands[b + 1u64].cols[0].slot1, true, mut queue, 0u64)
+            total += apply_relight_face_x(face_r, mut bands[b].cols[last_l].slot1, true, mut queue, 15u64)
+        }
+    } else {
+        extract_light_face_x(bands[b].cols[last_l].slot0.block_light.view_of(), sc, 15u64, mut face_l)
+        extract_light_face_x(bands[b + 1u64].cols[0].slot0.block_light.view_of(), sc, 0u64, mut face_r)
+        total += apply_relight_face_x(face_l, mut bands[b + 1u64].cols[0].slot0, false, mut queue, 0u64)
+        total += apply_relight_face_x(face_r, mut bands[b].cols[last_l].slot0, false, mut queue, 15u64)
+        if has_sky {
+            extract_light_face_x(bands[b].cols[last_l].slot0.sky_light.view_of(), sc, 15u64, mut face_l)
+            extract_light_face_x(bands[b + 1u64].cols[0].slot0.sky_light.view_of(), sc, 0u64, mut face_r)
+            total += apply_relight_face_x(face_l, mut bands[b + 1u64].cols[0].slot0, true, mut queue, 0u64)
+            total += apply_relight_face_x(face_r, mut bands[b].cols[last_l].slot0, true, mut queue, 15u64)
+        }
+    }
+    total
+}
+
+/// Runs one E/W stride (`start_k = 0` for even pairs, `1` for odd pairs) inside one worker `band`.
+priv fn relight_band_ew(mut band: GenBand, start_k: u64, use_slot1: bool, also_other: bool) {
+    let fl = band.face_a.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let fr = band.face_b.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let q = band.queue.slice_mut(0u64, BORDER_QUEUE_CAP)
+    let cols_len: u64 = band.cols.len()
+    let cols_mut = band.cols.slice_mut(0u64, cols_len)
+    let k: u64 = start_k
+    while k + 1u64 < cols_len {
+        let u: u64 = exchange_x_seam_on_slot(mut cols_mut, k, use_slot1, mut fl, mut fr, mut q)
+        if also_other {
+            u += exchange_x_seam_on_slot(mut cols_mut, k, !use_slot1, mut fl, mut fr, mut q)
+        }
+        cols_mut[k].border_updates += u
+        k += 2u64
+    }
+}
+
+/// Runs deterministic even-pair then odd-pair E/W border relight across persistent worker `bands`.
+/// Bit-identical across any `BLOOD_THREADS` width because every band begins on an even global column.
+priv fn relight_bands_ew_parallel(
+    mut bands: [GenBand],
     use_slot1: bool,
     also_other: bool,
+    mut main_face_l: [u8],
+    mut main_face_r: [u8],
+    mut main_queue: [u32],
 ) needs { std.tasks.Tasks } {
-    if row_w < 2u64 {
-        return
-    }
-    let pairs_even: u64 = row_w / 2u64
-    let pairs_per_w: u64 = (pairs_even + threads - 1u64) / threads
-    let even_batch: u64 = if pairs_per_w < 1u64 { 2u64 } else { pairs_per_w * 2u64 }
+    let nb: u64 = bands.len()
+    if nb == 0u64 { return }
 
-    // Even pairs: (0,1), (2,3), ...
-    std.tasks.par_for_chunks_mut(mut grid[0u64..row_w], even_batch, { _, mut batch =>
-        let face_l: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let face_r: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
-        let k: u64 = 0u64
-        while k + 1u64 < batch.len() {
-            let u: u64 = exchange_x_seam_on_slot(mut batch, k, use_slot1, mut face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-            if also_other {
-                u += exchange_x_seam_on_slot(mut batch, k, !use_slot1, mut face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-            }
-            batch[k].border_updates += u
-            k += 2u64
-        }
+    // 1. Global even pairs `(0,1), (2,3), ...` — 100% intra-band, parallel across all workers!
+    std.tasks.par_for_chunks_mut(mut bands, 1u64, { _, mut slot =>
+        relight_band_ew(mut slot[0], 0u64, use_slot1, also_other)
     })
 
-    // Odd pairs: (1,2), (3,4), ...
-    if row_w >= 3u64 {
-        std.tasks.par_for_chunks_mut(mut grid[1u64..row_w], even_batch, { _, mut batch =>
-            let face_l: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-            let face_r: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-            let queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
-            let k: u64 = 0u64
-            while k + 1u64 < batch.len() {
-                let u: u64 = exchange_x_seam_on_slot(mut batch, k, use_slot1, mut face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-                if also_other {
-                    u += exchange_x_seam_on_slot(mut batch, k, !use_slot1, mut face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-                }
-                batch[k].border_updates += u
-                k += 2u64
+    // 2. Global odd pairs `(1,2), (3,4), ...` — intra-band in parallel, then `<= threads-1` band seams.
+    std.tasks.par_for_chunks_mut(mut bands, 1u64, { _, mut slot =>
+        relight_band_ew(mut slot[0], 1u64, use_slot1, also_other)
+    })
+
+    // Inter-band odd seams `(bands[b].last, bands[b+1].first)` (disjoint from all intra-band odd pairs).
+    if nb >= 2u64 {
+        for b in 0u64..(nb - 1u64) {
+            let u: u64 = exchange_interband_x_seam(mut bands, b, use_slot1, mut main_face_l, mut main_face_r, mut main_queue)
+            if also_other {
+                u += exchange_interband_x_seam(mut bands, b, !use_slot1, mut main_face_l, mut main_face_r, mut main_queue)
             }
-        })
+            let last_l: u64 = bands[b].cols.len() - 1u64
+            bands[b].cols[last_l].border_updates += u
+        }
     }
 }
 
 /// Encodes one finalized `RelightChunk` slot inside `rp` into `rp.encoded_prev` (Zlib NBT)
-/// and stores its checksum, biome bitmask, and block entity count.
+/// using persistent zero-alloc `pack`, `nbt_buf`, and `comp_scratch`.
 priv fn finalize_and_encode_slot(
     mut rp: RowPair,
     encode_slot1: bool,
+    mut pack: NbtPackScratch,
     mut nbt_buf: Vec<u8>,
     mut comp_scratch: std.compress.deflate.CompressScratch,
 ) {
@@ -848,7 +959,7 @@ priv fn finalize_and_encode_slot(
             bmask |= 1u64 << bm[bi].to_u64()
         }
         rp.prev_bmask = bmask
-        encode_relight_chunk_nbt_into(rp.slot1, mut nbt_buf)
+        encode_relight_chunk_nbt_into(rp.slot1, mut pack, mut nbt_buf)
     } else {
         rp.prev_cx = rp.slot0.chunk_x
         rp.prev_cz = rp.slot0.chunk_z
@@ -860,7 +971,7 @@ priv fn finalize_and_encode_slot(
             bmask |= 1u64 << bm[bi].to_u64()
         }
         rp.prev_bmask = bmask
-        encode_relight_chunk_nbt_into(rp.slot0, mut nbt_buf)
+        encode_relight_chunk_nbt_into(rp.slot0, mut pack, mut nbt_buf)
     }
     rp.encoded_prev.clear()
     let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
@@ -871,103 +982,164 @@ priv fn finalize_and_encode_slot(
     )
 }
 
-/// Appends every encoded chunk in `grid[0..row_w]` into its target `.mca` `RegionBuildSlot`.
-priv fn flush_encoded_row_to_regions(
-    grid: [RowPair],
+/// Appends every encoded chunk across `bands` in deterministic `cx` order into `regions`.
+priv fn flush_encoded_bands_to_regions(
+    bands: [GenBand],
     mut regions: [RegionBuildSlot],
     min_rx: i32,
     min_rz: i32,
     n_rz: u64,
 ) {
     let ts: u32 = 1735000000u32
-    for i in 0u64..grid.len() {
-        let cx: i32 = grid[i].prev_cx
-        let cz: i32 = grid[i].prev_cz
-        let rx: i32 = floor_div_32(cx)
-        let rz: i32 = floor_div_32(cz)
-        let reg_idx: u64 = ((rx - min_rx).to_u64() * n_rz) + (rz - min_rz).to_u64()
+    for b in 0u64..bands.len() {
+        let cols = bands[b].cols.view_of()
+        for i in 0u64..cols.len() {
+            let cx: i32 = cols[i].prev_cx
+            let cz: i32 = cols[i].prev_cz
+            let rx: i32 = floor_div_32(cx)
+            let rz: i32 = floor_div_32(cz)
+            let reg_idx: u64 = ((rx - min_rx).to_u64() * n_rz) + (rz - min_rz).to_u64()
 
-        let comp_view: [u8] = grid[i].encoded_prev.view_of()
-        let payload_len: u64 = 1u64 + comp_view.len()
-        let total_bytes: u64 = 4u64 + payload_len
-        let sectors_needed: u64 = (total_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
-        if sectors_needed > MAX_CHUNK_SECTORS || regions[reg_idx].next_sector > 0xFF_FFFFu64 {
-            regions[reg_idx].failed = true
-        } else {
-            let slot: u64 = chunk_slot(cx, cz)
-            let hdr_off: u64 = slot * 4u64
-            let loc_word: u32 = (regions[reg_idx].next_sector.to_u32() << 8u32) | sectors_needed.to_u32()
-            regions[reg_idx].encoded_mca.put_u32_be(hdr_off, loc_word)
-            regions[reg_idx].encoded_mca.put_u32_be(SECTOR_BYTES + hdr_off, ts)
+            let comp_view: [u8] = cols[i].encoded_prev.view_of()
+            let payload_len: u64 = 1u64 + comp_view.len()
+            let total_bytes: u64 = 4u64 + payload_len
+            let sectors_needed: u64 = (total_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+            if sectors_needed > MAX_CHUNK_SECTORS || regions[reg_idx].next_sector > 0xFF_FFFFu64 {
+                regions[reg_idx].failed = true
+            } else {
+                let slot: u64 = chunk_slot(cx, cz)
+                let hdr_off: u64 = slot * 4u64
+                let loc_word: u32 = (regions[reg_idx].next_sector.to_u32() << 8u32) | sectors_needed.to_u32()
+                regions[reg_idx].encoded_mca.put_u32_be(hdr_off, loc_word)
+                regions[reg_idx].encoded_mca.put_u32_be(SECTOR_BYTES + hdr_off, ts)
 
-            let padded_len: u64 = sectors_needed * SECTOR_BYTES
-            regions[reg_idx].encoded_mca.reserve_u8(padded_len)
-            regions[reg_idx].encoded_mca.push_u32_be(payload_len.to_u32())
-            regions[reg_idx].encoded_mca.push(COMPRESSION_ZLIB)
-            regions[reg_idx].encoded_mca.push_bytes(comp_view)
-            let pad: u64 = padded_len - total_bytes
-            for _ in 0u64..pad { regions[reg_idx].encoded_mca.push(0u8) }
+                let padded_len: u64 = sectors_needed * SECTOR_BYTES
+                regions[reg_idx].encoded_mca.reserve_u8(padded_len)
+                regions[reg_idx].encoded_mca.push_u32_be(payload_len.to_u32())
+                regions[reg_idx].encoded_mca.push(COMPRESSION_ZLIB)
+                regions[reg_idx].encoded_mca.push_bytes(comp_view)
+                let pad: u64 = padded_len - total_bytes
+                for _ in 0u64..pad { regions[reg_idx].encoded_mca.push(0u8) }
 
-            regions[reg_idx].next_sector += sectors_needed
-            regions[reg_idx].chunks_count += 1u64
-            regions[reg_idx].checksum ^= grid[i].prev_checksum
-            regions[reg_idx].biome_mask |= grid[i].prev_bmask
-            regions[reg_idx].block_entities_count += grid[i].prev_be_cnt
+                regions[reg_idx].next_sector += sectors_needed
+                regions[reg_idx].chunks_count += 1u64
+                regions[reg_idx].checksum ^= cols[i].prev_checksum
+                regions[reg_idx].biome_mask |= cols[i].prev_bmask
+                regions[reg_idx].block_entities_count += cols[i].prev_be_cnt
+            }
         }
     }
 }
 
-/// Runs N/S seam relight, diagonal E/W relight, final U-turn N/S relight, parallel NBT+Zlib
-/// encoding of the finalized `prev` row, and appends its chunks into `regions`.
+priv fn relight_band_ns(mut band: GenBand, use_slot1: bool) {
+    let fn_b = band.face_a.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let fs_b = band.face_b.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let q = band.queue.slice_mut(0u64, BORDER_QUEUE_CAP)
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        let u: u64 = exchange_z_seam_in_pair(mut band.cols[k], use_slot1, mut fn_b, mut fs_b, mut q)
+        band.cols[k].border_updates += u
+    }
+}
+
+priv fn relight_band_ns_and_encode(mut band: GenBand, use_slot1: bool) {
+    let fn_b = band.face_a.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let fs_b = band.face_b.slice_mut(0u64, BORDER_FACE_MAX_BYTES)
+    let q = band.queue.slice_mut(0u64, BORDER_QUEUE_CAP)
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        let u: u64 = exchange_z_seam_in_pair(mut band.cols[k], use_slot1, mut fn_b, mut fs_b, mut q)
+        band.cols[k].border_updates += u
+        finalize_and_encode_slot(mut band.cols[k], !use_slot1, mut band.pack, mut band.nbt_buf, mut band.comp_scratch)
+    }
+}
+
+priv fn generate_band_overworld(router: OverworldNoiseRouter, min_cx: i32, cz: i32, use_slot1: bool, mut band: GenBand) {
+    let c_start: u64 = band.col_start
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        let cx: i32 = min_cx + (c_start + k).to_i32()
+        generate_chunk_into(router, cx, cz, mut band.scratch)
+        if use_slot1 {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot1)
+        } else {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot0)
+        }
+    }
+}
+
+priv fn generate_band_nether(nrouter: NetherNoiseRouter, min_cx: i32, cz: i32, use_slot1: bool, mut band: GenBand) {
+    let c_start: u64 = band.col_start
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        let cx: i32 = min_cx + (c_start + k).to_i32()
+        generate_nether_chunk_into(nrouter, cx, cz, mut band.scratch)
+        if use_slot1 {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot1)
+        } else {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot0)
+        }
+    }
+}
+
+priv fn generate_band_end(erouter: EndNoiseRouter, min_cx: i32, cz: i32, use_slot1: bool, mut band: GenBand) {
+    let c_start: u64 = band.col_start
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        let cx: i32 = min_cx + (c_start + k).to_i32()
+        generate_end_chunk_into(erouter, cx, cz, mut band.scratch)
+        if use_slot1 {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot1)
+        } else {
+            copy_scratch_into_relight(band.scratch, mut band.cols[k].slot0)
+        }
+    }
+}
+
+priv fn encode_band_final(mut band: GenBand, last_is_slot1: bool) {
+    let cols_len: u64 = band.cols.len()
+    for k in 0u64..cols_len {
+        finalize_and_encode_slot(mut band.cols[k], last_is_slot1, mut band.pack, mut band.nbt_buf, mut band.comp_scratch)
+    }
+}
+
+/// Runs N/S seam relight, diagonal E/W relight, final U-turn N/S relight, zero-alloc parallel
+/// NBT+Zlib encoding of the finalized `prev` row, and appends its chunks into `regions`.
 priv fn relight_and_flush_prev_row(
-    mut grid: [RowPair],
-    row_w: u64,
-    threads: u64,
-    batch_sz: u64,
+    mut bands: [GenBand],
     use_slot1: bool,
+    mut main_face_l: [u8],
+    mut main_face_r: [u8],
+    mut main_queue: [u32],
     mut regions: [RegionBuildSlot],
     min_rx: i32,
     min_rz: i32,
     n_rz: u64,
 ) needs { std.tasks.Tasks } {
-    // 1. N/S cross-chunk border relight between `prev` and `curr`.
-    std.tasks.par_for_chunks_mut(mut grid[0u64..row_w], batch_sz, { _, mut batch =>
-        let face_n: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let face_s: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
-        for rp in mut batch {
-            let u: u64 = exchange_z_seam_in_pair(mut rp, use_slot1, mut face_n.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_s.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-            rp.border_updates += u
-        }
+    // 1. N/S cross-chunk border relight between `prev` and `curr` (reused worker scratch).
+    std.tasks.par_for_chunks_mut(mut bands, 1u64, { _, mut slot =>
+        relight_band_ns(mut slot[0], use_slot1)
     })
     // 2. E/W cross-chunk border relight on both `prev` and `curr` (diagonal corners).
-    relight_row_ew_parallel(mut grid, row_w, threads, use_slot1, true)
-    // 3. Final N/S pass (U-turns) + parallel NBT encode & Zlib compress of finalized `prev`.
-    std.tasks.par_for_chunks_mut(mut grid[0u64..row_w], batch_sz, { _, mut batch =>
-        let face_n: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let face_s: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
-        let queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
-        let nbt_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
-        let comp_scratch = std.compress.deflate.CompressScratch.new()
-        for rp in mut batch {
-            let u: u64 = exchange_z_seam_in_pair(mut rp, use_slot1, mut face_n.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut face_s.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut queue.slice_mut(0u64, BORDER_QUEUE_CAP))
-            rp.border_updates += u
-            finalize_and_encode_slot(mut rp, !use_slot1, mut nbt_buf, mut comp_scratch)
-        }
+    relight_bands_ew_parallel(mut bands, use_slot1, true, mut main_face_l, mut main_face_r, mut main_queue)
+    // 3. Final N/S pass (U-turns) + parallel zero-alloc NBT encode & Zlib compress of finalized `prev`.
+    std.tasks.par_for_chunks_mut(mut bands, 1u64, { _, mut slot =>
+        relight_band_ns_and_encode(mut slot[0], use_slot1)
     })
-    flush_encoded_row_to_regions(grid[0u64..row_w], mut regions, min_rx, min_rz, n_rz)
+    flush_encoded_bands_to_regions(bands, mut regions, min_rx, min_rz, n_rz)
 }
 
-/// Generates a real multi-region Minecraft 1.21.1 Anvil world centered at `(center_cx, center_cz)`
-/// with chunk radius `radius` (`cx in center_cx-radius..=center_cx+radius`, `cz in center_cz-radius..=center_cz+radius`)
-/// for Overworld (`region/r.*.mca`), Nether (`DIM-1/region/r.*.mca`), or End (`DIM1/region/r.*.mca`)
-/// in parallel via `std.tasks.PoolTasks`, running a fast 2-row sliding-window cross-chunk border
-/// relight pass so `SkyLight` and `BlockLight` spill seamlessly across all chunk & region seams.
-pub fn generate_world_mca_centered(
+/// Generates a real multi-region Minecraft 1.21.1 Anvil world over exact inclusive chunk bounds
+/// `[min_cx..=max_cx] x [min_cz..=max_cz]` (e.g., `0..=31 x 0..=31` for a full `32x32` = `1,024`-chunk
+/// region `r.0.0.mca`) for Overworld (`region/r.*.mca`), Nether (`DIM-1/region/r.*.mca`), or End
+/// (`DIM1/region/r.*.mca`) in parallel via `std.tasks.PoolTasks`.
+/// Produces 100% bit-identical `.mca` files (verified by `mca_blake3_hex`) regardless of `BLOOD_THREADS`.
+pub fn generate_world_mca_bounds(
     seed: i64,
-    center_cx: i32,
-    center_cz: i32,
-    radius: i32,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
     out_dir: str,
     dim: Dimension,
 ) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
@@ -975,12 +1147,9 @@ pub fn generate_world_mca_centered(
     let region_dir: str = dimension_region_dir(out_dir, dim)
     std.sys.Fs.make_dir_all(region_dir)?
 
-    let min_cx: i32 = center_cx - radius
-    let max_cx: i32 = center_cx + radius
-    let min_cz: i32 = center_cz - radius
-    let max_cz: i32 = center_cz + radius
     let row_w: u64 = (max_cx - min_cx + 1i32).to_u64()
     let n_rows: u64 = (max_cz - min_cz + 1i32).to_u64()
+    let eff_radius: i32 = ((max_cx - min_cx) / 2i32)
 
     let min_rx: i32 = floor_div_32(min_cx)
     let max_rx: i32 = floor_div_32(max_cx)
@@ -1013,8 +1182,9 @@ pub fn generate_world_mca_centered(
 
     let n_regions: u64 = regions.len()
     let threads: u64 = std.tasks.Tasks.width()
-    let batch_sz: u64 = (row_w + threads - 1u64) / threads
-    if batch_sz < 1u64 { batch_sz = 1u64 }
+    let total_pairs: u64 = (row_w + 1u64) / 2u64
+    let num_bands: u64 = if threads < total_pairs { threads } else { total_pairs }
+    if num_bands < 1u64 { num_bands = 1u64 }
 
     let sec_cnt: u64 = match dim {
         .Overworld => SECTIONS_PER_CHUNK,
@@ -1027,46 +1197,43 @@ pub fn generate_world_mca_centered(
         .End => false,
     }
 
-    let grid: Vec<RowPair> = Vec.with_capacity<RowPair>(row_w)
-    for _ in 0u64..row_w {
-        grid.push(RowPair.new(sec_cnt, has_sky))
+    let bands: Vec<GenBand> = Vec.with_capacity<GenBand>(num_bands)
+    for b in 0u64..num_bands {
+        let p_start: u64 = (b * total_pairs) / num_bands
+        let p_end: u64 = ((b + 1u64) * total_pairs) / num_bands
+        let c_start: u64 = p_start * 2u64
+        let c_end_raw: u64 = p_end * 2u64
+        let c_end: u64 = if c_end_raw < row_w { c_end_raw } else { row_w }
+        bands.push(GenBand.new(c_start, c_end - c_start, sec_cnt, has_sky))
     }
+
+    let main_face_l: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
+    let main_face_r: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
+    let main_queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
 
     let spawn_y: i32 = 64i32
 
     match dim {
         .Overworld => {
             let router = OverworldNoiseRouter.new(seed)
+            let origin_pt = sample_climate(router, 0i32, 64i32, 0i32)
+            let (ty0, _, _) = evaluate_terrain_spline(origin_pt.continentalness, origin_pt.erosion, origin_pt.weirdness)
+            let sy0: i32 = floor_i32(ty0) + 1i32
+            spawn_y = if sy0 < 64i32 { 64i32 } else { sy0 }
+
             for r_idx in 0u64..n_rows {
                 let cz: i32 = min_cz + r_idx.to_i32()
                 let use_slot1: bool = (r_idx & 1u64) == 1u64
 
-                std.tasks.par_for_chunks_mut(mut grid.slice_mut(0u64, row_w), batch_sz, { b_idx, mut batch =>
-                    let scratch = ChunkScratch.new()
-                    let col_base: u64 = b_idx * batch_sz
-                    let k: u64 = 0u64
-                    for rp in mut batch {
-                        let cx: i32 = min_cx + (col_base + k).to_i32()
-                        generate_chunk_into(router, cx, cz, mut scratch)
-                        if use_slot1 {
-                            copy_scratch_into_relight(scratch, mut rp.slot1)
-                        } else {
-                            copy_scratch_into_relight(scratch, mut rp.slot0)
-                        }
-                        k += 1u64
-                    }
+                std.tasks.par_for_chunks_mut(mut bands.slice_mut(0u64, num_bands), 1u64, { _, mut slot =>
+                    generate_band_overworld(router, min_cx, cz, use_slot1, mut slot[0])
                 })
 
-                relight_row_ew_parallel(mut grid.slice_mut(0u64, row_w), row_w, threads, use_slot1, false)
+                relight_bands_ew_parallel(mut bands.slice_mut(0u64, num_bands), use_slot1, false, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP))
                 if r_idx > 0u64 {
-                    relight_and_flush_prev_row(mut grid.slice_mut(0u64, row_w), row_w, threads, batch_sz, use_slot1, mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
+                    relight_and_flush_prev_row(mut bands.slice_mut(0u64, num_bands), use_slot1, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP), mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
                 }
             }
-
-            let origin_scratch = ChunkScratch.new()
-            generate_chunk_into(router, 0i32, 0i32, mut origin_scratch)
-            let sy0: i32 = origin_scratch.surface_y[0].to_i32() + 1i32
-            spawn_y = if sy0 < 64i32 { 64i32 } else { sy0 }
         },
         .Nether => {
             let nrouter = NetherNoiseRouter.new(seed)
@@ -1074,25 +1241,13 @@ pub fn generate_world_mca_centered(
                 let cz: i32 = min_cz + r_idx.to_i32()
                 let use_slot1: bool = (r_idx & 1u64) == 1u64
 
-                std.tasks.par_for_chunks_mut(mut grid.slice_mut(0u64, row_w), batch_sz, { b_idx, mut batch =>
-                    let scratch = ChunkScratch.new()
-                    let col_base: u64 = b_idx * batch_sz
-                    let k: u64 = 0u64
-                    for rp in mut batch {
-                        let cx: i32 = min_cx + (col_base + k).to_i32()
-                        generate_nether_chunk_into(nrouter, cx, cz, mut scratch)
-                        if use_slot1 {
-                            copy_scratch_into_relight(scratch, mut rp.slot1)
-                        } else {
-                            copy_scratch_into_relight(scratch, mut rp.slot0)
-                        }
-                        k += 1u64
-                    }
+                std.tasks.par_for_chunks_mut(mut bands.slice_mut(0u64, num_bands), 1u64, { _, mut slot =>
+                    generate_band_nether(nrouter, min_cx, cz, use_slot1, mut slot[0])
                 })
 
-                relight_row_ew_parallel(mut grid.slice_mut(0u64, row_w), row_w, threads, use_slot1, false)
+                relight_bands_ew_parallel(mut bands.slice_mut(0u64, num_bands), use_slot1, false, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP))
                 if r_idx > 0u64 {
-                    relight_and_flush_prev_row(mut grid.slice_mut(0u64, row_w), row_w, threads, batch_sz, use_slot1, mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
+                    relight_and_flush_prev_row(mut bands.slice_mut(0u64, num_bands), use_slot1, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP), mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
                 }
             }
         },
@@ -1102,25 +1257,13 @@ pub fn generate_world_mca_centered(
                 let cz: i32 = min_cz + r_idx.to_i32()
                 let use_slot1: bool = (r_idx & 1u64) == 1u64
 
-                std.tasks.par_for_chunks_mut(mut grid.slice_mut(0u64, row_w), batch_sz, { b_idx, mut batch =>
-                    let scratch = ChunkScratch.new()
-                    let col_base: u64 = b_idx * batch_sz
-                    let k: u64 = 0u64
-                    for rp in mut batch {
-                        let cx: i32 = min_cx + (col_base + k).to_i32()
-                        generate_end_chunk_into(erouter, cx, cz, mut scratch)
-                        if use_slot1 {
-                            copy_scratch_into_relight(scratch, mut rp.slot1)
-                        } else {
-                            copy_scratch_into_relight(scratch, mut rp.slot0)
-                        }
-                        k += 1u64
-                    }
+                std.tasks.par_for_chunks_mut(mut bands.slice_mut(0u64, num_bands), 1u64, { _, mut slot =>
+                    generate_band_end(erouter, min_cx, cz, use_slot1, mut slot[0])
                 })
 
-                relight_row_ew_parallel(mut grid.slice_mut(0u64, row_w), row_w, threads, use_slot1, false)
+                relight_bands_ew_parallel(mut bands.slice_mut(0u64, num_bands), use_slot1, false, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP))
                 if r_idx > 0u64 {
-                    relight_and_flush_prev_row(mut grid.slice_mut(0u64, row_w), row_w, threads, batch_sz, use_slot1, mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
+                    relight_and_flush_prev_row(mut bands.slice_mut(0u64, num_bands), use_slot1, mut main_face_l.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_face_r.slice_mut(0u64, BORDER_FACE_MAX_BYTES), mut main_queue.slice_mut(0u64, BORDER_QUEUE_CAP), mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
                 }
             }
         },
@@ -1129,14 +1272,10 @@ pub fn generate_world_mca_centered(
     // Encode & flush the final remaining row.
     if n_rows > 0u64 {
         let last_is_slot1: bool = ((n_rows - 1u64) & 1u64) == 1u64
-        std.tasks.par_for_chunks_mut(mut grid.slice_mut(0u64, row_w), batch_sz, { _, mut batch =>
-            let nbt_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
-            let comp_scratch = std.compress.deflate.CompressScratch.new()
-            for rp in mut batch {
-                finalize_and_encode_slot(mut rp, last_is_slot1, mut nbt_buf, mut comp_scratch)
-            }
+        std.tasks.par_for_chunks_mut(mut bands.slice_mut(0u64, num_bands), 1u64, { _, mut slot =>
+            encode_band_final(mut slot[0], last_is_slot1)
         })
-        flush_encoded_row_to_regions(grid.view_of(), mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
+        flush_encoded_bands_to_regions(bands.view_of(), mut regions.slice_mut(0u64, n_regions), min_rx, min_rz, n_rz)
     }
 
     let total_chunks: u64 = 0u64
@@ -1146,19 +1285,25 @@ pub fn generate_world_mca_centered(
     let total_be: u64 = 0u64
     let total_border_updates: u64 = 0u64
 
-    for i in 0u64..row_w {
-        total_border_updates += grid[i].border_updates
+    for b in 0u64..num_bands {
+        for c in 0u64..bands[b].cols.len() {
+            total_border_updates += bands[b].cols[c].border_updates
+        }
     }
 
+    let blake = std.hash.Blake3.new()
     for i in 0u64..n_regions {
         if regions[i].failed {
             fail .RegionBuildFailed
         }
         let fname: str = "r.${regions[i].rx}.${regions[i].rz}.mca"
         let fpath: str = std.path.join(region_dir, fname)
-        std.sys.Fs.write_atomic(fpath, regions[i].encoded_mca.view_of())?
+        let mca_bytes = regions[i].encoded_mca.view_of()
+        blake.update(fname)
+        blake.update(mca_bytes)
+        std.sys.Fs.write_atomic(fpath, mca_bytes)?
         total_chunks += regions[i].chunks_count
-        total_bytes += regions[i].encoded_mca.len()
+        total_bytes += mca_bytes.len()
         total_checksum ^= regions[i].checksum
         total_bmask |= regions[i].biome_mask
         total_be += regions[i].block_entities_count
@@ -1167,10 +1312,11 @@ pub fn generate_world_mca_centered(
     let level_dat_bytes = encode_level_dat_gzip(seed, spawn_y)
     std.sys.Fs.write_atomic(std.path.join(out_dir, "level.dat"), level_dat_bytes.view_of())?
 
+    let mca_blake3_hex: str = format_blake3_hex(blake.finish())
     let dt: u64 = std.perf.now_ns() - t0
     WorldGenReport {
         seed,
-        radius,
+        radius: eff_radius,
         chunks_generated: total_chunks,
         regions_written: n_regions,
         total_mca_bytes: total_bytes,
@@ -1179,7 +1325,22 @@ pub fn generate_world_mca_centered(
         border_light_updates: total_border_updates,
         elapsed_ns: dt,
         checksum: total_checksum,
+        mca_blake3_hex,
     }
+}
+
+/// Generates a real multi-region Minecraft 1.21.1 Anvil world centered at `(center_cx, center_cz)`
+/// with chunk radius `radius` (`cx in center_cx-radius..=center_cx+radius`, `cz in center_cz-radius..=center_cz+radius`)
+/// for Overworld (`region/r.*.mca`), Nether (`DIM-1/region/r.*.mca`), or End (`DIM1/region/r.*.mca`).
+pub fn generate_world_mca_centered(
+    seed: i64,
+    center_cx: i32,
+    center_cz: i32,
+    radius: i32,
+    out_dir: str,
+    dim: Dimension,
+) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
+    generate_world_mca_bounds(seed, center_cx - radius, center_cx + radius, center_cz - radius, center_cz + radius, out_dir, dim)?
 }
 
 /// Generates a real multi-region Minecraft 1.21.1 Anvil world centered at `(0, 0)` with

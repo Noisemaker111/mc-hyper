@@ -16,6 +16,15 @@ pub const NETHER_LAVA_LEVEL: i32 = 31i32
 pub const NETHER_NOISE_CELLS_Y: u64 = 32u64
 pub const NETHER_NOISE_CORNERS_Y: u64 = 33u64
 
+// Exact Vanilla 1.21.1 `nether_complexes` structure set (Nether Fortresses + Bastion Remnants).
+pub const NETHER_COMPLEX_SPACING: i32 = 27i32
+pub const NETHER_COMPLEX_SEPARATION: i32 = 4i32
+pub const NETHER_COMPLEX_SALT: i64 = 30084232i64
+
+pub const NETHER_COMPLEX_NONE: u8 = 0u8
+pub const NETHER_COMPLEX_FORTRESS: u8 = 1u8
+pub const NETHER_COMPLEX_BASTION: u8 = 2u8
+
 /// Pre-seeded Minecraft 1.21.1 Nether noise router.
 pub struct NetherNoiseRouter {
     pub seed: i64
@@ -571,9 +580,583 @@ pub fn generate_nether_chunk_into(
     place_nether_ores(mut blocks, mut feat_rng)
 
     // -----------------------------------------------------------------------
-    // 6. BlockLight Propagation (Lava Sea, Glowstone, Shroomlight, Fire, Magma).
+    // 6. Multi-Chunk Nether Structures (Nether Fortresses & Bastion Remnants).
+    // -----------------------------------------------------------------------
+    place_nether_structures(router, chunk_x, chunk_z, mut scratch)
+
+    // -----------------------------------------------------------------------
+    // 7. BlockLight Propagation (Lava Sea, Glowstone, Shroomlight, Fire, Soul Lantern, Magma).
     // -----------------------------------------------------------------------
     compute_chunk_lighting(mut scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Authentic Vanilla 1.21.1 Nether Complexes: Nether Fortresses & Bastion Remnants
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn nether_floor_div_i32(a: i32, b: i32) -> i32 {
+    if a >= 0i32 { a / b } else { (a - b + 1i32) / b }
+}
+
+@inline(always)
+priv fn nether_abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+/// Deterministic Vanilla 1.21.1 `nether_complexes` structure selector:
+/// 40% Nether Fortress (all 5 Nether biomes), 60% Bastion Remnant (all except `basalt_deltas`).
+@inline
+@overflow(wrap)
+pub fn nether_complex_kind(world_seed: i64, cell_x: i32, cell_z: i32, biome: u8) -> u8 {
+    let h: u64 = pos_hash_10(world_seed ^ 0x4E43_4D50_4C58i64, cell_x, 73i32, cell_z)
+    let roll: u64 = h % 5u64
+    if roll < 2u64 {
+        NETHER_COMPLEX_FORTRESS
+    } else if biome != BIOME_BASALT_DELTAS {
+        NETHER_COMPLEX_BASTION
+    } else {
+        NETHER_COMPLEX_NONE
+    }
+}
+
+/// Clips and writes a block into a Nether chunk (`y in 1..=125`, preserving bedrock floor/ceiling).
+@inline(always)
+priv fn set_nether_struct_block(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    id: u16,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= 4i32 || wy >= 123i32 {
+        return
+    }
+    scratch.blocks[block_index(lx.to_u64(), wy.to_u64(), lz.to_u64())] = id
+}
+
+/// Places a chest block + `minecraft:chest` block entity inside a Nether chunk.
+@inline
+priv fn set_nether_struct_chest(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    loot_table_id: u8,
+    loot_seed: i64,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= 4i32 || wy >= 123i32 {
+        return
+    }
+    scratch.blocks[block_index(lx.to_u64(), wy.to_u64(), lz.to_u64())] = BLOCK_CHEST
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: BE_CHEST,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id,
+        loot_seed,
+        spawner_entity_id: SPAWNER_NONE,
+    })
+}
+
+/// Places a mob spawner block + `minecraft:mob_spawner` block entity inside a Nether chunk.
+@inline
+priv fn set_nether_struct_spawner(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    spawner_entity_id: u8,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= 4i32 || wy >= 123i32 {
+        return
+    }
+    scratch.blocks[block_index(lx.to_u64(), wy.to_u64(), lz.to_u64())] = BLOCK_SPAWNER
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: BE_MOB_SPAWNER,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id: LOOT_NONE,
+        loot_seed: 0i64,
+        spawner_entity_id,
+    })
+}
+
+/// Extends a Nether structural pillar downward through air and lava (`y <= 31`) until anchored
+/// into solid netherrack/basalt/blackstone/soul_sand or bedrock floor (`y = 5`).
+@inline
+priv fn extend_nether_pillar_down(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy_start: i32,
+    wz: i32,
+    fill_id: u16,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
+        return
+    }
+    let ux: u64 = lx.to_u64()
+    let uz: u64 = lz.to_u64()
+    let wy: i32 = wy_start
+    while wy >= 5i32 {
+        let idx: u64 = block_index(ux, wy.to_u64(), uz)
+        let cur: u16 = scratch.blocks[idx]
+        if cur != BLOCK_AIR && cur != BLOCK_LAVA && cur != BLOCK_FIRE && cur != BLOCK_SOUL_FIRE {
+            break
+        }
+        scratch.blocks[idx] = fill_id
+        wy -= 1i32
+    }
+}
+
+@inline(always)
+priv fn fortress_brick(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
+    let h: u64 = pos_hash_10(seed, wx, wy, wz)
+    if h < 860u64 {
+        BLOCK_NETHER_BRICKS
+    } else if h < 950u64 {
+        BLOCK_CRACKED_NETHER_BRICKS
+    } else {
+        BLOCK_CHISELED_NETHER_BRICKS
+    }
+}
+
+/// Stamps a multi-chunk Vanilla 1.21.1 **Nether Fortress**:
+/// - Intersecting East-West & North-South Nether brick bridges with crenellated battlements & fence arches
+/// - Massive 3x3 Nether brick pillars anchored all the way down through the lava ocean to solid floor
+/// - Central lava-well courtyard + fortress corridor loot chests (`minecraft:chests/nether_bridge`)
+/// - East wing raised **Blaze Spawner Balcony** (`minecraft:blaze` spawner + `nether_brick_stairs` + fence rail)
+/// - North wing **Nether Wart Stairwell** (twin `soul_sand` planters with `minecraft:nether_wart` + upper chest)
+priv fn place_nether_fortress(
+    router: NetherNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    let seed: i64 = router.seed
+
+    // 1. East-West Bridge (`dx in -20..=15`, `dz in -2..=2`, deck at `ay`).
+    for dx in -20i32..=15i32 {
+        for dz in -2i32..=2i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let edge_z: bool = nether_abs_i32(dz) == 2i32
+            // Under-deck girder (`dy = -1`) & main deck (`dy = 0`).
+            set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_NETHER_BRICKS)
+            set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, fortress_brick(seed, wx, ay, wz))
+            // Clear bridge passage headroom (`dy = 1..=5`).
+            for dy in 1i32..=5i32 {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_AIR)
+            }
+            if edge_z && nether_abs_i32(dx) > 4i32 {
+                let battlement: u16 = if (dx & 1i32) == 0i32 { BLOCK_NETHER_BRICKS } else { BLOCK_NETHER_BRICK_FENCE }
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_NETHER_BRICKS)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, battlement)
+            }
+        }
+    }
+
+    // 2. North-South Bridge (`dz in -10..=18`, `dx in -2..=2`, deck at `ay`).
+    for dz in -10i32..=18i32 {
+        for dx in -2i32..=2i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let edge_x: bool = nether_abs_i32(dx) == 2i32
+            set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_NETHER_BRICKS)
+            set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, fortress_brick(seed, wx, ay, wz))
+            for dy in 1i32..=5i32 {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_AIR)
+            }
+            if edge_x && nether_abs_i32(dz) > 4i32 {
+                let battlement: u16 = if (dz & 1i32) == 0i32 { BLOCK_NETHER_BRICKS } else { BLOCK_NETHER_BRICK_FENCE }
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_NETHER_BRICKS)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, battlement)
+            }
+        }
+    }
+
+    // 3. Bridge Support Pillars anchored down through the lava ocean to solid floor!
+    let pillar_dx: [i32; 7] = [-16i32, -8i32, 0i32, 8i32, 16i32, 0i32, 0i32]
+    let pillar_dz: [i32; 7] = [0i32, 0i32, 0i32, 0i32, 0i32, -14i32, 14i32]
+    for pi in 0u64..7u64 {
+        let pcx: i32 = ax + pillar_dx[pi]
+        let pcz: i32 = az + pillar_dz[pi]
+        for pdx in -1i32..=1i32 {
+            for pdz in -1i32..=1i32 {
+                extend_nether_pillar_down(mut scratch, base_wx, base_wz, pcx + pdx, ay - 2i32, pcz + pdz, BLOCK_NETHER_BRICKS)
+            }
+        }
+    }
+
+    // 4. Central Crossing / Lava Well Room (`dx in -4..=4, dz in -4..=4, dy in 0..=8`).
+    for dy in 0i32..=8i32 {
+        for dx in -4i32..=4i32 {
+            for dz in -4i32..=4i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let edge_x: bool = nether_abs_i32(dx) == 4i32
+                let edge_z: bool = nether_abs_i32(dz) == 4i32
+                let doorway: bool = ((edge_x && nether_abs_i32(dz) <= 1i32) || (edge_z && nether_abs_i32(dx) <= 1i32))
+                    && dy >= 1i32 && dy <= 4i32
+                let blk: u16 = if dy == 0i32 {
+                    if nether_abs_i32(dx) <= 1i32 && nether_abs_i32(dz) <= 1i32 {
+                        BLOCK_LAVA
+                    } else if nether_abs_i32(dx) <= 2i32 && nether_abs_i32(dz) <= 2i32 {
+                        BLOCK_CHISELED_NETHER_BRICKS
+                    } else {
+                        fortress_brick(seed, wx, wy, wz)
+                    }
+                } else if dy == 8i32 {
+                    fortress_brick(seed, wx, wy, wz)
+                } else if doorway {
+                    BLOCK_AIR
+                } else if edge_x || edge_z {
+                    if dy >= 2i32 && dy <= 4i32 && (nether_abs_i32(dx) == 2i32 || nether_abs_i32(dz) == 2i32) {
+                        BLOCK_NETHER_BRICK_FENCE
+                    } else {
+                        fortress_brick(seed, wx, wy, wz)
+                    }
+                } else {
+                    BLOCK_AIR
+                }
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, blk)
+            }
+        }
+    }
+    // Solid basin beneath the central lava well so lava never leaks below.
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay - 1i32, az + dz, BLOCK_NETHER_BRICKS)
+        }
+    }
+    // Fortress corridor loot chest in crossing alcove (`minecraft:chests/nether_bridge`).
+    let f_ls1: i64 = mth_get_seed(ax - 3i32, ay + 1i32, az + 3i32) ^ seed
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az + 3i32, LOOT_NETHER_BRIDGE, f_ls1)
+
+    // 5. East Wing: Raised Blaze Spawner Balcony (`dx in 13..=22, dz in -3..=3`).
+    for step in 0i32..3i32 {
+        for dz in -1i32..=1i32 {
+            let sx: i32 = ax + 13i32 + step
+            let sy: i32 = ay + 1i32 + step
+            for fy in ay..sy {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, sx, fy, az + dz, BLOCK_NETHER_BRICKS)
+            }
+            set_nether_struct_block(mut scratch, base_wx, base_wz, sx, sy, az + dz, BLOCK_NETHER_BRICK_STAIRS)
+            for cy in (sy + 1i32)..=(sy + 4i32) {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, sx, cy, az + dz, BLOCK_AIR)
+            }
+        }
+    }
+    let bal_y: i32 = ay + 3i32
+    for dx in 16i32..=22i32 {
+        for dz in -3i32..=3i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let rim: bool = dx == 16i32 || dx == 22i32 || nether_abs_i32(dz) == 3i32
+            let corner: bool = (dx == 16i32 || dx == 22i32) && nether_abs_i32(dz) == 3i32
+            for fy in (ay - 1i32)..=bal_y {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, fy, wz, fortress_brick(seed, wx, fy, wz))
+            }
+            for cy in (bal_y + 1i32)..=(bal_y + 5i32) {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, cy, wz, BLOCK_AIR)
+            }
+            if corner {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, bal_y + 1i32, wz, BLOCK_CHISELED_NETHER_BRICKS)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, bal_y + 2i32, wz, BLOCK_NETHERRACK)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, bal_y + 3i32, wz, BLOCK_FIRE)
+            } else if rim && !(dx == 16i32 && nether_abs_i32(dz) <= 1i32) {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, bal_y + 1i32, wz, BLOCK_NETHER_BRICK_FENCE)
+            }
+        }
+    }
+    // Anchor balcony outer corners down to the lava ocean floor.
+    extend_nether_pillar_down(mut scratch, base_wx, base_wz, ax + 22i32, ay - 2i32, az - 3i32, BLOCK_NETHER_BRICKS)
+    extend_nether_pillar_down(mut scratch, base_wx, base_wz, ax + 22i32, ay - 2i32, az + 3i32, BLOCK_NETHER_BRICKS)
+    // Iconic Blaze Spawner centered on the balcony!
+    set_nether_struct_spawner(mut scratch, base_wx, base_wz, ax + 19i32, bal_y + 1i32, az, SPAWNER_BLAZE)
+
+    // 6. North Wing: Nether Wart Stairwell (`dx in -4..=4, dz in -20..=-10, dy in 0..=9`).
+    for dy in 0i32..=9i32 {
+        for dx in -4i32..=4i32 {
+            for dz in -20i32..=-10i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let edge_x: bool = nether_abs_i32(dx) == 4i32
+                let edge_z: bool = dz == -20i32 || dz == -10i32
+                let entrance: bool = dz == -10i32 && nether_abs_i32(dx) <= 1i32 && dy >= 1i32 && dy <= 4i32
+                let blk: u16 = if dy == 0i32 || dy == 9i32 {
+                    fortress_brick(seed, wx, wy, wz)
+                } else if entrance {
+                    BLOCK_AIR
+                } else if edge_x || edge_z {
+                    if dy >= 2i32 && dy <= 4i32 && (dz == -13i32 || dz == -17i32 || dx == 0i32) {
+                        BLOCK_NETHER_BRICK_FENCE
+                    } else {
+                        fortress_brick(seed, wx, wy, wz)
+                    }
+                } else {
+                    BLOCK_AIR
+                }
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, blk)
+            }
+        }
+    }
+    // Twin Soul Sand garden troughs planted with `minecraft:nether_wart` (`dz in -18..=-12`).
+    for dz in -18i32..=-12i32 {
+        for side in 0i32..2i32 {
+            let sx0: i32 = if side == 0i32 { -3i32 } else { 2i32 }
+            for k in 0i32..2i32 {
+                let wx: i32 = ax + sx0 + k
+                let wz: i32 = az + dz
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_SOUL_SAND)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, BLOCK_NETHER_WART)
+            }
+        }
+    }
+    // Ascending central Nether brick stairwell (`dz = -13..-17`, `dx in -1..=1`).
+    for step in 0i32..5i32 {
+        let wz: i32 = az - 13i32 - step
+        let sy: i32 = ay + 1i32 + step
+        for dx in -1i32..=1i32 {
+            for fy in (ay + 1i32)..sy {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, fy, wz, BLOCK_NETHER_BRICKS)
+            }
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, sy, wz, BLOCK_NETHER_BRICK_STAIRS)
+        }
+    }
+    // Upper stairwell landing + second fortress chest (`minecraft:chests/nether_bridge`).
+    for dx in -3i32..=3i32 {
+        for dz in -19i32..=-18i32 {
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 5i32, az + dz, BLOCK_NETHER_BRICKS)
+        }
+    }
+    let f_ls2: i64 = mth_get_seed(ax + 2i32, ay + 6i32, az - 19i32) ^ seed
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax + 2i32, ay + 6i32, az - 19i32, LOOT_NETHER_BRIDGE, f_ls2)
+}
+
+@inline(always)
+priv fn bastion_brick(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
+    let h: u64 = pos_hash_10(seed, wx, wy, wz)
+    if h < 420u64 {
+        BLOCK_POLISHED_BLACKSTONE_BRICKS
+    } else if h < 640u64 {
+        BLOCK_CRACKED_POLISHED_BLACKSTONE_BRICKS
+    } else if h < 840u64 {
+        BLOCK_BLACKSTONE
+    } else if h < 940u64 {
+        BLOCK_POLISHED_BLACKSTONE
+    } else if h < 980u64 {
+        BLOCK_CHISELED_POLISHED_BLACKSTONE
+    } else {
+        BLOCK_GILDED_BLACKSTONE
+    }
+}
+
+/// Stamps a multi-chunk Vanilla 1.21.1 **Bastion Remnant** (Treasure Room + Courtyard):
+/// - 29x29 battered polished/cracked/chiseled/gilded blackstone walls with `polished_basalt` corner pilasters
+/// - Foundations anchored downward through lava/air to solid terrain
+/// - Sunken central lava moat with causeway + suspended `minecraft:magma_cube` spawner
+/// - Gold-block treasure vault with 2 `minecraft:chests/bastion_treasure` chests
+/// - Upper rampart gallery lit by hanging `chain` + `soul_lantern`s + 2 `minecraft:chests/bastion_other` chests
+priv fn place_bastion_remnant(
+    router: NetherNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    let seed: i64 = router.seed
+
+    // 1. 29x29 Fortified Courtyard Shell (`dx, dz in -14..=14`, `dy in 0..=16`).
+    for dx in -14i32..=14i32 {
+        for dz in -14i32..=14i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let adx: i32 = nether_abs_i32(dx)
+            let adz: i32 = nether_abs_i32(dz)
+            let outer_wall: bool = adx >= 12i32 || adz >= 12i32
+            let corner_pilaster: bool = adx >= 12i32 && adz >= 12i32
+            let moat: bool = adx <= 8i32 && adz <= 8i32 && (adx > 3i32 || adz > 3i32)
+            let causeway: bool = adx <= 1i32 && dz >= -8i32 && dz <= -4i32
+            let rampart_walk: bool = !outer_wall && (adx >= 9i32 || adz >= 9i32)
+
+            // Anchor perimeter walls and central island down to solid ground.
+            if outer_wall || (adx <= 3i32 && adz <= 3i32) {
+                extend_nether_pillar_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_BLACKSTONE)
+            }
+
+            // Base floor & sunken lava moat (`dy = 0..=1`).
+            set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_BLACKSTONE)
+            if moat && !causeway {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_LAVA)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_AIR)
+            } else if causeway {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_POLISHED_BLACKSTONE_BRICKS)
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_POLISHED_BLACKSTONE)
+            } else {
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, bastion_brick(seed, wx, ay, wz))
+                set_nether_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, bastion_brick(seed, wx, ay + 1i32, wz))
+            }
+
+            // Clear courtyard interior (`dy = 2..=17`) and sculpt battered outer walls & upper ramparts.
+            for dy in 2i32..=17i32 {
+                let wy: i32 = ay + dy
+                if outer_wall {
+                    // Ruined/weathered parapet top (`dy = 15..=17`).
+                    let ruinh: u64 = pos_hash_10(seed, wx, 19i32, wz)
+                    let top_h: i32 = if corner_pilaster { 17i32 } else { 14i32 + (ruinh % 4u64).to_i32() }
+                    let front_gate: bool = dz <= -12i32 && adx <= 2i32 && dy >= 2i32 && dy <= 6i32
+                    if dy > top_h || front_gate {
+                        set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_AIR)
+                    } else if corner_pilaster || (dy == 10i32 && ((dx + dz) & 1i32) == 0i32) {
+                        set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_POLISHED_BASALT)
+                    } else if dy == 9i32 && (adx == 12i32 || adz == 12i32) && ((dx + dz) & 3i32) == 0i32 {
+                        set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_GILDED_BLACKSTONE)
+                    } else {
+                        set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, bastion_brick(seed, wx, wy, wz))
+                    }
+                } else if rampart_walk && dy == 9i32 {
+                    let floor_b: u16 = if ((dx + dz) & 3i32) == 0i32 {
+                        BLOCK_GILDED_BLACKSTONE
+                    } else {
+                        BLOCK_POLISHED_BLACKSTONE_BRICKS
+                    }
+                    set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, floor_b)
+                } else {
+                    set_nether_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_AIR)
+                }
+            }
+        }
+    }
+
+    // 2. Central Treasure Room Island (`dx, dz in -3..=3`) with Gold Block Pile & 2 Treasure Chests!
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let rim: bool = nether_abs_i32(dx) == 3i32 || nether_abs_i32(dz) == 3i32
+            let blk: u16 = if rim { BLOCK_CHISELED_POLISHED_BLACKSTONE } else { BLOCK_POLISHED_BLACKSTONE }
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az + dz, blk)
+        }
+    }
+    // Iconic Bastion Gold Block Treasure Pile (`3x3` base + `2x2` mid + `1` peak = 14 gold blocks).
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + dz, BLOCK_GOLD_BLOCK)
+        }
+    }
+    set_nether_struct_block(mut scratch, base_wx, base_wz, ax, ay + 3i32, az, BLOCK_GOLD_BLOCK)
+    set_nether_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 3i32, az, BLOCK_GOLD_BLOCK)
+    set_nether_struct_block(mut scratch, base_wx, base_wz, ax, ay + 3i32, az + 1i32, BLOCK_GOLD_BLOCK)
+    set_nether_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 3i32, az + 1i32, BLOCK_GOLD_BLOCK)
+    set_nether_struct_block(mut scratch, base_wx, base_wz, ax, ay + 4i32, az, BLOCK_GOLD_BLOCK)
+
+    // Gilded blackstone corner braziers with soul_lanterns around the treasure dais.
+    let cx_off: [i32; 4] = [-3i32, 3i32, -3i32, 3i32]
+    let cz_off: [i32; 4] = [-3i32, -3i32, 3i32, 3i32]
+    for ci in 0u64..4u64 {
+        let bx: i32 = ax + cx_off[ci]
+        let bz: i32 = az + cz_off[ci]
+        set_nether_struct_block(mut scratch, base_wx, base_wz, bx, ay + 2i32, bz, BLOCK_GILDED_BLACKSTONE)
+        set_nether_struct_block(mut scratch, base_wx, base_wz, bx, ay + 3i32, bz, BLOCK_SOUL_LANTERN)
+    }
+
+    // 2 Treasure Chests (`minecraft:chests/bastion_treasure`) flanking the gold pile!
+    let bt_ls1: i64 = mth_get_seed(ax - 2i32, ay + 2i32, az) ^ seed
+    let bt_ls2: i64 = mth_get_seed(ax + 2i32, ay + 2i32, az) ^ seed
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax - 2i32, ay + 2i32, az, LOOT_BASTION_TREASURE, bt_ls1)
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax + 2i32, ay + 2i32, az, LOOT_BASTION_TREASURE, bt_ls2)
+
+    // 3. Suspended Magma Cube Spawner over the South lava moat (`(ax, ay + 3, az + 6)`).
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            set_nether_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + 6i32 + dz, BLOCK_POLISHED_BLACKSTONE_BRICKS)
+        }
+    }
+    set_nether_struct_spawner(mut scratch, base_wx, base_wz, ax, ay + 3i32, az + 6i32, SPAWNER_MAGMA_CUBE)
+    // Hanging chains anchoring the spawner dais from above.
+    for cy in 4i32..=11i32 {
+        set_nether_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + cy, az + 5i32, BLOCK_CHAIN)
+        set_nether_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + cy, az + 7i32, BLOCK_CHAIN)
+    }
+
+    // 4. Upper Rampart Hanging Chains + Soul Lanterns + 2 `minecraft:chests/bastion_other` Loot Chests!
+    let lan_x: [i32; 4] = [-10i32, 10i32, -10i32, 10i32]
+    let lan_z: [i32; 4] = [-10i32, -10i32, 10i32, 10i32]
+    for li in 0u64..4u64 {
+        set_nether_struct_block(mut scratch, base_wx, base_wz, ax + lan_x[li], ay + 13i32, az + lan_z[li], BLOCK_CHAIN)
+        set_nether_struct_block(mut scratch, base_wx, base_wz, ax + lan_x[li], ay + 12i32, az + lan_z[li], BLOCK_SOUL_LANTERN)
+    }
+    let bo_ls1: i64 = mth_get_seed(ax - 10i32, ay + 10i32, az) ^ seed
+    let bo_ls2: i64 = mth_get_seed(ax + 10i32, ay + 10i32, az) ^ seed
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax - 10i32, ay + 10i32, az, LOOT_BASTION_OTHER, bo_ls1)
+    set_nether_struct_chest(mut scratch, base_wx, base_wz, ax + 10i32, ay + 10i32, az, LOOT_BASTION_OTHER, bo_ls2)
+}
+
+/// Checks deterministic `nether_complexes` cells within reach of `(chunk_x, chunk_z)` and stamps
+/// overlapping Nether Fortresses & Bastion Remnants with ZERO heap allocations.
+pub fn place_nether_structures(
+    router: NetherNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+    let seed: i64 = router.seed
+
+    let gx0: i32 = nether_floor_div_i32(chunk_x - 2i32, NETHER_COMPLEX_SPACING)
+    let gx1: i32 = nether_floor_div_i32(chunk_x + 2i32, NETHER_COMPLEX_SPACING)
+    let gz0: i32 = nether_floor_div_i32(chunk_z - 2i32, NETHER_COMPLEX_SPACING)
+    let gz1: i32 = nether_floor_div_i32(chunk_z + 2i32, NETHER_COMPLEX_SPACING)
+
+    let gx: i32 = gx0
+    while gx <= gx1 {
+        let gz: i32 = gz0
+        while gz <= gz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, NETHER_COMPLEX_SPACING, NETHER_COMPLEX_SEPARATION, NETHER_COMPLEX_SALT)
+            if nether_abs_i32(acx - chunk_x) <= 2i32 && nether_abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let b: u8 = sample_nether_biome(router, awx, awz)
+                let kind: u8 = nether_complex_kind(seed, gx, gz, b)
+                if kind == NETHER_COMPLEX_FORTRESS {
+                    let h: u64 = pos_hash_10(seed, awx, 59i32, awz)
+                    let ay: i32 = 56i32 + (h % 11u64).to_i32()
+                    place_nether_fortress(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                } else if kind == NETHER_COMPLEX_BASTION {
+                    let h: u64 = pos_hash_10(seed, awx, 47i32, awz)
+                    let ay: i32 = 44i32 + (h % 11u64).to_i32()
+                    place_bastion_remnant(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
 }
 
 /// Strict zero-allocation Nether chunk generation gate enforced via `@budget(max_heap_allocs: 0)`.

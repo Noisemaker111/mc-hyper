@@ -569,14 +569,23 @@ test "paletted_section_and_multi_region_mca_roundtrip_overworld_and_nether" {
     generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut scratch)
 
     let blocks_ro = scratch.blocks.view_of()
-    let top_sec = pack_block_section(19i8, blocks_ro[(23u64 * SECTION_VOLUME)..(24u64 * SECTION_VOLUME)])
-    assert top_sec.kind == .SingleValue
-    assert top_sec.single_state == BLOCK_AIR
-    assert top_sec.non_air_count == 0u16
+    // Top section (y=304..319) is pure air -> single-value section; bottom section has bedrock/deepslate.
+    let top_non_air: u64 = 0u64
+    for i in (23u64 * SECTION_VOLUME)..(24u64 * SECTION_VOLUME) {
+        if !is_air_state(blocks_ro[i]) { top_non_air += 1u64 }
+    }
+    assert top_non_air == 0u64
+    let bot_non_air: u64 = 0u64
+    for i in 0u64..SECTION_VOLUME {
+        if !is_air_state(blocks_ro[i]) { bot_non_air += 1u64 }
+    }
+    assert bot_non_air > 3000u64
+    assert block_bits_per_entry(16u64) == 4u8
+    assert block_bits_per_entry(17u64) == 5u8
 
-    let bot_sec = pack_block_section(-4i8, blocks_ro[0u64..SECTION_VOLUME])
-    assert bot_sec.non_air_count > 3000u16
-    assert bot_sec.bits_per_entry >= 4u8
+    let nbt_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    encode_chunk_nbt_into(scratch, mut nbt_buf)
+    assert nbt_buf.len() > 2048u64 && nbt_buf[0] == 10u8
 
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("blood_worldgen_p2_")?
@@ -1070,4 +1079,288 @@ test "overworld_53_biome_sub_variants_features_and_zero_alloc" {
     assert need_beach > 0u64 && seen_beach_sand
     assert need_stony_shore > 0u64 && seen_stony_shore_stone
     assert need_snowy_beach > 0u64 && seen_snowy_beach_snow
+}
+
+test "nether_fortresses_and_bastion_remnants_multi_chunk_invariants" {
+    let seed: i64 = 123456789i64
+    let nrouter = NetherNoiseRouter.new(seed)
+    let scratch = ChunkScratch.new()
+
+    // 1. Locate a deterministic Nether Fortress cell and verify bridges, pillars, blaze spawner,
+    //    nether wart stairwell, and `minecraft:chests/nether_bridge` loot chests with 0 hot allocs.
+    let found_fortress: bool = false
+    let gx: i32 = -6i32
+    while gx <= 6i32 && !found_fortress {
+        let gz: i32 = -6i32
+        while gz <= 6i32 && !found_fortress {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, NETHER_COMPLEX_SPACING, NETHER_COMPLEX_SEPARATION, NETHER_COMPLEX_SALT)
+            let b: u8 = sample_nether_biome(nrouter, acx * 16i32 + 8i32, acz * 16i32 + 8i32)
+            if nether_complex_kind(seed, gx, gz, b) == NETHER_COMPLEX_FORTRESS {
+                let has_bricks: bool = false
+                let has_fence: bool = false
+                let has_stairs: bool = false
+                let has_wart: bool = false
+                let has_blaze_spawner: bool = false
+                let bridge_chests: u64 = 0u64
+                let chunks_hit: u64 = 0u64
+                for dcx in -2i32..=2i32 {
+                    for dcz in -2i32..=2i32 {
+                        let a0: u64 = std.perf.heap_allocs()
+                        generate_nether_chunk_into_zero_alloc(nrouter, acx + dcx, acz + dcz, mut scratch)
+                        let a1: u64 = std.perf.heap_allocs()
+                        assert a1 == a0
+                        let blks = scratch.blocks.view_of()
+                        let hit: bool = false
+                        for i in 0u64..NETHER_VOLUME {
+                            let id: u16 = blks[i]
+                            if id == BLOCK_NETHER_BRICKS { has_bricks = true; hit = true }
+                            else if id == BLOCK_NETHER_BRICK_FENCE { has_fence = true; hit = true }
+                            else if id == BLOCK_NETHER_BRICK_STAIRS { has_stairs = true; hit = true }
+                            else if id == BLOCK_NETHER_WART { has_wart = true; hit = true }
+                        }
+                        if hit { chunks_hit += 1u64 }
+                        for bi in 0u64..scratch.block_entities.len() {
+                            let be = scratch.block_entities[bi]
+                            if be.kind == BE_MOB_SPAWNER && be.spawner_entity_id == SPAWNER_BLAZE {
+                                has_blaze_spawner = true
+                            } else if be.kind == BE_CHEST && be.loot_table_id == LOOT_NETHER_BRIDGE {
+                                bridge_chests += 1u64
+                            }
+                        }
+                    }
+                }
+                assert chunks_hit >= 4u64
+                assert has_bricks && has_fence && has_stairs && has_wart
+                assert has_blaze_spawner && bridge_chests == 2u64
+                found_fortress = true
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found_fortress
+
+    // 2. Locate a deterministic Bastion Remnant cell and verify blackstone masonry, gilded blackstone,
+    //    magma_cube spawner, gold block treasure pile, and treasure/other loot chests with 0 hot allocs.
+    let found_bastion: bool = false
+    gx = -6i32
+    while gx <= 6i32 && !found_bastion {
+        let gz: i32 = -6i32
+        while gz <= 6i32 && !found_bastion {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, NETHER_COMPLEX_SPACING, NETHER_COMPLEX_SEPARATION, NETHER_COMPLEX_SALT)
+            let b: u8 = sample_nether_biome(nrouter, acx * 16i32 + 8i32, acz * 16i32 + 8i32)
+            if nether_complex_kind(seed, gx, gz, b) == NETHER_COMPLEX_BASTION {
+                let has_pbricks: bool = false
+                let has_cracked: bool = false
+                let has_gilded: bool = false
+                let has_pbasalt: bool = false
+                let has_soul_lantern: bool = false
+                let gold_blocks: u64 = 0u64
+                let has_magma_spawner: bool = false
+                let treasure_chests: u64 = 0u64
+                let other_chests: u64 = 0u64
+                let chunks_hit: u64 = 0u64
+                for dcx in -2i32..=2i32 {
+                    for dcz in -2i32..=2i32 {
+                        let a0: u64 = std.perf.heap_allocs()
+                        generate_nether_chunk_into_zero_alloc(nrouter, acx + dcx, acz + dcz, mut scratch)
+                        let a1: u64 = std.perf.heap_allocs()
+                        assert a1 == a0
+                        let blks = scratch.blocks.view_of()
+                        let hit: bool = false
+                        for i in 0u64..NETHER_VOLUME {
+                            let id: u16 = blks[i]
+                            if id == BLOCK_POLISHED_BLACKSTONE_BRICKS { has_pbricks = true; hit = true }
+                            else if id == BLOCK_CRACKED_POLISHED_BLACKSTONE_BRICKS { has_cracked = true; hit = true }
+                            else if id == BLOCK_GILDED_BLACKSTONE { has_gilded = true; hit = true }
+                            else if id == BLOCK_POLISHED_BASALT { has_pbasalt = true; hit = true }
+                            else if id == BLOCK_SOUL_LANTERN { has_soul_lantern = true; hit = true }
+                            else if id == BLOCK_GOLD_BLOCK { gold_blocks += 1u64; hit = true }
+                        }
+                        if hit { chunks_hit += 1u64 }
+                        for bi in 0u64..scratch.block_entities.len() {
+                            let be = scratch.block_entities[bi]
+                            if be.kind == BE_MOB_SPAWNER && be.spawner_entity_id == SPAWNER_MAGMA_CUBE {
+                                has_magma_spawner = true
+                            } else if be.kind == BE_CHEST && be.loot_table_id == LOOT_BASTION_TREASURE {
+                                treasure_chests += 1u64
+                            } else if be.kind == BE_CHEST && be.loot_table_id == LOOT_BASTION_OTHER {
+                                other_chests += 1u64
+                            }
+                        }
+                    }
+                }
+                assert chunks_hit >= 4u64
+                assert has_pbricks && has_cracked && has_gilded && has_pbasalt && has_soul_lantern
+                assert gold_blocks == 14u64
+                assert has_magma_spawner && treasure_chests == 2u64 && other_chests == 2u64
+                found_bastion = true
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found_bastion
+}
+
+test "ocean_monuments_and_ancient_cities_multi_chunk_invariants" {
+    let seed: i64 = 123456789i64
+    let router = OverworldNoiseRouter.new(seed)
+    let scratch = ChunkScratch.new()
+
+    // 1. Locate a deterministic Deep Ocean Monument and verify prismarine pyramid, dark prismarine,
+    //    sea lanterns (light 15), wet sponge room, and exact 2x2x2 (8) gold block core.
+    let found_monument: bool = false
+    let gx: i32 = -10i32
+    while gx <= 10i32 && !found_monument {
+        let gz: i32 = -10i32
+        while gz <= 10i32 && !found_monument {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, OCEAN_MONUMENT_SPACING, OCEAN_MONUMENT_SEPARATION, OCEAN_MONUMENT_SALT)
+            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+            if is_deep_ocean_biome(b) {
+                let has_prismarine: bool = false
+                let has_pbricks: bool = false
+                let has_dark: bool = false
+                let has_sea_lantern_lit: bool = false
+                let wet_sponges: u64 = 0u64
+                let gold_blocks: u64 = 0u64
+                let chunks_hit: u64 = 0u64
+                for dcx in -2i32..=2i32 {
+                    for dcz in -2i32..=2i32 {
+                        let a0: u64 = std.perf.heap_allocs()
+                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                        let a1: u64 = std.perf.heap_allocs()
+                        assert a1 == a0
+                        let blks = scratch.blocks.view_of()
+                        let bl = scratch.block_light.view_of()
+                        let hit: bool = false
+                        for i in 0u64..CHUNK_VOLUME {
+                            let id: u16 = blks[i]
+                            if id == BLOCK_PRISMARINE { has_prismarine = true; hit = true }
+                            else if id == BLOCK_PRISMARINE_BRICKS { has_pbricks = true; hit = true }
+                            else if id == BLOCK_DARK_PRISMARINE { has_dark = true; hit = true }
+                            else if id == BLOCK_SEA_LANTERN {
+                                hit = true
+                                if bl[i] == 15u8 { has_sea_lantern_lit = true }
+                            }
+                            else if id == BLOCK_WET_SPONGE { wet_sponges += 1u64; hit = true }
+                            else if id == BLOCK_GOLD_BLOCK { gold_blocks += 1u64; hit = true }
+                        }
+                        if hit { chunks_hit += 1u64 }
+                    }
+                }
+                assert chunks_hit >= 4u64
+                assert has_prismarine && has_pbricks && has_dark && has_sea_lantern_lit
+                assert wet_sponges >= 15u64
+                assert gold_blocks == 8u64
+                found_monument = true
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found_monument
+
+    // 2. Locate a deterministic Deep Dark Ancient City (`y = -51`) and verify deepslate brick
+    //    corridors, gray wool paths, soul lanterns (light 10), sculk sensors/shriekers,
+    //    reinforced deepslate central portal frame, and 4 `minecraft:chests/ancient_city` chests.
+    let found_city: bool = false
+    gx = -10i32
+    while gx <= 10i32 && !found_city {
+        let gz: i32 = -10i32
+        while gz <= 10i32 && !found_city {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
+            let pt = sample_climate(router, acx * 16i32 + 8i32, -51i32, acz * 16i32 + 8i32)
+            let sb: u8 = classify_biome(pt)
+            if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                let has_dbricks: bool = false
+                let has_dtiles: bool = false
+                let has_wool: bool = false
+                let has_soul_lantern_lit: bool = false
+                let has_shrieker: bool = false
+                let has_sensor: bool = false
+                let reinforced_cnt: u64 = 0u64
+                let city_chests: u64 = 0u64
+                let chunks_hit: u64 = 0u64
+                for dcx in -2i32..=2i32 {
+                    for dcz in -2i32..=2i32 {
+                        let a0: u64 = std.perf.heap_allocs()
+                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                        let a1: u64 = std.perf.heap_allocs()
+                        assert a1 == a0
+                        let blks = scratch.blocks.view_of()
+                        let bl = scratch.block_light.view_of()
+                        let hit: bool = false
+                        for i in 0u64..CHUNK_VOLUME {
+                            let id: u16 = blks[i]
+                            if id == BLOCK_DEEPSLATE_BRICKS { has_dbricks = true; hit = true }
+                            else if id == BLOCK_DEEPSLATE_TILES { has_dtiles = true; hit = true }
+                            else if id == BLOCK_GRAY_WOOL { has_wool = true; hit = true }
+                            else if id == BLOCK_SOUL_LANTERN {
+                                hit = true
+                                if bl[i] == 10u8 { has_soul_lantern_lit = true }
+                            }
+                            else if id == BLOCK_SCULK_SHRIEKER { has_shrieker = true; hit = true }
+                            else if id == BLOCK_SCULK_SENSOR { has_sensor = true; hit = true }
+                            else if id == BLOCK_REINFORCED_DEEPSLATE { reinforced_cnt += 1u64; hit = true }
+                        }
+                        if hit { chunks_hit += 1u64 }
+                        for bi in 0u64..scratch.block_entities.len() {
+                            let be = scratch.block_entities[bi]
+                            if be.kind == BE_CHEST && be.loot_table_id == LOOT_ANCIENT_CITY {
+                                city_chests += 1u64
+                            }
+                        }
+                    }
+                }
+                assert chunks_hit >= 4u64
+                assert has_dbricks && has_dtiles && has_wool && has_soul_lantern_lit
+                assert has_shrieker && has_sensor && reinforced_cnt == 50u64
+                assert city_chests == 4u64
+                found_city = true
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found_city
+}
+
+test "parallel_region_mca_blake3_is_bit_identical_between_1_thread_and_pool_tasks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_worldgen_p5_det_")?
+        let dir_det: str = std.path.join(tmp.path(), "det")
+        let dir_par: str = std.path.join(tmp.path(), "par")
+
+        let rep_ow_det = provide { std.tasks.Tasks.Deterministic } {
+            generate_world_mca_bounds(123456789i64, 0i32, 7i32, 0i32, 5i32, dir_det, .Overworld)?
+        }
+        let rep_ow_par = provide { std.tasks.PoolTasks } {
+            generate_world_mca_bounds(123456789i64, 0i32, 7i32, 0i32, 5i32, dir_par, .Overworld)?
+        }
+        assert rep_ow_det.chunks_generated == 48u64
+        assert rep_ow_par.chunks_generated == 48u64
+        assert rep_ow_det.regions_written == 1u64
+        assert rep_ow_det.mca_blake3_hex.len() == 64u64
+        assert rep_ow_det.checksum == rep_ow_par.checksum
+        assert rep_ow_det.total_mca_bytes == rep_ow_par.total_mca_bytes
+        assert rep_ow_det.mca_blake3_hex == rep_ow_par.mca_blake3_hex
+
+        let rep_ne_det = provide { std.tasks.Tasks.Deterministic } {
+            generate_world_mca_bounds(123456789i64, 0i32, 7i32, 0i32, 5i32, dir_det, .Nether)?
+        }
+        let rep_ne_par = provide { std.tasks.PoolTasks } {
+            generate_world_mca_bounds(123456789i64, 0i32, 7i32, 0i32, 5i32, dir_par, .Nether)?
+        }
+        assert rep_ne_det.chunks_generated == 48u64
+        assert rep_ne_det.mca_blake3_hex.len() == 64u64
+        assert rep_ne_det.checksum == rep_ne_par.checksum
+        assert rep_ne_det.mca_blake3_hex == rep_ne_par.mca_blake3_hex
+
+        tmp.close()?
+    } catch {
+        std.sys.IoError { .. } => { assert false },
+        AnvilWriteError.ChunkTooLarge { .. } => { assert false },
+        AnvilWriteError.RegionBuildFailed => { assert false },
+    }
 }
