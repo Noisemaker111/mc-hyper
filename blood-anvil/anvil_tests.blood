@@ -1,0 +1,365 @@
+/// Comprehensive test suite for `blood-anvil`:
+/// - All 13 NBT tag types (End..LongArray), bit-for-bit round-trip, NaN/-0.0 float/double bits
+/// - Java Modified UTF-8 (NUL `0xC0 0x80`, BMP, 6-byte CESU-8 supplementary surrogate pairs)
+/// - 1.21.1 anonymous network NBT + prefix decoding
+/// - Malformed NBT rejection (truncation, invalid tag id, negative length, depth limit, trailing bytes)
+/// - Anvil `.mca` header, GZip / Zlib / Uncompressed round-trip, zero-byte empty regions
+/// - Atomic `.mca` file write & sector-preserving single-chunk patch on disk
+/// - 1.21.1 chunk section decoding (DOM + streaming parity, single & indirect palettes, biomes, Heightmaps, block_entities)
+/// - Real Vanilla 1.21.1 & Modded ATM10 `.mca` full-region verification on dev-box
+namespace anvil
+
+priv const TEST_VANILLA_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca"
+priv const TEST_ATM10_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca"
+
+priv fn build_all_13_tags_compound() -> NbtCompound {
+    let c = NbtCompound.new()
+    c.push("byte_min", .Byte { v: -128i8 })
+    c.push("byte_max", .Byte { v: 127i8 })
+    c.push("short_val", .Short { v: -12345i16 })
+    c.push("int_val", .Int { v: 0x1234_5678i32 })
+    c.push("long_val", .Long { v: -0x0123_4567_89AB_CDEFi64 })
+    c.push("float_neg_zero", .Float { v: std.f32.from_bits(0x8000_0000u32) })
+    c.push("float_nan_payload", .Float { v: std.f32.from_bits(0x7FC1_2345u32) })
+    c.push("double_neg_zero", .Double { v: std.f64.from_bits(0x8000_0000_0000_0000u64) })
+    c.push("double_nan_payload", .Double { v: std.f64.from_bits(0x7FF8_0000_DEAD_BEEFu64) })
+
+    let ba: Vec<i8> = [-128i8, -1i8, 0i8, 1i8, 127i8]
+    c.push("byte_arr", .ByteArray { items: move ba })
+    c.push("ascii_str", .String { v: "minecraft:deepslate_diamond_ore" })
+    c.push("utf8_str", .String { v: "café 日本語" })
+
+    c.push("empty_list", .List { list: NbtList.empty(TAG_END) })
+    let s_items: Vec<NbtTag> = [.String { v: "one" }, .String { v: "two" }]
+    c.push("str_list", .List { list: NbtList.new(TAG_STRING, move s_items) })
+
+    let inner = NbtCompound.new()
+    inner.push("flag", .Byte { v: 1i8 })
+    c.push("nested", .Compound { compound: move inner })
+
+    let ia: Vec<i32> = [-1i32, 0i32, 42i32, 2_147_483_647i32]
+    c.push("int_arr", .IntArray { items: move ia })
+
+    let la: Vec<i64> = [-9_223_372_036_854_775_808i64, 0i64, 9_223_372_036_854_775_807i64]
+    c.push("long_arr", .LongArray { items: move la })
+    c
+}
+
+test "nbt all 13 tag types bit-for-bit round-trip including NaN and -0.0" {
+    let root = NbtRoot.new("TestRoot", build_all_13_tags_compound())
+    let wire1: Vec<u8> = encode_nbt(root)
+    let decoded = decode_nbt(wire1.view_of())?
+    assert decoded == root
+    let wire2: Vec<u8> = encode_nbt(decoded)
+    assert std.bytes.eq(wire1.view_of(), wire2.view_of())
+
+    let .Some(f_nan) = decoded.get_view("float_nan_payload") else {
+        assert false
+        return
+    }
+    assert f_nan is .Float { v: fv } && fv.to_bits() == 0x7FC1_2345u32
+
+    let .Some(d_nan) = decoded.get_view("double_nan_payload") else {
+        assert false
+        return
+    }
+    assert d_nan is .Double { v: dv } && dv.to_bits() == 0x7FF8_0000_DEAD_BEEFu64
+}
+
+test "nbt 1.21.1 anonymous network format and prefix decoding" {
+    let compound = build_all_13_tags_compound()
+    let wire: Vec<u8> = encode_network_nbt(compound)
+    assert wire[0u64] == TAG_COMPOUND
+    assert wire[1u64] == TAG_BYTE
+
+    let decoded = decode_network_nbt(wire.view_of())?
+    assert decoded == compound
+    let wire2: Vec<u8> = encode_network_nbt(decoded)
+    assert std.bytes.eq(wire.view_of(), wire2.view_of())
+
+    let framed: Vec<u8> = Vec.with_capacity_u8(wire.len() + 3u64)
+    framed.push_bytes(wire.view_of())
+    framed.push(0xDEu8)
+    framed.push(0xADu8)
+    framed.push(0xBEu8)
+    let (pref, consumed) = decode_network_nbt_prefix(framed.view_of())?
+    assert consumed == wire.len()
+    assert pref == compound
+}
+
+test "nbt java modified utf-8 NUL and supplementary emoji surrogate pairs" {
+    let raw: Vec<u8> = [
+        0x61u8,
+        0xC0u8, 0x80u8,
+        0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8,
+        0x7Au8,
+    ]
+    let decoded_str: str = decode_mutf8(raw.view_of())?
+    let c = NbtCompound.new()
+    c.push("mutf8", .String { v: move decoded_str })
+    let root = NbtRoot.unnamed(move c)
+    let wire: Vec<u8> = encode_nbt(root)
+    let root2 = decode_nbt(wire.view_of())?
+    assert root2 == root
+    let wire2: Vec<u8> = encode_nbt(root2)
+    assert std.bytes.eq(wire.view_of(), wire2.view_of())
+
+    assert std.bytes.load_u16_be(wire.view_of(), 11u64) == 10u16
+    assert std.bytes.eq(wire.view_of()[13u64..23u64], raw.view_of())
+}
+
+test "nbt rejects malformed inputs cleanly" {
+    let r_empty = try decode_nbt([])
+    assert r_empty is .Err(.Truncated)
+
+    let bad_root: Vec<u8> = [TAG_INT, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let r_root = try decode_nbt(bad_root.view_of())
+    assert r_root is .Err(.RootNotCompound { id: 3u8 })
+
+    let bad_tag: Vec<u8> = [TAG_COMPOUND, 0u8, 0u8, 99u8, 0u8, 1u8, 0x61u8, 0u8]
+    let r_tag = try decode_nbt(bad_tag.view_of())
+    assert r_tag is .Err(.InvalidTag { id: 99u8 })
+
+    let trailing: Vec<u8> = [TAG_COMPOUND, 0u8, 0u8, TAG_END, 0xFFu8]
+    let r_trail = try decode_nbt(trailing.view_of())
+    assert r_trail is .Err(.TrailingBytes { count: 1u64 })
+
+    let deep: Vec<u8> = Vec.with_capacity_u8(2048u64)
+    deep.push(TAG_COMPOUND)
+    deep.push_u16_be(0u16)
+    for _ in 0u64..515u64 {
+        deep.push(TAG_COMPOUND)
+        deep.push_u16_be(1u16)
+        deep.push(0x61u8)
+    }
+    for _ in 0u64..516u64 {
+        deep.push(TAG_END)
+    }
+    let r_deep = try decode_nbt(deep.view_of())
+    assert r_deep is .Err(.DepthLimit)
+}
+
+test "mca zero-byte region, gzip/zlib/uncompressed round-trip, and sector patching" {
+    let empty = decode_region([])?
+    assert empty.populated_count() == 0u64
+
+    let reg = RegionFile.new()
+    let c0 = build_all_13_tags_compound()
+    let c1 = build_all_13_tags_compound()
+    let c2 = build_all_13_tags_compound()
+    let s0: u64 = chunk_slot(0i32, 0i32)
+    let s1: u64 = chunk_slot(31i32, 0i32)
+    let s2: u64 = chunk_slot(-1i32, -1i32)
+    assert s2 == 1023u64
+
+    reg.set_chunk(s0, 1700000001u32, COMPRESSION_GZIP, NbtRoot.unnamed(move c0))?
+    reg.set_chunk(s1, 1700000002u32, COMPRESSION_ZLIB, NbtRoot.unnamed(move c1))?
+    reg.set_chunk(s2, 1700000003u32, COMPRESSION_NONE, NbtRoot.unnamed(move c2))?
+
+    let mca_bytes: Vec<u8> = encode_region(reg, DEFAULT_ZLIB_LEVEL)?
+    assert mca_bytes.len() % SECTOR_BYTES == 0u64
+    assert mca_bytes.len() >= HEADER_BYTES + 3u64 * SECTOR_BYTES
+
+    let decoded = decode_region(mca_bytes.view_of())?
+    assert decoded.populated_count() == 3u64
+    assert decoded.timestamps[s0] == 1700000001u32
+    assert decoded.timestamps[s1] == 1700000002u32
+    assert decoded.timestamps[s2] == 1700000003u32
+    assert decoded.chunks[s0] is .Some(ch0) && ch0.compression == COMPRESSION_GZIP
+    assert decoded.chunks[s1] is .Some(ch1) && ch1.compression == COMPRESSION_ZLIB
+    assert decoded.chunks[s2] is .Some(ch2) && ch2.compression == COMPRESSION_NONE
+
+    let updated = NbtCompound.new()
+    updated.push("xPos", .Int { v: 31i32 })
+    updated.push("zPos", .Int { v: 0i32 })
+    let raw_updated: Vec<u8> = encode_nbt(NbtRoot.unnamed(move updated))
+    let patched_bytes: Vec<u8> = patch_region_chunk_raw(
+        mca_bytes.view_of(),
+        s1,
+        1700000999u32,
+        COMPRESSION_ZLIB,
+        raw_updated.view_of(),
+        DEFAULT_ZLIB_LEVEL,
+    )?
+    let after = decode_region(patched_bytes.view_of())?
+    assert after.populated_count() == 3u64
+    assert after.timestamps[s1] == 1700000999u32
+    assert after.timestamps[s0] == 1700000001u32
+    assert after.timestamps[s2] == 1700000003u32
+}
+
+priv fn exercise_atomic_region_on_disk(path: str) needs { std.sys.Fs } fails { std.sys.IoError, McaError } {
+    let reg = RegionFile.new()
+    let c = NbtCompound.new()
+    c.push("DataVersion", .Int { v: 3955i32 })
+    c.push("xPos", .Int { v: 0i32 })
+    c.push("zPos", .Int { v: 0i32 })
+    reg.set_chunk(0u64, 100u32, COMPRESSION_ZLIB, NbtRoot.unnamed(move c))?
+    write_region_file_atomic(path, reg, DEFAULT_ZLIB_LEVEL)?
+    let loaded = read_region_file(path)?
+    assert loaded.populated_count() == 1u64
+    assert loaded.timestamps[0u64] == 100u32
+
+    let c2 = NbtCompound.new()
+    c2.push("DataVersion", .Int { v: 3955i32 })
+    c2.push("xPos", .Int { v: 1i32 })
+    c2.push("zPos", .Int { v: 0i32 })
+    patch_region_file_atomic(path, 1u64, 200u32, COMPRESSION_ZLIB, NbtRoot.unnamed(move c2), DEFAULT_ZLIB_LEVEL)?
+
+    let loaded2 = read_region_file(path)?
+    assert loaded2.populated_count() == 2u64
+    assert loaded2.timestamps[0u64] == 100u32
+    assert loaded2.timestamps[1u64] == 200u32
+}
+
+test "mca atomic file write and atomic patch on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-anvil-test")?
+        let path: str = std.path.join(dir.path(), "r.0.0.mca")
+        let outcome: Option<()> = try exercise_atomic_region_on_disk(path)
+        dir.close()?
+        assert outcome.is_some()
+    }
+}
+
+test "1.21.1 paletted bit-packing round-trip and chunk section DOM vs streaming parity" {
+    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for i in 0u64..SECTION_VOLUME {
+        indices.push((i % 19u64).to_u16())
+    }
+    let bpe: u8 = block_bits_per_entry(19u64)
+    assert bpe == 5u8
+    let packed: Vec<i64> = pack_paletted_indices(indices.view_of(), bpe)
+    assert packed.len() == packed_long_count(SECTION_VOLUME, bpe)
+    let unpacked: Vec<u16> = unpack_paletted_indices(SECTION_VOLUME, 19u64, bpe, packed.view_of())?
+    assert unpacked.len() == SECTION_VOLUME
+    for i in 0u64..SECTION_VOLUME {
+        assert unpacked[i] == indices[i]
+    }
+
+    assert biome_bits_per_entry(2u64) == 1u8
+    assert packed_long_count(BIOME_VOLUME, 1u8) == 1u64
+    let b_idx: Vec<u16> = Vec.with_capacity<u16>(BIOME_VOLUME)
+    for i in 0u64..BIOME_VOLUME { b_idx.push((i & 1u64).to_u16()) }
+    let b_packed: Vec<i64> = pack_paletted_indices(b_idx.view_of(), 1u8)
+    let b_unpacked: Vec<u16> = unpack_paletted_indices(BIOME_VOLUME, 2u64, 1u8, b_packed.view_of())?
+    for i in 0u64..BIOME_VOLUME { assert b_unpacked[i] == b_idx[i] }
+
+    let root_c = NbtCompound.new()
+    root_c.push("DataVersion", .Int { v: 3955i32 })
+    root_c.push("xPos", .Int { v: 3i32 })
+    root_c.push("zPos", .Int { v: -2i32 })
+    root_c.push("yPos", .Int { v: -4i32 })
+    root_c.push("Status", .String { v: "minecraft:full" })
+    // Extra non-essential compound to verify streaming skip_nbt_payload handles arbitrary nested trees.
+    let extra = NbtCompound.new()
+    extra.push("ignored_longs", .LongArray { items: [1i64, 2i64, 3i64] })
+    root_c.push("structures", .Compound { compound: move extra })
+
+    let pal0 = NbtCompound.new()
+    pal0.push("Name", .String { v: "minecraft:air" })
+    let props1 = NbtCompound.new()
+    props1.push("lit", .String { v: "true" })
+    let pal1 = NbtCompound.new()
+    pal1.push("Name", .String { v: "mekanism:osmium_ore" })
+    pal1.push("Properties", .Compound { compound: move props1 })
+    let b_pal_items: Vec<NbtTag> = [.Compound { compound: move pal0 }, .Compound { compound: move pal1 }]
+    let blk_indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for i in 0u64..SECTION_VOLUME {
+        blk_indices.push(if i == pack_local(2u8, 5u8, 7u8) { 1u16 } else { 0u16 })
+    }
+    let bs = NbtCompound.new()
+    bs.push("palette", .List { list: NbtList.new(TAG_COMPOUND, move b_pal_items) })
+    bs.push("data", .LongArray { items: pack_paletted_indices(blk_indices.view_of(), 4u8) })
+
+    let bm_pal_items: Vec<NbtTag> = [.String { v: "minecraft:plains" }, .String { v: "biomesoplenty:mystic_grove" }]
+    let bm = NbtCompound.new()
+    bm.push("palette", .List { list: NbtList.new(TAG_STRING, move bm_pal_items) })
+    bm.push("data", .LongArray { items: move b_packed })
+
+    let sec0 = NbtCompound.new()
+    sec0.push("Y", .Byte { v: 0i8 })
+    sec0.push("block_states", .Compound { compound: move bs })
+    sec0.push("biomes", .Compound { compound: move bm })
+    let sec_items: Vec<NbtTag> = [.Compound { compound: move sec0 }]
+    root_c.push("sections", .List { list: NbtList.new(TAG_COMPOUND, move sec_items) })
+
+    let hm_vals: Vec<u16> = Vec.with_capacity<u16>(HEIGHTMAP_COLUMNS)
+    for i in 0u64..HEIGHTMAP_COLUMNS { hm_vals.push((64u64 + (i % 16u64)).to_u16()) }
+    let hm_c = NbtCompound.new()
+    hm_c.push("WORLD_SURFACE", .LongArray { items: pack_paletted_indices(hm_vals.view_of(), 9u8) })
+    root_c.push("Heightmaps", .Compound { compound: move hm_c })
+
+    let be0 = NbtCompound.new()
+    be0.push("id", .String { v: "mekanism:metallurgic_infuser" })
+    be0.push("x", .Int { v: 50i32 })
+    be0.push("y", .Int { v: 5i32 })
+    be0.push("z", .Int { v: -25i32 })
+    let be_items: Vec<NbtTag> = [.Compound { compound: move be0 }]
+    root_c.push("block_entities", .List { list: NbtList.new(TAG_COMPOUND, move be_items) })
+
+    let root = NbtRoot.unnamed(move root_c)
+    let raw_bytes: Vec<u8> = encode_nbt(root)
+    let col = decode_chunk_1_21_1(root)?
+    let col_stream = decode_chunk_1_21_1_bytes(raw_bytes.view_of())?
+
+    assert col.data_version == 3955i32
+    assert col.x_pos == 3i32 && col.z_pos == -2i32
+    assert col.sections.len() == 1u64
+    assert col.sections[0u64].non_air_count == 1u16
+    assert col.block_name_at(2u8, 5i32, 7u8) == .Some("mekanism:osmium_ore")
+    assert col.block_name_at(0u8, 0i32, 0u8) == .Some("minecraft:air")
+    assert col.sections[0u64].biome_name_at(1u8, 0u8, 0u8) == .Some("biomesoplenty:mystic_grove")
+    assert col.heightmaps.len() == 1u64
+    let hm_unpacked = col.heightmaps[0u64].unpack(9u8)?
+    assert hm_unpacked[5u64] == 69u16
+    assert col.block_entities.len() == 1u64
+    assert col.block_entities[0u64].id == "mekanism:metallurgic_infuser"
+
+    // Exact DOM vs streaming parity.
+    assert col_stream.data_version == col.data_version
+    assert col_stream.x_pos == col.x_pos && col_stream.z_pos == col.z_pos
+    assert col_stream.sections.len() == col.sections.len()
+    assert col_stream.sections[0u64].non_air_count == col.sections[0u64].non_air_count
+    assert col_stream.block_name_at(2u8, 5i32, 7u8) == col.block_name_at(2u8, 5i32, 7u8)
+    assert col_stream.sections[0u64].biome_name_at(1u8, 0u8, 0u8) == col.sections[0u64].biome_name_at(1u8, 0u8, 0u8)
+    assert col_stream.heightmaps.len() == col.heightmaps.len()
+    assert col_stream.block_entities.len() == col.block_entities.len()
+    assert col_stream.block_entities[0u64].id == col.block_entities[0u64].id
+}
+
+test "real Vanilla 1.21.1 and Modded ATM10 .mca region decode and bit-for-bit NBT round-trip" {
+    provide { std.sys.Host } {
+        let paths: Vec<str> = [TEST_VANILLA_MCA, TEST_ATM10_MCA]
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+        let reenc: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+
+        for p_idx in 0u64..paths.len() {
+            let path = paths[p_idx]
+            if !std.sys.Fs.exists(path)? { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let hdr = parse_region_header(bytes.view_of())?
+            assert hdr.populated_count > 0u64
+            let decoded_chunks: u64 = 0u64
+            let total_sections: u64 = 0u64
+            for slot in 0u64..CHUNK_SLOTS {
+                let loc = hdr.locations[slot]
+                if loc.is_empty() { continue }
+                let _ = decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw_buf)?
+                let root = decode_nbt(raw_buf.view_of())?
+                reenc.clear()
+                encode_nbt_into(root, mut reenc)
+                assert std.bytes.eq(raw_buf.view_of(), reenc.view_of())
+                let col = decode_chunk_1_21_1(root)?
+                let col_stream = decode_chunk_1_21_1_bytes(raw_buf.view_of())?
+                assert col.data_version > 0i32
+                assert chunk_column_checksum(col) == chunk_column_checksum(col_stream)
+                decoded_chunks += 1u64
+                total_sections += col.sections.len()
+            }
+            assert decoded_chunks == hdr.populated_count
+            assert total_sections > decoded_chunks
+        }
+    }
+}

@@ -1,0 +1,511 @@
+/// Pure-Blood Minecraft Anvil (`.mca`) + Full NBT benchmark and verifier CLI.
+///
+/// Usage:
+///   bench-anvil [path1.mca path2.mca ...]
+///
+/// When invoked with no arguments on dev-box, verifies and benchmarks both:
+/// - Real Vanilla 1.21.1 Overworld (`r.0.0.mca`)
+/// - Real Modded ATM10 1.21.1 Overworld (`r.0.0.mca`)
+namespace anvil_bench
+
+priv const DEFAULT_VANILLA_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca"
+priv const DEFAULT_ATM10_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca"
+
+@derive(Show)
+priv enum BenchError {
+    Io { msg: str }
+    Mca { err: anvil.McaError }
+    Nbt { err: anvil.NbtError }
+    Chunk { err: anvil.ChunkDecodeError }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { BenchError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line) catch {
+        e => fail BenchError.Io { msg: "${e}" },
+    }
+}
+
+priv fn format_f64_2(v: f64) -> str {
+    let scaled: u64 = (v * 100.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+@derive(Copy, Eq)
+priv struct SlotEntry {
+    priv slot: u64
+    priv loc: anvil.SectorLoc
+}
+
+priv struct DecodeWorker {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv raw_buf: Vec<u8>
+    priv chunks: u64
+    priv sections: u64
+    priv non_air_blocks: u64
+    priv biome_cells: u64
+    priv heightmaps: u64
+    priv block_entities: u64
+    priv uncomp_bytes: u64
+    priv checksum: u64
+    priv err_slot: i64
+}
+
+priv fn make_decode_workers(width: u64) -> Vec<DecodeWorker> {
+    let workers: Vec<DecodeWorker> = Vec.with_capacity<DecodeWorker>(width)
+    for _ in 0u64..width {
+        workers.push(DecodeWorker {
+            scratch: std.compress.deflate.InflateScratch.new(),
+            raw_buf: Vec.with_capacity_u8(131_072u64),
+            chunks: 0u64,
+            sections: 0u64,
+            non_air_blocks: 0u64,
+            biome_cells: 0u64,
+            heightmaps: 0u64,
+            block_entities: 0u64,
+            uncomp_bytes: 0u64,
+            checksum: 0u64,
+            err_slot: -1i64,
+        })
+    }
+    workers
+}
+
+@derive(Copy, Eq)
+priv struct PassSummary {
+    priv chunks: u64
+    priv sections: u64
+    priv non_air_blocks: u64
+    priv biome_cells: u64
+    priv heightmaps: u64
+    priv block_entities: u64
+    priv uncomp_bytes: u64
+    priv checksum: u64
+}
+
+@overflow(wrap)
+priv fn run_decompress_only_1t(
+    bytes: [u8],
+    slots: [SlotEntry],
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut raw_buf: Vec<u8>,
+) -> (u64, u64) fails { anvil.McaError } {
+    let total_uncomp: u64 = 0u64
+    let csum: u64 = 0u64
+    for i in 0u64..slots.len() {
+        let info = anvil.decompress_chunk_loc_into(bytes, slots[i].slot, slots[i].loc, mut scratch, mut raw_buf)?
+        total_uncomp += info.uncompressed_bytes
+        if raw_buf.len() > 0u64 {
+            csum ^= (raw_buf[0u64].to_u64() << 8u64) | raw_buf[raw_buf.len() - 1u64].to_u64()
+        }
+    }
+    (total_uncomp, csum)
+}
+
+@overflow(wrap)
+priv fn run_full_decode_1t(
+    bytes: [u8],
+    slots: [SlotEntry],
+    use_streaming: bool,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut raw_buf: Vec<u8>,
+) -> PassSummary fails { BenchError } {
+    let chunks: u64 = 0u64
+    let sections: u64 = 0u64
+    let non_air_blocks: u64 = 0u64
+    let biome_cells: u64 = 0u64
+    let heightmaps: u64 = 0u64
+    let block_entities: u64 = 0u64
+    let uncomp_bytes: u64 = 0u64
+    let checksum: u64 = 0u64
+
+    for i in 0u64..slots.len() {
+        let info = anvil.decompress_chunk_loc_into(bytes, slots[i].slot, slots[i].loc, mut scratch, mut raw_buf) catch {
+            err => fail BenchError.Mca { err },
+        }
+        uncomp_bytes += info.uncompressed_bytes
+        let col = if use_streaming {
+            anvil.decode_chunk_1_21_1_bytes(raw_buf.view_of()) catch {
+                _ => fail BenchError.Chunk { err: anvil.ChunkDecodeError.InvalidType },
+            }
+        } else {
+            let root = anvil.decode_nbt(raw_buf.view_of()) catch {
+                err => fail BenchError.Nbt { err },
+            }
+            anvil.decode_chunk_1_21_1(root) catch {
+                err => fail BenchError.Chunk { err },
+            }
+        }
+        chunks += 1u64
+        sections += col.sections.len()
+        for s in 0u64..col.sections.len() {
+            non_air_blocks += col.sections[s].non_air_count.to_u64()
+            biome_cells += col.sections[s].biomes.len()
+        }
+        heightmaps += col.heightmaps.len()
+        block_entities += col.block_entities.len()
+        checksum ^= anvil.chunk_column_checksum(col)
+    }
+
+    PassSummary {
+        chunks,
+        sections,
+        non_air_blocks,
+        biome_cells,
+        heightmaps,
+        block_entities,
+        uncomp_bytes,
+        checksum,
+    }
+}
+
+@overflow(wrap)
+priv fn decode_worker_chunk(
+    bytes: [u8],
+    entry: SlotEntry,
+    use_streaming: bool,
+    mut w: DecodeWorker,
+) fails { anvil.McaError } {
+    let info = anvil.decompress_chunk_loc_into(bytes, entry.slot, entry.loc, mut w.scratch, mut w.raw_buf)?
+    w.uncomp_bytes += info.uncompressed_bytes
+    let col = if use_streaming {
+        anvil.decode_chunk_1_21_1_bytes(w.raw_buf.view_of()) catch {
+            _ => fail anvil.McaError.DecompressFailed { slot: entry.slot },
+        }
+    } else {
+        let root = anvil.decode_nbt(w.raw_buf.view_of()) catch {
+            err => fail anvil.McaError.NbtFailed { slot: entry.slot, err },
+        }
+        anvil.decode_chunk_1_21_1(root) catch {
+            _ => fail anvil.McaError.DecompressFailed { slot: entry.slot },
+        }
+    }
+    w.chunks += 1u64
+    w.sections += col.sections.len()
+    for s in 0u64..col.sections.len() {
+        w.non_air_blocks += col.sections[s].non_air_count.to_u64()
+        w.biome_cells += col.sections[s].biomes.len()
+    }
+    w.heightmaps += col.heightmaps.len()
+    w.block_entities += col.block_entities.len()
+    w.checksum ^= anvil.chunk_column_checksum(col)
+}
+
+@overflow(wrap)
+priv fn run_full_decode_parallel(
+    bytes: [u8],
+    slots: [SlotEntry],
+    use_streaming: bool,
+    mut workers: [DecodeWorker],
+) -> PassSummary needs { std.tasks.Tasks } fails { anvil.McaError } {
+    let n_slots: u64 = slots.len()
+    let n_workers: u64 = workers.len()
+    std.tasks.par_for_chunks_mut(mut workers, 1u64, { w, mut slot =>
+        let start: u64 = (w * n_slots) / n_workers
+        let end: u64 = ((w + 1u64) * n_slots) / n_workers
+        slot[0].chunks = 0u64
+        slot[0].sections = 0u64
+        slot[0].non_air_blocks = 0u64
+        slot[0].biome_cells = 0u64
+        slot[0].heightmaps = 0u64
+        slot[0].block_entities = 0u64
+        slot[0].uncomp_bytes = 0u64
+        slot[0].checksum = 0u64
+        slot[0].err_slot = -1i64
+
+        for i in start..end {
+            let res = try decode_worker_chunk(bytes, slots[i], use_streaming, mut slot[0])
+            if res.is_err() {
+                slot[0].err_slot = slots[i].slot.to_i64()
+                break
+            }
+        }
+    })
+
+    let chunks: u64 = 0u64
+    let sections: u64 = 0u64
+    let non_air_blocks: u64 = 0u64
+    let biome_cells: u64 = 0u64
+    let heightmaps: u64 = 0u64
+    let block_entities: u64 = 0u64
+    let uncomp_bytes: u64 = 0u64
+    let checksum: u64 = 0u64
+    for w in 0u64..n_workers {
+        if workers[w].err_slot >= 0i64 {
+            fail .DecompressFailed { slot: workers[w].err_slot.to_u64() }
+        }
+        chunks += workers[w].chunks
+        sections += workers[w].sections
+        non_air_blocks += workers[w].non_air_blocks
+        biome_cells += workers[w].biome_cells
+        heightmaps += workers[w].heightmaps
+        block_entities += workers[w].block_entities
+        uncomp_bytes += workers[w].uncomp_bytes
+        checksum ^= workers[w].checksum
+    }
+    PassSummary {
+        chunks,
+        sections,
+        non_air_blocks,
+        biome_cells,
+        heightmaps,
+        block_entities,
+        uncomp_bytes,
+        checksum,
+    }
+}
+
+priv fn bench_region_file(label: str, path: str, pool_w: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BenchError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail BenchError.Io { msg: "${e}" },
+    }
+    let header = anvil.parse_region_header(bytes.view_of()) catch {
+        err => fail BenchError.Mca { err },
+    }
+
+    let slots: Vec<SlotEntry> = Vec.with_capacity<SlotEntry>(header.populated_count)
+    for slot in 0u64..anvil.CHUNK_SLOTS {
+        let loc = header.locations[slot]
+        if !loc.is_empty() {
+            slots.push(SlotEntry { slot, loc })
+        }
+    }
+
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+    let reenc_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+    let total_comp: u64 = 0u64
+    let total_uncomp: u64 = 0u64
+    let total_palette_entries: u64 = 0u64
+    let modded_palette_entries: u64 = 0u64
+    let modded_biome_entries: u64 = 0u64
+    let modded_be_count: u64 = 0u64
+    let sample_mod_block: str = ""
+    let sample_mod_biome: str = ""
+    let sample_mod_be: str = ""
+    let data_version: i32 = 0i32
+    let exact_nbt_roundtrips: u64 = 0u64
+    let heightmap_unpacked: u64 = 0u64
+
+    for i in 0u64..slots.len() {
+        let info = anvil.decompress_chunk_loc_into(bytes.view_of(), slots[i].slot, slots[i].loc, mut scratch, mut raw_buf) catch {
+            err => fail BenchError.Mca { err },
+        }
+        total_comp += info.compressed_bytes
+        total_uncomp += info.uncompressed_bytes
+
+        let root = anvil.decode_nbt(raw_buf.view_of()) catch {
+            err => fail BenchError.Nbt { err },
+        }
+        reenc_buf.clear()
+        anvil.encode_nbt_into(root, mut reenc_buf)
+        assert std.bytes.eq(raw_buf.view_of(), reenc_buf.view_of())
+        exact_nbt_roundtrips += 1u64
+
+        if i < 16u64 {
+            let net_bytes: Vec<u8> = anvil.encode_network_nbt(root.value)
+            let net_dec = anvil.decode_network_nbt(net_bytes.view_of()) catch {
+                err => fail BenchError.Nbt { err },
+            }
+            assert net_dec == root.value
+        }
+
+        let col = anvil.decode_chunk_1_21_1(root) catch {
+            err => fail BenchError.Chunk { err },
+        }
+        let col_stream = anvil.decode_chunk_1_21_1_bytes(raw_buf.view_of()) catch {
+            _ => fail BenchError.Chunk { err: anvil.ChunkDecodeError.InvalidType },
+        }
+        assert anvil.chunk_column_checksum(col) == anvil.chunk_column_checksum(col_stream)
+
+        if data_version == 0i32 && col.data_version != 0i32 {
+            data_version = col.data_version
+        }
+        for s in 0u64..col.sections.len() {
+            total_palette_entries += col.sections[s].block_palette.len()
+            for p in 0u64..col.sections[s].block_palette.len() {
+                let bname = col.sections[s].block_palette[p].name
+                if !bname.starts_with("minecraft:") {
+                    modded_palette_entries += 1u64
+                    if sample_mod_block.is_empty() { sample_mod_block = bname.clone() }
+                }
+            }
+            for bp in 0u64..col.sections[s].biome_palette.len() {
+                let bname = col.sections[s].biome_palette[bp]
+                if !bname.starts_with("minecraft:") {
+                    modded_biome_entries += 1u64
+                    if sample_mod_biome.is_empty() { sample_mod_biome = bname.clone() }
+                }
+            }
+        }
+        for h in 0u64..col.heightmaps.len() {
+            if col.heightmaps[h].data.len() == 37u64 {
+                let unpacked = col.heightmaps[h].unpack(9u8) catch {
+                    err => fail BenchError.Chunk { err },
+                }
+                assert unpacked.len() == anvil.HEIGHTMAP_COLUMNS
+                heightmap_unpacked += 1u64
+            }
+        }
+        for be in 0u64..col.block_entities.len() {
+            let id = col.block_entities[be].id
+            if !id.is_empty() && !id.starts_with("minecraft:") {
+                modded_be_count += 1u64
+                if sample_mod_be.is_empty() { sample_mod_be = id.clone() }
+            }
+        }
+    }
+
+    // Verify full region encode -> decode round-trip on first 32 populated chunks.
+    let sample_reg = anvil.RegionFile.new()
+    let sample_count: u64 = if slots.len() < 32u64 { slots.len() } else { 32u64 }
+    for i in 0u64..sample_count {
+        let info = anvil.decompress_chunk_loc_into(bytes.view_of(), slots[i].slot, slots[i].loc, mut scratch, mut raw_buf) catch {
+            err => fail BenchError.Mca { err },
+        }
+        let root = anvil.decode_nbt(raw_buf.view_of()) catch {
+            err => fail BenchError.Nbt { err },
+        }
+        sample_reg.set_chunk(slots[i].slot, info.timestamp, info.compression, move root) catch {
+            err => fail BenchError.Mca { err },
+        }
+    }
+    let reencoded_mca: Vec<u8> = anvil.encode_region(sample_reg, anvil.DEFAULT_ZLIB_LEVEL) catch {
+        err => fail BenchError.Mca { err },
+    }
+    let redecoded_reg = anvil.decode_region(reencoded_mca.view_of()) catch {
+        err => fail BenchError.Mca { err },
+    }
+    assert redecoded_reg.populated_count() == sample_count
+
+    let reps: u64 = 5u64
+    let _ = run_decompress_only_1t(bytes.view_of(), slots.view_of(), mut scratch, mut raw_buf) catch {
+        err => fail BenchError.Mca { err },
+    }
+    let best_inf_ns: u64 = std.u64.MAX
+    for _ in 0u64..reps {
+        let t0: u64 = std.perf.now_ns()
+        let (u, c) = run_decompress_only_1t(bytes.view_of(), slots.view_of(), mut scratch, mut raw_buf) catch {
+            err => fail BenchError.Mca { err },
+        }
+        let _ = (u ^ c).black_box()
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best_inf_ns { best_inf_ns = dt }
+    }
+
+    let ref_summary = run_full_decode_1t(bytes.view_of(), slots.view_of(), false, mut scratch, mut raw_buf)?
+    let best_dom_1t_ns: u64 = std.u64.MAX
+    for _ in 0u64..reps {
+        let t0: u64 = std.perf.now_ns()
+        let s = run_full_decode_1t(bytes.view_of(), slots.view_of(), false, mut scratch, mut raw_buf)?
+        let _ = s.checksum.black_box()
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best_dom_1t_ns { best_dom_1t_ns = dt }
+        assert s == ref_summary
+    }
+
+    let stream_warm = run_full_decode_1t(bytes.view_of(), slots.view_of(), true, mut scratch, mut raw_buf)?
+    assert stream_warm == ref_summary
+    let best_stream_1t_ns: u64 = std.u64.MAX
+    for _ in 0u64..reps {
+        let t0: u64 = std.perf.now_ns()
+        let s = run_full_decode_1t(bytes.view_of(), slots.view_of(), true, mut scratch, mut raw_buf)?
+        let _ = s.checksum.black_box()
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best_stream_1t_ns { best_stream_1t_ns = dt }
+        assert s == ref_summary
+    }
+
+    let workers = make_decode_workers(pool_w)
+    let par_dom_warm = run_full_decode_parallel(bytes.view_of(), slots.view_of(), false, mut workers.slice_mut(0u64, pool_w)) catch {
+        err => fail BenchError.Mca { err },
+    }
+    assert par_dom_warm == ref_summary
+    let best_dom_par_ns: u64 = std.u64.MAX
+    for _ in 0u64..reps {
+        let t0: u64 = std.perf.now_ns()
+        let s = run_full_decode_parallel(bytes.view_of(), slots.view_of(), false, mut workers.slice_mut(0u64, pool_w)) catch {
+            err => fail BenchError.Mca { err },
+        }
+        let _ = s.checksum.black_box()
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best_dom_par_ns { best_dom_par_ns = dt }
+        assert s == ref_summary
+    }
+
+    let par_str_warm = run_full_decode_parallel(bytes.view_of(), slots.view_of(), true, mut workers.slice_mut(0u64, pool_w)) catch {
+        err => fail BenchError.Mca { err },
+    }
+    assert par_str_warm == ref_summary
+    let best_stream_par_ns: u64 = std.u64.MAX
+    for _ in 0u64..reps {
+        let t0: u64 = std.perf.now_ns()
+        let s = run_full_decode_parallel(bytes.view_of(), slots.view_of(), true, mut workers.slice_mut(0u64, pool_w)) catch {
+            err => fail BenchError.Mca { err },
+        }
+        let _ = s.checksum.black_box()
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best_stream_par_ns { best_stream_par_ns = dt }
+        assert s == ref_summary
+    }
+
+    let n_chunks_f: f64 = slots.len().to_f64()
+    let uncomp_mb: f64 = total_uncomp.to_f64() / 1_048_576.0
+    let file_mb: f64 = bytes.len().to_f64() / 1_048_576.0
+
+    let inf_sec: f64 = best_inf_ns.to_f64() / 1_000_000_000.0
+    let dom1_sec: f64 = best_dom_1t_ns.to_f64() / 1_000_000_000.0
+    let str1_sec: f64 = best_stream_1t_ns.to_f64() / 1_000_000_000.0
+    let domp_sec: f64 = best_dom_par_ns.to_f64() / 1_000_000_000.0
+    let strp_sec: f64 = best_stream_par_ns.to_f64() / 1_000_000_000.0
+
+    write_line("REGION ${label} file_mb=${format_f64_2(file_mb)} chunks=${slots.len()} DataVersion=${data_version} comp_bytes=${total_comp} uncomp_mb=${format_f64_2(uncomp_mb)} nbt_bitexact=${exact_nbt_roundtrips}/${slots.len()}")?
+    write_line("  DECODE sections=${ref_summary.sections} non_air_blocks=${ref_summary.non_air_blocks} biome_cells=${ref_summary.biome_cells} heightmaps=${ref_summary.heightmaps} (unpacked_9b=${heightmap_unpacked}) block_entities=${ref_summary.block_entities} palette_entries=${total_palette_entries} checksum=${ref_summary.checksum}")?
+    if modded_palette_entries > 0u64 || modded_biome_entries > 0u64 || modded_be_count > 0u64 {
+        write_line("  MODDED block_palettes=${modded_palette_entries} (sample=${sample_mod_block}) biomes=${modded_biome_entries} (sample=${sample_mod_biome}) block_entities=${modded_be_count} (sample=${sample_mod_be})")?
+    }
+    write_line("  PERF inflate_1T:     ms=${format_f64_2(inf_sec * 1000.0)} chunks/s=${format_f64_2(n_chunks_f / inf_sec)} uncomp_MB/s=${format_f64_2(uncomp_mb / inf_sec)}")?
+    write_line("  PERF dom_1T:         ms=${format_f64_2(dom1_sec * 1000.0)} chunks/s=${format_f64_2(n_chunks_f / dom1_sec)} uncomp_MB/s=${format_f64_2(uncomp_mb / dom1_sec)}")?
+    write_line("  PERF stream_1T:      ms=${format_f64_2(str1_sec * 1000.0)} chunks/s=${format_f64_2(n_chunks_f / str1_sec)} uncomp_MB/s=${format_f64_2(uncomp_mb / str1_sec)}")?
+    write_line("  PERF dom_${pool_w}T_pool:    ms=${format_f64_2(domp_sec * 1000.0)} chunks/s=${format_f64_2(n_chunks_f / domp_sec)} uncomp_MB/s=${format_f64_2(uncomp_mb / domp_sec)}")?
+    write_line("  PERF stream_${pool_w}T_pool: ms=${format_f64_2(strp_sec * 1000.0)} chunks/s=${format_f64_2(n_chunks_f / strp_sec)} uncomp_MB/s=${format_f64_2(uncomp_mb / strp_sec)}")?
+}
+
+priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BenchError } {
+    let args = std.os.args()
+    let pool_w: u64 = std.tasks.Tasks.width()
+    if args.len() > 0u64 {
+        for i in 0u64..args.len() {
+            bench_region_file("arg${i}", args[i], pool_w)?
+        }
+    } else {
+        let has_vanilla: bool = std.sys.Fs.exists(DEFAULT_VANILLA_MCA) catch {
+            e => fail BenchError.Io { msg: "${e}" },
+        }
+        if has_vanilla {
+            bench_region_file("vanilla-1.21.1/r.0.0.mca", DEFAULT_VANILLA_MCA, pool_w)?
+        }
+        let has_atm10: bool = std.sys.Fs.exists(DEFAULT_ATM10_MCA) catch {
+            e => fail BenchError.Io { msg: "${e}" },
+        }
+        if has_atm10 {
+            bench_region_file("atm10-1.21.1/r.0.0.mca", DEFAULT_ATM10_MCA, pool_w)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let res = try run_cli()
+        match res {
+            .Ok(_) => 0u8,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("anvil bench failed: ${err}")
+                1u8
+            },
+        }
+    }
+}

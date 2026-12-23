@@ -1,0 +1,1002 @@
+/// Minecraft 1.21.1 Anvil chunk NBT decoder:
+/// - `sections` (`Y`, `block_states` palette + non-spanning packed `long[]` -> 4096 block indices,
+///   `biomes` palette + non-spanning packed `long[]` -> 64 biome indices, `BlockLight`, `SkyLight`)
+/// - `Heightmaps` (`MOTION_BLOCKING`, `WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING_NO_LEAVES`, etc.)
+/// - `block_entities` (`id`, `x`, `y`, `z`, `keepPacked`, plus full preserved custom tag count/keys)
+/// - Chunk metadata (`DataVersion`, `xPos`, `zPos`, `yPos`, `Status`, `LastUpdate`, `InhabitedTime`)
+///
+/// Works on both Vanilla 1.21.1 Overworld chunks and heavily modded ATM10 1.21.1 chunks
+/// (preserving arbitrary modded block namespaces, block properties, custom biomes, and block entities).
+namespace anvil
+
+/// Blocks per 16x16x16 chunk section (`16 * 16 * 16`).
+pub const SECTION_VOLUME: u64 = 4096u64
+/// Biome cells per 16x16x16 chunk section (`4 * 4 * 4`).
+pub const BIOME_VOLUME: u64 = 64u64
+/// Columns per 16x16 chunk heightmap (`16 * 16`).
+pub const HEIGHTMAP_COLUMNS: u64 = 256u64
+
+/// Why decoding a 1.21.1 chunk from NBT failed.
+@derive(Eq, Show, Copy)
+pub enum ChunkDecodeError {
+    MissingField,
+    InvalidType,
+    EmptyPalette,
+    TruncatedPackedData { expected_longs: u64, actual_longs: u64 },
+    PaletteIndexOutOfRange { position: u64, value: u16, palette_len: u64 },
+}
+
+/// Packs section-local `(x, y, z)` (`0..16` each) into the Minecraft YZX linear index `0..4096`.
+@inline
+pub fn pack_local(x: u8, y: u8, z: u8) -> u64 {
+    (y.to_u64() << 8u64) | (z.to_u64() << 4u64) | x.to_u64()
+}
+
+/// Packs section-local biome cell `(bx, by, bz)` (`0..4` each) into `0..64`.
+@inline
+pub fn pack_biome_local(bx: u8, by: u8, bz: u8) -> u64 {
+    (by.to_u64() << 4u64) | (bz.to_u64() << 2u64) | bx.to_u64()
+}
+
+/// Computes `ceil(log2(n))` for `n >= 2` (returns `0` for `n <= 1`).
+@inline
+pub fn ceil_log2(n: u64) -> u8 {
+    if n <= 1u64 { return 0u8 }
+    let v: u64 = n - 1u64
+    (64u64 - v.leading_zeros()).to_u8()
+}
+
+/// Bits per entry for a 1.16+ block_states indirect palette: `max(4, ceil(log2(palette_len)))`,
+/// or `0` for a single-entry palette.
+@inline
+pub fn block_bits_per_entry(palette_len: u64) -> u8 {
+    if palette_len <= 1u64 { return 0u8 }
+    let b: u8 = ceil_log2(palette_len)
+    if b < 4u8 { 4u8 } else { b }
+}
+
+/// Bits per entry for a 1.18+ biomes indirect palette: `max(1, ceil(log2(palette_len)))`,
+/// or `0` for a single-entry palette.
+@inline
+pub fn biome_bits_per_entry(palette_len: u64) -> u8 {
+    if palette_len <= 1u64 { return 0u8 }
+    ceil_log2(palette_len)
+}
+
+/// Number of 64-bit longs required to pack `count` entries at `bits_per_entry` (non-spanning).
+@inline
+pub fn packed_long_count(count: u64, bits_per_entry: u8) -> u64 {
+    if bits_per_entry == 0u8 { return 0u64 }
+    let per_long: u64 = 64u64 / bits_per_entry.to_u64()
+    (count + per_long - 1u64) / per_long
+}
+
+/// Unpacks `count` non-spanning packed indices (`1.16+` / `1.21.1` format) into a flat `Vec<u16>`.
+pub fn unpack_paletted_indices(
+    count: u64,
+    palette_len: u64,
+    bits_per_entry: u8,
+    data: [i64],
+) -> Vec<u16> fails { ChunkDecodeError } {
+    if palette_len == 0u64 { fail .EmptyPalette }
+    let out: Vec<u16> = Vec.filled<u16>(count, 0u16)
+    if palette_len == 1u64 || bits_per_entry == 0u8 {
+        return out
+    }
+    let bits: u64 = bits_per_entry.to_u64()
+    let per_long: u64 = 64u64 / bits
+    let expected: u64 = (count + per_long - 1u64) / per_long
+    if data.len() < expected {
+        fail .TruncatedPackedData { expected_longs: expected, actual_longs: data.len() }
+    }
+    let dst: [u16] = out.slice_mut(0u64, count)
+    let src_longs: [i64] = data[0u64..expected]
+    let mask: u64 = (1u64 << bits) - 1u64
+
+    // Fast path for 4-bit 4096-block sections (16 entries per long, 256 longs exact).
+    if bits == 4u64 && count == SECTION_VOLUME && expected == 256u64 {
+        let base: u64 = 0u64
+        for li in 0u64..256u64 {
+            let w: u64 = src_longs[li].to_u64()
+            for k in 0u64..16u64 {
+                let v: u64 = (w >> (k * 4u64)) & 15u64
+                if v >= palette_len {
+                    fail .PaletteIndexOutOfRange { position: base + k, value: v.to_u16(), palette_len }
+                }
+                dst[base + k] = v.to_u16()
+            }
+            base += 16u64
+        }
+        return out
+    }
+
+    let written: u64 = 0u64
+    for li in 0u64..expected {
+        let word: u64 = src_longs[li].to_u64()
+        let take: u64 = if count - written < per_long { count - written } else { per_long }
+        let shifted: u64 = word
+        for _ in 0u64..take {
+            let val_u64: u64 = shifted & mask
+            if val_u64 >= palette_len {
+                fail .PaletteIndexOutOfRange {
+                    position: written,
+                    value: val_u64.to_u16(),
+                    palette_len,
+                }
+            }
+            dst[written] = val_u64.to_u16()
+            shifted = shifted >> bits
+            written += 1u64
+        }
+    }
+    out
+}
+
+/// Packs flat indices into Minecraft 1.16+ non-spanning 64-bit longs (exact inverse of
+/// [[unpack_paletted_indices]]).
+pub fn pack_paletted_indices(indices: [u16], bits_per_entry: u8) -> Vec<i64> {
+    if bits_per_entry == 0u8 || indices.len() == 0u64 { return [] }
+    let bits: u64 = bits_per_entry.to_u64()
+    let per_long: u64 = 64u64 / bits
+    let num_longs: u64 = (indices.len() + per_long - 1u64) / per_long
+    let out: Vec<i64> = Vec.with_capacity<i64>(num_longs)
+    let idx: u64 = 0u64
+    for _ in 0u64..num_longs {
+        let word: u64 = 0u64
+        let shift: u64 = 0u64
+        let take: u64 = if indices.len() - idx < per_long { indices.len() - idx } else { per_long }
+        for _ in 0u64..take {
+            word |= indices[idx].to_u64() << shift
+            shift += bits
+            idx += 1u64
+        }
+        out.push(word.to_i64())
+    }
+    out
+}
+
+/// Whether `name` is one of Minecraft's three air blocks.
+@inline
+pub fn is_air_block(name: str) -> bool {
+    name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air"
+}
+
+/// One block-state property (`key = value`), e.g. `facing = north`.
+pub struct BlockProperty {
+    pub key: str
+    pub value: str
+}
+
+impl std.Eq for BlockProperty {
+    fn eq(a: BlockProperty, b: BlockProperty) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+/// One entry in a section's `block_states.palette`.
+pub struct BlockPaletteEntry {
+    pub name: str
+    pub properties: Vec<BlockProperty>
+}
+
+pub fn BlockPaletteEntry.is_air(e: BlockPaletteEntry) -> bool {
+    is_air_block(e.name)
+}
+
+/// One decoded 16x16x16 chunk section from 1.21.1 Anvil NBT.
+pub struct ChunkSection {
+    pub section_y: i8
+    pub block_palette: Vec<BlockPaletteEntry>
+    /// 4096 flat palette indices (empty if this is a light-only boundary section without `block_states`).
+    pub blocks: Vec<u16>
+    pub non_air_count: u16
+    pub biome_palette: Vec<str>
+    /// 64 flat biome palette indices (empty if `biomes` is absent).
+    pub biomes: Vec<u16>
+    pub block_light: Vec<u8>
+    pub sky_light: Vec<u8>
+}
+
+pub fn ChunkSection.has_blocks(s: ChunkSection) -> bool {
+    s.blocks.len() == SECTION_VOLUME
+}
+
+pub fn ChunkSection.has_biomes(s: ChunkSection) -> bool {
+    s.biomes.len() == BIOME_VOLUME
+}
+
+/// Looks up the block name at section-local `(x, y, z)` (`0..16`).
+pub fn ChunkSection.block_name_at(s: ChunkSection, x: u8, y: u8, z: u8) -> Option<str> {
+    if s.blocks.len() != SECTION_VOLUME { return .None }
+    let idx: u64 = s.blocks[pack_local(x, y, z)].to_u64()
+    if idx >= s.block_palette.len() { return .None }
+    .Some(s.block_palette[idx].name.clone())
+}
+
+/// Looks up the biome name at section-local biome cell `(bx, by, bz)` (`0..4`).
+pub fn ChunkSection.biome_name_at(s: ChunkSection, bx: u8, by: u8, bz: u8) -> Option<str> {
+    if s.biomes.len() != BIOME_VOLUME { return .None }
+    let idx: u64 = s.biomes[pack_biome_local(bx, by, bz)].to_u64()
+    if idx >= s.biome_palette.len() { return .None }
+    .Some(s.biome_palette[idx].clone())
+}
+
+/// One named heightmap from a chunk's `Heightmaps` compound.
+pub struct Heightmap {
+    pub name: str
+    pub data: Vec<i64>
+}
+
+/// Unpacks all 256 heightmap column entries using `bits_per_entry` (9 bits for 384-block 1.21.1 Overworld).
+pub fn Heightmap.unpack(h: Heightmap, bits_per_entry: u8) -> Vec<u16> fails { ChunkDecodeError } {
+    let max_val: u64 = 1u64 << bits_per_entry.to_u64()
+    unpack_paletted_indices(HEIGHTMAP_COLUMNS, max_val, bits_per_entry, h.data.view_of())?
+}
+
+/// One decoded block entity from a chunk's `block_entities` list.
+pub struct BlockEntity {
+    pub id: str
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub keep_packed: bool
+    /// Total NBT keys on this block entity compound (includes modded payloads).
+    pub tag_count: u64
+}
+
+/// Full decoded 1.21.1 Minecraft chunk column.
+pub struct ChunkColumn {
+    pub x_pos: i32
+    pub z_pos: i32
+    pub y_pos: i32
+    pub data_version: i32
+    pub status: str
+    pub last_update: i64
+    pub inhabited_time: i64
+    pub sections: Vec<ChunkSection>
+    pub heightmaps: Vec<Heightmap>
+    pub block_entities: Vec<BlockEntity>
+}
+
+/// Computes a deterministic 64-bit checksum of a decoded [[ChunkColumn]] (position,
+/// data version, section non-air counts, palette sizes, heightmaps, and block entities).
+@overflow(wrap)
+pub fn chunk_column_checksum(col: ChunkColumn) -> u64 {
+    let h: u64 = (col.x_pos.to_u32().to_u64() << 32u64) ^ col.z_pos.to_u32().to_u64()
+    h = (h * 6364136223846793005u64) ^ col.data_version.to_u32().to_u64()
+    for i in 0u64..col.sections.len() {
+        h = (h * 1315423911u64) ^ col.sections[i].non_air_count.to_u64()
+        h = (h * 1315423911u64) ^ col.sections[i].block_palette.len()
+        h = (h * 1315423911u64) ^ col.sections[i].biome_palette.len()
+    }
+    h ^ col.block_entities.len() ^ (col.heightmaps.len() << 16u64)
+}
+
+/// Returns the block name at chunk-local `(local_x, world_y, local_z)` (`0..16`, any `world_y`, `0..16`).
+pub fn ChunkColumn.block_name_at(c: ChunkColumn, local_x: u8, world_y: i32, local_z: u8) -> Option<str> {
+    let sy: i32 = if world_y >= 0i32 { world_y / 16i32 } else { (world_y - 15i32) / 16i32 }
+    let ly: u8 = (world_y - sy * 16i32).to_u8()
+    for i in 0u64..c.sections.len() {
+        if c.sections[i].section_y.to_i32() == sy {
+            return c.sections[i].block_name_at(local_x, ly, local_z)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal NBT extraction helpers
+// ---------------------------------------------------------------------------
+
+priv fn opt_int(c: NbtCompound, key: str) -> Option<i32> {
+    let .Some(idx) = c.find_index(key) else { return .None }
+    match c.entries[idx].tag {
+        .Int { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn req_int(c: NbtCompound, key: str) -> i32 fails { ChunkDecodeError } {
+    let .Some(idx) = c.find_index(key) else { fail .MissingField }
+    match c.entries[idx].tag {
+        .Int { v } => v,
+        _ => fail .InvalidType,
+    }
+}
+
+priv fn opt_long(c: NbtCompound, key: str) -> i64 {
+    let .Some(idx) = c.find_index(key) else { return 0i64 }
+    match c.entries[idx].tag {
+        .Long { v } => v,
+        _ => 0i64,
+    }
+}
+
+priv fn opt_byte(c: NbtCompound, key: str) -> Option<i8> {
+    let .Some(idx) = c.find_index(key) else { return .None }
+    match c.entries[idx].tag {
+        .Byte { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn opt_string(c: NbtCompound, key: str) -> str {
+    let .Some(idx) = c.find_index(key) else { return "" }
+    match c.entries[idx].tag {
+        .String { v } => v.clone(),
+        _ => "",
+    }
+}
+
+priv fn decode_block_palette_entry(c: NbtCompound) -> BlockPaletteEntry fails { ChunkDecodeError } {
+    let .Some(name_idx) = c.find_index("Name") else { fail .MissingField }
+    let name: str = match c.entries[name_idx].tag {
+        .String { v } => v.clone(),
+        _ => fail .InvalidType,
+    }
+    let props: Vec<BlockProperty> = []
+    if c.find_index("Properties") is .Some(pidx) {
+        if c.entries[pidx].tag is .Compound { compound: pc } {
+            props.reserve(pc.entries.len())
+            for i in 0u64..pc.entries.len() {
+                if pc.entries[i].tag is .String { v: pv } {
+                    props.push(BlockProperty {
+                        key: pc.entries[i].name.clone(),
+                        value: pv.clone(),
+                    })
+                }
+            }
+        }
+    }
+    BlockPaletteEntry { name: move name, properties: move props }
+}
+
+priv fn decode_section(sec: NbtCompound) -> ChunkSection fails { ChunkDecodeError } {
+    let section_y: i8 = match opt_byte(sec, "Y") {
+        .Some(y) => y,
+        .None => match opt_int(sec, "Y") {
+            .Some(y) => y.to_i8(),
+            .None => fail .MissingField,
+        },
+    }
+
+    // Decode `block_states` (optional on top/bottom lighting-only boundary sections).
+    let block_palette: Vec<BlockPaletteEntry> = []
+    let blocks: Vec<u16> = []
+    let non_air_count: u16 = 0u16
+    if sec.find_index("block_states") is .Some(bs_idx) {
+        let .Compound { compound: bs } = sec.entries[bs_idx].tag else { fail .InvalidType }
+        let .Some(pal_idx) = bs.find_index("palette") else { fail .MissingField }
+        let .List { list: pal_list } = bs.entries[pal_idx].tag else { fail .InvalidType }
+        block_palette.reserve(pal_list.items.len())
+        let is_non_air: Vec<bool> = Vec.with_capacity<bool>(pal_list.items.len())
+        for i in 0u64..pal_list.items.len() {
+            let .Compound { compound: entry_c } = pal_list.items[i] else { fail .InvalidType }
+            let entry = decode_block_palette_entry(entry_c)?
+            is_non_air.push(!entry.is_air())
+            block_palette.push(move entry)
+        }
+        let pal_len: u64 = block_palette.len()
+        if pal_len == 0u64 { fail .EmptyPalette }
+        let bpe: u8 = block_bits_per_entry(pal_len)
+        if bpe == 0u8 {
+            blocks = unpack_paletted_indices(SECTION_VOLUME, pal_len, 0u8, [])?
+            non_air_count = if is_non_air[0u64] { SECTION_VOLUME.to_u16() } else { 0u16 }
+        } else {
+            let .Some(data_idx) = bs.find_index("data") else {
+                fail .TruncatedPackedData {
+                    expected_longs: packed_long_count(SECTION_VOLUME, bpe),
+                    actual_longs: 0u64,
+                }
+            }
+            let .LongArray { items: longs } = bs.entries[data_idx].tag else { fail .InvalidType }
+            blocks = unpack_paletted_indices(SECTION_VOLUME, pal_len, bpe, longs.view_of())?
+            let na: u64 = 0u64
+            for i in 0u64..blocks.len() {
+                if is_non_air[blocks[i].to_u64()] { na += 1u64 }
+            }
+            non_air_count = na.to_u16()
+        }
+    }
+
+    // Decode `biomes` (optional on boundary sections).
+    let biome_palette: Vec<str> = []
+    let biomes: Vec<u16> = []
+    if sec.find_index("biomes") is .Some(bm_idx) {
+        let .Compound { compound: bm } = sec.entries[bm_idx].tag else { fail .InvalidType }
+        let .Some(pal_idx) = bm.find_index("palette") else { fail .MissingField }
+        let .List { list: pal_list } = bm.entries[pal_idx].tag else { fail .InvalidType }
+        biome_palette.reserve(pal_list.items.len())
+        for i in 0u64..pal_list.items.len() {
+            let .String { v: bname } = pal_list.items[i] else { fail .InvalidType }
+            biome_palette.push(bname.clone())
+        }
+        let pal_len: u64 = biome_palette.len()
+        if pal_len == 0u64 { fail .EmptyPalette }
+        let bpe: u8 = biome_bits_per_entry(pal_len)
+        if bpe == 0u8 {
+            biomes = unpack_paletted_indices(BIOME_VOLUME, pal_len, 0u8, [])?
+        } else {
+            let .Some(data_idx) = bm.find_index("data") else {
+                fail .TruncatedPackedData {
+                    expected_longs: packed_long_count(BIOME_VOLUME, bpe),
+                    actual_longs: 0u64,
+                }
+            }
+            let .LongArray { items: longs } = bm.entries[data_idx].tag else { fail .InvalidType }
+            biomes = unpack_paletted_indices(BIOME_VOLUME, pal_len, bpe, longs.view_of())?
+        }
+    }
+
+    // Optional light nibble arrays (2048 bytes each).
+    let block_light: Vec<u8> = []
+    if sec.find_index("BlockLight") is .Some(bl_idx) {
+        if sec.entries[bl_idx].tag is .ByteArray { items: raw } {
+            block_light.reserve_u8(raw.len())
+            for i in 0u64..raw.len() { block_light.push(raw[i].to_u8()) }
+        }
+    }
+    let sky_light: Vec<u8> = []
+    if sec.find_index("SkyLight") is .Some(sl_idx) {
+        if sec.entries[sl_idx].tag is .ByteArray { items: raw } {
+            sky_light.reserve_u8(raw.len())
+            for i in 0u64..raw.len() { sky_light.push(raw[i].to_u8()) }
+        }
+    }
+
+    ChunkSection {
+        section_y,
+        block_palette: move block_palette,
+        blocks: move blocks,
+        non_air_count,
+        biome_palette: move biome_palette,
+        biomes: move biomes,
+        block_light: move block_light,
+        sky_light: move sky_light,
+    }
+}
+
+/// Decodes a Minecraft 1.21.1 chunk root compound into a structured [[ChunkColumn]].
+pub fn decode_chunk_1_21_1(root: NbtRoot) -> ChunkColumn fails { ChunkDecodeError } {
+    let c = root.value
+    let x_pos: i32 = req_int(c, "xPos")?
+    let z_pos: i32 = req_int(c, "zPos")?
+    let y_pos: i32 = opt_int(c, "yPos") ?? -4i32
+    let data_version: i32 = opt_int(c, "DataVersion") ?? 0i32
+    let status: str = opt_string(c, "Status")
+    let last_update: i64 = opt_long(c, "LastUpdate")
+    let inhabited_time: i64 = opt_long(c, "InhabitedTime")
+
+    // Decode `sections`.
+    let sections: Vec<ChunkSection> = []
+    if c.find_index("sections") is .Some(sec_idx) {
+        let .List { list: sec_list } = c.entries[sec_idx].tag else { fail .InvalidType }
+        sections.reserve(sec_list.items.len())
+        for i in 0u64..sec_list.items.len() {
+            let .Compound { compound: sec_c } = sec_list.items[i] else { fail .InvalidType }
+            sections.push(decode_section(sec_c)?)
+        }
+    }
+
+    // Decode `Heightmaps`.
+    let heightmaps: Vec<Heightmap> = []
+    if c.find_index("Heightmaps") is .Some(hm_idx) {
+        let .Compound { compound: hm_c } = c.entries[hm_idx].tag else { fail .InvalidType }
+        heightmaps.reserve(hm_c.entries.len())
+        for i in 0u64..hm_c.entries.len() {
+            if hm_c.entries[i].tag is .LongArray { items: raw } {
+                let data: Vec<i64> = Vec.with_capacity<i64>(raw.len())
+                for j in 0u64..raw.len() { data.push(raw[j]) }
+                heightmaps.push(Heightmap {
+                    name: hm_c.entries[i].name.clone(),
+                    data: move data,
+                })
+            }
+        }
+    }
+
+    // Decode `block_entities`.
+    let block_entities: Vec<BlockEntity> = []
+    if c.find_index("block_entities") is .Some(be_idx) {
+        let .List { list: be_list } = c.entries[be_idx].tag else { fail .InvalidType }
+        block_entities.reserve(be_list.items.len())
+        for i in 0u64..be_list.items.len() {
+            let .Compound { compound: be_c } = be_list.items[i] else { fail .InvalidType }
+            let id: str = opt_string(be_c, "id")
+            let bx: i32 = opt_int(be_c, "x") ?? 0i32
+            let by: i32 = opt_int(be_c, "y") ?? 0i32
+            let bz: i32 = opt_int(be_c, "z") ?? 0i32
+            let kp: bool = (opt_byte(be_c, "keepPacked") ?? 0i8) != 0i8
+            block_entities.push(BlockEntity {
+                id: move id,
+                x: bx,
+                y: by,
+                z: bz,
+                keep_packed: kp,
+                tag_count: be_c.entries.len(),
+            })
+        }
+    }
+
+    ChunkColumn {
+        x_pos,
+        z_pos,
+        y_pos,
+        data_version,
+        status: move status,
+        last_update,
+        inhabited_time,
+        sections: move sections,
+        heightmaps: move heightmaps,
+        block_entities: move block_entities,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Direct Streaming 1.21.1 Chunk Decoder (Raw NBT Bytes -> ChunkColumn)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn slice_eq_str(bytes: [u8], target: str) -> bool {
+    let tb: [u8] = target
+    std.bytes.eq(bytes, tb)
+}
+
+@inline
+priv fn stream_u8(src: [u8], mut at: u64) -> u8 fails { NbtError } {
+    if at >= src.len() { fail .Truncated }
+    let v: u8 = src[at]
+    at += 1u64
+    v
+}
+
+@inline
+priv fn stream_u16_be(src: [u8], mut at: u64) -> u16 fails { NbtError } {
+    if at + 2u64 > src.len() { fail .Truncated }
+    let v: u16 = std.bytes.load_u16_be(src, at)
+    at += 2u64
+    v
+}
+
+@inline
+priv fn stream_i32_be(src: [u8], mut at: u64) -> i32 fails { NbtError } {
+    if at + 4u64 > src.len() { fail .Truncated }
+    let v: i32 = std.bytes.load_i32_be(src, at)
+    at += 4u64
+    v
+}
+
+@inline
+priv fn stream_i64_be(src: [u8], mut at: u64) -> i64 fails { NbtError } {
+    if at + 8u64 > src.len() { fail .Truncated }
+    let v: i64 = std.bytes.load_i64_be(src, at)
+    at += 8u64
+    v
+}
+
+@inline
+priv fn stream_key_slice(src: [u8], mut at: u64) -> [u8] fails { NbtError } {
+    let n: u64 = stream_u16_be(src, mut at)?.to_u64()
+    if at + n > src.len() { fail .Truncated }
+    let s: [u8] = src[at..at + n]
+    at += n
+    s
+}
+
+@inline
+priv fn stream_str(src: [u8], mut at: u64) -> str fails { NbtError } {
+    let s: [u8] = stream_key_slice(src, mut at)?
+    decode_mutf8(s)?
+}
+
+/// Unpacks big-endian packed longs directly from raw NBT bytes without an intermediate `Vec<i64>`,
+/// returning `(indices, non_air_count)` when `is_non_air` is non-empty.
+priv fn unpack_be_longs_direct(
+    raw_long_bytes: [u8],
+    count: u64,
+    palette_len: u64,
+    bits_per_entry: u8,
+    is_non_air: [bool],
+) -> (Vec<u16>, u16) fails { ChunkDecodeError } {
+    if palette_len == 0u64 { fail .EmptyPalette }
+    let out: Vec<u16> = Vec.filled<u16>(count, 0u16)
+    if palette_len == 1u64 || bits_per_entry == 0u8 {
+        let na: u16 = if is_non_air.len() > 0u64 && is_non_air[0u64] { count.to_u16() } else { 0u16 }
+        return (move out, na)
+    }
+    let bits: u64 = bits_per_entry.to_u64()
+    let per_long: u64 = 64u64 / bits
+    let expected: u64 = (count + per_long - 1u64) / per_long
+    let actual_longs: u64 = raw_long_bytes.len() / 8u64
+    if actual_longs < expected {
+        fail .TruncatedPackedData { expected_longs: expected, actual_longs }
+    }
+    let dst: [u16] = out.slice_mut(0u64, count)
+    let raw_win: [u8] = raw_long_bytes[0u64..(expected * 8u64)]
+    let count_na: bool = is_non_air.len() >= palette_len
+
+    // Fast path for 4-bit 4096-block sections (16 entries per long, 256 longs exact).
+    if bits == 4u64 && count == SECTION_VOLUME && expected == 256u64 && count_na {
+        let na_win: [bool] = is_non_air[0u64..palette_len]
+        let non_air: u64 = 0u64
+        let base: u64 = 0u64
+        let byte_pos: u64 = 0u64
+        for _ in 0u64..256u64 {
+            let w: u64 = std.bytes.load_u64_be(raw_win, byte_pos)
+            byte_pos += 8u64
+            for k in 0u64..16u64 {
+                let v: u64 = (w >> (k * 4u64)) & 15u64
+                if v >= palette_len {
+                    fail .PaletteIndexOutOfRange { position: base + k, value: v.to_u16(), palette_len }
+                }
+                if na_win[v] { non_air += 1u64 }
+                dst[base + k] = v.to_u16()
+            }
+            base += 16u64
+        }
+        return (move out, non_air.to_u16())
+    }
+
+    let mask: u64 = (1u64 << bits) - 1u64
+    let written: u64 = 0u64
+    let non_air: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    if count_na {
+        let na_win: [bool] = is_non_air[0u64..palette_len]
+        for _ in 0u64..expected {
+            let word: u64 = std.bytes.load_u64_be(raw_win, byte_pos)
+            byte_pos += 8u64
+            let take: u64 = if count - written < per_long { count - written } else { per_long }
+            let shifted: u64 = word
+            for _ in 0u64..take {
+                let val_u64: u64 = shifted & mask
+                if val_u64 >= palette_len {
+                    fail .PaletteIndexOutOfRange {
+                        position: written,
+                        value: val_u64.to_u16(),
+                        palette_len,
+                    }
+                }
+                if na_win[val_u64] { non_air += 1u64 }
+                dst[written] = val_u64.to_u16()
+                shifted = shifted >> bits
+                written += 1u64
+            }
+        }
+    } else {
+        for _ in 0u64..expected {
+            let word: u64 = std.bytes.load_u64_be(raw_win, byte_pos)
+            byte_pos += 8u64
+            let take: u64 = if count - written < per_long { count - written } else { per_long }
+            let shifted: u64 = word
+            for _ in 0u64..take {
+                let val_u64: u64 = shifted & mask
+                if val_u64 >= palette_len {
+                    fail .PaletteIndexOutOfRange {
+                        position: written,
+                        value: val_u64.to_u16(),
+                        palette_len,
+                    }
+                }
+                dst[written] = val_u64.to_u16()
+                shifted = shifted >> bits
+                written += 1u64
+            }
+        }
+    }
+    (move out, non_air.to_u16())
+}
+
+priv fn stream_block_palette_entry(src: [u8], mut at: u64) -> BlockPaletteEntry fails { NbtError, ChunkDecodeError } {
+    let name: str = ""
+    let has_name: bool = false
+    let props: Vec<BlockProperty> = []
+    while true {
+        let tid: u8 = stream_u8(src, mut at)?
+        if tid == TAG_END { break }
+        let key: [u8] = stream_key_slice(src, mut at)?
+        if tid == TAG_STRING && slice_eq_str(key, "Name") {
+            name = stream_str(src, mut at)?
+            has_name = true
+        } else if tid == TAG_COMPOUND && slice_eq_str(key, "Properties") {
+            while true {
+                let ptid: u8 = stream_u8(src, mut at)?
+                if ptid == TAG_END { break }
+                let pkey: [u8] = stream_key_slice(src, mut at)?
+                if ptid == TAG_STRING {
+                    let pk: str = decode_mutf8(pkey)?
+                    let pv: str = stream_str(src, mut at)?
+                    props.push(BlockProperty { key: move pk, value: move pv })
+                } else {
+                    skip_nbt_payload(src, mut at, ptid, 4u64)?
+                }
+            }
+        } else {
+            skip_nbt_payload(src, mut at, tid, 3u64)?
+        }
+    }
+    if !has_name { fail ChunkDecodeError.MissingField }
+    BlockPaletteEntry { name: move name, properties: move props }
+}
+
+priv fn stream_section(src: [u8], mut at: u64) -> ChunkSection fails { NbtError, ChunkDecodeError } {
+    let section_y: i8 = 0i8
+    let has_y: bool = false
+    let block_palette: Vec<BlockPaletteEntry> = []
+    let blocks: Vec<u16> = []
+    let non_air_count: u16 = 0u16
+    let biome_palette: Vec<str> = []
+    let biomes: Vec<u16> = []
+    let block_light: Vec<u8> = []
+    let sky_light: Vec<u8> = []
+
+    while true {
+        let tid: u8 = stream_u8(src, mut at)?
+        if tid == TAG_END { break }
+        let key: [u8] = stream_key_slice(src, mut at)?
+        if slice_eq_str(key, "Y") {
+            if tid == TAG_BYTE {
+                section_y = stream_u8(src, mut at)?.to_i8()
+                has_y = true
+            } else if tid == TAG_INT {
+                section_y = stream_i32_be(src, mut at)?.to_i8()
+                has_y = true
+            } else {
+                skip_nbt_payload(src, mut at, tid, 2u64)?
+            }
+        } else if tid == TAG_COMPOUND && slice_eq_str(key, "block_states") {
+            let is_non_air: Vec<bool> = []
+            let data_off: u64 = 0u64
+            let data_bytes: u64 = 0u64
+            let has_data: bool = false
+            let has_pal: bool = false
+            while true {
+                let btid: u8 = stream_u8(src, mut at)?
+                if btid == TAG_END { break }
+                let bkey: [u8] = stream_key_slice(src, mut at)?
+                if btid == TAG_LIST && slice_eq_str(bkey, "palette") {
+                    let elem_t: u8 = stream_u8(src, mut at)?
+                    let raw_n: i32 = stream_i32_be(src, mut at)?
+                    if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+                    let n: u64 = raw_n.to_u64()
+                    if n > 0u64 && elem_t != TAG_COMPOUND { fail ChunkDecodeError.InvalidType }
+                    block_palette.reserve(n)
+                    is_non_air.reserve(n)
+                    for _ in 0u64..n {
+                        let e = stream_block_palette_entry(src, mut at)?
+                        is_non_air.push(!e.is_air())
+                        block_palette.push(move e)
+                    }
+                    has_pal = true
+                } else if btid == TAG_LONG_ARRAY && slice_eq_str(bkey, "data") {
+                    let raw_n: i32 = stream_i32_be(src, mut at)?
+                    if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+                    let blen: u64 = raw_n.to_u64() * 8u64
+                    if at + blen > src.len() { fail NbtError.Truncated }
+                    data_off = at
+                    data_bytes = blen
+                    has_data = true
+                    at += blen
+                } else {
+                    skip_nbt_payload(src, mut at, btid, 3u64)?
+                }
+            }
+            if !has_pal { fail ChunkDecodeError.MissingField }
+            let pal_len: u64 = block_palette.len()
+            if pal_len == 0u64 { fail ChunkDecodeError.EmptyPalette }
+            let bpe: u8 = block_bits_per_entry(pal_len)
+            let raw_slice: [u8] = if has_data { src[data_off..(data_off + data_bytes)] } else { [] }
+            let (unp, na) = unpack_be_longs_direct(raw_slice, SECTION_VOLUME, pal_len, bpe, is_non_air.view_of())?
+            blocks = move unp
+            non_air_count = na
+        } else if tid == TAG_COMPOUND && slice_eq_str(key, "biomes") {
+            let data_off: u64 = 0u64
+            let data_bytes: u64 = 0u64
+            let has_data: bool = false
+            let has_pal: bool = false
+            while true {
+                let btid: u8 = stream_u8(src, mut at)?
+                if btid == TAG_END { break }
+                let bkey: [u8] = stream_key_slice(src, mut at)?
+                if btid == TAG_LIST && slice_eq_str(bkey, "palette") {
+                    let elem_t: u8 = stream_u8(src, mut at)?
+                    let raw_n: i32 = stream_i32_be(src, mut at)?
+                    if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+                    let n: u64 = raw_n.to_u64()
+                    if n > 0u64 && elem_t != TAG_STRING { fail ChunkDecodeError.InvalidType }
+                    biome_palette.reserve(n)
+                    for _ in 0u64..n {
+                        biome_palette.push(stream_str(src, mut at)?)
+                    }
+                    has_pal = true
+                } else if btid == TAG_LONG_ARRAY && slice_eq_str(bkey, "data") {
+                    let raw_n: i32 = stream_i32_be(src, mut at)?
+                    if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+                    let blen: u64 = raw_n.to_u64() * 8u64
+                    if at + blen > src.len() { fail NbtError.Truncated }
+                    data_off = at
+                    data_bytes = blen
+                    has_data = true
+                    at += blen
+                } else {
+                    skip_nbt_payload(src, mut at, btid, 3u64)?
+                }
+            }
+            if !has_pal { fail ChunkDecodeError.MissingField }
+            let pal_len: u64 = biome_palette.len()
+            if pal_len == 0u64 { fail ChunkDecodeError.EmptyPalette }
+            let bpe: u8 = biome_bits_per_entry(pal_len)
+            let raw_slice: [u8] = if has_data { src[data_off..(data_off + data_bytes)] } else { [] }
+            let (unp, _) = unpack_be_longs_direct(raw_slice, BIOME_VOLUME, pal_len, bpe, [])?
+            biomes = move unp
+        } else if tid == TAG_BYTE_ARRAY && slice_eq_str(key, "BlockLight") {
+            let raw_n: i32 = stream_i32_be(src, mut at)?
+            if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+            let n: u64 = raw_n.to_u64()
+            if at + n > src.len() { fail NbtError.Truncated }
+            block_light.push_bytes(src[at..at + n])
+            at += n
+        } else if tid == TAG_BYTE_ARRAY && slice_eq_str(key, "SkyLight") {
+            let raw_n: i32 = stream_i32_be(src, mut at)?
+            if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+            let n: u64 = raw_n.to_u64()
+            if at + n > src.len() { fail NbtError.Truncated }
+            sky_light.push_bytes(src[at..at + n])
+            at += n
+        } else {
+            skip_nbt_payload(src, mut at, tid, 2u64)?
+        }
+    }
+    if !has_y { fail ChunkDecodeError.MissingField }
+    ChunkSection {
+        section_y,
+        block_palette: move block_palette,
+        blocks: move blocks,
+        non_air_count,
+        biome_palette: move biome_palette,
+        biomes: move biomes,
+        block_light: move block_light,
+        sky_light: move sky_light,
+    }
+}
+
+priv fn stream_block_entity(src: [u8], mut at: u64) -> BlockEntity fails { NbtError } {
+    let id: str = ""
+    let bx: i32 = 0i32
+    let by: i32 = 0i32
+    let bz: i32 = 0i32
+    let kp: bool = false
+    let tag_count: u64 = 0u64
+    while true {
+        let tid: u8 = stream_u8(src, mut at)?
+        if tid == TAG_END { break }
+        tag_count += 1u64
+        let key: [u8] = stream_key_slice(src, mut at)?
+        if tid == TAG_STRING && slice_eq_str(key, "id") {
+            id = stream_str(src, mut at)?
+        } else if tid == TAG_INT && slice_eq_str(key, "x") {
+            bx = stream_i32_be(src, mut at)?
+        } else if tid == TAG_INT && slice_eq_str(key, "y") {
+            by = stream_i32_be(src, mut at)?
+        } else if tid == TAG_INT && slice_eq_str(key, "z") {
+            bz = stream_i32_be(src, mut at)?
+        } else if tid == TAG_BYTE && slice_eq_str(key, "keepPacked") {
+            kp = stream_u8(src, mut at)? != 0u8
+        } else {
+            skip_nbt_payload(src, mut at, tid, 2u64)?
+        }
+    }
+    BlockEntity { id: move id, x: bx, y: by, z: bz, keep_packed: kp, tag_count }
+}
+
+/// Streaming zero-DOM decoder: parses raw uncompressed 1.21.1 chunk NBT directly into a
+/// [[ChunkColumn]], skipping unneeded subtrees (`structures`, `PostProcessing`, etc.) in-place
+/// with zero intermediate NBT node allocations. Produces identical output to
+/// `decode_chunk_1_21_1(decode_nbt(src)?)`.
+pub fn decode_chunk_1_21_1_bytes(src: [u8]) -> ChunkColumn fails { NbtError, ChunkDecodeError } {
+    let at: u64 = 0u64
+    let root_id: u8 = stream_u8(src, mut at)?
+    if root_id != TAG_COMPOUND { fail NbtError.RootNotCompound { id: root_id } }
+    let _ = stream_key_slice(src, mut at)?
+
+    let x_pos: i32 = 0i32
+    let z_pos: i32 = 0i32
+    let has_x: bool = false
+    let has_z: bool = false
+    let y_pos: i32 = -4i32
+    let data_version: i32 = 0i32
+    let status: str = ""
+    let last_update: i64 = 0i64
+    let inhabited_time: i64 = 0i64
+    let sections: Vec<ChunkSection> = []
+    let heightmaps: Vec<Heightmap> = []
+    let block_entities: Vec<BlockEntity> = []
+
+    while true {
+        let tid: u8 = stream_u8(src, mut at)?
+        if tid == TAG_END { break }
+        let key: [u8] = stream_key_slice(src, mut at)?
+        if tid == TAG_INT && slice_eq_str(key, "xPos") {
+            x_pos = stream_i32_be(src, mut at)?
+            has_x = true
+        } else if tid == TAG_INT && slice_eq_str(key, "zPos") {
+            z_pos = stream_i32_be(src, mut at)?
+            has_z = true
+        } else if tid == TAG_INT && slice_eq_str(key, "yPos") {
+            y_pos = stream_i32_be(src, mut at)?
+        } else if tid == TAG_INT && slice_eq_str(key, "DataVersion") {
+            data_version = stream_i32_be(src, mut at)?
+        } else if tid == TAG_STRING && slice_eq_str(key, "Status") {
+            status = stream_str(src, mut at)?
+        } else if tid == TAG_LONG && slice_eq_str(key, "LastUpdate") {
+            last_update = stream_i64_be(src, mut at)?
+        } else if tid == TAG_LONG && slice_eq_str(key, "InhabitedTime") {
+            inhabited_time = stream_i64_be(src, mut at)?
+        } else if tid == TAG_LIST && slice_eq_str(key, "sections") {
+            let elem_t: u8 = stream_u8(src, mut at)?
+            let raw_n: i32 = stream_i32_be(src, mut at)?
+            if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+            let n: u64 = raw_n.to_u64()
+            if n > 0u64 && elem_t != TAG_COMPOUND { fail ChunkDecodeError.InvalidType }
+            sections.reserve(n)
+            for _ in 0u64..n {
+                sections.push(stream_section(src, mut at)?)
+            }
+        } else if tid == TAG_COMPOUND && slice_eq_str(key, "Heightmaps") {
+            while true {
+                let htid: u8 = stream_u8(src, mut at)?
+                if htid == TAG_END { break }
+                let hkey: [u8] = stream_key_slice(src, mut at)?
+                if htid == TAG_LONG_ARRAY {
+                    let hname: str = decode_mutf8(hkey)?
+                    let raw_n: i32 = stream_i32_be(src, mut at)?
+                    if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+                    let n: u64 = raw_n.to_u64()
+                    let blen: u64 = n * 8u64
+                    if at + blen > src.len() { fail NbtError.Truncated }
+                    let data: Vec<i64> = Vec.with_capacity<i64>(n)
+                    let pos: u64 = at
+                    for _ in 0u64..n {
+                        data.push(std.bytes.load_i64_be(src, pos))
+                        pos += 8u64
+                    }
+                    at += blen
+                    heightmaps.push(Heightmap { name: move hname, data: move data })
+                } else {
+                    skip_nbt_payload(src, mut at, htid, 2u64)?
+                }
+            }
+        } else if tid == TAG_LIST && slice_eq_str(key, "block_entities") {
+            let elem_t: u8 = stream_u8(src, mut at)?
+            let raw_n: i32 = stream_i32_be(src, mut at)?
+            if raw_n < 0i32 { fail NbtError.InvalidLength { len: raw_n } }
+            let n: u64 = raw_n.to_u64()
+            if n > 0u64 && elem_t != TAG_COMPOUND { fail ChunkDecodeError.InvalidType }
+            block_entities.reserve(n)
+            for _ in 0u64..n {
+                block_entities.push(stream_block_entity(src, mut at)?)
+            }
+        } else {
+            skip_nbt_payload(src, mut at, tid, 1u64)?
+        }
+    }
+
+    if at != src.len() {
+        fail NbtError.TrailingBytes { count: src.len() - at }
+    }
+    if !has_x || !has_z {
+        fail ChunkDecodeError.MissingField
+    }
+    ChunkColumn {
+        x_pos,
+        z_pos,
+        y_pos,
+        data_version,
+        status: move status,
+        last_update,
+        inhabited_time,
+        sections: move sections,
+        heightmaps: move heightmaps,
+        block_entities: move block_entities,
+    }
+}
