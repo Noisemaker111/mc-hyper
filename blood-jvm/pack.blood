@@ -745,7 +745,7 @@ priv fn index_archive_bytes(
         }
     }
     let mr_best: Map<str, u32> = Map.new()
-
+    let mod_info_svcs: Set<str> = Set.new()
     for e in entries.view_of() {
         let ep = e.path
         if ep == "module-info.class" || (is_jmod && ep == "classes/module-info.class") {
@@ -753,8 +753,16 @@ priv fn index_archive_bytes(
             let mod_provs = parse_module_info_provides(mbytes.view_of())
             for mp in mod_provs.view_of() {
                 register_service_providers(mut cp, mp.0, mp.1.view_of())
+                let _ins = mod_info_svcs.insert(mp.0.clone())
                 stats.services_indexed += mp.1.len()
             }
+        }
+    }
+
+    for e in entries.view_of() {
+        let ep = e.path
+        if ep == "module-info.class" || (is_jmod && ep == "classes/module-info.class") {
+            continue
         } else if depth == 0u32 && !is_jmod && !(kind is .JdkJmod) && (is_nested_mod_jar_path(ep) || declared_nested.contains(ep)) {
             if (try extract_zip_entry(raw, e, false)) is .Ok(nbytes) {
                 index_archive_bytes(mut cp, nbytes.view_of(), path, ep, aidx, kind, depth + 1u32, mut stats)
@@ -816,6 +824,9 @@ priv fn index_archive_bytes(
             }
         } else if ep.starts_with("META-INF/services/") && ep.len() > 18u64 && !ep.ends_with("/") {
             let svc = ep[18u64..ep.len()].clone()
+            if mod_info_svcs.contains(svc) {
+                continue
+            }
             let .Ok(sbytes) = try extract_zip_entry(raw, e, is_jmod) else { continue }
             let providers = parse_service_lines(sbytes.view_of())
             if !providers.is_empty() {
@@ -1164,6 +1175,55 @@ pub fn ClassPathIndex.read_class_bytes(
         return .None
     }
     .Some((move bytes, kind))
+}
+
+/// Read unfolded `META-INF/MANIFEST.MF` headers from the specific JAR archive that owns `class_name`.
+/// @derived java/lang/Class.getPackage
+pub fn ClassPathIndex.read_class_manifest_attrs(
+    mut cp: ClassPathIndex,
+    class_name: str,
+) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let .Some(loc) = cp.class_entries.lookup(class_name) else {
+        return out
+    }
+    let aidx = loc.archive_idx
+    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
+    if is_jmod {
+        return out
+    }
+    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
+        return out
+    }
+    let .Ok(scanned) = try scan_zip_central_dir(cp.cache_blobs.view_of()[slot].view_of()) else {
+        return out
+    }
+    let mf_entry: Option<ZipEntryRef> = .None
+    for e in scanned.1.view_of() {
+        if e.path == "META-INF/MANIFEST.MF" {
+            mf_entry = .Some(e.clone())
+        }
+    }
+    let .Some(me) = mf_entry else {
+        return out
+    }
+    let .Ok(raw) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), me, false) else {
+        return out
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => return out
+    }
+    for ln in unfold_manifest_lines(text).view_of() {
+        let ci_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound { .. } => .None }
+        if ci_opt is .Some(ci) {
+            let k = ln[0u64..ci].trim().clone()
+            let v = ln[ci + 1u64..ln.len()].trim().clone()
+            if !k.is_empty() && !out.contains(k) {
+                out.insert(move k, move v)
+            }
+        }
+    }
+    out
 }
 
 /// @derived java/lang/Class.getResourceAsStream

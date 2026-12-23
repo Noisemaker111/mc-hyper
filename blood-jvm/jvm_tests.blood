@@ -1873,3 +1873,90 @@ test "batch_a_jdk_nio_reflect_invoke" {
         assert(try_host_native("java/util/ArrayList", "size", "()I", [.Ref { id: sl }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(2i32))))
     }
 }
+
+test "batch_c_hashmap_virtual_keys_string_ci_and_getbytes" {
+    provide { std.sys.MemFs, AotBridgeC } {
+        let vm = Vm.new()
+
+        // 1. Custom Instance key class overriding hashCode() and equals(Object)
+        let cb = ClassBuilder.new()
+        let c_key = cb.add_class("demo/Key")
+        let c_obj = cb.add_class("java/lang/Object")
+        cb.this_class_idx = c_key
+        cb.super_class_idx = c_obj
+        cb.add_field(ACC_PUBLIC, "id", "I")
+        let fid_ref = cb.add_member_ref(9u8, "demo/Key", "id", "I")
+
+        let m_hash = std.bytes.Bytes.new()
+        m_hash.push_byte(0x2au8) // aload_0
+        m_hash.push_byte(0xb4u8) // getfield id
+        m_hash.push_u16_be(fid_ref)
+        m_hash.push_byte(0xacu8) // ireturn
+        cb.add_method(ACC_PUBLIC, "hashCode", "()I", 2u16, 1u16, m_hash.view_of())
+
+        let m_eq = std.bytes.Bytes.new()
+        m_eq.push_byte(0x2au8) // aload_0
+        m_eq.push_byte(0xb4u8) // getfield id
+        m_eq.push_u16_be(fid_ref)
+        m_eq.push_byte(0x2bu8) // aload_1
+        m_eq.push_byte(0xc0u8) // checkcast demo/Key
+        m_eq.push_u16_be(c_key)
+        m_eq.push_byte(0xb4u8) // getfield id
+        m_eq.push_u16_be(fid_ref)
+        m_eq.push_byte(0x9fu8) // if_icmpeq +5 (pc 11 -> 16)
+        m_eq.push_u16_be(5u16)
+        m_eq.push_byte(0x03u8) // iconst_0
+        m_eq.push_byte(0xacu8) // ireturn
+        m_eq.push_byte(0x04u8) // iconst_1
+        m_eq.push_byte(0xacu8) // ireturn
+        cb.add_method(ACC_PUBLIC, "equals", "(Ljava/lang/Object;)Z", 2u16, 2u16, m_eq.view_of())
+
+        let kcid = vm.load_class_bytes(cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
+        vm.link_classes()
+
+        let map_ref = vm.state.heap.alloc_hash_map()
+        let .HashMapObj { idx: midx } = vm.state.heap.kinds.view_of()[map_ref.to_u64() - 1u64] else { assert(false); return }
+        let slot_id = vm.classes.view_of()[kcid.to_u64()].instance_field_slots.lookup("id") ?? 0u64
+
+        // Insert 20 distinct Key instances so HashMapData promotes to open-addressed bucket table (>8)
+        for i in 0i32..20i32 {
+            let defs = vm.classes.view_of()[kcid.to_u64()].instance_field_defaults.view_of()
+            let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+            for d in defs { fs.push(d) }
+            fs[slot_id] = jval_int(i)
+            let kref = vm.state.heap.alloc_instance(kcid, move fs)
+            let vref = vm.state.heap.alloc_string("v$i")
+            let _ = try_hashmap_vm_method(mut vm, midx.to_u64(), "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: map_ref }, .Ref { id: kref }, .Ref { id: vref }], 0u64, 0u64)?
+        }
+        assert(vm.state.heap.hash_maps.view_of()[midx.to_u64()].bucket_mask != 0u32)
+
+        // Lookup with brand-new Key(13) instance hits via virtual hashCode()+equals() in O(1)
+        let defs_q = vm.classes.view_of()[kcid.to_u64()].instance_field_defaults.view_of()
+        let fs_q: Vec<JvmVal> = Vec.with_capacity(defs_q.len())
+        for d in defs_q { fs_q.push(d) }
+        fs_q[slot_id] = jval_int(13i32)
+        let qref = vm.state.heap.alloc_instance(kcid, move fs_q)
+        let .Some(.Some(.Ref { id: got_v })) = try_hashmap_vm_method(mut vm, midx.to_u64(), "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: map_ref }, .Ref { id: qref }], 0u64, 0u64)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, got_v)? == "v13")
+
+        // 2. String$CaseInsensitiveComparator.compare + String.getBytes([BIB)V
+        let sa = vm.state.heap.alloc_string("Alpha")
+        let sb = vm.state.heap.alloc_string("alpha")
+        let sc = vm.state.heap.alloc_string("beta")
+        assert(try_host_native("java/lang/String$$CaseInsensitiveComparator", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", [jval_null(), .Ref { id: sa }, .Ref { id: sb }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(0i32))))
+        assert(try_host_native("java/lang/String$$CaseInsensitiveComparator", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", [jval_null(), .Ref { id: sa }, .Ref { id: sc }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(-1i32))))
+
+        let dst_arr = vm.state.heap.alloc_byte_array([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+        let _ = try_host_native("java/lang/String", "getBytes", "([BIB)V", [.Ref { id: sa }, .Ref { id: dst_arr }, jval_int(1i32), jval_int(0i32)], vm.classes.view_of(), mut vm.state)?
+        if vm.state.heap.kinds.view_of()[dst_arr.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let bs = vm.state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+            assert(bs[0u64] == 0i8 && bs[1u64] == 65i8 && bs[5u64] == 97i8 && bs[6u64] == 0i8)
+        } else { assert(false) }
+
+        // 3. PrintStream$1.lock + VMManagementImpl.getVersion0
+        let lk = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+        assert(try_host_native("java/io/PrintStream$$1", "lock", "()Ljava/lang/Object;", [.Ref { id: lk }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(.Ref { id: lk })))
+        let .Some(.Some(.Ref { id: ver_r })) = try_host_native("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;", [], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, ver_r)? == "21.0")
+    }
+}

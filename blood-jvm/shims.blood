@@ -1,6 +1,94 @@
 /// Pure-Blood JDK shims, StringConcatFactory, boxing/unboxing, and Minecraft host bridge helpers.
 namespace jvm
 
+/// @derived java/lang/String.getBytes
+priv fn copy_str_bytes_into(s: str, mut dst: Vec<i8>, dst_begin: i32, coder: i32) {
+    let off: u64 = if dst_begin < 0i32 {
+        0u64
+    } else if coder != 0i32 {
+        dst_begin.to_u64() * 2u64
+    } else {
+        dst_begin.to_u64()
+    }
+    let dlen = dst.len()
+    let n = s.len()
+    for k in 0u64..n {
+        let ub = s.byte(k)
+        let b: i8 = if ub < 128u8 { ub.to_i8() } else { (ub.to_i32() - 256i32).to_i8() }
+        if coder == 0i32 {
+            let di = off + k
+            if di < dlen {
+                dst[di] = b
+            }
+        } else {
+            let di = off + k * 2u64
+            if di + 1u64 < dlen {
+                dst[di] = b
+                dst[di + 1u64] = 0i8
+            }
+        }
+    }
+}
+
+/// @derived java/lang/String.getBytes
+pub fn try_string_get_bytes_into(owner: str, name: str, desc: str, args: [JvmVal], mut state: VmState) -> Option<Option<JvmVal>> fails { JvmError } {
+    if owner != "java/lang/String" || name != "getBytes" || desc != "([BIB)V" {
+        return .None
+    }
+    if args.len() < 4u64 {
+        return .Some(.None)
+    }
+    let sr = jval_as_ref(args[0u64])?
+    let dst_r = jval_as_ref(args[1u64])?
+    let dst_begin = jval_as_int(args[2u64])?
+    let coder = jval_as_int(args[3u64])?
+    if sr == 0u32 || dst_r == 0u32 { fail .NullPointer { pc: 0u64 } }
+    if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StringObj { idx: sidx } {
+        if state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let s = state.heap.strings.view_of()[sidx.to_u64()].clone()
+            copy_str_bytes_into(s, mut state.heap.byte_arrays[bi.to_u64()], dst_begin, coder)
+        }
+    }
+    .Some(.None)
+}
+
+/// @derived sun/management/VMManagementImpl
+priv fn try_vm_management_native(name: str, desc: str, classes: [LoadedClass], mut state: VmState) -> Option<Option<JvmVal>> {
+    state.native_calls += 1u64
+    if name == "getVersion0" && desc == "()Ljava/lang/String;" {
+        return .Some(.Some(.Ref { id: state.heap.alloc_string("21.0") }))
+    }
+    if name == "initOptionalSupportFields" && desc == "()V" {
+        return .Some(.None)
+    }
+    if name == "getVmArguments0" && desc == "()[Ljava/lang/String;" {
+        let empty: Vec<u32> = []
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+    }
+    if name == "getAvailableProcessors" && desc == "()I" {
+        return .Some(.Some(jval_int(4i32)))
+    }
+    if (name == "getProcessId" || name == "getLiveThreadCount" || name == "getPeakThreadCount") && desc == "()I" {
+        return .Some(.Some(jval_int(1i32)))
+    }
+    if name == "getDaemonThreadCount" && desc == "()I" {
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if (name == "getTotalThreadCount" || name == "getUptime0") && desc == "()J" {
+        return .Some(.Some(jval_long(1i64)))
+    }
+    if (name == "getTotalClassCount" || name == "getInitializedClassCount") && desc == "()J" {
+        return .Some(.Some(jval_long(classes.len().to_i64())))
+    }
+    if desc == "()Z" || desc == "()I" {
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if desc == "()J" {
+        return .Some(.Some(jval_long(0i64)))
+    }
+    .None
+}
+
 // ── Host stub tags (for framework objects like DFU Codec / StreamCodec / PrintStream) ──
 
 pub const HOST_STUB_GENERIC: u32 = 1u32
@@ -2261,8 +2349,9 @@ priv fn try_phase2_java_base_native(
         if name == "singletonMap" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;" {
             let mid = state.heap.alloc_hash_map()
             let .HashMapObj { idx: mi } = state.heap.kinds.view_of()[mid.to_u64() - 1u64] else { fail .TypeMismatch { detail: "singletonMap" } }
-            state.heap.hash_maps[mi.to_u64()].keys.push(args[0u64])
-            state.heap.hash_maps[mi.to_u64()].vals.push(args[1u64])
+            let is_inst = hashmap_is_instance_ref(args[0u64], state.heap)
+            let kh = if is_inst { 0i32 } else { jval_hashcode(args[0u64], state.heap) }
+            hashmap_push_hashed(mut state.heap.hash_maps[mi.to_u64()], args[0u64], args[1u64], kh, !is_inst)
             return .Some(.Some(.Ref { id: mid }))
         }
         if name == "unmodifiableList" || name == "unmodifiableSet" || name == "unmodifiableMap" || name == "unmodifiableCollection"
@@ -2505,6 +2594,29 @@ pub fn try_extended_host_native(
             }
             return .Some(.None)
         }
+    }
+    if owner == "java/io/PrintStream$$1" && name == "lock" && desc == "()Ljava/lang/Object;" {
+        state.native_calls += 1u64
+        let lk = if !args.is_empty() { args[0u64] } else { jval_null() }
+        return .Some(.Some(lk))
+    }
+    if owner == "java/lang/String$$CaseInsensitiveComparator" && name == "compare" && args.len() >= 3u64 {
+        state.native_calls += 1u64
+        let sa = format_jval_with_desc(args[1u64], "Ljava/lang/String;", state.heap, classes)
+        let sb = format_jval_with_desc(args[2u64], "Ljava/lang/String;", state.heap, classes)
+        let na = sa.len()
+        let nb = sb.len()
+        let lim = if na < nb { na } else { nb }
+        for ci in 0u64..lim {
+            let ca = sa.byte(ci)
+            let cb = sb.byte(ci)
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la != lb {
+                return .Some(.Some(jval_int(la.to_i32() - lb.to_i32())))
+            }
+        }
+        return .Some(.Some(jval_int(na.to_i32() - nb.to_i32())))
     }
 
     // ── SpongePowered Mixin CallbackInfo / CallbackInfoReturnable runtime shims ──
@@ -2891,8 +3003,8 @@ pub fn try_extended_host_native(
                 if state.sys_props.lookup(k) is .Some(v) {
                     let kr = state.heap.alloc_string(k.clone())
                     let vr = state.heap.alloc_string(move v)
-                    state.heap.hash_maps[midx.to_u64()].keys.push(.Ref { id: kr })
-                    state.heap.hash_maps[midx.to_u64()].vals.push(.Ref { id: vr })
+                    let kh = java_string_hash(k)
+                    hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], .Ref { id: kr }, .Ref { id: vr }, kh, true)
                 }
             }
             return .Some(.Some(.Ref { id: mid }))
@@ -4460,8 +4572,9 @@ pub fn try_extended_host_native(
             }
             let i: u64 = 0u64
             while i + 1u64 < args.len() {
-                state.heap.hash_maps[midx.to_u64()].keys.push(args[i])
-                state.heap.hash_maps[midx.to_u64()].vals.push(args[i + 1u64])
+                let is_inst = hashmap_is_instance_ref(args[i], state.heap)
+                let kh = if is_inst { 0i32 } else { jval_hashcode(args[i], state.heap) }
+                hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], args[i], args[i + 1u64], kh, !is_inst)
                 i += 2u64
             }
             return .Some(.Some(.Ref { id: mid }))
@@ -4472,17 +4585,21 @@ pub fn try_extended_host_native(
             if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
             let ks: Vec<JvmVal> = []
             let vs: Vec<JvmVal> = []
+            let hs: Vec<i32> = []
+            let hhs: Vec<bool> = []
             if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .HashMapObj { idx: smidx } {
-                for k in state.heap.hash_maps.view_of()[smidx.to_u64()].keys.view_of() { ks.push(k) }
-                for v in state.heap.hash_maps.view_of()[smidx.to_u64()].vals.view_of() { vs.push(v) }
+                let sm = state.heap.hash_maps.view_of()[smidx.to_u64()]
+                for k in sm.keys.view_of() { ks.push(k) }
+                for v in sm.vals.view_of() { vs.push(v) }
+                for h in sm.hashes.view_of() { hs.push(h) }
+                for hh in sm.has_hash.view_of() { hhs.push(hh) }
             }
             let mid = state.heap.alloc_hash_map()
             let .HashMapObj { idx: midx } = state.heap.kinds.view_of()[mid.to_u64() - 1u64] else {
                 fail .TypeMismatch { detail: "Map.copyOf" }
             }
             for i in 0u64..ks.len() {
-                state.heap.hash_maps[midx.to_u64()].keys.push(ks.view_of()[i])
-                state.heap.hash_maps[midx.to_u64()].vals.push(vs.view_of()[i])
+                hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], ks.view_of()[i], vs.view_of()[i], hs.view_of()[i], hhs.view_of()[i])
             }
             return .Some(.Some(.Ref { id: mid }))
         }
@@ -4507,15 +4624,17 @@ pub fn try_extended_host_native(
                             let sr = jval_as_ref(args[1u64])?
                             if sr != 0u32 {
                                 if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .HashMapObj { idx: smidx } {
-                                    let ks_src = state.heap.hash_maps.view_of()[smidx.to_u64()].keys.view_of()
-                                    let vs_src = state.heap.hash_maps.view_of()[smidx.to_u64()].vals.view_of()
-                                    let ks: Vec<JvmVal> = Vec.with_capacity(ks_src.len())
-                                    let vs: Vec<JvmVal> = Vec.with_capacity(vs_src.len())
-                                    for k in ks_src { ks.push(k) }
-                                    for v in vs_src { vs.push(v) }
+                                    let sm = state.heap.hash_maps.view_of()[smidx.to_u64()]
+                                    let ks: Vec<JvmVal> = Vec.with_capacity(sm.keys.len())
+                                    let vs: Vec<JvmVal> = Vec.with_capacity(sm.vals.len())
+                                    let hs: Vec<i32> = Vec.with_capacity(sm.hashes.len())
+                                    let hhs: Vec<bool> = Vec.with_capacity(sm.has_hash.len())
+                                    for k in sm.keys.view_of() { ks.push(k) }
+                                    for v in sm.vals.view_of() { vs.push(v) }
+                                    for h in sm.hashes.view_of() { hs.push(h) }
+                                    for hh in sm.has_hash.view_of() { hhs.push(hh) }
                                     for j in 0u64..ks.len() {
-                                        state.heap.hash_maps[midx.to_u64()].keys.push(ks[j])
-                                        state.heap.hash_maps[midx.to_u64()].vals.push(vs[j])
+                                        hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], ks[j], vs[j], hs[j], hhs[j])
                                     }
                                 }
                             }
@@ -4525,103 +4644,75 @@ pub fn try_extended_host_native(
                     if name == "put" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
                         let v = args[2u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
-                                state.heap.hash_maps[midx.to_u64()].vals[i] = v
-                                return .Some(.Some(prev))
-                            }
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
+                            state.heap.hash_maps[midx.to_u64()].vals[fi] = v
+                            return .Some(.Some(prev))
                         }
-                        state.heap.hash_maps[midx.to_u64()].keys.push(k)
-                        state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                        hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], k, v, kh, !is_inst)
                         return .Some(.Some(jval_null()))
                     }
                     if name == "get" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
-                            }
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]))
                         }
                         return .Some(.Some(jval_null()))
                     }
                     if name == "getOrDefault" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
-                            }
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]))
                         }
                         return .Some(.Some(args[2u64]))
                     }
                     if name == "getProperty" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
                         let k = args[1u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
-                            }
+                        let kh = jval_hashcode(k, state.heap)
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, true, state.heap) is .Some(fi) {
+                            return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]))
                         }
                         return .Some(.Some(jval_null()))
                     }
                     if name == "getProperty" && desc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" {
                         let k = args[1u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]))
-                            }
+                        let kh = jval_hashcode(k, state.heap)
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, true, state.heap) is .Some(fi) {
+                            return .Some(.Some(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]))
                         }
                         return .Some(.Some(args[2u64]))
                     }
                     if name == "setProperty" && desc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;" {
                         let k = args[1u64]
                         let v = args[2u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
-                                state.heap.hash_maps[midx.to_u64()].vals[i] = v
-                                return .Some(.Some(prev))
-                            }
+                        let kh = jval_hashcode(k, state.heap)
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, true, state.heap) is .Some(fi) {
+                            let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
+                            state.heap.hash_maps[midx.to_u64()].vals[fi] = v
+                            return .Some(.Some(prev))
                         }
-                        state.heap.hash_maps[midx.to_u64()].keys.push(k)
-                        state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                        hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], k, v, kh, true)
                         return .Some(.Some(jval_null()))
                     }
                     if name == "containsKey" && desc == "(Ljava/lang/Object;)Z" {
                         let k = args[1u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                return .Some(.Some(jval_int(1i32)))
-                            }
-                        }
-                        return .Some(.Some(jval_int(0i32)))
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        let ok = hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap).is_some()
+                        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
                     }
                     if name == "remove" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
-                        let ln = state.heap.hash_maps.view_of()[midx.to_u64()].keys.len()
-                        let found_idx: Option<u64> = for i in 0u64..ln {
-                            if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i], k, state.heap) {
-                                break .Some(i)
-                            }
-                        } else { .None }
-                        if found_idx is .Some(fi) {
-                            let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
-                            let nk: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
-                            let nv: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
-                            for i in 0u64..ln {
-                                if i != fi {
-                                    nk.push(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i])
-                                    nv.push(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i])
-                                }
-                            }
-                            state.heap.hash_maps[midx.to_u64()].keys = move nk
-                            state.heap.hash_maps[midx.to_u64()].vals = move nv
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            let prev = hashmap_remove_at(mut state.heap.hash_maps[midx.to_u64()], fi)
                             return .Some(.Some(prev))
                         }
                         return .Some(.Some(jval_null()))
@@ -4629,18 +4720,16 @@ pub fn try_extended_host_native(
                     if name == "putIfAbsent" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
                         let v = args[2u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                let existing = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
-                                if existing is .Ref { id: eid } && eid == 0u32 {
-                                    state.heap.hash_maps[midx.to_u64()].vals[i] = v
-                                }
-                                return .Some(.Some(existing))
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            let existing = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
+                            if existing is .Ref { id: eid } && eid == 0u32 {
+                                state.heap.hash_maps[midx.to_u64()].vals[fi] = v
                             }
+                            return .Some(.Some(existing))
                         }
-                        state.heap.hash_maps[midx.to_u64()].keys.push(k)
-                        state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                        hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], k, v, kh, !is_inst)
                         return .Some(.Some(jval_null()))
                     }
                     if name == "containsValue" && desc == "(Ljava/lang/Object;)Z" {
@@ -4657,25 +4746,24 @@ pub fn try_extended_host_native(
                         let sr = jval_as_ref(args[1u64])?
                         if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
                         if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .HashMapObj { idx: smidx } {
-                            let ks_src = state.heap.hash_maps.view_of()[smidx.to_u64()].keys.view_of()
-                            let vs_src = state.heap.hash_maps.view_of()[smidx.to_u64()].vals.view_of()
-                            let ks: Vec<JvmVal> = Vec.with_capacity(ks_src.len())
-                            let vs: Vec<JvmVal> = Vec.with_capacity(vs_src.len())
-                            for k in ks_src { ks.push(k) }
-                            for v in vs_src { vs.push(v) }
+                            let sm = state.heap.hash_maps.view_of()[smidx.to_u64()]
+                            let ks: Vec<JvmVal> = Vec.with_capacity(sm.keys.len())
+                            let vs: Vec<JvmVal> = Vec.with_capacity(sm.vals.len())
+                            let hs: Vec<i32> = Vec.with_capacity(sm.hashes.len())
+                            let hhs: Vec<bool> = Vec.with_capacity(sm.has_hash.len())
+                            for k in sm.keys.view_of() { ks.push(k) }
+                            for v in sm.vals.view_of() { vs.push(v) }
+                            for h in sm.hashes.view_of() { hs.push(h) }
+                            for hh in sm.has_hash.view_of() { hhs.push(hh) }
                             for j in 0u64..ks.len() {
                                 let k = ks[j]
                                 let v = vs[j]
-                                let dkeys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                                let updated = for i in 0u64..dkeys.len() {
-                                    if jval_equals(dkeys[i], k, state.heap) {
-                                        state.heap.hash_maps[midx.to_u64()].vals[i] = v
-                                        break true
-                                    }
-                                } else { false }
-                                if !updated {
-                                    state.heap.hash_maps[midx.to_u64()].keys.push(k)
-                                    state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                                let kh = hs[j]
+                                let hh = hhs[j]
+                                if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, hh, state.heap) is .Some(fi) {
+                                    state.heap.hash_maps[midx.to_u64()].vals[fi] = v
+                                } else {
+                                    hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], k, v, kh, hh)
                                 }
                             }
                         }
@@ -4688,45 +4776,31 @@ pub fn try_extended_host_native(
                         return .Some(.Some(jval_int(if state.heap.hash_maps.view_of()[midx.to_u64()].keys.is_empty() { 1i32 } else { 0i32 })))
                     }
                     if name == "clear" && desc == "()V" {
-                        state.heap.hash_maps[midx.to_u64()].keys.clear()
-                        state.heap.hash_maps[midx.to_u64()].vals.clear()
+                        hashmap_clear_data(mut state.heap.hash_maps[midx.to_u64()])
                         return .Some(.None)
                     }
                     if name == "remove" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
                         let k = args[1u64]
                         let v = args[2u64]
-                        let ln = state.heap.hash_maps.view_of()[midx.to_u64()].keys.len()
-                        let found_idx: Option<u64> = for i in 0u64..ln {
-                            if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i], k, state.heap)
-                                && jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i], v, state.heap) {
-                                break .Some(i)
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi], v, state.heap) {
+                                let _prev = hashmap_remove_at(mut state.heap.hash_maps[midx.to_u64()], fi)
+                                return .Some(.Some(jval_int(1i32)))
                             }
-                        } else { .None }
-                        if found_idx is .Some(fi) {
-                            let nk: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
-                            let nv: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
-                            for i in 0u64..ln {
-                                if i != fi {
-                                    nk.push(state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()[i])
-                                    nv.push(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i])
-                                }
-                            }
-                            state.heap.hash_maps[midx.to_u64()].keys = move nk
-                            state.heap.hash_maps[midx.to_u64()].vals = move nv
-                            return .Some(.Some(jval_int(1i32)))
                         }
                         return .Some(.Some(jval_int(0i32)))
                     }
                     if name == "replace" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
                         let k = args[1u64]
                         let v = args[2u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap) {
-                                let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
-                                state.heap.hash_maps[midx.to_u64()].vals[i] = v
-                                return .Some(.Some(prev))
-                            }
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            let prev = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi]
+                            state.heap.hash_maps[midx.to_u64()].vals[fi] = v
+                            return .Some(.Some(prev))
                         }
                         return .Some(.Some(jval_null()))
                     }
@@ -4734,11 +4808,11 @@ pub fn try_extended_host_native(
                         let k = args[1u64]
                         let old_v = args[2u64]
                         let new_v = args[3u64]
-                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
-                        for i in 0u64..keys.len() {
-                            if jval_equals(keys[i], k, state.heap)
-                                && jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i], old_v, state.heap) {
-                                state.heap.hash_maps[midx.to_u64()].vals[i] = new_v
+                        let is_inst = hashmap_is_instance_ref(k, state.heap)
+                        let kh = if is_inst { 0i32 } else { jval_hashcode(k, state.heap) }
+                        if hashmap_find_raw(state.heap.hash_maps.view_of()[midx.to_u64()], k, kh, !is_inst, state.heap) is .Some(fi) {
+                            if jval_equals(state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[fi], old_v, state.heap) {
+                                state.heap.hash_maps[midx.to_u64()].vals[fi] = new_v
                                 return .Some(.Some(jval_int(1i32)))
                             }
                         }
@@ -6645,6 +6719,13 @@ priv fn try_phase3_stream_and_reflect_native(
             if name == "toString" && desc == "()Ljava/lang/String;" {
                 return .Some(.Some(.Ref { id: state.heap.alloc_string("unnamed module") }))
             }
+        }
+    }
+
+    // ── sun/management/VMManagementImpl (read-only JVM management VM boundary) ──
+    if owner == "sun/management/VMManagementImpl" {
+        if try_vm_management_native(name, desc, classes, mut state) is .Some(res) {
+            return .Some(res)
         }
     }
 

@@ -800,6 +800,8 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let do_weave = true
     let max_steps: u64 = 500_000_000u64
     let trace_loads = false
+    let trace_exceptions = false
+    let profile_ops = false
     let i: u64 = 0u64
     while i < args.len() {
         if (args[i] == "--pack" || args[i] == "run-pack") && i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
@@ -832,6 +834,12 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             i += 1u64
         } else if args[i] == "--trace-loads" {
             trace_loads = true
+            i += 1u64
+        } else if args[i] == "--trace-exceptions" {
+            trace_exceptions = true
+            i += 1u64
+        } else if args[i] == "--profile-ops" {
+            profile_ops = true
             i += 1u64
         } else if pack_dir.is_empty() && args[i] != "run-pack" && !args[i].starts_with("--") {
             pack_dir = args[i].clone()
@@ -881,6 +889,8 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let vm = Vm.new()
     defer { vm.close_aot() }
     vm.state.max_steps = max_steps
+    vm.state.trace_exceptions = trace_exceptions
+    vm.state.profile_ops = profile_ops
     vm.set_pack_root(pack_dir)
     for sp in spec.sys_props.view_of() {
         vm.set_sys_prop(sp.0, sp.1)
@@ -924,6 +934,30 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let start = if nlog > 20u64 { nlog - 20u64 } else { 0u64 }
         for li in start..nlog {
             write_line("PACK_LOG: ${vm.state.world.event_log.view_of()[li]}")?
+        }
+    }
+    if trace_exceptions && !vm.state.trace_exc_log.is_empty() {
+        write_line("PACK_TRACE_EXC (${vm.state.trace_exc_log.len()}):")?
+        for te in vm.state.trace_exc_log.view_of() {
+            write_line("  $te")?
+        }
+    }
+    if profile_ops && !vm.state.profile_method_ops.is_empty() {
+        let pkeys = vm.state.profile_method_ops.keys_view()
+        let rows: Vec<(u64, u64, str)> = []
+        for pk in pkeys {
+            let po = vm.state.profile_method_ops.lookup(pk) ?? 0u64
+            let pc_cnt = vm.state.profile_method_calls.lookup(pk) ?? 0u64
+            rows.push((po, pc_cnt, pk.clone()))
+        }
+        rows.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+        }
+        let top_n = if rows.len() > 25u64 { 25u64 } else { rows.len() }
+        write_line("PACK_PROFILE_TOP_OPS ($top_n of ${rows.len()} methods):")?
+        for ri in 0u64..top_n {
+            let r = rows.view_of()[ri]
+            write_line("  ops=${r.0} calls=${r.1} ${r.2}")?
         }
     }
     match exec_err {
