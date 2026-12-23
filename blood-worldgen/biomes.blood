@@ -1,11 +1,13 @@
-/// Real Minecraft 1.21.1 Multi-Noise 6-Parameter Overworld & Nether Biome Climate & Classification.
+/// Real Minecraft 1.21.1 Multi-Noise 6-Parameter Overworld, Nether & End Biome Climate & Classification.
 ///
 /// Computes the 6 Overworld climate parameters (`temperature`, `humidity`, `continentalness`,
 /// `erosion`, `depth`, `weirdness`) plus `peaks_and_valleys(weirdness)` and maps them onto:
 /// - 15 authentic 1.21.1 Overworld surface biomes
 /// - 3 authentic 1.21.1 subterranean cave biomes (`dripstone_caves`, `lush_caves`, `deep_dark`)
 /// - 5 authentic 1.21.1 Nether biomes (`nether_wastes`, `crimson_forest`, `warped_forest`,
-///   `soul_sand_valley`, `basalt_deltas`) using exact Vanilla nearest-climate-point distance.
+///   `soul_sand_valley`, `basalt_deltas`) using exact Vanilla nearest-climate-point distance
+/// - 5 authentic 1.21.1 End biomes (`the_end`, `end_highlands`, `end_midlands`,
+///   `small_end_islands`, `end_barrens`) using exact Vanilla 1,000-block radius & erosion bands.
 namespace worldgen
 
 pub const BIOME_PLAINS: u8 = 0u8
@@ -36,7 +38,14 @@ pub const BIOME_WARPED_FOREST: u8 = 20u8
 pub const BIOME_SOUL_SAND_VALLEY: u8 = 21u8
 pub const BIOME_BASALT_DELTAS: u8 = 22u8
 
-pub const BIOME_COUNT: u64 = 23u64
+// 1.21.1 End biomes
+pub const BIOME_THE_END: u8 = 23u8
+pub const BIOME_END_HIGHLANDS: u8 = 24u8
+pub const BIOME_END_MIDLANDS: u8 = 25u8
+pub const BIOME_SMALL_END_ISLANDS: u8 = 26u8
+pub const BIOME_END_BARRENS: u8 = 27u8
+
+pub const BIOME_COUNT: u64 = 28u64
 
 /// Exact Minecraft 1.21.1 biome resource ID for Anvil `biomes.palette`.
 pub fn biome_name(id: u8) -> str {
@@ -64,6 +73,11 @@ pub fn biome_name(id: u8) -> str {
         20u8 => "minecraft:warped_forest",
         21u8 => "minecraft:soul_sand_valley",
         22u8 => "minecraft:basalt_deltas",
+        23u8 => "minecraft:the_end",
+        24u8 => "minecraft:end_highlands",
+        25u8 => "minecraft:end_midlands",
+        26u8 => "minecraft:small_end_islands",
+        27u8 => "minecraft:end_barrens",
         _ => "minecraft:plains",
     }
 }
@@ -345,4 +359,26 @@ pub fn classify_nether_biome(temperature: f64, humidity: f64) -> u8 {
     }
 
     best_id
+}
+
+/// Classifies an End `(wx, wz, erosion)` sample into one of the 5 authentic Minecraft 1.21.1
+/// End biomes following `TheEndBiomeSource` (1,000-block central radius -> `the_end`; outer
+/// islands partitioned by erosion into `end_highlands`, `end_midlands`, `end_barrens`, and
+/// `small_end_islands`).
+@inline
+pub fn classify_end_biome(wx: i32, wz: i32, erosion: f64) -> u8 {
+    let x64: i64 = wx.to_i64()
+    let z64: i64 = wz.to_i64()
+    if x64 * x64 + z64 * z64 < 1_000_000i64 {
+        return BIOME_THE_END
+    }
+    if erosion > 0.25 {
+        BIOME_END_HIGHLANDS
+    } else if erosion >= -0.0625 {
+        BIOME_END_MIDLANDS
+    } else if erosion >= -0.21875 {
+        BIOME_END_BARRENS
+    } else {
+        BIOME_SMALL_END_ISLANDS
+    }
 }

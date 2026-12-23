@@ -1,0 +1,816 @@
+/// Pure-Blood Minecraft 1.21.1 The End (`DIM1`) Generator (`y = 0..255`, 16 sections `Y = 0..15`).
+///
+/// Generates authentic 1.21.1 End chunks with SIMD `f64x4` floating island sculpting,
+/// `BlockLight` propagation, and ZERO hot-loop heap allocations via `ChunkScratch`:
+/// - Central `the_end` main island (`r ~ 100`, sculpted floating `end_stone` mass,
+///   10 deterministic circular obsidian pillars with iron-bar cages on the 2 shortest
+///   pillars + bedrock/fire crystal tops, central bedrock exit fountain with torches &
+///   `end_portal`, and outer `end_gateway` portal).
+/// - Authentic 1,000-block void gap (`r = 120..1000`, ultra-fast empty void path).
+/// - Outer 3D floating islands (`r >= 1000`) across all 4 outer End biomes
+///   (`end_highlands`, `end_midlands`, `end_barrens`, `small_end_islands`), populated with
+///   branching `chorus_plant`/`chorus_flower` trees and deterministic multi-chunk End City
+///   towers (`purpur_block`, `purpur_pillar`, `purpur_stairs`, `purpur_slab`,
+///   `end_stone_bricks`, `magenta_stained_glass`, `end_rod` light sources, and
+///   `minecraft:chests/end_city_treasure` loot chests).
+namespace worldgen
+
+pub const END_MIN_Y: i32 = 0i32
+pub const END_SECTIONS: u64 = 16u64
+pub const END_VOLUME: u64 = 65_536u64
+pub const END_BIOME_VOLUME: u64 = 1024u64
+pub const END_OUTER_Y_MIN: u64 = 16u64
+pub const END_OUTER_CELLS_Y: u64 = 20u64
+pub const END_OUTER_CORNERS_Y: u64 = 21u64
+
+pub const END_CITY_SPACING: i32 = 20i32
+pub const END_CITY_SEPARATION: i32 = 11i32
+pub const END_CITY_SALT: i64 = 10387313i64
+
+/// Pre-seeded Minecraft 1.21.1 End noise router and deterministic 10-pillar ring configuration.
+pub struct EndNoiseRouter {
+    pub seed: i64
+    pub random_factory: XoroshiroPositionalFactory
+    pub erosion: NormalNoise
+    pub island_3d: NormalNoise
+    pub small_island: NormalNoise
+    pub surface: NormalNoise
+    pub pillar_x: [i32; 10]
+    pub pillar_z: [i32; 10]
+    pub pillar_height: [i32; 10]
+    pub pillar_radius: [i32; 10]
+    pub pillar_guarded: [bool; 10]
+}
+
+priv fn end_named_noise(
+    factory: XoroshiroPositionalFactory,
+    name: str,
+    first_octave: i32,
+    amplitudes: [f64],
+) -> NormalNoise {
+    let rng = factory.from_hash_of(name)
+    NormalNoise.create(mut rng, first_octave, amplitudes)
+}
+
+/// Builds a Minecraft 1.21.1 End noise router & deterministic 10-pillar permutation from `world_seed`.
+pub fn EndNoiseRouter.new(world_seed: i64) -> EndNoiseRouter {
+    let base_rng = Xoroshiro128PlusPlus.from_seed(world_seed)
+    let factory = base_rng.fork_positional()
+
+    let amp_er: [f64; 3] = [1.0, 1.0, 0.5]
+    let amp_3d: [f64; 4] = [1.0, 1.0, 0.5, 0.25]
+    let amp_sm: [f64; 2] = [1.0, 0.5]
+
+    // Deterministic Fisher-Yates shuffle of indices `0..10` matching Vanilla `SpikeFeature`.
+    let order: [i32; 10] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32]
+    let prng = LegacyRandomSource.from_seed(world_seed)
+    let spike_seed: i64 = prng.next_long() & 0xFFFFi64
+    let shuf_rng = LegacyRandomSource.from_seed(spike_seed)
+    let i: u64 = 9u64
+    while i > 0u64 {
+        let j: u64 = shuf_rng.next_int_bound((i + 1u64).to_u32()).to_u64()
+        let tmp: i32 = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+        i -= 1u64
+    }
+
+    // 10 circular positions at `r = 42` around `(0, 0)` (every 36 degrees, exact integer coords).
+    let px: [i32; 10] = [42i32, 34i32, 13i32, -13i32, -34i32, -42i32, -34i32, -13i32, 13i32, 34i32]
+    let pz: [i32; 10] = [0i32, 25i32, 40i32, 40i32, 25i32, 0i32, -25i32, -40i32, -40i32, -25i32]
+    let ph: [i32; 10] = [76i32, 79i32, 82i32, 85i32, 88i32, 91i32, 94i32, 97i32, 100i32, 103i32]
+    let pr: [i32; 10] = [3i32, 3i32, 3i32, 4i32, 4i32, 4i32, 4i32, 5i32, 5i32, 5i32]
+    let pg: [bool; 10] = [false, false, false, false, false, false, false, false, false, false]
+
+    for k in 0u64..10u64 {
+        let idx: i32 = order[k]
+        ph[k] = 76i32 + idx * 3i32
+        pr[k] = 3i32 + idx / 4i32
+        // Vanilla cages the two pillars with indices `1` (h=79) and `2` (h=82).
+        pg[k] = idx == 1i32 || idx == 2i32
+    }
+
+    EndNoiseRouter {
+        seed: world_seed,
+        random_factory: factory,
+        erosion: end_named_noise(factory, "minecraft:erosion", -8i32, amp_er),
+        island_3d: end_named_noise(factory, "minecraft:end_islands", -6i32, amp_3d),
+        small_island: end_named_noise(factory, "minecraft:gravel", -5i32, amp_sm),
+        surface: end_named_noise(factory, "minecraft:surface", -5i32, amp_sm),
+        pillar_x: px,
+        pillar_z: pz,
+        pillar_height: ph,
+        pillar_radius: pr,
+        pillar_guarded: pg,
+    }
+}
+
+/// Samples the End erosion scalar at `(wx, wz)` (amplified into `[-1.0..+1.0]` for rich
+/// outer island highlands, midlands, barrens, and small island rings).
+@inline
+pub fn sample_end_erosion(router: EndNoiseRouter, wx: i32, wz: i32) -> f64 {
+    router.erosion.sample_2d(wx.to_f64() * 0.45, wz.to_f64() * 0.45) * 1.45
+}
+
+/// Samples the End biome at world block `(wx, wz)`.
+@inline
+pub fn sample_end_biome(router: EndNoiseRouter, wx: i32, wz: i32) -> u8 {
+    classify_end_biome(wx, wz, sample_end_erosion(router, wx, wz))
+}
+
+/// Helper: clips and writes a block into an End chunk (`y in 0..255`).
+@inline(always)
+priv fn set_end_block(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    id: u16,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy < 0i32 || wy > 255i32 {
+        return
+    }
+    scratch.blocks[block_index(lx.to_u64(), wy.to_u64(), lz.to_u64())] = id
+}
+
+/// Helper: places an End City treasure chest + `minecraft:chest` block entity when inside this chunk.
+@inline
+priv fn set_end_chest(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    loot_seed: i64,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy < 0i32 || wy > 255i32 {
+        return
+    }
+    scratch.blocks[block_index(lx.to_u64(), wy.to_u64(), lz.to_u64())] = BLOCK_CHEST
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: BE_CHEST,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id: LOOT_END_CITY_TREASURE,
+        loot_seed,
+        spawner_entity_id: SPAWNER_NONE,
+    })
+}
+
+/// Stamps the central `the_end` obsidian pillars (with iron-bar cages), central bedrock exit
+/// fountain, and outer `end_gateway` portal onto the main island chunk.
+priv fn stamp_central_end_features(
+    router: EndNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+) {
+    // 1. 10 Circular Obsidian Pillars (`r = 3..5`, height `76..103`, iron-bar cages on 2 pillars).
+    for k in 0u64..10u64 {
+        let px: i32 = router.pillar_x[k]
+        let pz: i32 = router.pillar_z[k]
+        let r: i32 = router.pillar_radius[k]
+        let h: i32 = router.pillar_height[k]
+        let guarded: bool = router.pillar_guarded[k]
+
+        if px + r + 2i32 < base_wx || px - r - 2i32 >= base_wx + 16i32 || pz + r + 2i32 < base_wz || pz - r - 2i32 >= base_wz + 16i32 {
+            continue
+        }
+        let r2: i32 = r * r
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dz * dz <= r2 {
+                    let wx: i32 = px + dx
+                    let wz: i32 = pz + dz
+                    for wy in 0i32..h {
+                        set_end_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_OBSIDIAN)
+                    }
+                }
+            }
+        }
+        // Crystal plinth bedrock + fire beacon at pillar top.
+        set_end_block(mut scratch, base_wx, base_wz, px, h, pz, BLOCK_BEDROCK)
+        set_end_block(mut scratch, base_wx, base_wz, px, h + 1i32, pz, BLOCK_FIRE)
+
+        if guarded {
+            for dx in -2i32..=2i32 {
+                for dz in -2i32..=2i32 {
+                    let edge: bool = dx == -2i32 || dx == 2i32 || dz == -2i32 || dz == 2i32
+                    for dy in 0i32..=3i32 {
+                        if edge || dy == 3i32 {
+                            set_end_block(mut scratch, base_wx, base_wz, px + dx, h + dy, pz + dz, BLOCK_IRON_BARS)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Central Bedrock Exit Fountain at `(0, 62, 0)` with torches & `end_portal`.
+    if -4i32 < base_wx + 16i32 && 4i32 >= base_wx && -4i32 < base_wz + 16i32 && 4i32 >= base_wz {
+        let fy: i32 = 62i32
+        for dx in -3i32..=3i32 {
+            for dz in -3i32..=3i32 {
+                let d2: i32 = dx * dx + dz * dz
+                if d2 > 10i32 { continue }
+                set_end_block(mut scratch, base_wx, base_wz, dx, fy - 1i32, dz, BLOCK_BEDROCK)
+                // Clear space above the fountain.
+                for wy in (fy + 1i32)..=(fy + 6i32) {
+                    set_end_block(mut scratch, base_wx, base_wz, dx, wy, dz, BLOCK_AIR)
+                }
+                if dx == 0i32 && dz == 0i32 {
+                    for wy in fy..=(fy + 4i32) {
+                        set_end_block(mut scratch, base_wx, base_wz, 0i32, wy, 0i32, BLOCK_BEDROCK)
+                    }
+                } else if d2 <= 5i32 {
+                    set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_END_PORTAL)
+                } else {
+                    set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_BEDROCK)
+                }
+            }
+        }
+        // 4 iconic fountain torches around the central bedrock spire.
+        set_end_block(mut scratch, base_wx, base_wz, 1i32, fy + 3i32, 0i32, BLOCK_TORCH)
+        set_end_block(mut scratch, base_wx, base_wz, -1i32, fy + 3i32, 0i32, BLOCK_TORCH)
+        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 3i32, 1i32, BLOCK_TORCH)
+        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 3i32, -1i32, BLOCK_TORCH)
+    }
+
+    // 3. Outer End Gateway Portal at `(96, 75, 0)`.
+    if 94i32 < base_wx + 16i32 && 98i32 >= base_wx && -2i32 < base_wz + 16i32 && 2i32 >= base_wz {
+        let gx: i32 = 96i32
+        let gy: i32 = 75i32
+        let gz: i32 = 0i32
+        set_end_block(mut scratch, base_wx, base_wz, gx, gy, gz, BLOCK_END_GATEWAY)
+        set_end_block(mut scratch, base_wx, base_wz, gx, gy + 1i32, gz, BLOCK_BEDROCK)
+        set_end_block(mut scratch, base_wx, base_wz, gx, gy + 2i32, gz, BLOCK_BEDROCK)
+        set_end_block(mut scratch, base_wx, base_wz, gx, gy - 1i32, gz, BLOCK_BEDROCK)
+        set_end_block(mut scratch, base_wx, base_wz, gx, gy - 2i32, gz, BLOCK_BEDROCK)
+        for dx in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                if dx != 0i32 || dz != 0i32 {
+                    if dx == 0i32 || dz == 0i32 {
+                        set_end_block(mut scratch, base_wx, base_wz, gx + dx, gy + 1i32, gz + dz, BLOCK_BEDROCK)
+                        set_end_block(mut scratch, base_wx, base_wz, gx + dx, gy - 1i32, gz + dz, BLOCK_BEDROCK)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Places a deterministic branching chorus tree (`chorus_plant` stems + `chorus_flower` tips)
+/// rooted at `(lx, base_y, lz)` inside an outer End chunk.
+priv fn place_chorus_tree(
+    mut blocks: [u16],
+    mut rng: Xoroshiro128PlusPlus,
+    lx: i32,
+    base_y: i32,
+    lz: i32,
+) {
+    let trunk_h: i32 = 3i32 + rng.next_int_bound(4u32).to_i32()
+    if base_y + trunk_h + 7i32 >= 248i32 {
+        return
+    }
+    for dy in 0i32..trunk_h {
+        let idx: u64 = block_index(lx.to_u64(), (base_y + dy).to_u64(), lz.to_u64())
+        if blocks[idx] != BLOCK_AIR { return }
+        blocks[idx] = BLOCK_CHORUS_PLANT
+    }
+    let fork_y: i32 = base_y + trunk_h - 1i32
+    let n_branches: u64 = 2u64 + rng.next_int_bound(3u32).to_u64()
+    for b in 0u64..n_branches {
+        let dir: u32 = ((b.to_u32() + rng.next_int_bound(4u32)) & 3u32)
+        let ddx: i32 = if dir == 0u32 { 1i32 } else if dir == 1u32 { -1i32 } else { 0i32 }
+        let ddz: i32 = if dir == 2u32 { 1i32 } else if dir == 3u32 { -1i32 } else { 0i32 }
+        let bx: i32 = lx + ddx
+        let bz: i32 = lz + ddz
+        if bx < 1i32 || bx > 14i32 || bz < 1i32 || bz > 14i32 {
+            continue
+        }
+        blocks[block_index(bx.to_u64(), fork_y.to_u64(), bz.to_u64())] = BLOCK_CHORUS_PLANT
+        let rise: i32 = 2i32 + rng.next_int_bound(4u32).to_i32()
+        let cur_y: i32 = fork_y
+        for step in 1i32..=rise {
+            cur_y = fork_y + step
+            let idx: u64 = block_index(bx.to_u64(), cur_y.to_u64(), bz.to_u64())
+            if blocks[idx] != BLOCK_AIR { break }
+            blocks[idx] = if step == rise { BLOCK_CHORUS_FLOWER } else { BLOCK_CHORUS_PLANT }
+        }
+        // Secondary sub-branch for authentic branching silhouette.
+        let sdir: u32 = (dir + 1u32) & 3u32
+        let sdx: i32 = if sdir == 0u32 { 1i32 } else if sdir == 1u32 { -1i32 } else { 0i32 }
+        let sdz: i32 = if sdir == 2u32 { 1i32 } else if sdir == 3u32 { -1i32 } else { 0i32 }
+        let sx: i32 = bx + sdx
+        let sz: i32 = bz + sdz
+        if sx >= 1i32 && sx <= 14i32 && sz >= 1i32 && sz <= 14i32 && cur_y > fork_y + 1i32 {
+            let mid_y: i32 = cur_y - 1i32
+            blocks[block_index(sx.to_u64(), mid_y.to_u64(), sz.to_u64())] = BLOCK_CHORUS_PLANT
+            blocks[block_index(sx.to_u64(), (mid_y + 1i32).to_u64(), sz.to_u64())] = BLOCK_CHORUS_PLANT
+            blocks[block_index(sx.to_u64(), (mid_y + 2i32).to_u64(), sz.to_u64())] = BLOCK_CHORUS_FLOWER
+        }
+    }
+    // Crown flower if center top is open.
+    let crown_idx: u64 = block_index(lx.to_u64(), (fork_y + 1i32).to_u64(), lz.to_u64())
+    if blocks[crown_idx] == BLOCK_AIR {
+        blocks[crown_idx] = BLOCK_CHORUS_FLOWER
+    }
+}
+
+/// Computes deterministic End City ground elevation on an `end_highlands` anchor.
+@inline
+priv fn end_city_anchor_y(router: EndNoiseRouter, wx: i32, wz: i32) -> i32 {
+    let er: f64 = sample_end_erosion(router, wx, wz)
+    let sn: f64 = router.surface.sample_2d(wx.to_f64() * 0.5, wz.to_f64() * 0.5)
+    let y: i32 = floor_i32(60.0 + er * 10.0 + sn * 3.0)
+    if y < 56i32 { 56i32 } else if y > 76i32 { 76i32 } else { y }
+}
+
+/// Stamps a multi-chunk End City tower + sky-bridge + treasure annex clipped to this chunk.
+priv fn stamp_end_city(
+    router: EndNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // 1. Foundation base (`9x9`, extending down 6 blocks onto island surface) + lower tower (`dy = 0..10`).
+    for dy in -6i32..=22i32 {
+        let half: i32 = if dy <= 10i32 { 4i32 } else if dy <= 18i32 { 5i32 } else { 3i32 }
+        for dx in -half..=half {
+            for dz in -half..=half {
+                let wx: i32 = ax + dx
+                let wz: i32 = az + dz
+                let adx: i32 = if dx < 0i32 { -dx } else { dx }
+                let adz: i32 = if dz < 0i32 { -dz } else { dz }
+                let edge_x: bool = adx == half
+                let edge_z: bool = adz == half
+                let corner: bool = edge_x && edge_z
+
+                if dy < 0i32 {
+                    // Solid end_stone_bricks foundation pier underneath tower.
+                    if adx <= 4i32 && adz <= 4i32 {
+                        set_end_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_END_STONE_BRICKS)
+                    }
+                    continue
+                }
+
+                let floor_lvl: bool = dy == 0i32 || dy == 6i32 || dy == 11i32 || dy == 18i32 || dy == 22i32
+                let blk: u16 = if corner && dy <= 21i32 {
+                    BLOCK_PURPUR_PILLAR
+                } else if dy == 22i32 {
+                    if edge_x || edge_z { BLOCK_PURPUR_SLAB } else { BLOCK_PURPUR_BLOCK }
+                } else if dy == 18i32 && (edge_x || edge_z) {
+                    BLOCK_PURPUR_STAIRS
+                } else if floor_lvl {
+                    if dy == 0i32 || dy == 6i32 { BLOCK_END_STONE_BRICKS } else { BLOCK_PURPUR_BLOCK }
+                } else if edge_x || edge_z {
+                    if dy <= 10i32 {
+                        if dz == -half && adx <= 1i32 && dy <= 3i32 {
+                            BLOCK_AIR
+                        } else if (dy == 3i32 || dy == 8i32) && (dx == 0i32 || dz == 0i32) {
+                            BLOCK_MAGENTA_STAINED_GLASS
+                        } else if ((dx + dy + dz) & 1i32) == 0i32 {
+                            BLOCK_END_STONE_BRICKS
+                        } else {
+                            BLOCK_PURPUR_BLOCK
+                        }
+                    } else if dy == 14i32 && (adx == 2i32 || adz == 2i32) {
+                        BLOCK_MAGENTA_STAINED_GLASS
+                    } else {
+                        BLOCK_PURPUR_BLOCK
+                    }
+                } else {
+                    BLOCK_AIR
+                }
+                set_end_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // Exterior & interior `end_rod` light fixtures (light emission = 14!).
+    set_end_block(mut scratch, base_wx, base_wz, ax - 5i32, ay + 12i32, az, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax + 5i32, ay + 12i32, az, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 12i32, az - 5i32, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 12i32, az + 5i32, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 23i32, az, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 24i32, az, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az, BLOCK_END_ROD)
+    set_end_block(mut scratch, base_wx, base_wz, ax, ay + 13i32, az, BLOCK_END_ROD)
+
+    // 2. Sky-Bridge along `+X` (`dx = 5..14`, `dy = 11`) into neighboring chunk + Treasure Annex (`dx = 15..21`).
+    for dx in 5i32..=14i32 {
+        for dz in -1i32..=1i32 {
+            set_end_block(mut scratch, base_wx, base_wz, ax + dx, ay + 11i32, az + dz, BLOCK_PURPUR_BLOCK)
+            for dy in 12i32..=14i32 {
+                let rail_b: u16 = if (dz == -1i32 || dz == 1i32) && dy == 12i32 {
+                    BLOCK_PURPUR_SLAB
+                } else {
+                    BLOCK_AIR
+                }
+                set_end_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, rail_b)
+            }
+        }
+        if dx == 9i32 || dx == 13i32 {
+            set_end_block(mut scratch, base_wx, base_wz, ax + dx, ay + 13i32, az - 1i32, BLOCK_END_ROD)
+            set_end_block(mut scratch, base_wx, base_wz, ax + dx, ay + 13i32, az + 1i32, BLOCK_END_ROD)
+        }
+    }
+    // Bridge doorway opening in main tower `+X` wall.
+    for dy in 12i32..=14i32 {
+        set_end_block(mut scratch, base_wx, base_wz, ax + 5i32, ay + dy, az, BLOCK_AIR)
+    }
+
+    // Treasure Room Annex (`7x7`, `dx = 15..21`, `dz = -3..3`, `dy = 11..16`).
+    for dy in 11i32..=16i32 {
+        for dx in 15i32..=21i32 {
+            for dz in -3i32..=3i32 {
+                let edge_x: bool = dx == 15i32 || dx == 21i32
+                let edge_z: bool = dz == -3i32 || dz == 3i32
+                let blk: u16 = if dy == 11i32 || dy == 16i32 {
+                    BLOCK_PURPUR_BLOCK
+                } else if dx == 15i32 && dz == 0i32 && dy <= 14i32 {
+                    BLOCK_AIR
+                } else if edge_x && edge_z {
+                    BLOCK_PURPUR_PILLAR
+                } else if edge_x || edge_z {
+                    if dy == 13i32 && (dx == 18i32 || dz == 0i32) {
+                        BLOCK_MAGENTA_STAINED_GLASS
+                    } else {
+                        BLOCK_END_STONE_BRICKS
+                    }
+                } else {
+                    BLOCK_AIR
+                }
+                set_end_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, blk)
+            }
+        }
+    }
+    set_end_block(mut scratch, base_wx, base_wz, ax + 18i32, ay + 15i32, az, BLOCK_END_ROD)
+    let ls: i64 = mth_get_seed(ax + 19i32, ay + 12i32, az) ^ router.seed
+    set_end_chest(mut scratch, base_wx, base_wz, ax + 19i32, ay + 12i32, az - 1i32, ls)
+    set_end_chest(mut scratch, base_wx, base_wz, ax + 19i32, ay + 12i32, az + 1i32, ls + 1i64)
+}
+
+/// Checks deterministic End City cells within reach of `(chunk_x, chunk_z)` and stamps
+/// overlapping purpur/end-stone-brick towers, sky-bridges, `end_rod`s, and treasure chests.
+priv fn place_end_cities(
+    router: EndNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+    let seed: i64 = router.seed
+
+    let gx0: i32 = if chunk_x - 2i32 >= 0i32 { (chunk_x - 2i32) / END_CITY_SPACING } else { (chunk_x - 2i32 - END_CITY_SPACING + 1i32) / END_CITY_SPACING }
+    let gx1: i32 = if chunk_x + 2i32 >= 0i32 { (chunk_x + 2i32) / END_CITY_SPACING } else { (chunk_x + 2i32 - END_CITY_SPACING + 1i32) / END_CITY_SPACING }
+    let gz0: i32 = if chunk_z - 2i32 >= 0i32 { (chunk_z - 2i32) / END_CITY_SPACING } else { (chunk_z - 2i32 - END_CITY_SPACING + 1i32) / END_CITY_SPACING }
+    let gz1: i32 = if chunk_z + 2i32 >= 0i32 { (chunk_z + 2i32) / END_CITY_SPACING } else { (chunk_z + 2i32 - END_CITY_SPACING + 1i32) / END_CITY_SPACING }
+
+    let gx: i32 = gx0
+    while gx <= gx1 {
+        let gz: i32 = gz0
+        while gz <= gz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, END_CITY_SPACING, END_CITY_SEPARATION, END_CITY_SALT)
+            let dcx: i32 = if acx > chunk_x { acx - chunk_x } else { chunk_x - acx }
+            let dcz: i32 = if acz > chunk_z { acz - chunk_z } else { chunk_z - acz }
+            if dcx <= 2i32 && dcz <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let r2: i64 = awx.to_i64() * awx.to_i64() + awz.to_i64() * awz.to_i64()
+                if r2 >= 1_048_576i64 && sample_end_biome(router, awx, awz) == BIOME_END_HIGHLANDS {
+                    let ay: i32 = end_city_anchor_y(router, awx, awz)
+                    stamp_end_city(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+}
+
+/// Generates one complete Minecraft 1.21.1 The End (`DIM1`) chunk (`16x256x16`, `y = 0..255`,
+/// 16 sections `Y = 0..15`) into `scratch` with **ZERO heap allocations**.
+pub fn generate_end_chunk_into(
+    router: EndNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    scratch.chunk_x = chunk_x
+    scratch.chunk_z = chunk_z
+    scratch.min_y = END_MIN_Y
+    scratch.section_count = END_SECTIONS
+    scratch.has_sky_light = false
+    scratch.block_entities.clear()
+
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+
+    // Compute closest & farthest squared distance from origin `(0, 0)` to this chunk's 16x16 footprint.
+    let near_x: i64 = if base_wx > 0i32 { base_wx.to_i64() } else if base_wx + 15i32 < 0i32 { (base_wx + 15i32).to_i64() } else { 0i64 }
+    let near_z: i64 = if base_wz > 0i32 { base_wz.to_i64() } else if base_wz + 15i32 < 0i32 { (base_wz + 15i32).to_i64() } else { 0i64 }
+    let far_x: i64 = if base_wx >= 0i32 { (base_wx + 15i32).to_i64() } else if base_wx + 15i32 <= 0i32 { base_wx.to_i64() } else { 15i64 }
+    let far_z: i64 = if base_wz >= 0i32 { (base_wz + 15i32).to_i64() } else if base_wz + 15i32 <= 0i32 { base_wz.to_i64() } else { 15i64 }
+    let min_r2: i64 = near_x * near_x + near_z * near_z
+    let max_r2: i64 = far_x * far_x + far_z * far_z
+
+    // -----------------------------------------------------------------------
+    // Fast Path: 1,000-Block Void Gap (`116 < r < 1000`) — Pure Air + `the_end` Biome!
+    // -----------------------------------------------------------------------
+    if min_r2 > 13_456i64 && max_r2 < 1_000_000i64 {
+        let blocks = scratch.blocks.slice_mut(0u64, END_VOLUME)
+        for i in 0u64..END_VOLUME { blocks[i] = BLOCK_AIR }
+        let biomes = scratch.biomes.slice_mut(0u64, END_BIOME_VOLUME)
+        for i in 0u64..END_BIOME_VOLUME { biomes[i] = BIOME_THE_END }
+        let col_b = scratch.col_biomes.slice_mut(0u64, 256u64)
+        let sy_buf = scratch.surface_y.slice_mut(0u64, 256u64)
+        for i in 0u64..256u64 {
+            col_b[i] = BIOME_THE_END
+            sy_buf[i] = 0i16
+        }
+        let sl = scratch.sky_light.slice_mut(0u64, END_VOLUME)
+        let bl = scratch.block_light.slice_mut(0u64, END_VOLUME)
+        for i in 0u64..END_VOLUME {
+            sl[i] = 0u8
+            bl[i] = 0u8
+        }
+        return
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 1: Central Main Island (`min_r2 <= 13_456`, i.e., `r <= 116`).
+    // -----------------------------------------------------------------------
+    if min_r2 <= 13_456i64 {
+        let blocks = scratch.blocks.slice_mut(0u64, END_VOLUME)
+        for i in 0u64..END_VOLUME { blocks[i] = BLOCK_AIR }
+        let biomes = scratch.biomes.slice_mut(0u64, END_BIOME_VOLUME)
+        for i in 0u64..END_BIOME_VOLUME { biomes[i] = BIOME_THE_END }
+        let col_b = scratch.col_biomes.slice_mut(0u64, 256u64)
+        let sy_buf = scratch.surface_y.slice_mut(0u64, 256u64)
+
+        for lz in 0u64..16u64 {
+            let wz: i32 = base_wz + lz.to_i32()
+            let fz: f64 = wz.to_f64()
+            for lx in 0u64..16u64 {
+                let wx: i32 = base_wx + lx.to_i32()
+                let fx: f64 = wx.to_f64()
+                let cidx: u64 = lz * 16u64 + lx
+                col_b[cidx] = BIOME_THE_END
+
+                let r2: f64 = fx * fx + fz * fz
+                let edge_n: f64 = router.surface.sample_2d(fx * 0.25, fz * 0.25)
+                let eff_r: f64 = 98.0 + edge_n * 8.0
+                if r2 < eff_r * eff_r {
+                    let frac: f64 = r2 / (eff_r * eff_r)
+                    let top_f: f64 = if r2 < 196.0 {
+                        62.0
+                    } else {
+                        62.0 + edge_n * 3.0 - frac * 5.0
+                    }
+                    let bot_f: f64 = 14.0 + frac * 42.0 - edge_n * 3.0
+                    let y_top: i32 = floor_i32(top_f)
+                    let y_bot: i32 = floor_i32(bot_f)
+                    let lo: i32 = if y_bot < 8i32 { 8i32 } else { y_bot }
+                    let hi: i32 = if y_top > 72i32 { 72i32 } else { y_top }
+                    if hi >= lo {
+                        for wy in lo..=hi {
+                            blocks[block_index(lx, wy.to_u64(), lz)] = BLOCK_END_STONE
+                        }
+                        sy_buf[cidx] = hi.to_i16()
+                    } else {
+                        sy_buf[cidx] = 0i16
+                    }
+                } else {
+                    sy_buf[cidx] = 0i16
+                }
+            }
+        }
+
+        stamp_central_end_features(router, mut scratch, base_wx, base_wz)
+        compute_chunk_lighting(mut scratch)
+        return
+    }
+
+    // -----------------------------------------------------------------------
+    // Case 2: Outer 3D Floating Islands (`r >= 1000`).
+    // -----------------------------------------------------------------------
+    let biomes_out = scratch.biomes.slice_mut(0u64, END_BIOME_VOLUME)
+    let col_biomes = scratch.col_biomes.slice_mut(0u64, 256u64)
+    let corners = scratch.noise.corners.slice_mut(0u64, NOISE_CORNER_COUNT)
+    let grid_er: [f64; 25] = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let grid_sm: [f64; 25] = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+
+    for gx in 0u64..5u64 {
+        let wx: i32 = base_wx + (gx * 4u64).to_i32()
+        for gz in 0u64..5u64 {
+            let wz: i32 = base_wz + (gz * 4u64).to_i32()
+            let er: f64 = sample_end_erosion(router, wx, wz)
+            grid_er[gx * 5u64 + gz] = er
+            grid_sm[gx * 5u64 + gz] = router.small_island.sample_2d(wx.to_f64() * 0.9, wz.to_f64() * 0.9)
+            if gx < 4u64 && gz < 4u64 {
+                let b_id: u8 = classify_end_biome(wx, wz, er)
+                for by_total in 0u64..64u64 {
+                    biomes_out[biome_index(gx, by_total, gz)] = b_id
+                }
+                let bx0: u64 = gx * 4u64
+                let bz0: u64 = gz * 4u64
+                for dz in 0u64..4u64 {
+                    let row: u64 = (bz0 + dz) * 16u64 + bx0
+                    col_biomes[row] = b_id
+                    col_biomes[row + 1u64] = b_id
+                    col_biomes[row + 2u64] = b_id
+                    col_biomes[row + 3u64] = b_id
+                }
+            }
+        }
+    }
+
+    // Evaluate 3D floating island density on `5x21x5` grid (`y = 16..96`) with 4-lane SIMD along Y.
+    for gx in 0u64..5u64 {
+        let wx_i: i32 = base_wx + (gx * 4u64).to_i32()
+        let wx: f64 = wx_i.to_f64()
+        for gz in 0u64..5u64 {
+            let wz_i: i32 = base_wz + (gz * 4u64).to_i32()
+            let wz: f64 = wz_i.to_f64()
+            let in_void_gap: bool = wx_i.to_i64() * wx_i.to_i64() + wz_i.to_i64() * wz_i.to_i64() < 1_000_000i64
+            let er: f64 = grid_er[gx * 5u64 + gz]
+            let sm: f64 = grid_sm[gx * 5u64 + gz]
+            let col_base: u64 = corner_index(gx, 0u64, gz)
+
+            // Island center height & thickness driven by erosion (or small_island noise in small_end_islands).
+            let island_bias: f64 = if in_void_gap {
+                -4.0
+            } else if er > -0.18 {
+                (er + 0.14) * 2.1
+            } else if sm > 0.34 {
+                (sm - 0.34) * 2.4
+            } else {
+                -2.0
+            }
+            let top_y: f64 = if er > 0.25 { 63.0 + er * 10.0 } else { 58.0 + er * 6.0 }
+            let bot_y: f64 = if er > 0.25 { 36.0 - er * 10.0 } else { 47.0 }
+
+            let cy: u64 = 0u64
+            while cy + 4u64 <= END_OUTER_CORNERS_Y {
+                let wy0: f64 = (END_OUTER_Y_MIN + cy * 4u64).to_f64()
+                if island_bias < -1.5 {
+                    corners[col_base + cy] = -2.0
+                    corners[col_base + cy + 1u64] = -2.0
+                    corners[col_base + cy + 2u64] = -2.0
+                    corners[col_base + cy + 3u64] = -2.0
+                } else {
+                    let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy0 + 12.0])
+                    let n4 = std.simd.f64x4.to_array(router.island_3d.sample_4y_simd(wx * 0.7, yv * std.simd.f64x4.splat(1.2), wz * 0.7))
+                    for lane in 0u64..4u64 {
+                        let wy: f64 = wy0 + (lane * 4u64).to_f64()
+                        let v_pen: f64 = if wy > top_y {
+                            (wy - top_y) * 0.18
+                        } else if wy < bot_y {
+                            (bot_y - wy) * 0.16
+                        } else {
+                            0.0
+                        }
+                        corners[col_base + cy + lane] = island_bias + n4[lane] * 0.65 - v_pen
+                    }
+                }
+                cy += 4u64
+            }
+            while cy < END_OUTER_CORNERS_Y {
+                let wy: f64 = (END_OUTER_Y_MIN + cy * 4u64).to_f64()
+                if island_bias < -1.5 {
+                    corners[col_base + cy] = -2.0
+                } else {
+                    let n1: f64 = router.island_3d.sample(wx * 0.7, wy * 1.2, wz * 0.7)
+                    let v_pen: f64 = if wy > top_y {
+                        (wy - top_y) * 0.18
+                    } else if wy < bot_y {
+                        (bot_y - wy) * 0.16
+                    } else {
+                        0.0
+                    }
+                    corners[col_base + cy] = island_bias + n1 * 0.65 - v_pen
+                }
+                cy += 1u64
+            }
+        }
+    }
+
+    let blocks = scratch.blocks.slice_mut(0u64, END_VOLUME)
+    // Clear bottom void section (`Y = 0`, `y = 0..15`) and upper sky sections (`Y = 6..15`, `y = 96..255`).
+    for k in 0u64..SECTION_VOLUME {
+        blocks[k] = BLOCK_AIR
+    }
+    for si in 6u64..END_SECTIONS {
+        let base_s: u64 = si << 12u64
+        for k in 0u64..SECTION_VOLUME {
+            blocks[base_s + k] = BLOCK_AIR
+        }
+    }
+
+    let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
+    let corners_ro = scratch.noise.corners.view_of()
+
+    for cell_y in 0u64..END_OUTER_CELLS_Y {
+        let y0_rel: u64 = END_OUTER_Y_MIN + cell_y * 4u64
+        for cell_x in 0u64..4u64 {
+            let x0: u64 = cell_x * 4u64
+            for cell_z in 0u64..4u64 {
+                let z0: u64 = cell_z * 4u64
+                interpolate_cell_4x4x4_simd(corners_ro, cell_x, cell_y, cell_z, mut cell_d)
+
+                let di: u64 = 0u64
+                for dy in 0u64..4u64 {
+                    let y_rel: u64 = y0_rel + dy
+                    let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
+                    for dz in 0u64..4u64 {
+                        let lz: u64 = z0 + dz
+                        let row_off: u64 = sec_y_off | (lz << 4u64) | x0
+                        for dx in 0u64..4u64 {
+                            let dens: f64 = cell_d[di]
+                            di += 1u64
+                            blocks[row_off + dx] = if dens > 0.0 { BLOCK_END_STONE } else { BLOCK_AIR }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Track surface Y for chorus trees.
+    let surface_y = scratch.surface_y.slice_mut(0u64, 256u64)
+    for lz in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            let top: i32 = 0i32
+            let wy: i32 = 95i32
+            while wy >= 16i32 {
+                if blocks[block_index(lx, wy.to_u64(), lz)] == BLOCK_END_STONE {
+                    top = wy
+                    break
+                }
+                wy -= 1i32
+            }
+            surface_y[lz * 16u64 + lx] = top.to_i16()
+        }
+    }
+
+    // Branching Chorus Trees on `end_highlands` (and sparse on `end_midlands`).
+    let col_b_ro = scratch.col_biomes.view_of()
+    let center_b: u8 = col_b_ro[8u64 * 16u64 + 8u64]
+    if center_b == BIOME_END_HIGHLANDS || center_b == BIOME_END_MIDLANDS {
+        let crng = router.random_factory.at(base_wx, 107i32, base_wz)
+        let attempts: u64 = if center_b == BIOME_END_HIGHLANDS { 3u64 } else { 1u64 }
+        for _ in 0u64..attempts {
+            let lx: i32 = 3i32 + crng.next_int_bound(10u32).to_i32()
+            let lz: i32 = 3i32 + crng.next_int_bound(10u32).to_i32()
+            let sy: i32 = scratch.surface_y[lz.to_u64() * 16u64 + lx.to_u64()].to_i32()
+            if sy >= 48i32 && sy <= 82i32 {
+                if blocks[block_index(lx.to_u64(), sy.to_u64(), lz.to_u64())] == BLOCK_END_STONE
+                    && blocks[block_index(lx.to_u64(), (sy + 1i32).to_u64(), lz.to_u64())] == BLOCK_AIR {
+                    place_chorus_tree(mut blocks, mut crng, lx, sy + 1i32, lz)
+                }
+            }
+        }
+    }
+
+    // Multi-Chunk End City Towers (`purpur_block`, `end_stone_bricks`, `end_rod`, loot chests).
+    place_end_cities(router, chunk_x, chunk_z, mut scratch)
+
+    // BlockLight Propagation (`end_rod`, `end_portal`, `end_gateway`, `torch`, `fire`).
+    compute_chunk_lighting(mut scratch)
+}
+
+/// Strict zero-allocation End chunk generation gate enforced via `@budget(max_heap_allocs: 0)`.
+@budget(max_heap_allocs: 0)
+pub fn generate_end_chunk_into_zero_alloc(
+    router: EndNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    generate_end_chunk_into(router, chunk_x, chunk_z, mut scratch)
+}

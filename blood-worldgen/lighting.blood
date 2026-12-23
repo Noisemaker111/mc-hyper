@@ -1,10 +1,12 @@
-/// Exact Minecraft 1.21.1 `SkyLight` & `BlockLight` Propagation Engine (Zero-Alloc).
+/// Exact Minecraft 1.21.1 `SkyLight` & `BlockLight` Propagation Engine (Zero-Alloc)
+/// + Fast Multi-Chunk Cross-Border Relight (`lx = 0/15`, `lz = 0/15` Seams).
 ///
 /// Computes per-voxel `0..=15` sky light (Overworld: vertical sun column pass + 6-neighbor BFS
-/// under overhangs, canopies, caves, and structures) and block light (Overworld & Nether:
-/// lava, glowstone, shroomlight, torches, lanterns, glow berries, crying obsidian, fire,
-/// soul fire, magma, amethyst clusters, sculk catalyst/sensor/shrieker + 6-neighbor BFS),
-/// packing directly into standard 2048-byte Anvil nibble arrays with ZERO hot-loop heap allocs.
+/// under overhangs, canopies, caves, and structures) and block light (Overworld, Nether & End:
+/// lava, glowstone, shroomlight, end_portal, end_gateway, end_rod, torches, lanterns, glow berries,
+/// crying obsidian, fire, soul fire, magma, amethyst clusters, sculk catalyst/sensor/shrieker +
+/// 6-neighbor BFS), seamlessly propagates light across chunk seams during `gen-world`, and packs
+/// directly into standard 2048-byte Anvil nibble arrays with ZERO hot-loop heap allocs.
 namespace worldgen
 
 /// Returns Minecraft 1.21.1 block light emission (`0..=15`) for any block state ID.
@@ -16,7 +18,10 @@ pub fn block_light_emission(id: u16) -> u8 {
         18610u16 => 15u8, // shroomlight
         18506u16 => 15u8, // lantern
         2391u16 => 15u8,  // fire
+        7406u16 => 15u8,  // end_portal
+        12514u16 => 15u8, // end_gateway
         2355u16 => 14u8,  // torch
+        12338u16 => 14u8, // end_rod
         24770u16 => 14u8, // cave_vines (glow berries)
         19449u16 => 10u8, // crying_obsidian
         5858u16 => 10u8,  // soul_torch
@@ -24,13 +29,14 @@ pub fn block_light_emission(id: u16) -> u8 {
         22929u16 => 6u8,  // sculk_catalyst
         21042u16 => 5u8,  // amethyst_cluster
         12543u16 => 3u8,  // magma_block
+        7411u16 => 1u8,   // end_portal_frame
         22320u16 => 1u8,  // sculk_sensor
         22937u16 => 1u8,  // sculk_shrieker
         _ => 0u8,
     }
 }
 
-/// Returns vertical light opacity (`0` = transparent, `1` = water/leaves/ice, `15` = opaque).
+/// Returns vertical light opacity (`0` = transparent, `1` = water/leaves/ice/cobweb/spawner, `15` = opaque).
 @inline(always)
 pub fn light_opacity(id: u16) -> u8 {
     match id {
@@ -43,9 +49,11 @@ pub fn light_opacity(id: u16) -> u8 {
         5858u16 => 0u8,   // soul_torch
         18506u16 => 0u8,  // lantern
         6810u16 => 0u8,   // glass_pane
+        5947u16 => 0u8,   // magenta_stained_glass
         5848u16 => 0u8,   // oak_fence
         11757u16 => 0u8,  // dark_oak_fence
         6772u16 => 0u8,   // iron_bars
+        6776u16 => 0u8,   // chain
         4278u16 => 0u8,   // wheat
         8595u16 => 0u8,   // carrots
         5772u16 => 0u8,   // snow
@@ -70,9 +78,19 @@ pub fn light_opacity(id: u16) -> u8 {
         5651u16 => 0u8,   // stone_pressure_plate
         18472u16 => 0u8,  // bell
         4601u16 => 0u8,   // oak_door
+        5663u16 => 0u8,   // iron_door
+        4663u16 => 0u8,   // rail
         2955u16 => 0u8,   // chest
+        7406u16 => 0u8,   // end_portal
+        7411u16 => 0u8,   // end_portal_frame
+        12338u16 => 0u8,  // end_rod
+        12403u16 => 0u8,  // chorus_plant
+        12404u16 => 0u8,  // chorus_flower
+        12514u16 => 0u8,  // end_gateway
         80u16 => 1u8,     // water
         5780u16 => 1u8,   // ice
+        2004u16 => 1u8,   // cobweb
+        2873u16 => 1u8,   // spawner
         264u16 => 1u8,    // oak_leaves
         292u16 => 1u8,    // spruce_leaves
         320u16 => 1u8,    // birch_leaves
@@ -82,19 +100,21 @@ pub fn light_opacity(id: u16) -> u8 {
     }
 }
 
-/// Runs a 6-neighbor BFS light flood-fill over `light[0..vol]` using the pre-allocated
-/// ring buffer `queue[0..LIGHT_QUEUE_CAP]` starting from `[q_head..q_tail)`.
+/// Runs a 6-neighbor BFS light flood-fill over `light[0..vol]` using the power-of-two
+/// ring buffer `queue[0..q_cap]` (`q_mask = q_cap - 1`) starting from `[q_head..q_tail)`.
 @inline
-priv fn bfs_propagate_light(
+priv fn bfs_propagate_light_ring(
     blocks: [u16],
     mut light: [u8],
     mut queue: [u32],
+    q_cap: u64,
+    q_mask: u64,
     height: u64,
     mut q_head: u64,
     mut q_tail: u64,
 ) {
     while q_head != q_tail {
-        let idx: u64 = queue[q_head & LIGHT_QUEUE_MASK].to_u64()
+        let idx: u64 = queue[q_head & q_mask].to_u64()
         q_head += 1u64
         let cur: u8 = light[idx]
         if cur <= 1u8 {
@@ -115,8 +135,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -133,8 +153,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -151,8 +171,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -169,8 +189,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -187,8 +207,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -205,8 +225,8 @@ priv fn bfs_propagate_light(
                     let nl: u8 = cur - atten
                     if nl > light[n] {
                         light[n] = nl
-                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
-                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                        if nl > 1u8 && (q_tail - q_head) < q_cap {
+                            queue[q_tail & q_mask] = n.to_u32()
                             q_tail += 1u64
                         }
                     }
@@ -214,6 +234,18 @@ priv fn bfs_propagate_light(
             }
         }
     }
+}
+
+@inline
+priv fn bfs_propagate_light(
+    blocks: [u16],
+    mut light: [u8],
+    mut queue: [u32],
+    height: u64,
+    mut q_head: u64,
+    mut q_tail: u64,
+) {
+    bfs_propagate_light_ring(blocks, mut light, mut queue, LIGHT_QUEUE_CAP, LIGHT_QUEUE_MASK, height, mut q_head, mut q_tail)
 }
 
 /// Computes exact `SkyLight` (when `scratch.has_sky_light`) and `BlockLight` across all active
@@ -327,7 +359,7 @@ pub fn compute_chunk_lighting(mut scratch: ChunkScratch) {
     for idx in 0u64..active_vol {
         let b: u16 = blocks[idx]
         // Fast skip for the overwhelmingly common non-emitting blocks.
-        if b == BLOCK_AIR || b == BLOCK_STONE || b == BLOCK_DEEPSLATE || b == BLOCK_NETHERRACK || b == BLOCK_WATER || b == BLOCK_CAVE_AIR || b == BLOCK_DIRT || b == BLOCK_GRASS_BLOCK {
+        if b == BLOCK_AIR || b == BLOCK_STONE || b == BLOCK_DEEPSLATE || b == BLOCK_NETHERRACK || b == BLOCK_END_STONE || b == BLOCK_WATER || b == BLOCK_CAVE_AIR || b == BLOCK_DIRT || b == BLOCK_GRASS_BLOCK {
             continue
         }
         let em: u8 = block_light_emission(b)
@@ -377,4 +409,156 @@ pub fn pack_light_nibbles_into(light4096: [u8], mut out: Vec<u8>) requires light
 pub fn read_light_nibble(nibbles: [u8], idx: u64) -> u8 requires nibbles.len() == LIGHT_NIBBLE_BYTES && idx < SECTION_VOLUME {
     let b: u8 = nibbles[idx >> 1u64]
     if (idx & 1u64) == 0u64 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Cross-Chunk Seam Light Propagation (`lx = 0/15`, `lz = 0/15`)
+// ---------------------------------------------------------------------------
+
+pub const BORDER_QUEUE_CAP: u64 = 32_768u64
+pub const BORDER_QUEUE_MASK: u64 = 32_767u64
+pub const BORDER_FACE_MAX_BYTES: u64 = 6144u64
+
+/// Extracts a vertical `16 x (sec_cnt * 16)` light slice along `lx = src_lx` (`0` or `15`)
+/// into `face_out[0..(sec_cnt * 256)]` for alias-free cross-chunk seam propagation.
+@inline
+pub fn extract_light_face_x(src_light: [u8], sec_cnt: u64, src_lx: u64, mut face_out: [u8]) {
+    let height: u64 = sec_cnt * 16u64
+    let fi: u64 = 0u64
+    for y_rel in 0u64..height {
+        let y_off: u64 = y_rel << 8u64
+        for lz in 0u64..16u64 {
+            face_out[fi] = src_light[y_off | (lz << 4u64) | src_lx]
+            fi += 1u64
+        }
+    }
+}
+
+/// Applies an extracted donor X-border face (`face_in`) onto receiver chunk face `lx = dst_lx`
+/// (`0` or `15`), running a targeted 6-neighbor BFS inside `dst_light` only where voxels
+/// strictly brighten. Returns the count of seam face voxels brightened.
+pub fn apply_light_face_x(
+    face_in: [u8],
+    dst_blocks: [u16],
+    mut dst_light: [u8],
+    mut queue: [u32],
+    sec_cnt: u64,
+    dst_lx: u64,
+) -> u64 {
+    let height: u64 = sec_cnt * 16u64
+    let q_cap: u64 = BORDER_QUEUE_CAP
+    let q_head: u64 = 0u64
+    let q_tail: u64 = 0u64
+    let seeded: u64 = 0u64
+    let fi: u64 = 0u64
+
+    for y_rel in 0u64..height {
+        let y_off: u64 = y_rel << 8u64
+        for lz in 0u64..16u64 {
+            let sl: u8 = face_in[fi]
+            fi += 1u64
+            if sl <= 1u8 {
+                continue
+            }
+            let d_idx: u64 = y_off | (lz << 4u64) | dst_lx
+            let cur_d: u8 = dst_light[d_idx]
+            if cur_d + 1u8 >= sl {
+                continue
+            }
+            let op: u8 = light_opacity(dst_blocks[d_idx])
+            if op >= 15u8 {
+                continue
+            }
+            let atten: u8 = if op > 1u8 { op } else { 1u8 }
+            if sl > atten {
+                let nl: u8 = sl - atten
+                if nl > cur_d {
+                    dst_light[d_idx] = nl
+                    seeded += 1u64
+                    if nl > 1u8 && q_tail < q_cap {
+                        queue[q_tail] = d_idx.to_u32()
+                        q_tail += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if q_tail > 0u64 {
+        bfs_propagate_light_ring(dst_blocks, mut dst_light, mut queue, q_cap, BORDER_QUEUE_MASK, height, mut q_head, mut q_tail)
+    }
+    seeded
+}
+
+/// Extracts a vertical `16 x (sec_cnt * 16)` light slice along `lz = src_lz` (`0` or `15`)
+/// into `face_out[0..(sec_cnt * 256)]` for alias-free cross-chunk seam propagation.
+@inline
+pub fn extract_light_face_z(src_light: [u8], sec_cnt: u64, src_lz: u64, mut face_out: [u8]) {
+    let height: u64 = sec_cnt * 16u64
+    let src_z_off: u64 = src_lz << 4u64
+    let fi: u64 = 0u64
+    for y_rel in 0u64..height {
+        let s_row: u64 = (y_rel << 8u64) | src_z_off
+        for lx in 0u64..16u64 {
+            face_out[fi] = src_light[s_row | lx]
+            fi += 1u64
+        }
+    }
+}
+
+/// Applies an extracted donor Z-border face (`face_in`) onto receiver chunk face `lz = dst_lz`
+/// (`0` or `15`), running a targeted 6-neighbor BFS inside `dst_light` only where voxels
+/// strictly brighten. Returns the count of seam face voxels brightened.
+pub fn apply_light_face_z(
+    face_in: [u8],
+    dst_blocks: [u16],
+    mut dst_light: [u8],
+    mut queue: [u32],
+    sec_cnt: u64,
+    dst_lz: u64,
+) -> u64 {
+    let height: u64 = sec_cnt * 16u64
+    let q_cap: u64 = BORDER_QUEUE_CAP
+    let q_head: u64 = 0u64
+    let q_tail: u64 = 0u64
+    let seeded: u64 = 0u64
+    let dst_z_off: u64 = dst_lz << 4u64
+    let fi: u64 = 0u64
+
+    for y_rel in 0u64..height {
+        let d_row: u64 = (y_rel << 8u64) | dst_z_off
+        for lx in 0u64..16u64 {
+            let sl: u8 = face_in[fi]
+            fi += 1u64
+            if sl <= 1u8 {
+                continue
+            }
+            let d_idx: u64 = d_row | lx
+            let cur_d: u8 = dst_light[d_idx]
+            if cur_d + 1u8 >= sl {
+                continue
+            }
+            let op: u8 = light_opacity(dst_blocks[d_idx])
+            if op >= 15u8 {
+                continue
+            }
+            let atten: u8 = if op > 1u8 { op } else { 1u8 }
+            if sl > atten {
+                let nl: u8 = sl - atten
+                if nl > cur_d {
+                    dst_light[d_idx] = nl
+                    seeded += 1u64
+                    if nl > 1u8 && q_tail < q_cap {
+                        queue[q_tail] = d_idx.to_u32()
+                        q_tail += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if q_tail > 0u64 {
+        bfs_propagate_light_ring(dst_blocks, mut dst_light, mut queue, q_cap, BORDER_QUEUE_MASK, height, mut q_head, mut q_tail)
+    }
+    seeded
 }

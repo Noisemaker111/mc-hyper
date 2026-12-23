@@ -1,18 +1,21 @@
-/// Comprehensive Phase 1 + Phase 2 test suite for `blood-worldgen`:
+/// Comprehensive Phase 1 + Phase 2 + Phase 3 test suite for `blood-worldgen`:
 /// 1. Bit-exact JDK 25 parity tests for RFC 1321 MD5, `Xoroshiro128++`, `LegacyRandomSource`,
 ///    `Mth.getSeed`, and `ImprovedNoise`.
 /// 2. SIMD `f64x4` vs scalar parity for `ImprovedNoise.noise_4y_simd` and `4x4x4` cell interpolation.
-/// 3. 6-parameter Overworld surface + subterranean (`dripstone_caves`, `lush_caves`, `deep_dark`)
-///    and 5-biome Nether climate verification.
+/// 3. 6-parameter Overworld surface + subterranean (`dripstone_caves`, `lush_caves`, `deep_dark`),
+///    5-biome Nether, and 5-biome End climate verification.
 /// 4. Overworld terrain invariants: bedrock, deepslate, caves, aquifers, all 7 ores, trees,
 ///    dripstone/lush/deep_dark features, amethyst geodes, and underground lava/water springs.
 /// 5. Multi-chunk Overworld structures: Plains Villages, Ruined Portals, Desert Temples,
-///    Pillager Outposts + loot chest/furnace/bell block entities.
-/// 6. Pure-Blood Nether (`DIM-1`) terrain, bedrock floor/ceiling, `y=31` lava sea, 5 biomes,
-///    glowstone clusters, quartz/gold/ancient_debris ores, and BlockLight.
-/// 7. Exact `SkyLight` & `BlockLight` BFS propagation & 2048-byte Anvil nibble packing.
+///    Pillager Outposts, Concentric-Ring Strongholds (12 `end_portal_frame`s + silverfish spawner
+///    + library), and Mineshafts (rails, torches, cobwebs, cave-spider spawner, loot chests).
+/// 6. Pure-Blood Nether (`DIM-1`) and The End (`DIM1`: central island + 10 obsidian pillars with
+///    iron-bar cages + bedrock exit fountain, 1,000-block void gap, outer 3D floating islands +
+///    branching chorus trees + End City towers + loot chests).
+/// 7. Exact `SkyLight` & `BlockLight` BFS propagation, seamless cross-chunk border relighting
+///    (`lx = 0/15`, `lz = 0/15`), and 2048-byte Anvil nibble packing.
 /// 8. Strict `@budget(max_heap_allocs: 0)` hot-loop verification & ST/MT `PoolTasks` determinism.
-/// 9. Multi-region `.mca` write + Zlib inflate + binary NBT verification for BOTH Overworld & Nether.
+/// 9. Multi-region `.mca` write + Zlib inflate + binary NBT verification for ALL 3 dimensions.
 namespace worldgen
 
 test "md5_seed_from_hash_of_matches_jdk25_bit_exact" {
@@ -576,6 +579,7 @@ test "paletted_section_and_multi_region_mca_roundtrip_overworld_and_nether" {
         assert gen_ne.chunks_generated == 25u64
         assert gen_ne.regions_written == 4u64
         assert gen_ne.total_mca_bytes >= 4u64 * HEADER_BYTES
+        assert gen_ne.border_light_updates > 0u64
 
         let ver_ne = verify_world_mca_dim(out_dir, .Nether)?
         assert ver_ne.errors == 0u64
@@ -583,7 +587,20 @@ test "paletted_section_and_multi_region_mca_roundtrip_overworld_and_nether" {
         assert ver_ne.chunks_decoded == 25u64
         assert ver_ne.total_uncompressed_nbt_bytes > 100_000u64
 
-        // 3. Valid GZip `level.dat`
+        // 3. The End (`DIM1/region/r.*.mca`) — central island + outer island regions
+        let gen_end = generate_world_mca_dim(123456789i64, 3i32, out_dir, .End)?
+        assert gen_end.chunks_generated == 49u64
+        assert gen_end.regions_written == 4u64
+        assert gen_end.total_mca_bytes >= 4u64 * HEADER_BYTES
+        assert gen_end.border_light_updates > 0u64
+
+        let ver_end = verify_world_mca_dim(out_dir, .End)?
+        assert ver_end.errors == 0u64
+        assert ver_end.regions_checked == 4u64
+        assert ver_end.chunks_decoded == 49u64
+        assert ver_end.total_uncompressed_nbt_bytes > 100_000u64
+
+        // 4. Valid GZip `level.dat`
         let level_bytes = std.sys.Fs.read(std.path.join(out_dir, "level.dat"))?
         assert level_bytes.len() > 32u64
         assert level_bytes[0] == 0x1Fu8
@@ -600,4 +617,311 @@ test "paletted_section_and_multi_region_mca_roundtrip_overworld_and_nether" {
         AnvilWriteError.ChunkTooLarge { .. } => { assert false },
         AnvilWriteError.RegionBuildFailed => { assert false },
     }
+}
+
+test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_alloc" {
+    let seed: i64 = 123456789i64
+    let erouter = EndNoiseRouter.new(seed)
+    let scratch = ChunkScratch.new()
+
+    // 1. Strict zero-alloc gate on central island, void gap, and outer islands.
+    let a0: u64 = std.perf.heap_allocs()
+    generate_end_chunk_into_zero_alloc(erouter, 0i32, 0i32, mut scratch)
+    generate_end_chunk_into_zero_alloc(erouter, 25i32, 0i32, mut scratch)
+    generate_end_chunk_into_zero_alloc(erouter, 80i32, 0i32, mut scratch)
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert scratch.min_y == 0i32
+    assert scratch.section_count == END_SECTIONS
+    assert !scratch.has_sky_light
+
+    // 2. Central island (`cx, cz in -6..=6`): exit fountain, end_portal, torches, 10 obsidian pillars + 2 iron-bar cages, end_gateway.
+    let seen_end_stone: bool = false
+    let seen_obsidian: bool = false
+    let seen_iron_bars: bool = false
+    let seen_bedrock: bool = false
+    let seen_end_portal: bool = false
+    let seen_end_gateway: bool = false
+    let seen_torch: bool = false
+    let central_lit_air: u64 = 0u64
+
+    let cx: i32 = -4i32
+    while cx <= 6i32 {
+        let cz: i32 = -4i32
+        while cz <= 4i32 {
+            generate_end_chunk_into_zero_alloc(erouter, cx, cz, mut scratch)
+            let b = scratch.blocks.view_of()
+            let bl = scratch.block_light.view_of()
+            for i in 0u64..END_VOLUME {
+                let id: u16 = b[i]
+                if id == BLOCK_END_STONE { seen_end_stone = true }
+                else if id == BLOCK_OBSIDIAN { seen_obsidian = true }
+                else if id == BLOCK_IRON_BARS { seen_iron_bars = true }
+                else if id == BLOCK_BEDROCK { seen_bedrock = true }
+                else if id == BLOCK_END_PORTAL { seen_end_portal = true }
+                else if id == BLOCK_END_GATEWAY { seen_end_gateway = true }
+                else if id == BLOCK_TORCH { seen_torch = true }
+                else if id == BLOCK_AIR && bl[i] > 0u8 { central_lit_air += 1u64 }
+            }
+            cz += 1i32
+        }
+        cx += 1i32
+    }
+    assert seen_end_stone && seen_obsidian && seen_iron_bars && seen_bedrock
+    assert seen_end_portal && seen_end_gateway && seen_torch
+    assert central_lit_air > 500u64
+
+    // 3. Authentic 1,000-block void gap (`cx = 20..50`, `r = 320..800`): 100% pure air + `the_end` biome!
+    for vcx in [20i32, 35i32, 50i32] {
+        generate_end_chunk_into_zero_alloc(erouter, vcx, 0i32, mut scratch)
+        let b = scratch.blocks.view_of()
+        for i in 0u64..END_VOLUME {
+            assert b[i] == BLOCK_AIR
+        }
+        assert scratch.biomes[0] == BIOME_THE_END
+    }
+
+    // 4. Outer 3D floating islands (`r >= 1000`): all 4 outer biomes + branching chorus trees + End City towers + treasure chests.
+    let seen_biomes: u64 = 1u64 << BIOME_THE_END.to_u64()
+    let seen_chorus_plant: bool = false
+    let seen_chorus_flower: bool = false
+    let outer_end_stone: u64 = 0u64
+    let ox: i32 = 66i32
+    while ox <= 116i32 {
+        let oz: i32 = -20i32
+        while oz <= 20i32 {
+            generate_end_chunk_into_zero_alloc(erouter, ox, oz, mut scratch)
+            for bi in 0u64..256u64 {
+                seen_biomes |= 1u64 << scratch.col_biomes[bi].to_u64()
+            }
+            let b = scratch.blocks.view_of()
+            for i in 0u64..END_VOLUME {
+                let id: u16 = b[i]
+                if id == BLOCK_END_STONE { outer_end_stone += 1u64 }
+                else if id == BLOCK_CHORUS_PLANT { seen_chorus_plant = true }
+                else if id == BLOCK_CHORUS_FLOWER { seen_chorus_flower = true }
+            }
+            oz += 8i32
+        }
+        ox += 5i32
+    }
+    assert (seen_biomes & (1u64 << BIOME_THE_END.to_u64())) != 0u64
+    assert (seen_biomes & (1u64 << BIOME_END_HIGHLANDS.to_u64())) != 0u64
+    assert (seen_biomes & (1u64 << BIOME_END_MIDLANDS.to_u64())) != 0u64
+    assert (seen_biomes & (1u64 << BIOME_SMALL_END_ISLANDS.to_u64())) != 0u64
+    assert (seen_biomes & (1u64 << BIOME_END_BARRENS.to_u64())) != 0u64
+    assert outer_end_stone > 20_000u64
+    assert seen_chorus_plant && seen_chorus_flower
+
+    // 5. Locate a deterministic End City on `end_highlands` (`r >= 1024`) and verify multi-chunk purpur tower, end_rod, and treasure chests!
+    let found_city: bool = false
+    let gx: i32 = 4i32
+    while gx <= 12i32 && !found_city {
+        let gz: i32 = -6i32
+        while gz <= 6i32 && !found_city {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, END_CITY_SPACING, END_CITY_SEPARATION, END_CITY_SALT)
+            let awx: i32 = acx * 16i32 + 8i32
+            let awz: i32 = acz * 16i32 + 8i32
+            if awx.to_i64() * awx.to_i64() + awz.to_i64() * awz.to_i64() >= 1_048_576i64
+                && sample_end_biome(erouter, awx, awz) == BIOME_END_HIGHLANDS {
+                let has_purpur: bool = false
+                let has_bricks: bool = false
+                let has_end_rod: bool = false
+                let has_glass: bool = false
+                let city_chests: u64 = 0u64
+                let lit_city_air: u64 = 0u64
+                for dcx in -1i32..=2i32 {
+                    for dcz in -1i32..=1i32 {
+                        generate_end_chunk_into_zero_alloc(erouter, acx + dcx, acz + dcz, mut scratch)
+                        let b = scratch.blocks.view_of()
+                        let bl = scratch.block_light.view_of()
+                        for i in 0u64..END_VOLUME {
+                            let id: u16 = b[i]
+                            if id == BLOCK_PURPUR_BLOCK || id == BLOCK_PURPUR_PILLAR { has_purpur = true }
+                            else if id == BLOCK_END_STONE_BRICKS { has_bricks = true }
+                            else if id == BLOCK_END_ROD { has_end_rod = true }
+                            else if id == BLOCK_MAGENTA_STAINED_GLASS { has_glass = true }
+                            else if id == BLOCK_AIR && bl[i] > 0u8 { lit_city_air += 1u64 }
+                        }
+                        for bi in 0u64..scratch.block_entities.len() {
+                            if scratch.block_entities[bi].loot_table_id == LOOT_END_CITY_TREASURE {
+                                city_chests += 1u64
+                            }
+                        }
+                    }
+                }
+                assert has_purpur && has_bricks && has_end_rod && has_glass
+                assert city_chests == 2u64
+                assert lit_city_air > 500u64
+                found_city = true
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+    assert found_city
+
+    // 6. ST vs MT PoolTasks determinism for The End.
+    let st_end: u64 = 0u64
+    for i in 0u64..16u64 {
+        generate_end_chunk_into_zero_alloc(erouter, 70i32 + i.to_i32(), (i % 4u64).to_i32(), mut scratch)
+        st_end ^= chunk_scratch_checksum(scratch)
+    }
+    provide { std.tasks.PoolTasks } {
+        let mt_v: Vec<u64> = Vec.filled<u64>(16u64, 0u64)
+        std.tasks.par_for_chunks_mut(mut mt_v.slice_mut(0u64, 16u64), 1u64, { i, mut slot =>
+            let ws = ChunkScratch.new()
+            generate_end_chunk_into_zero_alloc(erouter, 70i32 + i.to_i32(), (i % 4u64).to_i32(), mut ws)
+            slot[0] = chunk_scratch_checksum(ws)
+        })
+        let mt_end: u64 = 0u64
+        for i in 0u64..16u64 { mt_end ^= mt_v[i] }
+        assert st_end == mt_end
+    }
+}
+
+test "overworld_strongholds_and_mineshafts_multi_chunk_invariants" {
+    let seed: i64 = 123456789i64
+    let router = OverworldNoiseRouter.new(seed)
+    let scratch = ChunkScratch.new()
+
+    // 1. Verify concentric-ring Stronghold counts sum to 128 and Ring 0 Stronghold #0 builds
+    //    stone-brick corridors, two-story Library, and End Portal Room with 12 end_portal_frames + silverfish spawner!
+    let total_sh: u64 = 0u64
+    for r in 0u64..STRONGHOLD_RING_COUNT {
+        total_sh += stronghold_ring_size(r)
+    }
+    assert total_sh == STRONGHOLD_TOTAL_COUNT
+
+    let (sh_cx, sh_cz) = stronghold_ring_chunk(seed, 0u64, 0u64)
+    let r2: i64 = sh_cx.to_i64() * sh_cx.to_i64() + sh_cz.to_i64() * sh_cz.to_i64()
+    assert r2 >= 7056i64 && r2 <= 30_000i64
+
+    let portal_frames: u64 = 0u64
+    let bookshelves: u64 = 0u64
+    let has_mossy_bricks: bool = false
+    let has_iron_door: bool = false
+    let has_silverfish_spawner: bool = false
+    let has_corr_chest: bool = false
+    let has_lib_chest: bool = false
+    let sh_chunks_hit: u64 = 0u64
+
+    for dcx in -2i32..=2i32 {
+        for dcz in -2i32..=2i32 {
+            generate_chunk_into_zero_alloc(router, sh_cx + dcx, sh_cz + dcz, mut scratch)
+            let b = scratch.blocks.view_of()
+            let hit: bool = false
+            for i in 0u64..CHUNK_VOLUME {
+                let id: u16 = b[i]
+                if id == BLOCK_END_PORTAL_FRAME { portal_frames += 1u64; hit = true }
+                else if id == BLOCK_BOOKSHELF { bookshelves += 1u64; hit = true }
+                else if id == BLOCK_MOSSY_STONE_BRICKS { has_mossy_bricks = true; hit = true }
+                else if id == BLOCK_IRON_DOOR { has_iron_door = true; hit = true }
+            }
+            if hit { sh_chunks_hit += 1u64 }
+            for bi in 0u64..scratch.block_entities.len() {
+                let be = scratch.block_entities[bi]
+                if be.kind == BE_MOB_SPAWNER && be.spawner_entity_id == SPAWNER_SILVERFISH {
+                    has_silverfish_spawner = true
+                } else if be.loot_table_id == LOOT_STRONGHOLD_CORRIDOR {
+                    has_corr_chest = true
+                } else if be.loot_table_id == LOOT_STRONGHOLD_LIBRARY {
+                    has_lib_chest = true
+                }
+            }
+        }
+    }
+    assert portal_frames == 12u64
+    assert bookshelves >= 50u64
+    assert has_mossy_bricks && has_iron_door && has_silverfish_spawner
+    assert has_corr_chest && has_lib_chest
+    assert sh_chunks_hit >= 2u64
+
+    // 2. Verify underground Mineshaft cell (`(0, 0)`): planks/fences, rails, torches, cobwebs, cave-spider spawner, 2 loot chests.
+    let (mcx, mcz) = potential_structure_chunk(seed, 0i32, 0i32, MINESHAFT_SPACING, MINESHAFT_SEPARATION, MINESHAFT_SALT)
+    let has_rail: bool = false
+    let has_cobweb: bool = false
+    let has_spider_spawner: bool = false
+    let ms_chests: u64 = 0u64
+    for dcx in -1i32..=1i32 {
+        for dcz in -1i32..=1i32 {
+            generate_chunk_into_zero_alloc(router, mcx + dcx, mcz + dcz, mut scratch)
+            let b = scratch.blocks.view_of()
+            for i in 0u64..CHUNK_VOLUME {
+                let id: u16 = b[i]
+                if id == BLOCK_RAIL { has_rail = true }
+                else if id == BLOCK_COBWEB { has_cobweb = true }
+            }
+            for bi in 0u64..scratch.block_entities.len() {
+                let be = scratch.block_entities[bi]
+                if be.kind == BE_MOB_SPAWNER && be.spawner_entity_id == SPAWNER_CAVE_SPIDER {
+                    has_spider_spawner = true
+                } else if be.loot_table_id == LOOT_ABANDONED_MINESHAFT {
+                    ms_chests += 1u64
+                }
+            }
+        }
+    }
+    assert has_rail && has_cobweb && has_spider_spawner && ms_chests == 2u64
+}
+
+test "cross_chunk_border_relight_spills_seamlessly_across_x_z_and_corners" {
+    // Build a 2x2 cluster of flat air chunks with a single torch at `(15, 64, 15)` in chunk `(0, 0)`.
+    // Before border relight, `(1, 0)`, `(0, 1)`, and `(1, 1)` have BlockLight = 0.
+    // After X -> Z -> X border relight, light spills seamlessly across X, Z, and diagonally into `(1, 1)`!
+    let c00 = ChunkScratch.new()
+    let c10 = ChunkScratch.new()
+    let c01 = ChunkScratch.new()
+    let c11 = ChunkScratch.new()
+
+    c00.section_count = 16u64
+    c10.section_count = 16u64
+    c01.section_count = 16u64
+    c11.section_count = 16u64
+    c00.has_sky_light = false
+    c10.has_sky_light = false
+    c01.has_sky_light = false
+    c11.has_sky_light = false
+
+    let vol: u64 = 16u64 * SECTION_VOLUME
+    c00.blocks[block_index(15u64, 64u64, 15u64)] = BLOCK_TORCH
+    compute_chunk_lighting(mut c00)
+    compute_chunk_lighting(mut c10)
+    compute_chunk_lighting(mut c01)
+    compute_chunk_lighting(mut c11)
+
+    assert c00.block_light[block_index(15u64, 64u64, 15u64)] == 14u8
+    assert c10.block_light[block_index(0u64, 64u64, 15u64)] == 0u8
+    assert c01.block_light[block_index(15u64, 64u64, 0u64)] == 0u8
+    assert c11.block_light[block_index(0u64, 64u64, 0u64)] == 0u8
+
+    let face: Vec<u8> = Vec.filled<u8>(BORDER_FACE_MAX_BYTES, 0u8)
+    let queue: Vec<u32> = Vec.filled<u32>(BORDER_QUEUE_CAP, 0u32)
+
+    // 1. X seam: c00 (lx=15) -> c10 (lx=0)
+    extract_light_face_x(c00.block_light.view_of(), 16u64, 15u64, mut face.slice_mut(0u64, BORDER_FACE_MAX_BYTES))
+    let b10 = c10.blocks.view_of()
+    let l10 = c10.block_light.slice_mut(0u64, vol)
+    let u_x: u64 = apply_light_face_x(face.view_of(), b10, mut l10, mut queue.slice_mut(0u64, BORDER_QUEUE_CAP), 16u64, 0u64)
+    assert u_x > 0u64
+    assert c10.block_light[block_index(0u64, 64u64, 15u64)] == 13u8
+    assert c10.block_light[block_index(1u64, 64u64, 15u64)] == 12u8
+    assert c10.block_light[block_index(12u64, 64u64, 15u64)] == 1u8
+
+    // 2. Z seam: c00 (lz=15) -> c01 (lz=0) and c10 (lz=15) -> c11 (lz=0) (diagonal corner!)
+    extract_light_face_z(c00.block_light.view_of(), 16u64, 15u64, mut face.slice_mut(0u64, BORDER_FACE_MAX_BYTES))
+    let b01 = c01.blocks.view_of()
+    let l01 = c01.block_light.slice_mut(0u64, vol)
+    let u_z1: u64 = apply_light_face_z(face.view_of(), b01, mut l01, mut queue.slice_mut(0u64, BORDER_QUEUE_CAP), 16u64, 0u64)
+    assert u_z1 > 0u64
+    assert c01.block_light[block_index(15u64, 64u64, 0u64)] == 13u8
+
+    extract_light_face_z(c10.block_light.view_of(), 16u64, 15u64, mut face.slice_mut(0u64, BORDER_FACE_MAX_BYTES))
+    let b11 = c11.blocks.view_of()
+    let l11 = c11.block_light.slice_mut(0u64, vol)
+    let u_z2: u64 = apply_light_face_z(face.view_of(), b11, mut l11, mut queue.slice_mut(0u64, BORDER_QUEUE_CAP), 16u64, 0u64)
+    assert u_z2 > 0u64
+    assert c11.block_light[block_index(0u64, 64u64, 0u64)] == 12u8
+    assert c11.block_light[block_index(1u64, 64u64, 0u64)] == 11u8
+    assert c11.block_light[block_index(0u64, 64u64, 1u64)] == 11u8
 }

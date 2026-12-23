@@ -11,6 +11,13 @@
 ///   4 loot chest block entities.
 /// - Pillager Outposts (`spacing=32, sep=8, salt=165745296`): multi-story cobblestone & dark_oak
 ///   watchtower with top-floor loot chest, torches, and perimeter hay/lantern camp.
+/// - Strongholds (8 concentric rings, 128 total matching Vanilla 1.21.1): underground stone-brick
+///   corridors (`stone_bricks`/`mossy`/`cracked`/`chiseled`, `iron_bars`, `iron_door`, corridor
+///   loot chest), two-story Library (`bookshelf`, `oak_planks` mezzanine, `cobweb`, library loot
+///   chest), and End Portal Room (12 `end_portal_frame`s over `3x3` lava + silverfish `spawner`).
+/// - Mineshafts (`spacing=12, sep=4, salt=29482711`): underground oak/dark-oak plank support
+///   tunnels with `rail` tracks, `torch`es, `chain`s, cave-spider `cobweb`s + `spawner`, and
+///   abandoned mineshaft loot chests.
 namespace worldgen
 
 pub const VILLAGE_SPACING: i32 = 34i32
@@ -28,6 +35,14 @@ pub const DESERT_TEMPLE_SALT: i64 = 14357617i64
 pub const PILLAGER_OUTPOST_SPACING: i32 = 32i32
 pub const PILLAGER_OUTPOST_SEPARATION: i32 = 8i32
 pub const PILLAGER_OUTPOST_SALT: i64 = 165745296i64
+
+pub const MINESHAFT_SPACING: i32 = 12i32
+pub const MINESHAFT_SEPARATION: i32 = 4i32
+pub const MINESHAFT_SALT: i64 = 29482711i64
+
+pub const STRONGHOLD_RING_DISTANCE: i32 = 32i32
+pub const STRONGHOLD_RING_COUNT: u64 = 8u64
+pub const STRONGHOLD_TOTAL_COUNT: u64 = 128u64
 
 @inline(always)
 priv fn floor_div_i32(a: i32, b: i32) -> i32 {
@@ -120,6 +135,7 @@ priv fn set_struct_chest(
         z: wz,
         loot_table_id,
         loot_seed,
+        spawner_entity_id: SPAWNER_NONE,
     })
 }
 
@@ -149,6 +165,36 @@ priv fn set_struct_be_block(
         z: wz,
         loot_table_id: LOOT_NONE,
         loot_seed: 0i64,
+        spawner_entity_id: SPAWNER_NONE,
+    })
+}
+
+/// Places a mob spawner block + registers its `minecraft:mob_spawner` block entity when inside this chunk.
+@inline
+priv fn set_struct_spawner(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    spawner_entity_id: u8,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= CHUNK_MIN_Y || wy > CHUNK_MAX_Y {
+        return
+    }
+    let idx: u64 = block_index(lx.to_u64(), (wy - CHUNK_MIN_Y).to_u64(), lz.to_u64())
+    scratch.blocks[idx] = BLOCK_SPAWNER
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: BE_MOB_SPAWNER,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id: LOOT_NONE,
+        loot_seed: 0i64,
+        spawner_entity_id,
     })
 }
 
@@ -652,6 +698,403 @@ priv fn place_pillager_outpost(
 }
 
 // ---------------------------------------------------------------------------
+// 5. Concentric-Ring Strongholds (Corridors, Two-Story Library, End Portal Room)
+// ---------------------------------------------------------------------------
+
+priv const TWO_PI: f64 = 6.283185307179586
+priv const PI: f64 = 3.141592653589793
+priv const HALF_PI: f64 = 1.5707963267948966
+
+/// Pure-Blood deterministic `(cos(theta), sin(theta))` via exact quadrant reduction + degree-10 Taylor.
+@inline
+priv fn cos_sin_rad(theta_in: f64) -> (f64, f64) {
+    let turns: f64 = floor_i32(theta_in / TWO_PI).to_f64()
+    let x: f64 = theta_in - turns * TWO_PI
+    if x > PI { x -= TWO_PI }
+    let sign_c: f64 = 1.0
+    if x > HALF_PI {
+        x = PI - x
+        sign_c = -1.0
+    } else if x < -HALF_PI {
+        x = -PI - x
+        sign_c = -1.0
+    }
+    let x2: f64 = x * x
+    let c: f64 = 1.0 - x2 * (0.5 - x2 * (0.041666666666666664 - x2 * (0.001388888888888889 - x2 * (0.0000248015873015873 - x2 * 0.0000002755731922398589))))
+    let s: f64 = x * (1.0 - x2 * (0.16666666666666666 - x2 * (0.008333333333333333 - x2 * (0.0001984126984126984 - x2 * 0.000002755731922398589))))
+    (c * sign_c, s)
+}
+
+/// Number of strongholds placed in concentric ring `ring` (`0..8`, summing to 128).
+@inline(always)
+pub fn stronghold_ring_size(ring: u64) -> u64 {
+    match ring {
+        0u64 => 3u64,
+        1u64 => 6u64,
+        2u64 => 10u64,
+        3u64 => 15u64,
+        4u64 => 21u64,
+        5u64 => 28u64,
+        6u64 => 36u64,
+        7u64 => 9u64,
+        _ => 0u64,
+    }
+}
+
+/// Computes the deterministic chunk coordinates `(cx, cz)` of Stronghold `index` inside
+/// concentric ring `ring` (`0..8`) for `world_seed` following Vanilla 1.21.1's 8-ring layout.
+@overflow(wrap)
+pub fn stronghold_ring_chunk(world_seed: i64, ring: u64, index: u64) -> (i32, i32) {
+    let count: u64 = stronghold_ring_size(ring)
+    if count == 0u64 || index >= count {
+        return (0i32, 0i32)
+    }
+    let ring_seed: i64 = world_seed ^ ((ring + 1u64).to_i64() * 0x5DEECE66Di64) ^ 0x4F1BBCDCi64
+    let r_rng = LegacyRandomSource.from_seed(ring_seed)
+    let base_angle: f64 = r_rng.next_double() * TWO_PI
+
+    let item_seed: i64 = ring_seed ^ ((index + 1u64).to_i64() * 341873128712i64)
+    let i_rng = LegacyRandomSource.from_seed(item_seed)
+    let d_f: f64 = STRONGHOLD_RING_DISTANCE.to_f64()
+    let base_rad: f64 = 4.0 * d_f + 6.0 * ring.to_f64() * d_f
+    let rad: f64 = base_rad + (i_rng.next_double() - 0.5) * d_f * 2.5
+    let ang_jitter: f64 = (i_rng.next_double() - 0.5) * (TWO_PI / count.to_f64()) * 0.25
+    let angle: f64 = base_angle + (index.to_f64() * TWO_PI / count.to_f64()) + ang_jitter
+    let (ca, sa) = cos_sin_rad(angle)
+    (floor_i32(ca * rad), floor_i32(sa * rad))
+}
+
+/// Deterministic weathered stone-brick variant for authentic Stronghold masonry.
+@inline(always)
+priv fn stronghold_brick(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
+    let h: u64 = pos_hash_10(seed, wx, wy, wz)
+    if h < 550u64 {
+        BLOCK_STONE_BRICKS
+    } else if h < 760u64 {
+        BLOCK_MOSSY_STONE_BRICKS
+    } else if h < 950u64 {
+        BLOCK_CRACKED_STONE_BRICKS
+    } else {
+        BLOCK_CHISELED_STONE_BRICKS
+    }
+}
+
+/// Stamps a multi-chunk Stronghold (stone-brick corridors, two-story Library, and End Portal
+/// Room with 12 `end_portal_frame`s + silverfish spawner) clipped to this chunk.
+priv fn place_stronghold(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    let seed: i64 = router.seed
+
+    // 1. Central Crossing & Stone-Brick Corridors (`dx in -15..=15` and `dz in -7..=7`).
+    for dx in -15i32..=15i32 {
+        for dz in -2i32..=2i32 {
+            for dy in 0i32..=4i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let shell: bool = dy == 0i32 || dy == 4i32 || abs_i32(dz) == 2i32
+                let blk: u16 = if shell {
+                    stronghold_brick(seed, wx, wy, wz)
+                } else {
+                    BLOCK_CAVE_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, blk)
+            }
+        }
+        // Periodic iron_bars jail grates & torches along the East-West corridor.
+        if dx == -10i32 || dx == 10i32 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az - 2i32, BLOCK_IRON_BARS)
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + 2i32, BLOCK_IRON_BARS)
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 3i32, az, BLOCK_TORCH)
+        }
+    }
+    for dz in -7i32..=7i32 {
+        for dx in -2i32..=2i32 {
+            for dy in 0i32..=4i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let shell: bool = dy == 0i32 || dy == 4i32 || abs_i32(dx) == 2i32
+                if !shell {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_CAVE_AIR)
+                } else if abs_i32(dz) > 2i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, stronghold_brick(seed, wx, wy, wz))
+                }
+            }
+        }
+    }
+    // Iron doors framing the Library (-Z) and Portal Room (+Z) entrances + corridor altar loot chest.
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az - 7i32, BLOCK_IRON_DOOR)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az - 7i32, BLOCK_CAVE_AIR)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az + 7i32, BLOCK_IRON_DOOR)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az + 7i32, BLOCK_CAVE_AIR)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 13i32, ay + 1i32, az, BLOCK_CHISELED_STONE_BRICKS)
+    let corr_ls: i64 = mth_get_seed(ax + 13i32, ay + 2i32, az) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 13i32, ay + 2i32, az, LOOT_STRONGHOLD_CORRIDOR, corr_ls)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 13i32, ay + 2i32, az, BLOCK_TORCH)
+
+    // 2. Two-Story Stronghold Library (North wing: `dx in -7..=7, dz in -19..=-8, dy in 0..=9`).
+    for dy in 0i32..=9i32 {
+        for dx in -7i32..=7i32 {
+            for dz in -19i32..=-8i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let edge_x: bool = abs_i32(dx) == 7i32
+                let edge_z: bool = dz == -19i32 || dz == -8i32
+                let blk: u16 = if dy == 0i32 || dy == 9i32 {
+                    stronghold_brick(seed, wx, wy, wz)
+                } else if dz == -8i32 && abs_i32(dx) <= 1i32 && dy <= 3i32 {
+                    BLOCK_CAVE_AIR
+                } else if edge_x || edge_z {
+                    stronghold_brick(seed, wx, wy, wz)
+                } else if dy == 5i32 && (abs_i32(dx) >= 4i32 || dz <= -16i32) {
+                    BLOCK_OAK_PLANKS
+                } else if dy == 6i32 && ((abs_i32(dx) == 4i32 && dz > -16i32) || (dz == -16i32 && abs_i32(dx) <= 4i32)) {
+                    BLOCK_OAK_FENCE
+                } else if (dy == 1i32 || dy == 2i32 || dy == 3i32 || dy == 6i32 || dy == 7i32)
+                    && (abs_i32(dx) == 6i32 || (dz == -18i32 && abs_i32(dx) <= 5i32)) {
+                    BLOCK_BOOKSHELF
+                } else if (dy == 1i32 || dy == 2i32) && (dx == -3i32 || dx == 3i32) && dz <= -11i32 && dz >= -15i32 {
+                    BLOCK_BOOKSHELF
+                } else if dy == 8i32 && (abs_i32(dx) == 6i32 || dz == -18i32) && ((dx + dz) & 1i32) == 0i32 {
+                    BLOCK_COBWEB
+                } else {
+                    BLOCK_CAVE_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, blk)
+            }
+        }
+    }
+    // Library chandelier + torches + upper mezzanine library loot chest.
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 8i32, az - 13i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 7i32, az - 13i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 7i32, az - 13i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + 7i32, az - 13i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 7i32, az - 12i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 7i32, az - 14i32, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 8i32, az - 13i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + 8i32, az - 13i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 8i32, az - 12i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 8i32, az - 14i32, BLOCK_TORCH)
+    let lib_ls: i64 = mth_get_seed(ax + 5i32, ay + 6i32, az - 17i32) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 5i32, ay + 6i32, az - 17i32, LOOT_STRONGHOLD_LIBRARY, lib_ls)
+
+    // 3. End Portal Room (South wing: `dx in -5..=5, dz in 8..=20, dy in 0..=8`).
+    for dy in 0i32..=8i32 {
+        for dx in -5i32..=5i32 {
+            for dz in 8i32..=20i32 {
+                let wx: i32 = ax + dx
+                let wy: i32 = ay + dy
+                let wz: i32 = az + dz
+                let edge_x: bool = abs_i32(dx) == 5i32
+                let edge_z: bool = dz == 8i32 || dz == 20i32
+                let blk: u16 = if dy == 0i32 || dy == 8i32 {
+                    stronghold_brick(seed, wx, wy, wz)
+                } else if dz == 8i32 && abs_i32(dx) <= 1i32 && dy <= 3i32 {
+                    BLOCK_CAVE_AIR
+                } else if edge_x || edge_z {
+                    if edge_x && (dz == 11i32 || dz == 15i32) && (dy == 3i32 || dy == 4i32) {
+                        BLOCK_IRON_BARS
+                    } else {
+                        stronghold_brick(seed, wx, wy, wz)
+                    }
+                } else {
+                    BLOCK_CAVE_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, blk)
+            }
+        }
+    }
+
+    // Side lava basins (`dx = +-4, dz = 10..=14`).
+    for dz in 10i32..=14i32 {
+        set_struct_block(mut scratch, base_wx, base_wz, ax - 4i32, ay + 1i32, az + dz, BLOCK_LAVA)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + 4i32, ay + 1i32, az + dz, BLOCK_LAVA)
+        set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az + dz, BLOCK_STONE_BRICKS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az + dz, BLOCK_STONE_BRICKS)
+    }
+
+    // Stepped stone-brick stairs leading up to the portal dais (`dz = 10..12`).
+    for dx in -2i32..=2i32 {
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az + 10i32, BLOCK_STONE_BRICK_STAIRS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az + 11i32, BLOCK_STONE_BRICKS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + 11i32, BLOCK_STONE_BRICK_STAIRS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az + 12i32, BLOCK_STONE_BRICKS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + 12i32, BLOCK_STONE_BRICKS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 3i32, az + 12i32, BLOCK_STONE_BRICK_STAIRS)
+    }
+
+    // Silverfish Mob Spawner centered on the portal stairs!
+    set_struct_spawner(mut scratch, base_wx, base_wz, ax, ay + 3i32, az + 11i32, SPAWNER_SILVERFISH)
+
+    // Raised Portal Dais (`5x5` around `az + 16`) with 3x3 lava pit beneath and 12 `end_portal_frame`s!
+    let pz: i32 = az + 16i32
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            let rim_x: bool = abs_i32(dx) == 2i32
+            let rim_z: bool = abs_i32(dz) == 2i32
+            if rim_x && rim_z {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, pz + dz, BLOCK_STONE_BRICKS)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, pz + dz, BLOCK_STONE_BRICKS)
+            } else if rim_x || rim_z {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, pz + dz, BLOCK_STONE_BRICKS)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, pz + dz, BLOCK_STONE_BRICKS)
+                // Exact 12 `end_portal_frame` blocks (3 on each side, corners open!).
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 3i32, pz + dz, BLOCK_END_PORTAL_FRAME)
+            } else {
+                // 3x3 recessed lava pit beneath the End Portal aperture.
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, pz + dz, BLOCK_LAVA)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, pz + dz, BLOCK_CAVE_AIR)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 3i32, pz + dz, BLOCK_CAVE_AIR)
+            }
+        }
+    }
+    // Portal room torches.
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 4i32, ay + 4i32, az + 9i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 4i32, ay + 4i32, az + 9i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 4i32, ay + 4i32, az + 19i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 4i32, ay + 4i32, az + 19i32, BLOCK_TORCH)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Underground Mineshafts (Oak/Dark-Oak Supports, Rails, Torches, Cobwebs, Chests)
+// ---------------------------------------------------------------------------
+
+priv fn place_mineshaft(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    is_badlands: bool,
+) {
+    let seed: i64 = router.seed
+    let planks: u16 = if is_badlands { BLOCK_DARK_OAK_PLANKS } else { BLOCK_OAK_PLANKS }
+    let fence: u16 = if is_badlands { BLOCK_DARK_OAK_FENCE } else { BLOCK_OAK_FENCE }
+
+    // 1. Central Dirt-Floor Hub Room (`7x7x4`, `dx, dz in -3..=3`).
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_DIRT)
+            for dy in 1i32..=4i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_CAVE_AIR)
+            }
+        }
+    }
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az - 3i32, fence)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az - 3i32, fence)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az + 3i32, fence)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az + 3i32, fence)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az, BLOCK_TORCH)
+
+    // 2. East-West Tunnel (`dx in -15..=15`, `dz in -1..=1`, `dy in 1..=3`).
+    for dx in -15i32..=15i32 {
+        if abs_i32(dx) <= 3i32 { continue }
+        let is_support: bool = (abs_i32(dx) & 3i32) == 0i32
+        for dz in -1i32..=1i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            // Floor plank bridge (guarantees solid footing across caves).
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, planks)
+            for dy in 1i32..=3i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_CAVE_AIR)
+            }
+            if is_support {
+                if dz == -1i32 || dz == 1i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, fence)
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, fence)
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 3i32, wz, planks)
+                    // Hanging chain tether above support if ceiling is carved cave air.
+                    let lx: i32 = wx - base_wx
+                    let lz: i32 = wz - base_wz
+                    if lx >= 0i32 && lx < 16i32 && lz >= 0i32 && lz < 16i32 && ay + 4i32 <= CHUNK_MAX_Y {
+                        let ab_idx: u64 = block_index(lx.to_u64(), (ay + 4i32 - CHUNK_MIN_Y).to_u64(), lz.to_u64())
+                        if is_air_state(scratch.blocks[ab_idx]) {
+                            scratch.blocks[ab_idx] = BLOCK_CHAIN
+                        }
+                    }
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 3i32, wz, planks)
+                }
+            }
+        }
+        // Centerline rails + periodic torches + cobwebs.
+        let h: u64 = pos_hash_10(seed, ax + dx, ay + 1i32, az)
+        if h < 820u64 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 1i32, az, BLOCK_RAIL)
+        }
+        if is_support && (abs_i32(dx) & 7i32) == 0i32 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx + 1i32, ay + 2i32, az - 1i32, BLOCK_TORCH)
+        }
+        if h >= 880u64 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + 2i32, az + 1i32, BLOCK_COBWEB)
+        }
+    }
+
+    // 3. North-South Tunnel (`dz in -15..=15`, `dx in -1..=1`, `dy in 1..=3`).
+    for dz in -15i32..=15i32 {
+        if abs_i32(dz) <= 3i32 { continue }
+        let is_support: bool = (abs_i32(dz) & 3i32) == 0i32
+        for dx in -1i32..=1i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, planks)
+            for dy in 1i32..=3i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_CAVE_AIR)
+            }
+            if is_support {
+                if dx == -1i32 || dx == 1i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, fence)
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, fence)
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 3i32, wz, planks)
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 3i32, wz, planks)
+                }
+            }
+        }
+        let h: u64 = pos_hash_10(seed, ax, ay + 1i32, az + dz)
+        if h < 820u64 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az + dz, BLOCK_RAIL)
+        }
+        if is_support && (abs_i32(dz) & 7i32) == 0i32 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + 2i32, az + dz + 1i32, BLOCK_TORCH)
+        }
+        if h >= 880u64 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 2i32, az + dz, BLOCK_COBWEB)
+        }
+    }
+
+    // 4. Cave-Spider Spawner shrouded in Cobwebs on West branch (`ax - 11, ay + 1, az`).
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            if dx != 0i32 || dz != 0i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, ax - 11i32 + dx, ay + 1i32, az + dz, BLOCK_COBWEB)
+                set_struct_block(mut scratch, base_wx, base_wz, ax - 11i32 + dx, ay + 2i32, az + dz, BLOCK_COBWEB)
+            }
+        }
+    }
+    set_struct_spawner(mut scratch, base_wx, base_wz, ax - 11i32, ay + 1i32, az, SPAWNER_CAVE_SPIDER)
+
+    // 5. Abandoned Mineshaft Minecart-Style Loot Chests along East & North rails.
+    let ms1: i64 = mth_get_seed(ax + 10i32, ay + 1i32, az + 1i32) ^ seed
+    let ms2: i64 = mth_get_seed(ax + 1i32, ay + 1i32, az - 10i32) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 10i32, ay + 1i32, az + 1i32, LOOT_ABANDONED_MINESHAFT, ms1)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 1i32, ay + 1i32, az - 10i32, LOOT_ABANDONED_MINESHAFT, ms2)
+}
+
+// ---------------------------------------------------------------------------
 // Public Multi-Chunk Structure Dispatcher (Zero-Alloc, Order-Independent)
 // ---------------------------------------------------------------------------
 
@@ -758,5 +1201,54 @@ pub fn place_overworld_structures(
             gz += 1i32
         }
         gx += 1i32
+    }
+
+    // 5. Underground Mineshafts (`reach = 1` chunk around anchor; spawns below surface).
+    let mx0: i32 = floor_div_i32(chunk_x - 1i32, MINESHAFT_SPACING)
+    let mx1: i32 = floor_div_i32(chunk_x + 1i32, MINESHAFT_SPACING)
+    let mz0: i32 = floor_div_i32(chunk_z - 1i32, MINESHAFT_SPACING)
+    let mz1: i32 = floor_div_i32(chunk_z + 1i32, MINESHAFT_SPACING)
+    gx = mx0
+    while gx <= mx1 {
+        let gz: i32 = mz0
+        while gz <= mz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, MINESHAFT_SPACING, MINESHAFT_SEPARATION, MINESHAFT_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (surf_y, b) = structure_anchor_surface(router, awx, awz)
+                let h: u64 = pos_hash_10(seed, awx, 31i32, awz)
+                let raw_y: i32 = -20i32 + (h % 44u64).to_i32()
+                let max_y: i32 = surf_y - 18i32
+                let my: i32 = if raw_y > max_y { max_y } else { raw_y }
+                let clamped_y: i32 = if my < -46i32 { -46i32 } else { my }
+                place_mineshaft(router, mut scratch, base_wx, base_wz, awx, clamped_y, awz, b == BIOME_BADLANDS)
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 6. Concentric-Ring Strongholds (8 rings, 128 total; fast O(1) radial reject outside ring bands).
+    let cx64: i64 = chunk_x.to_i64()
+    let cz64: i64 = chunk_z.to_i64()
+    let r2_c: i64 = cx64 * cx64 + cz64 * cz64
+    if r2_c >= 7056i64 {
+        for ring in 0u64..STRONGHOLD_RING_COUNT {
+            let base_r: i64 = 128i64 + 192i64 * ring.to_i64()
+            let r_lo: i64 = base_r - 44i64
+            let r_hi: i64 = base_r + 44i64
+            if r2_c >= r_lo * r_lo && r2_c <= r_hi * r_hi {
+                let cnt: u64 = stronghold_ring_size(ring)
+                for idx in 0u64..cnt {
+                    let (acx, acz) = stronghold_ring_chunk(seed, ring, idx)
+                    if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        place_stronghold(router, mut scratch, base_wx, base_wz, awx, -12i32, awz)
+                    }
+                }
+            }
+        }
     }
 }
