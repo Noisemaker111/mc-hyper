@@ -1,0 +1,806 @@
+/// Pure-Blood POSIX NIO & Unsafe Off-Heap Native Memory Boundary.
+///
+/// Thin JNI boundary for OpenJDK's real `sun/nio/fs/UnixNativeDispatcher`,
+/// `sun/nio/ch/UnixFileDispatcherImpl` / `FileDispatcherImpl`, and
+/// `jdk/internal/misc/Unsafe` native memory operations. Allows OpenJDK's real
+/// `UnixPath`, `LinuxFileSystem`, `FileChannelImpl`, and `ZipFileSystem`
+/// bytecode to read real unmodified JARs and pack files read-only without any
+/// synthetic `PathObj` mismatch or unsafe raw host pointers.
+namespace jvm
+
+pub struct JvmOpenDir {
+    pub entries: Vec<str>
+    pub pos: u64
+    pub closed: bool
+}
+
+/// Base virtual address for Blood-managed off-heap native memory (`Unsafe.allocateMemory`).
+const NATIVE_MEM_BASE: i64 = 0x1000_0000i64
+
+/// @derived jdk/internal/misc/Unsafe.allocateMemory
+pub fn native_mem_alloc(mut state: VmState, size: u64) -> i64 {
+    if state.native_mem.is_empty() {
+        for _ in 0u64..64u64 {
+            state.native_mem.push(0u8)
+        }
+    }
+    while (state.native_mem.len() & 7u64) != 0u64 {
+        state.native_mem.push(0u8)
+    }
+    let off = state.native_mem.len()
+    let alloc_sz = if size == 0u64 { 8u64 } else { size }
+    for _ in 0u64..alloc_sz {
+        state.native_mem.push(0u8)
+    }
+    NATIVE_MEM_BASE + off.to_i64()
+}
+
+/// @derived jdk/internal/misc/Unsafe.getByte
+pub fn native_mem_offset(state: VmState, addr: i64) -> Option<u64> {
+    if addr < NATIVE_MEM_BASE {
+        return .None
+    }
+    let off = (addr - NATIVE_MEM_BASE).to_u64()
+    if off < state.native_mem.len() { .Some(off) } else { .None }
+}
+
+/// @derived sun/nio/fs/UnixNativeDispatcher
+pub fn native_mem_read_cstr(state: VmState, addr: i64) -> str {
+    let .Some(start) = native_mem_offset(state, addr) else { return "" }
+    let mem = state.native_mem.view_of()
+    let b = std.bytes.Bytes.new()
+    let i = start
+    while i < mem.len() && mem[i] != 0u8 {
+        b.push_byte(mem[i])
+        i += 1u64
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            let bv = b.view_of()
+            let fb = std.text.Builder.new()
+            for bi in 0u64..bv.len() {
+                let _n = fb.push_scalar(bv[bi].to_u32())
+            }
+            fb.finish()
+        }
+    }
+}
+
+/// @derived sun/nio/fs/UnixNativeDispatcher
+priv fn resolve_posix_host_path(state: VmState, raw: str) -> str {
+    if raw.starts_with("/") {
+        raw.clone()
+    } else if !state.pack_root.is_empty() {
+        nio_join_path(state.pack_root, raw)
+    } else {
+        raw.clone()
+    }
+}
+
+/// @derived sun/nio/fs/UnixException
+priv fn throw_unix_exception(classes: [LoadedClass], mut state: VmState, errno: i32) -> JvmError {
+    if find_loaded_class_idx(classes, "sun/nio/fs/UnixException") is .Some(ucid) {
+        let defs = classes[ucid].instance_field_defaults.view_of()
+        let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+        for d in defs { fs.push(d) }
+        if classes[ucid].instance_field_slots.lookup("errno") is .Some(eslot) {
+            fs[eslot] = jval_int(errno)
+        }
+        let uref = state.heap.alloc_instance(ucid.to_u32(), move fs)
+        return .UncaughtException { ref_id: uref, pc: 0u64 }
+    }
+    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", "errno=$errno")
+    .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// @derived sun/nio/fs/UnixFileAttributes
+priv fn fill_unix_file_attrs(
+    classes: [LoadedClass],
+    mut state: VmState,
+    attrs_ref: u32,
+    is_dir: bool,
+    size: u64,
+    path_key: str,
+) {
+    if attrs_ref == 0u32 { return }
+    let .Instance { idx: ii } = state.heap.kinds.view_of()[attrs_ref.to_u64() - 1u64] else { return }
+    let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+    if cid >= classes.len() { return }
+    let slots = classes[cid].instance_field_slots
+    // POSIX mode: S_IFDIR(0040000)|0755 = 16877, S_IFREG(0100000)|0644 = 33188
+    let mode: i32 = if is_dir { 16877i32 } else { 33188i32 }
+    if slots.lookup("st_mode") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(mode) }
+    if slots.lookup("st_size") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(size.to_i64()) }
+    if slots.lookup("st_nlink") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(1i32) }
+    if slots.lookup("st_uid") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(1000i32) }
+    if slots.lookup("st_gid") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(1000i32) }
+    if slots.lookup("st_dev") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1i64) }
+    // Deterministic inode hash from normalized path so UnixFileKey equality works
+    let ino: u64 = 14695981039346656037u64
+    for i in 0u64..path_key.len() {
+        ino = std.u64.wrapping_mul(ino ^ path_key.byte(i).to_u64(), 1099511628211u64)
+    }
+    if slots.lookup("st_ino") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long((ino & 0x7fff_ffff_ffff_ffffu64).to_i64()) }
+    if slots.lookup("st_mtime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
+    if slots.lookup("st_atime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
+    if slots.lookup("st_ctime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
+}
+
+/// @derived sun/nio/fs/UnixNativeDispatcher.stat0
+priv fn stat_posix_path(
+    classes: [LoadedClass],
+    mut state: VmState,
+    raw_path: str,
+    attrs_ref: u32,
+) -> i32 needs { std.sys.Fs } {
+    let norm = nio_normalize_path(raw_path)
+    let host_p = resolve_posix_host_path(state, raw_path)
+    if state.heap.vfs_files.lookup(norm) is .Some(vf) {
+        fill_unix_file_attrs(classes, mut state, attrs_ref, false, vf.len(), norm)
+        return 0i32
+    }
+    if state.heap.vfs_dirs.contains(norm) {
+        fill_unix_file_attrs(classes, mut state, attrs_ref, true, 4096u64, norm)
+        return 0i32
+    }
+    if !(std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false }) {
+        return 2i32 // ENOENT
+    }
+    let is_dir = (try std.sys.Fs.list(host_p)).is_ok()
+    if is_dir {
+        fill_unix_file_attrs(classes, mut state, attrs_ref, true, 4096u64, host_p)
+        return 0i32
+    }
+    let sz: u64 = if (try std.sys.Fs.read(host_p)) is .Ok(raw_bytes) { raw_bytes.len() } else { 0u64 }
+    fill_unix_file_attrs(classes, mut state, attrs_ref, false, sz, host_p)
+    0i32
+}
+
+/// @derived java/io/FileDescriptor
+priv fn read_fd_int(classes: [LoadedClass], state: VmState, fd_ref: u32) -> i32 {
+    if fd_ref == 0u32 { return -1i32 }
+    let .Instance { idx: ii } = state.heap.kinds.view_of()[fd_ref.to_u64() - 1u64] else { return -1i32 }
+    let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+    if cid < classes.len() {
+        if classes[cid].instance_field_slots.lookup("fd") is .Some(fslot) {
+            return match state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fslot] {
+                .Int { v } => v
+                _ => -1i32
+            }
+        }
+    }
+    -1i32
+}
+
+/// @derived jdk/internal/misc/Unsafe
+pub fn try_unsafe_mem_native(
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    if name == "allocateMemory" && desc == "(J)J" {
+        state.native_calls += 1u64
+        let sz = jval_as_long(args[1u64])?
+        let addr = native_mem_alloc(mut state, if sz > 0i64 { sz.to_u64() } else { 8u64 })
+        return .Some(.Some(jval_long(addr)))
+    }
+    if name == "reallocateMemory" && desc == "(JJ)J" {
+        state.native_calls += 1u64
+        let old_addr = jval_as_long(args[1u64])?
+        let new_sz = jval_as_long(args[2u64])?
+        let addr = native_mem_alloc(mut state, if new_sz > 0i64 { new_sz.to_u64() } else { 8u64 })
+        if native_mem_offset(state, old_addr) is .Some(ooff) {
+            if native_mem_offset(state, addr) is .Some(noff) {
+                let copy_n = if new_sz > 0i64 { new_sz.to_u64() } else { 0u64 }
+                let max_o = state.native_mem.len() - ooff
+                let lim = if copy_n < max_o { copy_n } else { max_o }
+                for k in 0u64..lim {
+                    let b = state.native_mem.view_of()[ooff + k]
+                    state.native_mem[noff + k] = b
+                }
+            }
+        }
+        return .Some(.Some(jval_long(addr)))
+    }
+    if name == "freeMemory" && desc == "(J)V" {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    if name == "setMemory" && (desc == "(Ljava/lang/Object;JJB)V" || desc == "(JJB)V") {
+        state.native_calls += 1u64
+        let is_obj = desc == "(Ljava/lang/Object;JJB)V"
+        let base_ref: u32 = if is_obj { jval_as_ref(args[1u64])? } else { 0u32 }
+        let off = jval_as_long(args[if is_obj { 2u64 } else { 1u64 }])?
+        let cnt = jval_as_long(args[if is_obj { 3u64 } else { 2u64 }])?
+        let bv = (jval_as_int(args[if is_obj { 4u64 } else { 3u64 }])? & 0xffi32).to_u8()
+        if cnt > 0i64 {
+            if base_ref == 0u32 {
+                if native_mem_offset(state, off) is .Some(moff) {
+                    let lim = cnt.to_u64()
+                    for k in 0u64..lim {
+                        if moff + k < state.native_mem.len() { state.native_mem[moff + k] = bv }
+                    }
+                }
+            } else if state.heap.kinds.view_of()[base_ref.to_u64() - 1u64] is .ByteArray { idx: bi } {
+                let b0 = if off >= 16i64 { (off - 16i64).to_u64() } else { 0u64 }
+                let blen = state.heap.byte_arrays.view_of()[bi.to_u64()].len()
+                let lim = cnt.to_u64()
+                for k in 0u64..lim {
+                    if b0 + k < blen { state.heap.byte_arrays[bi.to_u64()][b0 + k] = bv.to_i8() }
+                }
+            }
+        }
+        return .Some(.None)
+    }
+    if name == "copyMemory" && (desc == "(Ljava/lang/Object;JLjava/lang/Object;JJ)V" || desc == "(JJJ)V") {
+        state.native_calls += 1u64
+        let is_obj = desc == "(Ljava/lang/Object;JLjava/lang/Object;JJ)V"
+        let src_ref: u32 = if is_obj { jval_as_ref(args[1u64])? } else { 0u32 }
+        let src_off = jval_as_long(args[if is_obj { 2u64 } else { 1u64 }])?
+        let dst_ref: u32 = if is_obj { jval_as_ref(args[3u64])? } else { 0u32 }
+        let dst_off = jval_as_long(args[if is_obj { 4u64 } else { 2u64 }])?
+        let cnt = jval_as_long(args[if is_obj { 5u64 } else { 3u64 }])?
+        if cnt > 0i64 {
+            let n = cnt.to_u64()
+            let tmp: Vec<u8> = Vec.with_capacity(n)
+            if src_ref == 0u32 {
+                if native_mem_offset(state, src_off) is .Some(soff) {
+                    for k in 0u64..n {
+                        tmp.push(if soff + k < state.native_mem.len() { state.native_mem.view_of()[soff + k] } else { 0u8 })
+                    }
+                }
+            } else if state.heap.kinds.view_of()[src_ref.to_u64() - 1u64] is .ByteArray { idx: sbi } {
+                let s0 = if src_off >= 16i64 { (src_off - 16i64).to_u64() } else { 0u64 }
+                let slen = state.heap.byte_arrays.view_of()[sbi.to_u64()].len()
+                for k in 0u64..n {
+                    tmp.push(if s0 + k < slen { state.heap.byte_arrays.view_of()[sbi.to_u64()][s0 + k].to_u8() } else { 0u8 })
+                }
+            }
+            if !tmp.is_empty() {
+                if dst_ref == 0u32 {
+                    if native_mem_offset(state, dst_off) is .Some(doff) {
+                        for k in 0u64..tmp.len() {
+                            if doff + k < state.native_mem.len() { state.native_mem[doff + k] = tmp.view_of()[k] }
+                        }
+                    }
+                } else if state.heap.kinds.view_of()[dst_ref.to_u64() - 1u64] is .ByteArray { idx: dbi } {
+                    let d0 = if dst_off >= 16i64 { (dst_off - 16i64).to_u64() } else { 0u64 }
+                    let dlen = state.heap.byte_arrays.view_of()[dbi.to_u64()].len()
+                    for k in 0u64..tmp.len() {
+                        if d0 + k < dlen { state.heap.byte_arrays[dbi.to_u64()][d0 + k] = tmp.view_of()[k].to_i8() }
+                    }
+                }
+            }
+        }
+        return .Some(.None)
+    }
+    if name == "putByte" && desc == "(JB)V" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let bv = (jval_as_int(args[2u64])? & 0xffi32).to_u8()
+        if native_mem_offset(state, addr) is .Some(moff) {
+            state.native_mem[moff] = bv
+        }
+        return .Some(.None)
+    }
+    if name == "getByte" && desc == "(J)B" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let bv: i32 = if native_mem_offset(state, addr) is .Some(moff) {
+            state.native_mem.view_of()[moff].to_i8().to_i32()
+        } else { 0i32 }
+        return .Some(.Some(jval_int(bv)))
+    }
+    if name == "putInt" && desc == "(JI)V" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let v = jval_as_int(args[2u64])?.to_u32()
+        if native_mem_offset(state, addr) is .Some(moff) && moff + 4u64 <= state.native_mem.len() {
+            state.native_mem[moff] = (v & 0xffu32).to_u8()
+            state.native_mem[moff + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+            state.native_mem[moff + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+            state.native_mem[moff + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+        }
+        return .Some(.None)
+    }
+    if name == "getInt" && desc == "(J)I" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let v: u32 = if native_mem_offset(state, addr) is .Some(moff) && moff + 4u64 <= state.native_mem.len() {
+            let m = state.native_mem.view_of()
+            m[moff].to_u32() | (m[moff + 1u64].to_u32() << 8u32) | (m[moff + 2u64].to_u32() << 16u32) | (m[moff + 3u64].to_u32() << 24u32)
+        } else { 0u32 }
+        return .Some(.Some(jval_int(v.to_i32())))
+    }
+    if name == "putLong" && desc == "(JJ)V" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let v = jval_as_long(args[2u64])?.to_u64()
+        if native_mem_offset(state, addr) is .Some(moff) && moff + 8u64 <= state.native_mem.len() {
+            for k in 0u64..8u64 {
+                state.native_mem[moff + k] = ((v >> (k * 8u64)) & 0xffu64).to_u8()
+            }
+        }
+        return .Some(.None)
+    }
+    if name == "getLong" && desc == "(J)J" {
+        state.native_calls += 1u64
+        let addr = jval_as_long(args[1u64])?
+        let v: u64 = 0u64
+        if native_mem_offset(state, addr) is .Some(moff) && moff + 8u64 <= state.native_mem.len() {
+            let m = state.native_mem.view_of()
+            for k in 0u64..8u64 {
+                v = v | (m[moff + k].to_u64() << (k * 8u64))
+            }
+        }
+        return .Some(.Some(jval_long(v.to_i64())))
+    }
+    if (name == "getShort" || name == "getChar" || name == "getInt" || name == "getLong") && args.len() == 3u64 && desc.starts_with("(Ljava/lang/Object;J)") {
+        let oref = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        if oref == 0u32 {
+            state.native_calls += 1u64
+            let m = state.native_mem.view_of()
+            let moff = native_mem_offset(state, off) ?? m.len()
+            if name == "getShort" || name == "getChar" {
+                let b_0 = if moff < m.len() { m[moff].to_u32() } else { 0u32 }
+                let b_1 = if moff + 1u64 < m.len() { m[moff + 1u64].to_u32() } else { 0u32 }
+                let u = b_0 | (b_1 << 8u32)
+                if name == "getChar" { return .Some(.Some(jval_int((u & 0xffffu32).to_i32()))) }
+                return .Some(.Some(jval_int(u.to_u16().to_i16().to_i32())))
+            }
+            if name == "getInt" {
+                let u: u32 = 0u32
+                for k in 0u64..4u64 {
+                    if moff + k < m.len() { u = u | (m[moff + k].to_u32() << (k * 8u64).to_u32()) }
+                }
+                return .Some(.Some(jval_int(u.to_i32())))
+            }
+            if name == "getLong" {
+                let u: u64 = 0u64
+                for k in 0u64..8u64 {
+                    if moff + k < m.len() { u = u | (m[moff + k].to_u64() << (k * 8u64)) }
+                }
+                return .Some(.Some(jval_long(u.to_i64())))
+            }
+        }
+        if oref != 0u32 && state.heap.kinds.view_of()[oref.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            state.native_calls += 1u64
+            let arr = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+            let b0 = if off >= 16i64 { (off - 16i64).to_u64() } else { 0u64 }
+            if name == "getShort" || name == "getChar" {
+                let b_0 = if b0 < arr.len() { arr[b0].to_u8().to_u32() } else { 0u32 }
+                let b_1 = if b0 + 1u64 < arr.len() { arr[b0 + 1u64].to_u8().to_u32() } else { 0u32 }
+                let u = b_0 | (b_1 << 8u32)
+                if name == "getChar" {
+                    return .Some(.Some(jval_int((u & 0xffffu32).to_i32())))
+                }
+                return .Some(.Some(jval_int(u.to_u16().to_i16().to_i32())))
+            }
+            if name == "getInt" {
+                let u: u32 = 0u32
+                for k in 0u64..4u64 {
+                    if b0 + k < arr.len() {
+                        u = u | (arr[b0 + k].to_u8().to_u32() << (k * 8u64).to_u32())
+                    }
+                }
+                return .Some(.Some(jval_int(u.to_i32())))
+            }
+            if name == "getLong" {
+                let u: u64 = 0u64
+                for k in 0u64..8u64 {
+                    if b0 + k < arr.len() {
+                        u = u | (arr[b0 + k].to_u8().to_u64() << (k * 8u64))
+                    }
+                }
+                return .Some(.Some(jval_long(u.to_i64())))
+            }
+        }
+    }
+    if name == "getByte" && desc == "(Ljava/lang/Object;J)B" {
+        state.native_calls += 1u64
+        let oref = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        if oref == 0u32 {
+            let bv: i32 = if native_mem_offset(state, off) is .Some(moff) {
+                state.native_mem.view_of()[moff].to_i8().to_i32()
+            } else { 0i32 }
+            return .Some(.Some(jval_int(bv)))
+        }
+        if state.heap.kinds.view_of()[oref.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let idx = if off >= 16i64 { (off - 16i64).to_u64() } else { 0u64 }
+            let arr = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+            let bv: i32 = if idx < arr.len() { arr[idx].to_i32() } else { 0i32 }
+            return .Some(.Some(jval_int(bv)))
+        }
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if name == "putByte" && desc == "(Ljava/lang/Object;JB)V" {
+        state.native_calls += 1u64
+        let oref = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let bv = (jval_as_int(args[3u64])? & 0xffi32).to_u8()
+        if oref == 0u32 {
+            if native_mem_offset(state, off) is .Some(moff) { state.native_mem[moff] = bv }
+        } else if state.heap.kinds.view_of()[oref.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let idx = if off >= 16i64 { (off - 16i64).to_u64() } else { 0u64 }
+            if idx < state.heap.byte_arrays.view_of()[bi.to_u64()].len() {
+                state.heap.byte_arrays[bi.to_u64()][idx] = bv.to_i8()
+            }
+        }
+        return .Some(.None)
+    }
+    .None
+}
+
+/// @derived sun/nio/fs/UnixNativeDispatcher
+pub fn try_unix_nio_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+    if owner == "sun/nio/fs/UnixNativeDispatcher" || owner == "sun/nio/fs/LinuxNativeDispatcher" {
+        if name == "init" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "init" && desc == "()V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "getcwd" && desc == "()[B" {
+            state.native_calls += 1u64
+            let cwd = if !state.pack_root.is_empty() { state.pack_root.clone() } else { "/" }
+            let arr: Vec<i8> = Vec.with_capacity(cwd.len())
+            for i in 0u64..cwd.len() { arr.push(cwd.byte(i).to_i8()) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+        }
+        if (name == "getuid" || name == "getgid" || name == "geteuid" || name == "getegid") && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1000i32)))
+        }
+        if name == "strerror" && desc == "(I)[B" {
+            state.native_calls += 1u64
+            let msg = "os error"
+            let arr: Vec<i8> = Vec.with_capacity(msg.len())
+            for i in 0u64..msg.len() { arr.push(msg.byte(i).to_i8()) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+        }
+        if name == "fchmodatNoFollowSupported0" && desc == "()Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "stat0" && desc == "(JLsun/nio/fs/UnixFileAttributes;)I" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let aref = jval_as_ref(args[1u64])?
+            let rc = stat_posix_path(classes, mut state, pstr, aref)
+            return .Some(.Some(jval_int(rc)))
+        }
+        if name == "lstat0" && desc == "(JLsun/nio/fs/UnixFileAttributes;)V" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let aref = jval_as_ref(args[1u64])?
+            let rc = stat_posix_path(classes, mut state, pstr, aref)
+            if rc != 0i32 { fail throw_unix_exception(classes, mut state, rc) }
+            return .Some(.None)
+        }
+        if name == "fstat0" && desc == "(ILsun/nio/fs/UnixFileAttributes;)V" {
+            state.native_calls += 1u64
+            let fd = jval_as_int(args[0u64])?
+            let aref = jval_as_ref(args[1u64])?
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() {
+                    let fpath = state.open_files.view_of()[fi].path.clone()
+                    let fsz = state.open_files.view_of()[fi].data.len()
+                    fill_unix_file_attrs(classes, mut state, aref, false, fsz, fpath)
+                    return .Some(.None)
+                }
+            }
+            fail throw_unix_exception(classes, mut state, 9i32) // EBADF
+        }
+        if name == "access0" && desc == "(JI)I" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let norm = nio_normalize_path(pstr)
+            let host_p = resolve_posix_host_path(state, pstr)
+            let ok = state.heap.vfs_files.contains(norm) || state.heap.vfs_dirs.contains(norm) || (std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false })
+            return .Some(.Some(jval_int(if ok { 0i32 } else { 2i32 })))
+        }
+        if name == "realpath0" && desc == "(J)[B" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let host_p = nio_normalize_path(resolve_posix_host_path(state, pstr))
+            if !state.heap.vfs_files.contains(host_p) && !state.heap.vfs_dirs.contains(host_p) && !(std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false }) {
+                fail throw_unix_exception(classes, mut state, 2i32)
+            }
+            let arr: Vec<i8> = Vec.with_capacity(host_p.len())
+            for i in 0u64..host_p.len() { arr.push(host_p.byte(i).to_i8()) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+        }
+        if name == "open0" && desc == "(JII)I" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let flags = jval_as_int(args[1u64])?
+            let norm = nio_normalize_path(pstr)
+            let host_p = resolve_posix_host_path(state, pstr)
+            let acc_mode = flags & 3i32
+            let writable = acc_mode == 1i32 || acc_mode == 2i32
+            let data: Vec<u8> = if state.heap.vfs_files.lookup(norm) is .Some(vf) {
+                move vf
+            } else if (try std.sys.Fs.read(host_p)) is .Ok(raw) {
+                move raw
+            } else if writable {
+                []
+            } else {
+                fail throw_unix_exception(classes, mut state, 2i32)
+            }
+            let fi = state.open_files.len()
+            state.open_files.push(JvmOpenFile {
+                path: move norm,
+                data: move data,
+                pos: 0u64,
+                writable,
+                closed: false,
+            })
+            return .Some(.Some(jval_int(100i32 + fi.to_i32())))
+        }
+        if name == "close0" && desc == "(I)V" {
+            state.native_calls += 1u64
+            let fd = jval_as_int(args[0u64])?
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() { state.open_files[fi].closed = true }
+            }
+            return .Some(.None)
+        }
+        if name == "opendir0" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let pstr = native_mem_read_cstr(state, jval_as_long(args[0u64])?)
+            let host_p = resolve_posix_host_path(state, pstr)
+            let .Ok(dents) = try std.sys.Fs.list(host_p) else {
+                fail throw_unix_exception(classes, mut state, 2i32)
+            }
+            let names: Vec<str> = []
+            for de in dents.view_of() {
+                names.push(de.name.clone())
+            }
+            let did = state.open_dirs.len()
+            state.open_dirs.push(JvmOpenDir { entries: move names, pos: 0u64, closed: false })
+            return .Some(.Some(jval_long(1000i64 + did.to_i64())))
+        }
+        if name == "readdir0" && desc == "(J)[B" {
+            state.native_calls += 1u64
+            let ptr = jval_as_long(args[0u64])?
+            if ptr >= 1000i64 {
+                let did = (ptr - 1000i64).to_u64()
+                if did < state.open_dirs.len() && !state.open_dirs.view_of()[did].closed {
+                    let pos = state.open_dirs.view_of()[did].pos
+                    if pos < state.open_dirs.view_of()[did].entries.len() {
+                        let nm = state.open_dirs.view_of()[did].entries.view_of()[pos].clone()
+                        state.open_dirs[did].pos = pos + 1u64
+                        let arr: Vec<i8> = Vec.with_capacity(nm.len())
+                        for i in 0u64..nm.len() { arr.push(nm.byte(i).to_i8()) }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+                    }
+                }
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if name == "closedir" && desc == "(J)V" {
+            state.native_calls += 1u64
+            let ptr = jval_as_long(args[0u64])?
+            if ptr >= 1000i64 {
+                let did = (ptr - 1000i64).to_u64()
+                if did < state.open_dirs.len() { state.open_dirs[did].closed = true }
+            }
+            return .Some(.None)
+        }
+    }
+
+    // ── sun/nio/ch/UnixFileDispatcherImpl & FileDispatcherImpl (POSIX fd pread/read/size/seek JNI) ──
+    if owner == "sun/nio/ch/UnixFileDispatcherImpl" || owner == "sun/nio/ch/FileDispatcherImpl" {
+        if name == "init0" && desc == "()V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "allocationGranularity0" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(4096i64)))
+        }
+        if name == "size0" && desc == "(Ljava/io/FileDescriptor;)J" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() {
+                    return .Some(.Some(jval_long(state.open_files.view_of()[fi].data.len().to_i64())))
+                }
+            }
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "available0" && desc == "(Ljava/io/FileDescriptor;)I" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() {
+                    let rem = state.open_files.view_of()[fi].data.len() - state.open_files.view_of()[fi].pos
+                    return .Some(.Some(jval_int(rem.to_i32())))
+                }
+            }
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "isOther0" && desc == "(Ljava/io/FileDescriptor;)Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "seek0" && desc == "(Ljava/io/FileDescriptor;J)J" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            let off = jval_as_long(args[1u64])?
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() {
+                    if off >= 0i64 {
+                        state.open_files[fi].pos = off.to_u64()
+                    }
+                    return .Some(.Some(jval_long(state.open_files.view_of()[fi].pos.to_i64())))
+                }
+            }
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "pread0" && desc == "(Ljava/io/FileDescriptor;JIJ)I" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            let addr = jval_as_long(args[1u64])?
+            let len = jval_as_int(args[2u64])?
+            let pos = jval_as_long(args[3u64])?
+            if fd >= 100i32 && len > 0i32 && pos >= 0i64 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() && !state.open_files.view_of()[fi].closed {
+                    let flen = state.open_files.view_of()[fi].data.len()
+                    let p = pos.to_u64()
+                    if p >= flen { return .Some(.Some(jval_int(-1i32))) }
+                    let avail = flen - p
+                    let take = if len.to_u64() < avail { len.to_u64() } else { avail }
+                    if native_mem_offset(state, addr) is .Some(moff) {
+                        for k in 0u64..take {
+                            if moff + k < state.native_mem.len() {
+                                state.native_mem[moff + k] = state.open_files.view_of()[fi].data.view_of()[p + k]
+                            }
+                        }
+                    }
+                    return .Some(.Some(jval_int(take.to_i32())))
+                }
+            }
+            return .Some(.Some(jval_int(-1i32)))
+        }
+        if name == "read0" && desc == "(Ljava/io/FileDescriptor;JI)I" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            let addr = jval_as_long(args[1u64])?
+            let len = jval_as_int(args[2u64])?
+            if fd >= 100i32 && len > 0i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() && !state.open_files.view_of()[fi].closed {
+                    let flen = state.open_files.view_of()[fi].data.len()
+                    let p = state.open_files.view_of()[fi].pos
+                    if p >= flen { return .Some(.Some(jval_int(-1i32))) }
+                    let avail = flen - p
+                    let take = if len.to_u64() < avail { len.to_u64() } else { avail }
+                    if native_mem_offset(state, addr) is .Some(moff) {
+                        for k in 0u64..take {
+                            if moff + k < state.native_mem.len() {
+                                state.native_mem[moff + k] = state.open_files.view_of()[fi].data.view_of()[p + k]
+                            }
+                        }
+                    }
+                    state.open_files[fi].pos = p + take
+                    return .Some(.Some(jval_int(take.to_i32())))
+                }
+            }
+            return .Some(.Some(jval_int(-1i32)))
+        }
+        if name == "closeIntFD" && desc == "(I)V" {
+            state.native_calls += 1u64
+            let fd = jval_as_int(args[0u64])?
+            if fd >= 100i32 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() { state.open_files[fi].closed = true }
+            }
+            return .Some(.None)
+        }
+        if name == "map0" && desc == "(Ljava/io/FileDescriptor;IJJZ)J" {
+            state.native_calls += 1u64
+            let fd = read_fd_int(classes, state, jval_as_ref(args[0u64])?)
+            let pos = jval_as_long(args[2u64])?
+            let size = jval_as_long(args[3u64])?
+            if fd >= 100i32 && pos >= 0i64 && size > 0i64 {
+                let fi = (fd - 100i32).to_u64()
+                if fi < state.open_files.len() {
+                    let sz = size.to_u64()
+                    let p = pos.to_u64()
+                    let addr = native_mem_alloc(mut state, sz)
+                    if native_mem_offset(state, addr) is .Some(moff) {
+                        let flen = state.open_files.view_of()[fi].data.len()
+                        let avail = if p < flen { flen - p } else { 0u64 }
+                        let copy_n = if sz < avail { sz } else { avail }
+                        for k in 0u64..copy_n {
+                            state.native_mem[moff + k] = state.open_files.view_of()[fi].data.view_of()[p + k]
+                        }
+                    }
+                    return .Some(.Some(jval_long(addr)))
+                }
+            }
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "unmap0" && desc == "(JJ)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "force0" || name == "lock0" || name == "release0" || name == "truncate0" {
+            state.native_calls += 1u64
+            if desc.ends_with(")I") { return .Some(.Some(jval_int(0i32))) }
+            return .Some(.None)
+        }
+    }
+
+    // ── java/lang/Module HotSpot JPMS native bookkeeping boundary ──
+    if owner == "java/lang/Module" && name == "defineModule0" && args.len() >= 5u64 {
+        state.native_calls += 1u64
+        let mod_ref = jval_as_ref(args[0u64])?
+        let pkgs_ref = jval_as_ref(args[4u64])?
+        if mod_ref != 0u32 && pkgs_ref != 0u32 {
+            if state.heap.kinds.view_of()[pkgs_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+                let arr = state.heap.ref_arrays.view_of()[ri.to_u64()].view_of()
+                for k in 0u64..arr.len() {
+                    if arr[k] != 0u32 {
+                        let pkg = (try heap_read_string(state.heap, arr[k])).ok() ?? ""
+                        if !pkg.is_empty() {
+                            state.defined_modules_by_pkg.insert(pkg.replace(".", "/"), mod_ref)
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(.None)
+    }
+    if owner == "java/lang/Module" && (name == "addReads0" || name == "addExports0" || name == "addExportsToAll0" || name == "addExportsToAllUnnamed0") {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+
+    // ── jdk/internal/jimage/NativeImageBuffer::getNativeMap (returns null per jdk/internal/jimage/BasicImageReader::<init> FileChannel.map path) ──
+    if owner == "jdk/internal/jimage/NativeImageBuffer" && name == "getNativeMap" && desc == "(Ljava/lang/String;)Ljava/nio/ByteBuffer;" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_null()))
+    }
+
+    // ── java/lang/System.mapLibraryName POSIX JNI boundary ──
+    if owner == "java/lang/System" && name == "mapLibraryName" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+        state.native_calls += 1u64
+        let lib = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+        let mapped = "lib${lib}.so"
+        return .Some(.Some(.Ref { id: state.heap.alloc_string(move mapped) }))
+    }
+
+    // ── java/util/TimeZone POSIX JNI boundary ──
+    if owner == "java/util/TimeZone" {
+        if name == "getSystemTimeZoneID" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            return .Some(.Some(.Ref { id: state.heap.alloc_string("UTC") }))
+        }
+        if name == "getSystemGMTOffsetID" && desc == "()Ljava/lang/String;" {
+            state.native_calls += 1u64
+            return .Some(.Some(.Ref { id: state.heap.alloc_string("GMT+00:00") }))
+        }
+    }
+
+    .None
+}

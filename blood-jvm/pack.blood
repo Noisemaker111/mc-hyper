@@ -65,6 +65,7 @@ pub struct ClassPathStats {
 pub struct ClassPathIndex {
     pub archives: Vec<IndexedArchive>
     pub class_entries: Map<str, ClassLoc>
+    pub resource_entries: Map<str, ClassLoc>
     pub woven_dir: str
     pub woven_classes: Set<str>
     pub service_providers: Map<str, Vec<str>>
@@ -84,6 +85,7 @@ pub fn ClassPathIndex.new() -> ClassPathIndex {
     ClassPathIndex {
         archives: [],
         class_entries: Map.new(),
+        resource_entries: Map.new(),
         woven_dir: "",
         woven_classes: Set.new(),
         service_providers: Map.new(),
@@ -633,7 +635,14 @@ pub fn ClassPathIndex.add_archive(
 
     for e in entries.view_of() {
         let ep = e.path
-        if ep.ends_with(".class") {
+        if ep == "module-info.class" || (is_jmod && ep == "classes/module-info.class") {
+            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let mod_provs = parse_module_info_provides(mbytes.view_of())
+            for mp in mod_provs.view_of() {
+                register_service_providers(mut cp, mp.0, mp.1.view_of())
+                stats.services_indexed += mp.1.len()
+            }
+        } else if ep.ends_with(".class") {
             let cname_opt: Option<str> = if is_jmod {
                 if ep.starts_with("classes/") && ep.len() > 14u64 {
                     .Some(ep[8u64..ep.len() - 6u64].clone())
@@ -684,8 +693,173 @@ pub fn ClassPathIndex.add_archive(
                 register_service_providers(mut cp, svc, providers.view_of())
                 stats.services_indexed += providers.len()
             }
+        } else if !ep.ends_with("/") {
+            let rname: str = if is_jmod && ep.starts_with("classes/") {
+                ep[8u64..ep.len()].clone()
+            } else {
+                ep.clone()
+            }
+            if !rname.is_empty() && !cp.resource_entries.contains(rname) {
+                cp.resource_entries.insert(move rname, ClassLoc {
+                    archive_idx: aidx,
+                    method: e.method,
+                    crc32: e.crc32,
+                    comp_size: e.comp_size,
+                    plain_size: e.plain_size,
+                    lfh_off: e.lfh_off,
+                })
+            }
         }
     }
+}
+
+/// @derived JVMS §4.7.25
+priv fn mi_read_u16(b: [u8], mut pos: u64) -> u16 {
+    if pos + 2u64 > b.len() { return 0u16 }
+    let v = (b[pos].to_u16() << 8u16) | b[pos + 1u64].to_u16()
+    pos += 2u64
+    v
+}
+
+/// @derived JVMS §4.7.25
+priv fn mi_read_u32(b: [u8], mut pos: u64) -> u32 {
+    if pos + 4u64 > b.len() { return 0u32 }
+    let v = (b[pos].to_u32() << 24u32) | (b[pos + 1u64].to_u32() << 16u32) | (b[pos + 2u64].to_u32() << 8u32) | b[pos + 3u64].to_u32()
+    pos += 4u64
+    v
+}
+
+/// @derived JVMS §4.7.25
+priv fn parse_module_info_provides(bytes: [u8]) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    if bytes.len() < 10u64 { return out }
+    let pos: u64 = 0u64
+    let magic = mi_read_u32(bytes, mut pos)
+    if magic != 0xcafe_babeu32 { return out }
+    let _minor = mi_read_u16(bytes, mut pos)
+    let _major = mi_read_u16(bytes, mut pos)
+    let cp_count = mi_read_u16(bytes, mut pos).to_u64()
+    if cp_count == 0u64 { return out }
+    // Record Utf8 and Class entries by 1-based CP index
+    let utf8s: Map<u16, str> = Map.new()
+    let class_refs: Map<u16, u16> = Map.new()
+    let ci: u64 = 1u64
+    while ci < cp_count && pos < bytes.len() {
+        let tag = bytes[pos]
+        pos += 1u64
+        if tag == 1u8 { // Utf8
+            let ln = mi_read_u16(bytes, mut pos).to_u64()
+            if pos + ln > bytes.len() { return out }
+            let s = std.text.from_utf8_slice(bytes[pos..pos + ln]) catch {
+                std.Malformed { .. } => {
+                    let fb = std.text.Builder.new()
+                    for k in 0u64..ln {
+                        let _n = fb.push_scalar(bytes[pos + k].to_u32())
+                    }
+                    fb.finish()
+                }
+            }
+            utf8s.insert(ci.to_u16(), move s)
+            pos += ln
+            ci += 1u64
+        } else if tag == 7u8 { // Class
+            let ni = mi_read_u16(bytes, mut pos)
+            class_refs.insert(ci.to_u16(), ni)
+            ci += 1u64
+        } else if tag == 8u8 || tag == 16u8 || tag == 19u8 || tag == 20u8 { // String/MethodType/Module/Package
+            pos += 2u64
+            ci += 1u64
+        } else if tag == 3u8 || tag == 4u8 || tag == 9u8 || tag == 10u8 || tag == 11u8 || tag == 12u8 || tag == 17u8 || tag == 18u8 {
+            pos += 4u64
+            ci += 1u64
+        } else if tag == 15u8 { // MethodHandle
+            pos += 3u64
+            ci += 1u64
+        } else if tag == 5u8 || tag == 6u8 { // Long/Double (2 slots)
+            pos += 8u64
+            ci += 2u64
+        } else {
+            return out
+        }
+    }
+    // access_flags(2) + this_class(2) + super_class(2)
+    pos += 6u64
+    let ifaces = mi_read_u16(bytes, mut pos).to_u64()
+    pos += ifaces * 2u64
+    // Skip fields & methods (module-info normally has 0 of each)
+    let fcount = mi_read_u16(bytes, mut pos).to_u64()
+    for _ in 0u64..fcount {
+        pos += 6u64
+        let ac = mi_read_u16(bytes, mut pos).to_u64()
+        for _ in 0u64..ac {
+            pos += 2u64
+            let alen = mi_read_u32(bytes, mut pos).to_u64()
+            pos += alen
+        }
+    }
+    let mcount = mi_read_u16(bytes, mut pos).to_u64()
+    for _ in 0u64..mcount {
+        pos += 6u64
+        let ac = mi_read_u16(bytes, mut pos).to_u64()
+        for _ in 0u64..ac {
+            pos += 2u64
+            let alen = mi_read_u32(bytes, mut pos).to_u64()
+            pos += alen
+        }
+    }
+    // Class attributes: locate "Module" attribute (JVMS §4.7.25)
+    let attr_count = mi_read_u16(bytes, mut pos).to_u64()
+    for _ in 0u64..attr_count {
+        let aname_idx = mi_read_u16(bytes, mut pos)
+        let alen = mi_read_u32(bytes, mut pos).to_u64()
+        let aend = pos + alen
+        if aend > bytes.len() { break }
+        let aname = utf8s.lookup(aname_idx) ?? ""
+        if aname == "Module" {
+            let p = pos
+            p += 6u64 // module_name_index + module_flags + module_version_index
+            let req_cnt = mi_read_u16(bytes, mut p).to_u64()
+            p += req_cnt * 6u64
+            let exp_cnt = mi_read_u16(bytes, mut p).to_u64()
+            for _ in 0u64..exp_cnt {
+                p += 4u64
+                let to_cnt = mi_read_u16(bytes, mut p).to_u64()
+                p += to_cnt * 2u64
+            }
+            let opn_cnt = mi_read_u16(bytes, mut p).to_u64()
+            for _ in 0u64..opn_cnt {
+                p += 4u64
+                let to_cnt = mi_read_u16(bytes, mut p).to_u64()
+                p += to_cnt * 2u64
+            }
+            let uses_cnt = mi_read_u16(bytes, mut p).to_u64()
+            p += uses_cnt * 2u64
+            let prov_cnt = mi_read_u16(bytes, mut p).to_u64()
+            for _ in 0u64..prov_cnt {
+                let svc_cidx = mi_read_u16(bytes, mut p)
+                let with_cnt = mi_read_u16(bytes, mut p).to_u64()
+                let impls: Vec<str> = []
+                for _ in 0u64..with_cnt {
+                    let impl_cidx = mi_read_u16(bytes, mut p)
+                    if class_refs.lookup(impl_cidx) is .Some(uni) {
+                        if utf8s.lookup(uni) is .Some(inm) {
+                            impls.push(inm.replace("/", "."))
+                        }
+                    }
+                }
+                if class_refs.lookup(svc_cidx) is .Some(suni) {
+                    if utf8s.lookup(suni) is .Some(snm) {
+                        if !impls.is_empty() {
+                            out.push((snm.replace("/", "."), move impls))
+                        }
+                    }
+                }
+            }
+            break
+        }
+        pos = aend
+    }
+    out
 }
 
 /// Register a woven `.class` override directory (checked BEFORE every JAR/JMOD).
@@ -820,6 +994,38 @@ pub fn ClassPathIndex.read_class_bytes(
         return .None
     }
     .Some((move bytes, kind))
+}
+
+/// @derived java/lang/Class.getResourceAsStream
+pub fn ClassPathIndex.read_resource_bytes(
+    mut cp: ClassPathIndex,
+    resource_path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let clean = if resource_path.starts_with("/") {
+        resource_path[1u64..resource_path.len()].clone()
+    } else {
+        resource_path.clone()
+    }
+    let .Some(loc) = cp.resource_entries.lookup(clean) else {
+        return .None
+    }
+    let aidx = loc.archive_idx
+    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
+    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
+        return .None
+    }
+    let entry = ZipEntryRef {
+        path: "",
+        method: loc.method,
+        crc32: loc.crc32,
+        comp_size: loc.comp_size,
+        plain_size: loc.plain_size,
+        lfh_off: loc.lfh_off,
+    }
+    let .Ok(bytes) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), entry, is_jmod) else {
+        return .None
+    }
+    .Some(move bytes)
 }
 
 // ── Composite Pack Hash + Cached In-Process `blood-mixin` Weaving ──────────

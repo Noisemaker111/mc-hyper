@@ -738,25 +738,57 @@ priv fn cmd_run_woven(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 priv fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> str {
-    if ref_id == 0u32 { return "null" }
-    match heap.kinds.view_of()[ref_id.to_u64() - 1u64] {
-        .HostExceptionObj { idx: ei } => {
-            let ex = heap.exceptions.view_of()[ei.to_u64()]
-            if ex.message.is_empty() { ex.class_name.clone() } else { "${ex.class_name}: ${ex.message}" }
+    let out = ""
+    let cur = ref_id
+    let depth: u64 = 0u64
+    while cur != 0u32 && depth < 5u64 {
+        let part: str = match heap.kinds.view_of()[cur.to_u64() - 1u64] {
+            .HostExceptionObj { idx: ei } => {
+                let ex = heap.exceptions.view_of()[ei.to_u64()]
+                if ex.message.is_empty() { ex.class_name.clone() } else { "${ex.class_name}: ${ex.message}" }
+            }
+            .Instance { idx: ii } => {
+                let inst = heap.instances.view_of()[ii.to_u64()]
+                let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
+                let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
+                    match inst.fields.view_of()[slot] {
+                        .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
+                        _ => ""
+                    }
+                } else { "" }
+                if msg.is_empty() { cname } else { "$cname: $msg" }
+            }
+            _ => "ref(#$cur)"
         }
-        .Instance { idx: ii } => {
-            let inst = heap.instances.view_of()[ii.to_u64()]
-            let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
-            let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
-                match inst.fields.view_of()[slot] {
-                    .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
-                    _ => ""
-                }
-            } else { "" }
-            if msg.is_empty() { cname } else { "$cname: $msg" }
+        if depth == 0u64 {
+            out.push(part)
+        } else {
+            out.push(" [caused by: ")
+            out.push(part)
+            out.push("]")
         }
-        _ => "ref(#$ref_id)"
+        let next_cause: u32 = match heap.kinds.view_of()[cur.to_u64() - 1u64] {
+            .HostExceptionObj { idx: ei } => {
+                let cr = heap.exceptions.view_of()[ei.to_u64()].cause_ref
+                if cr != 0u32 && cr != cur { cr } else { 0u32 }
+            }
+            .Instance { idx: ii } => {
+                let inst = heap.instances.view_of()[ii.to_u64()]
+                if inst.class_id.to_u64() < classes.len() {
+                    if classes[inst.class_id.to_u64()].instance_field_slots.lookup("cause") is .Some(cslot) {
+                        match inst.fields.view_of()[cslot] {
+                            .Ref { id: cr } if cr != 0u32 && cr != cur => cr
+                            _ => 0u32
+                        }
+                    } else { 0u32 }
+                } else { 0u32 }
+            }
+            _ => 0u32
+        }
+        cur = next_cause
+        depth += 1u64
     }
+    if out.is_empty() { "null" } else { out }
 }
 
 priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
@@ -765,7 +797,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let aot_cache: str = ".aot-cache"
     let entry_override: str = ""
     let do_weave = true
-    let max_steps: u64 = 50_000_000u64
+    let max_steps: u64 = 500_000_000u64
     let trace_loads = false
     let i: u64 = 0u64
     while i < args.len() {
@@ -885,6 +917,13 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if trace_loads && !vm.classpath.loaded_order.is_empty() {
         let lo = std.text.join(vm.classpath.loaded_order, ", ")
         write_line("PACK_LOADED_ORDER: $lo")?
+    }
+    if !vm.state.world.event_log.is_empty() {
+        let nlog = vm.state.world.event_log.len()
+        let start = if nlog > 20u64 { nlog - 20u64 } else { 0u64 }
+        for li in start..nlog {
+            write_line("PACK_LOG: ${vm.state.world.event_log.view_of()[li]}")?
+        }
     }
     match exec_err {
         .None => {
