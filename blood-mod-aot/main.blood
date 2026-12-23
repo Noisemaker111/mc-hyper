@@ -1,0 +1,442 @@
+/// CLI entrypoint for `blood-mod-aot`:
+/// Content-addressed per-mod-hash JVM bytecode -> Blood AOT compiler.
+namespace mod_aot
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("stdout write error") }
+    }
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let whole = ns / 1_000_000u64
+    let frac = (ns % 1_000_000u64) / 10_000u64
+    let frac_str = if frac < 10u64 { "0$frac" } else { "$frac" }
+    "${whole}.${frac_str} ms"
+}
+
+priv fn fmt_pct(num: u64, den: u64) -> str {
+    if den == 0u64 { return "0.0%" }
+    let x10 = (num * 1000u64) / den
+    "${x10 / 10u64}.${x10 % 10u64}%"
+}
+
+priv fn print_cache_error(err: CacheError) needs { std.sys.Stdio } {
+    match err {
+        .Io { .. } => { std.sys.Stdio.eprintln("error: I/O failure") }
+        .Jar { err: jerr } => {
+            match jerr {
+                .Zip { .. } => { std.sys.Stdio.eprintln("error: invalid JAR/ZIP archive") }
+                .Class { path, .. } => { std.sys.Stdio.eprintln("error: invalid classfile $path") }
+                .Metadata { path, detail } => { std.sys.Stdio.eprintln("error: metadata $path: $detail") }
+                .Io { .. } => { std.sys.Stdio.eprintln("error: JAR I/O error") }
+            }
+        }
+        .BuildFailed { detail } => {
+            std.sys.Stdio.eprintln("error: blood build failed:\n$detail")
+        }
+        .CorruptManifest { path, detail } => {
+            std.sys.Stdio.eprintln("error: corrupt manifest $path: $detail")
+        }
+    }
+}
+
+priv fn print_fallback_breakdown(reason_counts: [u64]) needs { std.sys.Stdio } {
+    let parts: Vec<str> = []
+    for i in 0u64..reason_counts.len() {
+        let cnt = reason_counts[i]
+        if cnt > 0u64 {
+            let rname = fallback_reason_name(reason_from_index(i))
+            parts.push("$rname=$cnt")
+        }
+    }
+    if !parts.is_empty() {
+        write_out("  fallback_reasons: ${std.text.join(parts, ", ")}\n")
+    }
+}
+
+priv fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_MOD_AOT_CACHE") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    ".aot-cache"
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_out("blood-mod-aot — Content-addressed per-mod-hash JVM -> Blood AOT compiler\n")
+    write_out("Usage:\n")
+    write_out("  blood-mod-aot compile <jar> [--cache DIR] [--prefix P] [--classes C1,C2] [--emit exe|cdylib] [--force] [--emit-only]\n")
+    write_out("  blood-mod-aot inspect <jar> [--prefix P] [--classes C1,C2]\n")
+    write_out("  blood-mod-aot run <jar> <class> <method> <desc> [args...] [--cache DIR]\n")
+    write_out("  blood-mod-aot bench <jar> <class> <method> <desc> <iters> [args...] [--cache DIR]\n")
+    write_out("  blood-mod-aot mc-proof <minecraft-extracted_server.jar> [--cache DIR] [--force]\n")
+    write_out("  blood-mod-aot cache-list [--cache DIR]\n")
+}
+
+priv fn parse_csv_classes(csv: str) -> Vec<str> {
+    if csv.is_empty() { return [] }
+    let parts = csv.split(",")
+    let out: Vec<str> = []
+    for p in parts.view_of() {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 2u8
+    }
+    let jar_path = args[1u64]
+    let prefix: str = ""
+    let exact: Vec<str> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--prefix" && i + 1u64 < args.len() {
+            prefix = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--classes" && i + 1u64 < args.len() {
+            exact = parse_csv_classes(args[i + 1u64])
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let raw = std.sys.Fs.read(jar_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read $jar_path")
+            return 1u8
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let bundle = load_jar_bundle(raw.view_of(), prefix, exact.view_of()) catch {
+        err => {
+            print_cache_error(.Jar { err })
+            return 1u8
+        }
+    }
+    let t2 = std.perf.now_ns()
+    let module = lower_jar_bundle(bundle, jar_path)
+    let t3 = std.perf.now_ns()
+    let emitted = emit_blood_module(module, .Exe)
+    let t4 = std.perf.now_ns()
+
+    let pct = fmt_pct(module.methods_aot, module.methods_total)
+    write_out("INSPECT $jar_path\n")
+    write_out("  mod=${module.mod_id} loader=${loader_kind_name(module.loader)} classes=${module.classes_total} nested_jars=${bundle.nested_jar_count} max_major=${bundle.max_class_major}\n")
+    write_out("  methods: aot=${module.methods_aot}/${module.methods_total} ($pct) fallback=${module.methods_fallback} (structured=${emitted.structured_methods}, state_machine=${emitted.state_machine_methods}, clinits=${emitted.emitted_clinits})\n")
+    write_out("  timings: read=${fmt_ms(t1 - t0)} load=${fmt_ms(t2 - t1)} lower=${fmt_ms(t3 - t2)} emit=${fmt_ms(t4 - t3)} total=${fmt_ms(t4 - t0)}\n")
+    print_fallback_breakdown(module.reason_counts.view_of())
+    0u8
+}
+
+priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 2u8
+    }
+    let jar_path = args[1u64]
+    let cache_root = default_cache_dir()
+    let prefix: str = ""
+    let exact: Vec<str> = []
+    let kind: EmitKind = .Exe
+    let force = false
+    let emit_only = false
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--cache" && i + 1u64 < args.len() {
+            cache_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--prefix" && i + 1u64 < args.len() {
+            prefix = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--classes" && i + 1u64 < args.len() {
+            exact = parse_csv_classes(args[i + 1u64])
+            i += 2u64
+        } else if args[i] == "--emit" && i + 1u64 < args.len() {
+            if args[i + 1u64] == "cdylib" {
+                kind = .Cdylib
+            } else {
+                kind = .Exe
+            }
+            i += 2u64
+        } else if args[i] == "--force" {
+            force = true
+            i += 1u64
+        } else if args[i] == "--emit-only" {
+            emit_only = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let opts = CompileOptions {
+        kind,
+        prefix: move prefix,
+        exact_classes: move exact,
+        force_rebuild: force,
+        skip_native_build: emit_only,
+    }
+    let res = compile_jar_cached(jar_path, cache_root, opts) catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+    let status = if res.cache_hit { "CACHE_HIT" } else { "COMPILED" }
+    let m = res.manifest
+    let pct = fmt_pct(m.methods_aot, m.methods_total)
+    write_out("AOT $status key=${m.cache_key} mod=${m.mod_id} loader=${m.loader} emit=${m.emit_kind}\n")
+    write_out("  blake3=${m.jar_blake3}\n")
+    write_out("  coverage: aot=${m.methods_aot}/${m.methods_total} ($pct) fallback=${m.methods_fallback} (structured=${m.structured_methods}, state_machine=${m.state_machine_methods})\n")
+    write_out("  timings: total=${fmt_ms(res.total_ns)} (hash=${fmt_ms(res.hash_ns)}, load=${fmt_ms(res.load_ns)}, lower=${fmt_ms(res.lower_ns)}, emit=${fmt_ms(res.emit_ns)}, blood_build=${fmt_ms(res.build_ns)})\n")
+    write_out("  artifact: ${m.native_path}\n")
+    print_fallback_breakdown(res.reason_counts.view_of())
+    0u8
+}
+
+priv fn cmd_run_or_bench(args: [str], is_bench: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let min_args: u64 = if is_bench { 6u64 } else { 5u64 }
+    if args.len() < min_args {
+        print_usage()
+        return 2u8
+    }
+    let jar_path = args[1u64]
+    let cls = args[2u64]
+    let mth = args[3u64]
+    let dsc = args[4u64]
+    let cache_root = default_cache_dir()
+    let call_args: Vec<str> = []
+    let i: u64 = 5u64
+    while i < args.len() {
+        if args[i] == "--cache" && i + 1u64 < args.len() {
+            cache_root = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            call_args.push(args[i].clone())
+            i += 1u64
+        }
+    }
+
+    let opts = CompileOptions {
+        kind: .Exe,
+        prefix: "",
+        exact_classes: [],
+        force_rebuild: false,
+        skip_native_build: false,
+    }
+    let res = compile_jar_cached(jar_path, cache_root, opts) catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+
+    let cmd = std.sys.command(res.manifest.native_path)
+    if is_bench {
+        std.sys.arg(mut cmd, "--bench")
+    }
+    std.sys.arg(mut cmd, cls)
+    std.sys.arg(mut cmd, mth)
+    std.sys.arg(mut cmd, dsc)
+    for ca in call_args.view_of() {
+        std.sys.arg(mut cmd, ca)
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("native execution failed: ${output.stderr}")
+            return 1u8
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to spawn native binary ${res.manifest.native_path}")
+            return 1u8
+        }
+    }
+    write_out(out.stdout)
+    0u8
+}
+
+priv struct NativeCallTarget {
+    cls: str
+    mth: str
+    dsc: str
+}
+
+priv fn run_native_call(native_bin: str, target: NativeCallTarget, extra: [str]) -> str needs { std.sys.Process } fails { CacheError } {
+    let cmd = std.sys.command(native_bin)
+    std.sys.arg(mut cmd, target.cls)
+    std.sys.arg(mut cmd, target.mth)
+    std.sys.arg(mut cmd, target.dsc)
+    for a in extra {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail .BuildFailed { detail: output.stderr }
+        err => fail .Io { err }
+    }
+    out.stdout.trim()
+}
+
+priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 2u8
+    }
+    let mc_jar = args[1u64]
+    let cache_root = default_cache_dir()
+    let force = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--cache" && i + 1u64 < args.len() {
+            cache_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--force" {
+            force = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let opts1 = CompileOptions {
+        kind: .Exe,
+        prefix: "",
+        exact_classes: [
+            "net/minecraft/util/Mth",
+            "net/minecraft/core/BlockPos",
+            "net/minecraft/world/level/ChunkPos",
+            "net/minecraft/core/SectionPos",
+            "net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus",
+        ],
+        force_rebuild: force,
+        skip_native_build: false,
+    }
+    let opts2 = CompileOptions {
+        kind: .Exe,
+        prefix: "",
+        exact_classes: [
+            "net/minecraft/util/Mth",
+            "net/minecraft/core/BlockPos",
+            "net/minecraft/world/level/ChunkPos",
+            "net/minecraft/core/SectionPos",
+            "net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus",
+        ],
+        force_rebuild: false,
+        skip_native_build: false,
+    }
+    let res1 = compile_jar_cached(mc_jar, cache_root, opts1) catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+    let res2 = compile_jar_cached(mc_jar, cache_root, opts2) catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+
+    let bin = res1.manifest.native_path.clone()
+    let m = res1.manifest
+    write_out("MC-PROOF (Real Unmodified MC 26.3 Server Classes -> Blood AOT Native)\n")
+    write_out("  cache_key=${m.cache_key} aot=${m.methods_aot}/${m.methods_total} (${fmt_pct(m.methods_aot, m.methods_total)}) structured=${m.structured_methods}\n")
+    write_out("  cold_compile=${fmt_ms(res1.total_ns)} (hash=${fmt_ms(res1.hash_ns)}, load=${fmt_ms(res1.load_ns)}, lower=${fmt_ms(res1.lower_ns)}, emit=${fmt_ms(res1.emit_ns)}, blood_build=${fmt_ms(res1.build_ns)})\n")
+    write_out("  warm_cache_hit=${fmt_ms(res2.total_ns)} (hit=${res2.cache_hit}, hash=${fmt_ms(res2.hash_ns)})\n")
+
+    try {
+        let mh = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/util/Mth", mth: "murmurHash3Mixer", dsc: "(I)I" }, ["123456789"])?
+        let pow2 = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/util/Mth", mth: "smallestEncompassingPowerOfTwo", dsc: "(I)I" }, ["30000000"])?
+        let fl = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/util/Mth", mth: "floor", dsc: "(D)I" }, ["-12.34"])?
+        let sq = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/util/Mth", mth: "sqrt", dsc: "(F)F" }, ["2.0"])?
+        let cp_pack = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/world/level/ChunkPos", mth: "pack", dsc: "(II)J" }, ["-37", "512"])?
+        let cp_x = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/world/level/ChunkPos", mth: "getX", dsc: "(J)I" }, [cp_pack.clone()])?
+        let cp_z = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/world/level/ChunkPos", mth: "getZ", dsc: "(J)I" }, [cp_pack.clone()])?
+        let cp_h = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/world/level/ChunkPos", mth: "hash", dsc: "(II)I" }, ["-37", "512"])?
+        let sp_pack = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/SectionPos", mth: "asLong", dsc: "(III)J" }, ["12", "-3", "45"])?
+        let sp_x = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/SectionPos", mth: "x", dsc: "(J)I" }, [sp_pack.clone()])?
+        let sp_y = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/SectionPos", mth: "y", dsc: "(J)I" }, [sp_pack.clone()])?
+        let sp_z = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/SectionPos", mth: "z", dsc: "(J)I" }, [sp_pack.clone()])?
+        write_out("  Mth.murmurHash3Mixer(123456789) = $mh\n")
+        write_out("  Mth.smallestEncompassingPowerOfTwo(30000000) = $pow2\n")
+        write_out("  Mth.floor(-12.34) = $fl\n")
+        write_out("  Mth.sqrt(2.0f) = $sq\n")
+        write_out("  ChunkPos.pack(-37, 512) = $cp_pack -> getX=$cp_x getZ=$cp_z hash=$cp_h\n")
+        write_out("  SectionPos.asLong(12, -3, 45) = $sp_pack -> x=$sp_x y=$sp_y z=$sp_z\n")
+    } catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+
+    // Also try BlockPos.asLong if BlockPos.<clinit> lowered cleanly
+    let bp_try = try {
+        let bp_pack = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/BlockPos", mth: "asLong", dsc: "(III)J" }, ["123456", "-64", "-789012"])?
+        let bp_x = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/BlockPos", mth: "getX", dsc: "(J)I" }, [bp_pack.clone()])?
+        let bp_y = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/BlockPos", mth: "getY", dsc: "(J)I" }, [bp_pack.clone()])?
+        let bp_z = run_native_call(bin, NativeCallTarget { cls: "net/minecraft/core/BlockPos", mth: "getZ", dsc: "(J)I" }, [bp_pack.clone()])?
+        "BlockPos.asLong(123456, -64, -789012) = $bp_pack -> getX=$bp_x getY=$bp_y getZ=$bp_z"
+    } catch {
+        CacheError.BuildFailed { detail } => "BlockPos.asLong: fallback ($detail)"
+        CacheError.Io { .. } => "BlockPos.asLong: io error"
+        CacheError.Jar { .. } => "BlockPos.asLong: jar error"
+        CacheError.CorruptManifest { .. } => "BlockPos.asLong: corrupt manifest"
+    }
+    write_out("  $bp_try\n")
+    0u8
+}
+
+priv fn cmd_cache_list(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cache_root = default_cache_dir()
+    if args.len() >= 3u64 && args[1u64] == "--cache" {
+        cache_root = args[2u64].clone()
+    }
+    let entries = read_cache_index(cache_root)
+    write_out("CACHE INDEX ($cache_root): ${entries.len()} mod(s)\n")
+    for e in entries.view_of() {
+        let pct = fmt_pct(e.methods_aot, e.methods_total)
+        write_out("  ${e.cache_key} mod=${e.mod_id} (${e.loader}) aot=${e.methods_aot}/${e.methods_total} ($pct) native=${e.native_path}\n")
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args_vec = std.os.args()
+        let args = args_vec.view_of()
+        if args.len() == 0u64 {
+            print_usage()
+            return 0u8
+        }
+        let sub = args[0u64]
+        if sub == "inspect" {
+            return cmd_inspect(args)
+        }
+        if sub == "compile" {
+            return cmd_compile(args)
+        }
+        if sub == "run" {
+            return cmd_run_or_bench(args, false)
+        }
+        if sub == "bench" {
+            return cmd_run_or_bench(args, true)
+        }
+        if sub == "mc-proof" {
+            return cmd_mc_proof(args)
+        }
+        if sub == "cache-list" {
+            return cmd_cache_list(args)
+        }
+        print_usage()
+        2u8
+    }
+}

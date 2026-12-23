@@ -1,0 +1,557 @@
+/// Content-Addressed Per-Mod AOT Build Cache Index (`<cache-dir>/<mod-hash>/`).
+///
+/// Keys every compiled mod artifact by BLAKE3(jar_bytes) + compiler version + emit mode + filter.
+/// On a warm hit, returns the cached manifest & native binary path in < 5 ms with zero
+/// ZIP decompression, zero classfile parsing, zero bytecode lowering, and zero recompilation.
+namespace mod_aot
+
+pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v1.0"
+
+pub enum CacheError {
+    Io { err: std.sys.IoError }
+    Jar { err: JarError }
+    BuildFailed { detail: str }
+    CorruptManifest { path: str, detail: str }
+}
+
+pub struct ModCacheManifest {
+    pub cache_key: str
+    pub jar_blake3: str
+    pub compiler_version: str
+    pub mod_id: str
+    pub loader: str
+    pub version: str
+    pub emit_kind: str
+    pub jar_size: u64
+    pub classes_total: u64
+    pub methods_total: u64
+    pub methods_aot: u64
+    pub methods_fallback: u64
+    pub structured_methods: u64
+    pub state_machine_methods: u64
+    pub source_path: str
+    pub native_path: str
+    pub cache_dir: str
+}
+
+pub struct CompileOutcome {
+    pub cache_hit: bool
+    pub hash_ns: u64
+    pub load_ns: u64
+    pub lower_ns: u64
+    pub emit_ns: u64
+    pub build_ns: u64
+    pub total_ns: u64
+    pub manifest: ModCacheManifest
+    pub reason_counts: Vec<u64>
+}
+
+pub struct IndexEntry {
+    pub cache_key: str
+    pub mod_id: str
+    pub loader: str
+    pub jar_blake3: str
+    pub methods_aot: u64
+    pub methods_total: u64
+    pub native_path: str
+}
+
+// ── BLAKE3 Hex Digest & Cache Key Derivation ────────────────────────────────
+
+pub struct CompileOptions {
+    pub kind: EmitKind
+    pub prefix: str
+    pub exact_classes: Vec<str>
+    pub force_rebuild: bool
+    pub skip_native_build: bool
+}
+
+pub fn bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
+    let limit = if max_bytes < 32u64 { max_bytes } else { 32u64 }
+    let out = std.bytes.Bytes.with_capacity(limit * 2u64)
+    for i in 0u64..limit {
+        let b = digest[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xfu64))
+        out.push_byte(std.enc.hex_digit_lower(b & 0xfu64))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+pub fn emit_kind_name(k: EmitKind) -> str {
+    match k {
+        .Exe => "exe"
+        .Cdylib => "cdylib"
+    }
+}
+
+/// Compute `(full_64hex_jar_blake3, 32hex_cache_key)` for raw JAR bytes.
+pub fn compute_mod_hash(
+    jar_bytes: [u8],
+    kind: EmitKind,
+    prefix: str,
+    exact_classes: [str],
+) -> (str, str) {
+    let raw_digest = std.hash.blake3(jar_bytes)
+    let jar_hex = bytes32_to_hex(raw_digest, 32u64)
+    let filter_tag: str = if exact_classes.len() > 0u64 {
+        let parts: Vec<str> = Vec.with_capacity(exact_classes.len())
+        for c in exact_classes { parts.push(c.clone()) }
+        "exact:${std.text.join(parts, ",")}"
+    } else if !prefix.is_empty() {
+        "prefix:$prefix"
+    } else {
+        "all"
+    }
+    let ctx = "mc-hyper:$AOT_COMPILER_VERSION:${emit_kind_name(kind)}:$filter_tag"
+    let key_digest = std.hash.blake3_derive_key(ctx, jar_bytes)
+    let key_hex = bytes32_to_hex(key_digest, 16u64)
+    (move jar_hex, move key_hex)
+}
+
+// ── JSON Serialization & Parsing ────────────────────────────────────────────
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn serialize_manifest_json(
+    m: ModCacheManifest,
+    module: LoweredModule,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(16_384u64)
+    out.push_str("{\n")
+    out.push_str("  \"cache_key\": ")
+    push_json_str(mut out, m.cache_key)
+    out.push_str(",\n  \"jar_blake3\": ")
+    push_json_str(mut out, m.jar_blake3)
+    out.push_str(",\n  \"compiler_version\": ")
+    push_json_str(mut out, m.compiler_version)
+    out.push_str(",\n  \"mod_id\": ")
+    push_json_str(mut out, m.mod_id)
+    out.push_str(",\n  \"loader\": ")
+    push_json_str(mut out, m.loader)
+    out.push_str(",\n  \"version\": ")
+    push_json_str(mut out, m.version)
+    out.push_str(",\n  \"emit_kind\": ")
+    push_json_str(mut out, m.emit_kind)
+    out.push_str(",\n  \"jar_size\": ${m.jar_size},\n")
+    out.push_str("  \"classes_total\": ${m.classes_total},\n")
+    out.push_str("  \"methods_total\": ${m.methods_total},\n")
+    out.push_str("  \"methods_aot\": ${m.methods_aot},\n")
+    out.push_str("  \"methods_fallback\": ${m.methods_fallback},\n")
+    out.push_str("  \"structured_methods\": ${m.structured_methods},\n")
+    out.push_str("  \"state_machine_methods\": ${m.state_machine_methods},\n")
+    out.push_str("  \"source_path\": ")
+    push_json_str(mut out, m.source_path)
+    out.push_str(",\n  \"native_path\": ")
+    push_json_str(mut out, m.native_path)
+    out.push_str(",\n  \"fallback_reasons\": {\n")
+    for ridx in 0u64..11u64 {
+        let rname = fallback_reason_name(reason_from_index(ridx))
+        let cnt = module.reason_counts[ridx]
+        let comma = if ridx + 1u64 < 11u64 { "," } else { "" }
+        out.push_str("    \"$rname\": $cnt$comma\n")
+    }
+    out.push_str("  },\n  \"methods\": [\n")
+    let reps = module.reports.view_of()
+    for i in 0u64..reps.len() {
+        let r = reps[i]
+        let status = if r.is_aot { "AOT_LOWERED" } else { "FALLBACK_INTERP" }
+        let reason_str: str = match r.fallback_reason {
+            .Some(fr) => fallback_reason_name(fr)
+            .None => ""
+        }
+        out.push_str("    {\"class\": ")
+        push_json_str(mut out, r.class_name)
+        out.push_str(", \"method\": ")
+        push_json_str(mut out, r.method_name)
+        out.push_str(", \"desc\": ")
+        push_json_str(mut out, r.descriptor)
+        out.push_str(", \"status\": \"$status\", \"blood_fn\": ")
+        push_json_str(mut out, r.blood_fn)
+        out.push_str(", \"reason\": ")
+        push_json_str(mut out, reason_str)
+        out.push_str(", \"detail\": ")
+        push_json_str(mut out, r.detail)
+        let comma = if i + 1u64 < reps.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ]\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheManifest, Vec<u64>) fails { CacheError } {
+    let root = std.json.Cursor.new(raw)
+    let cache_key = try { root.str_or("cache_key", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad cache_key" }
+    }
+    let jar_blake3 = try { root.str_or("jar_blake3", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad jar_blake3" }
+    }
+    let compiler_version = try { root.str_or("compiler_version", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad compiler_version" }
+    }
+    let mod_id = try { root.str_or("mod_id", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad mod_id" }
+    }
+    let loader = try { root.str_or("loader", "unknown")? } catch {
+        std.json.Bad { .. } => "unknown"
+    }
+    let version = try { root.str_or("version", "0.0.0")? } catch {
+        std.json.Bad { .. } => "0.0.0"
+    }
+    let emit_kind = try { root.str_or("emit_kind", "exe")? } catch {
+        std.json.Bad { .. } => "exe"
+    }
+    let jar_size = try { root.field("jar_size")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let classes_total = try { root.field("classes_total")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let methods_total = try { root.field("methods_total")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let methods_aot = try { root.field("methods_aot")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let methods_fallback = try { root.field("methods_fallback")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let structured_methods = try { root.field("structured_methods")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let state_machine_methods = try { root.field("state_machine_methods")?.as_u64()? } catch {
+        std.json.Bad { .. } => 0u64
+    }
+    let source_path = try { root.str_or("source_path", "mod_aot_gen.blood")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad source_path" }
+    }
+    let native_path = try { root.str_or("native_path", "mod_native")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad native_path" }
+    }
+
+    let reason_counts: Vec<u64> = []
+    for ridx in 0u64..11u64 {
+        let rname = fallback_reason_name(reason_from_index(ridx))
+        let cnt = try { root.field("fallback_reasons")?.field(rname)?.as_u64()? } catch {
+            std.json.Bad { .. } => 0u64
+        }
+        reason_counts.push(cnt)
+    }
+
+    let m = ModCacheManifest {
+        cache_key: move cache_key,
+        jar_blake3: move jar_blake3,
+        compiler_version: move compiler_version,
+        mod_id: move mod_id,
+        loader: move loader,
+        version: move version,
+        emit_kind: move emit_kind,
+        jar_size,
+        classes_total,
+        methods_total,
+        methods_aot,
+        methods_fallback,
+        structured_methods,
+        state_machine_methods,
+        source_path: move source_path,
+        native_path: move native_path,
+        cache_dir: cache_dir.clone(),
+    }
+    (move m, move reason_counts)
+}
+
+// ── Global Cache Index (`<cache-dir>/index.json`) ───────────────────────────
+
+pub fn read_cache_index(cache_root: str) -> Vec<IndexEntry> needs { std.sys.Fs } {
+    let idx_path = std.path.join(cache_root, "index.json")
+    let raw = std.sys.Fs.read(idx_path) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<IndexEntry> = []
+    let root = std.json.Cursor.new(raw.view_of())
+    let mods_cur = root.opt_field("mods") catch { std.json.Bad { .. } => return out }
+    let .Some(arr_cur) = mods_cur else { return out }
+    let arr = arr_cur
+    loop {
+        let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(ec) = elem else { break }
+        let cache_key = ec.str_or("cache_key", "") catch { std.json.Bad { .. } => continue }
+        if cache_key.is_empty() { continue }
+        let mod_id = ec.str_or("mod_id", "unknown") catch { std.json.Bad { .. } => "unknown" }
+        let loader = ec.str_or("loader", "unknown") catch { std.json.Bad { .. } => "unknown" }
+        let jar_blake3 = ec.str_or("jar_blake3", "unknown") catch { std.json.Bad { .. } => "unknown" }
+        let methods_aot = try { ec.field("methods_aot")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let methods_total = try { ec.field("methods_total")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let native_path = ec.str_or("native_path", "unknown") catch { std.json.Bad { .. } => "unknown" }
+        out.push(IndexEntry {
+            cache_key: move cache_key,
+            mod_id: move mod_id,
+            loader: move loader,
+            jar_blake3: move jar_blake3,
+            methods_aot,
+            methods_total,
+            native_path: move native_path,
+        })
+    }
+    out
+}
+
+priv fn upsert_cache_index(cache_root: str, m: ModCacheManifest) needs { std.sys.Fs } fails { CacheError } {
+    let existing = read_cache_index(cache_root)
+    let updated: Vec<IndexEntry> = []
+    let replaced = false
+    for e in existing.view_of() {
+        if e.cache_key == m.cache_key {
+            updated.push(IndexEntry {
+                cache_key: m.cache_key.clone(),
+                mod_id: m.mod_id.clone(),
+                loader: m.loader.clone(),
+                jar_blake3: m.jar_blake3.clone(),
+                methods_aot: m.methods_aot,
+                methods_total: m.methods_total,
+                native_path: m.native_path.clone(),
+            })
+            replaced = true
+        } else {
+            updated.push(IndexEntry {
+                cache_key: e.cache_key.clone(),
+                mod_id: e.mod_id.clone(),
+                loader: e.loader.clone(),
+                jar_blake3: e.jar_blake3.clone(),
+                methods_aot: e.methods_aot,
+                methods_total: e.methods_total,
+                native_path: e.native_path.clone(),
+            })
+        }
+    }
+    if !replaced {
+        updated.push(IndexEntry {
+            cache_key: m.cache_key.clone(),
+            mod_id: m.mod_id.clone(),
+            loader: m.loader.clone(),
+            jar_blake3: m.jar_blake3.clone(),
+            methods_aot: m.methods_aot,
+            methods_total: m.methods_total,
+            native_path: m.native_path.clone(),
+        })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n  \"compiler_version\": ")
+    push_json_str(mut out, AOT_COMPILER_VERSION)
+    out.push_str(",\n  \"mods\": [\n")
+    for i in 0u64..updated.len() {
+        let e = updated[i]
+        out.push_str("    {\"cache_key\": ")
+        push_json_str(mut out, e.cache_key)
+        out.push_str(", \"mod_id\": ")
+        push_json_str(mut out, e.mod_id)
+        out.push_str(", \"loader\": ")
+        push_json_str(mut out, e.loader)
+        out.push_str(", \"jar_blake3\": ")
+        push_json_str(mut out, e.jar_blake3)
+        out.push_str(", \"methods_aot\": ${e.methods_aot}, \"methods_total\": ${e.methods_total}, \"native_path\": ")
+        push_json_str(mut out, e.native_path)
+        let comma = if i + 1u64 < updated.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ]\n}\n")
+    let text = out.to_str() catch { std.Malformed { .. } => "{}" }
+    let idx_path = std.path.join(cache_root, "index.json")
+    try { std.sys.write_text(idx_path, text)? } catch {
+        err => fail .Io { err }
+    }
+}
+
+// ── End-to-End Content-Addressed Compile (with <5 ms Cache Hit) ─────────────
+
+/// Resolve `blood` compiler executable path (checks `$BLOOD_BIN`, else `"blood"` on PATH).
+priv fn find_blood_bin() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    "blood"
+}
+
+/// Compile a `.jar` into the content-addressed per-mod cache (`<cache-root>/<mod-hash>/`).
+/// Second call on the same `.jar` hits the cache immediately without re-lowering or rebuilding.
+pub fn compile_jar_cached(
+    jar_path: str,
+    cache_root: str,
+    opts: CompileOptions,
+) -> CompileOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CacheError } {
+    let t_total0 = std.perf.now_ns()
+    let kind = opts.kind
+    let prefix = opts.prefix
+    let exact_classes = opts.exact_classes.view_of()
+    let force_rebuild = opts.force_rebuild
+    let skip_native_build = opts.skip_native_build
+
+    // 1. Read JAR bytes and compute BLAKE3 content hash + compiler version key
+    let raw_jar = try { std.sys.Fs.read(jar_path)? } catch {
+        err => fail .Io { err }
+    }
+    let t_hash0 = std.perf.now_ns()
+    let hashes = compute_mod_hash(raw_jar.view_of(), kind, prefix, exact_classes)
+    let jar_blake3 = hashes.0
+    let cache_key = hashes.1
+    let hash_ns = std.perf.now_ns() - t_hash0
+
+    let mod_dir = std.path.join(cache_root, cache_key)
+    let manifest_path = std.path.join(mod_dir, "manifest.json")
+    let source_path = std.path.join(mod_dir, "mod_aot_gen.blood")
+    let native_name: str = match kind {
+        .Exe => "mod_native"
+        .Cdylib => "libmod_native.so"
+    }
+    let native_path = std.path.join(mod_dir, native_name)
+
+    // 2. Fast-path cache hit (< 5 ms!)
+    if !force_rebuild {
+        let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+        let has_artifact = if skip_native_build {
+            std.sys.Fs.exists(source_path) catch { std.sys.IoError { .. } => false }
+        } else {
+            std.sys.Fs.exists(native_path) catch { std.sys.IoError { .. } => false }
+        }
+        if has_manifest && has_artifact {
+            let mraw = try { std.sys.Fs.read(manifest_path)? } catch {
+                err => fail .Io { err }
+            }
+            let parsed = parse_manifest_json(mraw.view_of(), mod_dir, manifest_path)?
+            if parsed.0.compiler_version == AOT_COMPILER_VERSION && parsed.0.jar_blake3 == jar_blake3 {
+                let total_ns = std.perf.now_ns() - t_total0
+                return CompileOutcome {
+                    cache_hit: true,
+                    hash_ns,
+                    load_ns: 0u64,
+                    lower_ns: 0u64,
+                    emit_ns: 0u64,
+                    build_ns: 0u64,
+                    total_ns,
+                    manifest: move parsed.0,
+                    reason_counts: move parsed.1,
+                }
+            }
+        }
+    }
+
+    // 3. Cache miss -> load JAR (including recursive Jar-in-Jar)
+    let t_load0 = std.perf.now_ns()
+    let bundle = try { load_jar_bundle(raw_jar.view_of(), prefix, exact_classes)? } catch {
+        err => fail .Jar { err }
+    }
+    let load_ns = std.perf.now_ns() - t_load0
+
+    // 4. Lower JVM bytecode -> typed CFG/SSA IR + fixed-point call-graph closure
+    let t_lower0 = std.perf.now_ns()
+    let module = lower_jar_bundle(bundle, cache_key)
+    let lower_ns = std.perf.now_ns() - t_lower0
+
+    // 5. Emit structured Blood source code
+    let t_emit0 = std.perf.now_ns()
+    let emitted = emit_blood_module(module, kind)
+    let emit_ns = std.perf.now_ns() - t_emit0
+
+    // 6. Write package.blood + mod_aot_gen.blood into `<cache-root>/<mod-hash>/`
+    try { std.sys.Fs.make_dir_all(mod_dir)? } catch {
+        err => fail .Io { err }
+    }
+    let pkg_blood: str = match kind {
+        .Exe => "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.main\"\n}\n"
+        .Cdylib => {
+            let sym_parts: Vec<str> = Vec.with_capacity(emitted.exported_symbols.len())
+            for sym in emitted.exported_symbols.view_of() {
+                sym_parts.push("\"$sym\"")
+            }
+            if sym_parts.is_empty() {
+                "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.init_statics\"\n}\n"
+            } else {
+                "Package {\n    name: \"mod_aot_gen\"\n    version: \"0.1.0\"\n    entry: \"mod_aot_gen.init_statics\"\n    ffi: Ffi { symbols: [${std.text.join(sym_parts, ", ")}] }\n}\n"
+            }
+        }
+    }
+    let pkg_path = std.path.join(mod_dir, "package.blood")
+    try { std.sys.write_text(pkg_path, pkg_blood)? } catch {
+        err => fail .Io { err }
+    }
+    try { std.sys.write_text(source_path, emitted.source)? } catch {
+        err => fail .Io { err }
+    }
+
+    // 7. Invoke `blood build` to compile generated Blood -> native binary / cdylib
+    let build_ns: u64 = 0u64
+    if !skip_native_build {
+        let t_build0 = std.perf.now_ns()
+        let blood_bin = find_blood_bin()
+        let cmd = std.sys.command(blood_bin)
+        std.sys.arg(mut cmd, "build")
+        std.sys.arg(mut cmd, "--release")
+        match kind {
+            .Exe => {
+                std.sys.arg(mut cmd, "--emit")
+                std.sys.arg(mut cmd, "exe")
+            }
+            .Cdylib => {
+                std.sys.arg(mut cmd, "--emit")
+                std.sys.arg(mut cmd, "cdylib")
+            }
+        }
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, native_name)
+        std.sys.in_dir(mut cmd, mod_dir)
+        let _out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => {
+                fail .BuildFailed { detail: "${output.stderr}${output.stdout}" }
+            }
+            err => {
+                fail .Io { err }
+            }
+        }
+        build_ns = std.perf.now_ns() - t_build0
+    }
+
+    // 8. Persist manifest.json and update global index.json
+    let manifest = ModCacheManifest {
+        cache_key: move cache_key,
+        jar_blake3: move jar_blake3,
+        compiler_version: AOT_COMPILER_VERSION,
+        mod_id: module.mod_id.clone(),
+        loader: loader_kind_name(module.loader),
+        version: module.version.clone(),
+        emit_kind: emit_kind_name(kind),
+        jar_size: raw_jar.len(),
+        classes_total: module.classes_total,
+        methods_total: module.methods_total,
+        methods_aot: module.methods_aot,
+        methods_fallback: module.methods_fallback,
+        structured_methods: emitted.structured_methods,
+        state_machine_methods: emitted.state_machine_methods,
+        source_path: move source_path,
+        native_path: move native_path,
+        cache_dir: move mod_dir,
+    }
+    let mjson = serialize_manifest_json(manifest, module)
+    try { std.sys.write_text(manifest_path, mjson)? } catch {
+        err => fail .Io { err }
+    }
+    upsert_cache_index(cache_root, manifest)?
+
+    let rcounts: Vec<u64> = Vec.with_capacity(module.reason_counts.len())
+    for c in module.reason_counts.view_of() { rcounts.push(c) }
+    let total_ns = std.perf.now_ns() - t_total0
+
+    CompileOutcome {
+        cache_hit: false,
+        hash_ns,
+        load_ns,
+        lower_ns,
+        emit_ns,
+        build_ns,
+        total_ns,
+        manifest: move manifest,
+        reason_counts: move rcounts,
+    }
+}

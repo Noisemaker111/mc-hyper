@@ -1,0 +1,797 @@
+/// Pure-Blood JVMS §4 classfile parser & recursive Jar-in-Jar loader for `blood-mod-aot`.
+///
+/// Parses Java 1.1 through Java 25+ (major 69) `.class` files and `.jar` mod archives
+/// (including nested `META-INF/jars/*.jar` dependencies and Fabric/NeoForge/Forge metadata).
+namespace mod_aot
+
+// ── Access flags (JVMS §4.1, §4.5, §4.6) ────────────────────────────────────
+
+pub const ACC_PUBLIC: u16 = 0x0001u16
+pub const ACC_PRIVATE: u16 = 0x0002u16
+pub const ACC_PROTECTED: u16 = 0x0004u16
+pub const ACC_STATIC: u16 = 0x0008u16
+pub const ACC_FINAL: u16 = 0x0010u16
+pub const ACC_SYNCHRONIZED: u16 = 0x0020u16
+pub const ACC_BRIDGE: u16 = 0x0040u16
+pub const ACC_NATIVE: u16 = 0x0100u16
+pub const ACC_INTERFACE: u16 = 0x0200u16
+pub const ACC_ABSTRACT: u16 = 0x0400u16
+pub const ACC_SYNTHETIC: u16 = 0x1000u16
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Copy)
+pub enum ClassError {
+    BadMagic { found: u32 }
+    Truncated { offset: u64, needed: u64, len: u64 }
+    InvalidCpTag { index: u16, tag: u8 }
+    InvalidCpIndex { index: u16 }
+    InvalidCpKind { index: u16 }
+    InvalidUtf8 { index: u16 }
+    AttributeOverflow { offset: u64 }
+}
+
+pub enum JarError {
+    Zip { err: zip.Error }
+    Class { path: str, err: ClassError }
+    Metadata { path: str, detail: str }
+    Io { err: std.sys.IoError }
+}
+
+// ── Classfile AST ───────────────────────────────────────────────────────────
+
+pub enum CpEntry {
+    Empty
+    Utf8 { text: str }
+    Integer { value: i32 }
+    Float { bits: u32 }
+    Long { value: i64 }
+    Double { bits: u64 }
+    Class { name_index: u16 }
+    StringRef { string_index: u16 }
+    Fieldref { class_index: u16, name_and_type_index: u16 }
+    Methodref { class_index: u16, name_and_type_index: u16 }
+    InterfaceMethodref { class_index: u16, name_and_type_index: u16 }
+    NameAndType { name_index: u16, descriptor_index: u16 }
+    MethodHandle { reference_kind: u8, reference_index: u16 }
+    MethodType { descriptor_index: u16 }
+    Dynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 }
+    InvokeDynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 }
+    Module { name_index: u16 }
+    Package { name_index: u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExceptionHandler {
+    pub start_pc: u16
+    pub end_pc: u16
+    pub handler_pc: u16
+    pub catch_type: u16
+}
+
+pub struct CodeAttr {
+    pub max_stack: u16
+    pub max_locals: u16
+    pub bytecode: Vec<u8>
+    pub exception_table: Vec<ExceptionHandler>
+}
+
+pub struct FieldInfo {
+    pub access_flags: u16
+    pub name: str
+    pub descriptor: str
+    pub constant_value_index: Option<u16>
+}
+
+pub struct MethodInfo {
+    pub access_flags: u16
+    pub name: str
+    pub descriptor: str
+    pub code: Option<CodeAttr>
+}
+
+pub struct ClassFile {
+    pub minor_version: u16
+    pub major_version: u16
+    pub cp: Vec<CpEntry>
+    pub access_flags: u16
+    pub this_name: str
+    pub super_name: str
+    pub interface_names: Vec<str>
+    pub fields: Vec<FieldInfo>
+    pub methods: Vec<MethodInfo>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModLoaderKind {
+    Fabric
+    NeoForge
+    Forge
+    Paper
+    Vanilla
+    Unknown
+}
+
+pub struct ModMetadata {
+    pub loader: ModLoaderKind
+    pub mod_id: str
+    pub version: str
+    pub name: str
+}
+
+pub struct LoadedJarBundle {
+    pub classes: Vec<ClassFile>
+    pub mods: Vec<ModMetadata>
+    pub nested_jar_count: u64
+    pub nested_class_count: u64
+    pub max_class_major: u16
+}
+
+// ── Binary cursor ───────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Reader {
+    pos: u64
+    len: u64
+}
+
+priv fn read_u8(data: [u8], mut r: Reader) -> u8 fails { ClassError } {
+    if r.pos >= r.len {
+        fail .Truncated { offset: r.pos, needed: 1u64, len: r.len }
+    }
+    let b = data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn read_u16(data: [u8], mut r: Reader) -> u16 fails { ClassError } {
+    if r.pos + 2u64 > r.len {
+        fail .Truncated { offset: r.pos, needed: 2u64, len: r.len }
+    }
+    let b0 = data[r.pos].to_u16()
+    let b1 = data[r.pos + 1u64].to_u16()
+    r.pos += 2u64
+    let res: u16 = (b0 << 8u16) | b1
+    res
+}
+
+priv fn read_u32(data: [u8], mut r: Reader) -> u32 fails { ClassError } {
+    if r.pos + 4u64 > r.len {
+        fail .Truncated { offset: r.pos, needed: 4u64, len: r.len }
+    }
+    let b0 = data[r.pos].to_u32()
+    let b1 = data[r.pos + 1u64].to_u32()
+    let b2 = data[r.pos + 2u64].to_u32()
+    let b3 = data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    let res: u32 = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    res
+}
+
+priv fn read_u64(data: [u8], mut r: Reader) -> u64 fails { ClassError } {
+    let hi = read_u32(data, mut r)?.to_u64()
+    let lo = read_u32(data, mut r)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn skip_bytes(mut r: Reader, n: u64) fails { ClassError } {
+    if r.pos + n > r.len {
+        fail .Truncated { offset: r.pos, needed: n, len: r.len }
+    }
+    r.pos += n
+}
+
+priv fn read_vec(data: [u8], mut r: Reader, n: u64) -> Vec<u8> fails { ClassError } {
+    if r.pos + n > r.len {
+        fail .Truncated { offset: r.pos, needed: n, len: r.len }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let end = r.pos + n
+    let i: u64 = r.pos
+    while i < end {
+        out.push(data[i])
+        i += 1u64
+    }
+    r.pos = end
+    out
+}
+
+// ── Java Modified UTF-8 decoder (JVMS §4.4.7) ──────────────────────────────
+
+pub fn decode_mutf8(bytes: [u8], cp_index: u16) -> str fails { ClassError } {
+    let n = bytes.len()
+    let pure_ascii = for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 || b >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if pure_ascii {
+        return try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { index: cp_index }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64]
+            if b0 == 0xc0u8 && b1 == 0x80u8 {
+                out.push_byte(0u8)
+            } else if (b1 & 0xc0u8) == 0x80u8 {
+                let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+                if cp < 0x80u32 {
+                    out.push_byte(cp.to_u8())
+                } else {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                }
+            } else {
+                out.push_byte(0xefu8)
+                out.push_byte(0xbfu8)
+                out.push_byte(0xbdu8)
+            }
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+                let c1: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+                    | ((b1 & 0x3fu8).to_u32() << 6u32)
+                    | (b2 & 0x3fu8).to_u32()
+                if c1 >= 0xd800u32 && c1 <= 0xdbffu32 && i + 5u64 < n {
+                    let b3 = bytes[i + 3u64]
+                    let b4 = bytes[i + 4u64]
+                    let b5 = bytes[i + 5u64]
+                    if b3 == 0xedu8 && (b4 & 0xf0u8) == 0xb0u8 && (b5 & 0xc0u8) == 0x80u8 {
+                        let c2: u32 = ((b3 & 0x0fu8).to_u32() << 12u32)
+                            | ((b4 & 0x3fu8).to_u32() << 6u32)
+                            | (b5 & 0x3fu8).to_u32()
+                        let scalar: u32 = 0x10000u32 + ((c1 - 0xd800u32) << 10u32) + (c2 - 0xdc00u32)
+                        out.push_byte((0xf0u32 | ((scalar >> 18u32) & 0x07u32)).to_u8())
+                        out.push_byte((0x80u32 | ((scalar >> 12u32) & 0x3fu32)).to_u8())
+                        out.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3fu32)).to_u8())
+                        out.push_byte((0x80u32 | (scalar & 0x3fu32)).to_u8())
+                        i += 6u64
+                    } else {
+                        out.push_byte(0xefu8)
+                        out.push_byte(0xbfu8)
+                        out.push_byte(0xbdu8)
+                        i += 3u64
+                    }
+                } else if c1 >= 0xd800u32 && c1 <= 0xdfffu32 {
+                    out.push_byte(0xefu8)
+                    out.push_byte(0xbfu8)
+                    out.push_byte(0xbdu8)
+                    i += 3u64
+                } else if c1 < 0x80u32 {
+                    out.push_byte(c1.to_u8())
+                    i += 3u64
+                } else if c1 < 0x800u32 {
+                    out.push_byte((0xc0u32 | (c1 >> 6u32)).to_u8())
+                    out.push_byte((0x80u32 | (c1 & 0x3fu32)).to_u8())
+                    i += 3u64
+                } else {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                    out.push_byte(b2)
+                    i += 3u64
+                }
+            } else {
+                out.push_byte(0xefu8)
+                out.push_byte(0xbfu8)
+                out.push_byte(0xbdu8)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { index: cp_index }
+    }
+}
+
+// ── Constant pool helpers ───────────────────────────────────────────────────
+
+pub fn cp_utf8(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .Utf8 { text } => text.clone()
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_class_name(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .Class { name_index } => cp_utf8(cp, name_index)?
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_name_and_type(cp: [CpEntry], index: u16) -> (str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .NameAndType { name_index, descriptor_index } => {
+            let name = cp_utf8(cp, name_index)?
+            let desc = cp_utf8(cp, descriptor_index)?
+            (name, desc)
+        }
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_member_ref(cp: [CpEntry], index: u16) -> (str, str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    let pair: (u16, u16) = match cp[idx] {
+        .Fieldref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        .Methodref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        .InterfaceMethodref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        _ => fail .InvalidCpKind { index }
+    }
+    let owner = cp_class_name(cp, pair.0)?
+    let nt = cp_name_and_type(cp, pair.1)?
+    (owner, nt.0, nt.1)
+}
+
+// ── Code attribute parser ───────────────────────────────────────────────────
+
+priv fn parse_code_attr(data: [u8], mut r: Reader, end_pos: u64) -> CodeAttr fails { ClassError } {
+    let max_stack = read_u16(data, mut r)?
+    let max_locals = read_u16(data, mut r)?
+    let code_len = read_u32(data, mut r)?.to_u64()
+    if r.pos + code_len > end_pos {
+        fail .AttributeOverflow { offset: r.pos }
+    }
+    let bytecode = read_vec(data, mut r, code_len)?
+    let ex_len = read_u16(data, mut r)?.to_u64()
+    let exception_table: Vec<ExceptionHandler> = Vec.with_capacity(ex_len)
+    for _ in 0u64..ex_len {
+        let start_pc = read_u16(data, mut r)?
+        let end_pc = read_u16(data, mut r)?
+        let handler_pc = read_u16(data, mut r)?
+        let catch_type = read_u16(data, mut r)?
+        exception_table.push(ExceptionHandler { start_pc, end_pc, handler_pc, catch_type })
+    }
+    let nested_attr_count = read_u16(data, mut r)?.to_u64()
+    for _ in 0u64..nested_attr_count {
+        let _aname = read_u16(data, mut r)?
+        let alen = read_u32(data, mut r)?.to_u64()
+        if r.pos + alen > end_pos {
+            fail .AttributeOverflow { offset: r.pos }
+        }
+        skip_bytes(mut r, alen)?
+    }
+    r.pos = end_pos
+    CodeAttr {
+        max_stack,
+        max_locals,
+        bytecode: move bytecode,
+        exception_table: move exception_table,
+    }
+}
+
+// ── Top-level JVMS §4 classfile parser ──────────────────────────────────────
+
+pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
+    let r = Reader { pos: 0u64, len: data.len() }
+    let magic = read_u32(data, mut r)?
+    if magic != 0xcafebabeu32 {
+        fail .BadMagic { found: magic }
+    }
+    let minor_version = read_u16(data, mut r)?
+    let major_version = read_u16(data, mut r)?
+    let cp_count = read_u16(data, mut r)?.to_u64()
+    let cp: Vec<CpEntry> = Vec.with_capacity(cp_count)
+    cp.push(.Empty)
+
+    let i: u64 = 1u64
+    while i < cp_count {
+        let tag = read_u8(data, mut r)?
+        match tag {
+            1u8 => {
+                let slen = read_u16(data, mut r)?.to_u64()
+                if r.pos + slen > r.len {
+                    fail .Truncated { offset: r.pos, needed: slen, len: r.len }
+                }
+                let slice = data[r.pos..r.pos + slen]
+                r.pos += slen
+                let text = decode_mutf8(slice, i.to_u16())?
+                cp.push(.Utf8 { text: move text })
+                i += 1u64
+            }
+            3u8 => {
+                let raw = read_u32(data, mut r)?
+                cp.push(.Integer { value: raw.to_i32() })
+                i += 1u64
+            }
+            4u8 => {
+                let bits = read_u32(data, mut r)?
+                cp.push(.Float { bits })
+                i += 1u64
+            }
+            5u8 => {
+                let raw = read_u64(data, mut r)?
+                cp.push(.Long { value: raw.to_i64() })
+                cp.push(.Empty)
+                i += 2u64
+            }
+            6u8 => {
+                let bits = read_u64(data, mut r)?
+                cp.push(.Double { bits })
+                cp.push(.Empty)
+                i += 2u64
+            }
+            7u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Class { name_index })
+                i += 1u64
+            }
+            8u8 => {
+                let string_index = read_u16(data, mut r)?
+                cp.push(.StringRef { string_index })
+                i += 1u64
+            }
+            9u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Fieldref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            10u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Methodref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            11u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.InterfaceMethodref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            12u8 => {
+                let name_index = read_u16(data, mut r)?
+                let descriptor_index = read_u16(data, mut r)?
+                cp.push(.NameAndType { name_index, descriptor_index })
+                i += 1u64
+            }
+            15u8 => {
+                let reference_kind = read_u8(data, mut r)?
+                let reference_index = read_u16(data, mut r)?
+                cp.push(.MethodHandle { reference_kind, reference_index })
+                i += 1u64
+            }
+            16u8 => {
+                let descriptor_index = read_u16(data, mut r)?
+                cp.push(.MethodType { descriptor_index })
+                i += 1u64
+            }
+            17u8 => {
+                let bootstrap_method_attr_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Dynamic { bootstrap_method_attr_index, name_and_type_index })
+                i += 1u64
+            }
+            18u8 => {
+                let bootstrap_method_attr_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.InvokeDynamic { bootstrap_method_attr_index, name_and_type_index })
+                i += 1u64
+            }
+            19u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Module { name_index })
+                i += 1u64
+            }
+            20u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Package { name_index })
+                i += 1u64
+            }
+            _ => fail .InvalidCpTag { index: i.to_u16(), tag }
+        }
+    }
+
+    let access_flags = read_u16(data, mut r)?
+    let this_class = read_u16(data, mut r)?
+    let super_class = read_u16(data, mut r)?
+    let cp_view = cp.view_of()
+    let this_name = cp_class_name(cp_view, this_class)?
+    let super_name: str = if super_class != 0u16 {
+        cp_class_name(cp_view, super_class)?
+    } else {
+        ""
+    }
+
+    let iface_count = read_u16(data, mut r)?.to_u64()
+    let interface_names: Vec<str> = Vec.with_capacity(iface_count)
+    for _ in 0u64..iface_count {
+        let ic = read_u16(data, mut r)?
+        let iname = cp_class_name(cp_view, ic)?
+        interface_names.push(move iname)
+    }
+
+    let field_count = read_u16(data, mut r)?.to_u64()
+    let fields: Vec<FieldInfo> = Vec.with_capacity(field_count)
+    for _ in 0u64..field_count {
+        let f_flags = read_u16(data, mut r)?
+        let f_name_idx = read_u16(data, mut r)?
+        let f_desc_idx = read_u16(data, mut r)?
+        let f_name = cp_utf8(cp_view, f_name_idx)?
+        let f_desc = cp_utf8(cp_view, f_desc_idx)?
+        let attr_count = read_u16(data, mut r)?.to_u64()
+        let f_const: Option<u16> = .None
+        for _ in 0u64..attr_count {
+            let aname_idx = read_u16(data, mut r)?
+            let alen = read_u32(data, mut r)?.to_u64()
+            let end_pos = r.pos + alen
+            if end_pos > r.len {
+                fail .Truncated { offset: r.pos, needed: alen, len: r.len }
+            }
+            let aname = cp_utf8(cp_view, aname_idx)?
+            if aname == "ConstantValue" && alen == 2u64 {
+                f_const = .Some(read_u16(data, mut r)?)
+            }
+            r.pos = end_pos
+        }
+        fields.push(FieldInfo {
+            access_flags: f_flags,
+            name: move f_name,
+            descriptor: move f_desc,
+            constant_value_index: f_const,
+        })
+    }
+
+    let method_count = read_u16(data, mut r)?.to_u64()
+    let methods: Vec<MethodInfo> = Vec.with_capacity(method_count)
+    for _ in 0u64..method_count {
+        let m_flags = read_u16(data, mut r)?
+        let m_name_idx = read_u16(data, mut r)?
+        let m_desc_idx = read_u16(data, mut r)?
+        let m_name = cp_utf8(cp_view, m_name_idx)?
+        let m_desc = cp_utf8(cp_view, m_desc_idx)?
+        let attr_count = read_u16(data, mut r)?.to_u64()
+        let m_code: Option<CodeAttr> = .None
+        for _ in 0u64..attr_count {
+            let aname_idx = read_u16(data, mut r)?
+            let alen = read_u32(data, mut r)?.to_u64()
+            let end_pos = r.pos + alen
+            if end_pos > r.len {
+                fail .Truncated { offset: r.pos, needed: alen, len: r.len }
+            }
+            let aname = cp_utf8(cp_view, aname_idx)?
+            if aname == "Code" {
+                m_code = .Some(parse_code_attr(data, mut r, end_pos)?)
+            }
+            r.pos = end_pos
+        }
+        methods.push(MethodInfo {
+            access_flags: m_flags,
+            name: move m_name,
+            descriptor: move m_desc,
+            code: move m_code,
+        })
+    }
+
+    let class_attr_count = read_u16(data, mut r)?.to_u64()
+    for _ in 0u64..class_attr_count {
+        let _aname_idx = read_u16(data, mut r)?
+        let alen = read_u32(data, mut r)?.to_u64()
+        skip_bytes(mut r, alen)?
+    }
+
+    ClassFile {
+        minor_version,
+        major_version,
+        cp: move cp,
+        access_flags,
+        this_name: move this_name,
+        super_name: move super_name,
+        interface_names: move interface_names,
+        fields: move fields,
+        methods: move methods,
+    }
+}
+
+// ── JAR container & recursive Jar-in-Jar loader ─────────────────────────────
+
+pub fn jar_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_535u64,
+        max_archive_bytes: 512u64 * 1024u64 * 1024u64,
+        max_entry_bytes: 64u64 * 1024u64 * 1024u64,
+        max_inflated_bytes: 512u64 * 1024u64 * 1024u64,
+        max_inflate_bytes: 64u64 * 1024u64 * 1024u64,
+    }
+}
+
+priv fn parse_fabric_meta(raw: [u8]) -> ModMetadata fails { JarError } {
+    let root = std.json.Cursor.new(raw)
+    let mod_id = try { root.str_or("id", "")? } catch {
+        std.json.Bad { .. } => fail .Metadata { path: "fabric.mod.json", detail: "invalid json" }
+    }
+    let version = try { root.opt_str("version")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? ""
+    let name = try { root.opt_str("name")? } catch {
+        std.json.Bad { .. } => .None
+    } ?? mod_id.clone()
+    ModMetadata {
+        loader: .Fabric,
+        mod_id: move mod_id,
+        version: move version,
+        name: move name,
+    }
+}
+
+priv fn parse_toml_meta_into(raw: [u8], path: str, loader: ModLoaderKind, mut out: Vec<ModMetadata>) fails { JarError } {
+    let doc = toml.parse_bytes(raw) catch {
+        toml.Error { .. } => fail .Metadata { path: path.clone(), detail: "invalid toml" }
+    }
+    if doc.get_array("mods") is .Some(mods_arr) {
+        for m in mods_arr.view_of() {
+            let mod_id = m.get_str("modId") ?? ""
+            let version = m.get_str("version") ?? ""
+            let name = m.get_str("displayName") ?? mod_id.clone()
+            out.push(ModMetadata {
+                loader,
+                mod_id: move mod_id,
+                version: move version,
+                name: move name,
+            })
+        }
+    }
+}
+
+priv fn is_jij_path(path: str) -> bool {
+    path.starts_with("META-INF/jars/") && path.ends_with(".jar")
+}
+
+priv fn matches_class_filter(path: str, prefix: str, exact_classes: [str]) -> bool {
+    if !path.ends_with(".class") {
+        return false
+    }
+    if path == "module-info.class" || path.ends_with("/module-info.class") {
+        return false
+    }
+    if exact_classes.len() > 0u64 {
+        let cname = path[0u64..path.len() - 6u64]
+        for target in exact_classes {
+            if cname == target {
+                return true
+            }
+        }
+        return false
+    }
+    prefix.is_empty() || path.starts_with(prefix)
+}
+
+priv fn load_jar_depth(
+    data: [u8],
+    prefix: str,
+    exact_classes: [str],
+    depth: u32,
+    max_depth: u32,
+    mut classes: Vec<ClassFile>,
+    mut mods: Vec<ModMetadata>,
+    mut max_major: u16,
+) -> (u64, u64) fails { JarError } {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(32_768u64)
+    let nested_jars: u64 = 0u64
+    let nested_classes: u64 = 0u64
+
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if matches_class_filter(path, prefix, exact_classes) {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let cf = try { parse_class(buf.view_of())? } catch {
+                err => fail .Class { path: path.clone(), err }
+            }
+            if cf.major_version > max_major {
+                max_major = cf.major_version
+            }
+            classes.push(move cf)
+            if depth > 0u32 {
+                nested_classes += 1u64
+            }
+        } else if path == "fabric.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let m = parse_fabric_meta(buf.view_of())?
+            mods.push(move m)
+        } else if path == "META-INF/neoforge.mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_toml_meta_into(buf.view_of(), path, .NeoForge, mut mods)?
+        } else if path == "META-INF/mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            parse_toml_meta_into(buf.view_of(), path, .Forge, mut mods)?
+        } else if is_jij_path(path) && depth < max_depth {
+            nested_jars += 1u64
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let sub = load_jar_depth(
+                buf.view_of(),
+                prefix,
+                exact_classes,
+                depth + 1u32,
+                max_depth,
+                mut classes,
+                mut mods,
+                mut max_major,
+            )?
+            nested_jars += sub.0
+            nested_classes += sub.1
+        }
+    }
+    (nested_jars, nested_classes)
+}
+
+/// Load all `.class` files matching `prefix` (or exact class list when non-empty)
+/// from a `.jar` archive, recursively unpacking `META-INF/jars/*.jar` up to depth 8.
+pub fn load_jar_bundle(data: [u8], prefix: str, exact_classes: [str]) -> LoadedJarBundle fails { JarError } {
+    let classes: Vec<ClassFile> = []
+    let mods: Vec<ModMetadata> = []
+    let max_major: u16 = 0u16
+    let counts = load_jar_depth(data, prefix, exact_classes, 0u32, 8u32, mut classes, mut mods, mut max_major)?
+    LoadedJarBundle {
+        classes: move classes,
+        mods: move mods,
+        nested_jar_count: counts.0,
+        nested_class_count: counts.1,
+        max_class_major: max_major,
+    }
+}
+
+pub fn loader_kind_name(k: ModLoaderKind) -> str {
+    match k {
+        .Fabric => "fabric"
+        .NeoForge => "neoforge"
+        .Forge => "forge"
+        .Paper => "paper"
+        .Vanilla => "vanilla"
+        .Unknown => "unknown"
+    }
+}

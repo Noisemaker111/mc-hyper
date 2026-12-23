@@ -1,0 +1,222 @@
+/// Self-contained unit & integration tests for `blood-mod-aot`.
+namespace mod_aot
+
+// ── Synthetic minimal valid classfile builder (for unit-testing bytecode lowering) ──
+
+priv fn push_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_be(v)
+}
+
+priv fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_be(v)
+}
+
+priv fn push_cp_utf8(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(1u8)
+    let raw = std.bytes.of_str(s)
+    b.push_u16_be(raw.len().to_u16())
+    b.push_bytes(raw.view_of())
+}
+
+/// Build a valid JVMS §4 `.class` with one `public static` method carrying `code`.
+priv fn make_single_method_class(
+    class_name: str,
+    method_name: str,
+    method_desc: str,
+    max_stack: u16,
+    max_locals: u16,
+    code: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    push_u32_be(mut b, 0xcafebabeu32)
+    push_u16_be(mut b, 0u16)
+    push_u16_be(mut b, 69u16) // Java 25 major version
+    push_u16_be(mut b, 8u16)  // cp_count = 8 (indices 1..7)
+    // #1 Utf8 class_name
+    push_cp_utf8(mut b, class_name)
+    // #2 Class -> #1
+    b.push_byte(7u8)
+    push_u16_be(mut b, 1u16)
+    // #3 Utf8 java/lang/Object
+    push_cp_utf8(mut b, "java/lang/Object")
+    // #4 Class -> #3
+    b.push_byte(7u8)
+    push_u16_be(mut b, 3u16)
+    // #5 Utf8 method_name
+    push_cp_utf8(mut b, method_name)
+    // #6 Utf8 method_desc
+    push_cp_utf8(mut b, method_desc)
+    // #7 Utf8 Code
+    push_cp_utf8(mut b, "Code")
+
+    push_u16_be(mut b, ACC_PUBLIC) // access_flags
+    push_u16_be(mut b, 2u16)       // this_class
+    push_u16_be(mut b, 4u16)       // super_class
+    push_u16_be(mut b, 0u16)       // interfaces_count
+    push_u16_be(mut b, 0u16)       // fields_count
+
+    // 1 method
+    push_u16_be(mut b, 1u16)
+    push_u16_be(mut b, ACC_PUBLIC | ACC_STATIC)
+    push_u16_be(mut b, 5u16)
+    push_u16_be(mut b, 6u16)
+    push_u16_be(mut b, 1u16) // 1 attr: Code
+    push_u16_be(mut b, 7u16) // "Code"
+    let attr_len: u32 = 12u32 + code.len().to_u32()
+    push_u32_be(mut b, attr_len)
+    push_u16_be(mut b, max_stack)
+    push_u16_be(mut b, max_locals)
+    push_u32_be(mut b, code.len().to_u32())
+    b.push_bytes(code)
+    push_u16_be(mut b, 0u16) // exception_table_length
+    push_u16_be(mut b, 0u16) // nested attrs
+
+    // class attrs
+    push_u16_be(mut b, 0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "descriptor_parser_and_mangling" {
+    let p1 = parse_method_desc("(IIJFD[I)J")
+    assert(p1.is_some())
+    if p1 is .Some(d) {
+        assert(d.params.len() == 6u64)
+        assert(d.params[0u64] == ValType.I32)
+        assert(d.params[2u64] == ValType.I64)
+        assert(d.params[3u64] == ValType.F32)
+        assert(d.params[4u64] == ValType.F64)
+        assert(d.params[5u64] == ValType.ArrI32)
+        assert(d.ret == ValType.I64)
+    }
+    let bad = parse_method_desc("(Ljava/lang/String;)I")
+    assert(bad.is_none())
+
+    let mname = mangle_method_name("net/minecraft/util/Mth", "murmurHash3Mixer", "(I)I")
+    assert(mname.starts_with("jfn_net_minecraft_util_Mth__murmurHash3Mixer__"))
+}
+
+test "blake3_mod_hash_determinism_and_invalidation" {
+    let jar_a = std.bytes.of_str("fake-jar-bytes-v1")
+    let jar_b = std.bytes.of_str("fake-jar-bytes-v2")
+    let h1 = compute_mod_hash(jar_a.view_of(), .Exe, "", [])
+    let h2 = compute_mod_hash(jar_a.view_of(), .Exe, "", [])
+    let h3 = compute_mod_hash(jar_b.view_of(), .Exe, "", [])
+    let h4 = compute_mod_hash(jar_a.view_of(), .Cdylib, "", [])
+
+    assert(h1.0.len() == 64u64)
+    assert(h1.1.len() == 32u64)
+    assert(h1.0 == h2.0)
+    assert(h1.1 == h2.1)
+    assert(h1.0 != h3.0)
+    assert(h1.1 != h3.1)
+    // Same JAR but different emit mode -> same JAR BLAKE3, different cache key
+    assert(h1.0 == h4.0)
+    assert(h1.1 != h4.1)
+}
+
+test "lower_and_emit_structured_loop" {
+    // Bytecode for:
+    //   int acc = 0; for (int i = 0; i < n; i++) { acc += i * 3; } return acc;
+    //   0: iconst_0; 1: istore_1; 2: iconst_0; 3: istore_2
+    //   4: iload_2; 5: iload_0; 6: if_icmpge +15 (21)
+    //   9: iload_1; 10: iload_2; 11: iconst_3; 12: imul; 13: iadd; 14: istore_1
+    //   15: iinc 2, 1; 18: goto -14 (4)
+    //   21: iload_1; 22: ireturn
+    let code: Vec<u8> = [
+        0x03u8, 0x3cu8, 0x03u8, 0x3du8,
+        0x1cu8, 0x1au8, 0xa2u8, 0x00u8, 0x0fu8,
+        0x1bu8, 0x1cu8, 0x06u8, 0x68u8, 0x60u8, 0x3cu8,
+        0x84u8, 0x02u8, 0x01u8, 0xa7u8, 0xffu8, 0xf2u8,
+        0x1bu8, 0xacu8,
+    ]
+    let raw = make_single_method_class("bench/LoopMod", "sumScaled", "(I)I", 4u16, 3u16, code.view_of())
+    let cf = parse_class(raw.view_of())?
+    let bundle = LoadedJarBundle {
+        classes: [move cf],
+        mods: [ModMetadata { loader: .Fabric, mod_id: "loopmod", version: "1.0.0", name: "LoopMod" }],
+        nested_jar_count: 0u64,
+        nested_class_count: 0u64,
+        max_class_major: 69u16,
+    }
+    let lowered = lower_jar_bundle(bundle, "loopmod")
+    assert(lowered.methods_total == 1u64)
+    assert(lowered.methods_aot == 1u64)
+    assert(lowered.methods_fallback == 0u64)
+
+    let emitted = emit_blood_module(lowered, .Exe)
+    assert(emitted.emitted_methods == 1u64)
+    assert(emitted.structured_methods == 1u64)
+    assert(emitted.state_machine_methods == 0u64)
+    assert(emitted.source.contains("@overflow(wrap)"))
+    assert(emitted.source.contains("loop {"))
+    assert(emitted.source.contains("break"))
+}
+
+test "lower_array_and_fallback_classification" {
+    // Method 1: newarray boolean + bastore + baload + arraylength
+    //   0: iload_0; 1: newarray 4 (T_BOOLEAN); 3: astore_1
+    //   4: aload_1; 5: iconst_0; 6: iconst_1; 7: bastore
+    //   8: aload_1; 9: iconst_0; 10: baload; 11: aload_1; 12: arraylength; 13: iadd; 14: ireturn
+    let arr_code: Vec<u8> = [
+        0x1au8, 0xbcu8, 0x04u8, 0x4cu8,
+        0x2bu8, 0x03u8, 0x04u8, 0x54u8,
+        0x2bu8, 0x03u8, 0x33u8, 0x2bu8, 0xbeu8, 0x60u8, 0xacu8,
+    ]
+    let cf_arr = parse_class(make_single_method_class("bench/ArrMod", "arrOp", "(I)I", 4u16, 2u16, arr_code.view_of()).view_of())?
+
+    // Method 2: contains invokedynamic (0xba) -> MUST classify as FALLBACK_INTERP(.InvokeDynamic)
+    let indy_code: Vec<u8> = [0xbau8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xacu8]
+    let cf_indy = parse_class(make_single_method_class("bench/IndyMod", "badIndy", "()I", 2u16, 1u16, indy_code.view_of()).view_of())?
+
+    let bundle = LoadedJarBundle {
+        classes: [move cf_arr, move cf_indy],
+        mods: [],
+        nested_jar_count: 0u64,
+        nested_class_count: 0u64,
+        max_class_major: 69u16,
+    }
+    let lowered = lower_jar_bundle(bundle, "mixed")
+    assert(lowered.methods_total == 2u64)
+    assert(lowered.methods_aot == 1u64)
+    assert(lowered.methods_fallback == 1u64)
+    assert(lowered.reason_counts[reason_index(.InvokeDynamic)] == 1u64)
+
+    let emitted = emit_blood_module(lowered, .Cdylib)
+    assert(emitted.emitted_methods == 1u64)
+    assert(emitted.source.contains("jvm_new_i8_arr"))
+    assert(emitted.source.contains("@export("))
+}
+
+test "manifest_json_roundtrip" {
+    let raw = """
+{
+  "cache_key": "0123456789abcdef0123456789abcdef",
+  "jar_blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "compiler_version": "blood-mod-aot-v1.0",
+  "mod_id": "testmod",
+  "loader": "fabric",
+  "version": "1.2.3",
+  "emit_kind": "exe",
+  "jar_size": 4096,
+  "classes_total": 12,
+  "methods_total": 50,
+  "methods_aot": 35,
+  "methods_fallback": 15,
+  "structured_methods": 33,
+  "state_machine_methods": 2,
+  "source_path": "/tmp/mod_aot_gen.blood",
+  "native_path": "/tmp/mod_native",
+  "fallback_reasons": {
+    "invokedynamic": 4,
+    "exception_handler": 3
+  }
+}
+"""
+    let bytes = std.bytes.of_str(raw)
+    let parsed = parse_manifest_json(bytes.view_of(), "/tmp", "/tmp/manifest.json")?
+    assert(parsed.0.mod_id == "testmod")
+    assert(parsed.0.methods_aot == 35u64)
+    assert(parsed.0.methods_fallback == 15u64)
+    assert(parsed.1[reason_index(.InvokeDynamic)] == 4u64)
+    assert(parsed.1[reason_index(.ExceptionHandler)] == 3u64)
+}
