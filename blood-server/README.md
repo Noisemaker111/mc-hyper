@@ -2,6 +2,22 @@
 
 Pure-Blood (`v0.0.19`) playable Minecraft 1.21.1 (protocol 767) multiplayer server workspace — zero JVM, zero Rust, zero `unsafe`.
 
+## Drop into an existing server folder
+
+Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood --pack /path/to/server`. It reads `server.properties` (port, motd, view distance, seed, `level-name`, RCON) and `eula.txt`, serves the existing world, loads `mods/`, and lists `plugins/`. Command-line flags override the folder's values.
+
+| Folder contents | What happens |
+|---|---|
+| Any drop-in folder | Players join with an **empty inventory**; saved inventories (`playerdata`) are not loaded. (Without `--pack`, the standalone server still hands out a starter set of blocks.) |
+| Vanilla 1.21.1 | The world is served **and saved**. Try it on a copy first: saves have not been re-checked in stock Minecraft. |
+| World from another version (e.g. Forge 1.20.1), no `eula=true`, unreadable `level.dat` | Refused with exit code 2; nothing is written. |
+| `mods/` has JARs | World is **read-only** (modded blocks are not understood). Mod metadata loads through the AOT path; `.mchyper/aot-cache` is created in the folder. `--write-world` overrides. |
+| Paper/Spigot with `world_nether` / `world_the_end` folders | World is **read-only** (split dimensions are not read yet). |
+| `plugins/` has JARs | Real `plugin.yml` / `paper-plugin.yml` are read, ordered by dependencies and checked (api-version, main class, missing dependencies). `/plugins` lists them and their commands tab-complete, but **no plugin code runs**: each command answers "plugin is disabled". |
+| `online-mode=true` (the default) or `white-list=true` | Neither is enforced, so the server listens on `127.0.0.1` only. `--host` overrides. |
+
+On the real ATM10 8.7 folder (468 JARs) the mod AOT build runs out of memory: 4 minutes and 27 GB peak RSS on `dev-box`, after which the server starts with no native mod code. A protocol bot can then join and walk the existing world, which stays unchanged. Modpack gameplay does not work.
+
 ## Workspace Layout
 
 - Root `workspace.blood` + `package.lock` — unified Blood workspace uniting `blood-anvil/` (`anvil`, `anvil_bench`), `blood-worldgen/` (`worldgen`, read-only dependency of `mc_world`), and `blood-server/` (`mc-world`, `mc-tick`, `mc-proto`, `app`), with `verify` pinned as a `test_deps` dependency of `mc_world`.
@@ -39,9 +55,10 @@ Pure-Blood (`v0.0.19`) playable Minecraft 1.21.1 (protocol 767) multiplayer serv
   - `dimensions.blood` — multi-dimension storage (`DimWorld` for Nether `DIM-1/region/*.mca` and The End `DIM1/region/*.mca`), Obsidian Nether Portal frame detection & `flint_and_steel` ignition, `1:8` Overworld↔Nether coordinate scaling & safe arrival portal generation, 12-frame End Portal `ender_eye` activation & iconic `5x5` obsidian arrival platform at `(100, 48, 0)`, `/dim <overworld|nether|end>`, and clean zero-disconnect Protocol 767 `Respawn (0x47)` + `GameEvent (13)` + `ChunkBatch` transitions.
   - `world_host.blood` — owns DPOR-verified `mc_world.WorldRegions` buckets, O(1) `ChunkPos` index, real `level.dat`, `entities/r.*.mca`, and `block_entities` hydration on boot and dynamic chunk loads (`ensure_chunk_loaded`), `BlockTickScheduler`, `BlockEntityStore`, clean unviewed chunk unloading (`unload_unviewed_clean_chunks`), real 3D chunk block collision probing (`probe_mob_terrain`), lazy-invalidated cached zlib-framed `ChunkData` packets, `@derive(std.SoA)` `mc_tick.MobPool` + zero-alloc SIMD AOI scratch, `ItemDropPool`, world time/weather state, and 20-tick rolling MSPT/TPS telemetry.
   - `session.blood` — per-connection 1.21.1 state machine with `KnownPacks` negotiation, `ChunkBatchStart`/`ChunkBatchFinished` + `ChunkBatchReceived` (`0x08`) pacing, `ConfirmTeleport` (`0x00`), `KeepAlive` (`0x18`), `ClientTickEnd` (`0x09`), `ContainerClick` (`0x0E`) & `ContainerClose` (`0x0F`) 2×2/3×3 crafting, right-click `crafting_table` `OpenScreen` (`0x33`), timed survival digging (`PlayerAction 0x24`), player/mob AABB placement checks, dynamic chunk streaming, chat & slash commands, smooth `SetTime` progression, and real block-colliding SoA mob AI + O(1) bitset-diffed SIMD AOI broadcasting.
+  - `drop_in.blood` & `plugins.blood` — existing-server-folder discovery and safety checks (`--pack`), and Bukkit/Spigot/Paper plugin discovery, load ordering and the disabled-command boundary (`drop_in_tests.blood`).
   - `server.blood` — non-blocking 20 TPS TCP event loop on `std.sys.Poll` + `std.sys.Signals` with `EINTR` retry and graceful linear handle cleanup.
   - `proto_tests.blood` — pure-Blood unit & multiplayer integration tests covering streaming across regions, gameplay loop, hotbar/craft/drops, persistence, and SoA mob AOI.
-- `app/` (`package mchyper_blood`, binary entry `mchyper_blood.main`) — unified `mchyper-blood` server binary (`--host`, `--port`, `--rcon-port`, `--rcon-password`, `--radius`, `--compress`, `--max-players`, `--seed`, `--motd`, `--world <dir>`, `--mods-dir <dir>`, `--aot-cache <dir>`, `--target-jar <jar>`, `--autosave-ticks <n>`, `--mobs <n>`, `--mob-spread <r>`). Supports real `.mca` world loading via `blood-anvil`, live Zero-JVM modpack weaving/AOT execution (`blood-mixin` + `blood-mod-aot` + `blood-jvm`), dynamic exploration streaming, `/save-all`, periodic autosave, live RCON `/stop`, and atomic `SIGTERM` flush.
+- `app/` (`package mchyper_blood`, binary entry `mchyper_blood.main`) — unified `mchyper-blood` server binary (`--host`, `--port`, `--rcon-port`, `--rcon-password`, `--radius`, `--compress`, `--max-players`, `--seed`, `--motd`, `--pack <server dir>`, `--write-world`, `--world <dir>`, `--mods-dir <dir>`, `--aot-cache <dir>`, `--target-jar <jar>`, `--autosave-ticks <n>`, `--mobs <n>`, `--mob-spread <r>`). Supports real `.mca` world loading via `blood-anvil`, live Zero-JVM modpack weaving/AOT execution (`blood-mixin` + `blood-mod-aot` + `blood-jvm`), dynamic exploration streaming, `/save-all`, periodic autosave, live RCON `/stop`, and atomic `SIGTERM` flush.
 - `test_multiplayer_live.ts` — live TCP multi-client E2E & sustained 20/50-bot 20 TPS MSPT load verifier.
 - `test_world_persistence_live.ts` — live TCP `--world <dir>` persistence (across `SIGTERM` restart + `/save-all`) & real Vanilla 1.21.1 `r.0.0.mca` boot verifier with full 1.21.1 `ChunkData` (`0x27`) wire section decoding.
 - `test_phase3_live.ts` — live TCP Phase 3 E2E verifier (chat, `/gamemode`, `/time`, `/weather`, `/give`, survival drops, `/spawnmob`, 10-chunk walk + `/tp` across region boundary `r.0.0.mca -> r.1.0.mca` + distant `.mca` persistence across restart) and 1,000-mob + 50-bot 20 TPS live benchmark.

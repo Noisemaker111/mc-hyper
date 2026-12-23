@@ -239,6 +239,11 @@ pub linear struct WorldHost {
     pub block_entities: BlockEntityStore
     pub mech: MechanicalState
     pub mods: ModRuntimeHost
+    pub plugins: PluginHost
+    /// Drop-in safety: keep edits in memory and never write the world folder.
+    pub world_read_only: bool
+    /// Drop-in safety: joining a real server must not mint the standalone starter blocks.
+    pub empty_start_inventory: bool
     pub loot_chests_resolved: u64
     pub rcon_commands_executed: u64
     pub max_players: i32
@@ -458,6 +463,9 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         block_entities: BlockEntityStore.new(),
         mech: MechanicalState.new(seed),
         mods: ModRuntimeHost.empty(),
+        plugins: PluginHost.empty(),
+        world_read_only: false,
+        empty_start_inventory: false,
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -774,6 +782,9 @@ pub fn WorldHost.load_or_generate(
         block_entities,
         mech: MechanicalState.new(effective_seed.to_u64()),
         mods: ModRuntimeHost.empty(),
+        plugins: PluginHost.empty(),
+        world_read_only: false,
+        empty_start_inventory: false,
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -1441,7 +1452,7 @@ pub fn WorldHost.save_entities_mca(
 pub fn WorldHost.save_dirty_chunks(
     mut host: WorldHost,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
-    if host.world_dir == "" {
+    if host.world_dir == "" || host.world_read_only {
         return 0u64
     }
 

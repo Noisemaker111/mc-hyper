@@ -600,6 +600,21 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8())
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     let mod_cmds = host.mods.api.collect_commands()
+    if !host.plugins.plugins.is_empty() {
+        let labels = host.plugins.command_labels()
+        labels.push("plugins")
+        labels.push("pl")
+        for label in labels.view_of() {
+            mod_cmds.push(ModRegisteredCommand {
+                literal: label.clone(),
+                mod_id: "bukkit",
+                description: "",
+                static_reply: "",
+                has_vm_callback: false,
+                calls: 0u64,
+            })
+        }
+    }
     let cmd_tree = encode_commands_packet_with_mods(mod_cmds.view_of())
     send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
 
@@ -608,6 +623,14 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
     write_f32_be(mut spawn, 0.0f32)
     send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+
+    // A real server folder starts players empty; saved `playerdata` is not loaded yet.
+    // @derived net/minecraft/world/entity/player/Inventory.<init>
+    if host.empty_start_inventory {
+        for i in 0u64..conn.hotbar.len() {
+            conn.hotbar[i] = ItemStack.empty()
+        }
+    }
 
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)

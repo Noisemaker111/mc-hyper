@@ -583,6 +583,44 @@ pub fn serve_live_20tps_with_rcon(
 pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC } {
     let args = std.os.args()
     let cfg = ServerConfig.default()
+    // Drop-in mode: `--pack <server dir>`, or started with no inputs inside a server folder.
+    let pack_dir: str = ""
+    let explicit_world = false
+    let write_world = false
+    for k in 0u64..args.len() {
+        if args[k] == "--pack" && k + 1u64 < args.len() {
+            pack_dir = args[k + 1u64].clone()
+        } else if args[k] == "--world" || args[k] == "--mods-dir" {
+            explicit_world = true
+        } else if args[k] == "--write-world" {
+            write_world = true
+        }
+    }
+    if pack_dir.is_empty() && !explicit_world {
+        let here: bool = std.sys.Fs.exists("server.properties") catch { std.sys.IoError { .. } => false }
+        if here {
+            pack_dir = "."
+        }
+    }
+    let plugins = PluginHost.empty()
+    let read_only_reason: str = ""
+    if !pack_dir.is_empty() {
+        let pack = discover_drop_in(pack_dir, mut cfg)
+        if !pack.refusal.is_empty() {
+            std.sys.Stdio.eprintln("mchyper-blood: refusing to serve ${pack.dir}: ${pack.refusal}. Nothing was written.")
+            return 2u8
+        }
+        std.sys.Stdio.eprintln("mchyper-blood: drop-in ${pack.dir}: loader=${pack.loader} mod_jars=${pack.mod_jars} plugins=${pack.plugins.plugins.len()} world=${pack.world_dir}")
+        if pack.online_mode || pack.white_list {
+            std.sys.Stdio.eprintln("mchyper-blood: online-mode/white-list are not enforced yet, so listening on 127.0.0.1 only (--host overrides)")
+        }
+        if !pack.plugins.plugins.is_empty() {
+            std.sys.Stdio.eprintln("mchyper-blood: ${pack.plugins.format_list()}")
+        }
+        read_only_reason = pack.read_only_reason.clone()
+        plugins = std.mem.replace(mut pack.plugins, PluginHost.empty())
+    }
+
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -717,6 +755,12 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let shared = build_shared_payloads()
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     host.max_players = cfg.max_players
+    host.plugins = move plugins
+    host.empty_start_inventory = !pack_dir.is_empty()
+    host.world_read_only = !read_only_reason.is_empty() && !write_world
+    if host.world_read_only {
+        std.sys.Stdio.eprintln("mchyper-blood: world is READ-ONLY, changes are not saved: ${read_only_reason} (--write-world overrides)")
+    }
     if cfg.initial_mobs > 0u64 {
         host.mobs.spawn_mixed_around(cfg.initial_mobs, host.spawn_x, host.spawn_z, cfg.mob_spread, cfg.seed)
     }
@@ -735,7 +779,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let mod_dlopen_us: u64 = host.mods.aot_dlopen_ns / 1000u64
     let mod_status: str = mod_aot_status_name(host.mods.aot_status)
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} aot_mode=${mod_status} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} plugins=${host.plugins.plugins.len()} world_read_only=${host.world_read_only} aot_mode=${mod_status} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

@@ -1,0 +1,526 @@
+/// Bukkit / Spigot / Paper plugin discovery, load ordering and command boundary.
+///
+/// Reads the real `plugin.yml` / `paper-plugin.yml` inside each unmodified `plugins/*.jar`.
+/// Plugin bytecode is NOT executed yet, so every plugin stays disabled and its commands
+/// answer the way CraftBukkit answers for a disabled plugin.
+///
+/// @derived org/bukkit/plugin/PluginDescriptionFile.loadMap, org/bukkit/command/PluginCommand.execute
+/// @derived org/bukkit/command/SimpleCommandMap.register, org/bukkit/command/PluginCommandYamlParser.parse
+/// @derived https://docs.papermc.io/paper/dev/getting-started/paper-plugins
+namespace mc_proto
+
+pub struct PluginCommandSpec {
+    pub name: str
+    pub aliases: Vec<str>
+    pub description: str
+    pub usage: str
+    pub permission: str
+}
+
+pub struct PluginInfo {
+    pub name: str
+    pub version: str
+    pub main: str
+    pub api_version: str
+    pub jar_file: str
+    pub descriptor: str
+    pub startup: bool
+    pub depend: Vec<str>
+    pub softdepend: Vec<str>
+    pub loadbefore: Vec<str>
+    pub provides: Vec<str>
+    pub commands: Vec<PluginCommandSpec>
+    /// Non-empty when a real Bukkit/Paper server would refuse to load this plugin too.
+    pub problem: str
+}
+
+pub struct PluginHost {
+    pub dir: str
+    /// In enable order (STARTUP phase first, dependencies before dependents).
+    pub plugins: Vec<PluginInfo>
+}
+
+pub fn PluginHost.empty() -> PluginHost {
+    PluginHost { dir: "", plugins: [] }
+}
+
+pub fn PluginInfo.rejected(jar_file: str, problem: str) -> PluginInfo {
+    PluginInfo {
+        name: jar_file.clone(),
+        version: "",
+        main: "",
+        api_version: "",
+        jar_file: jar_file.clone(),
+        descriptor: "",
+        startup: false,
+        depend: [],
+        softdepend: [],
+        loadbefore: [],
+        provides: [],
+        commands: [],
+        problem: problem.clone(),
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn yml_get(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(id) = doc.get(map, key) else { return .None }
+    .Some(doc.resolve(id) ?? id)
+}
+
+priv fn yml_str(doc: yaml.Doc, map: yaml.NodeId, key: str) -> str {
+    let .Some(id) = yml_get(doc, map, key) else { return "" }
+    doc.as_str(id) ?? ""
+}
+
+/// A dependency list (`depend`, `softdepend`, `loadbefore`, `provides`): spaces become `_`,
+/// and a value that is not a list is an error.
+/// @derived org/bukkit/plugin/PluginDescriptionFile.makePluginNameList
+priv fn yml_names(doc: yaml.Doc, map: yaml.NodeId, key: str, mut problem: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(id) = yml_get(doc, map, key) else { return out }
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        for item in yml_list(doc, map, key).view_of() {
+            out.push(item.replace(" ", "_"))
+        }
+    } else {
+        let s: str = doc.as_str(id) ?? "?"
+        if !s.is_empty() && s != "~" && ascii_lower(s) != "null" {
+            problem = "$key is of wrong type"
+        }
+    }
+    out
+}
+
+/// `load:` is matched after upper-casing and dropping non-word characters.
+/// @derived org/bukkit/plugin/PluginDescriptionFile.loadMap
+priv fn is_startup_load(load: str) -> bool {
+    let word = std.bytes.Bytes.with_capacity(load.len())
+    let low = ascii_lower(load)
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            word.push_byte(b)
+        }
+    }
+    (word.to_str() catch { std.Malformed { .. } => load.clone() }) == "startup"
+}
+
+/// A YAML sequence of strings, or a single scalar treated as a one-element list.
+priv fn yml_list(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(id) = yml_get(doc, map, key) else { return out }
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        for i in 0u64..doc.child_count(id) {
+            if doc.at(id, i) is .Some(item) {
+                if doc.as_str(item) is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+    } else if doc.as_str(id) is .Some(s) {
+        if !s.is_empty() && s != "~" && s != "null" {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn yml_keys(doc: yaml.Doc, map: yaml.NodeId) -> Vec<(str, yaml.NodeId)> {
+    let out: Vec<(str, yaml.NodeId)> = []
+    if doc.kind(map) != yaml.NodeKind.Map {
+        return out
+    }
+    let cur: Option<yaml.NodeId> = doc.first_child(map)
+    loop {
+        let .Some(k) = cur else { break }
+        let .Some(v) = doc.next_child(map, k) else { break }
+        if doc.as_str(k) is .Some(name) {
+            out.push((move name, doc.resolve(v) ?? v))
+        }
+        cur = doc.next_child(map, v)
+    }
+    out
+}
+
+/// @derived org/bukkit/plugin/PluginDescriptionFile.loadMap
+priv fn valid_plugin_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 46u8 || b == 45u8 || b == 32u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `api-version` of `major.minor[.patch]` must not be newer than the 1.21.1 server.
+pub fn plugin_api_version_supported(api: str) -> bool {
+    if api.is_empty() || api == "none" {
+        return true
+    }
+    let parts = api.split(".")
+    if parts.len() < 2u64 || parts.len() > 3u64 {
+        return false
+    }
+    let nums: Vec<u64> = []
+    for p in parts.view_of() {
+        let n: u64 = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        nums.push(n)
+    }
+    let patch: u64 = if nums.len() > 2u64 { nums[2] } else { 0u64 }
+    if nums[0] != 1u64 {
+        return nums[0] < 1u64
+    }
+    nums[1] < 21u64 || (nums[1] == 21u64 && patch <= 1u64)
+}
+
+/// Parses one descriptor. `descriptor` is `plugin.yml` or `paper-plugin.yml`.
+/// @derived org/bukkit/plugin/PluginDescriptionFile.loadMap
+pub fn parse_plugin_descriptor(raw: [u8], descriptor: str, jar_file: str) -> PluginInfo {
+    let doc = yaml.Doc.parse_bytes(raw) catch {
+        yaml.Error { .. } => return PluginInfo.rejected(jar_file, "Invalid $descriptor (YAML error)"),
+    }
+    let .Some(root) = doc.doc_root(0u64) else {
+        return PluginInfo.rejected(jar_file, "Invalid $descriptor (empty)")
+    }
+    let raw_name = yml_str(doc, root, "name")
+    let version = yml_str(doc, root, "version")
+    let main = yml_str(doc, root, "main")
+    if raw_name.is_empty() || version.is_empty() || main.is_empty() {
+        return PluginInfo.rejected(jar_file, "Invalid $descriptor: name, version and main are required")
+    }
+    let info = PluginInfo.rejected(jar_file, "")
+    info.name = raw_name.replace(" ", "_")
+    info.version = move version
+    info.main = move main
+    info.api_version = yml_str(doc, root, "api-version")
+    info.descriptor = descriptor.clone()
+    info.startup = is_startup_load(yml_str(doc, root, "load"))
+    let list_problem: str = ""
+    info.provides = yml_names(doc, root, "provides", mut list_problem)
+
+    if descriptor == "paper-plugin.yml" {
+        if yml_get(doc, root, "dependencies") is .Some(deps) {
+            if yml_get(doc, deps, "server") is .Some(server) {
+                for entry in yml_keys(doc, server).view_of() {
+                    let load = yml_str(doc, entry.1, "load")
+                    let required = yml_str(doc, entry.1, "required") != "false"
+                    if required {
+                        info.depend.push(entry.0.clone())
+                    }
+                    if load == "AFTER" {
+                        info.loadbefore.push(entry.0.clone())
+                    } else if load == "BEFORE" && !required {
+                        info.softdepend.push(entry.0.clone())
+                    }
+                }
+            }
+        }
+    } else {
+        info.depend = yml_names(doc, root, "depend", mut list_problem)
+        info.softdepend = yml_names(doc, root, "softdepend", mut list_problem)
+        info.loadbefore = yml_names(doc, root, "loadbefore", mut list_problem)
+        if yml_get(doc, root, "commands") is .Some(cmds) {
+            for entry in yml_keys(doc, cmds).view_of() {
+                if entry.0.contains(":") {
+                    continue
+                }
+                let aliases: Vec<str> = []
+                for a in yml_list(doc, entry.1, "aliases").view_of() {
+                    if !a.contains(":") {
+                        aliases.push(ascii_lower(a))
+                    }
+                }
+                info.commands.push(PluginCommandSpec {
+                    name: ascii_lower(entry.0),
+                    aliases: move aliases,
+                    description: yml_str(doc, entry.1, "description"),
+                    usage: yml_str(doc, entry.1, "usage"),
+                    permission: yml_str(doc, entry.1, "permission"),
+                })
+            }
+        }
+    }
+
+    if !valid_plugin_name(raw_name) {
+        info.problem = "Invalid plugin name '${raw_name}'"
+    } else if info.main.starts_with("org.bukkit.") {
+        info.problem = "main class may not be in the org.bukkit namespace"
+    } else if !list_problem.is_empty() {
+        info.problem = move list_problem
+    } else if !plugin_api_version_supported(info.api_version) {
+        info.problem = "Unsupported API version ${info.api_version}"
+    }
+    info
+}
+
+/// Opens a real plugin JAR, reads its descriptor (`paper-plugin.yml` wins over `plugin.yml`)
+/// and verifies the declared main class is present.
+/// @derived org/bukkit/plugin/java/JavaPluginLoader.getPluginDescription
+pub fn read_plugin_jar(data: [u8], jar_file: str) -> PluginInfo {
+    let opts = jvm.jar_zip_options()
+    let .Ok(arc) = try jvm.JarArchive.open(data, opts) else {
+        return PluginInfo.rejected(jar_file, "not a readable JAR")
+    }
+    let descriptor: str = "paper-plugin.yml"
+    let found = try arc.bytes(descriptor, opts)
+    if found is .Err(_) {
+        descriptor = "plugin.yml"
+        found = try arc.bytes(descriptor, opts)
+    }
+    let .Ok(yml) = found else {
+        return PluginInfo.rejected(jar_file, "Jar does not contain plugin.yml or paper-plugin.yml")
+    }
+    let info = parse_plugin_descriptor(yml.view_of(), descriptor, jar_file)
+    if info.problem.is_empty() {
+        let entry = "${info.main.replace(".", "/")}.class"
+        let cls = try arc.bytes(entry, opts)
+        if cls is .Err(_) {
+            info.problem = "Cannot find main class `${info.main}'"
+        }
+    }
+    info
+}
+
+priv fn plugin_answers_to(p: PluginInfo, name: str) -> bool {
+    p.name == name || p.provides.contains(name)
+}
+
+/// Marks duplicate names and missing required dependencies, then returns the enable order.
+/// @derived org/bukkit/plugin/SimplePluginManager.loadPlugins
+pub fn order_plugins(move input: Vec<PluginInfo>) -> Vec<PluginInfo> {
+    let plugins = move input
+    let n: u64 = plugins.len()
+    for i in 0u64..n {
+        for j in 0u64..i {
+            if plugins[i].problem.is_empty() && plugins[j].problem.is_empty() && plugins[i].name == plugins[j].name {
+                plugins[i].problem = "Ambiguous plugin name `${plugins[i].name}' (also in ${plugins[j].jar_file})"
+            }
+        }
+    }
+
+    // Missing hard dependencies cascade to dependents until nothing else changes.
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..n {
+            if !plugins[i].problem.is_empty() {
+                continue
+            }
+            for d in 0u64..plugins[i].depend.len() {
+                let dep = plugins[i].depend[d].clone()
+                let present: bool = for j in 0u64..n {
+                    if j != i && plugins[j].problem.is_empty() && plugin_answers_to(plugins[j], dep) {
+                        break true
+                    }
+                } else { false }
+                if !present {
+                    plugins[i].problem = "Unknown/missing dependency plugins: [${dep}]"
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Edges `before -> after`; hard edges come from required dependencies.
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let hard: Vec<bool> = []
+    for i in 0u64..n {
+        for j in 0u64..n {
+            if i == j || !plugins[i].problem.is_empty() || !plugins[j].problem.is_empty() {
+                continue
+            }
+            // Does `j` have to load before `i`?
+            let is_hard = false
+            let edge = false
+            let before_j: bool = for b in 0u64..plugins[j].loadbefore.len() {
+                if plugin_answers_to(plugins[i], plugins[j].loadbefore[b]) {
+                    break true
+                }
+            } else { false }
+            for d in 0u64..plugins[i].depend.len() {
+                if plugin_answers_to(plugins[j], plugins[i].depend[d]) {
+                    // Paper `load: AFTER` + required means present, but ordered the other way.
+                    if !plugins[i].loadbefore.contains(plugins[i].depend[d]) {
+                        edge = true
+                        is_hard = true
+                    }
+                }
+            }
+            for d in 0u64..plugins[i].softdepend.len() {
+                if plugin_answers_to(plugins[j], plugins[i].softdepend[d]) {
+                    edge = true
+                }
+            }
+            if before_j {
+                edge = true
+            }
+            if edge {
+                from.push(j)
+                to.push(i)
+                hard.push(is_hard)
+            }
+        }
+    }
+
+    let placed: Vec<bool> = Vec.filled<bool>(n, false)
+    let order: Vec<u64> = []
+    while order.len() < n {
+        let pick: u64 = n
+        // Pass 0 honours every edge; pass 1 drops soft edges to break a soft cycle.
+        for pass in 0u64..2u64 {
+            for i in 0u64..n {
+                if placed[i] {
+                    continue
+                }
+                let blocked: bool = for e in 0u64..to.len() {
+                    if to[e] == i && !placed[from[e]] && (pass == 0u64 || hard[e]) {
+                        break true
+                    }
+                } else { false }
+                if !blocked {
+                    pick = i
+                    break
+                }
+            }
+            if pick < n {
+                break
+            }
+        }
+        if pick == n {
+            for i in 0u64..n {
+                if !placed[i] {
+                    plugins[i].problem = "Circular plugin dependency"
+                    placed[i] = true
+                    order.push(i)
+                }
+            }
+        } else {
+            placed[pick] = true
+            order.push(pick)
+        }
+    }
+
+    // Read the phases before moving entries out: the placeholder left behind is POSTWORLD.
+    let startup: Vec<bool> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        startup.push(plugins[i].startup)
+    }
+    let out: Vec<PluginInfo> = Vec.with_capacity(n)
+    for startup_phase in 0u64..2u64 {
+        for k in 0u64..order.len() {
+            let i = order[k]
+            if startup[i] == (startup_phase == 0u64) {
+                out.push(std.mem.replace(mut plugins[i], PluginInfo.rejected("", "")))
+            }
+        }
+    }
+    out
+}
+
+/// Scans `plugins/*.jar` (top level only, like CraftBukkit) without writing anything.
+/// @derived org/bukkit/plugin/SimplePluginManager.loadPlugins
+pub fn PluginHost.load_dir(dir: str) -> PluginHost needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return PluginHost.empty(),
+    }
+    let names: Vec<str> = []
+    for e in entries.view_of() {
+        if e.kind != .Dir && !e.name.starts_with(".") && e.name.ends_with(".jar") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let found: Vec<PluginInfo> = []
+    for name in names.view_of() {
+        let raw = std.sys.Fs.read(std.path.join(dir, name)) catch {
+            std.sys.IoError { .. } => {
+                found.push(PluginInfo.rejected(name, "unreadable file"))
+                continue
+            },
+        }
+        found.push(read_plugin_jar(raw.view_of(), name))
+    }
+    PluginHost { dir: dir.clone(), plugins: order_plugins(move found) }
+}
+
+/// Every command label a player can type: names, aliases and `plugin:label` forms.
+/// @derived org/bukkit/command/SimpleCommandMap.register
+pub fn PluginHost.command_labels(host: PluginHost) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in host.plugins.view_of() {
+        if !p.problem.is_empty() {
+            continue
+        }
+        for c in p.commands.view_of() {
+            if seen.insert(c.name.clone()) {
+                out.push(c.name.clone())
+            }
+            for a in c.aliases.view_of() {
+                if seen.insert(a.clone()) {
+                    out.push(a.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// CraftBukkit reply for a command owned by a disabled plugin, or `.None` if no plugin owns `label`.
+/// A command name beats another plugin's alias, as in `SimpleCommandMap`.
+/// @derived org/bukkit/command/PluginCommand.execute
+pub fn PluginHost.dispatch_command(host: PluginHost, label: str) -> Option<str> {
+    let want = ascii_lower(label)
+    for by_alias in 0u64..2u64 {
+        for p in host.plugins.view_of() {
+            if !p.problem.is_empty() {
+                continue
+            }
+            let prefix = "${ascii_lower(p.name)}:"
+            for c in p.commands.view_of() {
+                let hit: bool = if by_alias == 0u64 {
+                    want == c.name || want == "${prefix}${c.name}"
+                } else {
+                    c.aliases.contains(want) || (want.starts_with(prefix) && c.aliases.contains(want[prefix.len()..want.len()].clone()))
+                }
+                if hit {
+                    return .Some("Cannot execute command '${want}' in plugin ${p.name} v${p.version} - plugin is disabled. (MC Hyper does not run plugin bytecode yet)")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `/plugins` reply in enable order.
+pub fn PluginHost.format_list(host: PluginHost) -> str {
+    let parts: Vec<str> = []
+    for p in host.plugins.view_of() {
+        if p.problem.is_empty() {
+            parts.push("${p.name} v${p.version} (disabled: bytecode not run yet)")
+        } else {
+            parts.push("${p.name} (rejected: ${p.problem})")
+        }
+    }
+    "Plugins (${host.plugins.len()}): ${std.text.join(parts, ", ")}"
+}

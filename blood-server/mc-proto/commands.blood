@@ -70,6 +70,15 @@ priv fn add_arg_node(
     idx
 }
 
+priv fn root_has_literal(nodes: Vec<CmdNodeSpec>, name: str) -> bool {
+    for i in 0u64..nodes[0].children.len() {
+        if nodes[nodes[0].children[i].to_u64()].name == name {
+            return true
+        }
+    }
+    false
+}
+
 priv fn link_child(mut nodes: Vec<CmdNodeSpec>, parent: i32, child: i32) {
     let pu: u64 = parent.to_u64()
     if pu < nodes.len() {
@@ -278,7 +287,8 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     // Live mod-registered commands from `CommandRegistrationCallback` / `ModApiHost`
     for mi in 0u64..mod_cmds.len() {
         let lit = mod_cmds[mi].literal
-        if lit.is_empty() { continue }
+        // A second literal with the same name makes the stock client reject the tree.
+        if lit.is_empty() || root_has_literal(nodes, lit) { continue }
         let n_mc = add_literal_node(mut nodes, lit, true)
         let n_mc_arg = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
         link_child(mut nodes, 0, n_mc)
@@ -458,6 +468,8 @@ pub fn execute_admin_command(
         } else {
             reply = host.mods.format_mods_list()
         }
+    } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
+        reply = host.plugins.format_list()
     } else if head == "seed" {
         reply = "Seed: [${host.seed.to_i64()}]"
     } else if head == "list" {
@@ -473,7 +485,9 @@ pub fn execute_admin_command(
         host.stop_requested = true
         reply = "Stopping the server"
     } else if head == "save-all" {
-        if host.world_dir == "" {
+        if host.world_read_only {
+            reply = "Nothing saved: the drop-in world is read-only (restart with --write-world to persist)"
+        } else if host.world_dir == "" {
             reply = "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
         } else {
             let t0: u64 = std.perf.now_ns()
@@ -896,6 +910,8 @@ pub fn execute_admin_command(
         } else {
             reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|creeper|enderman|villager|mixed> [count]"
         }
+    } else if host.plugins.dispatch_command(head) is .Some(plugin_reply) {
+        reply = plugin_reply
     } else if host.mods.api.has_command(head) {
         let rest_args: str = if clean.len() > head.len() + 1u64 {
             clean[head.len() + 1u64..clean.len()].clone()
