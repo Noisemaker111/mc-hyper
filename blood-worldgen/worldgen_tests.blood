@@ -1,0 +1,264 @@
+/// Comprehensive test suite for `blood-worldgen`:
+/// 1. Bit-exact JDK 25 parity tests for RFC 1321 MD5, `Xoroshiro128++`, `LegacyRandomSource`,
+///    `Mth.getSeed`, and `ImprovedNoise`.
+/// 2. SIMD `f64x4` vs scalar parity for `ImprovedNoise.noise_4x_simd` and `4x4x4` cell interpolation.
+/// 3. 6-parameter Overworld biome climate & diversity verification.
+/// 4. 3D terrain invariants: bedrock floor, deepslate transition, sea-level water, caves, deep lava,
+///    biome surface blocks, all 7 Overworld ores, and trees.
+/// 5. Strict `@budget(max_heap_allocs: 0)` hot-loop verification & ST/MT `PoolTasks` determinism.
+/// 6. Real multi-region `.mca` write + Zlib inflate + binary NBT verification with 0 errors.
+namespace worldgen
+
+test "md5_seed_from_hash_of_matches_jdk25_bit_exact" {
+    let (e_lo, e_hi) = md5_seed_from_hash_of("")
+    assert e_lo == 0xD41D_8CD9_8F00_B204u64
+    assert e_hi == 0xE980_0998_ECF8_427Eu64
+
+    let (t_lo, t_hi) = md5_seed_from_hash_of("minecraft:temperature")
+    assert t_lo == 0x5C7E_6B29_735F_0D7Fu64
+    assert t_hi == 0xF7D8_6F1B_BC73_4988u64
+
+    let (o_lo, o_hi) = md5_seed_from_hash_of("octave_-7")
+    assert o_lo == 0xF112_6812_8982_754Fu64
+    assert o_hi == 0x257A_1D67_0430_B0AAu64
+
+    let (w_lo, w_hi) = md5_seed_from_hash_of("minecraft:overworld")
+    assert w_lo == 0x41FA_8411_17C1_27F4u64
+    assert w_hi == 0xF08D_9586_B638_45D5u64
+}
+
+test "xoroshiro128pp_and_legacy_random_match_jdk25_bit_exact" {
+    let x = Xoroshiro128PlusPlus.from_seed(123456789i64)
+    assert x.seed_lo == 0x9AFD_05CB_BA14_34F2u64
+    assert x.seed_hi == 0xCD12_C30D_048E_A451u64
+
+    assert x.next_long() == 0x2CAE_8311_6C9B_0511u64
+    assert x.next_long() == 0x79CE_CE48_635C_8A18u64
+    assert x.next_long() == 0x594A_48C1_0DD3_BE21u64
+    assert x.next_long() == 0x8A38_4FBD_8D99_E112u64
+    assert x.next_int_bound(256u32) == 254u32
+    assert x.next_double().to_bits() == 0x3FE9_0FD9_2270_55FEu64
+    assert x.next_float().to_bits() == 0x3F60_6523u32
+
+    assert mth_get_seed(12i32, -5i32, 34i32).to_u64() == 0x0000_1D1A_B836_9E5Fu64
+
+    let z = Xoroshiro128PlusPlus.from_pair(0u64, 0u64)
+    assert z.seed_lo == GOLDEN_RATIO_64
+    assert z.seed_hi == SILVER_RATIO_64
+
+    let leg = LegacyRandomSource.from_seed(42i64)
+    assert leg.next_int() == -1170105035i32
+    assert leg.next_int_bound(100u32) == 63u32
+    assert leg.next_long().to_u64() == 0xAEE7_BBE1_0C45_C028u64
+    assert leg.next_double().to_bits() == 0x3FD3_C20F_3F12_BBB4u64
+}
+
+test "improved_noise_matches_jdk25_bit_exact_and_simd_matches_scalar" {
+    let xr = Xoroshiro128PlusPlus.from_seed(42i64)
+    let imp = ImprovedNoise.from_xoro(mut xr)
+
+    let v0: f64 = imp.noise(1.25, -3.5, 7.75)
+    let v1: f64 = imp.noise(-100.125, 64.0, 250.875)
+    let v2: f64 = imp.noise(0.0, 0.0, 0.0)
+    assert v0.to_bits() == 0x3FAB_0C4C_64F1_6A7Cu64
+    assert v1.to_bits() == 0xBFCB_40A2_F184_2C7Eu64
+    assert v2.to_bits() == 0x3FC2_90C1_1F5E_1832u64
+
+    let yv = std.simd.f64x4.from_array([-3.5, 0.5, 4.5, 8.5])
+    let sv = std.simd.f64x4.to_array(imp.noise_4y_simd(1.25, yv, 7.75))
+    assert abs_f64(sv[0] - v0) < 1.0e-15
+    assert abs_f64(sv[1] - imp.noise(1.25, 0.5, 7.75)) < 1.0e-15
+    assert abs_f64(sv[2] - imp.noise(1.25, 4.5, 7.75)) < 1.0e-15
+    assert abs_f64(sv[3] - imp.noise(1.25, 8.5, 7.75)) < 1.0e-15
+}
+
+test "simd_4x4x4_cell_interpolation_matches_scalar_reference" {
+    let corners: Vec<f64> = Vec.filled<f64>(NOISE_CORNER_COUNT, 0.0)
+    for i in 0u64..NOISE_CORNER_COUNT {
+        corners[i] = ((i % 37u64).to_f64() - 18.0) * 0.125
+    }
+    let simd_out: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+    let scalar_out: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+    interpolate_cell_4x4x4_simd(corners.view_of(), 2u64, 15u64, 1u64, mut simd_out.slice_mut(0u64, 64u64))
+    interpolate_cell_4x4x4_scalar(corners.view_of(), 2u64, 15u64, 1u64, mut scalar_out.slice_mut(0u64, 64u64))
+    for i in 0u64..64u64 {
+        assert abs_f64(simd_out[i] - scalar_out[i]) < 1.0e-14
+    }
+}
+
+test "overworld_climate_produces_diverse_authentic_biomes" {
+    let router = OverworldNoiseRouter.new(987654321i64)
+    let seen: u64 = 0u64
+    let gx: i32 = -6000i32
+    while gx <= 6000i32 {
+        let gz: i32 = -6000i32
+        while gz <= 6000i32 {
+            let pt = sample_climate(router, gx, 64i32, gz)
+            let b: u8 = classify_biome(pt)
+            seen |= 1u64 << b.to_u64()
+            gz += 256i32
+        }
+        gx += 256i32
+    }
+    assert std.u64.popcount(seen) >= 12u64
+    assert (seen & (1u64 << BIOME_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_DEEP_OCEAN.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_RIVER.to_u64())) != 0u64
+    assert (seen & (1u64 << BIOME_PLAINS.to_u64())) != 0u64
+}
+
+test "terrain_invariants_bedrock_deepslate_caves_aquifers_ores_trees_and_zero_alloc" {
+    let router = OverworldNoiseRouter.new(424242i64)
+    let scratch = ChunkScratch.new()
+
+    let a0: u64 = std.perf.heap_allocs()
+    generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut scratch)
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+
+    let total_bedrock_y64: u64 = 0u64
+    let total_deepslate: u64 = 0u64
+    let total_stone: u64 = 0u64
+    let total_caves: u64 = 0u64
+    let total_lava: u64 = 0u64
+    let total_water: u64 = 0u64
+    let total_logs: u64 = 0u64
+    let total_leaves: u64 = 0u64
+    let seen_coal: bool = false
+    let seen_iron: bool = false
+    let seen_copper: bool = false
+    let seen_gold: bool = false
+    let seen_lapis: bool = false
+    let seen_redstone: bool = false
+    let seen_diamond: bool = false
+
+    let ix: i32 = -3i32
+    while ix <= 3i32 {
+        let iz: i32 = -3i32
+        while iz <= 3i32 {
+            generate_chunk_into_zero_alloc(router, ix * 4i32, iz * 4i32, mut scratch)
+            let b = scratch.blocks.view_of()
+
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    assert b[block_index(lx, 0u64, lz)] == BLOCK_BEDROCK
+                    total_bedrock_y64 += 1u64
+                }
+            }
+
+            for i in 0u64..CHUNK_VOLUME {
+                let id: u16 = b[i]
+                if id == BLOCK_DEEPSLATE { total_deepslate += 1u64 }
+                else if id == BLOCK_STONE { total_stone += 1u64 }
+                else if id == BLOCK_CAVE_AIR { total_caves += 1u64 }
+                else if id == BLOCK_LAVA { total_lava += 1u64 }
+                else if id == BLOCK_WATER { total_water += 1u64 }
+                else if id == BLOCK_OAK_LOG || id == BLOCK_BIRCH_LOG || id == BLOCK_SPRUCE_LOG || id == BLOCK_JUNGLE_LOG || id == BLOCK_ACACIA_LOG {
+                    total_logs += 1u64
+                }
+                else if id == BLOCK_OAK_LEAVES || id == BLOCK_BIRCH_LEAVES || id == BLOCK_SPRUCE_LEAVES || id == BLOCK_JUNGLE_LEAVES || id == BLOCK_ACACIA_LEAVES {
+                    total_leaves += 1u64
+                }
+                else if id == BLOCK_COAL_ORE || id == BLOCK_DEEPSLATE_COAL_ORE { seen_coal = true }
+                else if id == BLOCK_IRON_ORE || id == BLOCK_DEEPSLATE_IRON_ORE { seen_iron = true }
+                else if id == BLOCK_COPPER_ORE || id == BLOCK_DEEPSLATE_COPPER_ORE { seen_copper = true }
+                else if id == BLOCK_GOLD_ORE || id == BLOCK_DEEPSLATE_GOLD_ORE { seen_gold = true }
+                else if id == BLOCK_LAPIS_ORE || id == BLOCK_DEEPSLATE_LAPIS_ORE { seen_lapis = true }
+                else if id == BLOCK_REDSTONE_ORE || id == BLOCK_DEEPSLATE_REDSTONE_ORE { seen_redstone = true }
+                else if id == BLOCK_DIAMOND_ORE || id == BLOCK_DEEPSLATE_DIAMOND_ORE { seen_diamond = true }
+            }
+            iz += 1i32
+        }
+        ix += 1i32
+    }
+
+    assert total_bedrock_y64 == 49u64 * 256u64
+    assert total_deepslate > 100_000u64
+    assert total_stone > 100_000u64
+    assert total_caves > 1_000u64
+    assert total_lava > 500u64
+    assert total_water > 1_000u64
+    assert total_logs > 20u64
+    assert total_leaves > 200u64
+    assert seen_coal
+    assert seen_iron
+    assert seen_copper
+    assert seen_gold
+    assert seen_lapis
+    assert seen_redstone
+    assert seen_diamond
+}
+
+test "single_thread_and_pool_tasks_produce_bit_identical_checksums" {
+    let router = OverworldNoiseRouter.new(777777i64)
+    let n: u64 = 32u64
+    let st_scratch = ChunkScratch.new()
+    let st_csum: u64 = 0u64
+    for i in 0u64..n {
+        generate_chunk_into_zero_alloc(router, i.to_i32() - 16i32, (i / 4u64).to_i32(), mut st_scratch)
+        st_csum ^= chunk_scratch_checksum(st_scratch)
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let mt_csums: Vec<u64> = Vec.filled<u64>(n, 0u64)
+        std.tasks.par_for_chunks_mut(mut mt_csums.slice_mut(0u64, n), 1u64, { i, mut slot =>
+            let ws = ChunkScratch.new()
+            generate_chunk_into_zero_alloc(router, i.to_i32() - 16i32, (i / 4u64).to_i32(), mut ws)
+            slot[0] = chunk_scratch_checksum(ws)
+        })
+        let mt_csum: u64 = 0u64
+        for i in 0u64..n {
+            mt_csum ^= mt_csums[i]
+        }
+        assert st_csum == mt_csum
+    }
+}
+
+test "paletted_section_and_multi_region_mca_roundtrip_zero_errors" {
+    let router = OverworldNoiseRouter.new(123456789i64)
+    let scratch = ChunkScratch.new()
+    generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut scratch)
+
+    // Verify top section is SingleValue air and bottom section is Indirect with non-air blocks.
+    let blocks_ro = scratch.blocks.view_of()
+    let top_sec = pack_block_section(19i8, blocks_ro[(23u64 * SECTION_VOLUME)..(24u64 * SECTION_VOLUME)])
+    assert top_sec.kind == .SingleValue
+    assert top_sec.single_state == BLOCK_AIR
+    assert top_sec.non_air_count == 0u16
+
+    let bot_sec = pack_block_section(-4i8, blocks_ro[0u64..SECTION_VOLUME])
+    assert bot_sec.non_air_count > 3000u16
+    assert bot_sec.bits_per_entry >= 4u8
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_worldgen_mca_")?
+        let out_dir: str = tmp.path().clone()
+
+        let gen = generate_world_mca(123456789i64, 2i32, out_dir)?
+        assert gen.chunks_generated == 25u64
+        assert gen.regions_written == 4u64
+        assert gen.total_mca_bytes >= 4u64 * HEADER_BYTES
+
+        let ver = verify_world_mca(out_dir)?
+        assert ver.errors == 0u64
+        assert ver.regions_checked == 4u64
+        assert ver.chunks_decoded == 25u64
+        assert ver.total_uncompressed_nbt_bytes > 50_000u64
+
+        let level_bytes = std.sys.Fs.read(std.path.join(out_dir, "level.dat"))?
+        assert level_bytes.len() > 32u64
+        assert level_bytes[0] == 0x1Fu8
+        assert level_bytes[1] == 0x8Bu8
+        let raw_lvl: Vec<u8> = Vec.with_capacity_u8(1024u64)
+        let decomp = try std.compress.gzip.decompress_into(level_bytes.view_of(), 65_536u64, mut raw_lvl)
+        assert decomp is .Ok(_)
+        assert raw_lvl.len() > 32u64
+        assert raw_lvl[0] == 10u8
+
+        tmp.close()?
+    } catch {
+        std.sys.IoError { .. } => { assert false },
+        AnvilWriteError.ChunkTooLarge { .. } => { assert false },
+        AnvilWriteError.RegionBuildFailed => { assert false },
+    }
+}

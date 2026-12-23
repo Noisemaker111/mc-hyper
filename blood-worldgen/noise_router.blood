@@ -1,0 +1,621 @@
+/// Bit-exact Minecraft 1.21.1 `ImprovedNoise`, `PerlinNoise`, `NormalNoise` (Double Perlin),
+/// and SIMD `std.simd.f64x4` `4x4x4` chunk noise cell interpolation (`OverworldNoiseRouter`).
+///
+/// Matches Minecraft 1.21.1's `net.minecraft.world.level.levelgen.synth.*` algorithms and
+/// noise parameter octave definitions. All per-chunk noise evaluation and trilinear
+/// interpolation run with zero heap allocations into caller-provided `NoiseScratch`.
+namespace worldgen
+
+pub const NOISE_CELL_W: u64 = 4u64
+pub const NOISE_CELL_H: u64 = 4u64
+pub const NOISE_CELLS_X: u64 = 4u64
+pub const NOISE_CELLS_Z: u64 = 4u64
+pub const NOISE_CELLS_Y: u64 = 96u64
+pub const NOISE_CORNERS_X: u64 = 5u64
+pub const NOISE_CORNERS_Z: u64 = 5u64
+pub const NOISE_CORNERS_Y: u64 = 97u64
+/// Total 3D noise grid corners per `16x384x16` chunk (`5 * 97 * 5 = 2,425` vs `98,304` blocks).
+pub const NOISE_CORNER_COUNT: u64 = 2425u64
+
+pub const DOUBLE_PERLIN_FACTOR: f64 = 1.0181268882175227
+pub const DOUBLE_PERLIN_TARGET_DEV: f64 = 0.16666666666666666
+pub const WRAP_PERIOD: f64 = 33554432.0
+
+@inline(always)
+pub fn floor_i32(x: f64) -> i32 {
+    let i: i32 = x.to_i32()
+    if x < i.to_f64() { i - 1i32 } else { i }
+}
+
+@inline(always)
+pub fn floor_i64(x: f64) -> i64 {
+    let i: i64 = x.to_i64()
+    if x < i.to_f64() { i - 1i64 } else { i }
+}
+
+@inline(always)
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Exact `PerlinNoise.wrap(double)` (`d - floor(d / 33554432.0 + 0.5) * 33554432.0`).
+/// Fast path for `|d| < 16,777,216.0` where `floor(d / 33554432.0 + 0.5) == 0` bit-for-bit.
+@inline(always)
+pub fn wrap_coord(d: f64) -> f64 {
+    if d >= -16777216.0 && d < 16777216.0 {
+        return d
+    }
+    d - floor_i64(d / WRAP_PERIOD + 0.5).to_f64() * WRAP_PERIOD
+}
+
+/// Exact `Mth.smoothstep(double)` quintic fade `6t^5 - 15t^4 + 10t^3`.
+@inline(always)
+pub fn fade_quintic(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+@inline(always)
+pub fn lerp_f64(t: f64, a: f64, b: f64) -> f64 {
+    a + t * (b - a)
+}
+
+/// Exact `SimplexNoise.GRADIENT` 16-entry gradient dot product used by Minecraft `ImprovedNoise`.
+@inline(always)
+pub fn grad_dot(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    match hash & 15u8 {
+        0u8 => x + y,
+        1u8 => -x + y,
+        2u8 => x - y,
+        3u8 => -x - y,
+        4u8 => x + z,
+        5u8 => -x + z,
+        6u8 => x - z,
+        7u8 => -x - z,
+        8u8 => y + z,
+        9u8 => -y + z,
+        10u8 => y - z,
+        11u8 => -y - z,
+        12u8 => x + y,
+        13u8 => -y + z,
+        14u8 => -x + y,
+        _ => -y - z,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ImprovedNoise (Exact 1.21.1 Single-Octave Perlin Noise)
+// ---------------------------------------------------------------------------
+
+pub struct ImprovedNoise {
+    pub p: Vec<u8>
+    pub xo: f64
+    pub yo: f64
+    pub zo: f64
+}
+
+/// Exact `new ImprovedNoise(RandomSource)` constructor using Fisher-Yates shuffle.
+pub fn ImprovedNoise.from_xoro(mut r: Xoroshiro128PlusPlus) -> ImprovedNoise {
+    let xo: f64 = r.next_double() * 256.0
+    let yo: f64 = r.next_double() * 256.0
+    let zo: f64 = r.next_double() * 256.0
+    let p: Vec<u8> = Vec.with_capacity_u8(256u64)
+    for i in 0u64..256u64 {
+        p.push(i.to_u8())
+    }
+    for i in 0u64..256u64 {
+        let rem: u32 = (256u64 - i).to_u32()
+        let j: u64 = r.next_int_bound(rem).to_u64()
+        let tmp: u8 = p[i]
+        p[i] = p[i + j]
+        p[i + j] = tmp
+    }
+    ImprovedNoise { p: move p, xo, yo, zo }
+}
+
+@inline(always)
+priv fn perm_at(p: [u8], i: i32) -> i32 requires p.len() == 256u64 {
+    p[(i & 255i32).to_u64()].to_i32()
+}
+
+/// Bit-exact `ImprovedNoise.noise(x, y, z)` matching Java IEEE-754 evaluation order.
+@inline
+pub fn ImprovedNoise.noise(n: ImprovedNoise, x: f64, y: f64, z: f64) -> f64 {
+    let p: [u8] = n.p[0u64..256u64]
+    let d: f64 = x + n.xo
+    let e: f64 = y + n.yo
+    let f: f64 = z + n.zo
+    let ix: i32 = floor_i32(d)
+    let iy: i32 = floor_i32(e)
+    let iz: i32 = floor_i32(f)
+    let fx: f64 = d - ix.to_f64()
+    let fy: f64 = e - iy.to_f64()
+    let fz: f64 = f - iz.to_f64()
+
+    let a: i32 = perm_at(p, ix)
+    let b: i32 = perm_at(p, ix + 1i32)
+    let aa: i32 = perm_at(p, a + iy)
+    let ab: i32 = perm_at(p, a + iy + 1i32)
+    let ba: i32 = perm_at(p, b + iy)
+    let bb: i32 = perm_at(p, b + iy + 1i32)
+
+    let g000: f64 = grad_dot(perm_at(p, aa + iz).to_u8(), fx, fy, fz)
+    let g100: f64 = grad_dot(perm_at(p, ba + iz).to_u8(), fx - 1.0, fy, fz)
+    let g010: f64 = grad_dot(perm_at(p, ab + iz).to_u8(), fx, fy - 1.0, fz)
+    let g110: f64 = grad_dot(perm_at(p, bb + iz).to_u8(), fx - 1.0, fy - 1.0, fz)
+    let g001: f64 = grad_dot(perm_at(p, aa + iz + 1i32).to_u8(), fx, fy, fz - 1.0)
+    let g101: f64 = grad_dot(perm_at(p, ba + iz + 1i32).to_u8(), fx - 1.0, fy, fz - 1.0)
+    let g011: f64 = grad_dot(perm_at(p, ab + iz + 1i32).to_u8(), fx, fy - 1.0, fz - 1.0)
+    let g111: f64 = grad_dot(perm_at(p, bb + iz + 1i32).to_u8(), fx - 1.0, fy - 1.0, fz - 1.0)
+
+    let u: f64 = fade_quintic(fx)
+    let v: f64 = fade_quintic(fy)
+    let w: f64 = fade_quintic(fz)
+
+    let x00: f64 = lerp_f64(u, g000, g100)
+    let x10: f64 = lerp_f64(u, g010, g110)
+    let x01: f64 = lerp_f64(u, g001, g101)
+    let x11: f64 = lerp_f64(u, g011, g111)
+    let y0: f64 = lerp_f64(v, x00, x10)
+    let y1: f64 = lerp_f64(v, x01, x11)
+    lerp_f64(w, y0, y1)
+}
+
+/// Evaluates 4 vertical `(x, yv[0..4], z)` points simultaneously via `std.simd.f64x4`,
+/// hoisting the shared `(x, z)` lattice lookup & quintic fade once across all 4 Y lanes.
+@inline
+pub fn ImprovedNoise.noise_4y_simd(
+    n: ImprovedNoise,
+    x: f64,
+    yv: simd<f64, 4>,
+    z: f64,
+) -> simd<f64, 4> {
+    let ya = std.simd.f64x4.to_array(yv)
+    let p: [u8] = n.p[0u64..256u64]
+
+    let d: f64 = x + n.xo
+    let f: f64 = z + n.zo
+    let ix: i32 = floor_i32(d)
+    let iz: i32 = floor_i32(f)
+    let fx: f64 = d - ix.to_f64()
+    let fz: f64 = f - iz.to_f64()
+    let fx1: f64 = fx - 1.0
+    let fz1: f64 = fz - 1.0
+    let a: i32 = perm_at(p, ix)
+    let b: i32 = perm_at(p, ix + 1i32)
+
+    let fy_arr: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g000_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g100_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g010_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g110_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g001_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g101_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g011_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g111_a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+
+    for lane in 0u64..4u64 {
+        let e: f64 = ya[lane] + n.yo
+        let iy: i32 = floor_i32(e)
+        let fy: f64 = e - iy.to_f64()
+        let fy1: f64 = fy - 1.0
+        fy_arr[lane] = fy
+
+        let aa: i32 = perm_at(p, a + iy)
+        let ab: i32 = perm_at(p, a + iy + 1i32)
+        let ba: i32 = perm_at(p, b + iy)
+        let bb: i32 = perm_at(p, b + iy + 1i32)
+
+        g000_a[lane] = grad_dot(perm_at(p, aa + iz).to_u8(), fx, fy, fz)
+        g100_a[lane] = grad_dot(perm_at(p, ba + iz).to_u8(), fx1, fy, fz)
+        g010_a[lane] = grad_dot(perm_at(p, ab + iz).to_u8(), fx, fy1, fz)
+        g110_a[lane] = grad_dot(perm_at(p, bb + iz).to_u8(), fx1, fy1, fz)
+        g001_a[lane] = grad_dot(perm_at(p, aa + iz + 1i32).to_u8(), fx, fy, fz1)
+        g101_a[lane] = grad_dot(perm_at(p, ba + iz + 1i32).to_u8(), fx1, fy, fz1)
+        g011_a[lane] = grad_dot(perm_at(p, ab + iz + 1i32).to_u8(), fx, fy1, fz1)
+        g111_a[lane] = grad_dot(perm_at(p, bb + iz + 1i32).to_u8(), fx1, fy1, fz1)
+    }
+
+    let c6 = std.simd.f64x4.splat(6.0)
+    let c15 = std.simd.f64x4.splat(15.0)
+    let c10 = std.simd.f64x4.splat(10.0)
+    let fyv = std.simd.f64x4.from_array(fy_arr)
+
+    let u = std.simd.f64x4.splat(fade_quintic(fx))
+    let v = fyv * fyv * fyv * (fyv * (fyv * c6 - c15) + c10)
+    let w = std.simd.f64x4.splat(fade_quintic(fz))
+
+    let g000 = std.simd.f64x4.from_array(g000_a)
+    let g100 = std.simd.f64x4.from_array(g100_a)
+    let g010 = std.simd.f64x4.from_array(g010_a)
+    let g110 = std.simd.f64x4.from_array(g110_a)
+    let g001 = std.simd.f64x4.from_array(g001_a)
+    let g101 = std.simd.f64x4.from_array(g101_a)
+    let g011 = std.simd.f64x4.from_array(g011_a)
+    let g111 = std.simd.f64x4.from_array(g111_a)
+
+    let x00 = g000 + u * (g100 - g000)
+    let x10 = g010 + u * (g110 - g010)
+    let x01 = g001 + u * (g101 - g001)
+    let x11 = g011 + u * (g111 - g011)
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    y0 + w * (y1 - y0)
+}
+
+// ---------------------------------------------------------------------------
+// PerlinNoise & NormalNoise (Exact 1.21.1 Double-Perlin Octaves)
+// ---------------------------------------------------------------------------
+
+priv fn pow2_i32(exp: i32) -> f64 {
+    if exp >= 0i32 {
+        let v: f64 = 1.0
+        for _ in 0i32..exp { v *= 2.0 }
+        v
+    } else {
+        let v: f64 = 1.0
+        let k: i32 = -exp
+        for _ in 0i32..k { v *= 0.5 }
+        v
+    }
+}
+
+/// Active octave entry (only non-zero amplitude octaves are stored for fast zero-branch loops).
+pub struct NoiseOctave {
+    pub noise: ImprovedNoise
+    pub freq: f64
+    pub amp: f64
+}
+
+/// Exact Minecraft 1.21.1 `PerlinNoise` (modern Xoroshiro octave hashing `"octave_<n>"`).
+pub struct PerlinNoise {
+    pub octaves: Vec<NoiseOctave>
+}
+
+pub fn PerlinNoise.create(
+    mut r: Xoroshiro128PlusPlus,
+    first_octave: i32,
+    amplitudes: [f64],
+) -> PerlinNoise {
+    let n: u64 = amplitudes.len()
+    let factory = r.fork_positional()
+    let input_factor: f64 = pow2_i32(first_octave)
+    let pow2_n: f64 = pow2_i32(n.to_i32())
+    let value_factor: f64 = if n == 0u64 { 0.0 } else { pow2_i32((n - 1u64).to_i32()) / (pow2_n - 1.0) }
+
+    let octaves: Vec<NoiseOctave> = Vec.with_capacity<NoiseOctave>(n)
+    let freq: f64 = input_factor
+    let val_fac: f64 = value_factor
+    for i in 0u64..n {
+        let amp: f64 = amplitudes[i]
+        if amp != 0.0 {
+            let oct_idx: i32 = first_octave + i.to_i32()
+            let oct_name: str = "octave_${oct_idx}"
+            let oct_rng = factory.from_hash_of(oct_name)
+            octaves.push(NoiseOctave {
+                noise: ImprovedNoise.from_xoro(mut oct_rng),
+                freq,
+                amp: amp * val_fac,
+            })
+        }
+        freq *= 2.0
+        val_fac *= 0.5
+    }
+    PerlinNoise { octaves: move octaves }
+}
+
+@inline
+pub fn PerlinNoise.sample(p: PerlinNoise, x: f64, y: f64, z: f64) -> f64 {
+    let sum: f64 = 0.0
+    let octs = p.octaves.view_of()
+    for i in 0u64..octs.len() {
+        let f: f64 = octs[i].freq
+        sum += octs[i].noise.noise(wrap_coord(x * f), wrap_coord(y * f), wrap_coord(z * f)) * octs[i].amp
+    }
+    sum
+}
+
+/// Evaluates 4 vertical `(x, yv[0..4], z)` points simultaneously via `ImprovedNoise.noise_4y_simd`.
+@inline
+pub fn PerlinNoise.sample_4y_simd(p: PerlinNoise, x: f64, yv: simd<f64, 4>, z: f64) -> simd<f64, 4> {
+    let sum = std.simd.f64x4.splat(0.0)
+    let ya = std.simd.f64x4.to_array(yv)
+    let octs = p.octaves.view_of()
+    for i in 0u64..octs.len() {
+        let f: f64 = octs[i].freq
+        let wx: f64 = wrap_coord(x * f)
+        let wz: f64 = wrap_coord(z * f)
+        let wyv = std.simd.f64x4.from_array([
+            wrap_coord(ya[0] * f),
+            wrap_coord(ya[1] * f),
+            wrap_coord(ya[2] * f),
+            wrap_coord(ya[3] * f),
+        ])
+        let n4 = octs[i].noise.noise_4y_simd(wx, wyv, wz)
+        sum = sum + n4 * std.simd.f64x4.splat(octs[i].amp)
+    }
+    sum
+}
+
+/// Exact Minecraft 1.21.1 `NormalNoise` (`DoublePerlinNoiseSampler`).
+pub struct NormalNoise {
+    pub first: PerlinNoise
+    pub second: PerlinNoise
+    pub value_factor: f64
+}
+
+pub fn NormalNoise.create(
+    mut r: Xoroshiro128PlusPlus,
+    first_octave: i32,
+    amplitudes: [f64],
+) -> NormalNoise {
+    let first = PerlinNoise.create(mut r, first_octave, amplitudes)
+    let second = PerlinNoise.create(mut r, first_octave, amplitudes)
+    let min_nz: i32 = 2147483647i32
+    let max_nz: i32 = -2147483647i32
+    for i in 0u64..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            let idx: i32 = i.to_i32()
+            if idx < min_nz { min_nz = idx }
+            if idx > max_nz { max_nz = idx }
+        }
+    }
+    let span: i32 = if max_nz >= min_nz { max_nz - min_nz } else { 0i32 }
+    let expected_dev: f64 = 0.1 * (1.0 + 1.0 / (span + 1i32).to_f64())
+    let value_factor: f64 = DOUBLE_PERLIN_TARGET_DEV / expected_dev
+    NormalNoise { first: move first, second: move second, value_factor }
+}
+
+@inline
+pub fn NormalNoise.sample(n: NormalNoise, x: f64, y: f64, z: f64) -> f64 {
+    let s1: f64 = n.first.sample(x, y, z)
+    let s2: f64 = n.second.sample(
+        x * DOUBLE_PERLIN_FACTOR,
+        y * DOUBLE_PERLIN_FACTOR,
+        z * DOUBLE_PERLIN_FACTOR,
+    )
+    (s1 + s2) * n.value_factor
+}
+
+/// Evaluates 4 vertical `y` samples simultaneously with `std.simd.f64x4`.
+@inline
+pub fn NormalNoise.sample_4y_simd(n: NormalNoise, x: f64, yv: simd<f64, 4>, z: f64) -> simd<f64, 4> {
+    let s1 = n.first.sample_4y_simd(x, yv, z)
+    let df = std.simd.f64x4.splat(DOUBLE_PERLIN_FACTOR)
+    let s2 = n.second.sample_4y_simd(x * DOUBLE_PERLIN_FACTOR, yv * df, z * DOUBLE_PERLIN_FACTOR)
+    (s1 + s2) * std.simd.f64x4.splat(n.value_factor)
+}
+
+@inline
+pub fn NormalNoise.sample_2d(n: NormalNoise, x: f64, z: f64) -> f64 {
+    n.sample(x, 0.0, z)
+}
+
+// ---------------------------------------------------------------------------
+// Minecraft 1.21.1 Overworld Noise Router (Pre-seeded per world seed)
+// ---------------------------------------------------------------------------
+
+/// All pre-initialized Minecraft 1.21.1 Overworld noise samplers for a world seed.
+pub struct OverworldNoiseRouter {
+    pub seed: i64
+    pub random_factory: XoroshiroPositionalFactory
+    // 6-parameter biome climate noises (exact 1.21.1 octave parameters)
+    pub temperature: NormalNoise
+    pub vegetation: NormalNoise
+    pub continentalness: NormalNoise
+    pub erosion: NormalNoise
+    pub ridge: NormalNoise
+    pub shift: NormalNoise
+    // 3D base terrain & mountain jaggedness noises
+    pub base_3d_low: NormalNoise
+    pub base_3d_high: NormalNoise
+    pub jagged: NormalNoise
+    // 3D cave noises (cheese + spaghetti)
+    pub cave_cheese: NormalNoise
+    pub spaghetti_1: NormalNoise
+    pub spaghetti_2: NormalNoise
+    pub cave_entrance: NormalNoise
+    // Aquifer & surface noises
+    pub aquifer_floodedness: NormalNoise
+    pub aquifer_spread: NormalNoise
+    pub surface: NormalNoise
+    pub surface_secondary: NormalNoise
+    pub badlands_pillar: NormalNoise
+}
+
+priv fn named_noise(
+    factory: XoroshiroPositionalFactory,
+    name: str,
+    first_octave: i32,
+    amplitudes: [f64],
+) -> NormalNoise {
+    let rng = factory.from_hash_of(name)
+    NormalNoise.create(mut rng, first_octave, amplitudes)
+}
+
+/// Builds the complete Minecraft 1.21.1 Overworld noise router from `world_seed`.
+pub fn OverworldNoiseRouter.new(world_seed: i64) -> OverworldNoiseRouter {
+    let base_rng = Xoroshiro128PlusPlus.from_seed(world_seed)
+    let factory = base_rng.fork_positional()
+
+    let amp_temp: [f64; 4] = [1.5, 0.0, 1.0, 0.0]
+    let amp_veg: [f64; 4] = [1.0, 1.0, 0.0, 0.0]
+    let amp_cont: [f64; 9] = [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+    let amp_eros: [f64; 5] = [1.0, 1.0, 0.0, 1.0, 1.0]
+    let amp_ridge: [f64; 6] = [1.0, 2.0, 1.0, 0.0, 0.0, 0.0]
+    let amp_shift: [f64; 4] = [1.0, 1.0, 1.0, 0.0]
+    let amp_3d: [f64; 4] = [1.0, 1.0, 0.5, 0.25]
+    let amp_jag: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+    let amp_cheese: [f64; 5] = [0.5, 1.0, 2.0, 1.0, 2.0]
+    let amp_spag: [f64; 1] = [1.0]
+    let amp_ent: [f64; 3] = [0.4, 0.5, 1.0]
+    let amp_aq_f: [f64; 1] = [1.0]
+    let amp_aq_s: [f64; 1] = [1.0]
+    let amp_surf: [f64; 3] = [1.0, 1.0, 1.0]
+    let amp_surf2: [f64; 3] = [1.0, 1.0, 0.0]
+    let amp_bad: [f64; 2] = [1.0, 1.0]
+
+    OverworldNoiseRouter {
+        seed: world_seed,
+        random_factory: factory,
+        temperature: named_noise(factory, "minecraft:temperature", -10i32, amp_temp),
+        vegetation: named_noise(factory, "minecraft:vegetation", -8i32, amp_veg),
+        continentalness: named_noise(factory, "minecraft:continentalness", -9i32, amp_cont),
+        erosion: named_noise(factory, "minecraft:erosion", -9i32, amp_eros),
+        ridge: named_noise(factory, "minecraft:ridge", -7i32, amp_ridge),
+        shift: named_noise(factory, "minecraft:offset", -3i32, amp_shift),
+        base_3d_low: named_noise(factory, "minecraft:noodle", -6i32, amp_3d),
+        base_3d_high: named_noise(factory, "minecraft:cave_layer", -7i32, amp_3d),
+        jagged: named_noise(factory, "minecraft:jagged", -8i32, amp_jag),
+        cave_cheese: named_noise(factory, "minecraft:cave_cheese", -8i32, amp_cheese),
+        spaghetti_1: named_noise(factory, "minecraft:spaghetti_3d_1", -7i32, amp_spag),
+        spaghetti_2: named_noise(factory, "minecraft:spaghetti_3d_2", -7i32, amp_spag),
+        cave_entrance: named_noise(factory, "minecraft:cave_entrance", -7i32, amp_ent),
+        aquifer_floodedness: named_noise(factory, "minecraft:aquifer_fluid_level_floodedness", -7i32, amp_aq_f),
+        aquifer_spread: named_noise(factory, "minecraft:aquifer_fluid_level_spread", -5i32, amp_aq_s),
+        surface: named_noise(factory, "minecraft:surface", -6i32, amp_surf),
+        surface_secondary: named_noise(factory, "minecraft:surface_secondary", -6i32, amp_surf2),
+        badlands_pillar: named_noise(factory, "minecraft:badlands_pillar", -2i32, amp_bad),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIMD 4x4x4 Chunk Noise Cell Interpolation (Zero-Alloc Hot Path)
+// ---------------------------------------------------------------------------
+
+/// Linear index into the `5x97x5` chunk density corner grid: `(cx * 5 + cz) * 97 + cy`.
+@inline(always)
+pub fn corner_index(cx: u64, cy: u64, cz: u64) -> u64 {
+    (cx * NOISE_CORNERS_Z + cz) * NOISE_CORNERS_Y + cy
+}
+
+/// Reusable per-worker noise scratch buffers (allocated once, 0 allocs per chunk).
+pub struct NoiseScratch {
+    /// `5 * 97 * 5 = 2,425` corner density values for `4x4x4` cell interpolation.
+    pub corners: Vec<f64>
+    /// `5 * 5 = 25` column terrain base offsets.
+    pub col_offset: Vec<f64>
+    /// `5 * 5 = 25` column terrain squash factors.
+    pub col_factor: Vec<f64>
+    /// `5 * 5 = 25` column mountain jaggedness weights.
+    pub col_jagged: Vec<f64>
+    /// `5 * 5 = 25` column estimated height (for cheese cave clamping & surface transition).
+    pub col_est_height: Vec<f64>
+    /// `16 * 16 = 256` per-column surface noise values.
+    pub col_surface_noise: Vec<f64>
+    /// `16 * 16 = 256` per-column aquifer floodedness values.
+    pub col_aquifer_level: Vec<i32>
+}
+
+pub fn NoiseScratch.new() -> NoiseScratch {
+    NoiseScratch {
+        corners: Vec.filled<f64>(NOISE_CORNER_COUNT, 0.0),
+        col_offset: Vec.filled<f64>(25u64, 0.0),
+        col_factor: Vec.filled<f64>(25u64, 1.0),
+        col_jagged: Vec.filled<f64>(25u64, 0.0),
+        col_est_height: Vec.filled<f64>(25u64, 64.0),
+        col_surface_noise: Vec.filled<f64>(256u64, 0.0),
+        col_aquifer_level: Vec.filled<i32>(256u64, 63i32),
+    }
+}
+
+/// SIMD `f64x4` trilinear interpolation of one `4x4x4` noise cell `(cell_x, cell_y, cell_z)`
+/// directly into `out_densities` (`64` floats ordered `(dy * 4 + dz) * 4 + dx`),
+/// computing all 4 `x` lanes simultaneously via 256-bit `simd<f64, 4>` arithmetic.
+@inline
+pub fn interpolate_cell_4x4x4_simd(
+    corners: [f64],
+    cell_x: u64,
+    cell_y: u64,
+    cell_z: u64,
+    mut out64: [f64],
+) {
+    let i000: u64 = corner_index(cell_x, cell_y, cell_z)
+    let i100: u64 = corner_index(cell_x + 1u64, cell_y, cell_z)
+    let i001: u64 = corner_index(cell_x, cell_y, cell_z + 1u64)
+    let i101: u64 = corner_index(cell_x + 1u64, cell_y, cell_z + 1u64)
+
+    let d000: f64 = corners[i000]
+    let d010: f64 = corners[i000 + 1u64]
+    let d100: f64 = corners[i100]
+    let d110: f64 = corners[i100 + 1u64]
+    let d001: f64 = corners[i001]
+    let d011: f64 = corners[i001 + 1u64]
+    let d101: f64 = corners[i101]
+    let d111: f64 = corners[i101 + 1u64]
+
+    let tx = std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75])
+    let dy_step_00: f64 = (d010 - d000) * 0.25
+    let dy_step_10: f64 = (d110 - d100) * 0.25
+    let dy_step_01: f64 = (d011 - d001) * 0.25
+    let dy_step_11: f64 = (d111 - d101) * 0.25
+
+    let y00: f64 = d000
+    let y10: f64 = d100
+    let y01: f64 = d001
+    let y11: f64 = d101
+
+    let dst_off: u64 = 0u64
+    for _ in 0u64..4u64 {
+        let z0_step: f64 = (y01 - y00) * 0.25
+        let z1_step: f64 = (y11 - y10) * 0.25
+        let c0: f64 = y00
+        let c1: f64 = y10
+
+        for _ in 0u64..4u64 {
+            let v0 = std.simd.f64x4.splat(c0)
+            let dv = std.simd.f64x4.splat(c1 - c0)
+            let row = v0 + tx * dv
+            std.simd.f64x4.store_slice(row, mut out64, dst_off)
+            dst_off += 4u64
+            c0 += z0_step
+            c1 += z1_step
+        }
+
+        y00 += dy_step_00
+        y10 += dy_step_10
+        y01 += dy_step_01
+        y11 += dy_step_11
+    }
+}
+
+/// Scalar reference for `4x4x4` cell trilinear interpolation (for parity tests against SIMD).
+pub fn interpolate_cell_4x4x4_scalar(
+    corners: [f64],
+    cell_x: u64,
+    cell_y: u64,
+    cell_z: u64,
+    mut out64: [f64],
+) {
+    let i000: u64 = corner_index(cell_x, cell_y, cell_z)
+    let i100: u64 = corner_index(cell_x + 1u64, cell_y, cell_z)
+    let i001: u64 = corner_index(cell_x, cell_y, cell_z + 1u64)
+    let i101: u64 = corner_index(cell_x + 1u64, cell_y, cell_z + 1u64)
+
+    let d000: f64 = corners[i000]
+    let d010: f64 = corners[i000 + 1u64]
+    let d100: f64 = corners[i100]
+    let d110: f64 = corners[i100 + 1u64]
+    let d001: f64 = corners[i001]
+    let d011: f64 = corners[i001 + 1u64]
+    let d101: f64 = corners[i101]
+    let d111: f64 = corners[i101 + 1u64]
+
+    let idx: u64 = 0u64
+    for dy in 0u64..4u64 {
+        let ty: f64 = dy.to_f64() * 0.25
+        let c00: f64 = lerp_f64(ty, d000, d010)
+        let c10: f64 = lerp_f64(ty, d100, d110)
+        let c01: f64 = lerp_f64(ty, d001, d011)
+        let c11: f64 = lerp_f64(ty, d101, d111)
+        for dz in 0u64..4u64 {
+            let tz: f64 = dz.to_f64() * 0.25
+            let x0: f64 = lerp_f64(tz, c00, c01)
+            let x1: f64 = lerp_f64(tz, c10, c11)
+            for dx in 0u64..4u64 {
+                let tx: f64 = dx.to_f64() * 0.25
+                out64[idx] = lerp_f64(tx, x0, x1)
+                idx += 1u64
+            }
+        }
+    }
+}

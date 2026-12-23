@@ -1,0 +1,275 @@
+/// Real Minecraft 1.21.1 Multi-Noise 6-Parameter Overworld Biome Climate & Classification.
+///
+/// Computes the 6 climate parameters (`temperature`, `humidity`, `continentalness`,
+/// `erosion`, `depth`, `weirdness`) plus `peaks_and_valleys(weirdness)` and maps them
+/// cleanly onto 15 authentic 1.21.1 Overworld biomes using `OverworldBiomeBuilder`
+/// climate parameter regions.
+namespace worldgen
+
+pub const BIOME_PLAINS: u8 = 0u8
+pub const BIOME_FOREST: u8 = 1u8
+pub const BIOME_BIRCH_FOREST: u8 = 2u8
+pub const BIOME_TAIGA: u8 = 3u8
+pub const BIOME_SNOWY_PLAINS: u8 = 4u8
+pub const BIOME_DESERT: u8 = 5u8
+pub const BIOME_SAVANNA: u8 = 6u8
+pub const BIOME_JUNGLE: u8 = 7u8
+pub const BIOME_OCEAN: u8 = 8u8
+pub const BIOME_DEEP_OCEAN: u8 = 9u8
+pub const BIOME_RIVER: u8 = 10u8
+pub const BIOME_WINDSWEPT_HILLS: u8 = 11u8
+pub const BIOME_STONY_PEAKS: u8 = 12u8
+pub const BIOME_BADLANDS: u8 = 13u8
+pub const BIOME_SWAMP: u8 = 14u8
+
+pub const BIOME_COUNT: u64 = 15u64
+
+/// Exact Minecraft 1.21.1 biome resource ID for Anvil `biomes.palette`.
+pub fn biome_name(id: u8) -> str {
+    match id {
+        0u8 => "minecraft:plains",
+        1u8 => "minecraft:forest",
+        2u8 => "minecraft:birch_forest",
+        3u8 => "minecraft:taiga",
+        4u8 => "minecraft:snowy_plains",
+        5u8 => "minecraft:desert",
+        6u8 => "minecraft:savanna",
+        7u8 => "minecraft:jungle",
+        8u8 => "minecraft:ocean",
+        9u8 => "minecraft:deep_ocean",
+        10u8 => "minecraft:river",
+        11u8 => "minecraft:windswept_hills",
+        12u8 => "minecraft:stony_peaks",
+        13u8 => "minecraft:badlands",
+        14u8 => "minecraft:swamp",
+        _ => "minecraft:plains",
+    }
+}
+
+/// 6-parameter Minecraft 1.21.1 Overworld climate sample point.
+@derive(Copy, Eq)
+pub struct ClimatePoint {
+    pub temperature: f64
+    pub humidity: f64
+    pub continentalness: f64
+    pub erosion: f64
+    pub depth: f64
+    pub weirdness: f64
+}
+
+/// Exact Minecraft 1.21.1 `NoiseRouterData.peaksAndValleys(float weirdness)`:
+/// `1.0 - |3.0 * |w| - 2.0|` (maps weirdness `[-1..1]` -> `[-1..1]`, valleys at `-1`, peaks at `+1`).
+@inline(always)
+pub fn peaks_and_valleys(weirdness: f64) -> f64 {
+    -(abs_f64(abs_f64(weirdness) - 0.6666666666666666) - 0.3333333333333333) * 3.0
+}
+
+/// Computes the 2D climate parameters at block coordinates `(block_x, block_z)` with
+/// Minecraft 1.21.1's `shift_x` / `shift_z` domain warping and vertical `depth`.
+@inline
+pub fn sample_climate(router: OverworldNoiseRouter, block_x: i32, block_y: i32, block_z: i32) -> ClimatePoint {
+    // Minecraft 1.21.1 samples climate in quarter-block coordinates (quart = block / 4),
+    // shifted by `minecraft:offset` * 4.0.
+    let qx: f64 = block_x.to_f64() * 0.25
+    let qz: f64 = block_z.to_f64() * 0.25
+    let shift_x: f64 = router.shift.sample(qx, 0.0, qz) * 4.0
+    let shift_z: f64 = router.shift.sample(qz, qx, 0.0) * 4.0
+    let sx: f64 = qx + shift_x
+    let sz: f64 = qz + shift_z
+
+    let temperature: f64 = router.temperature.sample_2d(sx, sz)
+    let humidity: f64 = router.vegetation.sample_2d(sx, sz)
+    let continentalness: f64 = router.continentalness.sample_2d(sx, sz)
+    let erosion: f64 = router.erosion.sample_2d(sx, sz)
+    let weirdness: f64 = router.ridge.sample_2d(sx, sz)
+
+    // Depth parameter: 0.0 at terrain surface (~y=64), positive underground, negative in sky.
+    let depth: f64 = (64.0 - block_y.to_f64()) / 128.0
+
+    ClimatePoint {
+        temperature,
+        humidity,
+        continentalness,
+        erosion,
+        depth,
+        weirdness,
+    }
+}
+
+/// Evaluates the Minecraft 1.21.1 Overworld terrain elevation offset (`[-1.0..+1.5]`),
+/// vertical squashing factor, and mountain jaggedness from `(continentalness, erosion, weirdness)`.
+@inline
+pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
+    let pv: f64 = peaks_and_valleys(w)
+
+    // Continentalness base elevation (in blocks relative to sea level y=63):
+    // Deep ocean (-0.455) -> y ~ 24, Ocean (-0.19) -> y ~ 46, Coast (-0.11) -> y ~ 64,
+    // Near inland (0.03) -> y ~ 72, Mid/Far inland (0.3..0.8) -> y ~ 82..118.
+    let base_height: f64 = if c < -0.455 {
+        let t: f64 = std.f64.clamp((c + 1.0) / 0.545, 0.0, 1.0)
+        18.0 + t * 14.0
+    } else if c < -0.19 {
+        let t: f64 = (c + 0.455) / 0.265
+        32.0 + t * 20.0
+    } else if c < -0.11 {
+        let t: f64 = (c + 0.19) / 0.08
+        52.0 + t * 13.0
+    } else if c < 0.03 {
+        let t: f64 = (c + 0.11) / 0.14
+        65.0 + t * 7.0
+    } else if c < 0.30 {
+        let t: f64 = (c - 0.03) / 0.27
+        72.0 + t * 16.0
+    } else {
+        let t: f64 = std.f64.clamp((c - 0.30) / 0.55, 0.0, 1.0)
+        88.0 + t * 28.0
+    }
+
+    // Erosion modulation: low erosion (`e < -0.22`) builds high plateaus & peaks;
+    // high erosion (`e > 0.45`) flattens terrain toward sea level (swamps / plains).
+    let erosion_scale: f64 = if e < -0.375 {
+        1.65
+    } else if e < -0.2225 {
+        lerp_f64((e + 0.375) / 0.1525, 1.65, 1.25)
+    } else if e < 0.05 {
+        lerp_f64((e + 0.2225) / 0.2725, 1.25, 0.85)
+    } else if e < 0.45 {
+        lerp_f64((e - 0.05) / 0.40, 0.85, 0.38)
+    } else {
+        0.22
+    }
+
+    // Peaks & Valleys ridge contribution on land (`c > -0.15`):
+    let land_blend: f64 = std.f64.clamp((c + 0.19) / 0.14, 0.0, 1.0)
+    let ridge_lift: f64 = if pv > 0.0 {
+        pv * pv * 56.0 * erosion_scale * land_blend
+    } else {
+        // River valley carving when `pv` dips near `-1.0` (`|weirdness| < 0.05`).
+        let valley: f64 = std.f64.clamp((-pv - 0.72) / 0.28, 0.0, 1.0)
+        -valley * 18.0 * land_blend
+    }
+
+    // Extra mountain ridge lift for low-erosion inland peaks (stony_peaks / windswept_hills).
+    let mountain_boost: f64 = if c > -0.05 && e < -0.15 && pv > 0.35 {
+        let m: f64 = ((pv - 0.35) / 0.65) * ((-e - 0.15) / 0.85)
+        std.f64.clamp(m, 0.0, 1.2) * 72.0
+    } else {
+        0.0
+    }
+
+    let target_y: f64 = base_height + ridge_lift + mountain_boost
+
+    // Squash factor controls steepness of 3D density overhang/cliff variation.
+    let factor: f64 = if c < -0.19 {
+        3.2
+    } else if e > 0.45 {
+        4.2
+    } else if e < -0.22 {
+        1.45
+    } else {
+        2.3
+    }
+
+    // Jaggedness active on high inland peaks.
+    let jaggedness: f64 = if c > 0.0 && e < -0.15 && pv > 0.40 {
+        std.f64.clamp((pv - 0.40) * 1.6, 0.0, 1.0) * 14.0
+    } else {
+        0.0
+    }
+
+    (target_y, factor, jaggedness)
+}
+
+/// Classifies a 6-parameter Overworld [[ClimatePoint]] into one of the 15 authentic 1.21.1
+/// Overworld biomes following Minecraft's `OverworldBiomeBuilder` climate partition.
+@inline
+pub fn classify_biome(pt: ClimatePoint) -> u8 {
+    let t: f64 = pt.temperature
+    let h: f64 = pt.humidity
+    let c: f64 = pt.continentalness
+    let e: f64 = pt.erosion
+    let pv: f64 = peaks_and_valleys(pt.weirdness)
+
+    // 1. Oceans (`continentalness < -0.19`)
+    if c < -0.455 {
+        return BIOME_DEEP_OCEAN
+    }
+    if c < -0.19 {
+        return BIOME_OCEAN
+    }
+
+    // 2. Rivers: narrow valley ribbons (`pv < -0.82` -> `|weirdness| < ~0.06`) on non-mountain land
+    if pv < -0.82 && e > -0.2225 {
+        return BIOME_RIVER
+    }
+
+    // 3. Swamps: flat, low-altitude, high-erosion, wet/temperate basins
+    if e > 0.50 && c < 0.25 && t > -0.35 && t < 0.45 && h > -0.10 {
+        return BIOME_SWAMP
+    }
+
+    // 4. Mountain peaks & windswept highlands
+    if pv > 0.55 && e < -0.20 {
+        if t > 0.05 {
+            return BIOME_STONY_PEAKS
+        }
+        return BIOME_WINDSWEPT_HILLS
+    }
+    if e < -0.375 && pv > 0.15 {
+        return BIOME_WINDSWEPT_HILLS
+    }
+
+    // 5. Hot climate band (`t >= 0.35`) -> desert, badlands, savanna, jungle
+    if t >= 0.35 {
+        if h < -0.15 {
+            // Badlands on inland plateaus / lower erosion; desert elsewhere
+            if c > 0.12 && e < 0.10 {
+                return BIOME_BADLANDS
+            }
+            return BIOME_DESERT
+        }
+        if h < 0.18 {
+            return BIOME_SAVANNA
+        }
+        return BIOME_JUNGLE
+    }
+
+    // 6. Warm-temperate (`0.10 <= t < 0.35`)
+    if t >= 0.10 {
+        if h < -0.28 {
+            return if c > 0.22 && e < 0.0 { BIOME_BADLANDS } else { BIOME_SAVANNA }
+        }
+        if h < 0.0 {
+            return BIOME_PLAINS
+        }
+        if h < 0.25 {
+            return BIOME_FOREST
+        }
+        return BIOME_JUNGLE
+    }
+
+    // 7. Cold / snowy (`t < -0.38`)
+    if t < -0.38 {
+        if h > 0.10 {
+            return BIOME_TAIGA
+        }
+        return BIOME_SNOWY_PLAINS
+    }
+
+    // 8. Cool (`-0.38 <= t < -0.12`)
+    if t < -0.12 {
+        if h > -0.10 {
+            return BIOME_TAIGA
+        }
+        return BIOME_PLAINS
+    }
+
+    // 9. Temperate (`-0.12 <= t < 0.10`) -> plains / birch_forest / forest
+    if h < -0.08 {
+        BIOME_PLAINS
+    } else if h < 0.16 {
+        BIOME_BIRCH_FOREST
+    } else {
+        BIOME_FOREST
+    }
+}

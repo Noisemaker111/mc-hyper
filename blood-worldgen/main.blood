@@ -1,0 +1,274 @@
+/// CLI & Throughput Benchmark Harness for `blood-worldgen`:
+/// - `gen-world --seed <n> --radius <r> --out <dir> [--verify]`
+/// - `verify --dir <dir>`
+/// - `bench [--seed <n>] [--chunks <n>]`
+///
+/// Measures single-thread and `std.tasks.PoolTasks` multi-core chunk generation
+/// throughput (chunks/sec, ms/chunk, 0 hot-loop heap allocs, bit-exact determinism).
+namespace worldgen
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line: str = "$s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn format_f64_3(v: f64) -> str {
+    let scaled: u64 = (v * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+priv fn format_f64_1(v: f64) -> str {
+    let scaled: u64 = (v * 10.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 10u64
+    let frac: u64 = scaled % 10u64
+    "${whole}.${frac}"
+}
+
+priv struct BenchWorker {
+    priv scratch: ChunkScratch
+    priv checksum: u64
+    priv chunks_done: u64
+    priv heap_alloc_delta: u64
+}
+
+priv fn BenchWorker.new() -> BenchWorker {
+    BenchWorker {
+        scratch: ChunkScratch.new(),
+        checksum: 0u64,
+        chunks_done: 0u64,
+        heap_alloc_delta: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn run_bench(seed: i64, n_chunks: u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let threads: u64 = std.tasks.Tasks.width()
+    let t_init0: u64 = std.perf.now_ns()
+    let router = OverworldNoiseRouter.new(seed)
+    let init_ms: f64 = (std.perf.now_ns() - t_init0).to_f64() / 1_000_000.0
+
+    let side: u64 = 1u64
+    while side * side < n_chunks {
+        side += 1u64
+    }
+    let half: i32 = (side / 2u64).to_i32()
+    let xs: Vec<i32> = Vec.with_capacity<i32>(n_chunks)
+    let zs: Vec<i32> = Vec.with_capacity<i32>(n_chunks)
+    for i in 0u64..n_chunks {
+        xs.push((i % side).to_i32() - half)
+        zs.push((i / side).to_i32() - half)
+    }
+
+    // 1. Warmup + strict @budget(max_heap_allocs: 0) proof + SIMD/scalar cell parity gate.
+    let st_scratch = ChunkScratch.new()
+    let wa0: u64 = std.perf.heap_allocs()
+    generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut st_scratch)
+    let wa1: u64 = std.perf.heap_allocs()
+    assert wa1 == wa0
+    let scalar_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+    let simd_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+    interpolate_cell_4x4x4_simd(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut simd_check.slice_mut(0u64, 64u64))
+    interpolate_cell_4x4x4_scalar(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut scalar_check.slice_mut(0u64, 64u64))
+    for k in 0u64..64u64 {
+        assert abs_f64(simd_check[k] - scalar_check[k]) < 1.0e-14
+    }
+
+    // 2. Single-thread benchmark (3 timed runs).
+    let st_reps: u64 = 3u64
+    let st_best_ns: u64 = std.u64.MAX
+    let st_sum_ns: u64 = 0u64
+    let st_checksum: u64 = 0u64
+    let st_allocs: u64 = 0u64
+
+    for _ in 0u64..st_reps {
+        let a0: u64 = std.perf.heap_allocs()
+        let t0: u64 = std.perf.now_ns()
+        let csum: u64 = 0u64
+        for i in 0u64..n_chunks {
+            generate_chunk_into_zero_alloc(router, xs[i], zs[i], mut st_scratch)
+            csum ^= chunk_scratch_checksum(st_scratch)
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        let a1: u64 = std.perf.heap_allocs()
+        if dt < st_best_ns { st_best_ns = dt }
+        st_sum_ns += dt
+        st_checksum = csum
+        st_allocs = a1 - a0
+    }
+
+    // 3. Multi-core `PoolTasks` benchmark (5 timed runs, 0 hot allocs).
+    let workers: Vec<BenchWorker> = Vec.with_capacity<BenchWorker>(threads)
+    for _ in 0u64..threads {
+        workers.push(BenchWorker.new())
+    }
+    let xs_ro = xs.view_of()
+    let zs_ro = zs.view_of()
+
+    std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+        generate_chunk_into_zero_alloc(router, w.to_i32(), 0i32, mut slot[0].scratch)
+    })
+
+    let mt_reps: u64 = 5u64
+    let mt_best_ns: u64 = std.u64.MAX
+    let mt_sum_ns: u64 = 0u64
+    let mt_checksum: u64 = 0u64
+    let mt_max_worker_allocs: u64 = 0u64
+
+    for _ in 0u64..mt_reps {
+        let t0: u64 = std.perf.now_ns()
+        std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+            let s_idx: u64 = (w * n_chunks) / threads
+            let e_idx: u64 = ((w + 1u64) * n_chunks) / threads
+            let a0: u64 = std.perf.heap_allocs()
+            let csum: u64 = 0u64
+            for i in s_idx..e_idx {
+                generate_chunk_into_zero_alloc(router, xs_ro[i], zs_ro[i], mut slot[0].scratch)
+                csum ^= chunk_scratch_checksum(slot[0].scratch)
+            }
+            let a1: u64 = std.perf.heap_allocs()
+            slot[0].checksum = csum
+            slot[0].chunks_done = e_idx - s_idx
+            slot[0].heap_alloc_delta = a1 - a0
+        })
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < mt_best_ns { mt_best_ns = dt }
+        mt_sum_ns += dt
+
+        let combined: u64 = 0u64
+        let max_wa: u64 = 0u64
+        for w in 0u64..threads {
+            combined ^= workers[w].checksum
+            if workers[w].heap_alloc_delta > max_wa {
+                max_wa = workers[w].heap_alloc_delta
+            }
+        }
+        mt_checksum = combined
+        mt_max_worker_allocs = max_wa
+    }
+
+    assert st_checksum == mt_checksum
+
+    let st_sec: f64 = st_best_ns.to_f64() / 1_000_000_000.0
+    let st_cps: f64 = n_chunks.to_f64() / st_sec
+    let st_ms_per: f64 = (st_best_ns.to_f64() / 1_000_000.0) / n_chunks.to_f64()
+    let st_mean_ms_per: f64 = ((st_sum_ns / st_reps).to_f64() / 1_000_000.0) / n_chunks.to_f64()
+
+    let mt_sec: f64 = mt_best_ns.to_f64() / 1_000_000_000.0
+    let mt_cps: f64 = n_chunks.to_f64() / mt_sec
+    let mt_ms_per: f64 = (mt_best_ns.to_f64() / 1_000_000.0) / n_chunks.to_f64()
+    let mt_mean_ms_per: f64 = ((mt_sum_ns / mt_reps).to_f64() / 1_000_000.0) / n_chunks.to_f64()
+    let speedup: f64 = st_best_ns.to_f64() / mt_best_ns.to_f64()
+
+    write_line("WORLDGEN_INIT seed=${seed} init_ms=${format_f64_3(init_ms)} chunks=${n_chunks} threads=${threads}")?
+    write_line("WORLDGEN_ST   threads=1 chunks=${n_chunks} chunks_per_sec=${format_f64_1(st_cps)} best_ms_per_chunk=${format_f64_3(st_ms_per)} mean_ms_per_chunk=${format_f64_3(st_mean_ms_per)} allocs=${st_allocs} checksum=${st_checksum}")?
+    write_line("WORLDGEN_MT   threads=${threads} chunks=${n_chunks} chunks_per_sec=${format_f64_1(mt_cps)} best_ms_per_chunk=${format_f64_3(mt_ms_per)} mean_ms_per_chunk=${format_f64_3(mt_mean_ms_per)} speedup=${format_f64_3(speedup)}x worker_max_allocs=${mt_max_worker_allocs} checksum=${mt_checksum}")?
+    0u8
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            return run_bench(123456789i64, 256u64)?
+        }
+
+        let cmd: str = args[0]
+        if cmd == "bench" {
+            let seed: i64 = 123456789i64
+            let n_chunks: u64 = 256u64
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--seed" && i + 1u64 < args.len() {
+                    seed = parse_i64_or(args[i + 1u64], seed)
+                    i += 2u64
+                } else if args[i] == "--chunks" && i + 1u64 < args.len() {
+                    n_chunks = parse_u64_or(args[i + 1u64], n_chunks)
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            return run_bench(seed, n_chunks)?
+        } else if cmd == "gen-world" {
+            let seed: i64 = 123456789i64
+            let radius: i32 = 16i32
+            let out_dir: str = "out_world"
+            let do_verify: bool = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--seed" && i + 1u64 < args.len() {
+                    seed = parse_i64_or(args[i + 1u64], seed)
+                    i += 2u64
+                } else if args[i] == "--radius" && i + 1u64 < args.len() {
+                    radius = parse_i64_or(args[i + 1u64], 16i64).to_i32()
+                    i += 2u64
+                } else if args[i] == "--out" && i + 1u64 < args.len() {
+                    out_dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if args[i] == "--verify" {
+                    do_verify = true
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+
+            let rep = generate_world_mca(seed, radius, out_dir)?
+            let sec: f64 = rep.elapsed_ns.to_f64() / 1_000_000_000.0
+            let cps: f64 = if sec > 0.0 { rep.chunks_generated.to_f64() / sec } else { 0.0 }
+            let ms_per: f64 = if rep.chunks_generated > 0u64 {
+                (rep.elapsed_ns.to_f64() / 1_000_000.0) / rep.chunks_generated.to_f64()
+            } else {
+                0.0
+            }
+            write_line("GEN_WORLD seed=${rep.seed} radius=${rep.radius} chunks=${rep.chunks_generated} regions=${rep.regions_written} mca_bytes=${rep.total_mca_bytes} biomes=${rep.distinct_biomes} elapsed_ms=${format_f64_1(rep.elapsed_ns.to_f64() / 1_000_000.0)} chunks_per_sec=${format_f64_1(cps)} ms_per_chunk=${format_f64_3(ms_per)} checksum=${rep.checksum}")?
+
+            if do_verify {
+                let v = verify_world_mca(out_dir)?
+                write_line("VERIFY_WORLD regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
+                if v.errors != 0u64 || v.chunks_decoded != rep.chunks_generated {
+                    return 2u8
+                }
+            }
+            return 0u8
+        } else if cmd == "verify" {
+            let dir: str = "out_world"
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--dir" && i + 1u64 < args.len() {
+                    dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let v = verify_world_mca(dir)?
+            write_line("VERIFY_WORLD regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
+            return if v.errors == 0u64 { 0u8 } else { 2u8 }
+        } else {
+            write_line("Usage: worldgen <bench|gen-world|verify> [options]")?
+            return 1u8
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+        AnvilWriteError.ChunkTooLarge { .. } => 2u8,
+        AnvilWriteError.RegionBuildFailed => 2u8,
+    }
+}

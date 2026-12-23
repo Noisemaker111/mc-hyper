@@ -1,0 +1,459 @@
+/// Bit-exact Minecraft 1.21.1 worldgen random sources and RFC 1321 MD5 hashing:
+/// - `md5_seed_from_hash_of`: exact `RandomSupport.seedFromHashOf(String)` (MD5 -> two BE u64s)
+/// - `Xoroshiro128PlusPlus` + `XoroshiroPositionalFactory`: exact 1.21.1 `XoroshiroRandomSource`
+/// - `LegacyRandomSource`: exact 48-bit Java `java.util.Random` / `LegacyRandomSource` LCG
+/// - `mth_get_seed`: exact `Mth.getSeed(int x, int y, int z)` block-position mixer
+///
+/// 100% pure Blood, zero C FFI, zero heap allocations on all hot RNG paths.
+namespace worldgen
+
+pub const GOLDEN_RATIO_64: u64 = 0x9E37_79B9_7F4A_7C15u64
+pub const SILVER_RATIO_64: u64 = 0x6A09_E667_F3BC_C909u64
+pub const STAFFORD_MUL_1: u64 = 0xBF58_476D_1CE4_E5B9u64
+pub const STAFFORD_MUL_2: u64 = 0x94D0_49BB_1331_11EBu64
+
+pub const LEGACY_MULTIPLIER: u64 = 25214903917u64
+pub const LEGACY_ADDEND: u64 = 11u64
+pub const LEGACY_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+pub const FLOAT_UNIT: f32 = 5.9604645e-8f32
+pub const DOUBLE_UNIT: f64 = 1.1102230246251565e-16
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl32(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32u32 - k))
+}
+
+/// Exact `RandomSupport.mixStafford13(long)` SplitMix64 finalizer.
+@inline(always)
+@overflow(wrap)
+pub fn mix_stafford_13(seed: u64) -> u64 {
+    let s: u64 = (seed ^ (seed >> 30u64)) * STAFFORD_MUL_1
+    s = (s ^ (s >> 27u64)) * STAFFORD_MUL_2
+    s ^ (s >> 31u64)
+}
+
+/// Exact `Mth.getSeed(int x, int y, int z)` positional coordinate hash (arithmetic right shift by 16).
+@inline(always)
+@overflow(wrap)
+pub fn mth_get_seed(x: i32, y: i32, z: i32) -> i64 {
+    let lx: i32 = x * 3129871i32
+    let l: i64 = lx.to_i64() ^ (z.to_i64() * 116129781i64) ^ y.to_i64()
+    let m: i64 = l * l * 42317861i64 + l * 11i64
+    m >> 16i64
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood RFC 1321 MD5 (for exact Minecraft RandomSupport.seedFromHashOf)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_round(a: u32, b: u32, f: u32, m: u32, k: u32, s: u32) -> u32 {
+    b + rotl32(a + f + m + k, s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_load_u32_le(block: [u8], at: u64) -> u32 {
+    block[at].to_u32()
+        | (block[at + 1u64].to_u32() << 8u32)
+        | (block[at + 2u64].to_u32() << 16u32)
+        | (block[at + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn md5_compress_block(
+    block: [u8],
+    mut h0: u32,
+    mut h1: u32,
+    mut h2: u32,
+    mut h3: u32,
+) {
+    let m0: u32 = md5_load_u32_le(block, 0u64)
+    let m1: u32 = md5_load_u32_le(block, 4u64)
+    let m2: u32 = md5_load_u32_le(block, 8u64)
+    let m3: u32 = md5_load_u32_le(block, 12u64)
+    let m4: u32 = md5_load_u32_le(block, 16u64)
+    let m5: u32 = md5_load_u32_le(block, 20u64)
+    let m6: u32 = md5_load_u32_le(block, 24u64)
+    let m7: u32 = md5_load_u32_le(block, 28u64)
+    let m8: u32 = md5_load_u32_le(block, 32u64)
+    let m9: u32 = md5_load_u32_le(block, 36u64)
+    let m10: u32 = md5_load_u32_le(block, 40u64)
+    let m11: u32 = md5_load_u32_le(block, 44u64)
+    let m12: u32 = md5_load_u32_le(block, 48u64)
+    let m13: u32 = md5_load_u32_le(block, 52u64)
+    let m14: u32 = md5_load_u32_le(block, 56u64)
+    let m15: u32 = md5_load_u32_le(block, 60u64)
+
+    let a: u32 = h0
+    let b: u32 = h1
+    let c: u32 = h2
+    let d: u32 = h3
+
+    // Round 1 (F = (b & c) | (~b & d))
+    a = md5_round(a, b, (b & c) | ((b ^ 0xFFFF_FFFFu32) & d), m0, 0xD76A_A478u32, 7u32)
+    d = md5_round(d, a, (a & b) | ((a ^ 0xFFFF_FFFFu32) & c), m1, 0xE8C7_B756u32, 12u32)
+    c = md5_round(c, d, (d & a) | ((d ^ 0xFFFF_FFFFu32) & b), m2, 0x2420_70DBu32, 17u32)
+    b = md5_round(b, c, (c & d) | ((c ^ 0xFFFF_FFFFu32) & a), m3, 0xC1BD_CEEEu32, 22u32)
+    a = md5_round(a, b, (b & c) | ((b ^ 0xFFFF_FFFFu32) & d), m4, 0xF57C_0FAFu32, 7u32)
+    d = md5_round(d, a, (a & b) | ((a ^ 0xFFFF_FFFFu32) & c), m5, 0x4787_C62Au32, 12u32)
+    c = md5_round(c, d, (d & a) | ((d ^ 0xFFFF_FFFFu32) & b), m6, 0xA830_4613u32, 17u32)
+    b = md5_round(b, c, (c & d) | ((c ^ 0xFFFF_FFFFu32) & a), m7, 0xFD46_9501u32, 22u32)
+    a = md5_round(a, b, (b & c) | ((b ^ 0xFFFF_FFFFu32) & d), m8, 0x6980_98D8u32, 7u32)
+    d = md5_round(d, a, (a & b) | ((a ^ 0xFFFF_FFFFu32) & c), m9, 0x8B44_F7AFu32, 12u32)
+    c = md5_round(c, d, (d & a) | ((d ^ 0xFFFF_FFFFu32) & b), m10, 0xFFFF_5BB1u32, 17u32)
+    b = md5_round(b, c, (c & d) | ((c ^ 0xFFFF_FFFFu32) & a), m11, 0x895C_D7BEu32, 22u32)
+    a = md5_round(a, b, (b & c) | ((b ^ 0xFFFF_FFFFu32) & d), m12, 0x6B90_1122u32, 7u32)
+    d = md5_round(d, a, (a & b) | ((a ^ 0xFFFF_FFFFu32) & c), m13, 0xFD98_7193u32, 12u32)
+    c = md5_round(c, d, (d & a) | ((d ^ 0xFFFF_FFFFu32) & b), m14, 0xA679_438Eu32, 17u32)
+    b = md5_round(b, c, (c & d) | ((c ^ 0xFFFF_FFFFu32) & a), m15, 0x49B4_0821u32, 22u32)
+
+    // Round 2 (G = (d & b) | (~d & c))
+    a = md5_round(a, b, (d & b) | ((d ^ 0xFFFF_FFFFu32) & c), m1, 0xF61E_2562u32, 5u32)
+    d = md5_round(d, a, (c & a) | ((c ^ 0xFFFF_FFFFu32) & b), m6, 0xC040_B340u32, 9u32)
+    c = md5_round(c, d, (b & d) | ((b ^ 0xFFFF_FFFFu32) & a), m11, 0x265E_5A51u32, 14u32)
+    b = md5_round(b, c, (a & c) | ((a ^ 0xFFFF_FFFFu32) & d), m0, 0xE9B6_C7AAu32, 20u32)
+    a = md5_round(a, b, (d & b) | ((d ^ 0xFFFF_FFFFu32) & c), m5, 0xD62F_105Du32, 5u32)
+    d = md5_round(d, a, (c & a) | ((c ^ 0xFFFF_FFFFu32) & b), m10, 0x0244_1453u32, 9u32)
+    c = md5_round(c, d, (b & d) | ((b ^ 0xFFFF_FFFFu32) & a), m15, 0xD8A1_E681u32, 14u32)
+    b = md5_round(b, c, (a & c) | ((a ^ 0xFFFF_FFFFu32) & d), m4, 0xE7D3_FBC8u32, 20u32)
+    a = md5_round(a, b, (d & b) | ((d ^ 0xFFFF_FFFFu32) & c), m9, 0x21E1_CDE6u32, 5u32)
+    d = md5_round(d, a, (c & a) | ((c ^ 0xFFFF_FFFFu32) & b), m14, 0xC337_07D6u32, 9u32)
+    c = md5_round(c, d, (b & d) | ((b ^ 0xFFFF_FFFFu32) & a), m3, 0xF4D5_0D87u32, 14u32)
+    b = md5_round(b, c, (a & c) | ((a ^ 0xFFFF_FFFFu32) & d), m8, 0x455A_14EDu32, 20u32)
+    a = md5_round(a, b, (d & b) | ((d ^ 0xFFFF_FFFFu32) & c), m13, 0xA9E3_E905u32, 5u32)
+    d = md5_round(d, a, (c & a) | ((c ^ 0xFFFF_FFFFu32) & b), m2, 0xFCEF_A3F8u32, 9u32)
+    c = md5_round(c, d, (b & d) | ((b ^ 0xFFFF_FFFFu32) & a), m7, 0x676F_02D9u32, 14u32)
+    b = md5_round(b, c, (a & c) | ((a ^ 0xFFFF_FFFFu32) & d), m12, 0x8D2A_4C8Au32, 20u32)
+
+    // Round 3 (H = b ^ c ^ d)
+    a = md5_round(a, b, b ^ c ^ d, m5, 0xFFFA_3942u32, 4u32)
+    d = md5_round(d, a, a ^ b ^ c, m8, 0x8771_F681u32, 11u32)
+    c = md5_round(c, d, d ^ a ^ b, m11, 0x6D9D_6122u32, 16u32)
+    b = md5_round(b, c, c ^ d ^ a, m14, 0xFDE5_380Cu32, 23u32)
+    a = md5_round(a, b, b ^ c ^ d, m1, 0xA4BE_EA44u32, 4u32)
+    d = md5_round(d, a, a ^ b ^ c, m4, 0x4BDE_CFA9u32, 11u32)
+    c = md5_round(c, d, d ^ a ^ b, m7, 0xF6BB_4B60u32, 16u32)
+    b = md5_round(b, c, c ^ d ^ a, m10, 0xBEBF_BC70u32, 23u32)
+    a = md5_round(a, b, b ^ c ^ d, m13, 0x289B_7EC6u32, 4u32)
+    d = md5_round(d, a, a ^ b ^ c, m0, 0xEAA1_27FAu32, 11u32)
+    c = md5_round(c, d, d ^ a ^ b, m3, 0xD4EF_3085u32, 16u32)
+    b = md5_round(b, c, c ^ d ^ a, m6, 0x0488_1D05u32, 23u32)
+    a = md5_round(a, b, b ^ c ^ d, m9, 0xD9D4_D039u32, 4u32)
+    d = md5_round(d, a, a ^ b ^ c, m12, 0xE6DB_99E5u32, 11u32)
+    c = md5_round(c, d, d ^ a ^ b, m15, 0x1FA2_7CF8u32, 16u32)
+    b = md5_round(b, c, c ^ d ^ a, m2, 0xC4AC_5665u32, 23u32)
+
+    // Round 4 (I = c ^ (b | ~d))
+    a = md5_round(a, b, c ^ (b | (d ^ 0xFFFF_FFFFu32)), m0, 0xF429_2244u32, 6u32)
+    d = md5_round(d, a, b ^ (a | (c ^ 0xFFFF_FFFFu32)), m7, 0x432A_FF97u32, 10u32)
+    c = md5_round(c, d, a ^ (d | (b ^ 0xFFFF_FFFFu32)), m14, 0xAB94_23A7u32, 15u32)
+    b = md5_round(b, c, d ^ (c | (a ^ 0xFFFF_FFFFu32)), m5, 0xFC93_A039u32, 21u32)
+    a = md5_round(a, b, c ^ (b | (d ^ 0xFFFF_FFFFu32)), m12, 0x655B_59C3u32, 6u32)
+    d = md5_round(d, a, b ^ (a | (c ^ 0xFFFF_FFFFu32)), m3, 0x8F0C_CC92u32, 10u32)
+    c = md5_round(c, d, a ^ (d | (b ^ 0xFFFF_FFFFu32)), m10, 0xFFEF_F47Du32, 15u32)
+    b = md5_round(b, c, d ^ (c | (a ^ 0xFFFF_FFFFu32)), m1, 0x8584_5DD1u32, 21u32)
+    a = md5_round(a, b, c ^ (b | (d ^ 0xFFFF_FFFFu32)), m8, 0x6FA8_7E4Fu32, 6u32)
+    d = md5_round(d, a, b ^ (a | (c ^ 0xFFFF_FFFFu32)), m15, 0xFE2C_E6E0u32, 10u32)
+    c = md5_round(c, d, a ^ (d | (b ^ 0xFFFF_FFFFu32)), m6, 0xA301_4314u32, 15u32)
+    b = md5_round(b, c, d ^ (c | (a ^ 0xFFFF_FFFFu32)), m13, 0x4E08_11A1u32, 21u32)
+    a = md5_round(a, b, c ^ (b | (d ^ 0xFFFF_FFFFu32)), m4, 0xF753_7E82u32, 6u32)
+    d = md5_round(d, a, b ^ (a | (c ^ 0xFFFF_FFFFu32)), m11, 0xBD3A_F235u32, 10u32)
+    c = md5_round(c, d, a ^ (d | (b ^ 0xFFFF_FFFFu32)), m2, 0x2AD7_D2BBu32, 15u32)
+    b = md5_round(b, c, d ^ (c | (a ^ 0xFFFF_FFFFu32)), m9, 0xEB86_D391u32, 21u32)
+
+    h0 += a
+    h1 += b
+    h2 += c
+    h3 += d
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bswap32(x: u32) -> u32 {
+    ((x & 0x0000_00FFu32) << 24u32)
+        | ((x & 0x0000_FF00u32) << 8u32)
+        | ((x & 0x00FF_0000u32) >> 8u32)
+        | ((x & 0xFF00_0000u32) >> 24u32)
+}
+
+/// Computes RFC 1321 MD5 of `bytes` and returns Minecraft's exact big-endian `(lo, hi)` 128-bit seed
+/// (`RandomSupport.seedFromHashOf(String)`).
+@overflow(wrap)
+pub fn md5_seed_bytes(bytes: [u8]) -> (u64, u64) {
+    let h0: u32 = 0x6745_2301u32
+    let h1: u32 = 0xEFCD_AB89u32
+    let h2: u32 = 0x98BA_DCFEu32
+    let h3: u32 = 0x1032_5476u32
+
+    let n: u64 = bytes.len()
+    let off: u64 = 0u64
+    while off + 64u64 <= n {
+        md5_compress_block(bytes[off..(off + 64u64)], mut h0, mut h1, mut h2, mut h3)
+        off += 64u64
+    }
+
+    let rem: u64 = n - off
+    let tail: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    for i in 0u64..rem {
+        tail[i] = bytes[off + i]
+    }
+    tail[rem] = 0x80u8
+
+    if rem >= 56u64 {
+        md5_compress_block(tail.view_of(), mut h0, mut h1, mut h2, mut h3)
+        for i in 0u64..64u64 {
+            tail[i] = 0u8
+        }
+    }
+
+    let bit_len: u64 = n * 8u64
+    tail[56] = (bit_len & 0xFFu64).to_u8()
+    tail[57] = ((bit_len >> 8u64) & 0xFFu64).to_u8()
+    tail[58] = ((bit_len >> 16u64) & 0xFFu64).to_u8()
+    tail[59] = ((bit_len >> 24u64) & 0xFFu64).to_u8()
+    tail[60] = ((bit_len >> 32u64) & 0xFFu64).to_u8()
+    tail[61] = ((bit_len >> 40u64) & 0xFFu64).to_u8()
+    tail[62] = ((bit_len >> 48u64) & 0xFFu64).to_u8()
+    tail[63] = ((bit_len >> 56u64) & 0xFFu64).to_u8()
+    md5_compress_block(tail.view_of(), mut h0, mut h1, mut h2, mut h3)
+
+    // Digest bytes are h0_le || h1_le || h2_le || h3_le.
+    // Reading bytes[0..8] as big-endian u64 = (bswap32(h0) << 32) | bswap32(h1).
+    let lo: u64 = (bswap32(h0).to_u64() << 32u64) | bswap32(h1).to_u64()
+    let hi: u64 = (bswap32(h2).to_u64() << 32u64) | bswap32(h3).to_u64()
+    (lo, hi)
+}
+
+/// Exact `RandomSupport.seedFromHashOf(String)` for UTF-8 strings.
+pub fn md5_seed_from_hash_of(name: str) -> (u64, u64) {
+    let raw: [u8] = name
+    md5_seed_bytes(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Minecraft 1.21.1 Xoroshiro128++ (`XoroshiroRandomSource`)
+// ---------------------------------------------------------------------------
+
+/// Bit-exact Minecraft 1.21.1 `Xoroshiro128PlusPlus` PRNG.
+@derive(Copy, Eq, Show)
+pub struct Xoroshiro128PlusPlus {
+    pub seed_lo: u64
+    pub seed_hi: u64
+}
+
+/// Constructs from raw `(seed_lo, seed_hi)`, replacing `(0, 0)` with `(GOLDEN_RATIO_64, SILVER_RATIO_64)`.
+pub fn Xoroshiro128PlusPlus.from_pair(lo: u64, hi: u64) -> Xoroshiro128PlusPlus {
+    if (lo | hi) == 0u64 {
+        Xoroshiro128PlusPlus { seed_lo: GOLDEN_RATIO_64, seed_hi: SILVER_RATIO_64 }
+    } else {
+        Xoroshiro128PlusPlus { seed_lo: lo, seed_hi: hi }
+    }
+}
+
+/// Constructs from a 64-bit Minecraft world seed via `upgradeSeedTo128bit`.
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.from_seed(seed: i64) -> Xoroshiro128PlusPlus {
+    let unmixed_lo: u64 = seed.to_u64() ^ SILVER_RATIO_64
+    let unmixed_hi: u64 = unmixed_lo + GOLDEN_RATIO_64
+    Xoroshiro128PlusPlus.from_pair(mix_stafford_13(unmixed_lo), mix_stafford_13(unmixed_hi))
+}
+
+/// Exact `Xoroshiro128PlusPlus.nextLong()`.
+@inline(always)
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.next_long(mut r: Xoroshiro128PlusPlus) -> u64 {
+    let l: u64 = r.seed_lo
+    let m: u64 = r.seed_hi
+    let n: u64 = rotl64(l + m, 17u64) + l
+    let xm: u64 = m ^ l
+    r.seed_lo = rotl64(l, 49u64) ^ xm ^ (xm << 21u64)
+    r.seed_hi = rotl64(xm, 28u64)
+    n
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_bits(mut r: Xoroshiro128PlusPlus, bits: u64) -> u64 {
+    r.next_long() >> (64u64 - bits)
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_int(mut r: Xoroshiro128PlusPlus) -> i32 {
+    (r.next_long() & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+/// Exact `XoroshiroRandomSource.nextInt(int bound)` (Lemire unbiased rejection sampling).
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.next_int_bound(mut r: Xoroshiro128PlusPlus, bound: u32) -> u32 requires bound > 0u32 {
+    let b64: u64 = bound.to_u64()
+    let l: u64 = r.next_int().to_u32().to_u64()
+    let m: u64 = l * b64
+    let n: u64 = m & 0xFFFF_FFFFu64
+    if n < b64 {
+        let neg_b: u32 = (bound ^ 0xFFFF_FFFFu32) + 1u32
+        let threshold: u64 = (neg_b % bound).to_u64()
+        while n < threshold {
+            l = r.next_int().to_u32().to_u64()
+            m = l * b64
+            n = m & 0xFFFF_FFFFu64
+        }
+    }
+    (m >> 32u64).to_u32()
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_double(mut r: Xoroshiro128PlusPlus) -> f64 {
+    r.next_bits(53u64).to_f64() * DOUBLE_UNIT
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_float(mut r: Xoroshiro128PlusPlus) -> f32 {
+    r.next_bits(24u64).to_f32() * FLOAT_UNIT
+}
+
+pub fn Xoroshiro128PlusPlus.next_bool(mut r: Xoroshiro128PlusPlus) -> bool {
+    (r.next_long() & 1u64) != 0u64
+}
+
+pub fn Xoroshiro128PlusPlus.consume_count(mut r: Xoroshiro128PlusPlus, count: u64) {
+    for _ in 0u64..count {
+        let _ = r.next_long()
+    }
+}
+
+/// Exact `XoroshiroRandomSource.XoroshiroPositionalRandomFactory`.
+@derive(Copy, Eq, Show)
+pub struct XoroshiroPositionalFactory {
+    pub seed_lo: u64
+    pub seed_hi: u64
+}
+
+pub fn Xoroshiro128PlusPlus.fork_positional(mut r: Xoroshiro128PlusPlus) -> XoroshiroPositionalFactory {
+    let lo: u64 = r.next_long()
+    let hi: u64 = r.next_long()
+    XoroshiroPositionalFactory { seed_lo: lo, seed_hi: hi }
+}
+
+/// Exact `XoroshiroPositionalRandomFactory.at(int x, int y, int z)`.
+@inline(always)
+@overflow(wrap)
+pub fn XoroshiroPositionalFactory.at(f: XoroshiroPositionalFactory, x: i32, y: i32, z: i32) -> Xoroshiro128PlusPlus {
+    let l: u64 = mth_get_seed(x, y, z).to_u64()
+    Xoroshiro128PlusPlus.from_pair(l ^ f.seed_lo, f.seed_hi)
+}
+
+/// Exact `XoroshiroPositionalRandomFactory.fromHashOf(String name)`.
+pub fn XoroshiroPositionalFactory.from_hash_of(f: XoroshiroPositionalFactory, name: str) -> Xoroshiro128PlusPlus {
+    let (h_lo, h_hi) = md5_seed_from_hash_of(name)
+    Xoroshiro128PlusPlus.from_pair(h_lo ^ f.seed_lo, h_hi ^ f.seed_hi)
+}
+
+/// Zero-alloc variant taking precomputed MD5 `(h_lo, h_hi)` hash pair.
+@inline(always)
+pub fn XoroshiroPositionalFactory.from_prehashed(
+    f: XoroshiroPositionalFactory,
+    h_lo: u64,
+    h_hi: u64,
+) -> Xoroshiro128PlusPlus {
+    Xoroshiro128PlusPlus.from_pair(h_lo ^ f.seed_lo, h_hi ^ f.seed_hi)
+}
+
+// ---------------------------------------------------------------------------
+// Minecraft `LegacyRandomSource` (Java 48-bit LCG)
+// ---------------------------------------------------------------------------
+
+/// Bit-exact Java `java.util.Random` / Minecraft `LegacyRandomSource`.
+@derive(Copy, Eq, Show)
+pub struct LegacyRandomSource {
+    pub state: u64
+}
+
+pub fn LegacyRandomSource.from_seed(seed: i64) -> LegacyRandomSource {
+    LegacyRandomSource {
+        state: (seed.to_u64() ^ LEGACY_MULTIPLIER) & LEGACY_MASK,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn LegacyRandomSource.next_bits(mut r: LegacyRandomSource, bits: u32) -> u32 {
+    r.state = (r.state * LEGACY_MULTIPLIER + LEGACY_ADDEND) & LEGACY_MASK
+    (r.state >> (48u32 - bits).to_u64()).to_u32()
+}
+
+@inline(always)
+pub fn LegacyRandomSource.next_int(mut r: LegacyRandomSource) -> i32 {
+    r.next_bits(32u32).to_i32()
+}
+
+/// Exact `java.util.Random.nextInt(int bound)`.
+@overflow(wrap)
+pub fn LegacyRandomSource.next_int_bound(mut r: LegacyRandomSource, bound: u32) -> u32 requires bound > 0u32 {
+    if (bound & (bound - 1u32)) == 0u32 {
+        return ((bound.to_u64() * r.next_bits(31u32).to_u64()) >> 31u64).to_u32()
+    }
+    loop {
+        let bits: i32 = r.next_bits(31u32).to_i32()
+        let val: i32 = bits % bound.to_i32()
+        if bits - val + (bound.to_i32() - 1i32) >= 0i32 {
+            return val.to_u32()
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn LegacyRandomSource.next_long(mut r: LegacyRandomSource) -> i64 {
+    let hi: i64 = r.next_bits(32u32).to_i32().to_i64()
+    let lo: i64 = r.next_bits(32u32).to_i32().to_i64()
+    (hi << 32i64) + lo
+}
+
+@inline(always)
+pub fn LegacyRandomSource.next_double(mut r: LegacyRandomSource) -> f64 {
+    let hi: u64 = r.next_bits(26u32).to_u64()
+    let lo: u64 = r.next_bits(27u32).to_u64()
+    ((hi << 27u64) + lo).to_f64() * DOUBLE_UNIT
+}
+
+@inline(always)
+pub fn LegacyRandomSource.next_float(mut r: LegacyRandomSource) -> f32 {
+    r.next_bits(24u32).to_f32() * FLOAT_UNIT
+}
+
+/// Exact `WorldgenRandom.setDecorationSeed(long worldSeed, int blockX, int blockZ)`.
+@overflow(wrap)
+pub fn LegacyRandomSource.set_decoration_seed(
+    mut r: LegacyRandomSource,
+    world_seed: i64,
+    block_x: i32,
+    block_z: i32,
+) -> i64 {
+    r = LegacyRandomSource.from_seed(world_seed)
+    let a: i64 = r.next_long() | 1i64
+    let b: i64 = r.next_long() | 1i64
+    let dec: i64 = (block_x.to_i64() * a + block_z.to_i64() * b) ^ world_seed
+    r = LegacyRandomSource.from_seed(dec)
+    dec
+}
+
+/// Exact `WorldgenRandom.setFeatureSeed(long decorationSeed, int index, int step)`.
+@overflow(wrap)
+pub fn LegacyRandomSource.set_feature_seed(
+    mut r: LegacyRandomSource,
+    decoration_seed: i64,
+    index: i32,
+    step: i32,
+) {
+    let fseed: i64 = decoration_seed + index.to_i64() + 10000i64 * step.to_i64()
+    r = LegacyRandomSource.from_seed(fseed)
+}
