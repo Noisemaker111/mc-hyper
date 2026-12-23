@@ -1,8 +1,8 @@
-# `blood-anvil` — Pure-Blood Minecraft Anvil (`.mca`) + Full NBT Codec
+# `blood-anvil` — Pure-Blood Minecraft Anvil (`.mca`), Full NBT Codec & `mchyper-anvil` World CLI
 
-Zero-C-FFI, zero-external-dependency Minecraft binary NBT + Anvil (`.mca`) + 1.21.1 chunk decoder/encoder written in pure Blood (`v0.0.19`), wired into `blood-server/`.
+Zero-C-FFI, zero-external-dependency Minecraft binary NBT + Anvil (`.mca`) + 1.21.1 chunk decoder/encoder + parallel world audit, repair, trim, defrag, and zero-copy search CLI (`mchyper-anvil`) written in pure Blood (`v0.0.19`), wired into `blood-server/`.
 
-Uses Blood's standard library `std.compress.deflate` and `std.compress.gzip` directly (with reusable `InflateScratch` / `CompressScratch` buffers) and `std.sys.Fs.write_atomic` for crash-safe region updates.
+Uses Blood's standard library `std.compress.deflate` and `std.compress.gzip` directly (with reusable `InflateScratch` / `CompressScratch` buffers), `std.tasks.PoolTasks` work-stealing parallelism, and `std.sys.Fs.write_atomic` for crash-safe region updates.
 
 ## Layout
 
@@ -12,19 +12,43 @@ Uses Blood's standard library `std.compress.deflate` and `std.compress.gzip` dir
 - `tape.blood` — zero-copy borrowed SIMD NBT tape (`NbtTape`, `decode_nbt_tape_into`, `decode_nbt_tape`, `validate_strings_simd`, `to_nbt_root`): 16-byte `TapeEntry` descriptors pointing directly into borrowed pre-inflated chunk bytes with zero string/array copies, O(1) fast-skip for `ByteArray`/`IntArray`/`LongArray` and primitive lists, O(1) container skipping via `end_idx`, and AVX2/SSE SIMD string validation & array byte-swapping.
 - `mca.blood` — full Anvil `.mca` region reader & writer: 8 KiB location + timestamp header parsing (`parse_region_header`), zero-byte empty region handling, GZip (1) / Zlib (2) / Uncompressed (3) decompression & compression via `std.compress.{deflate,gzip}`, compacted region writer (`encode_region`), first-fit free-sector single-chunk patcher (`patch_region_chunk_raw`), and atomic file replacement (`write_region_file_atomic`, `patch_region_file_atomic`).
 - `chunk.blood` — Minecraft 1.21.1 chunk decoder (`decode_chunk_1_21_1` from DOM and `decode_chunk_1_21_1_bytes` direct streaming from raw NBT bytes): `sections`, `block_states` palette + non-spanning packed `long[]` (with 4-bit fast path), `biomes` palette + non-spanning packed `long[]` (1-bit min), `Heightmaps` (+ 256-column unpacker), `block_entities`, and `BlockLight`/`SkyLight`.
-- `anvil_tests.blood` & `arena_tape_tests.blood` — unit, SIMD, `@budget(max_heap_allocs: 0)` reuse, round-trip, atomic disk, and real Vanilla 1.21.1 & Modded ATM10 `.mca` 6-field parity tests.
-- `bench/` — CLI verifier & benchmark (`anvil_bench.main`) exercising bit-for-bit NBT/Arena round-trips, SIMD tape validation, exact 6-field checksum parity (`chunks=1024`, `sumX=15872`, `sumZ=15872`, `sumDv=4049920`, `sections=24576`), and 7-iteration median & best 1T/`PoolTasks` parallel throughput.
+- `world_tools.blood` — Phase 3 parallel multi-region world engine (`discover_world_regions`, `scan_world`, `defrag_region_bytes`, `defrag_world`, `trim_region_bytes`, `trim_world`, `find_block_in_world`, `find_entity_in_world`, `find_nbt_key_in_world`):
+  - **Multi-dimension discovery:** Overworld (`region/`, `entities/`, `poi/`), Nether (`DIM-1/`), End (`DIM1/`), and modded `dimensions/<namespace>/<name>/`, plus graceful handling of zero-byte `.mca` files and bounded-RAM (`128 MiB`) parallel batching.
+  - **Parallel World Scanner & Census (`scan_world`):** chunk counts, `InhabitedTime` distribution histogram, lenient per-slot corruption & sector-overlap/truncation audit, reclaimable fragmentation bytes, exact block-state census via in-place packed-long histogramming, entity + recursive `Passengers` census, vanilla & modded block-entity counts, and POI record counts.
+  - **Crash-Safe Defrag & Trim (`defrag_world`, `trim_world`):** zero-recompression raw-payload sector compaction preserving bit-exact compressed chunks, `InhabitedTime` + optional `--keep-spawn-radius` pruning, synchronized sibling `entities/` & `poi/` slot pruning, `--dry-run` preview, and atomic replacement via `std.sys.Fs.write_atomic`.
+  - **Zero-Copy World Search (`find_block_in_world`, `find_entity_in_world`, `find_nbt_key_in_world`):** palette-level O(1) fast-reject block search, entity + `Passengers` search, and flat L1 `TapeEntry` NBT key search outputting exact deterministic `(dim, x, y, z)` coordinates.
+- `cli.blood` — `mchyper-anvil` CLI (`run_anvil_cli`, `run_anvil_cli_args`) supporting `scan`, `defrag`, `trim`, `find-block`, `find-entity`, and `find-nbt-key`.
+- `anvil_tests.blood`, `arena_tape_tests.blood`, `world_tools_tests.blood` — unit, SIMD, `@budget(max_heap_allocs: 0)` reuse, round-trip, atomic disk, multi-dimension synthetic world, and real Vanilla 1.21.1 & Modded ATM10 `.mca` world tests.
+- `bench/` — standalone binary (`anvil_bench.main`) serving both `mchyper-anvil` CLI subcommands (`scan`, `defrag`, `trim`, `find-block`, `find-entity`, `find-nbt-key`) and the paired region benchmark (`bench-anvil`).
 
 ## Verified Results on `dev-box` (`v0.0.19 #5e13f0cd`, Intel Xeon E3-1270 v6 4C/8T)
 
 - **Quality gates:**
   - `blood check --all-errors`: `ok: check`
-  - `blood lint` on all `blood-anvil/*.blood` + `blood-anvil/bench/main.blood`: `ok: 0 lint findings`
-  - `BLOOD_RT_SCRUB=1 blood test --release` (whole workspace including `blood-server/`): **29/29 passed** (0 leaks / scrub clean)
-  - `BLOOD_RT_SCRUB=1 BLOOD_THREADS=8 ./bench-anvil`: **PASS** across real Vanilla 1.21.1 & Modded ATM10 regions
-  - Release CLI binary size (`blood build anvil_bench.main -o bench-anvil`): **605.8 KB** (`620,328` B, zero C-FFI)
+  - `blood lint blood-anvil/*.blood blood-anvil/bench/main.blood`: `ok: 0 lint findings`
+  - `BLOOD_RT_SCRUB=1 blood test --release` (whole workspace including `blood-server/`, `blood-worldgen/`, `blood-mixin/`, `blood-mod-aot/`, `blood-jvm/`): **83/83 passed** (`16/16` in `blood-anvil`, 0 leaks / scrub clean)
+  - Standalone `mchyper-anvil` release binary (`blood build anvil_bench.main --release -o mchyper-anvil`): **1,003 KB** (`1.0 MiB`, zero C-FFI)
 
-### Head-to-Head Benchmark (`r.0.0.mca`, 1,024 chunks, 24,576 sections each, 7-run median & best)
+### Phase 3: Full-World `mchyper-anvil` Benchmarks (`BLOOD_THREADS=8`, Real Worlds)
+
+| Real World | Command | Time (8T) | Result / Throughput |
+|---|---|---:|---|
+| **Vanilla 1.21.1** (`100.07 MiB`, 43 `.mca`, 16,385 chunks, `378.54 MiB` uncomp) | `scan` (1.56B blocks) | **279.39 ms** | `58,646 ch/s` · `1,354.89 MiB/s` uncomp · `0` corruptions · `modded=0` |
+| **Vanilla 1.21.1** (`100.07 MiB`) | `scan --no-blocks` | **245.04 ms** | `66,868 ch/s` · `1,544.83 MiB/s` uncomp |
+| **Vanilla 1.21.1** (`100.07 MiB`) | `defrag` | **88.61 ms** | Rewrote 5 `.mca` atomically · reclaimed `20.00 KiB` -> `0 B` wasted |
+| **Vanilla 1.21.1** (`100.05 MiB`) | `trim --min-inhabited 1 --keep-spawn-radius 8` | **251.48 ms** | Pruned `15,587` region + `466` sibling chunks · `100.05 -> 2.54 MiB` (**-97.5%**) |
+| **Vanilla 1.21.1** (`100.07 MiB`) | `find-block minecraft:spawner` | **156.46 ms** | Exact `221` matches (`211/15,876` chunks) — 100% parity with `scan` & `SpawnData` |
+| **Vanilla 1.21.1** (`100.07 MiB`) | `find-entity minecraft:villager` | **2.92 ms** | `17` matches across `10/426` entity chunks |
+| **Vanilla 1.21.1** (`100.07 MiB`) | `find-nbt-key SpawnData` | **158.00 ms** | Exact `221` matches (`211/16,385` chunks) with exact block-entity `(x,y,z)` |
+| **ATM10 8.7** (`140.38 MiB`, 55 `.mca` incl. 7 zero-byte, 17,359 chunks, `522.13 MiB` uncomp) | `scan` (1.56B blocks) | **392.07 ms** | `44,275 ch/s` · `1,331.74 MiB/s` uncomp · `13,200` block entities (`3,423` modded) |
+| **ATM10 8.7** (`140.38 MiB`) | `scan --no-blocks` | **255.64 ms** | `67,904 ch/s` · **`2,042.45 MiB/s`** uncomp |
+| **ATM10 8.7** (`140.38 MiB`) | `defrag --remove-empty` | **169.64 ms** | Rewrote 15 `.mca` + removed 7 empty `.mca` · reclaimed `336.00 KiB` -> `0 B` wasted |
+| **ATM10 8.7** (`140.05 MiB`) | `trim --min-inhabited 1 --keep-spawn-radius 8` | **362.93 ms** | Pruned `15,587` region + `1,417` sibling chunks · `140.05 -> 3.88 MiB` (**-97.2%**) |
+| **ATM10 8.7** (`140.38 MiB`) | `find-block minecraft:spawner` | **227.86 ms** | Exact `628` matches (`534/15,876` chunks) — 100% parity with `scan` |
+| **ATM10 8.7** (`140.38 MiB`) | `find-entity minecraft:cow` | **5.72 ms** | Exact `76` matches (`39/683` entity chunks) — 100% parity with `scan` |
+| **ATM10 8.7** (`140.38 MiB`) | `find-nbt-key neoforge:attachments` | **223.28 ms** | `7,758` matches across `6,861/17,359` chunks |
+
+### Phase 2: Head-to-Head Single-Region Benchmark (`r.0.0.mca`, 1,024 chunks, 24,576 sections each, 7-run median & best)
 
 Exact 6-field checksum verified across all modes (`chunks=1024`, `sumX=15872`, `sumZ=15872`, `sumDv=4049920`, `sections=24576`, `uncompBytes=24,053,946` Vanilla / `32,378,229` ATM10):
 
@@ -45,6 +69,16 @@ Exact 6-field checksum verified across all modes (`chunks=1024`, `sumX=15872`, `
 blood check --all-errors
 blood lint blood-anvil/*.blood blood-anvil/bench/main.blood
 BLOOD_RT_SCRUB=1 blood test --release
-blood build anvil_bench.main -o bench-anvil
-BLOOD_THREADS=8 ./bench-anvil
+blood build anvil_bench.main --release -o mchyper-anvil
+
+# World Audit, Defrag, Trim & Zero-Copy Search CLI
+BLOOD_THREADS=8 ./mchyper-anvil scan /path/to/world --top 20
+BLOOD_THREADS=8 ./mchyper-anvil defrag /path/to/world --dry-run
+BLOOD_THREADS=8 ./mchyper-anvil trim /path/to/world --min-inhabited 1200 --keep-spawn-radius 8 --dry-run
+BLOOD_THREADS=8 ./mchyper-anvil find-block /path/to/world minecraft:spawner --limit 50
+BLOOD_THREADS=8 ./mchyper-anvil find-entity /path/to/world minecraft:villager --limit 50
+BLOOD_THREADS=8 ./mchyper-anvil find-nbt-key /path/to/world neoforge:attachments --limit 50
+
+# Paired Single-Region Benchmark
+BLOOD_THREADS=8 ./mchyper-anvil /path/to/r.0.0.mca
 ```

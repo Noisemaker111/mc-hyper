@@ -1,0 +1,3009 @@
+/// Pure-Blood Minecraft 1.21.1 / Modded Anvil World Audit, Repair, Trim, Defrag & Zero-Copy Search.
+///
+/// Operates directly on real multi-GB Minecraft save directories (`region/`, `entities/`, `poi/`,
+/// `DIM-1/`, `DIM1/`, and modded `dimensions/<namespace>/<name>/`) using `std.tasks.Tasks`
+/// (`PoolTasks`) work-stealing parallelism, bounded-RAM region batching, reusable `InflateScratch`
+/// buffers, zero-copy [[NbtTape]] traversal, and crash-safe atomic replacement (`std.sys.Fs.write_atomic`).
+namespace anvil
+
+/// Default RAM budget per batch of `.mca` files loaded before parallel dispatch (128 MiB).
+pub const DEFAULT_WORLD_BATCH_BYTES: u64 = 134_217_728u64
+
+/// Maximum number of detailed corruption records retained per scan report.
+priv const MAX_CORRUPTION_RECORDS: u64 = 256u64
+
+/// Anvil region storage category within a dimension directory.
+@derive(Copy, Eq, Show)
+pub enum RegionCategory {
+    Region
+    Entities
+    Poi
+}
+
+/// Returns the canonical directory name (`"region"`, `"entities"`, or `"poi"`).
+pub fn RegionCategory.dir_name(cat: RegionCategory) -> str {
+    match cat {
+        .Region => "region",
+        .Entities => "entities",
+        .Poi => "poi",
+    }
+}
+
+/// Errors returned by world-level audit, repair, trim, defrag, and search operations.
+@derive(Show)
+pub enum WorldToolError {
+    Io { msg: str }
+    InvalidWorld { path: str }
+    Mca { path: str, err: McaError }
+}
+
+/// One discovered `.mca` region file inside a Minecraft world directory.
+pub struct RegionEntry {
+    pub dim: str
+    pub category: RegionCategory
+    pub region_x: i32
+    pub region_z: i32
+    pub path: str
+}
+
+/// Parses an Anvil region filename `r.<rx>.<rz>.mca` into `(rx, rz)`.
+pub fn parse_mca_filename(name: str) -> Option<(i32, i32)> {
+    if !name.starts_with("r.") || !name.ends_with(".mca") {
+        return .None
+    }
+    if name.len() <= 6u64 {
+        return .None
+    }
+    let inner: str = name[2u64..(name.len() - 4u64)].clone()
+    let dot_idx: u64 = inner.find(".") catch {
+        std.NotFound { .. } => return .None,
+    }
+    let sx: str = inner[0u64..dot_idx].clone()
+    let sz: str = inner[(dot_idx + 1u64)..inner.len()].clone()
+    if sx.is_empty() || sz.is_empty() {
+        return .None
+    }
+    let rx_i64: i64 = std.num.parse_i64(sx) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let rz_i64: i64 = std.num.parse_i64(sz) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if rx_i64 < -2_147_483_648i64 || rx_i64 > 2_147_483_647i64 { return .None }
+    if rz_i64 < -2_147_483_648i64 || rz_i64 > 2_147_483_647i64 { return .None }
+    .Some((rx_i64.to_i32(), rz_i64.to_i32()))
+}
+
+priv fn cmp_str_ord(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_i32_ord(a: i32, b: i32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn category_rank(cat: RegionCategory) -> u8 {
+    match cat {
+        .Region => 0u8,
+        .Entities => 1u8,
+        .Poi => 2u8,
+    }
+}
+
+priv fn collect_category_dir(
+    dim: str,
+    cat: RegionCategory,
+    dir: str,
+    mut out: Vec<RegionEntry>,
+) needs { std.sys.Fs } fails { WorldToolError } {
+    let exists: bool = std.sys.Fs.exists(dir) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    if !exists { return }
+    let st = std.sys.Fs.stat(dir) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    if st.kind != .Dir { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.kind == .File {
+            if parse_mca_filename(ent.name) is .Some((rx, rz)) {
+                let full: str = std.path.join(dir, ent.name)
+                out.push(move RegionEntry {
+                    dim: dim.clone(),
+                    category: cat,
+                    region_x: rx,
+                    region_z: rz,
+                    path: move full,
+                })
+            }
+        }
+    }
+}
+
+priv fn collect_dimension_dir(
+    dim: str,
+    dim_root: str,
+    mut out: Vec<RegionEntry>,
+) needs { std.sys.Fs } fails { WorldToolError } {
+    collect_category_dir(dim, .Region, std.path.join(dim_root, "region"), mut out)?
+    collect_category_dir(dim, .Entities, std.path.join(dim_root, "entities"), mut out)?
+    collect_category_dir(dim, .Poi, std.path.join(dim_root, "poi"), mut out)?
+}
+
+/// Discovers all `.mca` region files in a Minecraft world directory (Overworld, `DIM-1` Nether,
+/// `DIM1` End, and modded `dimensions/<namespace>/<name>/`), or wraps a single `.mca` file path.
+pub fn discover_world_regions(world_path: str) -> Vec<RegionEntry> needs { std.sys.Fs } fails { WorldToolError } {
+    let exists: bool = std.sys.Fs.exists(world_path) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    if !exists {
+        fail .InvalidWorld { path: world_path.clone() }
+    }
+    let st = std.sys.Fs.stat(world_path) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    let out: Vec<RegionEntry> = []
+    if st.kind == .File {
+        let fname: str = std.path.file_name(world_path) catch {
+            std.NotFound { .. } => world_path.clone(),
+        }
+        let (rx, rz) = parse_mca_filename(fname) ?? (0i32, 0i32)
+        let cat: RegionCategory = if world_path.contains("/entities/") || world_path.contains("\\entities\\") {
+            .Entities
+        } else if world_path.contains("/poi/") || world_path.contains("\\poi\\") {
+            .Poi
+        } else {
+            .Region
+        }
+        let dim: str = if world_path.contains("/DIM-1/") || world_path.contains("\\DIM-1\\") {
+            "minecraft:the_nether"
+        } else if world_path.contains("/DIM1/") || world_path.contains("\\DIM1\\") {
+            "minecraft:the_end"
+        } else {
+            "minecraft:overworld"
+        }
+        out.push(move RegionEntry {
+            dim: move dim,
+            category: cat,
+            region_x: rx,
+            region_z: rz,
+            path: world_path.clone(),
+        })
+        return out
+    }
+    if st.kind != .Dir {
+        fail .InvalidWorld { path: world_path.clone() }
+    }
+
+    // Overworld (`region/`, `entities/`, `poi/`).
+    collect_dimension_dir("minecraft:overworld", world_path, mut out)?
+    // Nether (`DIM-1/`).
+    collect_dimension_dir("minecraft:the_nether", std.path.join(world_path, "DIM-1"), mut out)?
+    // End (`DIM1/`).
+    collect_dimension_dir("minecraft:the_end", std.path.join(world_path, "DIM1"), mut out)?
+
+    // Modded dimensions (`dimensions/<namespace>/<name>/`).
+    let dims_dir: str = std.path.join(world_path, "dimensions")
+    let has_dims: bool = std.sys.Fs.exists(dims_dir) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+    if has_dims {
+        let dst = std.sys.Fs.stat(dims_dir) catch {
+            e => fail .Io { msg: "${e}" },
+        }
+        if dst.kind == .Dir {
+            let namespaces = std.sys.Fs.list(dims_dir) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            for ni in 0u64..namespaces.len() {
+                if namespaces[ni].kind != .Dir { continue }
+                let ns_name: str = namespaces[ni].name.clone()
+                let ns_path: str = std.path.join(dims_dir, ns_name)
+                let dim_dirs = std.sys.Fs.list(ns_path) catch {
+                    e => fail .Io { msg: "${e}" },
+                }
+                for di in 0u64..dim_dirs.len() {
+                    if dim_dirs[di].kind != .Dir { continue }
+                    let d_name: str = dim_dirs[di].name.clone()
+                    let full_dim_id: str = "${ns_name}:${d_name}"
+                    let full_dim_path: str = std.path.join(ns_path, d_name)
+                    collect_dimension_dir(full_dim_id, full_dim_path, mut out)?
+                }
+            }
+        }
+    }
+
+    // Also allow pointing directly at a `region/`, `entities/`, or `poi/` directory.
+    if out.is_empty() {
+        let cat: RegionCategory = match std.path.file_name_view(world_path) {
+            .Some(leaf) => if leaf == "entities" {
+                .Entities
+            } else if leaf == "poi" {
+                .Poi
+            } else {
+                .Region
+            },
+            .None => .Region,
+        }
+        collect_category_dir("minecraft:overworld", cat, world_path, mut out)?
+    }
+
+    out.sort_by({ a, b =>
+        let c1 = cmp_str_ord(a.dim, b.dim)
+        if c1 != .Equal { return c1 }
+        let ra: u8 = category_rank(a.category)
+        let rb: u8 = category_rank(b.category)
+        if ra < rb { return .Less }
+        if ra > rb { return .Greater }
+        let cx = cmp_i32_ord(a.region_x, b.region_x)
+        if cx != .Equal { return cx }
+        cmp_i32_ord(a.region_z, b.region_z)
+    })
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lenient Region Sector Auditor & Raw Payload Extractor
+// ---------------------------------------------------------------------------
+
+/// One valid slot descriptor extracted during lenient region header auditing.
+@derive(Copy, Eq)
+priv struct ValidSlotEntry {
+    priv file_idx: u64
+    priv slot: u64
+    priv loc: SectorLoc
+}
+
+/// One corruption or integrity finding in an `.mca` file.
+pub struct CorruptionIssue {
+    pub dim: str
+    pub path: str
+    /// Chunk slot `0..1024`, or `-1` for a file-level issue (e.g. truncated header).
+    pub slot: i64
+    pub kind: str
+    pub detail: str
+}
+
+/// Per-file header & sector audit summary (never bails on first corrupt slot).
+priv struct RegionAuditResult {
+    priv is_zero_byte: bool
+    priv file_corrupt: bool
+    priv corrupt_slots: u64
+    priv reclaimable_bytes: u64
+    priv valid_slots: Vec<ValidSlotEntry>
+    priv issues: Vec<CorruptionIssue>
+}
+
+priv fn audit_region_bytes(
+    file_idx: u64,
+    dim: str,
+    path: str,
+    bytes: [u8],
+) -> RegionAuditResult {
+    let valid_slots: Vec<ValidSlotEntry> = []
+    let issues: Vec<CorruptionIssue> = []
+    if bytes.len() == 0u64 {
+        return RegionAuditResult {
+            is_zero_byte: true,
+            file_corrupt: false,
+            corrupt_slots: 0u64,
+            reclaimable_bytes: 0u64,
+            valid_slots: move valid_slots,
+            issues: move issues,
+        }
+    }
+    if bytes.len() < HEADER_BYTES {
+        issues.push(move CorruptionIssue {
+            dim: dim.clone(),
+            path: path.clone(),
+            slot: -1i64,
+            kind: "truncated_header",
+            detail: "file size ${bytes.len()}B < 8192B",
+        })
+        return RegionAuditResult {
+            is_zero_byte: false,
+            file_corrupt: true,
+            corrupt_slots: 0u64,
+            reclaimable_bytes: 0u64,
+            valid_slots: move valid_slots,
+            issues: move issues,
+        }
+    }
+
+    let total_sectors: u64 = bytes.len() / SECTOR_BYTES
+    let sector_owner: Vec<i32> = Vec.filled<i32>(total_sectors, -1i32)
+    let corrupt_slots: u64 = 0u64
+    let minimal_sectors: u64 = 2u64
+    let loc_hdr: [u8] = bytes[0u64..SECTOR_BYTES]
+    let ts_hdr: [u8] = bytes[SECTOR_BYTES..HEADER_BYTES]
+
+    for slot in 0u64..CHUNK_SLOTS {
+        let off: u64 = slot * 4u64
+        let sector_off: u32 = std.bytes.load_u24_be(loc_hdr, off)
+        let sector_cnt: u8 = loc_hdr[off + 3u64]
+        let ts: u32 = std.bytes.load_u32_be(ts_hdr, off)
+        if sector_off == 0u32 && sector_cnt == 0u8 {
+            continue
+        }
+        if sector_off < 2u32 || sector_cnt == 0u8 {
+            corrupt_slots += 1u64
+            if issues.len() < 16u64 {
+                issues.push(move CorruptionIssue {
+                    dim: dim.clone(),
+                    path: path.clone(),
+                    slot: slot.to_i64(),
+                    kind: "invalid_location",
+                    detail: "offset=${sector_off} count=${sector_cnt}",
+                })
+            }
+            continue
+        }
+        let s0: u64 = sector_off.to_u64()
+        let sc: u64 = sector_cnt.to_u64()
+        let start: u64 = s0 * SECTOR_BYTES
+        let cap: u64 = sc * SECTOR_BYTES
+        if start + cap > bytes.len() {
+            corrupt_slots += 1u64
+            if issues.len() < 16u64 {
+                issues.push(move CorruptionIssue {
+                    dim: dim.clone(),
+                    path: path.clone(),
+                    slot: slot.to_i64(),
+                    kind: "truncated_sector",
+                    detail: "sector [${s0}..${s0 + sc}) exceeds file size ${bytes.len()}B",
+                })
+            }
+            continue
+        }
+
+        // Check sector overlap against previously claimed slots.
+        let overlapped: bool = false
+        let overlap_other: i32 = -1i32
+        for k in 0u64..sc {
+            if s0 + k < total_sectors {
+                if sector_owner[s0 + k] >= 0i32 {
+                    overlapped = true
+                    overlap_other = sector_owner[s0 + k]
+                    break
+                }
+            }
+        }
+        if overlapped {
+            corrupt_slots += 1u64
+            if issues.len() < 16u64 {
+                issues.push(move CorruptionIssue {
+                    dim: dim.clone(),
+                    path: path.clone(),
+                    slot: slot.to_i64(),
+                    kind: "overlapping_sector",
+                    detail: "sector ${s0} overlaps slot ${overlap_other}",
+                })
+            }
+            continue
+        }
+
+        // Validate chunk header length and compression scheme before adding to worklist.
+        let length: u32 = std.bytes.load_u32_be(bytes, start)
+        let len_u64: u64 = length.to_u64()
+        if len_u64 == 0u64 || len_u64 + 4u64 > cap {
+            corrupt_slots += 1u64
+            if issues.len() < 16u64 {
+                issues.push(move CorruptionIssue {
+                    dim: dim.clone(),
+                    path: path.clone(),
+                    slot: slot.to_i64(),
+                    kind: "invalid_chunk_length",
+                    detail: "length=${length} exceeds sector capacity ${cap}B",
+                })
+            }
+            continue
+        }
+        let comp: u8 = bytes[start + 4u64]
+        if comp != COMPRESSION_GZIP && comp != COMPRESSION_ZLIB && comp != COMPRESSION_NONE {
+            corrupt_slots += 1u64
+            if issues.len() < 16u64 {
+                issues.push(move CorruptionIssue {
+                    dim: dim.clone(),
+                    path: path.clone(),
+                    slot: slot.to_i64(),
+                    kind: "unsupported_compression",
+                    detail: "compression=${comp}",
+                })
+            }
+            continue
+        }
+
+        for k in 0u64..sc {
+            if s0 + k < total_sectors {
+                sector_owner[s0 + k] = slot.to_i32()
+            }
+        }
+        let need_sectors: u64 = (4u64 + len_u64 + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+        minimal_sectors += need_sectors
+        valid_slots.push(ValidSlotEntry {
+            file_idx,
+            slot,
+            loc: SectorLoc { offset_sectors: sector_off, sector_count: sector_cnt, timestamp: ts },
+        })
+    }
+
+    let compacted_bytes: u64 = if valid_slots.is_empty() { 0u64 } else { minimal_sectors * SECTOR_BYTES }
+    let reclaimable: u64 = if bytes.len() > compacted_bytes { bytes.len() - compacted_bytes } else { 0u64 }
+    RegionAuditResult {
+        is_zero_byte: false,
+        file_corrupt: false,
+        corrupt_slots,
+        reclaimable_bytes: reclaimable,
+        valid_slots: move valid_slots,
+        issues: move issues,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Zero-Copy Helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_add_u64(mut m: Map<str, u64>, key: str, delta: u64) {
+    let idx: u64 = m.ensure_str(key, 0u64)
+    let vals: [u64] = m.values_view_mut()
+    vals[idx] += delta
+}
+
+priv fn merge_count_maps(mut dst: Map<str, u64>, src: Map<str, u64>) {
+    let ks: [str] = src.keys_view()
+    let vs: [u64] = src.values_view()
+    for i in 0u64..ks.len() {
+        map_add_u64(mut dst, ks[i], vs[i])
+    }
+}
+
+/// One `(name, count)` entry for census leaderboards.
+pub struct NamedCount {
+    pub name: str
+    pub count: u64
+}
+
+priv fn top_named_counts(m: Map<str, u64>, limit: u64) -> Vec<NamedCount> {
+    let ks: [str] = m.keys_view()
+    let vs: [u64] = m.values_view()
+    let out: Vec<NamedCount> = Vec.with_capacity<NamedCount>(ks.len())
+    for i in 0u64..ks.len() {
+        out.push(move NamedCount { name: ks[i].clone(), count: vs[i] })
+    }
+    out.sort_by({ a, b =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else {
+            cmp_str_ord(a.name, b.name)
+        }
+    })
+    if limit > 0u64 && out.len() > limit {
+        let trimmed: Vec<NamedCount> = Vec.with_capacity<NamedCount>(limit)
+        for i in 0u64..limit {
+            trimmed.push(move NamedCount { name: out[i].name.clone(), count: out[i].count })
+        }
+        return trimmed
+    }
+    out
+}
+
+/// Returns `true` if `haystack` contains `needle` as a contiguous byte slice.
+@inline
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return true }
+    if nlen > haystack.len() { return false }
+    let first: u8 = needle[0u64]
+    let limit: u64 = haystack.len() - nlen + 1u64
+    for i in 0u64..limit {
+        if haystack[i] == first && std.bytes.eq(haystack[i..i + nlen], needle) {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn bytes_match_query(raw_val: [u8], query_bytes: [u8], substring: bool) -> bool {
+    if substring {
+        bytes_contains(raw_val, query_bytes)
+    } else {
+        raw_val.len() == query_bytes.len() && std.bytes.eq(raw_val, query_bytes)
+    }
+}
+
+priv fn decode_tape_str_lossy(tape: NbtTape, raw: [u8], idx: u32) -> str {
+    let res = try tape.decode_str(raw, idx)
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "<invalid-mutf8>",
+    }
+}
+
+/// Returns the human-readable NBT tag type name for `tag_id`.
+pub fn nbt_tag_name(tag_id: u8) -> str {
+    match tag_id {
+        0u8 => "End",
+        1u8 => "Byte",
+        2u8 => "Short",
+        3u8 => "Int",
+        4u8 => "Long",
+        5u8 => "Float",
+        6u8 => "Double",
+        7u8 => "ByteArray",
+        8u8 => "String",
+        9u8 => "List",
+        10u8 => "Compound",
+        11u8 => "IntArray",
+        12u8 => "LongArray",
+        _ => "Unknown",
+    }
+}
+
+priv fn loaded_region_batches(
+    entries: [RegionEntry],
+    batch_budget_bytes: u64,
+) -> Vec<Vec<u64>> needs { std.sys.Fs } fails { WorldToolError } {
+    let budget: u64 = if batch_budget_bytes == 0u64 { DEFAULT_WORLD_BATCH_BYTES } else { batch_budget_bytes }
+    let batches: Vec<Vec<u64>> = []
+    let cur: Vec<u64> = []
+    let cur_bytes: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let st = std.sys.Fs.stat(entries[i].path) catch {
+            e => fail .Io { msg: "${e}" },
+        }
+        let fsize: u64 = st.len
+        if !cur.is_empty() && cur_bytes + fsize > budget {
+            batches.push(move cur)
+            cur = []
+            cur_bytes = 0u64
+        }
+        cur.push(i)
+        cur_bytes += fsize
+    }
+    if !cur.is_empty() {
+        batches.push(move cur)
+    }
+    batches
+}
+
+priv fn floor_f64_to_i32(v: f64) -> i32 {
+    let i: i32 = v.to_i32()
+    if v < i.to_f64() { i - 1i32 } else { i }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Parallel Multi-Region World Scanner & Block/Entity/TileEntity Census
+// ---------------------------------------------------------------------------
+
+/// Options controlling [[scan_world]].
+@derive(Copy, Eq, Show)
+pub struct ScanOptions {
+    /// When `true`, unpacks section palettes & packed block arrays for exact block census.
+    pub count_blocks: bool
+    /// Maximum number of entries retained in each `top_*` leaderboard (`0` = keep all).
+    pub top_limit: u64
+    /// Maximum bytes of `.mca` files loaded per parallel batch (`0` = 128 MiB default).
+    pub batch_budget_bytes: u64
+}
+
+pub fn ScanOptions.default() -> ScanOptions {
+    ScanOptions {
+        count_blocks: true,
+        top_limit: 20u64,
+        batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+    }
+}
+
+/// Chunk `InhabitedTime` (in game ticks, 20 ticks = 1s) distribution histogram.
+@derive(Eq, Show)
+pub struct InhabitedHistogram {
+    pub zero_ticks: u64
+    pub under_10s: u64
+    pub under_1m: u64
+    pub under_10m: u64
+    pub under_1h: u64
+    pub over_1h: u64
+    pub min_ticks: i64
+    pub max_ticks: i64
+    pub total_ticks: i64
+    pub sampled_chunks: u64
+}
+
+pub fn InhabitedHistogram.empty() -> InhabitedHistogram {
+    InhabitedHistogram {
+        zero_ticks: 0u64,
+        under_10s: 0u64,
+        under_1m: 0u64,
+        under_10m: 0u64,
+        under_1h: 0u64,
+        over_1h: 0u64,
+        min_ticks: 0i64,
+        max_ticks: 0i64,
+        total_ticks: 0i64,
+        sampled_chunks: 0u64,
+    }
+}
+
+pub fn InhabitedHistogram.record(mut h: InhabitedHistogram, ticks: i64) {
+    if h.sampled_chunks == 0u64 {
+        h.min_ticks = ticks
+        h.max_ticks = ticks
+    } else {
+        if ticks < h.min_ticks { h.min_ticks = ticks }
+        if ticks > h.max_ticks { h.max_ticks = ticks }
+    }
+    h.sampled_chunks += 1u64
+    h.total_ticks += ticks
+    if ticks <= 0i64 {
+        h.zero_ticks += 1u64
+    } else if ticks < 200i64 {
+        h.under_10s += 1u64
+    } else if ticks < 1_200i64 {
+        h.under_1m += 1u64
+    } else if ticks < 12_000i64 {
+        h.under_10m += 1u64
+    } else if ticks < 72_000i64 {
+        h.under_1h += 1u64
+    } else {
+        h.over_1h += 1u64
+    }
+}
+
+pub fn InhabitedHistogram.merge(mut a: InhabitedHistogram, b: InhabitedHistogram) {
+    if b.sampled_chunks == 0u64 { return }
+    if a.sampled_chunks == 0u64 {
+        a.min_ticks = b.min_ticks
+        a.max_ticks = b.max_ticks
+    } else {
+        if b.min_ticks < a.min_ticks { a.min_ticks = b.min_ticks }
+        if b.max_ticks > a.max_ticks { a.max_ticks = b.max_ticks }
+    }
+    a.zero_ticks += b.zero_ticks
+    a.under_10s += b.under_10s
+    a.under_1m += b.under_1m
+    a.under_10m += b.under_10m
+    a.under_1h += b.under_1h
+    a.over_1h += b.over_1h
+    a.total_ticks += b.total_ticks
+    a.sampled_chunks += b.sampled_chunks
+}
+
+/// Per-dimension summary emitted by [[scan_world]].
+pub struct DimensionStats {
+    pub dim: str
+    pub region_files: u64
+    pub entity_files: u64
+    pub poi_files: u64
+    pub zero_byte_files: u64
+    pub region_chunks: u64
+    pub entity_chunks: u64
+    pub poi_chunks: u64
+    pub total_sections: u64
+    pub total_entities: u64
+    pub total_block_entities: u64
+    pub modded_block_entities: u64
+    pub total_poi_records: u64
+    pub disk_bytes: u64
+    pub uncompressed_bytes: u64
+    pub reclaimable_bytes: u64
+    pub corrupt_files: u64
+    pub corrupt_chunks: u64
+}
+
+priv fn DimensionStats.empty(dim: str) -> DimensionStats {
+    DimensionStats {
+        dim: dim.clone(),
+        region_files: 0u64,
+        entity_files: 0u64,
+        poi_files: 0u64,
+        zero_byte_files: 0u64,
+        region_chunks: 0u64,
+        entity_chunks: 0u64,
+        poi_chunks: 0u64,
+        total_sections: 0u64,
+        total_entities: 0u64,
+        total_block_entities: 0u64,
+        modded_block_entities: 0u64,
+        total_poi_records: 0u64,
+        disk_bytes: 0u64,
+        uncompressed_bytes: 0u64,
+        reclaimable_bytes: 0u64,
+        corrupt_files: 0u64,
+        corrupt_chunks: 0u64,
+    }
+}
+
+/// Complete audit and census report produced by [[scan_world]].
+pub struct WorldScanReport {
+    pub world_path: str
+    pub dimensions: Vec<DimensionStats>
+    pub total_files: u64
+    pub zero_byte_files: u64
+    pub region_chunks: u64
+    pub entity_chunks: u64
+    pub poi_chunks: u64
+    pub total_sections: u64
+    pub total_blocks_counted: u64
+    pub total_entities: u64
+    pub total_block_entities: u64
+    pub modded_block_entities: u64
+    pub total_poi_records: u64
+    pub disk_bytes: u64
+    pub uncompressed_bytes: u64
+    pub reclaimable_bytes: u64
+    pub corrupt_files: u64
+    pub corrupt_chunks: u64
+    pub corruptions: Vec<CorruptionIssue>
+    pub inhabited: InhabitedHistogram
+    pub top_blocks: Vec<NamedCount>
+    pub top_entities: Vec<NamedCount>
+    pub top_block_entities: Vec<NamedCount>
+    pub top_modded_block_entities: Vec<NamedCount>
+    pub elapsed_ns: u64
+}
+
+priv struct LoadedRegionBuf {
+    priv dim_idx: u64
+    priv dim: str
+    priv path: str
+    priv category: RegionCategory
+    priv region_x: i32
+    priv region_z: i32
+    priv bytes: Vec<u8>
+}
+
+priv struct WorkerDimDelta {
+    priv region_chunks: u64
+    priv entity_chunks: u64
+    priv poi_chunks: u64
+    priv total_sections: u64
+    priv total_entities: u64
+    priv total_block_entities: u64
+    priv modded_block_entities: u64
+    priv total_poi_records: u64
+    priv uncompressed_bytes: u64
+    priv corrupt_chunks: u64
+}
+
+priv fn WorkerDimDelta.zero() -> WorkerDimDelta {
+    WorkerDimDelta {
+        region_chunks: 0u64,
+        entity_chunks: 0u64,
+        poi_chunks: 0u64,
+        total_sections: 0u64,
+        total_entities: 0u64,
+        total_block_entities: 0u64,
+        modded_block_entities: 0u64,
+        total_poi_records: 0u64,
+        uncompressed_bytes: 0u64,
+        corrupt_chunks: 0u64,
+    }
+}
+
+priv struct ScanWorker {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv raw_buf: Vec<u8>
+    priv tape: NbtTape
+    priv pal_counts: Vec<u64>
+    priv dim_deltas: Vec<WorkerDimDelta>
+    priv total_blocks_counted: u64
+    priv inhabited: InhabitedHistogram
+    priv block_counts: Map<str, u64>
+    priv entity_counts: Map<str, u64>
+    priv be_counts: Map<str, u64>
+    priv modded_be_counts: Map<str, u64>
+    priv issues: Vec<CorruptionIssue>
+}
+
+priv fn make_scan_workers(width: u64, num_dims: u64) -> Vec<ScanWorker> {
+    let workers: Vec<ScanWorker> = Vec.with_capacity<ScanWorker>(width)
+    for _ in 0u64..width {
+        let deltas: Vec<WorkerDimDelta> = Vec.with_capacity<WorkerDimDelta>(num_dims)
+        for _ in 0u64..num_dims {
+            deltas.push(WorkerDimDelta.zero())
+        }
+        workers.push(move ScanWorker {
+            scratch: std.compress.deflate.InflateScratch.new(),
+            raw_buf: Vec.with_capacity_u8(131_072u64),
+            tape: NbtTape.with_capacity(1024u64),
+            pal_counts: Vec.with_capacity<u64>(64u64),
+            dim_deltas: move deltas,
+            total_blocks_counted: 0u64,
+            inhabited: InhabitedHistogram.empty(),
+            block_counts: Map.new<str, u64>(),
+            entity_counts: Map.new<str, u64>(),
+            be_counts: Map.new<str, u64>(),
+            modded_be_counts: Map.new<str, u64>(),
+            issues: [],
+        })
+    }
+    workers
+}
+
+/// Counts entities in an `Entities` / `Passengers` compound list recursively via [[NbtTape]].
+priv fn scan_entity_list_tape(
+    tape: NbtTape,
+    raw: [u8],
+    list_idx: u32,
+    mut w: ScanWorker,
+    dim_idx: u64,
+) {
+    let le = tape.entries[list_idx.to_u64()]
+    if le.tag != TAG_LIST || le.elem_type != TAG_COMPOUND { return }
+    let cur: u32 = list_idx + 1u32
+    let end: u32 = le.val_off
+    while cur < end {
+        let ce = tape.entries[cur.to_u64()]
+        if ce.tag == TAG_COMPOUND {
+            if tape.find_field_str(raw, cur, "id") is .Some(id_idx) {
+                if tape.entries[id_idx.to_u64()].tag == TAG_STRING {
+                    let eid: str = decode_tape_str_lossy(tape, raw, id_idx)
+                    map_add_u64(mut w.entity_counts, eid, 1u64)
+                    w.dim_deltas[dim_idx].total_entities += 1u64
+                }
+            }
+            if tape.find_field_str(raw, cur, "Passengers") is .Some(pass_idx) {
+                scan_entity_list_tape(tape, raw, pass_idx, mut w, dim_idx)
+            }
+        }
+        cur = tape.next_sibling(cur)
+    }
+}
+
+/// Counts block placements in one 1.21.1 `section` compound via zero-copy [[NbtTape]].
+priv fn scan_section_blocks_tape(
+    tape: NbtTape,
+    raw: [u8],
+    sec_idx: u32,
+    mut w: ScanWorker,
+) {
+    let .Some(bs_idx) = tape.find_field_str(raw, sec_idx, "block_states") else { return }
+    if tape.entries[bs_idx.to_u64()].tag != TAG_COMPOUND { return }
+    let .Some(pal_idx) = tape.find_field_str(raw, bs_idx, "palette") else { return }
+    let pe = tape.entries[pal_idx.to_u64()]
+    if pe.tag != TAG_LIST || pe.elem_type != TAG_COMPOUND { return }
+    let pal_len: u64 = pe.val_aux.to_u64()
+    if pal_len == 0u64 { return }
+
+    // Fast path: uniform single-entry section (4096 blocks of one state).
+    if pal_len == 1u64 {
+        let first_idx: u32 = pal_idx + 1u32
+        if first_idx < pe.val_off {
+            if tape.find_field_str(raw, first_idx, "Name") is .Some(name_idx) {
+                if tape.entries[name_idx.to_u64()].tag == TAG_STRING {
+                    let bname: str = decode_tape_str_lossy(tape, raw, name_idx)
+                    map_add_u64(mut w.block_counts, bname, SECTION_VOLUME)
+                    w.total_blocks_counted += SECTION_VOLUME
+                }
+            }
+        }
+        return
+    }
+
+    let .Some(data_idx) = tape.find_field_str(raw, bs_idx, "data") else { return }
+    let de = tape.entries[data_idx.to_u64()]
+    if de.tag != TAG_LONG_ARRAY { return }
+    let bits_u8: u8 = block_bits_per_entry(pal_len)
+    let bits: u64 = bits_u8.to_u64()
+    let per_long: u64 = 64u64 / bits
+    let expected: u64 = (SECTION_VOLUME + per_long - 1u64) / per_long
+    if de.val_aux.to_u64() < expected { return }
+
+    // Reuse worker palette histogram buffer (zero per-section heap allocation).
+    w.pal_counts.clear()
+    for _ in 0u64..pal_len {
+        w.pal_counts.push(0u64)
+    }
+    let pc: [u64] = w.pal_counts.slice_mut(0u64, pal_len)
+
+    if bits == 4u64 && expected == 256u64 {
+        for li in 0u64..256u64 {
+            let word: u64 = tape.long_at(raw, data_idx, li).to_u64()
+            let shift: u64 = 0u64
+            for _ in 0u64..16u64 {
+                let idx: u64 = (word >> shift) & 15u64
+                if idx < pal_len { pc[idx] += 1u64 }
+                shift += 4u64
+            }
+        }
+    } else {
+        let mask: u64 = (1u64 << bits) - 1u64
+        let written: u64 = 0u64
+        for li in 0u64..expected {
+            let word: u64 = tape.long_at(raw, data_idx, li).to_u64()
+            let take: u64 = if SECTION_VOLUME - written < per_long { SECTION_VOLUME - written } else { per_long }
+            let shifted: u64 = word
+            for _ in 0u64..take {
+                let idx: u64 = shifted & mask
+                if idx < pal_len { pc[idx] += 1u64 }
+                shifted = shifted >> bits
+                written += 1u64
+            }
+        }
+    }
+
+    let cur: u32 = pal_idx + 1u32
+    let end: u32 = pe.val_off
+    let pi: u64 = 0u64
+    while cur < end && pi < pal_len {
+        let cnt: u64 = w.pal_counts[pi]
+        if cnt > 0u64 {
+            if tape.find_field_str(raw, cur, "Name") is .Some(name_idx) {
+                if tape.entries[name_idx.to_u64()].tag == TAG_STRING {
+                    let bname: str = decode_tape_str_lossy(tape, raw, name_idx)
+                    map_add_u64(mut w.block_counts, bname, cnt)
+                    w.total_blocks_counted += cnt
+                }
+            }
+        }
+        cur = tape.next_sibling(cur)
+        pi += 1u64
+    }
+}
+
+priv fn scan_chunk_slot(
+    reg: LoadedRegionBuf,
+    item: ValidSlotEntry,
+    count_blocks: bool,
+    mut w: ScanWorker,
+) {
+    let dim_idx: u64 = reg.dim_idx
+    let dec_res = try decompress_chunk_loc_into(
+        reg.bytes.view_of(),
+        item.slot,
+        item.loc,
+        mut w.scratch,
+        mut w.raw_buf,
+    )
+    let info = match dec_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            w.dim_deltas[dim_idx].corrupt_chunks += 1u64
+            if w.issues.len() < 32u64 {
+                w.issues.push(move CorruptionIssue {
+                    dim: reg.dim.clone(),
+                    path: reg.path.clone(),
+                    slot: item.slot.to_i64(),
+                    kind: "decompress_failed",
+                    detail: "${err}",
+                })
+            }
+            return
+        },
+    }
+    w.dim_deltas[dim_idx].uncompressed_bytes += info.uncompressed_bytes
+    let raw: [u8] = w.raw_buf.view_of()
+    let tape_res = try decode_nbt_tape_into(raw, mut w.tape)
+    if tape_res is .Err(nbt_err) {
+        w.dim_deltas[dim_idx].corrupt_chunks += 1u64
+        if w.issues.len() < 32u64 {
+            w.issues.push(move CorruptionIssue {
+                dim: reg.dim.clone(),
+                path: reg.path.clone(),
+                slot: item.slot.to_i64(),
+                kind: "nbt_corrupt",
+                detail: "${nbt_err}",
+            })
+        }
+        return
+    }
+
+    match reg.category {
+        .Region => {
+            w.dim_deltas[dim_idx].region_chunks += 1u64
+            let inh: i64 = if w.tape.find_field_str(raw, 0u32, "InhabitedTime") is .Some(ii) {
+                if w.tape.entries[ii.to_u64()].tag == TAG_LONG {
+                    w.tape.read_i64(raw, ii)
+                } else {
+                    0i64
+                }
+            } else {
+                0i64
+            }
+            w.inhabited.record(inh)
+
+            if w.tape.find_field_str(raw, 0u32, "sections") is .Some(sec_list) {
+                let sle = w.tape.entries[sec_list.to_u64()]
+                if sle.tag == TAG_LIST && sle.elem_type == TAG_COMPOUND {
+                    w.dim_deltas[dim_idx].total_sections += sle.val_aux.to_u64()
+                    if count_blocks {
+                        let cur: u32 = sec_list + 1u32
+                        let end: u32 = sle.val_off
+                        while cur < end {
+                            if w.tape.entries[cur.to_u64()].tag == TAG_COMPOUND {
+                                scan_section_blocks_tape(w.tape, raw, cur, mut w)
+                            }
+                            cur = w.tape.next_sibling(cur)
+                        }
+                    }
+                }
+            }
+
+            if w.tape.find_field_str(raw, 0u32, "block_entities") is .Some(be_list) {
+                let ble = w.tape.entries[be_list.to_u64()]
+                if ble.tag == TAG_LIST && ble.elem_type == TAG_COMPOUND {
+                    let cur: u32 = be_list + 1u32
+                    let end: u32 = ble.val_off
+                    while cur < end {
+                        if w.tape.entries[cur.to_u64()].tag == TAG_COMPOUND {
+                            if w.tape.find_field_str(raw, cur, "id") is .Some(id_idx) {
+                                if w.tape.entries[id_idx.to_u64()].tag == TAG_STRING {
+                                    let be_id: str = decode_tape_str_lossy(w.tape, raw, id_idx)
+                                    w.dim_deltas[dim_idx].total_block_entities += 1u64
+                                    map_add_u64(mut w.be_counts, be_id, 1u64)
+                                    if be_id.contains(":") && !be_id.starts_with("minecraft:") {
+                                        w.dim_deltas[dim_idx].modded_block_entities += 1u64
+                                        map_add_u64(mut w.modded_be_counts, be_id, 1u64)
+                                    }
+                                }
+                            }
+                        }
+                        cur = w.tape.next_sibling(cur)
+                    }
+                }
+            }
+
+            // Legacy / inline `Entities` support inside region chunks.
+            if w.tape.find_field_str(raw, 0u32, "Entities") is .Some(ent_list) {
+                scan_entity_list_tape(w.tape, raw, ent_list, mut w, dim_idx)
+            }
+        },
+        .Entities => {
+            w.dim_deltas[dim_idx].entity_chunks += 1u64
+            if w.tape.find_field_str(raw, 0u32, "Entities") is .Some(ent_list) {
+                scan_entity_list_tape(w.tape, raw, ent_list, mut w, dim_idx)
+            }
+        },
+        .Poi => {
+            w.dim_deltas[dim_idx].poi_chunks += 1u64
+            if w.tape.find_field_str(raw, 0u32, "Sections") is .Some(secs_idx) {
+                let se = w.tape.entries[secs_idx.to_u64()]
+                if se.tag == TAG_COMPOUND {
+                    let cur: u32 = secs_idx + 1u32
+                    let end: u32 = se.val_off
+                    while cur < end {
+                        if w.tape.entries[cur.to_u64()].tag == TAG_COMPOUND {
+                            if w.tape.find_field_str(raw, cur, "Records") is .Some(rec_idx) {
+                                let re = w.tape.entries[rec_idx.to_u64()]
+                                if re.tag == TAG_LIST {
+                                    w.dim_deltas[dim_idx].total_poi_records += re.val_aux.to_u64()
+                                }
+                            }
+                        }
+                        cur = w.tape.next_sibling(cur)
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Scans an entire Minecraft world directory (or single `.mca` file) in parallel using `PoolTasks`
+/// and zero-copy [[NbtTape]], returning chunk counts, `InhabitedTime` histogram, corruption audit,
+/// fragmentation / reclaimable bytes, top block states, entity species, and modded block entities.
+pub fn scan_world(
+    world_path: str,
+    opts: ScanOptions,
+) -> WorldScanReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+
+    // Assign stable dimension indices.
+    let dim_index_map: Map<str, u64> = Map.new<str, u64>()
+    let dim_stats: Vec<DimensionStats> = []
+    for i in 0u64..entries.len() {
+        let d: str = entries[i].dim.clone()
+        if !dim_index_map.contains_str(d) {
+            let idx: u64 = dim_stats.len()
+            dim_index_map.insert(d.clone(), idx)
+            dim_stats.push(DimensionStats.empty(d))
+        }
+    }
+
+    let pool_w: u64 = std.tasks.Tasks.width()
+    let n_workers: u64 = if pool_w == 0u64 { 1u64 } else { pool_w }
+    let workers: Vec<ScanWorker> = make_scan_workers(n_workers, dim_stats.len())
+    let corruptions: Vec<CorruptionIssue> = []
+    let batches: Vec<Vec<u64>> = loaded_region_batches(entries.view_of(), opts.batch_budget_bytes)?
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let loaded: Vec<LoadedRegionBuf> = Vec.with_capacity<LoadedRegionBuf>(batch_indices.len())
+        let work_items: Vec<ValidSlotEntry> = []
+
+        for j in 0u64..batch_indices.len() {
+            let eidx: u64 = batch_indices[j]
+            let ent = entries[eidx]
+            let dim_idx: u64 = dim_index_map.lookup_str(ent.dim) ?? 0u64
+            match ent.category {
+                .Region => dim_stats[dim_idx].region_files += 1u64,
+                .Entities => dim_stats[dim_idx].entity_files += 1u64,
+                .Poi => dim_stats[dim_idx].poi_files += 1u64,
+            }
+            let bytes: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            dim_stats[dim_idx].disk_bytes += bytes.len()
+            let local_file_idx: u64 = loaded.len()
+            let audit = audit_region_bytes(local_file_idx, ent.dim, ent.path, bytes.view_of())
+            if audit.is_zero_byte {
+                dim_stats[dim_idx].zero_byte_files += 1u64
+            }
+            if audit.file_corrupt {
+                dim_stats[dim_idx].corrupt_files += 1u64
+            }
+            dim_stats[dim_idx].corrupt_chunks += audit.corrupt_slots
+            dim_stats[dim_idx].reclaimable_bytes += audit.reclaimable_bytes
+            for k in 0u64..audit.issues.len() {
+                if corruptions.len() < MAX_CORRUPTION_RECORDS {
+                    corruptions.push(move CorruptionIssue {
+                        dim: audit.issues[k].dim.clone(),
+                        path: audit.issues[k].path.clone(),
+                        slot: audit.issues[k].slot,
+                        kind: audit.issues[k].kind.clone(),
+                        detail: audit.issues[k].detail.clone(),
+                    })
+                }
+            }
+            for k in 0u64..audit.valid_slots.len() {
+                work_items.push(audit.valid_slots[k])
+            }
+            loaded.push(move LoadedRegionBuf {
+                dim_idx,
+                dim: ent.dim.clone(),
+                path: ent.path.clone(),
+                category: ent.category,
+                region_x: ent.region_x,
+                region_z: ent.region_z,
+                bytes: move bytes,
+            })
+        }
+
+        if !work_items.is_empty() {
+            let loaded_view: [LoadedRegionBuf] = loaded.view_of()
+            let items_view: [ValidSlotEntry] = work_items.view_of()
+            let total_items: u64 = items_view.len()
+            let cursor = std.sync.Atomic.new(0u64)
+            let batch_step: u64 = 16u64
+            let do_blocks: bool = opts.count_blocks
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, n_workers), 1u64, { _, mut slot =>
+                while true {
+                    let start: u64 = cursor.fetch_add(batch_step, std.sync.Ordering.Relaxed)
+                    if start >= total_items { break }
+                    let end: u64 = if start + batch_step < total_items { start + batch_step } else { total_items }
+                    for idx in start..end {
+                        let it = items_view[idx]
+                        scan_chunk_slot(loaded_view[it.file_idx], it, do_blocks, mut slot[0])
+                    }
+                }
+            })
+        }
+    }
+
+    // Merge worker accumulators into final report.
+    let total_blocks_counted: u64 = 0u64
+    let inhabited = InhabitedHistogram.empty()
+    let all_blocks: Map<str, u64> = Map.new<str, u64>()
+    let all_entities: Map<str, u64> = Map.new<str, u64>()
+    let all_be: Map<str, u64> = Map.new<str, u64>()
+    let all_modded_be: Map<str, u64> = Map.new<str, u64>()
+
+    for wi in 0u64..workers.len() {
+        total_blocks_counted += workers[wi].total_blocks_counted
+        inhabited.merge(workers[wi].inhabited)
+        merge_count_maps(mut all_blocks, workers[wi].block_counts)
+        merge_count_maps(mut all_entities, workers[wi].entity_counts)
+        merge_count_maps(mut all_be, workers[wi].be_counts)
+        merge_count_maps(mut all_modded_be, workers[wi].modded_be_counts)
+        for di in 0u64..dim_stats.len() {
+            let d = workers[wi].dim_deltas[di]
+            dim_stats[di].region_chunks += d.region_chunks
+            dim_stats[di].entity_chunks += d.entity_chunks
+            dim_stats[di].poi_chunks += d.poi_chunks
+            dim_stats[di].total_sections += d.total_sections
+            dim_stats[di].total_entities += d.total_entities
+            dim_stats[di].total_block_entities += d.total_block_entities
+            dim_stats[di].modded_block_entities += d.modded_block_entities
+            dim_stats[di].total_poi_records += d.total_poi_records
+            dim_stats[di].uncompressed_bytes += d.uncompressed_bytes
+            dim_stats[di].corrupt_chunks += d.corrupt_chunks
+        }
+        for ci in 0u64..workers[wi].issues.len() {
+            if corruptions.len() < MAX_CORRUPTION_RECORDS {
+                corruptions.push(move CorruptionIssue {
+                    dim: workers[wi].issues[ci].dim.clone(),
+                    path: workers[wi].issues[ci].path.clone(),
+                    slot: workers[wi].issues[ci].slot,
+                    kind: workers[wi].issues[ci].kind.clone(),
+                    detail: workers[wi].issues[ci].detail.clone(),
+                })
+            }
+        }
+    }
+
+    let zero_byte_files: u64 = 0u64
+    let region_chunks: u64 = 0u64
+    let entity_chunks: u64 = 0u64
+    let poi_chunks: u64 = 0u64
+    let total_sections: u64 = 0u64
+    let total_entities: u64 = 0u64
+    let total_block_entities: u64 = 0u64
+    let modded_block_entities: u64 = 0u64
+    let total_poi_records: u64 = 0u64
+    let disk_bytes: u64 = 0u64
+    let uncompressed_bytes: u64 = 0u64
+    let reclaimable_bytes: u64 = 0u64
+    let corrupt_files: u64 = 0u64
+    let corrupt_chunks: u64 = 0u64
+
+    for di in 0u64..dim_stats.len() {
+        zero_byte_files += dim_stats[di].zero_byte_files
+        region_chunks += dim_stats[di].region_chunks
+        entity_chunks += dim_stats[di].entity_chunks
+        poi_chunks += dim_stats[di].poi_chunks
+        total_sections += dim_stats[di].total_sections
+        total_entities += dim_stats[di].total_entities
+        total_block_entities += dim_stats[di].total_block_entities
+        modded_block_entities += dim_stats[di].modded_block_entities
+        total_poi_records += dim_stats[di].total_poi_records
+        disk_bytes += dim_stats[di].disk_bytes
+        uncompressed_bytes += dim_stats[di].uncompressed_bytes
+        reclaimable_bytes += dim_stats[di].reclaimable_bytes
+        corrupt_files += dim_stats[di].corrupt_files
+        corrupt_chunks += dim_stats[di].corrupt_chunks
+    }
+
+    let top_blocks = top_named_counts(all_blocks, opts.top_limit)
+    let top_entities = top_named_counts(all_entities, opts.top_limit)
+    let top_block_entities = top_named_counts(all_be, opts.top_limit)
+    let top_modded_block_entities = top_named_counts(all_modded_be, opts.top_limit)
+    let elapsed_ns: u64 = std.perf.now_ns() - t0
+
+    WorldScanReport {
+        world_path: world_path.clone(),
+        dimensions: move dim_stats,
+        total_files: entries.len(),
+        zero_byte_files,
+        region_chunks,
+        entity_chunks,
+        poi_chunks,
+        total_sections,
+        total_blocks_counted,
+        total_entities,
+        total_block_entities,
+        modded_block_entities,
+        total_poi_records,
+        disk_bytes,
+        uncompressed_bytes,
+        reclaimable_bytes,
+        corrupt_files,
+        corrupt_chunks,
+        corruptions: move corruptions,
+        inhabited: move inhabited,
+        top_blocks: move top_blocks,
+        top_entities: move top_entities,
+        top_block_entities: move top_block_entities,
+        top_modded_block_entities: move top_modded_block_entities,
+        elapsed_ns,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Crash-Safe World Defragmenter & InhabitedTime World Trim / Pruner
+// ---------------------------------------------------------------------------
+
+/// Result of compacting or filtering one `.mca` region byte buffer without recompression.
+pub struct CompactRegionResult {
+    pub bytes: Vec<u8>
+    pub chunks_before: u64
+    pub chunks_kept: u64
+    pub chunks_pruned: u64
+    pub corrupt_slots_skipped: u64
+    pub bytes_before: u64
+    pub bytes_after: u64
+    pub modified: bool
+}
+
+/// Re-packs valid chunks from `existing` contiguously starting at sector 2, copying exact raw
+/// compressed bytes with zero decompression or recompression.
+///
+/// If `keep_mask` is `.Some(mask)` (length 1024), only slots with `mask[slot] == true` are kept.
+pub fn compact_region_bytes(
+    existing: [u8],
+    keep_mask: Option<[bool]>,
+) -> CompactRegionResult {
+    let bytes_before: u64 = existing.len()
+    if bytes_before == 0u64 {
+        return CompactRegionResult {
+            bytes: [],
+            chunks_before: 0u64,
+            chunks_kept: 0u64,
+            chunks_pruned: 0u64,
+            corrupt_slots_skipped: 0u64,
+            bytes_before: 0u64,
+            bytes_after: 0u64,
+            modified: false,
+        }
+    }
+    if bytes_before < HEADER_BYTES {
+        return CompactRegionResult {
+            bytes: [],
+            chunks_before: 0u64,
+            chunks_kept: 0u64,
+            chunks_pruned: 0u64,
+            corrupt_slots_skipped: 1u64,
+            bytes_before,
+            bytes_after: 0u64,
+            modified: true,
+        }
+    }
+
+    let audit = audit_region_bytes(0u64, "", "", existing)
+    let chunks_before: u64 = audit.valid_slots.len()
+    let kept_entries: Vec<ValidSlotEntry> = Vec.with_capacity<ValidSlotEntry>(chunks_before)
+    let total_out_sectors: u64 = 2u64
+    let chunks_pruned: u64 = 0u64
+
+    for i in 0u64..audit.valid_slots.len() {
+        let item = audit.valid_slots[i]
+        let keep: bool = match keep_mask {
+            .Some(mask) => if item.slot < mask.len() { mask[item.slot] } else { false },
+            .None => true,
+        }
+        if !keep {
+            chunks_pruned += 1u64
+            continue
+        }
+        let start: u64 = item.loc.offset_sectors.to_u64() * SECTOR_BYTES
+        let len_u64: u64 = std.bytes.load_u32_be(existing, start).to_u64()
+        let need_sectors: u64 = (4u64 + len_u64 + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+        total_out_sectors += need_sectors
+        kept_entries.push(item)
+    }
+
+    if kept_entries.is_empty() {
+        return CompactRegionResult {
+            bytes: [],
+            chunks_before,
+            chunks_kept: 0u64,
+            chunks_pruned,
+            corrupt_slots_skipped: audit.corrupt_slots,
+            bytes_before,
+            bytes_after: 0u64,
+            modified: bytes_before > 0u64,
+        }
+    }
+
+    let bytes_after: u64 = total_out_sectors * SECTOR_BYTES
+    let modified: bool = chunks_pruned > 0u64 || audit.corrupt_slots > 0u64 || bytes_after != bytes_before
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes_after)
+    for _ in 0u64..HEADER_BYTES {
+        out.push(0u8)
+    }
+
+    let next_sector: u64 = 2u64
+    for i in 0u64..kept_entries.len() {
+        let item = kept_entries[i]
+        let src_start: u64 = item.loc.offset_sectors.to_u64() * SECTOR_BYTES
+        let len_u64: u64 = std.bytes.load_u32_be(existing, src_start).to_u64()
+        let record_bytes: u64 = 4u64 + len_u64
+        let need_sectors: u64 = (record_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+        let padded_bytes: u64 = need_sectors * SECTOR_BYTES
+
+        let hdr_off: u64 = item.slot * 4u64
+        let loc_word: u32 = (next_sector.to_u32() << 8u32) | need_sectors.to_u32()
+        out.put_u32_be(hdr_off, loc_word)
+        out.put_u32_be(SECTOR_BYTES + hdr_off, item.loc.timestamp)
+
+        out.push_bytes(existing[src_start..(src_start + record_bytes)])
+        let pad: u64 = padded_bytes - record_bytes
+        for _ in 0u64..pad {
+            out.push(0u8)
+        }
+        next_sector += need_sectors
+    }
+
+    CompactRegionResult {
+        bytes: move out,
+        chunks_before,
+        chunks_kept: kept_entries.len(),
+        chunks_pruned,
+        corrupt_slots_skipped: audit.corrupt_slots,
+        bytes_before,
+        bytes_after,
+        modified,
+    }
+}
+
+/// Defragments a single `.mca` byte buffer without decompressing or recompressing chunks.
+pub fn defrag_region_bytes(existing: [u8]) -> CompactRegionResult {
+    compact_region_bytes(existing, .None)
+}
+
+/// Options controlling [[defrag_world]].
+@derive(Copy, Eq, Show)
+pub struct DefragOptions {
+    /// If `true`, computes exact savings without writing or deleting any files.
+    pub dry_run: bool
+    /// If `true`, deletes `.mca` files that contain 0 valid chunks.
+    pub remove_empty_files: bool
+    /// Maximum bytes of `.mca` files loaded per parallel batch (`0` = 128 MiB default).
+    pub batch_budget_bytes: u64
+}
+
+pub fn DefragOptions.default() -> DefragOptions {
+    DefragOptions {
+        dry_run: false,
+        remove_empty_files: false,
+        batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+    }
+}
+
+/// Summary report returned by [[defrag_world]].
+pub struct DefragReport {
+    pub world_path: str
+    pub dry_run: bool
+    pub files_scanned: u64
+    pub files_rewritten: u64
+    pub files_removed: u64
+    pub chunks_kept: u64
+    pub corrupt_slots_skipped: u64
+    pub bytes_before: u64
+    pub bytes_after: u64
+    pub bytes_reclaimed: u64
+    pub elapsed_ns: u64
+}
+
+priv struct DefragTask {
+    priv path: str
+    priv input_bytes: Vec<u8>
+    priv result: CompactRegionResult
+}
+
+priv fn empty_compact_result() -> CompactRegionResult {
+    CompactRegionResult {
+        bytes: [],
+        chunks_before: 0u64,
+        chunks_kept: 0u64,
+        chunks_pruned: 0u64,
+        corrupt_slots_skipped: 0u64,
+        bytes_before: 0u64,
+        bytes_after: 0u64,
+        modified: false,
+    }
+}
+
+/// Defragments every `.mca` file across all dimensions of a world in parallel, atomically
+/// replacing only files that actually reclaim space or repair corrupted slot tables.
+pub fn defrag_world(
+    world_path: str,
+    opts: DefragOptions,
+) -> DefragReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+    let batches: Vec<Vec<u64>> = loaded_region_batches(entries.view_of(), opts.batch_budget_bytes)?
+
+    let files_rewritten: u64 = 0u64
+    let files_removed: u64 = 0u64
+    let chunks_kept: u64 = 0u64
+    let corrupt_slots_skipped: u64 = 0u64
+    let bytes_before: u64 = 0u64
+    let bytes_after: u64 = 0u64
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let tasks: Vec<DefragTask> = Vec.with_capacity<DefragTask>(batch_indices.len())
+        for j in 0u64..batch_indices.len() {
+            let ent = entries[batch_indices[j]]
+            let raw: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            tasks.push(move DefragTask {
+                path: ent.path.clone(),
+                input_bytes: move raw,
+                result: empty_compact_result(),
+            })
+        }
+
+        let n_tasks: u64 = tasks.len()
+        std.tasks.par_for_chunks_mut(mut tasks.slice_mut(0u64, n_tasks), 1u64, { _, mut slot =>
+            slot[0].result = defrag_region_bytes(slot[0].input_bytes.view_of())
+        })
+
+        for j in 0u64..tasks.len() {
+            let r = tasks[j].result
+            bytes_before += r.bytes_before
+            chunks_kept += r.chunks_kept
+            corrupt_slots_skipped += r.corrupt_slots_skipped
+            if r.chunks_kept == 0u64 {
+                if opts.remove_empty_files {
+                    if !opts.dry_run {
+                        std.sys.Fs.remove(tasks[j].path) catch {
+                            e => fail .Io { msg: "${e}" },
+                        }
+                    }
+                    files_removed += 1u64
+                    bytes_after += 0u64
+                } else if r.modified {
+                    if !opts.dry_run {
+                        std.sys.Fs.write_atomic(tasks[j].path, []) catch {
+                            e => fail .Io { msg: "${e}" },
+                        }
+                    }
+                    files_rewritten += 1u64
+                    bytes_after += 0u64
+                } else {
+                    bytes_after += r.bytes_before
+                }
+            } else if r.modified {
+                if !opts.dry_run {
+                    std.sys.Fs.write_atomic(tasks[j].path, tasks[j].result.bytes.view_of()) catch {
+                        e => fail .Io { msg: "${e}" },
+                    }
+                }
+                files_rewritten += 1u64
+                bytes_after += r.bytes_after
+            } else {
+                bytes_after += r.bytes_before
+            }
+        }
+    }
+
+    let reclaimed: u64 = if bytes_before > bytes_after { bytes_before - bytes_after } else { 0u64 }
+    DefragReport {
+        world_path: world_path.clone(),
+        dry_run: opts.dry_run,
+        files_scanned: entries.len(),
+        files_rewritten,
+        files_removed,
+        chunks_kept,
+        corrupt_slots_skipped,
+        bytes_before,
+        bytes_after,
+        bytes_reclaimed: reclaimed,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}
+
+/// Options controlling [[trim_world]].
+@derive(Copy, Eq, Show)
+pub struct TrimOptions {
+    /// Minimum `InhabitedTime` (ticks) required to keep a chunk. Chunks `< min_inhabited_ticks`
+    /// are pruned unless protected by `keep_spawn_radius`.
+    pub min_inhabited_ticks: i64
+    /// Optional chunk radius around `(0, 0)` always kept regardless of `InhabitedTime` (`< 0` disables).
+    pub keep_spawn_radius: i32
+    /// When `true`, prunes matching chunk slots from sibling `entities/` and `poi/` `.mca` files.
+    pub prune_siblings: bool
+    /// When `true`, deletes `.mca` files that become completely empty after pruning.
+    pub remove_empty_files: bool
+    /// If `true`, computes exact prune counts & reclaimed bytes without modifying disk.
+    pub dry_run: bool
+    /// Maximum bytes of `.mca` files loaded per parallel batch (`0` = 128 MiB default).
+    pub batch_budget_bytes: u64
+}
+
+pub fn TrimOptions.default(min_inhabited_ticks: i64) -> TrimOptions {
+    TrimOptions {
+        min_inhabited_ticks,
+        keep_spawn_radius: -1i32,
+        prune_siblings: true,
+        remove_empty_files: true,
+        dry_run: false,
+        batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+    }
+}
+
+/// Result of trimming one `region/*.mca` byte buffer by `InhabitedTime`, plus the 1024-slot
+/// `kept_mask` used to prune sibling `entities/` and `poi/` region files.
+pub struct TrimRegionResult {
+    pub compact: CompactRegionResult
+    pub kept_mask: Vec<bool>
+}
+
+/// Evaluates `InhabitedTime` on every valid chunk of a `region/*.mca` buffer via zero-copy
+/// [[NbtTape]] and compacts all kept chunks bit-for-bit without recompression.
+pub fn trim_region_bytes(
+    existing: [u8],
+    region_x: i32,
+    region_z: i32,
+    min_inhabited_ticks: i64,
+    keep_spawn_radius: i32,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut raw_buf: Vec<u8>,
+    mut tape: NbtTape,
+) -> TrimRegionResult {
+    let keep_mask: Vec<bool> = Vec.filled<bool>(CHUNK_SLOTS, false)
+    if existing.len() < HEADER_BYTES {
+        let comp = compact_region_bytes(existing, .Some(keep_mask.view_of()))
+        return TrimRegionResult { compact: move comp, kept_mask: move keep_mask }
+    }
+
+    let audit = audit_region_bytes(0u64, "", "", existing)
+    let base_cx: i32 = region_x * 32i32
+    let base_cz: i32 = region_z * 32i32
+
+    for i in 0u64..audit.valid_slots.len() {
+        let item = audit.valid_slots[i]
+        let lx: i32 = (item.slot & 31u64).to_i32()
+        let lz: i32 = (item.slot >> 5u64).to_i32()
+        let fallback_cx: i32 = base_cx + lx
+        let fallback_cz: i32 = base_cz + lz
+
+        let dec_res = try decompress_chunk_loc_into(
+            existing,
+            item.slot,
+            item.loc,
+            mut scratch,
+            mut raw_buf,
+        )
+        if dec_res.is_err() {
+            // Preserve unreadable chunk rather than silently destroying data unless already corrupt.
+            keep_mask[item.slot] = true
+            continue
+        }
+        let raw: [u8] = raw_buf.view_of()
+        let tape_res = try decode_nbt_tape_into(raw, mut tape)
+        if tape_res.is_err() {
+            keep_mask[item.slot] = true
+            continue
+        }
+
+        let cx: i32 = if tape.find_field_str(raw, 0u32, "xPos") is .Some(ix) {
+            if tape.entries[ix.to_u64()].tag == TAG_INT { tape.read_i32(raw, ix) } else { fallback_cx }
+        } else {
+            fallback_cx
+        }
+        let cz: i32 = if tape.find_field_str(raw, 0u32, "zPos") is .Some(iz) {
+            if tape.entries[iz.to_u64()].tag == TAG_INT { tape.read_i32(raw, iz) } else { fallback_cz }
+        } else {
+            fallback_cz
+        }
+        let inh: i64 = if tape.find_field_str(raw, 0u32, "InhabitedTime") is .Some(ii) {
+            if tape.entries[ii.to_u64()].tag == TAG_LONG { tape.read_i64(raw, ii) } else { 0i64 }
+        } else {
+            0i64
+        }
+
+        let in_spawn: bool = if keep_spawn_radius >= 0i32 {
+            let ax: i32 = if cx < 0i32 { -cx } else { cx }
+            let az: i32 = if cz < 0i32 { -cz } else { cz }
+            ax <= keep_spawn_radius && az <= keep_spawn_radius
+        } else {
+            false
+        }
+
+        if inh >= min_inhabited_ticks || in_spawn {
+            keep_mask[item.slot] = true
+        }
+    }
+
+    let comp = compact_region_bytes(existing, .Some(keep_mask.view_of()))
+    TrimRegionResult { compact: move comp, kept_mask: move keep_mask }
+}
+
+/// Summary report returned by [[trim_world]].
+pub struct TrimReport {
+    pub world_path: str
+    pub dry_run: bool
+    pub min_inhabited_ticks: i64
+    pub region_files_scanned: u64
+    pub sibling_files_pruned: u64
+    pub files_rewritten: u64
+    pub files_removed: u64
+    pub chunks_before: u64
+    pub chunks_kept: u64
+    pub chunks_pruned: u64
+    pub sibling_chunks_pruned: u64
+    pub bytes_before: u64
+    pub bytes_after: u64
+    pub bytes_reclaimed: u64
+    pub elapsed_ns: u64
+}
+
+priv struct TrimTask {
+    priv dim: str
+    priv region_x: i32
+    priv region_z: i32
+    priv path: str
+    priv input_bytes: Vec<u8>
+    priv entities_path: Option<str>
+    priv entities_bytes: Vec<u8>
+    priv poi_path: Option<str>
+    priv poi_bytes: Vec<u8>
+    priv region_res: CompactRegionResult
+    priv entities_res: CompactRegionResult
+    priv poi_res: CompactRegionResult
+    priv has_entities_res: bool
+    priv has_poi_res: bool
+}
+
+priv fn region_lookup_key(dim: str, rx: i32, rz: i32) -> str {
+    "${dim}|${rx}|${rz}"
+}
+
+/// Prunes uninhabited chunks (`InhabitedTime < opts.min_inhabited_ticks`) across all dimensions
+/// in parallel, compacting kept chunks bit-for-bit without recompression, pruning matching
+/// sibling `entities/` and `poi/` chunk slots, and writing every modified file atomically.
+pub fn trim_world(
+    world_path: str,
+    opts: TrimOptions,
+) -> TrimReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let all_entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+
+    let region_entries: Vec<RegionEntry> = []
+    let entities_map: Map<str, str> = Map.new<str, str>()
+    let poi_map: Map<str, str> = Map.new<str, str>()
+
+    for i in 0u64..all_entries.len() {
+        let ent = all_entries[i]
+        let key: str = region_lookup_key(ent.dim, ent.region_x, ent.region_z)
+        match ent.category {
+            .Region => {
+                region_entries.push(move RegionEntry {
+                    dim: ent.dim.clone(),
+                    category: .Region,
+                    region_x: ent.region_x,
+                    region_z: ent.region_z,
+                    path: ent.path.clone(),
+                })
+            },
+            .Entities => {
+                entities_map.insert(move key, ent.path.clone())
+            },
+            .Poi => {
+                poi_map.insert(move key, ent.path.clone())
+            },
+        }
+    }
+
+    let batches: Vec<Vec<u64>> = loaded_region_batches(region_entries.view_of(), opts.batch_budget_bytes)?
+    let sibling_files_pruned: u64 = 0u64
+    let files_rewritten: u64 = 0u64
+    let files_removed: u64 = 0u64
+    let chunks_before: u64 = 0u64
+    let chunks_kept: u64 = 0u64
+    let chunks_pruned: u64 = 0u64
+    let sibling_chunks_pruned: u64 = 0u64
+    let bytes_before: u64 = 0u64
+    let bytes_after: u64 = 0u64
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let tasks: Vec<TrimTask> = Vec.with_capacity<TrimTask>(batch_indices.len())
+
+        for j in 0u64..batch_indices.len() {
+            let ent = region_entries[batch_indices[j]]
+            let raw: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            let key: str = region_lookup_key(ent.dim, ent.region_x, ent.region_z)
+            let ent_path: Option<str> = if opts.prune_siblings { entities_map.lookup_str(key) } else { .None }
+            let ent_bytes: Vec<u8> = match ent_path {
+                .Some(p) => std.sys.Fs.read(p) catch { e => fail .Io { msg: "${e}" } },
+                .None => [],
+            }
+            let p_path: Option<str> = if opts.prune_siblings { poi_map.lookup_str(key) } else { .None }
+            let p_bytes: Vec<u8> = match p_path {
+                .Some(p) => std.sys.Fs.read(p) catch { e => fail .Io { msg: "${e}" } },
+                .None => [],
+            }
+            tasks.push(move TrimTask {
+                dim: ent.dim.clone(),
+                region_x: ent.region_x,
+                region_z: ent.region_z,
+                path: ent.path.clone(),
+                input_bytes: move raw,
+                entities_path: move ent_path,
+                entities_bytes: move ent_bytes,
+                poi_path: move p_path,
+                poi_bytes: move p_bytes,
+                region_res: empty_compact_result(),
+                entities_res: empty_compact_result(),
+                poi_res: empty_compact_result(),
+                has_entities_res: false,
+                has_poi_res: false,
+            })
+        }
+
+        let n_tasks: u64 = tasks.len()
+        let min_inh: i64 = opts.min_inhabited_ticks
+        let spawn_r: i32 = opts.keep_spawn_radius
+
+        std.tasks.par_for_chunks_mut(mut tasks.slice_mut(0u64, n_tasks), 1u64, { _, mut slot =>
+            let scratch = std.compress.deflate.InflateScratch.new()
+            let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+            let tape = NbtTape.with_capacity(1024u64)
+            let res = trim_region_bytes(
+                slot[0].input_bytes.view_of(),
+                slot[0].region_x,
+                slot[0].region_z,
+                min_inh,
+                spawn_r,
+                mut scratch,
+                mut raw_buf,
+                mut tape,
+            )
+            if slot[0].entities_path.is_some() {
+                slot[0].entities_res = compact_region_bytes(
+                    slot[0].entities_bytes.view_of(),
+                    .Some(res.kept_mask.view_of()),
+                )
+                slot[0].has_entities_res = true
+            }
+            if slot[0].poi_path.is_some() {
+                slot[0].poi_res = compact_region_bytes(
+                    slot[0].poi_bytes.view_of(),
+                    .Some(res.kept_mask.view_of()),
+                )
+                slot[0].has_poi_res = true
+            }
+            slot[0].region_res = move res.compact
+        })
+
+        for j in 0u64..tasks.len() {
+            let rr = tasks[j].region_res
+            chunks_before += rr.chunks_before
+            chunks_kept += rr.chunks_kept
+            chunks_pruned += rr.chunks_pruned
+            bytes_before += rr.bytes_before
+
+            if rr.chunks_kept == 0u64 {
+                if opts.remove_empty_files {
+                    if !opts.dry_run {
+                        std.sys.Fs.remove(tasks[j].path) catch { e => fail .Io { msg: "${e}" } }
+                    }
+                    files_removed += 1u64
+                } else if rr.modified {
+                    if !opts.dry_run {
+                        std.sys.Fs.write_atomic(tasks[j].path, []) catch { e => fail .Io { msg: "${e}" } }
+                    }
+                    files_rewritten += 1u64
+                } else {
+                    bytes_after += rr.bytes_before
+                }
+            } else if rr.modified {
+                if !opts.dry_run {
+                    std.sys.Fs.write_atomic(tasks[j].path, tasks[j].region_res.bytes.view_of()) catch {
+                        e => fail .Io { msg: "${e}" },
+                    }
+                }
+                files_rewritten += 1u64
+                bytes_after += rr.bytes_after
+            } else {
+                bytes_after += rr.bytes_before
+            }
+
+            if tasks[j].has_entities_res {
+                if tasks[j].entities_path is .Some(ep) {
+                    let er = tasks[j].entities_res
+                    bytes_before += er.bytes_before
+                    sibling_chunks_pruned += er.chunks_pruned
+                    if er.chunks_kept == 0u64 {
+                        if opts.remove_empty_files {
+                            if !opts.dry_run {
+                                std.sys.Fs.remove(ep) catch { e => fail .Io { msg: "${e}" } }
+                            }
+                            files_removed += 1u64
+                            sibling_files_pruned += 1u64
+                        } else if er.modified {
+                            if !opts.dry_run {
+                                std.sys.Fs.write_atomic(ep, []) catch { e => fail .Io { msg: "${e}" } }
+                            }
+                            files_rewritten += 1u64
+                            sibling_files_pruned += 1u64
+                        } else {
+                            bytes_after += er.bytes_before
+                        }
+                    } else if er.modified {
+                        if !opts.dry_run {
+                            std.sys.Fs.write_atomic(ep, tasks[j].entities_res.bytes.view_of()) catch {
+                                e => fail .Io { msg: "${e}" },
+                            }
+                        }
+                        files_rewritten += 1u64
+                        sibling_files_pruned += 1u64
+                        bytes_after += er.bytes_after
+                    } else {
+                        bytes_after += er.bytes_before
+                    }
+                }
+            }
+
+            if tasks[j].has_poi_res {
+                if tasks[j].poi_path is .Some(pp) {
+                    let pr = tasks[j].poi_res
+                    bytes_before += pr.bytes_before
+                    sibling_chunks_pruned += pr.chunks_pruned
+                    if pr.chunks_kept == 0u64 {
+                        if opts.remove_empty_files {
+                            if !opts.dry_run {
+                                std.sys.Fs.remove(pp) catch { e => fail .Io { msg: "${e}" } }
+                            }
+                            files_removed += 1u64
+                            sibling_files_pruned += 1u64
+                        } else if pr.modified {
+                            if !opts.dry_run {
+                                std.sys.Fs.write_atomic(pp, []) catch { e => fail .Io { msg: "${e}" } }
+                            }
+                            files_rewritten += 1u64
+                            sibling_files_pruned += 1u64
+                        } else {
+                            bytes_after += pr.bytes_before
+                        }
+                    } else if pr.modified {
+                        if !opts.dry_run {
+                            std.sys.Fs.write_atomic(pp, tasks[j].poi_res.bytes.view_of()) catch {
+                                e => fail .Io { msg: "${e}" },
+                            }
+                        }
+                        files_rewritten += 1u64
+                        sibling_files_pruned += 1u64
+                        bytes_after += pr.bytes_after
+                    } else {
+                        bytes_after += pr.bytes_before
+                    }
+                }
+            }
+        }
+    }
+
+    let reclaimed: u64 = if bytes_before > bytes_after { bytes_before - bytes_after } else { 0u64 }
+    TrimReport {
+        world_path: world_path.clone(),
+        dry_run: opts.dry_run,
+        min_inhabited_ticks: opts.min_inhabited_ticks,
+        region_files_scanned: region_entries.len(),
+        sibling_files_pruned,
+        files_rewritten,
+        files_removed,
+        chunks_before,
+        chunks_kept,
+        chunks_pruned,
+        sibling_chunks_pruned,
+        bytes_before,
+        bytes_after,
+        bytes_reclaimed: reclaimed,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Copy World Search (`find-block`, `find-entity`, `find-nbt-key`)
+// ---------------------------------------------------------------------------
+
+/// Options shared by [[find_block_in_world]], [[find_entity_in_world]], and [[find_nbt_key_in_world]].
+@derive(Copy, Eq, Show)
+pub struct SearchOptions {
+    /// When `false`, matches exact byte equality; when `true`, matches substring.
+    pub substring: bool
+    /// Maximum coordinate records returned (`0` = unlimited). Total match count is always exact.
+    pub limit: u64
+    /// Maximum bytes of `.mca` files loaded per parallel batch (`0` = 128 MiB default).
+    pub batch_budget_bytes: u64
+}
+
+pub fn SearchOptions.default() -> SearchOptions {
+    SearchOptions {
+        substring: false,
+        limit: 100u64,
+        batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+    }
+}
+
+/// One matching block placement coordinate returned by [[find_block_in_world]].
+pub struct BlockMatch {
+    pub dim: str
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub block_id: str
+}
+
+/// Result of [[find_block_in_world]].
+pub struct BlockSearchReport {
+    pub query: str
+    pub total_matches: u64
+    pub chunks_matched: u64
+    pub chunks_scanned: u64
+    pub matches: Vec<BlockMatch>
+    pub elapsed_ns: u64
+}
+
+priv struct BlockSearchWorker {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv raw_buf: Vec<u8>
+    priv tape: NbtTape
+    priv pal_match: Vec<bool>
+    priv pal_names: Vec<str>
+    priv total_matches: u64
+    priv chunks_matched: u64
+    priv chunks_scanned: u64
+    priv matches: Vec<BlockMatch>
+}
+
+priv fn make_block_search_workers(width: u64) -> Vec<BlockSearchWorker> {
+    let ws: Vec<BlockSearchWorker> = Vec.with_capacity<BlockSearchWorker>(width)
+    for _ in 0u64..width {
+        ws.push(move BlockSearchWorker {
+            scratch: std.compress.deflate.InflateScratch.new(),
+            raw_buf: Vec.with_capacity_u8(131_072u64),
+            tape: NbtTape.with_capacity(1024u64),
+            pal_match: Vec.with_capacity<bool>(64u64),
+            pal_names: Vec.with_capacity<str>(64u64),
+            total_matches: 0u64,
+            chunks_matched: 0u64,
+            chunks_scanned: 0u64,
+            matches: [],
+        })
+    }
+    ws
+}
+
+priv fn search_chunk_blocks_tape(
+    reg: LoadedRegionBuf,
+    item: ValidSlotEntry,
+    query_bytes: [u8],
+    substring: bool,
+    worker_limit: u64,
+    mut w: BlockSearchWorker,
+) {
+    let dec_res = try decompress_chunk_loc_into(
+        reg.bytes.view_of(),
+        item.slot,
+        item.loc,
+        mut w.scratch,
+        mut w.raw_buf,
+    )
+    if dec_res.is_err() { return }
+    let raw: [u8] = w.raw_buf.view_of()
+    let tape_res = try decode_nbt_tape_into(raw, mut w.tape)
+    if tape_res.is_err() { return }
+    w.chunks_scanned += 1u64
+
+    let .Some(sec_list) = w.tape.find_field_str(raw, 0u32, "sections") else { return }
+    let sle = w.tape.entries[sec_list.to_u64()]
+    if sle.tag != TAG_LIST || sle.elem_type != TAG_COMPOUND { return }
+
+    let fallback_cx: i32 = reg.region_x * 32i32 + (item.slot & 31u64).to_i32()
+    let fallback_cz: i32 = reg.region_z * 32i32 + (item.slot >> 5u64).to_i32()
+    let cx: i32 = if w.tape.find_field_str(raw, 0u32, "xPos") is .Some(ix) {
+        if w.tape.entries[ix.to_u64()].tag == TAG_INT { w.tape.read_i32(raw, ix) } else { fallback_cx }
+    } else {
+        fallback_cx
+    }
+    let cz: i32 = if w.tape.find_field_str(raw, 0u32, "zPos") is .Some(iz) {
+        if w.tape.entries[iz.to_u64()].tag == TAG_INT { w.tape.read_i32(raw, iz) } else { fallback_cz }
+    } else {
+        fallback_cz
+    }
+    let base_x: i32 = cx * 16i32
+    let base_z: i32 = cz * 16i32
+
+    let chunk_hits: u64 = 0u64
+    let cur_sec: u32 = sec_list + 1u32
+    let end_sec: u32 = sle.val_off
+    while cur_sec < end_sec {
+        if w.tape.entries[cur_sec.to_u64()].tag == TAG_COMPOUND {
+            if w.tape.find_field_str(raw, cur_sec, "block_states") is .Some(bs_idx) {
+                if w.tape.entries[bs_idx.to_u64()].tag == TAG_COMPOUND {
+                    if w.tape.find_field_str(raw, bs_idx, "palette") is .Some(pal_idx) {
+                        let pe = w.tape.entries[pal_idx.to_u64()]
+                        if pe.tag == TAG_LIST && pe.elem_type == TAG_COMPOUND && pe.val_aux > 0u32 {
+                            let pal_len: u64 = pe.val_aux.to_u64()
+                            w.pal_match.clear()
+                            w.pal_names.clear()
+                            let any_match: bool = false
+                            let pcur: u32 = pal_idx + 1u32
+                            let pend: u32 = pe.val_off
+                            while pcur < pend {
+                                let matched: bool = false
+                                let bname: str = ""
+                                if w.tape.entries[pcur.to_u64()].tag == TAG_COMPOUND {
+                                    if w.tape.find_field_str(raw, pcur, "Name") is .Some(n_idx) {
+                                        if w.tape.entries[n_idx.to_u64()].tag == TAG_STRING {
+                                            let nb: [u8] = w.tape.str_raw_bytes(raw, n_idx)
+                                            if bytes_match_query(nb, query_bytes, substring) {
+                                                matched = true
+                                                any_match = true
+                                                bname = decode_tape_str_lossy(w.tape, raw, n_idx)
+                                            }
+                                        }
+                                    }
+                                }
+                                w.pal_match.push(matched)
+                                w.pal_names.push(move bname)
+                                pcur = w.tape.next_sibling(pcur)
+                            }
+
+                            // Zero-copy fast reject: skip 4096-block array entirely if no palette entry matches!
+                            if any_match {
+                                let sec_y: i32 = if w.tape.find_field_str(raw, cur_sec, "Y") is .Some(yi) {
+                                    if w.tape.entries[yi.to_u64()].tag == TAG_BYTE {
+                                        w.tape.read_i8(raw, yi).to_i32()
+                                    } else {
+                                        0i32
+                                    }
+                                } else {
+                                    0i32
+                                }
+                                let base_y: i32 = sec_y * 16i32
+
+                                if pal_len == 1u64 {
+                                    chunk_hits += SECTION_VOLUME
+                                    let bname: str = w.pal_names[0u64].clone()
+                                    for pos in 0u64..SECTION_VOLUME {
+                                        if worker_limit != 0u64 && w.matches.len() >= worker_limit { break }
+                                        let lx: i32 = (pos & 15u64).to_i32()
+                                        let lz: i32 = ((pos >> 4u64) & 15u64).to_i32()
+                                        let ly: i32 = (pos >> 8u64).to_i32()
+                                        w.matches.push(move BlockMatch {
+                                            dim: reg.dim.clone(),
+                                            x: base_x + lx,
+                                            y: base_y + ly,
+                                            z: base_z + lz,
+                                            block_id: bname.clone(),
+                                        })
+                                    }
+                                } else if w.tape.find_field_str(raw, bs_idx, "data") is .Some(data_idx) {
+                                    let de = w.tape.entries[data_idx.to_u64()]
+                                    if de.tag == TAG_LONG_ARRAY {
+                                        let bits: u64 = block_bits_per_entry(pal_len).to_u64()
+                                        let per_long: u64 = 64u64 / bits
+                                        let expected: u64 = (SECTION_VOLUME + per_long - 1u64) / per_long
+                                        if de.val_aux.to_u64() >= expected {
+                                            let mask: u64 = (1u64 << bits) - 1u64
+                                            let pos: u64 = 0u64
+                                            for li in 0u64..expected {
+                                                let word: u64 = w.tape.long_at(raw, data_idx, li).to_u64()
+                                                let take: u64 = if SECTION_VOLUME - pos < per_long {
+                                                    SECTION_VOLUME - pos
+                                                } else {
+                                                    per_long
+                                                }
+                                                let shifted: u64 = word
+                                                for _ in 0u64..take {
+                                                    let pidx: u64 = shifted & mask
+                                                    if pidx < w.pal_match.len() && w.pal_match[pidx] {
+                                                        chunk_hits += 1u64
+                                                        if worker_limit == 0u64 || w.matches.len() < worker_limit {
+                                                            let lx: i32 = (pos & 15u64).to_i32()
+                                                            let lz: i32 = ((pos >> 4u64) & 15u64).to_i32()
+                                                            let ly: i32 = (pos >> 8u64).to_i32()
+                                                            w.matches.push(move BlockMatch {
+                                                                dim: reg.dim.clone(),
+                                                                x: base_x + lx,
+                                                                y: base_y + ly,
+                                                                z: base_z + lz,
+                                                                block_id: w.pal_names[pidx].clone(),
+                                                            })
+                                                        }
+                                                    }
+                                                    shifted = shifted >> bits
+                                                    pos += 1u64
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur_sec = w.tape.next_sibling(cur_sec)
+    }
+
+    if chunk_hits > 0u64 {
+        w.chunks_matched += 1u64
+        w.total_matches += chunk_hits
+    }
+}
+
+/// Searches an entire Minecraft world in parallel via zero-copy [[NbtTape]] for any block ID
+/// (e.g. `"minecraft:spawner"`, `"minecraft:end_portal_frame"`, `"ae2:controller"`), returning
+/// exact `(dim, x, y, z)` coordinates and total placement counts.
+pub fn find_block_in_world(
+    world_path: str,
+    block_query: str,
+    opts: SearchOptions,
+) -> BlockSearchReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let all_entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+    let entries: Vec<RegionEntry> = []
+    for i in 0u64..all_entries.len() {
+        if all_entries[i].category == .Region {
+            entries.push(move RegionEntry {
+                dim: all_entries[i].dim.clone(),
+                category: .Region,
+                region_x: all_entries[i].region_x,
+                region_z: all_entries[i].region_z,
+                path: all_entries[i].path.clone(),
+            })
+        }
+    }
+
+    let pool_w: u64 = std.tasks.Tasks.width()
+    let n_workers: u64 = if pool_w == 0u64 { 1u64 } else { pool_w }
+    let workers: Vec<BlockSearchWorker> = make_block_search_workers(n_workers)
+    let batches: Vec<Vec<u64>> = loaded_region_batches(entries.view_of(), opts.batch_budget_bytes)?
+    let qbytes: Vec<u8> = std.bytes.of_str(block_query)
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let loaded: Vec<LoadedRegionBuf> = Vec.with_capacity<LoadedRegionBuf>(batch_indices.len())
+        let work_items: Vec<ValidSlotEntry> = []
+        for j in 0u64..batch_indices.len() {
+            let ent = entries[batch_indices[j]]
+            let bytes: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            let local_idx: u64 = loaded.len()
+            let audit = audit_region_bytes(local_idx, ent.dim, ent.path, bytes.view_of())
+            for k in 0u64..audit.valid_slots.len() {
+                work_items.push(audit.valid_slots[k])
+            }
+            loaded.push(move LoadedRegionBuf {
+                dim_idx: 0u64,
+                dim: ent.dim.clone(),
+                path: ent.path.clone(),
+                category: .Region,
+                region_x: ent.region_x,
+                region_z: ent.region_z,
+                bytes: move bytes,
+            })
+        }
+
+        if !work_items.is_empty() {
+            let loaded_view: [LoadedRegionBuf] = loaded.view_of()
+            let items_view: [ValidSlotEntry] = work_items.view_of()
+            let total_items: u64 = items_view.len()
+            let qv: [u8] = qbytes.view_of()
+            let sub: bool = opts.substring
+            let wlim: u64 = opts.limit
+            let cursor = std.sync.Atomic.new(0u64)
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, n_workers), 1u64, { _, mut slot =>
+                while true {
+                    let start: u64 = cursor.fetch_add(16u64, std.sync.Ordering.Relaxed)
+                    if start >= total_items { break }
+                    let end: u64 = if start + 16u64 < total_items { start + 16u64 } else { total_items }
+                    for idx in start..end {
+                        let it = items_view[idx]
+                        search_chunk_blocks_tape(loaded_view[it.file_idx], it, qv, sub, wlim, mut slot[0])
+                    }
+                }
+            })
+        }
+    }
+
+    let total_matches: u64 = 0u64
+    let chunks_matched: u64 = 0u64
+    let chunks_scanned: u64 = 0u64
+    let all_matches: Vec<BlockMatch> = []
+    for wi in 0u64..workers.len() {
+        total_matches += workers[wi].total_matches
+        chunks_matched += workers[wi].chunks_matched
+        chunks_scanned += workers[wi].chunks_scanned
+        for mi in 0u64..workers[wi].matches.len() {
+            all_matches.push(move BlockMatch {
+                dim: workers[wi].matches[mi].dim.clone(),
+                x: workers[wi].matches[mi].x,
+                y: workers[wi].matches[mi].y,
+                z: workers[wi].matches[mi].z,
+                block_id: workers[wi].matches[mi].block_id.clone(),
+            })
+        }
+    }
+    all_matches.sort_by({ a, b =>
+        let cd = cmp_str_ord(a.dim, b.dim)
+        if cd != .Equal { return cd }
+        let cx = cmp_i32_ord(a.x, b.x)
+        if cx != .Equal { return cx }
+        let cy = cmp_i32_ord(a.y, b.y)
+        if cy != .Equal { return cy }
+        cmp_i32_ord(a.z, b.z)
+    })
+    let matches: Vec<BlockMatch> = if opts.limit > 0u64 && all_matches.len() > opts.limit {
+        let trimmed: Vec<BlockMatch> = Vec.with_capacity<BlockMatch>(opts.limit)
+        for i in 0u64..opts.limit {
+            trimmed.push(move BlockMatch {
+                dim: all_matches[i].dim.clone(),
+                x: all_matches[i].x,
+                y: all_matches[i].y,
+                z: all_matches[i].z,
+                block_id: all_matches[i].block_id.clone(),
+            })
+        }
+        trimmed
+    } else {
+        all_matches
+    }
+
+    BlockSearchReport {
+        query: block_query.clone(),
+        total_matches,
+        chunks_matched,
+        chunks_scanned,
+        matches: move matches,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}
+
+/// One matching entity coordinate returned by [[find_entity_in_world]].
+pub struct EntityMatch {
+    pub dim: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub block_x: i32
+    pub block_y: i32
+    pub block_z: i32
+    pub entity_id: str
+}
+
+/// Result of [[find_entity_in_world]].
+pub struct EntitySearchReport {
+    pub query: str
+    pub total_matches: u64
+    pub chunks_matched: u64
+    pub chunks_scanned: u64
+    pub matches: Vec<EntityMatch>
+    pub elapsed_ns: u64
+}
+
+priv struct EntitySearchWorker {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv raw_buf: Vec<u8>
+    priv tape: NbtTape
+    priv total_matches: u64
+    priv chunks_matched: u64
+    priv chunks_scanned: u64
+    priv matches: Vec<EntityMatch>
+}
+
+priv fn make_entity_search_workers(width: u64) -> Vec<EntitySearchWorker> {
+    let ws: Vec<EntitySearchWorker> = Vec.with_capacity<EntitySearchWorker>(width)
+    for _ in 0u64..width {
+        ws.push(move EntitySearchWorker {
+            scratch: std.compress.deflate.InflateScratch.new(),
+            raw_buf: Vec.with_capacity_u8(65_536u64),
+            tape: NbtTape.with_capacity(512u64),
+            total_matches: 0u64,
+            chunks_matched: 0u64,
+            chunks_scanned: 0u64,
+            matches: [],
+        })
+    }
+    ws
+}
+
+priv fn search_entity_list_tape(
+    dim: str,
+    tape: NbtTape,
+    raw: [u8],
+    list_idx: u32,
+    query_bytes: [u8],
+    substring: bool,
+    worker_limit: u64,
+    mut hits_out: u64,
+    mut matches: Vec<EntityMatch>,
+) {
+    let le = tape.entries[list_idx.to_u64()]
+    if le.tag != TAG_LIST || le.elem_type != TAG_COMPOUND { return }
+    let cur: u32 = list_idx + 1u32
+    let end: u32 = le.val_off
+    while cur < end {
+        if tape.entries[cur.to_u64()].tag == TAG_COMPOUND {
+            if tape.find_field_str(raw, cur, "id") is .Some(id_idx) {
+                if tape.entries[id_idx.to_u64()].tag == TAG_STRING {
+                    let raw_id: [u8] = tape.str_raw_bytes(raw, id_idx)
+                    if bytes_match_query(raw_id, query_bytes, substring) {
+                        hits_out += 1u64
+                        if worker_limit == 0u64 || matches.len() < worker_limit {
+                            let px: f64 = 0.0
+                            let py: f64 = 0.0
+                            let pz: f64 = 0.0
+                            if tape.find_field_str(raw, cur, "Pos") is .Some(pos_idx) {
+                                let pe = tape.entries[pos_idx.to_u64()]
+                                if pe.tag == TAG_LIST && pe.elem_type == TAG_DOUBLE && pe.val_aux >= 3u32 {
+                                    px = tape.list_f64_at(raw, pos_idx, 0u64)
+                                    py = tape.list_f64_at(raw, pos_idx, 1u64)
+                                    pz = tape.list_f64_at(raw, pos_idx, 2u64)
+                                }
+                            }
+                            let eid: str = decode_tape_str_lossy(tape, raw, id_idx)
+                            matches.push(move EntityMatch {
+                                dim: dim.clone(),
+                                x: px,
+                                y: py,
+                                z: pz,
+                                block_x: floor_f64_to_i32(px),
+                                block_y: floor_f64_to_i32(py),
+                                block_z: floor_f64_to_i32(pz),
+                                entity_id: move eid,
+                            })
+                        }
+                    }
+                }
+            }
+            if tape.find_field_str(raw, cur, "Passengers") is .Some(pass_idx) {
+                search_entity_list_tape(
+                    dim,
+                    tape,
+                    raw,
+                    pass_idx,
+                    query_bytes,
+                    substring,
+                    worker_limit,
+                    mut hits_out,
+                    mut matches,
+                )
+            }
+        }
+        cur = tape.next_sibling(cur)
+    }
+}
+
+priv fn search_chunk_entities_tape(
+    reg: LoadedRegionBuf,
+    item: ValidSlotEntry,
+    query_bytes: [u8],
+    substring: bool,
+    worker_limit: u64,
+    mut w: EntitySearchWorker,
+) {
+    let dec_res = try decompress_chunk_loc_into(
+        reg.bytes.view_of(),
+        item.slot,
+        item.loc,
+        mut w.scratch,
+        mut w.raw_buf,
+    )
+    if dec_res.is_err() { return }
+    let raw: [u8] = w.raw_buf.view_of()
+    let tape_res = try decode_nbt_tape_into(raw, mut w.tape)
+    if tape_res.is_err() { return }
+    w.chunks_scanned += 1u64
+
+    let chunk_hits: u64 = 0u64
+    if w.tape.find_field_str(raw, 0u32, "Entities") is .Some(ent_list) {
+        search_entity_list_tape(
+            reg.dim,
+            w.tape,
+            raw,
+            ent_list,
+            query_bytes,
+            substring,
+            worker_limit,
+            mut chunk_hits,
+            mut w.matches,
+        )
+    }
+    if chunk_hits > 0u64 {
+        w.chunks_matched += 1u64
+        w.total_matches += chunk_hits
+    }
+}
+
+/// Searches all `entities/` (and legacy inline region `Entities`) across all dimensions in
+/// parallel via zero-copy [[NbtTape]] for any entity ID, returning exact `(dim, x, y, z)` coordinates.
+pub fn find_entity_in_world(
+    world_path: str,
+    entity_query: str,
+    opts: SearchOptions,
+) -> EntitySearchReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let all_entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+    let entries: Vec<RegionEntry> = []
+    for i in 0u64..all_entries.len() {
+        if all_entries[i].category == .Entities {
+            entries.push(move RegionEntry {
+                dim: all_entries[i].dim.clone(),
+                category: .Entities,
+                region_x: all_entries[i].region_x,
+                region_z: all_entries[i].region_z,
+                path: all_entries[i].path.clone(),
+            })
+        }
+    }
+    // Fallback: if no `entities/` files exist (e.g. a single region `.mca` passed directly), search region files too.
+    if entries.is_empty() {
+        for i in 0u64..all_entries.len() {
+            if all_entries[i].category == .Region {
+                entries.push(move RegionEntry {
+                    dim: all_entries[i].dim.clone(),
+                    category: .Region,
+                    region_x: all_entries[i].region_x,
+                    region_z: all_entries[i].region_z,
+                    path: all_entries[i].path.clone(),
+                })
+            }
+        }
+    }
+
+    let pool_w: u64 = std.tasks.Tasks.width()
+    let n_workers: u64 = if pool_w == 0u64 { 1u64 } else { pool_w }
+    let workers: Vec<EntitySearchWorker> = make_entity_search_workers(n_workers)
+    let batches: Vec<Vec<u64>> = loaded_region_batches(entries.view_of(), opts.batch_budget_bytes)?
+    let qbytes: Vec<u8> = std.bytes.of_str(entity_query)
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let loaded: Vec<LoadedRegionBuf> = Vec.with_capacity<LoadedRegionBuf>(batch_indices.len())
+        let work_items: Vec<ValidSlotEntry> = []
+        for j in 0u64..batch_indices.len() {
+            let ent = entries[batch_indices[j]]
+            let bytes: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            let local_idx: u64 = loaded.len()
+            let audit = audit_region_bytes(local_idx, ent.dim, ent.path, bytes.view_of())
+            for k in 0u64..audit.valid_slots.len() {
+                work_items.push(audit.valid_slots[k])
+            }
+            loaded.push(move LoadedRegionBuf {
+                dim_idx: 0u64,
+                dim: ent.dim.clone(),
+                path: ent.path.clone(),
+                category: ent.category,
+                region_x: ent.region_x,
+                region_z: ent.region_z,
+                bytes: move bytes,
+            })
+        }
+
+        if !work_items.is_empty() {
+            let loaded_view: [LoadedRegionBuf] = loaded.view_of()
+            let items_view: [ValidSlotEntry] = work_items.view_of()
+            let total_items: u64 = items_view.len()
+            let qv: [u8] = qbytes.view_of()
+            let sub: bool = opts.substring
+            let wlim: u64 = opts.limit
+            let cursor = std.sync.Atomic.new(0u64)
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, n_workers), 1u64, { _, mut slot =>
+                while true {
+                    let start: u64 = cursor.fetch_add(16u64, std.sync.Ordering.Relaxed)
+                    if start >= total_items { break }
+                    let end: u64 = if start + 16u64 < total_items { start + 16u64 } else { total_items }
+                    for idx in start..end {
+                        let it = items_view[idx]
+                        search_chunk_entities_tape(loaded_view[it.file_idx], it, qv, sub, wlim, mut slot[0])
+                    }
+                }
+            })
+        }
+    }
+
+    let total_matches: u64 = 0u64
+    let chunks_matched: u64 = 0u64
+    let chunks_scanned: u64 = 0u64
+    let all_matches: Vec<EntityMatch> = []
+    for wi in 0u64..workers.len() {
+        total_matches += workers[wi].total_matches
+        chunks_matched += workers[wi].chunks_matched
+        chunks_scanned += workers[wi].chunks_scanned
+        for mi in 0u64..workers[wi].matches.len() {
+            all_matches.push(move EntityMatch {
+                dim: workers[wi].matches[mi].dim.clone(),
+                x: workers[wi].matches[mi].x,
+                y: workers[wi].matches[mi].y,
+                z: workers[wi].matches[mi].z,
+                block_x: workers[wi].matches[mi].block_x,
+                block_y: workers[wi].matches[mi].block_y,
+                block_z: workers[wi].matches[mi].block_z,
+                entity_id: workers[wi].matches[mi].entity_id.clone(),
+            })
+        }
+    }
+    all_matches.sort_by({ a, b =>
+        let cd = cmp_str_ord(a.dim, b.dim)
+        if cd != .Equal { return cd }
+        let cx = cmp_i32_ord(a.block_x, b.block_x)
+        if cx != .Equal { return cx }
+        let cy = cmp_i32_ord(a.block_y, b.block_y)
+        if cy != .Equal { return cy }
+        cmp_i32_ord(a.block_z, b.block_z)
+    })
+    let matches: Vec<EntityMatch> = if opts.limit > 0u64 && all_matches.len() > opts.limit {
+        let trimmed: Vec<EntityMatch> = Vec.with_capacity<EntityMatch>(opts.limit)
+        for i in 0u64..opts.limit {
+            trimmed.push(move EntityMatch {
+                dim: all_matches[i].dim.clone(),
+                x: all_matches[i].x,
+                y: all_matches[i].y,
+                z: all_matches[i].z,
+                block_x: all_matches[i].block_x,
+                block_y: all_matches[i].block_y,
+                block_z: all_matches[i].block_z,
+                entity_id: all_matches[i].entity_id.clone(),
+            })
+        }
+        trimmed
+    } else {
+        all_matches
+    }
+
+    EntitySearchReport {
+        query: entity_query.clone(),
+        total_matches,
+        chunks_matched,
+        chunks_scanned,
+        matches: move matches,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}
+
+/// One matching NBT key occurrence returned by [[find_nbt_key_in_world]].
+pub struct NbtKeyMatch {
+    pub dim: str
+    pub category: RegionCategory
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub key: str
+    pub tag_name: str
+    pub preview: str
+}
+
+/// Result of [[find_nbt_key_in_world]].
+pub struct NbtKeySearchReport {
+    pub query: str
+    pub total_matches: u64
+    pub chunks_matched: u64
+    pub chunks_scanned: u64
+    pub matches: Vec<NbtKeyMatch>
+    pub elapsed_ns: u64
+}
+
+priv struct NbtKeySearchWorker {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv raw_buf: Vec<u8>
+    priv tape: NbtTape
+    priv total_matches: u64
+    priv chunks_matched: u64
+    priv chunks_scanned: u64
+    priv matches: Vec<NbtKeyMatch>
+}
+
+priv fn make_nbt_key_search_workers(width: u64) -> Vec<NbtKeySearchWorker> {
+    let ws: Vec<NbtKeySearchWorker> = Vec.with_capacity<NbtKeySearchWorker>(width)
+    for _ in 0u64..width {
+        ws.push(move NbtKeySearchWorker {
+            scratch: std.compress.deflate.InflateScratch.new(),
+            raw_buf: Vec.with_capacity_u8(131_072u64),
+            tape: NbtTape.with_capacity(1024u64),
+            total_matches: 0u64,
+            chunks_matched: 0u64,
+            chunks_scanned: 0u64,
+            matches: [],
+        })
+    }
+    ws
+}
+
+priv fn tape_entry_preview(tape: NbtTape, raw: [u8], idx: u32) -> str {
+    let e = tape.entries[idx.to_u64()]
+    match e.tag {
+        1u8 => "${tape.read_i8(raw, idx)}",
+        2u8 => "${tape.read_i16(raw, idx)}",
+        3u8 => "${tape.read_i32(raw, idx)}",
+        4u8 => "${tape.read_i64(raw, idx)}",
+        5u8 => "${tape.read_f32(raw, idx)}",
+        6u8 => "${tape.read_f64(raw, idx)}",
+        7u8 => "byte[${e.val_aux}]",
+        8u8 => {
+            let s: str = decode_tape_str_lossy(tape, raw, idx)
+            if s.len() > 48u64 {
+                let cut: u64 = s.floor_char_boundary(48u64)
+                "${s[0u64..cut]}..."
+            } else {
+                s
+            }
+        },
+        9u8 => "list<${nbt_tag_name(e.elem_type)}>[${e.val_aux}]",
+        10u8 => "compound{${e.val_aux}}",
+        11u8 => "int[${e.val_aux}]",
+        12u8 => "long[${e.val_aux}]",
+        _ => "",
+    }
+}
+
+/// Checks if `tape_idx` lies inside a compound with explicit `(x, y, z)` (block entity) or `Pos`
+/// (entity), falling back to the chunk origin `(cx*16, y_fallback, cz*16)`.
+priv fn resolve_nbt_key_coords(
+    tape: NbtTape,
+    raw: [u8],
+    tape_idx: u32,
+    fallback_x: i32,
+    fallback_y: i32,
+    fallback_z: i32,
+) -> (i32, i32, i32) {
+    let best_x: i32 = fallback_x
+    let best_y: i32 = fallback_y
+    let best_z: i32 = fallback_z
+
+    // Scan enclosing compounds from outermost to innermost (last matching compound wins).
+    let n: u64 = tape.entries.len()
+    for i in 1u64..n {
+        if i.to_u32() >= tape_idx { break }
+        let e = tape.entries[i]
+        if e.tag == TAG_COMPOUND && e.val_off > tape_idx {
+            let ci: u32 = i.to_u32()
+            if tape.find_field_str(raw, ci, "x") is .Some(ix) {
+                if tape.find_field_str(raw, ci, "y") is .Some(iy) {
+                    if tape.find_field_str(raw, ci, "z") is .Some(iz) {
+                        if tape.entries[ix.to_u64()].tag == TAG_INT &&
+                           tape.entries[iy.to_u64()].tag == TAG_INT &&
+                           tape.entries[iz.to_u64()].tag == TAG_INT {
+                            best_x = tape.read_i32(raw, ix)
+                            best_y = tape.read_i32(raw, iy)
+                            best_z = tape.read_i32(raw, iz)
+                        }
+                    }
+                }
+            } else if tape.find_field_str(raw, ci, "Pos") is .Some(pos_idx) {
+                let pe = tape.entries[pos_idx.to_u64()]
+                if pe.tag == TAG_LIST && pe.elem_type == TAG_DOUBLE && pe.val_aux >= 3u32 {
+                    best_x = floor_f64_to_i32(tape.list_f64_at(raw, pos_idx, 0u64))
+                    best_y = floor_f64_to_i32(tape.list_f64_at(raw, pos_idx, 1u64))
+                    best_z = floor_f64_to_i32(tape.list_f64_at(raw, pos_idx, 2u64))
+                }
+            }
+        }
+    }
+    (best_x, best_y, best_z)
+}
+
+priv fn search_chunk_nbt_keys_tape(
+    reg: LoadedRegionBuf,
+    item: ValidSlotEntry,
+    query_bytes: [u8],
+    substring: bool,
+    worker_limit: u64,
+    mut w: NbtKeySearchWorker,
+) {
+    let dec_res = try decompress_chunk_loc_into(
+        reg.bytes.view_of(),
+        item.slot,
+        item.loc,
+        mut w.scratch,
+        mut w.raw_buf,
+    )
+    if dec_res.is_err() { return }
+    let raw: [u8] = w.raw_buf.view_of()
+    let tape_res = try decode_nbt_tape_into(raw, mut w.tape)
+    if tape_res.is_err() { return }
+    w.chunks_scanned += 1u64
+
+    let entries: [TapeEntry] = w.tape.entries.view_of()
+    let qlen: u64 = query_bytes.len()
+    let chunk_hits: u64 = 0u64
+
+    let fallback_cx: i32 = reg.region_x * 32i32 + (item.slot & 31u64).to_i32()
+    let fallback_cz: i32 = reg.region_z * 32i32 + (item.slot >> 5u64).to_i32()
+    let resolved_chunk: bool = false
+    let cx: i32 = fallback_cx
+    let cz: i32 = fallback_cz
+    let cy_base: i32 = 0i32
+
+    for i in 1u64..entries.len() {
+        let e = entries[i]
+        let klen: u64 = e.key_len.to_u64()
+        if klen == 0u64 { continue }
+        if !substring && klen != qlen { continue }
+        let koff: u64 = e.key_off.to_u64()
+        let kslice: [u8] = raw[koff..koff + klen]
+        if bytes_match_query(kslice, query_bytes, substring) {
+            chunk_hits += 1u64
+            if worker_limit == 0u64 || w.matches.len() < worker_limit {
+                if !resolved_chunk {
+                    resolved_chunk = true
+                    if w.tape.find_field_str(raw, 0u32, "xPos") is .Some(ix) {
+                        if w.tape.entries[ix.to_u64()].tag == TAG_INT { cx = w.tape.read_i32(raw, ix) }
+                    } else if w.tape.find_field_str(raw, 0u32, "Position") is .Some(ip) {
+                        let pe = w.tape.entries[ip.to_u64()]
+                        if pe.tag == TAG_INT_ARRAY && pe.val_aux >= 2u32 {
+                            cx = w.tape.int_at(raw, ip, 0u64)
+                            cz = w.tape.int_at(raw, ip, 1u64)
+                        }
+                    }
+                    if w.tape.find_field_str(raw, 0u32, "zPos") is .Some(iz) {
+                        if w.tape.entries[iz.to_u64()].tag == TAG_INT { cz = w.tape.read_i32(raw, iz) }
+                    }
+                    if w.tape.find_field_str(raw, 0u32, "yPos") is .Some(iy) {
+                        if w.tape.entries[iy.to_u64()].tag == TAG_INT {
+                            cy_base = w.tape.read_i32(raw, iy) * 16i32
+                        }
+                    }
+                }
+                let (mx, my, mz) = resolve_nbt_key_coords(
+                    w.tape,
+                    raw,
+                    i.to_u32(),
+                    cx * 16i32,
+                    cy_base,
+                    cz * 16i32,
+                )
+                let dec_key = try decode_mutf8(kslice)
+                let key_str: str = match dec_key {
+                    .Ok(s) => s,
+                    .Err(_) => "<invalid-mutf8>",
+                }
+                let prev: str = tape_entry_preview(w.tape, raw, i.to_u32())
+                w.matches.push(move NbtKeyMatch {
+                    dim: reg.dim.clone(),
+                    category: reg.category,
+                    x: mx,
+                    y: my,
+                    z: mz,
+                    chunk_x: cx,
+                    chunk_z: cz,
+                    key: move key_str,
+                    tag_name: nbt_tag_name(e.tag),
+                    preview: move prev,
+                })
+            }
+        }
+    }
+
+    if chunk_hits > 0u64 {
+        w.chunks_matched += 1u64
+        w.total_matches += chunk_hits
+    }
+}
+
+/// Searches every `.mca` file (`region/`, `entities/`, `poi/` across all dimensions) in parallel
+/// via zero-copy [[NbtTape]] for any NBT compound key name, returning exact `(dim, x, y, z)`
+/// coordinates (resolving enclosing block-entity `(x,y,z)` or entity `Pos` when available).
+pub fn find_nbt_key_in_world(
+    world_path: str,
+    key_query: str,
+    opts: SearchOptions,
+) -> NbtKeySearchReport needs { std.sys.Fs, std.tasks.Tasks } fails { WorldToolError } {
+    let t0: u64 = std.perf.now_ns()
+    let entries: Vec<RegionEntry> = discover_world_regions(world_path)?
+    let pool_w: u64 = std.tasks.Tasks.width()
+    let n_workers: u64 = if pool_w == 0u64 { 1u64 } else { pool_w }
+    let workers: Vec<NbtKeySearchWorker> = make_nbt_key_search_workers(n_workers)
+    let batches: Vec<Vec<u64>> = loaded_region_batches(entries.view_of(), opts.batch_budget_bytes)?
+    let qbytes: Vec<u8> = std.bytes.of_str(key_query)
+
+    for bi in 0u64..batches.len() {
+        let batch_indices: [u64] = batches[bi].view_of()
+        let loaded: Vec<LoadedRegionBuf> = Vec.with_capacity<LoadedRegionBuf>(batch_indices.len())
+        let work_items: Vec<ValidSlotEntry> = []
+        for j in 0u64..batch_indices.len() {
+            let ent = entries[batch_indices[j]]
+            let bytes: Vec<u8> = std.sys.Fs.read(ent.path) catch {
+                e => fail .Io { msg: "${e}" },
+            }
+            let local_idx: u64 = loaded.len()
+            let audit = audit_region_bytes(local_idx, ent.dim, ent.path, bytes.view_of())
+            for k in 0u64..audit.valid_slots.len() {
+                work_items.push(audit.valid_slots[k])
+            }
+            loaded.push(move LoadedRegionBuf {
+                dim_idx: 0u64,
+                dim: ent.dim.clone(),
+                path: ent.path.clone(),
+                category: ent.category,
+                region_x: ent.region_x,
+                region_z: ent.region_z,
+                bytes: move bytes,
+            })
+        }
+
+        if !work_items.is_empty() {
+            let loaded_view: [LoadedRegionBuf] = loaded.view_of()
+            let items_view: [ValidSlotEntry] = work_items.view_of()
+            let total_items: u64 = items_view.len()
+            let qv: [u8] = qbytes.view_of()
+            let sub: bool = opts.substring
+            let wlim: u64 = opts.limit
+            let cursor = std.sync.Atomic.new(0u64)
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, n_workers), 1u64, { _, mut slot =>
+                while true {
+                    let start: u64 = cursor.fetch_add(16u64, std.sync.Ordering.Relaxed)
+                    if start >= total_items { break }
+                    let end: u64 = if start + 16u64 < total_items { start + 16u64 } else { total_items }
+                    for idx in start..end {
+                        let it = items_view[idx]
+                        search_chunk_nbt_keys_tape(loaded_view[it.file_idx], it, qv, sub, wlim, mut slot[0])
+                    }
+                }
+            })
+        }
+    }
+
+    let total_matches: u64 = 0u64
+    let chunks_matched: u64 = 0u64
+    let chunks_scanned: u64 = 0u64
+    let all_matches: Vec<NbtKeyMatch> = []
+    for wi in 0u64..workers.len() {
+        total_matches += workers[wi].total_matches
+        chunks_matched += workers[wi].chunks_matched
+        chunks_scanned += workers[wi].chunks_scanned
+        for mi in 0u64..workers[wi].matches.len() {
+            all_matches.push(move NbtKeyMatch {
+                dim: workers[wi].matches[mi].dim.clone(),
+                category: workers[wi].matches[mi].category,
+                x: workers[wi].matches[mi].x,
+                y: workers[wi].matches[mi].y,
+                z: workers[wi].matches[mi].z,
+                chunk_x: workers[wi].matches[mi].chunk_x,
+                chunk_z: workers[wi].matches[mi].chunk_z,
+                key: workers[wi].matches[mi].key.clone(),
+                tag_name: workers[wi].matches[mi].tag_name.clone(),
+                preview: workers[wi].matches[mi].preview.clone(),
+            })
+        }
+    }
+    all_matches.sort_by({ a, b =>
+        let cd = cmp_str_ord(a.dim, b.dim)
+        if cd != .Equal { return cd }
+        let cx = cmp_i32_ord(a.x, b.x)
+        if cx != .Equal { return cx }
+        let cy = cmp_i32_ord(a.y, b.y)
+        if cy != .Equal { return cy }
+        cmp_i32_ord(a.z, b.z)
+    })
+    let matches: Vec<NbtKeyMatch> = if opts.limit > 0u64 && all_matches.len() > opts.limit {
+        let trimmed: Vec<NbtKeyMatch> = Vec.with_capacity<NbtKeyMatch>(opts.limit)
+        for i in 0u64..opts.limit {
+            trimmed.push(move NbtKeyMatch {
+                dim: all_matches[i].dim.clone(),
+                category: all_matches[i].category,
+                x: all_matches[i].x,
+                y: all_matches[i].y,
+                z: all_matches[i].z,
+                chunk_x: all_matches[i].chunk_x,
+                chunk_z: all_matches[i].chunk_z,
+                key: all_matches[i].key.clone(),
+                tag_name: all_matches[i].tag_name.clone(),
+                preview: all_matches[i].preview.clone(),
+            })
+        }
+        trimmed
+    } else {
+        all_matches
+    }
+
+    NbtKeySearchReport {
+        query: key_query.clone(),
+        total_matches,
+        chunks_matched,
+        chunks_scanned,
+        matches: move matches,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}

@@ -1,0 +1,413 @@
+/// Comprehensive tests for Phase 3 (`world_tools.blood`):
+/// - Region filename parsing and multi-dimension discovery (`region/`, `entities/`, `poi/`,
+///   `DIM-1/`, `DIM1/`, modded `dimensions/<ns>/<name>/`, zero-byte `.mca` files)
+/// - Parallel world scan census (chunks, InhabitedTime histogram, block counts, entities +
+///   Passengers, vanilla & modded block entities, POI records, corrupted & fragmented sector audit)
+/// - Crash-safe region & world defragmenter (dry-run + atomic compaction + bit-exact preservation)
+/// - Crash-safe world trim / pruner by `InhabitedTime` + spawn radius + sibling entities/poi pruning
+/// - Zero-copy parallel world search (`find_block_in_world`, `find_entity_in_world`, `find_nbt_key_in_world`)
+/// - Real Vanilla 1.21.1 & Modded ATM10 `.mca` world verification on dev-box
+namespace anvil
+
+priv const REAL_VANILLA_WORLD: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world"
+priv const REAL_ATM10_WORLD: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world"
+
+priv fn make_palette_entry(name: str) -> NbtTag {
+    let c = NbtCompound.new()
+    c.push("Name", .String { v: name.clone() })
+    .Compound { compound: move c }
+}
+
+/// Builds a realistic 1.21.1 region chunk NBT with:
+/// - Section Y=0: single-entry palette (4096 `minecraft:stone`)
+/// - Section Y=1: 3-entry 4-bit palette (`minecraft:air`, `special_block` at local (3,2,5), `minecraft:obsidian` at (0,0,0))
+/// - Optional modded/vanilla block entity at `(cx*16 + 3, 18, cz*16 + 5)` with a custom NBT key
+priv fn make_test_region_chunk(
+    cx: i32,
+    cz: i32,
+    inhabited_time: i64,
+    special_block: str,
+    be_id: Option<str>,
+    custom_key: Option<str>,
+) -> NbtRoot {
+    let root = NbtCompound.new()
+    root.push("DataVersion", .Int { v: 3955i32 })
+    root.push("xPos", .Int { v: cx })
+    root.push("yPos", .Int { v: 0i32 })
+    root.push("zPos", .Int { v: cz })
+    root.push("Status", .String { v: "minecraft:full" })
+    root.push("InhabitedTime", .Long { v: inhabited_time })
+
+    // Section 0: uniform 4096 stone
+    let s0 = NbtCompound.new()
+    s0.push("Y", .Byte { v: 0i8 })
+    let bs0 = NbtCompound.new()
+    let p0: Vec<NbtTag> = [make_palette_entry("minecraft:stone")]
+    bs0.push("palette", .List { list: NbtList.new(TAG_COMPOUND, move p0) })
+    s0.push("block_states", .Compound { compound: move bs0 })
+
+    // Section 1: 3-entry indirect palette (4 bits/entry)
+    let s1 = NbtCompound.new()
+    s1.push("Y", .Byte { v: 1i8 })
+    let bs1 = NbtCompound.new()
+    let p1: Vec<NbtTag> = [
+        make_palette_entry("minecraft:air"),
+        make_palette_entry(special_block),
+        make_palette_entry("minecraft:obsidian"),
+    ]
+    bs1.push("palette", .List { list: NbtList.new(TAG_COMPOUND, move p1) })
+    let idxs: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, 0u16)
+    idxs[pack_local(3u8, 2u8, 5u8)] = 1u16
+    idxs[pack_local(0u8, 0u8, 0u8)] = 2u16
+    let packed: Vec<i64> = pack_paletted_indices(idxs.view_of(), 4u8)
+    bs1.push("data", .LongArray { items: move packed })
+    s1.push("block_states", .Compound { compound: move bs1 })
+
+    let secs: Vec<NbtTag> = [.Compound { compound: move s0 }, .Compound { compound: move s1 }]
+    root.push("sections", .List { list: NbtList.new(TAG_COMPOUND, move secs) })
+
+    let bes: Vec<NbtTag> = []
+    if be_id is .Some(bid) {
+        let be = NbtCompound.new()
+        be.push("id", .String { v: bid.clone() })
+        be.push("x", .Int { v: cx * 16i32 + 3i32 })
+        be.push("y", .Int { v: 18i32 })
+        be.push("z", .Int { v: cz * 16i32 + 5i32 })
+        if custom_key is .Some(ck) {
+            be.push(ck.clone(), .String { v: "quantum_link_42" })
+        }
+        bes.push(.Compound { compound: move be })
+    }
+    let be_list = if bes.is_empty() { NbtList.empty(TAG_END) } else { NbtList.new(TAG_COMPOUND, move bes) }
+    root.push("block_entities", .List { list: move be_list })
+    NbtRoot.unnamed(move root)
+}
+
+priv fn make_test_entity_chunk(
+    cx: i32,
+    cz: i32,
+    entity_id: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    passenger_id: Option<str>,
+) -> NbtRoot {
+    let root = NbtCompound.new()
+    root.push("DataVersion", .Int { v: 3955i32 })
+    let pos_arr: Vec<i32> = [cx, cz]
+    root.push("Position", .IntArray { items: move pos_arr })
+
+    let e = NbtCompound.new()
+    e.push("id", .String { v: entity_id.clone() })
+    let epos: Vec<NbtTag> = [.Double { v: px }, .Double { v: py }, .Double { v: pz }]
+    e.push("Pos", .List { list: NbtList.new(TAG_DOUBLE, move epos) })
+    if passenger_id is .Some(pid) {
+        let p = NbtCompound.new()
+        p.push("id", .String { v: pid.clone() })
+        let ppos: Vec<NbtTag> = [.Double { v: px }, .Double { v: py + 1.0 }, .Double { v: pz }]
+        p.push("Pos", .List { list: NbtList.new(TAG_DOUBLE, move ppos) })
+        let ps: Vec<NbtTag> = [.Compound { compound: move p }]
+        e.push("Passengers", .List { list: NbtList.new(TAG_COMPOUND, move ps) })
+    }
+    let ents: Vec<NbtTag> = [.Compound { compound: move e }]
+    root.push("Entities", .List { list: NbtList.new(TAG_COMPOUND, move ents) })
+    NbtRoot.unnamed(move root)
+}
+
+priv fn make_test_poi_chunk() -> NbtRoot {
+    let root = NbtCompound.new()
+    root.push("DataVersion", .Int { v: 3955i32 })
+    let secs = NbtCompound.new()
+    let s4 = NbtCompound.new()
+    let rec = NbtCompound.new()
+    rec.push("type", .String { v: "minecraft:home" })
+    let rpos: Vec<i32> = [3i32, 64i32, 5i32]
+    rec.push("pos", .IntArray { items: move rpos })
+    let recs: Vec<NbtTag> = [.Compound { compound: move rec }]
+    s4.push("Records", .List { list: NbtList.new(TAG_COMPOUND, move recs) })
+    secs.push("4", .Compound { compound: move s4 })
+    root.push("Sections", .Compound { compound: move secs })
+    NbtRoot.unnamed(move root)
+}
+
+/// Inserts a dead 2-sector hole before the first chunk to create a realistically fragmented `.mca`.
+priv fn inject_fragmentation_gap(clean_mca: [u8], gap_sectors: u64) -> Vec<u8> {
+    let gap_bytes: u64 = gap_sectors * SECTOR_BYTES
+    let out: Vec<u8> = Vec.with_capacity_u8(clean_mca.len() + gap_bytes)
+    out.push_bytes(clean_mca[0u64..HEADER_BYTES])
+    // Shift every populated slot's sector offset forward by `gap_sectors`.
+    for slot in 0u64..CHUNK_SLOTS {
+        let off: u64 = slot * 4u64
+        let s_off: u32 = std.bytes.load_u24_be(out.view_of(), off)
+        let s_cnt: u8 = out[off + 3u64]
+        if s_off >= 2u32 && s_cnt > 0u8 {
+            let shifted: u32 = ((s_off + gap_sectors.to_u32()) << 8u32) | s_cnt.to_u32()
+            out.put_u32_be(off, shifted)
+        }
+    }
+    for _ in 0u64..gap_bytes {
+        out.push(0u8)
+    }
+    out.push_bytes(clean_mca[HEADER_BYTES..clean_mca.len()])
+    out
+}
+
+test "parse_mca_filename handles valid positive, negative, and invalid names" {
+    assert parse_mca_filename("r.0.0.mca") == .Some((0i32, 0i32))
+    assert parse_mca_filename("r.-12.45.mca") == .Some((-12i32, 45i32))
+    assert parse_mca_filename("r.0.-1.mca") == .Some((0i32, -1i32))
+    assert parse_mca_filename("r.0.0.mcc").is_none()
+    assert parse_mca_filename("level.dat").is_none()
+    assert parse_mca_filename("r..0.mca").is_none()
+    assert parse_mca_filename("r.abc.0.mca").is_none()
+}
+
+test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero-copy search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_anvil_p3_")?
+        defer { let _ = try tmp.close() }
+        let root: str = tmp.path()
+
+        // Create Overworld, DIM-1 (Nether), DIM1 (End), and modded `dimensions/ae2/spatial`.
+        std.sys.Fs.make_dir_all(std.path.join(root, "region"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "entities"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "poi"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "DIM-1/region"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "DIM1/region"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "dimensions/ae2/spatial/region"))?
+
+        // Overworld r.0.0.mca: 2 chunks (chunk (0,0) inhabited=5000 with ae2:controller, chunk (1,0) inhabited=0 unvisited)
+        // Plus inject a 3-sector fragmentation gap and 1 corrupt out-of-bounds slot (slot 500)!
+        let ow_reg = RegionFile.new()
+        ow_reg.set_chunk(
+            chunk_slot(0i32, 0i32),
+            1700000010u32,
+            COMPRESSION_ZLIB,
+            make_test_region_chunk(0i32, 0i32, 5000i64, "ae2:controller", .Some("ae2:controller"), .Some("ae2_grid_id")),
+        )?
+        ow_reg.set_chunk(
+            chunk_slot(1i32, 0i32),
+            1700000011u32,
+            COMPRESSION_ZLIB,
+            make_test_region_chunk(1i32, 0i32, 0i64, "minecraft:spawner", .Some("minecraft:mob_spawner"), .None),
+        )?
+        let ow_clean: Vec<u8> = encode_region(ow_reg, DEFAULT_ZLIB_LEVEL)?
+        let ow_frag: Vec<u8> = inject_fragmentation_gap(ow_clean.view_of(), 3u64)
+        // Inject corrupt out-of-bounds sector pointer at slot 500 (offset 9999, count 2).
+        ow_frag.put_u32_be(500u64 * 4u64, (9999u32 << 8u32) | 2u32)
+        let ow_path: str = std.path.join(root, "region/r.0.0.mca")
+        std.sys.Fs.write_atomic(ow_path, ow_frag.view_of())?
+
+        // Overworld zero-byte .mca file (just like real ATM10 saves!).
+        std.sys.Fs.write_atomic(std.path.join(root, "region/r.1.0.mca"), [])?
+
+        // Overworld sibling entities/r.0.0.mca: chunk (0,0) has zombie riding chicken, chunk (1,0) has cow.
+        let ow_ent = RegionFile.new()
+        ow_ent.set_chunk(
+            chunk_slot(0i32, 0i32),
+            1700000010u32,
+            COMPRESSION_ZLIB,
+            make_test_entity_chunk(0i32, 0i32, "minecraft:chicken", 4.5, 65.0, 6.25, .Some("minecraft:zombie")),
+        )?
+        ow_ent.set_chunk(
+            chunk_slot(1i32, 0i32),
+            1700000011u32,
+            COMPRESSION_ZLIB,
+            make_test_entity_chunk(1i32, 0i32, "minecraft:cow", 20.5, 70.0, 3.0, .None),
+        )?
+        write_region_file_atomic(std.path.join(root, "entities/r.0.0.mca"), ow_ent, DEFAULT_ZLIB_LEVEL)?
+
+        // Overworld sibling poi/r.0.0.mca: chunk (0,0) and chunk (1,0) both have 1 POI record.
+        let ow_poi = RegionFile.new()
+        ow_poi.set_chunk(chunk_slot(0i32, 0i32), 1700000010u32, COMPRESSION_ZLIB, make_test_poi_chunk())?
+        ow_poi.set_chunk(chunk_slot(1i32, 0i32), 1700000011u32, COMPRESSION_ZLIB, make_test_poi_chunk())?
+        write_region_file_atomic(std.path.join(root, "poi/r.0.0.mca"), ow_poi, DEFAULT_ZLIB_LEVEL)?
+
+        // Nether DIM-1/region/r.0.0.mca: chunk (0,0) inhabited=15000 with spawner.
+        let neth_reg = RegionFile.new()
+        neth_reg.set_chunk(
+            chunk_slot(0i32, 0i32),
+            1700000020u32,
+            COMPRESSION_ZLIB,
+            make_test_region_chunk(0i32, 0i32, 15000i64, "minecraft:spawner", .Some("minecraft:mob_spawner"), .None),
+        )?
+        write_region_file_atomic(std.path.join(root, "DIM-1/region/r.0.0.mca"), neth_reg, DEFAULT_ZLIB_LEVEL)?
+
+        // End DIM1/region/r.0.0.mca: chunk (0,0) inhabited=0 with end_portal_frame.
+        let end_reg = RegionFile.new()
+        end_reg.set_chunk(
+            chunk_slot(0i32, 0i32),
+            1700000030u32,
+            COMPRESSION_ZLIB,
+            make_test_region_chunk(0i32, 0i32, 0i64, "minecraft:end_portal_frame", .None, .None),
+        )?
+        write_region_file_atomic(std.path.join(root, "DIM1/region/r.0.0.mca"), end_reg, DEFAULT_ZLIB_LEVEL)?
+
+        // Modded dimension dimensions/ae2/spatial/region/r.0.0.mca: chunk (0,0) inhabited=80000 with ae2:controller.
+        let mod_reg = RegionFile.new()
+        mod_reg.set_chunk(
+            chunk_slot(0i32, 0i32),
+            1700000040u32,
+            COMPRESSION_ZLIB,
+            make_test_region_chunk(0i32, 0i32, 80000i64, "ae2:controller", .Some("ae2:controller"), .Some("ae2_grid_id")),
+        )?
+        write_region_file_atomic(std.path.join(root, "dimensions/ae2/spatial/region/r.0.0.mca"), mod_reg, DEFAULT_ZLIB_LEVEL)?
+
+        // 1) Scan entire multi-dimension world.
+        let scan = scan_world(root, ScanOptions.default())?
+        assert scan.dimensions.len() == 4u64
+        assert scan.total_files == 7u64
+        assert scan.zero_byte_files == 1u64
+        assert scan.region_chunks == 5u64
+        assert scan.entity_chunks == 2u64
+        assert scan.poi_chunks == 2u64
+        assert scan.total_sections == 10u64
+        assert scan.total_blocks_counted == 10u64 * SECTION_VOLUME
+        assert scan.total_entities == 3u64
+        assert scan.total_block_entities == 4u64
+        assert scan.modded_block_entities == 2u64
+        assert scan.total_poi_records == 2u64
+        assert scan.corrupt_chunks == 1u64
+        assert scan.reclaimable_bytes == 3u64 * SECTOR_BYTES
+        assert scan.inhabited.zero_ticks == 2u64
+        assert scan.inhabited.under_10m == 1u64
+        assert scan.inhabited.under_1h == 1u64
+        assert scan.inhabited.over_1h == 1u64
+
+        // 2) Zero-copy search: find-block, find-entity, find-nbt-key.
+        let fb_ctrl = find_block_in_world(root, "ae2:controller", SearchOptions.default())?
+        assert fb_ctrl.total_matches == 2u64
+        assert fb_ctrl.matches.len() == 2u64
+        assert fb_ctrl.matches[0u64].dim == "ae2:spatial"
+        assert fb_ctrl.matches[0u64].x == 3i32 && fb_ctrl.matches[0u64].y == 18i32 && fb_ctrl.matches[0u64].z == 5i32
+        assert fb_ctrl.matches[1u64].dim == "minecraft:overworld"
+        assert fb_ctrl.matches[1u64].x == 3i32 && fb_ctrl.matches[1u64].y == 18i32 && fb_ctrl.matches[1u64].z == 5i32
+
+        let fb_spawner = find_block_in_world(root, "minecraft:spawner", SearchOptions.default())?
+        assert fb_spawner.total_matches == 2u64
+        assert fb_spawner.matches[0u64].dim == "minecraft:overworld"
+        assert fb_spawner.matches[0u64].x == 19i32 && fb_spawner.matches[0u64].y == 18i32 && fb_spawner.matches[0u64].z == 5i32
+        assert fb_spawner.matches[1u64].dim == "minecraft:the_nether"
+        assert fb_spawner.matches[1u64].x == 3i32 && fb_spawner.matches[1u64].y == 18i32 && fb_spawner.matches[1u64].z == 5i32
+
+        let fe_zombie = find_entity_in_world(root, "minecraft:zombie", SearchOptions.default())?
+        assert fe_zombie.total_matches == 1u64
+        assert fe_zombie.matches[0u64].dim == "minecraft:overworld"
+        assert fe_zombie.matches[0u64].block_x == 4i32
+        assert fe_zombie.matches[0u64].block_y == 66i32
+        assert fe_zombie.matches[0u64].block_z == 6i32
+
+        let fk = find_nbt_key_in_world(root, "ae2_grid_id", SearchOptions.default())?
+        assert fk.total_matches == 2u64
+        assert fk.matches[0u64].x == 3i32 && fk.matches[0u64].y == 18i32 && fk.matches[0u64].z == 5i32
+        assert fk.matches[0u64].preview == "quantum_link_42"
+
+        // 3) Defrag dry-run leaves file untouched; real defrag reclaims 3 sectors + repairs corrupt slot!
+        let d_dry_opts = DefragOptions { dry_run: true, remove_empty_files: false, batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES }
+        let d_dry = defrag_world(root, d_dry_opts)?
+        assert d_dry.files_rewritten == 1u64
+        assert d_dry.corrupt_slots_skipped == 1u64
+        assert d_dry.bytes_reclaimed == 3u64 * SECTOR_BYTES
+        let still_frag: Vec<u8> = std.sys.Fs.read(ow_path)?
+        assert still_frag.len() == ow_frag.len()
+
+        let d_real = defrag_world(root, DefragOptions.default())?
+        assert d_real.files_rewritten == 1u64
+        assert d_real.bytes_reclaimed == 3u64 * SECTOR_BYTES
+        let compacted_ow: Vec<u8> = std.sys.Fs.read(ow_path)?
+        assert compacted_ow.len() == ow_clean.len()
+        let decoded_ow = decode_region(compacted_ow.view_of())?
+        assert decoded_ow.populated_count() == 2u64
+
+        // 4) Trim dry-run + real trim with `min_inhabited_ticks = 1000` (prunes Overworld (1,0) and End (0,0),
+        //    plus Overworld sibling entities/poi slot (1,0), and removes empty End region + zero-byte r.1.0.mca!).
+        let t_dry_opts = TrimOptions {
+            min_inhabited_ticks: 1000i64,
+            keep_spawn_radius: -1i32,
+            prune_siblings: true,
+            remove_empty_files: true,
+            dry_run: true,
+            batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+        }
+        let t_dry = trim_world(root, t_dry_opts)?
+        assert t_dry.chunks_before == 5u64
+        assert t_dry.chunks_kept == 3u64
+        assert t_dry.chunks_pruned == 2u64
+        assert t_dry.sibling_chunks_pruned == 2u64
+
+        let t_real = trim_world(root, TrimOptions.default(1000i64))?
+        assert t_real.chunks_kept == 3u64
+        assert t_real.chunks_pruned == 2u64
+        assert t_real.sibling_chunks_pruned == 2u64
+        assert t_real.bytes_reclaimed > 0u64
+        // Empty End region & zero-byte r.1.0.mca should be removed!
+        assert !(std.sys.Fs.exists(std.path.join(root, "DIM1/region/r.0.0.mca"))?)
+        assert !(std.sys.Fs.exists(std.path.join(root, "region/r.1.0.mca"))?)
+
+        // Re-scan after trim: 0 corruptions, 0 wasted bytes, all 3 inhabited chunks intact, pruned cow & spawner gone!
+        let after_scan = scan_world(root, ScanOptions.default())?
+        assert after_scan.region_chunks == 3u64
+        assert after_scan.entity_chunks == 1u64
+        assert after_scan.poi_chunks == 1u64
+        assert after_scan.total_entities == 2u64
+        assert after_scan.total_poi_records == 1u64
+        assert after_scan.corrupt_chunks == 0u64
+        assert after_scan.reclaimable_bytes == 0u64
+
+        let after_cow = find_entity_in_world(root, "minecraft:cow", SearchOptions.default())?
+        assert after_cow.total_matches == 0u64
+        let after_ctrl = find_block_in_world(root, "ae2:controller", SearchOptions.default())?
+        assert after_ctrl.total_matches == 2u64
+
+        // 5) Exercise CLI dispatcher end-to-end on the temp world.
+        let scan_args: Vec<str> = ["scan", root.clone(), "--top", "5"]
+        assert run_anvil_cli_args(scan_args.view_of()) == 0u8
+        let fb_args: Vec<str> = ["find-block", root.clone(), "ae2:controller", "--limit", "5"]
+        assert run_anvil_cli_args(fb_args.view_of()) == 0u8
+        let fe_args: Vec<str> = ["find-entity", root.clone(), "minecraft:zombie"]
+        assert run_anvil_cli_args(fe_args.view_of()) == 0u8
+        let fk_args: Vec<str> = ["find-nbt-key", root.clone(), "ae2_grid_id"]
+        assert run_anvil_cli_args(fk_args.view_of()) == 0u8
+        let defrag_args: Vec<str> = ["defrag", root.clone(), "--dry-run"]
+        assert run_anvil_cli_args(defrag_args.view_of()) == 0u8
+        let trim_args: Vec<str> = ["trim", root.clone(), "--min-inhabited", "1000", "--dry-run"]
+        assert run_anvil_cli_args(trim_args.view_of()) == 0u8
+        let bad_args: Vec<str> = ["not-a-command"]
+        assert run_anvil_cli_args(bad_args.view_of()) == 1u8
+    }
+}
+
+test "world_tools real Vanilla 1.21.1 and ATM10 worlds scan and search on dev-box" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Fs.exists(REAL_VANILLA_WORLD)? {
+            let v_scan = scan_world(REAL_VANILLA_WORLD, ScanOptions {
+                count_blocks: true,
+                top_limit: 10u64,
+                batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+            })?
+            assert v_scan.region_chunks >= 1024u64
+            assert v_scan.corrupt_files == 0u64
+            assert v_scan.corrupt_chunks == 0u64
+            assert v_scan.total_blocks_counted > 0u64
+            assert !v_scan.top_blocks.is_empty()
+
+            let v_spawner = find_block_in_world(REAL_VANILLA_WORLD, "minecraft:spawner", SearchOptions.default())?
+            assert v_spawner.chunks_scanned == v_scan.region_chunks
+        }
+        if std.sys.Fs.exists(REAL_ATM10_WORLD)? {
+            let a_scan = scan_world(REAL_ATM10_WORLD, ScanOptions {
+                count_blocks: true,
+                top_limit: 10u64,
+                batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
+            })?
+            assert a_scan.region_chunks >= 1024u64
+            assert a_scan.corrupt_files == 0u64
+            assert a_scan.corrupt_chunks == 0u64
+            assert a_scan.zero_byte_files > 0u64
+            assert a_scan.total_block_entities > 0u64
+
+            let a_key = find_nbt_key_in_world(REAL_ATM10_WORLD, "neoforge:attachments", SearchOptions.default())?
+            assert a_key.total_matches > 0u64
+        }
+    }
+}

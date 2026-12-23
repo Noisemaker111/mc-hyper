@@ -1,0 +1,354 @@
+/// `mchyper-anvil` — Pure-Blood Minecraft 1.21.1 / Modded Anvil World Audit, Repair, Trim,
+/// Defrag & Zero-Copy Search CLI (`blood build anvil.cli_main -o mchyper-anvil`).
+///
+/// Subcommands:
+///   mchyper-anvil scan <world_or_mca> [--top N] [--no-blocks]
+///   mchyper-anvil defrag <world_or_mca> [--dry-run] [--remove-empty]
+///   mchyper-anvil trim <world_dir> --min-inhabited <ticks> [--keep-spawn-radius <chunks>]
+///                      [--keep-siblings] [--keep-empty-files] [--dry-run]
+///   mchyper-anvil find-block <world_or_mca> <block_id> [--contains] [--limit N]
+///   mchyper-anvil find-entity <world_or_mca> <entity_id> [--contains] [--limit N]
+///   mchyper-anvil find-nbt-key <world_or_mca> <key> [--contains] [--limit N]
+namespace anvil
+
+@derive(Show)
+priv enum CliError {
+    Usage { msg: str }
+    Io { msg: str }
+    World { err: WorldToolError }
+}
+
+priv fn cli_out(s: str) needs { std.sys.Stdio } fails { CliError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(line) catch {
+        e => fail .Io { msg: "${e}" },
+    }
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let av: f64 = if neg { -v } else { v }
+    let scaled: u64 = (av * 100.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    let pad: str = if frac < 10u64 { "0" } else { "" }
+    let sign: str = if neg { "-" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn fmt_bytes_human(b: u64) -> str {
+    if b >= 1_073_741_824u64 {
+        "${fmt_f64_2(b.to_f64() / 1_073_741_824.0)} GiB"
+    } else if b >= 1_048_576u64 {
+        "${fmt_f64_2(b.to_f64() / 1_048_576.0)} MiB"
+    } else if b >= 1_024u64 {
+        "${fmt_f64_2(b.to_f64() / 1_024.0)} KiB"
+    } else {
+        "${b} B"
+    }
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { CliError } {
+    std.num.parse_u64(raw) catch {
+        _ => fail .Usage { msg: "invalid unsigned integer for ${flag}: ${raw}" },
+    }
+}
+
+priv fn parse_i64_arg(flag: str, raw: str) -> i64 fails { CliError } {
+    std.num.parse_i64(raw) catch {
+        _ => fail .Usage { msg: "invalid integer for ${flag}: ${raw}" },
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { CliError } {
+    cli_out("mchyper-anvil — Pure-Blood Minecraft Anvil World Audit, Repair, Trim & Search CLI")?
+    cli_out("")?
+    cli_out("Usage:")?
+    cli_out("  mchyper-anvil scan <world_or_mca> [--top N] [--no-blocks]")?
+    cli_out("  mchyper-anvil defrag <world_or_mca> [--dry-run] [--remove-empty]")?
+    cli_out("  mchyper-anvil trim <world_or_mca> --min-inhabited <ticks> [--keep-spawn-radius <chunks>] [--keep-siblings] [--keep-empty-files] [--dry-run]")?
+    cli_out("  mchyper-anvil find-block <world_or_mca> <block_id> [--contains] [--limit N]")?
+    cli_out("  mchyper-anvil find-entity <world_or_mca> <entity_id> [--contains] [--limit N]")?
+    cli_out("  mchyper-anvil find-nbt-key <world_or_mca> <key> [--contains] [--limit N]")?
+}
+
+priv fn cmd_scan(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 2u64 {
+        fail .Usage { msg: "scan requires <world_or_mca>" }
+    }
+    let path: str = args[1u64].clone()
+    let opts = ScanOptions.default()
+    let i: u64 = 2u64
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag == "--no-blocks" {
+            opts.count_blocks = false
+            i += 1u64
+        } else if flag == "--top" {
+            if i + 1u64 >= args.len() { fail .Usage { msg: "--top requires a number" } }
+            opts.top_limit = parse_u64_arg("--top", args[i + 1u64])?
+            i += 2u64
+        } else {
+            fail .Usage { msg: "unknown flag for scan: ${flag}" }
+        }
+    }
+
+    let rep = scan_world(path, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    let sec: f64 = if rep.elapsed_ns > 0u64 { rep.elapsed_ns.to_f64() / 1_000_000_000.0 } else { 0.000_001 }
+    let total_chunks: u64 = rep.region_chunks + rep.entity_chunks + rep.poi_chunks
+    let uncomp_mb_s: f64 = (rep.uncompressed_bytes.to_f64() / 1_048_576.0) / sec
+    let ch_s: f64 = total_chunks.to_f64() / sec
+
+    cli_out("================================================================================")?
+    cli_out("WORLD SCAN: ${rep.world_path}")?
+    cli_out("Time: ${fmt_f64_2(ms)} ms | ${fmt_f64_2(ch_s)} chunks/s | ${fmt_f64_2(uncomp_mb_s)} MiB/s uncompressed")?
+    cli_out("Files: ${rep.total_files} (.mca) | zero-byte: ${rep.zero_byte_files} | disk: ${fmt_bytes_human(rep.disk_bytes)} | uncompressed: ${fmt_bytes_human(rep.uncompressed_bytes)} | reclaimable: ${fmt_bytes_human(rep.reclaimable_bytes)}")?
+    cli_out("Chunks: region=${rep.region_chunks} entities=${rep.entity_chunks} poi=${rep.poi_chunks} | sections=${rep.total_sections} | blocks=${rep.total_blocks_counted}")?
+    cli_out("Objects: entities=${rep.total_entities} | block_entities=${rep.total_block_entities} (modded=${rep.modded_block_entities}) | poi_records=${rep.total_poi_records}")?
+    cli_out("Integrity: corrupt_files=${rep.corrupt_files} corrupt_chunks=${rep.corrupt_chunks}")?
+
+    if !rep.dimensions.is_empty() {
+        cli_out("--- Dimensions ---")?
+        for d in 0u64..rep.dimensions.len() {
+            let ds = rep.dimensions[d]
+            cli_out("  ${ds.dim}: files(r=${ds.region_files},e=${ds.entity_files},p=${ds.poi_files},empty=${ds.zero_byte_files}) chunks(r=${ds.region_chunks},e=${ds.entity_chunks},p=${ds.poi_chunks}) ents=${ds.total_entities} be=${ds.total_block_entities}(mod=${ds.modded_block_entities}) disk=${fmt_bytes_human(ds.disk_bytes)} reclaim=${fmt_bytes_human(ds.reclaimable_bytes)}")?
+        }
+    }
+
+    let h = rep.inhabited
+    cli_out("--- InhabitedTime Distribution (${h.sampled_chunks} region chunks, min=${h.min_ticks}, max=${h.max_ticks} ticks) ---")?
+    cli_out("  0 ticks (unvisited): ${h.zero_ticks}")?
+    cli_out("  1..199 (<10s):       ${h.under_10s}")?
+    cli_out("  200..1199 (<1m):     ${h.under_1m}")?
+    cli_out("  1200..11999 (<10m):  ${h.under_10m}")?
+    cli_out("  12000..71999 (<1h):  ${h.under_1h}")?
+    cli_out("  72000+ (1h+):        ${h.over_1h}")?
+
+    if !rep.top_blocks.is_empty() {
+        cli_out("--- Top Block States ---")?
+        for bi in 0u64..rep.top_blocks.len() {
+            cli_out("  ${rep.top_blocks[bi].name}: ${rep.top_blocks[bi].count}")?
+        }
+    }
+    if !rep.top_entities.is_empty() {
+        cli_out("--- Top Entities ---")?
+        for ei in 0u64..rep.top_entities.len() {
+            cli_out("  ${rep.top_entities[ei].name}: ${rep.top_entities[ei].count}")?
+        }
+    }
+    if !rep.top_block_entities.is_empty() {
+        cli_out("--- Top Block Entities ---")?
+        for ti in 0u64..rep.top_block_entities.len() {
+            cli_out("  ${rep.top_block_entities[ti].name}: ${rep.top_block_entities[ti].count}")?
+        }
+    }
+    if !rep.top_modded_block_entities.is_empty() {
+        cli_out("--- Top Modded Block Entities ---")?
+        for mi in 0u64..rep.top_modded_block_entities.len() {
+            cli_out("  ${rep.top_modded_block_entities[mi].name}: ${rep.top_modded_block_entities[mi].count}")?
+        }
+    }
+    if !rep.corruptions.is_empty() {
+        cli_out("--- Corruption Findings (showing ${rep.corruptions.len()}) ---")?
+        for ci in 0u64..rep.corruptions.len() {
+            let c = rep.corruptions[ci]
+            cli_out("  [${c.kind}] ${c.dim} ${c.path} slot=${c.slot}: ${c.detail}")?
+        }
+    }
+}
+
+priv fn cmd_defrag(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 2u64 {
+        fail .Usage { msg: "defrag requires <world_or_mca>" }
+    }
+    let path: str = args[1u64].clone()
+    let opts = DefragOptions.default()
+    let i: u64 = 2u64
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else if flag == "--remove-empty" {
+            opts.remove_empty_files = true
+            i += 1u64
+        } else {
+            fail .Usage { msg: "unknown flag for defrag: ${flag}" }
+        }
+    }
+
+    let rep = defrag_world(path, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    let mode_tag: str = if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
+    cli_out("DEFRAG [${mode_tag}]: ${rep.world_path} (${fmt_f64_2(ms)} ms)")?
+    cli_out("  files_scanned=${rep.files_scanned} rewritten=${rep.files_rewritten} removed=${rep.files_removed} chunks_kept=${rep.chunks_kept} corrupt_skipped=${rep.corrupt_slots_skipped}")?
+    cli_out("  before=${fmt_bytes_human(rep.bytes_before)} (${rep.bytes_before} B) -> after=${fmt_bytes_human(rep.bytes_after)} (${rep.bytes_after} B) | reclaimed=${fmt_bytes_human(rep.bytes_reclaimed)} (${rep.bytes_reclaimed} B)")?
+}
+
+priv fn cmd_trim(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 2u64 {
+        fail .Usage { msg: "trim requires <world_or_mca> --min-inhabited <ticks>" }
+    }
+    let path: str = args[1u64].clone()
+    let has_min: bool = false
+    let opts = TrimOptions.default(1i64)
+    let i: u64 = 2u64
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag == "--min-inhabited" {
+            if i + 1u64 >= args.len() { fail .Usage { msg: "--min-inhabited requires an integer tick threshold" } }
+            opts.min_inhabited_ticks = parse_i64_arg("--min-inhabited", args[i + 1u64])?
+            has_min = true
+            i += 2u64
+        } else if flag == "--keep-spawn-radius" {
+            if i + 1u64 >= args.len() { fail .Usage { msg: "--keep-spawn-radius requires a chunk radius" } }
+            opts.keep_spawn_radius = parse_i64_arg("--keep-spawn-radius", args[i + 1u64])?.to_i32()
+            i += 2u64
+        } else if flag == "--keep-siblings" {
+            opts.prune_siblings = false
+            i += 1u64
+        } else if flag == "--keep-empty-files" {
+            opts.remove_empty_files = false
+            i += 1u64
+        } else if flag == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else {
+            fail .Usage { msg: "unknown flag for trim: ${flag}" }
+        }
+    }
+    if !has_min {
+        fail .Usage { msg: "trim requires --min-inhabited <ticks>" }
+    }
+
+    let rep = trim_world(path, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    let mode_tag: str = if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
+    cli_out("TRIM [${mode_tag}]: ${rep.world_path} min_inhabited=${rep.min_inhabited_ticks} (${fmt_f64_2(ms)} ms)")?
+    cli_out("  region_files=${rep.region_files_scanned} sibling_files_pruned=${rep.sibling_files_pruned} rewritten=${rep.files_rewritten} removed=${rep.files_removed}")?
+    cli_out("  chunks: before=${rep.chunks_before} kept=${rep.chunks_kept} pruned=${rep.chunks_pruned} sibling_pruned=${rep.sibling_chunks_pruned}")?
+    cli_out("  bytes: before=${fmt_bytes_human(rep.bytes_before)} (${rep.bytes_before} B) -> after=${fmt_bytes_human(rep.bytes_after)} (${rep.bytes_after} B) | reclaimed=${fmt_bytes_human(rep.bytes_reclaimed)} (${rep.bytes_reclaimed} B)")?
+}
+
+priv fn parse_search_opts(args: [str], start_idx: u64) -> SearchOptions fails { CliError } {
+    let opts = SearchOptions.default()
+    let i: u64 = start_idx
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag == "--contains" {
+            opts.substring = true
+            i += 1u64
+        } else if flag == "--limit" {
+            if i + 1u64 >= args.len() { fail .Usage { msg: "--limit requires a number" } }
+            opts.limit = parse_u64_arg("--limit", args[i + 1u64])?
+            i += 2u64
+        } else {
+            fail .Usage { msg: "unknown search flag: ${flag}" }
+        }
+    }
+    opts
+}
+
+priv fn cmd_find_block(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 3u64 {
+        fail .Usage { msg: "find-block requires <world_or_mca> <block_id>" }
+    }
+    let path: str = args[1u64].clone()
+    let query: str = args[2u64].clone()
+    let opts = parse_search_opts(args, 3u64)?
+    let rep = find_block_in_world(path, query, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    cli_out("FIND-BLOCK '${rep.query}': ${rep.total_matches} matches across ${rep.chunks_matched}/${rep.chunks_scanned} chunks (${fmt_f64_2(ms)} ms)")?
+    for i in 0u64..rep.matches.len() {
+        let m = rep.matches[i]
+        cli_out("  (${m.dim}, ${m.x}, ${m.y}, ${m.z}) ${m.block_id}")?
+    }
+}
+
+priv fn cmd_find_entity(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 3u64 {
+        fail .Usage { msg: "find-entity requires <world_or_mca> <entity_id>" }
+    }
+    let path: str = args[1u64].clone()
+    let query: str = args[2u64].clone()
+    let opts = parse_search_opts(args, 3u64)?
+    let rep = find_entity_in_world(path, query, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    cli_out("FIND-ENTITY '${rep.query}': ${rep.total_matches} matches across ${rep.chunks_matched}/${rep.chunks_scanned} chunks (${fmt_f64_2(ms)} ms)")?
+    for i in 0u64..rep.matches.len() {
+        let m = rep.matches[i]
+        cli_out("  (${m.dim}, ${m.block_x}, ${m.block_y}, ${m.block_z}) [${fmt_f64_2(m.x)}, ${fmt_f64_2(m.y)}, ${fmt_f64_2(m.z)}] ${m.entity_id}")?
+    }
+}
+
+priv fn cmd_find_nbt_key(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() < 3u64 {
+        fail .Usage { msg: "find-nbt-key requires <world_or_mca> <key>" }
+    }
+    let path: str = args[1u64].clone()
+    let query: str = args[2u64].clone()
+    let opts = parse_search_opts(args, 3u64)?
+    let rep = find_nbt_key_in_world(path, query, opts) catch {
+        err => fail .World { err },
+    }
+    let ms: f64 = rep.elapsed_ns.to_f64() / 1_000_000.0
+    cli_out("FIND-NBT-KEY '${rep.query}': ${rep.total_matches} matches across ${rep.chunks_matched}/${rep.chunks_scanned} chunks (${fmt_f64_2(ms)} ms)")?
+    for i in 0u64..rep.matches.len() {
+        let m = rep.matches[i]
+        cli_out("  (${m.dim}, ${m.x}, ${m.y}, ${m.z}) [${m.category.dir_name()} chunk=${m.chunk_x},${m.chunk_z}] ${m.key} (${m.tag_name}) = ${m.preview}")?
+    }
+}
+
+priv fn run_mchyper_anvil_args(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    if args.len() == 0u64 {
+        print_usage()?
+        return
+    }
+    let sub: str = args[0u64]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        print_usage()?
+    } else if sub == "scan" {
+        cmd_scan(args)?
+    } else if sub == "defrag" {
+        cmd_defrag(args)?
+    } else if sub == "trim" {
+        cmd_trim(args)?
+    } else if sub == "find-block" {
+        cmd_find_block(args)?
+    } else if sub == "find-entity" {
+        cmd_find_entity(args)?
+    } else if sub == "find-nbt-key" {
+        cmd_find_nbt_key(args)?
+    } else {
+        fail .Usage { msg: "unknown subcommand '${sub}' (expected scan, defrag, trim, find-block, find-entity, find-nbt-key)" }
+    }
+}
+
+/// Executes the `mchyper-anvil` CLI against `args` (excluding program name) and returns exit code.
+pub fn run_anvil_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let res = try run_mchyper_anvil_args(args)
+    match res {
+        .Ok(_) => 0u8,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("mchyper-anvil error: ${err}")
+            1u8
+        },
+    }
+}
+
+/// Executes the `mchyper-anvil` CLI using process arguments from `std.os.args()`.
+pub fn run_anvil_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let args: Vec<str> = std.os.args()
+    run_anvil_cli_args(args.view_of())
+}
