@@ -1,0 +1,604 @@
+/// Pure-Blood JDK reflection extensions (`java/lang/Class`, `java/lang/reflect/Field`,
+/// `java/lang/reflect/Method`, `java/lang/reflect/Constructor`, `java/lang/reflect/Executable`,
+/// `java/lang/reflect/InvocationTargetException`).
+///
+/// Uses real JVMS §4 metadata stored on `LoadedClass` (`super_id`, `interface_names`,
+/// `access_flags`, `fields_meta`, `methods`) with zero hardcoded game/mod stubs.
+namespace jvm
+
+/// @derived java/lang/Class.isAssignableFrom
+priv fn reflect_is_assignable_from(
+    classes: [LoadedClass],
+    target_cname: str,
+    src_cname: str,
+) -> bool {
+    if target_cname == src_cname {
+        return true
+    }
+    if target_cname == "java/lang/Object" {
+        return !is_primitive_class_name(src_cname)
+    }
+    if is_primitive_class_name(target_cname) || is_primitive_class_name(src_cname) {
+        return false
+    }
+    if target_cname.starts_with("[") {
+        if !src_cname.starts_with("[") {
+            return false
+        }
+        let tc = field_desc_to_class_name(target_cname[1u64..target_cname.len()].clone())
+        let sc = field_desc_to_class_name(src_cname[1u64..src_cname.len()].clone())
+        return reflect_is_assignable_from(classes, tc, sc)
+    }
+    if src_cname.starts_with("[") {
+        return target_cname == "java/lang/Cloneable" || target_cname == "java/io/Serializable"
+    }
+    let .Some(start_cid) = find_loaded_class_idx(classes, src_cname) else {
+        return false
+    }
+    // BFS over superclass and superinterface graph (bounded by class count + 1)
+    let queue: Vec<u64> = [start_cid]
+    let visited: Set<u64> = Set.new()
+    let qi: u64 = 0u64
+    let max_nodes: u64 = classes.len() + 1u64
+    while qi < queue.len() && qi < max_nodes {
+        let cid = queue.view_of()[qi]
+        qi += 1u64
+        if visited.contains(cid) {
+            continue
+        }
+        let _ins = visited.insert(cid)
+        if cid >= classes.len() {
+            continue
+        }
+        if classes[cid].name == target_cname {
+            return true
+        }
+        if classes[cid].super_id is .Some(sid) {
+            queue.push(sid.to_u64())
+        } else if !classes[cid].super_name.is_empty() && classes[cid].super_name == target_cname {
+            return true
+        }
+        for iname in classes[cid].interface_names.view_of() {
+            if iname == target_cname {
+                return true
+            }
+            if find_loaded_class_idx(classes, iname) is .Some(icid) {
+                queue.push(icid)
+            }
+        }
+    }
+    false
+}
+
+/// @derived java/lang/Class.getDeclaringClass
+priv fn reflect_enclosing_binary_name(cname: str) -> Option<str> {
+    let last_dollar: Option<u64> = .None
+    let last_slash: u64 = 0u64
+    for i in 0u64..cname.len() {
+        let b = cname.byte(i)
+        if b == 47u8 {
+            last_slash = i + 1u64
+        } else if b == 36u8 {
+            last_dollar = .Some(i)
+        }
+    }
+    let .Some(dpos) = last_dollar else {
+        return .None
+    }
+    if dpos <= last_slash {
+        return .None
+    }
+    .Some(cname[0u64..dpos].clone())
+}
+
+/// @derived java/lang/Class.isAnonymousClass
+priv fn reflect_is_anonymous_class_name(cname: str) -> bool {
+    let last_dollar: Option<u64> = .None
+    for i in 0u64..cname.len() {
+        if cname.byte(i) == 36u8 {
+            last_dollar = .Some(i)
+        }
+    }
+    let .Some(dpos) = last_dollar else {
+        return false
+    }
+    if dpos + 1u64 >= cname.len() {
+        return false
+    }
+    for i in (dpos + 1u64)..cname.len() {
+        let b = cname.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// @derived java/lang/reflect/Modifier.toString
+priv fn reflect_format_modifiers(flags: u16) -> str {
+    let parts: Vec<str> = []
+    if (flags & ACC_PUBLIC) != 0u16 { parts.push("public") }
+    if (flags & ACC_PROTECTED) != 0u16 { parts.push("protected") }
+    if (flags & ACC_PRIVATE) != 0u16 { parts.push("private") }
+    if (flags & ACC_ABSTRACT) != 0u16 { parts.push("abstract") }
+    if (flags & ACC_STATIC) != 0u16 { parts.push("static") }
+    if (flags & ACC_FINAL) != 0u16 { parts.push("final") }
+    if (flags & ACC_SYNCHRONIZED) != 0u16 { parts.push("synchronized") }
+    if (flags & ACC_NATIVE) != 0u16 { parts.push("native") }
+    std.text.join(parts, " ")
+}
+
+/// @derived java/lang/Class.getInterfaces
+pub fn try_jdk_reflect_class_ext(
+    cname: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    if (name == "getInterfaces" || name == "getGenericInterfaces") && (desc == "()[Ljava/lang/Class;" || desc == "()[Ljava/lang/reflect/Type;") {
+        let refs: Vec<u32> = []
+        if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            for iname in classes[cid].interface_names.view_of() {
+                refs.push(state.heap.alloc_class_obj(iname.clone()))
+            }
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+    }
+    if name == "getGenericSuperclass" && desc == "()Ljava/lang/reflect/Type;" {
+        if cname == "java/lang/Object" || is_primitive_class_name(cname) {
+            return .Some(.Some(jval_null()))
+        }
+        if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if (classes[cid].access_flags & ACC_INTERFACE) != 0u16 {
+                return .Some(.Some(jval_null()))
+            }
+            let sup = classes[cid].super_name.clone()
+            if sup.is_empty() {
+                return .Some(.Some(jval_null()))
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move sup) }))
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj("java/lang/Object") }))
+    }
+    if name == "isAssignableFrom" && desc == "(Ljava/lang/Class;)Z" && args.len() >= 2u64 {
+        let other_r = jval_as_ref(args[1u64])?
+        if other_r == 0u32 {
+            fail .NullPointer { pc: 0u64 }
+        }
+        let other_cn: str = match state.heap.kinds.view_of()[other_r.to_u64() - 1u64] {
+            .ClassObj { idx: ci } => state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            .StringObj { idx: si } => state.heap.strings.view_of()[si.to_u64()].clone()
+            _ => fail .TypeMismatch { detail: "Class.isAssignableFrom expected Class" }
+        }
+        let ok = reflect_is_assignable_from(classes, cname, other_cn)
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if name == "getFields" && desc == "()[Ljava/lang/reflect/Field;" {
+        let refs: Vec<u32> = []
+        let seen: Set<str> = Set.new()
+        let cur_opt = find_loaded_class_idx(classes, cname)
+        let depth: u32 = 0u32
+        while cur_opt is .Some(cid) && depth < 64u32 {
+            for fm in classes[cid].fields_meta.view_of() {
+                if (fm.access_flags & ACC_PUBLIC) != 0u16 && !seen.contains(fm.name) {
+                    let _s = seen.insert(fm.name.clone())
+                    let is_st = (fm.access_flags & ACC_STATIC) != 0u16
+                    refs.push(state.heap.alloc_reflect_field(
+                        classes[cid].name.clone(),
+                        fm.name.clone(),
+                        fm.descriptor.clone(),
+                        is_st,
+                        fm.access_flags,
+                    ))
+                }
+            }
+            cur_opt = match classes[cid].super_id {
+                .Some(sid) => .Some(sid.to_u64())
+                .None => .None
+            }
+            depth += 1u32
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+    }
+    if name == "getMethods" && desc == "()[Ljava/lang/reflect/Method;" {
+        let refs: Vec<u32> = []
+        let seen: Set<str> = Set.new()
+        let cur_opt = find_loaded_class_idx(classes, cname)
+        let depth: u32 = 0u32
+        while cur_opt is .Some(cid) && depth < 64u32 {
+            for m in classes[cid].methods.view_of() {
+                if m.name == "<init>" || m.name == "<clinit>" {
+                    continue
+                }
+                if (m.access_flags & ACC_PUBLIC) != 0u16 && !seen.contains(m.full_key) {
+                    let _s = seen.insert(m.full_key.clone())
+                    let is_st = (m.access_flags & ACC_STATIC) != 0u16
+                    refs.push(state.heap.alloc_reflect_method(
+                        classes[cid].name.clone(),
+                        m.name.clone(),
+                        m.descriptor.clone(),
+                        is_st,
+                        m.access_flags,
+                    ))
+                }
+            }
+            cur_opt = match classes[cid].super_id {
+                .Some(sid) => .Some(sid.to_u64())
+                .None => .None
+            }
+            depth += 1u32
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+    }
+    if name == "getClassLoader" && desc == "()Ljava/lang/ClassLoader;" {
+        let is_boot = is_primitive_class_name(cname)
+            || cname.starts_with("java/")
+            || cname.starts_with("javax/")
+            || cname.starts_with("jdk/")
+            || cname.starts_with("sun/")
+            || cname.starts_with("[")
+        if is_boot || state.app_class_loader_ref == 0u32 {
+            return .Some(.Some(jval_null()))
+        }
+        return .Some(.Some(.Ref { id: state.app_class_loader_ref }))
+    }
+    if (name == "getDeclaringClass" || name == "getEnclosingClass") && desc == "()Ljava/lang/Class;" {
+        if reflect_enclosing_binary_name(cname) is .Some(enc) {
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move enc) }))
+        }
+        return .Some(.Some(jval_null()))
+    }
+    if name == "isAnnotation" && desc == "()Z" {
+        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            (classes[cid].access_flags & ACC_ANNOTATION) != 0u16
+        } else {
+            false
+        }
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if name == "isSynthetic" && desc == "()Z" {
+        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            (classes[cid].access_flags & ACC_SYNTHETIC) != 0u16
+        } else {
+            false
+        }
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if name == "isRecord" && desc == "()Z" {
+        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            classes[cid].super_name == "java/lang/Record"
+        } else {
+            false
+        }
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if (name == "isSealed" || name == "isHidden" || name == "isLocalClass") && desc == "()Z" {
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if name == "isAnonymousClass" && desc == "()Z" {
+        let ok = reflect_is_anonymous_class_name(cname)
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if name == "isMemberClass" && desc == "()Z" {
+        let ok = reflect_enclosing_binary_name(cname).is_some() && !reflect_is_anonymous_class_name(cname)
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+    }
+    if name == "getNestHost" && desc == "()Ljava/lang/Class;" {
+        if reflect_enclosing_binary_name(cname) is .Some(enc) {
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move enc) }))
+        }
+        return .Some(.Some(args[0u64]))
+    }
+    if name == "isNestmateOf" && desc == "(Ljava/lang/Class;)Z" && args.len() >= 2u64 {
+        let other_r = jval_as_ref(args[1u64])?
+        if other_r == 0u32 {
+            return .Some(.Some(jval_int(0i32)))
+        }
+        let other_cn: str = match state.heap.kinds.view_of()[other_r.to_u64() - 1u64] {
+            .ClassObj { idx: ci } => state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            _ => ""
+        }
+        let h1 = reflect_enclosing_binary_name(cname) ?? cname.clone()
+        let h2 = reflect_enclosing_binary_name(other_cn) ?? other_cn
+        return .Some(.Some(jval_int(if h1 == h2 { 1i32 } else { 0i32 })))
+    }
+    if (name == "getAnnotations" || name == "getDeclaredAnnotations") && desc == "()[Ljava/lang/annotation/Annotation;" {
+        let empty: Vec<u32> = []
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+    }
+    if (name == "getAnnotationsByType" || name == "getDeclaredAnnotationsByType") && desc == "(Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;" {
+        let empty: Vec<u32> = []
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+    }
+    if (name == "getAnnotation" || name == "getDeclaredAnnotation") && desc == "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;" {
+        return .Some(.Some(jval_null()))
+    }
+    if name == "isAnnotationPresent" && desc == "(Ljava/lang/Class;)Z" {
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if (name == "getClasses" || name == "getDeclaredClasses" || name == "getPermittedSubclasses" || name == "getTypeParameters" || name == "getSigners") && desc.starts_with("()[") {
+        let empty: Vec<u32> = []
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+    }
+    if name == "getNestMembers" && desc == "()[Ljava/lang/Class;" {
+        let self_ref: Vec<u32> = [jval_as_ref(args[0u64])?]
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move self_ref) }))
+    }
+    if name == "getProtectionDomain" && desc == "()Ljava/security/ProtectionDomain;" {
+        return .Some(.Some(jval_null()))
+    }
+    if name == "getEnumConstants" && desc == "()[Ljava/lang/Object;" {
+        let is_en = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            (classes[cid].access_flags & ACC_ENUM) != 0u16
+        } else {
+            false
+        }
+        if !is_en {
+            return .Some(.Some(jval_null()))
+        }
+        let refs: Vec<u32> = []
+        if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if cid < state.statics.len() {
+                for fm in classes[cid].fields_meta.view_of() {
+                    if (fm.access_flags & ACC_ENUM) != 0u16 && (fm.access_flags & ACC_STATIC) != 0u16 {
+                        if classes[cid].static_field_slots.lookup(fm.name) is .Some(slot) {
+                            if state.statics.view_of()[cid].view_of()[slot] is .Ref { id: er } {
+                                refs.push(er)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+    }
+    if name == "toString" && desc == "()Ljava/lang/String;" {
+        let prefix = if is_primitive_class_name(cname) {
+            ""
+        } else if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if (classes[cid].access_flags & ACC_INTERFACE) != 0u16 { "interface " } else { "class " }
+        } else {
+            "class "
+        }
+        let s = "${prefix}${format_java_class_name(cname)}"
+        return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+    }
+    .None
+}
+
+/// @derived java/lang/reflect/Field.getAnnotation
+pub fn try_jdk_reflect_member_ext(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    // ── java/lang/reflect/InvocationTargetException ──
+    if owner == "java/lang/reflect/InvocationTargetException" && !args.is_empty() {
+        let eref = jval_as_ref(args[0u64])?
+        if eref != 0u32 && (name == "getTargetException" || name == "getCause") && desc == "()Ljava/lang/Throwable;" {
+            state.native_calls += 1u64
+            match state.heap.kinds.view_of()[eref.to_u64() - 1u64] {
+                .HostExceptionObj { idx: ei } => {
+                    return .Some(.Some(.Ref { id: state.heap.exceptions.view_of()[ei.to_u64()].cause_ref }))
+                }
+                .Instance { idx: ii } => {
+                    let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+                    if cid < classes.len() {
+                        if classes[cid].instance_field_slots.lookup("target") is .Some(ts) {
+                            return .Some(.Some(state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[ts]))
+                        }
+                    }
+                    return .Some(.Some(jval_null()))
+                }
+                _ => return .Some(.Some(jval_null()))
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Field extensions ──
+    if owner == "java/lang/reflect/Field" || owner == "java/lang/reflect/AccessibleObject" {
+        if !args.is_empty() {
+            let fref = jval_as_ref(args[0u64])?
+            if fref != 0u32 {
+                if state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
+                    let rf_view = state.heap.reflect_fields.view_of()[rfi.to_u64()]
+                    let rf = ReflectFieldData {
+                        owner: rf_view.owner.clone(),
+                        name: rf_view.name.clone(),
+                        desc: rf_view.desc.clone(),
+                        is_static: rf_view.is_static,
+                        access_flags: rf_view.access_flags,
+                        accessible: rf_view.accessible,
+                    }
+                    if (name == "getByte" && desc == "(Ljava/lang/Object;)B")
+                        || (name == "getShort" && desc == "(Ljava/lang/Object;)S")
+                        || (name == "getChar" && desc == "(Ljava/lang/Object;)C")
+                    {
+                        state.native_calls += 1u64
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, mut state)?
+                        return .Some(.Some(raw))
+                    }
+                    if (name == "setByte" && desc == "(Ljava/lang/Object;B)V")
+                        || (name == "setShort" && desc == "(Ljava/lang/Object;S)V")
+                        || (name == "setChar" && desc == "(Ljava/lang/Object;C)V")
+                    {
+                        state.native_calls += 1u64
+                        write_reflect_field_raw(rf, args[1u64], args[2u64], classes, mut state)?
+                        return .Some(.None)
+                    }
+                    if name == "isSynthetic" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(if (rf.access_flags & ACC_SYNTHETIC) != 0u16 { 1i32 } else { 0i32 })))
+                    }
+                    if name == "isEnumConstant" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(if (rf.access_flags & ACC_ENUM) != 0u16 { 1i32 } else { 0i32 })))
+                    }
+                    if name == "getGenericType" && desc == "()Ljava/lang/reflect/Type;" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rf.desc)) }))
+                    }
+                    if (name == "getAnnotations" || name == "getDeclaredAnnotations") && desc == "()[Ljava/lang/annotation/Annotation;" {
+                        state.native_calls += 1u64
+                        let empty: Vec<u32> = []
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+                    }
+                    if (name == "getAnnotation" || name == "getDeclaredAnnotation") && desc == "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "isAnnotationPresent" && desc == "(Ljava/lang/Class;)Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                    if (name == "toString" || name == "toGenericString") && desc == "()Ljava/lang/String;" {
+                        state.native_calls += 1u64
+                        let mods = reflect_format_modifiers(rf.access_flags)
+                        let ftype = format_java_class_name(field_desc_to_class_name(rf.desc))
+                        let owner_j = format_java_class_name(rf.owner)
+                        let s = if mods.is_empty() {
+                            "${ftype} ${owner_j}.${rf.name}"
+                        } else {
+                            "${mods} ${ftype} ${owner_j}.${rf.name}"
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+                    }
+                    if name == "equals" && desc == "(Ljava/lang/Object;)Z" && args.len() >= 2u64 {
+                        state.native_calls += 1u64
+                        let or = jval_as_ref(args[1u64])?
+                        let eq = if or != 0u32 && state.heap.kinds.view_of()[or.to_u64() - 1u64] is .ReflectFieldObj { idx: oi } {
+                            let o = state.heap.reflect_fields.view_of()[oi.to_u64()]
+                            o.owner == rf.owner && o.name == rf.name && o.desc == rf.desc
+                        } else {
+                            false
+                        }
+                        return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+                    }
+                    if name == "hashCode" && desc == "()I" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(java_string_hash(rf.owner) ^ java_string_hash(rf.name))))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Method / Constructor / Executable extensions ──
+    if owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" {
+        if !args.is_empty() {
+            let mref = jval_as_ref(args[0u64])?
+            if mref != 0u32 {
+                if state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
+                    let rm_owner = state.heap.reflect_methods.view_of()[rmi.to_u64()].owner.clone()
+                    let rm_name = state.heap.reflect_methods.view_of()[rmi.to_u64()].name.clone()
+                    let rm_desc = state.heap.reflect_methods.view_of()[rmi.to_u64()].desc.clone()
+                    let rm_flags = state.heap.reflect_methods.view_of()[rmi.to_u64()].access_flags
+                    if name == "isSynthetic" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(if (rm_flags & ACC_SYNTHETIC) != 0u16 { 1i32 } else { 0i32 })))
+                    }
+                    if name == "isBridge" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(if (rm_flags & ACC_BRIDGE) != 0u16 { 1i32 } else { 0i32 })))
+                    }
+                    if name == "isVarArgs" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(if (rm_flags & ACC_VARARGS) != 0u16 { 1i32 } else { 0i32 })))
+                    }
+                    if name == "isDefault" && desc == "()Z" {
+                        state.native_calls += 1u64
+                        let is_iface = if find_loaded_class_idx(classes, rm_owner) is .Some(cid) {
+                            (classes[cid].access_flags & ACC_INTERFACE) != 0u16
+                        } else {
+                            false
+                        }
+                        let ok = is_iface && (rm_flags & (ACC_ABSTRACT | ACC_STATIC | ACC_PUBLIC)) == ACC_PUBLIC
+                        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+                    }
+                    if name == "getGenericReturnType" && desc == "()Ljava/lang/reflect/Type;" {
+                        state.native_calls += 1u64
+                        let rd = parse_method_return_desc(rm_desc)
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rd)) }))
+                    }
+                    if name == "getGenericParameterTypes" && desc == "()[Ljava/lang/reflect/Type;" {
+                        state.native_calls += 1u64
+                        let pds = parse_method_param_descs(rm_desc)
+                        let refs: Vec<u32> = Vec.with_capacity(pds.len())
+                        for pd in pds.view_of() {
+                            refs.push(state.heap.alloc_class_obj(field_desc_to_class_name(pd)))
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                    }
+                    if (name == "getExceptionTypes" || name == "getGenericExceptionTypes") && desc.starts_with("()[") {
+                        state.native_calls += 1u64
+                        let empty: Vec<u32> = []
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+                    }
+                    if (name == "getAnnotations" || name == "getDeclaredAnnotations") && desc == "()[Ljava/lang/annotation/Annotation;" {
+                        state.native_calls += 1u64
+                        let empty: Vec<u32> = []
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+                    }
+                    if (name == "getAnnotation" || name == "getDeclaredAnnotation") && desc == "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "isAnnotationPresent" && desc == "(Ljava/lang/Class;)Z" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                    if name == "getParameterAnnotations" && desc == "()[[Ljava/lang/annotation/Annotation;" {
+                        state.native_calls += 1u64
+                        let pds = parse_method_param_descs(rm_desc)
+                        let outer: Vec<u32> = Vec.with_capacity(pds.len())
+                        for _ in 0u64..pds.len() {
+                            let inner: Vec<u32> = []
+                            outer.push(state.heap.alloc_ref_array(move inner))
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move outer) }))
+                    }
+                    if (name == "toString" || name == "toGenericString") && desc == "()Ljava/lang/String;" {
+                        state.native_calls += 1u64
+                        let mods = reflect_format_modifiers(rm_flags)
+                        let pds = parse_method_param_descs(rm_desc)
+                        let pnames: Vec<str> = Vec.with_capacity(pds.len())
+                        for pd in pds.view_of() {
+                            pnames.push(format_java_class_name(field_desc_to_class_name(pd)))
+                        }
+                        let plist = std.text.join(pnames, ",")
+                        let owner_j = format_java_class_name(rm_owner)
+                        let s = if rm_name == "<init>" {
+                            if mods.is_empty() { "${owner_j}(${plist})" } else { "${mods} ${owner_j}(${plist})" }
+                        } else {
+                            let rname = format_java_class_name(field_desc_to_class_name(parse_method_return_desc(rm_desc)))
+                            if mods.is_empty() { "${rname} ${owner_j}.${rm_name}(${plist})" } else { "${mods} ${rname} ${owner_j}.${rm_name}(${plist})" }
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+                    }
+                    if name == "equals" && desc == "(Ljava/lang/Object;)Z" && args.len() >= 2u64 {
+                        state.native_calls += 1u64
+                        let or = jval_as_ref(args[1u64])?
+                        let eq = if or != 0u32 && state.heap.kinds.view_of()[or.to_u64() - 1u64] is .ReflectMethodObj { idx: oi } {
+                            let o = state.heap.reflect_methods.view_of()[oi.to_u64()]
+                            o.owner == rm_owner && o.name == rm_name && o.desc == rm_desc
+                        } else {
+                            false
+                        }
+                        return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+                    }
+                    if name == "hashCode" && desc == "()I" {
+                        state.native_calls += 1u64
+                        return .Some(.Some(jval_int(java_string_hash(rm_owner) ^ java_string_hash(rm_name))))
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}

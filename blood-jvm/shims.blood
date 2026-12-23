@@ -2422,6 +2422,26 @@ priv fn try_phase2_java_base_native(
     .None
 }
 
+/// @derived java/util/ArrayList.subList
+priv fn array_list_sublist(lidx: u64, from_i: i32, to_i: i32, mut state: VmState) -> u32 fails { JvmError } {
+    let len = state.heap.array_lists.view_of()[lidx].len()
+    if from_i < 0i32 || to_i < from_i || to_i.to_u64() > len {
+        let ex = state.heap.alloc_host_exception("java/lang/IndexOutOfBoundsException", "fromIndex=$from_i, toIndex=$to_i, size=$len")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    let f = from_i.to_u64()
+    let t = to_i.to_u64()
+    let snap: Vec<JvmVal> = Vec.with_capacity(t - f)
+    for k in f..t {
+        snap.push(state.heap.array_lists.view_of()[lidx].view_of()[k])
+    }
+    let sub_id = state.heap.alloc_array_list()
+    if state.heap.kinds.view_of()[sub_id.to_u64() - 1u64] is .ArrayListObj { idx: sub_li } {
+        state.heap.array_lists[sub_li.to_u64()] = move snap
+    }
+    sub_id
+}
+
 // ── Extended JDK + MC Host Bridge Dispatch ──────────────────────────────────
 
 pub fn try_extended_host_native(
@@ -4190,6 +4210,10 @@ pub fn try_extended_host_native(
                         if idx < 0i32 || idx.to_u64() >= items.len() { fail .ArrayIndexOutOfBounds { index: idx, len: items.len() } }
                         return .Some(.Some(items[idx.to_u64()]))
                     }
+                    if name == "subList" && desc == "(II)Ljava/util/List;" {
+                        let sub_id = array_list_sublist(lidx.to_u64(), jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, mut state)?
+                        return .Some(.Some(.Ref { id: sub_id }))
+                    }
                     if name == "set" && desc == "(ILjava/lang/Object;)Ljava/lang/Object;" {
                         let idx = jval_as_int(args[1u64])?
                         let ln = state.heap.array_lists.view_of()[lidx.to_u64()].len()
@@ -5263,7 +5287,8 @@ priv fn find_loaded_class_idx(classes: [LoadedClass], cname: str) -> Option<u64>
     .None
 }
 
-priv fn read_reflect_field_raw(
+/// @derived java/lang/reflect/Field.get
+pub fn read_reflect_field_raw(
     rf: ReflectFieldData,
     target_val: JvmVal,
     classes: [LoadedClass],
@@ -5292,7 +5317,8 @@ priv fn read_reflect_field_raw(
     state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
 }
 
-priv fn write_reflect_field_raw(
+/// @derived java/lang/reflect/Field.set
+pub fn write_reflect_field_raw(
     rf: ReflectFieldData,
     target_val: JvmVal,
     new_val: JvmVal,
@@ -5593,6 +5619,9 @@ priv fn try_phase3_stream_and_reflect_native(
                 return .Some(.Some(jval_int(0i32)))
             }
             if name == "getClassLoader" && desc == "()Ljava/lang/ClassLoader;" {
+                if try_jdk_reflect_class_ext(cname, name, desc, args, classes, mut state)? is .Some(res) {
+                    return .Some(res)
+                }
                 return .Some(.Some(jval_null()))
             }
             if name == "getModule" && desc == "()Ljava/lang/Module;" {
@@ -5855,6 +5884,9 @@ priv fn try_phase3_stream_and_reflect_native(
                 }
                 return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
             }
+            if try_jdk_reflect_class_ext(cname, name, desc, args, classes, mut state)? is .Some(res) {
+                return .Some(res)
+            }
         }
     }
 
@@ -5987,6 +6019,10 @@ priv fn try_phase3_stream_and_reflect_native(
                 }
             }
         }
+    }
+
+    if try_jdk_reflect_member_ext(owner, name, desc, args, classes, mut state)? is .Some(res) {
+        return .Some(res)
     }
 
     // ── java/lang/reflect/Array ──
@@ -6565,6 +6601,28 @@ priv fn try_phase3_stream_and_reflect_native(
             state.native_calls += 1u64
             return .Some(.Some(jval_long(255i64)))
         }
+        if (name == "setReadOnly0" || name == "setPermission0" || name == "setLastModifiedTime0") && desc.ends_with(")Z") {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "rename0" && desc == "(Ljava/io/File;Ljava/io/File;)Z" {
+            state.native_calls += 1u64
+            let from_p = nio_normalize_path(read_java_io_file_path(args[1u64], state.heap, classes)?)
+            let to_p = nio_normalize_path(read_java_io_file_path(args[2u64], state.heap, classes)?)
+            if state.heap.vfs_files.remove(from_p) is .Some(vf) {
+                state.heap.vfs_write_file(to_p, move vf)
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if state.heap.vfs_dirs.remove(from_p) {
+                state.heap.vfs_ensure_dir(to_p)
+                return .Some(.Some(jval_int(1i32)))
+            }
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "getSpace0" && desc == "(Ljava/io/File;I)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(53_687_091_200i64)))
+        }
     }
 
     // ── java/lang/Module (unnamed classpath module VM boundary) ──
@@ -6703,8 +6761,8 @@ priv fn try_phase3_stream_and_reflect_native(
             return .Some(.Some(jval_int(0i32)))
         }
     }
-    // ── POSIX NIO JNI boundary (UnixNativeDispatcher, LinuxNativeDispatcher, UnixFileDispatcherImpl, FileDispatcherImpl, TimeZone, System.mapLibraryName, NativeImageBuffer, Module) ──
-    if owner == "sun/nio/fs/UnixNativeDispatcher" || owner == "sun/nio/fs/LinuxNativeDispatcher" || owner == "sun/nio/ch/FileDispatcherImpl" || owner == "sun/nio/ch/UnixFileDispatcherImpl" || owner == "java/util/TimeZone" || owner == "jdk/internal/jimage/NativeImageBuffer" || owner == "java/lang/Module" || (owner == "java/lang/System" && name == "mapLibraryName") {
+    // ── POSIX NIO/IO/Net JNI boundary (UnixNativeDispatcher, LinuxNativeDispatcher, UnixFileDispatcherImpl, FileDispatcherImpl, IOUtil, Net, InetAddress, NetworkInterface, TimeZone, System.mapLibraryName, NativeImageBuffer, Module) ──
+    if owner == "sun/nio/fs/UnixNativeDispatcher" || owner == "sun/nio/fs/LinuxNativeDispatcher" || owner == "sun/nio/ch/FileDispatcherImpl" || owner == "sun/nio/ch/UnixFileDispatcherImpl" || owner == "sun/nio/ch/IOUtil" || owner == "sun/nio/ch/Net" || owner == "java/net/InetAddress" || owner == "java/net/Inet4Address" || owner == "java/net/Inet6Address" || owner == "java/net/NetworkInterface" || owner == "java/util/TimeZone" || owner == "jdk/internal/jimage/NativeImageBuffer" || owner == "java/lang/Module" || (owner == "java/lang/System" && name == "mapLibraryName") {
         if try_unix_nio_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
             return .Some(res)
         }
@@ -6900,6 +6958,18 @@ priv fn try_phase3_stream_and_reflect_native(
         if name == "maxDirectMemory" && desc == "()J" {
             state.native_calls += 1u64
             return .Some(.Some(jval_long(8_589_934_592i64)))
+        }
+        if name == "getNanoTimeAdjustment" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let offset_s = jval_as_long(args[0u64])?
+            let now_ns = std.perf.now_ns()
+            let secs = 1_700_000_000i64 + (now_ns / 1_000_000_000u64).to_i64()
+            let sub_ns = (now_ns % 1_000_000_000u64).to_i64()
+            let diff_s = secs - offset_s
+            if diff_s >= 4_294_967_295i64 || diff_s <= -4_294_967_295i64 {
+                return .Some(.Some(jval_long(-1i64)))
+            }
+            return .Some(.Some(jval_long(diff_s * 1_000_000_000i64 + sub_ns)))
         }
     }
 
@@ -7232,6 +7302,34 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
         state.heap.strings[sidx.to_u64()] = if src_r == 0u32 { "" } else { heap_read_string(state.heap, src_r)? }
         return .Some(.None)
     }
+    if desc == "([III)V" {
+        let ir = jval_as_ref(args[1u64])?
+        if ir == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if state.heap.kinds.view_of()[ir.to_u64() - 1u64] is .IntArray { idx: ii } {
+            let cps = state.heap.int_arrays.view_of()[ii.to_u64()].view_of()
+            let off_i = jval_as_int(args[2u64])?
+            let cnt_i = jval_as_int(args[3u64])?
+            if off_i < 0i32 || cnt_i < 0i32 || off_i.to_u64() + cnt_i.to_u64() > cps.len() {
+                let ex = state.heap.alloc_host_exception("java/lang/StringIndexOutOfBoundsException", "offset $off_i, count $cnt_i, length ${cps.len()}")
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
+            let off = off_i.to_u64()
+            let end = off + cnt_i.to_u64()
+            let tb = std.text.Builder.new()
+            let k = off
+            while k < end {
+                let cp = cps[k]
+                if cp < 0i32 || cp > 0x10ffffi32 {
+                    let ex = state.heap.alloc_host_exception("java/lang/IllegalArgumentException", "Not a valid Unicode code point: $cp")
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let _n = tb.push_scalar(cp.to_u32())
+                k += 1u64
+            }
+            state.heap.strings[sidx.to_u64()] = tb.finish()
+        }
+        return .Some(.None)
+    }
     if desc == "([C)V" || desc == "([CII)V" {
         let cr = jval_as_ref(args[1u64])?
         if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -7339,6 +7437,8 @@ priv fn try_file_stream_jni_native(
             let host_p = resolve_host_pack_path(raw, state.pack_root)
             let bytes_opt: Option<Vec<u8>> = if state.heap.vfs_files.lookup(norm) is .Some(vf) {
                 .Some(move vf)
+            } else if is_special_device_path(host_p) {
+                .Some(read_special_device_bytes(host_p))
             } else if !host_p.is_empty() {
                 (try std.sys.Fs.read(host_p)).ok()
             } else {
@@ -8145,6 +8245,106 @@ priv fn try_unsafe_native(
             let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
         }
         return .Some(.Some(cur_v))
+    }
+    // Weak CAS & acquire/opaque/release/ordered aliases
+    if (name == "getIntAcquire" || name == "getIntOpaque") && desc == "(Ljava/lang/Object;J)I" {
+        state.native_calls += 1u64
+        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_int(0i32)))
+    }
+    if (name == "getLongAcquire" || name == "getLongOpaque") && desc == "(Ljava/lang/Object;J)J" {
+        state.native_calls += 1u64
+        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_long(0i64)))
+    }
+    if (name == "getReferenceAcquire" || name == "getReferenceOpaque" || name == "getObjectAcquire" || name == "getObjectOpaque") && desc == "(Ljava/lang/Object;J)Ljava/lang/Object;" {
+        state.native_calls += 1u64
+        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_null()))
+    }
+    if (name == "putIntRelease" || name == "putIntOpaque" || name == "putOrderedInt"
+        || name == "putLongRelease" || name == "putLongOpaque" || name == "putOrderedLong"
+        || name == "putReferenceRelease" || name == "putReferenceOpaque" || name == "putOrderedObject"
+        || name == "putObjectRelease" || name == "putObjectOpaque") && args.len() == 4u64
+    {
+        state.native_calls += 1u64
+        let _ok = unsafe_write_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, args[3u64], mut state.heap)?
+        return .Some(.None)
+    }
+    if name == "getAndAddInt" && desc == "(Ljava/lang/Object;JI)I" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let delta = jval_as_int(args[3u64])?
+        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let _ok = unsafe_write_slot(obj, off, jval_int(std.i32.wrapping_add(cur, delta)), mut state.heap)?
+        return .Some(.Some(jval_int(cur)))
+    }
+    if name == "getAndAddLong" && desc == "(Ljava/lang/Object;JJ)J" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let delta = jval_as_long(args[3u64])?
+        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
+        let _ok = unsafe_write_slot(obj, off, jval_long(std.i64.wrapping_add(cur, delta)), mut state.heap)?
+        return .Some(.Some(jval_long(cur)))
+    }
+    if name == "getAndSetInt" && desc == "(Ljava/lang/Object;JI)I" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32)
+        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        return .Some(.Some(cur))
+    }
+    if name == "getAndSetLong" && desc == "(Ljava/lang/Object;JJ)J" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64)
+        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        return .Some(.Some(cur))
+    }
+    if (name == "getAndSetReference" || name == "getAndSetObject") && desc == "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_null()
+        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        return .Some(.Some(cur))
+    }
+    if (name == "weakCompareAndSetInt" || name == "weakCompareAndSetIntPlain" || name == "weakCompareAndSetIntAcquire" || name == "weakCompareAndSetIntRelease") && desc == "(Ljava/lang/Object;JII)Z" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let expected = jval_as_int(args[3u64])?
+        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        if cur == expected {
+            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            return .Some(.Some(jval_int(1i32)))
+        }
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if (name == "weakCompareAndSetLong" || name == "weakCompareAndSetLongPlain" || name == "weakCompareAndSetLongAcquire" || name == "weakCompareAndSetLongRelease") && desc == "(Ljava/lang/Object;JJJ)Z" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let expected = jval_as_long(args[3u64])?
+        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
+        if cur == expected {
+            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            return .Some(.Some(jval_int(1i32)))
+        }
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if (name == "weakCompareAndSetReference" || name == "weakCompareAndSetReferencePlain" || name == "weakCompareAndSetReferenceAcquire" || name == "weakCompareAndSetReferenceRelease") && desc == "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z" {
+        state.native_calls += 1u64
+        let obj = jval_as_ref(args[1u64])?
+        let off = jval_as_long(args[2u64])?
+        let expected = jval_as_ref(args[3u64])?
+        let cur = jval_as_ref(unsafe_read_slot(obj, off, state.heap) ?? jval_null())?
+        if cur == expected {
+            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            return .Some(.Some(jval_int(1i32)))
+        }
+        return .Some(.Some(jval_int(0i32)))
     }
     .None
 }

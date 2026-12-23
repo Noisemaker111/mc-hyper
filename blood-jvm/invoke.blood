@@ -29,6 +29,10 @@ pub const MH_COMBINATOR_DROP_ARGS: u8 = 18u8
 pub const MH_COMBINATOR_INSERT_ARGS: u8 = 19u8
 pub const MH_COMBINATOR_FILTER_RETURN: u8 = 20u8
 pub const MH_COMBINATOR_LAMBDA_FACTORY: u8 = 21u8
+pub const MH_COMBINATOR_GUARD_WITH_TEST: u8 = 22u8
+pub const MH_COMBINATOR_FILTER_ARGS: u8 = 23u8
+pub const MH_COMBINATOR_EXACT_INVOKER: u8 = 24u8
+pub const MH_COMBINATOR_FOLD_ARGS: u8 = 25u8
 
 pub const VH_KIND_INSTANCE_FIELD: u8 = 0u8
 pub const VH_KIND_STATIC_FIELD: u8 = 1u8
@@ -450,6 +454,111 @@ pub fn exec_method_handle(
         }
         let f_desc = format_method_type_desc(caller_ret, f_pdescs.view_of())
         return exec_method_handle(mut vm, fidx, f_desc, f_args.view_of(), sp, next_local_base)?
+    }
+
+    if mh.kind == MH_COMBINATOR_GUARD_WITH_TEST {
+        let .MethodHandleObj { idx: test_idx } = vm.state.heap.kinds.view_of()[mh.target_mh.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "guardWithTest test not a MethodHandle" }
+        }
+        let .MethodHandleObj { idx: then_idx } = vm.state.heap.kinds.view_of()[mh.aux_mh.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "guardWithTest target not a MethodHandle" }
+        }
+        let fb_ref = if !mh.bound_args.is_empty() { jval_as_ref(mh.bound_args.view_of()[0u64])? } else { 0u32 }
+        let .MethodHandleObj { idx: else_idx } = vm.state.heap.kinds.view_of()[fb_ref.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "guardWithTest fallback not a MethodHandle" }
+        }
+        let test_td = vm.state.heap.method_handles.view_of()[test_idx.to_u64()].type_desc.clone()
+        let test_pcount = parse_method_param_descs(test_td).len()
+        let test_n = if test_pcount <= invoke_args.len() { test_pcount } else { invoke_args.len() }
+        let test_args = invoke_args[0u64..test_n]
+        let test_ps = caller_params.view_of()[0u64..test_n]
+        let test_call_desc = format_method_type_desc("Z", test_ps)
+        let cond_v = exec_method_handle(mut vm, test_idx, test_call_desc, test_args, sp, next_local_base)?
+        let cond_ok = match cond_v {
+            .Some(v) => jval_as_int(adapt_jval_for_desc(v, "Z", "I", mut vm.state.heap))? != 0i32
+            .None => false
+        }
+        let chosen = if cond_ok { then_idx } else { else_idx }
+        return exec_method_handle(mut vm, chosen, caller_desc, invoke_args, sp, next_local_base)?
+    }
+
+    if mh.kind == MH_COMBINATOR_FILTER_ARGS {
+        let .MethodHandleObj { idx: tidx } = vm.state.heap.kinds.view_of()[mh.target_mh.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "filterArguments target not a MethodHandle" }
+        }
+        let filtered_args: Vec<JvmVal> = Vec.with_capacity(invoke_args.len())
+        let filtered_descs: Vec<str> = Vec.with_capacity(invoke_args.len())
+        let target_ps = parse_method_param_descs(vm.state.heap.method_handles.view_of()[tidx.to_u64()].type_desc)
+        for i in 0u64..invoke_args.len() {
+            let f_off = if i >= mh.arg_pos { i - mh.arg_pos } else { mh.bound_args.len() }
+            if i >= mh.arg_pos && f_off < mh.bound_args.len() {
+                let fr = jval_as_ref(mh.bound_args.view_of()[f_off])?
+                if fr != 0u32 && vm.state.heap.kinds.view_of()[fr.to_u64() - 1u64] is .MethodHandleObj { idx: fidx } {
+                    let f_ret = parse_method_return_desc(vm.state.heap.method_handles.view_of()[fidx.to_u64()].type_desc)
+                    let one_p: Vec<str> = [if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" }]
+                    let one_a: Vec<JvmVal> = [invoke_args[i]]
+                    let f_desc = format_method_type_desc(f_ret, one_p.view_of())
+                    let fres = exec_method_handle(mut vm, fidx, f_desc, one_a.view_of(), sp, next_local_base)?
+                    filtered_args.push(fres ?? default_val_for_desc(f_ret))
+                    filtered_descs.push(if i < target_ps.len() { target_ps.view_of()[i].clone() } else { f_ret })
+                } else {
+                    filtered_args.push(invoke_args[i])
+                    filtered_descs.push(if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" })
+                }
+            } else {
+                filtered_args.push(invoke_args[i])
+                filtered_descs.push(if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" })
+            }
+        }
+        let sub_desc = format_method_type_desc(caller_ret, filtered_descs.view_of())
+        return exec_method_handle(mut vm, tidx, sub_desc, filtered_args.view_of(), sp, next_local_base)?
+    }
+
+    if mh.kind == MH_COMBINATOR_FOLD_ARGS {
+        let .MethodHandleObj { idx: tidx } = vm.state.heap.kinds.view_of()[mh.target_mh.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "foldArguments target not a MethodHandle" }
+        }
+        let .MethodHandleObj { idx: cidx } = vm.state.heap.kinds.view_of()[mh.aux_mh.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "foldArguments combiner not a MethodHandle" }
+        }
+        let c_td = vm.state.heap.method_handles.view_of()[cidx.to_u64()].type_desc.clone()
+        let c_pcount = parse_method_param_descs(c_td).len()
+        let c_ret = parse_method_return_desc(c_td)
+        let start = if mh.arg_pos <= invoke_args.len() { mh.arg_pos } else { invoke_args.len() }
+        let end_c = if start + c_pcount <= invoke_args.len() { start + c_pcount } else { invoke_args.len() }
+        let c_call_desc = format_method_type_desc(c_ret, caller_params.view_of()[start..end_c])
+        let c_res = exec_method_handle(mut vm, cidx, c_call_desc, invoke_args[start..end_c], sp, next_local_base)?
+        let merged_args: Vec<JvmVal> = []
+        let merged_descs: Vec<str> = []
+        for i in 0u64..start {
+            merged_args.push(invoke_args[i])
+            merged_descs.push(if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" })
+        }
+        if c_ret != "V" {
+            merged_args.push(c_res ?? default_val_for_desc(c_ret))
+            merged_descs.push(c_ret)
+        }
+        for i in start..invoke_args.len() {
+            merged_args.push(invoke_args[i])
+            merged_descs.push(if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" })
+        }
+        let sub_desc = format_method_type_desc(caller_ret, merged_descs.view_of())
+        return exec_method_handle(mut vm, tidx, sub_desc, merged_args.view_of(), sp, next_local_base)?
+    }
+
+    if mh.kind == MH_COMBINATOR_EXACT_INVOKER {
+        if invoke_args.is_empty() {
+            fail .TypeMismatch { detail: "invoker missing target MethodHandle" }
+        }
+        let mhr = jval_as_ref(invoke_args[0u64])?
+        if mhr == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let .MethodHandleObj { idx: tidx } = vm.state.heap.kinds.view_of()[mhr.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "invoker arg 0 is not a MethodHandle" }
+        }
+        let sub_args = invoke_args[1u64..invoke_args.len()]
+        let sub_ps = if caller_params.len() > 1u64 { caller_params.view_of()[1u64..caller_params.len()] } else { caller_params.view_of()[0u64..0u64] }
+        let sub_desc = format_method_type_desc(caller_ret, sub_ps)
+        return exec_method_handle(mut vm, tidx, sub_desc, sub_args, sp, next_local_base)?
     }
 
     // Prepend any `bindTo` bound arguments
@@ -1590,6 +1699,110 @@ pub fn try_invoke_package_native(
             })
             return .Some(.Some(.Ref { id }))
         }
+        if mname == "guardWithTest" && mdesc == "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;" {
+            vm.state.native_calls += 1u64
+            let test_ref = jval_as_ref(call_args[0u64])?
+            let then_ref = jval_as_ref(call_args[1u64])?
+            let else_ref = jval_as_ref(call_args[2u64])?
+            let t_td = if then_ref != 0u32 && vm.state.heap.kinds.view_of()[then_ref.to_u64() - 1u64] is .MethodHandleObj { idx: ti } {
+                vm.state.heap.method_handles.view_of()[ti.to_u64()].type_desc.clone()
+            } else { "()V" }
+            let id = vm.state.heap.alloc_method_handle(MethodHandleData {
+                kind: MH_COMBINATOR_GUARD_WITH_TEST,
+                owner: "",
+                name: "guardWithTest",
+                desc: "",
+                type_desc: move t_td,
+                bound_args: [.Ref { id: else_ref }],
+                const_val: jval_null(),
+                has_const_val: false,
+                target_mh: test_ref,
+                aux_mh: then_ref,
+                arg_pos: 0u64,
+                drop_count: 0u64,
+            })
+            return .Some(.Some(.Ref { id }))
+        }
+        if mname == "filterArguments" && mdesc == "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;" {
+            vm.state.native_calls += 1u64
+            let target_ref = jval_as_ref(call_args[0u64])?
+            let pos = jval_as_int(call_args[1u64])?.to_u64()
+            let filters: Vec<JvmVal> = []
+            let ar = jval_as_ref(call_args[2u64])?
+            if ar != 0u32 && vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                for r in vm.state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                    filters.push(.Ref { id: r })
+                }
+            }
+            let base_td = if target_ref != 0u32 && vm.state.heap.kinds.view_of()[target_ref.to_u64() - 1u64] is .MethodHandleObj { idx: ti } {
+                vm.state.heap.method_handles.view_of()[ti.to_u64()].type_desc.clone()
+            } else { "()V" }
+            let id = vm.state.heap.alloc_method_handle(MethodHandleData {
+                kind: MH_COMBINATOR_FILTER_ARGS,
+                owner: "",
+                name: "filterArguments",
+                desc: "",
+                type_desc: move base_td,
+                bound_args: move filters,
+                const_val: jval_null(),
+                has_const_val: false,
+                target_mh: target_ref,
+                aux_mh: 0u32,
+                arg_pos: pos,
+                drop_count: 0u64,
+            })
+            return .Some(.Some(.Ref { id }))
+        }
+        if mname == "foldArguments" && (mdesc == "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;" || mdesc == "(Ljava/lang/invoke/MethodHandle;ILjava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;") {
+            vm.state.native_calls += 1u64
+            let target_ref = jval_as_ref(call_args[0u64])?
+            let has_pos = call_args.len() == 3u64
+            let pos: u64 = if has_pos { jval_as_int(call_args[1u64])?.to_u64() } else { 0u64 }
+            let comb_ref = jval_as_ref(call_args[if has_pos { 2u64 } else { 1u64 }])?
+            let base_td = if target_ref != 0u32 && vm.state.heap.kinds.view_of()[target_ref.to_u64() - 1u64] is .MethodHandleObj { idx: ti } {
+                vm.state.heap.method_handles.view_of()[ti.to_u64()].type_desc.clone()
+            } else { "()V" }
+            let id = vm.state.heap.alloc_method_handle(MethodHandleData {
+                kind: MH_COMBINATOR_FOLD_ARGS,
+                owner: "",
+                name: "foldArguments",
+                desc: "",
+                type_desc: move base_td,
+                bound_args: [],
+                const_val: jval_null(),
+                has_const_val: false,
+                target_mh: target_ref,
+                aux_mh: comb_ref,
+                arg_pos: pos,
+                drop_count: 0u64,
+            })
+            return .Some(.Some(.Ref { id }))
+        }
+        if (mname == "exactInvoker" || mname == "invoker") && mdesc == "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;" {
+            vm.state.native_calls += 1u64
+            let mt_td = read_method_type_desc(vm.state.heap, call_args[0u64])?
+            let ps = parse_method_param_descs(mt_td)
+            let rt = parse_method_return_desc(mt_td)
+            let full_ps: Vec<str> = Vec.with_capacity(ps.len() + 1u64)
+            full_ps.push("Ljava/lang/invoke/MethodHandle;")
+            for p in ps.view_of() { full_ps.push(p.clone()) }
+            let inv_td = format_method_type_desc(rt, full_ps.view_of())
+            let id = vm.state.heap.alloc_method_handle(MethodHandleData {
+                kind: MH_COMBINATOR_EXACT_INVOKER,
+                owner: "",
+                name: mname.clone(),
+                desc: move mt_td,
+                type_desc: move inv_td,
+                bound_args: [],
+                const_val: jval_null(),
+                has_const_val: false,
+                target_mh: 0u32,
+                aux_mh: 0u32,
+                arg_pos: 0u64,
+                drop_count: 0u64,
+            })
+            return .Some(.Some(.Ref { id }))
+        }
     }
 
     // ── java/lang/invoke/MethodHandles$Lookup ───────────────────────────────
@@ -1639,6 +1852,10 @@ pub fn try_invoke_package_native(
                 }
             }
             return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
+        }
+        if mname == "accessClass" && mdesc == "(Ljava/lang/Class;)Ljava/lang/Class;" {
+            vm.state.native_calls += 1u64
+            return .Some(.Some(call_args[1u64]))
         }
         if mname == "ensureInitialized" && mdesc == "(Ljava/lang/Class;)Ljava/lang/Class;" {
             vm.state.native_calls += 1u64
