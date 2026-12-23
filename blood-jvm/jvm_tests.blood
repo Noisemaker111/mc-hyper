@@ -402,7 +402,7 @@ test "jar_scan_fabric_and_neoforge_metadata" {
 // ── Test 4: Interpreter arithmetic, loops, switches, arrays, recursion ──
 
 test "interp_loops_recursion_arrays_and_switches" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/MathOps")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -498,7 +498,7 @@ test "interp_loops_recursion_arrays_and_switches" {
 // ── Test 5: Objects, inheritance, virtual dispatch, exceptions & mc/World host bridge ──
 
 test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     // Base class: test/BlockRule { int bonus; int score(int x) { return x + bonus; } }
     let base_cb = ClassBuilder.new()
     base_cb.this_class_idx = base_cb.add_class("test/BlockRule")
@@ -597,7 +597,7 @@ test "interp_objects_virtual_dispatch_exceptions_and_world_bridge" {
 // ── Test 6: Automatic JVMS §5.5 <clinit> superclass-first chain & reverse-order load linking ──
 
 test "clinit_chain_superclass_first_and_reverse_load_order" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     // Base class with static field BASE_VAL initialized in <clinit> to 40, plus instance field x
     let base_cb = ClassBuilder.new()
     base_cb.this_class_idx = base_cb.add_class("test/BaseInit")
@@ -654,7 +654,7 @@ test "clinit_chain_superclass_first_and_reverse_load_order" {
 // ── Test 7: invokedynamic LambdaMetafactory + StringConcatFactory + multianewarray ──
 
 test "invokedynamic_lambda_string_concat_and_multianewarray" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/IndyDemo")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -818,7 +818,7 @@ test "invokedynamic_lambda_string_concat_and_multianewarray" {
 // ── Test 8: Recursive Jar-in-Jar (META-INF/jars/*.jar) scanning & class loading ──
 
 test "recursive_jar_in_jar_scan_and_load" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     // Inner helper class
     let icb = ClassBuilder.new()
     icb.this_class_idx = icb.add_class("lib/InnerHelper")
@@ -875,7 +875,7 @@ test "recursive_jar_in_jar_scan_and_load" {
 // ── Test 9: JDK shims (StringBuilder, ArrayList, HashMap, System.arraycopy) & Event Hooks ──
 
 test "jdk_shims_and_event_hooks" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/ShimsDemo")
     cb.super_class_idx = cb.add_class("java/lang/Object")
@@ -953,7 +953,7 @@ test "jdk_shims_and_event_hooks" {
 // ── Test 10: Hybrid AOT Runtime Cache Key, Value Pack/Unpack & Fiber Pool ───
 
 test "aot_runtime_cache_key_value_packing_and_fiber_pool" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
         let b1 = std.bytes.of_str("sample-mod-jar-v1")
         let b2 = std.bytes.of_str("sample-mod-jar-v2")
         let k1 = compute_jar_cdylib_cache_key(b1.view_of())
@@ -985,7 +985,7 @@ test "aot_runtime_cache_key_value_packing_and_fiber_pool" {
 // ── Test 11: Phase 3 Composite Cache Key, Extended JDK Shims & Exceptions ──
 
 test "phase3_composite_cache_key_and_extended_jdk_shims" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
         // 1. Composite modpack BLAKE3 cache key invalidation on mixin order & version changes
         let jar = std.bytes.of_str("target-mod-jar")
         let l_a = AotMixinLayer { layer_id: "sodium", blake3_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
@@ -1073,7 +1073,7 @@ test "phase3_composite_cache_key_and_extended_jdk_shims" {
 // ── Test 12: Phase 2 Expanded java.base JDK Shims & Mixin Args ──────────────
 
 test "phase2_expanded_java_base_shims_and_mixin_args" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
         let vm = Vm.new()
         let ec = vm.classes.view_of()
 
@@ -1155,7 +1155,7 @@ test "phase2_expanded_java_base_shims_and_mixin_args" {
 
 
 test "phase3_stream_collectors_and_reflect_shims" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
         let vm = Vm.new()
         let cb = ClassBuilder.new()
         cb.this_class_idx = cb.add_class("test/ReflectTarget")
@@ -1213,14 +1213,14 @@ test "phase3_stream_collectors_and_reflect_shims" {
         let b25 = vm.state.heap.alloc_boxed_int(25i32)
         let iargs_arr = vm.state.heap.alloc_ref_array([b17, b25])
         let inv_args: Vec<JvmVal> = [.Ref { id: m_obj }, jval_null(), .Ref { id: iargs_arr }]
-        let inv_res = try_callback_host_native("java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", true, inv_args.view_of(), vm.classes.view_of(), vm.class_map, mut vm.state, 0u64, 0u64)?
+        let inv_res = try_callback_host_native("java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", true, inv_args.view_of(), mut vm, 0u64, 0u64)?
         let .Some(.Some(.Ref { id: sum_ref })) = inv_res else { assert(false); return }
         assert(vm.state.heap.kinds.view_of()[sum_ref.to_u64() - 1u64] == .BoxedInt { value: 42i32 })
     }
 }
 
 test "phase12_optional_lambdas_and_nio_path_files_shims" {
-    provide { AotBridgeC } {
+    provide { std.sys.MemFs, AotBridgeC } {
         let vm = Vm.new()
         let cb = ClassBuilder.new()
         cb.this_class_idx = cb.add_class("test/OptHelper")
@@ -1247,7 +1247,7 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
         let raw = cb.build(ACC_PUBLIC | ACC_SUPER)
         let _cid = vm.load_class_bytes(raw.view_of())?
         vm.link_classes()
-        let cls_v = vm.classes.view_of()
+        let _cls_v = vm.classes.view_of()
 
         // 1. Optional.orElseThrow(Supplier) on present vs empty (REF_newInvokeSpecial NullPointerException::new)
         let v_hi = vm.state.heap.alloc_string("lithium-0.15.2")
@@ -1263,13 +1263,13 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
             impl_desc: "()V",
             captures: [],
         })
-        let r_pres = try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_p }, .Ref { id: npe_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)?
+        let r_pres = try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_p }, .Ref { id: npe_sup }], mut vm, 0u64, 0u64, 0u64)?
         assert(r_pres == .Some(.Some(.Ref { id: v_hi })))
 
         let threw_npe = false
-        let r_emp = try try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: npe_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)
+        let r_emp = try try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: npe_sup }], mut vm, 0u64, 0u64, 0u64)
         if r_emp is .Err(JvmError.UncaughtException { ref_id, .. }) {
-            threw_npe = heap_ref_instanceof(vm.state.heap, cls_v, ref_id, "java/lang/NullPointerException")
+            threw_npe = heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), ref_id, "java/lang/NullPointerException")
         }
         assert(threw_npe)
 
@@ -1284,7 +1284,7 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
             impl_desc: "()Ljava/lang/String;",
             captures: [],
         })
-        let .Some(.Some(.Ref { id: got_fb })) = try_optional_callback_native("orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: fb_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: got_fb })) = try_optional_callback_native("orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: fb_sup }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, got_fb)? == "fb")
 
         let up_fn = vm.state.heap.alloc_lambda(LambdaClosure {
@@ -1297,8 +1297,8 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
             impl_desc: "(Ljava/lang/String;)Ljava/lang/String;",
             captures: [],
         })
-        let .Some(.Some(.Ref { id: mapped_opt })) = try_optional_callback_native("map", "(Ljava/util/function/Function;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: up_fn }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mapped_s })) = try_extended_host_native("java/util/Optional", "get", "()Ljava/lang/Object;", [.Ref { id: mapped_opt }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: mapped_opt })) = try_optional_callback_native("map", "(Ljava/util/function/Function;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: up_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: mapped_s })) = try_extended_host_native("java/util/Optional", "get", "()Ljava/lang/Object;", [.Ref { id: mapped_opt }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, mapped_s)? == "LITHIUM-0.15.2")
 
         let pred_fn = vm.state.heap.alloc_lambda(LambdaClosure {
@@ -1311,7 +1311,7 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
             impl_desc: "(Ljava/lang/String;)Z",
             captures: [],
         })
-        let .Some(.Some(.Ref { id: filt_p })) = try_optional_callback_native("filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: pred_fn }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: filt_p })) = try_optional_callback_native("filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: pred_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
         assert(filt_p == opt_p)
 
         let rec_con = vm.state.heap.alloc_lambda(LambdaClosure {
@@ -1324,32 +1324,165 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
             impl_desc: "(Ljava/lang/String;)V",
             captures: [],
         })
-        let _ip = try_optional_callback_native("ifPresent", "(Ljava/util/function/Consumer;)V", [.Ref { id: opt_p }, .Ref { id: rec_con }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)?
+        let _ip = try_optional_callback_native("ifPresent", "(Ljava/util/function/Consumer;)V", [.Ref { id: opt_p }, .Ref { id: rec_con }], mut vm, 0u64, 0u64, 0u64)?
         assert(vm.state.world.event_log.len() == 1u64 && vm.state.world.event_log.view_of()[0u64] == "lithium-0.15.2")
 
-        let .Some(.Some(.Ref { id: st_opt })) = try_extended_host_native("java/util/Optional", "stream", "()Ljava/util/stream/Stream;", [.Ref { id: opt_p }], cls_v, mut vm.state)? else { assert(false); return }
-        assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_opt }], cls_v, mut vm.state)? == .Some(.Some(jval_long(1i64))))
+        let .Some(.Some(.Ref { id: st_opt })) = try_extended_host_native("java/util/Optional", "stream", "()Ljava/util/stream/Stream;", [.Ref { id: opt_p }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_opt }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_long(1i64))))
 
         // 3. java/nio/file/Path + Paths + Files config-path VFS shims
         let empty_arr = vm.state.heap.alloc_ref_array([])
         let cfg_s = vm.state.heap.alloc_string("/srv/server/config")
-        let .Some(.Some(.Ref { id: cfg_p })) = try_extended_host_native("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_s }, .Ref { id: empty_arr }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: cfg_p })) = try_extended_host_native("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_s }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         let prop_s = vm.state.heap.alloc_string("lithium.properties")
-        let .Some(.Some(.Ref { id: file_p })) = try_extended_host_native("java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: prop_s }], cls_v, mut vm.state)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: f_str })) = try_extended_host_native("java/nio/file/Path", "toString", "()Ljava/lang/String;", [.Ref { id: file_p }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: file_p })) = try_extended_host_native("java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: prop_s }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: f_str })) = try_extended_host_native("java/nio/file/Path", "toString", "()Ljava/lang/String;", [.Ref { id: file_p }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, f_str)? == "/srv/server/config/lithium.properties")
-        assert(try_extended_host_native("java/nio/file/Files", "exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(0i32))))
+        assert(try_extended_host_native("java/nio/file/Files", "exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(0i32))))
 
-        let _mk = try_extended_host_native("java/nio/file/Files", "createDirectories", "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)?
-        assert(try_extended_host_native("java/nio/file/Files", "isDirectory", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        let _mk = try_extended_host_native("java/nio/file/Files", "createDirectories", "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)?
+        assert(try_extended_host_native("java/nio/file/Files", "isDirectory", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
 
         let body_s = vm.state.heap.alloc_string("mixin.alloc.blockstate=true\n")
-        let _wr = try_extended_host_native("java/nio/file/Files", "writeString", "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;", [.Ref { id: file_p }, .Ref { id: body_s }, .Ref { id: empty_arr }], cls_v, mut vm.state)?
-        assert(try_extended_host_native("java/nio/file/Files", "isRegularFile", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
-        let .Some(.Some(.Ref { id: rd_s })) = try_extended_host_native("java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", [.Ref { id: file_p }], cls_v, mut vm.state)? else { assert(false); return }
+        let _wr = try_extended_host_native("java/nio/file/Files", "writeString", "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;", [.Ref { id: file_p }, .Ref { id: body_s }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)?
+        assert(try_extended_host_native("java/nio/file/Files", "isRegularFile", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        let .Some(.Some(.Ref { id: rd_s })) = try_extended_host_native("java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", [.Ref { id: file_p }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, rd_s)? == "mixin.alloc.blockstate=true\n")
 
-        assert(try_extended_host_native("java/nio/file/Files", "deleteIfExists", "(Ljava/nio/file/Path;)Z", [.Ref { id: file_p }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
-        assert(try_extended_host_native("java/nio/file/Files", "notExists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        assert(try_extended_host_native("java/nio/file/Files", "deleteIfExists", "(Ljava/nio/file/Path;)Z", [.Ref { id: file_p }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        assert(try_extended_host_native("java/nio/file/Files", "notExists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
+    }
+}
+
+test "jmod_and_jar_central_dir_scan_and_extract" {
+    let jar = zip.Archive.new()
+    jar.put("classes/pkg/Hello.class", std.bytes.of_str("CAFEBABE").view_of(), .Deflated)?
+    jar.put("classes/META-INF/services/demo.Svc", std.bytes.of_str("# comment\ndemo.ImplA\n\ndemo.ImplB # inline\n").view_of(), .Deflated)?
+    let jar_bytes = jar.to_bytes()
+
+    // 1. Standard JAR scan + single-entry extract
+    let jar_scan = scan_zip_central_dir(jar_bytes.view_of())?
+    assert(!jar_scan.0)
+    assert(jar_scan.1.len() == 2u64)
+    let raw_cls = extract_zip_entry(jar_bytes.view_of(), jar_scan.1.view_of()[0u64], false)?
+    assert(std.text.from_utf8_slice(raw_cls.view_of())? == "CAFEBABE")
+
+    // 2. JDK `.jmod` with 4-byte `JM\x01\x00` prefix
+    let jmod_buf = std.bytes.Bytes.with_capacity(jar_bytes.len() + 4u64)
+    jmod_buf.push_byte(74u8) // 'J'
+    jmod_buf.push_byte(77u8) // 'M'
+    jmod_buf.push_byte(1u8)
+    jmod_buf.push_byte(0u8)
+    jmod_buf.push_bytes(jar_bytes.view_of())
+    let jmod_bytes = std.bytes.Bytes.into_vec(move jmod_buf)
+
+    let jmod_scan = scan_zip_central_dir(jmod_bytes.view_of())?
+    assert(jmod_scan.0)
+    assert(jmod_scan.1.len() == 2u64)
+    let raw_jmod_cls = extract_zip_entry(jmod_bytes.view_of(), jmod_scan.1.view_of()[0u64], true)?
+    assert(std.text.from_utf8_slice(raw_jmod_cls.view_of())? == "CAFEBABE")
+}
+
+test "pack_discover_neoforge_fabric_vanilla" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            // 1. Version-agnostic NeoForge layout (`run.sh` -> `@libraries/.../unix_args.txt`)
+            let nf_dir = "/packs/any-neoforge"
+            std.sys.Fs.make_dir_all("$nf_dir/libraries/net/neoforged/neoforge/99.4.1")?
+            std.sys.Fs.make_dir_all("$nf_dir/libraries/cpw/mods/bootstraplauncher/3.0.0")?
+            std.sys.Fs.make_dir_all("$nf_dir/mods")?
+            let empty_ar = zip.Archive.new()
+            empty_ar.put("META-INF/MANIFEST.MF", std.bytes.of_str("Manifest-Version: 1.0\n").view_of(), .Deflated)?
+            let empty_jar = empty_ar.to_bytes()
+            std.sys.Fs.write("$nf_dir/libraries/cpw/mods/bootstraplauncher/3.0.0/bootstraplauncher-3.0.0.jar", empty_jar.slice(0u64, empty_jar.len()))?
+            std.sys.Fs.write("$nf_dir/libraries/net/neoforged/neoforge/99.4.1/neoforge-99.4.1-server.jar", empty_jar.slice(0u64, empty_jar.len()))?
+            std.sys.Fs.write("$nf_dir/mods/example-mod-1.0.jar", empty_jar.slice(0u64, empty_jar.len()))?
+            std.sys.write_text(
+                "$nf_dir/libraries/net/neoforged/neoforge/99.4.1/unix_args.txt",
+                "-DlegacyClassPath=libraries/net/neoforged/neoforge/99.4.1/neoforge-99.4.1-server.jar\n-p libraries/cpw/mods/bootstraplauncher/3.0.0/bootstraplauncher-3.0.0.jar\ncpw.mods.bootstraplauncher.BootstrapLauncher\n--launchTarget forgeserver\n--fml.mcVersion 99.4\n",
+            )?
+            std.sys.write_text(
+                "$nf_dir/run.sh",
+                "#!/usr/bin/env sh\njava @libraries/net/neoforged/neoforge/99.4.1/unix_args.txt \"$@\"\n",
+            )?
+            let nf_spec = discover_pack(nf_dir, "")
+            assert(nf_spec.loader == .NeoForge)
+            assert(nf_spec.main_class == "cpw/mods/bootstraplauncher/BootstrapLauncher")
+            assert(nf_spec.mod_jars.len() == 1u64)
+            assert(nf_spec.module_path_jars.len() == 1u64)
+            assert(nf_spec.program_args.len() == 4u64)
+
+            // 2. Version-agnostic Fabric layout
+            let fb_dir = "/packs/any-fabric"
+            std.sys.Fs.make_dir_all("$fb_dir/mods")?
+            let fb_ar = zip.Archive.new()
+            fb_ar.put("META-INF/MANIFEST.MF", std.bytes.of_str("Main-Class: net.fabricmc.loader.impl.launch.server.FabricServerLauncher\n").view_of(), .Deflated)?
+            let fb_jar = fb_ar.to_bytes()
+            std.sys.Fs.write("$fb_dir/fabric-server-launch.jar", fb_jar)?
+            std.sys.Fs.write("$fb_dir/mods/lithium.jar", empty_jar.slice(0u64, empty_jar.len()))?
+            let fb_spec = discover_pack(fb_dir, "")
+            assert(fb_spec.loader == .Fabric)
+            assert(fb_spec.main_class == "net/fabricmc/loader/impl/launch/server/FabricServerLauncher")
+            assert(fb_spec.mod_jars.len() == 1u64)
+
+            // 3. Version-agnostic Vanilla layout
+            let van_dir = "/packs/any-vanilla"
+            std.sys.Fs.make_dir_all(van_dir)?
+            let van_ar = zip.Archive.new()
+            van_ar.put("META-INF/MANIFEST.MF", std.bytes.of_str("Main-Class: net.minecraft.server.Main\n").view_of(), .Deflated)?
+            let van_jar = van_ar.to_bytes()
+            std.sys.Fs.write("$van_dir/server.jar", van_jar)?
+            let van_spec = discover_pack(van_dir, "")
+            assert(van_spec.loader == .Vanilla)
+            assert(van_spec.main_class == "net/minecraft/server/Main")
+        }
+    }
+}
+
+test "pack_bootstrap_hotspot_boundaries" {
+    provide { std.sys.MemFs, AotBridgeC } {
+        let vm = Vm.new()
+        vm.set_sys_prop("bsl.test", "ok")
+
+        // 1. Canonical Class<?> interning (`==` identity)
+        let c1 = vm.state.heap.alloc_class_obj("java/lang/Enum")
+        let c2 = vm.state.heap.alloc_class_obj("java/lang/Enum")
+        let c3 = vm.state.heap.alloc_class_obj("java/lang/String")
+        assert(c1 == c2)
+        assert(c1 != c3)
+
+        // 2. System.getProperties() + Properties.containsKey / getProperty
+        let .Some(.Some(.Ref { id: props_ref })) = try_host_native("java/lang/System", "getProperties", "()Ljava/util/Properties;", [], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        let k_ref = vm.state.heap.alloc_string("bsl.test")
+        assert(try_host_native("java/util/Properties", "containsKey", "(Ljava/lang/Object;)Z", [.Ref { id: props_ref }, .Ref { id: k_ref }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        let .Some(.Some(.Ref { id: pv_ref })) = try_host_native("java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", [.Ref { id: props_ref }, .Ref { id: k_ref }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, pv_ref)? == "ok")
+
+        // 3. String.split / indexOf(String, int) / isBlank
+        let csv_ref = vm.state.heap.alloc_string("a,b,c,,")
+        let comma_ref = vm.state.heap.alloc_string(",")
+        let .Some(.Some(.Ref { id: parts_ref })) = try_host_native("java/lang/String", "split", "(Ljava/lang/String;)[Ljava/lang/String;", [.Ref { id: csv_ref }, .Ref { id: comma_ref }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        if vm.state.heap.kinds.view_of()[parts_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+            assert(vm.state.heap.ref_arrays.view_of()[ri.to_u64()].len() == 3u64)
+        } else {
+            assert(false)
+        }
+        let hay_ref = vm.state.heap.alloc_string("foo/bar/foo")
+        let needle_ref = vm.state.heap.alloc_string("foo")
+        assert(try_host_native("java/lang/String", "indexOf", "(Ljava/lang/String;I)I", [.Ref { id: hay_ref }, .Ref { id: needle_ref }, jval_int(1i32)], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(8i32))))
+        let blank_ref = vm.state.heap.alloc_string("   \t\n ")
+        assert(try_host_native("java/lang/String", "isBlank", "()Z", [.Ref { id: blank_ref }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
+
+        // 4. Class.getPrimitiveClass & desiredAssertionStatus
+        let int_s = vm.state.heap.alloc_string("int")
+        let .Some(.Some(.Ref { id: int_cls })) = try_host_native("java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: int_s }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        assert(int_cls == vm.state.heap.alloc_class_obj("I"))
+        assert(try_host_native("java/lang/Class", "desiredAssertionStatus", "()Z", [.Ref { id: int_cls }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(0i32))))
+
+        // 5. Reflection.getCallerClass uses real call_stack
+        vm.state.call_stack.push("org/slf4j/LoggerFactory.bind()V")
+        vm.state.call_stack.push("java/util/ServiceLoader.load(Ljava/lang/Class;)Ljava/util/ServiceLoader;")
+        let .Some(.Some(.Ref { id: caller_cls })) = try_host_native("jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", [], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
+        assert(caller_cls == vm.state.heap.alloc_class_obj("org/slf4j/LoggerFactory"))
     }
 }

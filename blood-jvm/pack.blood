@@ -1,0 +1,1009 @@
+/// Version-agnostic modpack discovery, lazy `.jar`/`.jmod` classpath indexing,
+/// and composite-hash Mixin weaving for `blood-jvm`.
+///
+/// Discovers NeoForge, Forge, Fabric, and Vanilla server packs directly from any
+/// read-only pack directory with zero hardcoded Minecraft version constants or mod names.
+namespace jvm
+
+@derive(Copy, Eq, Show)
+pub enum PackSourceKind {
+    WovenDir
+    ServerJar
+    ModulePathJar
+    LibraryJar
+    ModJar
+    JdkJmod
+}
+
+pub struct PackSpec {
+    pub pack_dir: str
+    pub loader: ModLoaderKind
+    pub loader_detail: str
+    pub main_class: str
+    pub program_args: Vec<str>
+    pub sys_props: Vec<(str, str)>
+    pub module_path_jars: Vec<str>
+    pub legacy_cp_jars: Vec<str>
+    pub server_patch_jars: Vec<str>
+    pub server_base_jars: Vec<str>
+    pub extra_library_jars: Vec<str>
+    pub mod_jars: Vec<str>
+    pub jmod_files: Vec<str>
+    pub jmods_dir: str
+}
+
+pub struct IndexedArchive {
+    pub path: str
+    pub kind: PackSourceKind
+    pub is_jmod: bool
+    /// Non-empty when this entry comes from a nested JAR inside a parent JAR (e.g. `META-INF/jars/...` or bundler `META-INF/versions/...`).
+    pub nested_entry: str
+}
+
+@derive(Copy)
+pub struct ClassLoc {
+    pub archive_idx: u32
+    pub method: u16
+    pub crc32: u32
+    pub comp_size: u64
+    pub plain_size: u64
+    pub lfh_off: u64
+}
+
+pub struct ClassPathStats {
+    pub archives_indexed: u64
+    pub classes_indexed: u64
+    pub woven_indexed: u64
+    pub server_indexed: u64
+    pub lib_indexed: u64
+    pub mod_indexed: u64
+    pub jmod_indexed: u64
+    pub services_indexed: u64
+    pub elapsed_ns: u64
+}
+
+pub struct ClassPathIndex {
+    pub archives: Vec<IndexedArchive>
+    pub class_entries: Map<str, ClassLoc>
+    pub woven_dir: str
+    pub woven_classes: Set<str>
+    pub service_providers: Map<str, Vec<str>>
+    /// Bounded archive byte cache so hot archives (java.base.jmod, server jar, loader jars) are read once.
+    pub cache_keys: Vec<u32>
+    pub cache_blobs: Vec<Vec<u8>>
+    pub loaded_woven: u64
+    pub loaded_server: u64
+    pub loaded_lib: u64
+    pub loaded_mod: u64
+    pub loaded_jmod: u64
+    pub loaded_order: Vec<str>
+    pub trace_loads: bool
+}
+
+pub fn ClassPathIndex.new() -> ClassPathIndex {
+    ClassPathIndex {
+        archives: [],
+        class_entries: Map.new(),
+        woven_dir: "",
+        woven_classes: Set.new(),
+        service_providers: Map.new(),
+        cache_keys: [],
+        cache_blobs: [],
+        loaded_woven: 0u64,
+        loaded_server: 0u64,
+        loaded_lib: 0u64,
+        loaded_mod: 0u64,
+        loaded_jmod: 0u64,
+        loaded_order: [],
+        trace_loads: false,
+    }
+}
+
+pub fn ClassPathIndex.is_empty(cp: ClassPathIndex) -> bool {
+    cp.archives.is_empty() && cp.woven_classes.is_empty()
+}
+
+// ── Filesystem helpers ──────────────────────────────────────────────────────
+
+priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn collect_files_recursive(dir: str, suffix: str, max_depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    if max_depth == 0u32 {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries.view_of() {
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => {
+                collect_files_recursive(full, suffix, max_depth - 1u32, mut out)
+            }
+            .File | .Symlink => {
+                if e.name.ends_with(suffix) {
+                    out.push(move full)
+                } else if e.kind is .Symlink {
+                    // Symlinked directory (e.g. `libraries -> ...`)
+                    collect_files_recursive(full, suffix, max_depth - 1u32, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    xs.sort_by { a, b =>
+        let na = a.len()
+        let nb = b.len()
+        let lim = if na < nb { na } else { nb }
+        for i in 0u64..lim {
+            let ba = a.byte(i)
+            let bb = b.byte(i)
+            if ba < bb { return .Less }
+            if ba > bb { return .Greater }
+        }
+        if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    }
+}
+
+priv fn push_unique_path(mut list: Vec<str>, mut seen: Set<str>, p: str) {
+    if p.is_empty() { return }
+    if seen.insert(p.clone()) {
+        list.push(p.clone())
+    }
+}
+
+priv fn resolve_pack_rel(pack_dir: str, rel: str) -> str {
+    let cleaned = rel.trim()
+    if cleaned.is_empty() { return "" }
+    if cleaned.starts_with("/") {
+        cleaned
+    } else {
+        std.path.join(pack_dir, cleaned)
+    }
+}
+
+// ── Args-file tokenizer (handles `#` comments, quotes, whitespace, `@file`) ─
+
+priv fn tokenize_args_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for raw_line in lines.view_of() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let n = line.len()
+        let i: u64 = 0u64
+        while i < n {
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) {
+                i += 1u64
+            }
+            if i >= n { break }
+            if line.byte(i) == 35u8 { break } // '#' comment
+            let tok = std.bytes.Bytes.new()
+            let in_quote: u8 = 0u8
+            while i < n {
+                let b = line.byte(i)
+                if in_quote != 0u8 {
+                    if b == in_quote {
+                        in_quote = 0u8
+                        i += 1u64
+                    } else if b == 92u8 && i + 1u64 < n {
+                        tok.push_byte(line.byte(i + 1u64))
+                        i += 2u64
+                    } else {
+                        tok.push_byte(b)
+                        i += 1u64
+                    }
+                } else if b == 34u8 || b == 39u8 {
+                    in_quote = b
+                    i += 1u64
+                } else if b == 32u8 || b == 9u8 || b == 13u8 {
+                    break
+                } else {
+                    tok.push_byte(b)
+                    i += 1u64
+                }
+            }
+            if (try tok.to_str()) is .Ok(s) && !s.is_empty() {
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn split_classpath_entries(raw: str) -> Vec<str> {
+    let sep = if raw.contains(";") && !raw.contains(":") { ";" } else { ":" }
+    let parts = raw.split(sep)
+    let out: Vec<str> = []
+    for p in parts.view_of() {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return "" }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return "" }
+    for e in scanned.1.view_of() {
+        if e.path == "META-INF/MANIFEST.MF" {
+            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { return "" }
+            let text = std.text.from_utf8_slice(mbytes.view_of()) catch { std.Malformed { .. } => return "" }
+            for ln in text.lines().view_of() {
+                if ln.starts_with("Main-Class:") {
+                    return ln[11u64..ln.len()].trim().replace(".", "/")
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Auto-discover JDK `jmods/` directory from explicit override, `$JAVA_HOME`, or standard Linux/macOS paths.
+pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !override_dir.is_empty() && fs_exists(override_dir) {
+        return override_dir.clone()
+    }
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        if !jh.is_empty() {
+            let cand = std.path.join(jh, "jmods")
+            if fs_exists(cand) { return cand }
+        }
+    }
+    let candidates: Vec<str> = [
+        "/usr/lib/jvm/java-21-openjdk-amd64/jmods",
+        "/usr/lib/jvm/java-21-openjdk/jmods",
+        "/usr/lib/jvm/java-1.21.0-openjdk-amd64/jmods",
+        "/usr/lib/jvm/java-21/jmods",
+        "/usr/lib/jvm/default-java/jmods",
+    ]
+    for c in candidates.view_of() {
+        if fs_exists(c) {
+            return c.clone()
+        }
+    }
+    ""
+}
+
+priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if jmods_dir.is_empty() || !fs_exists(jmods_dir) {
+        return out
+    }
+    let all: Vec<str> = []
+    collect_files_recursive(jmods_dir, ".jmod", 2u32, mut all)
+    sort_strings(mut all)
+    // Put `java.base.jmod` first for fastest core class lookup!
+    for p in all.view_of() {
+        if p.ends_with("/java.base.jmod") || p == "java.base.jmod" {
+            out.push(p.clone())
+        }
+    }
+    for p in all.view_of() {
+        if !p.ends_with("/java.base.jmod") && p != "java.base.jmod" {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Dynamically inspect ANY Minecraft server pack directory (NeoForge, Forge, Fabric, or Vanilla)
+/// without hardcoded versions or mod lists.
+pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std.sys.Fs, std.sys.Env } {
+    let loader: ModLoaderKind = .Unknown
+    let loader_detail: str = ""
+    let main_class: str = ""
+    let program_args: Vec<str> = []
+    let sys_props: Vec<(str, str)> = []
+    let module_path_jars: Vec<str> = []
+    let legacy_cp_jars: Vec<str> = []
+    let server_patch_jars: Vec<str> = []
+    let server_base_jars: Vec<str> = []
+    let extra_library_jars: Vec<str> = []
+    let seen_jars: Set<str> = Set.new()
+
+    // 1. Collect all JARs under `libraries/` and `mods/`
+    let lib_dir = std.path.join(pack_dir, "libraries")
+    let all_lib_jars: Vec<str> = []
+    if fs_exists(lib_dir) {
+        collect_files_recursive(lib_dir, ".jar", 10u32, mut all_lib_jars)
+        sort_strings(mut all_lib_jars)
+    }
+
+    let mods_dir = std.path.join(pack_dir, "mods")
+    let mod_jars: Vec<str> = []
+    if fs_exists(mods_dir) {
+        collect_files_recursive(mods_dir, ".jar", 4u32, mut mod_jars)
+        sort_strings(mut mod_jars)
+    }
+
+    // 2. Look for args-file launch script (`run.sh` or `libraries/**/*unix_args.txt`) -> NeoForge / Forge
+    let args_files: Vec<str> = []
+    let run_sh_path = std.path.join(pack_dir, "run.sh")
+    if fs_exists(run_sh_path) {
+        let sh_opt: Option<str> = try std.sys.Fs.read_text(run_sh_path)
+        if sh_opt is .Some(sh_text) {
+            let sh_toks = tokenize_args_text(sh_text)
+            for tok in sh_toks.view_of() {
+                if tok.starts_with("@") && tok.len() > 1u64 {
+                    let target = resolve_pack_rel(pack_dir, tok[1u64..tok.len()])
+                    if fs_exists(target) {
+                        args_files.push(move target)
+                    }
+                }
+            }
+        }
+    }
+    if args_files.is_empty() && fs_exists(lib_dir) {
+        let found_unix: Vec<str> = []
+        collect_files_recursive(lib_dir, "unix_args.txt", 8u32, mut found_unix)
+        sort_strings(mut found_unix)
+        if !found_unix.is_empty() {
+            let user_args = std.path.join(pack_dir, "user_jvm_args.txt")
+            if fs_exists(user_args) {
+                args_files.push(move user_args)
+            }
+            args_files.push(found_unix.view_of()[0u64].clone())
+        }
+    }
+
+    if !args_files.is_empty() {
+        let all_toks: Vec<str> = []
+        for af in args_files.view_of() {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(af)
+            if txt_opt is .Some(txt) {
+                let toks = tokenize_args_text(txt)
+                for t in toks.view_of() {
+                    all_toks.push(t.clone())
+                }
+            }
+            if af.contains("neoforge") {
+                loader = .NeoForge
+            } else if loader == .Unknown && af.contains("forge") {
+                loader = .Forge
+            }
+        }
+        let i: u64 = 0u64
+        let saw_main = false
+        while i < all_toks.len() {
+            let t = all_toks.view_of()[i]
+            if saw_main {
+                program_args.push(t.clone())
+                if t == "--fml.neoForgeVersion" && i + 1u64 < all_toks.len() {
+                    loader = .NeoForge
+                    loader_detail = "neoforge-${all_toks.view_of()[i + 1u64]}"
+                } else if t == "--fml.forgeVersion" && i + 1u64 < all_toks.len() {
+                    if loader == .Unknown { loader = .Forge }
+                    loader_detail = "forge-${all_toks.view_of()[i + 1u64]}"
+                }
+                i += 1u64
+                continue
+            }
+            if (t == "-p" || t == "--module-path") && i + 1u64 < all_toks.len() {
+                let raw_mp = all_toks.view_of()[i + 1u64]
+                for entry in split_classpath_entries(raw_mp).view_of() {
+                    let full = resolve_pack_rel(pack_dir, entry)
+                    if fs_exists(full) {
+                        push_unique_path(mut module_path_jars, mut seen_jars, full)
+                    }
+                }
+                sys_props.push(("jdk.module.path", raw_mp.clone()))
+                i += 2u64
+            } else if (t == "-cp" || t == "-classpath") && i + 1u64 < all_toks.len() {
+                let raw_cp = all_toks.view_of()[i + 1u64]
+                for entry in split_classpath_entries(raw_cp).view_of() {
+                    let full = resolve_pack_rel(pack_dir, entry)
+                    if fs_exists(full) {
+                        push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                    }
+                }
+                sys_props.push(("java.class.path", raw_cp.clone()))
+                i += 2u64
+            } else if (t == "--add-modules" || t == "--add-opens" || t == "--add-exports" || t == "--add-reads") && i + 1u64 < all_toks.len() {
+                i += 2u64
+            } else if t.starts_with("-D") && t.len() > 2u64 {
+                let rest = t[2u64..t.len()]
+                let eq_opt: Option<u64> = try { .Some(rest.find("=")?) } catch { NotFound => .None }
+                let key = match eq_opt {
+                    .Some(pos) => rest[0u64..pos].clone()
+                    .None => rest.clone()
+                }
+                let val = match eq_opt {
+                    .Some(pos) => rest[pos + 1u64..rest.len()].clone()
+                    .None => ""
+                }
+                if key == "legacyClassPath" {
+                    for entry in split_classpath_entries(val).view_of() {
+                        let full = resolve_pack_rel(pack_dir, entry)
+                        if fs_exists(full) {
+                            push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                        }
+                    }
+                }
+                sys_props.push((move key, move val))
+                i += 1u64
+            } else if t.starts_with("-") {
+                i += 1u64
+            } else {
+                main_class = t.replace(".", "/")
+                saw_main = true
+                i += 1u64
+            }
+        }
+    }
+
+    // 3. Dynamically classify discovered server patch & base JARs under `libraries/`
+    for j in all_lib_jars.view_of() {
+        let is_loader_server = (j.contains("/neoforged/neoforge/") || j.contains("/minecraftforge/forge/"))
+            && (j.ends_with("-server.jar") || j.ends_with("-universal.jar"))
+        if is_loader_server {
+            push_unique_path(mut server_patch_jars, mut seen_jars, j)
+        }
+    }
+    for j in all_lib_jars.view_of() {
+        if j.contains("/net/minecraft/server/") && (j.ends_with("-srg.jar") || j.ends_with("-slim.jar")) {
+            push_unique_path(mut server_base_jars, mut seen_jars, j)
+        }
+    }
+    if server_base_jars.is_empty() {
+        for j in all_lib_jars.view_of() {
+            if j.contains("/net/minecraft/server/") && j.ends_with("-unpacked.jar") {
+                push_unique_path(mut server_base_jars, mut seen_jars, j)
+            }
+        }
+    }
+
+    // 4. Discover Fabric (`fabric-server-launch.jar`) or Vanilla (`server.jar`) server packs when no args file exists
+    if main_class.is_empty() {
+        let fabric_launch = std.path.join(pack_dir, "fabric-server-launch.jar")
+        if fs_exists(fabric_launch) {
+            loader = .Fabric
+            let mc = read_manifest_main_from_jar(fabric_launch)
+            main_class = if mc.is_empty() { "net/fabricmc/loader/impl/launch/server/FabricServerLauncher" } else { mc }
+            push_unique_path(mut module_path_jars, mut seen_jars, fabric_launch)
+        } else {
+            for j in all_lib_jars.view_of() {
+                if j.contains("fabric-loader") {
+                    loader = .Fabric
+                    let mc = read_manifest_main_from_jar(j)
+                    if !mc.is_empty() { main_class = mc }
+                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    break
+                }
+            }
+        }
+        // Check `versions/*/*.jar` and top-level `server.jar`
+        let versions_dir = std.path.join(pack_dir, "versions")
+        if fs_exists(versions_dir) {
+            let vjars: Vec<str> = []
+            collect_files_recursive(versions_dir, ".jar", 4u32, mut vjars)
+            sort_strings(mut vjars)
+            for vj in vjars.view_of() {
+                push_unique_path(mut server_base_jars, mut seen_jars, vj)
+            }
+        }
+        let top_server = std.path.join(pack_dir, "server.jar")
+        if fs_exists(top_server) {
+            push_unique_path(mut server_base_jars, mut seen_jars, top_server)
+        }
+        if main_class.is_empty() && !server_base_jars.is_empty() {
+            loader = .Vanilla
+            let mc = read_manifest_main_from_jar(server_base_jars.view_of()[0u64])
+            main_class = if mc.is_empty() { "net/minecraft/server/Main" } else { mc }
+        }
+    }
+
+    // 5. Remaining library JARs not already placed on module-path / legacy-cp / server jars
+    for j in all_lib_jars.view_of() {
+        push_unique_path(mut extra_library_jars, mut seen_jars, j)
+    }
+
+    let jmods_dir = find_jmods_dir(jmods_override)
+    let jmod_files = discover_jmod_files(jmods_dir)
+    let java_home = if !jmods_dir.is_empty() {
+        std.path.parent(jmods_dir) catch { NotFound { .. } => "/usr/lib/jvm/java-21" }
+    } else {
+        "/usr/lib/jvm/java-21"
+    }
+
+    // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
+    let base_props: Vec<(str, str)> = [
+        ("java.home", move java_home),
+        ("user.dir", pack_dir.clone()),
+        ("user.home", pack_dir.clone()),
+        ("user.name", "mchyper"),
+        ("java.io.tmpdir", "/tmp"),
+        ("java.version", "21.0.5"),
+        ("java.specification.version", "21"),
+        ("java.runtime.version", "21.0.5+blood"),
+        ("java.vm.name", "Blood JVM"),
+        ("java.vm.vendor", "MC Hyper"),
+        ("os.name", "Linux"),
+        ("os.arch", "amd64"),
+        ("os.version", "6.8.0"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+        ("line.separator", "\n"),
+        ("file.encoding", "UTF-8"),
+        ("native.encoding", "UTF-8"),
+        ("sun.jnu.encoding", "UTF-8"),
+        ("stdin.encoding", "UTF-8"),
+        ("stdout.encoding", "UTF-8"),
+        ("stderr.encoding", "UTF-8"),
+        ("user.language", "en"),
+        ("user.country", "US"),
+    ]
+    let merged_props: Vec<(str, str)> = []
+    for bp in base_props.view_of() {
+        merged_props.push((bp.0.clone(), bp.1.clone()))
+    }
+    for sp in sys_props.view_of() {
+        merged_props.push((sp.0.clone(), sp.1.clone()))
+    }
+    if loader_detail.is_empty() {
+        loader_detail = match loader {
+            .NeoForge => "neoforge"
+            .Forge => "forge"
+            .Fabric => "fabric"
+            .Vanilla => "vanilla"
+            .Paper => "paper"
+            .Unknown => "unknown"
+        }
+    }
+
+    PackSpec {
+        pack_dir: pack_dir.clone(),
+        loader,
+        loader_detail: move loader_detail,
+        main_class: move main_class,
+        program_args: move program_args,
+        sys_props: move merged_props,
+        module_path_jars: move module_path_jars,
+        legacy_cp_jars: move legacy_cp_jars,
+        server_patch_jars: move server_patch_jars,
+        server_base_jars: move server_base_jars,
+        extra_library_jars: move extra_library_jars,
+        mod_jars: move mod_jars,
+        jmod_files: move jmod_files,
+        jmods_dir: move jmods_dir,
+    }
+}
+
+// ── Lazy ClassPathIndex construction & on-demand `.class` extraction ────────
+
+priv fn parse_service_lines(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return out }
+    for raw_ln in text.lines().view_of() {
+        let ln = raw_ln.trim()
+        let hash_opt: Option<u64> = try { .Some(ln.find("#")?) } catch { NotFound => .None }
+        let clean = match hash_opt {
+            .Some(pos) => ln[0u64..pos].trim()
+            .None => ln
+        }
+        if !clean.is_empty() {
+            out.push(move clean)
+        }
+    }
+    out
+}
+
+priv fn register_service_providers(mut cp: ClassPathIndex, svc_name: str, providers: [str]) {
+    if providers.is_empty() { return }
+    let existing: Vec<str> = if cp.service_providers.lookup(svc_name) is .Some(v) {
+        v
+    } else {
+        []
+    }
+    for p in providers {
+        if !existing.contains(p) {
+            existing.push(p.clone())
+        }
+    }
+    cp.service_providers.insert(svc_name.clone(), move existing)
+}
+
+/// Index a single `.jar` or `.jmod` archive into `cp` (central-directory scan only; zero class decompression!).
+/// First indexed archive wins for duplicate class names (preserving standard classpath priority).
+pub fn ClassPathIndex.add_archive(
+    mut cp: ClassPathIndex,
+    path: str,
+    kind: PackSourceKind,
+    mut stats: ClassPathStats,
+) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return }
+    let is_jmod = scanned.0
+    let entries = scanned.1
+    let aidx = cp.archives.len().to_u32()
+    cp.archives.push(IndexedArchive {
+        path: path.clone(),
+        kind,
+        is_jmod,
+        nested_entry: "",
+    })
+    stats.archives_indexed += 1u64
+
+    for e in entries.view_of() {
+        let ep = e.path
+        if ep.ends_with(".class") {
+            let cname_opt: Option<str> = if is_jmod {
+                if ep.starts_with("classes/") && ep.len() > 14u64 {
+                    .Some(ep[8u64..ep.len() - 6u64].clone())
+                } else {
+                    .None
+                }
+            } else if ep.starts_with("META-INF/versions/") {
+                // Multi-release JAR entry: skip overriding base unless absent
+                .None
+            } else if ep.len() > 6u64 {
+                .Some(ep[0u64..ep.len() - 6u64].clone())
+            } else {
+                .None
+            }
+            if cname_opt is .Some(cname) {
+                if cname != "module-info" && !cname.ends_with("/module-info") && !cp.class_entries.contains(cname) {
+                    cp.class_entries.insert(move cname, ClassLoc {
+                        archive_idx: aidx,
+                        method: e.method,
+                        crc32: e.crc32,
+                        comp_size: e.comp_size,
+                        plain_size: e.plain_size,
+                        lfh_off: e.lfh_off,
+                    })
+                    stats.classes_indexed += 1u64
+                    match kind {
+                        .WovenDir => { stats.woven_indexed += 1u64 }
+                        .ServerJar => { stats.server_indexed += 1u64 }
+                        .ModulePathJar | .LibraryJar => { stats.lib_indexed += 1u64 }
+                        .ModJar => { stats.mod_indexed += 1u64 }
+                        .JdkJmod => { stats.jmod_indexed += 1u64 }
+                    }
+                }
+            }
+        } else if ep.starts_with("META-INF/services/") && ep.len() > 18u64 && !ep.ends_with("/") {
+            let svc = ep[18u64..ep.len()].clone()
+            let .Ok(sbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let providers = parse_service_lines(sbytes.view_of())
+            if !providers.is_empty() {
+                register_service_providers(mut cp, svc, providers.view_of())
+                stats.services_indexed += providers.len()
+            }
+        } else if is_jmod && ep.starts_with("classes/META-INF/services/") && ep.len() > 26u64 && !ep.ends_with("/") {
+            let svc = ep[26u64..ep.len()].clone()
+            let .Ok(sbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let providers = parse_service_lines(sbytes.view_of())
+            if !providers.is_empty() {
+                register_service_providers(mut cp, svc, providers.view_of())
+                stats.services_indexed += providers.len()
+            }
+        }
+    }
+}
+
+/// Register a woven `.class` override directory (checked BEFORE every JAR/JMOD).
+pub fn ClassPathIndex.set_woven_dir(mut cp: ClassPathIndex, woven_dir: str, mut stats: ClassPathStats) needs { std.sys.Fs } {
+    if woven_dir.is_empty() || !fs_exists(woven_dir) {
+        return
+    }
+    cp.woven_dir = woven_dir.clone()
+    let files: Vec<str> = []
+    collect_files_recursive(woven_dir, ".class", 16u32, mut files)
+    let prefix_len = if woven_dir.ends_with("/") { woven_dir.len() } else { woven_dir.len() + 1u64 }
+    for f in files.view_of() {
+        if f.len() > prefix_len + 6u64 {
+            let rel = f[prefix_len..f.len() - 6u64].clone().replace("\\", "/")
+            if cp.woven_classes.insert(move rel) {
+                stats.woven_indexed += 1u64
+                stats.classes_indexed += 1u64
+            }
+        }
+    }
+}
+
+/// Build the full priority-ordered lazy `ClassPathIndex` for a discovered `PackSpec`.
+pub fn build_pack_classpath(spec: PackSpec, woven_dir: str) -> (ClassPathIndex, ClassPathStats) needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let cp = ClassPathIndex.new()
+    let stats = ClassPathStats {
+        archives_indexed: 0u64,
+        classes_indexed: 0u64,
+        woven_indexed: 0u64,
+        server_indexed: 0u64,
+        lib_indexed: 0u64,
+        mod_indexed: 0u64,
+        jmod_indexed: 0u64,
+        services_indexed: 0u64,
+        elapsed_ns: 0u64,
+    }
+    // 1. Woven class overrides win over everything
+    if !woven_dir.is_empty() {
+        cp.set_woven_dir(woven_dir, mut stats)
+    }
+    // 2. Server patch JARs (e.g. NeoForge patched server + universal)
+    for j in spec.server_patch_jars.view_of() {
+        cp.add_archive(j, .ServerJar, mut stats)
+    }
+    // 3. Server base JARs (e.g. Minecraft server SRG/slim/vanilla)
+    for j in spec.server_base_jars.view_of() {
+        cp.add_archive(j, .ServerJar, mut stats)
+    }
+    // 4. Module path JARs (`-p`)
+    for j in spec.module_path_jars.view_of() {
+        cp.add_archive(j, .ModulePathJar, mut stats)
+    }
+    // 5. Legacy classpath JARs (`-DlegacyClassPath`)
+    for j in spec.legacy_cp_jars.view_of() {
+        cp.add_archive(j, .LibraryJar, mut stats)
+    }
+    // 6. Remaining library JARs
+    for j in spec.extra_library_jars.view_of() {
+        cp.add_archive(j, .LibraryJar, mut stats)
+    }
+    // 7. All mod JARs (`mods/**/*.jar`)
+    for j in spec.mod_jars.view_of() {
+        cp.add_archive(j, .ModJar, mut stats)
+    }
+    // 8. Real JDK 21 `.jmod` class library (java.base.jmod first)
+    for jm in spec.jmod_files.view_of() {
+        cp.add_archive(jm, .JdkJmod, mut stats)
+    }
+    stats.elapsed_ns = std.perf.now_ns() - t0
+    (move cp, stats)
+}
+
+priv fn get_cached_archive_bytes(mut cp: ClassPathIndex, aidx: u32) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0u64..cp.cache_keys.len() {
+        if cp.cache_keys.view_of()[i] == aidx {
+            return .Some(i)
+        }
+    }
+    let path = cp.archives.view_of()[aidx.to_u64()].path.clone()
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    // Keep up to 24 hot archives cached in RAM (evict oldest non-java.base entry if full)
+    if cp.cache_keys.len() >= 24u64 {
+        let evict_idx: u64 = 0u64
+        for i in 0u64..cp.cache_keys.len() {
+            let ki = cp.cache_keys.view_of()[i].to_u64()
+            if !cp.archives.view_of()[ki].path.ends_with("java.base.jmod") {
+                evict_idx = i
+                break
+            }
+        }
+        cp.cache_keys[evict_idx] = aidx
+        let _old = cp.cache_blobs.replace(evict_idx, move raw) catch { NotFound => [] }
+        return .Some(evict_idx)
+    }
+    let slot = cp.cache_keys.len()
+    cp.cache_keys.push(aidx)
+    cp.cache_blobs.push(move raw)
+    .Some(slot)
+}
+
+/// On-demand read of a single `.class` file's raw bytes from `ClassPathIndex`.
+/// Checks woven overrides first, then priority-ordered JARs / JDK `.jmod`s.
+pub fn ClassPathIndex.read_class_bytes(
+    mut cp: ClassPathIndex,
+    internal_name: str,
+) -> Option<(Vec<u8>, PackSourceKind)> needs { std.sys.Fs } {
+    if cp.woven_classes.contains(internal_name) && !cp.woven_dir.is_empty() {
+        let wpath = "${cp.woven_dir}/$internal_name.class"
+        if (try std.sys.Fs.read(wpath)) is .Ok(wbytes) {
+            return .Some((move wbytes, .WovenDir))
+        }
+    }
+    let .Some(loc) = cp.class_entries.lookup(internal_name) else {
+        return .None
+    }
+    let aidx = loc.archive_idx
+    let kind = cp.archives.view_of()[aidx.to_u64()].kind
+    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
+    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
+        return .None
+    }
+    let entry = ZipEntryRef {
+        path: "",
+        method: loc.method,
+        crc32: loc.crc32,
+        comp_size: loc.comp_size,
+        plain_size: loc.plain_size,
+        lfh_off: loc.lfh_off,
+    }
+    let .Ok(bytes) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), entry, is_jmod) else {
+        return .None
+    }
+    .Some((move bytes, kind))
+}
+
+// ── Composite Pack Hash + Cached In-Process `blood-mixin` Weaving ──────────
+
+pub struct PackWeaveResult {
+    pub pack_hash: str
+    pub woven_dir: str
+    pub cache_hit: bool
+    pub mods_scanned: u64
+    pub targets_woven: u64
+    pub classes_emitted: u64
+    pub mixins_applied: u64
+    pub access_rules: u64
+    pub refmap_remaps: u64
+    pub stackmaps_synthesized: u64
+    pub elapsed_ns: u64
+}
+
+priv fn pack_bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
+    let limit = if max_bytes < 32u64 { max_bytes } else { 32u64 }
+    let out = std.bytes.Bytes.with_capacity(limit * 2u64)
+    for i in 0u64..limit {
+        let b = digest[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u64) & 0xfu64))
+        out.push_byte(std.enc.hex_digit_lower(b & 0xfu64))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+/// Compute deterministic composite BLAKE3 pack hash over loader identity + target server JARs + all mod JARs.
+pub fn compute_pack_hash(spec: PackSpec) -> str needs { std.sys.Fs } {
+    let payload = std.bytes.Bytes.with_capacity(4096u64)
+    payload.push_str("mc-hyper-pack-v1:")
+    payload.push_str(spec.loader_detail)
+    payload.push_str(":")
+    payload.push_str(spec.main_class)
+    payload.push_str("\n")
+    for sj in spec.server_patch_jars.view_of() {
+        let raw = std.sys.Fs.read(sj) catch { std.sys.IoError { .. } => continue }
+        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
+        payload.push_str("SP:${path_basename(sj)}:$hex\n")
+    }
+    for sj in spec.server_base_jars.view_of() {
+        let raw = std.sys.Fs.read(sj) catch { std.sys.IoError { .. } => continue }
+        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
+        payload.push_str("SB:${path_basename(sj)}:$hex\n")
+    }
+    for mj in spec.mod_jars.view_of() {
+        let raw = std.sys.Fs.read(mj) catch { std.sys.IoError { .. } => continue }
+        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
+        payload.push_str("M:${path_basename(mj)}:$hex\n")
+    }
+    let key = std.hash.blake3_derive_key("mc-hyper:pack-weave:v1", payload.view_of())
+    pack_bytes32_to_hex(key, 16u64)
+}
+
+priv fn write_woven_bytes_to_dir(woven_dir: str, internal_name: str, bytes: [u8]) needs { std.sys.Fs } {
+    let full = "$woven_dir/$internal_name.class"
+    let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        std.sys.Fs.make_dir_all(p) catch { std.sys.IoError { .. } => return }
+    }
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { copy.push(b) }
+    std.sys.Fs.write(full, copy) catch { std.sys.IoError { .. } => return }
+}
+
+/// Weave ALL discovered pack `@Mixin`s + Access Wideners / Access Transformers onto the pack's real
+/// server JAR(s) via `blood-mixin`, cached under `<cache_root>/<pack_hash>/woven/`.
+pub fn weave_pack_cached(spec: PackSpec, cache_root: str) -> PackWeaveResult needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let pack_hash = compute_pack_hash(spec)
+    let pack_cache_dir = std.path.join(cache_root, pack_hash)
+    let woven_dir = std.path.join(pack_cache_dir, "woven")
+    let stamp_path = std.path.join(pack_cache_dir, "weave_stamp.json")
+
+    if fs_exists(stamp_path) && fs_exists(woven_dir) {
+        let sraw = std.sys.Fs.read(stamp_path) catch { std.sys.IoError { .. } => [] }
+        let cur = std.json.Cursor.new(sraw.view_of())
+        let classes_emitted = try { cur.field("classes_emitted")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let mixins_applied = try { cur.field("mixins_applied")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let access_rules = try { cur.field("access_rules")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let refmap_remaps = try { cur.field("refmap_remaps")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let stackmaps_synthesized = try { cur.field("stackmaps_synthesized")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        let targets_woven = try { cur.field("targets_woven")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+        return PackWeaveResult {
+            pack_hash: move pack_hash,
+            woven_dir: move woven_dir,
+            cache_hit: true,
+            mods_scanned: spec.mod_jars.len(),
+            targets_woven,
+            classes_emitted,
+            mixins_applied,
+            access_rules,
+            refmap_remaps,
+            stackmaps_synthesized,
+            elapsed_ns: std.perf.now_ns() - t0,
+        }
+    }
+
+    // Collect target server JARs (base first, then NeoForge patch overrides so patch wins on overlap)
+    let target_jars: Vec<str> = []
+    for sj in spec.server_base_jars.view_of() { target_jars.push(sj.clone()) }
+    for sj in spec.server_patch_jars.view_of() { target_jars.push(sj.clone()) }
+
+    if target_jars.is_empty() || spec.mod_jars.is_empty() {
+        return PackWeaveResult {
+            pack_hash: move pack_hash,
+            woven_dir: "",
+            cache_hit: false,
+            mods_scanned: spec.mod_jars.len(),
+            targets_woven: 0u64,
+            classes_emitted: 0u64,
+            mixins_applied: 0u64,
+            access_rules: 0u64,
+            refmap_remaps: 0u64,
+            stackmaps_synthesized: 0u64,
+            elapsed_ns: std.perf.now_ns() - t0,
+        }
+    }
+
+    // Read all mod JAR bytes + labels once for in-memory weaving
+    let mod_raws: Vec<Vec<u8>> = Vec.with_capacity(spec.mod_jars.len())
+    let mod_labels: Vec<str> = Vec.with_capacity(spec.mod_jars.len())
+    for mj in spec.mod_jars.view_of() {
+        let raw = std.sys.Fs.read(mj) catch { std.sys.IoError { .. } => continue }
+        mod_labels.push(path_basename(mj))
+        mod_raws.push(move raw)
+    }
+
+    let _mk_ok = (try std.sys.Fs.make_dir_all(woven_dir)).is_ok()
+
+    let total_emitted: u64 = 0u64
+    let total_mixins: u64 = 0u64
+    let total_access: u64 = 0u64
+    let total_refmaps: u64 = 0u64
+    let total_stackmaps: u64 = 0u64
+    let targets_woven: u64 = 0u64
+    let empty_exact: Vec<str> = []
+
+    for tj in target_jars.view_of() {
+        let traw = std.sys.Fs.read(tj) catch { std.sys.IoError { .. } => continue }
+        let wres_opt: Option<mixin.InMemoryWeaveResult> = try {
+            Option.Some(mixin.weave_jar_bytes_in_memory(
+                traw.view_of(),
+                mod_raws.view_of(),
+                mod_labels.view_of(),
+                "",
+                empty_exact.view_of(),
+                "",
+                false,
+            )?)
+        } catch {
+            mixin.MetaError.Zip { .. } | mixin.MetaError.Class { .. } | mixin.MetaError.Json { .. } | mixin.MetaError.Toml { .. } | mixin.MetaError.Parse { .. } | mixin.MetaError.Io { .. } => .None
+        }
+        if wres_opt is .Some(wres) {
+            targets_woven += 1u64
+            for wc in wres.classes.view_of() {
+                if wc.modified {
+                    write_woven_bytes_to_dir(woven_dir, wc.internal_name, wc.bytes.view_of())
+                    total_emitted += 1u64
+                }
+            }
+            total_mixins += wres.stats.mixins_applied
+            total_access += wres.stats.access_rules_applied
+            total_refmaps += wres.stats.refmap_remaps_applied
+            total_stackmaps += wres.stats.stackmaps_synthesized
+        }
+    }
+
+    let stamp_json = "{\"pack_hash\":\"$pack_hash\",\"targets_woven\":$targets_woven,\"classes_emitted\":$total_emitted,\"mixins_applied\":$total_mixins,\"access_rules\":$total_access,\"refmap_remaps\":$total_refmaps,\"stackmaps_synthesized\":$total_stackmaps}\n"
+    let _wr_ok = (try std.sys.write_text(stamp_path, stamp_json)).is_ok()
+
+    PackWeaveResult {
+        pack_hash: move pack_hash,
+        woven_dir: move woven_dir,
+        cache_hit: false,
+        mods_scanned: mod_raws.len(),
+        targets_woven,
+        classes_emitted: total_emitted,
+        mixins_applied: total_mixins,
+        access_rules: total_access,
+        refmap_remaps: total_refmaps,
+        stackmaps_synthesized: total_stackmaps,
+        elapsed_ns: std.perf.now_ns() - t0,
+    }
+}

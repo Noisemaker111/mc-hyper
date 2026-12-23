@@ -415,6 +415,7 @@ pub fn format_jvm_error_brief(err: jvm.JvmError) -> str {
         .ClassNotFound { name } => "ClassNotFound(${name})",
         .MethodNotFound { class_name, name, descriptor } => "MethodNotFound(${class_name}.${name}${descriptor})",
         .FieldNotFound { class_name, name } => "FieldNotFound(${class_name}.${name})",
+        .NativeMethodNotImplemented { class_name, name, descriptor } => "NativeMethodNotImplemented(${class_name}.${name}${descriptor})",
         .NoCode { class_name, name } => "NoCode(${class_name}.${name})",
         .NullPointer { pc } => "NullPointer(pc=${pc})",
         .ArrayIndexOutOfBounds { index, len } => "ArrayIndexOutOfBounds(${index}/${len})",
@@ -1515,7 +1516,9 @@ priv fn fire_event_channel(
     let fired: u64 = 0u64
     let args: Vec<jvm.JvmVal> = [arg_val]
     for cb_ref in targets.view_of() {
-        let res = try vm.invoke_instance(cb_ref, method_name, descriptor, args.view_of())
+        let res = provide { std.sys.MemFs } {
+            try vm.invoke_instance(cb_ref, method_name, descriptor, args.view_of())
+        }
         match res {
             .Ok(_) => { fired += 1u64 },
             .Err(_) => { hook_errors += 1u64 },
@@ -1688,7 +1691,9 @@ pub fn execute_mod_registered_command(
         let arg_ref = vm.state.heap.alloc_string(arg_text.clone())
         let cargs: Vec<jvm.JvmVal> = [jvm.JvmVal.Ref { id: arg_ref }]
         for cb_ref in targets.view_of() {
-            let res = try vm.invoke_instance(cb_ref, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cargs.view_of())
+            let res = provide { std.sys.MemFs } {
+                try vm.invoke_instance(cb_ref, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cargs.view_of())
+            }
             match res {
                 .Ok(.Some(v)) => {
                     reply = jvm.format_jval_with_desc(v, "Ljava/lang/String;", vm.state.heap, vm.classes.view_of())

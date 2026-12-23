@@ -81,6 +81,7 @@ priv fn fmt_jvm_err(e: JvmError) -> str {
     match e {
         .ClassNotFound { name } => "ClassNotFound($name)"
         .MethodNotFound { class_name, name, descriptor } => "MethodNotFound($class_name.$name$descriptor)"
+        .NativeMethodNotImplemented { class_name, name, descriptor } => "NativeMethodNotImplemented($class_name.$name$descriptor)"
         .FieldNotFound { class_name, name } => "FieldNotFound($class_name.$name)"
         .NoCode { class_name, name } => "NoCode($class_name.$name)"
         .NullPointer { pc } => "NullPointer(pc=$pc)"
@@ -506,7 +507,7 @@ priv fn run_bench_case(
     target: BenchTarget,
     args: [JvmVal],
     iters: u64,
-) -> str needs { AotBridgeC } fails { JvmError } {
+) -> str needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     // Warmup
     let _warm = vm.invoke_static(target.class_name, target.method_name, target.desc, args)?
     vm.state.ops_executed = 0u64
@@ -736,6 +737,179 @@ priv fn cmd_run_woven(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     0u8
 }
 
+priv fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> str {
+    if ref_id == 0u32 { return "null" }
+    match heap.kinds.view_of()[ref_id.to_u64() - 1u64] {
+        .HostExceptionObj { idx: ei } => {
+            let ex = heap.exceptions.view_of()[ei.to_u64()]
+            if ex.message.is_empty() { ex.class_name.clone() } else { "${ex.class_name}: ${ex.message}" }
+        }
+        .Instance { idx: ii } => {
+            let inst = heap.instances.view_of()[ii.to_u64()]
+            let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
+            let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
+                match inst.fields.view_of()[slot] {
+                    .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
+                    _ => ""
+                }
+            } else { "" }
+            if msg.is_empty() { cname } else { "$cname: $msg" }
+        }
+        _ => "ref(#$ref_id)"
+    }
+}
+
+priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
+    let pack_dir: str = ""
+    let jmods_dir: str = ""
+    let aot_cache: str = ".aot-cache"
+    let entry_override: str = ""
+    let do_weave = true
+    let max_steps: u64 = 50_000_000u64
+    let trace_loads = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if (args[i] == "--pack" || args[i] == "run-pack") && i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+            if args[i] == "--pack" {
+                pack_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if args[i] == "--jmods" && i + 1u64 < args.len() {
+            jmods_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--aot-cache" && i + 1u64 < args.len() {
+            aot_cache = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--entry" && i + 1u64 < args.len() {
+            entry_override = args[i + 1u64].replace(".", "/")
+            i += 2u64
+        } else if args[i] == "--max-steps" && i + 1u64 < args.len() {
+            max_steps = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 50_000_000u64
+                std.Overflow { .. } => 50_000_000u64
+            }
+            i += 2u64
+        } else if args[i] == "--no-weave" {
+            do_weave = false
+            i += 1u64
+        } else if args[i] == "--weave" {
+            do_weave = true
+            i += 1u64
+        } else if args[i] == "--trace-loads" {
+            trace_loads = true
+            i += 1u64
+        } else if pack_dir.is_empty() && args[i] != "run-pack" && !args[i].starts_with("--") {
+            pack_dir = args[i].clone()
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if pack_dir.is_empty() {
+        write_line("usage: blood-jvm run-pack --pack <MODPACK_DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] [--entry CLASS] [--max-steps N]")?
+        return 1u8
+    }
+
+    let t_total0 = std.perf.now_ns()
+    let spec = discover_pack(pack_dir, jmods_dir)
+    let entry_class = if !entry_override.is_empty() { entry_override } else { spec.main_class.clone() }
+    let ldr_name = fmt_loader(spec.loader)
+    let prog_args_s = std.text.join(spec.program_args, " ")
+    write_line("PACK_DISCOVER dir=$pack_dir | loader=$ldr_name(${spec.loader_detail}) | main=$entry_class | args=[$prog_args_s]")?
+    write_line("PACK_ASSETS server_patch=${spec.server_patch_jars.len()} server_base=${spec.server_base_jars.len()} module_path=${spec.module_path_jars.len()} legacy_cp=${spec.legacy_cp_jars.len()} extra_libs=${spec.extra_library_jars.len()} mods=${spec.mod_jars.len()} jmods=${spec.jmod_files.len()} props=${spec.sys_props.len()}")?
+
+    if entry_class.is_empty() {
+        write_line("PACK_FAIL: could not discover main entrypoint class in $pack_dir")?
+        return 1u8
+    }
+
+    // 1. Optional composite-hash Mixin/AW/AT weaving onto pack's real server JAR(s)
+    let woven_dir: str = ""
+    if do_weave && !spec.mod_jars.is_empty() && (!spec.server_base_jars.is_empty() || !spec.server_patch_jars.is_empty()) {
+        let wres = weave_pack_cached(spec, aot_cache)
+        let wms = wres.elapsed_ns.to_f64() / 1_000_000.0f64
+        let whit = if wres.cache_hit { "CACHE_HIT" } else { "WOVEN" }
+        woven_dir = wres.woven_dir.clone()
+        write_line("PACK_WEAVE status=$whit hash=${wres.pack_hash} mods=${wres.mods_scanned} targets=${wres.targets_woven} emitted_classes=${wres.classes_emitted} mixins=${wres.mixins_applied} access_rules=${wres.access_rules} refmaps=${wres.refmap_remaps} stackmaps=${wres.stackmaps_synthesized} | ${wms} ms")?
+    }
+
+    // 2. Build zero-decompression priority-ordered lazy ClassPathIndex
+    let built = build_pack_classpath(spec, woven_dir)
+    let cp = built.0
+    cp.trace_loads = trace_loads
+    let cp_stats = built.1
+    let idx_ms = cp_stats.elapsed_ns.to_f64() / 1_000_000.0f64
+    write_line("PACK_INDEX archives=${cp_stats.archives_indexed} classes=${cp_stats.classes_indexed}(woven=${cp_stats.woven_indexed},server=${cp_stats.server_indexed},lib=${cp_stats.lib_indexed},mod=${cp_stats.mod_indexed},jmod=${cp_stats.jmod_indexed}) services=${cp_stats.services_indexed} | ${idx_ms} ms")?
+
+    // 3. Configure VM with lazy classpath, real pack `-D` system properties, and read-only pack_root
+    let vm = Vm.new()
+    defer { vm.close_aot() }
+    vm.state.max_steps = max_steps
+    vm.set_pack_root(pack_dir)
+    for sp in spec.sys_props.view_of() {
+        vm.set_sys_prop(sp.0, sp.1)
+    }
+    vm.set_classpath(move cp)
+
+    // 4. HotSpot Phase-1 bootstrap: install OpenJDK's real `JavaLangAccess` (`System$1`) into `SharedSecrets`
+    if vm.classpath.class_entries.contains("java/lang/System") {
+        let _jla = try vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
+    }
+
+    // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
+    let arg_refs: Vec<u32> = Vec.with_capacity(spec.program_args.len())
+    for pa in spec.program_args.view_of() {
+        arg_refs.push(vm.state.heap.alloc_string(pa.clone()))
+    }
+    let args_arr_ref = vm.state.heap.alloc_ref_array(move arg_refs)
+    let main_args: Vec<JvmVal> = [.Ref { id: args_arr_ref }]
+
+    let t_exec0 = std.perf.now_ns()
+    let exec_err: Option<JvmError> = try {
+        let _r = vm.invoke_static(entry_class, "main", "([Ljava/lang/String;)V", main_args.view_of())?
+        .None
+    } catch {
+        err => .Some(move err)
+    }
+    let exec_ms = (std.perf.now_ns() - t_exec0).to_f64() / 1_000_000.0f64
+    let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
+
+    write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
+    if !vm.state.clinit_order.is_empty() {
+        let cl_chain = std.text.join(vm.state.clinit_order, " -> ")
+        write_line("PACK_CLINITS: $cl_chain")?
+    }
+    if trace_loads && !vm.classpath.loaded_order.is_empty() {
+        let lo = std.text.join(vm.classpath.loaded_order, ", ")
+        write_line("PACK_LOADED_ORDER: $lo")?
+    }
+    match exec_err {
+        .None => {
+            write_line("PACK_RESULT OK entry=$entry_class.main([Ljava/lang/String;)V")?
+            0u8
+        }
+        .Some(err) => {
+            let emsg = match err {
+                .UncaughtException { ref_id, pc } => "UncaughtException(${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)} at pc=$pc)"
+                other => fmt_jvm_err(other)
+            }
+            write_line("PACK_BLOCKER $emsg")?
+            if !vm.state.unwound_stack.is_empty() {
+                write_line("PACK_STACK_TRACE (${vm.state.unwound_stack.len()} frames):")?
+                let fi = vm.state.unwound_stack.len()
+                while fi > 0u64 {
+                    fi -= 1u64
+                    write_line("  at ${vm.state.unwound_stack.view_of()[fi]}")?
+                }
+            }
+            1u8
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { AotBridgeC } {
@@ -743,11 +917,13 @@ pub fn main() -> u8 {
             try {
                 if args.is_empty() {
                     write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + hybrid AOT/bytecode runtime")?
-                    write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] <class> <method> <desc> [args...] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
+                    write_line("commands: run-pack --pack <DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] | scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] <class> <method> <desc> [args...] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
                     return 0u8
                 }
                 let cmd = args[0u64]
-                if cmd == "scan" {
+                if cmd == "run-pack" || cmd == "--pack" {
+                    cmd_run_pack(args.view_of())?
+                } else if cmd == "scan" {
                     cmd_scan(args.view_of())?
                 } else if cmd == "run" {
                     cmd_run(args.view_of(), false)?

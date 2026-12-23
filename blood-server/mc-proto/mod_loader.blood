@@ -854,7 +854,9 @@ priv fn invoke_bridged_hooks_for_kind(
             let p0: i32 = if rt.bridged_hooks[i].use_fixed_args { rt.bridged_hooks[i].fixed_arg0 } else { dyn_a0 }
             args.push(jvm.jval_int(p0))
         }
-        let res = try rt.vm.invoke_static(h_cls, h_mth, h_dsc, args.view_of())
+        let res = provide { std.sys.MemFs } {
+            try rt.vm.invoke_static(h_cls, h_mth, h_dsc, args.view_of())
+        }
         match res {
             .Ok(v) => {
                 rt.bridged_hooks[i].calls += 1u64
@@ -877,7 +879,9 @@ priv fn fire_vm_event_if_present(mut rt: ModRuntimeHost, event_name: str, payloa
         return 0u64
     }
     let sref = rt.vm.state.heap.alloc_string(payload.clone())
-    let res = try rt.vm.fire_event(event_name, .Ref { id: sref })
+    let res = provide { std.sys.MemFs } {
+        try rt.vm.fire_event(event_name, .Ref { id: sref })
+    }
     match res {
         .Ok(n) => n,
         .Err(_) => {
@@ -933,10 +937,14 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
             rt.api.entrypoints_invoked += 1u64
             let empty_args: Vec<jvm.JvmVal> = []
             let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
-            let inst_res = try rt.vm.new_instance(internal, "()V", empty_args.view_of())
+            let inst_res = provide { std.sys.MemFs } {
+                try rt.vm.new_instance(internal, "()V", empty_args.view_of())
+            }
             match inst_res {
                 .Ok(obj_ref) => {
-                    let inv_res = try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
+                    let inv_res = provide { std.sys.MemFs } {
+                        try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
+                    }
                     match inv_res {
                         .Ok(_) => {
                             rt.api.entrypoints_succeeded += 1u64

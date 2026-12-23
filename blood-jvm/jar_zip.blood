@@ -363,6 +363,162 @@ pub fn JarArchive.bytes_at_into(
     }
 }
 
+/// Strip JDK `.jmod` 4-byte magic prefix (`JM\x01\x00`) if present, returning `(zip_slice, is_jmod)`.
+pub fn strip_jmod_header(data: [u8]) -> ([u8], bool) {
+    if data.len() >= 4u64
+        && data[0u64] == 74u8
+        && data[1u64] == 77u8
+        && data[2u64] == 1u8
+        && data[3u64] == 0u8
+    {
+        (data[4u64..data.len()], true)
+    } else {
+        (data, false)
+    }
+}
+
+/// Lightweight central-directory index entry (zero compressed bytes copied into RAM).
+pub struct ZipEntryRef {
+    pub path: str
+    pub method: u16
+    pub crc32: u32
+    pub comp_size: u64
+    pub plain_size: u64
+    pub lfh_off: u64
+}
+
+/// Zero-decompression central directory scanner for `.jar`, `.zip`, and JDK `.jmod` archives.
+/// Returns `(is_jmod, entries)` without copying compressed payloads into memory.
+pub fn scan_zip_central_dir(raw_data: [u8]) -> (bool, Vec<ZipEntryRef>) fails { zip.Error } {
+    let stripped = strip_jmod_header(raw_data)
+    let data = stripped.0
+    let is_jmod = stripped.1
+    let n = data.len()
+    let .Some(eocd_pos) = find_eocd_offset(data) else {
+        fail zip.Error.Malformed
+    }
+    let total_entries = jz_u16_le(data, eocd_pos + 10u64).to_u64()
+    let cd_size = jz_u32_le(data, eocd_pos + 12u64).to_u64()
+    let cd_off = jz_u32_le(data, eocd_pos + 16u64).to_u64()
+
+    if (total_entries == ZIP_U16_MAX || cd_size == ZIP_U32_MAX || cd_off == ZIP_U32_MAX) && eocd_pos >= 20u64 {
+        let loc_pos = eocd_pos - 20u64
+        if jz_u32_le(data, loc_pos) == ZIP_SIG_ZIP64_LOC {
+            let z64_off = jz_u64_le(data, loc_pos + 8u64)
+            if z64_off + 56u64 <= n && jz_u32_le(data, z64_off) == ZIP_SIG_ZIP64_EOCD {
+                total_entries = jz_u64_le(data, z64_off + 32u64)
+                cd_size = jz_u64_le(data, z64_off + 40u64)
+                cd_off = jz_u64_le(data, z64_off + 48u64)
+            }
+        }
+    }
+    if cd_off > n || cd_size > n - cd_off {
+        fail zip.Error.Truncated
+    }
+
+    let entries: Vec<ZipEntryRef> = Vec.with_capacity(total_entries)
+    let p = cd_off
+    let cd_end = cd_off + cd_size
+    for _ in 0u64..total_entries {
+        if p + 46u64 > cd_end {
+            fail zip.Error.Truncated
+        }
+        if jz_u32_le(data, p) != ZIP_SIG_CDH {
+            fail zip.Error.Malformed
+        }
+        let method = jz_u16_le(data, p + 10u64)
+        let crc32 = jz_u32_le(data, p + 16u64)
+        let comp = jz_u32_le(data, p + 20u64).to_u64()
+        let plain = jz_u32_le(data, p + 24u64).to_u64()
+        let name_len = jz_u16_le(data, p + 28u64).to_u64()
+        let extra_len = jz_u16_le(data, p + 30u64).to_u64()
+        let comment_len = jz_u16_le(data, p + 32u64).to_u64()
+        let lfh_off = jz_u32_le(data, p + 42u64).to_u64()
+
+        let name_start = p + 46u64
+        let extra_start = name_start + name_len
+        let comment_start = extra_start + extra_len
+        let next_p = comment_start + comment_len
+        if next_p > cd_end {
+            fail zip.Error.Truncated
+        }
+        if plain == ZIP_U32_MAX || comp == ZIP_U32_MAX || lfh_off == ZIP_U32_MAX {
+            parse_zip64_extra(data[extra_start..comment_start], mut plain, mut comp, mut lfh_off)?
+        }
+        let path = std.text.from_utf8_slice(data[name_start..extra_start]) catch {
+            std.Malformed { .. } => {
+                p = next_p
+                continue
+            }
+        }
+        entries.push(ZipEntryRef {
+            path: move path,
+            method,
+            crc32,
+            comp_size: comp,
+            plain_size: plain,
+            lfh_off,
+        })
+        p = next_p
+    }
+    (is_jmod, move entries)
+}
+
+/// Extract a single entry by `ZipEntryRef` from raw archive bytes (supports `.jar`, `.zip`, `.jmod`).
+pub fn extract_zip_entry(raw_data: [u8], entry: ZipEntryRef, is_jmod: bool) -> Vec<u8> fails { zip.Error } {
+    let data = if is_jmod && raw_data.len() >= 4u64 {
+        raw_data[4u64..raw_data.len()]
+    } else {
+        raw_data
+    }
+    let n = data.len()
+    let lfh_off = entry.lfh_off
+    if lfh_off + 30u64 > n || jz_u32_le(data, lfh_off) != ZIP_SIG_LFH {
+        fail zip.Error.Malformed
+    }
+    let lfh_name_len = jz_u16_le(data, lfh_off + 26u64).to_u64()
+    let lfh_extra_len = jz_u16_le(data, lfh_off + 28u64).to_u64()
+    let data_start = lfh_off + 30u64 + lfh_name_len + lfh_extra_len
+    if data_start > n || entry.comp_size > n - data_start {
+        fail zip.Error.Truncated
+    }
+    let raw = data[data_start..data_start + entry.comp_size]
+    let out: Vec<u8> = Vec.with_capacity(entry.plain_size)
+    if entry.method == 0u16 {
+        if raw.len() != entry.plain_size {
+            fail zip.Error.SizeMismatch
+        }
+        for b in raw {
+            out.push(b)
+        }
+        return out
+    }
+    if entry.method != 8u16 {
+        fail zip.Error.Unsupported { feature: .CompressionMethod { method: entry.method } }
+    }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let cap = if entry.plain_size > 64u64 * 1024u64 * 1024u64 {
+        64u64 * 1024u64 * 1024u64
+    } else {
+        entry.plain_size
+    }
+    let inflated = try {
+        std.compress.deflate.inflate_consumed_with_scratch_into(
+            raw,
+            std.compress.deflate.Options { max_out: cap, size_hint: cap },
+            std.compress.deflate.WINDOW,
+            mut scratch,
+            mut out,
+        )?
+    } catch {
+        err => fail map_deflate_err(err, cap)
+    }
+    if inflated.written != entry.plain_size {
+        fail zip.Error.SizeMismatch
+    }
+    out
+}
+
 pub fn JarArchive.bytes(a: JarArchive, path: str, opts: zip.Options) -> Vec<u8> fails { zip.Error } {
     match a {
         .Strict { archive } => archive.bytes(path, opts)?
