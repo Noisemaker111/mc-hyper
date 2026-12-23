@@ -44,6 +44,8 @@ priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>,
     slots[idx].conn.tx.clear()
     slots[idx].conn.known_peers.clear()
     slots[idx].conn.tab_peers.clear()
+    slots[idx].conn.known_mobs.clear()
+    slots[idx].conn.sent_chunks.clear()
 }
 
 priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, token_id: u64) needs { std.sys.Poll } {
@@ -431,6 +433,19 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
             }
             cfg.autosave_ticks = at
             i += 2u64
+        } else if a == "--mobs" && i + 1u64 < args.len() {
+            let mc: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            cfg.initial_mobs = mc
+            i += 2u64
+        } else if a == "--mob-spread" && i + 1u64 < args.len() {
+            let ms: f64 = std.num.parse_f64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 96.0,
+            }
+            cfg.mob_spread = ms
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -455,11 +470,15 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let t0: u64 = std.perf.now_ns()
     let shared = build_shared_payloads()
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
+    if cfg.initial_mobs > 0u64 {
+        host.mobs.spawn_mixed_around(cfg.initial_mobs, host.spawn_x, host.spawn_z, cfg.mob_spread, cfg.seed)
+    }
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()
+    let n_mobs: u64 = host.mobs.len()
     let gen_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} regions=${n_regions} spawn_y=${host.spawn_y.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} regions=${n_regions} mobs=${n_mobs} spawn_y=${host.spawn_y.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

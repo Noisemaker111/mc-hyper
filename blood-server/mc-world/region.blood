@@ -54,6 +54,32 @@ pub fn Region.has_chunk(r: Region, pos: ChunkPos) -> bool {
     r.slot_to_idx[pos.region_slot()] >= 0i32
 }
 
+/// Removes a chunk from this region via swap-remove, reclaiming its memory.
+pub fn Region.remove_chunk(mut r: Region, pos: ChunkPos) -> bool {
+    if pos.region_pos() != r.pos {
+        return false
+    }
+    let slot: u64 = pos.region_slot()
+    let idx_i32: i32 = r.slot_to_idx[slot]
+    if idx_i32 < 0i32 {
+        return false
+    }
+    let idx: u64 = idx_i32.to_u64()
+    let last_idx: u64 = r.chunks.len() - 1u64
+    r.slot_to_idx[slot] = -1i32
+    if idx != last_idx {
+        let .Ok(last_chunk) = try r.chunks.pop() else {
+            return true
+        }
+        let moved_slot: u64 = last_chunk.pos.region_slot()
+        r.chunks[idx] = move last_chunk
+        r.slot_to_idx[moved_slot] = idx.to_i32()
+    } else {
+        let _popped = try r.chunks.pop()
+    }
+    true
+}
+
 pub fn Region.get_block(r: Region, pos: BlockPos) -> u16 fails { WorldError } {
     let cp = pos.chunk_pos()
     if cp.region_pos() != r.pos {

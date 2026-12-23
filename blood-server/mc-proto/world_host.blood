@@ -1,6 +1,8 @@
 /// Server world host combining DPOR-verified `mc_world.WorldRegions` storage,
-/// `blood-anvil` `.mca` disk loading and lossless atomic persistence (`--world <dir>`),
-/// lazy-invalidated 1.21.1 `ChunkData` wire caches, `mc_tick` SIMD `trackXZ` scratch,
+/// `blood-anvil` `.mca` disk loading & lossless atomic persistence (`--world <dir>`),
+/// on-demand dynamic chunk loading & clean unviewed chunk unloading,
+/// lazy-invalidated 1.21.1 `ChunkData` wire caches, `@derive(std.SoA)` `mc_tick.MobPool`
+/// with AVX2 `std.simd.f64x4` AOI visibility scratch, dropped item pool, world time/weather,
 /// and live rolling 20 TPS MSPT/TPS telemetry.
 namespace mc_proto
 
@@ -16,6 +18,8 @@ pub struct ServerConfig {
     pub seed: u64
     pub world_dir: str
     pub autosave_ticks: u64
+    pub initial_mobs: u64
+    pub mob_spread: f64
 }
 
 pub fn ServerConfig.default() -> ServerConfig {
@@ -29,6 +33,8 @@ pub fn ServerConfig.default() -> ServerConfig {
         seed: 42u64,
         world_dir: "",
         autosave_ticks: DEFAULT_AUTOSAVE_TICKS,
+        initial_mobs: 0u64,
+        mob_spread: 96.0,
     }
 }
 
@@ -63,6 +69,8 @@ pub struct TickMetrics {
     pub sample_count: u64
     pub last_work_ns: u64
     pub last_visible_pairs: u64
+    pub last_mob_visible_pairs: u64
+    pub last_mob_tick_ns: u64
     pub blocks_broken: u64
     pub blocks_placed: u64
 }
@@ -82,6 +90,8 @@ pub fn TickMetrics.new() -> TickMetrics {
         sample_count: 0u64,
         last_work_ns: 0u64,
         last_visible_pairs: 0u64,
+        last_mob_visible_pairs: 0u64,
+        last_mob_tick_ns: 0u64,
         blocks_broken: 0u64,
         blocks_placed: 0u64,
     }
@@ -136,31 +146,64 @@ priv fn format_mspt(us: u64) -> str {
     "${ms}.${pad}${frac}"
 }
 
-pub fn TickMetrics.format_tps_report(m: TickMetrics, online: i32, loaded_chunks: u64) -> str {
+pub fn TickMetrics.format_tps_report(
+    m: TickMetrics,
+    online: i32,
+    loaded_chunks: u64,
+    active_mobs: u64,
+    streamed: u64,
+    unloaded: u64,
+    day_time: i64,
+) -> str {
     let tps10: u64 = m.tps_x10()
     let tps_w: u64 = tps10 / 10u64
     let tps_f: u64 = tps10 % 10u64
     let avg_ms: str = format_mspt(m.avg_mspt_us())
     let last_ms: str = format_mspt(m.last_work_ns / 1000u64)
-    "TPS: ${tps_w}.${tps_f} | MSPT: ${avg_ms}ms avg (${last_ms}ms last) | ticks=${m.total_ticks} players=${online} chunks=${loaded_chunks} vis_pairs=${m.last_visible_pairs} broken=${m.blocks_broken} placed=${m.blocks_placed}"
+    let mob_ms: str = format_mspt(m.last_mob_tick_ns / 1000u64)
+    "TPS: ${tps_w}.${tps_f} | MSPT: ${avg_ms}ms avg (${last_ms}ms last, mob_ai=${mob_ms}ms) | ticks=${m.total_ticks} players=${online} mobs=${active_mobs} chunks=${loaded_chunks} streamed=${streamed} unloaded=${unloaded} vis_pairs=${m.last_visible_pairs} mob_vis=${m.last_mob_visible_pairs} broken=${m.blocks_broken} placed=${m.blocks_placed} time=${day_time}"
 }
 
 /// Live server world holding DPOR-verified `mc_world.WorldRegions` buckets,
-/// sorted 1.21.1 `ChunkData` caches, `blood-anvil` disk persistence state,
-/// and `mc_tick` SIMD visibility scratch.
+/// indexed 1.21.1 `ChunkData` caches, `blood-anvil` disk persistence state,
+/// `@derive(std.SoA)` `mc_tick.MobPool` + zero-alloc SIMD AOI scratch,
+/// dropped item pool, world time/weather, and rolling telemetry.
 pub linear struct WorldHost {
     pub regions: mc_world.WorldRegions
     pub chunk_cache: Vec<ChunkCacheEntry>
+    pub chunk_index: Map<mc_world.ChunkPos, u64>
+    pub chunk_radius: i32
+    pub seed: u64
     pub spawn_x: f64
     pub spawn_y: f64
     pub spawn_z: f64
     pub world_dir: str
+    pub world_age: i64
+    pub day_time: i64
+    pub weather_rain: bool
+    pub weather_thunder: bool
     pub disk_chunks_loaded: u64
     pub gen_chunks_loaded: u64
+    pub chunks_streamed_total: u64
+    pub chunks_unloaded_total: u64
     pub saves_completed: u64
     pub chunks_saved_total: u64
+    pub mobs: mc_tick.MobPool
+    pub drops: ItemDropPool
     pub track_scratch: mc_tick.TrackScratch
     pub visibility_bits: Vec<u64>
+    pub mob_track_scratch: mc_tick.TrackScratch
+    pub mob_visibility_bits: Vec<u64>
+    pub mob_any_vis: Vec<u64>
+    pub player_px_scratch: Vec<f64>
+    pub player_py_scratch: Vec<f64>
+    pub player_pz_scratch: Vec<f64>
+    pub mob_pkt_scratch: std.bytes.Bytes
+    pub mob_frame_scratch: std.bytes.Bytes
+    pub mob_rem_ids: Vec<i32>
+    pub mob_move_frames: std.bytes.Bytes
+    pub mob_move_off: Vec<u64>
+    pub mob_move_len: Vec<u64>
     pub metrics: TickMetrics
 }
 
@@ -180,17 +223,19 @@ priv fn region_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
     "${region_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
 }
 
-priv fn collect_sorted_chunk_coords(chunk_radius: i32) -> Vec<mc_world.ChunkPos> {
-    let r: i32 = if chunk_radius < 0 { 0 } else if chunk_radius > 6 { 6 } else { chunk_radius }
+/// Collects all chunk coords in `(center_x - r ..= center_x + r) x (center_z - r ..= center_z + r)`
+/// sorted center-out by Manhattan distance.
+pub fn collect_sorted_chunk_coords_around(center_x: i32, center_z: i32, chunk_radius: i32) -> Vec<mc_world.ChunkPos> {
+    let r: i32 = if chunk_radius < 0 { 0 } else if chunk_radius > 8 { 8 } else { chunk_radius }
     let side: u64 = (r * 2 + 1).to_u64()
     let total_chunks: u64 = side * side
     let coords: Vec<mc_world.ChunkPos> = Vec.with_capacity<mc_world.ChunkPos>(total_chunks)
     let max_dist: i32 = r * 2
     for dist in 0i32..=max_dist {
-        for cz in -r..=r {
-            for cx in -r..=r {
-                if abs_i32(cx) + abs_i32(cz) == dist {
-                    coords.push(mc_world.ChunkPos { x: cx, z: cz })
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if abs_i32(dx) + abs_i32(dz) == dist {
+                    coords.push(mc_world.ChunkPos { x: center_x + dx, z: center_z + dz })
                 }
             }
         }
@@ -207,9 +252,10 @@ priv struct LoadedMcaRegion {
 /// Generates a `(2*radius + 1)^2` multi-chunk Overworld around `(0, 0)` in memory (no disk I/O),
 /// stored inside DPOR-verified `mc_world.WorldRegions` buckets, sorted center-out for streaming.
 pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
-    let coords = collect_sorted_chunk_coords(chunk_radius)
+    let coords = collect_sorted_chunk_coords_around(0, 0, chunk_radius)
     let pending_regions: Vec<mc_world.Region> = []
     let chunk_cache: Vec<ChunkCacheEntry> = Vec.with_capacity<ChunkCacheEntry>(coords.len())
+    let chunk_index: Map<mc_world.ChunkPos, u64> = Map.new<mc_world.ChunkPos, u64>()
     let spawn_surface_y: i32 = 64i32
 
     for i in 0u64..coords.len() {
@@ -220,6 +266,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
         }
         let wire_payload = encode_chunk_from_world(chunk)
+        let idx: u64 = chunk_cache.len()
+        chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
             cx: cp.x,
             cz: cp.z,
@@ -254,16 +302,39 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
     WorldHost {
         regions,
         chunk_cache,
+        chunk_index,
+        chunk_radius,
+        seed,
         spawn_x: 0.5,
         spawn_y: (spawn_surface_y + 1i32).to_f64(),
         spawn_z: 0.5,
         world_dir: "",
+        world_age: 0i64,
+        day_time: 1000i64,
+        weather_rain: false,
+        weather_thunder: false,
         disk_chunks_loaded: 0u64,
         gen_chunks_loaded: total_gen,
+        chunks_streamed_total: 0u64,
+        chunks_unloaded_total: 0u64,
         saves_completed: 0u64,
         chunks_saved_total: 0u64,
+        mobs: mc_tick.MobPool.new(1024u64, seed),
+        drops: ItemDropPool.new(),
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
+        mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
+        mob_visibility_bits: Vec.with_capacity<u64>(2048u64),
+        mob_any_vis: Vec.with_capacity<u64>(32u64),
+        player_px_scratch: Vec.with_capacity<f64>(128u64),
+        player_py_scratch: Vec.with_capacity<f64>(128u64),
+        player_pz_scratch: Vec.with_capacity<f64>(128u64),
+        mob_pkt_scratch: std.bytes.Bytes.with_capacity(128u64),
+        mob_frame_scratch: std.bytes.Bytes.with_capacity(256u64),
+        mob_rem_ids: Vec.with_capacity<i32>(128u64),
+        mob_move_frames: std.bytes.Bytes.with_capacity(32_768u64),
+        mob_move_off: Vec.with_capacity<u64>(1024u64),
+        mob_move_len: Vec.with_capacity<u64>(1024u64),
         metrics: TickMetrics.new(),
     }
 }
@@ -280,7 +351,7 @@ pub fn WorldHost.load_or_generate(
         return WorldHost.generate(chunk_radius, seed)
     }
 
-    let coords = collect_sorted_chunk_coords(chunk_radius)
+    let coords = collect_sorted_chunk_coords_around(0, 0, chunk_radius)
 
     // Discover unique region files needed for this radius and parse only their 8 KiB headers.
     let loaded_mcas: Vec<LoadedMcaRegion> = []
@@ -319,6 +390,7 @@ pub fn WorldHost.load_or_generate(
 
     let pending_regions: Vec<mc_world.Region> = []
     let chunk_cache: Vec<ChunkCacheEntry> = Vec.with_capacity<ChunkCacheEntry>(coords.len())
+    let chunk_index: Map<mc_world.ChunkPos, u64> = Map.new<mc_world.ChunkPos, u64>()
     let spawn_surface_y: i32 = 64i32
     let disk_loaded: u64 = 0u64
     let gen_loaded: u64 = 0u64
@@ -373,6 +445,8 @@ pub fn WorldHost.load_or_generate(
         }
 
         let wire_payload = encode_chunk_from_world(chunk)
+        let idx: u64 = chunk_cache.len()
+        chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
             cx: cp.x,
             cz: cp.z,
@@ -405,18 +479,209 @@ pub fn WorldHost.load_or_generate(
     WorldHost {
         regions,
         chunk_cache,
+        chunk_index,
+        chunk_radius,
+        seed,
         spawn_x: 0.5,
         spawn_y: (spawn_surface_y + 1i32).to_f64(),
         spawn_z: 0.5,
         world_dir: world_dir.clone(),
+        world_age: 0i64,
+        day_time: 1000i64,
+        weather_rain: false,
+        weather_thunder: false,
         disk_chunks_loaded: disk_loaded,
         gen_chunks_loaded: gen_loaded,
+        chunks_streamed_total: 0u64,
+        chunks_unloaded_total: 0u64,
         saves_completed: 0u64,
         chunks_saved_total: 0u64,
+        mobs: mc_tick.MobPool.new(1024u64, seed),
+        drops: ItemDropPool.new(),
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
+        mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
+        mob_visibility_bits: Vec.with_capacity<u64>(2048u64),
+        mob_any_vis: Vec.with_capacity<u64>(32u64),
+        player_px_scratch: Vec.with_capacity<f64>(128u64),
+        player_py_scratch: Vec.with_capacity<f64>(128u64),
+        player_pz_scratch: Vec.with_capacity<f64>(128u64),
+        mob_pkt_scratch: std.bytes.Bytes.with_capacity(128u64),
+        mob_frame_scratch: std.bytes.Bytes.with_capacity(256u64),
+        mob_rem_ids: Vec.with_capacity<i32>(128u64),
+        mob_move_frames: std.bytes.Bytes.with_capacity(32_768u64),
+        mob_move_off: Vec.with_capacity<u64>(1024u64),
+        mob_move_len: Vec.with_capacity<u64>(1024u64),
         metrics: TickMetrics.new(),
     }
+}
+
+/// Ensures chunk `cp` is loaded in both `WorldRegions` and `chunk_cache`, loading from
+/// `<world_dir>/region/r.x.z.mca` via `blood-anvil` when present or generating deterministic
+/// rich Overworld terrain otherwise. Returns its index in `host.chunk_cache`.
+pub fn WorldHost.ensure_chunk_loaded(
+    mut host: WorldHost,
+    cp: mc_world.ChunkPos,
+) -> u64 needs { std.sys.Fs } {
+    if host.chunk_index.lookup(cp) is .Some(existing) {
+        return existing
+    }
+
+    let rp = cp.region_pos()
+    let disk_chunk: Option<mc_world.Chunk> = .None
+    let disk_nbt: Vec<u8> = []
+
+    if host.world_dir != "" {
+        let path: str = region_file_path(host.world_dir, rp)
+        let exists: bool = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let read_res = try std.sys.Fs.read(path)
+            if read_res is .Ok(bytes) {
+                let hdr_res = try anvil.parse_region_header(bytes.view_of())
+                if hdr_res is .Ok(header) {
+                    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+                    let loc = header.locations[slot]
+                    if !loc.is_empty() {
+                        let scratch = std.compress.deflate.InflateScratch.new()
+                        let raw_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+                        let dec_res = try anvil.decompress_chunk_loc_into(
+                            bytes.view_of(),
+                            slot,
+                            loc,
+                            mut scratch,
+                            mut raw_buf,
+                        )
+                        if dec_res is .Ok(_) {
+                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of())
+                            if parsed is .Some(c) {
+                                disk_chunk = .Some(move c)
+                                disk_nbt = move raw_buf
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let from_disk: bool = disk_chunk.is_some()
+    let chunk: mc_world.Chunk = match disk_chunk {
+        .Some(c) => {
+            host.disk_chunks_loaded += 1u64
+            move c
+        },
+        .None => {
+            host.gen_chunks_loaded += 1u64
+            mc_world.Chunk.generate_overworld_rich(cp, host.seed)
+        },
+    }
+
+    let wire_payload = encode_chunk_from_world(chunk)
+
+    // Insert chunk into existing RegionBucket or create a new RegionBucket dynamically.
+    let bucket_opt = host.regions.share_bucket(rp)
+    match bucket_opt {
+        .Some(bucket) => {
+            Shared.with_mutex(bucket.handle) { mut r =>
+                let _ = r.insert_chunk(move chunk)
+            }
+            bucket.release()
+        },
+        .None => {
+            let reg = mc_world.Region.new(rp)
+            let _ = reg.insert_chunk(move chunk)
+            host.regions.add_region(move reg)
+        },
+    }
+
+    let idx: u64 = host.chunk_cache.len()
+    host.chunk_index.insert(cp, idx)
+    host.chunk_cache.push(ChunkCacheEntry {
+        cx: cp.x,
+        cz: cp.z,
+        wire_payload,
+        framed_chunk: [],
+        framed_threshold: -2,
+        dirty: false,
+        dirty_save: false,
+        from_disk,
+        base_nbt_bytes: move disk_nbt,
+        pending_edits: [],
+    })
+    idx
+}
+
+/// Unloads clean (non-dirty) chunks outside every online player's `keep_radius` window
+/// from both `WorldRegions` and `chunk_cache`, keeping server RAM tightly bounded as players explore.
+pub fn WorldHost.unload_unviewed_clean_chunks(
+    mut host: WorldHost,
+    slots: [SessionSlot],
+    keep_radius: i32,
+) -> u64 {
+    let any_play: bool = for s in 0u64..slots.len() {
+        if slots[s].active && slots[s].conn.phase == ConnPhase.Play {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let unloaded: u64 = 0u64
+    let i: u64 = host.chunk_cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if host.chunk_cache[i].dirty_save {
+            continue
+        }
+        let cx: i32 = host.chunk_cache[i].cx
+        let cz: i32 = host.chunk_cache[i].cz
+        let needed = false
+        if any_play {
+            for s in 0u64..slots.len() {
+                if !slots[s].active || slots[s].conn.phase != ConnPhase.Play {
+                    continue
+                }
+                let dx: i32 = abs_i32(cx - slots[s].conn.current_chunk_x)
+                let dz: i32 = abs_i32(cz - slots[s].conn.current_chunk_z)
+                if dx <= keep_radius && dz <= keep_radius {
+                    needed = true
+                    break
+                }
+            }
+        } else {
+            if abs_i32(cx) <= host.chunk_radius && abs_i32(cz) <= host.chunk_radius {
+                needed = true
+            }
+        }
+        if needed {
+            continue
+        }
+
+        let cp = mc_world.ChunkPos { x: cx, z: cz }
+        let rp = cp.region_pos()
+        if host.regions.share_bucket(rp) is .Some(bucket) {
+            Shared.with_mutex(bucket.handle) { mut r =>
+                let _ = r.remove_chunk(cp)
+            }
+            bucket.release()
+        }
+        let _ = host.chunk_index.remove(cp)
+
+        let last_idx: u64 = host.chunk_cache.len() - 1u64
+        if i != last_idx {
+            let .Ok(moved_entry) = try host.chunk_cache.pop() else { break }
+            let moved_cp = mc_world.ChunkPos { x: moved_entry.cx, z: moved_entry.cz }
+            host.chunk_cache[i] = move moved_entry
+            host.chunk_index.insert(moved_cp, i)
+        } else {
+            let .Ok(_dropped) = try host.chunk_cache.pop() else { break }
+        }
+        unloaded += 1u64
+    }
+    host.chunks_unloaded_total += unloaded
+    unloaded
 }
 
 /// Reads the current block state at `pos` from its DPOR-verified `RegionBucket`.
@@ -450,16 +715,32 @@ pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id
             z: mc_world.floor_mod_16(pos.z),
             state_id,
         }
-        for i in 0u64..host.chunk_cache.len() {
-            if host.chunk_cache[i].cx == cp.x && host.chunk_cache[i].cz == cp.z {
-                host.chunk_cache[i].dirty = true
-                host.chunk_cache[i].dirty_save = true
-                host.chunk_cache[i].pending_edits.push(edit)
-                break
-            }
+        if host.chunk_index.lookup(cp) is .Some(ci) {
+            host.chunk_cache[ci].dirty = true
+            host.chunk_cache[ci].dirty_save = true
+            host.chunk_cache[ci].pending_edits.push(edit)
         }
     }
     old
+}
+
+/// Returns surface Y at world `(wx, wz)` from loaded chunk or deterministic terrain fallback.
+pub fn WorldHost.surface_y_at(host: WorldHost, wx: i32, wz: i32) -> i32 {
+    let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(wx), z: mc_world.floor_div_16(wz) }
+    if host.regions.share_bucket(cp.region_pos()) is .Some(bucket) {
+        let lx: u8 = mc_world.floor_mod_16(wx)
+        let lz: u8 = mc_world.floor_mod_16(wz)
+        let sy_opt: Option<i32> = Shared.with_mutex(bucket.handle) { mut r =>
+            r.chunk_surface_y(cp, lx, lz)
+        }
+        bucket.release()
+        if sy_opt is .Some(sy) {
+            if sy > mc_world.CHUNK_MIN_Y {
+                return sy
+            }
+        }
+    }
+    mc_world.rich_surface_height(wx.to_i64(), wz.to_i64(), host.seed)
 }
 
 /// Number of chunks currently waiting to be flushed to disk `.mca` files.

@@ -369,3 +369,203 @@ test "WorldHost --world persistence saves edited chunks atomically to .mca and r
         assert outcome.is_some()
     }
 }
+
+priv fn send_test_cmd(
+    mut slots: Vec<SessionSlot>,
+    si: u64,
+    c: str,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let cb = std.bytes.Bytes.new()
+    write_string(mut cb, c)
+    encode_frame(mut slots[si].conn.rx, C2S_CHAT_COMMAND, cb.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[si].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, si, actions.view_of(), mut host)
+}
+
+priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError, WorldSaveError } {
+    let cfg = ServerConfig.default()
+    cfg.chunk_radius = 2
+    let shared = build_shared_payloads()
+
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(2u64, 2, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+
+    // 1. Alice & Bob join Play -> verify hotbar ContainerSetSlot (0x15) & SetTime (0x64)
+    drive_client_to_play(mut slots, 0u64, "Alice", 1u8, cfg, shared, mut host)
+    let alice_join = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let hotbar_pkts: u64 = 0u64
+    let time_pkts: u64 = 0u64
+    for i in 0u64..alice_join.len() {
+        if alice_join[i].packet_id == S2C_CONTAINER_SET_SLOT { hotbar_pkts += 1u64 }
+        if alice_join[i].packet_id == S2C_SET_TIME { time_pkts += 1u64 }
+    }
+    assert hotbar_pkts == 9u64 && time_pkts >= 1u64
+
+    drive_client_to_play(mut slots, 1u64, "Bob", 2u8, cfg, shared, mut host)
+    slots[0].conn.tx.clear()
+    slots[1].conn.tx.clear()
+
+    // 2. Multiplayer Chat (0x06 -> broadcast SystemChat 0x6C to both Alice & Bob)
+    let chat_b = std.bytes.Bytes.new()
+    write_string(mut chat_b, "hello from pure blood!")
+    encode_frame(mut slots[0].conn.rx, C2S_CHAT_MESSAGE, chat_b.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    let bob_chat = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_chat = false
+    for i in 0u64..bob_chat.len() {
+        if bob_chat[i].packet_id == S2C_SYSTEM_CHAT { saw_chat = true }
+    }
+    assert saw_chat
+    slots[0].conn.tx.clear()
+
+    // 3. Survival mode + /give + /craft + collision rejection + survival block break drop pickup
+    send_test_cmd(mut slots, 0u64, "gamemode survival", cfg, shared, mut host)
+    assert slots[0].conn.game_mode == 0
+    let gm_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_gm_ev = false
+    for i in 0u64..gm_frames.len() {
+        if gm_frames[i].packet_id == S2C_GAME_EVENT { saw_gm_ev = true }
+    }
+    assert saw_gm_ev
+
+    send_test_cmd(mut slots, 0u64, "time set night", cfg, shared, mut host)
+    assert host.day_time == 13_000i64
+    let bob_time = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_set_time = false
+    for i in 0u64..bob_time.len() {
+        if bob_time[i].packet_id == S2C_SET_TIME { saw_set_time = true }
+    }
+    assert saw_set_time
+
+    send_test_cmd(mut slots, 0u64, "weather rain", cfg, shared, mut host)
+    assert host.weather_rain
+    slots[0].conn.tx.clear()
+    slots[1].conn.tx.clear()
+
+    // Clear slot 8 so /give & /craft have room, then /give diamond_block 4 and /craft crafting_table
+    slots[0].conn.hotbar[8] = ItemStack.empty()
+    send_test_cmd(mut slots, 0u64, "give diamond_block 4", cfg, shared, mut host)
+    assert slots[0].conn.hotbar[8].item_id == ITEM_DIAMOND_BLOCK && slots[0].conn.hotbar[8].count == 4
+    slots[0].conn.hotbar[7] = ItemStack.empty()
+    send_test_cmd(mut slots, 0u64, "craft crafting_table", cfg, shared, mut host)
+    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_CRAFTING_TABLE) == 1
+
+    // Collision check: trying to place a block inside Alice's own feet must be rejected
+    let self_pos = mc_world.BlockPos { x: 0, y: host.spawn_y.to_i32(), z: 0 }
+    let before_self = host.get_block(self_pos)?
+    let uio = std.bytes.Bytes.new()
+    write_varint(mut uio, 0)
+    uio.push_u64_be(pack_block_pos_1211(0, host.spawn_y.to_i32() - 1, 0))
+    write_varint(mut uio, 1)
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 1.0f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_bool(mut uio, false)
+    write_varint(mut uio, 50)
+    encode_frame(mut slots[0].conn.rx, C2S_USE_ITEM_ON, uio.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.get_block(self_pos)? == before_self
+
+    // Survival break (1, 64, 0) -> spawns ItemEntity drop -> Alice picks it up within 3 ticks
+    slots[0].conn.hotbar[5] = ItemStack.empty() // make room for dirt drop from grass_block
+    let break_near = mc_world.BlockPos { x: 1, y: 64, z: 0 }
+    let pa = std.bytes.Bytes.new()
+    write_varint(mut pa, 2) // finish destroy
+    pa.push_u64_be(pack_block_pos_1211(break_near.x, break_near.y, break_near.z))
+    pa.push_byte(1u8)
+    write_varint(mut pa, 51)
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.drops.items.len() == 1u64
+    for _ in 0u64..4u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.drops.items.len() == 0u64
+    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_DIRT) >= 1
+
+    // 4. Spawn 20 mobs via /spawnmob -> Alice receives AddEntity, then MoveEntityPosRot on tick
+    slots[0].conn.tx.clear()
+    send_test_cmd(mut slots, 0u64, "spawnmob zombie 10", cfg, shared, mut host)
+    send_test_cmd(mut slots, 0u64, "spawnmob cow 10", cfg, shared, mut host)
+    assert host.mobs.len() == 20u64
+    step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    let mob_spawn_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let mob_adds: u64 = 0u64
+    for i in 0u64..mob_spawn_frames.len() {
+        if mob_spawn_frames[i].packet_id == S2C_ADD_ENTITY { mob_adds += 1u64 }
+    }
+    assert mob_adds == 20u64
+
+    // Next tick -> mobs move -> Alice receives MoveEntityPosRot (0x2F)
+    step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    let mob_mv_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let mob_moves: u64 = 0u64
+    for i in 0u64..mob_mv_frames.len() {
+        if mob_mv_frames[i].packet_id == S2C_MOVE_ENTITY_POS_ROT { mob_moves += 1u64 }
+    }
+    assert mob_moves > 0u64
+
+    // 5. Dynamic chunk streaming across region boundary: Alice teleports to chunk (33, 0) (x=530 -> r.1.0.mca)
+    //    Also disconnect Bob first so clean spawn chunks unload to prove bounded server RAM!
+    slots[1].active = false
+    slots[0].conn.tx.clear()
+    send_test_cmd(mut slots, 0u64, "tp 530 70 8", cfg, shared, mut host)
+    let stream_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_center = false
+    let new_chunks: u64 = 0u64
+    let forgot_chunks: u64 = 0u64
+    for i in 0u64..stream_frames.len() {
+        if stream_frames[i].packet_id == S2C_SET_CENTER_CHUNK { saw_center = true }
+        if stream_frames[i].packet_id == S2C_CHUNK_DATA { new_chunks += 1u64 }
+        if stream_frames[i].packet_id == S2C_FORGET_LEVEL_CHUNK { forgot_chunks += 1u64 }
+    }
+    assert saw_center && new_chunks == 25u64 && forgot_chunks == 25u64
+    assert host.chunks_unloaded_total >= 20u64
+
+    // Place a diamond_block at distant (532, 70, 8) in r.1.0.mca, save atomically!
+    let far_pos = mc_world.BlockPos { x: 532, y: 70, z: 8 }
+    let _ = host.set_block(far_pos, 4276u16)? // diamond_block
+    let saved_n: u64 = host.save_dirty_chunks()?
+    assert saved_n >= 1u64
+}
+
+test "Phase 3 dynamic streaming across regions, gameplay loop, hotbar/craft/drops, and SoA mob AOI" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-blood-p3")?
+        let world_dir: str = tmp.path().clone()
+        let host = WorldHost.load_or_generate(world_dir, 2, 42u64)
+        let outcome: Option<()> = try run_phase3_streaming_gameplay_mobs(mut host)
+        host.release()
+
+        // Restart fresh WorldHost on the same world_dir and dynamically load chunk (33, 0) from r.1.0.mca!
+        let host2 = WorldHost.load_or_generate(world_dir, 2, 42u64)
+        let _ci = host2.ensure_chunk_loaded(mc_world.ChunkPos { x: 33, z: 0 })
+        let persisted = try host2.get_block(mc_world.BlockPos { x: 532, y: 70, z: 8 })
+        host2.release()
+
+        tmp.close()?
+        assert outcome.is_some()
+        assert persisted? == 4276u16
+    }
+}

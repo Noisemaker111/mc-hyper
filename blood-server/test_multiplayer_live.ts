@@ -419,6 +419,18 @@ async function main() {
       throw new Error(`TeleportEntity X mismatch: got ${rx}`);
     }
 
+    // Return Alice near spawn so block break/place passes reach validation (<= 8 blocks)
+    const back = Buffer.alloc(25);
+    back.writeDoubleBE(alice.spawnX + 1.0, 0);
+    back.writeDoubleBE(alice.spawnY, 8);
+    back.writeDoubleBE(alice.spawnZ + 1.0, 16);
+    back[24] = 1;
+    alice.send(0x1a, back);
+    await bob.waitFor(
+      (p) => p.id === 0x70 && decodeVarInt(p.payload, 0)!.value === alice.entityId,
+      "Bob sees Alice return TeleportEntity (0x70)",
+    );
+
     // 5. Alice breaks block (2, 64, 2) via PlayerAction (0x24) -> Ack (0x05) + BlockUpdate (0x09 state=0) to BOTH
     const target = { x: 2, y: 64, z: 2 };
     alice.send(0x24, Buffer.concat([encodeVarInt(0), packBlockPos(target.x, target.y, target.z), Buffer.from([1]), encodeVarInt(11)]));

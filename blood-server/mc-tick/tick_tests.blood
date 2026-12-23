@@ -112,3 +112,48 @@ test "warm 20 TPS tick is deterministic across 1-worker vs PoolTasks and allocat
     assert st4_c.quads_emitted > 0u64
     assert st4_c.total_heap_allocs == 0u64
 }
+
+test "MobPool ticks 1,000 SoA mobs with 0 heap allocations, gravity, wander, and hostile aggro" {
+    let pool = MobPool.new(1002u64, 42u64)
+    pool.spawn_mixed_around(1000u64, 0.0, 0.0, 96.0, 42u64)
+    // Add one zombie 8 blocks from player 0 (must aggro & approach)
+    let _z_id = pool.spawn(MOB_KIND_ZOMBIE, 8.0, 65.0, 0.0)
+    // Add one cow high in the air (must fall under gravity & land on terrain)
+    let _c_id = pool.spawn(MOB_KIND_COW, 0.5, 95.0, 0.5)
+    assert pool.len() == 1002u64
+
+    let px: Vec<f64> = Vec.with_capacity<f64>(50u64)
+    let py: Vec<f64> = Vec.with_capacity<f64>(50u64)
+    let pz: Vec<f64> = Vec.with_capacity<f64>(50u64)
+    // Player 0 at x=0.0 (sole target within aggro range of zombie at x=8.0); other 49 players at x>=40.0
+    px.push(0.0)
+    py.push(65.0)
+    pz.push(0.0)
+    for i in 1u64..50u64 {
+        px.push(40.0 + (i.to_f64()) * 2.0)
+        py.push(65.0)
+        pz.push(0.0)
+    }
+
+    let z_idx: u64 = 1000u64
+    let c_idx: u64 = 1001u64
+    let z_x0: f64 = pool.mobs.view_of().x[z_idx]
+    let c_y0: f64 = pool.mobs.view_of().y[c_idx]
+
+    let a0: u64 = std.perf.heap_allocs()
+    let moved_total: u64 = 0u64
+    for _ in 0u64..60u64 {
+        moved_total += pool.tick_zero_alloc(px.view_of(), py.view_of(), pz.view_of(), 42u64)
+        pool.commit_sent_positions()
+    }
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert moved_total > 1000u64
+
+    let mv = pool.mobs.view_of()
+    // Zombie chased player 0 at x=0.0 from x=8.0
+    assert mv.x[z_idx] < z_x0 - 3.0
+    // Cow fell from y=95.0 and landed on Overworld ground (~65.0)
+    assert mv.y[c_idx] < c_y0 - 20.0
+    assert mv.on_ground[c_idx] == 1u8
+}

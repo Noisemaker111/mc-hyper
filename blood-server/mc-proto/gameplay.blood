@@ -1,0 +1,458 @@
+/// Survival & creative gameplay helpers for `mc_proto`:
+/// - 9-slot player hotbar (`ItemStack`, Vanilla 1.21.1 item IDs <-> block state IDs)
+/// - Reach & player-AABB collision validation on block placement
+/// - Dropped block `ItemEntity` physics & automatic player pickup into hotbar
+/// - Crafting recipes (`/craft`), `/give`, `/gamemode`, `/time`, `/weather` parsing helpers
+namespace mc_proto
+
+// Vanilla 1.21.1 numeric item IDs (from minecraft:item registry)
+pub const ITEM_AIR: i32 = 0
+pub const ITEM_STONE: i32 = 1
+pub const ITEM_GRANITE: i32 = 2
+pub const ITEM_DIORITE: i32 = 4
+pub const ITEM_ANDESITE: i32 = 6
+pub const ITEM_DEEPSLATE: i32 = 8
+pub const ITEM_GRASS_BLOCK: i32 = 27
+pub const ITEM_DIRT: i32 = 28
+pub const ITEM_COBBLESTONE: i32 = 35
+pub const ITEM_OAK_PLANKS: i32 = 36
+pub const ITEM_SAND: i32 = 57
+pub const ITEM_GRAVEL: i32 = 61
+pub const ITEM_COAL_ORE: i32 = 62
+pub const ITEM_IRON_ORE: i32 = 64
+pub const ITEM_GOLD_ORE: i32 = 68
+pub const ITEM_DIAMOND_ORE: i32 = 76
+pub const ITEM_IRON_BLOCK: i32 = 88
+pub const ITEM_GOLD_BLOCK: i32 = 90
+pub const ITEM_DIAMOND_BLOCK: i32 = 91
+pub const ITEM_OAK_LOG: i32 = 132
+pub const ITEM_OAK_LEAVES: i32 = 176
+pub const ITEM_GLASS: i32 = 188
+pub const ITEM_WHITE_WOOL: i32 = 202
+pub const ITEM_BRICKS: i32 = 285
+pub const ITEM_OBSIDIAN: i32 = 290
+pub const ITEM_TORCH: i32 = 291
+pub const ITEM_CHEST: i32 = 299
+pub const ITEM_CRAFTING_TABLE: i32 = 300
+
+pub const MAX_STACK_COUNT: i32 = 64
+pub const HOTBAR_SLOTS: u64 = 9u64
+pub const PLAYER_INV_HOTBAR_BASE: i16 = 36i16
+pub const SURVIVAL_REACH_MAX_SQ: f64 = 36.0 // 6.0 blocks
+pub const CREATIVE_REACH_MAX_SQ: f64 = 64.0 // 8.0 blocks
+pub const ITEM_PICKUP_RANGE_SQ: f64 = 3.24 // 1.8 blocks
+pub const ITEM_DROP_LIFETIME_TICKS: u16 = 6000u16 // 5 minutes
+pub const ITEM_ENTITY_ID_BASE: i32 = 50_000
+
+@derive(Copy, Eq, Show)
+pub struct ItemStack {
+    pub item_id: i32
+    pub count: i32
+}
+
+pub fn ItemStack.empty() -> ItemStack {
+    ItemStack { item_id: ITEM_AIR, count: 0 }
+}
+
+pub fn ItemStack.is_empty(s: ItemStack) -> bool {
+    s.item_id <= 0 || s.count <= 0
+}
+
+/// Starter 9-slot hotbar matching default building blocks so creative/survival clients
+/// have real items immediately synced via `ContainerSetSlotS2C` (`0x15`).
+pub fn default_hotbar() -> Vec<ItemStack> {
+    let hb = Vec.with_capacity<ItemStack>(HOTBAR_SLOTS)
+    hb.push(ItemStack { item_id: ITEM_STONE, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_COBBLESTONE, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_OAK_PLANKS, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_OAK_LOG, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_GRASS_BLOCK, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_DIRT, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_SAND, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_OAK_LEAVES, count: 64 })
+    hb.push(ItemStack { item_id: ITEM_DEEPSLATE, count: 64 })
+    hb
+}
+
+/// Maps a Vanilla 1.21.1 numeric item ID to its placeable block state ID (if any).
+pub fn item_id_to_block_state(item_id: i32) -> Option<u16> {
+    match item_id {
+        1 => .Some(mc_world.STONE_STATE),
+        2 => .Some(2u16), // granite
+        4 => .Some(4u16), // diorite
+        6 => .Some(6u16), // andesite
+        8 => .Some(mc_world.DEEPSLATE_1211_STATE),
+        27 => .Some(mc_world.GRASS_BLOCK_STATE),
+        28 => .Some(mc_world.DIRT_STATE),
+        35 => .Some(mc_world.COBBLESTONE_STATE),
+        36 => .Some(mc_world.OAK_PLANKS_STATE),
+        57 => .Some(mc_world.SAND_STATE),
+        61 => .Some(118u16), // gravel
+        62 => .Some(127u16), // coal_ore
+        64 => .Some(mc_world.IRON_ORE_1211_STATE),
+        68 => .Some(123u16), // gold_ore
+        76 => .Some(4274u16), // diamond_ore
+        88 => .Some(2092u16), // iron_block
+        90 => .Some(2091u16), // gold_block
+        91 => .Some(4276u16), // diamond_block
+        132 => .Some(mc_world.OAK_LOG_STATE),
+        176 => .Some(mc_world.OAK_LEAVES_STATE),
+        188 => .Some(519u16), // glass
+        202 => .Some(2047u16), // white_wool
+        285 => .Some(2093u16), // bricks
+        290 => .Some(2354u16), // obsidian
+        291 => .Some(2880u16), // torch
+        299 => .Some(2955u16), // chest
+        300 => .Some(4277u16), // crafting_table
+        _ => .None,
+    }
+}
+
+/// Maps a broken Vanilla 1.21.1 block state ID to the survival item ID it drops.
+/// Mirrors Vanilla drops (e.g. `stone` -> `cobblestone`, `grass_block` -> `dirt`).
+pub fn block_state_to_drop_item(state_id: u16) -> Option<i32> {
+    if mc_world.is_air_state(state_id) || state_id == mc_world.WATER_STATE || state_id == mc_world.BEDROCK_1211_STATE || state_id == mc_world.BEDROCK_STATE {
+        return .None
+    }
+    match state_id {
+        1u16 => .Some(ITEM_COBBLESTONE), // stone -> cobblestone
+        2u16 => .Some(ITEM_GRANITE),
+        4u16 => .Some(ITEM_DIORITE),
+        6u16 => .Some(ITEM_ANDESITE),
+        9u16 => .Some(ITEM_DIRT), // grass_block -> dirt
+        10u16 => .Some(ITEM_DIRT),
+        14u16 => .Some(ITEM_COBBLESTONE),
+        15u16 => .Some(ITEM_OAK_PLANKS),
+        112u16 => .Some(ITEM_SAND),
+        118u16 => .Some(ITEM_GRAVEL),
+        123u16 => .Some(ITEM_GOLD_ORE),
+        125u16 => .Some(ITEM_IRON_ORE),
+        127u16 => .Some(ITEM_COAL_ORE),
+        131u16 => .Some(ITEM_OAK_LOG),
+        264u16 => .Some(ITEM_OAK_LEAVES),
+        519u16 => .Some(ITEM_GLASS),
+        2047u16 => .Some(ITEM_WHITE_WOOL),
+        2091u16 => .Some(ITEM_GOLD_BLOCK),
+        2092u16 => .Some(ITEM_IRON_BLOCK),
+        2093u16 => .Some(ITEM_BRICKS),
+        2354u16 => .Some(ITEM_OBSIDIAN),
+        2880u16 => .Some(ITEM_TORCH),
+        2955u16 => .Some(ITEM_CHEST),
+        4274u16 => .Some(ITEM_DIAMOND_ORE),
+        4276u16 => .Some(ITEM_DIAMOND_BLOCK),
+        4277u16 => .Some(ITEM_CRAFTING_TABLE),
+        24905u16 => .Some(ITEM_DEEPSLATE),
+        _ => .Some(ITEM_COBBLESTONE),
+    }
+}
+
+/// Resolves an item name (with or without `minecraft:` prefix) to a Vanilla 1.21.1 item ID.
+pub fn parse_item_name(raw_name: str) -> Option<i32> {
+    let name: str = if raw_name.starts_with("minecraft:") {
+        raw_name[10u64..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    match name {
+        "stone" => .Some(ITEM_STONE),
+        "granite" => .Some(ITEM_GRANITE),
+        "diorite" => .Some(ITEM_DIORITE),
+        "andesite" => .Some(ITEM_ANDESITE),
+        "deepslate" => .Some(ITEM_DEEPSLATE),
+        "grass_block" => .Some(ITEM_GRASS_BLOCK),
+        "dirt" => .Some(ITEM_DIRT),
+        "cobblestone" => .Some(ITEM_COBBLESTONE),
+        "oak_planks" => .Some(ITEM_OAK_PLANKS),
+        "sand" => .Some(ITEM_SAND),
+        "gravel" => .Some(ITEM_GRAVEL),
+        "coal_ore" => .Some(ITEM_COAL_ORE),
+        "iron_ore" => .Some(ITEM_IRON_ORE),
+        "gold_ore" => .Some(ITEM_GOLD_ORE),
+        "diamond_ore" => .Some(ITEM_DIAMOND_ORE),
+        "iron_block" => .Some(ITEM_IRON_BLOCK),
+        "gold_block" => .Some(ITEM_GOLD_BLOCK),
+        "diamond_block" => .Some(ITEM_DIAMOND_BLOCK),
+        "oak_log" => .Some(ITEM_OAK_LOG),
+        "oak_leaves" => .Some(ITEM_OAK_LEAVES),
+        "glass" => .Some(ITEM_GLASS),
+        "white_wool" => .Some(ITEM_WHITE_WOOL),
+        "bricks" => .Some(ITEM_BRICKS),
+        "obsidian" => .Some(ITEM_OBSIDIAN),
+        "torch" => .Some(ITEM_TORCH),
+        "chest" => .Some(ITEM_CHEST),
+        "crafting_table" => .Some(ITEM_CRAFTING_TABLE),
+        _ => .None,
+    }
+}
+
+/// Canonical short name for an item ID (for chat replies & `/give` / `/craft`).
+pub fn item_id_name(item_id: i32) -> str {
+    match item_id {
+        1 => "stone",
+        2 => "granite",
+        4 => "diorite",
+        6 => "andesite",
+        8 => "deepslate",
+        27 => "grass_block",
+        28 => "dirt",
+        35 => "cobblestone",
+        36 => "oak_planks",
+        57 => "sand",
+        61 => "gravel",
+        62 => "coal_ore",
+        64 => "iron_ore",
+        68 => "gold_ore",
+        76 => "diamond_ore",
+        88 => "iron_block",
+        90 => "gold_block",
+        91 => "diamond_block",
+        132 => "oak_log",
+        176 => "oak_leaves",
+        188 => "glass",
+        202 => "white_wool",
+        285 => "bricks",
+        290 => "obsidian",
+        291 => "torch",
+        299 => "chest",
+        300 => "crafting_table",
+        _ => "air",
+    }
+}
+
+/// Adds `count` of `item_id` into a 9-slot hotbar, merging into existing stacks first,
+/// then empty slots. Returns `(added_count, last_touched_slot)`.
+pub fn hotbar_add_item(mut hotbar: Vec<ItemStack>, item_id: i32, count: i32) -> (i32, i16) {
+    if item_id <= 0 || count <= 0 {
+        return (0, -1i16)
+    }
+    let remaining: i32 = count
+    let touched: i16 = -1i16
+    // Pass 1: merge into existing partial stacks of same item_id
+    for i in 0u64..hotbar.len() {
+        if remaining <= 0 {
+            break
+        }
+        if hotbar[i].item_id == item_id && hotbar[i].count < MAX_STACK_COUNT {
+            let space: i32 = MAX_STACK_COUNT - hotbar[i].count
+            let take: i32 = if remaining < space { remaining } else { space }
+            hotbar[i].count += take
+            remaining -= take
+            touched = i.to_i16()
+        }
+    }
+    // Pass 2: fill empty slots
+    for i in 0u64..hotbar.len() {
+        if remaining <= 0 {
+            break
+        }
+        if hotbar[i].is_empty() {
+            let take: i32 = if remaining < MAX_STACK_COUNT { remaining } else { MAX_STACK_COUNT }
+            hotbar[i] = ItemStack { item_id, count: take }
+            remaining -= take
+            touched = i.to_i16()
+        }
+    }
+    (count - remaining, touched)
+}
+
+/// Counts total items of `item_id` across the 9-slot hotbar.
+pub fn hotbar_count_item(hotbar: [ItemStack], item_id: i32) -> i32 {
+    let total: i32 = 0
+    for i in 0u64..hotbar.len() {
+        if hotbar[i].item_id == item_id && hotbar[i].count > 0 {
+            total += hotbar[i].count
+        }
+    }
+    total
+}
+
+/// Consumes `need` items of `item_id` from the 9-slot hotbar (caller must verify count >= need).
+pub fn hotbar_consume_item(mut hotbar: Vec<ItemStack>, item_id: i32, need: i32) -> bool {
+    if hotbar_count_item(hotbar.view_of(), item_id) < need {
+        return false
+    }
+    let rem: i32 = need
+    for i in 0u64..hotbar.len() {
+        if rem <= 0 {
+            break
+        }
+        if hotbar[i].item_id == item_id && hotbar[i].count > 0 {
+            let take: i32 = if rem < hotbar[i].count { rem } else { hotbar[i].count }
+            hotbar[i].count -= take
+            if hotbar[i].count <= 0 {
+                hotbar[i] = ItemStack.empty()
+            }
+            rem -= take
+        }
+    }
+    true
+}
+
+/// Executes a survival crafting recipe against a player's 9-slot hotbar.
+/// Returns `Ok(summary_msg)` on success or `Err(reason)` if unknown or missing ingredients.
+pub fn try_craft_in_hotbar(mut hotbar: Vec<ItemStack>, recipe: str) -> Result<str, str> {
+    let r: str = if recipe.starts_with("minecraft:") {
+        recipe[10u64..recipe.len()].clone()
+    } else {
+        recipe.clone()
+    }
+    if r == "oak_planks" {
+        if !hotbar_consume_item(mut hotbar, ITEM_OAK_LOG, 1) {
+            return .Err("Need 1x oak_log to craft 4x oak_planks")
+        }
+        let (added, _) = hotbar_add_item(mut hotbar, ITEM_OAK_PLANKS, 4)
+        return .Ok("Crafted ${added}x oak_planks from 1x oak_log")
+    }
+    if r == "crafting_table" {
+        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 4) {
+            return .Err("Need 4x oak_planks to craft 1x crafting_table")
+        }
+        let (added, _) = hotbar_add_item(mut hotbar, ITEM_CRAFTING_TABLE, 1)
+        return .Ok("Crafted ${added}x crafting_table from 4x oak_planks")
+    }
+    if r == "chest" {
+        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 8) {
+            return .Err("Need 8x oak_planks to craft 1x chest")
+        }
+        let (added, _) = hotbar_add_item(mut hotbar, ITEM_CHEST, 1)
+        return .Ok("Crafted ${added}x chest from 8x oak_planks")
+    }
+    if r == "bricks" {
+        if !hotbar_consume_item(mut hotbar, ITEM_COBBLESTONE, 4) {
+            return .Err("Need 4x cobblestone to craft 4x bricks")
+        }
+        let (added, _) = hotbar_add_item(mut hotbar, ITEM_BRICKS, 4)
+        return .Ok("Crafted ${added}x bricks from 4x cobblestone")
+    }
+    if r == "torch" {
+        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 1) {
+            return .Err("Need 1x oak_planks to craft 4x torch")
+        }
+        let (added, _) = hotbar_add_item(mut hotbar, ITEM_TORCH, 4)
+        return .Ok("Crafted ${added}x torch from 1x oak_planks")
+    }
+    .Err("Unknown recipe '${recipe}'. Try: oak_planks, crafting_table, chest, bricks, torch")
+}
+
+/// Checks whether a block at `pos` is within player reach distance from eye position `(px, py+1.62, pz)`.
+pub fn is_within_reach(px: f64, py: f64, pz: f64, pos: mc_world.BlockPos, game_mode: i32) -> bool {
+    let dx: f64 = (pos.x.to_f64() + 0.5) - px
+    let dy: f64 = (pos.y.to_f64() + 0.5) - (py + 1.62)
+    let dz: f64 = (pos.z.to_f64() + 0.5) - pz
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    let limit_sq: f64 = if game_mode == 1 { CREATIVE_REACH_MAX_SQ } else { SURVIVAL_REACH_MAX_SQ }
+    d2 <= limit_sq
+}
+
+/// Returns `true` if placing a solid block at `pos` intersects a player's Vanilla bounding box
+/// (`width = 0.6`, `height = 1.8`, centered at `(px, pz)` with feet at `py`).
+pub fn block_intersects_player(pos: mc_world.BlockPos, px: f64, py: f64, pz: f64) -> bool {
+    let bx0: f64 = pos.x.to_f64()
+    let bx1: f64 = bx0 + 1.0
+    let by0: f64 = pos.y.to_f64()
+    let by1: f64 = by0 + 1.0
+    let bz0: f64 = pos.z.to_f64()
+    let bz1: f64 = bz0 + 1.0
+
+    let px0: f64 = px - 0.3
+    let px1: f64 = px + 0.3
+    let py0: f64 = py
+    let py1: f64 = py + 1.8
+    let pz0: f64 = pz - 0.3
+    let pz1: f64 = pz + 0.3
+
+    (bx0 < px1 && bx1 > px0) && (by0 < py1 && by1 > py0) && (bz0 < pz1 && bz1 > pz0)
+}
+
+/// Parses `/gamemode <arg>` into Vanilla mode ID (`0=survival, 1=creative, 2=adventure, 3=spectator`).
+pub fn parse_game_mode(arg: str) -> Option<i32> {
+    match arg {
+        "0" => .Some(0),
+        "survival" => .Some(0),
+        "s" => .Some(0),
+        "1" => .Some(1),
+        "creative" => .Some(1),
+        "c" => .Some(1),
+        "2" => .Some(2),
+        "adventure" => .Some(2),
+        "a" => .Some(2),
+        "3" => .Some(3),
+        "spectator" => .Some(3),
+        "sp" => .Some(3),
+        _ => .None,
+    }
+}
+
+pub fn game_mode_name(mode: i32) -> str {
+    match mode {
+        0 => "survival",
+        1 => "creative",
+        2 => "adventure",
+        3 => "spectator",
+        _ => "creative",
+    }
+}
+
+/// Parses a `/time set <arg>` value (`day`, `noon`, `sunset`, `night`, `midnight`, or integer ticks).
+pub fn parse_time_value(arg: str) -> Option<i64> {
+    match arg {
+        "day" => .Some(1000i64),
+        "noon" => .Some(6000i64),
+        "sunset" => .Some(12000i64),
+        "night" => .Some(13000i64),
+        "midnight" => .Some(18000i64),
+        _ => {
+            let parsed: Option<i64> = try std.num.parse_i64(arg)
+            match parsed {
+                .Some(v) => if v >= 0i64 { .Some(v) } else { .None },
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// A live dropped item entity in the world waiting to be picked up by a nearby player.
+@derive(Copy, Eq)
+pub struct DroppedItem {
+    pub entity_id: i32
+    pub item_id: i32
+    pub count: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vy: f64
+    pub age_ticks: u16
+    pub pickup_delay: u16
+}
+
+/// Pool of live dropped item entities spawned when players break blocks.
+pub struct ItemDropPool {
+    pub items: Vec<DroppedItem>
+    pub next_entity_id: i32
+}
+
+pub fn ItemDropPool.new() -> ItemDropPool {
+    ItemDropPool {
+        items: Vec.with_capacity<DroppedItem>(64u64),
+        next_entity_id: ITEM_ENTITY_ID_BASE,
+    }
+}
+
+/// Spawns a dropped item entity at `(x, y, z)` and returns the newly spawned `DroppedItem`.
+pub fn ItemDropPool.spawn(mut pool: ItemDropPool, item_id: i32, count: i32, x: f64, y: f64, z: f64) -> DroppedItem {
+    let eid: i32 = pool.next_entity_id
+    pool.next_entity_id += 1
+    let drop = DroppedItem {
+        entity_id: eid,
+        item_id,
+        count,
+        x,
+        y,
+        z,
+        vy: 0.12,
+        age_ticks: 0u16,
+        pickup_delay: 2u16,
+    }
+    pool.items.push(drop)
+    drop
+}

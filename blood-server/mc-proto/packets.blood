@@ -2,6 +2,12 @@
 namespace mc_proto
 
 pub const PROTOCOL_1_21_1: i32 = 767
+pub const ENTITY_TYPE_COW: i32 = 22
+pub const ENTITY_TYPE_ITEM: i32 = 58
+pub const ENTITY_TYPE_PIG: i32 = 77
+pub const ENTITY_TYPE_SHEEP: i32 = 87
+pub const ENTITY_TYPE_SKELETON: i32 = 91
+pub const ENTITY_TYPE_ZOMBIE: i32 = 124
 pub const ENTITY_TYPE_PLAYER: i32 = 128
 
 // Play S2C packet IDs (1.21.1 / protocol 767)
@@ -10,6 +16,8 @@ pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
+pub const S2C_CONTAINER_SET_SLOT: i32 = 0x15
+pub const S2C_FORGET_LEVEL_CHUNK: i32 = 0x21
 pub const S2C_GAME_EVENT: i32 = 0x22
 pub const S2C_KEEP_ALIVE: i32 = 0x26
 pub const S2C_CHUNK_DATA: i32 = 0x27
@@ -23,8 +31,17 @@ pub const S2C_ROTATE_HEAD: i32 = 0x48
 pub const S2C_SET_HELD_ITEM: i32 = 0x53
 pub const S2C_SET_CENTER_CHUNK: i32 = 0x54
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
+pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
+
+// GameEventS2C (0x22) event IDs
+pub const GAME_EVENT_END_RAINING: u8 = 1u8
+pub const GAME_EVENT_BEGIN_RAINING: u8 = 2u8
+pub const GAME_EVENT_CHANGE_GAME_MODE: u8 = 3u8
+pub const GAME_EVENT_RAIN_LEVEL: u8 = 7u8
+pub const GAME_EVENT_THUNDER_LEVEL: u8 = 8u8
+pub const GAME_EVENT_START_WAITING_CHUNKS: u8 = 13u8
 
 // Play C2S packet IDs (1.21.1 / protocol 767)
 pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
@@ -423,4 +440,126 @@ pub fn encode_ack_block_change(sequence: i32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(8u64)
     write_varint(mut out, sequence)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `ForgetLevelChunkS2C` (0x21): big-endian `((cz as i64) << 32) | (cx as u32 as i64)`.
+pub fn encode_forget_level_chunk(cx: i32, cz: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_i32_be(mut out, cz)
+    write_i32_be(mut out, cx)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetChunkCacheCenterS2C` (0x54).
+pub fn encode_set_center_chunk(cx: i32, cz: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    write_varint(mut out, cx)
+    write_varint(mut out, cz)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetTimeS2C` (0x64): `world_age` (i64 BE) + `time_of_day` (i64 BE).
+pub fn encode_set_time(world_age: i64, time_of_day: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut out, world_age)
+    write_i64_be(mut out, time_of_day)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `GameEventS2C` (0x22): 1-byte event ID + 4-byte f32 value.
+pub fn encode_game_event(event: u8, value: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    out.push_byte(event)
+    write_f32_be(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `PlayerInfoUpdateS2C` (0x3E) updating one player's game mode in the Tab list.
+pub fn encode_player_info_game_mode(uuid: [u8], game_mode: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(PLAYER_INFO_UPDATE_GAME_MODE)
+    write_varint(mut out, 1)
+    out.push_bytes(uuid)
+    write_varint(mut out, game_mode)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `ContainerSetSlotS2C` (0x15) for Vanilla 1.21.1 (with 0 added / 0 removed item components).
+pub fn encode_container_set_slot(window_id: u8, state_id: i32, slot: i16, item_count: i32, item_id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_byte(window_id)
+    write_varint(mut out, state_id)
+    write_i16_be(mut out, slot)
+    if item_count <= 0 || item_id <= 0 {
+        write_varint(mut out, 0)
+    } else {
+        write_varint(mut out, item_count)
+        write_varint(mut out, item_id)
+        write_varint(mut out, 0) // added data components
+        write_varint(mut out, 0) // removed data components
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `AddEntityS2C` (0x01) for any Vanilla 1.21.1 entity (mobs, items, etc.) into `out`.
+pub fn encode_add_entity_into(
+    mut out: std.bytes.Bytes,
+    entity_id: i32,
+    entity_type: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    data: i32,
+) {
+    out.clear()
+    write_varint(mut out, entity_id)
+    // Deterministic v4 UUID derived directly from entity_id (0 heap allocations)
+    let id_u64: u64 = entity_id.to_i64().to_u64()
+    out.push_u64_be(0x4d43_4859_4000_0000u64 ^ (id_u64 << 16u64))
+    out.push_u64_be(0x8000_0000_0000_0000u64 | id_u64)
+    write_varint(mut out, entity_type)
+    write_f64_be(mut out, x)
+    write_f64_be(mut out, y)
+    write_f64_be(mut out, z)
+    let qpitch: u8 = quantize_angle(pitch)
+    let qyaw: u8 = quantize_angle(yaw)
+    out.push_byte(qpitch)
+    out.push_byte(qyaw)
+    out.push_byte(qyaw) // head_yaw
+    write_varint(mut out, data)
+    write_i16_be(mut out, 0i16)
+    write_i16_be(mut out, 0i16)
+    write_i16_be(mut out, 0i16)
+}
+
+/// Encodes `MoveEntityPosRotS2C` (0x2F) directly into a reusable `Bytes` buffer (0 allocs).
+pub fn encode_move_entity_pos_rot_into(
+    mut out: std.bytes.Bytes,
+    entity_id: i32,
+    dx: i16,
+    dy: i16,
+    dz: i16,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) {
+    out.clear()
+    write_varint(mut out, entity_id)
+    write_i16_be(mut out, dx)
+    write_i16_be(mut out, dy)
+    write_i16_be(mut out, dz)
+    out.push_byte(quantize_angle(yaw))
+    out.push_byte(quantize_angle(pitch))
+    write_bool(mut out, on_ground)
+}
+
+/// Encodes `RemoveEntitiesS2C` (0x42) for a batch of entity IDs.
+pub fn encode_remove_entities_into(mut out: std.bytes.Bytes, entity_ids: [i32]) {
+    out.clear()
+    write_varint(mut out, entity_ids.len().to_i32())
+    for i in 0u64..entity_ids.len() {
+        write_varint(mut out, entity_ids[i])
+    }
 }
