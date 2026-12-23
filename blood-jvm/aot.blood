@@ -5,7 +5,7 @@
 /// `VmHostCtx` object-graph callbacks directly into `blood-jvm`'s live `JvmHeap`.
 namespace jvm
 
-pub const AOT_CACHE_COMPILER_VERSION: str = "blood-mod-aot-v3.0"
+pub const AOT_CACHE_COMPILER_VERSION: str = "blood-mod-aot-v4.0"
 
 pub struct AotMixinLayer {
     pub layer_id: str
@@ -93,8 +93,10 @@ pub struct AotMethodEntry {
 pub struct AotModule {
     pub dl_handle: u64
     pub cache_key: str
+    pub cache_dir: str
     pub mod_id: str
     pub native_path: str
+    pub woven_classes: Vec<str>
     pub methods_total: u64
     pub methods_aot: u64
     pub methods_loaded: u64
@@ -214,6 +216,24 @@ priv fn push_len_prefixed_str(mut buf: std.bytes.Bytes, s: str) {
     buf.push_bytes(raw.view_of())
 }
 
+pub fn path_basename(p: str) -> str {
+    let n = p.len()
+    let last_sep: u64 = 0u64
+    let has_sep = false
+    for i in 0u64..n {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    if has_sep && last_sep + 1u64 < n {
+        p[last_sep + 1u64..n].clone()
+    } else {
+        p.clone()
+    }
+}
+
 pub fn compute_jar_cdylib_cache_key(jar_bytes: [u8]) -> str {
     let ctx = "mc-hyper:$AOT_CACHE_COMPILER_VERSION:cdylib:all"
     let key_digest = std.hash.blake3_derive_key(ctx, jar_bytes)
@@ -275,6 +295,18 @@ pub fn AotRuntime.load_from_cache_dir(
     }
     let methods_total = try { root.field("methods_total")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
     let methods_aot = try { root.field("methods_aot")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+
+    // 0. Parse woven_classes (if this artifact was produced by `weave-and-aot`)
+    let woven_classes: Vec<str> = []
+    if (root.opt_field("woven_classes") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let cname = ec.as_str() catch { std.json.Bad { .. } => continue }
+            woven_classes.push(move cname)
+        }
+    }
 
     // 1. Parse host_fields
     let host_fields: Vec<AotHostField> = []
@@ -420,8 +452,10 @@ pub fn AotRuntime.load_from_cache_dir(
     rt.modules.push(AotModule {
         dl_handle,
         cache_key: move cache_key,
+        cache_dir: mod_cache_dir.clone(),
         mod_id: move mod_id,
         native_path: move native_path,
+        woven_classes: move woven_classes,
         methods_total,
         methods_aot,
         methods_loaded: loaded_count,
@@ -442,18 +476,32 @@ pub fn find_aot_compiler_bin() -> str needs { std.sys.Env } {
     "blood-mod-aot"
 }
 
+pub struct WovenLoadOptions {
+    pub refmap_version: str
+    pub refmap_env: str
+    pub loader_version: str
+    pub target_only: bool
+}
+
+pub struct WovenLoadResult {
+    pub cache_hit: bool
+    pub symbols_loaded: u64
+    pub cache_dir: str
+    pub woven_classes: Vec<str>
+}
+
 /// Hash `jar_path` + ordered active Mixin JARs + refmap/loader version -> look up composite
-/// `<cache_root>/<composite-key>/libmod_native.so` or invoke `blood-mod-aot compile --emit cdylib`
-/// on cache miss, then `dlopen` and register all native symbols into `rt`!
-pub fn AotRuntime.load_or_compile_jar_composite(
+/// `<cache_root>/<composite-key>/libmod_native.so` or invoke `blood-mod-aot weave-and-aot`
+/// (or `compile --emit cdylib` when no mixin JARs) on cache miss, then `dlopen` and register
+/// all native symbols into `rt`, returning the cache dir & list of woven classes to overlay.
+pub fn AotRuntime.load_or_compile_woven_modpack(
     mut rt: AotRuntime,
     jar_path: str,
     cache_root: str,
     aot_bin: str,
     mixin_jar_paths: [str],
-    refmap_version: str,
-    loader_version: str,
-) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    opts: WovenLoadOptions,
+) -> WovenLoadResult needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
     let raw_jar = try { std.sys.Fs.read(jar_path)? } catch {
         err => fail .Io { err }
     }
@@ -463,9 +511,14 @@ pub fn AotRuntime.load_or_compile_jar_composite(
             err => fail .Io { err }
         }
         let hex = bytes32_to_hex(std.hash.blake3(mraw.view_of()), 32u64)
-        layers.push(AotMixinLayer { layer_id: mp.clone(), blake3_hex: move hex })
+        layers.push(AotMixinLayer { layer_id: path_basename(mp), blake3_hex: move hex })
     }
-    let key = compute_composite_cdylib_cache_key(raw_jar.view_of(), layers.view_of(), refmap_version, loader_version)
+    let key = compute_composite_cdylib_cache_key(
+        raw_jar.view_of(),
+        layers.view_of(),
+        opts.refmap_version,
+        opts.loader_version,
+    )
     let mod_dir = std.path.join(cache_root, key)
     let manifest_path = std.path.join(mod_dir, "manifest.json")
     let so_path = std.path.join(mod_dir, "libmod_native.so")
@@ -476,23 +529,36 @@ pub fn AotRuntime.load_or_compile_jar_composite(
 
     if !cache_hit {
         let cmd = std.sys.command(aot_bin)
-        std.sys.arg(mut cmd, "compile")
-        std.sys.arg(mut cmd, jar_path)
+        if !mixin_jar_paths.is_empty() {
+            std.sys.arg(mut cmd, "weave-and-aot")
+            std.sys.arg(mut cmd, "--target-jar")
+            std.sys.arg(mut cmd, jar_path)
+            for mp in mixin_jar_paths {
+                std.sys.arg(mut cmd, "--mixin-jar")
+                std.sys.arg(mut cmd, mp)
+            }
+            if !opts.refmap_env.is_empty() {
+                std.sys.arg(mut cmd, "--refmap-env")
+                std.sys.arg(mut cmd, opts.refmap_env)
+            }
+            if opts.target_only {
+                std.sys.arg(mut cmd, "--target-only")
+            }
+        } else {
+            std.sys.arg(mut cmd, "compile")
+            std.sys.arg(mut cmd, jar_path)
+        }
         std.sys.arg(mut cmd, "--emit")
         std.sys.arg(mut cmd, "cdylib")
         std.sys.arg(mut cmd, "--cache")
         std.sys.arg(mut cmd, cache_root)
-        for mp in mixin_jar_paths {
-            std.sys.arg(mut cmd, "--mixin-jar")
-            std.sys.arg(mut cmd, mp)
-        }
-        if !refmap_version.is_empty() {
+        if !opts.refmap_version.is_empty() {
             std.sys.arg(mut cmd, "--refmap-version")
-            std.sys.arg(mut cmd, refmap_version)
+            std.sys.arg(mut cmd, opts.refmap_version)
         }
-        if !loader_version.is_empty() {
+        if !opts.loader_version.is_empty() {
             std.sys.arg(mut cmd, "--loader-version")
-            std.sys.arg(mut cmd, loader_version)
+            std.sys.arg(mut cmd, opts.loader_version)
         }
         let _out = try { std.sys.Process.run(cmd)? } catch {
             std.sys.Nonzero { output } => fail .CompileFailed { detail: "${output.stderr}${output.stdout}" }
@@ -501,7 +567,41 @@ pub fn AotRuntime.load_or_compile_jar_composite(
     }
 
     let count = rt.load_from_cache_dir(mod_dir)?
-    (cache_hit, count)
+    let wclasses: Vec<str> = []
+    if !rt.modules.is_empty() {
+        let last_mod = rt.modules.view_of()[rt.modules.len() - 1u64]
+        for wc in last_mod.woven_classes.view_of() {
+            wclasses.push(wc.clone())
+        }
+    }
+    WovenLoadResult {
+        cache_hit,
+        symbols_loaded: count,
+        cache_dir: move mod_dir,
+        woven_classes: move wclasses,
+    }
+}
+
+/// Hash `jar_path` + ordered active Mixin JARs + refmap/loader version -> look up composite
+/// `<cache_root>/<composite-key>/libmod_native.so` or invoke `blood-mod-aot` on cache miss,
+/// then `dlopen` and register all native symbols into `rt`.
+pub fn AotRuntime.load_or_compile_jar_composite(
+    mut rt: AotRuntime,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+    mixin_jar_paths: [str],
+    refmap_version: str,
+    loader_version: str,
+) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    let wopts = WovenLoadOptions {
+        refmap_version: refmap_version.clone(),
+        refmap_env: "",
+        loader_version: loader_version.clone(),
+        target_only: false,
+    }
+    let res = rt.load_or_compile_woven_modpack(jar_path, cache_root, aot_bin, mixin_jar_paths, wopts)?
+    (res.cache_hit, res.symbols_loaded)
 }
 
 /// Hash `jar_path` -> look up `<cache_root>/<mod-hash>/libmod_native.so` (warm hit < 2 ms)

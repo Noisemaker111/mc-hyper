@@ -204,6 +204,31 @@ test "lower_and_emit_structured_loop" {
     assert(emitted.source.contains("@overflow(wrap)"))
     assert(emitted.source.contains("loop {"))
     assert(emitted.source.contains("break"))
+
+    // Regression test: do-while loop (backedge to header on true, exit on false) MUST emit `break`!
+    //   0: iconst_1; 1: istore_1
+    //   2: iload_1; 3: iconst_1; 4: ishl; 5: istore_1
+    //   6: iload_1; 7: iload_0; 8: if_icmplt -6 (2)
+    //   11: iload_1; 12: ireturn
+    let dowhile_code: Vec<u8> = [
+        0x04u8, 0x3cu8,
+        0x1bu8, 0x04u8, 0x78u8, 0x3cu8,
+        0x1bu8, 0x1au8, 0xa1u8, 0xffu8, 0xfau8,
+        0x1bu8, 0xacu8,
+    ]
+    let dw_cf = parse_class(make_single_method_class("bench/DoWhileMod", "pow2", "(I)I", 2u16, 2u16, dowhile_code.view_of()).view_of())?
+    let dw_bundle = LoadedJarBundle {
+        classes: [move dw_cf],
+        mods: [],
+        nested_jar_count: 0u64,
+        nested_class_count: 0u64,
+        max_class_major: 69u16,
+    }
+    let dw_lowered = lower_jar_bundle(dw_bundle, "dowhile")
+    let dw_emitted = emit_blood_module(dw_lowered, .Exe)
+    assert(dw_emitted.structured_methods == 1u64)
+    assert(dw_emitted.source.contains("continue"))
+    assert(dw_emitted.source.contains("break"))
 }
 
 test "lower_array_and_fallback_classification" {
@@ -266,7 +291,9 @@ test "manifest_json_roundtrip" {
 {
   "cache_key": "0123456789abcdef0123456789abcdef",
   "jar_blake3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "compiler_version": "blood-mod-aot-v1.0",
+  "compiler_version": "blood-mod-aot-v4.0",
+  "woven_classes": ["net/minecraft/util/Mth", "demo/target/WorldMath"],
+  "weave_stats": {"mixins_applied": 2, "access_rules": 5, "refmap_remaps": 3, "injects": 4, "redirects": 1, "modify_args": 1, "modify_vars": 1, "modify_returns": 1, "overwrites": 0, "accessors": 2, "invokers": 1, "stackmaps_synthesized": 2},
   "mod_id": "testmod",
   "loader": "fabric",
   "version": "1.2.3",
@@ -291,6 +318,32 @@ test "manifest_json_roundtrip" {
     assert(parsed.0.mod_id == "testmod")
     assert(parsed.0.methods_aot == 35u64)
     assert(parsed.0.methods_fallback == 15u64)
+    assert(parsed.0.woven_classes.len() == 2u64)
+    assert(parsed.0.weave.mixins_applied == 2u64)
+    assert(parsed.0.weave.redirects_woven == 1u64)
+    assert(parsed.0.weave.stackmaps_synthesized == 2u64)
     assert(parsed.1[reason_index(.InvokeDynamic)] == 4u64)
     assert(parsed.1[reason_index(.ExceptionHandler)] == 3u64)
+}
+
+test "in_memory_weave_and_lower_pipeline" {
+    // Build a target class and a mixin class using `mixin` directly, weave in-memory,
+    // and verify `blood-mod-aot` lowers the woven bytecode cleanly!
+    let code: Vec<u8> = [0x1au8, 0x05u8, 0x68u8, 0xacu8] // iload_0; iconst_2; imul; ireturn
+    let target_bytes = make_single_method_class("demo/WovenTarget", "calc", "(I)I", 2u16, 1u16, code.view_of())
+    let tcf = mixin.parse_class(target_bytes.view_of())?
+    let repacked = mixin.write_class(tcf)?
+
+    let wcs: Vec<mixin.WovenClassBytes> = [
+        mixin.WovenClassBytes { internal_name: "demo/WovenTarget", bytes: move repacked, modified: true },
+    ]
+    let empty_names: Vec<str> = []
+    let empty_jars: Vec<Vec<u8>> = []
+    let bundle = load_woven_jar_bundle(wcs.view_of(), empty_names.view_of(), empty_jars.view_of(), false)?
+    let lowered = lower_jar_bundle(bundle, "woven-test")
+    assert(lowered.classes_total == 1u64)
+    assert(lowered.methods_aot == 1u64)
+    assert(lowered.methods_fallback == 0u64)
+    assert(path_basename("/a/b/sodium.jar") == "sodium.jar")
+    assert(path_basename("lithium.jar") == "lithium.jar")
 }

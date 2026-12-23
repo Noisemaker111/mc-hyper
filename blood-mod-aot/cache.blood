@@ -5,11 +5,12 @@
 /// ZIP decompression, zero classfile parsing, zero bytecode lowering, and zero recompilation.
 namespace mod_aot
 
-pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v3.0"
+pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v4.0"
 
 pub enum CacheError {
     Io { err: std.sys.IoError }
     Jar { err: JarError }
+    Weave { detail: str }
     BuildFailed { detail: str }
     CorruptManifest { path: str, detail: str }
 }
@@ -19,6 +20,39 @@ pub struct MixinLayerDigest {
     pub blake3_hex: str
 }
 
+@derive(Eq, Show)
+pub struct WeaveSummary {
+    pub mixins_applied: u64
+    pub access_rules: u64
+    pub refmap_remaps: u64
+    pub injects_woven: u64
+    pub redirects_woven: u64
+    pub modify_args_woven: u64
+    pub modify_vars_woven: u64
+    pub modify_returns_woven: u64
+    pub overwrites_woven: u64
+    pub accessors_woven: u64
+    pub invokers_woven: u64
+    pub stackmaps_synthesized: u64
+}
+
+pub fn empty_weave_summary() -> WeaveSummary {
+    WeaveSummary {
+        mixins_applied: 0u64,
+        access_rules: 0u64,
+        refmap_remaps: 0u64,
+        injects_woven: 0u64,
+        redirects_woven: 0u64,
+        modify_args_woven: 0u64,
+        modify_vars_woven: 0u64,
+        modify_returns_woven: 0u64,
+        overwrites_woven: 0u64,
+        accessors_woven: 0u64,
+        invokers_woven: 0u64,
+        stackmaps_synthesized: 0u64,
+    }
+}
+
 pub struct ModCacheManifest {
     pub cache_key: str
     pub jar_blake3: str
@@ -26,6 +60,8 @@ pub struct ModCacheManifest {
     pub refmap_version: str
     pub loader_version: str
     pub mixin_layers: Vec<MixinLayerDigest>
+    pub woven_classes: Vec<str>
+    pub weave: WeaveSummary
     pub mod_id: str
     pub loader: str
     pub version: str
@@ -48,6 +84,7 @@ pub struct ModCacheManifest {
 pub struct CompileOutcome {
     pub cache_hit: bool
     pub hash_ns: u64
+    pub weave_ns: u64
     pub load_ns: u64
     pub lower_ns: u64
     pub emit_ns: u64
@@ -75,9 +112,30 @@ pub struct CompileOptions {
     pub exact_classes: Vec<str>
     pub mixin_jars: Vec<str>
     pub refmap_version: str
+    pub refmap_env: str
     pub loader_version: str
+    pub weave_mixins: bool
+    pub include_mod_classes: bool
     pub force_rebuild: bool
     pub skip_native_build: bool
+}
+
+pub fn path_basename(p: str) -> str {
+    let n = p.len()
+    let last_sep: u64 = 0u64
+    let has_sep = false
+    for i in 0u64..n {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    if has_sep && last_sep + 1u64 < n {
+        p[last_sep + 1u64..n].clone()
+    } else {
+        p.clone()
+    }
 }
 
 pub fn bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
@@ -187,7 +245,7 @@ pub fn hash_mixin_jar_paths(paths: [str]) -> Vec<MixinLayerDigest> needs { std.s
         let digest = std.hash.blake3(raw.view_of())
         let hex = bytes32_to_hex(digest, 32u64)
         out.push(MixinLayerDigest {
-            layer_id: p.clone(),
+            layer_id: path_basename(p),
             blake3_hex: move hex,
         })
     }
@@ -236,7 +294,27 @@ priv fn serialize_manifest_json(
         let comma = if i + 1u64 < m.mixin_layers.len() { "," } else { "" }
         out.push_str("}$comma\n")
     }
-    out.push_str("  ],\n  \"mod_id\": ")
+    out.push_str("  ],\n  \"woven_classes\": [\n")
+    for i in 0u64..m.woven_classes.len() {
+        out.push_str("    ")
+        push_json_str(mut out, m.woven_classes[i])
+        let comma = if i + 1u64 < m.woven_classes.len() { "," } else { "" }
+        out.push_str("$comma\n")
+    }
+    out.push_str("  ],\n  \"weave_stats\": {")
+    out.push_str("\"mixins_applied\": ${m.weave.mixins_applied}, ")
+    out.push_str("\"access_rules\": ${m.weave.access_rules}, ")
+    out.push_str("\"refmap_remaps\": ${m.weave.refmap_remaps}, ")
+    out.push_str("\"injects\": ${m.weave.injects_woven}, ")
+    out.push_str("\"redirects\": ${m.weave.redirects_woven}, ")
+    out.push_str("\"modify_args\": ${m.weave.modify_args_woven}, ")
+    out.push_str("\"modify_vars\": ${m.weave.modify_vars_woven}, ")
+    out.push_str("\"modify_returns\": ${m.weave.modify_returns_woven}, ")
+    out.push_str("\"overwrites\": ${m.weave.overwrites_woven}, ")
+    out.push_str("\"accessors\": ${m.weave.accessors_woven}, ")
+    out.push_str("\"invokers\": ${m.weave.invokers_woven}, ")
+    out.push_str("\"stackmaps_synthesized\": ${m.weave.stackmaps_synthesized}")
+    out.push_str("},\n  \"mod_id\": ")
     push_json_str(mut out, m.mod_id)
     out.push_str(",\n  \"loader\": ")
     push_json_str(mut out, m.loader)
@@ -392,6 +470,33 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
             mixin_layers.push(MixinLayerDigest { layer_id: move lid, blake3_hex: move b3 })
         }
     }
+    let woven_classes: Vec<str> = []
+    if (root.opt_field("woven_classes") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let cname = ec.as_str() catch { std.json.Bad { .. } => continue }
+            woven_classes.push(move cname)
+        }
+    }
+    let weave = empty_weave_summary()
+    if (root.opt_field("weave_stats") catch { std.json.Bad { .. } => .None }) is .Some(ws) {
+        weave = WeaveSummary {
+            mixins_applied: try { ws.field("mixins_applied")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            access_rules: try { ws.field("access_rules")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            refmap_remaps: try { ws.field("refmap_remaps")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            injects_woven: try { ws.field("injects")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            redirects_woven: try { ws.field("redirects")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_args_woven: try { ws.field("modify_args")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_vars_woven: try { ws.field("modify_vars")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_returns_woven: try { ws.field("modify_returns")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            overwrites_woven: try { ws.field("overwrites")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            accessors_woven: try { ws.field("accessors")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            invokers_woven: try { ws.field("invokers")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            stackmaps_synthesized: try { ws.field("stackmaps_synthesized")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+        }
+    }
     let mod_id = try { root.str_or("mod_id", "")? } catch {
         std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad mod_id" }
     }
@@ -457,6 +562,8 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
         refmap_version: move refmap_version,
         loader_version: move loader_version,
         mixin_layers: move mixin_layers,
+        woven_classes: move woven_classes,
+        weave,
         mod_id: move mod_id,
         loader: move loader,
         version: move version,
@@ -591,8 +698,20 @@ priv fn find_blood_bin() -> str needs { std.sys.Env } {
     "blood"
 }
 
-/// Compile a `.jar` into the content-addressed per-mod cache (`<cache-root>/<mod-hash>/`).
-/// Second call on the same `.jar` hits the cache immediately without re-lowering or rebuilding.
+priv fn write_woven_class_file(woven_root: str, internal_name: str, bytes: [u8]) needs { std.sys.Fs } fails { CacheError } {
+    let full = "$woven_root/$internal_name.class"
+    let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        try { std.sys.Fs.make_dir_all(p)? } catch { err => fail .Io { err } }
+    }
+    let copy_vec: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { copy_vec.push(b) }
+    try { std.sys.Fs.write(full, copy_vec)? } catch { err => fail .Io { err } }
+}
+
+/// Compile a `.jar` (optionally weaving ordered Mixin/AW/AT mod JARs in-memory via `blood-mixin`)
+/// into the content-addressed composite cache (`<cache-root>/<composite-key>/`).
+/// Second call on the same inputs hits the cache in < 5 ms with zero weaving or recompilation.
 pub fn compile_jar_cached(
     jar_path: str,
     cache_root: str,
@@ -610,7 +729,22 @@ pub fn compile_jar_cached(
         err => fail .Io { err }
     }
     let t_hash0 = std.perf.now_ns()
-    let mixin_layers = hash_mixin_jar_paths(opts.mixin_jars.view_of())?
+    let mixin_raws: Vec<Vec<u8>> = Vec.with_capacity(opts.mixin_jars.len())
+    let mixin_labels: Vec<str> = Vec.with_capacity(opts.mixin_jars.len())
+    let mixin_layers: Vec<MixinLayerDigest> = Vec.with_capacity(opts.mixin_jars.len())
+    for mp in opts.mixin_jars.view_of() {
+        let mraw = try { std.sys.Fs.read(mp)? } catch {
+            err => fail .Io { err }
+        }
+        let hex = bytes32_to_hex(std.hash.blake3(mraw.view_of()), 32u64)
+        let label = path_basename(mp)
+        mixin_layers.push(MixinLayerDigest {
+            layer_id: label.clone(),
+            blake3_hex: move hex,
+        })
+        mixin_labels.push(move label)
+        mixin_raws.push(move mraw)
+    }
     let hashes = compute_composite_mod_hash(
         raw_jar.view_of(),
         kind,
@@ -633,7 +767,7 @@ pub fn compile_jar_cached(
     }
     let native_path = std.path.join(mod_dir, native_name)
 
-    // 2. Fast-path cache hit (< 5 ms!)
+    // 2. Fast-path cache hit (< 5 ms — zero weaving, zero lowering, zero compilation!)
     if !force_rebuild {
         let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
         let has_artifact = if skip_native_build {
@@ -656,6 +790,7 @@ pub fn compile_jar_cached(
                 return CompileOutcome {
                     cache_hit: true,
                     hash_ns,
+                    weave_ns: 0u64,
                     load_ns: 0u64,
                     lower_ns: 0u64,
                     emit_ns: 0u64,
@@ -668,10 +803,71 @@ pub fn compile_jar_cached(
         }
     }
 
-    // 3. Cache miss -> load JAR (including recursive Jar-in-Jar)
+    // 3. Cache miss -> optionally weave Mixin/AW/AT layers in-memory via `blood-mixin`, then load classes
+    let weave_ns: u64 = 0u64
+    let woven_class_names: Vec<str> = []
+    let weave_summary = empty_weave_summary()
     let t_load0 = std.perf.now_ns()
-    let bundle = try { load_jar_bundle(raw_jar.view_of(), prefix, exact_classes)? } catch {
-        err => fail .Jar { err }
+    let bundle: LoadedJarBundle = if opts.weave_mixins && !mixin_raws.is_empty() {
+        let t_w0 = std.perf.now_ns()
+        let wres = try {
+            mixin.weave_jar_bytes_in_memory(
+                raw_jar.view_of(),
+                mixin_raws.view_of(),
+                mixin_labels.view_of(),
+                prefix,
+                exact_classes,
+                opts.refmap_env,
+                true,
+            )?
+        } catch {
+            mixin.MetaError.Zip { .. } => fail .Weave { detail: "zip error during in-memory mixin weave" }
+            mixin.MetaError.Class { path, .. } => fail .Weave { detail: "class error weaving $path" }
+            mixin.MetaError.Json { path, detail } => fail .Weave { detail: "json error in $path: $detail" }
+            mixin.MetaError.Toml { path, detail } => fail .Weave { detail: "toml error in $path: $detail" }
+            mixin.MetaError.Parse { path, detail, .. } => fail .Weave { detail: "parse error in $path: $detail" }
+            mixin.MetaError.Io { err } => fail .Io { err }
+        }
+        weave_ns = std.perf.now_ns() - t_w0
+
+        // Persist modified woven `.class` files under `<mod_dir>/woven/` for zero-reweave `blood-jvm` warm starts
+        let woven_dir = std.path.join(mod_dir, "woven")
+        for wc in wres.classes.view_of() {
+            if wc.modified {
+                write_woven_class_file(woven_dir, wc.internal_name, wc.bytes.view_of())?
+                woven_class_names.push(wc.internal_name.clone())
+            }
+        }
+        let ws = wres.stats
+        weave_summary = WeaveSummary {
+            mixins_applied: ws.mixins_applied,
+            access_rules: ws.access_rules_applied,
+            refmap_remaps: ws.refmap_remaps_applied,
+            injects_woven: ws.injects_head_woven + ws.injects_return_woven + ws.injects_tail_woven + ws.injects_invoke_woven + ws.injects_field_woven,
+            redirects_woven: ws.redirects_woven,
+            modify_args_woven: ws.modify_args_woven,
+            modify_vars_woven: ws.modify_vars_woven,
+            modify_returns_woven: ws.modify_returns_woven,
+            overwrites_woven: ws.overwrites_woven,
+            accessors_woven: ws.accessors_woven,
+            invokers_woven: ws.invokers_woven,
+            stackmaps_synthesized: ws.stackmaps_synthesized,
+        }
+        t_load0 = std.perf.now_ns()
+        try {
+            load_woven_jar_bundle(
+                wres.classes.view_of(),
+                wres.mixin_class_names.view_of(),
+                mixin_raws.view_of(),
+                opts.include_mod_classes,
+            )?
+        } catch {
+            err => fail .Jar { err }
+        }
+    } else {
+        try { load_jar_bundle(raw_jar.view_of(), prefix, exact_classes)? } catch {
+            err => fail .Jar { err }
+        }
     }
     let load_ns = std.perf.now_ns() - t_load0
 
@@ -750,6 +946,8 @@ pub fn compile_jar_cached(
         refmap_version: opts.refmap_version.clone(),
         loader_version: opts.loader_version.clone(),
         mixin_layers: move mixin_layers,
+        woven_classes: move woven_class_names,
+        weave: weave_summary,
         mod_id: module.mod_id.clone(),
         loader: loader_kind_name(module.loader),
         version: module.version.clone(),
@@ -781,6 +979,7 @@ pub fn compile_jar_cached(
     CompileOutcome {
         cache_hit: false,
         hash_ns,
+        weave_ns,
         load_ns,
         lower_ns,
         emit_ns,

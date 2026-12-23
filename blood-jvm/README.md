@@ -65,12 +65,19 @@ Loaded straight from `minecraft-extracted_server.jar` + nested `joml-1.10.9.jar`
 | `sodium-fabric-0.9.3+mc26.3.jar` (Java 25 / major 69) | 9 | 1,274 (478) | 9 | 222 | **27.8 ms** (45,820 classes/s) |
 | 8-mod Fabric + NeoForge batch (above + `carryon`, `lithostitched`, `malilib`, `appleskin`, `betteradvancements`) | **104** | **4,548 (3,227)** | **104** | **862** | **97.9 ms** (**46,432 classes/s**, **128.9 MB/s**) |
 
-### 4. Build, Check & Gate Numbers
+### 4. End-to-End Live Woven Modpack Execution (`blood-jvm run-woven --aot-cache`, Zero JVM)
+
+- **Multi-Mixin + Refmap + Woven Real MC 26.3 `Mth` (`BLOOD_RT_SCRUB=1`, zero SpongePowered JAR)**:
+  - Executes `WorldBench.runAllChecks(1000) = 1761735767` (`14.93 ms` incl. real MC 26.3 `Mth.<clinit>` 65,536-entry `SIN` table) and `hotWovenLoop(5,000,000) = 1394905856` (**`19.55–21.03 ms`** in-proc vs warm HotSpot 25 C2 `20.27 ms`; **cold process `26.29 ms`** vs HotSpot 25 `1,057.72 ms` — **40.2× faster**), 100% bit-for-bit identical to OpenJDK 25 HotSpot under `java -Xverify:all`.
+- **Real 3-Mod Pack (`ferritecore` + `lithium` + `waystones`) + Real MC 26.3 Composite `.so` (`3,331` syms, `BLOOD_RT_SCRUB=1`)**:
+  - Executes `FastMap.useArrayMapForSize(4) = 1` (`0.92 ms`, `ops=0`), `VoxelShapeHelper.getIndex(3,4,5,1,2,3) = 35` (`0.94 ms`, `ops=0`), and `SectionPos.asLong(12,-3,45) = 52776606367741` (`2.13 ms`) natively from a single composite-key `libmod_native.so`.
+
+### 5. Build, Check & Gate Numbers
 
 - `blood check --all-errors`: `ok: check`
 - `blood build --release -o blood-jvm`: **1.9 MiB**
 - `blood lint classfile.blood jar.blood aot.blood interp.blood shims.blood main.blood jvm_tests.blood`: **0 findings**
-- `BLOOD_RT_SCRUB=1 blood test --release`: **11/11 passed, 0 failed, 0 skipped, 0 refused**
+- `BLOOD_RT_SCRUB=1 blood test --release`: **25/25 passed, 0 failed, 0 skipped, 0 refused**
 
 ## Commands
 
@@ -81,6 +88,7 @@ BLOOD_RT_SCRUB=1 blood test --release
 blood build --release -o blood-jvm
 ./blood-jvm scan path/to/mod.jar
 ./blood-jvm run-jar path/to/app.jar pkg/Class method "(I)Ljava/lang/String;" 7 [--aot-cache .aot-cache]
+./blood-jvm run-woven --target-jar path/to/mc.jar --mixin-jar mod1.jar [--mixin-jar mod2.jar]... --aot-cache .aot-cache pkg/Class method "(I)I" 7
 ./blood-jvm mc-proof path/to/minecraft-extracted_server.jar path/to/minecraft-server.jar
 ./blood-jvm mod-run path/to/fabric-mod.jar [--aot-cache .aot-cache]
 ./blood-jvm bench path/to/jvm-bench.jar [--aot-cache .aot-cache]

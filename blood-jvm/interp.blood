@@ -599,6 +599,17 @@ pub fn Vm.load_or_compile_jar_aot(
     vm.state.aot.load_or_compile_jar(jar_path, cache_root, aot_bin)?
 }
 
+pub fn Vm.load_or_compile_woven_aot(
+    mut vm: Vm,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+    mixin_jar_paths: [str],
+    opts: WovenLoadOptions,
+) -> WovenLoadResult needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_or_compile_woven_modpack(jar_path, cache_root, aot_bin, mixin_jar_paths, opts)?
+}
+
 pub fn Vm.close_aot(mut vm: Vm) needs { AotBridgeC } {
     vm.state.aot.close_all()
 }
@@ -1526,6 +1537,12 @@ priv fn alloc_object_by_name(
     }
     if cname == "java/lang/Object" {
         return state.heap.alloc_instance(0u32, [])
+    }
+    if cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+        || cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable"
+    {
+        // Fields: [0]=name_str_ref, [1]=cancellable(Z), [2]=cancelled(Z), [3]=return_value
+        return state.heap.alloc_instance(0u32, [.Ref { id: 0u32 }, jval_int(0i32), jval_int(0i32), .Ref { id: 0u32 }])
     }
     if is_known_host_exception_class(cname) {
         return state.heap.alloc_host_exception(cname.clone(), "")

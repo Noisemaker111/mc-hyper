@@ -32,6 +32,9 @@ priv fn print_cache_error(err: CacheError) needs { std.sys.Stdio } {
                 .Io { .. } => { std.sys.Stdio.eprintln("error: JAR I/O error") }
             }
         }
+        .Weave { detail } => {
+            std.sys.Stdio.eprintln("error: in-memory mixin weave failed: $detail")
+        }
         .BuildFailed { detail } => {
             std.sys.Stdio.eprintln("error: blood build failed:\n$detail")
         }
@@ -65,7 +68,8 @@ priv fn default_cache_dir() -> str needs { std.sys.Env } {
 priv fn print_usage() needs { std.sys.Stdio } {
     write_out("blood-mod-aot — Content-addressed per-mod-hash JVM -> Blood AOT compiler\n")
     write_out("Usage:\n")
-    write_out("  blood-mod-aot compile <jar> [--cache DIR] [--prefix P] [--classes C1,C2] [--emit exe|cdylib] [--mixin-jar JAR]... [--refmap-version V] [--loader-version V] [--force] [--emit-only]\n")
+    write_out("  blood-mod-aot compile <jar> [--cache DIR] [--prefix P] [--classes C1,C2] [--emit exe|cdylib] [--mixin-jar JAR]... [--refmap-version V] [--refmap-env E] [--loader-version V] [--weave] [--target-only] [--force] [--emit-only]\n")
+    write_out("  blood-mod-aot weave-and-aot --target-jar <mc.jar> --mixin-jar <mod1.jar> [--mixin-jar <mod2.jar>...] [--refmap-version V] [--refmap-env E] [--loader-version V] [--prefix P] [--classes C1,C2] [--cache DIR] [--emit cdylib|exe] [--target-only] [--force] [--emit-only]\n")
     write_out("  blood-mod-aot inspect <jar> [--prefix P] [--classes C1,C2]\n")
     write_out("  blood-mod-aot run <jar> <class> <method> <desc> [args...] [--cache DIR]\n")
     write_out("  blood-mod-aot bench <jar> <class> <method> <desc> <iters> [args...] [--cache DIR]\n")
@@ -149,8 +153,11 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let exact: Vec<str> = []
     let mixin_jars: Vec<str> = []
     let refmap_version: str = ""
+    let refmap_env: str = ""
     let loader_version: str = ""
     let kind: EmitKind = .Exe
+    let weave_mixins = false
+    let include_mod_classes = true
     let force = false
     let emit_only = false
 
@@ -171,6 +178,9 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         } else if args[i] == "--refmap-version" && i + 1u64 < args.len() {
             refmap_version = args[i + 1u64].clone()
             i += 2u64
+        } else if args[i] == "--refmap-env" && i + 1u64 < args.len() {
+            refmap_env = args[i + 1u64].clone()
+            i += 2u64
         } else if args[i] == "--loader-version" && i + 1u64 < args.len() {
             loader_version = args[i + 1u64].clone()
             i += 2u64
@@ -181,6 +191,12 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                 kind = .Exe
             }
             i += 2u64
+        } else if args[i] == "--weave" {
+            weave_mixins = true
+            i += 1u64
+        } else if args[i] == "--target-only" {
+            include_mod_classes = false
+            i += 1u64
         } else if args[i] == "--force" {
             force = true
             i += 1u64
@@ -198,7 +214,10 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         exact_classes: move exact,
         mixin_jars: move mixin_jars,
         refmap_version: move refmap_version,
+        refmap_env: move refmap_env,
         loader_version: move loader_version,
+        weave_mixins,
+        include_mod_classes,
         force_rebuild: force,
         skip_native_build: emit_only,
     }
@@ -213,8 +232,114 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let pct = fmt_pct(m.methods_aot, m.methods_total)
     write_out("AOT $status key=${m.cache_key} mod=${m.mod_id} loader=${m.loader} emit=${m.emit_kind}\n")
     write_out("  blake3=${m.jar_blake3}\n")
+    if !m.woven_classes.is_empty() || m.weave.mixins_applied > 0u64 || m.weave.access_rules > 0u64 {
+        let w = m.weave
+        write_out("  weave: woven_classes=${m.woven_classes.len()} mixins=${w.mixins_applied} access_rules=${w.access_rules} refmap_remaps=${w.refmap_remaps} injects=${w.injects_woven} redirects=${w.redirects_woven} mod_args=${w.modify_args_woven} mod_vars=${w.modify_vars_woven} mod_rets=${w.modify_returns_woven} overwrites=${w.overwrites_woven} accessors=${w.accessors_woven} invokers=${w.invokers_woven} stackmaps=${w.stackmaps_synthesized}\n")
+    }
     write_out("  coverage: aot=${m.methods_aot}/${m.methods_total} ($pct) [pure=${m.methods_pure_aot}, host_bridged=${m.methods_host_aot}] fallback=${m.methods_fallback} (structured=${m.structured_methods}, state_machine=${m.state_machine_methods}, shards=${m.shard_count})\n")
-    write_out("  timings: total=${fmt_ms(res.total_ns)} (hash=${fmt_ms(res.hash_ns)}, load=${fmt_ms(res.load_ns)}, lower=${fmt_ms(res.lower_ns)}, emit=${fmt_ms(res.emit_ns)}, blood_build=${fmt_ms(res.build_ns)})\n")
+    write_out("  timings: total=${fmt_ms(res.total_ns)} (hash=${fmt_ms(res.hash_ns)}, weave=${fmt_ms(res.weave_ns)}, load=${fmt_ms(res.load_ns)}, lower=${fmt_ms(res.lower_ns)}, emit=${fmt_ms(res.emit_ns)}, blood_build=${fmt_ms(res.build_ns)})\n")
+    write_out("  artifact: ${m.native_path}\n")
+    print_fallback_breakdown(res.reason_counts.view_of())
+    0u8
+}
+
+priv fn cmd_weave_and_aot(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let target_jar: str = ""
+    let cache_root = default_cache_dir()
+    let prefix: str = ""
+    let exact: Vec<str> = []
+    let mixin_jars: Vec<str> = []
+    let refmap_version: str = ""
+    let refmap_env: str = ""
+    let loader_version: str = ""
+    let kind: EmitKind = .Cdylib
+    let include_mod_classes = true
+    let force = false
+    let emit_only = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--target-jar" && i + 1u64 < args.len() {
+            target_jar = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--mixin-jar" && i + 1u64 < args.len() {
+            mixin_jars.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if args[i] == "--cache" && i + 1u64 < args.len() {
+            cache_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--prefix" && i + 1u64 < args.len() {
+            prefix = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--classes" && i + 1u64 < args.len() {
+            exact = parse_csv_classes(args[i + 1u64])
+            i += 2u64
+        } else if args[i] == "--refmap-version" && i + 1u64 < args.len() {
+            refmap_version = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--refmap-env" && i + 1u64 < args.len() {
+            refmap_env = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--loader-version" && i + 1u64 < args.len() {
+            loader_version = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--emit" && i + 1u64 < args.len() {
+            if args[i + 1u64] == "exe" {
+                kind = .Exe
+            } else {
+                kind = .Cdylib
+            }
+            i += 2u64
+        } else if args[i] == "--target-only" {
+            include_mod_classes = false
+            i += 1u64
+        } else if args[i] == "--force" {
+            force = true
+            i += 1u64
+        } else if args[i] == "--emit-only" {
+            emit_only = true
+            i += 1u64
+        } else if target_jar.is_empty() && !args[i].starts_with("--") {
+            target_jar = args[i].clone()
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if target_jar.is_empty() {
+        print_usage()
+        return 2u8
+    }
+
+    let opts = CompileOptions {
+        kind,
+        prefix: move prefix,
+        exact_classes: move exact,
+        mixin_jars: move mixin_jars,
+        refmap_version: move refmap_version,
+        refmap_env: move refmap_env,
+        loader_version: move loader_version,
+        weave_mixins: true,
+        include_mod_classes,
+        force_rebuild: force,
+        skip_native_build: emit_only,
+    }
+    let res = compile_jar_cached(target_jar, cache_root, opts) catch {
+        err => {
+            print_cache_error(err)
+            return 1u8
+        }
+    }
+    let status = if res.cache_hit { "CACHE_HIT" } else { "WOVEN_COMPILED" }
+    let m = res.manifest
+    let w = m.weave
+    let pct = fmt_pct(m.methods_aot, m.methods_total)
+    write_out("WEAVE_AOT $status key=${m.cache_key} mod=${m.mod_id} loader=${m.loader} emit=${m.emit_kind}\n")
+    write_out("  target_blake3=${m.jar_blake3} mixin_layers=${m.mixin_layers.len()} refmap=${m.refmap_version} loader_ver=${m.loader_version}\n")
+    write_out("  weave: woven_classes=${m.woven_classes.len()} mixins=${w.mixins_applied} access_rules=${w.access_rules} refmap_remaps=${w.refmap_remaps} injects=${w.injects_woven} redirects=${w.redirects_woven} mod_args=${w.modify_args_woven} mod_vars=${w.modify_vars_woven} mod_rets=${w.modify_returns_woven} overwrites=${w.overwrites_woven} accessors=${w.accessors_woven} invokers=${w.invokers_woven} stackmaps=${w.stackmaps_synthesized}\n")
+    write_out("  coverage: aot=${m.methods_aot}/${m.methods_total} ($pct) [pure=${m.methods_pure_aot}, host_bridged=${m.methods_host_aot}] fallback=${m.methods_fallback} (structured=${m.structured_methods}, state_machine=${m.state_machine_methods}, shards=${m.shard_count})\n")
+    write_out("  timings: total=${fmt_ms(res.total_ns)} (hash=${fmt_ms(res.hash_ns)}, weave=${fmt_ms(res.weave_ns)}, load=${fmt_ms(res.load_ns)}, lower=${fmt_ms(res.lower_ns)}, emit=${fmt_ms(res.emit_ns)}, blood_build=${fmt_ms(res.build_ns)})\n")
     write_out("  artifact: ${m.native_path}\n")
     print_fallback_breakdown(res.reason_counts.view_of())
     0u8
@@ -249,7 +374,10 @@ priv fn cmd_run_or_bench(args: [str], is_bench: bool) -> u8 needs { std.sys.Fs, 
         exact_classes: [],
         mixin_jars: [],
         refmap_version: "",
+        refmap_env: "",
         loader_version: "",
+        weave_mixins: false,
+        include_mod_classes: false,
         force_rebuild: false,
         skip_native_build: false,
     }
@@ -338,7 +466,10 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         ],
         mixin_jars: [],
         refmap_version: "",
+        refmap_env: "",
         loader_version: "",
+        weave_mixins: false,
+        include_mod_classes: false,
         force_rebuild: force,
         skip_native_build: false,
     }
@@ -354,7 +485,10 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         ],
         mixin_jars: [],
         refmap_version: "",
+        refmap_env: "",
         loader_version: "",
+        weave_mixins: false,
+        include_mod_classes: false,
         force_rebuild: false,
         skip_native_build: false,
     }
@@ -413,6 +547,7 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         "BlockPos.asLong(123456, -64, -789012) = $bp_pack -> getX=$bp_x getY=$bp_y getZ=$bp_z"
     } catch {
         CacheError.BuildFailed { detail } => "BlockPos.asLong: fallback ($detail)"
+        CacheError.Weave { detail } => "BlockPos.asLong: weave error ($detail)"
         CacheError.Io { .. } => "BlockPos.asLong: io error"
         CacheError.Jar { .. } => "BlockPos.asLong: jar error"
         CacheError.CorruptManifest { .. } => "BlockPos.asLong: corrupt manifest"
@@ -449,6 +584,9 @@ pub fn main() -> u8 {
         }
         if sub == "compile" {
             return cmd_compile(args)
+        }
+        if sub == "weave-and-aot" {
+            return cmd_weave_and_aot(args)
         }
         if sub == "run" {
             return cmd_run_or_bench(args, false)

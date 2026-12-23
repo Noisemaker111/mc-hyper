@@ -3291,9 +3291,16 @@ priv fn lower_single_method(
         blocks.push(move moved_blk)
     }
 
-    // Guard against Blood resolver MAX_RESOLVE_DEPTH = 192 on giant generated methods
+    // Guard against Blood resolver MAX_RESOLVE_DEPTH = 192 and compiler stack overflow on giant one-shot bootstrap methods
     if local_decls.len() + phi_decls.len() > 120u64 {
         fail .Failed { reason: .VerifyError, detail: "local_depth_limit" }
+    }
+    let total_stmts: u64 = 0u64
+    for blk in blocks.view_of() {
+        total_stmts += blk.stmts.len()
+    }
+    if total_stmts > 2_000u64 {
+        fail .Failed { reason: .VerifyError, detail: "method_stmt_limit" }
     }
 
     let mkey = method_key(cf.this_name, m.name, m.descriptor)

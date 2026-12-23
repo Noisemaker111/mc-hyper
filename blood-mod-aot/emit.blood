@@ -691,23 +691,31 @@ priv fn try_emit_region(
                     cur = true_bb
                     continue
                 }
-                // Fast-path 3: loop continue on true edge
+                // Fast-path 3: loop continue on true edge (including do-while where false_bb == loop_exit)
                 if true_bb.to_i32() == loop_header && false_bb > cur && false_bb <= stop_bb {
                     push_line(mut out, indent, "if ($cond_expr) {")
                     emit_phi_moves(true_moves.view_of(), indent + 1u64, mut out)
                     push_line(mut out, indent + 1u64, "continue")
                     push_line(mut out, indent, "}")
                     emit_phi_moves(false_moves.view_of(), indent, mut out)
+                    if false_bb.to_i32() == loop_exit {
+                        push_line(mut out, indent, "break")
+                        return true
+                    }
                     cur = false_bb
                     continue
                 }
-                // Fast-path 4: loop continue on false edge
+                // Fast-path 4: loop continue on false edge (including do-while where true_bb == loop_exit)
                 if false_bb.to_i32() == loop_header && true_bb > cur && true_bb <= stop_bb {
                     push_line(mut out, indent, "if !($cond_expr) {")
                     emit_phi_moves(false_moves.view_of(), indent + 1u64, mut out)
                     push_line(mut out, indent + 1u64, "continue")
                     push_line(mut out, indent, "}")
                     emit_phi_moves(true_moves.view_of(), indent, mut out)
+                    if true_bb.to_i32() == loop_exit {
+                        push_line(mut out, indent, "break")
+                        return true
+                    }
                     cur = true_bb
                     continue
                 }

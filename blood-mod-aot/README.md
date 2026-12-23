@@ -57,12 +57,20 @@ All 5 pure-kernel benchmarks verified **100% bit-for-bit identical** across all 
 | `BlockPos.asLong+getXYZ × 10M` | `5190145327829230150` | **33.864 ms** | 39.630 ms | **1.17× faster** | **37.126 ms** | 1,057.76 ms (28.5×) | 19,196.77 ms | **566.9× faster** |
 | `ChunkNoiseKernel` (40 MC 16³ sections) | `1924821163834676499` | **0.739 ms** | 2.138 ms | **2.89× faster** | **1.626 ms** | 1,045.71 ms (643.1×) | 322.52 ms | **436.4× faster** |
 
-### 4. Gates
+### 4. Unified `weave-and-aot` Pipeline (`blood-mixin` In-Memory -> Sharded `libmod_native.so`, `blood-mod-aot-v4.0`)
+
+| Real Woven Modpack Input | Woven / Refmap | AOT Coverage (Concrete) | Shards | Cold Weave+AOT | Warm Cache Hit | `.so` Size |
+|---|---:|---:|---:|---:|---:|---:|
+| Multi-Mixin (`mod1`+`mod2`) + real MC 26.3 `Mth`/`ChunkPos`/`SectionPos`/`Vector3f` | 2 classes, 3 mixins, 6 refmaps, 3 SMTs | **472 / 473 (99.7%)** | 21 | **6.09 s** (`weave=1.26 ms`) | **0.38 ms** | — |
+| Real 3-mod pack (`ferritecore`+`lithium`+`waystones`) + MC 26.3 core classes | 45 refmap remaps | **3,479 / 3,739 (93.0%, 99.46% concrete)** | 144 | **18.68 s** (`weave=13.34 ms`) | **3.28 ms** | 4.4 MB |
+| Real `sodium` + `nvidium` woven onto MC 26.3 `net/minecraft/util/` (`--target-only`) | 2 classes (`SimpleBitStorage`, `ZeroBitStorage`), 2 mixins | **7,032 / 7,278 (96.6%, 99.65% concrete)** | 289 | **38.66 s** (`weave=51.18 ms`) | **25.14 ms** (26 MB target) | 9.1 MB |
+
+### 5. Gates
 
 - `blood check --all-errors`: `ok: check`
 - `blood lint classfile.blood lower.blood emit.blood cache.blood main.blood aot_tests.blood`: `ok: 0 lint findings`
-- `BLOOD_RT_SCRUB=1 blood test --release`: `5/5 passed, 0 failed, 0 skipped, 0 refused`
-- `blood build --release -o blood-mod-aot`: **2.6 MiB**
+- `BLOOD_RT_SCRUB=1 blood test --release`: `25/25 passed, 0 failed, 0 skipped, 0 refused`
+- `blood build --release -o blood-mod-aot`: **3.2 MiB**
 
 ## Commands
 
@@ -73,6 +81,7 @@ BLOOD_RT_SCRUB=1 blood test --release
 blood build --release -o blood-mod-aot
 ./blood-mod-aot inspect path/to/mod.jar
 ./blood-mod-aot compile path/to/mod.jar --cache .aot-cache [--emit exe|cdylib] [--mixin-jar MIXIN.jar]... [--refmap-version V] [--loader-version V]
+./blood-mod-aot weave-and-aot --target-jar path/to/mc.jar --mixin-jar mod1.jar [--mixin-jar mod2.jar]... [--refmap-version V] [--loader-version V] --cache .aot-cache [--emit cdylib|exe]
 ./blood-mod-aot run path/to/mod.jar pkg/Class method "(I)I" 42 --cache .aot-cache
 ./blood-mod-aot mc-proof path/to/minecraft-extracted_server.jar --cache .aot-cache
 ./blood-mod-aot cache-list --cache .aot-cache

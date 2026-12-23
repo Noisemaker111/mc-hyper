@@ -35,9 +35,17 @@ pub struct WeaveStats {
     pub injects_head_woven: u64
     pub injects_return_woven: u64
     pub injects_tail_woven: u64
+    pub injects_invoke_woven: u64
+    pub injects_field_woven: u64
+    pub redirects_woven: u64
+    pub modify_vars_woven: u64
+    pub modify_args_woven: u64
+    pub modify_returns_woven: u64
     pub unique_fields_copied: u64
     pub unique_methods_copied: u64
     pub interfaces_added: u64
+    pub refmap_remaps_applied: u64
+    pub stackmaps_synthesized: u64
     pub injects_other_at_queued: u64
     pub phase2_redirect: u64
     pub phase2_modify_var: u64
@@ -60,9 +68,17 @@ pub fn empty_weave_stats() -> WeaveStats {
         injects_head_woven: 0u64,
         injects_return_woven: 0u64,
         injects_tail_woven: 0u64,
+        injects_invoke_woven: 0u64,
+        injects_field_woven: 0u64,
+        redirects_woven: 0u64,
+        modify_vars_woven: 0u64,
+        modify_args_woven: 0u64,
+        modify_returns_woven: 0u64,
         unique_fields_copied: 0u64,
         unique_methods_copied: 0u64,
         interfaces_added: 0u64,
+        refmap_remaps_applied: 0u64,
+        stackmaps_synthesized: 0u64,
         injects_other_at_queued: 0u64,
         phase2_redirect: 0u64,
         phase2_modify_var: 0u64,
@@ -1122,17 +1138,307 @@ pub fn remap_code_attr(
     }
 }
 
-/// Insert bytecode stubs at specified instruction PCs inside an existing `CodeAttr` on `target_cf`,
-/// relocating every branch offset, switch alignment, exception table entry, and `StackMapTable`.
-/// Branches targeting an insertion PC are redirected to the start of the inserted stub.
-priv fn splice_stubs_into_code(
+// ── Frame-safe StackMapTable decoder & builder (JVMS §4.7.4 / §4.10.1) ──────
+
+@derive(Copy, Eq)
+priv struct VerifType {
+    /// JVMS §4.7.4 tag: 0=Top, 1=Int, 2=Float, 3=Double, 4=Long, 5=Null, 6=UninitializedThis, 7=Object, 8=Uninitialized
+    tag: u8
+    /// `cpool_index` when tag==7, or `offset` when tag==8
+    arg: u16
+}
+
+priv struct DecodedFrame {
+    pc: u64
+    locals: Vec<VerifType>
+    stack: Vec<VerifType>
+}
+
+priv fn jvm_type_to_verif(mut target_cf: ClassFile, ty: JvmType) -> VerifType fails { WeaveError } {
+    match ty {
+        .Boolean | .Byte | .Char | .Short | .Int => VerifType { tag: 1u8, arg: 0u16 }
+        .Float => VerifType { tag: 2u8, arg: 0u16 }
+        .Double => VerifType { tag: 3u8, arg: 0u16 }
+        .Long => VerifType { tag: 4u8, arg: 0u16 }
+        .Ref { desc } => {
+            let cname = if desc.starts_with("L") && desc.ends_with(";") && desc.len() >= 3u64 {
+                desc[1u64..desc.len() - 1u64].clone()
+            } else {
+                desc.clone()
+            }
+            let cidx = try { cp_add_class(mut target_cf.cp, cname)? } catch { err => fail .Class { err } }
+            VerifType { tag: 7u8, arg: cidx }
+        }
+        .Void => VerifType { tag: 0u8, arg: 0u16 }
+    }
+}
+
+priv fn initial_method_locals(
+    mut target_cf: ClassFile,
+    is_static: bool,
+    is_init: bool,
+    sig: MethodSig,
+) -> Vec<VerifType> fails { WeaveError } {
+    let out: Vec<VerifType> = []
+    if !is_static {
+        if is_init {
+            out.push(VerifType { tag: 6u8, arg: 0u16 }) // ITEM_UninitializedThis
+        } else {
+            out.push(VerifType { tag: 7u8, arg: target_cf.this_class })
+        }
+    }
+    for p in sig.params.view_of() {
+        out.push(jvm_type_to_verif(mut target_cf, p)?)
+    }
+    out
+}
+
+priv fn read_verif_type_shifted(raw: [u8], pos: u64, pc_map: [u64]) -> Option<(VerifType, u64)> {
+    if pos >= raw.len() {
+        return .None
+    }
+    let tag = raw[pos]
+    if tag == 7u8 {
+        if pos + 3u64 > raw.len() { return .None }
+        let ci = read_be_u16(raw, pos + 1u64)
+        .Some((VerifType { tag, arg: ci }, pos + 3u64))
+    } else if tag == 8u8 {
+        if pos + 3u64 > raw.len() { return .None }
+        let old_off = read_be_u16(raw, pos + 1u64).to_u64()
+        let new_off: u16 = if old_off < pc_map.len() { pc_map[old_off].to_u16() } else { old_off.to_u16() }
+        .Some((VerifType { tag, arg: new_off }, pos + 3u64))
+    } else {
+        .Some((VerifType { tag, arg: 0u16 }, pos + 1u64))
+    }
+}
+
+priv fn clone_verif_vec(v: [VerifType]) -> Vec<VerifType> {
+    let out: Vec<VerifType> = Vec.with_capacity(v.len())
+    for item in v { out.push(item) }
+    out
+}
+
+priv fn decode_stack_map_frames(
+    raw: [u8],
+    pc_map: [u64],
+    init_locals: [VerifType],
+) -> Option<Vec<DecodedFrame>> {
+    if raw.len() < 2u64 {
+        return .None
+    }
+    let num_entries = read_be_u16(raw, 0u64).to_u64()
+    let frames: Vec<DecodedFrame> = Vec.with_capacity(num_entries)
+    let cur_locals = clone_verif_vec(init_locals)
+    let pos: u64 = 2u64
+    let old_pc: u64 = 0u64
+
+    for ei in 0u64..num_entries {
+        if pos >= raw.len() { return .None }
+        let ft = raw[pos]
+        pos += 1u64
+        let old_delta: u64 = if ft <= 63u8 {
+            ft.to_u64()
+        } else if ft <= 127u8 {
+            (ft - 64u8).to_u64()
+        } else if ft >= 247u8 {
+            if pos + 2u64 > raw.len() { return .None }
+            let d = read_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            d
+        } else {
+            return .None
+        }
+
+        if ei == 0u64 {
+            old_pc = old_delta
+        } else {
+            old_pc = old_pc + old_delta + 1u64
+        }
+        if old_pc >= pc_map.len() { return .None }
+        let new_pc = pc_map[old_pc]
+        let cur_stack: Vec<VerifType> = []
+
+        if ft <= 63u8 || ft == 251u8 {
+            // same_frame
+        } else if ft <= 127u8 || ft == 247u8 {
+            let .Some(vt) = read_verif_type_shifted(raw, pos, pc_map) else { return .None }
+            cur_stack.push(vt.0)
+            pos = vt.1
+        } else if ft >= 248u8 && ft <= 250u8 {
+            let k = (251u8 - ft).to_u64()
+            for _ in 0u64..k {
+                if !cur_locals.is_empty() {
+                    let _p = cur_locals.pop() catch { NotFound => VerifType { tag: 0u8, arg: 0u16 } }
+                }
+            }
+        } else if ft >= 252u8 && ft <= 254u8 {
+            let k = (ft - 251u8).to_u64()
+            for _ in 0u64..k {
+                let .Some(vt) = read_verif_type_shifted(raw, pos, pc_map) else { return .None }
+                cur_locals.push(vt.0)
+                pos = vt.1
+            }
+        } else if ft == 255u8 {
+            if pos + 2u64 > raw.len() { return .None }
+            let n_loc = read_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            cur_locals.clear()
+            for _ in 0u64..n_loc {
+                let .Some(vt) = read_verif_type_shifted(raw, pos, pc_map) else { return .None }
+                cur_locals.push(vt.0)
+                pos = vt.1
+            }
+            if pos + 2u64 > raw.len() { return .None }
+            let n_stk = read_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            for _ in 0u64..n_stk {
+                let .Some(vt) = read_verif_type_shifted(raw, pos, pc_map) else { return .None }
+                cur_stack.push(vt.0)
+                pos = vt.1
+            }
+        }
+
+        frames.push(DecodedFrame {
+            pc: new_pc,
+            locals: clone_verif_vec(cur_locals.view_of()),
+            stack: move cur_stack,
+        })
+    }
+    .Some(move frames)
+}
+
+priv fn encode_verif_type(mut out: std.bytes.Bytes, vt: VerifType) {
+    out.push_byte(vt.tag)
+    if vt.tag == 7u8 || vt.tag == 8u8 {
+        out.push_u16_be(vt.arg)
+    }
+}
+
+priv fn encode_full_frames_smt(frames: [DecodedFrame]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + frames.len() * 24u64)
+    out.push_u16_be(frames.len().to_u16())
+    let prev_pc: u64 = 0u64
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        let delta: u64 = if i == 0u64 { f.pc } else { f.pc - prev_pc - 1u64 }
+        prev_pc = f.pc
+        out.push_byte(255u8) // full_frame
+        out.push_u16_be(delta.to_u16())
+        out.push_u16_be(f.locals.len().to_u16())
+        for l in f.locals.view_of() {
+            encode_verif_type(mut out, l)
+        }
+        out.push_u16_be(f.stack.len().to_u16())
+        for s in f.stack.view_of() {
+            encode_verif_type(mut out, s)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn insert_frame_sorted(mut frames: Vec<DecodedFrame>, move frame: DecodedFrame) {
+    let target_pc = frame.pc
+    let pos = frames.len()
+    for i in 0u64..frames.len() {
+        let fpc = frames.view_of()[i].pc
+        if fpc == target_pc {
+            return
+        }
+        if fpc > target_pc {
+            pos = i
+            break
+        }
+    }
+    let rebuilt: Vec<DecodedFrame> = Vec.with_capacity(frames.len() + 1u64)
+    let inserted = false
+    for i in 0u64..frames.len() {
+        if i == pos && !inserted {
+            rebuilt.push(DecodedFrame {
+                pc: frame.pc,
+                locals: clone_verif_vec(frame.locals.view_of()),
+                stack: clone_verif_vec(frame.stack.view_of()),
+            })
+            inserted = true
+        }
+        let cur = frames.view_of()[i]
+        rebuilt.push(DecodedFrame {
+            pc: cur.pc,
+            locals: clone_verif_vec(cur.locals.view_of()),
+            stack: clone_verif_vec(cur.stack.view_of()),
+        })
+    }
+    if !inserted {
+        rebuilt.push(move frame)
+    }
+    frames = move rebuilt
+}
+
+priv struct CancelFrameSpec {
+    rel_pc: u64
+    /// 0 = HEAD (init_locals), 1 = RETURN/TAIL (Top-padded ret_tmp_slot), 2 = mid-method (copy preceding frame locals)
+    mode: u8
+    ret_slot: u16
+    has_ret_val: bool
+    ret_type: JvmType
+}
+
+priv fn clone_jvm_type(t: JvmType) -> JvmType {
+    match t {
+        .Boolean => .Boolean
+        .Byte => .Byte
+        .Char => .Char
+        .Short => .Short
+        .Int => .Int
+        .Long => .Long
+        .Float => .Float
+        .Double => .Double
+        .Void => .Void
+        .Ref { desc } => .Ref { desc: desc.clone() }
+    }
+}
+
+priv fn jvm_types_equal(a: JvmType, b: JvmType) -> bool {
+    match a {
+        .Boolean => b is .Boolean
+        .Byte => b is .Byte
+        .Char => b is .Char
+        .Short => b is .Short
+        .Int => b is .Int
+        .Long => b is .Long
+        .Float => b is .Float
+        .Double => b is .Double
+        .Void => b is .Void
+        .Ref { desc: da } => {
+            if b is .Ref { desc: db } {
+                da == db
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv struct BytecodePatch {
+    pc: u64
+    replace_len: u64
+    stub: Vec<u8>
+    cancel_frame: Option<CancelFrameSpec>
+}
+
+/// Apply ordered insertions (`replace_len == 0`) and instruction replacements (`replace_len > 0`)
+/// into `old_code`, relocating all branches, switches, exception tables, and emitting a
+/// `java -Xverify:all`-valid `StackMapTable` (even synthesizing one when a straight-line method
+/// receives a cancellable branch).
+priv fn apply_bytecode_patches(
+    mut target_cf: ClassFile,
+    is_static: bool,
+    is_init: bool,
+    target_sig: MethodSig,
     old_code: CodeAttr,
-    insert_pcs: [u64],
-    insert_stubs: [Vec<u8>],
+    patches_in: [BytecodePatch],
     extra_stack: u16,
     min_locals: u16,
-    drop_stack_map: bool,
-    prepend_same_pc: Option<u64>,
+    mut stats: WeaveStats,
 ) -> CodeAttr fails { WeaveError } {
     let old_bc = old_code.bytecode.view_of()
     let old_len = old_bc.len()
@@ -1142,26 +1448,49 @@ priv fn splice_stubs_into_code(
     }
 
     let out: Vec<u8> = Vec.with_capacity(old_len + 64u64)
-    let patches: Vec<BranchPatch> = []
+    let branch_patches: Vec<BranchPatch> = []
+    let new_cancel_frames: Vec<(u64, CancelFrameSpec)> = []
 
     let pc: u64 = 0u64
     while pc < old_len {
         let entry_new_pc = out.len()
-        // Record mapping BEFORE any stub inserted at `pc` so branches to `pc` execute the stub!
         set_u64(mut pc_map, pc, entry_new_pc)
 
-        // Emit any stub scheduled at `pc`
-        for si in 0u64..insert_pcs.len() {
-            if insert_pcs[si] == pc {
-                let sb = insert_stubs[si].view_of()
-                for b in sb {
+        let replaced_len: u64 = 0u64
+        for pi in 0u64..patches_in.len() {
+            let p = patches_in[pi]
+            if p.pc == pc {
+                let stub_start_pc = out.len()
+                for b in p.stub.view_of() {
                     out.push(b)
+                }
+                if p.cancel_frame is .Some(cf_spec) {
+                    new_cancel_frames.push((stub_start_pc + cf_spec.rel_pc, CancelFrameSpec {
+                        rel_pc: cf_spec.rel_pc,
+                        mode: cf_spec.mode,
+                        ret_slot: cf_spec.ret_slot,
+                        has_ret_val: cf_spec.has_ret_val,
+                        ret_type: clone_jvm_type(cf_spec.ret_type),
+                    }))
+                }
+                if p.replace_len > replaced_len {
+                    replaced_len = p.replace_len
                 }
             }
         }
 
-        let instr_new_pc = out.len()
         let ilen = instr_len(old_bc, pc)?
+        if replaced_len > 0u64 {
+            let step = if replaced_len > ilen { replaced_len } else { ilen }
+            let end_r = if pc + step <= old_len { pc + step } else { old_len }
+            for k in 1u64..(end_r - pc) {
+                set_u64(mut pc_map, pc + k, out.len())
+            }
+            pc = end_r
+            continue
+        }
+
+        let instr_new_pc = out.len()
         let op = old_bc[pc]
 
         if is_branch16_op(op) {
@@ -1171,7 +1500,7 @@ priv fn splice_stubs_into_code(
             let patch_off = out.len()
             out.push(0u8)
             out.push(0u8)
-            patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off, old_target_pc: target, is_wide: false })
+            branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off, old_target_pc: target, is_wide: false })
         } else if is_branch32_op(op) {
             let delta = read_be_i32(old_bc, pc + 1u64)
             let target = (pc.to_i64() + delta).to_u64()
@@ -1181,7 +1510,7 @@ priv fn splice_stubs_into_code(
             out.push(0u8)
             out.push(0u8)
             out.push(0u8)
-            patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off, old_target_pc: target, is_wide: true })
+            branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off, old_target_pc: target, is_wide: true })
         } else if op == 0xaau8 {
             let old_pad = (4u64 - ((pc + 1u64) % 4u64)) % 4u64
             let old_base = pc + 1u64 + old_pad
@@ -1194,13 +1523,13 @@ priv fn splice_stubs_into_code(
             for _ in 0u64..new_pad { out.push(0u8) }
             let def_off = out.len()
             for _ in 0u64..4u64 { out.push(0u8) }
-            patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: def_off, old_target_pc: (pc.to_i64() + def_delta).to_u64(), is_wide: true })
+            branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: def_off, old_target_pc: (pc.to_i64() + def_delta).to_u64(), is_wide: true })
             for k in 4u64..12u64 { out.push(old_bc[old_base + k]) }
             for j in 0u64..count {
                 let jd = read_be_i32(old_bc, old_base + 12u64 + j * 4u64)
                 let po = out.len()
                 for _ in 0u64..4u64 { out.push(0u8) }
-                patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: po, old_target_pc: (pc.to_i64() + jd).to_u64(), is_wide: true })
+                branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: po, old_target_pc: (pc.to_i64() + jd).to_u64(), is_wide: true })
             }
         } else if op == 0xabu8 {
             let old_pad = (4u64 - ((pc + 1u64) % 4u64)) % 4u64
@@ -1212,7 +1541,7 @@ priv fn splice_stubs_into_code(
             for _ in 0u64..new_pad { out.push(0u8) }
             let def_off = out.len()
             for _ in 0u64..4u64 { out.push(0u8) }
-            patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: def_off, old_target_pc: (pc.to_i64() + def_delta).to_u64(), is_wide: true })
+            branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: def_off, old_target_pc: (pc.to_i64() + def_delta).to_u64(), is_wide: true })
             for k in 4u64..8u64 { out.push(old_bc[old_base + k]) }
             for j in 0u64..npairs {
                 let entry_base = old_base + 8u64 + j * 8u64
@@ -1220,7 +1549,7 @@ priv fn splice_stubs_into_code(
                 let jd = read_be_i32(old_bc, entry_base + 4u64)
                 let po = out.len()
                 for _ in 0u64..4u64 { out.push(0u8) }
-                patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: po, old_target_pc: (pc.to_i64() + jd).to_u64(), is_wide: true })
+                branch_patches.push(BranchPatch { new_instr_pc: instr_new_pc, patch_off: po, old_target_pc: (pc.to_i64() + jd).to_u64(), is_wide: true })
             }
         } else {
             for k in 0u64..ilen {
@@ -1233,7 +1562,7 @@ priv fn splice_stubs_into_code(
 
     // Patch branches
     let pmap = pc_map.view_of()
-    for p in patches.view_of() {
+    for p in branch_patches.view_of() {
         let new_target = if p.old_target_pc <= old_len { pmap[p.old_target_pc] } else { out.len() }
         let delta = new_target.to_i64() - p.new_instr_pc.to_i64()
         if p.is_wide {
@@ -1255,16 +1584,12 @@ priv fn splice_stubs_into_code(
         new_ex.push(ExceptionHandler { start_pc: s, end_pc: e, handler_pc: h, catch_type: ex.catch_type })
     }
 
-    // Relocate StackMapTable (unless caller marked drop_stack_map for complex cancellable mid-method branches)
+    // Rebuild or relocate StackMapTable
     let new_attrs: Vec<RawAttr> = []
-    if !drop_stack_map {
+    if new_cancel_frames.is_empty() {
         for a in old_code.attrs.view_of() {
             if a.name == "StackMapTable" {
-                let rel = relocate_stack_map_table_shift(
-                    a.data.view_of(),
-                    pmap,
-                    prepend_same_pc,
-                )?
+                let rel = relocate_stack_map_table_shift(a.data.view_of(), pmap, .None)?
                 if rel is .Some(smt_bytes) {
                     new_attrs.push(RawAttr {
                         name_index: a.name_index,
@@ -1274,6 +1599,56 @@ priv fn splice_stubs_into_code(
                 }
             }
         }
+    } else {
+        let init_locals = initial_method_locals(mut target_cf, is_static, is_init, target_sig)?
+        let frames: Vec<DecodedFrame> = []
+        let smt_name_idx: u16 = 0u16
+        for a in old_code.attrs.view_of() {
+            if a.name == "StackMapTable" {
+                smt_name_idx = a.name_index
+                if decode_stack_map_frames(a.data.view_of(), pmap, init_locals.view_of()) is .Some(dec) {
+                    frames = move dec
+                }
+            }
+        }
+        if smt_name_idx == 0u16 {
+            smt_name_idx = try { cp_add_utf8(mut target_cf.cp, "StackMapTable")? } catch { err => fail .Class { err } }
+        }
+        for cfp in new_cancel_frames.view_of() {
+            let cpc = cfp.0
+            let spec = cfp.1
+            let flocals: Vec<VerifType> = []
+            if spec.mode == 0u8 {
+                flocals = clone_verif_vec(init_locals.view_of())
+            } else if spec.mode == 1u8 {
+                if spec.has_ret_val {
+                    for _ in 0u16..spec.ret_slot {
+                        flocals.push(VerifType { tag: 0u8, arg: 0u16 }) // ITEM_Top (1 slot each)
+                    }
+                    flocals.push(jvm_type_to_verif(mut target_cf, spec.ret_type)?)
+                }
+            } else {
+                // Mid-method: inherit locals from the nearest preceding frame (or init_locals)
+                flocals = clone_verif_vec(init_locals.view_of())
+                for f in frames.view_of() {
+                    if f.pc < cpc {
+                        flocals = clone_verif_vec(f.locals.view_of())
+                    }
+                }
+            }
+            insert_frame_sorted(mut frames, DecodedFrame {
+                pc: cpc,
+                locals: move flocals,
+                stack: [],
+            })
+        }
+        let encoded_smt = encode_full_frames_smt(frames.view_of())
+        new_attrs.push(RawAttr {
+            name_index: smt_name_idx,
+            name: "StackMapTable",
+            data: move encoded_smt,
+        })
+        stats.stackmaps_synthesized += 1u64
     }
 
     let new_stack = old_code.max_stack + extra_stack
@@ -1709,7 +2084,160 @@ priv fn is_callback_info_returnable_type(t: JvmType) -> bool {
     false
 }
 
+/// Parse `@At(target = ...)` descriptor into `(owner, member_name, descriptor)`.
+/// Supports:
+/// - `"Lnet/minecraft/util/Mth;floor(D)I"` -> `("net/minecraft/util/Mth", "floor", "(D)I")`
+/// - `"Lnet/minecraft/core/BlockPos;ZERO:Lnet/minecraft/core/BlockPos;"` -> `("net/minecraft/core/BlockPos", "ZERO", "Lnet/minecraft/core/BlockPos;")`
+/// - `"net/minecraft/util/Mth.floor(D)I"` / `"floor(D)I"` / `"ZERO:I"`
+priv fn parse_at_target(target: str) -> (str, str, str) {
+    let s = target.trim()
+    if s.is_empty() {
+        return ("", "", "")
+    }
+    let owner: str = ""
+    let rest: str = s.clone()
+    if s.starts_with("L") {
+        let semi_opt: Option<u64> = try { .Some(s.find(";")?) } catch { NotFound => .None }
+        if semi_opt is .Some(si) {
+            owner = s[1u64..si].clone().replace(".", "/")
+            rest = s[si + 1u64..s.len()].clone()
+        }
+    } else {
+        // Optional `owner.member` before `(` or `:`
+        let cut_end: u64 = rest.len()
+        let p_opt: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound => .None }
+        if p_opt is .Some(pi) {
+            if pi < cut_end { cut_end = pi }
+        }
+        let c_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+        if c_opt is .Some(ci) {
+            if ci < cut_end { cut_end = ci }
+        }
+        let head = rest[0u64..cut_end]
+        let dot_opt: Option<u64> = try { .Some(head.find(".")?) } catch { NotFound => .None }
+        if dot_opt is .Some(_) {
+            // Find last '.' inside head
+            let last_dot: u64 = 0u64
+            for i in 0u64..cut_end {
+                if rest.byte(i) == 46u8 { last_dot = i }
+            }
+            owner = rest[0u64..last_dot].clone().replace(".", "/")
+            rest = rest[last_dot + 1u64..rest.len()].clone()
+        }
+    }
+    // Split member name & descriptor at `(` (method) or `:` (field)
+    let p2_opt: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound => .None }
+    if p2_opt is .Some(pi) {
+        return (move owner, rest[0u64..pi].clone(), rest[pi..rest.len()].clone())
+    }
+    let c2_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+    if c2_opt is .Some(ci) {
+        return (move owner, rest[0u64..ci].clone(), rest[ci + 1u64..rest.len()].clone())
+    }
+    (move owner, move rest, "")
+}
+
+priv struct MemberSite {
+    pc: u64
+    ilen: u64
+    opcode: u8
+    owner: str
+    name: str
+    desc: str
+}
+
+priv fn find_invoke_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let want = parse_at_target(at.target)
+    let out: Vec<MemberSite> = []
+    if want.1.is_empty() {
+        return out
+    }
+    let cp_v = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: u64 = 0u64
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op >= 0xb6u8 && op <= 0xb9u8 {
+            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
+                let cp_idx = read_be_u16(bc, pc + 1u64)
+                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
+                        pc += ilen
+                        continue
+                    }
+                    err => fail .Class { err }
+                }
+                let owner_ok = want.0.is_empty() || mr.0 == want.0
+                let name_ok = mr.1 == want.1
+                let desc_ok = want.2.is_empty() || mr.2 == want.2
+                if owner_ok && name_ok && desc_ok {
+                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
+                        out.push(MemberSite {
+                            pc,
+                            ilen,
+                            opcode: op,
+                            owner: move mr.0,
+                            name: move mr.1,
+                            desc: move mr.2,
+                        })
+                    }
+                    match_ord += 1u64
+                }
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
+priv fn find_field_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let want = parse_at_target(at.target)
+    let out: Vec<MemberSite> = []
+    if want.1.is_empty() {
+        return out
+    }
+    let cp_v = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: u64 = 0u64
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op >= 0xb2u8 && op <= 0xb5u8 {
+            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
+                let cp_idx = read_be_u16(bc, pc + 1u64)
+                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
+                        pc += ilen
+                        continue
+                    }
+                    err => fail .Class { err }
+                }
+                let owner_ok = want.0.is_empty() || mr.0 == want.0
+                let name_ok = mr.1 == want.1
+                let desc_ok = want.2.is_empty() || mr.2 == want.2
+                if owner_ok && name_ok && desc_ok {
+                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
+                        out.push(MemberSite {
+                            pc,
+                            ilen,
+                            opcode: op,
+                            owner: move mr.0,
+                            name: move mr.1,
+                            desc: move mr.2,
+                        })
+                    }
+                    match_ord += 1u64
+                }
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
 /// Build the linear (or cancellable) call stub invoking `handler_name` from inside `target_method`.
+/// `point_mode`: 0 = HEAD, 1 = RETURN/TAIL, 2 = INVOKE/FIELD.
 priv fn build_inject_stub(
     mut target_cf: ClassFile,
     target_name: str,
@@ -1719,9 +2247,9 @@ priv fn build_inject_stub(
     handler_desc: str,
     handler_is_static: bool,
     cancellable: bool,
-    at_return: bool,
+    point_mode: u8,
     scratch_local: u16,
-) -> (Vec<u8>, u16, u16) fails { WeaveError } {
+) -> (Vec<u8>, u16, u16, Option<CancelFrameSpec>) fails { WeaveError } {
     let hsig = parse_method_descriptor(handler_desc)?
     let h_mref = try {
         cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
@@ -1730,6 +2258,7 @@ priv fn build_inject_stub(
     let bc: Vec<u8> = []
     let next_local = scratch_local
     let ret_tmp_slot: u16 = 0u16
+    let at_return = point_mode == 1u8
     let has_ret_on_stack = at_return && !(target_sig.ret is .Void)
 
     // Save return value currently on operand stack before `*return`
@@ -1826,6 +2355,7 @@ priv fn build_inject_stub(
     emit_u16(mut bc, h_mref)
 
     // Cancellable early-return check
+    let cancel_spec: Option<CancelFrameSpec> = .None
     if cancellable && (has_ci || has_cir) {
         let is_canc_ref = try {
             cp_add_methodref(mut target_cf.cp, ci_class, "isCancelled", "()Z")?
@@ -1878,6 +2408,13 @@ priv fn build_inject_stub(
         let after_cancel_pc = bc.len()
         let rel_delta = (after_cancel_pc - ifeq_pc).to_u16()
         write_be_u16_at(mut bc, ifeq_patch, rel_delta)
+        cancel_spec = .Some(CancelFrameSpec {
+            rel_pc: after_cancel_pc,
+            mode: point_mode,
+            ret_slot: ret_tmp_slot,
+            has_ret_val: has_ret_on_stack,
+            ret_type: clone_jvm_type(target_sig.ret),
+        })
     }
 
     // Restore original return value onto stack right before original `*return`
@@ -1886,7 +2423,7 @@ priv fn build_inject_stub(
     }
 
     let extra_stack: u16 = 6u16 + hsig.param_slots
-    (move bc, extra_stack, next_local)
+    (move bc, extra_stack, next_local, move cancel_spec)
 }
 
 priv fn find_return_pcs(bc: [u8]) -> Vec<u64> fails { WeaveError } {
@@ -1909,10 +2446,9 @@ priv fn weave_inject(
     handler_seq: u64,
     mut stats: WeaveStats,
 ) -> bool fails { WeaveError } {
-    // Check whether at least one `@At` is HEAD, RETURN, or TAIL
     let has_supported_at = false
     for at in spec.at_points.view_of() {
-        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" {
+        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" || at.value == "INVOKE" || at.value == "FIELD" {
             has_supported_at = true
         } else {
             stats.injects_other_at_queued += 1u64
@@ -1930,19 +2466,22 @@ priv fn weave_inject(
         return false
     }
 
-    // Copy & remap handler method into target_cf once
     let synthetic_name = "blood_mixin$$h${handler_seq}$$${spec.handler_name}"
     let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
     let handler_added = false
     let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
 
     for sel in spec.target_methods.view_of() {
         let matches = find_matching_target_methods(target_cf, sel)
         if matches.is_empty() {
-            stats.targets_not_found += 1u64
             continue
         }
         for ti in matches.view_of() {
+            if seen_methods.contains(ti) {
+                continue
+            }
+            let _ins = seen_methods.insert(ti)
             let tm_view = target_cf.methods.view_of()[ti]
             if tm_view.code is .None {
                 continue
@@ -1950,9 +2489,9 @@ priv fn weave_inject(
             let tm_name = tm_view.name.clone()
             let tm_desc = tm_view.descriptor.clone()
             let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
             let target_sig = parse_method_descriptor(tm_desc)?
 
-            // If target method is static, handler must also be static
             if tm_is_static && !spec.is_static {
                 continue
             }
@@ -1974,7 +2513,6 @@ priv fn weave_inject(
                 handler_added = true
             }
 
-            // Collect insertion points for all supported `@At` specs
             let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
             let prev_code_opt = std.mem.replace(mut taken.code, .None)
             let .Some(cur_code) = prev_code_opt else {
@@ -1983,13 +2521,9 @@ priv fn weave_inject(
             }
 
             let ret_pcs = find_return_pcs(cur_code.bytecode.view_of())?
-            let insert_pcs: Vec<u64> = []
-            let insert_stubs: Vec<Vec<u8>> = []
+            let patches: Vec<BytecodePatch> = []
             let max_extra_stack: u16 = 0u16
             let max_min_locals: u16 = cur_code.max_locals
-            let has_cancellable_branch = false
-            let head_only = true
-            let head_stub_len: u64 = 0u64
 
             for at in spec.at_points.view_of() {
                 if at.value == "HEAD" {
@@ -2002,18 +2536,19 @@ priv fn weave_inject(
                         handler_desc,
                         spec.is_static,
                         spec.cancellable,
-                        false,
+                        0u8,
                         cur_code.max_locals,
                     )?
-                    head_stub_len = built.0.len()
                     if built.1 > max_extra_stack { max_extra_stack = built.1 }
                     if built.2 > max_min_locals { max_min_locals = built.2 }
-                    if spec.cancellable { has_cancellable_branch = true }
-                    insert_pcs.push(0u64)
-                    insert_stubs.push(move built.0)
+                    patches.push(BytecodePatch {
+                        pc: 0u64,
+                        replace_len: 0u64,
+                        stub: move built.0,
+                        cancel_frame: move built.3,
+                    })
                     stats.injects_head_woven += 1u64
                 } else if at.value == "TAIL" && !ret_pcs.is_empty() {
-                    head_only = false
                     let last_pc = ret_pcs.view_of()[ret_pcs.len() - 1u64]
                     let built = build_inject_stub(
                         mut target_cf,
@@ -2024,17 +2559,19 @@ priv fn weave_inject(
                         handler_desc,
                         spec.is_static,
                         spec.cancellable,
-                        true,
+                        1u8,
                         cur_code.max_locals,
                     )?
                     if built.1 > max_extra_stack { max_extra_stack = built.1 }
                     if built.2 > max_min_locals { max_min_locals = built.2 }
-                    if spec.cancellable { has_cancellable_branch = true }
-                    insert_pcs.push(last_pc)
-                    insert_stubs.push(move built.0)
+                    patches.push(BytecodePatch {
+                        pc: last_pc,
+                        replace_len: 0u64,
+                        stub: move built.0,
+                        cancel_frame: move built.3,
+                    })
                     stats.injects_tail_woven += 1u64
                 } else if at.value == "RETURN" && !ret_pcs.is_empty() {
-                    head_only = false
                     for ri in 0u64..ret_pcs.len() {
                         if at.ordinal >= 0i32 && at.ordinal.to_u64() != ri {
                             continue
@@ -2048,36 +2585,959 @@ priv fn weave_inject(
                             handler_desc,
                             spec.is_static,
                             spec.cancellable,
-                            true,
+                            1u8,
                             cur_code.max_locals,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        if spec.cancellable { has_cancellable_branch = true }
-                        insert_pcs.push(ret_pcs.view_of()[ri])
-                        insert_stubs.push(move built.0)
+                        patches.push(BytecodePatch {
+                            pc: ret_pcs.view_of()[ri],
+                            replace_len: 0u64,
+                            stub: move built.0,
+                            cancel_frame: move built.3,
+                        })
                     }
                     stats.injects_return_woven += 1u64
+                } else if at.value == "INVOKE" {
+                    let sites = find_invoke_sites(target_cf, cur_code.bytecode.view_of(), at)?
+                    for site in sites.view_of() {
+                        let splice_pc = if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                        if splice_pc < cur_code.bytecode.len() {
+                            let built = build_inject_stub(
+                                mut target_cf,
+                                tm_name,
+                                tm_is_static,
+                                target_sig,
+                                synthetic_name,
+                                handler_desc,
+                                spec.is_static,
+                                spec.cancellable,
+                                2u8,
+                                cur_code.max_locals,
+                            )?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch {
+                                pc: splice_pc,
+                                replace_len: 0u64,
+                                stub: move built.0,
+                                cancel_frame: move built.3,
+                            })
+                            stats.injects_invoke_woven += 1u64
+                        }
+                    }
+                } else if at.value == "FIELD" {
+                    let sites = find_field_sites(target_cf, cur_code.bytecode.view_of(), at)?
+                    for site in sites.view_of() {
+                        let splice_pc = if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                        if splice_pc < cur_code.bytecode.len() {
+                            let built = build_inject_stub(
+                                mut target_cf,
+                                tm_name,
+                                tm_is_static,
+                                target_sig,
+                                synthetic_name,
+                                handler_desc,
+                                spec.is_static,
+                                spec.cancellable,
+                                2u8,
+                                cur_code.max_locals,
+                            )?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch {
+                                pc: splice_pc,
+                                replace_len: 0u64,
+                                stub: move built.0,
+                                cancel_frame: move built.3,
+                            })
+                            stats.injects_field_woven += 1u64
+                        }
+                    }
                 }
             }
 
-            if !insert_pcs.is_empty() {
-                // For cancellable HEAD, prepend one `same_frame` at `head_stub_len`;
-                // for cancellable RETURN/TAIL, drop StackMapTable to avoid stale mid-method cancel frames.
-                let drop_smt = has_cancellable_branch && !head_only
-                let prepend_same: Option<u64> = if has_cancellable_branch && head_only {
-                    .Some(head_stub_len)
-                } else {
-                    .None
-                }
-                let spliced = splice_stubs_into_code(
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf,
+                    tm_is_static,
+                    tm_is_init,
+                    target_sig,
                     cur_code,
-                    insert_pcs.view_of(),
-                    insert_stubs.view_of(),
+                    patches.view_of(),
                     max_extra_stack,
                     max_min_locals,
-                    drop_smt,
-                    prepend_same,
+                    mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    if seen_methods.is_empty() {
+        stats.targets_not_found += 1u64
+    }
+    woven_any
+}
+
+// ── `@Redirect` weaver (`@At("INVOKE")` & `@At("FIELD")`) ───────────────────
+
+/// Build replacement stub for a `@Redirect` site, reordering stack arguments via scratch
+/// locals when the handler is non-static (`aload_0` must sit beneath call args) or captures
+/// trailing target parameters.
+priv fn build_redirect_stub(
+    mut target_cf: ClassFile,
+    target_is_static: bool,
+    target_sig: MethodSig,
+    handler_name: str,
+    handler_desc: str,
+    handler_is_static: bool,
+    stack_arg_types: [JvmType],
+    scratch_local: u16,
+) -> (Vec<u8>, u16, u16) fails { WeaveError } {
+    let hsig = parse_method_descriptor(handler_desc)?
+    let h_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
+    } catch { err => fail .Class { err } }
+
+    let bc: Vec<u8> = []
+    let next_local = scratch_local
+    let n_stack = stack_arg_types.len()
+    let extra_params = if hsig.params.len() > n_stack { hsig.params.len() - n_stack } else { 0u64 }
+
+    // Fast path: static handler with exact matching stack args -> single `invokestatic`!
+    if handler_is_static && extra_params == 0u64 {
+        bc.push(0xb8u8) // invokestatic
+        emit_u16(mut bc, h_mref)
+        let extra_s: u16 = 2u16 + hsig.param_slots
+        return (move bc, extra_s, next_local)
+    }
+
+    // Pop stack args top-to-bottom into scratch locals so we can push `aload_0` underneath
+    let saved_slots: Vec<u16> = Vec.with_capacity(n_stack)
+    for _ in 0u64..n_stack { saved_slots.push(0u16) }
+    let i = n_stack
+    while i > 0u64 {
+        i -= 1u64
+        let ty = stack_arg_types[i]
+        let slot = next_local
+        let _old = saved_slots.replace(i, slot) catch { NotFound => 0u16 }
+        emit_store(mut bc, ty, slot)
+        next_local += type_slots(ty)
+    }
+
+    if !handler_is_static && !target_is_static {
+        bc.push(0x2au8) // aload_0
+    }
+    for j in 0u64..n_stack {
+        emit_load(mut bc, stack_arg_types[j], saved_slots.view_of()[j])
+    }
+
+    // Append captured target method parameters if handler expects them
+    if extra_params > 0u64 {
+        let p_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+        let pi: u64 = 0u64
+        while pi < extra_params && pi < target_sig.params.len() {
+            let tp = target_sig.params.view_of()[pi]
+            emit_load(mut bc, tp, p_slot)
+            p_slot += type_slots(tp)
+            pi += 1u64
+        }
+    }
+
+    bc.push(if handler_is_static { 0xb8u8 } else { 0xb7u8 })
+    emit_u16(mut bc, h_mref)
+
+    let extra_s: u16 = 4u16 + hsig.param_slots
+    (move bc, extra_s, next_local)
+}
+
+priv fn weave_redirect(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: RedirectSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    if spec.at.value != "INVOKE" && spec.at.value != "FIELD" {
+        stats.phase2_redirect += 1u64
+        return false
+    }
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else {
+        return false
+    }
+
+    let synthetic_name = "blood_mixin$$r${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            if spec.at.value == "INVOKE" {
+                let sites = find_invoke_sites(target_cf, cur_code.bytecode.view_of(), spec.at)?
+                for site in sites.view_of() {
+                    let csig = parse_method_descriptor(site.desc)?
+                    let stack_args: Vec<JvmType> = []
+                    if site.opcode != 0xb8u8 {
+                        // non-static call has receiver on stack
+                        stack_args.push(.Ref { desc: "L${site.owner};" })
+                    }
+                    for p in csig.params.view_of() {
+                        stack_args.push(clone_jvm_type(p))
+                    }
+                    let hsig = parse_method_descriptor(handler_desc)?
+                    // Verify handler parameter count matches stack_args (or stack_args + target params)
+                    if hsig.params.len() < stack_args.len() { continue }
+                    if !jvm_types_equal(hsig.ret, csig.ret) { continue }
+
+                    if !handler_added {
+                        let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                        handler_added = true
+                    }
+                    let built = build_redirect_stub(
+                        mut target_cf,
+                        tm_is_static,
+                        target_sig,
+                        synthetic_name,
+                        handler_desc,
+                        spec.is_static,
+                        stack_args.view_of(),
+                        cur_code.max_locals,
+                    )?
+                    if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                    if built.2 > max_min_locals { max_min_locals = built.2 }
+                    patches.push(BytecodePatch {
+                        pc: site.pc,
+                        replace_len: site.ilen,
+                        stub: move built.0,
+                        cancel_frame: .None,
+                    })
+                    stats.redirects_woven += 1u64
+                }
+            } else {
+                // FIELD redirect: GETSTATIC / PUTSTATIC / GETFIELD / PUTFIELD
+                let sites = find_field_sites(target_cf, cur_code.bytecode.view_of(), spec.at)?
+                for site in sites.view_of() {
+                    let fty = parse_field_type(site.desc)?
+                    let stack_args: Vec<JvmType> = []
+                    let expect_ret: JvmType = .Void
+                    if site.opcode == 0xb2u8 {
+                        // GETSTATIC: [] -> [fty]
+                        expect_ret = clone_jvm_type(fty)
+                    } else if site.opcode == 0xb3u8 {
+                        // PUTSTATIC: [fty] -> []
+                        stack_args.push(clone_jvm_type(fty))
+                    } else if site.opcode == 0xb4u8 {
+                        // GETFIELD: [owner] -> [fty]
+                        stack_args.push(.Ref { desc: "L${site.owner};" })
+                        expect_ret = clone_jvm_type(fty)
+                    } else if site.opcode == 0xb5u8 {
+                        // PUTFIELD: [owner, fty] -> []
+                        stack_args.push(.Ref { desc: "L${site.owner};" })
+                        stack_args.push(clone_jvm_type(fty))
+                    }
+                    let hsig = parse_method_descriptor(handler_desc)?
+                    if hsig.params.len() < stack_args.len() { continue }
+                    if !jvm_types_equal(hsig.ret, expect_ret) { continue }
+
+                    if !handler_added {
+                        let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                        handler_added = true
+                    }
+                    let built = build_redirect_stub(
+                        mut target_cf,
+                        tm_is_static,
+                        target_sig,
+                        synthetic_name,
+                        handler_desc,
+                        spec.is_static,
+                        stack_args.view_of(),
+                        cur_code.max_locals,
+                    )?
+                    if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                    if built.2 > max_min_locals { max_min_locals = built.2 }
+                    patches.push(BytecodePatch {
+                        pc: site.pc,
+                        replace_len: site.ilen,
+                        stub: move built.0,
+                        cancel_frame: .None,
+                    })
+                    stats.redirects_woven += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf,
+                    tm_is_static,
+                    tm_is_init,
+                    target_sig,
+                    cur_code,
+                    patches.view_of(),
+                    max_extra_stack,
+                    max_min_locals,
+                    mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── `@ModifyArg` weaver (`@At("INVOKE")`) ───────────────────────────────────
+
+priv fn weave_modify_arg(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyArgSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    if spec.at.value != "INVOKE" {
+        stats.phase2_modify_arg += 1u64
+        return false
+    }
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else {
+        return false
+    }
+    let synthetic_name = "blood_mixin$$ma${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() {
+        return false
+    }
+    let mod_ty = clone_jvm_type(hsig.params.view_of()[0u64])
+    if !jvm_types_equal(mod_ty, hsig.ret) {
+        return false
+    }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let sites = find_invoke_sites(target_cf, cur_code.bytecode.view_of(), spec.at)?
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for site in sites.view_of() {
+                let csig = parse_method_descriptor(site.desc)?
+                let n_params = csig.params.len()
+                // Resolve target argument index
+                let chosen_idx: Option<u64> = if spec.arg_index >= 0i32 && spec.arg_index.to_u64() < n_params {
+                    if jvm_types_equal(csig.params.view_of()[spec.arg_index.to_u64()], mod_ty) {
+                        .Some(spec.arg_index.to_u64())
+                    } else {
+                        .None
+                    }
+                } else {
+                    // Infer unique matching param by type
+                    let found: Option<u64> = .None
+                    for pi in 0u64..n_params {
+                        if jvm_types_equal(csig.params.view_of()[pi], mod_ty) {
+                            found = .Some(pi)
+                            break
+                        }
+                    }
+                    found
+                }
+                let .Some(arg_idx) = chosen_idx else { continue }
+
+                if !handler_added {
+                    let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                    let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                    add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                    handler_added = true
+                }
+                let h_mref = try {
+                    cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)?
+                } catch { err => fail .Class { err } }
+
+                let bc: Vec<u8> = []
+                let next_local = cur_code.max_locals
+                let tail_count = n_params - 1u64 - arg_idx
+                let tail_slots: Vec<u16> = Vec.with_capacity(tail_count)
+                for _ in 0u64..tail_count { tail_slots.push(0u16) }
+
+                // Pop args after `arg_idx` into scratch locals (top-to-bottom)
+                let ti_k = tail_count
+                while ti_k > 0u64 {
+                    ti_k -= 1u64
+                    let pty = csig.params.view_of()[arg_idx + 1u64 + ti_k]
+                    let sl = next_local
+                    let _old = tail_slots.replace(ti_k, sl) catch { NotFound => 0u16 }
+                    emit_store(mut bc, pty, sl)
+                    next_local += type_slots(pty)
+                }
+
+                // Now `arg_idx` value is on top of stack!
+                let extra_h_params = hsig.params.len() - 1u64
+                if spec.is_static && extra_h_params == 0u64 {
+                    bc.push(0xb8u8) // invokestatic handler(T)T directly in-place!
+                    emit_u16(mut bc, h_mref)
+                } else {
+                    let arg_slot = next_local
+                    emit_store(mut bc, mod_ty, arg_slot)
+                    next_local += type_slots(mod_ty)
+                    if !spec.is_static && !tm_is_static {
+                        bc.push(0x2au8) // aload_0
+                    }
+                    emit_load(mut bc, mod_ty, arg_slot)
+                    if extra_h_params > 0u64 {
+                        let p_slot: u16 = if tm_is_static { 0u16 } else { 1u16 }
+                        let pi: u64 = 0u64
+                        while pi < extra_h_params && pi < target_sig.params.len() {
+                            let tp = target_sig.params.view_of()[pi]
+                            emit_load(mut bc, tp, p_slot)
+                            p_slot += type_slots(tp)
+                            pi += 1u64
+                        }
+                    }
+                    bc.push(if spec.is_static { 0xb8u8 } else { 0xb7u8 })
+                    emit_u16(mut bc, h_mref)
+                }
+
+                // Restore trailing args back onto stack before original INVOKE executes
+                for k in 0u64..tail_count {
+                    let pty = csig.params.view_of()[arg_idx + 1u64 + k]
+                    emit_load(mut bc, pty, tail_slots.view_of()[k])
+                }
+
+                let extra_s: u16 = 4u16 + hsig.param_slots
+                if extra_s > max_extra_stack { max_extra_stack = extra_s }
+                if next_local > max_min_locals { max_min_locals = next_local }
+                patches.push(BytecodePatch {
+                    pc: site.pc,
+                    replace_len: 0u64,
+                    stub: move bc,
+                    cancel_frame: .None,
+                })
+                stats.modify_args_woven += 1u64
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf,
+                    tm_is_static,
+                    tm_is_init,
+                    target_sig,
+                    cur_code,
+                    patches.view_of(),
+                    max_extra_stack,
+                    max_min_locals,
+                    mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── `@ModifyVariable` weaver ────────────────────────────────────────────────
+
+priv fn decode_local_store_slot(bc: [u8], pc: u64, ty: JvmType) -> Option<u16> {
+    let op = bc[pc]
+    match ty {
+        .Boolean | .Byte | .Char | .Short | .Int => {
+            if op == 0x36u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x3bu8 && op <= 0x3eu8 { .Some((op - 0x3bu8).to_u16()) }
+            else { .None }
+        }
+        .Long => {
+            if op == 0x37u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x3fu8 && op <= 0x42u8 { .Some((op - 0x3fu8).to_u16()) }
+            else { .None }
+        }
+        .Float => {
+            if op == 0x38u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x43u8 && op <= 0x46u8 { .Some((op - 0x43u8).to_u16()) }
+            else { .None }
+        }
+        .Double => {
+            if op == 0x39u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x47u8 && op <= 0x4au8 { .Some((op - 0x47u8).to_u16()) }
+            else { .None }
+        }
+        .Ref { .. } => {
+            if op == 0x3au8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x4bu8 && op <= 0x4eu8 { .Some((op - 0x4bu8).to_u16()) }
+            else { .None }
+        }
+        .Void => .None
+    }
+}
+
+priv fn decode_local_load_slot(bc: [u8], pc: u64, ty: JvmType) -> Option<u16> {
+    let op = bc[pc]
+    match ty {
+        .Boolean | .Byte | .Char | .Short | .Int => {
+            if op == 0x15u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x1au8 && op <= 0x1du8 { .Some((op - 0x1au8).to_u16()) }
+            else { .None }
+        }
+        .Long => {
+            if op == 0x16u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x1eu8 && op <= 0x21u8 { .Some((op - 0x1eu8).to_u16()) }
+            else { .None }
+        }
+        .Float => {
+            if op == 0x17u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x22u8 && op <= 0x25u8 { .Some((op - 0x22u8).to_u16()) }
+            else { .None }
+        }
+        .Double => {
+            if op == 0x18u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x26u8 && op <= 0x29u8 { .Some((op - 0x26u8).to_u16()) }
+            else { .None }
+        }
+        .Ref { .. } => {
+            if op == 0x19u8 { .Some(bc[pc + 1u64].to_u16()) }
+            else if op >= 0x2au8 && op <= 0x2du8 { .Some((op - 0x2au8).to_u16()) }
+            else { .None }
+        }
+        .Void => .None
+    }
+}
+
+priv fn find_param_slot_of_type(target_is_static: bool, target_sig: MethodSig, want_ty: JvmType, ordinal: i32) -> Option<u16> {
+    let slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+    let match_idx: i32 = 0i32
+    let want_ord = if ordinal < 0i32 { 0i32 } else { ordinal }
+    for p in target_sig.params.view_of() {
+        if jvm_types_equal(p, want_ty) {
+            if match_idx == want_ord {
+                return .Some(slot)
+            }
+            match_idx += 1i32
+        }
+        slot += type_slots(p)
+    }
+    .None
+}
+
+priv fn build_modify_var_stub(
+    mut target_cf: ClassFile,
+    target_is_static: bool,
+    target_sig: MethodSig,
+    handler_name: str,
+    handler_desc: str,
+    handler_is_static: bool,
+    var_ty: JvmType,
+    var_slot: u16,
+) -> (Vec<u8>, u16) fails { WeaveError } {
+    let hsig = parse_method_descriptor(handler_desc)?
+    let h_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
+    } catch { err => fail .Class { err } }
+    let bc: Vec<u8> = []
+    if !handler_is_static && !target_is_static {
+        bc.push(0x2au8) // aload_0
+    }
+    emit_load(mut bc, var_ty, var_slot)
+    let extra_h = if hsig.params.len() > 1u64 { hsig.params.len() - 1u64 } else { 0u64 }
+    if extra_h > 0u64 {
+        let p_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+        let pi: u64 = 0u64
+        while pi < extra_h && pi < target_sig.params.len() {
+            let tp = target_sig.params.view_of()[pi]
+            emit_load(mut bc, tp, p_slot)
+            p_slot += type_slots(tp)
+            pi += 1u64
+        }
+    }
+    bc.push(if handler_is_static { 0xb8u8 } else { 0xb7u8 })
+    emit_u16(mut bc, h_mref)
+    emit_store(mut bc, var_ty, var_slot)
+    let extra_s: u16 = 4u16 + hsig.param_slots
+    (move bc, extra_s)
+}
+
+priv fn weave_modify_variable(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyVariableSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else {
+        return false
+    }
+    let synthetic_name = "blood_mixin$$mv${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+    let var_ty = clone_jvm_type(hsig.params.view_of()[0u64])
+    if !jvm_types_equal(var_ty, hsig.ret) { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let bc_v = cur_code.bytecode.view_of()
+            // Collect (splice_pc, var_slot) pairs
+            let splice_targets: Vec<(u64, u16)> = []
+
+            if spec.at.value == "STORE" {
+                let pc: u64 = 0u64
+                let match_ord: i32 = 0i32
+                while pc < bc_v.len() {
+                    let ilen = instr_len(bc_v, pc)?
+                    if decode_local_store_slot(bc_v, pc, var_ty) is .Some(slot) {
+                        if spec.index < 0i32 || spec.index.to_u16() == slot {
+                            if spec.at.ordinal < 0i32 || spec.at.ordinal == match_ord {
+                                if pc + ilen < bc_v.len() {
+                                    splice_targets.push((pc + ilen, slot))
+                                }
+                            }
+                            match_ord += 1i32
+                        }
+                    }
+                    pc += ilen
+                }
+            } else if spec.at.value == "LOAD" {
+                let pc: u64 = 0u64
+                let match_ord: i32 = 0i32
+                while pc < bc_v.len() {
+                    let ilen = instr_len(bc_v, pc)?
+                    if decode_local_load_slot(bc_v, pc, var_ty) is .Some(slot) {
+                        if spec.index < 0i32 || spec.index.to_u16() == slot {
+                            if spec.at.ordinal < 0i32 || spec.at.ordinal == match_ord {
+                                splice_targets.push((pc, slot))
+                            }
+                            match_ord += 1i32
+                        }
+                    }
+                    pc += ilen
+                }
+            } else {
+                // Determine local slot from explicit `index` or matching parameter
+                let chosen_slot: Option<u16> = if spec.index >= 0i32 {
+                    .Some(spec.index.to_u16())
+                } else {
+                    find_param_slot_of_type(tm_is_static, target_sig, var_ty, spec.ordinal)
+                }
+                if chosen_slot is .Some(slot) {
+                    if spec.at.value == "HEAD" || spec.at.value.is_empty() {
+                        splice_targets.push((0u64, slot))
+                    } else if spec.at.value == "INVOKE" {
+                        let sites = find_invoke_sites(target_cf, bc_v, spec.at)?
+                        for site in sites.view_of() {
+                            let spc = if spec.at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                            if spc < bc_v.len() { splice_targets.push((spc, slot)) }
+                        }
+                    } else if spec.at.value == "FIELD" {
+                        let sites = find_field_sites(target_cf, bc_v, spec.at)?
+                        for site in sites.view_of() {
+                            let spc = if spec.at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                            if spc < bc_v.len() { splice_targets.push((spc, slot)) }
+                        }
+                    } else if spec.at.value == "RETURN" || spec.at.value == "TAIL" {
+                        let rpcs = find_return_pcs(bc_v)?
+                        if !rpcs.is_empty() {
+                            if spec.at.value == "TAIL" {
+                                splice_targets.push((rpcs.view_of()[rpcs.len() - 1u64], slot))
+                            } else {
+                                for ri in 0u64..rpcs.len() {
+                                    if spec.at.ordinal < 0i32 || spec.at.ordinal.to_u64() == ri {
+                                        splice_targets.push((rpcs.view_of()[ri], slot))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            for st in splice_targets.view_of() {
+                if !handler_added {
+                    let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                    let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                    add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                    handler_added = true
+                }
+                let built = build_modify_var_stub(
+                    mut target_cf,
+                    tm_is_static,
+                    target_sig,
+                    synthetic_name,
+                    handler_desc,
+                    spec.is_static,
+                    var_ty,
+                    st.1,
+                )?
+                if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                patches.push(BytecodePatch {
+                    pc: st.0,
+                    replace_len: 0u64,
+                    stub: move built.0,
+                    cancel_frame: .None,
+                })
+                stats.modify_vars_woven += 1u64
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf,
+                    tm_is_static,
+                    tm_is_init,
+                    target_sig,
+                    cur_code,
+                    patches.view_of(),
+                    max_extra_stack,
+                    cur_code.max_locals,
+                    mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── MixinExtras `@ModifyReturnValue` weaver ─────────────────────────────────
+
+priv fn weave_modify_return_value(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyReturnValueSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else {
+        return false
+    }
+    let synthetic_name = "blood_mixin$$mrv${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+            if target_sig.ret is .Void { continue }
+            if !jvm_types_equal(hsig.params.view_of()[0u64], target_sig.ret) || !jvm_types_equal(hsig.ret, target_sig.ret) {
+                continue
+            }
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let ret_pcs = find_return_pcs(cur_code.bytecode.view_of())?
+            if ret_pcs.is_empty() {
+                taken.code = .Some(move cur_code)
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let target_ret_pcs: Vec<u64> = []
+            if spec.at_points.is_empty() {
+                for rpc in ret_pcs.view_of() { target_ret_pcs.push(rpc) }
+            } else {
+                for at in spec.at_points.view_of() {
+                    if at.value == "TAIL" {
+                        let lpc = ret_pcs.view_of()[ret_pcs.len() - 1u64]
+                        if !target_ret_pcs.contains(lpc) { target_ret_pcs.push(lpc) }
+                    } else if at.value == "RETURN" {
+                        for ri in 0u64..ret_pcs.len() {
+                            if at.ordinal < 0i32 || at.ordinal.to_u64() == ri {
+                                let rpc = ret_pcs.view_of()[ri]
+                                if !target_ret_pcs.contains(rpc) { target_ret_pcs.push(rpc) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for rpc in target_ret_pcs.view_of() {
+                if !handler_added {
+                    let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                    let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                    add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                    handler_added = true
+                }
+                let h_mref = try {
+                    cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)?
+                } catch { err => fail .Class { err } }
+
+                let bc: Vec<u8> = []
+                let next_local = cur_code.max_locals
+                let extra_h = hsig.params.len() - 1u64
+                if spec.is_static && extra_h == 0u64 {
+                    // Return value is already on top of operand stack!
+                    bc.push(0xb8u8)
+                    emit_u16(mut bc, h_mref)
+                } else {
+                    let ret_slot = next_local
+                    emit_store(mut bc, target_sig.ret, ret_slot)
+                    next_local += type_slots(target_sig.ret)
+                    if !spec.is_static && !tm_is_static {
+                        bc.push(0x2au8) // aload_0
+                    }
+                    emit_load(mut bc, target_sig.ret, ret_slot)
+                    if extra_h > 0u64 {
+                        let p_slot: u16 = if tm_is_static { 0u16 } else { 1u16 }
+                        let pi: u64 = 0u64
+                        while pi < extra_h && pi < target_sig.params.len() {
+                            let tp = target_sig.params.view_of()[pi]
+                            emit_load(mut bc, tp, p_slot)
+                            p_slot += type_slots(tp)
+                            pi += 1u64
+                        }
+                    }
+                    bc.push(if spec.is_static { 0xb8u8 } else { 0xb7u8 })
+                    emit_u16(mut bc, h_mref)
+                }
+                let extra_s: u16 = 4u16 + hsig.param_slots
+                if extra_s > max_extra_stack { max_extra_stack = extra_s }
+                if next_local > max_min_locals { max_min_locals = next_local }
+                patches.push(BytecodePatch {
+                    pc: rpc,
+                    replace_len: 0u64,
+                    stub: move bc,
+                    cancel_frame: .None,
+                })
+                stats.modify_returns_woven += 1u64
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf,
+                    tm_is_static,
+                    tm_is_init,
+                    target_sig,
+                    cur_code,
+                    patches.view_of(),
+                    max_extra_stack,
+                    max_min_locals,
+                    mut stats,
                 )?
                 taken.code = .Some(move spliced)
                 woven_any = true
@@ -2211,9 +3671,303 @@ pub fn weave_mixin_into_class(
             modified = true
         }
     }
+    for rd in spec.redirects.view_of() {
+        handler_seq += 1u64
+        if weave_redirect(mixin_cf, mut target_cf, rd, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for ma in spec.modify_args.view_of() {
+        handler_seq += 1u64
+        if weave_modify_arg(mixin_cf, mut target_cf, ma, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for mv in spec.modify_vars.view_of() {
+        handler_seq += 1u64
+        if weave_modify_variable(mixin_cf, mut target_cf, mv, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for mr in spec.modify_returns.view_of() {
+        handler_seq += 1u64
+        if weave_modify_return_value(mixin_cf, mut target_cf, mr, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
 
     if modified {
         stats.mixins_applied += 1u64
     }
     modified
+}
+
+// ── In-Memory JAR Weaving Pipeline (shared by `blood-mixin` & `blood-mod-aot`) ──
+
+pub struct WovenClassBytes {
+    pub internal_name: str
+    pub bytes: Vec<u8>
+    pub modified: bool
+}
+
+pub struct InMemoryWeaveResult {
+    pub classes: Vec<WovenClassBytes>
+    pub mixin_class_names: Vec<str>
+    pub stats: WeaveStats
+    pub mods_loaded: u64
+    pub configs_loaded: u64
+    pub refmaps_loaded: u64
+    pub mixin_classes_loaded: u64
+    pub access_rules_loaded: u64
+    pub classes_matched: u64
+    pub classes_modified: u64
+    pub errors: Vec<str>
+}
+
+priv fn target_class_selected(internal_name: str, prefix: str, exact_classes: [str]) -> bool {
+    if !exact_classes.is_empty() {
+        for ec in exact_classes {
+            if internal_name == ec {
+                return true
+            }
+        }
+        return false
+    }
+    prefix.is_empty() || internal_name.starts_with(prefix)
+}
+
+/// Weave ordered mod JAR bytes (AW/AT + refmap-remapped `@Mixin` classes) into target JAR
+/// bytes completely in memory.
+/// When `include_unmodified_targets` is true, returns ALL selected target classes (with woven
+/// classes replaced in-place) so `blood-mod-aot` can lower the complete woven target module.
+pub fn weave_jar_bytes_in_memory(
+    target_jar_bytes: [u8],
+    mixin_jar_bytes_list: [Vec<u8>],
+    mixin_labels: [str],
+    prefix: str,
+    exact_classes: [str],
+    refmap_env: str,
+    include_unmodified_targets: bool,
+) -> InMemoryWeaveResult fails { MetaError } {
+    let bundles: Vec<ModWeaveBundle> = []
+    let target_rule_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
+    let target_mixin_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
+    let affected_classes: Set<str> = Set.new()
+    let stats = empty_weave_stats()
+    let errors: Vec<str> = []
+
+    let mods_loaded: u64 = 0u64
+    let configs_loaded: u64 = 0u64
+    let refmaps_loaded: u64 = 0u64
+    let mixin_classes_loaded: u64 = 0u64
+    let access_rules_loaded: u64 = 0u64
+    let mixin_class_names: Vec<str> = []
+
+    for mi in 0u64..mixin_jar_bytes_list.len() {
+        let label = if mi < mixin_labels.len() { mixin_labels[mi].clone() } else { "mod_$mi" }
+        let bundle = load_mod_jar_bundle(mixin_jar_bytes_list[mi].view_of(), label, .All) catch {
+            MetaError.Zip { .. } => {
+                errors.push("zip error loading mixin jar $label")
+                continue
+            }
+            MetaError.Class { path, .. } => {
+                errors.push("class error loading mixin jar $label ($path)")
+                continue
+            }
+            MetaError.Json { path, detail } => {
+                errors.push("json error loading mixin jar $label ($path: $detail)")
+                continue
+            }
+            MetaError.Toml { path, detail } => {
+                errors.push("toml error loading mixin jar $label ($path: $detail)")
+                continue
+            }
+            MetaError.Parse { path, detail, .. } => {
+                errors.push("parse error loading mixin jar $label ($path: $detail)")
+                continue
+            }
+            MetaError.Io { .. } => {
+                errors.push("io error loading mixin jar $label")
+                continue
+            }
+        }
+        let remapped_hits = resolve_bundle_refmaps(mut bundle, refmap_env)
+        stats.refmap_remaps_applied += remapped_hits
+
+        let bidx = bundles.len()
+        mods_loaded += 1u64
+        configs_loaded += bundle.mixin_configs.len()
+        refmaps_loaded += bundle.refmaps.len()
+        access_rules_loaded += bundle.access_rules.len()
+        mixin_classes_loaded += bundle.mixins.len()
+
+        let rules_v = bundle.access_rules.view_of()
+        for ridx in 0u64..rules_v.len() {
+            let cn = rules_v[ridx].class_name.clone()
+            let _ins = affected_classes.insert(cn.clone())
+            if target_rule_idxs.lookup(cn) is .Some(v) {
+                v.push((bidx, ridx))
+                target_rule_idxs.insert(move cn, move v)
+            } else {
+                let v: Vec<(u64, u64)> = [(bidx, ridx)]
+                target_rule_idxs.insert(move cn, move v)
+            }
+        }
+        let mixins_v = bundle.mixins.view_of()
+        for midx in 0u64..mixins_v.len() {
+            let mcls_name = mixins_v[midx].spec.mixin_class.clone()
+            if !mixin_class_names.contains(mcls_name) {
+                mixin_class_names.push(move mcls_name)
+            }
+            for tc in mixins_v[midx].spec.target_classes.view_of() {
+                let _ins = affected_classes.insert(tc.clone())
+                if target_mixin_idxs.lookup(tc) is .Some(v) {
+                    v.push((bidx, midx))
+                    target_mixin_idxs.insert(tc.clone(), move v)
+                } else {
+                    let v: Vec<(u64, u64)> = [(bidx, midx)]
+                    target_mixin_idxs.insert(tc.clone(), move v)
+                }
+            }
+        }
+        bundles.push(move bundle)
+    }
+
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(target_jar_bytes, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
+
+    let classes_out: Vec<WovenClassBytes> = []
+    let handler_seq: u64 = 0u64
+    let classes_matched: u64 = 0u64
+    let classes_modified: u64 = 0u64
+    let bundles_v = bundles.view_of()
+
+    for ei in 0u64..entries.len() {
+        let ep = entries[ei].path
+        if !ep.ends_with(".class") || ep == "module-info.class" || ep.ends_with("/module-info.class") {
+            continue
+        }
+        let internal_name = ep[0u64..ep.len() - 6u64].clone()
+        if !target_class_selected(internal_name, prefix, exact_classes) {
+            continue
+        }
+        let is_affected = affected_classes.contains(internal_name)
+        if !is_affected && !include_unmodified_targets {
+            continue
+        }
+
+        buf.clear()
+        let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch {
+            err => fail .Zip { err }
+        }
+        if !is_affected {
+            classes_out.push(WovenClassBytes {
+                internal_name: move internal_name,
+                bytes: buf.slice(0u64, buf.len()),
+                modified: false,
+            })
+            continue
+        }
+
+        classes_matched += 1u64
+        let cf = parse_class(buf.view_of()) catch {
+            err => {
+                errors.push("parse failed: $ep (${err})")
+                if include_unmodified_targets {
+                    classes_out.push(WovenClassBytes {
+                        internal_name: move internal_name,
+                        bytes: buf.slice(0u64, buf.len()),
+                        modified: false,
+                    })
+                }
+                continue
+            }
+        }
+
+        let modified = false
+        if target_rule_idxs.get_view(internal_name) is .Some(ridxs) {
+            for pair in ridxs.view_of() {
+                let rule = bundles_v[pair.0].access_rules.view_of()[pair.1]
+                if apply_access_rule(mut cf, rule, mut stats) {
+                    modified = true
+                }
+            }
+        }
+
+        if target_mixin_idxs.get_view(internal_name) is .Some(midxs) {
+            // Sort mixins targeting this class by priority ascending (SpongePowered Mixin spec)
+            let ordered: Vec<(i32, u64, u64)> = Vec.with_capacity(midxs.len())
+            for pair in midxs.view_of() {
+                let prio = bundles_v[pair.0].mixins.view_of()[pair.1].spec.priority
+                ordered.push((prio, pair.0, pair.1))
+            }
+            ordered.sort_by { a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            for item in ordered.view_of() {
+                let entry = bundles_v[item.1].mixins.view_of()[item.2]
+                let ok = weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut handler_seq, mut stats) catch {
+                    WeaveError.Class { err } => {
+                        errors.push("weave class error: ${entry.spec.mixin_class} -> $internal_name (${err})")
+                        false
+                    }
+                    WeaveError.InvalidDescriptor { desc } => {
+                        errors.push("weave bad descriptor: ${entry.spec.mixin_class} -> $internal_name ($desc)")
+                        false
+                    }
+                    WeaveError.InvalidBytecode { pc, opcode } => {
+                        errors.push("weave bad bytecode: ${entry.spec.mixin_class} -> $internal_name (pc=$pc op=$opcode)")
+                        false
+                    }
+                    WeaveError.BranchOverflow { pc, delta } => {
+                        errors.push("weave branch overflow: ${entry.spec.mixin_class} -> $internal_name (pc=$pc delta=$delta)")
+                        false
+                    }
+                }
+                if ok {
+                    modified = true
+                }
+            }
+        }
+
+        if modified {
+            let out_bytes = write_class(cf) catch {
+                err => {
+                    errors.push("emit failed: $internal_name (${err})")
+                    continue
+                }
+            }
+            classes_modified += 1u64
+            classes_out.push(WovenClassBytes {
+                internal_name: move internal_name,
+                bytes: move out_bytes,
+                modified: true,
+            })
+        } else if include_unmodified_targets {
+            classes_out.push(WovenClassBytes {
+                internal_name: move internal_name,
+                bytes: buf.slice(0u64, buf.len()),
+                modified: false,
+            })
+        }
+    }
+
+    InMemoryWeaveResult {
+        classes: move classes_out,
+        mixin_class_names: move mixin_class_names,
+        stats: move stats,
+        mods_loaded,
+        configs_loaded,
+        refmaps_loaded,
+        mixin_classes_loaded,
+        access_rules_loaded,
+        classes_matched,
+        classes_modified,
+        errors: move errors,
+    }
 }

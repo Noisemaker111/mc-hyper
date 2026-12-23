@@ -609,6 +609,133 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     0u8
 }
 
+priv fn cmd_run_woven(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, AotBridgeC } fails { std.sys.IoError } {
+    let target_jar: str = ""
+    let mixin_jars: Vec<str> = []
+    let aot_cache: str = ".aot-cache"
+    let refmap_version: str = ""
+    let refmap_env: str = ""
+    let loader_version: str = ""
+    let target_only = false
+    let pos_args: Vec<str> = []
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--target-jar" && i + 1u64 < args.len() {
+            target_jar = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--mixin-jar" && i + 1u64 < args.len() {
+            mixin_jars.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if args[i] == "--aot-cache" && i + 1u64 < args.len() {
+            aot_cache = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--refmap-version" && i + 1u64 < args.len() {
+            refmap_version = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--refmap-env" && i + 1u64 < args.len() {
+            refmap_env = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--loader-version" && i + 1u64 < args.len() {
+            loader_version = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--target-only" {
+            target_only = true
+            i += 1u64
+        } else {
+            pos_args.push(args[i].clone())
+            i += 1u64
+        }
+    }
+
+    if target_jar.is_empty() || pos_args.len() < 3u64 {
+        write_line("usage: blood-jvm run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] [--refmap-version V] [--refmap-env E] [--loader-version V] [--target-only] <class> <method> <desc> [int_args...]")?
+        return 1u8
+    }
+
+    let class_name = pos_args[0u64]
+    let method_name = pos_args[1u64]
+    let descriptor = pos_args[2u64]
+    let jargs: Vec<JvmVal> = []
+    for pi in 3u64..pos_args.len() {
+        let v = std.num.parse_i64(pos_args[pi]) catch {
+            std.Malformed { .. } => 0i64
+            std.Overflow { .. } => 0i64
+        }
+        jargs.push(jval_int(v.to_i32()))
+    }
+
+    let vm = Vm.new()
+    defer { vm.close_aot() }
+
+    // 1. Resolve composite BLAKE3 cache -> weave+AOT on miss, <5 ms dlopen on warm hit
+    let aot_bin = find_aot_compiler_bin()
+    let wopts = WovenLoadOptions {
+        refmap_version: move refmap_version,
+        refmap_env: move refmap_env,
+        loader_version: move loader_version,
+        target_only,
+    }
+    let t_aot0 = std.perf.now_ns()
+    let wres = try {
+        vm.load_or_compile_woven_aot(target_jar, aot_cache, aot_bin, mixin_jars.view_of(), wopts)?
+    } catch {
+        err => {
+            write_line("WOVEN_AOT_FAIL: ${fmt_aot_err(err)}")?
+            return 1u8
+        }
+    }
+    let aot_ms = (std.perf.now_ns() - t_aot0).to_f64() / 1_000_000.0f64
+
+    // 2. Overlay persisted woven `.class` files FIRST so woven metadata/bytecode wins over raw JAR
+    let woven_dir = std.path.join(wres.cache_dir, "woven")
+    for wc in wres.woven_classes.view_of() {
+        let wpath = "$woven_dir/$wc.class"
+        let wbytes = try { std.sys.Fs.read(wpath)? } catch {
+            std.sys.IoError { .. } => {
+                write_line("WOVEN_CLASS_MISSING $wpath")?
+                continue
+            }
+        }
+        let _cid = try { vm.load_class_bytes(wbytes.view_of())? } catch {
+            err => {
+                write_line("WOVEN_CLASS_LOAD_FAIL $wc: ${fmt_jvm_err(err)}")?
+                return 1u8
+            }
+        }
+    }
+
+    // 3. Load remaining unmodified target & mod helper classes
+    try { load_input_into_vm(mut vm, target_jar, "")? } catch {
+        err => {
+            write_line("TARGET_LOAD_FAIL: ${fmt_jar_err(err)}")?
+            return 1u8
+        }
+    }
+    for mp in mixin_jars.view_of() {
+        try { load_input_into_vm(mut vm, mp, "")? } catch {
+            err => {
+                write_line("MOD_LOAD_FAIL $mp: ${fmt_jar_err(err)}")?
+                return 1u8
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let res = try { vm.invoke_static(class_name, method_name, descriptor, jargs.view_of())? } catch {
+        err => {
+            write_line("RUN_FAIL: ${fmt_jvm_err(err)}")?
+            return 1u8
+        }
+    }
+    let dt = std.perf.now_ns() - t0
+    let exec_ms = dt.to_f64() / 1_000_000.0f64
+    let rv = fmt_val(res, vm.state.heap)
+    let hit_s = if wres.cache_hit { "CACHE_HIT" } else { "WOVEN_COMPILED" }
+    write_line("WOVEN_RESULT $class_name.$method_name$descriptor => $rv | aot=$hit_s(syms=${wres.symbols_loaded},woven=${wres.woven_classes.len()},load=${aot_ms}ms) aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | exec=${exec_ms} ms")?
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { AotBridgeC } {
@@ -616,7 +743,7 @@ pub fn main() -> u8 {
             try {
                 if args.is_empty() {
                     write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + hybrid AOT/bytecode runtime")?
-                    write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
+                    write_line("commands: scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] <class> <method> <desc> [args...] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
                     return 0u8
                 }
                 let cmd = args[0u64]
@@ -626,6 +753,8 @@ pub fn main() -> u8 {
                     cmd_run(args.view_of(), false)?
                 } else if cmd == "run-jar" {
                     cmd_run(args.view_of(), true)?
+                } else if cmd == "run-woven" {
+                    cmd_run_woven(args.view_of())?
                 } else if cmd == "bench" {
                     cmd_bench(args.view_of())?
                 } else if cmd == "mc-proof" {

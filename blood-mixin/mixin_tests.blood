@@ -275,6 +275,10 @@ test "weave_accessor_invoker_overwrite_and_inject_head_return" {
                 is_static: false,
             },
         ],
+        redirects: [],
+        modify_vars: [],
+        modify_args: [],
+        modify_returns: [],
         phase2_hooks: [],
     }
 
@@ -327,4 +331,209 @@ test "ldc_promotes_to_ldc_w_when_remapped_cp_exceeds_255" {
     assert(remapped.bytecode.len() == 4u64)
     assert(remapped.bytecode.view_of()[0u64] == 0x13u8)
     assert(remapped.bytecode.view_of()[3u64] == 0xb0u8)
+}
+
+test "refmap_json_remapping_and_env_selection" {
+    let rm_json = """
+{
+  "mappings": {
+    "com/mod/mixin/TargetMixin": {
+      "compute(I)I": "Lnet/minecraft/class_100;method_200(I)I",
+      "Lnet/minecraft/Helper;scale(I)I": "Lnet/minecraft/class_101;method_201(I)I",
+      "count": "field_300:I",
+      "net.minecraft.Target": "net/minecraft/class_100"
+    }
+  },
+  "data": {
+    "named:intermediary": {
+      "com/mod/mixin/TargetMixin": {
+        "compute(I)I": "Lnet/minecraft/class_100;method_200(I)I"
+      }
+    },
+    "searge": {
+      "com/mod/mixin/TargetMixin": {
+        "compute(I)I": "Lnet/minecraft/Target;m_9999_(I)I"
+      }
+    }
+  }
+}
+"""
+    let rm = parse_refmap_json(std.bytes.of_str(rm_json).view_of(), "mod.refmap.json")?
+    let rms: Vec<RefmapData> = [move rm]
+
+    let base_spec = MixinClassSpec {
+        mixin_class: "com/mod/mixin/TargetMixin",
+        target_classes: ["net/minecraft/Target"],
+        priority: 1000i32,
+        is_interface: false,
+        shadow_fields: [],
+        shadow_methods: [],
+        unique_fields: [],
+        unique_methods: [],
+        injects: [
+            InjectSpec {
+                handler_name: "onScale",
+                handler_desc: "(ILorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                is_static: true,
+                target_methods: ["compute(I)I"],
+                at_points: [AtSpec { value: "INVOKE", target: "Lnet/minecraft/Helper;scale(I)I", ordinal: -1i32, shift: "", opcode: -1i32 }],
+                cancellable: false,
+                require: 1i32,
+                remap: true,
+            },
+        ],
+        overwrites: [],
+        accessors: [
+            AccessorSpec {
+                method_name: "getCount",
+                descriptor: "()I",
+                target_field: "count",
+                is_setter: false,
+                is_mutable: false,
+                is_static: false,
+            },
+        ],
+        invokers: [],
+        redirects: [],
+        modify_vars: [],
+        modify_args: [],
+        modify_returns: [],
+        phase2_hooks: [],
+    }
+
+    let res_inter = apply_refmap_to_spec(base_spec, rms.view_of(), "mod.refmap.json", "named:intermediary")
+    assert(res_inter.1 >= 4u64)
+    assert(res_inter.0.target_classes.contains("net/minecraft/class_100"))
+    assert(res_inter.0.injects.view_of()[0u64].target_methods.contains("Lnet/minecraft/class_100;method_200(I)I"))
+    assert(res_inter.0.injects.view_of()[0u64].at_points.view_of()[0u64].target == "Lnet/minecraft/class_101;method_201(I)I")
+    assert(res_inter.0.accessors.view_of()[0u64].target_field == "field_300")
+
+    let res_srg = apply_refmap_to_spec(base_spec, rms.view_of(), "mod.refmap.json", "searge")
+    assert(res_srg.0.injects.view_of()[0u64].target_methods.contains("Lnet/minecraft/Target;m_9999_(I)I"))
+}
+
+test "weave_redirect_modify_arg_modify_var_modify_return_and_at_invoke_field" {
+    let target = make_empty_class("net/example/Calc", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    add_field(mut target, ACC_PUBLIC | ACC_STATIC, "BIAS", "I")?
+    let helper_ref = cp_add_methodref(mut target.cp, "net/example/Calc", "scale", "(I)I")?
+    let bias_ref = cp_add_fieldref(mut target.cp, "net/example/Calc", "BIAS", "I")?
+
+    // static int scale(int v) { return v * 2; } -> iload_0; iconst_2; imul; ireturn
+    add_method_code(mut target, ACC_PUBLIC | ACC_STATIC, "scale", "(I)I", 2u16, 1u16, [0x1au8, 0x05u8, 0x68u8, 0xacu8], [])?
+
+    // static int pipeline(int x) { return scale(x) + BIAS; }
+    // iload_0; invokestatic scale; getstatic BIAS; iadd; ireturn
+    let pbc: Vec<u8> = [
+        0x1au8,
+        0xb8u8, ((helper_ref >> 8u16) & 0xffu16).to_u8(), (helper_ref & 0xffu16).to_u8(),
+        0xb2u8, ((bias_ref >> 8u16) & 0xffu16).to_u8(), (bias_ref & 0xffu16).to_u8(),
+        0x60u8,
+        0xacu8,
+    ]
+    add_method_code(mut target, ACC_PUBLIC | ACC_STATIC, "pipeline", "(I)I", 2u16, 1u16, move pbc, [])?
+
+    let mx = make_empty_class("com/mod/CalcMixin", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    // @ModifyVariable: static int bumpX(int x) { return x + 1; }
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "bumpX", "(I)I", 2u16, 1u16, [0x1au8, 0x04u8, 0x60u8, 0xacu8], [])?
+    // @ModifyArg: static int boostArg(int a) { return a + 3; }
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "boostArg", "(I)I", 2u16, 1u16, [0x1au8, 0x06u8, 0x60u8, 0xacu8], [])?
+    // @Redirect(FIELD): static int redirectBias() { return 10; }
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "redirectBias", "()I", 1u16, 0u16, [0x10u8, 10u8, 0xacu8], [])?
+    // @ModifyReturnValue: static int postRet(int r) { return r + 5; }
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "postRet", "(I)I", 2u16, 1u16, [0x1au8, 0x08u8, 0x60u8, 0xacu8], [])?
+    // @Inject(INVOKE) + @Inject(FIELD): static void onSite(int x, CallbackInfoReturnable cir) { return; }
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "onSite", "(ILorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V", 0u16, 2u16, [0xb1u8], [])?
+
+    let spec = MixinClassSpec {
+        mixin_class: "com/mod/CalcMixin",
+        target_classes: ["net/example/Calc"],
+        priority: 1000i32,
+        is_interface: false,
+        shadow_fields: [],
+        shadow_methods: [],
+        unique_fields: [],
+        unique_methods: [],
+        injects: [
+            InjectSpec {
+                handler_name: "onSite",
+                handler_desc: "(ILorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+                is_static: true,
+                target_methods: ["pipeline(I)I"],
+                at_points: [
+                    AtSpec { value: "INVOKE", target: "Lnet/example/Calc;scale(I)I", ordinal: 0i32, shift: "BEFORE", opcode: -1i32 },
+                    AtSpec { value: "FIELD", target: "Lnet/example/Calc;BIAS:I", ordinal: 0i32, shift: "BEFORE", opcode: 178i32 },
+                ],
+                cancellable: false,
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        overwrites: [],
+        accessors: [],
+        invokers: [],
+        redirects: [
+            RedirectSpec {
+                handler_name: "redirectBias",
+                handler_desc: "()I",
+                is_static: true,
+                target_methods: ["pipeline(I)I"],
+                at: AtSpec { value: "FIELD", target: "Lnet/example/Calc;BIAS:I", ordinal: 0i32, shift: "", opcode: 178i32 },
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        modify_vars: [
+            ModifyVariableSpec {
+                handler_name: "bumpX",
+                handler_desc: "(I)I",
+                is_static: true,
+                target_methods: ["pipeline(I)I"],
+                at: AtSpec { value: "HEAD", target: "", ordinal: -1i32, shift: "", opcode: -1i32 },
+                args_only: true,
+                index: -1i32,
+                ordinal: 0i32,
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        modify_args: [
+            ModifyArgSpec {
+                handler_name: "boostArg",
+                handler_desc: "(I)I",
+                is_static: true,
+                target_methods: ["pipeline(I)I"],
+                at: AtSpec { value: "INVOKE", target: "Lnet/example/Calc;scale(I)I", ordinal: 0i32, shift: "", opcode: -1i32 },
+                arg_index: 0i32,
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        modify_returns: [
+            ModifyReturnValueSpec {
+                handler_name: "postRet",
+                handler_desc: "(I)I",
+                is_static: true,
+                target_methods: ["pipeline(I)I"],
+                at_points: [AtSpec { value: "RETURN", target: "", ordinal: -1i32, shift: "", opcode: -1i32 }],
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        phase2_hooks: [],
+    }
+
+    let stats = empty_weave_stats()
+    let seq: u64 = 0u64
+    let ok = weave_mixin_into_class(mx, spec, mut target, mut seq, mut stats)?
+    assert(ok)
+    assert(stats.injects_invoke_woven == 1u64)
+    assert(stats.injects_field_woven == 1u64)
+    assert(stats.redirects_woven == 1u64)
+    assert(stats.modify_vars_woven == 1u64)
+    assert(stats.modify_args_woven == 1u64)
+    assert(stats.modify_returns_woven == 1u64)
+
+    let bytes = write_class(target)?
+    let reparsed = parse_class(bytes.view_of())?
+    assert(reparsed.methods.len() >= 7u64)
 }

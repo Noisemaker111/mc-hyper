@@ -810,6 +810,75 @@ pub fn load_jar_bundle(data: [u8], prefix: str, exact_classes: [str]) -> LoadedJ
     }
 }
 
+/// Build a `LoadedJarBundle` from in-memory woven target classes plus ordered mixin mod JARs.
+/// When `include_mod_classes` is true, also includes all non-`@Mixin` helper classes from the
+/// mod JARs (skipping raw `@Mixin` classes already woven into targets and any duplicate names).
+pub fn load_woven_jar_bundle(
+    woven_classes: [mixin.WovenClassBytes],
+    mixin_class_names: [str],
+    mixin_jar_bytes_list: [Vec<u8>],
+    include_mod_classes: bool,
+) -> LoadedJarBundle fails { JarError } {
+    let classes: Vec<ClassFile> = Vec.with_capacity(woven_classes.len())
+    let mods: Vec<ModMetadata> = []
+    let seen: Set<str> = Set.new()
+    let mixin_set: Set<str> = Set.new()
+    for mn in mixin_class_names {
+        let _i = mixin_set.insert(mn.clone())
+    }
+    let max_major: u16 = 0u16
+    let nested_jars: u64 = 0u64
+    let nested_classes: u64 = 0u64
+
+    // 1. Parse all woven & unmodified target classes
+    for wc in woven_classes {
+        let cf = try { parse_class(wc.bytes.view_of())? } catch {
+            err => fail .Class { path: "${wc.internal_name}.class", err }
+        }
+        if cf.major_version > max_major {
+            max_major = cf.major_version
+        }
+        let _ins = seen.insert(cf.this_name.clone())
+        classes.push(move cf)
+    }
+
+    // 2. Load mod metadata (and optionally non-mixin mod helper classes) from each mixin JAR
+    let empty_exact: Vec<str> = []
+    for mj in mixin_jar_bytes_list {
+        let mod_classes: Vec<ClassFile> = []
+        let sub = load_jar_depth(
+            mj.view_of(),
+            "",
+            empty_exact.view_of(),
+            0u32,
+            8u32,
+            mut mod_classes,
+            mut mods,
+            mut max_major,
+        )?
+        nested_jars += sub.0
+        if include_mod_classes {
+            nested_classes += sub.1
+            while !mod_classes.is_empty() {
+                let cf = mod_classes.pop() catch { NotFound => break }
+                if seen.contains(cf.this_name) || mixin_set.contains(cf.this_name) {
+                    continue
+                }
+                let _ins = seen.insert(cf.this_name.clone())
+                classes.push(move cf)
+            }
+        }
+    }
+
+    LoadedJarBundle {
+        classes: move classes,
+        mods: move mods,
+        nested_jar_count: nested_jars,
+        nested_class_count: nested_classes,
+        max_class_major: max_major,
+    }
+}
+
 pub fn loader_kind_name(k: ModLoaderKind) -> str {
     match k {
         .Fabric => "fabric"

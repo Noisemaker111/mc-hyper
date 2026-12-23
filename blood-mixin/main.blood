@@ -166,16 +166,24 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
         let ov_c: u64 = 0u64
         let acc_c: u64 = 0u64
         let inv_c: u64 = 0u64
+        let red_c: u64 = 0u64
+        let mvar_c: u64 = 0u64
+        let marg_c: u64 = 0u64
+        let mret_c: u64 = 0u64
         let p2_c: u64 = 0u64
         for m in b.mixins.view_of() {
             inj_c += m.spec.injects.len()
             ov_c += m.spec.overwrites.len()
             acc_c += m.spec.accessors.len()
             inv_c += m.spec.invokers.len()
+            red_c += m.spec.redirects.len()
+            mvar_c += m.spec.modify_vars.len()
+            marg_c += m.spec.modify_args.len()
+            mret_c += m.spec.modify_returns.len()
             p2_c += m.spec.phase2_hooks.len()
         }
         let ids = std.text.join(b.mod_ids, ",")
-        write_line("MOD $path | ids=[$ids] configs=${b.mixin_configs.len()} mixins=${b.mixins.len()} aw_at=${b.access_rules.len()} inject=$inj_c overwrite=$ov_c accessor=$acc_c invoker=$inv_c phase2=$p2_c")?
+        write_line("MOD $path | ids=[$ids] configs=${b.mixin_configs.len()} refmaps=${b.refmaps.len()} mixins=${b.mixins.len()} aw_at=${b.access_rules.len()} inject=$inj_c redirect=$red_c mod_var=$mvar_c mod_arg=$marg_c mod_ret=$mret_c overwrite=$ov_c accessor=$acc_c invoker=$inv_c phase2=$p2_c")?
         tot_configs += b.mixin_configs.len()
         tot_mixins += b.mixins.len()
         tot_aw_at += b.access_rules.len()
@@ -194,16 +202,20 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
 
 priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 3u64 {
-        write_line("usage: blood-mixin weave <target.jar> <mod1.jar> [mod2.jar ...] [--out-dir <dir>]")?
+        write_line("usage: blood-mixin weave <target.jar> <mod1.jar> [mod2.jar ...] [--out-dir <dir>] [--refmap-env <env>]")?
         return 1u8
     }
     let target_jar_path = args[1u64]
     let out_dir: str = ""
+    let refmap_env: str = ""
     let mod_paths: Vec<str> = []
     let i: u64 = 2u64
     while i < args.len() {
         if args[i] == "--out-dir" && i + 1u64 < args.len() {
             out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--refmap-env" && i + 1u64 < args.len() {
+            refmap_env = args[i + 1u64].clone()
             i += 2u64
         } else {
             mod_paths.push(args[i].clone())
@@ -220,6 +232,8 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let affected_classes: Set<str> = Set.new()
     let mod_loaded_count: u64 = 0u64
     let config_count: u64 = 0u64
+    let refmap_count: u64 = 0u64
+    let refmap_remaps: u64 = 0u64
     let total_mixin_classes: u64 = 0u64
     let total_access_rules: u64 = 0u64
 
@@ -230,9 +244,11 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
                 continue
             }
         }
+        refmap_remaps += resolve_bundle_refmaps(mut bundle, refmap_env)
         let bidx = bundles.len()
         mod_loaded_count += 1u64
         config_count += bundle.mixin_configs.len()
+        refmap_count += bundle.refmaps.len()
         total_access_rules += bundle.access_rules.len()
         total_mixin_classes += bundle.mixins.len()
         let rules_v = bundle.access_rules.view_of()
@@ -283,6 +299,7 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
 
     let stats = empty_weave_stats()
+    stats.refmap_remaps_applied = refmap_remaps
     let handler_seq: u64 = 0u64
     let classes_matched: u64 = 0u64
     let classes_emitted: u64 = 0u64
@@ -328,10 +345,18 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
             }
         }
 
-        // Apply all Mixin classes targeting this class
+        // Apply all Mixin classes targeting this class in priority order
         if target_mixin_idxs.get_view(internal_name) is .Some(midxs) {
+            let ordered: Vec<(i32, u64, u64)> = Vec.with_capacity(midxs.len())
             for pair in midxs.view_of() {
-                let entry = bundles_v[pair.0].mixins.view_of()[pair.1]
+                let prio = bundles_v[pair.0].mixins.view_of()[pair.1].spec.priority
+                ordered.push((prio, pair.0, pair.1))
+            }
+            ordered.sort_by { a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            for item in ordered.view_of() {
+                let entry = bundles_v[item.1].mixins.view_of()[item.2]
                 let ok = try {
                     weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut handler_seq, mut stats)?
                 } catch {
@@ -376,10 +401,10 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let weave_ms = (t_done - t_weave_start).to_f64() / 1_000_000.0f64
     let total_ms = (t_done - t_start).to_f64() / 1_000_000.0f64
 
-    write_line("WEAVE_SUMMARY target=$target_jar_path mods=$mod_loaded_count configs=$config_count mixin_classes=$total_mixin_classes access_rules=$total_access_rules")?
-    write_line("WEAVE_EMITTED matched_classes=$classes_matched emitted_classes=$classes_emitted emitted_bytes=$emitted_bytes errors=$weave_errors")?
+    write_line("WEAVE_SUMMARY target=$target_jar_path mods=$mod_loaded_count configs=$config_count refmaps=$refmap_count refmap_remaps=${stats.refmap_remaps_applied} mixin_classes=$total_mixin_classes access_rules=$total_access_rules")?
+    write_line("WEAVE_EMITTED matched_classes=$classes_matched emitted_classes=$classes_emitted emitted_bytes=$emitted_bytes stackmaps_synthesized=${stats.stackmaps_synthesized} errors=$weave_errors")?
     write_line("WEAVE_ACCESS applied=${stats.access_rules_applied} classes=${stats.classes_widened} fields=${stats.fields_widened} methods=${stats.methods_widened}")?
-    write_line("WEAVE_MIXINS applied=${stats.mixins_applied} inject_head=${stats.injects_head_woven} inject_return=${stats.injects_return_woven} inject_tail=${stats.injects_tail_woven} overwrite=${stats.overwrites_woven} accessor=${stats.accessors_woven} invoker=${stats.invokers_woven} unique_fields=${stats.unique_fields_copied} unique_methods=${stats.unique_methods_copied} ifaces=${stats.interfaces_added}")?
+    write_line("WEAVE_MIXINS applied=${stats.mixins_applied} inject_head=${stats.injects_head_woven} inject_return=${stats.injects_return_woven} inject_tail=${stats.injects_tail_woven} inject_invoke=${stats.injects_invoke_woven} inject_field=${stats.injects_field_woven} redirect=${stats.redirects_woven} modify_var=${stats.modify_vars_woven} modify_arg=${stats.modify_args_woven} modify_ret=${stats.modify_returns_woven} overwrite=${stats.overwrites_woven} accessor=${stats.accessors_woven} invoker=${stats.invokers_woven} unique_fields=${stats.unique_fields_copied} unique_methods=${stats.unique_methods_copied} ifaces=${stats.interfaces_added}")?
     write_line("WEAVE_PHASE2_QUEUE inject_other_at=${stats.injects_other_at_queued} redirect=${stats.phase2_redirect} modify_var=${stats.phase2_modify_var} modify_arg=${stats.phase2_modify_arg} modify_const=${stats.phase2_modify_const} mixinextras=${stats.phase2_mixinextras} target_member_miss=${stats.targets_not_found}")?
     write_line("WEAVE_TIMING mod_load=${load_ms} ms weave_and_emit=${weave_ms} ms total=${total_ms} ms")?
     if weave_errors == 0u64 { 0u8 } else { 1u8 }
