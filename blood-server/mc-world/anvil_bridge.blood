@@ -180,6 +180,82 @@ pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
         let w_off: u16 = if wl { 0u16 } else { 1u16 }
         return min_st + (dist - 1u64).to_u16() * 4u16 + p_off + w_off
     }
+    if entry.name == "minecraft:hopper" {
+        let enabled: bool = !(palette_prop_value(entry, "enabled") is .Some(ev) && ev == "false")
+        let facing: u8 = match palette_prop_value(entry, "facing") {
+            .Some("north") => 1u8,
+            .Some("south") => 2u8,
+            .Some("west") => 3u8,
+            .Some("east") => 4u8,
+            _ => 0u8,
+        }
+        return hopper_state_from(enabled, facing)
+    }
+    if entry.name == "minecraft:piston" || entry.name == "minecraft:sticky_piston" {
+        let sticky: bool = entry.name == "minecraft:sticky_piston"
+        let extended: bool = palette_prop_value(entry, "extended") is .Some(ev) && ev == "true"
+        let facing: u8 = match palette_prop_value(entry, "facing") {
+            .Some("east") => 1u8,
+            .Some("south") => 2u8,
+            .Some("west") => 3u8,
+            .Some("up") => 4u8,
+            .Some("down") => 5u8,
+            _ => 0u8,
+        }
+        return if sticky { sticky_piston_state(facing, extended) } else { piston_state(facing, extended) }
+    }
+    if entry.name == "minecraft:piston_head" {
+        let sticky: bool = palette_prop_value(entry, "type") is .Some(tv) && tv == "sticky"
+        let facing: u8 = match palette_prop_value(entry, "facing") {
+            .Some("east") => 1u8,
+            .Some("south") => 2u8,
+            .Some("west") => 3u8,
+            .Some("up") => 4u8,
+            .Some("down") => 5u8,
+            _ => 0u8,
+        }
+        return piston_head_state_from(sticky, facing)
+    }
+    if entry.name == "minecraft:dispenser" || entry.name == "minecraft:dropper" {
+        let is_disp: bool = entry.name == "minecraft:dispenser"
+        let triggered: bool = palette_prop_value(entry, "triggered") is .Some(tv) && tv == "true"
+        let facing: u8 = match palette_prop_value(entry, "facing") {
+            .Some("east") => 1u8,
+            .Some("south") => 2u8,
+            .Some("west") => 3u8,
+            .Some("up") => 4u8,
+            .Some("down") => 5u8,
+            _ => 0u8,
+        }
+        return if is_disp { dispenser_state(facing, triggered) } else { dropper_state(facing, triggered) }
+    }
+    if entry.name == "minecraft:rail" {
+        let shape: u8 = match palette_prop_value(entry, "shape") {
+            .Some("east_west") => 1u8,
+            .Some("ascending_east") => 2u8,
+            .Some("ascending_west") => 3u8,
+            .Some("ascending_north") => 4u8,
+            .Some("ascending_south") => 5u8,
+            .Some("south_east") => 6u8,
+            .Some("south_west") => 7u8,
+            .Some("north_west") => 8u8,
+            .Some("north_east") => 9u8,
+            _ => 0u8,
+        }
+        return regular_rail_state_from(shape)
+    }
+    if entry.name == "minecraft:powered_rail" {
+        let powered: bool = palette_prop_value(entry, "powered") is .Some(pv) && pv == "true"
+        let shape: u8 = match palette_prop_value(entry, "shape") {
+            .Some("east_west") => 1u8,
+            .Some("ascending_east") => 2u8,
+            .Some("ascending_west") => 3u8,
+            .Some("ascending_north") => 4u8,
+            .Some("ascending_south") => 5u8,
+            _ => 0u8,
+        }
+        return powered_rail_state_from(shape, powered)
+    }
     base
 }
 
@@ -319,6 +395,106 @@ priv fn make_palette_entry_tag_for_state(state_id: u16) -> anvil.NbtTag {
         props.push("distance", anvil.NbtTag.String { v: "${dist}" })
         props.push("persistent", anvil.NbtTag.String { v: if pers { "true" } else { "false" } })
         props.push("waterlogged", anvil.NbtTag.String { v: if wl { "true" } else { "false" } })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_hopper_state(state_id) {
+        let (enabled, facing) = hopper_props(state_id)
+        let fstr: str = match facing {
+            1u8 => "north",
+            2u8 => "south",
+            3u8 => "west",
+            4u8 => "east",
+            _ => "down",
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: "minecraft:hopper" })
+        let props = anvil.NbtCompound.with_capacity(2u64)
+        props.push("enabled", anvil.NbtTag.String { v: if enabled { "true" } else { "false" } })
+        props.push("facing", anvil.NbtTag.String { v: fstr })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_any_piston_state(state_id) {
+        let (sticky, extended, facing) = piston_props(state_id)
+        let fstr: str = match facing {
+            1u8 => "east",
+            2u8 => "south",
+            3u8 => "west",
+            4u8 => "up",
+            5u8 => "down",
+            _ => "north",
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: if sticky { "minecraft:sticky_piston" } else { "minecraft:piston" } })
+        let props = anvil.NbtCompound.with_capacity(2u64)
+        props.push("extended", anvil.NbtTag.String { v: if extended { "true" } else { "false" } })
+        props.push("facing", anvil.NbtTag.String { v: fstr })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_piston_head_state(state_id) {
+        let off: u16 = state_id - PISTON_HEAD_MIN_STATE
+        let fidx: u16 = off / 4u16
+        let sticky: bool = (off & 1u16) == 1u16
+        let fstr: str = match fidx {
+            1u16 => "east",
+            2u16 => "south",
+            3u16 => "west",
+            4u16 => "up",
+            5u16 => "down",
+            _ => "north",
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: "minecraft:piston_head" })
+        let props = anvil.NbtCompound.with_capacity(3u64)
+        props.push("facing", anvil.NbtTag.String { v: fstr })
+        props.push("short", anvil.NbtTag.String { v: "false" })
+        props.push("type", anvil.NbtTag.String { v: if sticky { "sticky" } else { "normal" } })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_dispenser_or_dropper_state(state_id) {
+        let (is_disp, facing, triggered) = dispenser_props(state_id)
+        let fstr: str = match facing {
+            1u8 => "east",
+            2u8 => "south",
+            3u8 => "west",
+            4u8 => "up",
+            5u8 => "down",
+            _ => "north",
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: if is_disp { "minecraft:dispenser" } else { "minecraft:dropper" } })
+        let props = anvil.NbtCompound.with_capacity(2u64)
+        props.push("facing", anvil.NbtTag.String { v: fstr })
+        props.push("triggered", anvil.NbtTag.String { v: if triggered { "true" } else { "false" } })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_regular_rail_state(state_id) || is_powered_rail_state(state_id) {
+        let shape: u8 = rail_shape(state_id)
+        let sstr: str = match shape {
+            1u8 => "east_west",
+            2u8 => "ascending_east",
+            3u8 => "ascending_west",
+            4u8 => "ascending_north",
+            5u8 => "ascending_south",
+            6u8 => "south_east",
+            7u8 => "south_west",
+            8u8 => "north_west",
+            9u8 => "north_east",
+            _ => "north_south",
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        let is_pr: bool = is_powered_rail_state(state_id)
+        c.push("Name", anvil.NbtTag.String { v: if is_pr { "minecraft:powered_rail" } else { "minecraft:rail" } })
+        let props = anvil.NbtCompound.with_capacity(3u64)
+        if is_pr {
+            props.push("powered", anvil.NbtTag.String { v: if is_powered_rail_lit(state_id) { "true" } else { "false" } })
+        }
+        props.push("shape", anvil.NbtTag.String { v: sstr })
+        props.push("waterlogged", anvil.NbtTag.String { v: "false" })
         c.push("Properties", anvil.NbtTag.Compound { compound: move props })
         return anvil.NbtTag.Compound { compound: move c }
     }
@@ -517,6 +693,12 @@ priv fn patch_section_nbt_blocks(
             || is_farmland_state(ed.state_id)
             || is_sapling_state(ed.state_id)
             || is_leaves_state(ed.state_id)
+            || is_hopper_state(ed.state_id)
+            || is_any_piston_state(ed.state_id)
+            || is_piston_head_state(ed.state_id)
+            || is_dispenser_or_dropper_state(ed.state_id)
+            || is_regular_rail_state(ed.state_id)
+            || is_powered_rail_state(ed.state_id)
         let pal_len: u64 = pal_items.len()
         let found: u64 = if needs_props {
             pal_len
@@ -1033,7 +1215,8 @@ pub struct DiskSlotItem {
 
 /// One Minecraft 1.21.1 block entity decoded from or persisted to a `.mca` chunk's
 /// `block_entities` NBT list (`minecraft:chest`, `minecraft:furnace`,
-/// `minecraft:blast_furnace`, `minecraft:smoker`, `minecraft:sign`).
+/// `minecraft:blast_furnace`, `minecraft:smoker`, `minecraft:brewing_stand`,
+/// `minecraft:hopper`, `minecraft:dispenser`, `minecraft:dropper`, `minecraft:sign`).
 pub struct DiskBlockEntity {
     pub id: str
     pub x: i32
@@ -1043,6 +1226,9 @@ pub struct DiskBlockEntity {
     pub burn_time: i16
     pub cook_time: i16
     pub cook_time_total: i16
+    pub transfer_cooldown: i32
+    pub loot_table: str
+    pub loot_table_seed: i64
     pub front_lines: Vec<str>
     pub removed: bool
 }
@@ -1100,6 +1286,9 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             && id_str != "minecraft:blast_furnace"
             && id_str != "minecraft:smoker"
             && id_str != "minecraft:brewing_stand"
+            && id_str != "minecraft:hopper"
+            && id_str != "minecraft:dispenser"
+            && id_str != "minecraft:dropper"
             && id_str != "minecraft:sign"
             && id_str != "minecraft:hanging_sign"
         {
@@ -1194,6 +1383,10 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             }
         }
 
+        let transfer_cooldown: i32 = compound_int_or(bc, "TransferCooldown", 0)
+        let loot_table: str = compound_str_or(bc, "LootTable", "")
+        let loot_table_seed: i64 = compound_long_or(bc, "LootTableSeed", 0i64)
+
         out.push(DiskBlockEntity {
             id: move id_str,
             x: bx,
@@ -1203,6 +1396,9 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             burn_time,
             cook_time,
             cook_time_total: cook_total,
+            transfer_cooldown,
+            loot_table: move loot_table,
+            loot_table_seed,
             front_lines: move front_lines,
             removed: false,
         })
@@ -1211,7 +1407,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
 }
 
 priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
-    let c = anvil.NbtCompound.with_capacity(10u64)
+    let c = anvil.NbtCompound.with_capacity(12u64)
     c.push("id", anvil.NbtTag.String { v: be.id.clone() })
     c.push("x", anvil.NbtTag.Int { v: be.x })
     c.push("y", anvil.NbtTag.Int { v: be.y })
@@ -1229,6 +1425,12 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
         ft.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })
         ft.push("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move msgs) })
         c.push("front_text", anvil.NbtTag.Compound { compound: move ft })
+    } else if be.loot_table != "" {
+        // Unopened Vanilla 1.21.1 loot chest: write LootTable + LootTableSeed (no Items yet)
+        c.push("LootTable", anvil.NbtTag.String { v: be.loot_table.clone() })
+        if be.loot_table_seed != 0i64 {
+            c.push("LootTableSeed", anvil.NbtTag.Long { v: be.loot_table_seed })
+        }
     } else {
         let item_tags: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(be.items.len())
         for i in 0u64..be.items.len() {
@@ -1264,6 +1466,8 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
         } else if be.id == "minecraft:brewing_stand" {
             c.push("BrewTime", anvil.NbtTag.Short { v: be.cook_time })
             c.push("Fuel", anvil.NbtTag.Byte { v: be.burn_time.to_i8() })
+        } else if be.id == "minecraft:hopper" {
+            c.push("TransferCooldown", anvil.NbtTag.Int { v: be.transfer_cooldown })
         }
     }
     anvil.NbtTag.Compound { compound: move c }

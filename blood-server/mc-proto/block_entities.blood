@@ -10,6 +10,8 @@ namespace mc_proto
 pub const CHEST_SLOT_COUNT: u64 = 27u64
 pub const FURNACE_SLOT_COUNT: u64 = 3u64
 pub const BREWING_SLOT_COUNT: u64 = 5u64 // 0..2 bottles, 3 ingredient, 4 blaze_powder fuel
+pub const HOPPER_SLOT_COUNT: u64 = 5u64
+pub const DISPENSER_SLOT_COUNT: u64 = 9u64
 
 pub const CONTAINER_NONE: u8 = 0u8
 pub const CONTAINER_CRAFTING_TABLE: u8 = 1u8
@@ -19,6 +21,9 @@ pub const CONTAINER_MERCHANT: u8 = 4u8
 pub const CONTAINER_ANVIL: u8 = 5u8
 pub const CONTAINER_BREWING_STAND: u8 = 6u8
 pub const CONTAINER_ENCHANTING: u8 = 7u8
+pub const CONTAINER_HOPPER: u8 = 8u8
+pub const CONTAINER_DISPENSER: u8 = 9u8
+pub const CONTAINER_DROPPER: u8 = 10u8
 
 @derive(Copy, Eq, Show)
 pub enum BlockEntityKind {
@@ -27,6 +32,9 @@ pub enum BlockEntityKind {
     BlastFurnace,
     Smoker,
     BrewingStand,
+    Hopper,
+    Dispenser,
+    Dropper,
     Sign,
 }
 
@@ -37,6 +45,9 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .BlastFurnace => "minecraft:blast_furnace",
         .Smoker => "minecraft:smoker",
         .BrewingStand => "minecraft:brewing_stand",
+        .Hopper => "minecraft:hopper",
+        .Dispenser => "minecraft:dispenser",
+        .Dropper => "minecraft:dropper",
         .Sign => "minecraft:sign",
     }
 }
@@ -49,6 +60,9 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
         "minecraft:brewing_stand" => .Some(.BrewingStand),
+        "minecraft:hopper" => .Some(.Hopper),
+        "minecraft:dispenser" => .Some(.Dispenser),
+        "minecraft:dropper" => .Some(.Dropper),
         "minecraft:sign" => .Some(.Sign),
         "minecraft:hanging_sign" => .Some(.Sign),
         _ => .None,
@@ -70,6 +84,15 @@ pub fn block_entity_kind_for_state(state_id: u16) -> Option<BlockEntityKind> {
     }
     if mc_world.is_brewing_stand_state(state_id) {
         return .Some(.BrewingStand)
+    }
+    if mc_world.is_hopper_state(state_id) {
+        return .Some(.Hopper)
+    }
+    if mc_world.is_dispenser_state(state_id) {
+        return .Some(.Dispenser)
+    }
+    if mc_world.is_dropper_state(state_id) {
+        return .Some(.Dropper)
     }
     if mc_world.is_sign_state(state_id) {
         return .Some(.Sign)
@@ -159,6 +182,9 @@ pub struct LiveBlockEntity {
     pub burn_duration: i16
     pub cook_time: i16
     pub cook_time_total: i16
+    pub transfer_cooldown: i32
+    pub loot_table: str
+    pub loot_table_seed: i64
     pub front_lines: Vec<str>
     pub dirty_save: bool
     pub removed: bool
@@ -171,6 +197,9 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .BlastFurnace => FURNACE_SLOT_COUNT,
         .Smoker => FURNACE_SLOT_COUNT,
         .BrewingStand => BREWING_SLOT_COUNT,
+        .Hopper => HOPPER_SLOT_COUNT,
+        .Dispenser => DISPENSER_SLOT_COUNT,
+        .Dropper => DISPENSER_SLOT_COUNT,
         .Sign => 0u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
@@ -192,6 +221,9 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         burn_duration: 0i16,
         cook_time: 0i16,
         cook_time_total: furnace_cook_total_ticks(kind),
+        transfer_cooldown: 0,
+        loot_table: "",
+        loot_table_seed: 0i64,
         front_lines: lines,
         dirty_save: false,
         removed: false,
@@ -304,6 +336,9 @@ pub fn BlockEntityStore.hydrate_from_disk(
         be.burn_duration = if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
         be.cook_time = dbe.cook_time
         be.cook_time_total = if dbe.cook_time_total > 0i16 { dbe.cook_time_total } else { furnace_cook_total_ticks(kind) }
+        be.transfer_cooldown = dbe.transfer_cooldown
+        be.loot_table = dbe.loot_table.clone()
+        be.loot_table_seed = dbe.loot_table_seed
         for li in 0u64..4u64 {
             if li < dbe.front_lines.len() {
                 be.front_lines[li] = dbe.front_lines[li].clone()
@@ -372,6 +407,9 @@ pub fn BlockEntityStore.collect_for_chunk(
             burn_time: be.burn_time,
             cook_time: be.cook_time,
             cook_time_total: be.cook_time_total,
+            transfer_cooldown: be.transfer_cooldown,
+            loot_table: be.loot_table.clone(),
+            loot_table_seed: be.loot_table_seed,
             front_lines: move lines,
             removed: be.removed,
         })
@@ -803,6 +841,82 @@ pub fn apply_brewing_click(
     }
     let .Some(inv_idx) = inv_idx_opt else { return carried }
     if inv_idx >= inv.len() { return carried }
+    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
+    inv[inv_idx] = nt
+    nc
+}
+
+/// Builds a generic container window (`slot_count` container slots + 27 main inv + 9 hotbar)
+/// for Hoppers (`5 + 36 = 41`) and Dispensers/Droppers (`9 + 36 = 45`).
+pub fn build_generic_container_slots(cslots: [ItemStack], slot_count: u64, inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(slot_count + 36u64)
+    for i in 0u64..slot_count {
+        out.push(if i < cslots.len() { cslots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click on a Hopper (`slot_count=5`) or
+/// Dispenser/Dropper (`slot_count=9`) window.
+pub fn apply_generic_container_click(
+    mut inv: Vec<ItemStack>,
+    mut cslots: Vec<ItemStack>,
+    slot_count: u64,
+    carried: ItemStack,
+    slot: i16,
+    button: i8,
+    mode: i32,
+) -> ItemStack {
+    if slot < 0i16 {
+        return carried
+    }
+    let s: u64 = slot.to_u64()
+    if s < slot_count && s < cslots.len() {
+        if mode == 1 {
+            if !cslots[s].is_empty() {
+                let (added, _) = hotbar_add_item(mut inv, cslots[s].item_id, cslots[s].count)
+                cslots[s].count -= added
+                if cslots[s].count <= 0 {
+                    cslots[s] = ItemStack.empty()
+                }
+            }
+            return carried
+        }
+        let (nt, nc) = apply_slot_pickup_place(cslots[s], carried, button)
+        cslots[s] = nt
+        return nc
+    }
+    let inv_idx_opt: Option<u64> = if s >= slot_count && s < slot_count + 27u64 {
+        .Some(s - slot_count + 9u64)
+    } else if s >= slot_count + 27u64 && s < slot_count + 36u64 {
+        .Some(s - slot_count - 27u64)
+    } else {
+        .None
+    }
+    let .Some(inv_idx) = inv_idx_opt else { return carried }
+    if inv_idx >= inv.len() { return carried }
+    if mode == 1 {
+        if !inv[inv_idx].is_empty() {
+            let moved: i32 = container_insert_into_range(
+                mut cslots,
+                0u64,
+                slot_count,
+                inv[inv_idx].item_id,
+                inv[inv_idx].count,
+            )
+            inv[inv_idx].count -= moved
+            if inv[inv_idx].count <= 0 {
+                inv[inv_idx] = ItemStack.empty()
+            }
+        }
+        return carried
+    }
     let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
     inv[inv_idx] = nt
     nc

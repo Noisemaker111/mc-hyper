@@ -1,0 +1,156 @@
+/// Real Source / Minecraft RCON TCP Admin Server Protocol (little-endian framing):
+/// `[i32_le length][i32_le request_id][i32_le type][payload bytes][0x00][0x00]`
+///
+/// Supports `SERVERDATA_AUTH (3)` -> `SERVERDATA_AUTH_RESPONSE (2)` (returns `id = -1` on
+/// invalid password per Mojang/Valve spec) and `SERVERDATA_EXECCOMMAND (2)` ->
+/// `SERVERDATA_RESPONSE_VALUE (0)` wired directly into `execute_admin_command` inside the
+/// unified non-blocking `std.sys.Poll` event loop (`--rcon-port` + `--rcon-password`).
+namespace mc_proto
+
+pub const RCON_TYPE_RESPONSE: i32 = 0
+pub const RCON_TYPE_EXECCOMMAND: i32 = 2
+pub const RCON_TYPE_AUTH_RESPONSE: i32 = 2
+pub const RCON_TYPE_AUTH: i32 = 3
+pub const RCON_MAX_PACKET_LEN: i32 = 4110
+pub const RCON_MAX_FRAGMENT: u64 = 4000u64
+
+pub struct RconPacket {
+    pub request_id: i32
+    pub pkt_type: i32
+    pub payload: str
+}
+
+pub struct RconSessionSlot {
+    pub active: bool
+    pub raw_fd: i32
+    pub want_write: bool
+    pub authenticated: bool
+    pub should_close: bool
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+}
+
+pub fn empty_rcon_slot() -> RconSessionSlot {
+    RconSessionSlot {
+        active: false,
+        raw_fd: -1,
+        want_write: false,
+        authenticated: false,
+        should_close: false,
+        rx: std.bytes.Bytes.with_capacity(1024u64),
+        tx: std.bytes.Bytes.with_capacity(2048u64),
+    }
+}
+
+@inline(always)
+priv fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1u64].to_u32()
+    let b2: u32 = buf[off + 2u64].to_u32()
+    let b3: u32 = buf[off + 3u64].to_u32()
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+}
+
+/// Encodes one Source/Minecraft RCON frame into `out`, splitting payloads >4,000 bytes
+/// cleanly into multiple `RCON_TYPE_RESPONSE` fragments when needed.
+pub fn encode_rcon_packet(mut out: std.bytes.Bytes, request_id: i32, pkt_type: i32, payload: str) {
+    let bytes = std.bytes.of_str(payload)
+    let total: u64 = bytes.len()
+    if total <= RCON_MAX_FRAGMENT {
+        let frame_len: u32 = (10u64 + total).to_u32()
+        out.push_u32_le(frame_len)
+        out.push_u32_le(request_id.to_u32())
+        out.push_u32_le(pkt_type.to_u32())
+        out.push_bytes(bytes.view_of())
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return
+    }
+    let off: u64 = 0u64
+    while off < total {
+        let end: u64 = if off + RCON_MAX_FRAGMENT < total { off + RCON_MAX_FRAGMENT } else { total }
+        let chunk_len: u64 = end - off
+        let frame_len: u32 = (10u64 + chunk_len).to_u32()
+        out.push_u32_le(frame_len)
+        out.push_u32_le(request_id.to_u32())
+        out.push_u32_le(pkt_type.to_u32())
+        out.push_bytes(bytes.view_of()[off..end])
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        off = end
+    }
+}
+
+/// Decodes one complete RCON frame from the head of `buf`, returning `Some((pkt, consumed))`,
+/// `None` if incomplete, or failing `WireError.InvalidLength` on malformed length headers.
+pub fn try_decode_rcon_packet(buf: [u8]) -> Option<(RconPacket, u64)> fails { WireError } {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let plen: i32 = read_i32_le(buf, 0u64)
+    if plen < 10 || plen > RCON_MAX_PACKET_LEN {
+        fail WireError.InvalidLength
+    }
+    let total_need: u64 = 4u64 + plen.to_u64()
+    if buf.len() < total_need {
+        return .None
+    }
+    let req_id: i32 = read_i32_le(buf, 4u64)
+    let ptype: i32 = read_i32_le(buf, 8u64)
+    let body_end: u64 = total_need - 2u64
+    let body_slice = buf[12u64..body_end]
+    let payload_str: str = std.text.from_utf8_slice(body_slice) catch {
+        std.Malformed { .. } => fail WireError.InvalidData,
+    }
+    .Some((
+        RconPacket { request_id: req_id, pkt_type: ptype, payload: move payload_str },
+        total_need,
+    ))
+}
+
+/// Processes all buffered RCON packets on `rslot.rx`, authenticating against `cfg.rcon_password`
+/// and dispatching commands to `execute_admin_command`. Returns `true` if player visibility sync is needed.
+pub fn process_rcon_rx(
+    mut rslot: RconSessionSlot,
+    cfg: ServerConfig,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let need_vis = false
+    while !rslot.should_close && rslot.rx.len() >= 4u64 {
+        let dec = try try_decode_rcon_packet(rslot.rx.view_of())
+        let .Ok(opt_pkt) = dec else {
+            rslot.should_close = true
+            return need_vis
+        }
+        let .Some(pair) = opt_pkt else {
+            return need_vis
+        }
+        let (pkt, consumed) = pair
+        rslot.rx.consume(consumed)
+        if pkt.pkt_type == RCON_TYPE_AUTH {
+            if cfg.rcon_password != "" && pkt.payload == cfg.rcon_password {
+                rslot.authenticated = true
+                encode_rcon_packet(mut rslot.tx, pkt.request_id, RCON_TYPE_AUTH_RESPONSE, "")
+            } else {
+                rslot.authenticated = false
+                encode_rcon_packet(mut rslot.tx, -1, RCON_TYPE_AUTH_RESPONSE, "")
+            }
+        } else if pkt.pkt_type == RCON_TYPE_EXECCOMMAND {
+            if !rslot.authenticated {
+                encode_rcon_packet(mut rslot.tx, -1, RCON_TYPE_RESPONSE, "Not authenticated")
+                rslot.should_close = true
+                return need_vis
+            }
+            let (reply, nv) = execute_admin_command(Option<u64>.None, pkt.payload, cfg, mut slots, mut host)
+            host.rcon_commands_executed += 1u64
+            if nv {
+                need_vis = true
+            }
+            encode_rcon_packet(mut rslot.tx, pkt.request_id, RCON_TYPE_RESPONSE, reply)
+        } else {
+            encode_rcon_packet(mut rslot.tx, pkt.request_id, RCON_TYPE_RESPONSE, "")
+        }
+    }
+    need_vis
+}

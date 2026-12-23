@@ -126,8 +126,47 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
         revision: 1u64,
         item_count: 0i64,
     }
-    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt(chunk, 0i64))
+    let root = chunk_to_anvil_nbt(chunk, 0i64)
+    let wg_bes = collect_worldgen_block_entities(eng.scratch)
+    if wg_bes.len() > 0u64 {
+        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
+    }
+    let raw_nbt = anvil.encode_nbt(root)
     (move chunk, move raw_nbt)
+}
+
+/// Converts `blood-worldgen` `ChunkScratch.block_entities` (structure loot chests & furnaces)
+/// into `DiskBlockEntity` records carrying authentic `LootTable` & `LootTableSeed` metadata.
+priv fn collect_worldgen_block_entities(scratch: worldgen.ChunkScratch) -> Vec<DiskBlockEntity> {
+    let out: Vec<DiskBlockEntity> = []
+    let lim: u64 = scratch.block_entities.len()
+    for i in 0u64..lim {
+        let be = scratch.block_entities[i]
+        if be.kind != worldgen.BE_CHEST && be.kind != worldgen.BE_FURNACE {
+            continue
+        }
+        let lt_name: str = if be.kind == worldgen.BE_CHEST && be.loot_table_id != worldgen.LOOT_NONE {
+            worldgen.loot_table_name(be.loot_table_id)
+        } else {
+            ""
+        }
+        out.push(DiskBlockEntity {
+            id: worldgen.block_entity_id_name(be.kind),
+            x: be.x,
+            y: be.y,
+            z: be.z,
+            items: [],
+            burn_time: 0i16,
+            cook_time: 0i16,
+            cook_time_total: 200i16,
+            transfer_cooldown: 0,
+            loot_table: move lt_name,
+            loot_table_seed: be.loot_seed,
+            front_lines: ["", "", "", ""],
+            removed: false,
+        })
+    }
+    out
 }
 
 /// Reusable on-demand 1.21.1 Nether (`DIM-1`) generator backed by `blood-worldgen`'s
@@ -278,8 +317,200 @@ pub fn EndGenEngine.generate_chunk(mut eng: EndGenEngine, pos: ChunkPos) -> (Chu
         revision: 1u64,
         item_count: 0i64,
     }
-    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 0i64))
+    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 0i64)
+    let wg_bes = collect_worldgen_block_entities(eng.scratch)
+    if wg_bes.len() > 0u64 {
+        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
+    }
+    let raw_nbt = anvil.encode_nbt(root)
     (move chunk, move raw_nbt)
+}
+
+priv fn wg_floor_div(a: i32, b: i32) -> i32 {
+    if a >= 0i32 { a / b } else { (a - b + 1i32) / b }
+}
+
+/// Locates the nearest authentic `blood-worldgen` structure of `kind` to `(origin_x, origin_z)`
+/// using Vanilla 1.21.1 `RandomSpreadStructurePlacement` & 8-ring Stronghold math.
+pub fn locate_overworld_structure(
+    world_seed: i64,
+    router: worldgen.OverworldNoiseRouter,
+    raw_kind: str,
+    origin_x: i32,
+    origin_z: i32,
+) -> Option<(i32, i32, i32)> {
+    let kind: str = if raw_kind.starts_with("minecraft:") {
+        raw_kind[10u64..raw_kind.len()].clone()
+    } else {
+        raw_kind.clone()
+    }
+    if kind == "stronghold" {
+        let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+        let best_x: i32 = 0
+        let best_z: i32 = 0
+        let found = false
+        for ring in 0u64..worldgen.STRONGHOLD_RING_COUNT {
+            let sz: u64 = worldgen.stronghold_ring_size(ring)
+            for idx in 0u64..sz {
+                let (cx, cz) = worldgen.stronghold_ring_chunk(world_seed, ring, idx)
+                let wx: i32 = cx * 16 + 8
+                let wz: i32 = cz * 16 + 8
+                let dx: i64 = (wx - origin_x).to_i64()
+                let dz: i64 = (wz - origin_z).to_i64()
+                let d2: i64 = dx * dx + dz * dz
+                if d2 < best_dist2 {
+                    best_dist2 = d2
+                    best_x = wx
+                    best_z = wz
+                    found = true
+                }
+            }
+        }
+        return if found { .Some((best_x, 28, best_z)) } else { .None }
+    }
+
+    if kind == "end_city" {
+        let ocx: i32 = floor_div_16(origin_x)
+        let ocz: i32 = floor_div_16(origin_z)
+        let gx0: i32 = wg_floor_div(ocx, worldgen.END_CITY_SPACING)
+        let gz0: i32 = wg_floor_div(ocz, worldgen.END_CITY_SPACING)
+        let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+        let best_x: i32 = 0
+        let best_z: i32 = 0
+        let found = false
+        for r in 0i32..=6i32 {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    let (cx, cz) = worldgen.potential_structure_chunk(
+                        world_seed,
+                        gx0 + dx,
+                        gz0 + dz,
+                        worldgen.END_CITY_SPACING,
+                        worldgen.END_CITY_SEPARATION,
+                        worldgen.END_CITY_SALT,
+                    )
+                    let wx: i32 = cx * 16 + 8
+                    let wz: i32 = cz * 16 + 8
+                    let r2: i64 = wx.to_i64() * wx.to_i64() + wz.to_i64() * wz.to_i64()
+                    if r2 < 1_048_576i64 {
+                        continue // End cities only spawn past the 1,000-block void gap
+                    }
+                    let ddx: i64 = (wx - origin_x).to_i64()
+                    let ddz: i64 = (wz - origin_z).to_i64()
+                    let d2: i64 = ddx * ddx + ddz * ddz
+                    if d2 < best_dist2 {
+                        best_dist2 = d2
+                        best_x = wx
+                        best_z = wz
+                        found = true
+                    }
+                }
+            }
+            if found {
+                break
+            }
+        }
+        return if found { .Some((best_x, 62, best_z)) } else { .None }
+    }
+
+    let (spacing, separation, salt, y_hint): (i32, i32, i64, i32) = match kind {
+        "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68),
+        "ruined_portal" => (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 66),
+        "desert_pyramid" | "desert_temple" => (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 66),
+        "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68),
+        "mineshaft" | "abandoned_mineshaft" => (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 24),
+        "fortress" | "nether_fortress" => (27i32, 4i32, 30084232i64, 64),
+        "jungle_pyramid" | "jungle_temple" => (32i32, 8i32, 14357619i64, 68),
+        _ => return .None,
+    }
+
+    let ocx: i32 = floor_div_16(origin_x)
+    let ocz: i32 = floor_div_16(origin_z)
+    let gx0: i32 = wg_floor_div(ocx, spacing)
+    let gz0: i32 = wg_floor_div(ocz, spacing)
+    let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    let best_x: i32 = 0
+    let best_y: i32 = y_hint
+    let best_z: i32 = 0
+    let found = false
+
+    for r in 0i32..=6i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
+                let wx: i32 = cx * 16 + 8
+                let wz: i32 = cz * 16 + 8
+                let pt = worldgen.sample_climate(router, wx, 64, wz)
+                let bio: u8 = worldgen.classify_biome(pt)
+                let biome_ok: bool = if kind == "desert_pyramid" || kind == "desert_temple" {
+                    worldgen.biome_name(bio) == "minecraft:desert"
+                } else if kind == "jungle_pyramid" || kind == "jungle_temple" {
+                    let bn = worldgen.biome_name(bio)
+                    bn == "minecraft:jungle" || bn == "minecraft:bamboo_jungle" || bn == "minecraft:sparse_jungle"
+                } else if kind == "village" || kind == "village_plains" {
+                    !worldgen.is_ocean_biome(bio)
+                } else {
+                    true
+                }
+                if !biome_ok {
+                    continue
+                }
+                let ddx: i64 = (wx - origin_x).to_i64()
+                let ddz: i64 = (wz - origin_z).to_i64()
+                let d2: i64 = ddx * ddx + ddz * ddz
+                if d2 < best_dist2 {
+                    let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
+                    best_dist2 = d2
+                    best_x = wx
+                    best_y = if kind == "mineshaft" || kind == "abandoned_mineshaft" { 24 } else {
+                        let sy: i32 = ty.to_i32()
+                        if sy < 63 { 63 } else { sy }
+                    }
+                    best_z = wz
+                    found = true
+                }
+            }
+        }
+        if found {
+            break
+        }
+    }
+    if found { .Some((best_x, best_y, best_z)) } else { .None }
+}
+
+/// Locates the nearest Overworld biome matching `raw_biome` around `(origin_x, origin_z)` by
+/// sampling `blood-worldgen`'s real 53-biome climate classifier on a 64-block spiral grid.
+pub fn locate_overworld_biome(
+    router: worldgen.OverworldNoiseRouter,
+    raw_biome: str,
+    origin_x: i32,
+    origin_z: i32,
+) -> Option<(i32, i32, i32)> {
+    let want: str = if raw_biome.starts_with("minecraft:") {
+        raw_biome.clone()
+    } else {
+        "minecraft:${raw_biome}"
+    }
+    let step: i32 = 64i32
+    for ring in 0i32..=64i32 {
+        for dz in -ring..=ring {
+            for dx in -ring..=ring {
+                if ring > 0i32 && dx != -ring && dx != ring && dz != -ring && dz != ring {
+                    continue
+                }
+                let wx: i32 = origin_x + dx * step
+                let wz: i32 = origin_z + dz * step
+                let pt = worldgen.sample_climate(router, wx, 64, wz)
+                let bio: u8 = worldgen.classify_biome(pt)
+                if worldgen.biome_name(bio) == want {
+                    let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
+                    let sy: i32 = ty.to_i32()
+                    return .Some((wx, if sy < 63 { 63 } else { sy }, wz))
+                }
+            }
+        }
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------

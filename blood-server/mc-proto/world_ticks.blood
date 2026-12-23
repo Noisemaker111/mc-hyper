@@ -391,7 +391,12 @@ pub fn schedule_updates_around(
             let _ = host.tick_sched.schedule(current_tick + WATER_FLOW_DELAY_TICKS, 0i8, p, TICK_KIND_FLUID)
         } else if mc_world.is_lava_state(st) {
             let _ = host.tick_sched.schedule(current_tick + LAVA_FLOW_DELAY_TICKS, 0i8, p, TICK_KIND_FLUID)
-        } else if mc_world.is_redstone_wire_state(st) || mc_world.is_door_state(st) {
+        } else if mc_world.is_redstone_wire_state(st)
+            || mc_world.is_door_state(st)
+            || mc_world.is_any_piston_state(st)
+            || mc_world.is_dispenser_or_dropper_state(st)
+            || mc_world.is_powered_rail_state(st)
+        {
             let _ = host.tick_sched.schedule(current_tick + REDSTONE_WIRE_DELAY_TICKS, -1i8, p, TICK_KIND_REDSTONE)
         } else if st == mc_world.REDSTONE_TORCH_LIT_STATE || st == mc_world.REDSTONE_TORCH_UNLIT_STATE {
             let _ = host.tick_sched.schedule(current_tick + REDSTONE_TORCH_DELAY_TICKS, -1i8, p, TICK_KIND_REDSTONE)
@@ -410,7 +415,12 @@ pub fn schedule_updates_around(
             for j in 1u64..7u64 {
                 let p2 = mc_world.BlockPos { x: p.x + ox[j], y: p.y + oy[j], z: p.z + oz[j] }
                 let st2: u16 = get_block_or_air(host, p2)
-                if mc_world.is_redstone_wire_state(st2) || mc_world.is_door_state(st2) {
+                if mc_world.is_redstone_wire_state(st2)
+                    || mc_world.is_door_state(st2)
+                    || mc_world.is_any_piston_state(st2)
+                    || mc_world.is_dispenser_or_dropper_state(st2)
+                    || mc_world.is_powered_rail_state(st2)
+                {
                     let _ = host.tick_sched.schedule(current_tick + REDSTONE_WIRE_DELAY_TICKS, -1i8, p2, TICK_KIND_REDSTONE)
                 } else if st2 == mc_world.REDSTONE_TORCH_LIT_STATE || st2 == mc_world.REDSTONE_TORCH_UNLIT_STATE {
                     let _ = host.tick_sched.schedule(current_tick + REDSTONE_TORCH_DELAY_TICKS, -1i8, p2, TICK_KIND_REDSTONE)
@@ -455,6 +465,7 @@ priv fn apply_scheduled_block_change(
 
 /// Evaluates one due redstone block tick at `pos`.
 priv fn eval_redstone_tick(
+    mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
     pos: mc_world.BlockPos,
     current_tick: i64,
@@ -464,6 +475,46 @@ priv fn eval_redstone_tick(
 
     if mc_world.is_redstone_wire_state(st) {
         recompute_wire_network(mut host, pos, current_tick, mut changed)
+        return
+    }
+
+    if mc_world.is_any_piston_state(st) {
+        eval_piston_redstone_tick(mut host, pos, st, current_tick, mut changed)
+        return
+    }
+
+    if mc_world.is_dispenser_or_dropper_state(st) {
+        eval_dispenser_redstone_tick(mut slots, mut host, pos, st, current_tick, mut changed)
+        return
+    }
+
+    if mc_world.is_powered_rail_state(st) {
+        // Powered rails conduct redstone power up to 8 blocks along a contiguous line
+        let shape: u8 = mc_world.rail_shape(st)
+        let direct_p: bool = compute_redstone_power_at(host, pos) > 0u8
+        let want_lit: bool = direct_p
+        if !want_lit {
+            let (ax, az): (i32, i32) = if shape == 1u8 || shape == 2u8 || shape == 3u8 { (1, 0) } else { (0, 1) }
+            for dir_sign in 0u64..2u64 {
+                let sgn: i32 = if dir_sign == 0u64 { 1 } else { -1 }
+                for dist in 1i32..=8i32 {
+                    let np = mc_world.BlockPos { x: pos.x + ax * sgn * dist, y: pos.y, z: pos.z + az * sgn * dist }
+                    let nst: u16 = get_block_or_air(host, np)
+                    if !mc_world.is_powered_rail_state(nst) {
+                        break
+                    }
+                    if compute_redstone_power_at(host, np) > 0u8 {
+                        want_lit = true
+                        break
+                    }
+                }
+                if want_lit { break }
+            }
+        }
+        let next_st: u16 = mc_world.powered_rail_state_from(shape, want_lit)
+        if next_st != st {
+            apply_scheduled_block_change(mut host, pos, next_st, current_tick, mut changed)
+        }
         return
     }
 
@@ -705,7 +756,7 @@ pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     for i in 0u64..due_n {
         let t = host.tick_sched.due_buf[i]
         if t.kind == TICK_KIND_REDSTONE {
-            eval_redstone_tick(mut host, t.pos, now_tick, mut changed)
+            eval_redstone_tick(mut slots, mut host, t.pos, now_tick, mut changed)
         } else if t.kind == TICK_KIND_FLUID {
             eval_fluid_tick(mut host, t.pos, now_tick, mut changed)
         }

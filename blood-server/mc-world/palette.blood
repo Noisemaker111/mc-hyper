@@ -50,6 +50,26 @@ pub const SPRUCE_LEAVES_MIN_STATE: u16 = 265u16
 pub const SPRUCE_LEAVES_STATE: u16 = 292u16
 pub const BIRCH_LEAVES_MIN_STATE: u16 = 293u16
 pub const BIRCH_LEAVES_STATE: u16 = 320u16
+pub const DISPENSER_MIN_STATE: u16 = 523u16
+pub const DISPENSER_DEFAULT_STATE: u16 = 524u16
+pub const DISPENSER_MAX_STATE: u16 = 534u16
+pub const POWERED_RAIL_MIN_STATE: u16 = 1944u16
+pub const POWERED_RAIL_DEFAULT_STATE: u16 = 1957u16
+pub const POWERED_RAIL_MAX_STATE: u16 = 1967u16
+pub const DETECTOR_RAIL_MIN_STATE: u16 = 1968u16
+pub const DETECTOR_RAIL_DEFAULT_STATE: u16 = 1981u16
+pub const DETECTOR_RAIL_MAX_STATE: u16 = 1991u16
+pub const STICKY_PISTON_MIN_STATE: u16 = 1992u16
+pub const STICKY_PISTON_DEFAULT_STATE: u16 = 1998u16
+pub const STICKY_PISTON_MAX_STATE: u16 = 2003u16
+pub const PISTON_MIN_STATE: u16 = 2011u16
+pub const PISTON_DEFAULT_STATE: u16 = 2017u16
+pub const PISTON_MAX_STATE: u16 = 2022u16
+pub const PISTON_HEAD_MIN_STATE: u16 = 2023u16
+pub const PISTON_HEAD_DEFAULT_STATE: u16 = 2025u16
+pub const PISTON_HEAD_MAX_STATE: u16 = 2046u16
+pub const TNT_UNSTABLE_STATE: u16 = 2094u16
+pub const TNT_STATE: u16 = 2095u16
 pub const CHEST_STATE: u16 = 2345u16
 pub const BOOKSHELF_STATE: u16 = 2096u16
 pub const OBSIDIAN_1211_STATE: u16 = 2354u16
@@ -74,6 +94,9 @@ pub const OAK_SIGN_MAX_STATE: u16 = 4333u16
 pub const OAK_DOOR_MIN_STATE: u16 = 4590u16
 pub const OAK_DOOR_DEFAULT_STATE: u16 = 4601u16
 pub const OAK_DOOR_MAX_STATE: u16 = 4653u16
+pub const RAIL_MIN_STATE: u16 = 4662u16
+pub const RAIL_DEFAULT_STATE: u16 = 4663u16
+pub const RAIL_MAX_STATE: u16 = 4681u16
 pub const OAK_WALL_SIGN_MIN_STATE: u16 = 4762u16
 pub const OAK_WALL_SIGN_MAX_STATE: u16 = 4769u16
 pub const LEVER_MIN_STATE: u16 = 5626u16
@@ -117,6 +140,13 @@ pub const ANVIL_MIN_STATE: u16 = 9107u16
 pub const ANVIL_DEFAULT_STATE: u16 = 9107u16
 pub const ANVIL_MAX_STATE: u16 = 9118u16
 pub const REDSTONE_BLOCK_STATE: u16 = 9223u16
+pub const HOPPER_MIN_STATE: u16 = 9225u16
+pub const HOPPER_DEFAULT_STATE: u16 = 9225u16
+pub const HOPPER_MAX_STATE: u16 = 9234u16
+pub const DROPPER_MIN_STATE: u16 = 9344u16
+pub const DROPPER_DEFAULT_STATE: u16 = 9345u16
+pub const DROPPER_MAX_STATE: u16 = 9355u16
+pub const SLIME_BLOCK_STATE: u16 = 10364u16
 pub const BEETROOTS_MIN_STATE: u16 = 12509u16
 pub const BEETROOTS_MAX_STATE: u16 = 12512u16
 pub const VOID_AIR_STATE: u16 = 12958u16
@@ -127,6 +157,8 @@ pub const SMOKER_MAX_STATE: u16 = 18427u16
 pub const BLAST_FURNACE_MIN_STATE: u16 = 18428u16
 pub const BLAST_FURNACE_DEFAULT_STATE: u16 = 18429u16
 pub const BLAST_FURNACE_MAX_STATE: u16 = 18435u16
+pub const HONEY_BLOCK_STATE: u16 = 19445u16
+pub const CRYING_OBSIDIAN_STATE: u16 = 19449u16
 pub const BLACKSTONE_1211_STATE: u16 = 19460u16
 pub const DEEPSLATE_STATE: u16 = 23456u16
 pub const DEEPSLATE_1211_STATE: u16 = 24905u16
@@ -465,6 +497,179 @@ pub fn is_brewing_stand_state(state_id: u16) -> bool {
     state_id >= BREWING_STAND_MIN_STATE && state_id <= BREWING_STAND_MAX_STATE
 }
 
+/// Hopper facing index: `0=down, 1=north, 2=south, 3=west, 4=east`.
+@inline(always)
+pub fn is_hopper_state(state_id: u16) -> bool {
+    state_id >= HOPPER_MIN_STATE && state_id <= HOPPER_MAX_STATE
+}
+
+@inline(always)
+pub fn hopper_props(state_id: u16) -> (bool, u8) {
+    if !is_hopper_state(state_id) {
+        return (true, 0u8)
+    }
+    let off: u16 = state_id - HOPPER_MIN_STATE
+    (off < 5u16, (off % 5u16).to_u8())
+}
+
+@inline(always)
+pub fn hopper_state_from(enabled: bool, facing: u8) -> u16 {
+    let f: u16 = if facing > 4u8 { 0u16 } else { facing.to_u16() }
+    HOPPER_MIN_STATE + (if enabled { 0u16 } else { 5u16 }) + f
+}
+
+/// Piston / Sticky Piston facing index: `0=north, 1=east, 2=south, 3=west, 4=up, 5=down`.
+@inline(always)
+pub fn is_piston_state(state_id: u16) -> bool {
+    state_id >= PISTON_MIN_STATE && state_id <= PISTON_MAX_STATE
+}
+
+@inline(always)
+pub fn is_sticky_piston_state(state_id: u16) -> bool {
+    state_id >= STICKY_PISTON_MIN_STATE && state_id <= STICKY_PISTON_MAX_STATE
+}
+
+@inline(always)
+pub fn is_any_piston_state(state_id: u16) -> bool {
+    is_piston_state(state_id) || is_sticky_piston_state(state_id)
+}
+
+@inline(always)
+pub fn piston_props(state_id: u16) -> (bool, bool, u8) {
+    if is_sticky_piston_state(state_id) {
+        let off: u16 = state_id - STICKY_PISTON_MIN_STATE
+        (true, off < 6u16, (off % 6u16).to_u8())
+    } else if is_piston_state(state_id) {
+        let off: u16 = state_id - PISTON_MIN_STATE
+        (false, off < 6u16, (off % 6u16).to_u8())
+    } else {
+        (false, false, 0u8)
+    }
+}
+
+@inline(always)
+pub fn piston_state(facing: u8, extended: bool) -> u16 {
+    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+    PISTON_MIN_STATE + (if extended { 0u16 } else { 6u16 }) + f
+}
+
+@inline(always)
+pub fn sticky_piston_state(facing: u8, extended: bool) -> u16 {
+    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+    STICKY_PISTON_MIN_STATE + (if extended { 0u16 } else { 6u16 }) + f
+}
+
+@inline(always)
+pub fn is_piston_head_state(state_id: u16) -> bool {
+    state_id >= PISTON_HEAD_MIN_STATE && state_id <= PISTON_HEAD_MAX_STATE
+}
+
+@inline(always)
+pub fn piston_head_state_from(sticky: bool, facing: u8) -> u16 {
+    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+    // Each facing has 4 states: +0 normal/short=true, +1 sticky/short=true, +2 normal/short=false, +3 sticky/short=false
+    PISTON_HEAD_MIN_STATE + f * 4u16 + (if sticky { 3u16 } else { 2u16 })
+}
+
+/// Dispenser / Dropper facing index: `0=north, 1=east, 2=south, 3=west, 4=up, 5=down`.
+@inline(always)
+pub fn is_dispenser_state(state_id: u16) -> bool {
+    state_id >= DISPENSER_MIN_STATE && state_id <= DISPENSER_MAX_STATE
+}
+
+@inline(always)
+pub fn is_dropper_state(state_id: u16) -> bool {
+    state_id >= DROPPER_MIN_STATE && state_id <= DROPPER_MAX_STATE
+}
+
+@inline(always)
+pub fn is_dispenser_or_dropper_state(state_id: u16) -> bool {
+    is_dispenser_state(state_id) || is_dropper_state(state_id)
+}
+
+@inline(always)
+pub fn dispenser_props(state_id: u16) -> (bool, u8, bool) {
+    if is_dispenser_state(state_id) {
+        let off: u16 = state_id - DISPENSER_MIN_STATE
+        (true, (off / 2u16).to_u8(), (off & 1u16) == 0u16)
+    } else if is_dropper_state(state_id) {
+        let off: u16 = state_id - DROPPER_MIN_STATE
+        (false, (off / 2u16).to_u8(), (off & 1u16) == 0u16)
+    } else {
+        (false, 0u8, false)
+    }
+}
+
+@inline(always)
+pub fn dispenser_state(facing: u8, triggered: bool) -> u16 {
+    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+    DISPENSER_MIN_STATE + f * 2u16 + (if triggered { 0u16 } else { 1u16 })
+}
+
+@inline(always)
+pub fn dropper_state(facing: u8, triggered: bool) -> u16 {
+    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+    DROPPER_MIN_STATE + f * 2u16 + (if triggered { 0u16 } else { 1u16 })
+}
+
+/// Rail shape indices:
+/// `0=north_south, 1=east_west, 2=ascending_east, 3=ascending_west, 4=ascending_north, 5=ascending_south`,
+/// plus curves for regular rail: `6=south_east, 7=south_west, 8=north_west, 9=north_east`.
+@inline(always)
+pub fn is_regular_rail_state(state_id: u16) -> bool {
+    state_id >= RAIL_MIN_STATE && state_id <= RAIL_MAX_STATE
+}
+
+@inline(always)
+pub fn is_powered_rail_state(state_id: u16) -> bool {
+    state_id >= POWERED_RAIL_MIN_STATE && state_id <= POWERED_RAIL_MAX_STATE
+}
+
+@inline(always)
+pub fn is_detector_rail_state(state_id: u16) -> bool {
+    state_id >= DETECTOR_RAIL_MIN_STATE && state_id <= DETECTOR_RAIL_MAX_STATE
+}
+
+@inline(always)
+pub fn is_rail_state(state_id: u16) -> bool {
+    is_regular_rail_state(state_id) || is_powered_rail_state(state_id) || is_detector_rail_state(state_id)
+}
+
+@inline(always)
+pub fn rail_shape(state_id: u16) -> u8 {
+    if is_regular_rail_state(state_id) {
+        ((state_id - RAIL_MIN_STATE) / 2u16).to_u8()
+    } else if is_powered_rail_state(state_id) {
+        (((state_id - POWERED_RAIL_MIN_STATE) % 12u16) / 2u16).to_u8()
+    } else if is_detector_rail_state(state_id) {
+        (((state_id - DETECTOR_RAIL_MIN_STATE) % 12u16) / 2u16).to_u8()
+    } else {
+        0u8
+    }
+}
+
+@inline(always)
+pub fn is_powered_rail_lit(state_id: u16) -> bool {
+    is_powered_rail_state(state_id) && (state_id - POWERED_RAIL_MIN_STATE) < 12u16
+}
+
+@inline(always)
+pub fn regular_rail_state_from(shape: u8) -> u16 {
+    let s: u16 = if shape > 9u8 { 0u16 } else { shape.to_u16() }
+    RAIL_MIN_STATE + s * 2u16 + 1u16 // waterlogged=false
+}
+
+@inline(always)
+pub fn powered_rail_state_from(shape: u8, powered: bool) -> u16 {
+    let s: u16 = if shape > 5u8 { 0u16 } else { shape.to_u16() }
+    POWERED_RAIL_MIN_STATE + (if powered { 0u16 } else { 12u16 }) + s * 2u16 + 1u16
+}
+
+@inline(always)
+pub fn is_tnt_state(state_id: u16) -> bool {
+    state_id == TNT_UNSTABLE_STATE || state_id == TNT_STATE
+}
+
 /// Whether `state_id` participates in Vanilla random block ticks (O(1) fast filter).
 @inline(always)
 pub fn is_random_tickable_state(state_id: u16) -> bool {
@@ -503,6 +708,7 @@ pub fn is_passable_state(state_id: u16) -> bool {
         || is_redstone_wire_state(state_id)
         || is_lever_state(state_id)
         || is_repeater_state(state_id)
+        || is_rail_state(state_id)
         || is_sign_state(state_id)
         || is_door_open(state_id)
         || state_id == REDSTONE_TORCH_LIT_STATE

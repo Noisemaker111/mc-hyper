@@ -1841,3 +1841,302 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
         assert chest_ok
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bench_minecart_curve_and_boost_zero_alloc() -> MinecartEntity {
+    let cart = MinecartEntity {
+        entity_id: 80001,
+        x: 0.5,
+        y: 65.0625,
+        z: 0.5,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        last_sent_x: 0.5,
+        last_sent_y: 65.0625,
+        last_sent_z: 0.5,
+        active: true,
+    }
+    let pr_ew: u16 = mc_world.powered_rail_state_from(1u8, true)
+    let launch_b = RailBumpers { neg_x: true, pos_x: false, neg_z: false, pos_z: false }
+    let no_b = RailBumpers { neg_x: false, pos_x: false, neg_z: false, pos_z: false }
+    for _ in 0u64..10u64 {
+        step_minecart_physics_zero_alloc(mut cart, pr_ew, launch_b)
+    }
+    // Hit a south_west curve (moving +X turns +Z)
+    let curve_sw: u16 = mc_world.regular_rail_state_from(7u8)
+    step_minecart_physics_zero_alloc(mut cart, curve_sw, no_b)
+    cart
+}
+
+test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .mca persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-p9-loot-")?
+        let world_dir: str = tmp.path().clone()
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 1
+        cfg.world_dir = world_dir.clone()
+        let shared = build_shared_payloads()
+
+        // 1. Determinism across all major Vanilla 1.21.1 chest loot tables
+        let tables: [str; 8] = [
+            "minecraft:chests/village/village_plains_house",
+            "minecraft:chests/desert_pyramid",
+            "minecraft:chests/jungle_temple",
+            "minecraft:chests/abandoned_mineshaft",
+            "minecraft:chests/stronghold_corridor",
+            "minecraft:chests/stronghold_library",
+            "minecraft:chests/nether_bridge",
+            "minecraft:chests/end_city_treasure",
+        ]
+        let p0 = mc_world.BlockPos { x: 10, y: 65, z: 10 }
+        for ti in 0u64..tables.len() {
+            let (s1, _) = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
+            let (s2, _) = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
+            assert s1.len() > 0u64
+            assert s1.len() == s2.len()
+            for si in 0u64..s1.len() {
+                assert s1[si] == s2[si]
+            }
+        }
+
+        // 2. Open an unopened desert_pyramid LootTable chest -> populates Items, clears LootTable, persists to .mca!
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 2.5, 66.0, 2.5)
+        drive_client_to_play(mut slots, 0u64, "Looter", 91u8, cfg, shared, mut host)
+
+        let cp = mc_world.BlockPos { x: 3, y: 66, z: 3 }
+        let _ = try host.set_block(cp, STATE_CHEST)
+        let be_idx: u64 = host.block_entities.ensure_at(cp, BlockEntityKind.Chest)
+        host.block_entities.entries[be_idx].loot_table = "minecraft:chests/desert_pyramid"
+        host.block_entities.entries[be_idx].loot_table_seed = 777_888_999i64
+        host.mark_chunk_dirty_save(cp.chunk_pos())
+
+        send_use_item_on_test(mut slots, 0u64, cp.x, cp.y, cp.z, 1, 10, cfg, shared, mut host)
+        assert host.loot_chests_resolved == 1u64
+        assert host.block_entities.entries[be_idx].loot_table == ""
+        assert host.block_entities.entries[be_idx].loot_table_seed == 0i64
+
+        let orig_non_empty: u64 = 0u64
+        let snap_slots = host.block_entities.entries[be_idx].slots.clone()
+        for si in 0u64..CHEST_SLOT_COUNT {
+            if !snap_slots[si].is_empty() { orig_non_empty += 1u64 }
+        }
+        assert orig_non_empty >= 4u64
+
+        let saved_res: Result<u64, WorldSaveError> = try host.save_dirty_chunks()
+        let saved: u64 = match saved_res {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        host.release()
+        assert saved >= 1u64
+
+        // 3. Reload from .mca: LootTable stays empty and exact rolled items survive atomically!
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let reloaded_ok = false
+        if host2.block_entities.get_index(cp) is .Some(bi2) {
+            if host2.block_entities.entries[bi2].loot_table == "" {
+                let all_match = true
+                for si in 0u64..CHEST_SLOT_COUNT {
+                    if host2.block_entities.entries[bi2].slots[si] != snap_slots[si] {
+                        all_match = false
+                        break
+                    }
+                }
+                reloaded_ok = all_match
+            }
+        }
+        host2.release()
+        tmp.close()?
+        assert reloaded_ok
+    }
+}
+
+test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/Droppers, and zero-alloc Minecart physics" {
+    provide { std.sys.Host } {
+        // 1. Zero-alloc Minecart physics proof (powered rail launch + 90-degree curve)
+        let cart_res = bench_minecart_curve_and_boost_zero_alloc()
+        assert cart_res.vx == 0.0 && cart_res.vz > 0.2
+
+        let host = WorldHost.generate(1, 42u64)
+        let slots: Vec<SessionSlot> = []
+
+        // 2. Hopper 8-tick pull from top chest & push into bottom chest
+        let top_c = mc_world.BlockPos { x: 2, y: 72, z: 2 }
+        let hop_p = mc_world.BlockPos { x: 2, y: 71, z: 2 }
+        let bot_c = mc_world.BlockPos { x: 2, y: 70, z: 2 }
+        let _ = try host.set_block(top_c, STATE_CHEST)
+        let _ = try host.set_block(hop_p, mc_world.hopper_state_from(true, 0u8)) // facing down
+        let _ = try host.set_block(bot_c, STATE_CHEST)
+        let top_i: u64 = host.block_entities.ensure_at(top_c, BlockEntityKind.Chest)
+        let hop_i: u64 = host.block_entities.ensure_at(hop_p, BlockEntityKind.Hopper)
+        let bot_i: u64 = host.block_entities.ensure_at(bot_c, BlockEntityKind.Chest)
+        host.block_entities.entries[top_i].slots[0] = ItemStack { item_id: ITEM_DIAMOND, count: 4 }
+
+        // Run 20 ticks: at 8-tick cooldown, items pull into hopper and push into bottom chest!
+        for _ in 0u64..20u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        let moved_down: i32 = host.block_entities.entries[bot_i].slots[0].count
+        let in_hop: i32 = host.block_entities.entries[hop_i].slots[0].count
+        let left_top: i32 = host.block_entities.entries[top_i].slots[0].count
+        assert moved_down >= 1 && (moved_down + in_hop + left_top) == 4
+
+        // 3. Sticky Piston + Slime Block push & retract, plus Obsidian immovable rule
+        let sp_pos = mc_world.BlockPos { x: 5, y: 71, z: 5 }
+        let sl_pos = mc_world.BlockPos { x: 6, y: 71, z: 5 }
+        let st_pos = mc_world.BlockPos { x: 7, y: 71, z: 5 }
+        let air_pos = mc_world.BlockPos { x: 8, y: 71, z: 5 }
+        let pwr_pos = mc_world.BlockPos { x: 4, y: 71, z: 5 }
+        let _ = try host.set_block(sp_pos, mc_world.sticky_piston_state(1u8, false)) // east (+X)
+        let _ = try host.set_block(sl_pos, mc_world.SLIME_BLOCK_STATE)
+        let _ = try host.set_block(st_pos, mc_world.STONE_STATE)
+        let _ = try host.set_block(air_pos, mc_world.AIR_STATE)
+        let _ = try host.set_block(pwr_pos, mc_world.REDSTONE_BLOCK_STATE)
+        schedule_updates_around(mut host, pwr_pos, host.world_age)
+        for _ in 0u64..4u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        let extended_ok: bool = (try host.get_block(sp_pos)) is .Ok(ps) && ps == mc_world.sticky_piston_state(1u8, true)
+        let head_ok: bool = (try host.get_block(sl_pos)) is .Ok(hs) && mc_world.is_piston_head_state(hs)
+        let pushed_slime: bool = (try host.get_block(st_pos)) is .Ok(ss) && ss == mc_world.SLIME_BLOCK_STATE
+        let pushed_stone: bool = (try host.get_block(air_pos)) is .Ok(as1) && as1 == mc_world.STONE_STATE
+        assert extended_ok && head_ok && pushed_slime && pushed_stone
+
+        // Unpower sticky piston -> retracts slime block + adhered stone block!
+        let _ = try host.set_block(pwr_pos, mc_world.AIR_STATE)
+        schedule_updates_around(mut host, pwr_pos, host.world_age)
+        for _ in 0u64..4u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        let pulled_slime: bool = (try host.get_block(sl_pos)) is .Ok(s2) && s2 == mc_world.SLIME_BLOCK_STATE
+        let pulled_stone: bool = (try host.get_block(st_pos)) is .Ok(s3) && s3 == mc_world.STONE_STATE
+        assert pulled_slime && pulled_stone
+
+        // Obsidian blocks piston push completely
+        let _ = try host.set_block(air_pos, mc_world.OBSIDIAN_1211_STATE)
+        let _ = try host.set_block(pwr_pos, mc_world.REDSTONE_BLOCK_STATE)
+        schedule_updates_around(mut host, pwr_pos, host.world_age)
+        for _ in 0u64..4u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        let blocked_by_obs: bool = (try host.get_block(sp_pos)) is .Ok(ps2) && ps2 == mc_world.sticky_piston_state(1u8, false)
+        assert blocked_by_obs
+
+        // 4. Dropper rising edge pushes item into facing chest; Dispenser fires arrow!
+        let drp_pos = mc_world.BlockPos { x: 10, y: 71, z: 5 }
+        let dch_pos = mc_world.BlockPos { x: 11, y: 71, z: 5 }
+        let dpwr_pos = mc_world.BlockPos { x: 9, y: 71, z: 5 }
+        let _ = try host.set_block(drp_pos, mc_world.dropper_state(1u8, false))
+        let _ = try host.set_block(dch_pos, STATE_CHEST)
+        let drp_i: u64 = host.block_entities.ensure_at(drp_pos, BlockEntityKind.Dropper)
+        let dch_i: u64 = host.block_entities.ensure_at(dch_pos, BlockEntityKind.Chest)
+        host.block_entities.entries[drp_i].slots[0] = ItemStack { item_id: ITEM_GOLD_INGOT, count: 3 }
+        let _ = try host.set_block(dpwr_pos, mc_world.REDSTONE_BLOCK_STATE)
+        schedule_updates_around(mut host, dpwr_pos, host.world_age)
+        for _ in 0u64..4u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        assert host.block_entities.entries[dch_i].slots[0] == ItemStack { item_id: ITEM_GOLD_INGOT, count: 1 }
+        assert host.block_entities.entries[drp_i].slots[0].count == 2
+
+        let dsp_pos = mc_world.BlockPos { x: 10, y: 71, z: 9 }
+        let apwr_pos = mc_world.BlockPos { x: 9, y: 71, z: 9 }
+        let _ = try host.set_block(dsp_pos, mc_world.dispenser_state(1u8, false))
+        let _ = try host.set_block(mc_world.BlockPos { x: 11, y: 71, z: 9 }, mc_world.AIR_STATE)
+        let dsp_i: u64 = host.block_entities.ensure_at(dsp_pos, BlockEntityKind.Dispenser)
+        host.block_entities.entries[dsp_i].slots[0] = ItemStack { item_id: ITEM_ARROW, count: 2 }
+        let _ = try host.set_block(apwr_pos, mc_world.REDSTONE_BLOCK_STATE)
+        schedule_updates_around(mut host, apwr_pos, host.world_age)
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        assert host.mech.arrows.len() == 1u64
+        assert host.block_entities.entries[dsp_i].slots[0].count == 1
+
+        host.release()
+    }
+}
+
+test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summon /stop), and CommandsS2C (0x11)" {
+    provide { std.sys.Host } {
+        // 1. Verify Protocol 767 CommandsS2C (0x11) Brigadier tree encodes cleanly
+        let cmd_bytes = encode_commands_packet()
+        let (node_cnt, _) = read_varint(cmd_bytes.view_of(), 0u64)?
+        assert node_cnt >= 35
+
+        // 2. Verify RCON auth rejection, valid auth, and live command execution
+        let cfg = ServerConfig.default()
+        cfg.rcon_enabled = true
+        cfg.rcon_password = "hyper-secret-password"
+        cfg.max_players = 50
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(1, 42u64)
+        host.max_players = 50
+
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        drive_client_to_play(mut slots, 0u64, "AdminOp", 92u8, cfg, shared, mut host)
+
+        let rslot = empty_rcon_slot()
+        rslot.active = true
+
+        // Wrong password -> auth response id == -1
+        encode_rcon_packet(mut rslot.rx, 101, RCON_TYPE_AUTH, "wrong-pass")
+        let _ = process_rcon_rx(mut rslot, cfg, mut slots, mut host)
+        let bad_ok = false
+        if (try try_decode_rcon_packet(rslot.tx.view_of())) is .Ok(opt_b) {
+            if opt_b is .Some(pair) {
+                let (bp, _) = pair
+                bad_ok = bp.request_id == -1 && !rslot.authenticated
+            }
+        }
+        rslot.tx.clear()
+
+        // Valid password -> auth response id == 102
+        encode_rcon_packet(mut rslot.rx, 102, RCON_TYPE_AUTH, "hyper-secret-password")
+        let _ = process_rcon_rx(mut rslot, cfg, mut slots, mut host)
+        let auth_ok = false
+        if (try try_decode_rcon_packet(rslot.tx.view_of())) is .Ok(opt_a) {
+            if opt_a is .Some(pair) {
+                let (op, _) = pair
+                auth_ok = op.request_id == 102 && rslot.authenticated
+            }
+        }
+        rslot.tx.clear()
+
+        // Execute /seed, /list, /locate structure village, /summon minecart, /stop via RCON
+        encode_rcon_packet(mut rslot.rx, 201, RCON_TYPE_EXECCOMMAND, "seed")
+        encode_rcon_packet(mut rslot.rx, 202, RCON_TYPE_EXECCOMMAND, "list")
+        encode_rcon_packet(mut rslot.rx, 203, RCON_TYPE_EXECCOMMAND, "locate structure village")
+        encode_rcon_packet(mut rslot.rx, 204, RCON_TYPE_EXECCOMMAND, "summon minecart 2 66 2")
+        encode_rcon_packet(mut rslot.rx, 205, RCON_TYPE_EXECCOMMAND, "stop")
+        let _ = process_rcon_rx(mut rslot, cfg, mut slots, mut host)
+
+        let replies: Vec<str> = []
+        while rslot.tx.len() >= 4u64 {
+            let .Ok(opt_r) = try try_decode_rcon_packet(rslot.tx.view_of()) else { break }
+            let .Some(pair) = opt_r else { break }
+            let (rp, consumed) = pair
+            rslot.tx.consume(consumed)
+            replies.push(rp.payload)
+        }
+        let carts_n: u64 = host.mech.minecarts.len()
+        let stop_req: bool = host.stop_requested
+        let rcon_n: u64 = host.rcon_commands_executed
+        host.release()
+
+        assert bad_ok
+        assert auth_ok
+        assert replies.len() == 5u64
+        assert replies[0].contains("42")
+        assert replies[1].contains("AdminOp") && replies[1].contains("1 of a max of 50")
+        assert replies[2].contains("village") && replies[2].contains("[")
+        assert replies[3].contains("Minecart") && carts_n == 1u64
+        assert replies[4].contains("Stopping") && stop_req
+        assert rcon_n == 5u64
+    }
+}

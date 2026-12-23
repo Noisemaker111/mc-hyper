@@ -192,8 +192,11 @@ pub fn DimWorld.ensure_chunk_loaded(
                 used_wg = true
                 move wg_chunk
             } else {
-                // Phase 8: real 5-biome pre-lit The End (`DIM1`) terrain via `blood-worldgen` Phase 3!
+                // Phase 8/9: real 5-biome pre-lit The End (`DIM1`) terrain + End City loot chests via `blood-worldgen`!
                 let (wg_chunk, wg_nbt) = end_gen.generate_chunk(cp)
+                if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
+                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of())
+                }
                 disk_nbt = move wg_nbt
                 used_wg = true
                 move wg_chunk
@@ -323,6 +326,12 @@ pub fn DimWorld.dirty_chunk_count(dw: DimWorld) -> u64 {
         }
     }
     n
+}
+
+pub fn DimWorld.mark_chunk_dirty_save(mut dw: DimWorld, cp: mc_world.ChunkPos) {
+    if dw.chunk_index.lookup(cp) is .Some(ci) && ci < dw.chunk_cache.len() {
+        dw.chunk_cache[ci].dirty_save = true
+    }
 }
 
 /// Atomically flushes all dirty chunks in `dw` to `<world_dir>/DIM-1/region/r.x.z.mca` or

@@ -1,0 +1,1170 @@
+/// Mechanical Redstone & Transport for MC Hyper `blood-server/` (Phase 9):
+/// - Tick-accurate Vanilla 1.21.1 Hoppers (8-tick transfer cooldown, redstone lock `enabled=false`,
+///   pull from containers/furnaces/brewing stands/dropped items above, push into facing container)
+/// - Pistons & Sticky Pistons (12-block push/retract BFS solver with slime/honey block adhesion,
+///   obsidian/bedrock/block-entity immovability rules, and `piston_head` placement)
+/// - Dispensers & Droppers (rising redstone edge trigger: Dropper container push / item eject;
+///   Dispenser live Arrow projectiles, Primed TNT with 80-tick fuse & explosion, water/lava buckets)
+/// - Minecart rail physics (curves, slopes, powered-rail boost & bumper launch, unpowered brake,
+///   and zero-allocation hot-tick step)
+namespace mc_proto
+
+pub const HOPPER_TRANSFER_COOLDOWN: i32 = 8
+pub const PISTON_PUSH_LIMIT: u64 = 12u64
+pub const MECH_ENTITY_ID_BASE: i32 = 80_000
+pub const MAX_MINECARTS: u64 = 256u64
+pub const MAX_PROJECTILES: u64 = 256u64
+pub const MAX_PRIMED_TNT: u64 = 128u64
+
+@derive(Eq, Show)
+pub struct MinecartEntity {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub yaw: f32
+    pub last_sent_x: f64
+    pub last_sent_y: f64
+    pub last_sent_z: f64
+    pub active: bool
+}
+
+/// Solid-block bumper flags adjacent to a powered rail (`-X, +X, -Z, +Z`).
+@derive(Copy, Eq, Show)
+pub struct RailBumpers {
+    pub neg_x: bool
+    pub pos_x: bool
+    pub neg_z: bool
+    pub pos_z: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArrowEntity {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub age_ticks: u16
+    pub active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrimedTntEntity {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub fuse_ticks: i16
+    pub active: bool
+}
+
+/// Pre-allocated mechanical entity & scratch state (zero per-tick heap allocations in steady state).
+pub struct MechanicalState {
+    pub minecarts: Vec<MinecartEntity>
+    pub arrows: Vec<ArrowEntity>
+    pub primed_tnt: Vec<PrimedTntEntity>
+    pub next_entity_id: i32
+    pub hopper_transfers_total: u64
+    pub piston_moves_total: u64
+    pub dispenser_fires_total: u64
+    pub tnt_explosions_total: u64
+    pub minecart_ticks_total: u64
+    pub rng_state: u64
+}
+
+pub fn MechanicalState.new(seed: u64) -> MechanicalState {
+    MechanicalState {
+        minecarts: Vec.with_capacity<MinecartEntity>(MAX_MINECARTS),
+        arrows: Vec.with_capacity<ArrowEntity>(MAX_PROJECTILES),
+        primed_tnt: Vec.with_capacity<PrimedTntEntity>(MAX_PRIMED_TNT),
+        next_entity_id: MECH_ENTITY_ID_BASE,
+        hopper_transfers_total: 0u64,
+        piston_moves_total: 0u64,
+        dispenser_fires_total: 0u64,
+        tnt_explosions_total: 0u64,
+        minecart_ticks_total: 0u64,
+        rng_state: if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed },
+    }
+}
+
+@overflow(wrap)
+priv fn mech_next_u64(mut ms: MechanicalState) -> u64 {
+    ms.rng_state += 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = ms.rng_state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Facing delta for Piston / Dispenser / Dropper (`0=N, 1=E, 2=S, 3=W, 4=U, 5=D`).
+@inline(always)
+pub fn six_way_delta(facing: u8) -> (i32, i32, i32) {
+    match facing {
+        0u8 => (0, 0, -1), // north
+        1u8 => (1, 0, 0), // east
+        2u8 => (0, 0, 1), // south
+        3u8 => (-1, 0, 0), // west
+        4u8 => (0, 1, 0), // up
+        _ => (0, -1, 0), // down
+    }
+}
+
+/// Facing delta for Hopper (`0=D, 1=N, 2=S, 3=W, 4=E`).
+@inline(always)
+pub fn hopper_facing_delta(facing: u8) -> (i32, i32, i32) {
+    match facing {
+        1u8 => (0, 0, -1), // north
+        2u8 => (0, 0, 1), // south
+        3u8 => (-1, 0, 0), // west
+        4u8 => (1, 0, 0), // east
+        _ => (0, -1, 0), // down
+    }
+}
+
+/// Computes Vanilla directional placement state for a Hopper clicked onto `face`
+/// (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`).
+pub fn compute_hopper_placement_state(face: i32) -> u16 {
+    // Opposite of clicked face: e.g. clicking the East face (+X) points hopper West (-X) into that block.
+    let facing: u8 = match face {
+        2 => 2u8, // clicked north face -> point south into block
+        3 => 1u8, // clicked south face -> point north into block
+        4 => 4u8, // clicked west face -> point east into block
+        5 => 3u8, // clicked east face -> point west into block
+        _ => 0u8, // top/bottom -> point down
+    }
+    mc_world.hopper_state_from(true, facing)
+}
+
+/// Computes Vanilla directional facing (`0=N, 1=E, 2=S, 3=W, 4=U, 5=D`) pointing toward the player.
+pub fn facing_toward_player(yaw: f32, pitch: f32) -> u8 {
+    if pitch >= 55.0f32 {
+        return 4u8 // looking down -> face up toward player
+    }
+    if pitch <= -55.0f32 {
+        return 5u8 // looking up -> face down toward player
+    }
+    // MC yaw: 0=south(+Z), 90=west(-X), 180=north(-Z), 270=east(+X). Opposite faces toward player:
+    let y: i32 = yaw.to_i32() % 360
+    let norm: i32 = if y < 0 { y + 360 } else { y }
+    if norm >= 315 || norm < 45 {
+        0u8 // player looking south -> face north
+    } else if norm >= 45 && norm < 135 {
+        1u8 // player looking west -> face east
+    } else if norm >= 135 && norm < 225 {
+        2u8 // player looking north -> face south
+    } else {
+        3u8 // player looking east -> face west
+    }
+}
+
+/// Auto-shapes a rail placed at `pos` to connect straight, curved, or ascending to adjacent rails.
+pub fn compute_rail_placement_state(host: WorldHost, pos: mc_world.BlockPos, is_powered: bool) -> u16 {
+    let n_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z - 1 }))
+    let s_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z + 1 }))
+    let e_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x + 1, y: pos.y, z: pos.z }))
+    let w_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x - 1, y: pos.y, z: pos.z }))
+
+    let n_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z - 1 }))
+    let s_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z + 1 }))
+    let e_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x + 1, y: pos.y + 1, z: pos.z }))
+    let w_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x - 1, y: pos.y + 1, z: pos.z }))
+
+    let shape: u8 = if e_up {
+        2u8 // ascending_east
+    } else if w_up {
+        3u8 // ascending_west
+    } else if n_up {
+        4u8 // ascending_north
+    } else if s_up {
+        5u8 // ascending_south
+    } else if !is_powered && s_same && e_same && !n_same && !w_same {
+        6u8 // south_east curve
+    } else if !is_powered && s_same && w_same && !n_same && !e_same {
+        7u8 // south_west curve
+    } else if !is_powered && n_same && w_same && !s_same && !e_same {
+        8u8 // north_west curve
+    } else if !is_powered && n_same && e_same && !s_same && !w_same {
+        9u8 // north_east curve
+    } else if (e_same || w_same) && !(n_same || s_same) {
+        1u8 // east_west
+    } else {
+        0u8 // north_south
+    }
+
+    if is_powered {
+        let p: bool = compute_redstone_power_at(host, pos) > 0u8
+        mc_world.powered_rail_state_from(shape, p)
+    } else {
+        mc_world.regular_rail_state_from(shape)
+    }
+}
+
+@inline(always)
+priv fn get_block_or_air_mech(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
+    let r: Option<u16> = try host.get_block(pos)
+    r ?? mc_world.AIR_STATE
+}
+
+// ---------------------------------------------------------------------------
+// 1. Vanilla 1.21.1 Pistons & Sticky Pistons (12-block push/retract + slime/obsidian)
+// ---------------------------------------------------------------------------
+
+/// Whether `state_id` can be pushed or pulled by a Vanilla 1.21.1 Piston.
+pub fn is_piston_movable_block(state_id: u16) -> bool {
+    if mc_world.is_air_state(state_id) || mc_world.is_fluid_state(state_id) {
+        return true
+    }
+    if state_id == mc_world.BEDROCK_1211_STATE
+        || state_id == mc_world.BEDROCK_STATE
+        || state_id == mc_world.OBSIDIAN_1211_STATE
+        || state_id == mc_world.CRYING_OBSIDIAN_STATE
+        || state_id == mc_world.END_PORTAL_STATE
+        || mc_world.is_end_portal_frame_state(state_id)
+        || state_id == mc_world.END_GATEWAY_STATE
+        || state_id == mc_world.DRAGON_EGG_STATE
+        || state_id == mc_world.ENCHANTING_TABLE_STATE
+        || mc_world.is_anvil_state(state_id)
+        || mc_world.is_piston_head_state(state_id)
+        || mc_world.is_chest_state(state_id)
+        || mc_world.is_any_furnace_state(state_id)
+        || mc_world.is_brewing_stand_state(state_id)
+        || mc_world.is_hopper_state(state_id)
+        || mc_world.is_dispenser_or_dropper_state(state_id)
+        || mc_world.is_sign_state(state_id)
+    {
+        return false
+    }
+    if mc_world.is_any_piston_state(state_id) {
+        let (_sticky, extended, _facing) = mc_world.piston_props(state_id)
+        return !extended
+    }
+    true
+}
+
+@inline(always)
+priv fn is_sticky_cube(state_id: u16) -> bool {
+    state_id == mc_world.SLIME_BLOCK_STATE || state_id == mc_world.HONEY_BLOCK_STATE
+}
+
+@inline(always)
+priv fn can_stick_together(a: u16, b: u16) -> bool {
+    if (a == mc_world.SLIME_BLOCK_STATE && b == mc_world.HONEY_BLOCK_STATE)
+        || (a == mc_world.HONEY_BLOCK_STATE && b == mc_world.SLIME_BLOCK_STATE)
+    {
+        return false
+    }
+    is_sticky_cube(a) || is_sticky_cube(b)
+}
+
+priv fn vec_has_bpos(xs: [mc_world.BlockPos], target: mc_world.BlockPos) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Solves the connected set of blocks moved along `(dx, dy, dz)` starting at `start_pos`
+/// (excluding `piston_pos`), enforcing Vanilla's 12-block limit, slime/honey adhesion,
+/// and obsidian/bedrock/block-entity immovability. Returns `false` if blocked or >12 blocks.
+pub fn resolve_piston_structure(
+    host: WorldHost,
+    piston_pos: mc_world.BlockPos,
+    start_pos: mc_world.BlockPos,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    mut to_move: Vec<mc_world.BlockPos>,
+) -> bool {
+    to_move.clear()
+    let start_st: u16 = get_block_or_air_mech(host, start_pos)
+    if mc_world.is_air_state(start_st) || mc_world.is_fluid_state(start_st) {
+        return true
+    }
+    if !is_piston_movable_block(start_st) {
+        return false
+    }
+
+    let queue: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(16u64)
+    queue.push(start_pos)
+    let head: u64 = 0u64
+
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        if cur == piston_pos {
+            return false
+        }
+        if vec_has_bpos(to_move.view_of(), cur) {
+            continue
+        }
+        let cur_st: u16 = get_block_or_air_mech(host, cur)
+        if mc_world.is_air_state(cur_st) || mc_world.is_fluid_state(cur_st) {
+            continue
+        }
+        if !is_piston_movable_block(cur_st) {
+            return false
+        }
+        if to_move.len() >= PISTON_PUSH_LIMIT {
+            return false
+        }
+        to_move.push(cur)
+
+        // Forward neighbor along motion vector must also move if non-air
+        let fwd = mc_world.BlockPos { x: cur.x + dx, y: cur.y + dy, z: cur.z + dz }
+        if fwd.y < mc_world.CHUNK_MIN_Y || fwd.y > mc_world.CHUNK_MAX_Y {
+            return false
+        }
+        if fwd == piston_pos {
+            return false
+        }
+        let fwd_st: u16 = get_block_or_air_mech(host, fwd)
+        if !mc_world.is_air_state(fwd_st) && !mc_world.is_fluid_state(fwd_st) {
+            if !is_piston_movable_block(fwd_st) {
+                return false
+            }
+            if !vec_has_bpos(to_move.view_of(), fwd) && !vec_has_bpos(queue.view_of(), fwd) {
+                queue.push(fwd)
+            }
+        }
+
+        // Slime / Honey block lateral adhesion to all 6 neighbors (except piston base)
+        if is_sticky_cube(cur_st) {
+            let nx: [i32; 6] = [1, -1, 0, 0, 0, 0]
+            let ny: [i32; 6] = [0, 0, 1, -1, 0, 0]
+            let nz: [i32; 6] = [0, 0, 0, 0, 1, -1]
+            for ni in 0u64..6u64 {
+                let nb = mc_world.BlockPos { x: cur.x + nx[ni], y: cur.y + ny[ni], z: cur.z + nz[ni] }
+                if nb == piston_pos {
+                    continue
+                }
+                let nst: u16 = get_block_or_air_mech(host, nb)
+                if !mc_world.is_air_state(nst) && !mc_world.is_fluid_state(nst) && can_stick_together(cur_st, nst) {
+                    if !is_piston_movable_block(nst) {
+                        continue // Vanilla: sticky blocks don't fail if adjacent to obsidian/bedrock on the side!
+                    }
+                    if !vec_has_bpos(to_move.view_of(), nb) && !vec_has_bpos(queue.view_of(), nb) {
+                        queue.push(nb)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Applies the solved piston displacement (`to_move` shifted by `(dx, dy, dz)`) cleanly without
+/// overwriting unmoved blocks, recording all changed positions for `BlockUpdateS2C` broadcast.
+priv fn execute_piston_shift(
+    mut host: WorldHost,
+    to_move: [mc_world.BlockPos],
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    current_tick: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let n: u64 = to_move.len()
+    if n == 0u64 {
+        return
+    }
+    let orig_states: Vec<u16> = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        orig_states.push(get_block_or_air_mech(host, to_move[i]))
+    }
+    // 1. Clear source positions not overwritten by another moved block
+    for i in 0u64..n {
+        let src = to_move[i]
+        let covered_by_other: bool = for j in 0u64..n {
+            if to_move[j].x + dx == src.x && to_move[j].y + dy == src.y && to_move[j].z + dz == src.z {
+                break true
+            }
+        } else { false }
+        if !covered_by_other {
+            apply_mech_block_change(mut host, src, mc_world.AIR_STATE, current_tick, mut changed)
+        }
+    }
+    // 2. Write every moved block into its destination
+    for i in 0u64..n {
+        let dst = mc_world.BlockPos { x: to_move[i].x + dx, y: to_move[i].y + dy, z: to_move[i].z + dz }
+        apply_mech_block_change(mut host, dst, orig_states[i], current_tick, mut changed)
+    }
+    host.mech.piston_moves_total += 1u64
+}
+
+priv fn apply_mech_block_change(
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    new_state: u16,
+    current_tick: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let res = try host.set_block(pos, new_state)
+    if res is .Ok(old_st) && old_st != new_state {
+        changed.push((pos, new_state))
+        schedule_updates_around(mut host, pos, current_tick)
+    }
+}
+
+/// Evaluates redstone power on a Piston or Sticky Piston at `pos`, extending (pushing <=12 blocks)
+/// or retracting (pulling back via Sticky Piston + slime adhesion).
+pub fn eval_piston_redstone_tick(
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    st: u16,
+    current_tick: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let (sticky, extended, facing) = mc_world.piston_props(st)
+    let (dx, dy, dz) = six_way_delta(facing)
+    // Check power on all faces except front facing face
+    let powered: bool = compute_redstone_power_at(host, pos) > 0u8
+    let head_pos = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+
+    if powered && !extended {
+        let to_move: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(12u64)
+        if !resolve_piston_structure(host, pos, head_pos, dx, dy, dz, mut to_move) {
+            return
+        }
+        execute_piston_shift(mut host, to_move.view_of(), dx, dy, dz, current_tick, mut changed)
+        let head_st: u16 = mc_world.piston_head_state_from(sticky, facing)
+        let ext_st: u16 = if sticky { mc_world.sticky_piston_state(facing, true) } else { mc_world.piston_state(facing, true) }
+        apply_mech_block_change(mut host, head_pos, head_st, current_tick, mut changed)
+        apply_mech_block_change(mut host, pos, ext_st, current_tick, mut changed)
+    } else if !powered && extended {
+        let ret_st: u16 = if sticky { mc_world.sticky_piston_state(facing, false) } else { mc_world.piston_state(facing, false) }
+        apply_mech_block_change(mut host, pos, ret_st, current_tick, mut changed)
+        if mc_world.is_piston_head_state(get_block_or_air_mech(host, head_pos)) {
+            apply_mech_block_change(mut host, head_pos, mc_world.AIR_STATE, current_tick, mut changed)
+        }
+        if sticky {
+            let pull_pos = mc_world.BlockPos { x: pos.x + dx * 2, y: pos.y + dy * 2, z: pos.z + dz * 2 }
+            let pull_st: u16 = get_block_or_air_mech(host, pull_pos)
+            if !mc_world.is_air_state(pull_st) && !mc_world.is_fluid_state(pull_st) && is_piston_movable_block(pull_st) {
+                let to_pull: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(12u64)
+                if resolve_piston_structure(host, pos, pull_pos, -dx, -dy, -dz, mut to_pull) {
+                    execute_piston_shift(mut host, to_pull.view_of(), -dx, -dy, -dz, current_tick, mut changed)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Vanilla 1.21.1 Dispensers & Droppers (rising redstone edge)
+// ---------------------------------------------------------------------------
+
+/// Inserts 1 item of `item_id` into container block entity `dst_idx` respecting Vanilla slot rules.
+/// `from_side`: true if inserting horizontally (e.g. fuel slot of furnace), false if from top.
+pub fn try_insert_one_into_be(
+    mut store: BlockEntityStore,
+    dst_idx: u64,
+    item_id: i32,
+    from_side: bool,
+) -> bool {
+    if dst_idx >= store.entries.len() || store.entries[dst_idx].removed || item_id <= 0 {
+        return false
+    }
+    let kind = store.entries[dst_idx].kind
+    let max_st: i32 = item_max_stack(item_id)
+
+    let (s_start, s_end): (u64, u64) = match kind {
+        .Chest => (0u64, CHEST_SLOT_COUNT),
+        .Hopper => (0u64, HOPPER_SLOT_COUNT),
+        .Dispenser => (0u64, DISPENSER_SLOT_COUNT),
+        .Dropper => (0u64, DISPENSER_SLOT_COUNT),
+        .Furnace | .BlastFurnace | .Smoker => {
+            if from_side {
+                if furnace_fuel_burn_ticks(item_id) <= 0i16 {
+                    return false
+                }
+                (1u64, 2u64) // side -> fuel slot 1
+            } else {
+                (0u64, 1u64) // top -> smelting input slot 0
+            }
+        },
+        .BrewingStand => {
+            if item_id == ITEM_BLAZE_POWDER {
+                (4u64, 5u64)
+            } else if from_side {
+                (0u64, 3u64) // side -> bottle slots
+            } else {
+                (3u64, 4u64) // top -> ingredient slot 3
+            }
+        },
+        .Sign => return false,
+    }
+
+    // Merge into existing partial stack first
+    for s in s_start..s_end {
+        if s < store.entries[dst_idx].slots.len()
+            && store.entries[dst_idx].slots[s].item_id == item_id
+            && store.entries[dst_idx].slots[s].count < max_st
+        {
+            store.entries[dst_idx].slots[s].count += 1
+            store.entries[dst_idx].dirty_save = true
+            return true
+        }
+    }
+    // Otherwise fill first empty slot
+    for s in s_start..s_end {
+        if s < store.entries[dst_idx].slots.len() && store.entries[dst_idx].slots[s].is_empty() {
+            store.entries[dst_idx].slots[s] = ItemStack { item_id, count: 1 }
+            store.entries[dst_idx].dirty_save = true
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates a Dispenser or Dropper on redstone change; fires on rising edge (`!triggered && powered`).
+pub fn eval_dispenser_redstone_tick(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    st: u16,
+    current_tick: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let (is_disp, facing, was_triggered) = mc_world.dispenser_props(st)
+    let powered: bool = compute_redstone_power_at(host, pos) > 0u8
+    if powered == was_triggered {
+        return
+    }
+    let next_st: u16 = if is_disp { mc_world.dispenser_state(facing, powered) } else { mc_world.dropper_state(facing, powered) }
+    apply_mech_block_change(mut host, pos, next_st, current_tick, mut changed)
+    if !powered {
+        return
+    }
+
+    let kind = if is_disp { BlockEntityKind.Dispenser } else { BlockEntityKind.Dropper }
+    let be_idx: u64 = host.block_entities.ensure_at(pos, kind)
+
+    // Pick a non-empty slot deterministically (reservoir sample matching Vanilla dispenser behavior)
+    let chosen_slot: i32 = -1
+    let seen_non_empty: u64 = 0u64
+    for s in 0u64..DISPENSER_SLOT_COUNT {
+        if s < host.block_entities.entries[be_idx].slots.len()
+            && !host.block_entities.entries[be_idx].slots[s].is_empty()
+        {
+            seen_non_empty += 1u64
+            if (mech_next_u64(mut host.mech) % seen_non_empty) == 0u64 {
+                chosen_slot = s.to_i32()
+            }
+        }
+    }
+    if chosen_slot < 0 {
+        return
+    }
+
+    let cs: u64 = chosen_slot.to_u64()
+    let item_id: i32 = host.block_entities.entries[be_idx].slots[cs].item_id
+    let (dx, dy, dz) = six_way_delta(facing)
+    let front_pos = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+    let fx: f64 = front_pos.x.to_f64() + 0.5
+    let fy: f64 = front_pos.y.to_f64() + 0.5
+    let fz: f64 = front_pos.z.to_f64() + 0.5
+
+    if !is_disp {
+        // Dropper: try inserting directly into container in front; otherwise eject item drop
+        let front_st: u16 = get_block_or_air_mech(host, front_pos)
+        let inserted = false
+        if block_entity_kind_for_state(front_st) is .Some(fkind) && fkind != .Sign {
+            let dst_idx: u64 = host.block_entities.ensure_at(front_pos, fkind)
+            let from_side: bool = dy == 0
+            if try_insert_one_into_be(mut host.block_entities, dst_idx, item_id, from_side) {
+                host.mark_chunk_dirty_save(front_pos.chunk_pos())
+                inserted = true
+            }
+        }
+        if !inserted {
+            let drop = host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.entities_dirty = true
+            broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+        }
+    } else {
+        // Dispenser special behaviors: Arrow, Primed TNT, Water/Lava Bucket, else item drop
+        if item_id == ITEM_ARROW {
+            let aid: i32 = host.mech.next_entity_id
+            host.mech.next_entity_id += 1
+            if host.mech.arrows.len() < MAX_PROJECTILES {
+                host.mech.arrows.push(ArrowEntity {
+                    entity_id: aid,
+                    x: fx,
+                    y: fy,
+                    z: fz,
+                    vx: dx.to_f64() * 1.1,
+                    vy: dy.to_f64() * 1.1 + 0.1,
+                    vz: dz.to_f64() * 1.1,
+                    age_ticks: 0u16,
+                    active: true,
+                })
+                encode_add_entity_into(mut host.mob_pkt_scratch, aid, ENTITY_TYPE_ARROW, fx, fy, fz, 0.0f32, 0.0f32, 0)
+                broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+            }
+        } else if item_id == ITEM_TNT {
+            let tid: i32 = host.mech.next_entity_id
+            host.mech.next_entity_id += 1
+            if host.mech.primed_tnt.len() < MAX_PRIMED_TNT {
+                host.mech.primed_tnt.push(PrimedTntEntity {
+                    entity_id: tid,
+                    x: fx,
+                    y: fy,
+                    z: fz,
+                    vx: dx.to_f64() * 0.05,
+                    vy: 0.2,
+                    vz: dz.to_f64() * 0.05,
+                    fuse_ticks: 80i16,
+                    active: true,
+                })
+                encode_add_entity_into(mut host.mob_pkt_scratch, tid, ENTITY_TYPE_TNT, fx, fy, fz, 0.0f32, 0.0f32, 0)
+                broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+            }
+        } else if item_id == ITEM_WATER_BUCKET || item_id == ITEM_LAVA_BUCKET {
+            let front_st: u16 = get_block_or_air_mech(host, front_pos)
+            if mc_world.is_air_state(front_st) {
+                let fluid_st: u16 = if item_id == ITEM_WATER_BUCKET { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
+                apply_mech_block_change(mut host, front_pos, fluid_st, current_tick, mut changed)
+                host.block_entities.entries[be_idx].slots[cs] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
+                host.block_entities.entries[be_idx].dirty_save = true
+                host.mark_chunk_dirty_save(pos.chunk_pos())
+                host.mech.dispenser_fires_total += 1u64
+                return
+            }
+        } else {
+            let drop = host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.entities_dirty = true
+            broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+        }
+    }
+
+    // Consume 1 item from chosen slot
+    host.block_entities.entries[be_idx].slots[cs].count -= 1
+    if host.block_entities.entries[be_idx].slots[cs].count <= 0 {
+        host.block_entities.entries[be_idx].slots[cs] = ItemStack.empty()
+    }
+    host.block_entities.entries[be_idx].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    host.mech.dispenser_fires_total += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Vanilla 1.21.1 Hoppers (8-tick transfer cooldown, pull above / push facing)
+// ---------------------------------------------------------------------------
+
+/// Steps all live Hoppers at 20 TPS: updates redstone lock (`enabled`), decrements 8-tick
+/// cooldown, pushes 1 item into facing container/furnace/brewing stand, and pulls 1 item
+/// from container or dropped items directly above.
+pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let n: u64 = host.block_entities.entries.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let transfers: u64 = 0u64
+    for i in 0u64..n {
+        if host.block_entities.entries[i].removed || host.block_entities.entries[i].kind != .Hopper {
+            continue
+        }
+        let hpos = host.block_entities.entries[i].pos
+        let cur_st: u16 = get_block_or_air_mech(host, hpos)
+        if !mc_world.is_hopper_state(cur_st) {
+            continue
+        }
+        let (was_enabled, facing) = mc_world.hopper_props(cur_st)
+        let powered: bool = compute_redstone_power_at(host, hpos) > 0u8
+        let want_enabled: bool = !powered
+        if want_enabled != was_enabled {
+            let next_st: u16 = mc_world.hopper_state_from(want_enabled, facing)
+            if (try host.set_block(hpos, next_st)) is .Ok(_) {
+                let upd = encode_block_update(hpos, next_st.to_i32())
+                broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+            }
+        }
+
+        if host.block_entities.entries[i].transfer_cooldown > 0 {
+            host.block_entities.entries[i].transfer_cooldown -= 1
+            continue
+        }
+        if !want_enabled {
+            continue
+        }
+
+        let moved_any = false
+
+        // A. Push 1 item into facing container
+        let (dx, dy, dz) = hopper_facing_delta(facing)
+        let dst_pos = mc_world.BlockPos { x: hpos.x + dx, y: hpos.y + dy, z: hpos.z + dz }
+        let dst_st: u16 = get_block_or_air_mech(host, dst_pos)
+        if block_entity_kind_for_state(dst_st) is .Some(dst_kind) && dst_kind != .Sign {
+            let dst_idx: u64 = host.block_entities.ensure_at(dst_pos, dst_kind)
+            if dst_idx != i {
+                // Check if destination hopper was empty (Vanilla chain cooldown rule)
+                let dst_was_empty: bool = dst_kind == .Hopper && (for s in 0u64..HOPPER_SLOT_COUNT {
+                    if !host.block_entities.entries[dst_idx].slots[s].is_empty() { break false }
+                } else { true })
+
+                let from_side: bool = dy == 0
+                for s in 0u64..HOPPER_SLOT_COUNT {
+                    let st = host.block_entities.entries[i].slots[s]
+                    if st.is_empty() {
+                        continue
+                    }
+                    if try_insert_one_into_be(mut host.block_entities, dst_idx, st.item_id, from_side) {
+                        host.block_entities.entries[i].slots[s].count -= 1
+                        if host.block_entities.entries[i].slots[s].count <= 0 {
+                            host.block_entities.entries[i].slots[s] = ItemStack.empty()
+                        }
+                        if dst_was_empty && host.block_entities.entries[dst_idx].transfer_cooldown == 0 {
+                            host.block_entities.entries[dst_idx].transfer_cooldown = HOPPER_TRANSFER_COOLDOWN
+                        }
+                        host.block_entities.entries[i].dirty_save = true
+                        host.mark_chunk_dirty_save(hpos.chunk_pos())
+                        host.mark_chunk_dirty_save(dst_pos.chunk_pos())
+                        moved_any = true
+                        transfers += 1u64
+                        break
+                    }
+                }
+            }
+        }
+
+        // B. Pull 1 item from container directly above OR suck dropped item above
+        let above_pos = mc_world.BlockPos { x: hpos.x, y: hpos.y + 1, z: hpos.z }
+        let above_st: u16 = get_block_or_air_mech(host, above_pos)
+        if block_entity_kind_for_state(above_st) is .Some(src_kind) && src_kind != .Sign {
+            if host.block_entities.get_index(above_pos) is .Some(src_idx) && src_idx != i {
+                let (p_start, p_end): (u64, u64) = match src_kind {
+                    .Furnace | .BlastFurnace | .Smoker => (2u64, 3u64), // pull smelted output slot 2
+                    .BrewingStand => (0u64, 3u64), // pull brewed bottles
+                    _ => (0u64, host.block_entities.entries[src_idx].slots.len()),
+                }
+                for s in p_start..p_end {
+                    let st = host.block_entities.entries[src_idx].slots[s]
+                    if st.is_empty() {
+                        continue
+                    }
+                    if try_insert_one_into_be(mut host.block_entities, i, st.item_id, false) {
+                        host.block_entities.entries[src_idx].slots[s].count -= 1
+                        if host.block_entities.entries[src_idx].slots[s].count <= 0 {
+                            host.block_entities.entries[src_idx].slots[s] = ItemStack.empty()
+                        }
+                        host.block_entities.entries[src_idx].dirty_save = true
+                        host.block_entities.entries[i].dirty_save = true
+                        host.mark_chunk_dirty_save(above_pos.chunk_pos())
+                        host.mark_chunk_dirty_save(hpos.chunk_pos())
+                        moved_any = true
+                        transfers += 1u64
+                        break
+                    }
+                }
+            }
+        } else {
+            // Suck dropped ItemEntity resting directly above the hopper
+            let di: u64 = host.drops.items.len()
+            while di > 0u64 {
+                di -= 1u64
+                let d = host.drops.items[di]
+                let min_x: f64 = hpos.x.to_f64() - 0.1
+                let max_x: f64 = hpos.x.to_f64() + 1.1
+                let min_z: f64 = hpos.z.to_f64() - 0.1
+                let max_z: f64 = hpos.z.to_f64() + 1.1
+                let min_y: f64 = hpos.y.to_f64() + 0.4
+                let max_y: f64 = hpos.y.to_f64() + 2.0
+                if d.x >= min_x && d.x <= max_x && d.z >= min_z && d.z <= max_z && d.y >= min_y && d.y <= max_y {
+                    if try_insert_one_into_be(mut host.block_entities, i, d.item_id, false) {
+                        if d.count > 1 {
+                            host.drops.items[di].count -= 1
+                        } else {
+                            let rem = encode_remove_entity(d.entity_id)
+                            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+                            let last: u64 = host.drops.items.len() - 1u64
+                            if di != last {
+                                host.drops.items[di] = host.drops.items[last]
+                            }
+                            let _popped: DroppedItem = host.drops.items.pop() catch {
+                                NotFound { .. } => d,
+                            }
+                        }
+                        host.entities_dirty = true
+                        host.mark_chunk_dirty_save(hpos.chunk_pos())
+                        moved_any = true
+                        transfers += 1u64
+                        break
+                    }
+                }
+            }
+        }
+
+        if moved_any {
+            host.block_entities.entries[i].transfer_cooldown = HOPPER_TRANSFER_COOLDOWN
+        }
+    }
+    host.mech.hopper_transfers_total += transfers
+    transfers
+}
+
+// ---------------------------------------------------------------------------
+// 4. Minecart Rail Physics, Arrows & Primed TNT (Zero-Alloc Inner Physics!)
+// ---------------------------------------------------------------------------
+
+/// Spawns a live Minecart (`ENTITY_TYPE_MINECART = 69`) at `(x, y, z)` and broadcasts `AddEntity`.
+pub fn spawn_minecart_at(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vz: f64,
+) -> Option<i32> {
+    if host.mech.minecarts.len() >= MAX_MINECARTS {
+        return .None
+    }
+    let eid: i32 = host.mech.next_entity_id
+    host.mech.next_entity_id += 1
+    host.mech.minecarts.push(MinecartEntity {
+        entity_id: eid,
+        x,
+        y,
+        z,
+        vx,
+        vy: 0.0,
+        vz,
+        yaw: 0.0f32,
+        last_sent_x: x,
+        last_sent_y: y,
+        last_sent_z: z,
+        active: true,
+    })
+    encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, x, y, z, 0.0f32, 0.0f32, 0)
+    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    .Some(eid)
+}
+
+/// Pure zero-allocation single-tick Minecart physics kernel along a Vanilla rail state
+/// (`rail_state`: regular rail, powered rail, or non-rail air/ground).
+/// Handles straight tracks, 4 curved rail shapes (`south_east`, `south_west`, `north_west`,
+/// `north_east`), 4 slopes (`ascending_*`), powered-rail boost & bumper launch, and unpowered braking.
+@budget(max_heap_allocs: 0)
+pub fn step_minecart_physics_zero_alloc(
+    mut cart: MinecartEntity,
+    rail_state: u16,
+    bumpers: RailBumpers,
+) {
+    if !cart.active {
+        return
+    }
+    let max_speed: f64 = 0.4 // Exact Vanilla 8.0 blocks/second
+    if mc_world.is_rail_state(rail_state) {
+        let shape: u8 = mc_world.rail_shape(rail_state)
+        let is_pr: bool = mc_world.is_powered_rail_state(rail_state)
+        let pr_lit: bool = is_pr && mc_world.is_powered_rail_lit(rail_state)
+
+        let bx: f64 = floor_f64_i32_mech(cart.x).to_f64()
+        let by: f64 = floor_f64_i32_mech(cart.y).to_f64()
+        let bz: f64 = floor_f64_i32_mech(cart.z).to_f64()
+        let speed: f64 = std.f64.sqrt(cart.vx * cart.vx + cart.vz * cart.vz)
+
+        // Slope acceleration & Y elevation
+        if shape == 2u8 {
+            // ascending_east (+X goes up)
+            cart.vx -= 0.0078125
+            cart.y = by + (cart.x - bx) + 0.0625
+        } else if shape == 3u8 {
+            // ascending_west (-X goes up)
+            cart.vx += 0.0078125
+            cart.y = by + (1.0 - (cart.x - bx)) + 0.0625
+        } else if shape == 4u8 {
+            // ascending_north (-Z goes up)
+            cart.vz += 0.0078125
+            cart.y = by + (1.0 - (cart.z - bz)) + 0.0625
+        } else if shape == 5u8 {
+            // ascending_south (+Z goes up)
+            cart.vz -= 0.0078125
+            cart.y = by + (cart.z - bz) + 0.0625
+        } else {
+            cart.y = by + 0.0625
+        }
+        cart.vy = 0.0
+
+        // Constrain & steer velocity along rail shape (straight or 90-degree curve!)
+        if shape == 0u8 || shape == 4u8 || shape == 5u8 {
+            // north_south
+            cart.vx = 0.0
+            cart.x = bx + 0.5
+        } else if shape == 1u8 || shape == 2u8 || shape == 3u8 {
+            // east_west
+            cart.vz = 0.0
+            cart.z = bz + 0.5
+        } else if shape == 6u8 {
+            // south_east (+Z <-> +X): incoming moving north (-Z) turns east (+X); incoming west (-X) turns south (+Z)
+            if cart.vz < -0.001 {
+                cart.vx = speed
+                cart.vz = 0.0
+                cart.z = bz + 0.5
+            } else if cart.vx < -0.001 {
+                cart.vz = speed
+                cart.vx = 0.0
+                cart.x = bx + 0.5
+            }
+        } else if shape == 7u8 {
+            // south_west (+Z <-> -X): moving north (-Z) turns west (-X); moving east (+X) turns south (+Z)
+            if cart.vz < -0.001 {
+                cart.vx = -speed
+                cart.vz = 0.0
+                cart.z = bz + 0.5
+            } else if cart.vx > 0.001 {
+                cart.vz = speed
+                cart.vx = 0.0
+                cart.x = bx + 0.5
+            }
+        } else if shape == 8u8 {
+            // north_west (-Z <-> -X): moving south (+Z) turns west (-X); moving east (+X) turns north (-Z)
+            if cart.vz > 0.001 {
+                cart.vx = -speed
+                cart.vz = 0.0
+                cart.z = bz + 0.5
+            } else if cart.vx > 0.001 {
+                cart.vz = -speed
+                cart.vx = 0.0
+                cart.x = bx + 0.5
+            }
+        } else if shape == 9u8 {
+            // north_east (-Z <-> +X): moving south (+Z) turns east (+X); moving west (-X) turns north (-Z)
+            if cart.vz > 0.001 {
+                cart.vx = speed
+                cart.vz = 0.0
+                cart.z = bz + 0.5
+            } else if cart.vx < -0.001 {
+                cart.vz = -speed
+                cart.vx = 0.0
+                cart.x = bx + 0.5
+            }
+        }
+
+        // Powered rail boost / unpowered brake / normal friction
+        if is_pr && pr_lit {
+            let sp2: f64 = std.f64.sqrt(cart.vx * cart.vx + cart.vz * cart.vz)
+            if sp2 > 0.01 {
+                let boost: f64 = 0.06 / sp2
+                cart.vx += cart.vx * boost
+                cart.vz += cart.vz * boost
+            } else if shape == 1u8 || shape == 2u8 || shape == 3u8 {
+                if bumpers.neg_x && !bumpers.pos_x {
+                    cart.vx = 0.12
+                } else if bumpers.pos_x && !bumpers.neg_x {
+                    cart.vx = -0.12
+                } else {
+                    cart.vx = 0.12
+                }
+            } else {
+                if bumpers.neg_z && !bumpers.pos_z {
+                    cart.vz = 0.12
+                } else if bumpers.pos_z && !bumpers.neg_z {
+                    cart.vz = -0.12
+                } else {
+                    cart.vz = 0.12
+                }
+            }
+        } else if is_pr && !pr_lit {
+            cart.vx *= 0.5
+            cart.vz *= 0.5
+            if cart.vx > -0.003 && cart.vx < 0.003 { cart.vx = 0.0 }
+            if cart.vz > -0.003 && cart.vz < 0.003 { cart.vz = 0.0 }
+        } else {
+            cart.vx *= 0.997
+            cart.vz *= 0.997
+        }
+
+        // Clamp to Vanilla max rail speed
+        if cart.vx > max_speed { cart.vx = max_speed } else if cart.vx < -max_speed { cart.vx = -max_speed }
+        if cart.vz > max_speed { cart.vz = max_speed } else if cart.vz < -max_speed { cart.vz = -max_speed }
+
+        cart.x += cart.vx
+        cart.z += cart.vz
+    } else {
+        // Off-rail gravity & ground drag
+        cart.vy -= 0.04
+        cart.vx *= 0.5
+        cart.vz *= 0.5
+        cart.x += cart.vx
+        cart.y += cart.vy
+        cart.z += cart.vz
+    }
+}
+
+@inline(always)
+priv fn floor_f64_i32_mech(v: f64) -> i32 {
+    let i: i64 = v.to_i64()
+    if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
+}
+
+/// Steps all live Minecarts, Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
+pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    // 1. Minecarts
+    for i in 0u64..host.mech.minecarts.len() {
+        if !host.mech.minecarts[i].active {
+            continue
+        }
+        let bx: i32 = floor_f64_i32_mech(host.mech.minecarts[i].x)
+        let by: i32 = floor_f64_i32_mech(host.mech.minecarts[i].y)
+        let bz: i32 = floor_f64_i32_mech(host.mech.minecarts[i].z)
+        let rail_st: u16 = get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz })
+        let bumpers = RailBumpers {
+            neg_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx - 1, y: by, z: bz })),
+            pos_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx + 1, y: by, z: bz })),
+            neg_z: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz - 1 })),
+            pos_z: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz + 1 })),
+        }
+
+        step_minecart_physics_zero_alloc(mut host.mech.minecarts[i], rail_st, bumpers)
+        // Ground clamp if off rail
+        if !mc_world.is_rail_state(rail_st) {
+            let surf: f64 = (host.surface_y_at(floor_f64_i32_mech(host.mech.minecarts[i].x), floor_f64_i32_mech(host.mech.minecarts[i].z)) + 1).to_f64()
+            if host.mech.minecarts[i].y < surf {
+                host.mech.minecarts[i].y = surf
+                host.mech.minecarts[i].vy = 0.0
+            }
+        }
+        let dx: f64 = host.mech.minecarts[i].x - host.mech.minecarts[i].last_sent_x
+        let dy: f64 = host.mech.minecarts[i].y - host.mech.minecarts[i].last_sent_y
+        let dz: f64 = host.mech.minecarts[i].z - host.mech.minecarts[i].last_sent_z
+        if dx * dx + dy * dy + dz * dz > 0.0001 {
+            let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
+            let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
+            let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
+            let eid: i32 = host.mech.minecarts[i].entity_id
+            let cyaw: f32 = host.mech.minecarts[i].yaw
+            encode_move_entity_pos_rot_into(mut host.mob_pkt_scratch, eid, qdx, qdy, qdz, cyaw, 0.0f32, true)
+            broadcast_to_all_play(mut slots, S2C_MOVE_ENTITY_POS_ROT, host.mob_pkt_scratch.view_of())
+            host.mech.minecarts[i].last_sent_x = host.mech.minecarts[i].x
+            host.mech.minecarts[i].last_sent_y = host.mech.minecarts[i].y
+            host.mech.minecarts[i].last_sent_z = host.mech.minecarts[i].z
+        }
+        host.mech.minecart_ticks_total += 1u64
+    }
+
+    // 2. Dispenser Arrows
+    let ai: u64 = host.mech.arrows.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let a = host.mech.arrows[ai]
+        a.age_ticks += 1u16
+        a.vy -= 0.05
+        a.x += a.vx
+        a.y += a.vy
+        a.z += a.vz
+
+        let hit = a.age_ticks >= 100u16
+        if !hit {
+            let bpos = mc_world.BlockPos { x: floor_f64_i32_mech(a.x), y: floor_f64_i32_mech(a.y), z: floor_f64_i32_mech(a.z) }
+            if !mc_world.is_passable_state(get_block_or_air_mech(host, bpos)) {
+                hit = true
+            }
+        }
+        if !hit && host.mobs.len() > 0u64 {
+            let mob_n: u64 = host.mobs.len()
+            let hit_mob = false
+            let mv = host.mobs.mobs.view_of_mut()
+            for mi in 0u64..mob_n {
+                if mv.alive[mi] == 0u8 { continue }
+                let dx: f64 = mv.x[mi] - a.x
+                let dy: f64 = (mv.y[mi] + 0.9) - a.y
+                let dz: f64 = mv.z[mi] - a.z
+                if dx * dx + dy * dy + dz * dz <= 1.2 {
+                    mv.health[mi] -= 6.0f32
+                    if mv.health[mi] <= 0.0f32 {
+                        mv.alive[mi] = 0u8
+                    }
+                    hit_mob = true
+                    break
+                }
+            }
+            if hit_mob {
+                host.entities_dirty = true
+                hit = true
+            }
+        }
+        if hit {
+            let rem = encode_remove_entity(a.entity_id)
+            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+            let last: u64 = host.mech.arrows.len() - 1u64
+            if ai != last {
+                host.mech.arrows[ai] = host.mech.arrows[last]
+            }
+            let _popped_a: ArrowEntity = host.mech.arrows.pop() catch {
+                NotFound { .. } => a,
+            }
+        } else {
+            host.mech.arrows[ai] = a
+        }
+    }
+
+    // 3. Primed TNT (80-tick fuse -> real block explosion)
+    let ti: u64 = host.mech.primed_tnt.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        let t = host.mech.primed_tnt[ti]
+        t.vy -= 0.04
+        t.x += t.vx
+        t.y += t.vy
+        t.z += t.vz
+        let surf: f64 = (host.surface_y_at(floor_f64_i32_mech(t.x), floor_f64_i32_mech(t.z)) + 1).to_f64()
+        if t.y < surf {
+            t.y = surf
+            t.vy = 0.0
+            t.vx *= 0.7
+            t.vz *= 0.7
+        }
+        t.fuse_ticks -= 1i16
+        if t.fuse_ticks <= 0i16 {
+            let cx: i32 = floor_f64_i32_mech(t.x)
+            let cy: i32 = floor_f64_i32_mech(t.y)
+            let cz: i32 = floor_f64_i32_mech(t.z)
+            for dy in -2i32..=2i32 {
+                for dz in -2i32..=2i32 {
+                    for dx in -2i32..=2i32 {
+                        if dx * dx + dy * dy + dz * dz > 5 {
+                            continue
+                        }
+                        let bp = mc_world.BlockPos { x: cx + dx, y: cy + dy, z: cz + dz }
+                        let bst: u16 = get_block_or_air_mech(host, bp)
+                        if !mc_world.is_air_state(bst)
+                            && bst != mc_world.BEDROCK_1211_STATE
+                            && bst != mc_world.BEDROCK_STATE
+                            && bst != mc_world.OBSIDIAN_1211_STATE
+                            && bst != mc_world.CRYING_OBSIDIAN_STATE
+                        {
+                            if (try host.set_block(bp, mc_world.AIR_STATE)) is .Ok(_) {
+                                let upd = encode_block_update(bp, 0)
+                                broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+            let rem = encode_remove_entity(t.entity_id)
+            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+            host.mech.tnt_explosions_total += 1u64
+            let last: u64 = host.mech.primed_tnt.len() - 1u64
+            if ti != last {
+                host.mech.primed_tnt[ti] = host.mech.primed_tnt[last]
+            }
+            let _popped_t: PrimedTntEntity = host.mech.primed_tnt.pop() catch {
+                NotFound { .. } => t,
+            }
+        } else {
+            host.mech.primed_tnt[ti] = t
+        }
+    }
+}

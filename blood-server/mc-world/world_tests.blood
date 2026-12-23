@@ -409,6 +409,9 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
             burn_time: 0i16,
             cook_time: 0i16,
             cook_time_total: 200i16,
+            transfer_cooldown: 0,
+            loot_table: "",
+            loot_table_seed: 0i64,
             front_lines: ["", "", "", ""],
             removed: false,
         },
@@ -422,4 +425,67 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
     assert dec_bes[0].items[0].enchants.len() == 2u64
     assert dec_bes[0].items[0].enchants[0].id_str == "minecraft:sharpness" && dec_bes[0].items[0].enchants[0].level == 4
     assert dec_bes[0].items[0].enchants[1].id_str == "minecraft:unbreaking" && dec_bes[0].items[0].enchants[1].level == 3
+}
+
+test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properties, and worldgen locate" {
+    let chunk = Chunk.new_empty(ChunkPos { x: 0, z: 0 })
+    let _ = chunk.set_block(1u8, 65, 1u8, hopper_state_from(true, 4u8))?
+    let _ = chunk.set_block(2u8, 65, 1u8, sticky_piston_state(1u8, false))?
+    let _ = chunk.set_block(3u8, 65, 1u8, dispenser_state(2u8, false))?
+    let _ = chunk.set_block(4u8, 65, 1u8, powered_rail_state_from(1u8, true))?
+    let _ = chunk.set_block(5u8, 65, 1u8, regular_rail_state_from(6u8))?
+    let root = chunk_to_anvil_nbt(chunk, 10i64)
+    let bes: Vec<DiskBlockEntity> = [
+        DiskBlockEntity {
+            id: "minecraft:chest",
+            x: 6,
+            y: 65,
+            z: 6,
+            items: [],
+            burn_time: 0i16,
+            cook_time: 0i16,
+            cook_time_total: 200i16,
+            transfer_cooldown: 0,
+            loot_table: "minecraft:chests/desert_pyramid",
+            loot_table_seed: 987654321i64,
+            front_lines: ["", "", "", ""],
+            removed: false,
+        },
+        DiskBlockEntity {
+            id: "minecraft:hopper",
+            x: 1,
+            y: 65,
+            z: 1,
+            items: [DiskSlotItem { slot: 0u8, item_id_str: "minecraft:iron_ingot", count: 4, enchants: [] }],
+            burn_time: 0i16,
+            cook_time: 0i16,
+            cook_time_total: 200i16,
+            transfer_cooldown: 5,
+            loot_table: "",
+            loot_table_seed: 0i64,
+            front_lines: ["", "", "", ""],
+            removed: false,
+        },
+    ]
+    apply_block_entities_to_nbt(mut root, bes.view_of())
+    let raw = anvil.encode_nbt(root)
+    let dec_chunk = chunk_from_anvil_bytes(raw.view_of())?
+    assert dec_chunk.get_block(1u8, 65, 1u8)? == hopper_state_from(true, 4u8)
+    assert dec_chunk.get_block(2u8, 65, 1u8)? == sticky_piston_state(1u8, false)
+    assert dec_chunk.get_block(3u8, 65, 1u8)? == dispenser_state(2u8, false)
+    assert dec_chunk.get_block(4u8, 65, 1u8)? == powered_rail_state_from(1u8, true)
+    assert dec_chunk.get_block(5u8, 65, 1u8)? == regular_rail_state_from(6u8)
+
+    let dec_bes = decode_chunk_block_entities_nbt(raw.view_of())?
+    assert dec_bes.len() == 2u64
+    assert dec_bes[0].loot_table == "minecraft:chests/desert_pyramid"
+    assert dec_bes[0].loot_table_seed == 987654321i64
+    assert dec_bes[1].id == "minecraft:hopper" && dec_bes[1].transfer_cooldown == 5
+    assert dec_bes[1].items.len() == 1u64 && dec_bes[1].items[0].count == 4
+
+    let eng = OverworldGenEngine.new(42i64)
+    assert locate_overworld_structure(42i64, eng.router, "village", 0, 0).is_some()
+    assert locate_overworld_structure(42i64, eng.router, "stronghold", 0, 0).is_some()
+    assert locate_overworld_structure(42i64, eng.router, "end_city", 0, 0).is_some()
+    assert locate_overworld_biome(eng.router, "plains", 0, 0).is_some()
 }

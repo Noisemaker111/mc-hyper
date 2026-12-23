@@ -7,8 +7,88 @@ namespace mc_proto
 
 priv const TOKEN_LISTENER: u64 = 0u64
 priv const TOKEN_SIGNAL: u64 = 1u64
-priv const TOKEN_CONN_BASE: u64 = 2u64
+priv const TOKEN_RCON_LISTENER: u64 = 2u64
+priv const TOKEN_CONN_BASE: u64 = 16u64
+priv const TOKEN_RCON_CONN_BASE: u64 = 1_000_000u64
 priv const KEEPALIVE_INTERVAL_TICKS: u64 = 200u64 // 10 seconds at 20 TPS
+
+priv fn find_free_rcon_slot(mut rslots: Vec<RconSessionSlot>) -> u64 {
+    for i in 0u64..rslots.len() {
+        if !rslots[i].active {
+            return i
+        }
+    }
+    let idx: u64 = rslots.len()
+    rslots.push(empty_rcon_slot())
+    idx
+}
+
+priv fn poll_close_rcon_slot(mut poller: std.sys.Poller, mut rslots: Vec<RconSessionSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= rslots.len() || !rslots[idx].active {
+        return
+    }
+    if rslots[idx].raw_fd >= 0 {
+        let _dereg_ok: bool = try {
+            std.sys.Poll.deregister(mut poller, rslots[idx].raw_fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let fd = std.os.from_raw(rslots[idx].raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        rslots[idx].raw_fd = -1
+    }
+    rslots[idx].active = false
+    rslots[idx].want_write = false
+    rslots[idx].authenticated = false
+    rslots[idx].should_close = false
+    rslots[idx].rx.clear()
+    rslots[idx].tx.clear()
+}
+
+priv fn poll_flush_rcon_tx(mut rslot: RconSessionSlot) -> bool needs { std.sys.Net } {
+    while rslot.tx.len() > 0u64 {
+        let fd = std.os.from_raw(rslot.raw_fd)
+        let res = try {
+            let n = std.sys.Net.send_from(fd, rslot.tx, 0u64)?
+            (true, n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { (true, 0u64) } else { (false, 0u64) }
+            },
+        }
+        let _ = std.os.into_raw(move fd)
+        let (ok, n) = res
+        if !ok { return false }
+        if n == 0u64 { return true }
+        rslot.tx.consume(n)
+    }
+    true
+}
+
+priv fn poll_update_rcon_interest(mut poller: std.sys.Poller, mut rslot: RconSessionSlot, token_id: u64) needs { std.sys.Poll } {
+    if !rslot.active || rslot.raw_fd < 0 {
+        return
+    }
+    let need_w: bool = rslot.tx.len() > 0u64
+    if need_w == rslot.want_write {
+        return
+    }
+    let interest = if need_w {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let ok: bool = try {
+        std.sys.Poll.modify(mut poller, rslot.raw_fd, std.sys.Token { raw: token_id }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        rslot.want_write = need_w
+    }
+}
 
 priv fn find_free_slot(mut slots: Vec<SessionSlot>) -> u64 {
     for i in 0u64..slots.len() {
@@ -147,9 +227,20 @@ priv fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.s
     }
 }
 
-/// Runs the live 20 TPS MC 1.21.1 TCP server on `std.sys.Poll` + `std.sys.Signals`.
+/// Runs the live 20 TPS MC 1.21.1 TCP server on `std.sys.Poll` + `std.sys.Signals`,
+/// optionally serving a non-blocking Source/Minecraft RCON admin TCP listener when `rcon_raw_fd >= 0`.
 pub fn serve_live_20tps(
     listener: std.os.Fd,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    move host: WorldHost,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    serve_live_20tps_with_rcon(listener, -1, cfg, shared, move host)?
+}
+
+pub fn serve_live_20tps_with_rcon(
+    listener: std.os.Fd,
+    rcon_raw_fd: i32,
     cfg: ServerConfig,
     shared: SharedPayloads,
     move host: WorldHost,
@@ -179,6 +270,23 @@ pub fn serve_live_20tps(
         fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "listener" }
     }
 
+    if rcon_raw_fd >= 0 {
+        let rfd_tmp = std.os.from_raw(rcon_raw_fd)
+        let _nb_ok: bool = try {
+            std.sys.Net.set_nonblocking(rfd_tmp, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = std.os.into_raw(move rfd_tmp)
+        let _rreg_ok: bool = try {
+            std.sys.Poll.register(mut poller, rcon_raw_fd, std.sys.Token { raw: TOKEN_RCON_LISTENER }, linterest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
     let watched = Vec.with_capacity<std.sys.Signal>(2u64)
     watched.push(std.sys.Signal.Int)
     watched.push(std.sys.Signal.Term)
@@ -205,6 +313,7 @@ pub fn serve_live_20tps(
     }
 
     let slots = Vec.with_capacity<SessionSlot>(64u64)
+    let rslots = Vec.with_capacity<RconSessionSlot>(8u64)
     let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
     let actions = Vec.with_capacity<ClientAction>(16u64)
     let next_conn_id: u64 = 1u64
@@ -288,6 +397,90 @@ pub fn serve_live_20tps(
                             poll_close_slot(mut poller, mut slots, idx)
                         }
                     }
+                } else if ev.token.raw == TOKEN_RCON_LISTENER && rcon_raw_fd >= 0 {
+                    loop {
+                        let rfd_l = std.os.from_raw(rcon_raw_fd)
+                        let accepted: Option<i32> = try {
+                            let cfd = std.sys.Net.accept_nonblocking(rfd_l)?
+                            Option.Some(std.os.into_raw(move cfd))
+                        } catch {
+                            std.sys.IoError { .. } => Option.None,
+                        }
+                        let _ = std.os.into_raw(move rfd_l)
+                        let .Some(raw_fd) = accepted else {
+                            break
+                        }
+                        let ridx: u64 = find_free_rcon_slot(mut rslots)
+                        rslots[ridx] = RconSessionSlot {
+                            active: true,
+                            raw_fd,
+                            want_write: false,
+                            authenticated: false,
+                            should_close: false,
+                            rx: std.bytes.Bytes.with_capacity(1024u64),
+                            tx: std.bytes.Bytes.with_capacity(2048u64),
+                        }
+                        let tok = std.sys.Token { raw: ridx + TOKEN_RCON_CONN_BASE }
+                        let reg_ok: bool = try {
+                            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !reg_ok {
+                            poll_close_rcon_slot(mut poller, mut rslots, ridx)
+                        }
+                    }
+                } else if ev.token.raw >= TOKEN_RCON_CONN_BASE {
+                    let ridx: u64 = ev.token.raw - TOKEN_RCON_CONN_BASE
+                    if ridx < rslots.len() && rslots[ridx].active {
+                        let drop_r: bool = ev.error
+                        if !drop_r && (ev.readable || ev.hangup) {
+                            loop {
+                                let fd = std.os.from_raw(rslots[ridx].raw_fd)
+                                let r: i32 = try {
+                                    let n = std.sys.Net.recv_upto(fd, mut rslots[ridx].rx, 4096u64)?
+                                    if n == 0u64 { 2 } else { 1 }
+                                } catch {
+                                    std.sys.IoError { kind, .. } => {
+                                        if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                                    },
+                                }
+                                let _ = std.os.into_raw(move fd)
+                                if r == 0 { break }
+                                if r == 2 {
+                                    drop_r = true
+                                    break
+                                }
+                            }
+                            if rslots[ridx].rx.len() > 0u64 {
+                                let nv: bool = process_rcon_rx(mut rslots[ridx], cfg, mut slots, mut host)
+                                if nv {
+                                    let _ = sync_player_visibility_simd(mut slots, mut host)
+                                }
+                                flush_all_pending(mut poller, mut slots)
+                                if rslots[ridx].should_close {
+                                    drop_r = true
+                                }
+                            }
+                        }
+                        if ridx < rslots.len() && rslots[ridx].active {
+                            if rslots[ridx].tx.len() > 0u64 {
+                                if !poll_flush_rcon_tx(mut rslots[ridx]) {
+                                    drop_r = true
+                                }
+                            }
+                            if drop_r {
+                                poll_close_rcon_slot(mut poller, mut rslots, ridx)
+                            } else {
+                                poll_update_rcon_interest(mut poller, mut rslots[ridx], ridx + TOKEN_RCON_CONN_BASE)
+                            }
+                        }
+                        if host.stop_requested {
+                            stopping = true
+                            break
+                        }
+                    }
                 } else if ev.token.raw >= TOKEN_CONN_BASE {
                     let idx: u64 = ev.token.raw - TOKEN_CONN_BASE
                     if idx < slots.len() && slots[idx].active {
@@ -319,6 +512,9 @@ pub fn serve_live_20tps(
                                 if actions.len() > 0u64 {
                                     dispatch_client_actions(mut slots, idx, actions.view_of(), mut host)
                                     flush_all_pending(mut poller, mut slots)
+                                    if host.stop_requested {
+                                        stopping = true
+                                    }
                                 }
                                 if idx < slots.len() && slots[idx].active && slots[idx].conn.should_close {
                                     drop_conn = true
@@ -366,10 +562,13 @@ pub fn serve_live_20tps(
         }
     }
 
-    // Graceful shutdown: close all client sockets, flush dirty chunks atomically to .mca,
+    // Graceful shutdown: close all client & RCON sockets, flush dirty chunks atomically to .mca,
     // release linear WorldRegions, and close watchers.
     for j in 0u64..slots.len() {
         poll_close_slot(mut poller, mut slots, j)
+    }
+    for rj in 0u64..rslots.len() {
+        poll_close_rcon_slot(mut poller, mut rslots, rj)
     }
     flush_dirty_world_logged(mut host, "shutdown")
     host.release()
@@ -448,6 +647,17 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
             }
             cfg.mob_spread = ms
             i += 2u64
+        } else if a == "--rcon-port" && i + 1u64 < args.len() {
+            let rp: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 25575u64,
+                std.Overflow { .. } => 25575u64,
+            }
+            cfg.rcon_enabled = true
+            cfg.rcon_port = rp.to_u16()
+            i += 2u64
+        } else if a == "--rcon-password" && i + 1u64 < args.len() {
+            cfg.rcon_password = args[i + 1u64].clone()
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -469,9 +679,28 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     }
     cfg.port = bound_port
 
+    let rcon_raw_fd: i32 = -1
+    let bound_rcon_port: u16 = 0u16
+    if cfg.rcon_enabled {
+        let raddr = std.sys.SocketAddr.V4 { ip, port: cfg.rcon_port }
+        let rlistener = std.sys.Net.listen(raddr, opts) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("mchyper-blood: failed to bind RCON ${cfg.host}:${cfg.rcon_port}")
+                std.sys.Net.close_quiet(move listener)
+                return 1u8
+            },
+        }
+        bound_rcon_port = std.sys.Net.local_port(rlistener) catch {
+            std.sys.IoError { .. } => cfg.rcon_port,
+        }
+        cfg.rcon_port = bound_rcon_port
+        rcon_raw_fd = std.os.into_raw(move rlistener)
+    }
+
     let t0: u64 = std.perf.now_ns()
     let shared = build_shared_payloads()
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
+    host.max_players = cfg.max_players
     if cfg.initial_mobs > 0u64 {
         host.mobs.spawn_mixed_around(cfg.initial_mobs, host.spawn_x, host.spawn_z, cfg.mob_spread, cfg.seed)
     }
@@ -480,7 +709,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let n_mobs: u64 = host.mobs.len()
     let gen_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true
@@ -489,13 +718,17 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     }
 
     let exit_code: u8 = try {
-        serve_live_20tps(listener, cfg, shared, move host)?
+        serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, move host)?
         0u8
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("mchyper-blood: live 20 TPS poll loop failed")
             1u8
         },
+    }
+    if rcon_raw_fd >= 0 {
+        let rfd_close = std.os.from_raw(rcon_raw_fd)
+        std.sys.Net.close_quiet(move rfd_close)
     }
     std.sys.Net.close_quiet(move listener)
     exit_code

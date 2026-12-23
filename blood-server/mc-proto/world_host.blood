@@ -7,10 +7,14 @@
 namespace mc_proto
 
 pub const DEFAULT_AUTOSAVE_TICKS: u64 = 6000u64 // 5 minutes at 20 TPS
+pub const TICK_METRICS_WINDOW: u64 = 200u64 // 10 seconds at 20 TPS for accurate avg/p95/p99
 
 pub struct ServerConfig {
     pub host: str
     pub port: u16
+    pub rcon_enabled: bool
+    pub rcon_port: u16
+    pub rcon_password: str
     pub compression_threshold: i32
     pub motd: str
     pub max_players: i32
@@ -26,6 +30,9 @@ pub fn ServerConfig.default() -> ServerConfig {
     ServerConfig {
         host: "127.0.0.1",
         port: 25565u16,
+        rcon_enabled: false,
+        rcon_port: 25575u16,
+        rcon_password: "",
         compression_threshold: 256,
         motd: "MC Hyper Pure-Blood 1.21.1 Server",
         max_players: 100,
@@ -76,9 +83,9 @@ pub struct TickMetrics {
 }
 
 pub fn TickMetrics.new() -> TickMetrics {
-    let work: Vec<u64> = Vec.with_capacity<u64>(20u64)
-    let inter: Vec<u64> = Vec.with_capacity<u64>(20u64)
-    for _ in 0u64..20u64 {
+    let work: Vec<u64> = Vec.with_capacity<u64>(TICK_METRICS_WINDOW)
+    let inter: Vec<u64> = Vec.with_capacity<u64>(TICK_METRICS_WINDOW)
+    for _ in 0u64..TICK_METRICS_WINDOW {
         work.push(0u64)
         inter.push(mc_tick.TICK_BUDGET_NS)
     }
@@ -101,16 +108,16 @@ pub fn TickMetrics.record(mut m: TickMetrics, work_ns: u64, interval_ns: u64, vi
     m.total_ticks += 1u64
     m.last_work_ns = work_ns
     m.last_visible_pairs = visible_pairs
-    let idx: u64 = m.ring_pos % 20u64
+    let idx: u64 = m.ring_pos % TICK_METRICS_WINDOW
     m.work_ring_ns[idx] = work_ns
     m.interval_ring_ns[idx] = if interval_ns == 0u64 { mc_tick.TICK_BUDGET_NS } else { interval_ns }
-    m.ring_pos = (idx + 1u64) % 20u64
-    if m.sample_count < 20u64 {
+    m.ring_pos = (idx + 1u64) % TICK_METRICS_WINDOW
+    if m.sample_count < TICK_METRICS_WINDOW {
         m.sample_count += 1u64
     }
 }
 
-/// Returns average tick work time in microseconds over the last <=20 ticks.
+/// Returns average tick work time in microseconds over the rolling window.
 pub fn TickMetrics.avg_mspt_us(m: TickMetrics) -> u64 {
     if m.sample_count == 0u64 {
         return 0u64
@@ -120,6 +127,21 @@ pub fn TickMetrics.avg_mspt_us(m: TickMetrics) -> u64 {
         sum += m.work_ring_ns[i]
     }
     (sum / m.sample_count) / 1000u64
+}
+
+/// Returns the `pct`-th percentile tick work time (e.g. `95` or `99`) in microseconds.
+pub fn TickMetrics.percentile_mspt_us(m: TickMetrics, pct: u64) -> u64 {
+    let n: u64 = m.sample_count
+    if n == 0u64 {
+        return 0u64
+    }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        sorted.push(m.work_ring_ns[i])
+    }
+    sorted.sort()
+    let idx: u64 = ((n - 1u64) * pct) / 100u64
+    sorted[idx] / 1000u64
 }
 
 /// Returns effective TPS scaled by 10 (e.g. `200` => `20.0`), clamped to `20.0`.
@@ -139,7 +161,7 @@ pub fn TickMetrics.tps_x10(m: TickMetrics) -> u64 {
     if tps10 > 200u64 { 200u64 } else { tps10 }
 }
 
-priv fn format_mspt(us: u64) -> str {
+pub fn format_mspt(us: u64) -> str {
     let ms: u64 = us / 1000u64
     let frac: u64 = us % 1000u64
     let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
@@ -209,6 +231,11 @@ pub linear struct WorldHost {
     pub random_ticks: RandomTickState
     pub villager_trades: Map<i32, VillagerTradeState>
     pub block_entities: BlockEntityStore
+    pub mech: MechanicalState
+    pub loot_chests_resolved: u64
+    pub rcon_commands_executed: u64
+    pub max_players: i32
+    pub stop_requested: bool
     pub track_scratch: mc_tick.TrackScratch
     pub visibility_bits: Vec<u64>
     pub mob_track_scratch: mc_tick.TrackScratch
@@ -422,6 +449,11 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         random_ticks: RandomTickState.new(seed),
         villager_trades: Map.new<i32, VillagerTradeState>(),
         block_entities: BlockEntityStore.new(),
+        mech: MechanicalState.new(seed),
+        loot_chests_resolved: 0u64,
+        rcon_commands_executed: 0u64,
+        max_players: 100,
+        stop_requested: false,
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
         mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
@@ -631,8 +663,11 @@ pub fn WorldHost.load_or_generate(
             .None => {
                 gen_loaded += 1u64
                 if has_level_dat {
-                    // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain
+                    // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
+                    if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
+                        let _ = block_entities.hydrate_from_disk(bes.view_of())
+                    }
                     wg_generated += 1u64
                     disk_nbt = move wg_nbt
                     move wg_chunk
@@ -729,6 +764,11 @@ pub fn WorldHost.load_or_generate(
         random_ticks: RandomTickState.new(effective_seed.to_u64()),
         villager_trades: Map.new<i32, VillagerTradeState>(),
         block_entities,
+        mech: MechanicalState.new(effective_seed.to_u64()),
+        loot_chests_resolved: 0u64,
+        rcon_commands_executed: 0u64,
+        max_players: 100,
+        stop_requested: false,
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
         mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
@@ -854,6 +894,9 @@ pub fn WorldHost.ensure_chunk_loaded(
             host.gen_chunks_loaded += 1u64
             host.worldgen_chunks_generated += 1u64
             let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
+            if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
+                let _ = host.block_entities.hydrate_from_disk(bes.view_of())
+            }
             disk_nbt = move wg_nbt
             move wg_chunk
         },
@@ -1142,6 +1185,17 @@ pub fn WorldHost.surface_y_at(host: WorldHost, wx: i32, wz: i32) -> i32 {
 pub fn WorldHost.mark_chunk_dirty_save(mut host: WorldHost, cp: mc_world.ChunkPos) {
     if host.chunk_index.lookup(cp) is .Some(ci) && ci < host.chunk_cache.len() {
         host.chunk_cache[ci].dirty_save = true
+    }
+}
+
+/// Dimension-aware dirty-save marker for block entity edits across Overworld, Nether, and End.
+pub fn WorldHost.mark_chunk_dirty_save_in_dim(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) {
+    if dim == DIM_NETHER {
+        host.nether.mark_chunk_dirty_save(cp)
+    } else if dim == DIM_END {
+        host.the_end.mark_chunk_dirty_save(cp)
+    } else {
+        host.mark_chunk_dirty_save(cp)
     }
 }
 

@@ -1,0 +1,781 @@
+/// Protocol 767 Brigadier Command Tree (`S2C_COMMANDS = 0x11`) and unified in-game + RCON
+/// operator slash-command dispatcher (`/tp`, `/gamemode`, `/give`, `/summon`, `/time`,
+/// `/weather`, `/seed`, `/locate`, `/list`, `/save-all`, `/stop`, `/tps`, `/dim`, `/gamerule`,
+/// `/craft`, `/spawnmob`).
+namespace mc_proto
+
+// Exact Vanilla 1.21.1 Brigadier CommandNode flags
+priv const CMD_NODE_ROOT: u8 = 0x00u8
+priv const CMD_NODE_LITERAL: u8 = 0x01u8
+priv const CMD_NODE_ARGUMENT: u8 = 0x02u8
+priv const CMD_FLAG_EXECUTABLE: u8 = 0x04u8
+
+// Exact Vanilla 1.21.1 `minecraft:command_argument_type` protocol IDs
+priv const ARG_INTEGER: i32 = 3
+priv const ARG_STRING: i32 = 5
+priv const ARG_ENTITY: i32 = 6
+priv const ARG_VEC3: i32 = 10
+priv const ARG_ITEM_STACK: i32 = 14
+priv const ARG_RESOURCE_LOCATION: i32 = 35
+priv const ARG_GAMEMODE: i32 = 41
+priv const ARG_TIME: i32 = 42
+
+priv struct CmdNodeSpec {
+    priv flags: u8
+    priv children: Vec<i32>
+    priv name: str
+    priv parser_id: i32
+    priv str_behavior: i32
+    priv entity_flags: u8
+    priv has_int_props: bool
+    priv has_time_props: bool
+}
+
+priv fn add_literal_node(mut nodes: Vec<CmdNodeSpec>, name: str, executable: bool) -> i32 {
+    let idx: i32 = nodes.len().to_i32()
+    let fl: u8 = CMD_NODE_LITERAL | (if executable { CMD_FLAG_EXECUTABLE } else { 0u8 })
+    nodes.push(CmdNodeSpec {
+        flags: fl,
+        children: [],
+        name: name.clone(),
+        parser_id: -1,
+        str_behavior: 0,
+        entity_flags: 0u8,
+        has_int_props: false,
+        has_time_props: false,
+    })
+    idx
+}
+
+priv fn add_arg_node(
+    mut nodes: Vec<CmdNodeSpec>,
+    name: str,
+    parser_id: i32,
+    executable: bool,
+    str_behavior: i32,
+    entity_flags: u8,
+) -> i32 {
+    let idx: i32 = nodes.len().to_i32()
+    let fl: u8 = CMD_NODE_ARGUMENT | (if executable { CMD_FLAG_EXECUTABLE } else { 0u8 })
+    nodes.push(CmdNodeSpec {
+        flags: fl,
+        children: [],
+        name: name.clone(),
+        parser_id,
+        str_behavior,
+        entity_flags,
+        has_int_props: parser_id == ARG_INTEGER,
+        has_time_props: parser_id == ARG_TIME,
+    })
+    idx
+}
+
+priv fn link_child(mut nodes: Vec<CmdNodeSpec>, parent: i32, child: i32) {
+    let pu: u64 = parent.to_u64()
+    if pu < nodes.len() {
+        nodes[pu].children.push(child)
+    }
+}
+
+/// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
+/// so stock Minecraft 1.21.1 clients get full command syntax highlighting & tab completion.
+pub fn encode_commands_packet() -> Vec<u8> {
+    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(64u64)
+    // Node 0: root
+    nodes.push(CmdNodeSpec {
+        flags: CMD_NODE_ROOT,
+        children: [],
+        name: "",
+        parser_id: -1,
+        str_behavior: 0,
+        entity_flags: 0u8,
+        has_int_props: false,
+        has_time_props: false,
+    })
+
+    // /tp (<location> | <target> [<destination>|<location>])
+    let n_tp = add_literal_node(mut nodes, "tp", false)
+    let n_tp_loc = add_arg_node(mut nodes, "location", ARG_VEC3, true, 0, 0u8)
+    let n_tp_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, true, 0, 0x01u8)
+    let n_tp_dest = add_arg_node(mut nodes, "destination", ARG_VEC3, true, 0, 0u8)
+    link_child(mut nodes, 0, n_tp)
+    link_child(mut nodes, n_tp, n_tp_loc)
+    link_child(mut nodes, n_tp, n_tp_target)
+    link_child(mut nodes, n_tp_target, n_tp_dest)
+
+    // /gamemode <gamemode> [<target>]
+    let n_gm = add_literal_node(mut nodes, "gamemode", false)
+    let n_gm_mode = add_arg_node(mut nodes, "gamemode", ARG_GAMEMODE, true, 0, 0u8)
+    let n_gm_target = add_arg_node(mut nodes, "target", ARG_ENTITY, true, 0, 0x02u8)
+    link_child(mut nodes, 0, n_gm)
+    link_child(mut nodes, n_gm, n_gm_mode)
+    link_child(mut nodes, n_gm_mode, n_gm_target)
+
+    // /give <targets> <item> [<count>]
+    let n_give = add_literal_node(mut nodes, "give", false)
+    let n_give_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, false, 0, 0x02u8)
+    let n_give_item = add_arg_node(mut nodes, "item", ARG_ITEM_STACK, true, 0, 0u8)
+    let n_give_cnt = add_arg_node(mut nodes, "count", ARG_INTEGER, true, 0, 0u8)
+    link_child(mut nodes, 0, n_give)
+    link_child(mut nodes, n_give, n_give_target)
+    link_child(mut nodes, n_give_target, n_give_item)
+    link_child(mut nodes, n_give_item, n_give_cnt)
+
+    // /summon <entity> [<pos>]
+    let n_sum = add_literal_node(mut nodes, "summon", false)
+    let n_sum_ent = add_arg_node(mut nodes, "entity", ARG_RESOURCE_LOCATION, true, 0, 0u8)
+    let n_sum_pos = add_arg_node(mut nodes, "pos", ARG_VEC3, true, 0, 0u8)
+    link_child(mut nodes, 0, n_sum)
+    link_child(mut nodes, n_sum, n_sum_ent)
+    link_child(mut nodes, n_sum_ent, n_sum_pos)
+
+    // /time (set <time>|day|noon|night|midnight | add <time> | query [daytime|gametime|day])
+    let n_time = add_literal_node(mut nodes, "time", false)
+    let n_time_set = add_literal_node(mut nodes, "set", false)
+    let n_time_set_v = add_arg_node(mut nodes, "time", ARG_TIME, true, 0, 0u8)
+    let n_time_day = add_literal_node(mut nodes, "day", true)
+    let n_time_noon = add_literal_node(mut nodes, "noon", true)
+    let n_time_night = add_literal_node(mut nodes, "night", true)
+    let n_time_mid = add_literal_node(mut nodes, "midnight", true)
+    let n_time_add = add_literal_node(mut nodes, "add", false)
+    let n_time_add_v = add_arg_node(mut nodes, "time", ARG_TIME, true, 0, 0u8)
+    let n_time_q = add_literal_node(mut nodes, "query", true)
+    link_child(mut nodes, 0, n_time)
+    link_child(mut nodes, n_time, n_time_set)
+    link_child(mut nodes, n_time_set, n_time_set_v)
+    link_child(mut nodes, n_time_set, n_time_day)
+    link_child(mut nodes, n_time_set, n_time_noon)
+    link_child(mut nodes, n_time_set, n_time_night)
+    link_child(mut nodes, n_time_set, n_time_mid)
+    link_child(mut nodes, n_time, n_time_add)
+    link_child(mut nodes, n_time_add, n_time_add_v)
+    link_child(mut nodes, n_time, n_time_q)
+
+    // /weather (clear|rain|thunder) [<duration>]
+    let n_weath = add_literal_node(mut nodes, "weather", false)
+    let n_w_clear = add_literal_node(mut nodes, "clear", true)
+    let n_w_rain = add_literal_node(mut nodes, "rain", true)
+    let n_w_thunder = add_literal_node(mut nodes, "thunder", true)
+    let n_w_dur = add_arg_node(mut nodes, "duration", ARG_INTEGER, true, 0, 0u8)
+    link_child(mut nodes, 0, n_weath)
+    link_child(mut nodes, n_weath, n_w_clear)
+    link_child(mut nodes, n_weath, n_w_rain)
+    link_child(mut nodes, n_weath, n_w_thunder)
+    link_child(mut nodes, n_w_clear, n_w_dur)
+    link_child(mut nodes, n_w_rain, n_w_dur)
+    link_child(mut nodes, n_w_thunder, n_w_dur)
+
+    // /seed, /list, /save-all, /stop, /tps
+    link_child(mut nodes, 0, add_literal_node(mut nodes, "seed", true))
+    link_child(mut nodes, 0, add_literal_node(mut nodes, "list", true))
+    link_child(mut nodes, 0, add_literal_node(mut nodes, "save-all", true))
+    link_child(mut nodes, 0, add_literal_node(mut nodes, "stop", true))
+    link_child(mut nodes, 0, add_literal_node(mut nodes, "tps", true))
+
+    // /locate (structure <id> | biome <id>)
+    let n_loc = add_literal_node(mut nodes, "locate", false)
+    let n_loc_s = add_literal_node(mut nodes, "structure", false)
+    let n_loc_s_id = add_arg_node(mut nodes, "structure", ARG_RESOURCE_LOCATION, true, 0, 0u8)
+    let n_loc_b = add_literal_node(mut nodes, "biome", false)
+    let n_loc_b_id = add_arg_node(mut nodes, "biome", ARG_RESOURCE_LOCATION, true, 0, 0u8)
+    link_child(mut nodes, 0, n_loc)
+    link_child(mut nodes, n_loc, n_loc_s)
+    link_child(mut nodes, n_loc_s, n_loc_s_id)
+    link_child(mut nodes, n_loc, n_loc_b)
+    link_child(mut nodes, n_loc_b, n_loc_b_id)
+
+    // /dim <overworld|nether|end>
+    let n_dim = add_literal_node(mut nodes, "dim", true)
+    link_child(mut nodes, 0, n_dim)
+    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "overworld", true))
+    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "nether", true))
+    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "end", true))
+
+    // /gamerule randomTickSpeed [<value>]
+    let n_gr = add_literal_node(mut nodes, "gamerule", false)
+    let n_gr_rts = add_literal_node(mut nodes, "randomTickSpeed", true)
+    let n_gr_val = add_arg_node(mut nodes, "value", ARG_INTEGER, true, 0, 0u8)
+    link_child(mut nodes, 0, n_gr)
+    link_child(mut nodes, n_gr, n_gr_rts)
+    link_child(mut nodes, n_gr_rts, n_gr_val)
+
+    // /spawnmob <type> [<count>] & /craft <recipe>
+    let n_sm = add_literal_node(mut nodes, "spawnmob", false)
+    let n_sm_t = add_arg_node(mut nodes, "type", ARG_STRING, true, 0, 0u8)
+    let n_sm_c = add_arg_node(mut nodes, "count", ARG_INTEGER, true, 0, 0u8)
+    link_child(mut nodes, 0, n_sm)
+    link_child(mut nodes, n_sm, n_sm_t)
+    link_child(mut nodes, n_sm_t, n_sm_c)
+
+    let n_cr = add_literal_node(mut nodes, "craft", false)
+    let n_cr_r = add_arg_node(mut nodes, "recipe", ARG_STRING, true, 0, 0u8)
+    link_child(mut nodes, 0, n_cr)
+    link_child(mut nodes, n_cr, n_cr_r)
+
+    // Serialize Protocol 767 CommandsS2C wire bytes
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    write_varint(mut out, nodes.len().to_i32())
+    for i in 0u64..nodes.len() {
+        let nd = nodes[i]
+        out.push_byte(nd.flags)
+        write_varint(mut out, nd.children.len().to_i32())
+        for ci in 0u64..nd.children.len() {
+            write_varint(mut out, nd.children[ci])
+        }
+        let ntype: u8 = nd.flags & 0x03u8
+        if ntype == CMD_NODE_LITERAL || ntype == CMD_NODE_ARGUMENT {
+            write_string(mut out, nd.name)
+        }
+        if ntype == CMD_NODE_ARGUMENT {
+            write_varint(mut out, nd.parser_id)
+            if nd.parser_id == ARG_STRING {
+                write_varint(mut out, nd.str_behavior)
+            } else if nd.parser_id == ARG_ENTITY {
+                out.push_byte(nd.entity_flags)
+            } else if nd.has_int_props {
+                out.push_byte(0u8) // no min/max bounds
+            } else if nd.has_time_props {
+                write_i32_be(mut out, 0) // min = 0
+            }
+        }
+    }
+    write_varint(mut out, 0) // root_index = 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_player_slot_by_name(slots: [SessionSlot], name: str) -> Option<u64> {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.username == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn teleport_player_slot(
+    mut slots: Vec<SessionSlot>,
+    target_idx: u64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    slots[target_idx].conn.x = tx
+    slots[target_idx].conn.y = ty
+    slots[target_idx].conn.z = tz
+    slots[target_idx].conn.pos_dirty = true
+    slots[target_idx].conn.teleport_id += 1
+    let tid: i32 = slots[target_idx].conn.teleport_id
+    let ncx: i32 = mc_world.floor_div_16(floor_f64_i32_cmd(tx))
+    let ncz: i32 = mc_world.floor_div_16(floor_f64_i32_cmd(tz))
+    if ncx != slots[target_idx].conn.current_chunk_x || ncz != slots[target_idx].conn.current_chunk_z {
+        slots[target_idx].conn.unacked_chunk_batches = 0u64
+        stream_chunks_for_player(mut slots, target_idx, ncx, ncz, mut host)
+    }
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, tx)
+    write_f64_be(mut pos, ty)
+    write_f64_be(mut pos, tz)
+    write_f32_be(mut pos, slots[target_idx].conn.yaw)
+    write_f32_be(mut pos, slots[target_idx].conn.pitch)
+    pos.push_byte(0u8)
+    write_varint(mut pos, tid)
+    send_packet(mut slots[target_idx].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+}
+
+@inline(always)
+priv fn floor_f64_i32_cmd(v: f64) -> i32 {
+    let i: i64 = v.to_i64()
+    if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
+}
+
+priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id: i32, count: i32) -> str {
+    let hs: u64 = slots[target_idx].conn.held_slot.to_u64()
+    let placed_slot: i16 = -1i16
+    let max_st: i32 = item_max_stack(item_id)
+    for hi in 0u64..HOTBAR_SLOTS {
+        if slots[target_idx].conn.hotbar[hi].item_id == item_id
+            && slots[target_idx].conn.hotbar[hi].count + count <= max_st
+        {
+            slots[target_idx].conn.hotbar[hi].count += count
+            placed_slot = hi.to_i16()
+            break
+        }
+    }
+    if placed_slot < 0i16 {
+        for hi in 0u64..HOTBAR_SLOTS {
+            if slots[target_idx].conn.hotbar[hi].is_empty() {
+                slots[target_idx].conn.hotbar[hi] = ItemStack { item_id, count }
+                placed_slot = hi.to_i16()
+                break
+            }
+        }
+    }
+    if placed_slot >= 0i16 {
+        sync_all_hotbar_slots(mut slots[target_idx].conn)
+        "Gave ${count}x ${item_id_name(item_id)} to ${slots[target_idx].conn.username} (slot ${placed_slot})"
+    } else {
+        slots[target_idx].conn.hotbar[hs] = ItemStack { item_id, count }
+        slots[target_idx].conn.item_custom_names[hs] = ""
+        slots[target_idx].conn.item_enchants[hs].clear()
+        sync_hotbar_slot(mut slots[target_idx].conn, hs)
+        "Gave ${count}x ${item_id_name(item_id)} into held slot ${hs}"
+    }
+}
+
+/// Unified operator & player slash-command executor shared by in-game `C2S_CHAT_COMMAND`
+/// (`actor_idx_opt = .Some(idx)`) and remote RCON TCP `SERVERDATA_EXECCOMMAND` (`actor_idx_opt = .None`).
+/// Returns `(reply_text, need_visibility_sync)`.
+pub fn execute_admin_command(
+    actor_idx_opt: Option<u64>,
+    raw_cmd: str,
+    cfg: ServerConfig,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed: str = raw_cmd.trim()
+    let clean: str = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let tokens = split_cmd_tokens(clean)
+    if tokens.len() == 0u64 {
+        return ("", false)
+    }
+    let head = tokens[0]
+    let online: i32 = count_online_players(slots.view_of())
+    let need_vis = false
+    let reply: str = ""
+
+    if head == "tps" {
+        let base_tps = host.metrics.format_tps_report(
+            online,
+            host.chunk_cache.len() + host.nether.chunk_cache.len() + host.the_end.chunk_cache.len(),
+            host.mobs.len(),
+            host.chunks_streamed_total,
+            host.chunks_unloaded_total,
+            host.day_time,
+        )
+        let dname: str = match actor_idx_opt {
+            .Some(ai) => dim_resource_name(slots[ai].conn.dimension),
+            .None => "minecraft:overworld",
+        }
+        let p95: str = format_mspt(host.metrics.percentile_mspt_us(95u64))
+        let p99: str = format_mspt(host.metrics.percentile_mspt_us(99u64))
+        reply = "${base_tps} | p95=${p95}ms p99=${p99}ms | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} end_wg=${host.end_worldgen_chunks_generated} dragon_hp=${host.end_boss.hp.to_i32()} crystals=${host.end_boss.alive_crystal_count()} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} hoppers=${host.mech.hopper_transfers_total} pistons=${host.mech.piston_moves_total} disp=${host.mech.dispenser_fires_total} carts=${host.mech.minecarts.len()} loot=${host.loot_chests_resolved} rcon=${host.rcon_commands_executed} switches=${host.dimension_switches}"
+    } else if head == "seed" {
+        reply = "Seed: [${host.seed.to_i64()}]"
+    } else if head == "list" {
+        let names: Vec<str> = []
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+                names.push(slots[i].conn.username.clone())
+            }
+        }
+        let joined: str = std.text.join(names, ", ")
+        reply = "There are ${online} of a max of ${cfg.max_players} players online: ${joined}"
+    } else if head == "stop" {
+        host.stop_requested = true
+        reply = "Stopping the server"
+    } else if head == "save-all" {
+        if host.world_dir == "" {
+            reply = "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
+        } else {
+            let t0: u64 = std.perf.now_ns()
+            let prev_ent: u64 = host.entity_chunks_saved_total
+            host.entities_dirty = true
+            let save_res = try host.save_dirty_chunks()
+            reply = match save_res {
+                .Ok(saved) => {
+                    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+                    let ent_saved: u64 = host.entity_chunks_saved_total - prev_ent
+                    "Saved ${saved} dirty chunk(s) + ${ent_saved} entity chunk(s) to ${host.world_dir}/region (${ms}ms)"
+                },
+                .Err(err) => match err {
+                    WorldSaveError.Io => "save-all failed: I/O error writing ${host.world_dir}/region",
+                    WorldSaveError.Mca => "save-all failed: .mca encoding error",
+                    WorldSaveError.Nbt => "save-all failed: NBT decode error",
+                    WorldSaveError.Chunk => "save-all failed: chunk section patch error",
+                },
+            }
+        }
+    } else if head == "locate" {
+        let (ox, oz): (i32, i32) = match actor_idx_opt {
+            .Some(ai) => (floor_f64_i32_cmd(slots[ai].conn.x), floor_f64_i32_cmd(slots[ai].conn.z)),
+            .None => (floor_f64_i32_cmd(host.spawn_x), floor_f64_i32_cmd(host.spawn_z)),
+        }
+        if tokens.len() >= 3u64 && tokens[1] == "structure" {
+            let skind = tokens[2]
+            if mc_world.locate_overworld_structure(host.seed.to_i64(), host.overworld_gen.router, skind, ox, oz) is .Some((sx, sy, sz)) {
+                let ddx: f64 = (sx - ox).to_f64()
+                let ddz: f64 = (sz - oz).to_f64()
+                let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
+                reply = "The nearest ${skind} is at [${sx}, ${sy}, ${sz}] (${dist} blocks away)"
+            } else {
+                reply = "Could not find a structure of type '${skind}' within reasonable distance"
+            }
+        } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
+            let bkind = tokens[2]
+            if mc_world.locate_overworld_biome(host.overworld_gen.router, bkind, ox, oz) is .Some((bx, by, bz)) {
+                let ddx: f64 = (bx - ox).to_f64()
+                let ddz: f64 = (bz - oz).to_f64()
+                let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
+                reply = "The nearest ${bkind} is at [${bx}, ${by}, ${bz}] (${dist} blocks away)"
+            } else {
+                reply = "Could not find a biome of type '${bkind}' within reasonable distance"
+            }
+        } else {
+            reply = "Usage: /locate <structure|biome> <name>"
+        }
+    } else if head == "summon" {
+        if tokens.len() >= 2u64 {
+            let raw_ent = tokens[1]
+            let ent_name: str = if raw_ent.starts_with("minecraft:") {
+                raw_ent[10u64..raw_ent.len()].clone()
+            } else {
+                raw_ent.clone()
+            }
+            let (def_x, def_y, def_z): (f64, f64, f64) = match actor_idx_opt {
+                .Some(ai) => (slots[ai].conn.x + 2.0, slots[ai].conn.y, slots[ai].conn.z),
+                .None => (host.spawn_x, host.spawn_y, host.spawn_z),
+            }
+            let (sx, sy, sz): (f64, f64, f64) = if tokens.len() >= 5u64 {
+                let px: f64 = std.num.parse_f64(tokens[2]) catch { std.Malformed { .. } => def_x }
+                let py: f64 = std.num.parse_f64(tokens[3]) catch { std.Malformed { .. } => def_y }
+                let pz: f64 = std.num.parse_f64(tokens[4]) catch { std.Malformed { .. } => def_z }
+                (px, py, pz)
+            } else {
+                (def_x, def_y, def_z)
+            }
+            if ent_name == "minecart" {
+                if spawn_minecart_at(mut slots, mut host, sx, sy, sz, 0.0, 0.0) is .Some(eid) {
+                    reply = "Summoned new Minecart (id=${eid}) at (${sx.to_i64()}, ${sy.to_i64()}, ${sz.to_i64()})"
+                } else {
+                    reply = "Failed to summon Minecart (cap reached)"
+                }
+            } else if ent_name == "tnt" {
+                let tid: i32 = host.mech.next_entity_id
+                host.mech.next_entity_id += 1
+                if host.mech.primed_tnt.len() < MAX_PRIMED_TNT {
+                    host.mech.primed_tnt.push(PrimedTntEntity {
+                        entity_id: tid,
+                        x: sx,
+                        y: sy,
+                        z: sz,
+                        vx: 0.0,
+                        vy: 0.2,
+                        vz: 0.0,
+                        fuse_ticks: 80i16,
+                        active: true,
+                    })
+                    encode_add_entity_into(mut host.mob_pkt_scratch, tid, ENTITY_TYPE_TNT, sx, sy, sz, 0.0f32, 0.0f32, 0)
+                    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+                    reply = "Summoned new Primed TNT (id=${tid}) at (${sx.to_i64()}, ${sy.to_i64()}, ${sz.to_i64()})"
+                } else {
+                    reply = "Failed to summon TNT (cap reached)"
+                }
+            } else if mc_tick.parse_mob_kind(ent_name) is .Some(kind) {
+                let eid: i32 = host.mobs.spawn(kind, sx, sy, sz)
+                host.entities_dirty = true
+                reply = "Summoned new ${mc_tick.mob_kind_name(kind)} (id=${eid}) at (${sx.to_i64()}, ${sy.to_i64()}, ${sz.to_i64()})"
+            } else {
+                reply = "Unknown entity '${raw_ent}'"
+            }
+        } else {
+            reply = "Usage: /summon <entity> [x y z]"
+        }
+    } else if head == "tp" {
+        if tokens.len() >= 5u64 {
+            // /tp <player> <x> <y> <z>
+            if find_player_slot_by_name(slots.view_of(), tokens[1]) is .Some(tidx) {
+                let rx = try std.num.parse_f64(tokens[2])
+                let ry = try std.num.parse_f64(tokens[3])
+                let rz = try std.num.parse_f64(tokens[4])
+                match (rx, ry, rz) {
+                    (.Ok(tx), .Ok(ty), .Ok(tz)) => {
+                        teleport_player_slot(mut slots, tidx, tx, ty, tz, mut host)
+                        need_vis = true
+                        reply = "Teleported ${slots[tidx].conn.username} to (${tx.to_i64()}, ${ty.to_i64()}, ${tz.to_i64()})"
+                    },
+                    _ => { reply = "Usage: /tp <player> <x> <y> <z>" },
+                }
+            } else {
+                reply = "Player '${tokens[1]}' not found"
+            }
+        } else if tokens.len() == 4u64 {
+            if actor_idx_opt is .Some(ai) {
+                let rx = try std.num.parse_f64(tokens[1])
+                let ry = try std.num.parse_f64(tokens[2])
+                let rz = try std.num.parse_f64(tokens[3])
+                match (rx, ry, rz) {
+                    (.Ok(tx), .Ok(ty), .Ok(tz)) => {
+                        teleport_player_slot(mut slots, ai, tx, ty, tz, mut host)
+                        need_vis = true
+                        reply = "Teleported ${slots[ai].conn.username} to (${tx.to_i64()}, ${ty.to_i64()}, ${tz.to_i64()})"
+                    },
+                    _ => { reply = "Usage: /tp <x> <y> <z> or /tp <player> <x> <y> <z>" },
+                }
+            } else {
+                reply = "RCON requires target player: /tp <player> <x> <y> <z>"
+            }
+        } else if tokens.len() == 3u64 {
+            // /tp <playerA> <playerB>
+            match (find_player_slot_by_name(slots.view_of(), tokens[1]), find_player_slot_by_name(slots.view_of(), tokens[2])) {
+                (.Some(aidx), .Some(bidx)) => {
+                    let tx: f64 = slots[bidx].conn.x
+                    let ty: f64 = slots[bidx].conn.y
+                    let tz: f64 = slots[bidx].conn.z
+                    teleport_player_slot(mut slots, aidx, tx, ty, tz, mut host)
+                    need_vis = true
+                    reply = "Teleported ${slots[aidx].conn.username} to ${slots[bidx].conn.username}"
+                },
+                _ => { reply = "Player not found" },
+            }
+        } else if tokens.len() == 2u64 {
+            if actor_idx_opt is .Some(ai) {
+                if find_player_slot_by_name(slots.view_of(), tokens[1]) is .Some(bidx) {
+                    let tx: f64 = slots[bidx].conn.x
+                    let ty: f64 = slots[bidx].conn.y
+                    let tz: f64 = slots[bidx].conn.z
+                    teleport_player_slot(mut slots, ai, tx, ty, tz, mut host)
+                    need_vis = true
+                    reply = "Teleported ${slots[ai].conn.username} to ${slots[bidx].conn.username}"
+                } else {
+                    reply = "Player '${tokens[1]}' not found"
+                }
+            } else {
+                reply = "Usage: /tp <player> <x> <y> <z> or /tp <player> <target>"
+            }
+        } else {
+            reply = "Usage: /tp <x> <y> <z> or /tp <player> <x> <y> <z>"
+        }
+    } else if head == "gamemode" {
+        if tokens.len() >= 2u64 {
+            if parse_game_mode(tokens[1]) is .Some(gm) {
+                let target_opt: Option<u64> = if tokens.len() >= 3u64 {
+                    find_player_slot_by_name(slots.view_of(), tokens[2])
+                } else {
+                    actor_idx_opt
+                }
+                if target_opt is .Some(tidx) {
+                    slots[tidx].conn.game_mode = gm
+                    let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
+                    send_packet(mut slots[tidx].conn, S2C_GAME_EVENT, ge.view_of())
+                    let info = encode_player_info_game_mode(slots[tidx].conn.uuid.view_of(), gm)
+                    broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
+                    reply = "Set ${slots[tidx].conn.username}'s game mode to ${game_mode_name(gm)}"
+                } else {
+                    reply = "Player not found (usage: /gamemode <mode> <player>)"
+                }
+            } else {
+                reply = "Unknown game mode '${tokens[1]}'. Use survival, creative, adventure, or spectator."
+            }
+        } else {
+            reply = "Usage: /gamemode <survival|creative|adventure|spectator> [player]"
+        }
+    } else if head == "time" {
+        if tokens.len() >= 3u64 && tokens[1] == "set" {
+            if parse_time_value(tokens[2]) is .Some(tv) {
+                host.day_time = tv % 24_000i64
+                let tpkt = encode_set_time(host.world_age, host.day_time)
+                broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+                reply = "Set the time to ${host.day_time}"
+            } else {
+                reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
+            }
+        } else if tokens.len() >= 3u64 && tokens[1] == "add" {
+            let delta: i64 = std.num.parse_i64(tokens[2]) catch {
+                std.Malformed { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+            host.day_time = (host.day_time + delta) % 24_000i64
+            if host.day_time < 0i64 { host.day_time += 24_000i64 }
+            let tpkt = encode_set_time(host.world_age, host.day_time)
+            broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+            reply = "Set the time to ${host.day_time}"
+        } else if tokens.len() >= 2u64 && tokens[1] == "query" {
+            reply = "The time is ${host.day_time} (world_age=${host.world_age})"
+        } else {
+            reply = "Usage: /time set <day|noon|night|midnight|ticks> | /time add <ticks> | /time query"
+        }
+    } else if head == "weather" {
+        if tokens.len() >= 2u64 {
+            let w = tokens[1]
+            let dur_ticks: i32 = if tokens.len() >= 3u64 {
+                let sec: i64 = std.num.parse_i64(tokens[2]) catch {
+                    std.Malformed { .. } => 300i64,
+                    std.Overflow { .. } => 300i64,
+                }
+                if sec <= 0i64 { 20 } else if sec > 86400i64 { 1_728_000 } else { (sec * 20i64).to_i32() }
+            } else {
+                6000
+            }
+            if w == "clear" {
+                host.weather_rain = false
+                host.weather_thunder = false
+                host.random_ticks.set_weather_manual(WeatherKind.Clear, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Clear)
+                reply = "Set the weather to clear"
+            } else if w == "rain" {
+                host.weather_rain = true
+                host.weather_thunder = false
+                host.random_ticks.set_weather_manual(WeatherKind.Rain, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Rain)
+                reply = "Set the weather to rain"
+            } else if w == "thunder" {
+                host.weather_rain = true
+                host.weather_thunder = true
+                host.random_ticks.set_weather_manual(WeatherKind.Thunder, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Thunder)
+                reply = "Set the weather to rain & thunder"
+            } else {
+                reply = "Usage: /weather <clear|rain|thunder> [seconds]"
+            }
+        } else {
+            reply = "Usage: /weather <clear|rain|thunder> [seconds]"
+        }
+    } else if head == "gamerule" {
+        if tokens.len() >= 2u64 && (tokens[1] == "randomTickSpeed" || tokens[1] == "randomtickspeed") {
+            if tokens.len() >= 3u64 {
+                let parsed: Option<u64> = try std.num.parse_u64(tokens[2])
+                match parsed {
+                    .Some(v) => {
+                        let clamped: u32 = if v > 4096u64 { 4096u32 } else { v.to_u32() }
+                        host.random_ticks.random_tick_speed = clamped
+                        reply = "Gamerule randomTickSpeed is now set to: ${clamped}"
+                    },
+                    .None => { reply = "Invalid integer '${tokens[2]}' for randomTickSpeed" },
+                }
+            } else {
+                reply = "Gamerule randomTickSpeed is currently set to: ${host.random_ticks.random_tick_speed}"
+            }
+        } else {
+            reply = "Usage: /gamerule randomTickSpeed [value]"
+        }
+    } else if head == "give" {
+        if tokens.len() >= 2u64 {
+            let target_opt: Option<u64> = actor_idx_opt
+            let item_tok: str = tokens[1]
+            let count_idx: u64 = 2u64
+            let parsed_item: Option<i32> = parse_item_name(item_tok)
+            if parsed_item.is_none() && tokens.len() >= 3u64 {
+                target_opt = find_player_slot_by_name(slots.view_of(), tokens[1])
+                item_tok = tokens[2]
+                count_idx = 3u64
+                parsed_item = parse_item_name(item_tok)
+            }
+            if parsed_item is .Some(item_id) {
+                if target_opt is .Some(tidx) {
+                    let count: i32 = if count_idx < tokens.len() {
+                        let c: i64 = std.num.parse_i64(tokens[count_idx]) catch {
+                            std.Malformed { .. } => 1i64,
+                            std.Overflow { .. } => 64i64,
+                        }
+                        if c < 1i64 { 1 } else if c > 64i64 { 64 } else { c.to_i32() }
+                    } else {
+                        1
+                    }
+                    reply = give_item_to_slot(mut slots, tidx, item_id, count)
+                } else {
+                    reply = "Target player not found (usage: /give <player> <item> [count])"
+                }
+            } else {
+                reply = "Unknown item '${item_tok}'"
+            }
+        } else {
+            reply = "Usage: /give <player> <item> [count]"
+        }
+    } else if head == "dim" || head == "dimension" {
+        if actor_idx_opt is .Some(ai) {
+            if tokens.len() >= 2u64 {
+                if parse_dimension_name(tokens[1]) is .Some(target_dim) {
+                    let (tx, ty, tz): (f64, f64, f64) = if target_dim == DIM_OVERWORLD {
+                        (host.spawn_x, host.spawn_y, host.spawn_z)
+                    } else if target_dim == DIM_NETHER {
+                        let (_, nx, ny, nz) = scale_nether_portal_coords(
+                            DIM_OVERWORLD,
+                            slots[ai].conn.x,
+                            slots[ai].conn.y,
+                            slots[ai].conn.z,
+                        )
+                        ensure_arrival_nether_portal(mut host, DIM_NETHER, nx, ny, nz)
+                    } else {
+                        ensure_end_spawn_platform(mut host)
+                    }
+                    transition_player_dimension(mut slots, ai, target_dim, tx, ty, tz, mut host)
+                    need_vis = true
+                    reply = "Switched ${slots[ai].conn.username} to ${dim_resource_name(target_dim)} at (${tx.to_i64()}, ${ty.to_i64()}, ${tz.to_i64()})"
+                } else {
+                    reply = "Unknown dimension '${tokens[1]}'. Use: overworld, nether, end"
+                }
+            } else {
+                reply = "Current dimension: ${dim_resource_name(slots[ai].conn.dimension)}"
+            }
+        } else {
+            reply = "Use /dim in-game"
+        }
+    } else if head == "craft" {
+        if actor_idx_opt is .Some(ai) && tokens.len() >= 2u64 {
+            let craft_res = try_craft_in_hotbar(mut slots[ai].conn.hotbar, tokens[1])
+            match craft_res {
+                .Ok(msg) => {
+                    sync_all_hotbar_slots(mut slots[ai].conn)
+                    reply = msg
+                },
+                .Err(msg) => { reply = msg },
+            }
+        } else {
+            reply = "Usage: /craft <oak_planks|crafting_table|chest|bricks|torch>"
+        }
+    } else if head == "spawnmob" {
+        if tokens.len() >= 2u64 {
+            let kind_opt = mc_tick.parse_mob_kind(tokens[1])
+            let count: u64 = if tokens.len() >= 3u64 {
+                let n: u64 = std.num.parse_u64(tokens[2]) catch {
+                    std.Malformed { .. } => 1u64,
+                    std.Overflow { .. } => 100u64,
+                }
+                if n == 0u64 { 1u64 } else if n > 1000u64 { 1000u64 } else { n }
+            } else {
+                1u64
+            }
+            let (px, pz): (f64, f64) = match actor_idx_opt {
+                .Some(ai) => (slots[ai].conn.x, slots[ai].conn.z),
+                .None => (host.spawn_x, host.spawn_z),
+            }
+            if kind_opt is .Some(kind) {
+                for k in 0u64..count {
+                    let off_x: f64 = if count == 1u64 { 2.0 } else { ((k % 16u64).to_f64() - 8.0) * 1.5 }
+                    let off_z: f64 = if count == 1u64 { 2.0 } else { ((k / 16u64).to_f64() - 4.0) * 1.5 }
+                    let mx: f64 = px + off_x
+                    let mz: f64 = pz + off_z
+                    let my: f64 = (host.surface_y_at(floor_f64_i32_cmd(mx), floor_f64_i32_cmd(mz)) + 1).to_f64()
+                    let _ = host.mobs.spawn(kind, mx, my, mz)
+                }
+                host.entities_dirty = true
+                reply = "Spawned ${count}x ${mc_tick.mob_kind_name(kind)} (total mobs=${host.mobs.len()})"
+            } else if tokens[1] == "mixed" {
+                host.mobs.spawn_mixed_around(count, px, pz, 48.0, host.seed)
+                host.entities_dirty = true
+                reply = "Spawned ${count}x mixed mobs (total mobs=${host.mobs.len()})"
+            } else {
+                reply = "Unknown mob '${tokens[1]}'. Use: cow, sheep, pig, zombie, skeleton, mixed"
+            }
+        } else {
+            reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|mixed> [count]"
+        }
+    } else {
+        let tps_line = host.metrics.format_tps_report(
+            online,
+            host.chunk_cache.len(),
+            host.mobs.len(),
+            host.chunks_streamed_total,
+            host.chunks_unloaded_total,
+            host.day_time,
+        )
+        reply = "/$clean -> $tps_line"
+    }
+
+    (move reply, need_vis)
+}
