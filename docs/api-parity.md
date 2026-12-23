@@ -1,4 +1,6 @@
-# Shared compatibility workflow
+# Shared compatibility workflow (Legacy Rust & MMT Oracle Reference)
+
+> **Reference-only for Rust `crates/`:** Active mod execution is in **pure Blood (`v0.0.19`)** (`blood-jvm/` and `blood-mod-aot/`). Keep using MMT (`modding-accelerator`) and HotSpot JDK 21/25 differential checks as the Java oracle; treat the `cargo` / `mchyper-jvmrt` commands below as stopped legacy Rust reference tooling.
 
 The shared guide lives in [Minecraft Modding Tools](../../modding-accelerator/bench/oracle/api-parity.md). Run the documented commands from the server root.
 

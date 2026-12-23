@@ -1,5 +1,7 @@
 # MC Hyper Blood Spike 2 — Live MC 1.21.1 TCP Server & Chunk Zlib Benchmark
 
+> **Completed prototype spike (reference-only).** The live 1.21.1 TCP protocol and zlib framing proven here are now integrated into `blood-server/mc-proto/` (`mchyper-blood`). Make all live server protocol edits in `blood-server/`, not here.
+
 Standalone pure-Blood (`v0.0.19`) Minecraft 1.21.1 (protocol `767`) TCP server and real-chunk zlib compression benchmark, built to validate Blood's networking (`std.sys.Net`, `std.sys.Uring`, `std.sys.Poll`, `std.sys.Signals`), `std.compress.deflate`, and `extern service` C-FFI ergonomics before expanding into the full Blood MC Hyper server.
 
 ## Layout

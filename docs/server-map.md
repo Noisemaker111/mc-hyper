@@ -22,7 +22,7 @@ Game-side rows (vanilla and loader code: entity tracking, compression, terrain) 
 
 ## How a server uses it
 
-`-javaagent:mc-hyper.jar` (later `mmt server`, which also fits mods to the server's version and loader through JarPort) hashes each mod jar at start and looks it up. For every proven row it rewrites that method in memory as the class loads, after every mixin has been applied, so other mods' hooks keep running and no file in `mods/` changes. If the method no longer has the shape the proof was made on, for example because a different pack's mixin changes it, the row is skipped and that method runs stock. A jar that isn't on the map runs stock. Unsure means unpatched, as everywhere in this repo.
+MC Hyper's per-mod-hash AOT pipeline (`blood-mod-aot/` atop `blood-jvm/`) hashes each unmodified mod `.jar` at load and looks up proven structural optimization rows from the Server Map. For every proven row whose post-Mixin bytecode shape hash matches, the AOT compiler applies the structural rewrite while lowering bytecode to cached native Blood code, keeping every mod's hooks intact and leaving files in `mods/` untouched. If the bytecode shape no longer matches (for example because another pack's Mixin altered the method), the row is skipped and the method lowers stock. A jar not on the map runs stock. Unsure means unpatched. *(Earlier prototype tooling also applied Server Map rows via the archived `-javaagent:mc-hyper.jar` baseline.)*
 
 ## Why this isn't per-mod code
 

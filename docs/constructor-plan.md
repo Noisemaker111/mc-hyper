@@ -1,4 +1,6 @@
-# Removing shared startup blockers
+# Removing shared startup blockers (Legacy Rust Reference)
+
+> **Reference-only (stopped Rust server):** The `pack-blockers.ts` / `constructor-loop.ts` commands below drove constructor triage on the stopped Rust server (`crates/mchyper-jvmrt`). Active zero-JVM mod execution lives in **pure Blood (`v0.0.19`)** (`blood-jvm/` and `blood-mod-aot/`); consult this file only for historical failure rankings and evidence discipline.
 
 The player test is an existing installation that can join, craft, place a registered block, restart, reconnect and reopen in stock with the same inventory, position and block state. Use disposable copies. Isolated constructor results decide where to work. Only the player test establishes compatibility.
 

@@ -1,6 +1,8 @@
 # MC Hyper Blood Spikes (1 & 3)
 
-Working Blood `v0.0.19` prototypes benchmarking and verifying core MC Hyper server/client workloads before porting MC Hyper to pure Blood.
+> **Completed prototype spike (reference-only).** These Blood `v0.0.19` benchmarks are already folded into the active `blood-server/` workspace (`mc-world`, `mc-tick`). Make all live server edits in `blood-server/`, not here.
+
+Working Blood `v0.0.19` prototypes benchmarking and verifying core MC Hyper server/client workloads before moving MC Hyper to pure Blood.
 
 ## Layout
 

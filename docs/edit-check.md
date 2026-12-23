@@ -1,8 +1,18 @@
 # Feedback while editing MC Hyper
 
-## Inspect the previous result first
+## Active pure-Blood (`v0.0.19`) loop on `dev-box`
 
-Run these from the server checkout. Each command reads existing evidence without starting the game.
+For active work in `blood-anvil/`, `blood-server/`, `blood-jvm/`, or `blood-mod-aot/`, run Blood's native checks directly:
+
+```sh
+blood check --all-errors
+BLOOD_RT_SCRUB=1 blood test --release
+blood lint <changed-files.blood>
+```
+
+## Legacy Rust & Bun tool monitor (`edit-check`)
+
+The commands below inspect existing evidence and check Bun tool scripts (plus the stopped legacy Rust `crates/` reference if touched). Run these from the server checkout without starting the game.
 
 ```powershell
 bun run inspect-code tools/pack-blockers.ts:1-12 'tools/lib/constructor-results.ts::platformErrors('

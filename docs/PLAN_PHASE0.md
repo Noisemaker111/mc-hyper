@@ -1,6 +1,6 @@
-# Phase 0: Tooling-First Pure-Rust Rewrite Plan
+# Phase 0: Archived Legacy Rust Rewrite Plan (Stopped / Reference-Only)
 
-> Historical note: this is the original Phase 0 design document, kept for architecture context. It no longer mandates 4-worker Ember worktree waves; work now arrives as worker assignments from HQ, at most 1-3 chunky disjoint vertical tracks at once, computed status via `bun tools/status.ts`, and git history as the source of truth.
+> **Archived / stopped.** MC Hyper's active stack is **pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`). The Rust workspace (`crates/`) described below is stopped and reference-only—do not add features to it. See [README.md](../README.md) and [PLAN_SCALABLE_SUBSTRATE.md](PLAN_SCALABLE_SUBSTRATE.md) for the active architecture.
 
 Synthesized from OpenARK (`33.4 GB -> 4.3 GB` RAM, `24.8 min -> 38.8 s` boot, `28/28` `$0` Ember wins), Tokens & Context (49.7B-token fleet forensics), and 2026 frontier Rust crates (`cranelift-object`/`cranelift-jit`, `ristretto_classfile`/`cafebabe`, `tree-sitter-java`, `tokio`, `simdnbt`, `libdeflate`).
 

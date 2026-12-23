@@ -1,5 +1,7 @@
 # MC Hyper agent (`agent/`)
 
+> **Archived / reference-only.** Active MC Hyper development is pure Blood (`v0.0.19`, zero JVM) in `blood-anvil/`, `blood-server/`, `blood-jvm/`, and `blood-mod-aot/`. Keep `agent/` only as a historical `-javaagent` baseline and stock benchmark reference.
+
 `-javaagent:mc-hyper.jar[=options]` finds the server's hot code by bytecode structure as classes load, writes what it found to a manifest, and patches only what a rule proved and the shadow check keeps confirming. Anything unsure stays stock.
 
 ## Commands

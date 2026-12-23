@@ -1,6 +1,16 @@
 # MC Hyper history
 
-Completed stages, prior measurements, and ruled-out experiments archived from `STATE.md`. Full numbers and JSONL links live in `PERF.md`.
+Completed stages, prior measurements, and ruled-out experiments. Full benchmark numbers and JSONL links live in [PERF.md](../PERF.md).
+
+## Stage 5: Pivot to pure Blood (`v0.0.19`) and retirement of Rust/Horizon (2026-12)
+
+- **Why the Rust rewrite (`crates/`) and Horizon Rust client fork stopped:** The Rust server accumulated `2,130` hand-written method shims and `5,433` static field shims (`crates/mchyper-jvmrt/src/mod_shims.rs`) covering only `176,201/284,710` (`61.9%`) of ATM10's external calls from original bytecode, proving only 1 small Fabric mod (`Disenchanting Table 5.0.2`) end-to-end while stopping short of listen on ATM10 (`267/456` isolated, `194/288` session constructors). Both `crates/` and the Horizon Rust client fork are now stopped and kept as protocol/parity reference only.
+- **Active pure-Blood stack built on `hyper-v1`:**
+  - `blood-spikes/` and `blood-mc-proto/` validated Blood `v0.0.19` SoA/SIMD `trackXZ`, `PoolTasks` meshing, `pkg/verify` DPOR chunk locking, and live 1.21.1 TCP + zlib compression (`1.50–1.69×` faster than `libdeflate` at level 1 on real `.mca` chunks).
+  - `blood-anvil/` delivered zero-FFI `.mca` + full binary NBT (`NbtRoot`, flat `NbtArena`, zero-copy SIMD `NbtTape`) verified bit-for-bit on real Vanilla 1.21.1 and Modded ATM10 `r.0.0.mca` regions (`9.54 ms` ATM10 8T / `3.24 GB/s`).
+  - `blood-server/` unified `mc-world`, `mc-tick`, `mc-proto`, and `app` into `mchyper-blood`, booting real Vanilla 1.21.1 `r.0.0.mca` worlds with atomic `.mca` saves and live multiplayer with `mc-client-hyper/blood-client/`.
+  - `blood-jvm/` delivered a pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar, `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`/`StringConcatFactory`), and bytecode interpreter executing unmodified MC 26.3 server classes bit-for-bit against HotSpot JDK 25.
+  - `blood-mod-aot/` (in-flight) lowers unmodified Java mod `.jar` bytecode per mod hash into cached native Blood code on load (zero manual mod rewrites, contrasting with Marrow's manual Blood-port approach).
 
 ## Calcite verification and fork test (2026-12-13 to 2026-12-14)
 

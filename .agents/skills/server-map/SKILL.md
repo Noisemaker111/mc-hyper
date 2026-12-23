@@ -1,27 +1,27 @@
 ---
 name: server-map
-description: Scans, inspects, exercises, and proves structural Server Map mod optimizations.
+description: Scans, inspects, exercises, and proves structural Server Map mod optimizations for pure-Blood AOT lowering.
 ---
 
 # Server Map workflow
 
-Use this when working on `tools/map/`, `map/`, or Server Map fix families in the pure-Rust runtime (`crates/mchyper-*`; design: `docs/server-map.md`). The legacy Java `client-v1` checkout is not the target runtime.
+Use this when working on `tools/map/`, `map/`, or Server Map structural fix families targeting the active pure-Blood (`v0.0.19`) per-mod-hash AOT pipeline (`blood-mod-aot/` atop `blood-jvm/`; design: `docs/server-map.md`). The legacy Rust server (`crates/mchyper-*`) and Java `-javaagent` (`agent/`) are stopped / reference-only.
 
 ## Structural invariant
 
 - Match bytecode shapes, control-flow loops, and JDK/library contracts only; keep zero mod, game, or version names in finder or fix-family logic.
-- Verify the invariant and fixture suite after every edit: `bun test tools/lib/map.test.ts`, then `bun tools/native-check.ts` for touched `crates/mchyper-*` crates.
+- Verify the invariant and fixture suite after every edit: `bun test tools/lib/map.test.ts`.
 - Rebuild compiled fixtures after editing `tools/map/fixtures/src/**`: `bun tools/map/fixtures.ts`.
 
 ## Stages (M1 to M4)
 
 - M1 scan (offline, no server): `bun tools/map/scan.ts <mods-dir> --out map/<corpus>.jsonl --expect map/<corpus>.expect.json`.
 - M1 hand-review: `bun tools/map/inspect.ts map/<corpus>.jsonl --mods <mods-dir> --finder F1 --random 20 --seed 1` (or `--top 20`, `--class <substring>`).
-- M2 exercise: run the lived-in base benchmark (`docs/real-lag.md` scenarios A-G) with profiling to attach real `ms/tick` to `found` rows and rank high-impact targets before writing fixes.
-- M3 fix families: implement structural rewrites in `crates/mchyper-ir` / `crates/mchyper-jvmrt` / `crates/mchyper-mmt` keyed by jar `sha256` and method `shapeHash`, verify zero shadow mismatches plus `bun tools/parity-diff.ts --golden <expected> <actual>` parity, and promote rows to `proven`.
-- M4 show and integration: summarize proven rows and wire `crates/mchyper-server` lookup with zero startup analysis; prove real-client joins with `bun tools/real-client-test.ts` (see `--help` for `--pack`/`--world`).
+- M2 exercise: run the lived-in base benchmark (`docs/real-lag.md` scenarios A-G) on a real pack with profiling to attach measured `ms/tick` to `found` rows and rank high-impact targets before writing fixes.
+- M3 fix families: implement structural bytecode/IR rewrites in `blood-mod-aot/` keyed by unmodified `.jar` `sha256` and post-Mixin method `shapeHash`, verify bit-for-bit parity against stock HotSpot JDK 21/25 on the real mod JAR, and promote rows to `proven`.
+- M4 show and integration: summarize proven rows with `bun tools/map/show.ts map/<corpus>.jsonl`, wire lookup into `blood-server/` + `blood-mod-aot/` with zero startup analysis, and prove real stock-client play with `bun tools/real-client-test.ts`.
 
 ## Fail-closed rule
 
-- Every rewrite checks post-mixin bytecode shape at class load; any mismatch skips the row and keeps stock behavior.
-- Fix algorithms and data structures (for example, an insertion-ordered hash index beside a non-escaping list when `equals`/`hashCode` agree), rather than caching stale results in front of slow code.
+- Every rewrite checks post-Mixin bytecode shape at load; any mismatch skips the row and lowers stock behavior.
+- Fix algorithms and data structures (for example, an insertion-ordered hash index beside a non-escaping list when `equals`/`hashCode` agree), never a stale result cache in front of slow code.

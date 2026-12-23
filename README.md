@@ -1,118 +1,100 @@
 # MC Hyper
 
-Keep the launcher, mods and world you already use. The goal is to change the runtime, join a friend, build something together and find it intact after either of you switches back to stock Minecraft.
+Keep the launcher, unmodified mod JARs, and world you already use. The goal is to swap in a zero-JVM runtime, join a friend, build and run modded contraptions together, and find the world intact if either of you reopens it in stock Minecraft.
 
-This repository builds the Rust server and develops the Java execution code shared with our Horizon client fork. We want existing Java Edition mods to run from their original jars without a JVM in the game process. Stock Java gives us a reference for what those mods should do.
+**Active primary stack: pure Blood (`v0.0.19`) on `hyper-v1`.** Both the earlier Rust server (`crates/`) and the Horizon Rust client fork are **stopped and reference-only**—do not add features to Rust crates; inspect them only as protocol, bytecode, or parity reference.
 
-**Experimental — far from done on multi-version packs.** The long-term goal is **any existing mod, any modpack, and any Minecraft version (`1.7.10`–`26.x`) across `Forge`, `NeoForge`, `Fabric`, `Quilt`, and `Paper`**, running drop-in with zero JVM on both this Rust server and our Horizon client fork, backed by MMT. **Today, only Minecraft 1.21.1 has real end-to-end work:** the original Disenchanting Table 5.0.2 block (1 small Fabric mod) has been placed from Horizon on the Rust server, recovered after a restart and reopened in stock Fabric 1.21.1 with the player inventory and position intact. ATM10 startup is still partial (`267/456` jars clean, automatic launcher discovery selects `0` jars), and every other version/loader combo (`1.7.10`, `1.12.2`, `1.20.1`, `Forge`, `Quilt`, `Paper`, `26.x`) remains unverified end-to-end. Use disposable copies of packs and saves.
+**Experimental — far from done on multi-version modpacks.** The long-term goal is any unmodified Java Edition mod, modpack, and Minecraft version (`1.7.10`–`26.x`) across `Fabric`, `NeoForge`, `Forge`, `Quilt`, and `Paper`, running drop-in with zero JVM on our pure-Blood server (`mc-hyper`) and pure-Blood client (`mc-client-hyper/blood-client/`), backed by MMT (`modding-accelerator`). Today, real `.mca` world loading/saving (`blood-anvil/`), a live 1.21.1 TCP multiplayer server (`blood-server/`), and unmodified MC 26.3 / Fabric / NeoForge JAR class loading and bytecode execution (`blood-jvm/`) work independently on real files, while full unmodified modpack gameplay (e.g. ATM10 end-to-end with a real stock desktop client) is not yet wired. Always use disposable copies of packs and saves.
 
 ## One workspace, three repositories
 
-| Checkout | Responsibility | Starting point |
+| Checkout | Status & responsibility | Starting point |
 | --- | --- | --- |
-| `mc-hyper` on `hyper-v1` | Execute mod code, simulate the world, synchronize clients and persist changes | [Server](crates/mchyper-server), [Java runtime](crates/mchyper-jvmrt), [compiler](crates/mchyper-aot) |
-| `mc-client-hyper` on `main` | Run client mod code inside Horizon, bake assets, translate network IDs and draw the result | The fork guide at `mc-client-hyper/docs/MC_CLIENT_HYPER.md` |
-| `modding-accelerator` on `main` | Supply version and loader knowledge, generate Java references and check both Rust implementations | [Minecraft Modding Tools](https://github.com/Noisemaker111/minecraft-modding-tools) and its [shared test guide](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md) |
+| `mc-hyper` on `hyper-v1` | **Active (pure Blood `v0.0.19`).** World storage/NBT, 1.21.1 TCP server, zero-JVM `.jar`/`.class` loader & bytecode interpreter, and per-mod-hash AOT compiler | [blood-anvil/](blood-anvil/README.md), [blood-server/](blood-server/README.md), [blood-jvm/](blood-jvm/README.md), `workspace.blood` |
+| `mc-client-hyper` on `main` | **Active (pure Blood `v0.0.19` + thin `wgpu-native` C shim).** Standalone 3D Minecraft 1.21.1 voxel client (`blood-client/`). Upstream Horizon Rust fork (`crates/`) is **stopped / retired** | `mc-client-hyper/blood-client/README.md` |
+| `modding-accelerator` on `main` | **Active.** Version and loader knowledge, Java reference oracle, and compatibility checks | [Minecraft Modding Tools](https://github.com/Noisemaker111/minecraft-modding-tools) |
 
-## How it works
+## Active pure-Blood layout
 
-The server reads Java class files, resolves classes and methods, and runs supported code through Cranelift or the Rust bytecode interpreter. The two paths share a heap. If a mod registers a block and then throws, the registration must happen exactly once. Replaying the method after that write could duplicate a registration or an item.
+| Path | Role | Current verified scope |
+| --- | --- | --- |
+| `blood-anvil/` | Pure-Blood Anvil `.mca` + full binary NBT (`NbtRoot`, flat `NbtArena`, zero-copy SIMD `NbtTape`) + 1.21.1 chunk codec | Bit-for-bit verified on real Vanilla 1.21.1 and Modded ATM10 `r.0.0.mca` regions (1,024 chunks, 24,576 sections each; `9.54 ms` ATM10 8T / `3.24 GB/s` `mca_tape`) |
+| `blood-server/` | Unified `mchyper-blood` 1.21.1 (protocol 767) TCP multiplayer server (`mc-world`, `mc-tick`, `mc-proto`, `app`) | Boots real Vanilla 1.21.1 `r.0.0.mca` (`--world`), streams chunks across regions, atomic `.mca` saves, DPOR-verified region locks, live 3D multiplayer with `blood-client/` and protocol-bot probes; **stock desktop client parity still open** |
+| `blood-jvm/` | Pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar (`META-INF/jars/*.jar`), automatic `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`, `StringConcatFactory`), and bytecode interpreter | Executes unmodified MC 26.3 server classes (`BlockPos`, `ChunkPos`, `Mth`, `SectionPos`) bit-for-bit vs HotSpot JDK 25 and scans real Fabric/NeoForge mod JARs with zero JVM |
+| `blood-mod-aot/` | **In-flight AOT layer (built on `blood-jvm/`).** Per-mod-hash AOT compiler lowering unmodified Java mod `.jar` bytecode into cached native Blood code on load | Zero manual mod rewrites and zero copyrighted redistribution—contrasts directly with Marrow's manual Blood-port approach; not yet landed on trunk |
 
-The server owns the outcomes players share. It validates placement, runs ticks, sends block and inventory updates, and saves world data. The client and server can assign different numbers to the same block. They must agree on its identity and state when it arrives in a live update and when a saved chunk loads.
+### Stopped / reference-only directories
 
-We fix shared behavior across callers. A missing Java enum operation can break unrelated mods before they register anything. The [constructor investigation guide](docs/constructor-plan.md) explains how to identify the affected jars, replay the same calls and check for lost registrations or hidden initialization errors.
+- `crates/` (`mchyper-server`, `mchyper-jvmrt`, `mchyper-aot`, `mchyper-world`, `mchyper-proto`, `mchyper-mmt`, `mchyper-ir`, `mchyper-core`) — **stopped Rust server rewrite.** Do not add features here; consult only as protocol, bytecode, or parity reference.
+- `blood-spikes/` and `blood-mc-proto/` — completed prototype spikes already folded into `blood-server/` and `blood-anvil/`.
+- `agent/` and `native/` — archived Java `-javaagent` and JNI baselines kept for reference and stock benchmark comparisons (`docs/HISTORY.md`, `PERF.md`).
+
+## Real 1:1 verification standard
+
+Every benchmark, render, and [scoreboard](scoreboard.md) row must name the **exact real input artifact** it ran on—a real Vanilla 1.21.1 or Modded ATM10 `.mca` world, a real unmodified Mojang `client.jar` or server JAR, or a real Fabric/NeoForge mod JAR—and state clearly whether the check proved **real stock-client / game parity** or only a **partial protocol-bot / component slice**.
+
+- Never count synthetic toy mob/island microbenchmarks, static class scans, or headless wire handshakes as playable modpack support.
+- Never rewrite mod gameplay by hand or check copyrighted Mojang/mod assets into Git. Mod execution compiles or interprets the player's unmodified `.jar` files by content hash on load.
+- Always compare behavioral outputs against stock HotSpot Java on the same real world or JAR before claiming parity or speed.
 
 ## Player acceptance
 
-Use the same launcher profile and server folder a player already uses. For each supported game and loader combination, record the manual steps, prove play on an isolated copy and verify that the original installation stays intact.
+Use the same launcher profile, unmodified mod JARs, and server folder a player already uses. Prove play on an isolated disposable copy and verify the original installation stays intact.
 
-1. Open the existing client instance through its normal launcher and start the server from the existing world folder. Preserve mods, resource packs, configs, accounts, player data and permissions. Detect unsupported inputs before writing. Record any repacking, conversion or mod removal as a gap.
-2. Test Horizon joining stock and stock joining the Rust server independently. In the Rust pair, use a registered block. Check the hotbar, held item, placement, inventory and live update on a second client.
-3. Restart from the same folder, reconnect and confirm the block, position and inventory. Reopen the changed copy in stock with the same provider. Exercise a missing provider on a separate copy and check the original files after an unsupported or interrupted launch.
+1. Start from an existing Vanilla or modded world folder and unmodified `.jar` files. Preserve mods, configs, playerdata, and untouched `.mca` chunks. Fail explicitly on unsupported inputs before writing anything.
+2. Verify both directions independently: `blood-client/` joining stock Minecraft and a stock unmodified Minecraft desktop client joining `mchyper-blood`, then `blood-client/` joining `mchyper-blood`. Exercise real block break/place, inventory/container state, and live updates across two clients.
+3. Restart from the same world folder, reconnect, and verify block state, position, and inventory. Reopen a copy of the saved world in stock Minecraft to confirm bit-exact Anvil/NBT compatibility.
+4. Measure startup, join time, steady-state MSPT (p50/p95), and peak RSS against stock Minecraft on the same real world, pack, and hardware.
 
-The [scoreboard](scoreboard.md) tracks progress against these outcomes. The [compatibility workflow](docs/compatibility-workflow.md) covers shared fixes and measurements.
+The [scoreboard](scoreboard.md) tracks real progress against these gates.
 
-## Development workspace
+## Building and testing on `dev-box`
 
-The T3 project uses this repository as its root, with the Horizon fork and MMT as sibling checkouts. Use Git, Bun and Rust. Shared Java comparisons also require a JDK and the products' build dependencies.
+Blood (`v0.0.19`) builds and tests run on Linux (`dev-box`). Always run type-checking, lint, and scrubbed release tests before landing:
 
-- `bun tools/native-check.ts --ts` runs the server component and tool tests. Use [edit feedback](docs/edit-check.md) for a scoped run.
-- `bun tools/mmt-oracle.ts check` compares one Java reference on both server execution paths and Horizon. See [API comparisons](docs/api-parity.md) for a smaller reproduction.
+```sh
+# Unified root Blood workspace (blood-anvil/ + blood-server/)
+blood check --all-errors
+blood lint blood-anvil/*.blood blood-anvil/bench/*.blood blood-server/mc-world/*.blood blood-server/mc-tick/*.blood blood-server/mc-proto/*.blood blood-server/app/*.blood
+BLOOD_RT_SCRUB=1 blood test --release
 
-## Experimental server probes on disposable pack copies
+# Build and run the live 1.21.1 Blood server on a disposable real .mca world copy
+blood build mchyper_blood.main -o ./mchyper-blood
+./mchyper-blood --host 127.0.0.1 --port 25565 --radius 2 --compress 256 --world /path/to/world
 
-Use a disposable pack and world copy for these experiments. The save example writes data. Verify reopening in stock before trusting any save path.
+# Real .mca Anvil/NBT benchmark (Vanilla 1.21.1 & Modded ATM10 r.0.0.mca)
+blood build anvil_bench.main -o ./bench-anvil
+BLOOD_RT_SCRUB=1 BLOOD_THREADS=8 ./bench-anvil
 
-```bash
-# 1. Read-only compatibility audit (scan mods, Trumps Mixin suppression, content & scripts)
-mchyper-server --doctor <pack-dir>
-
-# 2. Boot a live 1.21.1 multiplayer session over the pack (read-only world by default)
-mchyper-server --serve --pack <pack-dir> --vanilla --multiplayer --bind 127.0.0.1:25565
-
-# 3. Enable opt-in surgical CoW .mca + playerdata save persistence
-mchyper-server --serve --pack <pack-dir> --vanilla --multiplayer --save-world --bind 127.0.0.1:25565
-
-# 4. Probe the live TCP session (NeoForge channel sync, movement/swing, /chest open+close, /tps)
-bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --loader neoforge --test-move --test-chest
+# Standalone blood-jvm package (unmodified Mojang/mod JAR loader & interpreter)
+cd blood-jvm
+blood check --all-errors
+blood lint classfile.blood jar.blood interp.blood shims.blood main.blood jvm_tests.blood
+BLOOD_RT_SCRUB=1 blood test --release
+blood build -o ./blood-jvm
+./blood-jvm mc-proof /path/to/minecraft-extracted_server.jar /path/to/minecraft-server.jar
+./blood-jvm scan /path/to/mod.jar
 ```
 
-## Capability Map
+Live protocol-bot verification scripts (partial wire/persistence checks, not stock desktop client proofs) run with Bun from the repository root:
 
-These are component probes. Each covers only the inputs exercised. Server commands run the `mchyper-server` binary (`crates/mchyper-server/src/main.rs`); tool commands run with Bun from the repository root.
-
-| Task | Exact Command | Owner Path |
-| --- | --- | --- |
-| Inspect a pack read-only (compat doctor) | `mchyper-server --doctor <pack-dir>` | `crates/mchyper-server/src/main.rs` |
-| Serve a pack folder in place, vanilla wire | `mchyper-server --serve --pack <pack-dir> --vanilla` | `crates/mchyper-server/src/main.rs` |
-| Serve a vanilla 1.21.1 session | `mchyper-server --serve --vanilla --bind <addr>` | `crates/mchyper-server/src/main.rs` |
-| Bench 4-base item automation | `mchyper-server --bench-4base` | `crates/mchyper-server/src/main.rs` |
-| Bench base scaling | `mchyper-server --bench-scale` | `crates/mchyper-server/src/main.rs` |
-| Multi-pack compatibility matrix | `bun tools/pack-matrix.ts` | `tools/pack-matrix.ts` |
-| Pure-Rust vs stock benchmark receipts | `bun tools/bench-rust.ts` | `tools/bench-rust.ts` |
-| Headless 1.21.1 TCP wire probe (status/play/move/chest) | `bun tools/client-probe.ts --port <p> [--mode play] [--loader neoforge] [--test-move] [--test-chest]` | `tools/client-probe.ts` |
-| Server pack integrity and wire probe | `bun tools/dropin-smoke.ts --pack <pack-dir> --loader neoforge` | `tools/dropin-smoke.ts` |
-| Full workspace verification sweep | `bun tools/native-check.ts` | `tools/native-check.ts` |
-| Fast Cargo error sifting | `bun tools/cargo-sift.ts check` | `tools/cargo-sift.ts` |
-| Workspace DAG / disjoint-scope proof | `bun tools/crate-shovel.ts` | `tools/crate-shovel.ts` |
-| Scoop one mod artifact into IR facts | `bun tools/mod-scoop.ts <artifact>` | `tools/mod-scoop.ts` |
-| Tiered AOT regression sieve | `bun tools/aot-bucket.ts --tier 0` | `tools/aot-bucket.ts` |
-| Audit a real `.mca` save round-trip | `cargo run -p mchyper-world --example real_save_audit -- <path>` | `crates/mchyper-world/examples/real_save_audit.rs` |
-| Pack doctor example (standalone) | `cargo run -p mchyper-mmt --example pack_doctor -- <pack-dir>` | `crates/mchyper-mmt/examples/pack_doctor.rs` |
-
-## Historical server measurements
-
-These measurements describe **earlier component micro-probes and synthetic workloads** — NOT playable multi-era modpacks. Compiling methods, reading a cache, decoding region files, or negotiating a wire handshake measures a tiny slice compared to starting and playing an installed pack. See the [scoreboard](scoreboard.md) for actual end-to-end status across versions and loaders, and use `bun tools/status.ts` to locate the original receipts. A player-facing speed comparison requires equivalent gameplay, machines and saves.
-
-| capability | measured |
-| --- | --- |
-| ATM10 8.7 method compilation (468 jars, zero JVM) | `934,800` native ELF `.o` methods (`602.5 MB`), **`45.4 s` cold** / **`1.58 s` warm (`468/468` hits)** |
-| Direct W^X `.o` Execution (ELF & COFF) | Zero-Cranelift warm execution: 500-tick item+FE pipe (`moved=1,000`, `parity=EXACT`), real ATM10 jar (`70` symbols) loaded in **`< 10 ms`** |
-| Universal F1–F12 Auto-Map (any pack) | RLCraft (`180` jars → `242,949` rows in **`4.87 s`**; `25 ms` warm cache), ATM10 (`468` jars → `486,472` rows in **`8.24 s`**) |
-| ATM10 Content Registry Cache (469 jars) | `52,467` blocks, `73,025` items, `80,328` recipes, `11,607` tags, `26` custom dimensions — cold `1.38 s`, **warm `113 ms`** |
-| ATM10 KubeJS Server Scripts (`204` scripts) | `440` ops (`209` removed, `223` custom added) applied in **`119 ms`** (zero JS engine) |
-| ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
-| Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
-| Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
-| 1,024 New Overworld Chunks (Terrain + Full Sky/Block Light) | **`0.19–0.22 s`** (`190–213 µs/chunk`, 5 cores) — **`176×` vs Vanilla**, **`401×` vs ATM10**, **`28×` vs Calcite** |
-| 4-Base Disjoint-Island Head-to-Head (`800` pipes, `256` drawers, `4` AE2 nets, `160` mobs, `400` items) | **MC Hyper `0.153 ms` p50 (`0.345 ms` p95)** vs **Stock ATM10 `34.74 ms` p50 (`44.71 ms` p95, `104.35 ms` max)** — **`227×` faster at p50** (`results/20261216-atm10-4base-stock-meltdown.jsonl`) |
-| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`, **`44.5×` faster than 4-base Stock ATM10**) |
-| 2,000 Live Entities (SoA `F9` Spatial Grid + `F10` Trapped-Mob Backoff) | **`0.354–0.629 ms` p50** (`15.2×` over naive O(N²), `95.5%` trapped-mob skips, exact parity) |
-| Live Multi-Era Wire Protocol (Same TCP Port) | **5 eras (`1.7.10`, `1.12.2` FML, `1.20.1` FML3, `1.21.1` NeoForge, `26.x`)** + live Source RCON & `/dim` portal streaming |
-| Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
-| Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
-| Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
+```sh
+bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --protocol 767 --test-move
+bun blood-server/test_world_persistence_live.ts
+bun blood-server/test_multiplayer_live.ts
+bun blood-server/test_phase3_live.ts
+```
 
 ## Reference baseline: stock chunk generation
 
-We ran the terrain benchmark (1,024 new chunks, seed 12345) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all servers interleaved for 3 rounds in one job (`tools/chunks.ts`):
+Measured on a quiet 8-vCPU cloud machine (AMD EPYC 7B12, 1,024 new chunks, seed `12345`, 3 interleaved rounds via `tools/chunks.ts`; full profiles in [PERF.md](PERF.md)):
 
-| server | 1,024 new chunks | CPU time | peak memory | start-up |
+| Server | 1,024 new chunks | CPU time | Peak memory | Start-up |
 | --- | --- | --- | --- | --- |
-| vanilla 26.4 | 18.6–19.4 s | 103–106 s | 1.2–1.3 GB | 13 s |
+| Vanilla 26.4 | 18.6–19.4 s | 103–106 s | 1.2–1.3 GB | 13 s |
 | Calcite 26.4 beta 4 | 5.9–6.1 s | 25–27 s | 0.30 GB | 1.1 s |
-| vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
+| Vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
 | All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
 | RLCraft (2.9.3, Forge 1.12.2)\* | 28–30 s | 54–56 s | 4.0–4.1 GB | 64–71 s |
 
-\*RLCraft ran on the busier dev-box (its vanilla 1.21.1 control there took 44.6 s, about 17% slower than above), and 1.12 has no `forceload`, so it is timed with Forge's own `/forge gen` over the same 32 × 32 area, which generated 737–786 new chunks per round on the main thread. Compare its CPU time, not its wall time, with the rows above.
+\*RLCraft ran on `dev-box` using Forge's `/forge gen` (737–786 new chunks per round on the main thread; compare CPU time rather than wall time).
