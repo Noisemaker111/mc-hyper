@@ -26,33 +26,61 @@ pub const ENTITY_TYPE_PLAYER: i32 = 128
 // Play S2C packet IDs (1.21.1 / protocol 767)
 pub const S2C_ADD_ENTITY: i32 = 0x01
 pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
+pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
+pub const S2C_CONTAINER_CLOSE: i32 = 0x12
 pub const S2C_CONTAINER_SET_CONTENT: i32 = 0x13
+pub const S2C_CONTAINER_SET_DATA: i32 = 0x14
 pub const S2C_CONTAINER_SET_SLOT: i32 = 0x15
+pub const S2C_DAMAGE_EVENT: i32 = 0x1a
+pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_FORGET_LEVEL_CHUNK: i32 = 0x21
 pub const S2C_GAME_EVENT: i32 = 0x22
+pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_KEEP_ALIVE: i32 = 0x26
 pub const S2C_CHUNK_DATA: i32 = 0x27
 pub const S2C_LOGIN: i32 = 0x2b
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_OPEN_SCREEN: i32 = 0x33
+pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_PLAYER_INFO_REMOVE: i32 = 0x3d
 pub const S2C_PLAYER_INFO_UPDATE: i32 = 0x3e
 pub const S2C_SYNC_PLAYER_POS: i32 = 0x40
 pub const S2C_REMOVE_ENTITIES: i32 = 0x42
+pub const S2C_RESPAWN: i32 = 0x47
 pub const S2C_ROTATE_HEAD: i32 = 0x48
 pub const S2C_SET_HELD_ITEM: i32 = 0x53
 pub const S2C_SET_CENTER_CHUNK: i32 = 0x54
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
+pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
+pub const S2C_SET_EXPERIENCE: i32 = 0x5c
 pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
 
 // OpenScreenS2C window types (1.21.1)
+pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
+pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
 pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
+pub const WINDOW_TYPE_FURNACE: i32 = 14
+pub const WINDOW_TYPE_SMOKER: i32 = 22
+
+// Vanilla 1.21.1 block entity type protocol IDs
+pub const BLOCK_ENTITY_TYPE_FURNACE: i32 = 0
+pub const BLOCK_ENTITY_TYPE_CHEST: i32 = 1
+pub const BLOCK_ENTITY_TYPE_SIGN: i32 = 7
+pub const BLOCK_ENTITY_TYPE_SMOKER: i32 = 27
+pub const BLOCK_ENTITY_TYPE_BLAST_FURNACE: i32 = 28
+
+// Vanilla 1.21.1 damage_type registry indices (matching vanilla_1_21_1_damage_type_ids)
+pub const DAMAGE_TYPE_EXPLOSION: i32 = 8
+pub const DAMAGE_TYPE_LAVA: i32 = 23
+pub const DAMAGE_TYPE_MOB_ATTACK: i32 = 26
+pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 32
+pub const DAMAGE_TYPE_STARVE: i32 = 37
 
 // GameEventS2C (0x22) event IDs
 pub const GAME_EVENT_END_RAINING: u8 = 1u8
@@ -67,11 +95,13 @@ pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
 pub const C2S_CHAT_COMMAND: i32 = 0x04
 pub const C2S_CHAT_MESSAGE: i32 = 0x06
 pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
+pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_CLIENT_TICK_END: i32 = 0x09
 pub const C2S_CLIENT_INFORMATION: i32 = 0x0a
 pub const C2S_CONTAINER_CLICK: i32 = 0x0e
 pub const C2S_CONTAINER_CLOSE: i32 = 0x0f
 pub const C2S_CUSTOM_PAYLOAD: i32 = 0x12
+pub const C2S_INTERACT: i32 = 0x16
 pub const C2S_KEEP_ALIVE: i32 = 0x18
 pub const C2S_SET_PLAYER_POS: i32 = 0x1a
 pub const C2S_SET_PLAYER_POS_ROT: i32 = 0x1b
@@ -82,8 +112,10 @@ pub const C2S_PLAYER_ACTION: i32 = 0x24
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_SET_HELD_ITEM: i32 = 0x2f
 pub const C2S_SET_CREATIVE_MODE_SLOT: i32 = 0x32
+pub const C2S_SIGN_UPDATE: i32 = 0x35
 pub const C2S_SWING_ARM: i32 = 0x36
 pub const C2S_USE_ITEM_ON: i32 = 0x38
+pub const C2S_USE_ITEM: i32 = 0x39
 
 pub const PLAYER_INFO_ADD_PLAYER: u8 = 0x01u8
 pub const PLAYER_INFO_UPDATE_GAME_MODE: u8 = 0x04u8
@@ -991,5 +1023,176 @@ pub fn encode_remove_entities_into(mut out: std.bytes.Bytes, entity_ids: [i32]) 
     write_varint(mut out, entity_ids.len().to_i32())
     for i in 0u64..entity_ids.len() {
         write_varint(mut out, entity_ids[i])
+    }
+}
+
+/// Encodes `ContainerSetDataS2C` (`0x14`): furnace fire/cook progress properties.
+pub fn encode_container_set_data(window_id: u8, property: i16, value: i16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    out.push_byte(window_id)
+    write_i16_be(mut out, property)
+    write_i16_be(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `BlockEntityDataS2C` (`0x07`): block pos + BE type ID + anonymous network NBT.
+pub fn encode_block_entity_data(pos: mc_world.BlockPos, be_type_id: i32, nbt_bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + nbt_bytes.len())
+    out.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+    write_varint(mut out, be_type_id)
+    out.push_bytes(nbt_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes anonymous network NBT for a 1.21.1 `minecraft:sign` `BlockEntityDataS2C` packet.
+pub fn encode_sign_front_nbt(lines: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let msgs: Vec<str> = Vec.with_capacity<str>(4u64)
+    for i in 0u64..4u64 {
+        let txt: str = if i < lines.len() { lines[i].clone() } else { "" }
+        msgs.push("{\"text\":\"${txt}\"}")
+    }
+    nbt_start_root(mut out)
+    nbt_start_compound(mut out, "front_text")
+    nbt_str(mut out, "color", "black")
+    nbt_bool(mut out, "has_glowing_text", false)
+    nbt_string_list(mut out, "messages", msgs.view_of())
+    nbt_end_compound(mut out)
+    nbt_end_compound(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `DamageEventS2C` (`0x1A`) for Vanilla 1.21.1 (`source_cause_id` / `source_direct_id`
+/// are encoded as `id + 1` or `0` when absent).
+pub fn encode_damage_event(
+    entity_id: i32,
+    source_type_id: i32,
+    source_cause_eid: i32,
+    source_direct_eid: i32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, entity_id)
+    write_varint(mut out, source_type_id)
+    write_varint(mut out, if source_cause_eid > 0 { source_cause_eid + 1 } else { 0 })
+    write_varint(mut out, if source_direct_eid > 0 { source_direct_eid + 1 } else { 0 })
+    write_bool(mut out, false) // has_source_position = false
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `HurtAnimationS2C` (`0x24`): red hurt tilt & flash.
+pub fn encode_hurt_animation(entity_id: i32, yaw: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, entity_id)
+    write_f32_be(mut out, yaw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `EntityEventS2C` (`0x1F`): `2 = hurt`, `3 = death`.
+pub fn encode_entity_event(entity_id: i32, status: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_i32_be(mut out, entity_id)
+    out.push_byte(status)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn quantize_motion_axis(v: f64) -> i16 {
+    let c: f64 = if v < -3.9 { -3.9 } else if v > 3.9 { 3.9 } else { v }
+    (c * 8000.0).to_i64().to_i16()
+}
+
+/// Encodes `SetEntityMotionS2C` (`0x5A`): knockback impulse in `1/8000` blocks/tick.
+pub fn encode_set_entity_motion(entity_id: i32, vx: f64, vy: f64, vz: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, entity_id)
+    write_i16_be(mut out, quantize_motion_axis(vx))
+    write_i16_be(mut out, quantize_motion_axis(vy))
+    write_i16_be(mut out, quantize_motion_axis(vz))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetExperienceS2C` (`0x5C`): `experience_bar` (`0.0..=1.0`), `level`, `total_xp`.
+pub fn encode_set_experience(bar: f32, level: i32, total_xp: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_f32_be(mut out, bar)
+    write_varint(mut out, level)
+    write_varint(mut out, total_xp)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `PlayerCombatKillS2C` (`0x3C`): player entity ID + anonymous NBT death message.
+pub fn encode_player_combat_kill(player_eid: i32, death_msg: str) -> Vec<u8> {
+    let nbt = nbt_plain_text(death_msg)
+    let out = std.bytes.Bytes.with_capacity(16u64 + nbt.len())
+    write_varint(mut out, player_eid)
+    out.push_bytes(nbt.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `RespawnS2C` (`0x47`) in exact Vanilla 1.21.1 `CommonPlayerSpawnInfo` + `data_kept` layout.
+pub fn encode_respawn(game_mode: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut out, 0) // dimension_type = minecraft:overworld
+    write_string(mut out, "minecraft:overworld")
+    write_i64_be(mut out, 0i64) // hashed_seed
+    out.push_byte(game_mode)
+    out.push_byte(0xffu8) // previous_game_mode = -1
+    write_bool(mut out, false) // is_debug
+    write_bool(mut out, false) // is_flat
+    write_bool(mut out, false) // has_death_location
+    write_varint(mut out, 0) // portal_cooldown
+    out.push_byte(0x03u8) // data_kept = keep attributes & metadata
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded `InteractC2S` (`0x16`, protocol 767): `action_type` `0 = interact`, `1 = attack`, `2 = interact_at`.
+@derive(Copy, Eq, Show)
+pub struct InteractPacket {
+    pub entity_id: i32
+    pub action_type: i32
+    pub sneaking: bool
+}
+
+/// Strictly decodes Play C2S `Interact` (`0x16`).
+pub fn decode_interact(payload: [u8]) -> InteractPacket fails { WireError } {
+    let (entity_id, p1) = read_varint(payload, 0u64)?
+    let (action_type, p2) = read_varint(payload, p1)?
+    let pos: u64 = p2
+    if action_type == 0 {
+        let (_hand, np) = read_varint(payload, pos)?
+        pos = np
+    } else if action_type == 2 {
+        let (_tx, np1) = read_f32_be(payload, pos)?
+        let (_ty, np2) = read_f32_be(payload, np1)?
+        let (_tz, np3) = read_f32_be(payload, np2)?
+        let (_hand, np4) = read_varint(payload, np3)?
+        pos = np4
+    } else if action_type != 1 {
+        fail WireError.InvalidData
+    }
+    let (sneaking, _end) = read_bool(payload, pos)?
+    InteractPacket { entity_id, action_type, sneaking }
+}
+
+/// Decoded `SignUpdateC2S` (`0x35`, protocol 767).
+pub struct SignUpdatePacket {
+    pub pos: mc_world.BlockPos
+    pub is_front: bool
+    pub lines: Vec<str>
+}
+
+/// Strictly decodes Play C2S `SignUpdate` (`0x35`).
+pub fn decode_sign_update(payload: [u8]) -> SignUpdatePacket fails { WireError } {
+    let (packed, p1) = read_u64_be(payload, 0u64)?
+    let (is_front, pos) = read_bool(payload, p1)?
+    let lines: Vec<str> = Vec.with_capacity<str>(4u64)
+    for _ in 0u64..4u64 {
+        let (line, np) = read_string(payload, pos)?
+        lines.push(line)
+        pos = np
+    }
+    SignUpdatePacket {
+        pos: unpack_block_pos_1211(packed),
+        is_front,
+        lines,
     }
 }

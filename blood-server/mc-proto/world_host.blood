@@ -192,6 +192,8 @@ pub linear struct WorldHost {
     pub chunks_saved_total: u64
     pub mobs: mc_tick.MobPool
     pub drops: ItemDropPool
+    pub tick_sched: BlockTickScheduler
+    pub block_entities: BlockEntityStore
     pub track_scratch: mc_tick.TrackScratch
     pub visibility_bits: Vec<u64>
     pub mob_track_scratch: mc_tick.TrackScratch
@@ -379,6 +381,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         chunks_saved_total: 0u64,
         mobs: mc_tick.MobPool.new(1024u64, seed),
         drops: ItemDropPool.new(),
+        tick_sched: BlockTickScheduler.new(),
+        block_entities: BlockEntityStore.new(),
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
         mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
@@ -504,6 +508,7 @@ pub fn WorldHost.load_or_generate(
     let entities_loaded_chunks: Set<mc_world.ChunkPos> = Set.new<mc_world.ChunkPos>()
     let mobs = mc_tick.MobPool.new(1024u64, seed)
     let drops = ItemDropPool.new()
+    let block_entities = BlockEntityStore.new()
     let disk_loaded: u64 = 0u64
     let gen_loaded: u64 = 0u64
     let disk_items_loaded: u64 = 0u64
@@ -535,6 +540,9 @@ pub fn WorldHost.load_or_generate(
                     if parsed_chunk is .Some(c) {
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
+                        if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
+                            let _ = block_entities.hydrate_from_disk(bes.view_of())
+                        }
                     }
                 }
             }
@@ -646,6 +654,8 @@ pub fn WorldHost.load_or_generate(
         chunks_saved_total: 0u64,
         mobs,
         drops,
+        tick_sched: BlockTickScheduler.new(),
+        block_entities,
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
         mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
@@ -705,6 +715,9 @@ pub fn WorldHost.ensure_chunk_loaded(
                             let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of())
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
+                                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
+                                    let _ = host.block_entities.hydrate_from_disk(bes.view_of())
+                                }
                                 disk_nbt = move raw_buf
                             }
                         }
@@ -931,6 +944,13 @@ pub fn WorldHost.surface_y_at(host: WorldHost, wx: i32, wz: i32) -> i32 {
     mc_world.rich_surface_height(wx.to_i64(), wz.to_i64(), host.seed)
 }
 
+/// Marks chunk `cp` dirty for disk `.mca` persistence (e.g. after block entity edits).
+pub fn WorldHost.mark_chunk_dirty_save(mut host: WorldHost, cp: mc_world.ChunkPos) {
+    if host.chunk_index.lookup(cp) is .Some(ci) && ci < host.chunk_cache.len() {
+        host.chunk_cache[ci].dirty_save = true
+    }
+}
+
 /// Number of chunks currently waiting to be flushed to disk `.mca` files.
 pub fn WorldHost.dirty_chunk_count(host: WorldHost) -> u64 {
     let n: u64 = 0u64
@@ -1013,6 +1033,7 @@ pub fn WorldHost.save_dirty_chunks(
             let .Some(bucket) = host.regions.share_bucket(rp) else {
                 continue
             }
+            let chunk_bes = host.block_entities.collect_for_chunk(cp)
             let new_raw_nbt: Vec<u8> = if host.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
                 let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
                     r.compute_chunk_heightmap(cp)
@@ -1028,6 +1049,7 @@ pub fn WorldHost.save_dirty_chunks(
                     last_update,
                 )
                 let .Ok(_) = patch_res else { fail .Chunk }
+                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
                 anvil.encode_nbt(root)
             } else {
                 let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
@@ -1037,6 +1059,7 @@ pub fn WorldHost.save_dirty_chunks(
                 let .Some(root) = root_opt else {
                     continue
                 }
+                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
                 anvil.encode_nbt(root)
             }
 
@@ -1068,6 +1091,8 @@ pub fn WorldHost.save_dirty_chunks(
                 host.chunk_cache[ci].base_nbt_bytes = move nbt_b
                 host.chunk_cache[ci].dirty_save = false
                 host.chunk_cache[ci].pending_edits.clear()
+                let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
+                host.block_entities.mark_chunk_saved(saved_cp)
                 total_saved += 1u64
             }
         }
@@ -1138,6 +1163,9 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
     }
     let mv = host.mobs.mobs.view_of_mut()
     for i in 0u64..n {
+        if mv.alive[i] == 0u8 {
+            continue
+        }
         let x: f64 = mv.x[i]
         let y: f64 = mv.y[i]
         let z: f64 = mv.z[i]

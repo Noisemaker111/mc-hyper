@@ -1,0 +1,710 @@
+/// Live Minecraft 1.21.1 `.mca` block entities (`minecraft:chest`, `minecraft:furnace`,
+/// `minecraft:blast_furnace`, `minecraft:smoker`, `minecraft:sign`):
+/// - Hydrates directly from real `.mca` chunk `block_entities` NBT on load
+/// - Persists updated slots, furnace burn/cook timers, and sign text back to `.mca` on `/save-all`
+/// - Serves Vanilla `OpenScreenS2C (0x33)`, `ContainerSetContentS2C (0x13)`, `ContainerSetDataS2C (0x14)`,
+///   `BlockEntityDataS2C (0x07)`, and `ClickContainerC2S (0x0E)` transfers
+/// - Runs live 20 TPS furnace / blast-furnace / smoker smelting ticks with lit state sync
+namespace mc_proto
+
+pub const CHEST_SLOT_COUNT: u64 = 27u64
+pub const FURNACE_SLOT_COUNT: u64 = 3u64
+
+pub const CONTAINER_NONE: u8 = 0u8
+pub const CONTAINER_CRAFTING_TABLE: u8 = 1u8
+pub const CONTAINER_CHEST: u8 = 2u8
+pub const CONTAINER_FURNACE: u8 = 3u8
+
+@derive(Copy, Eq, Show)
+pub enum BlockEntityKind {
+    Chest,
+    Furnace,
+    BlastFurnace,
+    Smoker,
+    Sign,
+}
+
+pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
+    match kind {
+        .Chest => "minecraft:chest",
+        .Furnace => "minecraft:furnace",
+        .BlastFurnace => "minecraft:blast_furnace",
+        .Smoker => "minecraft:smoker",
+        .Sign => "minecraft:sign",
+    }
+}
+
+pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
+    match id {
+        "minecraft:chest" => .Some(.Chest),
+        "minecraft:trapped_chest" => .Some(.Chest),
+        "minecraft:furnace" => .Some(.Furnace),
+        "minecraft:blast_furnace" => .Some(.BlastFurnace),
+        "minecraft:smoker" => .Some(.Smoker),
+        "minecraft:sign" => .Some(.Sign),
+        "minecraft:hanging_sign" => .Some(.Sign),
+        _ => .None,
+    }
+}
+
+pub fn block_entity_kind_for_state(state_id: u16) -> Option<BlockEntityKind> {
+    if mc_world.is_chest_state(state_id) {
+        return .Some(.Chest)
+    }
+    if mc_world.is_furnace_state(state_id) {
+        return .Some(.Furnace)
+    }
+    if mc_world.is_blast_furnace_state(state_id) {
+        return .Some(.BlastFurnace)
+    }
+    if mc_world.is_smoker_state(state_id) {
+        return .Some(.Smoker)
+    }
+    if mc_world.is_sign_state(state_id) {
+        return .Some(.Sign)
+    }
+    .None
+}
+
+pub fn furnace_cook_total_ticks(kind: BlockEntityKind) -> i16 {
+    match kind {
+        .BlastFurnace => 100i16,
+        .Smoker => 100i16,
+        _ => 200i16,
+    }
+}
+
+pub fn furnace_window_type(kind: BlockEntityKind) -> i32 {
+    match kind {
+        .BlastFurnace => WINDOW_TYPE_BLAST_FURNACE,
+        .Smoker => WINDOW_TYPE_SMOKER,
+        _ => WINDOW_TYPE_FURNACE,
+    }
+}
+
+pub fn furnace_window_title(kind: BlockEntityKind) -> str {
+    match kind {
+        .BlastFurnace => "Blast Furnace",
+        .Smoker => "Smoker",
+        _ => "Furnace",
+    }
+}
+
+/// Vanilla 1.21.1 smelting recipes (`input_item_id` -> `output_item_id`).
+pub fn furnace_smelt_result(input_item_id: i32, kind: BlockEntityKind) -> Option<i32> {
+    // Ores & raw metals (Furnace + Blast Furnace)
+    let is_metal_smelter: bool = kind == .Furnace || kind == .BlastFurnace
+    if is_metal_smelter {
+        if input_item_id == ITEM_IRON_ORE || input_item_id == ITEM_RAW_IRON {
+            return .Some(ITEM_IRON_INGOT)
+        }
+        if input_item_id == ITEM_GOLD_ORE || input_item_id == ITEM_RAW_GOLD {
+            return .Some(ITEM_GOLD_INGOT)
+        }
+        if input_item_id == ITEM_RAW_COPPER {
+            return .Some(ITEM_COPPER_INGOT)
+        }
+    }
+    // Food cooking (Furnace + Smoker)
+    let is_food_cooker: bool = kind == .Furnace || kind == .Smoker
+    if is_food_cooker {
+        if input_item_id == ITEM_BEEF { return .Some(ITEM_COOKED_BEEF) }
+        if input_item_id == ITEM_PORKCHOP { return .Some(ITEM_COOKED_PORKCHOP) }
+        if input_item_id == ITEM_MUTTON { return .Some(ITEM_COOKED_MUTTON) }
+        if input_item_id == ITEM_CHICKEN { return .Some(ITEM_COOKED_CHICKEN) }
+    }
+    // General smelting (regular Furnace only)
+    if kind == .Furnace {
+        if input_item_id == ITEM_COBBLESTONE { return .Some(ITEM_STONE) }
+        if input_item_id == ITEM_SAND { return .Some(ITEM_GLASS) }
+        if input_item_id == ITEM_OAK_LOG { return .Some(ITEM_CHARCOAL) }
+    }
+    .None
+}
+
+/// Vanilla 1.21.1 fuel burn duration in server ticks (20 TPS).
+pub fn furnace_fuel_burn_ticks(fuel_item_id: i32) -> i16 {
+    if fuel_item_id == ITEM_COAL || fuel_item_id == ITEM_CHARCOAL {
+        return 1600i16
+    }
+    if fuel_item_id == ITEM_OAK_LOG || fuel_item_id == ITEM_OAK_PLANKS {
+        return 300i16
+    }
+    if fuel_item_id == ITEM_STICK {
+        return 100i16
+    }
+    if fuel_item_id == ITEM_LAVA_BUCKET {
+        return 20000i16
+    }
+    0i16
+}
+
+pub struct LiveBlockEntity {
+    pub pos: mc_world.BlockPos
+    pub kind: BlockEntityKind
+    pub slots: Vec<ItemStack>
+    pub burn_time: i16
+    pub burn_duration: i16
+    pub cook_time: i16
+    pub cook_time_total: i16
+    pub front_lines: Vec<str>
+    pub dirty_save: bool
+    pub removed: bool
+}
+
+priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBlockEntity {
+    let n_slots: u64 = match kind {
+        .Chest => CHEST_SLOT_COUNT,
+        .Furnace => FURNACE_SLOT_COUNT,
+        .BlastFurnace => FURNACE_SLOT_COUNT,
+        .Smoker => FURNACE_SLOT_COUNT,
+        .Sign => 0u64,
+    }
+    let slots = Vec.with_capacity<ItemStack>(n_slots)
+    for _ in 0u64..n_slots {
+        slots.push(ItemStack.empty())
+    }
+    let lines = Vec.with_capacity<str>(4u64)
+    for _ in 0u64..4u64 {
+        lines.push("")
+    }
+    LiveBlockEntity {
+        pos,
+        kind,
+        slots,
+        burn_time: 0i16,
+        burn_duration: 0i16,
+        cook_time: 0i16,
+        cook_time_total: furnace_cook_total_ticks(kind),
+        front_lines: lines,
+        dirty_save: false,
+        removed: false,
+    }
+}
+
+/// World-wide O(1) indexed store of live block entities backed by `.mca` chunk NBT.
+pub struct BlockEntityStore {
+    pub entries: Vec<LiveBlockEntity>
+    pub pos_index: Map<mc_world.BlockPos, u64>
+    pub disk_loaded_count: u64
+}
+
+pub fn BlockEntityStore.new() -> BlockEntityStore {
+    BlockEntityStore {
+        entries: Vec.with_capacity<LiveBlockEntity>(64u64),
+        pos_index: Map.new<mc_world.BlockPos, u64>(),
+        disk_loaded_count: 0u64,
+    }
+}
+
+pub fn BlockEntityStore.get_index(store: BlockEntityStore, pos: mc_world.BlockPos) -> Option<u64> {
+    let .Some(idx) = store.pos_index.lookup(pos) else { return .None }
+    if idx < store.entries.len() && !store.entries[idx].removed {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Returns index of active block entity at `pos`, creating one of `kind` if absent/removed.
+pub fn BlockEntityStore.ensure_at(
+    mut store: BlockEntityStore,
+    pos: mc_world.BlockPos,
+    kind: BlockEntityKind,
+) -> u64 {
+    if store.pos_index.lookup(pos) is .Some(idx) && idx < store.entries.len() {
+        if !store.entries[idx].removed && store.entries[idx].kind == kind {
+            return idx
+        }
+        store.entries[idx] = make_empty_be(pos, kind)
+        store.entries[idx].dirty_save = true
+        return idx
+    }
+    let idx: u64 = store.entries.len()
+    let be = make_empty_be(pos, kind)
+    be.dirty_save = true
+    store.entries.push(move be)
+    store.pos_index.insert(pos, idx)
+    idx
+}
+
+/// Removes any block entity at `pos`, marking it deleted for `.mca` save and returning
+/// all non-empty items stored inside so the server can drop them into the world.
+pub fn BlockEntityStore.remove_at(mut store: BlockEntityStore, pos: mc_world.BlockPos) -> Vec<ItemStack> {
+    let dropped: Vec<ItemStack> = []
+    let .Some(idx) = store.pos_index.lookup(pos) else { return dropped }
+    if idx >= store.entries.len() || store.entries[idx].removed {
+        return dropped
+    }
+    for i in 0u64..store.entries[idx].slots.len() {
+        let st = store.entries[idx].slots[i]
+        if !st.is_empty() {
+            dropped.push(st)
+            store.entries[idx].slots[i] = ItemStack.empty()
+        }
+    }
+    store.entries[idx].removed = true
+    store.entries[idx].dirty_save = true
+    dropped
+}
+
+/// Hydrates real decoded `.mca` block entities into `store` (skipping positions already loaded).
+pub fn BlockEntityStore.hydrate_from_disk(
+    mut store: BlockEntityStore,
+    disk_bes: [mc_world.DiskBlockEntity],
+) -> u64 {
+    let loaded: u64 = 0u64
+    for i in 0u64..disk_bes.len() {
+        let dbe = disk_bes[i]
+        let .Some(kind) = block_entity_kind_from_id_str(dbe.id) else {
+            continue
+        }
+        let pos = mc_world.BlockPos { x: dbe.x, y: dbe.y, z: dbe.z }
+        if store.pos_index.lookup(pos) is .Some(existing) && existing < store.entries.len() && !store.entries[existing].removed {
+            continue
+        }
+        let be = make_empty_be(pos, kind)
+        for j in 0u64..dbe.items.len() {
+            let it = dbe.items[j]
+            let sidx: u64 = it.slot.to_u64()
+            if sidx < be.slots.len() {
+                if parse_item_name(it.item_id_str) is .Some(item_id) {
+                    be.slots[sidx] = ItemStack { item_id, count: it.count }
+                }
+            }
+        }
+        be.burn_time = dbe.burn_time
+        be.burn_duration = if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
+        be.cook_time = dbe.cook_time
+        be.cook_time_total = if dbe.cook_time_total > 0i16 { dbe.cook_time_total } else { furnace_cook_total_ticks(kind) }
+        for li in 0u64..4u64 {
+            if li < dbe.front_lines.len() {
+                be.front_lines[li] = dbe.front_lines[li].clone()
+            }
+        }
+        be.dirty_save = false
+        let idx: u64 = store.entries.len()
+        store.entries.push(move be)
+        store.pos_index.insert(pos, idx)
+        loaded += 1u64
+    }
+    store.disk_loaded_count += loaded
+    loaded
+}
+
+/// Exports all block entities belonging to chunk `cp` as `mc_world.DiskBlockEntity` records
+/// for lossless `.mca` persistence.
+pub fn BlockEntityStore.collect_for_chunk(
+    store: BlockEntityStore,
+    cp: mc_world.ChunkPos,
+) -> Vec<mc_world.DiskBlockEntity> {
+    let out: Vec<mc_world.DiskBlockEntity> = []
+    for i in 0u64..store.entries.len() {
+        let be = store.entries[i]
+        if be.pos.chunk_pos() != cp {
+            continue
+        }
+        if !be.dirty_save && be.removed {
+            continue
+        }
+        let items: Vec<mc_world.DiskSlotItem> = []
+        for s in 0u64..be.slots.len() {
+            let st = be.slots[s]
+            if !st.is_empty() {
+                let nm: str = item_id_name(st.item_id)
+                if nm != "air" {
+                    items.push(mc_world.DiskSlotItem {
+                        slot: s.to_u8(),
+                        item_id_str: "minecraft:${nm}",
+                        count: st.count,
+                    })
+                }
+            }
+        }
+        let lines: Vec<str> = Vec.with_capacity<str>(4u64)
+        for li in 0u64..4u64 {
+            lines.push(if li < be.front_lines.len() { be.front_lines[li].clone() } else { "" })
+        }
+        out.push(mc_world.DiskBlockEntity {
+            id: block_entity_kind_id_str(be.kind),
+            x: be.pos.x,
+            y: be.pos.y,
+            z: be.pos.z,
+            items: move items,
+            burn_time: be.burn_time,
+            cook_time: be.cook_time,
+            cook_time_total: be.cook_time_total,
+            front_lines: move lines,
+            removed: be.removed,
+        })
+    }
+    out
+}
+
+pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_world.ChunkPos) {
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].pos.chunk_pos() == cp {
+            store.entries[i].dirty_save = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 1.21.1 Chest (63 slots) & Furnace (39 slots) Container Windows
+// ---------------------------------------------------------------------------
+
+/// Builds the 63-slot wire array for `minecraft:generic_9x3` Chest (`window_type = 2`):
+/// `0..=26` chest, `27..=53` main player inventory (`9..36`), `54..=62` hotbar (`0..9`).
+pub fn build_chest_window_slots(chest_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(63u64)
+    for i in 0u64..CHEST_SLOT_COUNT {
+        out.push(if i < chest_slots.len() { chest_slots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+/// Builds the 39-slot wire array for Furnace / Blast Furnace / Smoker:
+/// `0` input, `1` fuel, `2` output, `3..=29` main inv (`9..36`), `30..=38` hotbar (`0..9`).
+pub fn build_furnace_window_slots(furnace_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(39u64)
+    for i in 0u64..FURNACE_SLOT_COUNT {
+        out.push(if i < furnace_slots.len() { furnace_slots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+priv fn container_insert_into_range(
+    mut dst: Vec<ItemStack>,
+    start: u64,
+    end_excl: u64,
+    item_id: i32,
+    count: i32,
+) -> i32 {
+    let max_st: i32 = item_max_stack(item_id)
+    let rem: i32 = count
+    for i in start..end_excl {
+        if rem <= 0 { break }
+        if i < dst.len() && dst[i].item_id == item_id && dst[i].count < max_st {
+            let space: i32 = max_st - dst[i].count
+            let take: i32 = if rem < space { rem } else { space }
+            dst[i].count += take
+            rem -= take
+        }
+    }
+    for i in start..end_excl {
+        if rem <= 0 { break }
+        if i < dst.len() && dst[i].is_empty() {
+            let take: i32 = if rem < max_st { rem } else { max_st }
+            dst[i] = ItemStack { item_id, count: take }
+            rem -= take
+        }
+    }
+    count - rem
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click on a Chest window (`0..=26` chest, `27..=62` player).
+pub fn apply_chest_click(
+    mut inv: Vec<ItemStack>,
+    mut chest_slots: Vec<ItemStack>,
+    carried: ItemStack,
+    slot: i16,
+    button: i8,
+    mode: i32,
+) -> ItemStack {
+    if slot < 0i16 {
+        return carried
+    }
+    let s: u64 = slot.to_u64()
+    if s < CHEST_SLOT_COUNT && s < chest_slots.len() {
+        if mode == 1 {
+            if !chest_slots[s].is_empty() {
+                let (added, _) = hotbar_add_item(mut inv, chest_slots[s].item_id, chest_slots[s].count)
+                chest_slots[s].count -= added
+                if chest_slots[s].count <= 0 {
+                    chest_slots[s] = ItemStack.empty()
+                }
+            }
+            return carried
+        }
+        let (nt, nc) = apply_slot_pickup_place(chest_slots[s], carried, button)
+        chest_slots[s] = nt
+        return nc
+    }
+    let inv_idx_opt: Option<u64> = if s >= 27u64 && s <= 53u64 {
+        .Some(s - 18u64) // 27..=53 -> 9..=35
+    } else if s >= 54u64 && s <= 62u64 {
+        .Some(s - 54u64) // 54..=62 -> 0..=8
+    } else {
+        .None
+    }
+    let .Some(inv_idx) = inv_idx_opt else { return carried }
+    if inv_idx >= inv.len() { return carried }
+
+    if mode == 1 {
+        if !inv[inv_idx].is_empty() {
+            let moved: i32 = container_insert_into_range(
+                mut chest_slots,
+                0u64,
+                CHEST_SLOT_COUNT,
+                inv[inv_idx].item_id,
+                inv[inv_idx].count,
+            )
+            inv[inv_idx].count -= moved
+            if inv[inv_idx].count <= 0 {
+                inv[inv_idx] = ItemStack.empty()
+            }
+        }
+        return carried
+    }
+    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
+    inv[inv_idx] = nt
+    nc
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click on a Furnace / Blast Furnace / Smoker window
+/// (`0` input, `1` fuel, `2` output, `3..=29` main inv, `30..=38` hotbar).
+pub fn apply_furnace_click(
+    mut inv: Vec<ItemStack>,
+    mut fslots: Vec<ItemStack>,
+    kind: BlockEntityKind,
+    carried: ItemStack,
+    slot: i16,
+    button: i8,
+    mode: i32,
+) -> ItemStack {
+    if slot < 0i16 {
+        return carried
+    }
+    let s: u64 = slot.to_u64()
+    if s < FURNACE_SLOT_COUNT && s < fslots.len() {
+        if mode == 1 {
+            if !fslots[s].is_empty() {
+                let (added, _) = hotbar_add_item(mut inv, fslots[s].item_id, fslots[s].count)
+                fslots[s].count -= added
+                if fslots[s].count <= 0 {
+                    fslots[s] = ItemStack.empty()
+                }
+            }
+            return carried
+        }
+        // Output slot (2): can only take out, never place into
+        if s == 2u64 {
+            if fslots[2].is_empty() {
+                return carried
+            }
+            if carried.is_empty() {
+                let taken = fslots[2]
+                fslots[2] = ItemStack.empty()
+                return taken
+            }
+            if carried.item_id == fslots[2].item_id && carried.count + fslots[2].count <= item_max_stack(carried.item_id) {
+                let merged = ItemStack { item_id: carried.item_id, count: carried.count + fslots[2].count }
+                fslots[2] = ItemStack.empty()
+                return merged
+            }
+            return carried
+        }
+        let (nt, nc) = apply_slot_pickup_place(fslots[s], carried, button)
+        fslots[s] = nt
+        return nc
+    }
+
+    let inv_idx_opt: Option<u64> = if s >= 3u64 && s <= 29u64 {
+        .Some(s + 6u64) // 3..=29 -> 9..=35
+    } else if s >= 30u64 && s <= 38u64 {
+        .Some(s - 30u64) // 30..=38 -> 0..=8
+    } else {
+        .None
+    }
+    let .Some(inv_idx) = inv_idx_opt else { return carried }
+    if inv_idx >= inv.len() { return carried }
+
+    if mode == 1 {
+        if !inv[inv_idx].is_empty() {
+            let st = inv[inv_idx]
+            let target_slot: u64 = if furnace_smelt_result(st.item_id, kind).is_some() {
+                0u64
+            } else if furnace_fuel_burn_ticks(st.item_id) > 0i16 {
+                1u64
+            } else {
+                99u64
+            }
+            if target_slot < 2u64 {
+                let moved: i32 = container_insert_into_range(
+                    mut fslots,
+                    target_slot,
+                    target_slot + 1u64,
+                    st.item_id,
+                    st.count,
+                )
+                inv[inv_idx].count -= moved
+                if inv[inv_idx].count <= 0 {
+                    inv[inv_idx] = ItemStack.empty()
+                }
+            }
+        }
+        return carried
+    }
+    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
+    inv[inv_idx] = nt
+    nc
+}
+
+/// Sends live `ContainerSetDataS2C (0x14)` furnace progress properties (0..=3) to `conn`.
+pub fn sync_furnace_data(mut conn: ConnState, window_id: u8, be: LiveBlockEntity) {
+    let p0 = encode_container_set_data(window_id, 0i16, be.burn_time)
+    let p1 = encode_container_set_data(window_id, 1i16, be.burn_duration)
+    let p2 = encode_container_set_data(window_id, 2i16, be.cook_time)
+    let p3 = encode_container_set_data(window_id, 3i16, be.cook_time_total)
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p0.view_of())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p1.view_of())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p2.view_of())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p3.view_of())
+}
+
+/// Ticks all active furnaces (`minecraft:furnace`, `minecraft:blast_furnace`, `minecraft:smoker`)
+/// at 20 TPS: burns fuel, advances cook progress, produces smelted output, flips block `lit`
+/// state with `BlockUpdateS2C`, marks chunks dirty for `.mca` persistence, and pushes live
+/// `ContainerSetDataS2C` / `ContainerSetContentS2C` to open viewers.
+pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let n: u64 = host.block_entities.entries.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let active_count: u64 = 0u64
+    for i in 0u64..n {
+        if host.block_entities.entries[i].removed {
+            continue
+        }
+        let kind = host.block_entities.entries[i].kind
+        if kind != .Furnace && kind != .BlastFurnace && kind != .Smoker {
+            continue
+        }
+        let was_lit: bool = host.block_entities.entries[i].burn_time > 0i16
+        let items_changed = false
+        let state_changed = false
+
+        if host.block_entities.entries[i].burn_time > 0i16 {
+            host.block_entities.entries[i].burn_time -= 1i16
+            state_changed = true
+        }
+
+        let in_st = host.block_entities.entries[i].slots[0]
+        let out_st = host.block_entities.entries[i].slots[2]
+        let smelt_opt: Option<i32> = if in_st.is_empty() {
+            .None
+        } else {
+            furnace_smelt_result(in_st.item_id, kind)
+        }
+        let can_smelt: bool = match smelt_opt {
+            .Some(res_id) => {
+                out_st.is_empty() || (out_st.item_id == res_id && out_st.count < item_max_stack(res_id))
+            },
+            .None => false,
+        }
+
+        // Ignite fuel when burn_time == 0 and valid smeltable input is waiting
+        if host.block_entities.entries[i].burn_time == 0i16 && can_smelt {
+            let fuel_st = host.block_entities.entries[i].slots[1]
+            let fuel_ticks: i16 = if fuel_st.is_empty() { 0i16 } else { furnace_fuel_burn_ticks(fuel_st.item_id) }
+            if fuel_ticks > 0i16 {
+                host.block_entities.entries[i].burn_time = fuel_ticks
+                host.block_entities.entries[i].burn_duration = fuel_ticks
+                if fuel_st.item_id == ITEM_LAVA_BUCKET {
+                    host.block_entities.entries[i].slots[1] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
+                } else {
+                    host.block_entities.entries[i].slots[1].count -= 1
+                    if host.block_entities.entries[i].slots[1].count <= 0 {
+                        host.block_entities.entries[i].slots[1] = ItemStack.empty()
+                    }
+                }
+                items_changed = true
+                state_changed = true
+            }
+        }
+
+        // Advance smelting progress when lit + smeltable
+        if host.block_entities.entries[i].burn_time > 0i16 && can_smelt {
+            active_count += 1u64
+            host.block_entities.entries[i].cook_time += 1i16
+            state_changed = true
+            let total: i16 = host.block_entities.entries[i].cook_time_total
+            if host.block_entities.entries[i].cook_time >= total {
+                host.block_entities.entries[i].cook_time = 0i16
+                if smelt_opt is .Some(res_id) {
+                    host.block_entities.entries[i].slots[0].count -= 1
+                    if host.block_entities.entries[i].slots[0].count <= 0 {
+                        host.block_entities.entries[i].slots[0] = ItemStack.empty()
+                    }
+                    if host.block_entities.entries[i].slots[2].is_empty() {
+                        host.block_entities.entries[i].slots[2] = ItemStack { item_id: res_id, count: 1 }
+                    } else {
+                        host.block_entities.entries[i].slots[2].count += 1
+                    }
+                    items_changed = true
+                }
+            }
+        } else if host.block_entities.entries[i].cook_time > 0i16 {
+            host.block_entities.entries[i].cook_time = 0i16
+            state_changed = true
+        }
+
+        let now_lit: bool = host.block_entities.entries[i].burn_time > 0i16
+        let bpos = host.block_entities.entries[i].pos
+        if items_changed || (now_lit != was_lit) {
+            host.block_entities.entries[i].dirty_save = true
+            host.mark_chunk_dirty_save(bpos.chunk_pos())
+        }
+
+        // Sync furnace block `lit` state to world & nearby players when transitioning
+        if now_lit != was_lit {
+            if (try host.get_block(bpos)) is .Ok(cur_st) && mc_world.is_any_furnace_state(cur_st) {
+                let next_st: u16 = mc_world.furnace_with_lit(cur_st, now_lit)
+                if next_st != cur_st {
+                    if (try host.set_block(bpos, next_st)) is .Ok(_) {
+                        let upd = encode_block_update(bpos, next_st.to_i32())
+                        broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                    }
+                }
+            }
+        }
+
+        // Push live ContainerSetData & ContainerSetContent to any player viewing this furnace
+        if state_changed || items_changed {
+            for si in 0u64..slots.len() {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play {
+                    continue
+                }
+                if slots[si].conn.open_window_id != 0u8
+                    && slots[si].conn.open_container_kind == CONTAINER_FURNACE
+                    && slots[si].conn.open_container_pos == bpos
+                {
+                    let wid: u8 = slots[si].conn.open_window_id
+                    sync_furnace_data(mut slots[si].conn, wid, host.block_entities.entries[i])
+                    if items_changed {
+                        slots[si].conn.inv_state_id += 1
+                        let wslots = build_furnace_window_slots(
+                            host.block_entities.entries[i].slots.view_of(),
+                            slots[si].conn.hotbar.view_of(),
+                        )
+                        let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried)
+                        send_packet(mut slots[si].conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+                    }
+                }
+            }
+        }
+    }
+    active_count
+}

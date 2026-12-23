@@ -1,0 +1,654 @@
+/// Survival combat, health/hunger/damage, food eating & natural regen, death/respawn
+/// (`ClientCommand(PerformRespawn)`), and Vanilla light-level hostile spawning at night.
+namespace mc_proto
+
+pub const SURVIVAL_ATTACK_REACH_SQ: f64 = 25.0 // 5.0 blocks
+pub const CREATIVE_ATTACK_REACH_SQ: f64 = 49.0 // 7.0 blocks
+pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
+pub const MAX_HOSTILE_MOBS: u64 = 70u64
+
+/// Exact Vanilla 1.21.1 melee attack damage for held items.
+pub fn weapon_melee_damage(item_id: i32) -> f32 {
+    match item_id {
+        818 => 4.0f32, // wooden_sword
+        823 => 5.0f32, // stone_sword
+        833 => 6.0f32, // iron_sword
+        838 => 7.0f32, // diamond_sword
+        843 => 8.0f32, // netherite_sword
+        821 => 7.0f32, // wooden_axe
+        826 => 9.0f32, // stone_axe
+        836 => 9.0f32, // iron_axe
+        841 => 9.0f32, // diamond_axe
+        820 => 2.0f32, // wooden_pickaxe
+        825 => 3.0f32, // stone_pickaxe
+        835 => 4.0f32, // iron_pickaxe
+        840 => 5.0f32, // diamond_pickaxe
+        819 => 2.5f32, // wooden_shovel
+        824 => 3.5f32, // stone_shovel
+        834 => 4.5f32, // iron_shovel
+        839 => 5.5f32, // diamond_shovel
+        _ => 1.0f32, // bare hand
+    }
+}
+
+/// Vanilla 1.21.1 mob death loot `(primary_item_id, secondary_item_id, xp_points)`.
+pub fn mob_death_loot(kind: u8) -> (i32, i32, i32) {
+    match kind {
+        0u8 => (ITEM_BEEF, ITEM_LEATHER, 3), // cow
+        1u8 => (ITEM_MUTTON, ITEM_WHITE_WOOL, 3), // sheep
+        2u8 => (ITEM_PORKCHOP, 0, 3), // pig
+        3u8 => (ITEM_ROTTEN_FLESH, 0, 5), // zombie
+        4u8 => (ITEM_BONE, ITEM_ARROW, 5), // skeleton
+        5u8 => (ITEM_GUNPOWDER, 0, 5), // creeper
+        6u8 => (ITEM_CHICKEN, ITEM_FEATHER, 2), // chicken
+        _ => (0, 0, 2),
+    }
+}
+
+/// Vanilla 1.21.1 food nutrition `(food_points, saturation_gain)` for edible items.
+pub fn food_nutrition(item_id: i32) -> Option<(i32, f32)> {
+    match item_id {
+        800 => .Some((4, 2.4f32)), // apple
+        855 => .Some((5, 6.0f32)), // bread
+        881 => .Some((3, 1.8f32)), // raw porkchop
+        882 => .Some((8, 12.8f32)), // cooked porkchop
+        884 => .Some((4, 9.6f32)), // golden apple
+        988 => .Some((3, 1.8f32)), // raw beef
+        989 => .Some((8, 12.8f32)), // cooked beef (steak)
+        990 => .Some((2, 1.2f32)), // raw chicken
+        991 => .Some((6, 7.2f32)), // cooked chicken
+        992 => .Some((4, 0.8f32)), // rotten flesh
+        1131 => .Some((2, 1.2f32)), // raw mutton
+        1132 => .Some((6, 9.6f32)), // cooked mutton
+        _ => .None,
+    }
+}
+
+priv fn fast_sqrt_combat(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g
+}
+
+/// Awards `amount` XP points to `conn`, updating level & progress bar and sending `SetExperienceS2C (0x5C)`.
+pub fn award_player_xp(mut conn: ConnState, amount: i32) {
+    if amount <= 0 {
+        return
+    }
+    conn.xp_total += amount
+    // Standard Minecraft XP per level (levels 0..15 require 2*lvl + 7 XP)
+    let rem: i32 = conn.xp_total
+    let lvl: i32 = 0
+    loop {
+        let need: i32 = if lvl <= 15 {
+            2 * lvl + 7
+        } else if lvl <= 30 {
+            5 * lvl - 38
+        } else {
+            9 * lvl - 158
+        }
+        if rem >= need {
+            rem -= need
+            lvl += 1
+        } else {
+            conn.xp_level = lvl
+            conn.xp_progress = if need > 0 { rem.to_f32() / need.to_f32() } else { 0.0f32 }
+            break
+        }
+    }
+    let pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
+    send_packet(mut conn, S2C_SET_EXPERIENCE, pkt.view_of())
+}
+
+/// Applies combat/environmental damage to an alive Survival player, sending `DamageEventS2C (0x1A)`,
+/// `HurtAnimationS2C (0x24)`, `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death.
+pub fn apply_damage_to_player(
+    mut slots: Vec<SessionSlot>,
+    target_idx: u64,
+    damage: f32,
+    source_type_id: i32,
+    attacker_eid: i32,
+    death_reason: str,
+) -> bool {
+    if target_idx >= slots.len() || !slots[target_idx].active || slots[target_idx].conn.phase != ConnPhase.Play {
+        return false
+    }
+    if slots[target_idx].conn.game_mode != 0 || slots[target_idx].conn.is_dead || damage <= 0.0f32 {
+        return false
+    }
+    if slots[target_idx].conn.hurt_cooldown > 0u8 {
+        return false
+    }
+
+    let target_eid: i32 = slots[target_idx].conn.entity_id
+    slots[target_idx].conn.hurt_cooldown = 10u8
+    let next_hp: f32 = slots[target_idx].conn.health - damage
+    if next_hp < 0.0f32 {
+        next_hp = 0.0f32
+    }
+    slots[target_idx].conn.health = next_hp
+
+    let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
+    let hurt = encode_hurt_animation(target_eid, 0.0f32)
+    broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+    broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+
+    let hp_pkt = encode_set_health(
+        slots[target_idx].conn.health,
+        slots[target_idx].conn.food,
+        slots[target_idx].conn.saturation,
+    )
+    send_packet(mut slots[target_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+
+    if next_hp <= 0.0f32 {
+        slots[target_idx].conn.is_dead = true
+        let pname: str = slots[target_idx].conn.username.clone()
+        let msg: str = "${pname} ${death_reason}"
+        let kill_pkt = encode_player_combat_kill(target_eid, msg)
+        send_packet(mut slots[target_idx].conn, S2C_PLAYER_COMBAT_KILL, kill_pkt.view_of())
+        let chat_pkt = encode_system_chat(msg)
+        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat_pkt.view_of())
+        return true
+    }
+    false
+}
+
+/// Clears dead mob slot bit `mi` from every connected Play player's `known_mobs` bitset.
+priv fn clear_mob_bit_for_all_players(mut slots: Vec<SessionSlot>, mi: u64) {
+    let word_idx: u64 = mi >> 6u64
+    let clear_mask: u64 = (1u64 << (mi & 63u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    for si in 0u64..slots.len() {
+        if slots[si].active && word_idx < slots[si].conn.known_mobs.len() {
+            slots[si].conn.known_mobs[word_idx] &= clear_mask
+        }
+    }
+}
+
+/// Handles `InteractC2S (0x16)` with `action_type == 1` (melee attack) from `slots[actor_idx]`
+/// against a mob or survival player with entity ID `target_eid`.
+pub fn handle_player_attack_entity(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_eid: i32,
+    mut host: WorldHost,
+) {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
+        return
+    }
+    if slots[actor_idx].conn.is_dead {
+        return
+    }
+    let ax: f64 = slots[actor_idx].conn.x
+    let ay: f64 = slots[actor_idx].conn.y
+    let az: f64 = slots[actor_idx].conn.z
+    let attacker_eid: i32 = slots[actor_idx].conn.entity_id
+    let gm: i32 = slots[actor_idx].conn.game_mode
+    let reach_sq: f64 = if gm == 1 { CREATIVE_ATTACK_REACH_SQ } else { SURVIVAL_ATTACK_REACH_SQ }
+
+    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
+        slots[actor_idx].conn.hotbar[hs].item_id
+    } else {
+        0
+    }
+    let dmg: f32 = weapon_melee_damage(held_id)
+
+    // 1. Check live mobs in `host.mobs`
+    if host.mobs.find_index_by_id(target_eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        let mx: f64 = mv.x[mi]
+        let my: f64 = mv.y[mi]
+        let mz: f64 = mv.z[mi]
+        let mob_kind: u8 = mv.kind[mi]
+        let dx: f64 = mx - ax
+        let dy: f64 = my - ay
+        let dz: f64 = mz - az
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+        if d2 > reach_sq {
+            return
+        }
+
+        // Compute Vanilla knockback vector away from attacker
+        let hd2: f64 = dx * dx + dz * dz
+        let (kb_x, kb_z): (f64, f64) = if hd2 > 0.0001 {
+            let inv: f64 = 0.42 / fast_sqrt_combat(hd2)
+            (dx * inv, dz * inv)
+        } else {
+            (0.42, 0.0)
+        }
+        let kb_y: f64 = 0.36
+
+        let .Some(killed) = host.mobs.damage_mob(mi, dmg, kb_x, kb_y, kb_z) else {
+            return
+        }
+
+        // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
+        let dmg_ev = encode_damage_event(target_eid, DAMAGE_TYPE_PLAYER_ATTACK, attacker_eid, attacker_eid)
+        let hurt = encode_hurt_animation(target_eid, slots[actor_idx].conn.yaw)
+        let hurt_ev = encode_entity_event(target_eid, 2u8)
+        broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+        broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+        broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
+
+        if killed {
+            let death_ev = encode_entity_event(target_eid, 3u8)
+            let rem_pkt = encode_remove_entity(target_eid)
+            broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
+            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
+            clear_mob_bit_for_all_players(mut slots, mi)
+
+            // Spawn Vanilla death loot drops + award XP
+            let (loot1, loot2, xp) = mob_death_loot(mob_kind)
+            if loot1 > 0 {
+                let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
+                broadcast_item_drop_spawn(mut slots, drop1, mut host.mob_pkt_scratch)
+            }
+            if loot2 > 0 {
+                let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
+                broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch)
+            }
+            award_player_xp(mut slots[actor_idx].conn, xp)
+        } else {
+            let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
+            broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
+        }
+        return
+    }
+
+    // 2. Check PvP target player
+    for ti in 0u64..slots.len() {
+        if ti == actor_idx || !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play {
+            continue
+        }
+        if slots[ti].conn.entity_id != target_eid {
+            continue
+        }
+        let dx: f64 = slots[ti].conn.x - ax
+        let dy: f64 = slots[ti].conn.y - ay
+        let dz: f64 = slots[ti].conn.z - az
+        if dx * dx + dy * dy + dz * dz <= reach_sq {
+            let aname: str = slots[actor_idx].conn.username.clone()
+            let _ = apply_damage_to_player(
+                mut slots,
+                ti,
+                dmg,
+                DAMAGE_TYPE_PLAYER_ATTACK,
+                attacker_eid,
+                "was slain by ${aname}",
+            )
+        }
+        return
+    }
+}
+
+/// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.
+pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64) -> bool {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
+        return false
+    }
+    if slots[actor_idx].conn.is_dead {
+        return false
+    }
+    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if hs >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[hs].is_empty() {
+        return false
+    }
+    let item_id: i32 = slots[actor_idx].conn.hotbar[hs].item_id
+    let .Some((add_food, add_sat)) = food_nutrition(item_id) else {
+        return false
+    }
+    let is_gapple: bool = item_id == ITEM_GOLDEN_APPLE
+    if !is_gapple && slots[actor_idx].conn.food >= 20 {
+        return false
+    }
+
+    let next_food: i32 = slots[actor_idx].conn.food + add_food
+    if next_food > 20 { next_food = 20 }
+    let next_sat: f32 = slots[actor_idx].conn.saturation + add_sat
+    let max_sat: f32 = next_food.to_f32()
+    if next_sat > max_sat { next_sat = max_sat }
+    slots[actor_idx].conn.food = next_food
+    slots[actor_idx].conn.saturation = next_sat
+
+    if is_gapple {
+        let next_hp: f32 = slots[actor_idx].conn.health + 4.0f32
+        slots[actor_idx].conn.health = if next_hp > 20.0f32 { 20.0f32 } else { next_hp }
+    }
+
+    if slots[actor_idx].conn.game_mode == 0 {
+        slots[actor_idx].conn.hotbar[hs].count -= 1
+        if slots[actor_idx].conn.hotbar[hs].count <= 0 {
+            slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+        }
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs)
+    }
+
+    let hp_pkt = encode_set_health(
+        slots[actor_idx].conn.health,
+        slots[actor_idx].conn.food,
+        slots[actor_idx].conn.saturation,
+    )
+    send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+    true
+}
+
+/// Handles `ClientCommandC2S (0x09)` with `action == 0` (`PerformRespawn`), resetting health/food
+/// and respawning the player back at the real `level.dat` world spawn point.
+pub fn handle_player_perform_respawn(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
+        return
+    }
+    slots[actor_idx].conn.is_dead = false
+    slots[actor_idx].conn.health = 20.0f32
+    slots[actor_idx].conn.food = 20
+    slots[actor_idx].conn.saturation = 5.0f32
+    slots[actor_idx].conn.hurt_cooldown = 20u8
+    slots[actor_idx].conn.regen_ticks = 0u16
+    slots[actor_idx].conn.x = host.spawn_x
+    slots[actor_idx].conn.y = host.spawn_y
+    slots[actor_idx].conn.z = host.spawn_z
+    slots[actor_idx].conn.yaw = 0.0f32
+    slots[actor_idx].conn.pitch = 0.0f32
+    slots[actor_idx].conn.pos_dirty = true
+    slots[actor_idx].conn.teleport_id += 1
+    let tid: i32 = slots[actor_idx].conn.teleport_id
+
+    let resp = encode_respawn(slots[actor_idx].conn.game_mode.to_u8())
+    send_packet(mut slots[actor_idx].conn, S2C_RESPAWN, resp.view_of())
+
+    let hp = encode_set_health(20.0f32, 20, 5.0f32)
+    send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp.view_of())
+
+    let xp_pkt = encode_set_experience(
+        slots[actor_idx].conn.xp_progress,
+        slots[actor_idx].conn.xp_level,
+        slots[actor_idx].conn.xp_total,
+    )
+    send_packet(mut slots[actor_idx].conn, S2C_SET_EXPERIENCE, xp_pkt.view_of())
+
+    let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_x))
+    let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_z))
+    if spawn_cx != slots[actor_idx].conn.current_chunk_x || spawn_cz != slots[actor_idx].conn.current_chunk_z {
+        slots[actor_idx].conn.unacked_chunk_batches = 0u64
+        stream_chunks_for_player(mut slots, actor_idx, spawn_cx, spawn_cz, mut host)
+    }
+
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, host.spawn_x)
+    write_f64_be(mut pos, host.spawn_y)
+    write_f64_be(mut pos, host.spawn_z)
+    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, 0.0f32)
+    pos.push_byte(0u8)
+    write_varint(mut pos, tid)
+    send_packet(mut slots[actor_idx].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+}
+
+/// Steps survival player hurt cooldowns, natural hunger regeneration, and hostile mob-vs-player attacks.
+pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    // 1. Player hurt cooldowns & survival hunger regen
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play {
+            continue
+        }
+        if slots[si].conn.hurt_cooldown > 0u8 {
+            slots[si].conn.hurt_cooldown -= 1u8
+        }
+        if slots[si].conn.game_mode != 0 || slots[si].conn.is_dead {
+            continue
+        }
+        if slots[si].conn.health < 20.0f32 && slots[si].conn.food >= 18 {
+            slots[si].conn.regen_ticks += 1u16
+            let period: u16 = if slots[si].conn.food == 20 && slots[si].conn.saturation > 0.0f32 {
+                20u16
+            } else {
+                80u16
+            }
+            if slots[si].conn.regen_ticks >= period {
+                slots[si].conn.regen_ticks = 0u16
+                let nhp: f32 = slots[si].conn.health + 1.0f32
+                slots[si].conn.health = if nhp > 20.0f32 { 20.0f32 } else { nhp }
+                if slots[si].conn.saturation > 0.0f32 {
+                    let ns: f32 = slots[si].conn.saturation - 1.5f32
+                    slots[si].conn.saturation = if ns < 0.0f32 { 0.0f32 } else { ns }
+                } else if slots[si].conn.food > 0 {
+                    slots[si].conn.food -= 1
+                }
+                let hp_pkt = encode_set_health(
+                    slots[si].conn.health,
+                    slots[si].conn.food,
+                    slots[si].conn.saturation,
+                )
+                send_packet(mut slots[si].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+            }
+        } else {
+            slots[si].conn.regen_ticks = 0u16
+        }
+    }
+
+    // 2. Hostile mob-vs-player melee & creeper explosion attacks
+    let n_mobs: u64 = host.mobs.len()
+    if n_mobs == 0u64 {
+        return
+    }
+    for mi in 0u64..n_mobs {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 || mv.attack_cooldown[mi] > 0u8 {
+            continue
+        }
+        let mx: f64 = mv.x[mi]
+        let my: f64 = mv.y[mi]
+        let mz: f64 = mv.z[mi]
+        let mkind: u8 = mv.kind[mi]
+        let meid: i32 = mv.id[mi]
+        let fuse: u16 = mv.fuse_ticks[mi]
+
+        // Find closest alive survival player within attack range
+        let range_sq: f64 = if mkind == mc_tick.MOB_KIND_SKELETON {
+            144.0 // 12 blocks
+        } else if mkind == mc_tick.MOB_KIND_CREEPER {
+            12.25 // 3.5 blocks
+        } else {
+            5.29 // 2.3 blocks (zombie)
+        }
+        let best_si: u64 = slots.len()
+        let best_d2: f64 = range_sq
+        for si in 0u64..slots.len() {
+            if !slots[si].active
+                || slots[si].conn.phase != ConnPhase.Play
+                || slots[si].conn.game_mode != 0
+                || slots[si].conn.is_dead
+                || slots[si].conn.hurt_cooldown > 0u8
+            {
+                continue
+            }
+            let dx: f64 = slots[si].conn.x - mx
+            let dy: f64 = slots[si].conn.y - my
+            let dz: f64 = slots[si].conn.z - mz
+            let d2: f64 = dx * dx + dy * dy + dz * dz
+            if d2 <= best_d2 {
+                best_d2 = d2
+                best_si = si
+            }
+        }
+        if best_si >= slots.len() {
+            continue
+        }
+
+        if mkind == mc_tick.MOB_KIND_CREEPER {
+            if fuse >= 30u16 {
+                let _ = apply_damage_to_player(
+                    mut slots,
+                    best_si,
+                    10.0f32,
+                    DAMAGE_TYPE_EXPLOSION,
+                    meid,
+                    "was blown up by Creeper",
+                )
+                // Creeper dies after exploding
+                let _ = host.mobs.damage_mob(mi, 100.0f32, 0.0, 0.0, 0.0)
+                let rem_pkt = encode_remove_entity(meid)
+                broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
+                clear_mob_bit_for_all_players(mut slots, mi)
+            }
+        } else if mkind == mc_tick.MOB_KIND_SKELETON {
+            let _ = apply_damage_to_player(
+                mut slots,
+                best_si,
+                2.0f32,
+                DAMAGE_TYPE_MOB_ATTACK,
+                meid,
+                "was shot by Skeleton",
+            )
+            let mv_mut = host.mobs.mobs.view_of_mut()
+            mv_mut.attack_cooldown[mi] = 40u8
+        } else {
+            let _ = apply_damage_to_player(
+                mut slots,
+                best_si,
+                3.0f32,
+                DAMAGE_TYPE_MOB_ATTACK,
+                meid,
+                "was slain by Zombie",
+            )
+            let mv_mut = host.mobs.mobs.view_of_mut()
+            mv_mut.attack_cooldown[mi] = 20u8
+        }
+    }
+}
+
+/// Computes local block light level (`0..=15`) at `pos` by scanning nearby light-emitting blocks
+/// (torches, lit redstone lamps, lava, lit furnaces, redstone torches) with Vanilla L1 falloff,
+/// holding the region mutex only once for sub-50us night-spawn checks.
+pub fn compute_block_light_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
+    let rp = pos.region_pos()
+    let .Some(bucket) = host.regions.share_bucket(rp) else {
+        return 0u8
+    }
+    let best: u8 = Shared.with_mutex(bucket.handle) { mut r =>
+        let acc: u8 = 0u8
+        for dy in -2i32..=2i32 {
+            let ay: i32 = if dy < 0 { -dy } else { dy }
+            for dz in -6i32..=6i32 {
+                let az: i32 = if dz < 0 { -dz } else { dz }
+                if ay + az > 7 { continue }
+                for dx in -6i32..=6i32 {
+                    let ax: i32 = if dx < 0 { -dx } else { dx }
+                    let dist: i32 = ax + ay + az
+                    if dist > 7 { continue }
+                    let p = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+                    if p.region_pos() != rp { continue }
+                    if (try r.get_block(p)) is .Ok(st) {
+                        let em: u8 = mc_world.block_light_emission(st)
+                        if em.to_i32() > dist {
+                            let lvl: u8 = (em.to_i32() - dist).to_u8()
+                            if lvl > acc { acc = lvl }
+                        }
+                    }
+                }
+            }
+        }
+        acc
+    }
+    bucket.release()
+    best
+}
+
+/// Returns effective sky light (`0..=15`) for Overworld `day_time` (`0..24000`).
+/// Matches Vanilla 1.21.1: daytime `0..12000` => `15`, full night `13000..23000` => `0`.
+pub fn overworld_sky_light_for_time(day_time: i64) -> u8 {
+    let t: i64 = day_time % 24_000i64
+    if t < 12_000i64 {
+        15u8
+    } else if t < 13_000i64 {
+        (((13_000i64 - t) * 15i64) / 1000i64).to_u8()
+    } else if t <= 23_000i64 {
+        0u8
+    } else {
+        (((t - 23_000i64) * 15i64) / 1000i64).to_u8()
+    }
+}
+
+/// Vanilla 1.21.1 light-level hostile spawning check:
+/// requires solid non-fluid floor, 2 passable blocks above, `block_light == 0`, and `sky_light <= 7`.
+pub fn can_spawn_hostile_at(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    if overworld_sky_light_for_time(host.day_time) > 7u8 {
+        return false
+    }
+    let floor_pos = mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
+    let .Ok(floor_st) = (try host.get_block(floor_pos)) else { return false }
+    if mc_world.is_passable_state(floor_st) || floor_st == mc_world.BEDROCK_1211_STATE {
+        return false
+    }
+    let .Ok(feet_st) = (try host.get_block(pos)) else { return false }
+    let .Ok(head_st) = (try host.get_block(mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })) else { return false }
+    if !mc_world.is_air_state(feet_st) || !mc_world.is_air_state(head_st) {
+        return false
+    }
+    compute_block_light_at(host, pos) == 0u8
+}
+
+/// Periodically spawns hostile mobs (`zombie`, `skeleton`, `creeper`) at night in dark loaded
+/// chunks `24..44` blocks away from active Play players (respecting `MAX_HOSTILE_MOBS` cap).
+pub fn step_night_hostile_spawning(slots: [SessionSlot], mut host: WorldHost) -> u64 {
+    if (host.world_age.to_u64() % NIGHT_HOSTILE_SPAWN_INTERVAL) != 0u64 {
+        return 0u64
+    }
+    if overworld_sky_light_for_time(host.day_time) > 7u8 {
+        return 0u64
+    }
+    if host.mobs.hostile_count() >= MAX_HOSTILE_MOBS {
+        return 0u64
+    }
+    // Find first online Play player as anchor
+    let anchor_idx: u64 = for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && !slots[si].conn.is_dead {
+            break si
+        }
+    } else { slots.len() }
+    if anchor_idx >= slots.len() {
+        return 0u64
+    }
+    let px: i32 = floor_f64_i32(slots[anchor_idx].conn.x)
+    let pz: i32 = floor_f64_i32(slots[anchor_idx].conn.z)
+
+    // Attempt up to 4 dark surface spots within 24..40 blocks
+    for _ in 0u64..4u64 {
+        let r: u64 = host.mobs.spawn_rng.next()
+        let dist: i32 = 24 + ((r & 15u64).to_i32())
+        let dx: i32 = if ((r >> 4u64) & 1u64) == 0u64 { dist } else { -dist }
+        let dz: i32 = (((r >> 8u64) % 41u64).to_i32()) - 20
+        let sx: i32 = px + dx
+        let sz: i32 = pz + dz
+        let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(sx), z: mc_world.floor_div_16(sz) }
+        if host.chunk_index.lookup(cp).is_none() {
+            continue
+        }
+        let sy: i32 = host.surface_y_at(sx, sz) + 1
+        let cand = mc_world.BlockPos { x: sx, y: sy, z: sz }
+        if can_spawn_hostile_at(host, cand) {
+            let kind_pick: u64 = (r >> 16u64) % 3u64
+            let kind: u8 = if kind_pick == 0u64 {
+                mc_tick.MOB_KIND_ZOMBIE
+            } else if kind_pick == 1u64 {
+                mc_tick.MOB_KIND_SKELETON
+            } else {
+                mc_tick.MOB_KIND_CREEPER
+            }
+            let _ = host.mobs.spawn(kind, sx.to_f64() + 0.5, sy.to_f64(), sz.to_f64() + 0.5)
+            return 1u64
+        }
+    }
+    0u64
+}

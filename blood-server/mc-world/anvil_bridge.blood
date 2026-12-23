@@ -18,6 +18,92 @@ pub struct ChunkBlockEdit {
     pub state_id: u16
 }
 
+priv fn palette_prop_value(entry: anvil.BlockPaletteEntry, key: str) -> Option<str> {
+    for i in 0u64..entry.properties.len() {
+        if entry.properties[i].key == key {
+            return .Some(entry.properties[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves an Anvil `BlockPaletteEntry` (name + optional `Properties`) to an exact
+/// Minecraft 1.21.1 protocol-767 wire state ID for fluids, redstone, doors, and furnaces.
+pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
+    let base: u16 = block_name_to_wire_state_1211(entry.name)
+    if entry.properties.len() == 0u64 {
+        return base
+    }
+    if entry.name == "minecraft:water" || entry.name == "minecraft:lava" {
+        if palette_prop_value(entry, "level") is .Some(lv_s) {
+            let lv: u64 = std.num.parse_u64(lv_s) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if lv <= 15u64 {
+                return base + lv.to_u16()
+            }
+        }
+        return base
+    }
+    if entry.name == "minecraft:redstone_lamp" {
+        if palette_prop_value(entry, "lit") is .Some(v) && v == "true" {
+            return REDSTONE_LAMP_LIT_STATE
+        }
+        return REDSTONE_LAMP_UNLIT_STATE
+    }
+    if entry.name == "minecraft:redstone_torch" {
+        if palette_prop_value(entry, "lit") is .Some(v) && v == "false" {
+            return REDSTONE_TORCH_UNLIT_STATE
+        }
+        return REDSTONE_TORCH_LIT_STATE
+    }
+    if entry.name == "minecraft:lever" {
+        if palette_prop_value(entry, "powered") is .Some(v) && v == "true" {
+            return toggle_lever_state(LEVER_DEFAULT_STATE)
+        }
+        return LEVER_DEFAULT_STATE
+    }
+    if entry.name == "minecraft:redstone_wire" {
+        if palette_prop_value(entry, "power") is .Some(ps) {
+            let p: u64 = std.num.parse_u64(ps) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if p <= 15u64 {
+                return redstone_wire_with_power(REDSTONE_WIRE_DEFAULT_STATE, p.to_u8())
+            }
+        }
+        return REDSTONE_WIRE_DEFAULT_STATE
+    }
+    if entry.name == "minecraft:repeater" {
+        let st: u16 = REPEATER_DEFAULT_STATE
+        if palette_prop_value(entry, "delay") is .Some(ds) {
+            let d: u64 = std.num.parse_u64(ds) catch {
+                std.Malformed { .. } => 1u64,
+                std.Overflow { .. } => 1u64,
+            }
+            if d >= 2u64 && d <= 4u64 {
+                st = REPEATER_MIN_STATE + (d - 1u64).to_u16() * 16u16 + 3u16
+            }
+        }
+        if palette_prop_value(entry, "powered") is .Some(pv) && pv == "true" {
+            st = repeater_with_powered(st, true)
+        }
+        return st
+    }
+    if entry.name == "minecraft:oak_door" || entry.name == "minecraft:iron_door" {
+        let open: bool = palette_prop_value(entry, "open") is .Some(ov) && ov == "true"
+        let powered: bool = palette_prop_value(entry, "powered") is .Some(pv) && pv == "true"
+        return door_with_state(base, DoorStateFlags { open, powered })
+    }
+    if entry.name == "minecraft:furnace" || entry.name == "minecraft:blast_furnace" || entry.name == "minecraft:smoker" {
+        let lit: bool = palette_prop_value(entry, "lit") is .Some(lv) && lv == "true"
+        return furnace_with_lit(base, lit)
+    }
+    base
+}
+
 /// Converts a decoded `anvil.ChunkColumn` into a live 24-section `mc_world.Chunk`.
 pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
     let chunk = Chunk.new_empty(ChunkPos { x: col.x_pos, z: col.z_pos })
@@ -34,7 +120,7 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
         let pal_len: u64 = col.sections[i].block_palette.len()
         let pal_ids: Vec<u16> = Vec.with_capacity<u16>(pal_len)
         for pi in 0u64..pal_len {
-            pal_ids.push(block_name_to_wire_state_1211(col.sections[i].block_palette[pi].name))
+            pal_ids.push(palette_entry_to_wire_state_1211(col.sections[i].block_palette[pi]))
         }
         let si: u64 = (sy + 4i32).to_u64()
         if pal_len == 1u64 {
@@ -538,4 +624,246 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
         })
     }
     out
+}
+
+/// One inventory slot item stored inside a `.mca` block entity (`Items` NBT list).
+pub struct DiskSlotItem {
+    pub slot: u8
+    pub item_id_str: str
+    pub count: i32
+}
+
+/// One Minecraft 1.21.1 block entity decoded from or persisted to a `.mca` chunk's
+/// `block_entities` NBT list (`minecraft:chest`, `minecraft:furnace`,
+/// `minecraft:blast_furnace`, `minecraft:smoker`, `minecraft:sign`).
+pub struct DiskBlockEntity {
+    pub id: str
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub items: Vec<DiskSlotItem>
+    pub burn_time: i16
+    pub cook_time: i16
+    pub cook_time_total: i16
+    pub front_lines: Vec<str>
+    pub removed: bool
+}
+
+priv fn compound_short_or(c: anvil.NbtCompound, key: str, fallback: i16) -> i16 {
+    let .Some(idx) = c.find_index(key) else { return fallback }
+    match c.entries[idx].tag {
+        .Short { v } => v,
+        .Int { v } => v.to_i16(),
+        .Byte { v } => v.to_i16(),
+        _ => fallback,
+    }
+}
+
+/// Extracts plain display text from a 1.21.1 sign message entry (handles `"hello"`,
+/// `"\"hello\""`, and JSON text components like `{"text":"hello"}`).
+priv fn extract_sign_line_text(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2u64 {
+        return s[1u64..(s.len() - 1u64)].clone()
+    }
+    if s.starts_with("{") {
+        let marker = "\"text\":\""
+        let idx_res = try s.find(marker)
+        if idx_res is .Ok(pos) {
+            let start: u64 = pos + marker.len()
+            let end_res = try s.find_from("\"", start)
+            if end_res is .Ok(end_pos) {
+                return s[start..end_pos].clone()
+            }
+        }
+    }
+    s
+}
+
+/// Decodes all supported Minecraft 1.21.1 block entities (`chest`, `furnace`,
+/// `blast_furnace`, `smoker`, `sign`) from a chunk's raw uncompressed NBT bytes.
+pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fails { anvil.NbtError } {
+    let root = anvil.decode_nbt(raw_nbt)?
+    let out: Vec<DiskBlockEntity> = []
+    let .Some(bidx) = root.value.find_index("block_entities") else {
+        return out
+    }
+    let .List { list: be_list } = root.value.entries[bidx].tag else {
+        return out
+    }
+    for i in 0u64..be_list.items.len() {
+        let .Compound { compound: bc } = be_list.items[i] else {
+            continue
+        }
+        let id_str: str = compound_str_or(bc, "id", "")
+        if id_str != "minecraft:chest"
+            && id_str != "minecraft:trapped_chest"
+            && id_str != "minecraft:furnace"
+            && id_str != "minecraft:blast_furnace"
+            && id_str != "minecraft:smoker"
+            && id_str != "minecraft:sign"
+            && id_str != "minecraft:hanging_sign"
+        {
+            continue
+        }
+        let bx: i32 = compound_int_or(bc, "x", 0)
+        let by: i32 = compound_int_or(bc, "y", 0)
+        let bz: i32 = compound_int_or(bc, "z", 0)
+
+        let items: Vec<DiskSlotItem> = []
+        if bc.find_index("Items") is .Some(it_idx) {
+            if bc.entries[it_idx].tag is .List { list: item_list } {
+                for j in 0u64..item_list.items.len() {
+                    let .Compound { compound: ic } = item_list.items[j] else { continue }
+                    let slot_i: i32 = compound_int_or(ic, "Slot", -1)
+                    let item_id: str = compound_str_or(ic, "id", "")
+                    let cnt: i32 = compound_int_or(ic, "count", 0)
+                    let final_cnt: i32 = if cnt > 0 { cnt } else { compound_int_or(ic, "Count", 0) }
+                    if slot_i >= 0 && slot_i <= 255 && item_id != "" && final_cnt > 0 {
+                        items.push(DiskSlotItem {
+                            slot: slot_i.to_u8(),
+                            item_id_str: move item_id,
+                            count: final_cnt,
+                        })
+                    }
+                }
+            }
+        }
+
+        let burn_time: i16 = compound_short_or(bc, "BurnTime", 0i16)
+        let cook_time: i16 = compound_short_or(bc, "CookTime", 0i16)
+        let cook_total: i16 = compound_short_or(bc, "CookTimeTotal", 200i16)
+
+        let front_lines: Vec<str> = Vec.with_capacity<str>(4u64)
+        if bc.find_index("front_text") is .Some(ft_idx) {
+            if bc.entries[ft_idx].tag is .Compound { compound: ft } {
+                if ft.find_index("messages") is .Some(m_idx) {
+                    if ft.entries[m_idx].tag is .List { list: mlist } {
+                        for j in 0u64..mlist.items.len() {
+                            if mlist.items[j] is .String { v: s } {
+                                front_lines.push(extract_sign_line_text(s))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let have_lines: u64 = front_lines.len()
+        if have_lines < 4u64 {
+            for _ in have_lines..4u64 {
+                front_lines.push("")
+            }
+        }
+
+        out.push(DiskBlockEntity {
+            id: move id_str,
+            x: bx,
+            y: by,
+            z: bz,
+            items: move items,
+            burn_time,
+            cook_time,
+            cook_time_total: cook_total,
+            front_lines: move front_lines,
+            removed: false,
+        })
+    }
+    out
+}
+
+priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(10u64)
+    c.push("id", anvil.NbtTag.String { v: be.id.clone() })
+    c.push("x", anvil.NbtTag.Int { v: be.x })
+    c.push("y", anvil.NbtTag.Int { v: be.y })
+    c.push("z", anvil.NbtTag.Int { v: be.z })
+    c.push("keepPacked", anvil.NbtTag.Byte { v: 0i8 })
+
+    if be.id == "minecraft:sign" || be.id == "minecraft:hanging_sign" {
+        let msgs: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(4u64)
+        for i in 0u64..4u64 {
+            let line: str = if i < be.front_lines.len() { be.front_lines[i].clone() } else { "" }
+            msgs.push(anvil.NbtTag.String { v: "{\"text\":\"${line}\"}" })
+        }
+        let ft = anvil.NbtCompound.with_capacity(3u64)
+        ft.push("color", anvil.NbtTag.String { v: "black" })
+        ft.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })
+        ft.push("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move msgs) })
+        c.push("front_text", anvil.NbtTag.Compound { compound: move ft })
+    } else {
+        let item_tags: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(be.items.len())
+        for i in 0u64..be.items.len() {
+            let it = be.items[i]
+            if it.count <= 0 || it.item_id_str == "" {
+                continue
+            }
+            let ic = anvil.NbtCompound.with_capacity(3u64)
+            ic.push("Slot", anvil.NbtTag.Byte { v: it.slot.to_i8() })
+            ic.push("id", anvil.NbtTag.String { v: it.item_id_str.clone() })
+            ic.push("count", anvil.NbtTag.Int { v: it.count })
+            item_tags.push(anvil.NbtTag.Compound { compound: move ic })
+        }
+        c.push("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move item_tags) })
+        if be.id == "minecraft:furnace" || be.id == "minecraft:blast_furnace" || be.id == "minecraft:smoker" {
+            c.push("BurnTime", anvil.NbtTag.Short { v: be.burn_time })
+            c.push("CookTime", anvil.NbtTag.Short { v: be.cook_time })
+            c.push("CookTimeTotal", anvil.NbtTag.Short { v: be.cook_time_total })
+        }
+    }
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// Applies block entity updates/insertions/removals onto an existing chunk `anvil.NbtRoot`,
+/// preserving all untouched or modded block entities at other coordinates.
+pub fn apply_block_entities_to_nbt(
+    mut root: anvil.NbtRoot,
+    updates: [DiskBlockEntity],
+) {
+    if updates.len() == 0u64 {
+        return
+    }
+    let existing: Vec<anvil.NbtTag> = if root.value.find_index("block_entities") is .Some(bidx) {
+        let taken = root.value.entries.replace(bidx, anvil.NbtEntry { name: "block_entities", tag: .End }) catch {
+            std.NotFound { .. } => anvil.NbtEntry { name: "block_entities", tag: .End },
+        }
+        if taken.tag is .List { list } {
+            move list.items
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+
+    let merged: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(existing.len() + updates.len())
+    // Preserve untouched existing block entities whose (x, y, z) are not in `updates`.
+    for i in 0u64..existing.len() {
+        let keep = true
+        if existing[i] is .Compound { compound: ec } {
+            let ex: i32 = compound_int_or(ec, "x", 0)
+            let ey: i32 = compound_int_or(ec, "y", 0)
+            let ez: i32 = compound_int_or(ec, "z", 0)
+            for ui in 0u64..updates.len() {
+                if updates[ui].x == ex && updates[ui].y == ey && updates[ui].z == ez {
+                    keep = false
+                    break
+                }
+            }
+        }
+        if keep {
+            let entry_tag = existing.replace(i, .End) catch {
+                std.NotFound { .. } => .End,
+            }
+            merged.push(move entry_tag)
+        }
+    }
+
+    // Append all non-removed updated block entities.
+    for ui in 0u64..updates.len() {
+        if !updates[ui].removed {
+            merged.push(build_block_entity_nbt_tag(updates[ui]))
+        }
+    }
+
+    root.value.set("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move merged) })
 }

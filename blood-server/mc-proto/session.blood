@@ -33,6 +33,10 @@ pub enum ClientAction {
     PlaceBlock { clicked: mc_world.BlockPos, face: i32, sequence: i32 },
     ContainerClick { pkt: ClickContainerPacket },
     ContainerClose { window_id: u8 },
+    InteractEntity { pkt: InteractPacket },
+    UseHeldItem,
+    PerformRespawn,
+    UpdateSign { pkt: SignUpdatePacket },
 }
 
 pub struct ConnState {
@@ -75,8 +79,16 @@ pub struct ConnState {
     pub craft_grid: Vec<ItemStack>
     pub carried: ItemStack
     pub open_window_id: u8
+    pub open_container_kind: u8
+    pub open_container_pos: mc_world.BlockPos
     pub next_window_id: u8
     pub inv_state_id: i32
+    pub is_dead: bool
+    pub hurt_cooldown: u8
+    pub regen_ticks: u16
+    pub xp_total: i32
+    pub xp_level: i32
+    pub xp_progress: f32
     pub dig_active: bool
     pub dig_pos: mc_world.BlockPos
     pub dig_start_tick: i64
@@ -162,8 +174,16 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         craft_grid: empty_craft_grid(),
         carried: ItemStack.empty(),
         open_window_id: 0u8,
+        open_container_kind: CONTAINER_NONE,
+        open_container_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
         next_window_id: 1u8,
         inv_state_id: 1,
+        is_dead: false,
+        hurt_cooldown: 0u8,
+        regen_ticks: 0u16,
+        xp_total: 0,
+        xp_level: 0,
+        xp_progress: 0.0f32,
         dig_active: false,
         dig_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
         dig_start_tick: 0i64,
@@ -633,8 +653,27 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         if conn.pending_chunk_queue.len() > 0u64 {
             actions.push(ClientAction.FlushChunkBatch)
         }
-    } else if packet_id == C2S_CLIENT_TICK_END {
-        conn.client_ticks_ended += 1u64
+    } else if packet_id == C2S_CLIENT_COMMAND {
+        if payload.len() == 0u64 {
+            conn.client_ticks_ended += 1u64
+        } else {
+            let (action, _end) = read_varint(payload, 0u64)?
+            if action == 0 {
+                actions.push(ClientAction.PerformRespawn)
+            }
+        }
+    } else if packet_id == C2S_INTERACT {
+        let pkt = decode_interact(payload)?
+        actions.push(ClientAction.InteractEntity { pkt })
+    } else if packet_id == C2S_SIGN_UPDATE {
+        let pkt = decode_sign_update(payload)?
+        actions.push(ClientAction.UpdateSign { pkt })
+    } else if packet_id == C2S_USE_ITEM {
+        if payload.len() > 0u64 {
+            let (_hand, p1) = read_varint(payload, 0u64)?
+            let (_seq, _end) = read_varint(payload, p1)?
+        }
+        actions.push(ClientAction.UseHeldItem)
     } else if packet_id == C2S_KEEP_ALIVE {
         let (_ka_id, _end) = read_i64_be(payload, 0u64)?
         conn.keep_alives_acked += 1u64
@@ -862,7 +901,7 @@ priv fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos:
 }
 
 /// Broadcasts a packet to every active Play player.
-priv fn broadcast_to_all_play(mut slots: Vec<SessionSlot>, packet_id: i32, payload: [u8]) {
+pub fn broadcast_to_all_play(mut slots: Vec<SessionSlot>, packet_id: i32, payload: [u8]) {
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
             send_packet(mut slots[i].conn, packet_id, payload)
@@ -871,7 +910,7 @@ priv fn broadcast_to_all_play(mut slots: Vec<SessionSlot>, packet_id: i32, paylo
 }
 
 /// Broadcasts a spawned dropped item entity (`ENTITY_TYPE_ITEM = 58`) to nearby Play players.
-priv fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes) {
+pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes) {
     encode_add_entity_into(
         mut scratch,
         drop.entity_id,
@@ -1235,6 +1274,23 @@ priv fn complete_block_break(
     if res is .Ok(old_state) {
         host.metrics.blocks_broken += 1u64
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
+        // Drop stored block entity contents (e.g. chest / furnace items) & clean up BE
+        let be_drops = host.block_entities.remove_at(pos)
+        for bi in 0u64..be_drops.len() {
+            let st = be_drops[bi]
+            if !st.is_empty() {
+                let d = host.drops.spawn(
+                    st.item_id,
+                    st.count,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.35,
+                    pos.z.to_f64() + 0.5,
+                )
+                broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
+            }
+        }
+        // Trigger neighbor fluid & redstone ticks
+        schedule_updates_around(mut host, pos, host.world_age)
         if gm == 0 {
             let harvest_ok: bool = if enforce_harvest {
                 can_harvest_block(old_state, held_item_id)
@@ -1451,20 +1507,112 @@ pub fn dispatch_client_actions(
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let existing_res = try host.get_block(clicked)
 
-                // Right-clicking a crafting_table opens a real 3x3 crafting screen (OpenScreenS2C 0x33)
-                if existing_res is .Ok(ex_st) && ex_st == STATE_CRAFTING_TABLE {
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    let wid: u8 = slots[actor_idx].conn.next_window_id
-                    slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                    slots[actor_idx].conn.open_window_id = wid
-                    for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
-                        slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
+                // Right-clicking interactive blocks (crafting_table, chest, furnace/blast_furnace/smoker,
+                // lever, repeater, oak_door) before falling back to block placement.
+                if existing_res is .Ok(ex_st) {
+                    if ex_st == STATE_CRAFTING_TABLE {
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                        let wid: u8 = slots[actor_idx].conn.next_window_id
+                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+                        slots[actor_idx].conn.open_window_id = wid
+                        slots[actor_idx].conn.open_container_kind = CONTAINER_CRAFTING_TABLE
+                        slots[actor_idx].conn.open_container_pos = clicked
+                        for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
+                            slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
+                        }
+                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+                        sync_container_window(mut slots[actor_idx].conn, wid)
+                        continue
                     }
-                    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
-                    send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                    sync_container_window(mut slots[actor_idx].conn, wid)
-                    continue
+                    if mc_world.is_lever_state(ex_st) {
+                        let next_st: u16 = mc_world.toggle_lever_state(ex_st)
+                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
+                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
+                            schedule_updates_around(mut host, clicked, host.world_age)
+                        }
+                        continue
+                    }
+                    if mc_world.is_repeater_state(ex_st) {
+                        let next_st: u16 = mc_world.repeater_cycle_delay(ex_st)
+                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
+                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
+                            schedule_updates_around(mut host, clicked, host.world_age)
+                        }
+                        continue
+                    }
+                    if mc_world.is_oak_door_state(ex_st) {
+                        let now_open: bool = !mc_world.is_door_open(ex_st)
+                        let dflags = mc_world.DoorStateFlags { open: now_open, powered: now_open }
+                        let next_st: u16 = mc_world.door_with_state(ex_st, dflags)
+                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
+                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
+                        }
+                        let above_p = mc_world.BlockPos { x: clicked.x, y: clicked.y + 1, z: clicked.z }
+                        if (try host.get_block(above_p)) is .Ok(ast) && mc_world.is_oak_door_state(ast) {
+                            let nast = mc_world.door_with_state(ast, dflags)
+                            if (try host.set_block(above_p, nast)) is .Ok(_) {
+                                broadcast_block_update(mut slots, actor_idx, above_p, nast, sequence)
+                            }
+                        }
+                        let below_p = mc_world.BlockPos { x: clicked.x, y: clicked.y - 1, z: clicked.z }
+                        if (try host.get_block(below_p)) is .Ok(bst) && mc_world.is_oak_door_state(bst) {
+                            let nbst = mc_world.door_with_state(bst, dflags)
+                            if (try host.set_block(below_p, nbst)) is .Ok(_) {
+                                broadcast_block_update(mut slots, actor_idx, below_p, nbst, sequence)
+                            }
+                        }
+                        continue
+                    }
+                    if mc_world.is_chest_state(ex_st) {
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                        let be_idx: u64 = host.block_entities.ensure_at(clicked, BlockEntityKind.Chest)
+                        let wid: u8 = slots[actor_idx].conn.next_window_id
+                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+                        slots[actor_idx].conn.open_window_id = wid
+                        slots[actor_idx].conn.open_container_kind = CONTAINER_CHEST
+                        slots[actor_idx].conn.open_container_pos = clicked
+                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_GENERIC_9X3, "Chest")
+                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+                        slots[actor_idx].conn.inv_state_id += 1
+                        let wslots = build_chest_window_slots(
+                            host.block_entities.entries[be_idx].slots.view_of(),
+                            slots[actor_idx].conn.hotbar.view_of(),
+                        )
+                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                        continue
+                    }
+                    if mc_world.is_any_furnace_state(ex_st) {
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                        let fkind = if mc_world.is_blast_furnace_state(ex_st) {
+                            BlockEntityKind.BlastFurnace
+                        } else if mc_world.is_smoker_state(ex_st) {
+                            BlockEntityKind.Smoker
+                        } else {
+                            BlockEntityKind.Furnace
+                        }
+                        let be_idx: u64 = host.block_entities.ensure_at(clicked, fkind)
+                        let wid: u8 = slots[actor_idx].conn.next_window_id
+                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+                        slots[actor_idx].conn.open_window_id = wid
+                        slots[actor_idx].conn.open_container_kind = CONTAINER_FURNACE
+                        slots[actor_idx].conn.open_container_pos = clicked
+                        let open_pkt = encode_open_screen(wid.to_i32(), furnace_window_type(fkind), furnace_window_title(fkind))
+                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+                        slots[actor_idx].conn.inv_state_id += 1
+                        let wslots = build_furnace_window_slots(
+                            host.block_entities.entries[be_idx].slots.view_of(),
+                            slots[actor_idx].conn.hotbar.view_of(),
+                        )
+                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                        sync_furnace_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
+                        continue
+                    }
                 }
 
                 let target_pos: mc_world.BlockPos = match existing_res {
@@ -1530,24 +1678,86 @@ pub fn dispatch_client_actions(
                 let res = try host.set_block(target_pos, place_state)
                 if res is .Ok(_) {
                     host.metrics.blocks_placed += 1u64
-                    // Consume 1 item in Survival mode and sync ContainerSetSlotS2C
+                    if block_entity_kind_for_state(place_state) is .Some(be_kind) {
+                        let _ = host.block_entities.ensure_at(target_pos, be_kind)
+                        host.mark_chunk_dirty_save(target_pos.chunk_pos())
+                    }
+                    // Consume 1 item in Survival mode (or empty a filled bucket) and sync ContainerSetSlotS2C
                     if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {
-                        slots[actor_idx].conn.hotbar[hs].count -= 1
-                        if slots[actor_idx].conn.hotbar[hs].count <= 0 {
-                            slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+                        if held_stack.item_id == ITEM_WATER_BUCKET || held_stack.item_id == ITEM_LAVA_BUCKET {
+                            slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
+                        } else {
+                            slots[actor_idx].conn.hotbar[hs].count -= 1
+                            if slots[actor_idx].conn.hotbar[hs].count <= 0 {
+                                slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+                            }
                         }
                         sync_hotbar_slot(mut slots[actor_idx].conn, hs)
                     }
                     broadcast_block_update(mut slots, actor_idx, target_pos, place_state, sequence)
+                    schedule_updates_around(mut host, target_pos, host.world_age)
                 } else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
                 }
             },
             ClientAction.ContainerClick { pkt } => {
-                let valid_window: bool = pkt.window_id == 0u8 || pkt.window_id == slots[actor_idx].conn.open_window_id
-                if valid_window {
+                if pkt.window_id == 0u8 {
                     apply_conn_container_click(mut slots[actor_idx].conn, pkt)
+                } else if pkt.window_id == slots[actor_idx].conn.open_window_id {
+                    let ckind: u8 = slots[actor_idx].conn.open_container_kind
+                    if ckind == CONTAINER_CRAFTING_TABLE {
+                        apply_conn_container_click(mut slots[actor_idx].conn, pkt)
+                    } else if ckind == CONTAINER_CHEST {
+                        let bpos = slots[actor_idx].conn.open_container_pos
+                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
+                            let prev_c = slots[actor_idx].conn.carried
+                            let next_c = apply_chest_click(
+                                mut slots[actor_idx].conn.hotbar,
+                                mut host.block_entities.entries[be_idx].slots,
+                                prev_c,
+                                pkt.slot,
+                                pkt.button,
+                                pkt.mode,
+                            )
+                            slots[actor_idx].conn.carried = next_c
+                            host.block_entities.entries[be_idx].dirty_save = true
+                            host.mark_chunk_dirty_save(bpos.chunk_pos())
+                            slots[actor_idx].conn.inv_state_id += 1
+                            let wslots = build_chest_window_slots(
+                                host.block_entities.entries[be_idx].slots.view_of(),
+                                slots[actor_idx].conn.hotbar.view_of(),
+                            )
+                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                        }
+                    } else if ckind == CONTAINER_FURNACE {
+                        let bpos = slots[actor_idx].conn.open_container_pos
+                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
+                            let prev_c = slots[actor_idx].conn.carried
+                            let fkind = host.block_entities.entries[be_idx].kind
+                            let next_c = apply_furnace_click(
+                                mut slots[actor_idx].conn.hotbar,
+                                mut host.block_entities.entries[be_idx].slots,
+                                fkind,
+                                prev_c,
+                                pkt.slot,
+                                pkt.button,
+                                pkt.mode,
+                            )
+                            slots[actor_idx].conn.carried = next_c
+                            host.block_entities.entries[be_idx].dirty_save = true
+                            host.mark_chunk_dirty_save(bpos.chunk_pos())
+                            slots[actor_idx].conn.inv_state_id += 1
+                            let wslots = build_furnace_window_slots(
+                                host.block_entities.entries[be_idx].slots.view_of(),
+                                slots[actor_idx].conn.hotbar.view_of(),
+                            )
+                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                            sync_furnace_data(mut slots[actor_idx].conn, pkt.window_id, host.block_entities.entries[be_idx])
+                        }
+                    }
                 }
             },
             ClientAction.ContainerClose { window_id } => {
@@ -1567,9 +1777,37 @@ pub fn dispatch_client_actions(
                     }
                     if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
                         slots[actor_idx].conn.open_window_id = 0u8
+                        slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
                     }
                     sync_container_window(mut slots[actor_idx].conn, 0u8)
                 }
+            },
+            ClientAction.InteractEntity { pkt } => {
+                if pkt.action_type == 1 {
+                    handle_player_attack_entity(mut slots, actor_idx, pkt.entity_id, mut host)
+                }
+            },
+            ClientAction.UseHeldItem => {
+                let _ = handle_player_eat_food(mut slots, actor_idx)
+            },
+            ClientAction.PerformRespawn => {
+                handle_player_perform_respawn(mut slots, actor_idx, mut host)
+                need_vis_sync = true
+            },
+            ClientAction.UpdateSign { pkt } => {
+                let be_idx: u64 = host.block_entities.ensure_at(pkt.pos, BlockEntityKind.Sign)
+                for li in 0u64..4u64 {
+                    host.block_entities.entries[be_idx].front_lines[li] = if li < pkt.lines.len() {
+                        pkt.lines[li].clone()
+                    } else {
+                        ""
+                    }
+                }
+                host.block_entities.entries[be_idx].dirty_save = true
+                host.mark_chunk_dirty_save(pkt.pos.chunk_pos())
+                let sign_nbt = encode_sign_front_nbt(host.block_entities.entries[be_idx].front_lines.view_of())
+                let bed = encode_block_entity_data(pkt.pos, BLOCK_ENTITY_TYPE_SIGN, sign_nbt.view_of())
+                broadcast_to_all_play(mut slots, S2C_BLOCK_ENTITY_DATA, bed.view_of())
             },
         }
     }
@@ -1975,6 +2213,9 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 if mi >= n_mobs {
                     break
                 }
+                if mv.alive[mi] == 0u8 {
+                    continue
+                }
                 encode_add_entity_into(
                     mut host.mob_pkt_scratch,
                     mv.id[mi],
@@ -2064,6 +2305,11 @@ pub fn step_server_tick(
 
     host.world_age += 1i64
     host.day_time = (host.day_time + 1i64) % 24_000i64
+
+    let _bt_changed: u64 = step_world_block_ticks(mut slots, mut host)
+    let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
+    step_combat_and_hunger(mut slots, mut host)
+    let _night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
 
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)

@@ -885,3 +885,292 @@ test "Phase 4 real Anvil entity chunk NBT & level.dat decoding" {
     assert info.spawn_x == -32 && info.spawn_y == 67 && info.spawn_z == 0
     assert info.world_age == 1261i64 && info.day_time == 1261i64
 }
+
+priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) fails { mc_world.WorldError } {
+    let slots: Vec<SessionSlot> = []
+
+    // Build a flat stone platform at Y=100 in chunk (0, 0)
+    for x in 0i32..14i32 {
+        for z in 0i32..10i32 {
+            let _ = host.set_block(mc_world.BlockPos { x, y: 100, z }, mc_world.STONE_STATE)?
+            let _ = host.set_block(mc_world.BlockPos { x, y: 101, z }, mc_world.AIR_STATE)?
+            let _ = host.set_block(mc_world.BlockPos { x, y: 102, z }, mc_world.AIR_STATE)?
+        }
+    }
+
+    // 1. Redstone: Lever (1,101,1) -> Wire (2,101,1) -> Wire (3,101,1) -> Lamp (4,101,1) + Iron Door (3,101,2)
+    let lever_p = mc_world.BlockPos { x: 1, y: 101, z: 1 }
+    let wire1_p = mc_world.BlockPos { x: 2, y: 101, z: 1 }
+    let wire2_p = mc_world.BlockPos { x: 3, y: 101, z: 1 }
+    let lamp_p = mc_world.BlockPos { x: 4, y: 101, z: 1 }
+    let door_p = mc_world.BlockPos { x: 3, y: 101, z: 2 }
+
+    let _ = host.set_block(lever_p, mc_world.LEVER_DEFAULT_STATE)?
+    let _ = host.set_block(wire1_p, mc_world.REDSTONE_WIRE_DEFAULT_STATE)?
+    let _ = host.set_block(wire2_p, mc_world.REDSTONE_WIRE_DEFAULT_STATE)?
+    let _ = host.set_block(lamp_p, mc_world.REDSTONE_LAMP_UNLIT_STATE)?
+    let _ = host.set_block(door_p, mc_world.IRON_DOOR_DEFAULT_STATE)?
+
+    // Flip lever ON and step ticks
+    let _ = host.set_block(lever_p, mc_world.toggle_lever_state(mc_world.LEVER_DEFAULT_STATE))?
+    schedule_updates_around(mut host, lever_p, host.world_age)
+    for _ in 0u64..10u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+
+    assert mc_world.redstone_wire_power(host.get_block(wire1_p)?) == 15u8
+    assert mc_world.redstone_wire_power(host.get_block(wire2_p)?) == 14u8
+    assert host.get_block(lamp_p)? == mc_world.REDSTONE_LAMP_LIT_STATE
+    assert mc_world.is_door_open(host.get_block(door_p)?)
+
+    // Flip lever OFF -> lamp turns off after delay, wire returns to 0, iron door closes
+    let _ = host.set_block(lever_p, mc_world.LEVER_DEFAULT_STATE)?
+    schedule_updates_around(mut host, lever_p, host.world_age)
+    for _ in 0u64..12u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert mc_world.redstone_wire_power(host.get_block(wire1_p)?) == 0u8
+    assert host.get_block(lamp_p)? == mc_world.REDSTONE_LAMP_UNLIT_STATE
+    assert !mc_world.is_door_open(host.get_block(door_p)?)
+
+    // 2. Redstone torch inverter: powering block under lit torch turns torch unlit after 2 ticks
+    let inv_base = mc_world.BlockPos { x: 1, y: 101, z: 5 }
+    let inv_torch = mc_world.BlockPos { x: 1, y: 102, z: 5 }
+    let inv_src = mc_world.BlockPos { x: 0, y: 101, z: 5 }
+    let _ = host.set_block(inv_base, mc_world.STONE_STATE)?
+    let _ = host.set_block(inv_torch, mc_world.REDSTONE_TORCH_LIT_STATE)?
+    let _ = host.set_block(inv_src, mc_world.REDSTONE_BLOCK_STATE)?
+    schedule_updates_around(mut host, inv_src, host.world_age)
+    for _ in 0u64..6u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.get_block(inv_torch)? == mc_world.REDSTONE_TORCH_UNLIT_STATE
+
+    // 3. Water flow (level 0 -> 1 -> 2), infinite source creation, and water+lava -> obsidian & cobblestone
+    let w_src = mc_world.BlockPos { x: 6, y: 101, z: 5 }
+    let w_n1 = mc_world.BlockPos { x: 7, y: 101, z: 5 }
+    let w_n2 = mc_world.BlockPos { x: 8, y: 101, z: 5 }
+    let _ = host.set_block(w_src, mc_world.WATER_STATE)?
+    schedule_updates_around(mut host, w_src, host.world_age)
+    for _ in 0u64..15u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.get_block(w_n1)? == mc_world.WATER_STATE + 1u16
+    assert host.get_block(w_n2)? == mc_world.WATER_STATE + 2u16
+
+    // Infinite water source: two sources at (10,101,2) and (12,101,2) convert (11,101,2) into source (80)
+    let inf_a = mc_world.BlockPos { x: 10, y: 101, z: 2 }
+    let inf_m = mc_world.BlockPos { x: 11, y: 101, z: 2 }
+    let inf_b = mc_world.BlockPos { x: 12, y: 101, z: 2 }
+    let _ = host.set_block(inf_a, mc_world.WATER_STATE)?
+    let _ = host.set_block(inf_b, mc_world.WATER_STATE)?
+    schedule_updates_around(mut host, inf_a, host.world_age)
+    schedule_updates_around(mut host, inf_b, host.world_age)
+    for _ in 0u64..15u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.get_block(inf_m)? == mc_world.WATER_STATE
+
+    // Water + Lava source -> Obsidian (2354); Water + flowing lava -> Cobblestone (14)
+    let mix_w = mc_world.BlockPos { x: 6, y: 101, z: 8 }
+    let mix_l_src = mc_world.BlockPos { x: 7, y: 101, z: 8 }
+    let mix_l_flow = mc_world.BlockPos { x: 5, y: 101, z: 8 }
+    let _ = host.set_block(mix_l_src, mc_world.LAVA_STATE)?
+    let _ = host.set_block(mix_l_flow, mc_world.LAVA_STATE + 2u16)?
+    let _ = host.set_block(mix_w, mc_world.WATER_STATE)?
+    schedule_updates_around(mut host, mix_w, host.world_age)
+    for _ in 0u64..6u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.get_block(mix_l_src)? == mc_world.OBSIDIAN_1211_STATE
+    assert host.get_block(mix_l_flow)? == mc_world.COBBLESTONE_STATE
+}
+
+test "Phase 5 deterministic redstone wire/lever/torch/lamp/door and water/lava fluid ticks" {
+    let host = WorldHost.generate(1, 42u64)
+    let res: Option<()> = try run_phase5_redstone_and_fluids(mut host)
+    host.release()
+    assert res.is_some()
+}
+
+priv fn run_phase5_block_entities_and_combat(
+    mut host: WorldHost,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError, WorldSaveError } {
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    drive_client_to_play(mut slots, 0u64, "Steve", 7u8, cfg, shared, mut host)
+    slots[0].conn.tx.clear()
+    slots[0].conn.game_mode = 0 // survival
+
+    // 1. Place chest & furnace & sign, store diamond in chest, smelt raw_iron + coal -> iron_ingot
+    let chest_pos = mc_world.BlockPos { x: 2, y: 65, z: 2 }
+    let furn_pos = mc_world.BlockPos { x: 3, y: 65, z: 2 }
+    let sign_pos = mc_world.BlockPos { x: 4, y: 65, z: 2 }
+    let _ = host.set_block(chest_pos, STATE_CHEST)?
+    let _ = host.set_block(furn_pos, STATE_FURNACE)?
+    let _ = host.set_block(sign_pos, STATE_OAK_SIGN)?
+
+    let c_idx: u64 = host.block_entities.ensure_at(chest_pos, BlockEntityKind.Chest)
+    host.block_entities.entries[c_idx].slots[0] = ItemStack { item_id: ITEM_DIAMOND, count: 5 }
+    host.mark_chunk_dirty_save(chest_pos.chunk_pos())
+
+    let f_idx: u64 = host.block_entities.ensure_at(furn_pos, BlockEntityKind.Furnace)
+    host.block_entities.entries[f_idx].slots[0] = ItemStack { item_id: ITEM_RAW_IRON, count: 2 }
+    host.block_entities.entries[f_idx].slots[1] = ItemStack { item_id: ITEM_COAL, count: 1 }
+    host.mark_chunk_dirty_save(furn_pos.chunk_pos())
+
+    // SignUpdate (0x35) -> BlockEntityDataS2C (0x07)
+    let su = std.bytes.Bytes.new()
+    su.push_u64_be(pack_block_pos_1211(sign_pos.x, sign_pos.y, sign_pos.z))
+    write_bool(mut su, true)
+    write_string(mut su, "MC Hyper")
+    write_string(mut su, "Phase 5")
+    write_string(mut su, "Pure Blood")
+    write_string(mut su, "1.21.1")
+    encode_frame(mut slots[0].conn.rx, C2S_SIGN_UPDATE, su.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    let sign_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_bed = false
+    for i in 0u64..sign_frames.len() {
+        if sign_frames[i].packet_id == S2C_BLOCK_ENTITY_DATA { saw_bed = true }
+    }
+    assert saw_bed
+
+    // Tick 201 ticks -> furnace ignites, flips to lit=true (4294), and smelts 1 raw_iron into 1 iron_ingot!
+    for _ in 0u64..201u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.get_block(furn_pos)? == mc_world.FURNACE_MIN_STATE // lit=true
+    assert host.block_entities.entries[f_idx].slots[0].count == 1
+    assert host.block_entities.entries[f_idx].slots[2] == ItemStack { item_id: ITEM_IRON_INGOT, count: 1 }
+    slots[0].conn.tx.clear()
+
+    // 2. Save to .mca and verify real disk block_entities NBT round-trip!
+    let saved_n: u64 = host.save_dirty_chunks()?
+    assert saved_n >= 1u64
+
+    // 3. Melee combat (Interact 0x16 attack) -> knockback, hurt flash, death loot drop + XP!
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+    slots[0].conn.held_slot = 0i16
+    let cow_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_COW, slots[0].conn.x + 2.0, slots[0].conn.y, slots[0].conn.z)
+    let drops_before: u64 = host.drops.items.len()
+    // Hit 1 (7.0 dmg of 10.0 HP -> hurt + knockback)
+    let atk = std.bytes.Bytes.new()
+    write_varint(mut atk, cow_eid)
+    write_varint(mut atk, 1) // attack
+    write_bool(mut atk, false)
+    encode_frame(mut slots[0].conn.rx, C2S_INTERACT, atk.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.mobs.find_index_by_id(cow_eid).is_some()
+
+    // Advance 11 ticks past hurt_cooldown, pull cow back within reach, Hit 2 -> kills cow, drops beef+leather & XP!
+    for _ in 0u64..11u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    if host.mobs.find_index_by_id(cow_eid) is .Some(cmi) {
+        let mvm = host.mobs.mobs.view_of_mut()
+        mvm.x[cmi] = slots[0].conn.x + 1.5
+        mvm.y[cmi] = slots[0].conn.y
+        mvm.z[cmi] = slots[0].conn.z
+    }
+    encode_frame(mut slots[0].conn.rx, C2S_INTERACT, atk.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.mobs.find_index_by_id(cow_eid).is_none()
+    assert host.drops.items.len() >= drops_before + 2u64
+    assert slots[0].conn.xp_total >= 3
+
+    // 4. Food eating (UseItem 0x39) & survival hunger regen
+    slots[0].conn.health = 14.0f32
+    slots[0].conn.food = 12
+    slots[0].conn.saturation = 0.0f32
+    slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_COOKED_BEEF, count: 2 }
+    slots[0].conn.held_slot = 1i16
+    let ui_pkt = std.bytes.Bytes.new()
+    write_varint(mut ui_pkt, 0)
+    write_varint(mut ui_pkt, 1)
+    encode_frame(mut slots[0].conn.rx, C2S_USE_ITEM, ui_pkt.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.food == 20
+    assert slots[0].conn.hotbar[1].count == 1
+    for _ in 0u64..22u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert slots[0].conn.health > 14.0f32
+
+    // 5. Mob-vs-player damage -> death -> ClientCommand(PerformRespawn 0x09) back to world spawn!
+    slots[0].conn.x = 12.5
+    slots[0].conn.z = 12.5
+    slots[0].conn.health = 2.0f32
+    slots[0].conn.hurt_cooldown = 0u8
+    let _z_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_ZOMBIE, 13.5, slots[0].conn.y, 12.5)
+    slots[0].conn.tx.clear()
+    step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    assert slots[0].conn.is_dead && slots[0].conn.health == 0.0f32
+
+    let resp_c2s = std.bytes.Bytes.new()
+    write_varint(mut resp_c2s, 0) // PerformRespawn
+    encode_frame(mut slots[0].conn.rx, C2S_CLIENT_COMMAND, resp_c2s.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert !slots[0].conn.is_dead && slots[0].conn.health == 20.0f32
+    assert slots[0].conn.x == host.spawn_x && slots[0].conn.z == host.spawn_z
+
+    // 6. Night light-level hostile spawning: dark spot allows spawn, torch-lit spot blocks spawn!
+    host.day_time = 18_000i64 // midnight
+    let dark_p = mc_world.BlockPos { x: -8, y: host.surface_y_at(-8, -8) + 1, z: -8 }
+    assert can_spawn_hostile_at(host, dark_p)
+    let _ = host.set_block(mc_world.BlockPos { x: dark_p.x + 1, y: dark_p.y, z: dark_p.z }, STATE_TORCH)?
+    assert !can_spawn_hostile_at(host, dark_p)
+}
+
+test "Phase 5 .mca block entities (chest/furnace/sign), smelting, melee combat, food/respawn, and night light spawning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-p5-be-")?
+        let world_dir: str = tmp.path().clone()
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 1
+        cfg.world_dir = world_dir.clone()
+        let shared = build_shared_payloads()
+
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let res: Option<()> = try run_phase5_block_entities_and_combat(mut host, cfg, shared)
+        host.release()
+        assert res.is_some()
+
+        // Reload fresh WorldHost from disk .mca and prove chest items, smelted iron_ingot, and sign text persisted!
+        let reloaded = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let c_pos = mc_world.BlockPos { x: 2, y: 65, z: 2 }
+        let f_pos = mc_world.BlockPos { x: 3, y: 65, z: 2 }
+        let s_pos = mc_world.BlockPos { x: 4, y: 65, z: 2 }
+        let ci_opt = reloaded.block_entities.get_index(c_pos)
+        let fi_opt = reloaded.block_entities.get_index(f_pos)
+        let si_opt = reloaded.block_entities.get_index(s_pos)
+        let ok = false
+        if ci_opt is .Some(ci) && fi_opt is .Some(fi) && si_opt is .Some(si) {
+            let chest_ok: bool = reloaded.block_entities.entries[ci].slots[0] == ItemStack { item_id: ITEM_DIAMOND, count: 5 }
+            let furn_ok: bool = reloaded.block_entities.entries[fi].slots[2] == ItemStack { item_id: ITEM_IRON_INGOT, count: 1 }
+            let sign_ok: bool = reloaded.block_entities.entries[si].front_lines[0] == "MC Hyper"
+                && reloaded.block_entities.entries[si].front_lines[1] == "Phase 5"
+            ok = chest_ok && furn_ok && sign_ok
+        }
+        reloaded.release()
+        tmp.close()?
+        assert ok
+    }
+}

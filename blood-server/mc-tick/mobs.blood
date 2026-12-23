@@ -174,9 +174,12 @@ pub struct Mob {
     pub health: f32
     pub kind: u8
     pub hostile: u8
+    pub alive: u8
     pub on_ground: u8
     pub moved: u8
     pub wall_flags: u8
+    pub hurt_cooldown: u8
+    pub attack_cooldown: u8
     pub fuse_ticks: u16
     pub ai_timer: u16
     pub ai_seed: u64
@@ -205,6 +208,82 @@ pub fn MobPool.new(cap: u64, seed: u64) -> MobPool {
 
 pub fn MobPool.len(pool: MobPool) -> u64 {
     pool.mobs.len()
+}
+
+/// Counts currently alive mobs in `pool`.
+pub fn MobPool.alive_count(pool: MobPool) -> u64 {
+    let n: u64 = pool.mobs.len()
+    let mv = pool.mobs.view_of()
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        if mv.alive[i] != 0u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Counts currently alive hostile mobs in `pool` (for Vanilla night-spawning mob cap).
+pub fn MobPool.hostile_count(pool: MobPool) -> u64 {
+    let n: u64 = pool.mobs.len()
+    let mv = pool.mobs.view_of()
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        if mv.alive[i] != 0u8 && mv.hostile[i] != 0u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Finds the SoA slot index for an alive mob with `entity_id`.
+pub fn MobPool.find_index_by_id(pool: MobPool, entity_id: i32) -> Option<u64> {
+    let n: u64 = pool.mobs.len()
+    let mv = pool.mobs.view_of()
+    for i in 0u64..n {
+        if mv.alive[i] != 0u8 && mv.id[i] == entity_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Applies melee damage and knockback to alive mob at slot `idx`.
+/// Returns `.None` if dead or inside Vanilla 10-tick hurt invulnerability frames;
+/// `.Some(true)` if the hit killed the mob; `.Some(false)` if the mob survived.
+pub fn MobPool.damage_mob(
+    mut pool: MobPool,
+    idx: u64,
+    damage: f32,
+    kb_x: f64,
+    kb_y: f64,
+    kb_z: f64,
+) -> Option<bool> {
+    if idx >= pool.mobs.len() || damage <= 0.0f32 {
+        return .None
+    }
+    let mv = pool.mobs.view_of_mut()
+    if mv.alive[idx] == 0u8 || mv.hurt_cooldown[idx] > 0u8 {
+        return .None
+    }
+    let next_hp: f32 = mv.health[idx] - damage
+    mv.hurt_cooldown[idx] = 10u8
+    if next_hp <= 0.0f32 {
+        mv.health[idx] = 0.0f32
+        mv.alive[idx] = 0u8
+        mv.moved[idx] = 0u8
+        let ev = pool.entities.view_of_mut()
+        ev.x[idx] = 1.0e9
+        ev.z[idx] = 1.0e9
+        ev.flags[idx] = 0u16
+        return .Some(true)
+    }
+    mv.health[idx] = next_hp
+    mv.vx[idx] = kb_x
+    mv.vy[idx] = kb_y
+    mv.vz[idx] = kb_z
+    mv.on_ground[idx] = 0u8
+    .Some(false)
 }
 
 @inline(always)
@@ -306,43 +385,97 @@ pub fn MobPool.spawn_full(
     let hostile: u8 = if mob_kind_is_hostile(kind) { 1u8 } else { 0u8 }
     let etype: i32 = mob_kind_entity_type(kind)
 
-    pool.mobs.push(Mob {
-        id: eid,
-        x,
-        y,
-        z,
-        vx,
-        vy,
-        vz,
-        last_sent_x: x,
-        last_sent_y: y,
-        last_sent_z: z,
-        ground_y: y,
-        yaw,
-        pitch,
-        health,
-        kind,
-        hostile,
-        on_ground: if on_ground { 1u8 } else { 0u8 },
-        moved: 0u8,
-        wall_flags: 0u8,
-        fuse_ticks: 0u16,
-        ai_timer: timer,
-        ai_seed,
-        track_range: MOB_TRACK_RANGE,
-    })
-    pool.entities.push(Entity {
-        id: eid.to_u32(),
-        x,
-        y,
-        z,
-        vx,
-        vy,
-        vz,
-        track_range: MOB_TRACK_RANGE,
-        kind: etype.to_u16(),
-        flags: ENTITY_FLAG_ACTIVE,
-    })
+    // Reuse first dead slot if available so long-running night spawning never grows SoA tables unboundedly.
+    let n: u64 = pool.mobs.len()
+    let mv_chk = pool.mobs.view_of()
+    let reuse_idx: u64 = for i in 0u64..n {
+        if mv_chk.alive[i] == 0u8 {
+            break i
+        }
+    } else { n }
+
+    if reuse_idx < n {
+        let mv = pool.mobs.view_of_mut()
+        mv.id[reuse_idx] = eid
+        mv.x[reuse_idx] = x
+        mv.y[reuse_idx] = y
+        mv.z[reuse_idx] = z
+        mv.vx[reuse_idx] = vx
+        mv.vy[reuse_idx] = vy
+        mv.vz[reuse_idx] = vz
+        mv.last_sent_x[reuse_idx] = x
+        mv.last_sent_y[reuse_idx] = y
+        mv.last_sent_z[reuse_idx] = z
+        mv.ground_y[reuse_idx] = y
+        mv.yaw[reuse_idx] = yaw
+        mv.pitch[reuse_idx] = pitch
+        mv.health[reuse_idx] = health
+        mv.kind[reuse_idx] = kind
+        mv.hostile[reuse_idx] = hostile
+        mv.alive[reuse_idx] = 1u8
+        mv.on_ground[reuse_idx] = if on_ground { 1u8 } else { 0u8 }
+        mv.moved[reuse_idx] = 0u8
+        mv.wall_flags[reuse_idx] = 0u8
+        mv.hurt_cooldown[reuse_idx] = 0u8
+        mv.attack_cooldown[reuse_idx] = 0u8
+        mv.fuse_ticks[reuse_idx] = 0u16
+        mv.ai_timer[reuse_idx] = timer
+        mv.ai_seed[reuse_idx] = ai_seed
+        mv.track_range[reuse_idx] = MOB_TRACK_RANGE
+
+        let ev = pool.entities.view_of_mut()
+        ev.id[reuse_idx] = eid.to_u32()
+        ev.x[reuse_idx] = x
+        ev.y[reuse_idx] = y
+        ev.z[reuse_idx] = z
+        ev.vx[reuse_idx] = vx
+        ev.vy[reuse_idx] = vy
+        ev.vz[reuse_idx] = vz
+        ev.track_range[reuse_idx] = MOB_TRACK_RANGE
+        ev.kind[reuse_idx] = etype.to_u16()
+        ev.flags[reuse_idx] = ENTITY_FLAG_ACTIVE
+    } else {
+        pool.mobs.push(Mob {
+            id: eid,
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            last_sent_x: x,
+            last_sent_y: y,
+            last_sent_z: z,
+            ground_y: y,
+            yaw,
+            pitch,
+            health,
+            kind,
+            hostile,
+            alive: 1u8,
+            on_ground: if on_ground { 1u8 } else { 0u8 },
+            moved: 0u8,
+            wall_flags: 0u8,
+            hurt_cooldown: 0u8,
+            attack_cooldown: 0u8,
+            fuse_ticks: 0u16,
+            ai_timer: timer,
+            ai_seed,
+            track_range: MOB_TRACK_RANGE,
+        })
+        pool.entities.push(Entity {
+            id: eid.to_u32(),
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            track_range: MOB_TRACK_RANGE,
+            kind: etype.to_u16(),
+            flags: ENTITY_FLAG_ACTIVE,
+        })
+    }
     if origin == MobSpawnOrigin.FromDisk {
         pool.disk_entities_loaded += 1u64
     }
@@ -419,6 +552,19 @@ pub fn MobPool.tick_zero_alloc(
     let moved_count: u64 = 0u64
 
     for i in 0u64..n {
+        if mv.alive[i] == 0u8 {
+            mv.moved[i] = 0u8
+            continue
+        }
+        let hc: u8 = mv.hurt_cooldown[i]
+        if hc > 0u8 {
+            mv.hurt_cooldown[i] = hc - 1u8
+        }
+        let ac: u8 = mv.attack_cooldown[i]
+        if ac > 0u8 {
+            mv.attack_cooldown[i] = ac - 1u8
+        }
+        let in_knockback: bool = hc > 6u8
         let x: f64 = mv.x[i]
         let y: f64 = mv.y[i]
         let z: f64 = mv.z[i]
@@ -435,7 +581,10 @@ pub fn MobPool.tick_zero_alloc(
 
         let chased = false
         let chased_py: f64 = y
-        if hostile != 0u8 && np > 0u64 {
+        if in_knockback {
+            vx *= 0.72
+            vz *= 0.72
+        } else if hostile != 0u8 && np > 0u64 {
             let best_d2: f64 = MOB_AGGRO_RANGE_SQ
             let best_dx: f64 = 0.0
             let best_dz: f64 = 0.0
@@ -489,7 +638,7 @@ pub fn MobPool.tick_zero_alloc(
             }
         }
 
-        if !chased {
+        if !chased && !in_knockback {
             // If blocked by a solid wall during wandering, pick a fresh heading next tick
             let hit_wall: bool = (wflags & (WALL_FLAG_BLOCK_X | WALL_FLAG_BLOCK_Z)) != 0u8
             if timer == 0u16 || hit_wall {

@@ -38,10 +38,25 @@ pub const ITEM_TORCH: i32 = 291
 pub const ITEM_CHEST: i32 = 299
 pub const ITEM_CRAFTING_TABLE: i32 = 300
 pub const ITEM_FURNACE: i32 = 302
+pub const ITEM_REDSTONE: i32 = 657
+pub const ITEM_REDSTONE_TORCH: i32 = 658
+pub const ITEM_REDSTONE_BLOCK: i32 = 659
+pub const ITEM_REPEATER: i32 = 660
+pub const ITEM_LEVER: i32 = 672
+pub const ITEM_REDSTONE_LAMP: i32 = 680
+pub const ITEM_IRON_DOOR: i32 = 710
+pub const ITEM_OAK_DOOR: i32 = 711
+pub const ITEM_APPLE: i32 = 800
+pub const ITEM_ARROW: i32 = 802
 pub const ITEM_COAL: i32 = 803
 pub const ITEM_CHARCOAL: i32 = 804
 pub const ITEM_DIAMOND: i32 = 805
+pub const ITEM_EMERALD: i32 = 806
+pub const ITEM_RAW_IRON: i32 = 810
 pub const ITEM_IRON_INGOT: i32 = 811
+pub const ITEM_RAW_COPPER: i32 = 812
+pub const ITEM_COPPER_INGOT: i32 = 813
+pub const ITEM_RAW_GOLD: i32 = 814
 pub const ITEM_GOLD_INGOT: i32 = 815
 pub const ITEM_WOODEN_SWORD: i32 = 818
 pub const ITEM_WOODEN_SHOVEL: i32 = 819
@@ -59,7 +74,30 @@ pub const ITEM_DIAMOND_SWORD: i32 = 838
 pub const ITEM_DIAMOND_SHOVEL: i32 = 839
 pub const ITEM_DIAMOND_PICKAXE: i32 = 840
 pub const ITEM_DIAMOND_AXE: i32 = 841
+pub const ITEM_NETHERITE_SWORD: i32 = 843
 pub const ITEM_STICK: i32 = 848
+pub const ITEM_STRING: i32 = 850
+pub const ITEM_FEATHER: i32 = 851
+pub const ITEM_GUNPOWDER: i32 = 852
+pub const ITEM_BREAD: i32 = 855
+pub const ITEM_PORKCHOP: i32 = 881
+pub const ITEM_COOKED_PORKCHOP: i32 = 882
+pub const ITEM_GOLDEN_APPLE: i32 = 884
+pub const ITEM_OAK_SIGN: i32 = 886
+pub const ITEM_BUCKET: i32 = 908
+pub const ITEM_WATER_BUCKET: i32 = 909
+pub const ITEM_LAVA_BUCKET: i32 = 910
+pub const ITEM_LEATHER: i32 = 913
+pub const ITEM_BONE: i32 = 961
+pub const ITEM_BEEF: i32 = 988
+pub const ITEM_COOKED_BEEF: i32 = 989
+pub const ITEM_CHICKEN: i32 = 990
+pub const ITEM_COOKED_CHICKEN: i32 = 991
+pub const ITEM_ROTTEN_FLESH: i32 = 992
+pub const ITEM_MUTTON: i32 = 1131
+pub const ITEM_COOKED_MUTTON: i32 = 1132
+pub const ITEM_SMOKER: i32 = 1206
+pub const ITEM_BLAST_FURNACE: i32 = 1207
 
 // Block state constants matching blood-server/mc-world/block_states_1211.blood
 pub const STATE_SANDSTONE: u16 = 535u16
@@ -68,6 +106,9 @@ pub const STATE_OBSIDIAN: u16 = 2354u16
 pub const STATE_CHEST: u16 = 2955u16
 pub const STATE_CRAFTING_TABLE: u16 = 4277u16
 pub const STATE_FURNACE: u16 = 4295u16
+pub const STATE_OAK_SIGN: u16 = 4303u16
+pub const STATE_SMOKER: u16 = 18421u16
+pub const STATE_BLAST_FURNACE: u16 = 18429u16
 
 pub const MAX_STACK_COUNT: i32 = 64
 pub const HOTBAR_SLOTS: u64 = 9u64
@@ -93,10 +134,16 @@ pub fn ItemStack.is_empty(s: ItemStack) -> bool {
     s.item_id <= 0 || s.count <= 0
 }
 
-/// Returns the Vanilla max stack size for `item_id` (1 for tools/weapons, 64 for blocks/materials).
+/// Returns the Vanilla max stack size for `item_id` (1 for tools/weapons/filled buckets, 16 for signs/empty buckets, 64 for blocks/materials).
 pub fn item_max_stack(item_id: i32) -> i32 {
-    if item_id >= ITEM_WOODEN_SWORD && item_id <= ITEM_DIAMOND_AXE {
+    if (item_id >= ITEM_WOODEN_SWORD && item_id <= ITEM_NETHERITE_SWORD)
+        || item_id == ITEM_WATER_BUCKET
+        || item_id == ITEM_LAVA_BUCKET
+    {
         return 1
+    }
+    if item_id == ITEM_BUCKET || item_id == ITEM_OAK_SIGN {
+        return 16
     }
     MAX_STACK_COUNT
 }
@@ -157,6 +204,19 @@ pub fn item_id_to_block_state(item_id: i32) -> Option<u16> {
         299 => .Some(STATE_CHEST),
         300 => .Some(STATE_CRAFTING_TABLE),
         302 => .Some(STATE_FURNACE),
+        657 => .Some(mc_world.REDSTONE_WIRE_DEFAULT_STATE),
+        658 => .Some(mc_world.REDSTONE_TORCH_LIT_STATE),
+        659 => .Some(mc_world.REDSTONE_BLOCK_STATE),
+        660 => .Some(mc_world.REPEATER_DEFAULT_STATE),
+        672 => .Some(mc_world.LEVER_DEFAULT_STATE),
+        680 => .Some(mc_world.REDSTONE_LAMP_UNLIT_STATE),
+        710 => .Some(mc_world.IRON_DOOR_DEFAULT_STATE),
+        711 => .Some(mc_world.OAK_DOOR_DEFAULT_STATE),
+        886 => .Some(STATE_OAK_SIGN),
+        909 => .Some(mc_world.WATER_STATE),
+        910 => .Some(mc_world.LAVA_STATE),
+        1206 => .Some(STATE_SMOKER),
+        1207 => .Some(STATE_BLAST_FURNACE),
         _ => .None,
     }
 }
@@ -171,6 +231,45 @@ pub fn block_state_to_drop_item(state_id: u16) -> Option<i32> {
         || state_id == mc_world.BEDROCK_STATE
     {
         return .None
+    }
+    if mc_world.is_redstone_wire_state(state_id) {
+        return .Some(ITEM_REDSTONE)
+    }
+    if mc_world.is_lever_state(state_id) {
+        return .Some(ITEM_LEVER)
+    }
+    if mc_world.is_repeater_state(state_id) {
+        return .Some(ITEM_REPEATER)
+    }
+    if mc_world.is_oak_door_state(state_id) {
+        return .Some(ITEM_OAK_DOOR)
+    }
+    if mc_world.is_iron_door_state(state_id) {
+        return .Some(ITEM_IRON_DOOR)
+    }
+    if mc_world.is_chest_state(state_id) {
+        return .Some(ITEM_CHEST)
+    }
+    if mc_world.is_furnace_state(state_id) {
+        return .Some(ITEM_FURNACE)
+    }
+    if mc_world.is_blast_furnace_state(state_id) {
+        return .Some(ITEM_BLAST_FURNACE)
+    }
+    if mc_world.is_smoker_state(state_id) {
+        return .Some(ITEM_SMOKER)
+    }
+    if mc_world.is_sign_state(state_id) {
+        return .Some(ITEM_OAK_SIGN)
+    }
+    if state_id == mc_world.REDSTONE_TORCH_LIT_STATE || state_id == mc_world.REDSTONE_TORCH_UNLIT_STATE {
+        return .Some(ITEM_REDSTONE_TORCH)
+    }
+    if state_id == mc_world.REDSTONE_LAMP_LIT_STATE || state_id == mc_world.REDSTONE_LAMP_UNLIT_STATE {
+        return .Some(ITEM_REDSTONE_LAMP)
+    }
+    if state_id == mc_world.REDSTONE_BLOCK_STATE {
+        return .Some(ITEM_REDSTONE_BLOCK)
     }
     match state_id {
         1u16 => .Some(ITEM_COBBLESTONE), // stone -> cobblestone
@@ -211,8 +310,35 @@ pub fn block_hardness(state_id: u16) -> f64 {
     if state_id == mc_world.BEDROCK_1211_STATE || state_id == mc_world.BEDROCK_STATE {
         return -1.0
     }
-    if mc_world.is_air_state(state_id) || state_id == STATE_TORCH || state_id == 2005u16 || state_id == 2006u16 || state_id == 10756u16 {
+    if mc_world.is_air_state(state_id)
+        || state_id == STATE_TORCH
+        || state_id == mc_world.REDSTONE_TORCH_LIT_STATE
+        || state_id == mc_world.REDSTONE_TORCH_UNLIT_STATE
+        || mc_world.is_redstone_wire_state(state_id)
+        || mc_world.is_repeater_state(state_id)
+        || state_id == 2005u16
+        || state_id == 2006u16
+        || state_id == 10756u16
+    {
         return 0.0
+    }
+    if mc_world.is_lever_state(state_id) {
+        return 0.5
+    }
+    if mc_world.is_chest_state(state_id) {
+        return 2.5
+    }
+    if mc_world.is_any_furnace_state(state_id) {
+        return 3.5
+    }
+    if mc_world.is_oak_door_state(state_id) {
+        return 3.0
+    }
+    if mc_world.is_iron_door_state(state_id) || state_id == mc_world.REDSTONE_BLOCK_STATE {
+        return 5.0
+    }
+    if state_id == mc_world.REDSTONE_LAMP_LIT_STATE || state_id == mc_world.REDSTONE_LAMP_UNLIT_STATE {
+        return 0.3
     }
     match state_id {
         264u16 => 0.2, // oak_leaves
@@ -273,6 +399,12 @@ priv fn tool_class_and_tier(item_id: i32) -> (u8, u8, f64) {
 /// Returns `(preferred_tool_class, min_tier_required_for_drop)` for `state_id`.
 /// `min_tier_required_for_drop == 0` means breakable & droppable by bare hand.
 priv fn block_tool_requirement(state_id: u16) -> (u8, u8) {
+    if mc_world.is_chest_state(state_id) || mc_world.is_oak_door_state(state_id) || mc_world.is_sign_state(state_id) {
+        return (2u8, 0u8)
+    }
+    if mc_world.is_any_furnace_state(state_id) || mc_world.is_iron_door_state(state_id) || state_id == mc_world.REDSTONE_BLOCK_STATE {
+        return (1u8, 1u8)
+    }
     match state_id {
         // Shovel blocks (droppable by hand)
         9u16 => (3u8, 0u8), // grass_block
@@ -387,12 +519,49 @@ pub fn parse_item_name(raw_name: str) -> Option<i32> {
         "chest" => .Some(ITEM_CHEST),
         "crafting_table" => .Some(ITEM_CRAFTING_TABLE),
         "furnace" => .Some(ITEM_FURNACE),
+        "blast_furnace" => .Some(ITEM_BLAST_FURNACE),
+        "smoker" => .Some(ITEM_SMOKER),
+        "oak_sign" => .Some(ITEM_OAK_SIGN),
+        "redstone" => .Some(ITEM_REDSTONE),
+        "redstone_torch" => .Some(ITEM_REDSTONE_TORCH),
+        "redstone_block" => .Some(ITEM_REDSTONE_BLOCK),
+        "redstone_lamp" => .Some(ITEM_REDSTONE_LAMP),
+        "lever" => .Some(ITEM_LEVER),
+        "repeater" => .Some(ITEM_REPEATER),
+        "oak_door" => .Some(ITEM_OAK_DOOR),
+        "iron_door" => .Some(ITEM_IRON_DOOR),
+        "bucket" => .Some(ITEM_BUCKET),
+        "water_bucket" => .Some(ITEM_WATER_BUCKET),
+        "lava_bucket" => .Some(ITEM_LAVA_BUCKET),
+        "apple" => .Some(ITEM_APPLE),
+        "arrow" => .Some(ITEM_ARROW),
         "coal" => .Some(ITEM_COAL),
         "charcoal" => .Some(ITEM_CHARCOAL),
         "diamond" => .Some(ITEM_DIAMOND),
+        "emerald" => .Some(ITEM_EMERALD),
+        "raw_iron" => .Some(ITEM_RAW_IRON),
         "iron_ingot" => .Some(ITEM_IRON_INGOT),
+        "raw_copper" => .Some(ITEM_RAW_COPPER),
+        "copper_ingot" => .Some(ITEM_COPPER_INGOT),
+        "raw_gold" => .Some(ITEM_RAW_GOLD),
         "gold_ingot" => .Some(ITEM_GOLD_INGOT),
         "stick" => .Some(ITEM_STICK),
+        "string" => .Some(ITEM_STRING),
+        "feather" => .Some(ITEM_FEATHER),
+        "gunpowder" => .Some(ITEM_GUNPOWDER),
+        "bread" => .Some(ITEM_BREAD),
+        "porkchop" => .Some(ITEM_PORKCHOP),
+        "cooked_porkchop" => .Some(ITEM_COOKED_PORKCHOP),
+        "golden_apple" => .Some(ITEM_GOLDEN_APPLE),
+        "leather" => .Some(ITEM_LEATHER),
+        "bone" => .Some(ITEM_BONE),
+        "beef" => .Some(ITEM_BEEF),
+        "cooked_beef" => .Some(ITEM_COOKED_BEEF),
+        "chicken" => .Some(ITEM_CHICKEN),
+        "cooked_chicken" => .Some(ITEM_COOKED_CHICKEN),
+        "rotten_flesh" => .Some(ITEM_ROTTEN_FLESH),
+        "mutton" => .Some(ITEM_MUTTON),
+        "cooked_mutton" => .Some(ITEM_COOKED_MUTTON),
         "wooden_sword" => .Some(ITEM_WOODEN_SWORD),
         "wooden_shovel" => .Some(ITEM_WOODEN_SHOVEL),
         "wooden_pickaxe" => .Some(ITEM_WOODEN_PICKAXE),
@@ -409,6 +578,7 @@ pub fn parse_item_name(raw_name: str) -> Option<i32> {
         "diamond_shovel" => .Some(ITEM_DIAMOND_SHOVEL),
         "diamond_pickaxe" => .Some(ITEM_DIAMOND_PICKAXE),
         "diamond_axe" => .Some(ITEM_DIAMOND_AXE),
+        "netherite_sword" => .Some(ITEM_NETHERITE_SWORD),
         _ => .None,
     }
 }
@@ -445,10 +615,25 @@ pub fn item_id_name(item_id: i32) -> str {
         299 => "chest",
         300 => "crafting_table",
         302 => "furnace",
+        657 => "redstone",
+        658 => "redstone_torch",
+        659 => "redstone_block",
+        660 => "repeater",
+        672 => "lever",
+        680 => "redstone_lamp",
+        710 => "iron_door",
+        711 => "oak_door",
+        800 => "apple",
+        802 => "arrow",
         803 => "coal",
         804 => "charcoal",
         805 => "diamond",
+        806 => "emerald",
+        810 => "raw_iron",
         811 => "iron_ingot",
+        812 => "raw_copper",
+        813 => "copper_ingot",
+        814 => "raw_gold",
         815 => "gold_ingot",
         818 => "wooden_sword",
         819 => "wooden_shovel",
@@ -466,7 +651,30 @@ pub fn item_id_name(item_id: i32) -> str {
         839 => "diamond_shovel",
         840 => "diamond_pickaxe",
         841 => "diamond_axe",
+        843 => "netherite_sword",
         848 => "stick",
+        850 => "string",
+        851 => "feather",
+        852 => "gunpowder",
+        855 => "bread",
+        881 => "porkchop",
+        882 => "cooked_porkchop",
+        884 => "golden_apple",
+        886 => "oak_sign",
+        908 => "bucket",
+        909 => "water_bucket",
+        910 => "lava_bucket",
+        913 => "leather",
+        961 => "bone",
+        988 => "beef",
+        989 => "cooked_beef",
+        990 => "chicken",
+        991 => "cooked_chicken",
+        992 => "rotten_flesh",
+        1131 => "mutton",
+        1132 => "cooked_mutton",
+        1206 => "smoker",
+        1207 => "blast_furnace",
         _ => "air",
     }
 }
@@ -819,7 +1027,7 @@ pub fn build_container_window_slots(
 
 /// Applies one standard pickup/place click (`button == 0` left, `button == 1` right) between
 /// `target` slot and `carried` cursor stack, returning `(new_target, new_carried)`.
-priv fn apply_slot_pickup_place(target: ItemStack, carried: ItemStack, button: i8) -> (ItemStack, ItemStack) {
+pub fn apply_slot_pickup_place(target: ItemStack, carried: ItemStack, button: i8) -> (ItemStack, ItemStack) {
     if button == 0i8 {
         // Left click: pick up, place all, merge, or swap
         if carried.is_empty() {

@@ -31,14 +31,55 @@ pub const OAK_PLANKS_STATE: u16 = 15u16
 pub const BEDROCK_1211_STATE: u16 = 79u16
 pub const WATER_STATE: u16 = 80u16
 pub const BEDROCK_STATE: u16 = 85u16
+pub const LAVA_STATE: u16 = 96u16
 pub const IRON_ORE_STATE: u16 = 112u16
 pub const SAND_STATE: u16 = 112u16
 pub const IRON_ORE_1211_STATE: u16 = 125u16
 pub const OAK_LOG_STATE: u16 = 131u16
 pub const OAK_LEAVES_STATE: u16 = 264u16
 pub const CHEST_STATE: u16 = 2345u16
+pub const OBSIDIAN_1211_STATE: u16 = 2354u16
+pub const TORCH_1211_STATE: u16 = 2355u16
+pub const WALL_TORCH_1211_STATE: u16 = 2356u16
+pub const CHEST_MIN_STATE: u16 = 2954u16
+pub const CHEST_DEFAULT_STATE: u16 = 2955u16
+pub const CHEST_MAX_STATE: u16 = 2977u16
+pub const REDSTONE_WIRE_MIN_STATE: u16 = 2978u16
+pub const REDSTONE_WIRE_DEFAULT_STATE: u16 = 4138u16
+pub const REDSTONE_WIRE_MAX_STATE: u16 = 4273u16
+pub const FURNACE_MIN_STATE: u16 = 4294u16
+pub const FURNACE_DEFAULT_STATE: u16 = 4295u16
+pub const FURNACE_MAX_STATE: u16 = 4301u16
+pub const OAK_SIGN_MIN_STATE: u16 = 4302u16
+pub const OAK_SIGN_DEFAULT_STATE: u16 = 4303u16
+pub const OAK_SIGN_MAX_STATE: u16 = 4333u16
+pub const OAK_DOOR_MIN_STATE: u16 = 4590u16
+pub const OAK_DOOR_DEFAULT_STATE: u16 = 4601u16
+pub const OAK_DOOR_MAX_STATE: u16 = 4653u16
+pub const OAK_WALL_SIGN_MIN_STATE: u16 = 4762u16
+pub const OAK_WALL_SIGN_MAX_STATE: u16 = 4769u16
+pub const LEVER_MIN_STATE: u16 = 5626u16
+pub const LEVER_DEFAULT_STATE: u16 = 5635u16
+pub const LEVER_MAX_STATE: u16 = 5649u16
+pub const IRON_DOOR_MIN_STATE: u16 = 5652u16
+pub const IRON_DOOR_DEFAULT_STATE: u16 = 5663u16
+pub const IRON_DOOR_MAX_STATE: u16 = 5715u16
+pub const REDSTONE_TORCH_LIT_STATE: u16 = 5738u16
+pub const REDSTONE_TORCH_UNLIT_STATE: u16 = 5739u16
+pub const REPEATER_MIN_STATE: u16 = 5881u16
+pub const REPEATER_DEFAULT_STATE: u16 = 5884u16
+pub const REPEATER_MAX_STATE: u16 = 5944u16
+pub const REDSTONE_LAMP_LIT_STATE: u16 = 7417u16
+pub const REDSTONE_LAMP_UNLIT_STATE: u16 = 7418u16
+pub const REDSTONE_BLOCK_STATE: u16 = 9223u16
 pub const VOID_AIR_STATE: u16 = 12958u16
 pub const CAVE_AIR_STATE: u16 = 12959u16
+pub const SMOKER_MIN_STATE: u16 = 18420u16
+pub const SMOKER_DEFAULT_STATE: u16 = 18421u16
+pub const SMOKER_MAX_STATE: u16 = 18427u16
+pub const BLAST_FURNACE_MIN_STATE: u16 = 18428u16
+pub const BLAST_FURNACE_DEFAULT_STATE: u16 = 18429u16
+pub const BLAST_FURNACE_MAX_STATE: u16 = 18435u16
 pub const DEEPSLATE_STATE: u16 = 23456u16
 pub const DEEPSLATE_1211_STATE: u16 = 24905u16
 pub const SEA_LEVEL: i32 = 62i32
@@ -68,23 +109,246 @@ pub fn is_air_state(state_id: u16) -> bool {
     state_id == AIR_STATE || state_id == CAVE_AIR_STATE || state_id == VOID_AIR_STATE
 }
 
+/// Whether `state_id` is a water block (`80..=95`, level `0..=15`).
+@inline(always)
+pub fn is_water_state(state_id: u16) -> bool {
+    state_id >= 80u16 && state_id <= 95u16
+}
+
+/// Whether `state_id` is a lava block (`96..=111`, level `0..=15`).
+@inline(always)
+pub fn is_lava_state(state_id: u16) -> bool {
+    state_id >= 96u16 && state_id <= 111u16
+}
+
 /// Whether `state_id` is a fluid (`minecraft:water` 80..=95 or `minecraft:lava` 96..=111).
 @inline(always)
 pub fn is_fluid_state(state_id: u16) -> bool {
     state_id >= 80u16 && state_id <= 111u16
 }
 
+/// Whether `state_id` is a Vanilla `minecraft:redstone_wire` block (`2978..=4273`).
+@inline(always)
+pub fn is_redstone_wire_state(state_id: u16) -> bool {
+    state_id >= REDSTONE_WIRE_MIN_STATE && state_id <= REDSTONE_WIRE_MAX_STATE
+}
+
+/// Extracts power level `0..=15` from any `minecraft:redstone_wire` state ID.
+@inline(always)
+pub fn redstone_wire_power(state_id: u16) -> u8 {
+    if !is_redstone_wire_state(state_id) {
+        return 0u8
+    }
+    (((state_id - REDSTONE_WIRE_MIN_STATE) / 9u16) % 16u16).to_u8()
+}
+
+/// Returns `state_id` with its redstone wire power updated to `power` (`0..=15`), preserving wire shape.
+@inline(always)
+pub fn redstone_wire_with_power(state_id: u16, power: u8) -> u16 {
+    if !is_redstone_wire_state(state_id) {
+        return state_id
+    }
+    let p: u16 = if power > 15u8 { 15u16 } else { power.to_u16() }
+    let cur: u16 = redstone_wire_power(state_id).to_u16()
+    state_id - cur * 9u16 + p * 9u16
+}
+
+/// Whether `state_id` is a `minecraft:lever` (`5626..=5649`). Even = powered, odd = unpowered.
+@inline(always)
+pub fn is_lever_state(state_id: u16) -> bool {
+    state_id >= LEVER_MIN_STATE && state_id <= LEVER_MAX_STATE
+}
+
+@inline(always)
+pub fn is_lever_powered(state_id: u16) -> bool {
+    is_lever_state(state_id) && ((state_id - LEVER_MIN_STATE) & 1u16) == 0u16
+}
+
+@inline(always)
+pub fn toggle_lever_state(state_id: u16) -> u16 {
+    if !is_lever_state(state_id) {
+        return state_id
+    }
+    if is_lever_powered(state_id) { state_id + 1u16 } else { state_id - 1u16 }
+}
+
+/// Whether `state_id` is a `minecraft:repeater` (`5881..=5944`).
+@inline(always)
+pub fn is_repeater_state(state_id: u16) -> bool {
+    state_id >= REPEATER_MIN_STATE && state_id <= REPEATER_MAX_STATE
+}
+
+/// Returns `(delay_1_to_4, facing_0n_1s_2w_3e, locked, powered)` for any `minecraft:repeater` state.
+@inline(always)
+pub fn repeater_props(state_id: u16) -> (u8, u8, bool, bool) {
+    let off: u16 = state_id - REPEATER_MIN_STATE
+    let delay: u8 = ((off / 16u16) + 1u16).to_u8()
+    let facing: u8 = ((off / 4u16) % 4u16).to_u8()
+    let locked: bool = ((off / 2u16) & 1u16) == 0u16
+    let powered: bool = (off & 1u16) == 0u16
+    (delay, facing, locked, powered)
+}
+
+@inline(always)
+pub fn repeater_with_powered(state_id: u16, powered: bool) -> u16 {
+    if !is_repeater_state(state_id) {
+        return state_id
+    }
+    let off: u16 = state_id - REPEATER_MIN_STATE
+    let base: u16 = off & 0xFFFEu16
+    REPEATER_MIN_STATE + base + (if powered { 0u16 } else { 1u16 })
+}
+
+@inline(always)
+pub fn repeater_cycle_delay(state_id: u16) -> u16 {
+    if !is_repeater_state(state_id) {
+        return state_id
+    }
+    let off: u16 = state_id - REPEATER_MIN_STATE
+    let cur_d: u16 = off / 16u16
+    let next_d: u16 = (cur_d + 1u16) % 4u16
+    REPEATER_MIN_STATE + next_d * 16u16 + (off % 16u16)
+}
+
+@inline(always)
+pub fn is_oak_door_state(state_id: u16) -> bool {
+    state_id >= OAK_DOOR_MIN_STATE && state_id <= OAK_DOOR_MAX_STATE
+}
+
+@inline(always)
+pub fn is_iron_door_state(state_id: u16) -> bool {
+    state_id >= IRON_DOOR_MIN_STATE && state_id <= IRON_DOOR_MAX_STATE
+}
+
+@inline(always)
+pub fn is_door_state(state_id: u16) -> bool {
+    is_oak_door_state(state_id) || is_iron_door_state(state_id)
+}
+
+@inline(always)
+pub fn is_door_open(state_id: u16) -> bool {
+    if is_oak_door_state(state_id) {
+        ((state_id - OAK_DOOR_MIN_STATE) & 2u16) == 0u16
+    } else if is_iron_door_state(state_id) {
+        ((state_id - IRON_DOOR_MIN_STATE) & 2u16) == 0u16
+    } else {
+        false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DoorStateFlags {
+    pub open: bool
+    pub powered: bool
+}
+
+@inline(always)
+pub fn door_with_state(state_id: u16, flags: DoorStateFlags) -> u16 {
+    let base_id: u16 = if is_oak_door_state(state_id) {
+        OAK_DOOR_MIN_STATE
+    } else if is_iron_door_state(state_id) {
+        IRON_DOOR_MIN_STATE
+    } else {
+        return state_id
+    }
+    let off: u16 = state_id - base_id
+    let cleared: u16 = off & 0xFFFCu16
+    let o_bit: u16 = if flags.open { 0u16 } else { 2u16 }
+    let p_bit: u16 = if flags.powered { 0u16 } else { 1u16 }
+    base_id + cleared + o_bit + p_bit
+}
+
+@inline(always)
+pub fn is_chest_state(state_id: u16) -> bool {
+    state_id >= CHEST_MIN_STATE && state_id <= CHEST_MAX_STATE
+}
+
+@inline(always)
+pub fn is_furnace_state(state_id: u16) -> bool {
+    state_id >= FURNACE_MIN_STATE && state_id <= FURNACE_MAX_STATE
+}
+
+@inline(always)
+pub fn is_blast_furnace_state(state_id: u16) -> bool {
+    state_id >= BLAST_FURNACE_MIN_STATE && state_id <= BLAST_FURNACE_MAX_STATE
+}
+
+@inline(always)
+pub fn is_smoker_state(state_id: u16) -> bool {
+    state_id >= SMOKER_MIN_STATE && state_id <= SMOKER_MAX_STATE
+}
+
+@inline(always)
+pub fn is_any_furnace_state(state_id: u16) -> bool {
+    is_furnace_state(state_id) || is_blast_furnace_state(state_id) || is_smoker_state(state_id)
+}
+
+@inline(always)
+pub fn furnace_with_lit(state_id: u16, lit: bool) -> u16 {
+    let min_id: u16 = if is_furnace_state(state_id) {
+        FURNACE_MIN_STATE
+    } else if is_blast_furnace_state(state_id) {
+        BLAST_FURNACE_MIN_STATE
+    } else if is_smoker_state(state_id) {
+        SMOKER_MIN_STATE
+    } else {
+        return state_id
+    }
+    let off: u16 = (state_id - min_id) & 0xFFFEu16
+    min_id + off + (if lit { 0u16 } else { 1u16 })
+}
+
+@inline(always)
+pub fn is_sign_state(state_id: u16) -> bool {
+    (state_id >= OAK_SIGN_MIN_STATE && state_id <= OAK_SIGN_MAX_STATE)
+        || (state_id >= OAK_WALL_SIGN_MIN_STATE && state_id <= OAK_WALL_SIGN_MAX_STATE)
+}
+
+/// Vanilla 1.21.1 block light emission (`0..=15`) for night hostile mob spawning checks.
+@inline(always)
+pub fn block_light_emission(state_id: u16) -> u8 {
+    if state_id == REDSTONE_LAMP_LIT_STATE || is_lava_state(state_id) {
+        return 15u8
+    }
+    if state_id == TORCH_1211_STATE || state_id == WALL_TORCH_1211_STATE {
+        return 14u8
+    }
+    if is_any_furnace_state(state_id) {
+        let lit: bool = if is_furnace_state(state_id) {
+            ((state_id - FURNACE_MIN_STATE) & 1u16) == 0u16
+        } else if is_blast_furnace_state(state_id) {
+            ((state_id - BLAST_FURNACE_MIN_STATE) & 1u16) == 0u16
+        } else {
+            ((state_id - SMOKER_MIN_STATE) & 1u16) == 0u16
+        }
+        if lit { return 13u8 }
+    }
+    if state_id == REDSTONE_TORCH_LIT_STATE {
+        return 7u8
+    }
+    0u8
+}
+
 /// Whether `state_id` is non-solid/passable for mob movement & collision
-/// (air, water/lava, short/tall grass, ferns, flowers, torch, snow layer, vines, seagrass, kelp).
+/// (air, water/lava, short/tall grass, ferns, flowers, torch, redstone dust/torch/lever/repeater,
+/// open doors, signs, snow layer, vines, seagrass, kelp).
 @inline(always)
 pub fn is_passable_state(state_id: u16) -> bool {
     is_air_state(state_id)
         || is_fluid_state(state_id)
+        || is_redstone_wire_state(state_id)
+        || is_lever_state(state_id)
+        || is_repeater_state(state_id)
+        || is_sign_state(state_id)
+        || is_door_open(state_id)
+        || state_id == REDSTONE_TORCH_LIT_STATE
+        || state_id == REDSTONE_TORCH_UNLIT_STATE
         || state_id == 2005u16 // short_grass
         || state_id == 2006u16 // fern
         || state_id == 2008u16 // seagrass
         || (state_id >= 2075u16 && state_id <= 2090u16) // flowers
-        || state_id == 2355u16 // torch
+        || state_id == TORCH_1211_STATE
+        || state_id == WALL_TORCH_1211_STATE
         || state_id == 5772u16 // snow layer
         || state_id == 5799u16 // sugar_cane
         || state_id == 6868u16 // vine
