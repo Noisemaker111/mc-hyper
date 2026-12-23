@@ -101,6 +101,22 @@ pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
         let lit: bool = palette_prop_value(entry, "lit") is .Some(lv) && lv == "true"
         return furnace_with_lit(base, lit)
     }
+    if entry.name == "minecraft:nether_portal" {
+        if palette_prop_value(entry, "axis") is .Some(ax) && ax == "z" {
+            return NETHER_PORTAL_Z_STATE
+        }
+        return NETHER_PORTAL_X_STATE
+    }
+    if entry.name == "minecraft:end_portal_frame" {
+        let facing_off: u16 = match palette_prop_value(entry, "facing") {
+            .Some("south") => 1u16,
+            .Some("west") => 2u16,
+            .Some("east") => 3u16,
+            _ => 0u16,
+        }
+        let has_eye: bool = palette_prop_value(entry, "eye") is .Some(ev) && ev == "true"
+        return if has_eye { END_PORTAL_FRAME_MIN_STATE + facing_off } else { END_PORTAL_FRAME_DEFAULT_STATE + facing_off }
+    }
     base
 }
 
@@ -156,12 +172,45 @@ priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move c }
 }
 
-priv fn make_default_biomes_tag() -> anvil.NbtTag {
+priv fn make_palette_entry_tag_for_state(state_id: u16) -> anvil.NbtTag {
+    if is_nether_portal_state(state_id) {
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: "minecraft:nether_portal" })
+        let props = anvil.NbtCompound.with_capacity(1u64)
+        props.push("axis", anvil.NbtTag.String { v: if state_id == NETHER_PORTAL_Z_STATE { "z" } else { "x" } })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_end_portal_frame_state(state_id) {
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: "minecraft:end_portal_frame" })
+        let props = anvil.NbtCompound.with_capacity(2u64)
+        let has_eye: bool = end_portal_frame_has_eye(state_id)
+        let facing_idx: u16 = (state_id - END_PORTAL_FRAME_MIN_STATE) & 3u16
+        let facing_str: str = match facing_idx {
+            1u16 => "south",
+            2u16 => "west",
+            3u16 => "east",
+            _ => "north",
+        }
+        props.push("eye", anvil.NbtTag.String { v: if has_eye { "true" } else { "false" } })
+        props.push("facing", anvil.NbtTag.String { v: facing_str })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    make_palette_entry_tag(wire_state_to_block_name_1211(state_id))
+}
+
+priv fn make_biomes_tag(biome_name: str) -> anvil.NbtTag {
     let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(1u64)
-    pal_items.push(anvil.NbtTag.String { v: "minecraft:plains" })
+    pal_items.push(anvil.NbtTag.String { v: biome_name.clone() })
     let bm = anvil.NbtCompound.with_capacity(1u64)
     bm.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move pal_items) })
     anvil.NbtTag.Compound { compound: move bm }
+}
+
+priv fn make_default_biomes_tag() -> anvil.NbtTag {
+    make_biomes_tag("minecraft:plains")
 }
 
 priv fn build_section_block_states_tag(s: ChunkSection) -> anvil.NbtTag {
@@ -169,13 +218,13 @@ priv fn build_section_block_states_tag(s: ChunkSection) -> anvil.NbtTag {
     match s.blocks.mode {
         .SingleValue => {
             let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(1u64)
-            pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(s.blocks.single_state)))
+            pal_items.push(make_palette_entry_tag_for_state(s.blocks.single_state))
             bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
         },
         .Indirect => {
             let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(s.blocks.palette.len())
             for i in 0u64..s.blocks.palette.len() {
-                pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(s.blocks.palette[i])))
+                pal_items.push(make_palette_entry_tag_for_state(s.blocks.palette[i]))
             }
             bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
             let longs: Vec<i64> = Vec.with_capacity<i64>(s.blocks.data.len())
@@ -203,7 +252,7 @@ priv fn build_section_block_states_tag(s: ChunkSection) -> anvil.NbtTag {
             }
             let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(pal.len())
             for i in 0u64..pal.len() {
-                pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(pal[i])))
+                pal_items.push(make_palette_entry_tag_for_state(pal[i]))
             }
             bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
             if pal.len() > 1u64 {
@@ -224,28 +273,44 @@ priv fn u64s_to_i64s(src: [u64]) -> Vec<i64> {
     out
 }
 
-/// Encodes a full `mc_world.Chunk` into a standard Minecraft 1.21.1 `anvil.NbtRoot`.
+/// Encodes a full `mc_world.Chunk` into a standard Minecraft 1.21.1 Overworld `anvil.NbtRoot`.
 pub fn chunk_to_anvil_nbt(c: Chunk, last_update: i64) -> anvil.NbtRoot {
+    chunk_to_anvil_nbt_for_dim(c, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, c.sections.len(), "minecraft:plains", last_update)
+}
+
+/// Encodes a `mc_world.Chunk` into a standard Minecraft 1.21.1 `anvil.NbtRoot` for any
+/// dimension (`min_y = -64, sections = 0..24` for Overworld; `min_y = 0, sections = 4..20`
+/// for Nether `DIM-1` and The End `DIM1`).
+pub fn chunk_to_anvil_nbt_for_dim(
+    c: Chunk,
+    min_y: i32,
+    max_y: i32,
+    start_si: u64,
+    section_count: u64,
+    biome_name: str,
+    last_update: i64,
+) -> anvil.NbtRoot {
     let root = anvil.NbtCompound.with_capacity(10u64)
     root.push("DataVersion", anvil.NbtTag.Int { v: DATA_VERSION_1_21_1 })
     root.push("xPos", anvil.NbtTag.Int { v: c.pos.x })
     root.push("zPos", anvil.NbtTag.Int { v: c.pos.z })
-    root.push("yPos", anvil.NbtTag.Int { v: -4i32 })
+    root.push("yPos", anvil.NbtTag.Int { v: floor_div_16(min_y) })
     root.push("Status", anvil.NbtTag.String { v: "minecraft:full" })
     root.push("LastUpdate", anvil.NbtTag.Long { v: last_update })
     root.push("InhabitedTime", anvil.NbtTag.Long { v: 0i64 })
 
     let hm = anvil.NbtCompound.with_capacity(1u64)
-    let mb = c.compute_motion_blocking_heightmap()
+    let mb = c.compute_motion_blocking_heightmap_from(min_y, max_y)
     hm.push("MOTION_BLOCKING", anvil.NbtTag.LongArray { items: u64s_to_i64s(mb.view_of()) })
     root.push("Heightmaps", anvil.NbtTag.Compound { compound: move hm })
 
-    let sec_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(c.sections.len())
-    for si in 0u64..c.sections.len() {
+    let end_si: u64 = if start_si + section_count > c.sections.len() { c.sections.len() } else { start_si + section_count }
+    let sec_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(end_si - start_si)
+    for si in start_si..end_si {
         let sec = anvil.NbtCompound.with_capacity(3u64)
         sec.push("Y", anvil.NbtTag.Byte { v: c.sections[si].section_y })
         sec.push("block_states", build_section_block_states_tag(c.sections[si]))
-        sec.push("biomes", make_default_biomes_tag())
+        sec.push("biomes", make_biomes_tag(biome_name))
         sec_items.push(anvil.NbtTag.Compound { compound: move sec })
     }
     root.push("sections", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move sec_items) })
@@ -322,17 +387,22 @@ priv fn patch_section_nbt_blocks(
             continue
         }
         let want_name: str = wire_state_to_block_name_1211(ed.state_id)
+        let needs_props: bool = is_nether_portal_state(ed.state_id) || is_end_portal_frame_state(ed.state_id)
         let pal_len: u64 = pal_items.len()
-        let found: u64 = for pi in 0u64..pal_len {
-            if palette_entry_matches_plain_name(pal_items[pi], want_name) {
-                break pi
-            }
-        } else { pal_len }
+        let found: u64 = if needs_props {
+            pal_len
+        } else {
+            for pi in 0u64..pal_len {
+                if palette_entry_matches_plain_name(pal_items[pi], want_name) {
+                    break pi
+                }
+            } else { pal_len }
+        }
         let slot_idx: u16 = if found < pal_len {
             found.to_u16()
         } else {
             let new_idx: u16 = pal_len.to_u16()
-            pal_items.push(make_palette_entry_tag(move want_name))
+            pal_items.push(make_palette_entry_tag_for_state(ed.state_id))
             new_idx
         }
         let ly: u8 = floor_mod_16(ed.y)
@@ -460,6 +530,8 @@ pub struct LevelDatInfo {
     pub world_age: i64
     pub day_time: i64
     pub data_version: i32
+    pub world_seed: i64
+    pub has_seed: bool
 }
 
 priv fn compound_int_or(c: anvil.NbtCompound, key: str, fallback: i32) -> i32 {
@@ -521,6 +593,16 @@ pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError
     let .Compound { compound: data } = root.value.entries[didx].tag else {
         fail anvil.NbtError.InvalidTag { id: 0u8 }
     }
+    let world_seed: i64 = 0i64
+    let has_seed = false
+    if data.find_index("WorldGenSettings") is .Some(wg_idx) {
+        if data.entries[wg_idx].tag is .Compound { compound: wg } {
+            if wg.find_index("seed") is .Some(_) {
+                world_seed = compound_long_or(wg, "seed", 0i64)
+                has_seed = true
+            }
+        }
+    }
     LevelDatInfo {
         spawn_x: compound_int_or(data, "SpawnX", 0),
         spawn_y: compound_int_or(data, "SpawnY", 64),
@@ -528,6 +610,8 @@ pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError
         world_age: compound_long_or(data, "Time", 0i64),
         day_time: compound_long_or(data, "DayTime", 1000i64),
         data_version: compound_int_or(data, "DataVersion", DATA_VERSION_1_21_1),
+        world_seed,
+        has_seed,
     }
 }
 

@@ -1,0 +1,1138 @@
+/// Multi-Dimension Vanilla 1.21.1 Support (`minecraft:overworld`, `minecraft:the_nether`
+/// `DIM-1`, `minecraft:the_end` `DIM1`), real `DIM-1/region/*.mca` & `DIM1/region/*.mca`
+/// loading/atomic persistence via `blood-anvil`, Nether Portal frame detection & `1:8`
+/// coordinate scaling, End Portal 12-frame activation (`ender_eye`), and clean Protocol 767
+/// `Respawn (0x47)` + `GameEvent (13)` + `ChunkBatch` dimension transitions with zero disconnect.
+namespace mc_proto
+
+pub const DIM_OVERWORLD: u8 = 0u8
+pub const DIM_NETHER: u8 = 1u8
+pub const DIM_END: u8 = 2u8
+
+pub const PORTAL_COOLDOWN_AFTER_SWITCH: u16 = 60u16 // 3s cooldown prevents instant bounce-back
+
+/// Exact Vanilla 1.21.1 `minecraft:dimension_type` registry index (`0=overworld, 2=the_end, 3=the_nether`).
+pub fn dim_registry_type_id(dim: u8) -> i32 {
+    match dim {
+        1u8 => 3,
+        2u8 => 2,
+        _ => 0,
+    }
+}
+
+/// Exact Vanilla 1.21.1 dimension identifier string.
+pub fn dim_resource_name(dim: u8) -> str {
+    match dim {
+        1u8 => "minecraft:the_nether",
+        2u8 => "minecraft:the_end",
+        _ => "minecraft:overworld",
+    }
+}
+
+/// Region subdirectory under `<world_dir>` for `dim`.
+pub fn dim_region_subdir(dim: u8) -> str {
+    match dim {
+        1u8 => "DIM-1/region",
+        2u8 => "DIM1/region",
+        _ => "region",
+    }
+}
+
+pub fn dim_min_y(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { mc_world.CHUNK_MIN_Y } else { 0i32 }
+}
+
+pub fn dim_max_y(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { mc_world.CHUNK_MAX_Y } else { 255i32 }
+}
+
+pub fn dim_start_section_idx(dim: u8) -> u64 {
+    if dim == DIM_OVERWORLD { 0u64 } else { 4u64 }
+}
+
+pub fn dim_section_count(dim: u8) -> u64 {
+    if dim == DIM_OVERWORLD { mc_world.SECTIONS_PER_CHUNK } else { 16u64 }
+}
+
+pub fn dim_biome_name(dim: u8) -> str {
+    match dim {
+        1u8 => "minecraft:nether_wastes",
+        2u8 => "minecraft:the_end",
+        _ => "minecraft:plains",
+    }
+}
+
+/// Parses a dimension token for `/dim` / `/dimension`.
+pub fn parse_dimension_name(raw: str) -> Option<u8> {
+    match raw {
+        "overworld" | "minecraft:overworld" | "0" => .Some(DIM_OVERWORLD),
+        "nether" | "the_nether" | "minecraft:the_nether" | "dim-1" | "DIM-1" | "-1" => .Some(DIM_NETHER),
+        "end" | "the_end" | "minecraft:the_end" | "dim1" | "DIM1" | "1" => .Some(DIM_END),
+        _ => .None,
+    }
+}
+
+priv fn dim_region_dir_path(world_dir: str, dim: u8) -> str {
+    let sub: str = dim_region_subdir(dim)
+    if world_dir.ends_with("/") {
+        "${world_dir}${sub}"
+    } else {
+        "${world_dir}/${sub}"
+    }
+}
+
+priv fn dim_region_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str {
+    "${dim_region_dir_path(world_dir, dim)}/r.${rp.rx}.${rp.rz}.mca"
+}
+
+/// Per-dimension world storage for Nether (`DIM-1`) and The End (`DIM1`), holding
+/// DPOR-verified `mc_world.WorldRegions`, wire-framed chunk caches, disk `.mca` round-trip
+/// NBT bytes, and per-dimension block entities.
+pub linear struct DimWorld {
+    pub dim: u8
+    pub regions: mc_world.WorldRegions
+    pub chunk_cache: Vec<ChunkCacheEntry>
+    pub chunk_index: Map<mc_world.ChunkPos, u64>
+    pub block_entities: BlockEntityStore
+    pub disk_chunks_loaded: u64
+    pub gen_chunks_loaded: u64
+    pub chunks_saved_total: u64
+    pub chunks_unloaded_total: u64
+}
+
+pub fn DimWorld.new(dim: u8) -> DimWorld {
+    DimWorld {
+        dim,
+        regions: mc_world.WorldRegions.new(),
+        chunk_cache: [],
+        chunk_index: Map.new<mc_world.ChunkPos, u64>(),
+        block_entities: BlockEntityStore.new(),
+        disk_chunks_loaded: 0u64,
+        gen_chunks_loaded: 0u64,
+        chunks_saved_total: 0u64,
+        chunks_unloaded_total: 0u64,
+    }
+}
+
+pub fn DimWorld.release(move dw: DimWorld) {
+    let DimWorld { regions, .. } = move dw
+    regions.release()
+}
+
+/// Ensures chunk `cp` is loaded in `dw`, reading real `<world_dir>/DIM-1/region/*.mca` or
+/// `<world_dir>/DIM1/region/*.mca` via `blood-anvil` when present, or generating authentic
+/// Nether / The End terrain on demand.
+pub fn DimWorld.ensure_chunk_loaded(
+    mut dw: DimWorld,
+    world_dir: str,
+    seed: u64,
+    cp: mc_world.ChunkPos,
+) -> u64 needs { std.sys.Fs } {
+    if dw.chunk_index.lookup(cp) is .Some(existing) {
+        return existing
+    }
+
+    let rp = cp.region_pos()
+    let disk_chunk: Option<mc_world.Chunk> = .None
+    let disk_nbt: Vec<u8> = []
+
+    if world_dir != "" {
+        let path: str = dim_region_file_path(world_dir, dw.dim, rp)
+        let exists: bool = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let read_res = try std.sys.Fs.read(path)
+            if read_res is .Ok(bytes) {
+                let hdr_res = try anvil.parse_region_header(bytes.view_of())
+                if hdr_res is .Ok(header) {
+                    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+                    let loc = header.locations[slot]
+                    if !loc.is_empty() {
+                        let scratch = std.compress.deflate.InflateScratch.new()
+                        let raw_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+                        let dec_res = try anvil.decompress_chunk_loc_into(
+                            bytes.view_of(),
+                            slot,
+                            loc,
+                            mut scratch,
+                            mut raw_buf,
+                        )
+                        if dec_res is .Ok(_) {
+                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of())
+                            if parsed is .Some(c) {
+                                disk_chunk = .Some(move c)
+                                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
+                                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of())
+                                }
+                                disk_nbt = move raw_buf
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let from_disk: bool = disk_chunk.is_some()
+    let chunk: mc_world.Chunk = match disk_chunk {
+        .Some(c) => {
+            dw.disk_chunks_loaded += 1u64
+            move c
+        },
+        .None => {
+            dw.gen_chunks_loaded += 1u64
+            if dw.dim == DIM_NETHER {
+                mc_world.generate_nether_chunk(cp, seed)
+            } else {
+                mc_world.generate_end_chunk(cp, seed)
+            }
+        },
+    }
+
+    let wire_payload = encode_chunk_from_world_for_dim(chunk, dw.dim)
+
+    let bucket_opt = dw.regions.share_bucket(rp)
+    match bucket_opt {
+        .Some(bucket) => {
+            Shared.with_mutex(bucket.handle) { mut r =>
+                let _ = r.insert_chunk(move chunk)
+            }
+            bucket.release()
+        },
+        .None => {
+            let reg = mc_world.Region.new(rp)
+            let _ = reg.insert_chunk(move chunk)
+            dw.regions.add_region(move reg)
+        },
+    }
+
+    let idx: u64 = dw.chunk_cache.len()
+    dw.chunk_index.insert(cp, idx)
+    dw.chunk_cache.push(ChunkCacheEntry {
+        cx: cp.x,
+        cz: cp.z,
+        wire_payload,
+        framed_chunk: [],
+        framed_threshold: -2,
+        dirty: false,
+        dirty_save: false,
+        from_disk,
+        base_nbt_bytes: move disk_nbt,
+        pending_edits: [],
+    })
+    idx
+}
+
+pub fn DimWorld.get_block(dw: DimWorld, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+    let .Some(bucket) = dw.regions.share_bucket(pos.region_pos()) else {
+        fail .ChunkNotFound
+    }
+    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+        try r.get_block(pos)
+    }
+    bucket.release()
+    res?
+}
+
+pub fn DimWorld.set_block(mut dw: DimWorld, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+    let .Some(bucket) = dw.regions.share_bucket(pos.region_pos()) else {
+        fail .ChunkNotFound
+    }
+    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+        try r.set_block(pos, state_id)
+    }
+    bucket.release()
+    let old: u16 = res?
+    if old != state_id {
+        let cp = pos.chunk_pos()
+        let edit = mc_world.ChunkBlockEdit {
+            x: mc_world.floor_mod_16(pos.x),
+            y: pos.y,
+            z: mc_world.floor_mod_16(pos.z),
+            state_id,
+        }
+        if dw.chunk_index.lookup(cp) is .Some(ci) {
+            dw.chunk_cache[ci].dirty = true
+            dw.chunk_cache[ci].dirty_save = true
+            dw.chunk_cache[ci].pending_edits.push(edit)
+        }
+    }
+    old
+}
+
+pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64) {
+    if idx >= dw.chunk_cache.len() || !dw.chunk_cache[idx].dirty {
+        return
+    }
+    let cp = mc_world.ChunkPos { x: dw.chunk_cache[idx].cx, z: dw.chunk_cache[idx].cz }
+    let .Some(bucket) = dw.regions.share_bucket(cp.region_pos()) else {
+        return
+    }
+    let min_y: i32 = dim_min_y(dw.dim)
+    let max_y: i32 = dim_max_y(dw.dim)
+    let start_si: u64 = dim_start_section_idx(dw.dim)
+    let sec_cnt: u64 = dim_section_count(dw.dim)
+    let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.encode_chunk_wire_for_dim(cp, min_y, max_y, start_si, sec_cnt)
+    }
+    bucket.release()
+    if encoded is .Some((sections, hm)) {
+        dw.chunk_cache[idx].wire_payload = encode_chunk_data_packet_16sec(
+            cp.x,
+            cp.z,
+            sections.view_of(),
+            hm.view_of(),
+            false,
+        )
+        dw.chunk_cache[idx].framed_chunk.clear()
+        dw.chunk_cache[idx].framed_threshold = -2
+        dw.chunk_cache[idx].dirty = false
+    }
+}
+
+pub fn DimWorld.ensure_chunk_framed(mut dw: DimWorld, idx: u64, threshold: i32) {
+    if idx >= dw.chunk_cache.len() {
+        return
+    }
+    dw.refresh_chunk_wire(idx)
+    if dw.chunk_cache[idx].framed_chunk.len() == 0u64 || dw.chunk_cache[idx].framed_threshold != threshold {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        encode_frame(mut out, S2C_CHUNK_DATA, dw.chunk_cache[idx].wire_payload.view_of(), threshold)
+        dw.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
+        dw.chunk_cache[idx].framed_threshold = threshold
+    }
+}
+
+pub fn DimWorld.dirty_chunk_count(dw: DimWorld) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..dw.chunk_cache.len() {
+        if dw.chunk_cache[i].dirty_save {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Atomically flushes all dirty chunks in `dw` to `<world_dir>/DIM-1/region/r.x.z.mca` or
+/// `<world_dir>/DIM1/region/r.x.z.mca` via `blood-anvil`.
+pub fn DimWorld.save_dirty_chunks(
+    mut dw: DimWorld,
+    world_dir: str,
+    last_update: i64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+    if world_dir == "" {
+        return 0u64
+    }
+    let dirty_indices: Vec<u64> = []
+    for i in 0u64..dw.chunk_cache.len() {
+        if dw.chunk_cache[i].dirty_save {
+            dirty_indices.push(i)
+        }
+    }
+    if dirty_indices.len() == 0u64 {
+        return 0u64
+    }
+
+    let reg_dir: str = dim_region_dir_path(world_dir, dw.dim)
+    std.sys.Fs.make_dir_all(reg_dir) catch {
+        std.sys.IoError { .. } => fail .Io,
+    }
+
+    let dirty_regions: Vec<mc_world.RegionPos> = []
+    for di in 0u64..dirty_indices.len() {
+        let ci: u64 = dirty_indices[di]
+        let cp = mc_world.ChunkPos { x: dw.chunk_cache[ci].cx, z: dw.chunk_cache[ci].cz }
+        let rp = cp.region_pos()
+        let seen: bool = for ri in 0u64..dirty_regions.len() {
+            if dirty_regions[ri] == rp { break true }
+        } else { false }
+        if !seen {
+            dirty_regions.push(rp)
+        }
+    }
+
+    let wall_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let ts_u32: u32 = if wall_s > 0i64 { wall_s.to_u32() } else { 0u32 }
+    let min_y: i32 = dim_min_y(dw.dim)
+    let max_y: i32 = dim_max_y(dw.dim)
+    let start_si: u64 = dim_start_section_idx(dw.dim)
+    let sec_cnt: u64 = dim_section_count(dw.dim)
+    let bname: str = dim_biome_name(dw.dim)
+    let total_saved: u64 = 0u64
+
+    for ri in 0u64..dirty_regions.len() {
+        let rp = dirty_regions[ri]
+        let path: str = dim_region_file_path(world_dir, dw.dim, rp)
+        let has_file: bool = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+        let mca_bytes: Vec<u8> = if has_file {
+            std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+        } else {
+            []
+        }
+
+        let region_saved: Vec<u64> = []
+        let region_nbts: Vec<Vec<u8>> = []
+
+        for di in 0u64..dirty_indices.len() {
+            let ci: u64 = dirty_indices[di]
+            let cp = mc_world.ChunkPos { x: dw.chunk_cache[ci].cx, z: dw.chunk_cache[ci].cz }
+            if cp.region_pos() != rp {
+                continue
+            }
+            let .Some(bucket) = dw.regions.share_bucket(rp) else {
+                continue
+            }
+            let chunk_bes = dw.block_entities.collect_for_chunk(cp)
+            let new_raw_nbt: Vec<u8> = if dw.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
+                let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
+                    r.compute_chunk_heightmap_for_dim(cp, min_y, max_y)
+                }
+                bucket.release()
+                let hm_longs: Vec<u64> = hm_opt ?? []
+                let root_res = try anvil.decode_nbt(dw.chunk_cache[ci].base_nbt_bytes.view_of())
+                let .Ok(root) = root_res else { fail .Nbt }
+                let patch_res = try mc_world.apply_block_edits_to_nbt(
+                    mut root,
+                    dw.chunk_cache[ci].pending_edits.view_of(),
+                    hm_longs.view_of(),
+                    last_update,
+                )
+                let .Ok(_) = patch_res else { fail .Chunk }
+                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                anvil.encode_nbt(root)
+            } else {
+                let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
+                    r.encode_chunk_anvil_nbt_for_dim(cp, min_y, max_y, start_si, sec_cnt, bname, last_update)
+                }
+                bucket.release()
+                let .Some(root) = root_opt else {
+                    continue
+                }
+                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                anvil.encode_nbt(root)
+            }
+
+            let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+            let patch_mca = try anvil.patch_region_chunk_raw(
+                mca_bytes.view_of(),
+                slot,
+                ts_u32,
+                anvil.COMPRESSION_ZLIB,
+                new_raw_nbt.view_of(),
+                anvil.DEFAULT_ZLIB_LEVEL,
+            )
+            let .Ok(updated_mca) = patch_mca else { fail .Mca }
+            mca_bytes = move updated_mca
+            region_saved.push(ci)
+            region_nbts.push(move new_raw_nbt)
+        }
+
+        if region_saved.len() > 0u64 {
+            std.sys.Fs.write_atomic(path, mca_bytes.view_of()) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+            let k: u64 = region_saved.len()
+            while k > 0u64 {
+                k -= 1u64
+                let ci: u64 = region_saved[k]
+                let .Ok(nbt_b) = try region_nbts.pop() else { break }
+                dw.chunk_cache[ci].base_nbt_bytes = move nbt_b
+                dw.chunk_cache[ci].dirty_save = false
+                dw.chunk_cache[ci].pending_edits.clear()
+                let saved_cp = mc_world.ChunkPos { x: dw.chunk_cache[ci].cx, z: dw.chunk_cache[ci].cz }
+                dw.block_entities.mark_chunk_saved(saved_cp)
+                total_saved += 1u64
+            }
+        }
+    }
+
+    dw.chunks_saved_total += total_saved
+    total_saved
+}
+
+pub fn DimWorld.unload_unviewed_clean_chunks(
+    mut dw: DimWorld,
+    slots: [SessionSlot],
+    keep_radius: i32,
+) -> u64 {
+    let unloaded: u64 = 0u64
+    let i: u64 = dw.chunk_cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if dw.chunk_cache[i].dirty_save {
+            continue
+        }
+        let cx: i32 = dw.chunk_cache[i].cx
+        let cz: i32 = dw.chunk_cache[i].cz
+        let needed: bool = for s in 0u64..slots.len() {
+            if !slots[s].active || slots[s].conn.phase != ConnPhase.Play || slots[s].conn.dimension != dw.dim {
+                continue
+            }
+            let dx: i32 = abs_i32_d(cx - slots[s].conn.current_chunk_x)
+            let dz: i32 = abs_i32_d(cz - slots[s].conn.current_chunk_z)
+            if dx <= keep_radius && dz <= keep_radius {
+                break true
+            }
+        } else { false }
+        if needed {
+            continue
+        }
+
+        let cp = mc_world.ChunkPos { x: cx, z: cz }
+        let rp = cp.region_pos()
+        if dw.regions.share_bucket(rp) is .Some(bucket) {
+            Shared.with_mutex(bucket.handle) { mut r =>
+                let _ = r.remove_chunk(cp)
+            }
+            bucket.release()
+        }
+        let _ = dw.chunk_index.remove(cp)
+
+        let last_idx: u64 = dw.chunk_cache.len() - 1u64
+        if i != last_idx {
+            let .Ok(moved_entry) = try dw.chunk_cache.pop() else { break }
+            let moved_cp = mc_world.ChunkPos { x: moved_entry.cx, z: moved_entry.cz }
+            dw.chunk_cache[i] = move moved_entry
+            dw.chunk_index.insert(moved_cp, i)
+        } else {
+            let .Ok(_dropped) = try dw.chunk_cache.pop() else { break }
+        }
+        unloaded += 1u64
+    }
+    dw.chunks_unloaded_total += unloaded
+    unloaded
+}
+
+priv fn abs_i32_d(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn floor_f64_i32_d(v: f64) -> i32 {
+    let i: i64 = v.to_i64()
+    if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
+}
+
+@inline(always)
+priv fn get_block_dim_or(host: WorldHost, dim: u8, pos: mc_world.BlockPos, fallback: u16) -> u16 {
+    let r: Option<u16> = try host.get_block_in_dim(dim, pos)
+    r ?? fallback
+}
+
+@inline(always)
+priv fn set_block_dim_best_effort(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, st: u16) {
+    let _old: u16 = host.set_block_in_dim(dim, pos, st) catch {
+        mc_world.WorldError.OutOfBounds => mc_world.AIR_STATE,
+        mc_world.WorldError.EmptyPalette => mc_world.AIR_STATE,
+        mc_world.WorldError.TruncatedData => mc_world.AIR_STATE,
+        mc_world.WorldError.InvalidPaletteIndex => mc_world.AIR_STATE,
+        mc_world.WorldError.InvalidNbt => mc_world.AIR_STATE,
+        mc_world.WorldError.InvalidMca => mc_world.AIR_STATE,
+        mc_world.WorldError.ChunkNotFound => mc_world.AIR_STATE,
+        mc_world.WorldError.UnsupportedCompression => mc_world.AIR_STATE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nether Portal (Obsidian Frame + Flint & Steel) & 1:8 Coordinate Scaling
+// ---------------------------------------------------------------------------
+
+priv fn is_portal_replaceable(st: u16) -> bool {
+    mc_world.is_air_state(st) || st == 2391u16 // air or fire
+}
+
+/// Checks if `inside_pos` lies inside a valid Vanilla Obsidian Nether Portal frame along
+/// `axis_x` (`true` => interior spans X and Y; `false` => interior spans Z and Y).
+/// Returns `(min_h, max_h, min_y, max_y)` of the interior rectangle if valid (`w in 2..=21, h in 3..=21`).
+priv fn detect_nether_portal_rect(
+    host: WorldHost,
+    dim: u8,
+    inside_pos: mc_world.BlockPos,
+    axis_x: bool,
+) -> Option<(i32, i32, i32, i32)> {
+    let start_st: u16 = get_block_dim_or(host, dim, inside_pos, mc_world.STONE_STATE)
+    if !is_portal_replaceable(start_st) {
+        return .None
+    }
+
+    // Walk downward to find the obsidian floor beneath `inside_pos`
+    let bot_y: i32 = inside_pos.y
+    let steps_down: i32 = 0
+    while steps_down < 22 {
+        let below_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.STONE_STATE)
+        if below_st == mc_world.OBSIDIAN_1211_STATE {
+            break
+        }
+        if !is_portal_replaceable(below_st) {
+            return .None
+        }
+        bot_y -= 1
+        steps_down += 1
+    }
+    let floor_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.AIR_STATE)
+    if floor_st != mc_world.OBSIDIAN_1211_STATE {
+        return .None
+    }
+
+    let h_origin: i32 = if axis_x { inside_pos.x } else { inside_pos.z }
+
+    // Expand left (-1) and right (+1) along the portal axis to find obsidian side pillars
+    let min_h: i32 = h_origin
+    let left_steps: i32 = 0
+    while left_steps < 22 {
+        let p = if axis_x {
+            mc_world.BlockPos { x: min_h - 1, y: bot_y, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: min_h - 1 }
+        }
+        let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+        if st == mc_world.OBSIDIAN_1211_STATE {
+            break
+        }
+        if !is_portal_replaceable(st) {
+            return .None
+        }
+        min_h -= 1
+        left_steps += 1
+    }
+
+    let max_h: i32 = h_origin
+    let right_steps: i32 = 0
+    while right_steps < 22 {
+        let p = if axis_x {
+            mc_world.BlockPos { x: max_h + 1, y: bot_y, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: max_h + 1 }
+        }
+        let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+        if st == mc_world.OBSIDIAN_1211_STATE {
+            break
+        }
+        if !is_portal_replaceable(st) {
+            return .None
+        }
+        max_h += 1
+        right_steps += 1
+    }
+
+    let width: i32 = max_h - min_h + 1
+    if width < 2 || width > 21 {
+        return .None
+    }
+
+    // Walk upward from `bot_y` checking each horizontal row is replaceable and flanked by obsidian
+    let max_y: i32 = bot_y - 1
+    for dy in 0i32..21i32 {
+        let cy: i32 = bot_y + dy
+        // Check if this entire row is the obsidian top bar
+        let all_obs: bool = for ch in min_h..=max_h {
+            let p = if axis_x {
+                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
+            } else {
+                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
+            }
+            let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+            if st != mc_world.OBSIDIAN_1211_STATE {
+                break false
+            }
+        } else { true }
+        if all_obs {
+            break
+        }
+
+        // Otherwise row must be replaceable interior with obsidian walls on both sides
+        let left_p = if axis_x {
+            mc_world.BlockPos { x: min_h - 1, y: cy, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: cy, z: min_h - 1 }
+        }
+        let right_p = if axis_x {
+            mc_world.BlockPos { x: max_h + 1, y: cy, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: cy, z: max_h + 1 }
+        }
+        let lst: u16 = get_block_dim_or(host, dim, left_p, mc_world.AIR_STATE)
+        let rst: u16 = get_block_dim_or(host, dim, right_p, mc_world.AIR_STATE)
+        if lst != mc_world.OBSIDIAN_1211_STATE || rst != mc_world.OBSIDIAN_1211_STATE {
+            return .None
+        }
+        for ch in min_h..=max_h {
+            let p = if axis_x {
+                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
+            } else {
+                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
+            }
+            let st: u16 = get_block_dim_or(host, dim, p, mc_world.STONE_STATE)
+            if !is_portal_replaceable(st) {
+                return .None
+            }
+        }
+        max_y = cy
+    }
+
+    let height: i32 = max_y - bot_y + 1
+    if height < 3 || height > 21 {
+        return .None
+    }
+
+    // Verify full obsidian bottom bar & top bar (corners are optional in Vanilla!)
+    for ch in min_h..=max_h {
+        let bp = if axis_x {
+            mc_world.BlockPos { x: ch, y: bot_y - 1, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: ch }
+        }
+        let tp = if axis_x {
+            mc_world.BlockPos { x: ch, y: max_y + 1, z: inside_pos.z }
+        } else {
+            mc_world.BlockPos { x: inside_pos.x, y: max_y + 1, z: ch }
+        }
+        let bst: u16 = get_block_dim_or(host, dim, bp, mc_world.AIR_STATE)
+        let tst: u16 = get_block_dim_or(host, dim, tp, mc_world.AIR_STATE)
+        if bst != mc_world.OBSIDIAN_1211_STATE || tst != mc_world.OBSIDIAN_1211_STATE {
+            return .None
+        }
+    }
+
+    .Some((min_h, max_h, bot_y, max_y))
+}
+
+/// Attempts to ignite a Nether Portal at `inside_pos` in `slots[actor_idx].conn.dimension`.
+/// Fills the interior with `nether_portal[axis=x|z]` and broadcasts `BlockUpdate (0x09)`.
+pub fn try_ignite_nether_portal(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    inside_pos: mc_world.BlockPos,
+    mut host: WorldHost,
+) -> bool {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    if dim == DIM_END {
+        return false
+    }
+    let found_x = detect_nether_portal_rect(host, dim, inside_pos, true)
+    let axis_x = true
+    let rect_opt = found_x
+    if rect_opt.is_none() {
+        rect_opt = detect_nether_portal_rect(host, dim, inside_pos, false)
+        axis_x = false
+    }
+    let .Some((min_h, max_h, min_y, max_y)) = rect_opt else {
+        return false
+    }
+    let portal_st: u16 = if axis_x { mc_world.NETHER_PORTAL_X_STATE } else { mc_world.NETHER_PORTAL_Z_STATE }
+    for cy in min_y..=max_y {
+        for ch in min_h..=max_h {
+            let p = if axis_x {
+                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
+            } else {
+                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
+            }
+            if (try host.set_block_in_dim(dim, p, portal_st)) is .Ok(_) {
+                broadcast_block_update_in_dim(mut slots, dim, p, portal_st)
+            }
+        }
+    }
+    true
+}
+
+/// Computes Vanilla 1.21.1 Nether Portal `1:8` destination `(target_dim, bx, by, bz)`.
+pub fn scale_nether_portal_coords(from_dim: u8, x: f64, y: f64, z: f64) -> (u8, i32, i32, i32) {
+    let bx: i32 = floor_f64_i32_d(x)
+    let by: i32 = floor_f64_i32_d(y)
+    let bz: i32 = floor_f64_i32_d(z)
+    if from_dim == DIM_OVERWORLD {
+        // 1:8 Overworld -> Nether scaling (arithmetic floor div 8)
+        let nx: i32 = if bx >= 0 { bx / 8 } else { (bx - 7) / 8 }
+        let nz: i32 = if bz >= 0 { bz / 8 } else { (bz - 7) / 8 }
+        let ny: i32 = if by < 40 { 48 } else if by > 110 { 96 } else { by }
+        (DIM_NETHER, nx, ny, nz)
+    } else {
+        // 8:1 Nether -> Overworld scaling
+        let ox: i32 = bx * 8
+        let oz: i32 = bz * 8
+        let oy: i32 = if by < 64 { 66 } else if by > 120 { 96 } else { by }
+        (DIM_OVERWORLD, ox, oy, oz)
+    }
+}
+
+/// Finds an existing arrival Nether Portal near `(bx, by, bz)` in `dim` or builds a safe
+/// `4x5` obsidian + `nether_portal` arrival gate with solid obsidian footing, returning `(x, y, z)`.
+pub fn ensure_arrival_nether_portal(
+    mut host: WorldHost,
+    dim: u8,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> (f64, f64, f64) needs { std.sys.Fs } {
+    let center_cp = mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }
+    // Ensure center + immediate neighbor chunks are loaded so portal placement never spans unloaded chunk edges
+    for dz in -1i32..=1i32 {
+        for dx in -1i32..=1i32 {
+            let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: center_cp.x + dx, z: center_cp.z + dz })
+        }
+    }
+
+    // Pick a grounded Y in the destination dimension
+    let base_y: i32 = if dim == DIM_OVERWORLD {
+        let sy: i32 = host.surface_y_in_dim(DIM_OVERWORLD, bx, bz)
+        if sy < 62 { 64 } else if sy > 200 { 100 } else { sy + 1 }
+    } else {
+        let clamped: i32 = if by < 40 { 52 } else if by > 106 { 92 } else { by }
+        clamped
+    }
+
+    // Search +/- 8 blocks for an existing Nether Portal block first
+    for dy in -8i32..=8i32 {
+        let py: i32 = base_y + dy
+        if py < dim_min_y(dim) + 2 || py > dim_max_y(dim) - 4 { continue }
+        for dz in -8i32..=8i32 {
+            for dx in -8i32..=8i32 {
+                let cand = mc_world.BlockPos { x: bx + dx, y: py, z: bz + dz }
+                if (try host.get_block_in_dim(dim, cand)) is .Ok(st) && mc_world.is_nether_portal_state(st) {
+                    return (cand.x.to_f64() + 0.5, cand.y.to_f64(), cand.z.to_f64() + 0.5)
+                }
+            }
+        }
+    }
+
+    // Build a clean 4x5 Obsidian Nether Portal along X (`x in bx-1..=bx+2`, `y in base_y-1..=base_y+3`, `z = bz`)
+    // plus a 3-deep obsidian landing shelf (`z in bz-1..=bz+1`) and clear headroom (`y in base_y..=base_y+2`)
+    for lx in (bx - 1)..=(bx + 2) {
+        for lz in (bz - 1)..=(bz + 1) {
+            set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: base_y - 1, z: lz }, mc_world.OBSIDIAN_1211_STATE)
+            for ly in base_y..=(base_y + 2) {
+                set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: ly, z: lz }, mc_world.AIR_STATE)
+            }
+        }
+    }
+    // Frame sides & top bar
+    for ly in (base_y - 1)..=(base_y + 3) {
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: bx - 1, y: ly, z: bz }, mc_world.OBSIDIAN_1211_STATE)
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: bx + 2, y: ly, z: bz }, mc_world.OBSIDIAN_1211_STATE)
+    }
+    for lx in bx..=(bx + 1) {
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: base_y + 3, z: bz }, mc_world.OBSIDIAN_1211_STATE)
+        for ly in base_y..=(base_y + 2) {
+            set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: ly, z: bz }, mc_world.NETHER_PORTAL_X_STATE)
+        }
+    }
+
+    (bx.to_f64() + 0.5, base_y.to_f64(), bz.to_f64() + 0.5)
+}
+
+// ---------------------------------------------------------------------------
+// End Portal Frame Activation (`ender_eye`) & The End Arrival Platform
+// ---------------------------------------------------------------------------
+
+/// Checks whether `(cx, y, cz)` is the center of a complete 12-block ring of `eye=true`
+/// `end_portal_frame` blocks (`(cx +- 2, y, cz - 1..=cz + 1)` and `(cx - 1..=cx + 1, y, cz +- 2)`).
+priv fn is_complete_end_portal_ring(host: WorldHost, dim: u8, cx: i32, y: i32, cz: i32) -> bool {
+    for d in -1i32..=1i32 {
+        let p_n = mc_world.BlockPos { x: cx + d, y, z: cz - 2 }
+        let p_s = mc_world.BlockPos { x: cx + d, y, z: cz + 2 }
+        let p_w = mc_world.BlockPos { x: cx - 2, y, z: cz + d }
+        let p_e = mc_world.BlockPos { x: cx + 2, y, z: cz + d }
+        let sn: u16 = get_block_dim_or(host, dim, p_n, mc_world.AIR_STATE)
+        let ss: u16 = get_block_dim_or(host, dim, p_s, mc_world.AIR_STATE)
+        let sw: u16 = get_block_dim_or(host, dim, p_w, mc_world.AIR_STATE)
+        let se: u16 = get_block_dim_or(host, dim, p_e, mc_world.AIR_STATE)
+        if !mc_world.end_portal_frame_has_eye(sn)
+            || !mc_world.end_portal_frame_has_eye(ss)
+            || !mc_world.end_portal_frame_has_eye(sw)
+            || !mc_world.end_portal_frame_has_eye(se)
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Inserts an `ender_eye` into an uneyed `end_portal_frame` at `frame_pos`; if this completes
+/// the 12-frame Vanilla ring, lights all 9 interior blocks with `END_PORTAL_STATE (7406)`!
+pub fn try_place_eye_of_ender(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    frame_pos: mc_world.BlockPos,
+    sequence: i32,
+    mut host: WorldHost,
+) -> bool {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let cur_st: u16 = get_block_dim_or(host, dim, frame_pos, mc_world.AIR_STATE)
+    if !mc_world.is_end_portal_frame_state(cur_st) || mc_world.end_portal_frame_has_eye(cur_st) {
+        return false
+    }
+    let next_st: u16 = mc_world.end_portal_frame_with_eye(cur_st, true)
+    let set_ok = try host.set_block_in_dim(dim, frame_pos, next_st)
+    if set_ok is .Err(_) {
+        return false
+    }
+
+    // Consume 1 ender_eye in Survival mode
+    let gm: i32 = slots[actor_idx].conn.game_mode
+    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {
+        slots[actor_idx].conn.hotbar[hs].count -= 1
+        if slots[actor_idx].conn.hotbar[hs].count <= 0 {
+            slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+        }
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs)
+    }
+
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    broadcast_block_update_in_dim(mut slots, dim, frame_pos, next_st)
+
+    // Search nearby candidate 3x3 ring centers (`dx, dz in -2..=2`)
+    for dz in -2i32..=2i32 {
+        for dx in -2i32..=2i32 {
+            let cx: i32 = frame_pos.x + dx
+            let cz: i32 = frame_pos.z + dz
+            if is_complete_end_portal_ring(host, dim, cx, frame_pos.y, cz) {
+                for iz in -1i32..=1i32 {
+                    for ix in -1i32..=1i32 {
+                        let ep = mc_world.BlockPos { x: cx + ix, y: frame_pos.y, z: cz + iz }
+                        if (try host.set_block_in_dim(dim, ep, mc_world.END_PORTAL_STATE)) is .Ok(_) {
+                            broadcast_block_update_in_dim(mut slots, dim, ep, mc_world.END_PORTAL_STATE)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
+    true
+}
+
+/// Ensures the iconic Vanilla 5x5 obsidian End arrival platform at `(100, 48, 0)` exists in
+/// `DIM_END` (`DIM1`) with clear air above, returning `(100.5, 49.0, 0.5)`.
+pub fn ensure_end_spawn_platform(mut host: WorldHost) -> (f64, f64, f64) needs { std.sys.Fs } {
+    let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(100), z: 0 }
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, cp)
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: cp.x, z: -1 })
+    for lx in 98i32..=102i32 {
+        for lz in -2i32..=2i32 {
+            set_block_dim_best_effort(mut host, DIM_END, mc_world.BlockPos { x: lx, y: 48, z: lz }, mc_world.OBSIDIAN_1211_STATE)
+            for ly in 49i32..=52i32 {
+                set_block_dim_best_effort(mut host, DIM_END, mc_world.BlockPos { x: lx, y: ly, z: lz }, mc_world.AIR_STATE)
+            }
+        }
+    }
+    (100.5, 49.0, 0.5)
+}
+
+// ---------------------------------------------------------------------------
+// Authentic Protocol 767 Dimension Switch (`Respawn 0x47` + `GameEvent 13` + `ChunkBatch`)
+// ---------------------------------------------------------------------------
+
+/// Broadcasts `BlockUpdate (0x09)` only to Play players currently in `dim` within view range.
+pub fn broadcast_block_update_in_dim(
+    mut slots: Vec<SessionSlot>,
+    dim: u8,
+    pos: mc_world.BlockPos,
+    new_state: u16,
+) {
+    let upd = encode_block_update(pos, new_state.to_i32())
+    let bx: f64 = pos.x.to_f64() + 0.5
+    let bz: f64 = pos.z.to_f64() + 0.5
+    let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim {
+            continue
+        }
+        let dx: f64 = slots[i].conn.x - bx
+        let dz: f64 = slots[i].conn.z - bz
+        if dx * dx + dz * dz <= max_d2 {
+            send_packet(mut slots[i].conn, S2C_BLOCK_UPDATE, upd.view_of())
+        }
+    }
+}
+
+/// Performs a clean, zero-disconnect Vanilla 1.21.1 (Protocol 767) dimension transition for
+/// `slots[actor_idx]` into `target_dim` at `(tx, ty, tz)`:
+/// 1. Cleans up old-dimension peer/mob entity visibility
+/// 2. Sends `RespawnS2C (0x47)` with target dimension type ID & identifier
+/// 3. Sends `GameEventS2C (0x22, 13 = StartWaitingForLevelChunks)`
+/// 4. Sends `SetDefaultSpawnPosition`, `SetTime`, `SetHealth`, `SetExperience`, `SetHeldItem`
+/// 5. Sends `SetChunkCacheCenter (0x54)` + `ChunkBatchStart (0x0D)` + target dimension's
+///    `ChunkData (0x27)` packets (24 sections Overworld / 16 sections Nether & End) +
+///    `ChunkBatchFinished (0x0C)`
+/// 6. Sends `SynchronizePlayerPosition (0x40)` with a fresh `teleport_id`
+pub fn transition_player_dimension(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_dim: u8,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
+        return
+    }
+    let actor_eid: i32 = slots[actor_idx].conn.entity_id
+
+    // 1. Tell peers in old dimension to despawn this player; clear player's old-dimension known peers & mobs
+    let rem_self = encode_remove_entity(actor_eid)
+    for pi in 0u64..slots.len() {
+        if pi == actor_idx || !slots[pi].active || slots[pi].conn.phase != ConnPhase.Play {
+            continue
+        }
+        if vec_contains_i32(slots[pi].conn.known_peers.view_of(), actor_eid) {
+            send_packet(mut slots[pi].conn, S2C_REMOVE_ENTITIES, rem_self.view_of())
+            vec_remove_i32(mut slots[pi].conn.known_peers, actor_eid)
+        }
+    }
+    slots[actor_idx].conn.known_peers.clear()
+    for mw in 0u64..slots[actor_idx].conn.known_mobs.len() {
+        slots[actor_idx].conn.known_mobs[mw] = 0u64
+    }
+    slots[actor_idx].conn.sent_chunks.clear()
+    slots[actor_idx].conn.pending_chunk_queue.clear()
+    slots[actor_idx].conn.unacked_chunk_batches = 0u64
+    slots[actor_idx].conn.dig_active = false
+    if slots[actor_idx].conn.open_window_id != 0u8 {
+        slots[actor_idx].conn.open_window_id = 0u8
+        slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
+    }
+
+    // 2. Update authoritative player dimension & coordinates
+    let target_cx: i32 = mc_world.floor_div_16(floor_f64_i32_d(tx))
+    let target_cz: i32 = mc_world.floor_div_16(floor_f64_i32_d(tz))
+    slots[actor_idx].conn.dimension = target_dim
+    slots[actor_idx].conn.x = tx
+    slots[actor_idx].conn.y = ty
+    slots[actor_idx].conn.z = tz
+    slots[actor_idx].conn.last_sent_x = tx
+    slots[actor_idx].conn.last_sent_y = ty
+    slots[actor_idx].conn.last_sent_z = tz
+    slots[actor_idx].conn.current_chunk_x = target_cx
+    slots[actor_idx].conn.current_chunk_z = target_cz
+    slots[actor_idx].conn.pos_dirty = true
+    slots[actor_idx].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+    slots[actor_idx].conn.teleport_id += 1
+    let tid: i32 = slots[actor_idx].conn.teleport_id
+    host.dimension_switches += 1u64
+
+    // 3. Emit RespawnS2C (0x47)
+    let resp = encode_respawn_for_dim(
+        dim_registry_type_id(target_dim),
+        dim_resource_name(target_dim),
+        host.seed.to_i64(),
+        slots[actor_idx].conn.game_mode.to_u8(),
+        0x03u8,
+    )
+    send_packet(mut slots[actor_idx].conn, S2C_RESPAWN, resp.view_of())
+
+    // 4. Emit GameEvent(13 = StartWaitingForLevelChunks) (0x22)
+    let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
+    send_packet(mut slots[actor_idx].conn, S2C_GAME_EVENT, ge.view_of())
+
+    // 5. Sync spawn, time, health, XP, held slot
+    let spawn = std.bytes.Bytes.with_capacity(16u64)
+    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32_d(tx), ty.to_i32(), floor_f64_i32_d(tz)))
+    write_f32_be(mut spawn, 0.0f32)
+    send_packet(mut slots[actor_idx].conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+
+    let tpkt = encode_set_time(host.world_age, host.day_time)
+    send_packet(mut slots[actor_idx].conn, S2C_SET_TIME, tpkt.view_of())
+
+    let hp_pkt = encode_set_health(
+        slots[actor_idx].conn.health,
+        slots[actor_idx].conn.food,
+        slots[actor_idx].conn.saturation,
+    )
+    send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+
+    let xp_pkt = encode_set_experience(
+        slots[actor_idx].conn.xp_progress,
+        slots[actor_idx].conn.xp_level,
+        slots[actor_idx].conn.xp_total,
+    )
+    send_packet(mut slots[actor_idx].conn, S2C_SET_EXPERIENCE, xp_pkt.view_of())
+
+    let held = std.bytes.Bytes.with_capacity(1u64)
+    held.push_byte(slots[actor_idx].conn.held_slot.to_u8())
+    send_packet(mut slots[actor_idx].conn, S2C_SET_HELD_ITEM, held.view_of())
+
+    // 6. SetChunkCacheCenter (0x54) + ChunkBatchStart/ChunkData/ChunkBatchFinished for target dimension
+    let center = encode_set_center_chunk(target_cx, target_cz)
+    send_packet(mut slots[actor_idx].conn, S2C_SET_CENTER_CHUNK, center.view_of())
+
+    let coords = collect_sorted_chunk_coords_around(target_cx, target_cz, host.chunk_radius)
+    for i in 0u64..coords.len() {
+        slots[actor_idx].conn.pending_chunk_queue.push(coords[i])
+    }
+    let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, 25u64)
+
+    // 7. SynchronizePlayerPosition (0x40)
+    let pos_buf = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos_buf, tx)
+    write_f64_be(mut pos_buf, ty)
+    write_f64_be(mut pos_buf, tz)
+    write_f32_be(mut pos_buf, slots[actor_idx].conn.yaw)
+    write_f32_be(mut pos_buf, slots[actor_idx].conn.pitch)
+    pos_buf.push_byte(0u8)
+    write_varint(mut pos_buf, tid)
+    send_packet(mut slots[actor_idx].conn, S2C_SYNC_PLAYER_POS, pos_buf.view_of())
+
+    // 8. Reclaim clean unviewed chunks across all 3 dimensions
+    let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)
+}
+
+/// Checks if `slots[actor_idx]` has stepped into a `nether_portal` (`5864`/`5865`) or
+/// `end_portal` (`7406`) block and performs the full Vanilla dimension switch when cooldown is 0.
+pub fn check_player_portal_entry(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    mut host: WorldHost,
+) -> bool needs { std.sys.Fs } {
+    if actor_idx >= slots.len()
+        || !slots[actor_idx].active
+        || slots[actor_idx].conn.phase != ConnPhase.Play
+        || slots[actor_idx].conn.is_dead
+        || slots[actor_idx].conn.portal_cooldown_ticks > 0u16
+    {
+        return false
+    }
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let bx: i32 = floor_f64_i32_d(slots[actor_idx].conn.x)
+    let by: i32 = floor_f64_i32_d(slots[actor_idx].conn.y)
+    let bz: i32 = floor_f64_i32_d(slots[actor_idx].conn.z)
+    let feet_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: bx, y: by, z: bz }, mc_world.AIR_STATE)
+
+    if mc_world.is_nether_portal_state(feet_st) && dim != DIM_END {
+        let (target_dim, dest_x, dest_y, dest_z) = scale_nether_portal_coords(
+            dim,
+            slots[actor_idx].conn.x,
+            slots[actor_idx].conn.y,
+            slots[actor_idx].conn.z,
+        )
+        let (ax, ay, az) = ensure_arrival_nether_portal(mut host, target_dim, dest_x, dest_y, dest_z)
+        transition_player_dimension(mut slots, actor_idx, target_dim, ax, ay, az, mut host)
+        return true
+    }
+
+    if mc_world.is_end_portal_state(feet_st) {
+        if dim == DIM_END {
+            transition_player_dimension(
+                mut slots,
+                actor_idx,
+                DIM_OVERWORLD,
+                host.spawn_x,
+                host.spawn_y,
+                host.spawn_z,
+                mut host,
+            )
+            return true
+        }
+        let (ex, ey, ez) = ensure_end_spawn_platform(mut host)
+        transition_player_dimension(mut slots, actor_idx, DIM_END, ex, ey, ez, mut host)
+        return true
+    }
+
+    false
+}

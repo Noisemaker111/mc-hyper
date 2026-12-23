@@ -355,11 +355,25 @@ pub fn handle_player_perform_respawn(
     slots[actor_idx].conn.saturation = 5.0f32
     slots[actor_idx].conn.hurt_cooldown = 20u8
     slots[actor_idx].conn.regen_ticks = 0u16
+    slots[actor_idx].conn.yaw = 0.0f32
+    slots[actor_idx].conn.pitch = 0.0f32
+
+    if slots[actor_idx].conn.dimension != DIM_OVERWORLD {
+        transition_player_dimension(
+            mut slots,
+            actor_idx,
+            DIM_OVERWORLD,
+            host.spawn_x,
+            host.spawn_y,
+            host.spawn_z,
+            mut host,
+        )
+        return
+    }
+
     slots[actor_idx].conn.x = host.spawn_x
     slots[actor_idx].conn.y = host.spawn_y
     slots[actor_idx].conn.z = host.spawn_z
-    slots[actor_idx].conn.yaw = 0.0f32
-    slots[actor_idx].conn.pitch = 0.0f32
     slots[actor_idx].conn.pos_dirty = true
     slots[actor_idx].conn.teleport_id += 1
     let tid: i32 = slots[actor_idx].conn.teleport_id
@@ -467,6 +481,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         for si in 0u64..slots.len() {
             if !slots[si].active
                 || slots[si].conn.phase != ConnPhase.Play
+                || slots[si].conn.dimension != DIM_OVERWORLD
                 || slots[si].conn.game_mode != 0
                 || slots[si].conn.is_dead
                 || slots[si].conn.hurt_cooldown > 0u8
@@ -611,9 +626,9 @@ pub fn step_night_hostile_spawning(slots: [SessionSlot], mut host: WorldHost) ->
     if host.mobs.hostile_count() >= MAX_HOSTILE_MOBS {
         return 0u64
     }
-    // Find first online Play player as anchor
+    // Find first online Overworld Play player as anchor
     let anchor_idx: u64 = for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && !slots[si].conn.is_dead {
+        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == DIM_OVERWORLD && !slots[si].conn.is_dead {
             break si
         }
     } else { slots.len() }

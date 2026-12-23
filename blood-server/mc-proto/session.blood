@@ -23,6 +23,7 @@ pub enum ConnPhase {
 pub enum ClientAction {
     EnteredPlay,
     ChunkBoundaryCrossed { cx: i32, cz: i32 },
+    CheckPortal,
     FlushChunkBatch,
     ChatCommand { cmd: str },
     ChatMessage { msg: str },
@@ -48,6 +49,8 @@ pub struct ConnState {
     pub client_has_core_pack: bool
     pub username: str
     pub uuid: Vec<u8>
+    pub dimension: u8
+    pub portal_cooldown_ticks: u16
     pub game_mode: i32
     pub health: f32
     pub food: i32
@@ -143,6 +146,8 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         client_has_core_pack: false,
         username: "",
         uuid: default_uuid_bytes(),
+        dimension: DIM_OVERWORLD,
+        portal_cooldown_ticks: 0u16,
         game_mode: 1, // creative by default; switchable via /gamemode survival
         health: 20.0f32,
         food: 20,
@@ -445,11 +450,12 @@ priv fn flush_next_chunk_batch(
     let empty: [u8] = []
     send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
     let thresh: i32 = conn.compression_threshold
+    let dim: u8 = conn.dimension
     for i in 0u64..batch_n {
         let cp = conn.pending_chunk_queue[i]
-        let ci: u64 = host.ensure_chunk_loaded(cp)
-        host.ensure_chunk_framed(ci, thresh)
-        conn.tx.push_bytes(host.chunk_cache[ci].framed_chunk.view_of())
+        let ci: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
+        host.ensure_chunk_framed_in_dim(dim, ci, thresh)
+        host.push_framed_chunk_in_dim(dim, ci, mut conn.tx)
         conn.packets_out += 1u64
         conn.sent_chunks.push(cp)
     }
@@ -700,6 +706,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         conn.on_ground = on_ground
         conn.pos_dirty = true
         check_chunk_crossing(conn, mut actions)
+        actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_POS_ROT {
         let (x, p1) = read_f64_be(payload, 0u64)?
         let (y, p2) = read_f64_be(payload, p1)?
@@ -715,6 +722,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         conn.on_ground = on_ground
         conn.pos_dirty = true
         check_chunk_crossing(conn, mut actions)
+        actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_ROT {
         let (yaw, p1) = read_f32_be(payload, 0u64)?
         let (pitch, p2) = read_f32_be(payload, p1)?
@@ -879,17 +887,18 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
     }
 }
 
-/// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players within tracking range.
+/// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players in the same dimension within tracking range.
 priv fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
     let ack = encode_ack_block_change(sequence)
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
 
+    let dim: u8 = slots[actor_idx].conn.dimension
     let upd = encode_block_update(pos, new_state.to_i32())
     let bx: f64 = pos.x.to_f64() + 0.5
     let bz: f64 = pos.z.to_f64() + 0.5
     let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
     for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim {
             continue
         }
         let dx: f64 = slots[i].conn.x - bx
@@ -966,14 +975,41 @@ priv fn handle_slash_command(
     let reply: str = ""
 
     if head == "tps" {
-        reply = host.metrics.format_tps_report(
+        let base_tps = host.metrics.format_tps_report(
             online,
-            host.chunk_cache.len(),
+            host.chunk_cache.len() + host.nether.chunk_cache.len() + host.the_end.chunk_cache.len(),
             host.mobs.len(),
             host.chunks_streamed_total,
             host.chunks_unloaded_total,
             host.day_time,
         )
+        let dname = dim_resource_name(slots[actor_idx].conn.dimension)
+        reply = "${base_tps} | dim=${dname} wg=${host.worldgen_chunks_generated} switches=${host.dimension_switches}"
+    } else if head == "dim" || head == "dimension" {
+        if tokens.len() >= 2u64 {
+            if parse_dimension_name(tokens[1]) is .Some(target_dim) {
+                let (tx, ty, tz): (f64, f64, f64) = if target_dim == DIM_OVERWORLD {
+                    (host.spawn_x, host.spawn_y, host.spawn_z)
+                } else if target_dim == DIM_NETHER {
+                    let (_, nx, ny, nz) = scale_nether_portal_coords(
+                        DIM_OVERWORLD,
+                        slots[actor_idx].conn.x,
+                        slots[actor_idx].conn.y,
+                        slots[actor_idx].conn.z,
+                    )
+                    ensure_arrival_nether_portal(mut host, DIM_NETHER, nx, ny, nz)
+                } else {
+                    ensure_end_spawn_platform(mut host)
+                }
+                transition_player_dimension(mut slots, actor_idx, target_dim, tx, ty, tz, mut host)
+                need_vis = true
+                reply = "Switched ${slots[actor_idx].conn.username} to ${dim_resource_name(target_dim)} at (${tx.to_i64()}, ${ty.to_i64()}, ${tz.to_i64()})"
+            } else {
+                reply = "Unknown dimension '${tokens[1]}'. Use: overworld, nether, end"
+            }
+        } else {
+            reply = "Current dimension: ${dim_resource_name(slots[actor_idx].conn.dimension)}"
+        }
     } else if head == "save-all" {
         if host.world_dir == "" {
             reply = "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
@@ -1270,27 +1306,30 @@ priv fn complete_block_break(
     mut host: WorldHost,
 ) {
     let gm: i32 = slots[actor_idx].conn.game_mode
-    let res = try host.set_block(pos, mc_world.AIR_STATE)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
     if res is .Ok(old_state) {
         host.metrics.blocks_broken += 1u64
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
-        // Drop stored block entity contents (e.g. chest / furnace items) & clean up BE
-        let be_drops = host.block_entities.remove_at(pos)
-        for bi in 0u64..be_drops.len() {
-            let st = be_drops[bi]
-            if !st.is_empty() {
-                let d = host.drops.spawn(
-                    st.item_id,
-                    st.count,
-                    pos.x.to_f64() + 0.5,
-                    pos.y.to_f64() + 0.35,
-                    pos.z.to_f64() + 0.5,
-                )
-                broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
+        if dim == DIM_OVERWORLD {
+            // Drop stored block entity contents (e.g. chest / furnace items) & clean up BE
+            let be_drops = host.block_entities.remove_at(pos)
+            for bi in 0u64..be_drops.len() {
+                let st = be_drops[bi]
+                if !st.is_empty() {
+                    let d = host.drops.spawn(
+                        st.item_id,
+                        st.count,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 0.35,
+                        pos.z.to_f64() + 0.5,
+                    )
+                    broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
+                }
             }
+            // Trigger neighbor fluid & redstone ticks
+            schedule_updates_around(mut host, pos, host.world_age)
         }
-        // Trigger neighbor fluid & redstone ticks
-        schedule_updates_around(mut host, pos, host.world_age)
         if gm == 0 {
             let harvest_ok: bool = if enforce_harvest {
                 can_harvest_block(old_state, held_item_id)
@@ -1323,9 +1362,10 @@ priv fn reject_block_change(
     sequence: i32,
     host: WorldHost,
 ) {
+    let dim: u8 = slots[actor_idx].conn.dimension
     let ack = encode_ack_block_change(sequence)
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-    if (try host.get_block(pos)) is .Ok(cur_st) {
+    if (try host.get_block_in_dim(dim, pos)) is .Ok(cur_st) {
         let resync = encode_block_update(pos, cur_st.to_i32())
         send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
     }
@@ -1365,6 +1405,11 @@ pub fn dispatch_client_actions(
                     stream_chunks_for_player(mut slots, actor_idx, cx, cz, mut host)
                 }
             },
+            ClientAction.CheckPortal => {
+                if check_player_portal_entry(mut slots, actor_idx, mut host) {
+                    need_vis_sync = true
+                }
+            },
             ClientAction.FlushChunkBatch => {
                 if slots[actor_idx].conn.pending_chunk_queue.len() > 0u64 {
                     let desired_i: i32 = slots[actor_idx].conn.desired_chunks_per_tick.to_i32()
@@ -1384,6 +1429,7 @@ pub fn dispatch_client_actions(
             },
             ClientAction.StartDig { pos, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
+                let dim: u8 = slots[actor_idx].conn.dimension
                 let reach_ok: bool = is_within_reach(
                     slots[actor_idx].conn.x,
                     slots[actor_idx].conn.y,
@@ -1395,7 +1441,7 @@ pub fn dispatch_client_actions(
                     reject_block_change(mut slots, actor_idx, pos, sequence, host)
                     continue
                 }
-                let prev_res = try host.get_block(pos)
+                let prev_res = try host.get_block_in_dim(dim, pos)
                 let .Ok(prev_state) = prev_res else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
@@ -1438,6 +1484,7 @@ pub fn dispatch_client_actions(
             },
             ClientAction.FinishDig { pos, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
+                let dim: u8 = slots[actor_idx].conn.dimension
                 let reach_ok: bool = is_within_reach(
                     slots[actor_idx].conn.x,
                     slots[actor_idx].conn.y,
@@ -1450,7 +1497,7 @@ pub fn dispatch_client_actions(
                     reject_block_change(mut slots, actor_idx, pos, sequence, host)
                     continue
                 }
-                let prev_res = try host.get_block(pos)
+                let prev_res = try host.get_block_in_dim(dim, pos)
                 let .Ok(prev_state) = prev_res else {
                     slots[actor_idx].conn.dig_active = false
                     let ack = encode_ack_block_change(sequence)
@@ -1505,7 +1552,28 @@ pub fn dispatch_client_actions(
             },
             ClientAction.PlaceBlock { clicked, face, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
-                let existing_res = try host.get_block(clicked)
+                let dim: u8 = slots[actor_idx].conn.dimension
+                let existing_res = try host.get_block_in_dim(dim, clicked)
+
+                // Check held item first for End Portal Eye placement & Flint-and-Steel Nether Portal ignition
+                let hs0: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                let held_id0: i32 = if hs0 < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[hs0].is_empty() {
+                    slots[actor_idx].conn.hotbar[hs0].item_id
+                } else {
+                    0
+                }
+                if held_id0 == ITEM_ENDER_EYE && existing_res is .Ok(ex_st) && mc_world.is_end_portal_frame_state(ex_st) {
+                    if try_place_eye_of_ender(mut slots, actor_idx, clicked, sequence, mut host) {
+                        continue
+                    }
+                }
+                if held_id0 == ITEM_FLINT_AND_STEEL {
+                    let ignite_pos = offset_by_face(clicked, face)
+                    let ack = encode_ack_block_change(sequence)
+                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                    let _ = try_ignite_nether_portal(mut slots, actor_idx, ignite_pos, mut host)
+                    continue
+                }
 
                 // Right-clicking interactive blocks (crafting_table, chest, furnace/blast_furnace/smoker,
                 // lever, repeater, oak_door) before falling back to block placement.
@@ -1675,10 +1743,10 @@ pub fn dispatch_client_actions(
                 }
 
                 let .Some(place_state) = place_state_opt else { continue }
-                let res = try host.set_block(target_pos, place_state)
+                let res = try host.set_block_in_dim(dim, target_pos, place_state)
                 if res is .Ok(_) {
                     host.metrics.blocks_placed += 1u64
-                    if block_entity_kind_for_state(place_state) is .Some(be_kind) {
+                    if dim == DIM_OVERWORLD && block_entity_kind_for_state(place_state) is .Some(be_kind) {
                         let _ = host.block_entities.ensure_at(target_pos, be_kind)
                         host.mark_chunk_dirty_save(target_pos.chunk_pos())
                     }
@@ -1695,7 +1763,9 @@ pub fn dispatch_client_actions(
                         sync_hotbar_slot(mut slots[actor_idx].conn, hs)
                     }
                     broadcast_block_update(mut slots, actor_idx, target_pos, place_state, sequence)
-                    schedule_updates_around(mut host, target_pos, host.world_age)
+                    if dim == DIM_OVERWORLD {
+                        schedule_updates_around(mut host, target_pos, host.world_age)
+                    }
                 } else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
@@ -1914,7 +1984,8 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
             }
             let target_slot: u64 = play_indices[ti]
             let target_eid: i32 = slots[target_slot].conn.entity_id
-            let is_vis: bool = mc_tick.is_entity_visible(host.visibility_bits.view_of(), vi, ti, words)
+            let same_dim: bool = slots[viewer_slot].conn.dimension == slots[target_slot].conn.dimension
+            let is_vis: bool = same_dim && mc_tick.is_entity_visible(host.visibility_bits.view_of(), vi, ti, words)
             let already_known: bool = vec_contains_i32(slots[viewer_slot].conn.known_peers.view_of(), target_eid)
 
             if is_vis && !already_known {
@@ -2065,7 +2136,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     host.player_py_scratch.clear()
     host.player_pz_scratch.clear()
     for i in 0u64..slots.len() {
-        if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_OVERWORLD {
             play_indices.push(i)
             host.player_px_scratch.push(slots[i].conn.x)
             host.player_py_scratch.push(slots[i].conn.y)
@@ -2305,6 +2376,12 @@ pub fn step_server_tick(
 
     host.world_age += 1i64
     host.day_time = (host.day_time + 1i64) % 24_000i64
+
+    for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.portal_cooldown_ticks > 0u16 {
+            slots[si].conn.portal_cooldown_ticks -= 1u16
+        }
+    }
 
     let _bt_changed: u64 = step_world_block_ticks(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)

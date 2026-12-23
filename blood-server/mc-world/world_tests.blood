@@ -195,3 +195,38 @@ test "blood-anvil bridge preserves full NBT properties, modded blocks, and block
     assert col.block_entities.len() == 1u64
     assert col.block_entities[0].id == "minecraft:chest"
 }
+
+test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip through blood-anvil" {
+    // 1. Real 1.21.1 Overworld chunk from blood-worldgen
+    let eng = OverworldGenEngine.new(123456789i64)
+    let (wg_chunk, wg_nbt) = eng.generate_chunk(ChunkPos { x: 12i32, z: -7i32 })
+    assert eng.chunks_generated == 1u64
+    assert wg_chunk.non_air_count() > 20_000u64
+    assert wg_chunk.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
+    assert wg_nbt.len() > 256u64
+    let decoded_wg = chunk_from_anvil_bytes(wg_nbt.view_of())?
+    assert decoded_wg.pos == ChunkPos { x: 12i32, z: -7i32 }
+    assert decoded_wg.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
+
+    // 2. Nether (DIM-1) 16-section chunk + nether_portal axis=z property round-trip
+    let n_chunk = generate_nether_chunk(ChunkPos { x: 0i32, z: 0i32 }, 42u64)
+    assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
+    assert n_chunk.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
+    let _ = n_chunk.set_block(4u8, 64i32, 4u8, NETHER_PORTAL_Z_STATE)?
+    let n_wire = n_chunk.encode_wire_data_range(4u64, 16u64)
+    assert n_wire.len() > 16u64 * 8u64
+    let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 10i64)
+    let n_encoded = anvil.encode_nbt(n_root)
+    let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of())?
+    assert n_reloaded.get_block(4u8, 64i32, 4u8)? == NETHER_PORTAL_Z_STATE
+
+    // 3. The End (DIM1) 16-section chunk + obsidian platform at (100, 48, 0) + end_portal_frame eye=true
+    let e_chunk = generate_end_chunk(ChunkPos { x: 6i32, z: 0i32 }, 42u64)
+    assert e_chunk.get_block(4u8, 48i32, 0u8)? == OBSIDIAN_1211_STATE // x=100 -> local x=4
+    let eye_state: u16 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
+    assert end_portal_frame_has_eye(eye_state)
+    let _ = e_chunk.set_block(4u8, 49i32, 0u8, eye_state)?
+    let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 10i64)
+    let e_reloaded = chunk_from_anvil_bytes(anvil.encode_nbt(e_root).view_of())?
+    assert e_reloaded.get_block(4u8, 49i32, 0u8)? == eye_state
+}

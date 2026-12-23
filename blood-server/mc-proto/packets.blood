@@ -193,18 +193,10 @@ priv fn vanilla_1_21_1_damage_type_ids() -> Vec<str> {
     ]
 }
 
-/// Builds all 11 official Vanilla 1.21.1 registries with `has_data = false` so a real
-/// unmodified Mojang 1.21.1 client loads the exact built-in data from its `client.jar`
-/// after selecting the `minecraft:core:1.21.1` known pack.
-pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
-    let regs = Vec.with_capacity<Vec<u8>>(11u64)
-
-    // 1. minecraft:dimension_type (overworld at index 0)
-    let dims = ["overworld", "overworld_caves", "the_end", "the_nether"]
-    regs.push(build_bare_registry_packet("minecraft:dimension_type", dims))
-
-    // 2. minecraft:worldgen/biome (plains at index 0, all 64 Vanilla 1.21.1 biomes)
-    let biomes = [
+/// All 64 official Vanilla 1.21.1 `minecraft:worldgen/biome` short IDs (`plains` at index 0,
+/// `nether_wastes` at index 35, `the_end` at index 55).
+priv fn vanilla_1_21_1_biome_ids() -> Vec<str> {
+    [
         "plains", "badlands", "bamboo_jungle", "basalt_deltas", "beach",
         "birch_forest", "cherry_grove", "cold_ocean", "crimson_forest",
         "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
@@ -222,7 +214,75 @@ pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
         "windswept_forest", "windswept_gravelly_hills", "windswept_hills",
         "windswept_savanna", "wooded_badlands",
     ]
-    regs.push(build_bare_registry_packet("minecraft:worldgen/biome", biomes))
+}
+
+priv fn build_biome_nbt(temp: f32, downfall: f32, sky_color: i32, fog_color: i32) -> Vec<u8> {
+    let bio_nbt = std.bytes.Bytes.with_capacity(200u64)
+    nbt_start_root(mut bio_nbt)
+    nbt_byte(mut bio_nbt, "has_precipitation", 1u8)
+    nbt_f32(mut bio_nbt, "temperature", temp)
+    nbt_f32(mut bio_nbt, "downfall", downfall)
+    nbt_start_compound(mut bio_nbt, "effects")
+    nbt_i32(mut bio_nbt, "sky_color", sky_color)
+    nbt_i32(mut bio_nbt, "water_fog_color", 329_011)
+    nbt_i32(mut bio_nbt, "fog_color", fog_color)
+    nbt_i32(mut bio_nbt, "water_color", 4_159_204)
+    nbt_end_compound(mut bio_nbt)
+    nbt_end_compound(mut bio_nbt)
+    std.bytes.Bytes.into_vec(move bio_nbt)
+}
+
+priv fn build_dim_type_nbt(
+    has_skylight: bool,
+    has_ceiling: bool,
+    ultrawarm: bool,
+    natural: bool,
+    coordinate_scale: f64,
+    bed_works: bool,
+    respawn_anchor_works: bool,
+    min_y: i32,
+    height: i32,
+    logical_height: i32,
+    infiniburn: str,
+    effects: str,
+    ambient_light: f32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    nbt_start_root(mut b)
+    nbt_bool(mut b, "has_skylight", has_skylight)
+    nbt_bool(mut b, "has_ceiling", has_ceiling)
+    nbt_bool(mut b, "ultrawarm", ultrawarm)
+    nbt_bool(mut b, "natural", natural)
+    nbt_f64(mut b, "coordinate_scale", coordinate_scale)
+    nbt_bool(mut b, "bed_works", bed_works)
+    nbt_bool(mut b, "respawn_anchor_works", respawn_anchor_works)
+    nbt_i32(mut b, "min_y", min_y)
+    nbt_i32(mut b, "height", height)
+    nbt_i32(mut b, "logical_height", logical_height)
+    nbt_str(mut b, "infiniburn", infiniburn)
+    nbt_str(mut b, "effects", effects)
+    nbt_f32(mut b, "ambient_light", ambient_light)
+    nbt_bool(mut b, "piglin_safe", ultrawarm)
+    nbt_bool(mut b, "has_raids", natural)
+    nbt_i32(mut b, "monster_spawn_light_level", if ultrawarm { 11 } else { 7 })
+    nbt_i32(mut b, "monster_spawn_block_light_limit", if ultrawarm { 15 } else { 0 })
+    nbt_end_compound(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds all 11 official Vanilla 1.21.1 registries with `has_data = false` so a real
+/// unmodified Mojang 1.21.1 client loads the exact built-in data from its `client.jar`
+/// after selecting the `minecraft:core:1.21.1` known pack.
+pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
+    let regs = Vec.with_capacity<Vec<u8>>(11u64)
+
+    // 1. minecraft:dimension_type (overworld=0, overworld_caves=1, the_end=2, the_nether=3)
+    let dims = ["overworld", "overworld_caves", "the_end", "the_nether"]
+    regs.push(build_bare_registry_packet("minecraft:dimension_type", dims))
+
+    // 2. minecraft:worldgen/biome (plains at index 0, all 64 Vanilla 1.21.1 biomes)
+    let biomes = vanilla_1_21_1_biome_ids()
+    regs.push(build_bare_registry_packet("minecraft:worldgen/biome", biomes.view_of()))
 
     // 3. minecraft:damage_type (all 47)
     let dmgs = vanilla_1_21_1_damage_type_ids()
@@ -315,46 +375,40 @@ pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
 pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     let regs = Vec.with_capacity<Vec<u8>>(11u64)
 
-    // 1. minecraft:dimension_type
-    let dim_nbt = std.bytes.Bytes.with_capacity(384u64)
-    nbt_start_root(mut dim_nbt)
-    nbt_bool(mut dim_nbt, "has_skylight", true)
-    nbt_bool(mut dim_nbt, "has_ceiling", false)
-    nbt_bool(mut dim_nbt, "ultrawarm", false)
-    nbt_bool(mut dim_nbt, "natural", true)
-    nbt_f64(mut dim_nbt, "coordinate_scale", 1.0)
-    nbt_bool(mut dim_nbt, "bed_works", true)
-    nbt_bool(mut dim_nbt, "respawn_anchor_works", false)
-    nbt_i32(mut dim_nbt, "min_y", -64)
-    nbt_i32(mut dim_nbt, "height", 384)
-    nbt_i32(mut dim_nbt, "logical_height", 384)
-    nbt_str(mut dim_nbt, "infiniburn", "#minecraft:infiniburn_overworld")
-    nbt_str(mut dim_nbt, "effects", "minecraft:overworld")
-    nbt_f32(mut dim_nbt, "ambient_light", 0.0f32)
-    nbt_bool(mut dim_nbt, "piglin_safe", false)
-    nbt_bool(mut dim_nbt, "has_raids", true)
-    nbt_i32(mut dim_nbt, "monster_spawn_light_level", 7)
-    nbt_i32(mut dim_nbt, "monster_spawn_block_light_limit", 0)
-    nbt_end_compound(mut dim_nbt)
-    let dim_entries = Vec.new<(str, Vec<u8>)>()
-    dim_entries.push(("minecraft:overworld", std.bytes.Bytes.into_vec(move dim_nbt)))
+    // 1. minecraft:dimension_type (exact same 4-entry order as KnownPacks: 0=overworld, 1=overworld_caves, 2=the_end, 3=the_nether)
+    let dim_entries = Vec.with_capacity<(str, Vec<u8>)>(4u64)
+    dim_entries.push(("minecraft:overworld", build_dim_type_nbt(
+        true, false, false, true, 1.0, true, false, -64, 384, 384,
+        "#minecraft:infiniburn_overworld", "minecraft:overworld", 0.0f32,
+    )))
+    dim_entries.push(("minecraft:overworld_caves", build_dim_type_nbt(
+        true, true, false, true, 1.0, true, false, -64, 384, 384,
+        "#minecraft:infiniburn_overworld", "minecraft:overworld", 0.0f32,
+    )))
+    dim_entries.push(("minecraft:the_end", build_dim_type_nbt(
+        false, false, false, false, 1.0, false, false, 0, 256, 256,
+        "#minecraft:infiniburn_end", "minecraft:the_end", 0.0f32,
+    )))
+    dim_entries.push(("minecraft:the_nether", build_dim_type_nbt(
+        false, true, true, false, 8.0, false, true, 0, 256, 128,
+        "#minecraft:infiniburn_nether", "minecraft:the_nether", 0.1f32,
+    )))
     regs.push(build_registry_packet("minecraft:dimension_type", dim_entries))
 
-    // 2. minecraft:worldgen/biome
-    let bio_nbt = std.bytes.Bytes.with_capacity(256u64)
-    nbt_start_root(mut bio_nbt)
-    nbt_byte(mut bio_nbt, "has_precipitation", 1u8)
-    nbt_f32(mut bio_nbt, "temperature", 0.8f32)
-    nbt_f32(mut bio_nbt, "downfall", 0.4f32)
-    nbt_start_compound(mut bio_nbt, "effects")
-    nbt_i32(mut bio_nbt, "sky_color", 7_907_327)
-    nbt_i32(mut bio_nbt, "water_fog_color", 329_011)
-    nbt_i32(mut bio_nbt, "fog_color", 12_638_463)
-    nbt_i32(mut bio_nbt, "water_color", 4_159_204)
-    nbt_end_compound(mut bio_nbt)
-    nbt_end_compound(mut bio_nbt)
-    let bio_entries = Vec.new<(str, Vec<u8>)>()
-    bio_entries.push(("minecraft:plains", std.bytes.Bytes.into_vec(move bio_nbt)))
+    // 2. minecraft:worldgen/biome (all 64 in exact KnownPacks index order)
+    let biome_names = vanilla_1_21_1_biome_ids()
+    let bio_entries = Vec.with_capacity<(str, Vec<u8>)>(biome_names.len())
+    for bi in 0u64..biome_names.len() {
+        let bshort = biome_names[bi]
+        let (temp, down, sky, fog): (f32, f32, i32, i32) = if bshort == "nether_wastes" || bshort == "crimson_forest" || bshort == "warped_forest" || bshort == "soul_sand_valley" || bshort == "basalt_deltas" {
+            (2.0f32, 0.0f32, 3_344_392, 3_344_392)
+        } else if bshort == "the_end" || bshort == "end_barrens" || bshort == "end_highlands" || bshort == "end_midlands" || bshort == "small_end_islands" {
+            (0.5f32, 0.5f32, 0, 10_518_688)
+        } else {
+            (0.8f32, 0.4f32, 7_907_327, 12_638_463)
+        }
+        bio_entries.push(("minecraft:$bshort", build_biome_nbt(temp, down, sky, fog)))
+    }
     regs.push(build_registry_packet("minecraft:worldgen/biome", bio_entries))
 
     // 3. minecraft:damage_type (all 47 required Vanilla 1.21.1 damage types)
@@ -503,9 +557,9 @@ pub fn build_vanilla_1_21_1_update_tags() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(2048u64)
     write_varint(mut out, 3) // 3 registries: block, item, fluid
 
-    // 1. minecraft:block (11 core gameplay tags)
+    // 1. minecraft:block (13 core gameplay & dimension infiniburn tags)
     write_string(mut out, "minecraft:block")
-    write_varint(mut out, 11)
+    write_varint(mut out, 13)
 
     let pickaxe_blocks: [i32; 42] = [
         1, 2, 3, 4, 5, 6, 7, 12, 1023, 1024, 1028, 1036, 1032, 1040,
@@ -546,6 +600,9 @@ pub fn build_vanilla_1_21_1_update_tags() -> Vec<u8> {
 
     let infiniburn_blocks: [i32; 2] = [255, 607]
     write_tag_entry(mut out, "minecraft:infiniburn_overworld", infiniburn_blocks)
+    write_tag_entry(mut out, "minecraft:infiniburn_nether", infiniburn_blocks)
+    let infiniburn_end: [i32; 3] = [255, 607, 33]
+    write_tag_entry(mut out, "minecraft:infiniburn_end", infiniburn_end)
 
     // 2. minecraft:item (8 core gameplay tags)
     write_string(mut out, "minecraft:item")
@@ -621,25 +678,28 @@ pub fn build_shared_payloads() -> SharedPayloads {
     }
 }
 
-/// Encodes `VanillaPlayLoginS2C` (0x2B) with explicit `game_mode` (`0=survival, 1=creative`).
+/// Encodes `VanillaPlayLoginS2C` (0x2B) declaring all 3 dimensions (`overworld`, `the_nether`,
+/// `the_end`) with explicit `game_mode` (`0=survival, 1=creative`).
 pub fn encode_play_login_with_mode(
     entity_id: i32,
     max_players: i32,
     view_distance: i32,
     game_mode: u8,
 ) -> Vec<u8> {
-    let login = std.bytes.Bytes.with_capacity(128u64)
+    let login = std.bytes.Bytes.with_capacity(192u64)
     write_i32_be(mut login, entity_id)
     write_bool(mut login, false) // is_hardcore
-    write_varint(mut login, 1) // 1 dimension
+    write_varint(mut login, 3) // 3 Vanilla dimensions
     write_string(mut login, "minecraft:overworld")
+    write_string(mut login, "minecraft:the_nether")
+    write_string(mut login, "minecraft:the_end")
     write_varint(mut login, max_players)
     write_varint(mut login, view_distance)
     write_varint(mut login, view_distance)
     write_bool(mut login, false) // reduced_debug_info
     write_bool(mut login, true) // enable_respawn_screen
     write_bool(mut login, false) // do_limited_crafting
-    write_varint(mut login, 0) // dimension_type_id
+    write_varint(mut login, 0) // dimension_type_id = minecraft:overworld
     write_string(mut login, "minecraft:overworld")
     write_i64_be(mut login, 0i64) // hashed_seed
     login.push_byte(game_mode)
@@ -1128,20 +1188,32 @@ pub fn encode_player_combat_kill(player_eid: i32, death_msg: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `RespawnS2C` (`0x47`) in exact Vanilla 1.21.1 `CommonPlayerSpawnInfo` + `data_kept` layout.
-pub fn encode_respawn(game_mode: u8) -> Vec<u8> {
+/// Encodes `RespawnS2C` (`0x47`) in exact Vanilla 1.21.1 `CommonPlayerSpawnInfo` + `data_kept`
+/// layout for any dimension (`overworld`, `the_nether`, `the_end`).
+pub fn encode_respawn_for_dim(
+    dim_type_id: i32,
+    dim_name: str,
+    hashed_seed: i64,
+    game_mode: u8,
+    data_kept: u8,
+) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    write_varint(mut out, 0) // dimension_type = minecraft:overworld
-    write_string(mut out, "minecraft:overworld")
-    write_i64_be(mut out, 0i64) // hashed_seed
+    write_varint(mut out, dim_type_id)
+    write_string(mut out, dim_name)
+    write_i64_be(mut out, hashed_seed)
     out.push_byte(game_mode)
     out.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut out, false) // is_debug
     write_bool(mut out, false) // is_flat
     write_bool(mut out, false) // has_death_location
     write_varint(mut out, 0) // portal_cooldown
-    out.push_byte(0x03u8) // data_kept = keep attributes & metadata
+    out.push_byte(data_kept)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes Overworld `RespawnS2C` (`0x47`) keeping attributes & metadata.
+pub fn encode_respawn(game_mode: u8) -> Vec<u8> {
+    encode_respawn_for_dim(0, "minecraft:overworld", 0i64, game_mode, 0x03u8)
 }
 
 /// Decoded `InteractC2S` (`0x16`, protocol 767): `action_type` `0 = interact`, `1 = attack`, `2 = interact_at`.

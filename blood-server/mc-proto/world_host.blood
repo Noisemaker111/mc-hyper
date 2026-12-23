@@ -172,6 +172,9 @@ pub linear struct WorldHost {
     pub regions: mc_world.WorldRegions
     pub chunk_cache: Vec<ChunkCacheEntry>
     pub chunk_index: Map<mc_world.ChunkPos, u64>
+    pub overworld_gen: mc_world.OverworldGenEngine
+    pub nether: DimWorld
+    pub the_end: DimWorld
     pub chunk_radius: i32
     pub seed: u64
     pub spawn_x: f64
@@ -184,6 +187,8 @@ pub linear struct WorldHost {
     pub weather_thunder: bool
     pub disk_chunks_loaded: u64
     pub gen_chunks_loaded: u64
+    pub worldgen_chunks_generated: u64
+    pub dimension_switches: u64
     pub disk_items_loaded: u64
     pub entities_loaded_chunks: Set<mc_world.ChunkPos>
     pub chunks_streamed_total: u64
@@ -361,6 +366,9 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         regions,
         chunk_cache,
         chunk_index,
+        overworld_gen: mc_world.OverworldGenEngine.new(seed.to_i64()),
+        nether: DimWorld.new(DIM_NETHER),
+        the_end: DimWorld.new(DIM_END),
         chunk_radius,
         seed,
         spawn_x: 0.5,
@@ -373,6 +381,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         weather_thunder: false,
         disk_chunks_loaded: 0u64,
         gen_chunks_loaded: total_gen,
+        worldgen_chunks_generated: 0u64,
+        dimension_switches: 0u64,
         disk_items_loaded: 0u64,
         entities_loaded_chunks: Set.new<mc_world.ChunkPos>(),
         chunks_streamed_total: 0u64,
@@ -421,6 +431,7 @@ pub fn WorldHost.load_or_generate(
     let has_level_dat = false
     let init_world_age: i64 = 0i64
     let init_day_time: i64 = 1000i64
+    let effective_seed: i64 = seed.to_i64()
 
     let lpath: str = level_dat_path(world_dir)
     let has_ld: bool = std.sys.Fs.exists(lpath) catch {
@@ -439,10 +450,16 @@ pub fn WorldHost.load_or_generate(
                 if init_day_time < 0i64 {
                     init_day_time += 24_000i64
                 }
+                if info.has_seed {
+                    effective_seed = info.world_seed
+                }
                 has_level_dat = true
             }
         }
     }
+
+    let overworld_gen = mc_world.OverworldGenEngine.new(effective_seed)
+    let wg_generated: u64 = 0u64
 
     let center_cx: i32 = mc_world.floor_div_16(spawn_block_x)
     let center_cz: i32 = mc_world.floor_div_16(spawn_block_z)
@@ -581,7 +598,16 @@ pub fn WorldHost.load_or_generate(
             },
             .None => {
                 gen_loaded += 1u64
-                mc_world.Chunk.generate_overworld_rich(cp, seed)
+                if has_level_dat {
+                    // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain
+                    let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
+                    wg_generated += 1u64
+                    disk_nbt = move wg_nbt
+                    move wg_chunk
+                } else {
+                    // Fresh --world directory: use deterministic blood-worldgen or rich Overworld
+                    mc_world.Chunk.generate_overworld_rich(cp, seed)
+                }
             },
         }
 
@@ -634,8 +660,11 @@ pub fn WorldHost.load_or_generate(
         regions,
         chunk_cache,
         chunk_index,
+        overworld_gen,
+        nether: DimWorld.new(DIM_NETHER),
+        the_end: DimWorld.new(DIM_END),
         chunk_radius,
-        seed,
+        seed: effective_seed.to_u64(),
         spawn_x: spawn_block_x.to_f64() + 0.5,
         spawn_y: spawn_y_f,
         spawn_z: spawn_block_z.to_f64() + 0.5,
@@ -646,6 +675,8 @@ pub fn WorldHost.load_or_generate(
         weather_thunder: false,
         disk_chunks_loaded: disk_loaded,
         gen_chunks_loaded: gen_loaded,
+        worldgen_chunks_generated: wg_generated,
+        dimension_switches: 0u64,
         disk_items_loaded,
         entities_loaded_chunks,
         chunks_streamed_total: 0u64,
@@ -774,8 +805,14 @@ pub fn WorldHost.ensure_chunk_loaded(
             move c
         },
         .None => {
+            // On-demand exploration past existing .mca chunks: generate authentic 1.21.1 Overworld
+            // terrain & biomes via `blood-worldgen` (~0.33 ms/chunk) and retain full Anvil NBT bytes
+            // so any player edits automatically persist into new `region/r.<rx>.<rz>.mca` files!
             host.gen_chunks_loaded += 1u64
-            mc_world.Chunk.generate_overworld_rich(cp, host.seed)
+            host.worldgen_chunks_generated += 1u64
+            let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
+            disk_nbt = move wg_nbt
+            move wg_chunk
         },
     }
 
@@ -822,7 +859,7 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
     keep_radius: i32,
 ) -> u64 {
     let any_play: bool = for s in 0u64..slots.len() {
-        if slots[s].active && slots[s].conn.phase == ConnPhase.Play {
+        if slots[s].active && slots[s].conn.phase == ConnPhase.Play && slots[s].conn.dimension == DIM_OVERWORLD {
             break true
         }
     } else {
@@ -841,7 +878,7 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
         let needed = false
         if any_play {
             for s in 0u64..slots.len() {
-                if !slots[s].active || slots[s].conn.phase != ConnPhase.Play {
+                if !slots[s].active || slots[s].conn.phase != ConnPhase.Play || slots[s].conn.dimension != DIM_OVERWORLD {
                     continue
                 }
                 let dx: i32 = abs_i32(cx - slots[s].conn.current_chunk_x)
@@ -852,7 +889,9 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
                 }
             }
         } else {
-            if abs_i32(cx) <= host.chunk_radius && abs_i32(cz) <= host.chunk_radius {
+            let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_x))
+            let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_z))
+            if abs_i32(cx - spawn_cx) <= host.chunk_radius && abs_i32(cz - spawn_cz) <= host.chunk_radius {
                 needed = true
             }
         }
@@ -881,8 +920,109 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
         }
         unloaded += 1u64
     }
-    host.chunks_unloaded_total += unloaded
-    unloaded
+    let unloaded_nether: u64 = host.nether.unload_unviewed_clean_chunks(slots, keep_radius)
+    let unloaded_end: u64 = host.the_end.unload_unviewed_clean_chunks(slots, keep_radius)
+    let total_unloaded: u64 = unloaded + unloaded_nether + unloaded_end
+    host.chunks_unloaded_total += total_unloaded
+    total_unloaded
+}
+
+/// Dimension-aware chunk loader: routes Overworld (`0`) to `ensure_chunk_loaded` (`blood-worldgen`
+/// + `region/*.mca`), Nether (`1`) to `DIM-1/region/*.mca`, and The End (`2`) to `DIM1/region/*.mca`.
+pub fn WorldHost.ensure_chunk_loaded_in_dim(
+    mut host: WorldHost,
+    dim: u8,
+    cp: mc_world.ChunkPos,
+) -> u64 needs { std.sys.Fs } {
+    if dim == DIM_NETHER {
+        return host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp)
+    }
+    if dim == DIM_END {
+        return host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp)
+    }
+    host.ensure_chunk_loaded(cp)
+}
+
+/// Dimension-aware framed `ChunkData` cache warmer.
+pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) {
+    if dim == DIM_NETHER {
+        host.nether.ensure_chunk_framed(idx, threshold)
+    } else if dim == DIM_END {
+        host.the_end.ensure_chunk_framed(idx, threshold)
+    } else {
+        host.ensure_chunk_framed(idx, threshold)
+    }
+}
+
+/// Appends the pre-framed `ChunkData` bytes for `(dim, idx)` directly into `out`.
+pub fn WorldHost.push_framed_chunk_in_dim(host: WorldHost, dim: u8, idx: u64, mut out: std.bytes.Bytes) {
+    if dim == DIM_NETHER {
+        if idx < host.nether.chunk_cache.len() {
+            out.push_bytes(host.nether.chunk_cache[idx].framed_chunk.view_of())
+        }
+    } else if dim == DIM_END {
+        if idx < host.the_end.chunk_cache.len() {
+            out.push_bytes(host.the_end.chunk_cache[idx].framed_chunk.view_of())
+        }
+    } else {
+        if idx < host.chunk_cache.len() {
+            out.push_bytes(host.chunk_cache[idx].framed_chunk.view_of())
+        }
+    }
+}
+
+/// Reads the current block state at `pos` inside dimension `dim`.
+pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+    if dim == DIM_NETHER {
+        return host.nether.get_block(pos)?
+    }
+    if dim == DIM_END {
+        return host.the_end.get_block(pos)?
+    }
+    host.get_block(pos)?
+}
+
+/// Mutates a block at `pos` inside dimension `dim` and marks its chunk dirty for `.mca` save.
+pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+    if dim == DIM_NETHER {
+        return host.nether.set_block(pos, state_id)?
+    }
+    if dim == DIM_END {
+        return host.the_end.set_block(pos, state_id)?
+    }
+    host.set_block(pos, state_id)?
+}
+
+/// Returns a grounded surface Y in `dim` at `(wx, wz)`.
+pub fn WorldHost.surface_y_in_dim(host: WorldHost, dim: u8, wx: i32, wz: i32) -> i32 {
+    if dim == DIM_OVERWORLD {
+        return host.surface_y_at(wx, wz)
+    }
+    let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(wx), z: mc_world.floor_div_16(wz) }
+    let lx: u8 = mc_world.floor_mod_16(wx)
+    let lz: u8 = mc_world.floor_mod_16(wz)
+    if dim == DIM_NETHER {
+        if host.nether.regions.share_bucket(cp.region_pos()) is .Some(bucket) {
+            let sy_opt: Option<i32> = Shared.with_mutex(bucket.handle) { mut r =>
+                r.chunk_surface_y_in_range(cp, lx, lz, 32i32, 110i32)
+            }
+            bucket.release()
+            if sy_opt is .Some(sy) && sy >= 32i32 {
+                return sy
+            }
+        }
+        return 52i32
+    }
+    if host.the_end.regions.share_bucket(cp.region_pos()) is .Some(bucket) {
+        let sy_opt: Option<i32> = Shared.with_mutex(bucket.handle) { mut r =>
+            r.chunk_surface_y_in_range(cp, lx, lz, 0i32, 128i32)
+        }
+        bucket.release()
+        if sy_opt is .Some(sy) && sy >= 0i32 {
+            return sy
+        }
+    }
+    48i32
 }
 
 /// Reads the current block state at `pos` from its DPOR-verified `RegionBucket`.
@@ -951,7 +1091,7 @@ pub fn WorldHost.mark_chunk_dirty_save(mut host: WorldHost, cp: mc_world.ChunkPo
     }
 }
 
-/// Number of chunks currently waiting to be flushed to disk `.mca` files.
+/// Number of chunks currently waiting to be flushed to disk `.mca` files across all 3 dimensions.
 pub fn WorldHost.dirty_chunk_count(host: WorldHost) -> u64 {
     let n: u64 = 0u64
     for i in 0u64..host.chunk_cache.len() {
@@ -959,12 +1099,11 @@ pub fn WorldHost.dirty_chunk_count(host: WorldHost) -> u64 {
             n += 1u64
         }
     }
-    n
+    n + host.nether.dirty_chunk_count() + host.the_end.dirty_chunk_count()
 }
 
-/// Atomically flushes all dirty chunks back to `<world_dir>/region/r.x.z.mca` via `blood-anvil`.
-/// Preserves full chunk NBT on round-trip for disk-loaded chunks and batches all dirty chunks
-/// within each region into a single atomic `.mca` file replacement.
+/// Atomically flushes all dirty chunks across Overworld (`region/`), Nether (`DIM-1/region/`),
+/// and The End (`DIM1/region/`) back to disk via `blood-anvil`.
 pub fn WorldHost.save_dirty_chunks(
     mut host: WorldHost,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
@@ -972,131 +1111,134 @@ pub fn WorldHost.save_dirty_chunks(
         return 0u64
     }
 
+    let last_update: i64 = host.metrics.total_ticks.to_i64()
+    let total_saved: u64 = 0u64
+
     let dirty_indices: Vec<u64> = []
     for i in 0u64..host.chunk_cache.len() {
         if host.chunk_cache[i].dirty_save {
             dirty_indices.push(i)
         }
     }
-    if dirty_indices.len() == 0u64 {
-        return 0u64
-    }
 
-    let reg_dir: str = region_dir_path(host.world_dir)
-    std.sys.Fs.make_dir_all(reg_dir) catch {
-        std.sys.IoError { .. } => fail .Io,
-    }
-
-    // Collect distinct dirty regions so each `.mca` file is written atomically at most once.
-    let dirty_regions: Vec<mc_world.RegionPos> = []
-    for di in 0u64..dirty_indices.len() {
-        let ci: u64 = dirty_indices[di]
-        let cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
-        let rp = cp.region_pos()
-        let seen: bool = for ri in 0u64..dirty_regions.len() {
-            if dirty_regions[ri] == rp { break true }
-        } else { false }
-        if !seen {
-            dirty_regions.push(rp)
-        }
-    }
-
-    let wall_s: i64 = std.time.wall_ns() / 1_000_000_000i64
-    let ts_u32: u32 = if wall_s > 0i64 { wall_s.to_u32() } else { 0u32 }
-    let last_update: i64 = host.metrics.total_ticks.to_i64()
-    let total_saved: u64 = 0u64
-
-    for ri in 0u64..dirty_regions.len() {
-        let rp = dirty_regions[ri]
-        let path: str = region_file_path(host.world_dir, rp)
-        let has_file: bool = std.sys.Fs.exists(path) catch {
+    if dirty_indices.len() > 0u64 {
+        let reg_dir: str = region_dir_path(host.world_dir)
+        std.sys.Fs.make_dir_all(reg_dir) catch {
             std.sys.IoError { .. } => fail .Io,
         }
-        let mca_bytes: Vec<u8> = if has_file {
-            std.sys.Fs.read(path) catch {
-                std.sys.IoError { .. } => fail .Io,
-            }
-        } else {
-            []
-        }
 
-        let region_saved: Vec<u64> = []
-        let region_nbts: Vec<Vec<u8>> = []
-
+        // Collect distinct dirty regions so each `.mca` file is written atomically at most once.
+        let dirty_regions: Vec<mc_world.RegionPos> = []
         for di in 0u64..dirty_indices.len() {
             let ci: u64 = dirty_indices[di]
             let cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
-            if cp.region_pos() != rp {
-                continue
+            let rp = cp.region_pos()
+            let seen: bool = for ri in 0u64..dirty_regions.len() {
+                if dirty_regions[ri] == rp { break true }
+            } else { false }
+            if !seen {
+                dirty_regions.push(rp)
             }
-
-            let .Some(bucket) = host.regions.share_bucket(rp) else {
-                continue
-            }
-            let chunk_bes = host.block_entities.collect_for_chunk(cp)
-            let new_raw_nbt: Vec<u8> = if host.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
-                let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
-                    r.compute_chunk_heightmap(cp)
-                }
-                bucket.release()
-                let hm_longs: Vec<u64> = hm_opt ?? []
-                let root_res = try anvil.decode_nbt(host.chunk_cache[ci].base_nbt_bytes.view_of())
-                let .Ok(root) = root_res else { fail .Nbt }
-                let patch_res = try mc_world.apply_block_edits_to_nbt(
-                    mut root,
-                    host.chunk_cache[ci].pending_edits.view_of(),
-                    hm_longs.view_of(),
-                    last_update,
-                )
-                let .Ok(_) = patch_res else { fail .Chunk }
-                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
-                anvil.encode_nbt(root)
-            } else {
-                let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
-                    r.encode_chunk_anvil_nbt(cp, last_update)
-                }
-                bucket.release()
-                let .Some(root) = root_opt else {
-                    continue
-                }
-                mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
-                anvil.encode_nbt(root)
-            }
-
-            let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
-            let patch_mca = try anvil.patch_region_chunk_raw(
-                mca_bytes.view_of(),
-                slot,
-                ts_u32,
-                anvil.COMPRESSION_ZLIB,
-                new_raw_nbt.view_of(),
-                anvil.DEFAULT_ZLIB_LEVEL,
-            )
-            let .Ok(updated_mca) = patch_mca else { fail .Mca }
-            mca_bytes = move updated_mca
-            region_saved.push(ci)
-            region_nbts.push(move new_raw_nbt)
         }
 
-        if region_saved.len() > 0u64 {
-            std.sys.Fs.write_atomic(path, mca_bytes.view_of()) catch {
+        let wall_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+        let ts_u32: u32 = if wall_s > 0i64 { wall_s.to_u32() } else { 0u32 }
+
+        for ri in 0u64..dirty_regions.len() {
+            let rp = dirty_regions[ri]
+            let path: str = region_file_path(host.world_dir, rp)
+            let has_file: bool = std.sys.Fs.exists(path) catch {
                 std.sys.IoError { .. } => fail .Io,
             }
-            // Commit updated base NBT + clear dirty flags only after atomic rename succeeds.
-            let k: u64 = region_saved.len()
-            while k > 0u64 {
-                k -= 1u64
-                let ci: u64 = region_saved[k]
-                let .Ok(nbt_b) = try region_nbts.pop() else { break }
-                host.chunk_cache[ci].base_nbt_bytes = move nbt_b
-                host.chunk_cache[ci].dirty_save = false
-                host.chunk_cache[ci].pending_edits.clear()
-                let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
-                host.block_entities.mark_chunk_saved(saved_cp)
-                total_saved += 1u64
+            let mca_bytes: Vec<u8> = if has_file {
+                std.sys.Fs.read(path) catch {
+                    std.sys.IoError { .. } => fail .Io,
+                }
+            } else {
+                []
+            }
+
+            let region_saved: Vec<u64> = []
+            let region_nbts: Vec<Vec<u8>> = []
+
+            for di in 0u64..dirty_indices.len() {
+                let ci: u64 = dirty_indices[di]
+                let cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
+                if cp.region_pos() != rp {
+                    continue
+                }
+
+                let .Some(bucket) = host.regions.share_bucket(rp) else {
+                    continue
+                }
+                let chunk_bes = host.block_entities.collect_for_chunk(cp)
+                let new_raw_nbt: Vec<u8> = if host.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
+                    let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
+                        r.compute_chunk_heightmap(cp)
+                    }
+                    bucket.release()
+                    let hm_longs: Vec<u64> = hm_opt ?? []
+                    let root_res = try anvil.decode_nbt(host.chunk_cache[ci].base_nbt_bytes.view_of())
+                    let .Ok(root) = root_res else { fail .Nbt }
+                    let patch_res = try mc_world.apply_block_edits_to_nbt(
+                        mut root,
+                        host.chunk_cache[ci].pending_edits.view_of(),
+                        hm_longs.view_of(),
+                        last_update,
+                    )
+                    let .Ok(_) = patch_res else { fail .Chunk }
+                    mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                    anvil.encode_nbt(root)
+                } else {
+                    let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
+                        r.encode_chunk_anvil_nbt(cp, last_update)
+                    }
+                    bucket.release()
+                    let .Some(root) = root_opt else {
+                        continue
+                    }
+                    mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                    anvil.encode_nbt(root)
+                }
+
+                let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+                let patch_mca = try anvil.patch_region_chunk_raw(
+                    mca_bytes.view_of(),
+                    slot,
+                    ts_u32,
+                    anvil.COMPRESSION_ZLIB,
+                    new_raw_nbt.view_of(),
+                    anvil.DEFAULT_ZLIB_LEVEL,
+                )
+                let .Ok(updated_mca) = patch_mca else { fail .Mca }
+                mca_bytes = move updated_mca
+                region_saved.push(ci)
+                region_nbts.push(move new_raw_nbt)
+            }
+
+            if region_saved.len() > 0u64 {
+                std.sys.Fs.write_atomic(path, mca_bytes.view_of()) catch {
+                    std.sys.IoError { .. } => fail .Io,
+                }
+                let k: u64 = region_saved.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let ci: u64 = region_saved[k]
+                    let .Ok(nbt_b) = try region_nbts.pop() else { break }
+                    host.chunk_cache[ci].base_nbt_bytes = move nbt_b
+                    host.chunk_cache[ci].dirty_save = false
+                    host.chunk_cache[ci].pending_edits.clear()
+                    let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
+                    host.block_entities.mark_chunk_saved(saved_cp)
+                    total_saved += 1u64
+                }
             }
         }
     }
+
+    // Also flush dirty Nether (`DIM-1/region`) and The End (`DIM1/region`) chunks atomically
+    total_saved += host.nether.save_dirty_chunks(host.world_dir, last_update)?
+    total_saved += host.the_end.save_dirty_chunks(host.world_dir, last_update)?
 
     if total_saved > 0u64 {
         host.saves_completed += 1u64
@@ -1276,8 +1418,10 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
     }
 }
 
-/// Cleanly releases all linear `Shared<Mutex<Region>>` handles owned by `WorldHost`.
+/// Cleanly releases all linear `Shared<Mutex<Region>>` handles across Overworld, Nether, and End.
 pub fn WorldHost.release(move host: WorldHost) {
-    let WorldHost { regions, .. } = move host
+    let WorldHost { regions, nether, the_end, .. } = move host
     regions.release()
+    nether.release()
+    the_end.release()
 }

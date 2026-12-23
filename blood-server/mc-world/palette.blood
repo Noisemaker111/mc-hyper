@@ -66,9 +66,20 @@ pub const IRON_DOOR_DEFAULT_STATE: u16 = 5663u16
 pub const IRON_DOOR_MAX_STATE: u16 = 5715u16
 pub const REDSTONE_TORCH_LIT_STATE: u16 = 5738u16
 pub const REDSTONE_TORCH_UNLIT_STATE: u16 = 5739u16
+pub const NETHERRACK_1211_STATE: u16 = 5849u16
+pub const SOUL_SAND_1211_STATE: u16 = 5850u16
+pub const BASALT_1211_STATE: u16 = 5853u16
+pub const GLOWSTONE_1211_STATE: u16 = 5863u16
+pub const NETHER_PORTAL_X_STATE: u16 = 5864u16
+pub const NETHER_PORTAL_Z_STATE: u16 = 5865u16
 pub const REPEATER_MIN_STATE: u16 = 5881u16
 pub const REPEATER_DEFAULT_STATE: u16 = 5884u16
 pub const REPEATER_MAX_STATE: u16 = 5944u16
+pub const END_PORTAL_STATE: u16 = 7406u16
+pub const END_PORTAL_FRAME_MIN_STATE: u16 = 7407u16
+pub const END_PORTAL_FRAME_DEFAULT_STATE: u16 = 7411u16
+pub const END_PORTAL_FRAME_MAX_STATE: u16 = 7414u16
+pub const END_STONE_1211_STATE: u16 = 7415u16
 pub const REDSTONE_LAMP_LIT_STATE: u16 = 7417u16
 pub const REDSTONE_LAMP_UNLIT_STATE: u16 = 7418u16
 pub const REDSTONE_BLOCK_STATE: u16 = 9223u16
@@ -80,6 +91,7 @@ pub const SMOKER_MAX_STATE: u16 = 18427u16
 pub const BLAST_FURNACE_MIN_STATE: u16 = 18428u16
 pub const BLAST_FURNACE_DEFAULT_STATE: u16 = 18429u16
 pub const BLAST_FURNACE_MAX_STATE: u16 = 18435u16
+pub const BLACKSTONE_1211_STATE: u16 = 19460u16
 pub const DEEPSLATE_STATE: u16 = 23456u16
 pub const DEEPSLATE_1211_STATE: u16 = 24905u16
 pub const SEA_LEVEL: i32 = 62i32
@@ -304,14 +316,54 @@ pub fn is_sign_state(state_id: u16) -> bool {
         || (state_id >= OAK_WALL_SIGN_MIN_STATE && state_id <= OAK_WALL_SIGN_MAX_STATE)
 }
 
+@inline(always)
+pub fn is_nether_portal_state(state_id: u16) -> bool {
+    state_id == NETHER_PORTAL_X_STATE || state_id == NETHER_PORTAL_Z_STATE
+}
+
+@inline(always)
+pub fn is_end_portal_state(state_id: u16) -> bool {
+    state_id == END_PORTAL_STATE
+}
+
+@inline(always)
+pub fn is_end_portal_frame_state(state_id: u16) -> bool {
+    state_id >= END_PORTAL_FRAME_MIN_STATE && state_id <= END_PORTAL_FRAME_MAX_STATE
+}
+
+@inline(always)
+pub fn end_portal_frame_has_eye(state_id: u16) -> bool {
+    state_id >= END_PORTAL_FRAME_MIN_STATE && state_id <= (END_PORTAL_FRAME_MIN_STATE + 3u16)
+}
+
+@inline(always)
+pub fn end_portal_frame_with_eye(state_id: u16, has_eye: bool) -> u16 {
+    if !is_end_portal_frame_state(state_id) {
+        return state_id
+    }
+    let facing: u16 = (state_id - END_PORTAL_FRAME_MIN_STATE) & 3u16
+    if has_eye {
+        END_PORTAL_FRAME_MIN_STATE + facing
+    } else {
+        END_PORTAL_FRAME_DEFAULT_STATE + facing
+    }
+}
+
 /// Vanilla 1.21.1 block light emission (`0..=15`) for night hostile mob spawning checks.
 @inline(always)
 pub fn block_light_emission(state_id: u16) -> u8 {
-    if state_id == REDSTONE_LAMP_LIT_STATE || is_lava_state(state_id) {
+    if state_id == REDSTONE_LAMP_LIT_STATE
+        || is_lava_state(state_id)
+        || state_id == GLOWSTONE_1211_STATE
+        || state_id == END_PORTAL_STATE
+    {
         return 15u8
     }
     if state_id == TORCH_1211_STATE || state_id == WALL_TORCH_1211_STATE {
         return 14u8
+    }
+    if is_nether_portal_state(state_id) {
+        return 11u8
     }
     if is_any_furnace_state(state_id) {
         let lit: bool = if is_furnace_state(state_id) {
@@ -330,12 +382,14 @@ pub fn block_light_emission(state_id: u16) -> u8 {
 }
 
 /// Whether `state_id` is non-solid/passable for mob movement & collision
-/// (air, water/lava, short/tall grass, ferns, flowers, torch, redstone dust/torch/lever/repeater,
+/// (air, water/lava, portals, short/tall grass, ferns, flowers, torch, redstone dust/torch/lever/repeater,
 /// open doors, signs, snow layer, vines, seagrass, kelp).
 @inline(always)
 pub fn is_passable_state(state_id: u16) -> bool {
     is_air_state(state_id)
         || is_fluid_state(state_id)
+        || is_nether_portal_state(state_id)
+        || is_end_portal_state(state_id)
         || is_redstone_wire_state(state_id)
         || is_lever_state(state_id)
         || is_repeater_state(state_id)

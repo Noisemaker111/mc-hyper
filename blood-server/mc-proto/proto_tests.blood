@@ -1174,3 +1174,216 @@ test "Phase 5 .mca block entities (chest/furnace/sign), smelting, melee combat, 
         assert ok
     }
 }
+
+priv fn send_move_pos_test(
+    mut slots: Vec<SessionSlot>,
+    si: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let mv = std.bytes.Bytes.new()
+    write_f64_be(mut mv, x)
+    write_f64_be(mut mv, y)
+    write_f64_be(mut mv, z)
+    write_bool(mut mv, true)
+    encode_frame(mut slots[si].conn.rx, C2S_SET_PLAYER_POS, mv.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[si].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, si, actions.view_of(), mut host)
+}
+
+priv fn send_use_item_on_test(
+    mut slots: Vec<SessionSlot>,
+    si: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: i32,
+    seq: i32,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let uio = std.bytes.Bytes.new()
+    write_varint(mut uio, 0)
+    uio.push_u64_be(pack_block_pos_1211(x, y, z))
+    write_varint(mut uio, face)
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_bool(mut uio, false)
+    write_varint(mut uio, seq)
+    encode_frame(mut slots[si].conn.rx, C2S_USE_ITEM_ON, uio.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[si].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, si, actions.view_of(), mut host)
+}
+
+priv fn run_phase6_dimensions_and_worldgen(
+    mut host: WorldHost,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError, WorldSaveError } {
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    drive_client_to_play(mut slots, 0u64, "DimExplorer", 7u8, cfg, shared, mut host)
+    slots[0].conn.tx.clear()
+
+    // 1. Build 4x5 Obsidian Nether Portal frame at x=8..11, y=70..74, z=8 in Overworld
+    for lx in 8i32..=11i32 {
+        let _ = host.set_block(mc_world.BlockPos { x: lx, y: 70, z: 8 }, mc_world.OBSIDIAN_1211_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: lx, y: 74, z: 8 }, mc_world.OBSIDIAN_1211_STATE)?
+    }
+    for ly in 71i32..=73i32 {
+        let _ = host.set_block(mc_world.BlockPos { x: 8, y: ly, z: 8 }, mc_world.OBSIDIAN_1211_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: 11, y: ly, z: 8 }, mc_world.OBSIDIAN_1211_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: 9, y: ly, z: 8 }, mc_world.AIR_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: 10, y: ly, z: 8 }, mc_world.AIR_STATE)?
+    }
+
+    // Ignite with flint_and_steel on bottom obsidian face +Y -> interior fills with NETHER_PORTAL_X_STATE
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_FLINT_AND_STEEL, count: 1 }
+    slots[0].conn.held_slot = 0i16
+    send_use_item_on_test(mut slots, 0u64, 9, 70, 8, 1, 10, cfg, shared, mut host)
+    assert host.get_block(mc_world.BlockPos { x: 9, y: 71, z: 8 })? == mc_world.NETHER_PORTAL_X_STATE
+    assert host.get_block(mc_world.BlockPos { x: 10, y: 73, z: 8 })? == mc_world.NETHER_PORTAL_X_STATE
+    slots[0].conn.tx.clear()
+
+    // 2. Step into the Nether Portal -> clean Protocol 767 Respawn (0x47) + GameEvent(13) + 16-sec Nether ChunkData!
+    send_move_pos_test(mut slots, 0u64, 9.5, 71.0, 8.5, cfg, shared, mut host)
+    assert slots[0].conn.dimension == DIM_NETHER
+    // 1:8 coordinate scaling: Overworld (9, 8) -> Nether (1, 1)
+    assert floor_f64_i32(slots[0].conn.x) == 1 && floor_f64_i32(slots[0].conn.z) == 1
+    let nether_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_respawn_nether = false
+    let saw_ge13 = false
+    let saw_batch_start = false
+    let saw_batch_fin = false
+    let nether_chunk_cnt: u64 = 0u64
+    for i in 0u64..nether_frames.len() {
+        if nether_frames[i].packet_id == S2C_RESPAWN {
+            let (dt, p1) = read_varint(nether_frames[i].payload.view_of(), 0u64)?
+            let (dn, _) = read_string(nether_frames[i].payload.view_of(), p1)?
+            if dt == 3 && dn == "minecraft:the_nether" { saw_respawn_nether = true }
+        }
+        if nether_frames[i].packet_id == S2C_GAME_EVENT && nether_frames[i].payload.len() >= 1u64 && nether_frames[i].payload[0] == GAME_EVENT_START_WAITING_CHUNKS {
+            saw_ge13 = true
+        }
+        if nether_frames[i].packet_id == S2C_CHUNK_BATCH_START { saw_batch_start = true }
+        if nether_frames[i].packet_id == S2C_CHUNK_BATCH_FINISHED { saw_batch_fin = true }
+        if nether_frames[i].packet_id == S2C_CHUNK_DATA { nether_chunk_cnt += 1u64 }
+    }
+    assert saw_respawn_nether && saw_ge13 && saw_batch_start && saw_batch_fin && nether_chunk_cnt == 9u64
+
+    // Place gold_block marker in Nether (DIM-1)
+    let nether_mark = mc_world.BlockPos { x: 4, y: 71, z: 4 }
+    let _ = host.set_block_in_dim(DIM_NETHER, nether_mark, 2091u16)?
+
+    // 3. Return to Overworld via /dim overworld, build 12-frame End Portal, activate with ender_eye!
+    slots[0].conn.tx.clear()
+    send_test_cmd(mut slots, 0u64, "dim overworld", cfg, shared, mut host)
+    assert slots[0].conn.dimension == DIM_OVERWORLD
+    slots[0].conn.portal_cooldown_ticks = 0u16
+
+    let ex: i32 = 0
+    let ey: i32 = 75
+    let ez: i32 = 0
+    for d in -1i32..=1i32 {
+        let _ = host.set_block(mc_world.BlockPos { x: ex + d, y: ey, z: ez - 2 }, mc_world.END_PORTAL_FRAME_DEFAULT_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: ex + d, y: ey, z: ez + 2 }, mc_world.END_PORTAL_FRAME_DEFAULT_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: ex - 2, y: ey, z: ez + d }, mc_world.END_PORTAL_FRAME_DEFAULT_STATE)?
+        let _ = host.set_block(mc_world.BlockPos { x: ex + 2, y: ey, z: ez + d }, mc_world.END_PORTAL_FRAME_DEFAULT_STATE)?
+    }
+    slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_ENDER_EYE, count: 16 }
+    slots[0].conn.held_slot = 1i16
+    let seq: i32 = 200
+    for d in -1i32..=1i32 {
+        send_use_item_on_test(mut slots, 0u64, ex + d, ey, ez - 2, 1, seq, cfg, shared, mut host)
+        seq += 1
+        send_use_item_on_test(mut slots, 0u64, ex + d, ey, ez + 2, 1, seq, cfg, shared, mut host)
+        seq += 1
+        send_use_item_on_test(mut slots, 0u64, ex - 2, ey, ez + d, 1, seq, cfg, shared, mut host)
+        seq += 1
+        send_use_item_on_test(mut slots, 0u64, ex + 2, ey, ez + d, 1, seq, cfg, shared, mut host)
+        seq += 1
+    }
+    assert host.get_block(mc_world.BlockPos { x: ex, y: ey, z: ez })? == mc_world.END_PORTAL_STATE
+
+    // 4. Step into End Portal -> transitions cleanly to The End (100.5, 49.0, 0.5) obsidian platform!
+    slots[0].conn.tx.clear()
+    send_move_pos_test(mut slots, 0u64, 0.5, 75.0, 0.5, cfg, shared, mut host)
+    assert slots[0].conn.dimension == DIM_END
+    assert floor_f64_i32(slots[0].conn.x) == 100 && floor_f64_i32(slots[0].conn.y) == 49
+    assert host.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 100, y: 48, z: 0 })? == mc_world.OBSIDIAN_1211_STATE
+    let end_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_respawn_end = false
+    for i in 0u64..end_frames.len() {
+        if end_frames[i].packet_id == S2C_RESPAWN {
+            let (dt, p1) = read_varint(end_frames[i].payload.view_of(), 0u64)?
+            let (dn, _) = read_string(end_frames[i].payload.view_of(), p1)?
+            if dt == 2 && dn == "minecraft:the_end" { saw_respawn_end = true }
+        }
+    }
+    assert saw_respawn_end
+    // Place diamond_block marker in The End (DIM1)
+    let _ = host.set_block_in_dim(DIM_END, mc_world.BlockPos { x: 100, y: 49, z: 1 }, 4276u16)?
+
+    // 5. Return to Overworld, explore far past existing regions into r.3.3.mca via blood-worldgen, edit & save!
+    send_test_cmd(mut slots, 0u64, "dim overworld", cfg, shared, mut host)
+    let wg_before: u64 = host.worldgen_chunks_generated
+    send_test_cmd(mut slots, 0u64, "tp 1605 90 1605", cfg, shared, mut host)
+    assert host.worldgen_chunks_generated >= wg_before + 9u64
+    let _ = host.set_block(mc_world.BlockPos { x: 1605, y: 90, z: 1605 }, 2092u16)? // iron_block
+    let saved_total: u64 = host.save_dirty_chunks()?
+    assert saved_total >= 3u64
+}
+
+test "Phase 6 multi-dimension portals (Nether 1:8 + End 12-frame), blood-worldgen exploration, and DIM-1/DIM1/region .mca persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-p6-dim-")?
+        let world_dir: str = tmp.path().clone()
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 1
+        cfg.world_dir = world_dir.clone()
+        let shared = build_shared_payloads()
+
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let res: Option<()> = try run_phase6_dimensions_and_worldgen(mut host, cfg, shared)
+        host.release()
+        assert res.is_some()
+
+        // Confirm all 3 region files were written atomically on disk!
+        let f_ow: bool = std.sys.Fs.exists("${world_dir}/region/r.3.3.mca") catch { std.sys.IoError { .. } => false }
+        let f_ne: bool = std.sys.Fs.exists("${world_dir}/DIM-1/region/r.0.0.mca") catch { std.sys.IoError { .. } => false }
+        let f_en: bool = std.sys.Fs.exists("${world_dir}/DIM1/region/r.0.0.mca") catch { std.sys.IoError { .. } => false }
+
+        // Reload fresh WorldHost from disk and verify every dimension & newly explored region persisted!
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let _ = host2.ensure_chunk_loaded(mc_world.ChunkPos { x: 100, z: 100 })
+        let _ = host2.ensure_chunk_loaded_in_dim(DIM_NETHER, mc_world.ChunkPos { x: 0, z: 0 })
+        let _ = host2.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: 6, z: 0 })
+        let ow_b = try host2.get_block(mc_world.BlockPos { x: 1605, y: 90, z: 1605 })
+        let ne_b = try host2.get_block_in_dim(DIM_NETHER, mc_world.BlockPos { x: 4, y: 71, z: 4 })
+        let en_b = try host2.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 100, y: 49, z: 1 })
+        let ow_disk: u64 = host2.disk_chunks_loaded
+        let ne_disk: u64 = host2.nether.disk_chunks_loaded
+        let en_disk: u64 = host2.the_end.disk_chunks_loaded
+        host2.release()
+        tmp.close()?
+
+        assert f_ow && f_ne && f_en
+        assert ow_disk >= 1u64 && ne_disk >= 1u64 && en_disk >= 1u64
+        assert ow_b? == 2092u16
+        assert ne_b? == 2091u16
+        assert en_b? == 4276u16
+    }
+}

@@ -64,9 +64,86 @@ pub fn encode_chunk_data_packet(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Convenience helper encoding a `mc_world.Chunk` directly into a 1.21.1 `ChunkData` payload.
+/// Convenience helper encoding an Overworld 24-section `mc_world.Chunk` into a 1.21.1 `ChunkData` payload.
 pub fn encode_chunk_from_world(chunk: mc_world.Chunk) -> Vec<u8> {
     let sections = chunk.encode_wire_data()
     let heightmap = chunk.compute_motion_blocking_heightmap()
     encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of())
+}
+
+/// Builds a complete Vanilla 1.21.1 `ChunkData` (`0x27`) payload for 16-section dimensions
+/// (`minecraft:the_nether` `DIM-1` and `minecraft:the_end` `DIM1`, `Y = 0..=255`, 18 light sections).
+pub fn encode_chunk_data_packet_16sec(
+    chunk_x: i32,
+    chunk_z: i32,
+    sections_wire: [u8],
+    heightmap_longs: [u64],
+    has_skylight: bool,
+) -> Vec<u8> {
+    let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
+    nbt_start_root(mut hm_nbt)
+    nbt_long_array(mut hm_nbt, "MOTION_BLOCKING", heightmap_longs)
+    nbt_end_compound(mut hm_nbt)
+    let hm_slice = hm_nbt.view_of()
+
+    let out = std.bytes.Bytes.with_capacity(hm_slice.len() + sections_wire.len() + 38_000u64)
+
+    write_i32_be(mut out, chunk_x)
+    write_i32_be(mut out, chunk_z)
+    out.push_bytes(hm_slice)
+
+    write_varint(mut out, sections_wire.len().to_i32())
+    out.push_bytes(sections_wire)
+
+    // Block entity count = 0
+    write_varint(mut out, 0)
+
+    // 18 light sections (1 below + 16 chunk sections + 1 above) = 0x0003_ffff
+    let all_18: u64 = 0x0003_ffffu64
+    let full_light = std.bytes.Bytes.with_capacity(2048u64)
+    full_light.resize(2048u64, 0xffu8)
+    let light_slice = full_light.view_of()
+
+    if has_skylight {
+        write_varint(mut out, 1)
+        out.push_u64_be(all_18)
+        write_varint(mut out, 0)
+        write_varint(mut out, 0)
+        write_varint(mut out, 1)
+        out.push_u64_be(all_18)
+
+        write_varint(mut out, 18)
+        for _ in 0u64..18u64 {
+            write_varint(mut out, 2048)
+            out.push_bytes(light_slice)
+        }
+        write_varint(mut out, 0)
+    } else {
+        // Nether / The End: no skylight, full ambient block light across all 18 light sections
+        write_varint(mut out, 0) // sky_light_mask (empty)
+        write_varint(mut out, 1) // block_light_mask
+        out.push_u64_be(all_18)
+        write_varint(mut out, 1) // empty_sky_light_mask
+        out.push_u64_be(all_18)
+        write_varint(mut out, 0) // empty_block_light_mask (empty)
+
+        write_varint(mut out, 0) // 0 sky light arrays
+        write_varint(mut out, 18) // 18 block light arrays
+        for _ in 0u64..18u64 {
+            write_varint(mut out, 2048)
+            out.push_bytes(light_slice)
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Dimension-aware `ChunkData` (`0x27`) encoder (24 sections for Overworld, 16 sections for Nether/End).
+pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8) -> Vec<u8> {
+    if dim == DIM_OVERWORLD {
+        return encode_chunk_from_world(chunk)
+    }
+    let sections = chunk.encode_wire_data_range(dim_start_section_idx(dim), dim_section_count(dim))
+    let heightmap = chunk.compute_motion_blocking_heightmap_from(dim_min_y(dim), dim_max_y(dim))
+    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), false)
 }

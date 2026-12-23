@@ -261,10 +261,17 @@ pub fn Chunk.clear_dirty_mesh(mut c: Chunk) {
     }
 }
 
-/// Encodes all 24 sections into the exact byte buffer expected by MC 1.21.1 chunk data packets.
+/// Encodes all 24 sections into the exact byte buffer expected by MC 1.21.1 Overworld chunk packets.
 pub fn Chunk.encode_wire_data(c: Chunk) -> Vec<u8> {
+    c.encode_wire_data_range(0u64, c.sections.len())
+}
+
+/// Encodes `count` sections starting at `start_si` (e.g. `0..24` for Overworld, `4..20` for
+/// 16-section Nether `DIM-1` and The End `DIM1` covering `Y = 0..=255`).
+pub fn Chunk.encode_wire_data_range(c: Chunk, start_si: u64, count: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    for si in 0u64..c.sections.len() {
+    let end_si: u64 = if start_si + count > c.sections.len() { c.sections.len() } else { start_si + count }
+    for si in start_si..end_si {
         c.sections[si].encode_wire_into(mut out)
     }
     std.bytes.Bytes.into_vec(move out)
@@ -378,15 +385,24 @@ pub fn Chunk.generate_overworld(pos: ChunkPos) -> Chunk {
 
 /// Returns the highest non-air world Y in column `(lx, lz)`, or `CHUNK_MIN_Y` if empty.
 pub fn Chunk.surface_y(c: Chunk, lx: u8, lz: u8) -> i32 {
+    c.surface_y_in_range(lx, lz, CHUNK_MIN_Y, CHUNK_MAX_Y)
+}
+
+/// Returns the highest non-air world Y in `[min_y, max_y]` for column `(lx, lz)`, or `min_y - 1` if empty.
+pub fn Chunk.surface_y_in_range(c: Chunk, lx: u8, lz: u8, min_y: i32, max_y: i32) -> i32 {
+    let lo_y: i32 = if min_y < CHUNK_MIN_Y { CHUNK_MIN_Y } else { min_y }
+    let hi_y: i32 = if max_y > CHUNK_MAX_Y { CHUNK_MAX_Y } else { max_y }
     let si: u64 = c.sections.len()
     while si > 0u64 {
         si -= 1u64
-        if c.sections[si].is_empty_air() {
+        let sec_min_y: i32 = (si.to_i32() - 4i32) * 16i32
+        let sec_max_y: i32 = sec_min_y + 15i32
+        if sec_min_y > hi_y || sec_max_y < lo_y || c.sections[si].is_empty_air() {
             continue
         }
-        let sec_min_y: i32 = (si.to_i32() - 4i32) * 16i32
-        let ly: i32 = 15i32
-        while ly >= 0i32 {
+        let ly: i32 = if hi_y < sec_max_y { hi_y - sec_min_y } else { 15i32 }
+        let ly_lo: i32 = if lo_y > sec_min_y { lo_y - sec_min_y } else { 0i32 }
+        while ly >= ly_lo {
             let idx: u64 = (ly.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
             let st: u16 = c.sections[si].blocks.get(idx)
             if !is_air_state(st) {
@@ -395,13 +411,19 @@ pub fn Chunk.surface_y(c: Chunk, lx: u8, lz: u8) -> i32 {
             ly -= 1i32
         }
     }
-    CHUNK_MIN_Y
+    if min_y == CHUNK_MIN_Y { CHUNK_MIN_Y } else { min_y - 1i32 }
 }
 
 /// Computes the exact Vanilla 1.21.1 `MOTION_BLOCKING` heightmap for this chunk:
 /// 256 columns packed at 9 bits/entry (non-spanning, 7 entries per u64 = 37 longs).
 /// Entry value is `top_y - CHUNK_MIN_Y + 1` (0 if column is entirely air).
 pub fn Chunk.compute_motion_blocking_heightmap(c: Chunk) -> Vec<u64> {
+    c.compute_motion_blocking_heightmap_from(CHUNK_MIN_Y, CHUNK_MAX_Y)
+}
+
+/// Computes a dimension-aware `MOTION_BLOCKING` heightmap relative to `[min_y, max_y]`
+/// (e.g. `min_y = 0, max_y = 255` for Nether `DIM-1` and The End `DIM1`).
+pub fn Chunk.compute_motion_blocking_heightmap_from(c: Chunk, min_y: i32, max_y: i32) -> Vec<u64> {
     let longs: Vec<u64> = Vec.with_capacity<u64>(37u64)
     for _ in 0u64..37u64 {
         longs.push(0u64)
@@ -409,11 +431,11 @@ pub fn Chunk.compute_motion_blocking_heightmap(c: Chunk) -> Vec<u64> {
     let lmut = longs.slice_mut(0u64, 37u64)
     for lz in 0u64..SECTION_DIM {
         for lx in 0u64..SECTION_DIM {
-            let top_y: i32 = c.surface_y(lx.to_u8(), lz.to_u8())
-            let h_val: u64 = if top_y <= CHUNK_MIN_Y {
+            let top_y: i32 = c.surface_y_in_range(lx.to_u8(), lz.to_u8(), min_y, max_y)
+            let h_val: u64 = if top_y < min_y || (min_y == CHUNK_MIN_Y && top_y <= CHUNK_MIN_Y) {
                 0u64
             } else {
-                ((top_y - CHUNK_MIN_Y + 1i32).to_u64()) & 0x1FFu64
+                ((top_y - min_y + 1i32).to_u64()) & 0x1FFu64
             }
             let col_idx: u64 = (lz << 4u64) | lx
             let word_idx: u64 = col_idx / 7u64

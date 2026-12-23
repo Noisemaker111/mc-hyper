@@ -146,6 +146,18 @@ pub fn Region.total_non_air(r: Region) -> u64 {
 
 /// Encodes `(sections_wire, motion_blocking_heightmap)` for a chunk stored in this region.
 pub fn Region.encode_chunk_wire(r: Region, pos: ChunkPos) -> Option<(Vec<u8>, Vec<u64>)> {
+    r.encode_chunk_wire_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK)
+}
+
+/// Encodes `(sections_wire, motion_blocking_heightmap)` for a chunk in any dimension.
+pub fn Region.encode_chunk_wire_for_dim(
+    r: Region,
+    pos: ChunkPos,
+    min_y: i32,
+    max_y: i32,
+    start_si: u64,
+    section_count: u64,
+) -> Option<(Vec<u8>, Vec<u64>)> {
     if pos.region_pos() != r.pos {
         return .None
     }
@@ -154,7 +166,10 @@ pub fn Region.encode_chunk_wire(r: Region, pos: ChunkPos) -> Option<(Vec<u8>, Ve
         return .None
     }
     let cidx: u64 = idx.to_u64()
-    .Some((r.chunks[cidx].encode_wire_data(), r.chunks[cidx].compute_motion_blocking_heightmap()))
+    .Some((
+        r.chunks[cidx].encode_wire_data_range(start_si, section_count),
+        r.chunks[cidx].compute_motion_blocking_heightmap_from(min_y, max_y),
+    ))
 }
 
 /// Returns the highest solid Y coordinate for `(lx, lz)` inside chunk `pos` if loaded in this region.
@@ -169,8 +184,15 @@ pub fn Region.chunk_surface_y(r: Region, pos: ChunkPos, lx: u8, lz: u8) -> Optio
     .Some(r.chunks[idx.to_u64()].surface_y(lx, lz))
 }
 
-/// Computes the `MOTION_BLOCKING` heightmap (37 packed 9-bit longs) for chunk `pos` if loaded.
-pub fn Region.compute_chunk_heightmap(r: Region, pos: ChunkPos) -> Option<Vec<u64>> {
+/// Returns the highest solid Y coordinate in `[min_y, max_y]` for `(lx, lz)` inside chunk `pos`.
+pub fn Region.chunk_surface_y_in_range(
+    r: Region,
+    pos: ChunkPos,
+    lx: u8,
+    lz: u8,
+    min_y: i32,
+    max_y: i32,
+) -> Option<i32> {
     if pos.region_pos() != r.pos {
         return .None
     }
@@ -178,11 +200,21 @@ pub fn Region.compute_chunk_heightmap(r: Region, pos: ChunkPos) -> Option<Vec<u6
     if idx < 0i32 {
         return .None
     }
-    .Some(r.chunks[idx.to_u64()].compute_motion_blocking_heightmap())
+    .Some(r.chunks[idx.to_u64()].surface_y_in_range(lx, lz, min_y, max_y))
 }
 
-/// Encodes chunk `pos` into a complete standard 1.21.1 `anvil.NbtRoot` for `.mca` persistence.
-pub fn Region.encode_chunk_anvil_nbt(r: Region, pos: ChunkPos, last_update: i64) -> Option<anvil.NbtRoot> {
+/// Computes the `MOTION_BLOCKING` heightmap (37 packed 9-bit longs) for chunk `pos` if loaded.
+pub fn Region.compute_chunk_heightmap(r: Region, pos: ChunkPos) -> Option<Vec<u64>> {
+    r.compute_chunk_heightmap_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y)
+}
+
+/// Computes a dimension-aware `MOTION_BLOCKING` heightmap for chunk `pos` if loaded.
+pub fn Region.compute_chunk_heightmap_for_dim(
+    r: Region,
+    pos: ChunkPos,
+    min_y: i32,
+    max_y: i32,
+) -> Option<Vec<u64>> {
     if pos.region_pos() != r.pos {
         return .None
     }
@@ -190,7 +222,41 @@ pub fn Region.encode_chunk_anvil_nbt(r: Region, pos: ChunkPos, last_update: i64)
     if idx < 0i32 {
         return .None
     }
-    .Some(chunk_to_anvil_nbt(r.chunks[idx.to_u64()], last_update))
+    .Some(r.chunks[idx.to_u64()].compute_motion_blocking_heightmap_from(min_y, max_y))
+}
+
+/// Encodes chunk `pos` into a complete standard 1.21.1 Overworld `anvil.NbtRoot` for `.mca` persistence.
+pub fn Region.encode_chunk_anvil_nbt(r: Region, pos: ChunkPos, last_update: i64) -> Option<anvil.NbtRoot> {
+    r.encode_chunk_anvil_nbt_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK, "minecraft:plains", last_update)
+}
+
+/// Encodes chunk `pos` into a dimension-accurate standard 1.21.1 `anvil.NbtRoot` for `.mca` persistence.
+pub fn Region.encode_chunk_anvil_nbt_for_dim(
+    r: Region,
+    pos: ChunkPos,
+    min_y: i32,
+    max_y: i32,
+    start_si: u64,
+    section_count: u64,
+    biome_name: str,
+    last_update: i64,
+) -> Option<anvil.NbtRoot> {
+    if pos.region_pos() != r.pos {
+        return .None
+    }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 {
+        return .None
+    }
+    .Some(chunk_to_anvil_nbt_for_dim(
+        r.chunks[idx.to_u64()],
+        min_y,
+        max_y,
+        start_si,
+        section_count,
+        biome_name,
+        last_update,
+    ))
 }
 
 /// Linear handle to one `Shared<Mutex<Region>>` bucket paired with its immutable canonical key.
