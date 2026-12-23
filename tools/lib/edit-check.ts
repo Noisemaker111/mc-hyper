@@ -2,6 +2,7 @@ import {readFileSync, existsSync} from "node:fs";
 import {createInterface} from "node:readline";
 import {Readable} from "node:stream";
 import {join} from "node:path";
+import {which} from "./machine";
 
 export type Result = {code:number; output:string};
 export type Phase = "passed" | "failed" | "inconsistent" | "blocked" | "superseded";
@@ -59,6 +60,17 @@ export class Changes {
   }
 }
 
+// Prefer the native Blood `edit-watch --events` binary (~5 MB) when installed,
+// falling back to Node `edit-events.mjs` (~110 MB) when absent or when EDIT_WATCH_RUNTIME=node.
+export function watcherCommand(root:string):string[] {
+  const runtime = (process.env.EDIT_WATCH_RUNTIME ?? "").toLowerCase();
+  if (runtime !== "node") {
+    const native = which("edit-watch");
+    if (native) return [native, "--events", "--root", root];
+  }
+  return ["node", join(import.meta.dir, "edit-events.mjs")];
+}
+
 // Ignore duplicate notifications for a save. A changed file invalidates
 // in-flight results immediately, before the next group is scheduled.
 export async function watchEdits(root:string, changes:Changes, notify:()=>void, failed:(e:Error)=>void) {
@@ -84,7 +96,7 @@ export async function watchEdits(root:string, changes:Changes, notify:()=>void, 
     queued=true;
     setImmediate(()=>{ queued=false; if (!closed) notify(); });
   };
-  const child=Bun.spawn(["node",join(import.meta.dir,"edit-events.mjs")],{
+  const child=Bun.spawn(watcherCommand(root),{
     cwd:root,windowsHide:true,stdin:"pipe",stdout:"pipe",stderr:"inherit",
   });
   const ready=Promise.withResolvers<void>();

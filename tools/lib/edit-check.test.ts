@@ -2,8 +2,8 @@ import {expect,test} from "bun:test";
 import {mkdirSync,mkdtempSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {Changes, confirm, inspectLog, outcome, plan, runtimeContracts, sourceFiles, watchEdits} from "./edit-check";
-import {ROOT} from "./machine";
+import {Changes, confirm, inspectLog, outcome, plan, runtimeContracts, sourceFiles, watchEdits, watcherCommand} from "./edit-check";
+import {ROOT, which} from "./machine";
 
 const pass={code:0,output:"test result: ok. 65 passed; 0 failed; 12 ignored;"};
 const fail={code:101,output:"test path::read ... FAILED\nthread 'path::read' panicked at src/path.rs:12:1:"};
@@ -156,4 +156,31 @@ test("compute's elapsed-time line prefix does not hide a routed job's result",()
   expect(outcome({code:0,output:routed}).phase).toBe("passed");
   const failed = "[+  26.8s] test tests::x ... FAILED\n[+  26.9s] test result: FAILED. 127 passed; 1 failed\n";
   expect(outcome({code:101,output:failed})).toMatchObject({phase:"failed",signature:"tests::x"});
+});
+
+test("watcherCommand prefers native edit-watch --events and falls back to Node when forced or absent",()=>{
+  const prevRuntime = process.env.EDIT_WATCH_RUNTIME;
+  const prevPath = process.env.PATH;
+  try {
+    delete process.env.EDIT_WATCH_RUNTIME;
+    const native = which("edit-watch");
+    if (native) {
+      expect(watcherCommand(ROOT)).toEqual([native, "--events", "--root", ROOT]);
+    }
+    process.env.EDIT_WATCH_RUNTIME = "node";
+    const forced = watcherCommand(ROOT);
+    expect(forced[0]).toBe("node");
+    expect(forced[1]).toEndWith("edit-events.mjs");
+
+    delete process.env.EDIT_WATCH_RUNTIME;
+    process.env.PATH = "";
+    const missing = watcherCommand(ROOT);
+    expect(missing[0]).toBe("node");
+    expect(missing[1]).toEndWith("edit-events.mjs");
+  } finally {
+    if (prevRuntime === undefined) delete process.env.EDIT_WATCH_RUNTIME;
+    else process.env.EDIT_WATCH_RUNTIME = prevRuntime;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+  }
 });
