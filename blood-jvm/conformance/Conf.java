@@ -108,6 +108,7 @@ public class Conf {
     records(r);
     methodRefs(r);
     modules(r);
+    lambdaReceivers(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -129,6 +130,16 @@ public class Conf {
     r.append(base.getName()).append(boot.findModule("java.logging").isPresent()).append(boot.findModule("no.such").isPresent())
       .append(boot.configuration().findModule("java.base").isPresent()).append(Object.class.getModule().getName())
       .append(Object.class.getModule() == base).append(base.getLayer() == boot).append(Conf.class.getModule().isNamed()).append('|');
+  }
+
+  interface Keyed { String key(); default String keyOr(String s){ String k = key(); return k == null ? s : k; } }
+  interface SubKeyed extends Keyed {}
+
+  // Method references whose receiver is itself a lambda.
+  static void lambdaReceivers(StringBuilder r) {
+    Keyed k = () -> "lam", none = () -> null; SubKeyed sub = () -> "sub";
+    Function<Keyed,String> ref = Keyed::key; BiFunction<Keyed,String,String> or = Keyed::keyOr; Supplier<String> bound = k::key;
+    r.append(ref.apply(k)).append(Function.<Keyed>identity().andThen(ref).apply(sub)).append(or.apply(none, "nop")).append(bound.get()).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}

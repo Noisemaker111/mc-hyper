@@ -1,6 +1,17 @@
 /// Lambda closures and receiver dispatch.
 namespace jvm
 
+/// Whether the receiver in `args` is a lambda whose single abstract method is `name`.
+/// @derived java/lang/invoke/LambdaMetafactory.metafactory
+priv fn lambda_implements(heap: JvmHeap, args: [JvmVal], name: str, desc: str) -> bool {
+    if args.is_empty() { return false }
+    let .Ref { id } = args[0u64] else { return false }
+    if id == 0u32 { return false }
+    let .LambdaObj { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    heap.lambdas.view_of()[idx.to_u64()].sam_name == name
+        && count_method_args(heap.lambdas.view_of()[idx.to_u64()].sam_desc) == count_method_args(desc)
+}
+
 /// Whether a method reference must reach the object's own `toString`, `hashCode`
 /// or `equals`, so no host shim may answer for it (`Object::toString`, `String::valueOf`).
 /// @derived JVMS §6.5 invokevirtual
@@ -121,13 +132,17 @@ priv fn invoke_lambda_closure_body(
         full_args.push(adapt_jval_for_desc(raw_args.view_of()[i], src, exp, mut vm.state.heap))
     }
 
-    let virtual_first = runs_object_bytecode(mut vm, impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of())?
+    // `Type::codec` applied to a lambda that implements `Type` runs that lambda's body.
+    let lambda_recv = needs_recv && lambda_implements(vm.state.heap, full_args.view_of(), impl_name, impl_desc)
+    let virtual_first = lambda_recv || runs_object_bytecode(mut vm, impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of())?
     let host_ret: Option<Option<JvmVal>> = if virtual_first {
         .None
     } else {
         try_host_native(impl_owner, impl_name, impl_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)?
     }
-    let raw_ret: Option<JvmVal> = if host_ret is .Some(nret) {
+    let raw_ret: Option<JvmVal> = if lambda_recv {
+        invoke_receiver_dispatch(mut vm, impl_name, impl_desc, full_args.view_of(), sp, next_local_base)?
+    } else if host_ret is .Some(nret) {
         nret
     } else if try_callback_host_native(impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(cret) {
         // Method reference to a host-held receiver (`ServiceLoader.Provider::get`).
