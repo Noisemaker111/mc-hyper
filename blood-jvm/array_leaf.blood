@@ -1,0 +1,100 @@
+/// Leaf bodies (`leaf.blood`) for the array comparisons HotSpot replaces with its own stubs (`Arrays.equals` and
+/// `ArraysSupport.mismatch`). A range the JDK method would reject misses, so its bytecode runs and throws.
+namespace jvm
+
+pub const LEAF_BYTES_EQUALS: u32 = 60u32
+pub const LEAF_CHARS_EQUALS: u32 = 61u32
+pub const LEAF_INTS_EQUALS: u32 = 62u32
+pub const LEAF_BYTES_RANGE_EQUALS: u32 = 63u32
+pub const LEAF_BYTES_MISMATCH: u32 = 64u32
+
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn array_leaf_id(owner: str, name: str, desc: str) -> u32 {
+    if owner == "java/util/Arrays" && name == "equals" {
+        if desc == "([B[B)Z" { return LEAF_BYTES_EQUALS }
+        if desc == "([C[C)Z" { return LEAF_CHARS_EQUALS }
+        if desc == "([I[I)Z" { return LEAF_INTS_EQUALS }
+        if desc == "([BII[BII)Z" { return LEAF_BYTES_RANGE_EQUALS }
+        return LEAF_NONE
+    }
+    if owner == "jdk/internal/util/ArraysSupport" {
+        if name == "mismatch" && desc == "([BI[BII)I" { return LEAF_BYTES_MISMATCH }
+    }
+    LEAF_NONE
+}
+
+/// The index of the first difference within `len` elements, or `len`.
+/// @derived jdk/internal/util/ArraysSupport.mismatch
+priv fn first_difference<T: std.Copy + std.Eq>(a: [T], a_from: u64, b: [T], b_from: u64, len: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < len && a[a_from + i] == b[b_from + i] { i += 1u64 }
+    i
+}
+
+/// @derived java/util/Arrays.rangeCheck
+priv fn fits(from: i32, len: i32, size: u64) -> bool {
+    from >= 0i32 && len >= 0i32 && from.to_i64() + len.to_i64() <= size.to_i64()
+}
+
+/// @derived java/util/Arrays.equals and jdk/internal/util/ArraysSupport.mismatch
+priv fn run_array_leaf(id: u32, at: u64, mut vm: Vm) -> u32 fails { JvmError } {
+    let a = leaf_ref(vm.state.eval_stack.view_of()[at])
+    if id == LEAF_BYTES_MISMATCH || id == LEAF_BYTES_RANGE_EQUALS {
+        // `mismatch(a, aFrom, b, bFrom, length)`; `equals(a, aFrom, aTo, b, bFrom, bTo)`.
+        let ranged = id == LEAF_BYTES_RANGE_EQUALS
+        let b = leaf_ref(vm.state.eval_stack.view_of()[at + (if ranged { 3u64 } else { 2u64 })])
+        if a == 0u32 || b == 0u32 { return LEAF_MISS }
+        let .ByteArray { idx: ai } = vm.state.heap.kinds.view_of()[a.to_u64() - 1u64] else { return LEAF_MISS }
+        let .ByteArray { idx: bi } = vm.state.heap.kinds.view_of()[b.to_u64() - 1u64] else { return LEAF_MISS }
+        let a_from = jval_as_int(vm.state.eval_stack.view_of()[at + 1u64])?
+        let b_from = jval_as_int(vm.state.eval_stack.view_of()[at + (if ranged { 4u64 } else { 3u64 })])?
+        let a_len = if ranged {
+            jval_as_int(vm.state.eval_stack.view_of()[at + 2u64])?.wrapping_sub(a_from)
+        } else {
+            jval_as_int(vm.state.eval_stack.view_of()[at + 4u64])?
+        }
+        let b_len = if ranged { jval_as_int(vm.state.eval_stack.view_of()[at + 5u64])?.wrapping_sub(b_from) } else { a_len }
+        if !fits(a_from, a_len, vm.state.heap.byte_arrays.view_of()[ai.to_u64()].len()) || !fits(b_from, b_len, vm.state.heap.byte_arrays.view_of()[bi.to_u64()].len()) {
+            return LEAF_MISS
+        }
+        let same: u64 = if a_len != b_len {
+            0u64
+        } else {
+            first_difference(vm.state.heap.byte_arrays.view_of()[ai.to_u64()].view_of(), a_from.to_u64(), vm.state.heap.byte_arrays.view_of()[bi.to_u64()].view_of(), b_from.to_u64(), a_len.to_u64())
+        }
+        vm.state.eval_stack[at] = jval_int(if ranged {
+            if a_len == b_len && same == a_len.to_u64() { 1i32 } else { 0i32 }
+        } else if same == a_len.to_u64() {
+            -1i32
+        } else {
+            same.to_i32()
+        })
+        return LEAF_VALUE
+    }
+    let b = leaf_ref(vm.state.eval_stack.view_of()[at + 1u64])
+    let equal = if a == b {
+        true
+    } else if a == 0u32 || b == 0u32 {
+        false
+    } else if id == LEAF_BYTES_EQUALS {
+        let .ByteArray { idx: ai } = vm.state.heap.kinds.view_of()[a.to_u64() - 1u64] else { return LEAF_MISS }
+        let .ByteArray { idx: bi } = vm.state.heap.kinds.view_of()[b.to_u64() - 1u64] else { return LEAF_MISS }
+        let len = vm.state.heap.byte_arrays.view_of()[ai.to_u64()].len()
+        len == vm.state.heap.byte_arrays.view_of()[bi.to_u64()].len()
+            && first_difference(vm.state.heap.byte_arrays.view_of()[ai.to_u64()].view_of(), 0u64, vm.state.heap.byte_arrays.view_of()[bi.to_u64()].view_of(), 0u64, len) == len
+    } else if id == LEAF_CHARS_EQUALS {
+        let .CharArray { idx: ai } = vm.state.heap.kinds.view_of()[a.to_u64() - 1u64] else { return LEAF_MISS }
+        let .CharArray { idx: bi } = vm.state.heap.kinds.view_of()[b.to_u64() - 1u64] else { return LEAF_MISS }
+        let len = vm.state.heap.char_arrays.view_of()[ai.to_u64()].len()
+        len == vm.state.heap.char_arrays.view_of()[bi.to_u64()].len()
+            && first_difference(vm.state.heap.char_arrays.view_of()[ai.to_u64()].view_of(), 0u64, vm.state.heap.char_arrays.view_of()[bi.to_u64()].view_of(), 0u64, len) == len
+    } else {
+        let .IntArray { idx: ai } = vm.state.heap.kinds.view_of()[a.to_u64() - 1u64] else { return LEAF_MISS }
+        let .IntArray { idx: bi } = vm.state.heap.kinds.view_of()[b.to_u64() - 1u64] else { return LEAF_MISS }
+        let len = vm.state.heap.int_arrays.view_of()[ai.to_u64()].len()
+        len == vm.state.heap.int_arrays.view_of()[bi.to_u64()].len()
+            && first_difference(vm.state.heap.int_arrays.view_of()[ai.to_u64()].view_of(), 0u64, vm.state.heap.int_arrays.view_of()[bi.to_u64()].view_of(), 0u64, len) == len
+    }
+    vm.state.eval_stack[at] = jval_int(if equal { 1i32 } else { 0i32 })
+    LEAF_VALUE
+}

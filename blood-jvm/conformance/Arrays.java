@@ -134,10 +134,31 @@ public class Arrays {
         note(Holder.getClass(1).getName());
     }
 
+    static void compares() {
+        byte[] a = new byte[40], b = new byte[40], shorter = new byte[39];
+        for (int i = 0; i < 40; i++) a[i] = b[i] = (byte) (i * 37);
+        char[] c = "abcdefghij\u1234".toCharArray();
+        int[] n = { 1, -2, Integer.MAX_VALUE, 4 };
+        for (int round = 0; round < 3; round++) {
+            note(java.util.Arrays.equals(a, b) + " " + java.util.Arrays.equals(a, a) + " " + java.util.Arrays.equals(a, shorter) + " " + java.util.Arrays.equals(a, null) + " " + java.util.Arrays.equals((byte[]) null, null));
+            note(java.util.Arrays.equals(c, c.clone()) + " " + java.util.Arrays.equals(n, n.clone()) + " " + java.util.Arrays.equals(n, new int[] { 1, -2, 3, 4 }) + " " + java.util.Arrays.equals(c, new char[0]));
+            note(java.util.Arrays.equals(a, 0, 40, b, 0, 40) + " " + java.util.Arrays.equals(a, 1, 9, b, 1, 9) + " " + java.util.Arrays.equals(a, 0, 8, b, 8, 16) + " " + java.util.Arrays.equals(a, 0, 8, b, 0, 9) + " " + java.util.Arrays.equals(a, 3, 3, b, 7, 7));
+            note(java.util.Arrays.mismatch(a, b) + " " + java.util.Arrays.mismatch(a, shorter) + " " + java.util.Arrays.mismatch(a, 2, 20, b, 3, 20));
+            note(java.util.Arrays.hashCode(a) + " " + java.util.Arrays.hashCode(c) + " " + java.util.Arrays.hashCode(n) + " " + java.util.Arrays.hashCode(new byte[0]) + " " + java.util.Arrays.hashCode((int[]) null));
+            b[33]++;
+            note(java.util.Arrays.equals(a, b) + " " + java.util.Arrays.mismatch(a, b) + " " + java.util.Arrays.equals(a, 30, 40, b, 30, 40));
+            b[33]--;
+        }
+        note(thrown(() -> java.util.Arrays.equals(a, 0, 41, b, 0, 41)));
+        note(thrown(() -> java.util.Arrays.equals(a, 5, 4, b, 0, 0)));
+        note(thrown(() -> java.util.Arrays.equals(null, 0, 1, b, 0, 1)));
+    }
+
     public static void main(String[] args) throws Exception {
         typeSites();
         leaves();
         queries();
+        compares();
         kinds(new String[1]);
         kinds(new Integer[0]);
         kinds(new Object[0]);

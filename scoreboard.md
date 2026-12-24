@@ -92,6 +92,8 @@ A warm ATM10 launch up to the first bytecode (468 mods, weave and index cached):
 
 `Unsafe` reference access and `Class` queries moved to the same path (same host, microbenchmark matching HotSpot, before → after, HotSpot `-Xint` in brackets): 300k `isPrimitive` 140 → 19 ms (19); 300k `getClass` 71 → 14 ms (21); 60k `ConcurrentHashMap` put and get 226 → 92 ms (32). A 500M-bytecode Vanilla boot loads the same 4276 classes in 5.8 → 5.6 s, inside this host's noise.
 
+Array comparisons at the call site (same method, before → after, HotSpot `-Xint` in brackets): 50k 64-byte `Arrays.equals` 21 → 4 ms (46); 50k ranged `equals` 30 → 3 ms (289). These are about 2% of an ATM10 boot's bytecodes.
+
 A boot now needs fewer bytecodes for the same work, so the two boot rows understate the gain. Codecs, maps and zips did not move: they are frame entry, field access and dispatch, which is next.
 
 ## Headless JVM startup — 1.21.1 and 1.20.1
