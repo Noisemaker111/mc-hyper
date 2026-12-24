@@ -123,6 +123,33 @@ public class Net {
         pipe.source().close();
     }
 
+    /** UDP through both APIs, over loopback. */
+    static void datagrams() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (DatagramSocket a = new DatagramSocket(0, local); DatagramSocket b = new DatagramSocket(0, local)) {
+            a.setSoTimeout(30);
+            try { a.receive(new DatagramPacket(new byte[8], 8)); note("received"); }
+            catch (SocketTimeoutException e) { note("receive-timeout"); }
+            b.send(new DatagramPacket("ping".getBytes(), 4, a.getLocalSocketAddress()));
+            DatagramPacket got = new DatagramPacket(new byte[64], 64);
+            a.receive(got);
+            note(new String(got.getData(), 0, got.getLength()) + "," + got.getAddress().getHostAddress() + "," + (got.getPort() == b.getLocalPort()));
+        }
+        try (DatagramChannel a = DatagramChannel.open(); DatagramChannel b = DatagramChannel.open()) {
+            a.bind(new InetSocketAddress(InetAddress.getByName("::1"), 0));
+            a.configureBlocking(false);
+            ByteBuffer in = ByteBuffer.allocateDirect(16);
+            note(a.receive(in));
+            b.connect(a.getLocalAddress());
+            note(b.write(ByteBuffer.wrap(new byte[] {4, 5, 6})));
+            SocketAddress from;
+            while ((from = a.receive(in)) == null) Thread.sleep(1);
+            note(in.position() + "," + in.get(2) + "," + (((InetSocketAddress) from).getPort() == ((InetSocketAddress) b.getLocalAddress()).getPort()));
+            b.disconnect();
+            note(b.isConnected() + "," + b.send(ByteBuffer.wrap(new byte[] {7}), a.getLocalAddress()));
+        }
+    }
+
     static void names() throws Exception {
         note(InetAddress.getByName("127.0.0.1").isLoopbackAddress());
         note(InetAddress.getByName("::1").isLoopbackAddress());
@@ -145,6 +172,7 @@ public class Net {
     public static void main(String[] args) throws Exception {
         sockets();
         selector();
+        datagrams();
         names();
         throw new RuntimeException(out.toString());
     }

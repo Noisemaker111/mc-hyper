@@ -160,6 +160,37 @@ int64_t jvm_net_accept(int32_t fd, uint8_t *out, size_t len) {
     return accepted;
 }
 
+// `NativeSocketAddress`'s constants, in the order `natives_net.blood` numbers them: its struct lives in native
+// memory, which Java fills and reads and `recvfrom`/`sendto` take as it is.
+int64_t jvm_net_sockaddr_layout(int32_t which) {
+    const int64_t layout[] = {
+        AF_INET, AF_INET6, sizeof(struct sockaddr_in), sizeof(struct sockaddr_in6),
+        sizeof(((struct sockaddr_storage *)0)->ss_family), offsetof(struct sockaddr_storage, ss_family),
+        offsetof(struct sockaddr_in, sin_port), offsetof(struct sockaddr_in, sin_addr),
+        offsetof(struct sockaddr_in6, sin6_port), offsetof(struct sockaddr_in6, sin6_addr),
+        offsetof(struct sockaddr_in6, sin6_scope_id), offsetof(struct sockaddr_in6, sin6_flowinfo),
+    };
+    return which >= 0 && which < (int32_t)(sizeof layout / sizeof *layout) ? layout[which] : -EINVAL;
+}
+
+// A port-unreachable reply reaches only a connected socket's caller.
+int64_t jvm_net_recvfrom(int32_t fd, uint64_t buffer, uint64_t len, uint64_t sender, int32_t connected) {
+    for (;;) {
+        socklen_t salen = sizeof(struct sockaddr_in6);
+        ssize_t n = recvfrom(fd, (void *)(uintptr_t)buffer, len, 0, (struct sockaddr *)(uintptr_t)sender, &salen);
+        if (n >= 0 || errno != ECONNREFUSED || connected) return rc_of(n);
+    }
+}
+
+int64_t jvm_net_sendto(int32_t fd, uint64_t buffer, uint64_t len, uint64_t target, int32_t target_len) {
+    return rc_of(sendto(fd, (const void *)(uintptr_t)buffer, len, 0, (const struct sockaddr *)(uintptr_t)target, (socklen_t)target_len));
+}
+
+int64_t jvm_net_disconnect(int32_t fd) {
+    struct sockaddr none = {.sa_family = AF_UNSPEC};
+    return connect(fd, &none, sizeof none) < 0 && errno != EAFNOSUPPORT ? -(int64_t)errno : 0;
+}
+
 int64_t jvm_net_shutdown(int32_t fd, int32_t how) {
     int rc = shutdown(fd, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR);
     return rc < 0 && errno != ENOTCONN ? -(int64_t)errno : 0;

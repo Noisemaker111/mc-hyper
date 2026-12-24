@@ -61,6 +61,8 @@ priv fn net_dispatch(
         "jdk/net/LinuxSocketOptions" => linux_option_native(mut vm, name, args, at)?
         // The same option names and numbers; `windows_net.c` translates them to Winsock's.
         "jdk/net/WindowsSocketOptions" => linux_option_native(mut vm, name, args, at)?
+        "sun/nio/ch/NativeSocketAddress" => socket_layout_native(name)
+        "sun/nio/ch/DatagramChannelImpl" => datagram_native(mut vm, name, args, at)?
         "sun/nio/ch/IOUtil" => io_util_native(mut vm, name, args, at)?
         "sun/nio/ch/SocketDispatcher" => socket_io_native(mut vm, name, args, at)?
         "sun/nio/ch/DatagramDispatcher" => socket_io_native(mut vm, name, args, at)?
@@ -510,6 +512,59 @@ priv fn io_util_native(
         return .Some(.Some(jval_int(value)))
     }
     .None
+}
+
+/// The index of each constant in `jvm_net_sockaddr_layout`.
+/// @derived sun/nio/ch/NativeSocketAddress
+priv fn socket_layout_native(name: str) -> Option<Option<JvmVal>> needs { AotBridgeC } {
+    let which = match name {
+        "AFINET" => 0i32
+        "AFINET6" => 1i32
+        "sizeofSockAddr4" => 2i32
+        "sizeofSockAddr6" => 3i32
+        "sizeofFamily" => 4i32
+        "offsetFamily" => 5i32
+        "offsetSin4Port" => 6i32
+        "offsetSin4Addr" => 7i32
+        "offsetSin6Port" => 8i32
+        "offsetSin6Addr" => 9i32
+        "offsetSin6ScopeId" => 10i32
+        "offsetSin6FlowInfo" => 11i32
+        _ => return .None
+    }
+    .Some(.Some(jval_int(AotBridgeC.net_sockaddr_layout(which).to_i32())))
+}
+
+/// UDP, on buffers and socket addresses in native memory.
+/// @derived sun/nio/ch/DatagramChannelImpl
+priv fn datagram_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "disconnect0" {
+        let _ok = checked(mut vm, AotBridgeC.net_disconnect(descriptor_of(vm, args[0u64])?), at)?
+        return .Some(.None)
+    }
+    if name != "receive0" && name != "send0" { return .None }
+    let fd = descriptor_of(vm, args[0u64])?
+    let buffer = jval_as_long(args[1u64])?.to_u64()
+    let len = jval_as_int(args[2u64])?.to_u64()
+    let address = jval_as_long(args[3u64])?.to_u64()
+    let n = if name == "receive0" {
+        AotBridgeC.net_recvfrom(fd, buffer, len, address, jval_as_int(args[4u64])?)
+    } else {
+        AotBridgeC.net_sendto(fd, buffer, len, address, jval_as_int(args[4u64])?)
+    }
+    let value = if n == (-EAGAIN).to_i64() {
+        IOS_UNAVAILABLE
+    } else if n == -EINTR {
+        IOS_INTERRUPTED
+    } else {
+        checked(mut vm, n, at)?
+    }
+    .Some(.Some(jval_int(value.to_i32())))
 }
 
 /// @derived sun/nio/ch/SocketDispatcher, sun/nio/ch/DatagramDispatcher
