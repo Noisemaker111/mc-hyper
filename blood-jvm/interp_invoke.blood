@@ -31,10 +31,27 @@ priv fn exec_invoke_op(
         }
         _ => false
     })
+    // Another receiver class at a site that has run: its target may be known already.
+    let other: Option<SiteCache> = if !site_hit && (op == 0xb6u8 || op == 0xb9u8) && site.key != 0u32 && site.key != POLY_SITE {
+        match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+            .Ref { id: rr } if rr != 0u32 => match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
+                .Instance { idx: ri } => vm.state.virtual_targets.get_cloned(virtual_key(cidx, idx, vm.state.heap.instances.view_of()[ri.to_u64()].class_id))
+                _ => .None
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
     let arg_count: u64 = if site_hit { site.argc.to_u64() } else { 0u64 }
     let resolved = if site_hit {
         sp -= arg_count
         (site.cid, site.slot.to_u64())
+    } else if other is .Some(target) {
+        arg_count = target.argc.to_u64()
+        sp -= arg_count
+        site_put(mut vm.state, cidx, idx, target)
+        (target.cid, target.slot.to_u64())
     } else if site.key == POLY_SITE {
         arg_count = site.argc.to_u64()
         sp -= arg_count
@@ -46,6 +63,12 @@ priv fn exec_invoke_op(
         found
     }
     call_from_stack(mut vm, cidx, method_idx, resolved.0, resolved.1, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+}
+
+/// A call site (class and constant-pool index, 16 bits) as one receiver class reaches it.
+/// @derived JVMS §5.4.6 method selection
+priv fn virtual_key(cidx: u64, idx: u64, receiver_class: u32) -> u64 {
+    (cidx << 40u64) | (idx << 24u64) | receiver_class.to_u64()
 }
 
 /// Call a bytecode (or native) method on the `arg_count` operands at `sp`, landing the result or the
@@ -189,7 +212,9 @@ priv fn resolve_invoke(
         _ => target.2 + 2u32
     }
     if site_key != 0u32 {
-        site_put(mut vm.state, cidx, idx, SiteCache { key: site_key, cid: target.0, slot: target.1.to_u32(), argc: arg_count.to_u32() })
+        let entry = SiteCache { key: site_key, cid: target.0, slot: target.1.to_u32(), argc: arg_count.to_u32() }
+        if op == 0xb6u8 || op == 0xb9u8 { vm.state.virtual_targets.insert(virtual_key(cidx, idx, target.2), entry) }
+        site_put(mut vm.state, cidx, idx, entry)
     }
     .Some((target.0, target.1))
 }
