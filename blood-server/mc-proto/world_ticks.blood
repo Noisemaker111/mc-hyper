@@ -29,6 +29,7 @@ pub struct ScheduledBlockTick {
 
 /// Deterministic strict ordering: earliest `trigger_tick`, then lowest `priority`, then FIFO `seq`.
 @inline(always)
+/// @derived net/minecraft/world/level/ticks/ScheduledTick.DRAIN_ORDER
 priv fn tick_is_earlier(a: ScheduledBlockTick, b: ScheduledBlockTick) -> bool {
     if a.trigger_tick != b.trigger_tick {
         return a.trigger_tick < b.trigger_tick
@@ -47,6 +48,7 @@ pub struct BlockTickScheduler {
     pub total_executed: u64
 }
 
+/// @derived net/minecraft/world/level/ticks/LevelTicks.<init>
 pub fn BlockTickScheduler.new() -> BlockTickScheduler {
     BlockTickScheduler {
         heap: Vec.with_capacity<ScheduledBlockTick>(BLOCK_TICK_HEAP_CAP),
@@ -56,6 +58,7 @@ pub fn BlockTickScheduler.new() -> BlockTickScheduler {
     }
 }
 
+/// @derived net/minecraft/world/level/ticks/LevelTicks.count
 pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 {
     sched.heap.len()
 }
@@ -63,6 +66,7 @@ pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 {
 /// Schedules `(pos, kind)` at `trigger_tick` with `priority` (lower runs first).
 /// Deduplicates existing pending ticks at `<= trigger_tick` for the same `(pos, kind)`.
 @budget(max_heap_allocs: 0)
+/// @derived net/minecraft/world/level/ticks/LevelTicks.schedule
 pub fn BlockTickScheduler.schedule(
     mut sched: BlockTickScheduler,
     trigger_tick: i64,
@@ -104,6 +108,7 @@ pub fn BlockTickScheduler.schedule(
 /// Pops all scheduled ticks with `trigger_tick <= current_tick` (up to `BLOCK_TICK_MAX_PER_TICK`)
 /// into `sched.due_buf` in deterministic priority order with zero heap allocations.
 @budget(max_heap_allocs: 0)
+/// @derived net/minecraft/world/level/ticks/LevelTicks.tick
 pub fn BlockTickScheduler.pop_due_zero_alloc(mut sched: BlockTickScheduler, current_tick: i64) -> u64 {
     sched.due_buf.clear()
     let popped: u64 = 0u64
@@ -156,12 +161,14 @@ pub fn BlockTickScheduler.pop_due_zero_alloc(mut sched: BlockTickScheduler, curr
 // ---------------------------------------------------------------------------
 
 @inline(always)
+/// @derived net/minecraft/world/level/BlockGetter.getBlockState
 priv fn get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
     let r: Option<u16> = try host.get_block(pos)
     r ?? mc_world.AIR_STATE
 }
 
 @inline(always)
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isRedstoneConductor
 priv fn is_solid_conductor(st: u16) -> bool {
     !mc_world.is_passable_state(st)
         && !mc_world.is_chest_state(st)
@@ -175,6 +182,7 @@ priv fn is_solid_conductor(st: u16) -> bool {
 /// `facing` property is the direction the player faced, i.e., `facing=north` outputs NORTH (`-Z`)
 /// and reads input from SOUTH (`+Z`).
 @inline(always)
+/// @derived net/minecraft/world/level/block/DiodeBlock.updateNeighborsInFront
 priv fn repeater_front_delta(facing: u8) -> (i32, i32) {
     match facing {
         0u8 => (0, -1), // north
@@ -186,6 +194,8 @@ priv fn repeater_front_delta(facing: u8) -> (i32, i32) {
 
 /// Direct strong redstone power emitted by block `nb_pos` (offset `(dx, dy, dz)` from target `pos`)
 /// directly toward `pos`.
+///
+/// @derived net/minecraft/world/level/SignalGetter.getSignal
 priv fn direct_power_from_neighbor(host: WorldHost, pos: mc_world.BlockPos, dx: i32, dy: i32, dz: i32) -> u8 {
     let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
     let st: u16 = get_block_or_air(host, nb)
@@ -213,6 +223,8 @@ priv fn direct_power_from_neighbor(host: WorldHost, pos: mc_world.BlockPos, dx: 
 }
 
 /// Strong redstone power received by a solid block `pos` (used for torch inversion & solid conduction).
+///
+/// @derived net/minecraft/world/level/SignalGetter.getDirectSignalTo
 priv fn strong_power_into_block(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
     let best: u8 = 0u8
     let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
@@ -233,6 +245,8 @@ priv fn strong_power_into_block(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
 
 /// Computes total Vanilla redstone signal (`0..=15`) powering a component (`redstone_lamp`,
 /// `oak_door`, `iron_door`, `repeater` input) at `pos`.
+///
+/// @derived net/minecraft/world/level/SignalGetter.getBestNeighborSignal
 pub fn compute_redstone_power_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
     let best: u8 = 0u8
     let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
@@ -259,6 +273,8 @@ pub fn compute_redstone_power_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 
 }
 
 /// Computes direct non-wire incoming redstone power (`0..=15`) for a `redstone_wire` at `pos`.
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.calculateTargetStrength
 priv fn compute_wire_direct_power_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
     let best: u8 = 0u8
     let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
@@ -285,6 +301,8 @@ priv fn compute_wire_direct_power_at(host: WorldHost, pos: mc_world.BlockPos) ->
 
 /// Solves exact Vanilla redstone wire power levels (`0..=15`) across the connected wire
 /// component containing `seed_pos` in a single tick (eliminating wire self-feed decay loops).
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updatePowerStrength
 priv fn recompute_wire_network(
     mut host: WorldHost,
     seed_pos: mc_world.BlockPos,
@@ -376,6 +394,8 @@ priv fn recompute_wire_network(
 
 /// Schedules redstone and fluid updates for `pos` and its immediate neighborhood whenever a
 /// block is placed, broken, or toggled (e.g. lever flip, water bucket, block break).
+///
+/// @derived net/minecraft/world/level/Level.updateNeighborsAt
 pub fn schedule_updates_around(
     mut host: WorldHost,
     center: mc_world.BlockPos,
@@ -450,6 +470,7 @@ pub fn schedule_updates_around(
     }
 }
 
+/// @derived net/minecraft/world/level/Level.setBlock
 fn apply_scheduled_block_change(
     mut host: WorldHost,
     pos: mc_world.BlockPos,
@@ -465,6 +486,8 @@ fn apply_scheduled_block_change(
 }
 
 /// Evaluates one due redstone block tick at `pos`.
+///
+/// @derived net/minecraft/world/level/block/DiodeBlock.tick
 priv fn eval_redstone_tick(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
@@ -589,6 +612,8 @@ priv fn eval_redstone_tick(
 }
 
 /// Evaluates one due water or lava fluid tick at `pos`.
+///
+/// @derived net/minecraft/world/level/material/FlowingFluid.tick
 priv fn eval_fluid_tick(
     mut host: WorldHost,
     pos: mc_world.BlockPos,
@@ -746,6 +771,8 @@ priv fn eval_fluid_tick(
 
 /// Steps all due redstone & fluid scheduled block ticks for `host.world_age` and broadcasts
 /// resulting `BlockUpdateS2C` (`0x09`) packets to nearby Play players.
+///
+/// @derived net/minecraft/world/level/ticks/LevelTicks.tick
 pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
     let now_tick: i64 = host.world_age
     let due_n: u64 = host.tick_sched.pop_due_zero_alloc(now_tick)
