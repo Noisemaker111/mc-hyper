@@ -13,23 +13,36 @@ pub const M_CLOSED: u8 = 6
 
 /// Tables for every client version, loaded once and shared by all sessions.
 pub struct Library {
-    pub v340: Tables
-    pub v762: Tables
-    pub v763: Tables
-    pub v767: Tables
-    pub v769: Tables
+    /// In the order of `client_protocols()`.
+    pub tables: Vec<Tables> = []
     pub packs: Map<i32, Pack> = Map.new()
     pub pack_base_url: str = ""
 }
 
 pub fn Library.load() -> Library fails { Bad } {
-    Library {
-        v340: Tables.load(P_1_12_2)?,
-        v762: Tables.load(P_1_19_4)?,
-        v763: Tables.load(P_1_20_1)?,
-        v767: Tables.load(P_1_21_1)?,
-        v769: Tables.load(P_1_21_4)?,
+    let lib = Library {}
+    let versions = client_protocols()
+    for i in 0..versions.len() { lib.tables.push(Tables.load(versions[i])?) }
+    lib
+}
+
+/// Builds the resource pack of every client version that lacks some server item.
+pub fn Library.add_packs(mut lib: Library, client_jar: [u8]) fails { Bad } {
+    for i in 0..lib.tables.len() {
+        if lib.tables[i].custom.is_empty() { continue }
+        let pack = build_pack(lib.tables[i], client_jar)?
+        lib.packs.insert(lib.tables[i].proto, pack)
     }
+}
+
+/// The tables of one client version; the server's own for a version Refract does not know.
+pub fn Library.client(lib: Library, proto: i32) -> view Tables {
+    let at: u64 = 0
+    for i in 0..lib.tables.len() {
+        if lib.tables[i].proto == proto { return lib.tables[i] }
+        if lib.tables[i].proto == SERVER_PROTO { at = i }
+    }
+    lib.tables[at]
 }
 
 pub struct Session {
@@ -47,6 +60,7 @@ pub struct Session {
     pub name: str = ""
     pub server_biomes: Vec<str> = []
     pub server_dimensions: Vec<str> = []
+    pub server_enchantments: Vec<str> = []
     pub client_waiting: bool = false
     pub biome_map: Vec<i32> = []
     pub client_biomes: u64 = 64
@@ -159,7 +173,7 @@ priv fn refuse(lib: Library, mut s: Session, why: str) {
         json_quote(why, mut json)
         json.push_byte('}')
         d.set_str(root, "reason", try { json.to_str()? } catch { std.Malformed { .. } => "{}" })
-        emit(lib.v767.server, mut s, true, "login", "disconnect", d, root)
+        emit(lib.client(SERVER_PROTO).server, mut s, true, "login", "disconnect", d, root)
     }
     s.close(why)
 }
@@ -181,7 +195,7 @@ priv fn handshake(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
         s.mode = M_STATUS
     } else {
         s.mode = M_LOGIN
-        if !supported(s.proto) { refuse(lib, mut s, "Use Minecraft 1.12.2, 1.19.4, 1.20.1, 1.21.1 or 1.21.4 on this server.") }
+        if !supported(s.proto) { refuse(lib, mut s, "This server takes Minecraft $VERSION_LIST.") }
         if lib.packs.lookup(s.proto) is .Some(pack) {
             let origin = if lib.pack_base_url.is_empty() { pack_origin(host, port) } else { lib.pack_base_url.clone() }
             if !origin.is_empty() {
@@ -205,10 +219,6 @@ priv fn status(mut s: Session, body: [u8]) fails { Bad } {
     }
 }
 
-pub fn Library.client(lib: Library, proto: i32) -> view Tables {
-    if proto == P_1_12_2 { lib.v340 } else if proto == P_1_19_4 { lib.v762 } else if proto == P_1_20_1 { lib.v763 } else if proto == P_1_21_4 { lib.v769 } else { lib.v767 }
-}
-
 /// Starts the server side of the login once the client has said who it is.
 priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     let t = lib.client(s.proto)
@@ -226,20 +236,20 @@ priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     d.set_str(hs, "serverHost", "localhost")
     d.set_int(hs, "serverPort", 25565)
     d.set_int(hs, "nextState", 2)
-    emit(lib.v767.server, mut s, false, "handshaking", "set_protocol", d, hs)
+    emit(lib.client(SERVER_PROTO).server, mut s, false, "handshaking", "set_protocol", d, hs)
     let start = d.object()
     d.set_str(start, "username", s.name)
     if d.find(x.root, "playerUUID") is .Some(uuid) && d.n[uuid.to_u64()].b.len() == 16 {
         s.client_has_uuid = true
         d.set(start, "playerUUID", uuid)
     }
-    emit(lib.v767.server, mut s, false, "login", "login_start", d, start)
+    emit(lib.client(SERVER_PROTO).server, mut s, false, "login", "login_start", d, start)
     s.up = M_LOGIN
 }
 
 priv fn server_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     let t = lib.client(s.proto)
-    let server = lib.v767.server
+    let server = lib.client(SERVER_PROTO).server
     let .Some(r) = read_head(server, "login", "c", body)? else { return }
     let x = decode_packet(server, r.at, body[r.id_len..body.len()])?
     let d = x.doc
@@ -291,7 +301,7 @@ pub fn dashed(b: [u8]) -> str {
 }
 
 priv fn server_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
-    let server = lib.v767.server
+    let server = lib.client(SERVER_PROTO).server
     let .Some(r) = read_head(server, "configuration", "c", body)? else { return }
     let x = decode_packet(server, r.at, body[r.id_len..body.len()])?
     let d = x.doc
@@ -309,6 +319,7 @@ priv fn server_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
                 let key = d.string(d.at(list, i), "key")
                 if id == "minecraft:worldgen/biome" { s.server_biomes.push(key.clone()) }
                 if id == "minecraft:dimension_type" { s.server_dimensions.push(key.clone()) }
+                if id == "minecraft:enchantment" { s.server_enchantments.push(key.clone()) }
             }
         }
     } else if r.name == "keep_alive" {

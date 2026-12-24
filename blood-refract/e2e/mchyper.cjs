@@ -5,7 +5,7 @@ const { spawn } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { once } = require('node:events')
 const net = require('node:net')
-const { tmpdir } = require('node:os')
+const { tmpdir, homedir } = require('node:os')
 const { join, resolve } = require('node:path')
 const { createClient } = require('minecraft-protocol')
 const mcData = require('minecraft-data')
@@ -15,12 +15,17 @@ const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
 
-const [binary, world, stockConfig, clientJar] = process.argv.slice(2)
-if (!binary || !world || !stockConfig) throw new Error('Usage: node mchyper.cjs <mchyper-blood> <real 1.21.1 world> <1.21.4 stock config capture.json> [1.21.1 client.jar]')
-const stock = JSON.parse(readFileSync(stockConfig, 'utf8'))
+const [binary, world, clientJar] = process.argv.slice(2)
+if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> <real 1.21.1 world> [1.21.1 client.jar]')
+// What gen/stock.ts recorded from each version's stock Mojang server.
+const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
+const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
+// Every version the generator builds tables for, plus the server's own.
+const versions = ['1.12.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const nbtSlots = v => mcData(v).version.version < 766 && v !== '1.12.2'
 const password = 'local-refract-test'
 const host = '127.0.0.1'
-const deadline = AbortSignal.timeout(300000)
+const deadline = AbortSignal.timeout(600000)
 
 function rcon (port) {
   const socket = net.connect(port, host).setNoDelay(true)
@@ -149,7 +154,8 @@ async function verify (version, port, admin, fixture, lane) {
   client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
   client.on('packet', (p, meta, buf) => {
     packets.add(`${meta.state}/${meta.name}`)
-    if (meta.state === 'configuration' && meta.name === 'registry_data') registries[p.id] = buf.toString('hex')
+    // Before 1.20.5 one packet carries every registry.
+    if (meta.state === 'configuration' && meta.name === 'registry_data') registries[p.id ?? 'codec'] = buf.toString('hex')
     if (meta.state === 'configuration' && meta.name === 'tags') tags = p.tags
     if (meta.state === 'play' && meta.name === 'position') {
       position = p
@@ -157,7 +163,7 @@ async function verify (version, port, admin, fixture, lane) {
     }
     if (meta.name === 'map_chunk' && p.x === fixture.x && p.z === fixture.z && !chunk) chunk = p
     if (meta.name === 'block_change') seen.set(`${p.location.x},${p.location.y},${p.location.z}`, p.type)
-    if (meta.name === 'resource_pack_send') pack = p
+    if (meta.name === 'resource_pack_send' || meta.name === 'add_resource_pack') pack = p
     if (meta.name === 'boss_bar' && p.action === 0) boss = p
     if (meta.name === 'system_chat' || meta.name === 'chat') {
       reply = chatText(p.content ?? p.message)
@@ -195,9 +201,13 @@ async function verify (version, port, admin, fixture, lane) {
       assert.equal((await fetch(new URL('/missing.zip', url), { signal: deadline })).status, 404)
       packBytes = bytes.length
     }
-    if (version === '1.21.4') {
-      assert.deepEqual(registries, Object.fromEntries(Object.entries(stock.registries).map(([id, r]) => [id, r.wire])))
-      assert.deepEqual(normalize(tags), normalize(stock.tags))
+    if (version !== '1.21.1' && data.version.version >= 764) {
+      const stock = stockConfig(version)
+      const wires = data.version.version >= 766
+        ? Object.fromEntries(Object.entries(stock.registries).map(([id, r]) => [id, r.wire]))
+        : { codec: Object.values(stock.registries).find(r => r.wire).wire }
+      assert.deepEqual(registries, wires, `${version}: registry packets differ from stock`)
+      assert.deepEqual(normalize(tags), normalize(stock.tags), `${version}: tags differ from stock`)
     }
     let items = 0, custom = 0
     const customNames = new Set()
@@ -225,8 +235,15 @@ async function verify (version, port, admin, fixture, lane) {
       } else if (data.itemsByName[renames[item.name] ?? item.name] ?? data.itemsByName[item.name]) {
         assert.equal(actual.itemId, (data.itemsByName[item.name] ?? data.itemsByName[renames[item.name]]).id, `${version}: ${item.name}`)
       } else {
-        assert.ok(data.items[actual.itemId] && actual.nbtData?.value?.CustomModelData, item.name)
-        assert.equal(JSON.parse(actual.nbtData.value.display.value.Name.value).text, item.displayName)
+        assert.ok(data.items[actual.itemId], item.name)
+        if (nbtSlots(version)) {
+          assert.ok(actual.nbtData?.value?.CustomModelData, item.name)
+          assert.equal(JSON.parse(actual.nbtData.value.display.value.Name.value).text, item.displayName)
+        } else {
+          const component = type => actual.components.find(c => c.type === type)?.data
+          assert.ok(component('custom_model_data'), item.name)
+          assert.equal(chatText(component('item_name')), item.displayName)
+        }
         customNames.add(item.name)
         custom++
       }
@@ -239,7 +256,7 @@ async function verify (version, port, admin, fixture, lane) {
     client.chat('/craft __refract_registry_probe__')
     const usage = await wait(() => reply.includes('Try: ') && reply, 'server craft catalog')
     const recipes = usage.split('Try: ')[1].split(', ')
-    const empty = version === '1.12.2' ? { blockId: -1 } : data.version.version < source.version.version ? { present: false } : { itemCount: 0 }
+    const empty = version === '1.12.2' ? { blockId: -1 } : nbtSlots(version) ? { present: false } : { itemCount: 0 }
     const recipeGaps = []
     for (const recipe of recipes) {
       const id = source.itemsByName[recipe]?.id
@@ -352,7 +369,7 @@ async function main () {
     })
     admin = rcon(rconPort)
     await admin.login()
-    const results = await Promise.all(['1.12.2', '1.19.4', '1.20.1', '1.21.1', '1.21.4'].map((v, lane) => verify(v, port, admin, fixture, lane)))
+    const results = await Promise.all(versions.map((v, lane) => verify(v, port, admin, fixture, lane)))
     const native = results.find(r => r.version === '1.21.1')
     assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')
     for (const r of results) {

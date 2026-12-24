@@ -15,13 +15,12 @@ pub fn load_refract(client_jar: str, origin: str) -> refract.Library needs { std
         while end > 0 && origin.byte(end - 1) == '/' { end -= 1 }
         lib.pack_base_url = origin[0..end].clone()
         let jar = std.sys.Fs.read(client_jar)?
-        let versions = refract.pack_protocols()
-        for i in 0..versions.len() {
-            let v = versions[i]
-            let pack = refract.build_pack(lib.client(v), jar.view_of())?
+        refract.Library.add_packs(mut lib, jar.view_of())?
+        for i in 0..lib.tables.len() {
+            let v = lib.tables[i].proto
+            let .Some(pack) = lib.packs.lookup(v) else { continue }
             if pack.items == 0 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "--refract-client-jar has no usable 1.21.1 assets" } }
             std.sys.Stdio.eprintln("mchyper-blood: Refract ${refract.version_name(v)} item pack: ${pack.items} models, ${pack.untextured} use base appearance")
-            lib.packs.insert(v, pack)
         }
         lib
     } catch {

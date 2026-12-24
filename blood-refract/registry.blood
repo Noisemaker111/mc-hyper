@@ -25,7 +25,7 @@ pub fn load_registry_packets(hex: Vec<Vec<str>>) -> Vec<Vec<u8>> fails { Bad } {
 
 /// The entry names of a client registry in the same order as its wire IDs.
 pub fn codec_keys(t: Tables, registry: str) -> Vec<str> {
-    if t.proto == P_1_21_4 { return t.registry_keys.lookup(registry) ?? [] }
+    if !join_codec(t.proto) { return t.registry_keys.lookup(registry) ?? [] }
     let out: Vec<str> = []
     if t.codec.is_empty() { return out }
     let bytes = std.bytes.of_str(t.codec)
@@ -57,6 +57,11 @@ pub fn build_biome_map(t: Tables, mut s: Session) {
 
 pub fn start_client_config(t: Tables, mut s: Session) {
     s.mode = M_CONFIG
+    if !known_packs(t.proto) {
+        // Nothing to ask: the registries follow as soon as the server has finished its own.
+        if s.up == M_PLAY { finish_client_config(t, mut s) } else { s.client_waiting = true }
+        return
+    }
     let d = Doc {}
     let root = d.object()
     // Send the exact vanilla entries with their data to every client, so the tag membership

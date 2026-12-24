@@ -2,15 +2,30 @@
 // Output is data only: packet schemas, registry id maps, registry codecs, legacy (1.12.2) maps.
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { reportHas, reportNames, soundFiles, stock, type Stock } from "./stock";
+import { writeConfig } from "./vanilla-tags";
 const require = createRequire(import.meta.url);
 const mcData = require("minecraft-data");
 const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json");
 
 const SERVER = "1.21.1";
-const CLIENTS = ["1.12.2", "1.19.4", "1.20.1", "1.21.1", "1.21.4"];
-// Registry compatibility checkpoints need no packet codec. Compose the numeric edges once
-// at generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.19.4", "1.20.1", "1.20.6", "1.21.1", "1.21.4"];
+// Every connectable version, oldest first: adding one here generates its tables. `pack` is its
+// resource-pack format, for the items it lacks.
+const VERSIONS = [
+  { name: "1.12.2", pack: 3 },
+  { name: "1.19.4", pack: 13 },
+  { name: "1.20.1", pack: 15 },
+  { name: "1.20.2", pack: 18 },
+  { name: "1.20.4", pack: 22 },
+  { name: "1.20.6", pack: 32 },
+  { name: "1.21.1", pack: 34 },
+  { name: "1.21.3", pack: 42 },
+  { name: "1.21.4", pack: 46 },
+];
+const CLIENTS = VERSIONS.map((v) => v.name);
+// Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
+// generation time, so translating a chunk does one lookup per palette entry.
+const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
 const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -242,34 +257,75 @@ function blockEdge112(from: string): number[] {
 }
 
 // ---- name-matched id maps ------------------------------------------------------
-function nameMap(src: any[], dst: any[], fallback: (name: string, has: (n: string) => boolean) => string | undefined, missing: number): number[] {
-  const byName = new Map(dst.map((e: any) => [e.name, e.id]));
-  const out: number[] = [];
-  const max = Math.max(...src.map((e: any) => e.id));
-  for (let i = 0; i <= max; i++) out[i] = missing;
-  for (const e of src) {
-    const n = fallback(e.name, (x) => byName.has(x));
-    out[e.id] = n === undefined ? missing : byName.get(n)!;
-  }
-  return out;
-}
-const same = (n: string, has: (n: string) => boolean) => renamed(n, (x) => (has(x) ? x : undefined));
-const registry = (v: string, kind: string): any[] => {
+// Id registries are read from each version's own Mojang report; 1.12.2 predates reports.
+const stocks: Record<string, Stock> = {};
+for (const v of CLIENTS) if (v !== "1.12.2") stocks[v] = await stock(v);
+const REPORT: Record<string, string> = { item: "item", entity: "entity_type", sound: "sound_event", particle: "particle_type", block_entity: "block_entity_type", menu: "menu" };
+const registry = (v: string, kind: keyof typeof REPORT): string[] => {
+  if (stocks[v]) return reportNames(stocks[v], REPORT[kind]);
   const d = data[v];
-  if (kind === "item") return d.itemsArray;
-  if (kind === "entity") return d.entitiesArray;
-  if (kind === "particle") return d.particlesArray ?? Object.values(d.particles ?? {});
-  if (kind === "sound") return d.soundsArray ?? Object.values(d.sounds ?? {});
-  return [];
+  const list: any[] = kind === "item" ? d.itemsArray : kind === "entity" ? d.entitiesArray
+    : kind === "particle" ? d.particlesArray : d.soundsArray;
+  const out: string[] = [];
+  for (const e of list) out[e.id] = e.name;
+  return out;
 };
-const registryPath = (from: string, to: string, kind: string) => compose(route(from, to), (a, b) => {
-  const from = registry(a, kind), to = registry(b, kind);
-  if (kind === "particle" && b === "1.12.2") {
-    const key = (name: string) => name.replaceAll("_", "").toLowerCase();
-    return nameMap(from.map((p) => ({ ...p, name: key(p.name) })), to.map((p) => ({ ...p, name: key(p.name) })), same, -1);
-  }
-  return nameMap(from, to, same, -1);
-});
+/** Server id to client id by name; -1 where the client has nothing of that name. */
+function nameMap(from: string, to: string, kind: keyof typeof REPORT, key = (n: string) => n): number[] {
+  const ids = new Map<string, number>();
+  registry(to, kind).forEach((n, id) => ids.set(key(n), id));
+  return Array.from(registry(from, kind), (name) => {
+    if (name === undefined) return -1;
+    return renamed(name, (n) => ids.get(key(n))) ?? -1;
+  });
+}
+
+// A sound the client calls something else is the event that plays the most of the same files.
+async function soundMap(to: string): Promise<number[]> {
+  const path = nameMap(SERVER, to, "sound");
+  const [here, there] = [await soundFiles(SERVER), await soundFiles(to)];
+  const names = registry(to, "sound");
+  const server = registry(SERVER, "sound");
+  return path.map((id, from) => {
+    if (id >= 0) return id;
+    const files = here.get(server[from]) ?? new Set<string>();
+    const words = tokens(server[from].replaceAll(".", "_"));
+    let best = -1, score = 0;
+    names.forEach((name, at) => {
+      const theirs = there.get(name);
+      if (!theirs) return;
+      const common = shared(files, theirs);
+      if (!common) return;
+      // Closest file set first; among events that share it, the closest name.
+      const match = common / (files.size + theirs.size - common) * 1000 + shared(words, tokens(name.replaceAll(".", "_")));
+      if (match > score) { best = at; score = match; }
+    });
+    return best;
+  });
+}
+
+// An entity the client lacks is shown as the one closest in kind, hitbox and name.
+function entityMap(to: string): number[] {
+  const src = data[SERVER], dst = data[to];
+  const path = nameMap(SERVER, to, "entity");
+  const names = registry(SERVER, "entity");
+  const theirs = registry(to, "entity");
+  return path.map((id, from) => {
+    if (id >= 0) return id;
+    const e = src.entitiesByName[names[from]];
+    let best = -1, score = -Infinity;
+    theirs.forEach((name, at) => {
+      const c = dst.entitiesByName[name];
+      if (!c || name === "player" || name === "ender_dragon" || name === "wither") return;
+      const match = (e.type === c.type ? 16 : 0) + (e.category === c.category ? 8 : 0)
+        - 12 * (Math.abs(e.width - c.width) + Math.abs(e.height - c.height))
+        + 6 * shared(tokens(e.name), tokens(c.name));
+      if (match > score) { best = at; score = match; }
+    });
+    if (best < 0) throw new Error(`No stand-in entity for ${names[from]} on ${to}`);
+    return best;
+  });
+}
 
 // 1.12.2 items: (id << 16 | damage). Items the game lacks become a numbered unbreakable diamond hoe
 // that the generated resource pack retextures; `custom` lists them.
@@ -304,12 +360,14 @@ function items112() {
 // Items newer than `to`: CustomModelData on a stand-in base item.
 function customItems(to: string) {
   const src = data[SERVER], dst = data[to];
-  const path = registryPath(SERVER, to, "item");
+  const path = nameMap(SERVER, to, "item");
+  const theirs = registry(to, "item");
   const out: { id: number; name: string; display: string; base: string; cmd: number; block: boolean }[] = [];
   for (const e of src.itemsArray) {
     if (path[e.id] >= 0) continue;
     // A single ordinary stackable carrier. Its model overrides distinguish every missing item.
-    const base = dst.itemsByName.paper.name;
+    const base = "paper";
+    if (theirs[dst.itemsByName[base].id] !== base) throw new Error(`${to}: carrier item ids disagree`);
     out.push({ id: e.id, name: e.name, display: e.displayName, base, cmd: 7300 + out.length, block: !!src.blocksByName[e.name] });
   }
   return out;
@@ -353,10 +411,11 @@ for (const v of CLIENTS) {
   if (v === SERVER) continue;
   const p = proto(v), dst = data[v];
   const lines: string[] = [];
+  const table = (tag: string, values: number[]) => lines.push(...wrapWords(tag, rle(values)));
   if (v === "1.12.2") {
-    lines.push(...wrapWords("B", rle(compose(route(SERVER, v), (a, b) => b === v ? blockEdge112(a) : blockEdge(a, b)))));
+    table("B", compose(route(SERVER, v), (a, b) => b === v ? blockEdge112(a) : blockEdge(a, b)));
     const { out, custom } = items112();
-    lines.push(...wrapWords("I", rle(out)));
+    table("I", out);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${DIAMOND_HOE} ${c.damage} ${c.block ? 1 : 0} ${c.display}`);
     // Mobs keep their 1.12 numeric ids; names that changed since are bridged.
     const alias: Record<string, string> = { evoker: "evocation_illager", vindicator: "vindication_illager", iron_golem: "villager_golem", snow_golem: "snowman", zombified_piglin: "zombie_pigman", end_crystal: "ender_crystal" };
@@ -364,23 +423,34 @@ for (const v of CLIENTS) {
     const ent: number[] = [];
     for (const e of server.entitiesArray) ent[e.id] = (mobs.get(alias[e.name] ?? e.name) as number) ?? 0;
     for (let i = 0; i < ent.length; i++) ent[i] ??= 0;
-    lines.push(...wrapWords("E", rle(ent)));
+    table("E", ent);
+    // Particle names lost their underscores' places at the flattening.
+    table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
-    lines.push(...wrapWords("B", rle(compose(route(SERVER, v), blockEdge))));
+    table("B", compose(route(SERVER, v), blockEdge));
     const custom = customItems(v);
-    const items = registryPath(SERVER, v, "item");
+    const items = nameMap(SERVER, v, "item");
     for (const c of custom) items[c.id] = dst.itemsByName[c.base].id;
-    lines.push(...wrapWords("I", rle(items)));
+    table("I", items);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${dst.itemsByName[c.base].id} ${c.cmd} ${c.block ? 1 : 0} ${c.display}`);
-    const entities = registryPath(SERVER, v, "entity");
-    lines.push(...wrapWords("E", rle(entities.map((id) => id < 0 ? dst.entitiesByName.armor_stand.id : id))));
+    table("E", entityMap(v));
     // Serverbound items map back by name.
-    lines.push(...wrapWords("R", rle(registryPath(v, SERVER, "item").map((id) => Math.max(id, 0)))));
+    table("R", nameMap(v, SERVER, "item").map((id) => Math.max(id, 0)));
+    table("P", nameMap(SERVER, v, "particle"));
+    table("T", nameMap(SERVER, v, "block_entity"));
+    // A client without the crafter shows its 3x3 grid as a dropper.
+    const menus = nameMap(SERVER, v, "menu");
+    const dropper = registry(v, "menu").indexOf("generic_3x3");
+    table("M", menus.map((id) => id < 0 ? dropper : id));
+    // Where the client keeps enchantments built in, their ids are its own, not the server's order.
+    if (reportNames(stocks[v], "data_component_type").includes("item_name") && reportHas(stocks[v], "enchantment")) {
+      lines.push(`N ${reportNames(stocks[v], "enchantment").join(" ")}`);
+    }
     if (!dst.protocol.configuration) lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
   }
-  lines.push(...wrapWords("Q", rle(registryPath(SERVER, v, "sound"))));
-  lines.push(...wrapWords("P", rle(registryPath(SERVER, v, "particle"))));
+  table("Q", await soundMap(v));
   emitFile(`maps_${p}`, `maps_${p}`, lines.join("\n"));
+  if (dst.protocol.configuration) writeConfig(v, stocks[v].reports, stocks[v].data, stocks[v].capture!);
 }
 
 // Server-side names, for resource-pack and window titles.
@@ -388,4 +458,42 @@ emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
+
+// The version list itself, so no Blood code names a version's tables.
+const newer = CLIENTS.filter((v) => v !== SERVER);
+const configured = newer.filter((v) => data[v].protocol.configuration);
+const arms = (list: string[], call: (p: number, v: string) => string, otherwise: string) =>
+  list.map((v) => `    if proto == ${proto(v)} { return ${call(proto(v), v)} }`).join("\n") + `\n    ${otherwise}`;
+writeFileSync(new URL("../tables/versions.blood", import.meta.url),
+  `// GENERATED by gen/generate.ts. Do not edit.
+namespace refract
+
+pub fn client_protocols() -> Vec<i32> { [${CLIENTS.map(proto).join(", ")}] }
+
+pub const VERSION_LIST: str = "${CLIENTS.join(", ")}"
+
+pub fn version_name(proto: i32) -> str {
+${arms(CLIENTS, (_, v) => `"${v}"`, `"protocol $proto"`)}
+}
+
+pub fn pack_format(proto: i32) -> u64 {
+${arms(VERSIONS.map((v) => v.name), (_, v) => `${VERSIONS.find((x) => x.name === v)!.pack}`, "0")}
+}
+
+pub fn schema_text(proto: i32) -> str {
+${arms(CLIENTS, (p) => `schema_${p}()`, `""`)}
+}
+
+pub fn maps_text(proto: i32) -> str {
+${arms(newer, (p) => `maps_${p}()`, `""`)}
+}
+
+pub fn config_hex(proto: i32) -> Vec<Vec<str>> {
+${arms(configured, (p) => `config_${p}()`, "[]")}
+}
+
+pub fn registry_keys_text(proto: i32) -> str {
+${arms(configured, (p) => `registry_keys_${p}()`, `""`)}
+}
+`);
 console.log("tables written");

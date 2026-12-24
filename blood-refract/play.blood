@@ -37,7 +37,16 @@ priv fn offer_pack(t: Tables, mut s: Session) {
     let root = d.object()
     d.set_str(root, "url", s.pack_url)
     d.set_str(root, "hash", s.pack_hash)
-    emit(t.client, mut s, true, "play", "resource_pack_send", d, root)
+    if json_text(t.proto) {
+        emit(t.client, mut s, true, "play", "resource_pack_send", d, root)
+        return
+    }
+    // From 1.20.3 packs are stacked by UUID; the pack's own hash names it.
+    let id: Vec<u8> = []
+    for i in 0..16 { id.push(s.pack_hash.byte(i)) }
+    let uuid = d.bytes(move id)
+    d.set(root, "uuid", uuid)
+    emit(t.client, mut s, true, "play", "add_resource_pack", d, root)
 }
 
 /// The pre-Configuration layouts fold spawn info into the Play packet.
@@ -111,21 +120,101 @@ priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) ->
     false
 }
 
-/// Edits shared by the 1.20.1 and 1.21.4 clients; returns false to skip the packet.
+/// Join and respawn: the dimension is named or numbered the way the client expects.
+priv fn modern_join(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) fails { Bad } {
+    if flat_spawn_info(t.proto) {
+        flatten_spawn_info(mut s, mut d, root)
+    } else if d.find(root, "worldState") is .Some(w) {
+        s.dimension = dimension_type(s, d.num(w, "dimension"))
+        d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
+        d.set_int(w, "seaLevel", 63)
+    }
+    if name == "login" && join_codec(t.proto) {
+        let bytes = std.bytes.of_str(t.codec)
+        try {
+            let codec = nbt_from_typed_json(std.json.Cursor.new(bytes.view_of()), mut d)?
+            d.set(root, "dimensionCodec", codec)
+        } catch {
+            std.json.Bad { .. } => s.close("bad registry data"),
+            _ => ?,
+        }
+    }
+}
+
+/// Block entities keep their data under the client's type number; unknown kinds are left out.
+priv fn remap_block_entities(t: Tables, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "blockEntities") else { return }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let to = t.block_entity(d.num(e, "type"))
+        if to >= 0 {
+            d.set_int(e, "type", to)
+            kept.push(e)
+        }
+    }
+    d.n[list.to_u64()].kids = kept
+}
+
+/// An explosion as each protocol words it: 1.20.3 added particles and sound, 1.21.2 replaced the
+/// block list with a knockback.
+priv fn explosion(t: Tables, mut d: Doc, root: u32, name: str) -> bool {
+    let interaction = d.num(root, "block_interaction_type")
+    // Wind bursts list blocks they only poke; a client without bursts would delete them.
+    if json_text(t.proto) {
+        if interaction != 1 && interaction != 2 && d.find(root, "affectedBlockOffsets") is .Some(list) { d.clear(list) }
+        return true
+    }
+    if display_protocol(t.proto) {
+        let push = d.object()
+        d.set_float(push, "x", d.real(root, "playerMotionX"))
+        d.set_float(push, "y", d.real(root, "playerMotionY"))
+        d.set_float(push, "z", d.real(root, "playerMotionZ"))
+        d.set(root, "playerKnockback", push)
+        if d.find(root, "large_explosion_particle") is .Some(p) {
+            d.n[p.to_u64()].name = "explosionParticle"
+            if !translate_particle(t, mut d, root, "explosionParticle") { return false }
+        }
+    } else {
+        if !translate_particle(t, mut d, root, "small_explosion_particle") { return false }
+        if !translate_particle(t, mut d, root, "large_explosion_particle") { return false }
+    }
+    remap_sound(t, mut d, root, name)
+}
+
+/// From 1.21.2 an entity teleport carries its angles in degrees, not 256ths of a turn, and the
+/// cursor and player inventory have packets of their own.
+priv fn display_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if name == "entity_teleport" {
+        for field in ["yaw", "pitch"] {
+            if d.find(root, field) is .Some(a) { d.set_float(root, field, d.as_int(a).to_f64() * 360.0 / 256.0) }
+        }
+    } else if name == "set_slot" {
+        let window = d.num(root, "windowId")
+        if window != -1 && window != 255 && window != -2 && window != 254 { return true }
+        let out = d.object()
+        let .Some(item) = d.find(root, "item") else { return true }
+        d.set(out, "contents", item)
+        let cursor = window == -1 || window == 255
+        if !cursor { d.set_int(out, "slotId", d.num(root, "slot")) }
+        convert_slots(t, mut d, out, false)
+        emit(t.client, mut s, true, "play", if cursor { "set_cursor_item" } else { "set_player_inventory" }, d, out)
+        return false
+    }
+    true
+}
+
+/// Edits for the flattened clients; returns false to skip the packet.
 priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
-    let old = nbt_slots(t.proto)
     if name == "map_chunk" {
         let .Some(raw) = d.find(root, "chunkData") else { return false }
         let fresh = remap_sections(t, d.n[raw.to_u64()].b.view_of(), s.biome_map, s.client_biomes)?
         d.n[raw.to_u64()].b = fresh
-        if old && d.find(root, "blockEntities") is .Some(list) {
-            let kept: Vec<u32> = []
-            for i in 0..d.count(list) {
-                // Block entity types past the sign family are numbered differently on 1.20.1.
-                if d.num(d.at(list, i), "type") < 30 { kept.push(d.at(list, i)) }
-            }
-            d.n[list.to_u64()].kids = kept
-        }
+        remap_block_entities(t, mut d, root)
+    } else if name == "tile_entity_data" {
+        let to = t.block_entity(d.num(root, "action"))
+        if to < 0 { return false }
+        d.set_int(root, "action", to)
     } else if name == "block_change" {
         d.set_int(root, "type", t.block(d.num(root, "type")))
     } else if name == "multi_block_change" {
@@ -147,76 +236,38 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         }
     } else if name == "entity_metadata" {
         if filter_metadata(mut d, root) == 0 { return false }
-    } else if name == "login" {
-        if old {
-            flatten_spawn_info(mut s, mut d, root)
-            let bytes = std.bytes.of_str(t.codec)
-            try {
-                let codec = nbt_from_typed_json(std.json.Cursor.new(bytes.view_of()), mut d)?
-                d.set(root, "dimensionCodec", codec)
-            } catch {
-                std.json.Bad { .. } => s.close("bad registry data"),
-                _ => ?,
-            }
-        } else if d.find(root, "worldState") is .Some(w) {
-            s.dimension = dimension_type(s, d.num(w, "dimension"))
-            d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
-            d.set_int(w, "seaLevel", 63)
-        }
-    } else if name == "respawn" {
-        if old {
-            flatten_spawn_info(mut s, mut d, root)
-        } else if d.find(root, "worldState") is .Some(w) {
-            s.dimension = dimension_type(s, d.num(w, "dimension"))
-            d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
-            d.set_int(w, "seaLevel", 63)
-        }
+    } else if name == "login" || name == "respawn" {
+        modern_join(t, mut s, name, mut d, root)?
     } else if name == "open_window" {
         let menu = d.num(root, "inventoryType")
         s.window_menu = menu
         s.window_id = d.num(root, "windowId")
-        // 1.20.1 has no crafter menu: show the dropper's 3x3.
-        if old && menu >= MENU_CRAFTER { d.set_int(root, "inventoryType", menu - 1) }
-        if old && menu == MENU_CRAFTER {
-            // 1.20.1 has no words for the crafter's own title.
+        d.set_int(root, "inventoryType", t.menu(menu))
+        if json_text(t.proto) && menu == MENU_CRAFTER {
+            // These clients have no words for the crafter's own title.
             let title = d.add(Node { kind: K_STR, tag: 8u8, s: "Autocrafter" })
             d.set(root, "windowTitle", title)
         }
     } else if name == "set_slot" || name == "window_items" || name == "craft_progress_bar" {
         if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
-        if old && drop_crafter_result(mut s, mut d, name, root) { return false }
+        if json_text(t.proto) && drop_crafter_result(mut s, mut d, name, root) { return false }
     } else if name == "sound_effect" || name == "entity_sound_effect" {
         if !remap_sound(t, mut d, root, name) { return false }
     } else if name == "explosion" {
-        let interaction = d.num(root, "block_interaction_type")
-        if old {
-            // Wind bursts list blocks they only poke; 1.20.1 would delete them.
-            if interaction != 1 && interaction != 2 && d.find(root, "affectedBlockOffsets") is .Some(list) { d.clear(list) }
-        } else {
-            let push = d.object()
-            d.set_float(push, "x", d.real(root, "playerMotionX"))
-            d.set_float(push, "y", d.real(root, "playerMotionY"))
-            d.set_float(push, "z", d.real(root, "playerMotionZ"))
-            d.set(root, "playerKnockback", push)
-            if d.find(root, "large_explosion_particle") is .Some(p) {
-                d.n[p.to_u64()].name = "explosionParticle"
-                if !translate_particle(t, mut d, root, "explosionParticle") { return false }
-            }
-            if !remap_sound(t, mut d, root, name) { return false }
-        }
+        if !explosion(t, mut d, root, name) { return false }
     } else if name == "update_time" {
         d.set_int(root, "tickDayTime", 1)
-    } else if name == "entity_effect" && old {
+    } else if name == "entity_effect" && nbt_slots(t.proto) {
         d.set_int(root, "hideParticles", 0)
     } else if name == "set_cooldown" {
         let item = d.num(root, "itemID")
-        if old {
-            d.set_int(root, "itemID", if item >= 0 && item.to_u64() < t.items.len() { t.items[item.to_u64()].to_i64() } else { 0 })
-        } else {
+        if display_protocol(t.proto) {
             d.set_str(root, "cooldownGroup", "minecraft:${t.item_name(item)}")
+        } else {
+            d.set_int(root, "itemID", if item >= 0 && item.to_u64() < t.items.len() { t.items[item.to_u64()].to_i64() } else { 0 })
         }
     }
-    true
+    !display_protocol(t.proto) || display_down(t, mut s, name, mut d, root)
 }
 
 /// 1.20.1 -> 1.19.4 Play layout edge. Registry IDs and slot payloads are composed
@@ -320,7 +371,7 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if !modern_down(t, mut s, name, mut d, root)? { return }
     if t.proto == P_1_19_4 { play_763_to_762(name, mut d, root) }
-    convert_slots(t, mut d, root, false)
+    convert_slots_ordered(t, s.server_enchantments, mut d, root, false)
     emit(t.client, mut s, true, "play", name, d, root)
     if name == "position" { offer_pack(t, mut s) }
 }

@@ -84,7 +84,7 @@ pub fn stack_id(d: Doc, stack: u32) -> i64 {
     if d.num(stack, "itemCount") <= 0 { 0 } else { d.num(stack, "itemId") }
 }
 
-priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
+priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32) {
     let count = d.num(stack, "itemCount")
     let server_id = d.num(stack, "itemId")
     if t.proto == P_1_12_2 {
@@ -119,7 +119,7 @@ priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
         if tag is .Some(n) && d.count(n) > 0 { d.set(stack, "nbtData", n) }
         return
     }
-    // 1.21.4: the same shape; only ids and component layouts differ.
+    // 1.20.5 on: the server's own shape; only ids differ.
     if count <= 0 { return }
     let mapped = if server_id >= 0 && server_id.to_u64() < t.items.len() { t.items[server_id.to_u64()].to_i64() } else { 0 }
     d.set_int(stack, "itemId", mapped)
@@ -129,6 +129,11 @@ priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
         for i in 0..d.count(list) {
             let c = d.at(list, i)
             let kind = d.string(c, "type")
+            // A stand-in is named and keyed below.
+            if t.custom_by_server.contains(server_id) && (kind == "item_name" || kind == "custom_data") { continue }
+            if !t.enchantments.is_empty() && (kind == "enchantments" || kind == "stored_enchantments") {
+                if d.find(c, "data") is .Some(data) { remap_enchantments(t, enchantments, mut d, data) }
+            }
             for k in 0..12 {
                 if safe[k] == kind {
                     d.push(kept, c)
@@ -137,12 +142,47 @@ priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
             }
         }
     }
+    stand_in_components(t, mut d, kept, server_id)
     let n = d.count(kept).to_i64()
     d.set(stack, "components", kept)
     d.set_int(stack, "addedComponentCount", n)
     d.set_int(stack, "removedComponentCount", 0)
     let none = d.list()
     d.set(stack, "removeComponents", none)
+}
+
+/// The client's own number for a server enchantment, or -1. `server` is the server's order.
+priv fn remap_enchantments(t: Tables, server: Vec<str>, mut d: Doc, data: u32) {
+    let .Some(list) = d.find(data, "enchantments") else { return }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let id = d.num(e, "id")
+        if id < 0 || id.to_u64() >= server.len() { continue }
+        let name = server[id.to_u64()].clone()
+        for k in 0..t.enchantments.len() {
+            if "minecraft:${t.enchantments[k]}" == name {
+                d.set_int(e, "id", k.to_i64())
+                kept.push(e)
+                break
+            }
+        }
+    }
+    d.n[list.to_u64()].kids = kept
+}
+
+/// The resource-pack key and name of a stand-in, as the components a 1.20.5+ client reads.
+priv fn stand_in_components(t: Tables, mut d: Doc, list: u32, server_id: i64) {
+    let .Some(at) = t.custom_by_server.lookup(server_id) else { return }
+    let key = d.object()
+    d.set_str(key, "type", "custom_model_data")
+    d.set_int(key, "data", t.custom[at].key.to_i64())
+    d.push(list, key)
+    let name = d.object()
+    d.set_str(name, "type", "item_name")
+    let text = d.add(Node { kind: K_STR, tag: 8u8, s: t.custom[at].display.clone() })
+    d.set(name, "data", text)
+    d.push(list, name)
 }
 
 /// A client's stack as the server reads it (creative inventory and container clicks).
@@ -190,7 +230,18 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
         }
     } else {
         count = d.num(stack, "itemCount")
-        if count > 0 { server_id = (t.items_back.lookup(d.num(stack, "itemId")) ?? 0).to_i64() }
+        if count > 0 {
+            server_id = (t.items_back.lookup(d.num(stack, "itemId")) ?? 0).to_i64()
+            if component(d, stack, "custom_model_data") is .Some(m) {
+                let key = d.as_int(m)
+                for i in 0..t.custom.len() {
+                    if t.custom[i].key.to_i64() == key {
+                        server_id = t.custom[i].server_id.to_i64()
+                        break
+                    }
+                }
+            }
+        }
     }
     d.clear(stack)
     if count <= 0 || server_id == 0 {
@@ -209,11 +260,17 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
 
 /// Rewrites every item stack in a packet for the other side.
 pub fn convert_slots(t: Tables, mut d: Doc, root: u32, to_server: bool) {
+    let server_order: Vec<str> = []
+    convert_slots_ordered(t, server_order, mut d, root, to_server)
+}
+
+/// The same, with the server's enchantment order for clients that number them themselves.
+pub fn convert_slots_ordered(t: Tables, enchantments: Vec<str>, mut d: Doc, root: u32, to_server: bool) {
     let todo: Vec<u32> = [root]
     while !todo.is_empty() {
         let id = try { todo.pop()? } catch { NotFound => break }
         if d.n[id.to_u64()].slot {
-            if to_server { slot_to_server(t, mut d, id) } else { slot_to_client(t, mut d, id) }
+            if to_server { slot_to_server(t, mut d, id) } else { slot_to_client(t, enchantments, mut d, id) }
             continue
         }
         for i in 0..d.count(id) {

@@ -1,15 +1,15 @@
-/// Named recipe serializers in 1.21.1 and 1.20.1 share data layouts apart from field names,
+/// Named recipe serializers from 1.19.4 to 1.21.1 share data layouts apart from field names,
 /// which are projected here. Item ingredients and results use the inventory translator.
 namespace refract
 
 pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
     if name != "declare_recipes" && name != "unlock_recipes" && name != "craft_recipe_response" { return false }
-    if !nbt_slots(t.proto) {
-        // 1.12.2 uses frozen numeric recipe IDs; 1.21.4 uses the new recipe display protocol.
+    if t.proto == P_1_12_2 || display_protocol(t.proto) {
+        // 1.12.2 uses frozen numeric recipe IDs; 1.21.2 on uses the recipe display protocol.
         s.drop_packet(name)
         return true
     }
-    if name == "declare_recipes" && d.find(root, "recipes") is .Some(recipes) {
+    if name == "declare_recipes" && nbt_slots(t.proto) && d.find(root, "recipes") is .Some(recipes) {
         for i in 0..d.count(recipes) {
             let recipe = d.at(recipes, i)
             if d.find(recipe, "name") is .Some(id) { d.n[id.to_u64()].name = "recipeId" }
@@ -18,8 +18,8 @@ pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, 
                 if d.find(data, "gridHeight") is .Some(height) { d.n[height.to_u64()].name = "height" }
             }
         }
-        convert_slots(t, mut d, root, false)
     }
+    convert_slots(t, mut d, root, false)
     emit(t.client, mut s, true, "play", name, d, root)
     s.translated += 1
     true
