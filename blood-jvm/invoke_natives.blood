@@ -822,7 +822,7 @@ priv fn try_invoke_package_native_d(
             vm.state.native_calls += 1u64
             let s = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
             let internal = s.replace(".", "/")
-            if !is_heap_native_class(internal) && !internal.starts_with("[") {
+            if !is_host_class(vm.state, internal) && !internal.starts_with("[") {
                 if vm.try_ensure_class_loaded(internal)?.is_none() && !vm.classpath.is_empty() {
                     let ex = vm.state.heap.alloc_host_exception("java/lang/ClassNotFoundException", s)
                     fail .UncaughtException { ref_id: ex, pc: 0u64 }
@@ -837,7 +837,7 @@ priv fn try_invoke_package_native_d(
         if mname == "ensureInitialized" && mdesc == "(Ljava/lang/Class;)Ljava/lang/Class;" {
             vm.state.native_calls += 1u64
             let cn = read_class_obj_name(vm.state.heap, call_args[1u64])?
-            if !is_heap_native_class(cn) && !cn.starts_with("[") {
+            if !is_host_class(vm.state, cn) && !cn.starts_with("[") {
                 if vm.try_ensure_class_loaded(cn)? is .Some(cid) {
                     ensure_class_init(mut vm, cid, sp, next_local_base)?
                 }
@@ -855,7 +855,7 @@ priv fn try_invoke_package_native_d(
             let ftype_cn = read_class_obj_name(vm.state.heap, call_args[3u64])?
             let fdesc = class_name_to_field_desc(ftype_cn)
             let is_static = mname == "findStaticGetter" || mname == "findStaticSetter"
-            if !is_heap_native_class(refc) {
+            if !is_host_class(vm.state, refc) {
                 let cid = vm.ensure_class_loaded(refc)?
                 let found_ok = if is_static {
                     resolve_static_field_walk_vm(mut vm, cid, fname)?.is_some()
@@ -904,7 +904,7 @@ priv fn try_invoke_package_native_d(
             let ftype_cn = read_class_obj_name(vm.state.heap, call_args[3u64])?
             let fdesc = class_name_to_field_desc(ftype_cn)
             let is_static = mname == "findStaticVarHandle"
-            if !is_heap_native_class(refc) {
+            if !is_host_class(vm.state, refc) {
                 let cid = vm.ensure_class_loaded(refc)?
                 let found_ok = if is_static {
                     resolve_static_field_walk_vm(mut vm, cid, fname)?.is_some()
@@ -935,7 +935,7 @@ priv fn try_invoke_package_native_d(
             let target_name = heap_read_string(vm.state.heap, jval_as_ref(call_args[2u64])?)?
             let mt_desc = read_method_type_desc(vm.state.heap, call_args[3u64])?
             let kind: u8 = if mname == "findStatic" { MH_REF_INVOKE_STATIC } else { MH_REF_INVOKE_VIRTUAL }
-            if !is_heap_native_class(refc) {
+            if !is_host_class(vm.state, refc) {
                 let cid = vm.ensure_class_loaded(refc)?
                 let key = "${target_name}${mt_desc}"
                 if resolve_method_walk_vm(mut vm, cid, key)?.is_none() {
@@ -971,7 +971,7 @@ priv fn try_invoke_package_native_d(
             let refc = read_class_obj_name(vm.state.heap, call_args[1u64])?
             let target_name = heap_read_string(vm.state.heap, jval_as_ref(call_args[2u64])?)?
             let mt_desc = read_method_type_desc(vm.state.heap, call_args[3u64])?
-            if !is_heap_native_class(refc) {
+            if !is_host_class(vm.state, refc) {
                 let cid = vm.ensure_class_loaded(refc)?
                 let key = "${target_name}${mt_desc}"
                 if resolve_method_walk_vm(mut vm, cid, key)?.is_none() {
@@ -1005,7 +1005,7 @@ priv fn try_invoke_package_native_d(
             let mt_desc = read_method_type_desc(vm.state.heap, call_args[2u64])?
             let ctor_params = parse_method_param_descs(mt_desc)
             let ctor_desc = format_method_type_desc("V", ctor_params.view_of())
-            if !is_heap_native_class(refc) {
+            if !is_host_class(vm.state, refc) {
                 let cid = vm.ensure_class_loaded(refc)?
                 let key = "<init>${ctor_desc}"
                 if resolve_method_walk_vm(mut vm, cid, key)?.is_none() {

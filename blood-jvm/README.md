@@ -29,6 +29,7 @@ How it executes:
 
 - Files are real. A pack reads and writes its directory as `java -jar` started there would, so run a throwaway copy of any pack you want to keep unchanged.
 - Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.
+- In a pack, `StringBuilder` and `StringBuffer` are the JDK's own classes; natives read their `value`/`coder`/`count`. Only the single-jar commands, which run without a JDK, keep a host builder.
 - Field references resolve from the class named in the constant pool (JVMS §5.4.3.2), so obfuscated subclasses that reuse a field name read the right slot.
 - A `<clinit>` that throws is caught by the instruction that triggered it (`ExceptionInInitializerError`, then `NoClassDefFoundError`). `Unsafe` field offsets are not HotSpot's byte layout, so layout probes such as JOML's fall back to their safe path.
 - Field and method sites cache their resolution per receiver class after first use.

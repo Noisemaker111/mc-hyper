@@ -746,10 +746,10 @@ priv fn alloc_object_by_name(
     if cname == "java/lang/String" {
         return vm.state.heap.alloc_string("")
     }
-    if cname == "java/lang/StringBuilder" || cname == "java/lang/StringBuffer" {
+    if (cname == "java/lang/StringBuilder" || cname == "java/lang/StringBuffer") && vm.state.pack_root.is_empty() {
         return vm.state.heap.alloc_string_builder("")
     }
-    if !is_heap_native_class(cname) {
+    if !is_host_class(vm.state, cname) {
         if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
             ensure_class_init(mut vm, cid, sp, next_local_base)?
             let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
@@ -767,9 +767,6 @@ priv fn alloc_object_by_name(
             fields.push(d)
         }
         return vm.state.heap.alloc_instance(cid, move fields)
-    }
-    if cname == "java/lang/StringBuilder" {
-        return vm.state.heap.alloc_string_builder("")
     }
     if cname == "java/util/ArrayList" {
         return vm.state.heap.alloc_array_list()

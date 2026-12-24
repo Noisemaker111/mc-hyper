@@ -39,6 +39,8 @@ pub struct JvmHeap {
     pub var_handles: Vec<VarHandleData>
     pub map_entries: Vec<(JvmVal, JvmVal)>
     pub service_providers: Vec<str>
+    /// Field slots of the JDK's `StringBuilder` and `StringBuffer`, by class id, for natives that read one.
+    pub builder_layouts: Map<u32, BuilderLayout>
     pub vfs_dirs: Set<str>
     pub vfs_files: Map<str, Vec<u8>>
     pub exceptions: Vec<HostExceptionData>
@@ -83,10 +85,61 @@ pub fn JvmHeap.new() -> JvmHeap {
         var_handles: [],
         map_entries: [],
         service_providers: [],
+        builder_layouts: Map.new(),
         vfs_dirs: Set.new(),
         vfs_files: Map.new(),
         exceptions: [],
     }
+}
+
+/// @derived java/lang/AbstractStringBuilder
+@derive(Copy)
+pub struct BuilderLayout {
+    pub value: u64
+    pub coder: u64
+    pub count: u64
+}
+
+/// The characters of a JDK `StringBuilder` or `StringBuffer` instance: `count` units of `value` in `coder`.
+/// @derived java/lang/AbstractStringBuilder.toString
+pub fn builder_text(heap: JvmHeap, inst: u32) -> Option<str> {
+    let object = heap.instances.view_of()[inst.to_u64()]
+    let .Some(layout) = heap.builder_layouts.lookup(object.class_id) else { return .None }
+    let fields = object.fields.view_of()
+    let .Ref { id } = fields[layout.value] else { return .None }
+    if id == 0u32 { return .None }
+    let .ByteArray { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return .None }
+    let .Int { v: count } = fields[layout.count] else { return .None }
+    let .Int { v: coder } = fields[layout.coder] else { return .None }
+    .Some(decode_java_bytes(heap.byte_arrays.view_of()[idx.to_u64()].view_of(), coder, count.to_u64()))
+}
+
+/// The first `count` characters of a `String`-style `byte[]`: LATIN1 (coder 0) or little-endian UTF16 (1).
+/// @derived java/lang/StringUTF16.getChar
+pub fn decode_java_bytes(src: [i8], coder: i32, count: u64) -> str {
+    let tb = std.text.Builder.new()
+    if coder == 0i32 {
+        for k in 0u64..count {
+            let _n = tb.push_scalar(src[k].to_u8().to_u32())
+        }
+        return tb.finish()
+    }
+    let end = count * 2u64
+    let k = 0u64
+    while k + 1u64 < end {
+        let cu = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
+        k += 2u64
+        if cu >= 0xd800u32 && cu < 0xdc00u32 && k + 1u64 < end {
+            let lo = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
+            if lo >= 0xdc00u32 && lo < 0xe000u32 {
+                k += 2u64
+                let _n = tb.push_scalar(0x10000u32 + ((cu - 0xd800u32) << 10u32) + (lo - 0xdc00u32))
+                continue
+            }
+        }
+        let _n = tb.push_scalar(cu)
+    }
+    tb.finish()
 }
 
 pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<JvmVal>) -> u32 {

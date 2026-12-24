@@ -265,6 +265,14 @@ pub fn Vm.link_classes(mut vm: Vm) {
     vm.needs_link = false
 }
 
+/// A pack boots with a JDK, so `StringBuilder` is the JDK's own class there; the single-jar commands run
+/// without one and keep the host object.
+/// @derived java/lang/AbstractStringBuilder
+pub fn is_host_class(state: VmState, cname: str) -> bool {
+    if cname == "java/lang/StringBuilder" { return state.pack_root.is_empty() }
+    is_heap_native_class(cname)
+}
+
 /// Core JDK classes backed directly by specialized `JvmHeap` arena variants.
 /// All other JDK/library/mod/server classes load their real bytecode on demand from `ClassPathIndex`.
 pub fn is_heap_native_class(cname: str) -> bool {
@@ -341,6 +349,13 @@ pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
     vm.classes[i].instance_field_count = defaults.len()
     vm.classes[i].instance_field_slots = move slots
     vm.classes[i].instance_field_defaults = move defaults
+    let name = vm.classes.view_of()[i].name.clone()
+    if name == "java/lang/StringBuilder" || name == "java/lang/StringBuffer" {
+        let slots = vm.classes.view_of()[i].instance_field_slots
+        if slots.lookup("value") is .Some(value) && slots.lookup("coder") is .Some(coder) && slots.lookup("count") is .Some(count) {
+            vm.state.heap.builder_layouts.insert(cid, BuilderLayout { value, coder, count })
+        }
+    }
 }
 
 /// Lazily load a class (and its superclass chain) on demand from `vm.classpath` (woven > server > libs > mods > JDK `.jmod`s).

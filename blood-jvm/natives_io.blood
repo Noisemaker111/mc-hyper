@@ -314,29 +314,8 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
         let coder = jval_as_int(args[2u64])?
         if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
             let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
-            let tb = std.text.Builder.new()
-            let n = src.len()
-            if coder == 0i32 {
-                for k in 0u64..n {
-                    let _n = tb.push_scalar(src[k].to_u8().to_u32())
-                }
-            } else {
-                let k = 0u64
-                while k + 1u64 < n {
-                    let cu = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
-                    k += 2u64
-                    if cu >= 0xd800u32 && cu < 0xdc00u32 && k + 1u64 < n {
-                        let lo = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
-                        if lo >= 0xdc00u32 && lo < 0xe000u32 {
-                            k += 2u64
-                            let _n = tb.push_scalar(0x10000u32 + ((cu - 0xd800u32) << 10u32) + (lo - 0xdc00u32))
-                            continue
-                        }
-                    }
-                    let _n = tb.push_scalar(cu)
-                }
-            }
-            state.heap.strings[sidx.to_u64()] = tb.finish()
+            let units = if coder == 0i32 { src.len() } else { src.len() / 2u64 }
+            state.heap.strings[sidx.to_u64()] = decode_java_bytes(src, coder, units)
         }
         return .Some(.None)
     }

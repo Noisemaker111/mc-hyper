@@ -10,20 +10,17 @@ priv fn copy_str_bytes_into(s: str, mut dst: Vec<i8>, dst_begin: i32, coder: i32
         dst_begin.to_u64()
     }
     let dlen = dst.len()
-    let n = s.len()
-    for k in 0u64..n {
-        let ub = s.byte(k)
-        let b: i8 = if ub < 128u8 { ub.to_i8() } else { (ub.to_i32() - 256i32).to_i8() }
+    let units = str_to_utf16_units(s)
+    for k in 0u64..units.len() {
+        let unit = units.view_of()[k]
         if coder == 0i32 {
             let di = off + k
-            if di < dlen {
-                dst[di] = b
-            }
+            if di < dlen { dst[di] = byte_to_i8(unit & 0xffu16) }
         } else {
             let di = off + k * 2u64
             if di + 1u64 < dlen {
-                dst[di] = b
-                dst[di + 1u64] = 0i8
+                dst[di] = byte_to_i8(unit & 0xffu16)
+                dst[di + 1u64] = byte_to_i8(unit >> 8u16)
             }
         }
     }
@@ -233,6 +230,10 @@ pub fn heap_read_string(heap: JvmHeap, rid: u32) -> str fails { JvmError } {
     match heap.kinds.view_of()[rid.to_u64() - 1u64] {
         .StringObj { idx: sidx } => heap.strings.view_of()[sidx.to_u64()].clone()
         .StringBuilderObj { idx: sbidx } => heap.string_builders.view_of()[sbidx.to_u64()].clone()
+        .Instance { idx } => {
+            let .Some(text) = builder_text(heap, idx) else { fail .TypeMismatch { detail: "expected String object" } }
+            text
+        }
         _ => fail .TypeMismatch { detail: "expected String object" }
     }
 }

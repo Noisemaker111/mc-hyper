@@ -436,7 +436,7 @@ priv fn try_callback_host_native_d(
         if sr == 0u32 { return .Some(.Some(jval_null())) }
         let s = heap_read_string(vm.state.heap, sr)?
         let internal = s.replace(".", "/")
-        if is_heap_native_class(internal) || vm.try_ensure_class_loaded(internal)?.is_some() {
+        if is_host_class(vm.state, internal) || vm.try_ensure_class_loaded(internal)?.is_some() {
             return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
         }
         return .Some(.Some(jval_null()))
@@ -448,7 +448,7 @@ priv fn try_callback_host_native_d(
         let s = heap_read_string(vm.state.heap, jval_as_ref(call_args[0u64])?)?
         let internal = s.replace(".", "/")
         let do_init = if call_args.len() >= 2u64 { jval_as_int(call_args[1u64])? != 0i32 } else { true }
-        if !is_heap_native_class(internal) && !internal.starts_with("[") {
+        if !is_host_class(vm.state, internal) && !internal.starts_with("[") {
             if vm.try_ensure_class_loaded(internal)? is .Some(cid) {
                 if do_init {
                     ensure_class_init(mut vm, cid, sp, next_local_base)?
@@ -820,7 +820,7 @@ priv fn try_callback_host_native_e(
             if vm.state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
                 if vm.state.heap.reflect_fields.view_of()[rfi.to_u64()].is_static {
                     let fowner = vm.state.heap.reflect_fields.view_of()[rfi.to_u64()].owner.clone()
-                    if !is_heap_native_class(fowner) {
+                    if !is_host_class(vm.state, fowner) {
                         if vm.try_ensure_class_loaded(fowner)? is .Some(cid) {
                             ensure_class_init(mut vm, cid, sp + call_args.len(), next_local_base)?
                         }
