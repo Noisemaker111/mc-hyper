@@ -91,6 +91,12 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let args_arr_ref = vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move arg_refs)
     let main_args: Vec<JvmVal> = [.Ref { id: args_arr_ref }]
 
+    // Minecraft's `main` catches its own startup and tick failures and returns, so a normal return proves nothing
+    // about a server. One that started has listened on its port, lost no thread and written no crash report.
+    let server_boot = vm.classpath.class_entries.contains("net/minecraft/server/MinecraftServer")
+        && (entry_class == spec.main_class || entry_class == "net/minecraft/server/Main")
+    let crash_reports = count_crash_reports(pack_dir)
+
     let t_exec0 = std.perf.now_ns()
     let exec_err: Option<JvmError> = try {
         let _r = vm.invoke_static(entry_class, "main", "([Ljava/lang/String;)V", main_args.view_of())?
@@ -146,6 +152,10 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     }
     match exec_err {
         .None => {
+            if server_boot {
+                let new_reports = count_crash_reports(pack_dir) > crash_reports
+                if report_server_failure(vm, new_reports)? { return 1u8 }
+            }
             write_line("PACK_RESULT OK entry=$entry_class.main([Ljava/lang/String;)V")?
             0u8
         }
@@ -154,6 +164,41 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
             1u8
         }
     }
+}
+
+priv fn count_crash_reports(pack_dir: str) -> u64 needs { std.sys.Fs } {
+    let dir = std.path.join(pack_dir, "crash-reports")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    entries.len()
+}
+
+/// Whether a server pack's run failed although `main` returned, and if so why: the blocker, then the server's own
+/// first error.
+priv fn report_server_failure(vm: Vm, crash_report: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lines = vm.state.world.event_log.view_of()
+    let died = false
+    let first_error: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].starts_with("uncaught in thread: ") { died = true }
+        if first_error is .None && (lines[i].contains("/ERROR]") || lines[i].contains("/FATAL]") || lines[i].starts_with("uncaught in thread: ")) {
+            first_error = .Some(i)
+        }
+    }
+    let why = if crash_report {
+        "ServerCrashed: it wrote a crash report"
+    } else if died {
+        "ServerThreadDied: a thread ended with an uncaught exception"
+    } else if !vm.state.listened {
+        "ServerDidNotStart: it ended without ever listening on its port"
+    } else {
+        return false
+    }
+    write_line("PACK_BLOCKER $why")?
+    if first_error is .Some(start) {
+        let end = if start + 12u64 < lines.len() { start + 12u64 } else { lines.len() }
+        for i in start..end { write_line("PACK_SERVER_ERROR: ${lines[i]}")? }
+    }
+    true
 }
 
 /// Every native the blocking class declares, so one rebuild can implement the family instead of one per boot.

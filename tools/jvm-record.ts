@@ -13,10 +13,12 @@
  * NIO path is the contract it has to meet.
  * Object arguments are recorded only as null or not: their contents live in the Java heap.
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
+import { which } from "./lib/machine.ts";
+import { linkTree } from "./lib/proc.ts";
 
 const MMT = process.env.MMT_HOME ?? join(homedir(), ".mmt");
 const root = resolve(import.meta.dirname, "..");
@@ -39,14 +41,14 @@ const TARGETS: Record<string, () => { dir: string; launch: string[]; files: [str
   "fabric-1.21.1": () => ({ dir: need(join(MMT, "packs/loaders/fabric-server-1.21.1")), launch: ["-jar", "fabric-server-launch.jar", "nogui"], files: [] }),
 };
 
-/** A private copy of the server directory; the immutable jars are linked. */
+/** A private copy of the server directory; the immutable libraries and mods are hard-linked. */
 function stage(source: string, files: [string, string][], port: number): string {
   const dir = mkdtempSync(join(tmpdir(), "jvm-record-"));
   for (const name of readdirSync(source)) {
-    if (name === "libraries" || name === "versions" || name === "mods" || name.endsWith(".jar")) symlinkSync(join(source, name), join(dir, name));
+    if (name === "libraries" || name === "versions" || name === "mods") linkTree(join(source, name), join(dir, name));
     else if (name !== "logs") cpSync(join(source, name), join(dir, name), { recursive: true });
   }
-  for (const [name, from] of files) if (!existsSync(join(dir, name))) symlinkSync(from, join(dir, name));
+  for (const [name, from] of files) if (!existsSync(join(dir, name))) cpSync(from, join(dir, name), { dereference: true });
   writeFileSync(join(dir, "eula.txt"), "eula=true\n");
   const properties = existsSync(join(dir, "server.properties")) ? readFileSync(join(dir, "server.properties"), "utf8") : "";
   const ours: Record<string, string> = { "server-port": String(port), "server-ip": "127.0.0.1", "online-mode": "false", "enable-rcon": "false", "enable-query": "false", "use-native-transport": "false" };
@@ -155,7 +157,7 @@ export function assemble(target: string, java: string, binds: any[], events: any
 async function main() {
   const target = process.argv[2] ?? "vanilla-1.21.1";
   if (!(target in TARGETS)) throw new Error(`jvm-record: targets are ${Object.keys(TARGETS).join(", ")}`);
-  const hookCli = Bun.which("runtime-hook") ?? need(join(homedir(), ".local/bin/runtime-hook"), "install runtime-hook: scripts/install.sh");
+  const hookCli = which("runtime-hook") ?? need(join(homedir(), ".local/bin/runtime-hook"), "install runtime-hook: scripts/install.sh");
   const lib = Bun.spawnSync([hookCli, "lib"]).stdout.toString().trim();
   const jdk = need(join(MMT, "jdks/temurin-21-linux-x64"));
   const { dir: source, launch, files } = TARGETS[target]();

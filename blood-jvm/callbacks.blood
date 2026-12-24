@@ -233,6 +233,22 @@ priv fn try_callback_host_native_c(
         }
     }
 
+    // A class a Java loader defined asks that loader, as the JDK's `Class.getResource` does: only it knows where
+    // the class came from (the vanilla bundler's loader reads the jars it unpacked).
+    if has_recv && owner == "java/lang/Class" && (mname == "getResource" || mname == "getResourceAsStream") {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx } {
+            let handle = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+            if vm.state.handle_loader.lookup(handle) is .Some(loader) {
+                let nr = jval_as_ref(call_args[1u64])?
+                if nr == 0u32 { fail .NullPointer { pc: 0u64 } }
+                let path = resource_path(vm.state, call_args[0u64], owner, heap_read_string(vm.state.heap, nr)?)?
+                let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move path) }
+                return .Some(invoke_receiver_dispatch(mut vm, mname, mdesc, [.Ref { id: loader }, text], sp + call_args.len(), next_local_base)?)
+            }
+        }
+    }
+
     // ── java/lang/Class.getResourceAsStream & ClassLoader.getResourceAsStream (reads real JAR/jmod resource!) ──
     if has_recv && (owner == "java/lang/Class" || owner == "java/lang/ClassLoader") && mname == "getResourceAsStream" && mdesc == "(Ljava/lang/String;)Ljava/io/InputStream;" {
         let nr = jval_as_ref(call_args[1u64])?
