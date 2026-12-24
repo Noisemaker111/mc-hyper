@@ -1,0 +1,120 @@
+namespace mc_proto
+
+/// Rolling 20-tick server performance metrics for `/tps`.
+pub struct TickMetrics {
+    pub total_ticks: u64
+    pub work_ring_ns: Vec<u64>
+    pub interval_ring_ns: Vec<u64>
+    pub ring_pos: u64
+    pub sample_count: u64
+    pub last_work_ns: u64
+    pub last_visible_pairs: u64
+    pub last_mob_visible_pairs: u64
+    pub last_mob_tick_ns: u64
+    pub blocks_broken: u64
+    pub blocks_placed: u64
+}
+
+pub fn TickMetrics.new() -> TickMetrics {
+    let work: Vec<u64> = Vec.with_capacity<u64>(TICK_METRICS_WINDOW)
+    let inter: Vec<u64> = Vec.with_capacity<u64>(TICK_METRICS_WINDOW)
+    for _ in 0u64..TICK_METRICS_WINDOW {
+        work.push(0u64)
+        inter.push(mc_tick.TICK_BUDGET_NS)
+    }
+    TickMetrics {
+        total_ticks: 0u64,
+        work_ring_ns: work,
+        interval_ring_ns: inter,
+        ring_pos: 0u64,
+        sample_count: 0u64,
+        last_work_ns: 0u64,
+        last_visible_pairs: 0u64,
+        last_mob_visible_pairs: 0u64,
+        last_mob_tick_ns: 0u64,
+        blocks_broken: 0u64,
+        blocks_placed: 0u64,
+    }
+}
+
+pub fn TickMetrics.record(mut m: TickMetrics, work_ns: u64, interval_ns: u64, visible_pairs: u64) {
+    m.total_ticks += 1u64
+    m.last_work_ns = work_ns
+    m.last_visible_pairs = visible_pairs
+    let idx: u64 = m.ring_pos % TICK_METRICS_WINDOW
+    m.work_ring_ns[idx] = work_ns
+    m.interval_ring_ns[idx] = if interval_ns == 0u64 { mc_tick.TICK_BUDGET_NS } else { interval_ns }
+    m.ring_pos = (idx + 1u64) % TICK_METRICS_WINDOW
+    if m.sample_count < TICK_METRICS_WINDOW {
+        m.sample_count += 1u64
+    }
+}
+
+/// Returns average tick work time in microseconds over the rolling window.
+pub fn TickMetrics.avg_mspt_us(m: TickMetrics) -> u64 {
+    if m.sample_count == 0u64 {
+        return 0u64
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..m.sample_count {
+        sum += m.work_ring_ns[i]
+    }
+    (sum / m.sample_count) / 1000u64
+}
+
+/// Returns the `pct`-th percentile tick work time (e.g. `95` or `99`) in microseconds.
+pub fn TickMetrics.percentile_mspt_us(m: TickMetrics, pct: u64) -> u64 {
+    let n: u64 = m.sample_count
+    if n == 0u64 {
+        return 0u64
+    }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        sorted.push(m.work_ring_ns[i])
+    }
+    sorted.sort()
+    let idx: u64 = ((n - 1u64) * pct) / 100u64
+    sorted[idx] / 1000u64
+}
+
+/// Returns effective TPS scaled by 10 (e.g. `200` => `20.0`), clamped to `20.0`.
+pub fn TickMetrics.tps_x10(m: TickMetrics) -> u64 {
+    if m.sample_count == 0u64 {
+        return 200u64
+    }
+    let sum_ns: u64 = 0u64
+    for i in 0u64..m.sample_count {
+        sum_ns += m.interval_ring_ns[i]
+    }
+    let avg_ns: u64 = sum_ns / m.sample_count
+    if avg_ns <= mc_tick.TICK_BUDGET_NS {
+        return 200u64
+    }
+    let tps10: u64 = (10_000_000_000u64 + avg_ns / 2u64) / avg_ns
+    if tps10 > 200u64 { 200u64 } else { tps10 }
+}
+
+pub fn format_mspt(us: u64) -> str {
+    let ms: u64 = us / 1000u64
+    let frac: u64 = us % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${ms}.${pad}${frac}"
+}
+
+pub fn TickMetrics.format_tps_report(
+    m: TickMetrics,
+    online: i32,
+    loaded_chunks: u64,
+    active_mobs: u64,
+    streamed: u64,
+    unloaded: u64,
+    day_time: i64,
+) -> str {
+    let tps10: u64 = m.tps_x10()
+    let tps_w: u64 = tps10 / 10u64
+    let tps_f: u64 = tps10 % 10u64
+    let avg_ms: str = format_mspt(m.avg_mspt_us())
+    let last_ms: str = format_mspt(m.last_work_ns / 1000u64)
+    let mob_ms: str = format_mspt(m.last_mob_tick_ns / 1000u64)
+    "TPS: ${tps_w}.${tps_f} | MSPT: ${avg_ms}ms avg (${last_ms}ms last, mob_ai=${mob_ms}ms) | ticks=${m.total_ticks} players=${online} mobs=${active_mobs} chunks=${loaded_chunks} streamed=${streamed} unloaded=${unloaded} vis_pairs=${m.last_visible_pairs} mob_vis=${m.last_mob_visible_pairs} broken=${m.blocks_broken} placed=${m.blocks_placed} time=${day_time}"
+}
