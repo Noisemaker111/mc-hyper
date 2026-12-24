@@ -342,3 +342,40 @@ uint64_t jvm_aot_fiber_req_extra_at(int32_t fid, uint32_t idx) {
 }
 uint64_t jvm_aot_fiber_ret(int32_t fid) { return g_fibers[fid].ret_val; }
 uint32_t jvm_aot_fiber_has_exc(int32_t fid) { return g_fibers[fid].ctx.has_exception; }
+
+/* ── Off-heap memory: the addresses Java holds are real ones, so native libraries read the same bytes. ── */
+
+static void *mem_at(uint64_t address) {
+    if (address < 4096) {
+        fprintf(stderr, "blood-jvm: off-heap access at invalid address 0x%llx\n", (unsigned long long)address);
+        abort();
+    }
+    return (void *)(uintptr_t)address;
+}
+
+uint64_t jvm_aot_mem_alloc(uint64_t size) { return (uint64_t)(uintptr_t)calloc(1, size ? size : 1); }
+uint64_t jvm_aot_mem_realloc(uint64_t address, uint64_t size) {
+    return (uint64_t)(uintptr_t)realloc((void *)(uintptr_t)address, size ? size : 1);
+}
+void jvm_aot_mem_free(uint64_t address) { free((void *)(uintptr_t)address); }
+/* `width` bytes, little-endian, at any alignment. */
+uint64_t jvm_aot_mem_peek(uint64_t address, uint32_t width) {
+    uint64_t v = 0;
+    memcpy(&v, mem_at(address), width > 8 ? 8 : width);
+    return v;
+}
+void jvm_aot_mem_poke(uint64_t address, uint32_t width, uint64_t value) {
+    memcpy(mem_at(address), &value, width > 8 ? 8 : width);
+}
+void jvm_aot_mem_set(uint64_t address, uint64_t len, uint8_t value) {
+    if (len) memset(mem_at(address), value, len);
+}
+void jvm_aot_mem_copy(uint64_t from, uint64_t to, uint64_t len) {
+    if (len) memmove(mem_at(to), mem_at(from), len);
+}
+void jvm_aot_mem_write(uint64_t address, const uint8_t *from, size_t len) {
+    if (len) memcpy(mem_at(address), from, len);
+}
+void jvm_aot_mem_read(uint64_t address, uint8_t *to, size_t len) {
+    if (len) memcpy(to, mem_at(address), len);
+}

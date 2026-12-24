@@ -1,0 +1,175 @@
+/// `jdk.internal.misc.Unsafe` memory natives. Off-heap addresses are real memory (`aot_bridge.c`), so the
+/// bytes Java writes are the bytes a native library reads. With a base object, the access is into its `byte[]`.
+namespace jvm
+
+/// @derived jdk/internal/misc/Unsafe get/put value widths
+priv fn access_width(kind: str) -> u64 {
+    if kind == "Byte" || kind == "Boolean" { return 1u64 }
+    if kind == "Short" || kind == "Char" { return 2u64 }
+    if kind == "Int" || kind == "Float" { return 4u64 }
+    if kind == "Long" || kind == "Double" || kind == "Address" { return 8u64 }
+    0u64
+}
+
+/// @derived jdk/internal/misc/Unsafe `[base, offset]` addressing into a byte[] (ARRAY_BYTE_BASE_OFFSET 16)
+priv fn array_start(offset: i64) -> u64 {
+    if offset >= 16i64 { (offset - 16i64).to_u64() } else { 0u64 }
+}
+
+/// @derived jdk/internal/misc/Unsafe.getX: `width` little-endian bytes, `.None` when the base is not handled here
+priv fn load_bits(state: VmState, base: u32, offset: i64, width: u64) -> Option<u64> needs { AotBridgeC } {
+    if base == 0u32 { return .Some(AotBridgeC.mem_peek(offset.to_u64(), width.to_u32())) }
+    let .ByteArray { idx } = state.heap.kinds.view_of()[base.to_u64() - 1u64] else { return .None }
+    let arr = state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    let start = array_start(offset)
+    let bits: u64 = 0u64
+    for k in 0u64..width {
+        if start + k < arr.len() { bits = bits | (arr[start + k].to_u8().to_u64() << (k * 8u64)) }
+    }
+    .Some(bits)
+}
+
+/// @derived jdk/internal/misc/Unsafe.putX: false when the base is not handled here
+priv fn store_bits(mut state: VmState, base: u32, offset: i64, width: u64, bits: u64) -> bool needs { AotBridgeC } {
+    if base == 0u32 {
+        AotBridgeC.mem_poke(offset.to_u64(), width.to_u32(), bits)
+        return true
+    }
+    let .ByteArray { idx } = state.heap.kinds.view_of()[base.to_u64() - 1u64] else { return false }
+    let start = array_start(offset)
+    let len = state.heap.byte_arrays.view_of()[idx.to_u64()].len()
+    for k in 0u64..width {
+        if start + k < len {
+            state.heap.byte_arrays[idx.to_u64()][start + k] = ((bits >> (k * 8u64)) & 0xffu64).to_u8().to_i8()
+        }
+    }
+    true
+}
+
+/// @derived JVMS §2.3 value bits as Unsafe stores them
+priv fn value_bits(v: JvmVal) -> u64 {
+    match v {
+        .Int { v } => v.to_u32().to_u64()
+        .Long { v } => v.to_u64()
+        .Float { bits } => bits.to_u64()
+        .Double { bits } => bits
+        .Ref { id } => id.to_u64()
+    }
+}
+
+/// @derived JVMS §2.3 value of a primitive kind from its bits
+priv fn bits_value(kind: str, bits: u64) -> JvmVal {
+    if kind == "Byte" { return jval_int((bits & 0xffu64).to_u8().to_i8().to_i32()) }
+    if kind == "Boolean" { return jval_int(if (bits & 0xffu64) == 0u64 { 0i32 } else { 1i32 }) }
+    if kind == "Short" { return jval_int((bits & 0xffffu64).to_u16().to_i16().to_i32()) }
+    if kind == "Char" { return jval_int((bits & 0xffffu64).to_u32().to_i32()) }
+    if kind == "Int" { return jval_int((bits & 0xffff_ffffu64).to_u32().to_i32()) }
+    if kind == "Float" { return .Float { bits: (bits & 0xffff_ffffu64).to_u32() } }
+    if kind == "Double" { return .Double { bits } }
+    jval_long(bits.to_i64())
+}
+
+/// @derived jdk/internal/misc/Unsafe.getX / putX, absolute and `(Object, offset)` forms
+priv fn try_access(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    let put = name.starts_with("put")
+    if !put && !name.starts_with("get") { return .None }
+    let kind = name[3u64..name.len()].clone()
+    let width = access_width(kind)
+    if width == 0u64 { return .None }
+    let absolute = desc.starts_with("(J")
+    if !absolute && !desc.starts_with("(Ljava/lang/Object;J") { return .None }
+    let base: u32 = if absolute { 0u32 } else { jval_as_ref(args[1u64])? }
+    let at: u64 = if absolute { 1u64 } else { 2u64 }
+    let offset = jval_as_long(args[at])?
+    if put {
+        if !store_bits(mut state, base, offset, width, value_bits(args[at + 1u64])) { return .None }
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    let .Some(bits) = load_bits(state, base, offset, width) else { return .None }
+    state.native_calls += 1u64
+    .Some(.Some(bits_value(kind, bits)))
+}
+
+/// @derived jdk/internal/misc/Unsafe.copyMemory and setMemory
+priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "setMemory" && (desc == "(Ljava/lang/Object;JJB)V" || desc == "(JJB)V") {
+        state.native_calls += 1u64
+        let absolute = desc == "(JJB)V"
+        let base: u32 = if absolute { 0u32 } else { jval_as_ref(args[1u64])? }
+        let at: u64 = if absolute { 1u64 } else { 2u64 }
+        let offset = jval_as_long(args[at])?
+        let count = jval_as_long(args[at + 1u64])?
+        let byte = (jval_as_int(args[at + 2u64])? & 0xffi32).to_u8()
+        if count <= 0i64 { return .Some(.None) }
+        if base == 0u32 {
+            AotBridgeC.mem_set(offset.to_u64(), count.to_u64(), byte)
+        } else {
+            for k in 0u64..count.to_u64() { let _ok = store_bits(mut state, base, offset + k.to_i64(), 1u64, byte.to_u64()) }
+        }
+        return .Some(.None)
+    }
+    if name == "copyMemory" && (desc == "(Ljava/lang/Object;JLjava/lang/Object;JJ)V" || desc == "(JJJ)V") {
+        state.native_calls += 1u64
+        let absolute = desc == "(JJJ)V"
+        let src: u32 = if absolute { 0u32 } else { jval_as_ref(args[1u64])? }
+        let src_off = jval_as_long(args[if absolute { 1u64 } else { 2u64 }])?
+        let dst: u32 = if absolute { 0u32 } else { jval_as_ref(args[3u64])? }
+        let dst_off = jval_as_long(args[if absolute { 2u64 } else { 4u64 }])?
+        let count = jval_as_long(args[if absolute { 3u64 } else { 5u64 }])?
+        if count <= 0i64 { return .Some(.None) }
+        if src == 0u32 && dst == 0u32 {
+            AotBridgeC.mem_copy(src_off.to_u64(), dst_off.to_u64(), count.to_u64())
+            return .Some(.None)
+        }
+        let tmp: Vec<u64> = Vec.with_capacity(count.to_u64())
+        for k in 0u64..count.to_u64() { tmp.push(load_bits(state, src, src_off + k.to_i64(), 1u64) ?? 0u64) }
+        for k in 0u64..count.to_u64() { let _ok = store_bits(mut state, dst, dst_off + k.to_i64(), 1u64, tmp.view_of()[k]) }
+        return .Some(.None)
+    }
+    .None
+}
+
+/// @derived jdk/internal/misc/Unsafe memory natives
+pub fn try_unsafe_mem_native(
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "allocateMemory" && desc == "(J)J" {
+        state.native_calls += 1u64
+        let size = jval_as_long(args[1u64])?
+        return .Some(.Some(jval_long(AotBridgeC.mem_alloc(if size > 0i64 { size.to_u64() } else { 0u64 }).to_i64())))
+    }
+    if name == "reallocateMemory" && desc == "(JJ)J" {
+        state.native_calls += 1u64
+        let old = jval_as_long(args[1u64])?
+        let size = jval_as_long(args[2u64])?
+        let grown = AotBridgeC.mem_realloc(old.to_u64(), if size > 0i64 { size.to_u64() } else { 0u64 })
+        return .Some(.Some(jval_long(grown.to_i64())))
+    }
+    if name == "freeMemory" && desc == "(J)V" {
+        state.native_calls += 1u64
+        AotBridgeC.mem_free(jval_as_long(args[1u64])?.to_u64())
+        return .Some(.None)
+    }
+    if name == "addressSize" && desc == "()I" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(8i32)))
+    }
+    if name == "pageSize" && desc == "()I" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(4096i32)))
+    }
+    if name == "isBigEndian" && desc == "()Z" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if name == "unalignedAccess" && desc == "()Z" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(1i32)))
+    }
+    if try_bulk(name, desc, args, mut state)? is .Some(done) { return .Some(done) }
+    try_access(name, desc, args, mut state)?
+}

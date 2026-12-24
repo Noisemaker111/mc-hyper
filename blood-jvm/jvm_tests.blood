@@ -1608,12 +1608,8 @@ test "slice2_invoke_varhandle_posix_utf16" {
         assert(str_utf16_len("\u{1F600}") == 2u64)
 
         // 7. Off-heap native_mem allocation & Unsafe little-endian getInt/getByte
-        let addr = native_mem_alloc(mut vm.state, 16u64)
-        let .Some(off0) = native_mem_offset(vm.state, addr) else { assert(false); return }
-        vm.state.native_mem[off0] = 0x78u8
-        vm.state.native_mem[off0 + 1u64] = 0x56u8
-        vm.state.native_mem[off0 + 2u64] = 0x34u8
-        vm.state.native_mem[off0 + 3u64] = 0x12u8
+        let addr = AotBridgeC.mem_alloc(16u64).to_i64()
+        AotBridgeC.mem_poke(addr.to_u64(), 4u32, 0x12345678u64)
         assert(try_unsafe_mem_native("getInt", "(Ljava/lang/Object;J)I", [jval_null(), jval_null(), jval_long(addr)], mut vm.state)? == .Some(.Some(jval_int(0x12345678i32))))
     }
 }
@@ -1758,7 +1754,7 @@ test "batch_a_jdk_nio_reflect_invoke" {
         // 2. Unsafe off-heap Short/Char/Float/Double + addressSize/pageSize/isBigEndian
         assert(try_unsafe_mem_native("addressSize", "()I", [jval_null()], mut vm.state)? == .Some(.Some(jval_int(8i32))))
         assert(try_unsafe_mem_native("pageSize", "()I", [jval_null()], mut vm.state)? == .Some(.Some(jval_int(4096i32))))
-        let a2 = native_mem_alloc(mut vm.state, 32u64)
+        let a2 = AotBridgeC.mem_alloc(32u64).to_i64()
         let _ = try_unsafe_mem_native("putShort", "(JS)V", [jval_null(), jval_long(a2), jval_int(-1234i32)], mut vm.state)?
         assert(try_unsafe_mem_native("getShort", "(J)S", [jval_null(), jval_long(a2)], mut vm.state)? == .Some(.Some(jval_int(-1234i32))))
         let _ = try_unsafe_mem_native("putChar", "(JC)V", [jval_null(), jval_long(a2 + 4i64), jval_int(0x03B1i32)], mut vm.state)?
