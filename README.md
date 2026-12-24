@@ -9,7 +9,7 @@ MC Hyper is a Minecraft: Java Edition **server** written in [Blood](https://gith
 
 | Repository | What it is |
 | --- | --- |
-| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The server, and the Java runtime in Blood (`blood-jvm/`) that the client also uses. Private for now |
+| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The server, and the Java runtime in Blood (`blood-jvm/`) that the client also uses (public, MIT) |
 | [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper) | The client: runs the unmodified `client.jar` on the same runtime |
 | [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): a tool for mod authors and pack owners, and the shared version knowledge and Java comparison suite |
 
