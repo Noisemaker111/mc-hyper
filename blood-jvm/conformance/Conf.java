@@ -233,6 +233,9 @@ public class Conf {
         return super.loadClass(name, resolve);
       }
     };
+    ModuleLayer boot = ModuleLayer.boot();
+    r.append(ServiceLoader.load(boot, java.nio.file.spi.FileSystemProvider.class).stream().anyMatch(p -> p.type().getSimpleName().equals("ZipFileSystemProvider")));
+    r.append(ServiceLoader.load(boot, java.util.spi.ToolProvider.class).findFirst().isPresent());
     for (Greeter g : ServiceLoader.load(Greeter.class, only)) r.append(g.greet());
     r.append(ServiceLoader.load(Greeter.class, only).stream().count()).append(Class.forName("Conf$Hello", false, only) == Hello.class);
     new Object() { void run() { new SecurityManager() { void look() { Class<?>[] c = getClassContext(); r.append(c[0].getSuperclass().getSimpleName()).append(c[c.length - 1].getSimpleName()); } }.look(); } }.run();
