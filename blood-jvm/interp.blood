@@ -1174,16 +1174,35 @@ priv fn exec_frame_body(
 
             // ── Fields ──────────────────────────────────────────────────────
             0xb2u8 => { // getstatic
-                exec_getstatic_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                if quick_getstatic(mut vm.state, cidx, read_be_u16(code, pc + 1u64), sp) {
+                    sp += 1u64
+                    pc += 3u64
+                } else {
+                    exec_getstatic_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                }
             }
             0xb3u8 => { // putstatic
-                exec_putstatic_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                if quick_putstatic(mut vm.state, cidx, read_be_u16(code, pc + 1u64), sp) {
+                    sp -= 1u64
+                    pc += 3u64
+                } else {
+                    exec_putstatic_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                }
             }
             0xb4u8 => { // getfield
-                exec_getfield_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                if quick_getfield(mut vm.state, cidx, read_be_u16(code, pc + 1u64), sp) {
+                    pc += 3u64
+                } else {
+                    exec_getfield_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                }
             }
             0xb5u8 => { // putfield
-                exec_putfield_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                if quick_putfield(mut vm.state, cidx, read_be_u16(code, pc + 1u64), sp) {
+                    sp -= 2u64
+                    pc += 3u64
+                } else {
+                    exec_putfield_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+                }
             }
 
             // ── Method invocations ──────────────────────────────────────────
@@ -1266,26 +1285,7 @@ priv fn exec_frame_body(
                 pc += 1u64
             }
             0xc4u8 => { // wide
-                let wop = code[pc + 1u64]
-                let widx = read_be_u16(code, pc + 2u64)
-                if wop == 0x84u8 {
-                    let delta = read_be_i16(code, pc + 4u64)
-                    let cur = jval_as_int(vm.state.locals_buf.view_of()[base_local + widx])?
-                    vm.state.locals_buf[base_local + widx] = jval_int(std.i32.wrapping_add(cur, delta))
-                    pc += 6u64
-                } else if wop >= 0x15u8 && wop <= 0x19u8 {
-                    let v = vm.state.locals_buf.view_of()[base_local + widx]
-                    vm.state.eval_stack[sp] = v
-                    sp += 1u64
-                    pc += 4u64
-                } else if wop >= 0x36u8 && wop <= 0x3au8 {
-                    sp -= 1u64
-                    let v = vm.state.eval_stack.view_of()[sp]
-                    vm.state.locals_buf[base_local + widx] = v
-                    pc += 4u64
-                } else {
-                    fail .UnsupportedOpcode { opcode: wop, pc }
-                }
+                exec_wide_op(mut vm.state, code, base_local, mut pc, mut sp)?
             }
             0xc5u8 => { // multianewarray
                 exec_multianewarray_op(mut vm, cidx, method_idx, code, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?

@@ -225,3 +225,28 @@ priv fn exec_multianewarray_op(
     sp += 1u64
     pc += 4u64
 }
+
+/// @derived JVMS §6.5.wide
+@inline(never)
+priv fn exec_wide_op(mut state: VmState, code: [u8], base_local: u64, mut pc: u64, mut sp: u64) fails { JvmError } {
+    let wop = code[pc + 1u64]
+    let widx = read_be_u16(code, pc + 2u64)
+    if wop == 0x84u8 {
+        let delta = read_be_i16(code, pc + 4u64)
+        let cur = jval_as_int(state.locals_buf.view_of()[base_local + widx])?
+        state.locals_buf[base_local + widx] = jval_int(std.i32.wrapping_add(cur, delta))
+        pc += 6u64
+    } else if wop >= 0x15u8 && wop <= 0x19u8 {
+        let v = state.locals_buf.view_of()[base_local + widx]
+        state.eval_stack[sp] = v
+        sp += 1u64
+        pc += 4u64
+    } else if wop >= 0x36u8 && wop <= 0x3au8 {
+        sp -= 1u64
+        let v = state.eval_stack.view_of()[sp]
+        state.locals_buf[base_local + widx] = v
+        pc += 4u64
+    } else {
+        fail .UnsupportedOpcode { opcode: wop, pc }
+    }
+}

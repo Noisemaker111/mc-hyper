@@ -178,6 +178,50 @@ priv fn exec_native_frame(
     fail .NoCode { class_name: move cname, name: move mname }
 }
 
+/// `--profile-ops`: the frame's own bytecodes, without its callees'.
+/// @derived JVMS §2.6 frames
+@inline(never)
+priv fn note_frame_profile(mut vm: Vm, cidx: u64, method_idx: u64, ops0: u64, outer_child: u64) {
+    let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
+    let delta = vm.state.ops_executed - ops0
+    let self_ops = if delta > vm.state.profile_child_ops { delta - vm.state.profile_child_ops } else { 0u64 }
+    vm.state.profile_child_ops = outer_child + delta
+    let prev_c = vm.state.profile_method_calls.lookup(m_full_key) ?? 0u64
+    vm.state.profile_method_calls.insert(m_full_key.clone(), prev_c + 1u64)
+    let prev_o = vm.state.profile_method_ops.lookup(m_full_key) ?? 0u64
+    vm.state.profile_method_ops.insert(m_full_key.clone(), prev_o + self_ops)
+}
+
+/// `--trace-exceptions`: the last 40 faults and the frames that raised them.
+/// @derived JVMS §2.10
+@inline(never)
+priv fn note_frame_fault(mut vm: Vm, cidx: u64, method_idx: u64, e: JvmError) {
+    let tag = match e {
+        .NullPointer { pc } => "NPE pc=$pc"
+        .UncaughtException { ref_id, pc } => {
+            let cname = if ref_id > 0u32 && (ref_id.to_u64() - 1u64) < vm.state.heap.kinds.len() {
+                fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+            } else { "null" }
+            "EXC:$cname ref=$ref_id pc=$pc"
+        }
+        .TypeMismatch { detail } => "TM:$detail"
+        .ClassNotFound { name } => "CNF:$name"
+        .MethodNotFound { class_name, name, .. } => "MNF:$class_name.$name"
+        .FieldNotFound { class_name, name } => "FNF:$class_name.$name"
+        .NativeMethodNotImplemented { class_name, name, descriptor } => "NMNI:$class_name.$name$descriptor"
+        _ => "ERR"
+    }
+    if tag.starts_with("NPE") || tag.starts_with("EXC") || tag.starts_with("NMNI") || tag.starts_with("TM") {
+        if vm.state.trace_exc_log.is_empty() || !vm.state.trace_exc_log.view_of()[vm.state.trace_exc_log.len() - 1u64].starts_with("$tag |") {
+            let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
+            vm.state.trace_exc_log.push("$tag | at $m_full_key | depth=${vm.state.call_depth}")
+            if vm.state.trace_exc_log.len() > 40u64 {
+                vm.state.trace_exc_log = vm.state.trace_exc_log.slice(1u64, vm.state.trace_exc_log.len())
+            }
+        }
+    }
+}
+
 /// @derived JVMS §2.6 frames
 priv fn exec_method_frame(
     mut vm: Vm,
@@ -241,16 +285,7 @@ priv fn exec_method_frame(
     }
     vm.classes[cidx].methods[method_idx].spare_code.push(move code)
     if monitor != 0u64 { monitor_exit(mut vm.state, monitor)? }
-    if prof_on {
-        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
-        let delta = vm.state.ops_executed - ops0
-        let self_ops = if delta > vm.state.profile_child_ops { delta - vm.state.profile_child_ops } else { 0u64 }
-        vm.state.profile_child_ops = outer_child + delta
-        let prev_c = vm.state.profile_method_calls.lookup(m_full_key) ?? 0u64
-        vm.state.profile_method_calls.insert(m_full_key.clone(), prev_c + 1u64)
-        let prev_o = vm.state.profile_method_ops.lookup(m_full_key) ?? 0u64
-        vm.state.profile_method_ops.insert(m_full_key.clone(), prev_o + self_ops)
-    }
+    if prof_on { note_frame_profile(mut vm, cidx, method_idx, ops0, outer_child) }
     match res {
         .Ok(v) => {
             let _popped = try vm.state.call_stack.pop()
@@ -261,32 +296,7 @@ priv fn exec_method_frame(
         }
         .Err(e) => {
             snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "")
-            if vm.state.trace_exceptions {
-                let tag = match e {
-                    .NullPointer { pc } => "NPE pc=$pc"
-                    .UncaughtException { ref_id, pc } => {
-                        let cname = if ref_id > 0u32 && (ref_id.to_u64() - 1u64) < vm.state.heap.kinds.len() {
-                            fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
-                        } else { "null" }
-                        "EXC:$cname ref=$ref_id pc=$pc"
-                    }
-                    .TypeMismatch { detail } => "TM:$detail"
-                    .ClassNotFound { name } => "CNF:$name"
-                    .MethodNotFound { class_name, name, .. } => "MNF:$class_name.$name"
-                    .FieldNotFound { class_name, name } => "FNF:$class_name.$name"
-                    .NativeMethodNotImplemented { class_name, name, descriptor } => "NMNI:$class_name.$name$descriptor"
-                    _ => "ERR"
-                }
-                if tag.starts_with("NPE") || tag.starts_with("EXC") || tag.starts_with("NMNI") || tag.starts_with("TM") {
-                    if vm.state.trace_exc_log.is_empty() || !vm.state.trace_exc_log.view_of()[vm.state.trace_exc_log.len() - 1u64].starts_with("$tag |") {
-                        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
-                        vm.state.trace_exc_log.push("$tag | at $m_full_key | depth=${vm.state.call_depth}")
-                        if vm.state.trace_exc_log.len() > 40u64 {
-                            vm.state.trace_exc_log = vm.state.trace_exc_log.slice(1u64, vm.state.trace_exc_log.len())
-                        }
-                    }
-                }
-            }
+            if vm.state.trace_exceptions { note_frame_fault(mut vm, cidx, method_idx, e) }
             let _popped = try vm.state.call_stack.pop()
             vm.state.call_depth -= 1u32
             vm.state.frame_sp_top = outer_sp_top

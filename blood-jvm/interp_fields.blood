@@ -231,6 +231,53 @@ priv fn exec_putstatic_op(
     pc += 3u64
 }
 
+// A field site that has run: these finish it inside the opcode loop, so only a first run or an odd receiver pays
+// for a call that takes the frame's `pc` and `sp` by reference.
+
+/// @derived JVMS §6.5.getstatic
+@inline(always)
+priv fn quick_getstatic(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let site = site_get(state, cidx, idx)
+    if site.key == 0u32 { return false }
+    state.eval_stack[sp] = state.statics.view_of()[site.cid.to_u64()].view_of()[site.slot.to_u64()]
+    true
+}
+
+/// @derived JVMS §6.5.putstatic
+@inline(always)
+priv fn quick_putstatic(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let site = site_get(state, cidx, idx)
+    if site.key == 0u32 { return false }
+    let v = state.eval_stack.view_of()[sp - 1u64]
+    state.statics[site.cid.to_u64()][site.slot.to_u64()] = v
+    true
+}
+
+/// @derived JVMS §6.5.getfield
+@inline(always)
+priv fn quick_getfield(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let site = site_get(state, cidx, idx)
+    if site.key == 0u32 { return false }
+    let .Ref { id } = state.eval_stack.view_of()[sp - 1u64] else { return false }
+    if id == 0u32 { return false }
+    let .Instance { idx: iidx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    state.eval_stack[sp - 1u64] = state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[site.slot.to_u64()]
+    true
+}
+
+/// @derived JVMS §6.5.putfield
+@inline(always)
+priv fn quick_putfield(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let site = site_get(state, cidx, idx)
+    if site.key == 0u32 { return false }
+    let .Ref { id } = state.eval_stack.view_of()[sp - 2u64] else { return false }
+    if id == 0u32 { return false }
+    let .Instance { idx: iidx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    let v = state.eval_stack.view_of()[sp - 1u64]
+    state.heap.instances[iidx.to_u64()].fields[site.slot.to_u64()] = v
+    true
+}
+
 /// @derived JVMS §6.5 getfield
 priv fn exec_getfield_op(
     mut vm: Vm,
