@@ -1,0 +1,86 @@
+/// Item stacks as clients send them.
+///
+/// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
+namespace mc_proto
+
+/// A custom name written as anonymous NBT: a string, or a compound with a `text` string.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
+priv fn read_name_tag(buf: [u8], pos: u64, tag_id: u8) -> str fails { WireError } {
+    let p: u64 = pos
+    if tag_id == 10u8 {
+        loop {
+            let (t, p1) = read_u8(buf, p)?
+            if t == 0u8 { return "" }
+            let (nlen, p2) = read_u16_be(buf, p1)?
+            let p3: u64 = p2 + nlen.to_u64()
+            if p3 > buf.len() { fail WireError.Truncated }
+            if t == 8u8 && nlen == 4u16 && buf[p2] == 't' && buf[p2 + 1u64] == 'e' && buf[p2 + 2u64] == 'x' && buf[p2 + 3u64] == 't' {
+                p = p3
+                break
+            }
+            p = skip_anon_nbt_tag(buf, p3, t)?
+        }
+    } else if tag_id != 8u8 {
+        return ""
+    }
+    let (len, start) = read_u16_be(buf, p)?
+    if start + len.to_u64() > buf.len() { fail WireError.Truncated }
+    let text = std.bytes.Bytes.with_capacity(len.to_u64())
+    text.push_bytes(buf[start..start + len.to_u64()])
+    text.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Reads one 1.21.1 `Slot` with the custom name and enchantments its components carry.
+///
+/// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
+pub fn read_wire_slot_full(buf: [u8], pos: u64) -> (ItemStack, str, Vec<ItemEnchantment>, u64) fails { WireError } {
+    let name: str = ""
+    let enchants: Vec<ItemEnchantment> = []
+    let (count, p1) = read_varint(buf, pos)?
+    if count < 0 {
+        fail WireError.InvalidData
+    }
+    if count == 0 {
+        return (ItemStack.empty(), name, enchants, p1)
+    }
+    let (item_id, p2) = read_varint(buf, p1)?
+    if item_id < 0 {
+        fail WireError.InvalidData
+    }
+    let (add_c, p3) = read_varint(buf, p2)?
+    let (rem_c, cur) = read_varint(buf, p3)?
+    if add_c < 0 || rem_c < 0 || add_c > 32 || rem_c > 32 {
+        fail WireError.InvalidData
+    }
+    for _ in 0i32..add_c {
+        let (comp_id, np1) = read_varint(buf, cur)?
+        if comp_id == DATA_COMPONENT_CUSTOM_NAME {
+            let (root_tag, np2) = read_u8(buf, np1)?
+            cur = skip_anon_nbt_tag(buf, np2, root_tag)?
+            name = read_name_tag(buf, np2, root_tag)?
+        } else if comp_id == DATA_COMPONENT_ENCHANTMENTS || comp_id == DATA_COMPONENT_STORED_ENCHANTMENTS {
+            let (ecnt, ep) = read_varint(buf, np1)?
+            if ecnt < 0 || ecnt > 64 {
+                fail WireError.InvalidData
+            }
+            for _ in 0i32..ecnt {
+                let (eid, ep1) = read_varint(buf, ep)?
+                let (level, ep2) = read_varint(buf, ep1)?
+                if !enchantment_id_to_name(eid).is_empty() && level > 0 && level <= 255 { enchants.push(ItemEnchantment { id: eid, level }) }
+                ep = ep2
+            }
+            let (_show, ep3) = read_bool(buf, ep)?
+            cur = ep3
+        } else {
+            // Best-effort skip unknown scalar component if ever sent
+            let (_v, np2) = read_varint(buf, np1)?
+            cur = np2
+        }
+    }
+    for _ in 0i32..rem_c {
+        let (_rid, np1) = read_varint(buf, cur)?
+        cur = np1
+    }
+    (ItemStack { item_id, count }, name, enchants, cur)
+}
