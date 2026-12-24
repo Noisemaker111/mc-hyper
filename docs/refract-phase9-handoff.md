@@ -20,6 +20,7 @@
 | Books alone on every release, at the book commit (this test is now part of `items.cjs`) | 50 / 50 releases |
 | `blood-server/oracle/books.cjs` against stock 1.21.1 | 20 / 20 results, 5 saved books equal, each reads the other's player |
 | `blood-refract/e2e/mchyper.cjs`, 50 releases, in 4 batches, at the book commit | pass |
+| `blood-refract/e2e/mchyper.cjs` with the item-data change (1.8.9, 1.12.2, 1.16.5, 1.20.6, 1.21.1, 26.4.1) | 6 / 6 pass; 897 block items each, 0 wrong cells |
 | `blood-refract/oracle/check.ts`, Mojang's decoders: books dumps 26.1 to 26.4.1, items dumps 26.1 and 26.4.1 | 0 packet kinds failing |
 
 ## To run after landing
