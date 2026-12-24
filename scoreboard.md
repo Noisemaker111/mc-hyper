@@ -216,6 +216,8 @@ Before the class lookup used the handle map, the same change took 927 s against 
 
 Forge 47.4.28 / 1.20.1 now passes Mixin config creation and applies mixins: 6,657 classes, 3 transformed, 1 mixin class, 997,232 KiB, then `TypeMismatch(expected ref, got JvmVal.Long)` in Mixin's `CallbackInjector.injectCancellationCode`.
 
+That stop is fixed: a host stand-in for `CallbackInfo` wrote its own field slots into the real class from `mixin.jar`. The callback classes now run their own bytecode, and a program on the real `mixin-0.8.5.jar` prints HotSpot's line (it crashed the old build). The first Forge boot with the fix passed "Launching target 'forgeserver'" after about 6.5 minutes and MixinExtras start-up after 9, on a shared 8-core host; no `Done` yet.
+
 ### ATM10 past coremods (2026-12-24)
 
 ATM10 8.7 (468 mods), release build, cached weave and class index, 12-core build host, one run each. Probes are capped at 5 minutes, so the later rows end on a step budget, not on a failure.
