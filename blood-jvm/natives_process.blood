@@ -1,0 +1,437 @@
+/// The natives that look at real processes (`process_bridge.c`): `ProcessHandle`, `ProcessBuilder`, the
+/// environment, `Runtime`, and the management beans. Every number comes from the kernel or this VM.
+namespace jvm
+
+priv const PROC_EAGAIN: i64 = -11i64
+/// `ProcessHandleImpl.NOT_A_CHILD`.
+priv const NOT_A_CHILD: i32 = -2i32
+
+/// `jvm_posix_system`'s questions.
+priv const SYS_PID: i32 = 0i32
+priv const SYS_CPUS: i32 = 1i32
+priv const SYS_MEMORY: i32 = 2i32
+priv const SYS_MEMORY_FREE: i32 = 3i32
+priv const SYS_SWAP: i32 = 4i32
+priv const SYS_SWAP_FREE: i32 = 5i32
+priv const SYS_CPU_NS: i32 = 6i32
+priv const SYS_OPEN_FILES: i32 = 7i32
+priv const SYS_MAX_FILES: i32 = 8i32
+priv const SYS_VIRTUAL: i32 = 9i32
+priv const SYS_RESIDENT: i32 = 10i32
+priv const SYS_CPUS_ONLINE: i32 = 11i32
+priv const SYS_CPUS_CONFIGURED: i32 = 12i32
+priv const SYS_CPU_TICKS: i32 = 13i32
+
+priv const HEAP_POOL: str = "Blood Heap"
+priv const COLLECTOR: str = "Blood Mark Sweep"
+
+/// The classes whose natives live here. `.None`: not one of them.
+/// @derived java/lang/ProcessHandleImpl, java/lang/ProcessImpl, java/lang/Runtime, sun/management/VMManagementImpl
+pub fn try_process_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    top: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // A child's output: wait for it where other Java threads run, then read as from any file.
+    if owner == "java/io/FileInputStream" && (name == "readBytes" || name == "read0") {
+        let fd = read_fd_int(vm.classes.view_of(), vm.state, stream_descriptor(vm.state, vm.classes.view_of(), args[0u64])?)
+        if fd > 2i32 && AotBridgeC.posix_is_pipe(fd) == 1i64 {
+            let _ready = await_io(mut vm, fd, POLL_IN, -1i64, NetFrame { sp, top })
+        }
+        return .None
+    }
+    let ours = owner.starts_with("java/lang/Process") || owner == "java/lang/Runtime" || owner.starts_with("sun/management/")
+        || owner.starts_with("com/sun/management/internal/")
+    if !ours { return .None }
+    // The Windows JDK declares its own process natives (`windows_natives.blood`).
+    if on_windows(vm.state) && (owner == "java/lang/ProcessHandleImpl" || owner == "java/lang/ProcessImpl" || owner == "java/lang/ProcessEnvironment") {
+        return .None
+    }
+    let at = NetFrame { sp, top }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try process_dispatch(mut vm, owner, name, args, at)
+    gc_leave(mut vm.state.heap, scope)
+    let handled = out?
+    if handled is .Some(_) { vm.state.native_calls += 1u64 }
+    handled
+}
+
+/// @derived java/lang/ProcessHandleImpl, java/lang/ProcessImpl, java/lang/ProcessEnvironment, java/lang/Runtime
+priv fn process_dispatch(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    match owner {
+        "java/lang/ProcessHandleImpl" => handle_native(mut vm, name, args, at)?
+        "java/lang/ProcessHandleImpl$$Info" => info_native(mut vm, name, args)?
+        "java/lang/ProcessImpl" => process_impl_native(mut vm, name, args)?
+        "java/lang/ProcessEnvironment" => if name == "environ" { .Some(.Some(.Ref { id: environ_array(mut vm) })) } else { .None }
+        "java/lang/Runtime" => runtime_native(mut vm, name)
+        "sun/management/VMManagementImpl" => vm_management_native(mut vm, name)
+        "com/sun/management/internal/OperatingSystemImpl" => operating_system_native(mut vm, name)
+        _ => management_native(mut vm, owner, name, args, at)?
+    }
+}
+
+/// @derived java/lang/ProcessHandleImpl.initNative
+priv fn nothing() -> Option<Option<JvmVal>> { .Some(.None) }
+
+/// @derived java/lang/Long
+priv fn long_value(v: i64) -> Option<Option<JvmVal>> { .Some(.Some(jval_long(v))) }
+
+/// @derived java/lang/Integer
+priv fn int_value(v: i64) -> Option<Option<JvmVal>> { .Some(.Some(jval_int(v.to_i32()))) }
+
+/// @derived java/lang/Boolean
+priv fn flag_value(v: bool) -> Option<Option<JvmVal>> { .Some(.Some(jval_int(if v { 1i32 } else { 0i32 }))) }
+
+/// @derived com/sun/management/OperatingSystemMXBean
+priv fn system(what: i32) -> i64 needs { AotBridgeC } { AotBridgeC.posix_system(what) }
+
+/// Parent pid, start time in ms and CPU time in ns; `.None` when there is no such process.
+/// @derived java/lang/ProcessHandleImpl.isAlive0
+priv fn process_stat(pid: i64) -> Option<(i64, i64, i64)> needs { AotBridgeC } {
+    let out: Vec<i64> = [0i64, 0i64, 0i64]
+    if AotBridgeC.posix_proc_stat(pid, mut out.items.slice_mut(0u64, 3u64)) < 0i64 { return .None }
+    .Some((out.view_of()[0u64], out.view_of()[1u64], out.view_of()[2u64]))
+}
+
+/// Java keeps the start time it first saw, so that a reused pid is not taken for the same process.
+/// @derived java/lang/ProcessHandleImpl.destroy0
+priv fn same_process(pid: i64, start: i64) -> Option<(i64, i64, i64)> needs { AotBridgeC } {
+    let .Some(found) = process_stat(pid) else { return .None }
+    if start != 0i64 && found.1 != 0i64 && found.1 != start { return .None }
+    .Some(found)
+}
+
+/// @derived java/lang/ProcessHandleImpl
+priv fn handle_native(mut vm: Vm, name: str, args: [JvmVal], at: NetFrame) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    match name {
+        "initNative" => nothing()
+        "getCurrentPid0" => long_value(system(SYS_PID))
+        "isAlive0" => long_value(if process_stat(jval_as_long(args[0u64])?) is .Some(found) { found.1 } else { -1i64 })
+        "parent0" => long_value(if same_process(jval_as_long(args[0u64])?, jval_as_long(args[1u64])?) is .Some(found) { found.0 } else { -1i64 })
+        "destroy0" => {
+            let pid = jval_as_long(args[0u64])?
+            let force = if jval_as_int(args[2u64])? != 0i32 { 1i32 } else { 0i32 }
+            flag_value(same_process(pid, jval_as_long(args[1u64])?) is .Some(_) && AotBridgeC.posix_proc_kill(pid, force) == 0i64)
+        }
+        "getProcessPids0" => int_value(list_processes(mut vm, args)?)
+        "waitForProcessExit0" => .Some(.Some(jval_int(wait_for_exit(mut vm, jval_as_long(args[0u64])?, jval_as_int(args[1u64])? != 0i32, at))))
+        _ => .None
+    }
+}
+
+/// @derived java/lang/ProcessHandleImpl.waitForProcessExit0
+priv fn wait_for_exit(mut vm: Vm, pid: i64, reap: bool, at: NetFrame) -> i32 needs { AotBridgeC } {
+    let handle = AotBridgeC.posix_proc_pidfd(pid)
+    if handle < 0i64 { return NOT_A_CHILD }
+    let fd = handle.to_i32()
+    let status = PROC_EAGAIN
+    while status == PROC_EAGAIN {
+        let _ready = await_io(mut vm, fd, POLL_IN, -1i64, at)
+        status = AotBridgeC.posix_proc_wait(pid, if reap { 1i32 } else { 0i32 })
+    }
+    let _closed = AotBridgeC.posix_close(fd)
+    if status < 0i64 { NOT_A_CHILD } else { status.to_i32() }
+}
+
+/// `getProcessPids0(parent, pids, parents, starts)`: the arrays after `pids` may be null.
+/// @derived java/lang/ProcessHandleImpl.getProcessPids0
+priv fn list_processes(mut vm: Vm, args: [JvmVal]) -> i64 needs { AotBridgeC } fails { JvmError } {
+    let out = jval_as_ref(args[1u64])?
+    if out == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .LongArray { idx } = vm.state.heap.kinds.view_of()[out.to_u64() - 1u64] else { fail .TypeMismatch { detail: "getProcessPids0 needs a long[]" } }
+    let room = vm.state.heap.long_arrays.view_of()[idx.to_u64()].len()
+    let pids = zero_longs(room)
+    let parents = zero_longs(room)
+    let starts = zero_longs(room)
+    let count = AotBridgeC.posix_proc_pids(jval_as_long(args[0u64])?, mut pids.items.slice_mut(0u64, room), mut parents.items.slice_mut(0u64, room), mut starts.items.slice_mut(0u64, room))
+    let filled = std.num.min(std.num.max(count, 0i64).to_u64(), room)
+    fill_longs(mut vm.state, args[1u64], pids.view_of(), filled)?
+    fill_longs(mut vm.state, args[2u64], parents.view_of(), filled)?
+    fill_longs(mut vm.state, args[3u64], starts.view_of(), filled)?
+    count
+}
+
+/// @derived java/lang/ProcessHandleImpl.getProcessPids0
+priv fn zero_longs(n: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0i64) }
+    v
+}
+
+/// @derived java/lang/ProcessHandleImpl.getProcessPids0
+priv fn fill_longs(mut state: VmState, array: JvmVal, from: [i64], n: u64) fails { JvmError } {
+    let r = jval_as_ref(array)?
+    if r == 0u32 { return }
+    let .LongArray { idx } = state.heap.kinds.view_of()[r.to_u64() - 1u64] else { fail .TypeMismatch { detail: "getProcessPids0 needs a long[]" } }
+    let at = idx.to_u64()
+    for i in 0u64..std.num.min(n, state.heap.long_arrays.view_of()[at].len()) { state.heap.long_arrays[at][i] = from[i] }
+}
+
+/// What `/proc` says about a process, or nothing where this one may not look.
+/// @derived java/lang/ProcessHandleImpl$Info.info0
+priv fn process_text(pid: i64, what: i32) -> Vec<u8> needs { AotBridgeC } {
+    let cap = 65536u64
+    let buf = zeroed(cap)
+    let n = AotBridgeC.posix_proc_info(pid, what, mut buf.items.slice_mut(0u64, cap))
+    if n <= 0i64 { let none: Vec<u8> = []; return none }
+    buf.slice(0u64, n.to_u64())
+}
+
+/// Each NUL-terminated string in `block`.
+/// @derived java/lang/ProcessEnvironment.environ
+priv fn nul_parts(block: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let part: Vec<u8> = []
+    for b in block {
+        if b == 0u8 {
+            let done: Vec<u8> = Vec.with_capacity(part.len())
+            for c in part.view_of() { done.push(c) }
+            parts.push(move done)
+            part.clear()
+        } else {
+            part.push(b)
+        }
+    }
+    parts
+}
+
+/// Fills the fields `ProcessHandleImpl.Info` leaves unset for what it cannot learn.
+/// @derived java/lang/ProcessHandleImpl$Info.info0
+priv fn info_native(mut vm: Vm, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "initIDs" { return nothing() }
+    if name != "info0" { return .None }
+    let info = jval_as_ref(args[0u64])?
+    let pid = jval_as_long(args[1u64])?
+    let .Some(stat) = process_stat(pid) else { return nothing() }
+    set_field(mut vm.state, vm.classes.view_of(), info, "startTime", jval_long(stat.1))
+    set_field(mut vm.state, vm.classes.view_of(), info, "totalTime", jval_long(stat.2))
+    let command = process_text(pid, 0i32)
+    if !command.is_empty() {
+        let text = vm.state.heap.alloc_string(bytes_to_str(command.view_of()))
+        set_field(mut vm.state, vm.classes.view_of(), info, "command", .Ref { id: text })
+    }
+    let line = process_text(pid, 1i32)
+    let parts = nul_parts(line.view_of())
+    if parts.len() > 1u64 {
+        let refs: Vec<u32> = []
+        for i in 1u64..parts.len() {
+            refs.push(vm.state.heap.alloc_string(bytes_to_str(parts.view_of()[i].view_of())))
+        }
+        let array = vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move refs)
+        set_field(mut vm.state, vm.classes.view_of(), info, "arguments", .Ref { id: array })
+    }
+    let user = process_text(pid, 2i32)
+    if !user.is_empty() {
+        let text = vm.state.heap.alloc_string(bytes_to_str(user.view_of()))
+        set_field(mut vm.state, vm.classes.view_of(), info, "user", .Ref { id: text })
+    }
+    nothing()
+}
+
+/// `environ` as `byte[][]`, each name followed by its value.
+/// @derived java/lang/ProcessEnvironment.environ
+priv fn environ_array(mut vm: Vm) -> u32 needs { AotBridgeC } {
+    let probe = zeroed(1u64)
+    let size = std.num.max(AotBridgeC.posix_environ(mut probe.items.slice_mut(0u64, 1u64)), 0i64).to_u64()
+    let block = zeroed(size)
+    let _n = AotBridgeC.posix_environ(mut block.items.slice_mut(0u64, size))
+    let refs: Vec<u32> = []
+    let entries = nul_parts(block.view_of())
+    for i in 0u64..entries.len() {
+        let entry = entries.view_of()[i].view_of()
+        let cut = for k in 0u64..entry.len() {
+            if entry[k] == 61u8 { break k }
+        } else {
+            entry.len()
+        }
+        if cut == entry.len() { continue }
+        let entry_name: Vec<u8> = []
+        let entry_value: Vec<u8> = []
+        for k in 0u64..cut { entry_name.push(entry[k]) }
+        for k in (cut + 1u64)..entry.len() { entry_value.push(entry[k]) }
+        refs.push(byte_array(mut vm.state, entry_name.view_of()))
+        refs.push(byte_array(mut vm.state, entry_value.view_of()))
+    }
+    vm.state.heap.alloc_ref_array("[[B", move refs)
+}
+
+/// @derived java/lang/ProcessImpl.forkAndExec
+priv fn process_impl_native(mut vm: Vm, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "init" { return nothing() }
+    if name != "forkAndExec" { return .None }
+    // (mode, helper, program, argument block, argc, environment block, envc, directory, fds, redirectErrorStream)
+    let program = java_byte_array(vm, args[3u64])?
+    let arguments = java_byte_array(vm, args[4u64])?
+    let inherit = jval_as_ref(args[6u64])? == 0u32
+    let environment: Vec<u8> = if inherit { [0u8] } else { java_byte_array(vm, args[6u64])? }
+    let envc = if inherit { -1i32 } else { jval_as_int(args[7u64])? }
+    let given: Vec<u8> = []
+    if jval_as_ref(args[8u64])? != 0u32 {
+        for b in java_byte_array(vm, args[8u64])?.view_of() {
+            if b != 0u8 { given.push(b) }
+        }
+    }
+    if given.is_empty() { given.push(46u8) }
+    let directory = host_path(vm.state, given.view_of())
+    directory.push(0u8)
+    let ends = jval_as_ref(args[9u64])?
+    let .IntArray { idx } = vm.state.heap.kinds.view_of()[ends.to_u64() - 1u64] else { fail .TypeMismatch { detail: "forkAndExec needs an int[] of fds" } }
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32]
+    for i in 0u64..3u64 { fds[i] = vm.state.heap.int_arrays.view_of()[idx.to_u64()].view_of()[i] }
+    let merge = if jval_as_int(args[10u64])? != 0i32 { 1i32 } else { 0i32 }
+    let pid = AotBridgeC.posix_proc_spawn(program.view_of(), arguments.view_of(), jval_as_int(args[5u64])?, environment.view_of(), envc, directory.view_of(), mut fds.items.slice_mut(0u64, 3u64), merge)
+    if pid < 0i64 {
+        let why = strerror_bytes((-pid).to_i32())
+        let message = "Exec failed, error: ${-pid} (${bytes_to_str(why.view_of())}) "
+        let ex = vm.state.heap.alloc_host_exception("java/io/IOException", move message)
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    for i in 0u64..3u64 { vm.state.heap.int_arrays[idx.to_u64()][i] = fds.view_of()[i] }
+    int_value(pid)
+}
+
+/// The room left before the next collection.
+/// @derived java/lang/Runtime.freeMemory
+priv fn heap_headroom(state: VmState) -> i64 {
+    if state.heap.gc.budget <= state.heap.gc.since { return 0i64 }
+    (state.heap.gc.budget - state.heap.gc.since).to_i64()
+}
+
+/// Used is what the process holds; committed adds the room before the next collection; the limit is
+/// HotSpot's default, a quarter of the machine. Returns `(used, committed, max)`.
+/// @derived java/lang/management/MemoryUsage
+priv fn heap_usage(state: VmState) -> (i64, i64, i64) needs { AotBridgeC } {
+    let used = std.num.max(system(SYS_RESIDENT), 0i64)
+    let committed = used + heap_headroom(state)
+    (used, committed, std.num.max(system(SYS_MEMORY) / 4i64, committed))
+}
+
+/// @derived java/lang/Runtime
+priv fn runtime_native(mut vm: Vm, name: str) -> Option<Option<JvmVal>> needs { AotBridgeC } {
+    match name {
+        "availableProcessors" => int_value(system(SYS_CPUS))
+        "maxMemory" => long_value(heap_usage(vm.state).2)
+        "totalMemory" => long_value(heap_usage(vm.state).1)
+        "freeMemory" => long_value(heap_headroom(vm.state))
+        // The next safepoint collects.
+        "gc" => {
+            vm.state.heap.gc.since = vm.state.heap.gc.budget
+            nothing()
+        }
+        _ => .None
+    }
+}
+
+/// @derived java/lang/management/RuntimeMXBean.getStartTime
+priv fn started_ms() -> i64 needs { AotBridgeC } {
+    if process_stat(system(SYS_PID)) is .Some(found) { found.1 } else { 0i64 }
+}
+
+/// Every native of the class. There is no JIT, no class unloading and no verifier, so their counts are zero.
+/// @derived sun/management/VMManagementImpl
+priv fn vm_management_native(mut vm: Vm, name: str) -> Option<Option<JvmVal>> needs { AotBridgeC } {
+    let live = vm.state.green.threads.len().to_i64() + 1i64
+    match name {
+        "getVersion0" => .Some(.Some(.Ref { id: vm.state.heap.alloc_string("4.0") }))
+        "initOptionalSupportFields" => nothing()
+        "getVmArguments0" => {
+            let none: Vec<u32> = []
+            .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move none) }))
+        }
+        "getProcessId" => int_value(system(SYS_PID))
+        "getAvailableProcessors" => int_value(system(SYS_CPUS))
+        "getStartupTime" => long_value(started_ms())
+        "getUptime0" => long_value(AotBridgeC.green_wall_ms() - started_ms())
+        "getLiveThreadCount" => int_value(live)
+        "getPeakThreadCount" => int_value(std.num.max(live, 1i64))
+        "getDaemonThreadCount" => int_value(0i64)
+        "getTotalThreadCount" => long_value(vm.state.green.next_slot.to_i64() - 1i64)
+        "getTotalClassCount" => long_value(vm.classes.len().to_i64())
+        "getInitializedClassCount" => long_value(vm.classes.len().to_i64())
+        "getSafepointCount" => long_value(vm.state.heap.gc.collections.to_i64())
+        "getTotalSafepointTime" => long_value((vm.state.heap.gc.pause_ns / 1000000u64).to_i64())
+        "getUnloadedClassCount" | "getTotalCompileTime" | "getSafepointSyncTime" | "getTotalApplicationNonStoppedTime"
+            | "getLoadedClassSize" | "getUnloadedClassSize" | "getClassLoadingTime" | "getMethodDataSize"
+            | "getClassInitializationTime" | "getClassVerificationTime" => long_value(0i64)
+        "isThreadContentionMonitoringEnabled" | "isThreadCpuTimeEnabled" | "isThreadAllocatedMemoryEnabled"
+            | "getVerboseClass" | "getVerboseGC" => flag_value(false)
+        _ => .None
+    }
+}
+
+/// @derived com/sun/management/internal/OperatingSystemImpl
+priv fn operating_system_native(mut vm: Vm, name: str) -> Option<Option<JvmVal>> needs { AotBridgeC } {
+    match name {
+        "initialize0" => nothing()
+        "getProcessCpuTime0" => long_value(system(SYS_CPU_NS))
+        "getFreeMemorySize0" => long_value(system(SYS_MEMORY_FREE))
+        "getTotalMemorySize0" => long_value(system(SYS_MEMORY))
+        "getTotalSwapSpaceSize0" => long_value(system(SYS_SWAP))
+        "getFreeSwapSpaceSize0" => long_value(system(SYS_SWAP_FREE))
+        "getOpenFileDescriptorCount0" => long_value(system(SYS_OPEN_FILES))
+        "getMaxFileDescriptorCount0" => long_value(system(SYS_MAX_FILES))
+        "getCommittedVirtualMemorySize0" => long_value(system(SYS_VIRTUAL))
+        "getHostOnlineCpuCount0" => int_value(system(SYS_CPUS_ONLINE))
+        "getHostConfiguredCpuCount0" => int_value(system(SYS_CPUS_CONFIGURED))
+        "getHostTotalCpuTicks0" => long_value(system(SYS_CPU_TICKS))
+        // A negative load is the bean's "not available": nothing samples it here.
+        "getCpuLoad0" | "getProcessCpuLoad0" | "getSingleCpuLoad0" => .Some(.Some(.Double { bits: 0xbff0_0000_0000_0000u64 }))
+        _ => .None
+    }
+}
+
+/// One heap pool and the one collector, made by the JDK's own factories as HotSpot makes its beans.
+/// @derived sun/management/MemoryImpl, sun/management/MemoryPoolImpl, sun/management/GarbageCollectorImpl
+priv fn management_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let factory = "sun/management/ManagementFactoryHelper"
+    if name == "getMemoryPools0" {
+        let pool_name: JvmVal = .Ref { id: vm.state.heap.alloc_string(HEAP_POOL.clone()) }
+        let made = call_java_static(mut vm, factory, "createMemoryPool", "(Ljava/lang/String;ZJJ)Ljava/lang/management/MemoryPoolMXBean;", [pool_name, jval_int(1i32), jval_long(-1i64), jval_long(-1i64)], at.sp, at.top)?
+        let one: Vec<u32> = [jval_as_ref(made)?]
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/management/MemoryPoolMXBean;", move one) }))
+    }
+    if name == "getMemoryManagers0" {
+        let gc_name: JvmVal = .Ref { id: vm.state.heap.alloc_string(COLLECTOR.clone()) }
+        let kind: JvmVal = .Ref { id: vm.state.heap.alloc_string("java.lang.management.GarbageCollectorMXBean") }
+        let made = call_java_static(mut vm, factory, "createGarbageCollector", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/management/GarbageCollectorMXBean;", [gc_name, kind], at.sp, at.top)?
+        let one: Vec<u32> = [jval_as_ref(made)?]
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/management/MemoryManagerMXBean;", move one) }))
+    }
+    // `MemoryImpl.getMemoryUsage0(heap)`; a pool's own usage, peak and last collection are the heap's.
+    if name == "getMemoryUsage0" || name == "getUsage0" || name == "getPeakUsage0" || name == "getCollectionUsage0" {
+        let heap = name != "getMemoryUsage0" || jval_as_int(args[1u64])? != 0i32
+        let now = if heap { heap_usage(vm.state) } else { (0i64, 0i64, -1i64) }
+        let made = construct_real(mut vm, "java/lang/management/MemoryUsage", "(JJJJ)V", [jval_long(-1i64), jval_long(now.0), jval_long(now.1), jval_long(now.2)], at.sp, at.top)?
+        return .Some(.Some(.Ref { id: made }))
+    }
+    let collector = owner == "sun/management/GarbageCollectorImpl"
+    if collector && name == "getCollectionCount" { return long_value(vm.state.heap.gc.collections.to_i64()) }
+    if collector && name == "getCollectionTime" { return long_value((vm.state.heap.gc.pause_ns / 1000000u64).to_i64()) }
+    // This VM has no diagnostic commands and no `-XX` flags.
+    if name == "getDiagnosticCommands" || name == "getAllFlagNames" {
+        let none: Vec<u32> = []
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move none) }))
+    }
+    if name == "getDiagnosticCommandInfo" {
+        let none: Vec<u32> = []
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array("[Lcom/sun/management/internal/DiagnosticCommandInfo;", move none) }))
+    }
+    if name == "getInternalFlagCount" || name == "getFlags" { return int_value(0i64) }
+    if name == "initialize" || name == "setNotificationEnabled" { return nothing() }
+    .None
+}

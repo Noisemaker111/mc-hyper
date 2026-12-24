@@ -156,13 +156,13 @@ priv fn exec_method_frame(
             if try_net_native(mut vm, cname, mname, mdesc, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
                 return ret
             }
+            if try_process_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+                return ret
+            }
             if linkage_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
                 return ret
             }
             if try_stack_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if try_memory_native(mut vm, cname, mname, native_args.view_of())? is .Some(ret) {
                 return ret
             }
             if try_record_native(mut vm, cname, mname, native_args.view_of())? is .Some(ret) {
@@ -213,14 +213,18 @@ priv fn exec_method_frame(
     // A handler in this frame catches what any of its instructions raises, VM errors included.
     let pc: u64 = 0u64
     let thrown: u32 = 0u32
+    let code = vm.classes[cidx].methods[method_idx].spare_code.pop() catch {
+        std.NotFound => vm.classes.view_of()[cidx].methods.view_of()[method_idx].bytecode.clone()
+    }
     let res = loop {
-        let attempt = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals, mut pc, thrown)
+        let attempt = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals, mut pc, thrown, code.view_of())
         let .Err(fault) = attempt else { break attempt }
         let .Some(handler) = catch_in_frame(mut vm, cidx, method_idx, pc, fault) else { break attempt }
         pc = handler.0
         thrown = handler.1
         vm.state.unwound_stack.clear()
     }
+    vm.classes[cidx].methods[method_idx].spare_code.push(move code)
     if monitor != 0u64 { monitor_exit(mut vm.state, monitor)? }
     if prof_on {
         let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()

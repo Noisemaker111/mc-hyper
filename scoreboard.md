@@ -55,6 +55,8 @@ A cold boot still interprets from op 0. There is no VM checkpoint: Java frames l
 
 Compiling DataFixerUpper with `blood-mod-aot` during boot was tried and is not wired in: 3,739 methods loaded, the same 2,703 classes, and 21.8 CPU seconds against 15.6 without it (one run each). All but 49 of the compiled methods call back into the VM.
 
+Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the first 400M ops of the same boot took 16.5 / 15.3 CPU seconds against 17.6 / 17.3 before, two alternating runs each.
+
 ## Headless JVM startup — 1.21.1 and 1.20.1
 
 Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time and peak RSS are for the whole process up to its blocker; the packs did not reach a common runnable endpoint.

@@ -249,17 +249,6 @@ priv fn try_extended_host_native_a(
         state.native_calls += 1u64
         return .Some(.None)
     }
-    // Class initialisers of the platform MBeans only set up HotSpot-side state; a getter stays unimplemented.
-    if owner.starts_with("com/sun/management/internal/") && name == "initialize0" && desc == "()V" {
-        state.native_calls += 1u64
-        return .Some(.None)
-    }
-    // This VM has its own collector and no HotSpot memory pools, so it exposes no memory managers.
-    if owner == "sun/management/MemoryImpl" && (name == "getMemoryManagers0" || name == "getMemoryPools0") {
-        state.native_calls += 1u64
-        let kind = if name == "getMemoryPools0" { "MemoryPoolMXBean" } else { "MemoryManagerMXBean" }
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/management/$kind;", []) }))
-    }
     // As `-XX:-UseContainerSupport`: the management beans report the host's figures, not cgroup limits.
     if owner == "jdk/internal/platform/CgroupMetrics" && name == "isUseContainerSupport" {
         state.native_calls += 1u64
@@ -524,14 +513,6 @@ priv fn try_extended_host_native_b(
             let ls = state.sys_props.lookup("line.separator") ?? "\n"
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move ls) }))
         }
-        if name == "getenv" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
-            state.native_calls += 1u64
-            return .Some(.Some(jval_null()))
-        }
-        if name == "getenv" && desc == "()Ljava/util/Map;" {
-            state.native_calls += 1u64
-            return .Some(.Some(.Ref { id: state.heap.alloc_hash_map() }))
-        }
         if (name == "loadLibrary" || name == "load") && desc == "(Ljava/lang/String;)V" {
             state.native_calls += 1u64
             let library = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
@@ -540,35 +521,6 @@ priv fn try_extended_host_native_b(
                 fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
             return .Some(.None)
-        }
-    }
-
-    // ── java/lang/Runtime (VM boundary) ──
-    if owner == "java/lang/Runtime" {
-        if name == "getRuntime" && desc == "()Ljava/lang/Runtime;" {
-            state.native_calls += 1u64
-            return .Some(.Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_GENERIC) }))
-        }
-        if name == "exec" {
-            state.native_calls += 1u64
-            let ex = state.heap.alloc_host_exception("java/io/IOException", "subprocess disabled in sandbox")
-            fail .UncaughtException { ref_id: ex, pc: 0u64 }
-        }
-        if name == "availableProcessors" && desc == "()I" {
-            state.native_calls += 1u64
-            return .Some(.Some(jval_int(8i32)))
-        }
-        if name == "maxMemory" && desc == "()J" {
-            state.native_calls += 1u64
-            return .Some(.Some(jval_long(8_589_934_592i64)))
-        }
-        if name == "totalMemory" && desc == "()J" {
-            state.native_calls += 1u64
-            return .Some(.Some(jval_long(2_147_483_648i64)))
-        }
-        if name == "freeMemory" && desc == "()J" {
-            state.native_calls += 1u64
-            return .Some(.Some(jval_long(1_073_741_824i64)))
         }
     }
 

@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <psapi.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stddef.h>
@@ -589,4 +590,53 @@ int32_t jvm_posix_stack_room(void) {
     }
     if (at >= jvm_stack_top || at < jvm_stack_low) return 2;
     return at < jvm_stack_low + JVM_STACK_MARGIN ? 1 : 0;
+}
+
+// Processes and the management beans (`process_bridge.c`) are Linux-only.
+static int64_t filetime_ns(FILETIME t) {
+    return (int64_t)((((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime) * 100);
+}
+
+// `out`: parent pid (unknown: -1), start time (ms since 1970), CPU time (ns).
+int64_t jvm_posix_proc_stat(int64_t pid, int64_t *out, size_t len) {
+    if (len < 3) return -L_EINVAL;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return last_error();
+    FILETIME created, exited, kernel, user;
+    BOOL ok = GetProcessTimes(h, &created, &exited, &kernel, &user);
+    CloseHandle(h);
+    if (!ok) return last_error();
+    out[0] = -1;
+    out[1] = filetime_ns(created) / 1000000 - 11644473600000LL;
+    out[2] = filetime_ns(kernel) + filetime_ns(user);
+    return 0;
+}
+int64_t jvm_posix_proc_pids(int64_t parent, int64_t *pids, size_t n, int64_t *ppids, size_t np, int64_t *starts, size_t ns) { (void)parent; (void)pids; (void)n; (void)ppids; (void)np; (void)starts; (void)ns; return -L_ENOSYS; }
+int64_t jvm_posix_proc_info(int64_t pid, int32_t what, uint8_t *out, size_t cap) { (void)pid; (void)what; (void)out; (void)cap; return -L_ENOSYS; }
+int64_t jvm_posix_proc_kill(int64_t pid, int32_t force) { (void)pid; (void)force; return -L_ENOSYS; }
+int64_t jvm_posix_proc_pidfd(int64_t pid) { (void)pid; return -L_ENOSYS; }
+int64_t jvm_posix_proc_wait(int64_t pid, int32_t reap) { (void)pid; (void)reap; return -L_ENOSYS; }
+int64_t jvm_posix_proc_spawn(const uint8_t *prog, size_t prog_len, const uint8_t *args, size_t args_len, int32_t argc, const uint8_t *env, size_t env_len, int32_t envc, const uint8_t *dir, size_t dir_len, int32_t *fds, size_t nfds, int32_t merge) { (void)prog; (void)prog_len; (void)args; (void)args_len; (void)argc; (void)env; (void)env_len; (void)envc; (void)dir; (void)dir_len; (void)fds; (void)nfds; (void)merge; return -L_ENOSYS; }
+int64_t jvm_posix_environ(uint8_t *out, size_t cap) { (void)out; (void)cap; return -L_ENOSYS; }
+int64_t jvm_posix_is_pipe(int32_t fd) { (void)fd; return 0; }
+// The questions of `process_bridge.c` that the Windows JDK leaves to the VM.
+int64_t jvm_posix_system(int32_t what) {
+    SYSTEM_INFO cpu;
+    MEMORYSTATUSEX memory = {.dwLength = sizeof memory};
+    PROCESS_MEMORY_COUNTERS used = {.cb = sizeof used};
+    int64_t times[3];
+    GetSystemInfo(&cpu);
+    if (!GlobalMemoryStatusEx(&memory) || !K32GetProcessMemoryInfo(GetCurrentProcess(), &used, sizeof used)) return last_error();
+    switch (what) {
+        case 0: return GetCurrentProcessId();
+        case 1: case 11: case 12: return cpu.dwNumberOfProcessors;
+        case 2: return (int64_t)memory.ullTotalPhys;
+        case 3: return (int64_t)memory.ullAvailPhys;
+        case 4: return (int64_t)(memory.ullTotalPageFile - memory.ullTotalPhys);
+        case 5: return (int64_t)(memory.ullAvailPageFile > memory.ullAvailPhys ? memory.ullAvailPageFile - memory.ullAvailPhys : 0);
+        case 6: return jvm_posix_proc_stat(GetCurrentProcessId(), times, 3) ? -L_EINVAL : times[2];
+        case 9: return (int64_t)used.PagefileUsage;
+        case 10: return (int64_t)used.WorkingSetSize;
+        default: return -L_ENOSYS;
+    }
 }

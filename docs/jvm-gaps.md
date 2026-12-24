@@ -8,14 +8,14 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 
 | target | JDK | jars | classes | JDK methods reachable | natives reachable | missing |
 |---|---|---:|---:|---:|---:|---:|
-| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 792 |
-| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 796 |
-| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 829 |
-| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1373 |
-| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3405 |
-| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4067 |
+| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 779 |
+| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 783 |
+| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 822 |
+| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1358 |
+| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3392 |
+| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4055 |
 
-## Do these first: vanilla-1.21.1 really calls them (98 of 370 called)
+## Do these first: vanilla-1.21.1 really calls them (78 of 370 called)
 
 Recorded from a real HotSpot 21.0.13.1+2-LTS boot by `bun tools/jvm-record.ts vanilla-1.21.1`, in first-call order, with the first call's
 arguments and result (object arguments show only whether there was one). More samples: `jvm-trace/`.
@@ -31,105 +31,86 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 8. `java/lang/Class initClassName ()Ljava/lang/String;` ×14749 libjvm.so `() -> "object"`
 9. `java/lang/Class getClassAccessFlagsRaw0 ()I` ×8245 libjvm.so `() -> 33`
 10. `jdk/internal/loader/NativeLibrary findEntry0 (JLjava/lang/String;)J` ×543 libjava.so `(136131209078704, "object") -> 136130736650688`
-11. `jdk/internal/misc/Unsafe allocateMemory0 (J)J` ×116 libjvm.so `(2048) -> 136131209095296`
-12. `jdk/internal/misc/Unsafe copyMemory0 (Ljava/lang/Object;JLjava/lang/Object;JJ)V` ×15589 libjvm.so `("object", 16, null, 136131209095296, 10)`
-13. `jdk/internal/perf/Perf createLong (Ljava/lang/String;IIJ)Ljava/nio/ByteBuffer;` ×6 libjvm.so `("object", 3, 1, 0) -> "object"`
-14. `java/lang/reflect/Array newArray (Ljava/lang/Class;I)Ljava/lang/Object;` ×81530 libjava.so `("object", 27) -> "object"`
-15. `java/lang/Class forName0 (Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;` ×1748 libjava.so `("object", 0, "object", null) -> "object"`
-16. `jdk/internal/misc/PreviewFeatures isPreviewEnabled ()Z` ×1 libjava.so `() -> 0`
-17. `java/lang/Class getDeclaredMethods0 (Z)[Ljava/lang/reflect/Method;` ×297 libjvm.so `(1) -> "object"`
-18. `java/lang/invoke/MethodHandleNatives resolve (Ljava/lang/invoke/MemberName;Ljava/lang/Class;IZ)Ljava/lang/invoke/MemberName;` ×17505 libjvm.so `("object", "object", 95, 0) -> "object"`
-19. `java/lang/Class getProtectionDomain0 ()Ljava/security/ProtectionDomain;` ×7656 libjvm.so `() -> "object"`
-20. `java/lang/ClassLoader defineClass0 (Ljava/lang/ClassLoader;Ljava/lang/Class;Ljava/lang/String;[BIILjava/security/ProtectionDomain;ZILjava/lang/Object;)Ljava/lang/Class;` ×8320 libjava.so `("object", "object", "object", "object", 0, 356, "object", 1, 7, null) -> "object"`
-21. `java/lang/invoke/MethodHandleNatives staticFieldBase (Ljava/lang/invoke/MemberName;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> "object"`
-22. `java/lang/invoke/MethodHandleNatives staticFieldOffset (Ljava/lang/invoke/MemberName;)J` ×26 libjvm.so `("object") -> 112`
-23. `java/lang/invoke/MethodHandleNatives objectFieldOffset (Ljava/lang/invoke/MemberName;)J` ×322 libjvm.so `("object") -> 32`
-24. `java/lang/Class getDeclaredConstructors0 (Z)[Ljava/lang/reflect/Constructor;` ×212 libjvm.so `(1) -> "object"`
-25. `java/lang/invoke/MethodHandleNatives init (Ljava/lang/invoke/MemberName;Ljava/lang/Object;)V` ×294 libjvm.so `("object", "object")`
-26. `jdk/internal/misc/Unsafe setMemory0 (Ljava/lang/Object;JJB)V` ×87 libjvm.so `(null, 136131209596624, 16384, 0)`
-27. `jdk/internal/misc/Unsafe freeMemory0 (J)V` ×83 libjvm.so `(136131209095296)`
-28. `java/lang/Class getDeclaredFields0 (Z)[Ljava/lang/reflect/Field;` ×77 libjvm.so `(0) -> "object"`
-29. `java/lang/Class getEnclosingMethod0 ()[Ljava/lang/Object;` ×169 libjvm.so `() -> null`
-30. `java/lang/ProcessEnvironment environ ()[[B` ×1 libjava.so `() -> "object"`
-31. `java/lang/ProcessImpl init ()V` ×1 libjava.so `()`
-32. `java/lang/StackStreamFactory$AbstractStackWalker callStackWalk (JILjdk/internal/vm/ContinuationScope;Ljdk/internal/vm/Continuation;II[Ljava/lang/Object;)Ljava/lang/Object;` ×376 libjava.so `(6, 0, null, null, 6, 2, "object") -> "object"`
-33. `java/lang/StackStreamFactory$AbstractStackWalker fetchStackFrames (JJII[Ljava/lang/Object;)I` ×213 libjava.so `(0, 136130182593264, 12, 2, "object") -> 10`
-34. `java/lang/Class getDeclaringClass0 ()Ljava/lang/Class;` ×94 libjvm.so `() -> null`
-35. `java/lang/Class getInterfaces0 ()[Ljava/lang/Class;` ×129 libjvm.so `() -> "object"`
-36. `java/lang/Class getPermittedSubclasses0 ()[Ljava/lang/Class;` ×40 libjvm.so `() -> null`
-37. `java/lang/Class getSimpleBinaryName0 ()Ljava/lang/String;` ×3 libjvm.so `() -> "object"`
-38. `java/lang/Class getGenericSignature0 ()Ljava/lang/String;` ×37 libjvm.so `() -> "object"`
-39. `com/sun/management/internal/OperatingSystemImpl initialize0 ()V` ×1 libmanagement_ext.so `()`
-40. `jdk/internal/platform/CgroupMetrics isUseContainerSupport ()Z` ×1 libjava.so `() -> 1`
-41. `sun/management/MemoryImpl getMemoryManagers0 ()[Ljava/lang/management/MemoryManagerMXBean;` ×1 libmanagement.so `() -> "object"`
-42. `sun/management/MemoryImpl getMemoryPools0 ()[Ljava/lang/management/MemoryPoolMXBean;` ×1 libmanagement.so `() -> "object"`
-43. `com/sun/management/internal/DiagnosticCommandImpl getDiagnosticCommands ()[Ljava/lang/String;` ×1 libmanagement_ext.so `() -> "object"`
-44. `com/sun/management/internal/DiagnosticCommandImpl getDiagnosticCommandInfo ([Ljava/lang/String;)[Lcom/sun/management/internal/DiagnosticCommandInfo;` ×1 libmanagement_ext.so `("object") -> "object"`
-45. `com/sun/management/internal/DiagnosticCommandImpl executeDiagnosticCommand (Ljava/lang/String;)Ljava/lang/String;` ×49 libmanagement_ext.so `("object") -> "object"`
-46. `com/sun/jna/Native getNativeVersion ()Ljava/lang/String;` ×1 jna `() -> "object"`
-47. `com/sun/jna/Native sizeof (I)I` ×6 jna `(0) -> 8`
-48. `java/lang/ProcessImpl forkAndExec (I[B[B[BI[BI[B[IZ)I` ×7 libjava.so `(2, "object", "object", "object", 1, null, 0, null, "object", 0) -> 4059358`
-49. `java/lang/ProcessHandleImpl initNative ()V` ×1 libjava.so `()`
-50. `java/lang/ProcessHandleImpl getCurrentPid0 ()J` ×1 libjava.so `() -> 4058320`
-51. `java/lang/ProcessHandleImpl isAlive0 (J)J` ×7 libjava.so `(4058320) -> 1798139379720`
-52. `java/lang/ProcessHandleImpl waitForProcessExit0 (JZ)I` ×6 libjava.so `(4059358, 1) -> 0`
-53. `com/sun/jna/Native open (Ljava/lang/String;I)J` ×4 jna `("object", -1) -> 0`
-54. `com/sun/jna/Native findSymbol (JLjava/lang/String;)J` ×13 jna `(136131368211168, "object") -> 136131361550880`
-55. `com/sun/jna/Native invokeInt (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)I` ×3 jna `("object", 136131361550880, 0, "object") -> 4058845`
-56. `com/sun/jna/Native invokePointer (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)J` ×45 jna `("object", 136130178689696, 0, "object") -> 136129330691808`
-57. `com/sun/jna/Native malloc (J)J` ×17 jna `(4) -> 136129330704768`
-58. `com/sun/jna/Native write (Lcom/sun/jna/Pointer;JJ[BII)V` ×17 jna `("object", 136129330704768, 0, "object", 0, 3)`
-59. `com/sun/jna/Native setByte (Lcom/sun/jna/Pointer;JJB)V` ×17 jna `("object", 136129330704768, 3, 0)`
-60. `com/sun/jna/Native getStringBytes (Lcom/sun/jna/Pointer;JJ)[B` ×16 jna `("object", 136129330736640, 0) -> "object"`
-61. `com/sun/jna/Native free (J)V` ×17 jna `(136129330748480)`
-62. `java/lang/StackTraceElement initStackTraceElements ([Ljava/lang/StackTraceElement;Ljava/lang/Object;I)V` ×1 libjava.so `("object", "object", 4)`
-63. `java/lang/Class isRecord0 ()Z` ×6 libjvm.so `() -> 1`
-64. `java/lang/Class getRecordComponents0 ()[Ljava/lang/reflect/RecordComponent;` ×4 libjvm.so `() -> "object"`
-65. `jdk/jfr/internal/JVM subscribeLogLevel (Ljdk/jfr/internal/LogTag;I)V` ×16 libjvm.so `("object", 0)`
-66. `jdk/jfr/internal/JVM setFileNotification (J)V` ×1 libjvm.so `(12582912)`
-67. `jdk/jfr/internal/JVM setMemorySize (J)V` ×1 libjvm.so `(10485760)`
-68. `jdk/jfr/internal/JVM setGlobalBufferSize (J)V` ×1 libjvm.so `(524288)`
-69. `jdk/jfr/internal/JVM setGlobalBufferCount (J)V` ×1 libjvm.so `(20)`
-70. `jdk/jfr/internal/JVM setDumpPath (Ljava/lang/String;)V` ×1 libjvm.so `(null)`
-71. `jdk/jfr/internal/JVM setStackDepth (I)V` ×1 libjvm.so `(64)`
-72. `jdk/jfr/internal/JVM setThreadBufferSize (J)V` ×1 libjvm.so `(8192)`
-73. `jdk/jfr/internal/JVM isAvailable ()Z` ×2 libjvm.so `() -> 1`
-74. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/String;)J` ×12 libjvm.so `("object") -> 225`
-75. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/Class;)J` ×2644 libjvm.so `("object") -> 17245`
-76. `jdk/jfr/internal/JVM setEnabled (JZ)V` ×5 libjvm.so `(2, 1)`
-77. `jdk/jfr/internal/JVM isExcluded (Ljava/lang/Class;)Z` ×16 libjvm.so `("object") -> 0`
-78. `jdk/jfr/internal/JVM getConfiguration (Ljava/lang/Class;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> null`
-79. `jdk/jfr/internal/JVM isInstrumented (Ljava/lang/Class;)Z` ×8 libjvm.so `("object") -> 0`
-80. `jdk/jfr/internal/JVM setConfiguration (Ljava/lang/Class;Ljdk/jfr/internal/event/EventConfiguration;)Z` ×8 libjvm.so `("object", "object") -> 1`
-81. `jdk/jfr/internal/JVM isRecording ()Z` ×16 libjvm.so `() -> 0`
-82. `io/netty/channel/epoll/Native registerUnix ()I` ×1 libnetty_transport_native_epoll `() -> 65542`
-83. `io/netty/channel/unix/Socket isIPv6Preferred0 (Z)Z` ×1 libnetty_transport_native_epoll `(0) -> 1`
-84. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollin ()I` ×1 libnetty_transport_native_epoll `() -> 1`
-85. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollout ()I` ×1 libnetty_transport_native_epoll `() -> 4`
-86. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollrdhup ()I` ×1 libnetty_transport_native_epoll `() -> 8192`
-87. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollet ()I` ×1 libnetty_transport_native_epoll `() -> -2147483648`
-88. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollerr ()I` ×1 libnetty_transport_native_epoll `() -> 8`
-89. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingSendmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
-90. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingRecvmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
-91. `io/netty/channel/epoll/Native isSupportingUdpSegment ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
-92. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpFastopenMode ()I` ×1 libnetty_transport_native_epoll `() -> 1`
-93. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpMd5SigMaxKeyLen ()I` ×1 libnetty_transport_native_epoll `() -> 80`
-94. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods kernelVersion ()Ljava/lang/String;` ×1 libnetty_transport_native_epoll `() -> "object"`
-95. `io/netty/channel/epoll/Native epollCreate ()I` ×1 libnetty_transport_native_epoll `() -> 5`
-96. `io/netty/channel/epoll/Native eventFd ()I` ×1 libnetty_transport_native_epoll `() -> 48`
-97. `io/netty/channel/unix/FileDescriptor close (I)I` ×2 libnetty_transport_native_epoll `(5) -> 0`
-98. `java/lang/reflect/Array multiNewArray (Ljava/lang/Class;[I)Ljava/lang/Object;` ×1 libjava.so `("object", "object") -> "object"`
+11. `jdk/internal/perf/Perf createLong (Ljava/lang/String;IIJ)Ljava/nio/ByteBuffer;` ×6 libjvm.so `("object", 3, 1, 0) -> "object"`
+12. `java/lang/reflect/Array newArray (Ljava/lang/Class;I)Ljava/lang/Object;` ×81530 libjava.so `("object", 27) -> "object"`
+13. `java/lang/Class forName0 (Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;` ×1748 libjava.so `("object", 0, "object", null) -> "object"`
+14. `java/lang/Class getDeclaredMethods0 (Z)[Ljava/lang/reflect/Method;` ×297 libjvm.so `(1) -> "object"`
+15. `java/lang/invoke/MethodHandleNatives resolve (Ljava/lang/invoke/MemberName;Ljava/lang/Class;IZ)Ljava/lang/invoke/MemberName;` ×17505 libjvm.so `("object", "object", 95, 0) -> "object"`
+16. `java/lang/Class getProtectionDomain0 ()Ljava/security/ProtectionDomain;` ×7656 libjvm.so `() -> "object"`
+17. `java/lang/ClassLoader defineClass0 (Ljava/lang/ClassLoader;Ljava/lang/Class;Ljava/lang/String;[BIILjava/security/ProtectionDomain;ZILjava/lang/Object;)Ljava/lang/Class;` ×8320 libjava.so `("object", "object", "object", "object", 0, 356, "object", 1, 7, null) -> "object"`
+18. `java/lang/invoke/MethodHandleNatives staticFieldBase (Ljava/lang/invoke/MemberName;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> "object"`
+19. `java/lang/invoke/MethodHandleNatives staticFieldOffset (Ljava/lang/invoke/MemberName;)J` ×26 libjvm.so `("object") -> 112`
+20. `java/lang/invoke/MethodHandleNatives objectFieldOffset (Ljava/lang/invoke/MemberName;)J` ×322 libjvm.so `("object") -> 32`
+21. `java/lang/Class getDeclaredConstructors0 (Z)[Ljava/lang/reflect/Constructor;` ×212 libjvm.so `(1) -> "object"`
+22. `java/lang/invoke/MethodHandleNatives init (Ljava/lang/invoke/MemberName;Ljava/lang/Object;)V` ×294 libjvm.so `("object", "object")`
+23. `java/lang/Class getDeclaredFields0 (Z)[Ljava/lang/reflect/Field;` ×77 libjvm.so `(0) -> "object"`
+24. `java/lang/Class getEnclosingMethod0 ()[Ljava/lang/Object;` ×169 libjvm.so `() -> null`
+25. `java/lang/StackStreamFactory$AbstractStackWalker callStackWalk (JILjdk/internal/vm/ContinuationScope;Ljdk/internal/vm/Continuation;II[Ljava/lang/Object;)Ljava/lang/Object;` ×376 libjava.so `(6, 0, null, null, 6, 2, "object") -> "object"`
+26. `java/lang/StackStreamFactory$AbstractStackWalker fetchStackFrames (JJII[Ljava/lang/Object;)I` ×213 libjava.so `(0, 136130182593264, 12, 2, "object") -> 10`
+27. `java/lang/Class getDeclaringClass0 ()Ljava/lang/Class;` ×94 libjvm.so `() -> null`
+28. `java/lang/Class getInterfaces0 ()[Ljava/lang/Class;` ×129 libjvm.so `() -> "object"`
+29. `java/lang/Class getPermittedSubclasses0 ()[Ljava/lang/Class;` ×40 libjvm.so `() -> null`
+30. `java/lang/Class getSimpleBinaryName0 ()Ljava/lang/String;` ×3 libjvm.so `() -> "object"`
+31. `java/lang/Class getGenericSignature0 ()Ljava/lang/String;` ×37 libjvm.so `() -> "object"`
+32. `com/sun/management/internal/DiagnosticCommandImpl executeDiagnosticCommand (Ljava/lang/String;)Ljava/lang/String;` ×49 libmanagement_ext.so `("object") -> "object"`
+33. `com/sun/jna/Native getNativeVersion ()Ljava/lang/String;` ×1 jna `() -> "object"`
+34. `com/sun/jna/Native sizeof (I)I` ×6 jna `(0) -> 8`
+35. `com/sun/jna/Native open (Ljava/lang/String;I)J` ×4 jna `("object", -1) -> 0`
+36. `com/sun/jna/Native findSymbol (JLjava/lang/String;)J` ×13 jna `(136131368211168, "object") -> 136131361550880`
+37. `com/sun/jna/Native invokeInt (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)I` ×3 jna `("object", 136131361550880, 0, "object") -> 4058845`
+38. `com/sun/jna/Native invokePointer (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)J` ×45 jna `("object", 136130178689696, 0, "object") -> 136129330691808`
+39. `com/sun/jna/Native malloc (J)J` ×17 jna `(4) -> 136129330704768`
+40. `com/sun/jna/Native write (Lcom/sun/jna/Pointer;JJ[BII)V` ×17 jna `("object", 136129330704768, 0, "object", 0, 3)`
+41. `com/sun/jna/Native setByte (Lcom/sun/jna/Pointer;JJB)V` ×17 jna `("object", 136129330704768, 3, 0)`
+42. `com/sun/jna/Native getStringBytes (Lcom/sun/jna/Pointer;JJ)[B` ×16 jna `("object", 136129330736640, 0) -> "object"`
+43. `com/sun/jna/Native free (J)V` ×17 jna `(136129330748480)`
+44. `java/lang/Class isRecord0 ()Z` ×6 libjvm.so `() -> 1`
+45. `jdk/jfr/internal/JVM subscribeLogLevel (Ljdk/jfr/internal/LogTag;I)V` ×16 libjvm.so `("object", 0)`
+46. `jdk/jfr/internal/JVM setFileNotification (J)V` ×1 libjvm.so `(12582912)`
+47. `jdk/jfr/internal/JVM setMemorySize (J)V` ×1 libjvm.so `(10485760)`
+48. `jdk/jfr/internal/JVM setGlobalBufferSize (J)V` ×1 libjvm.so `(524288)`
+49. `jdk/jfr/internal/JVM setGlobalBufferCount (J)V` ×1 libjvm.so `(20)`
+50. `jdk/jfr/internal/JVM setDumpPath (Ljava/lang/String;)V` ×1 libjvm.so `(null)`
+51. `jdk/jfr/internal/JVM setStackDepth (I)V` ×1 libjvm.so `(64)`
+52. `jdk/jfr/internal/JVM setThreadBufferSize (J)V` ×1 libjvm.so `(8192)`
+53. `jdk/jfr/internal/JVM isAvailable ()Z` ×2 libjvm.so `() -> 1`
+54. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/String;)J` ×12 libjvm.so `("object") -> 225`
+55. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/Class;)J` ×2644 libjvm.so `("object") -> 17245`
+56. `jdk/jfr/internal/JVM setEnabled (JZ)V` ×5 libjvm.so `(2, 1)`
+57. `jdk/jfr/internal/JVM isExcluded (Ljava/lang/Class;)Z` ×16 libjvm.so `("object") -> 0`
+58. `jdk/jfr/internal/JVM getConfiguration (Ljava/lang/Class;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> null`
+59. `jdk/jfr/internal/JVM isInstrumented (Ljava/lang/Class;)Z` ×8 libjvm.so `("object") -> 0`
+60. `jdk/jfr/internal/JVM setConfiguration (Ljava/lang/Class;Ljdk/jfr/internal/event/EventConfiguration;)Z` ×8 libjvm.so `("object", "object") -> 1`
+61. `jdk/jfr/internal/JVM isRecording ()Z` ×16 libjvm.so `() -> 0`
+62. `io/netty/channel/epoll/Native registerUnix ()I` ×1 libnetty_transport_native_epoll `() -> 65542`
+63. `io/netty/channel/unix/Socket isIPv6Preferred0 (Z)Z` ×1 libnetty_transport_native_epoll `(0) -> 1`
+64. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollin ()I` ×1 libnetty_transport_native_epoll `() -> 1`
+65. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollout ()I` ×1 libnetty_transport_native_epoll `() -> 4`
+66. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollrdhup ()I` ×1 libnetty_transport_native_epoll `() -> 8192`
+67. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollet ()I` ×1 libnetty_transport_native_epoll `() -> -2147483648`
+68. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollerr ()I` ×1 libnetty_transport_native_epoll `() -> 8`
+69. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingSendmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+70. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingRecvmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+71. `io/netty/channel/epoll/Native isSupportingUdpSegment ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+72. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpFastopenMode ()I` ×1 libnetty_transport_native_epoll `() -> 1`
+73. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpMd5SigMaxKeyLen ()I` ×1 libnetty_transport_native_epoll `() -> 80`
+74. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods kernelVersion ()Ljava/lang/String;` ×1 libnetty_transport_native_epoll `() -> "object"`
+75. `io/netty/channel/epoll/Native epollCreate ()I` ×1 libnetty_transport_native_epoll `() -> 5`
+76. `io/netty/channel/epoll/Native eventFd ()I` ×1 libnetty_transport_native_epoll `() -> 48`
+77. `io/netty/channel/unix/FileDescriptor close (I)I` ×2 libnetty_transport_native_epoll `(5) -> 0`
+78. `java/lang/reflect/Array multiNewArray (Ljava/lang/Class;[I)Ljava/lang/Object;` ×1 libjava.so `("object", "object") -> "object"`
 
-## Missing natives (4828)
+## Missing natives (4813)
 
-### JDK (767)
+### JDK (752)
 
 - `sun/awt/X11/XlibWrapper` (119): copyIntArray, copyLongArray, DefaultScreen, DisplayHeight, DisplayWidth, DoesBackingStore, ExitSecondaryLoop, GetProperty, getScreenOfWindow, getStringBytes, InternAtom, IsKanaKeyboard, IsKeypadKey, IsSunKeyboard, IsXsunKPBehavior, memcpy, RootWindow, ScreenCount, ScreenOfDisplay, ServerVendor, SetProperty, SetRectangularShape, SetZOrder, XAllocColor, XAllocSizeHints, XAllocWMHints, XBell, XChangeActivePointerGrab, XChangePropertyImpl, XChangePropertyS, XChangeWindowAttributes, XClearWindow, XCloseDisplay, XConfigureWindow, XConvertCase, XConvertSelection, XCreateBitmapFromData, XCreateFontCursor, XCreateGC, XCreateImage, XCreatePixmap, XCreatePixmapCursor, XCreateWindow, XDeleteProperty, XDestroyWindow, XDisplayString, XEventsQueued, XFilterEvent, XFlush, XFree, XFreeGC, XFreeModifiermap, XFreePixmap, XGetAtomName, XGetDefault, XGetIconSizes, XGetInputFocus, XGetModifierMapping, XGetSelectionOwner, XGetWindowAttributes, XGetWindowProperty, XGetWMNormalHints, XGrabKeyboard, XGrabPointer, XGrabServer, XInternAtoms, XkbFreeKeyboard, XkbGetMap, XkbGetUpdatedMap, XkbLibraryVersion, XkbQueryExtension, XkbSelectEventDetails, XkbSelectEvents, XkbSetDetectableAutoRepeat, XkbTranslateKeyCode, XKeycodeToKeysym, XKeysymToKeycode, XMapRaised, XMapWindow, XMaxRequestSize, XMoveResizeWindow, XMoveWindow, XNextEvent, XNextSecondaryLoopEvent, XOpenDisplay, XPutImage, XQueryBestCursor, XQueryExtension, XQueryPointer, XQueryTree, XRaiseWindow, XRefreshKeyboardMapping, XReparentWindow, XResizeWindow, XScreenNumberOfScreen, XSelectInput, XSendEvent, XSetCloseDownMode, XSetInputFocus, XSetInputFocus2, XSetLocaleModifiers, XSetSelectionOwner, XSetTransientFor, XSetWindowBackground, XSetWindowBackgroundPixmap, XSetWMHints, XSetWMNormalHints, XShapeQueryExtension, XSupportsLocale, XSync, XTextPropertyToStringList, XTranslateCoordinates, XUngrabKeyboard, XUngrabPointer, XUngrabServer, XUnmapWindow, XWindowEvent, SetBitmapShape, XIconifyWindow
 - `jdk/jfr/internal/JVM` (65): abort, beginRecording, counterTime, createJFR, destroyJFR, emitDataLoss, emitEvent, emitOldObjectSamples, endRecording, exclude, flush, getAllEventClasses, getAllowedToDoEventRetransforms, getChunkStartNanos, getPid, getTimeConversionFactor, getTypeId, getUnloadedEventClassCount, include, isAvailable, isExcluded, isRecording, log, logEvent, markChunkFinal, retransformClasses, setEnabled, setFileNotification, setGlobalBufferCount, setGlobalBufferSize, setMemorySize, setMethodSamplingPeriod, setOutput, setRepositoryLocation, setStackDepth, setStackTraceEnabled, setThreadBufferSize, setThreshold, setThrottle, shouldRotateDisk, storeMetadataDescriptor, subscribeLogLevel, uncaughtException, getConfiguration, getDumpPath, hostTotalMemory, isContainerized, isInstrumented, setConfiguration, setCutoff, setDumpPath, drainStaleMethodTracerIds, getHandler, hostTotalSwapMemory, nanosNow, registerStackFilter, setCPUPeriod, setCPURate, setHandler, setMethodTraceFilters, setMiscellaneous, setSampleThreads, unregisterStackFilter
 - `jdk/vm/ci/hotspot/CompilerToVM` (26): arrayBaseOffset, arrayIndexScale, asString, attachCurrentThread, callSystemExit, detachCurrentThread, equals, flushDebugOutput, getFailedSpeculations, getFlagValue, getResolvedJavaType0, getThreadLocalObject, isAssignableFrom, isCurrentThreadAttached, isInstance, lookupClass, lookupJClass, lookupType, readConfiguration, registerNativeMethods, releaseClearedOopHandles, releaseFailedSpeculations, setThreadLocalObject, translate, unhand, writeDebugOutput
 - `jdk/internal/foreign/abi/fallback/LibFallback` (25): ffi_default_abi, ffi_get_struct_offsets, ffi_prep_cif, ffi_prep_cif_var, ffi_type_double, ffi_type_float, ffi_type_pointer, ffi_type_sint16, ffi_type_sint32, ffi_type_sint64, ffi_type_sint8, ffi_type_struct, ffi_type_uint16, ffi_type_uint8, ffi_type_void, init, sizeofCif, alignof_double, alignof_long_long, createClosure, ffi_sizeof_int, ffi_sizeof_long, ffi_sizeof_short, ffi_sizeof_wchar, freeClosure
 - `sun/java2d/xr/XRBackendNative` (24): copyArea, createGC, createPictureNative, createPixmap, freePicture, freePixmap, GCRectanglesNative, putMaskNative, renderComposite, renderRectangle, setFilter, setGCExposures, setGCForeground, setGCMode, setPictureRepeat, XRAddGlyphsNative, XRCreateLinearGradientPaintNative, XRCreateRadialGradientPaintNative, XRenderCompositeTextNative, XRenderCreateGlyphSetNative, XRenderRectanglesNative, XRFreeGlyphsNative, XRSetClipNative, XRSetTransformNative
-- `java/lang/Class` (18): desiredAssertionStatus0, forName0, getDeclaredConstructors0, getDeclaredFields0, getDeclaredMethods0, getDeclaringClass0, getEnclosingMethod0, getGenericSignature0, getInterfaces0, getNestHost0, getPermittedSubclasses0, getRecordComponents0, getSimpleBinaryName0, initClassName, isRecord0, getProtectionDomain0, getDeclaredClasses0, getNestMembers0
+- `java/lang/invoke/VarHandle` (19): compareAndExchange, compareAndSet, get, getAndAdd, getAndBitwiseOr, getAndSet, getVolatile, set, setRelease, setVolatile, weakCompareAndSet, weakCompareAndSetPlain, weakCompareAndSetRelease, getAcquire, compareAndExchangeRelease, getAndBitwiseAndRelease, getAndBitwiseOrRelease, getOpaque, setOpaque
+- `java/lang/Class` (17): desiredAssertionStatus0, forName0, getDeclaredConstructors0, getDeclaredFields0, getDeclaredMethods0, getDeclaringClass0, getEnclosingMethod0, getGenericSignature0, getInterfaces0, getNestHost0, getPermittedSubclasses0, getSimpleBinaryName0, initClassName, isRecord0, getProtectionDomain0, getDeclaredClasses0, getNestMembers0
 - `java/net/PlainDatagramSocketImpl` (17): bind0, connect0, dataAvailable, datagramSocketClose, datagramSocketCreate, disconnect0, getTimeToLive, init, join, leave, peek, peekData, receive0, send0, setTimeToLive, socketGetOption, socketSetOption0
 - `sun/awt/X11GraphicsDevice` (15): configDisplayMode, enterFullScreenExclusive, enumDisplayModes, exitFullScreenExclusive, getConfigColormap, getConfigDepth, getConfigVisualId, getCurrentDisplayMode, getDisplay, getDoubleBufferVisuals, getNativeScaleFactor, getNumConfigs, initXrandrExtension, isDBESupported, pGetBounds
 - `sun/java2d/x11/X11Renderer` (14): devCopyArea, XDoPath, XDrawArc, XDrawLine, XDrawOval, XDrawPoly, XDrawRect, XFillOval, XFillPoly, XFillRect, XFillSpans, XDrawRoundRect, XFillArc, XFillRoundRect
@@ -137,7 +118,6 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `sun/font/FreetypeFontScaler` (13): createScalerContextNative, disposeNativeScaler, getFontMetricsNative, getGlyphAdvanceNative, getGlyphCodeNative, getGlyphImageNative, getGlyphMetricsNative, getGlyphOutlineBoundsNative, getGlyphOutlineNative, getMissingGlyphCodeNative, getNumGlyphsNative, initIDs, initNativeScaler
 - `sun/nio/ch/NativeSocketAddress` (12): AFINET, AFINET6, offsetFamily, offsetSin4Addr, offsetSin4Port, offsetSin6Addr, offsetSin6FlowInfo, offsetSin6Port, offsetSin6ScopeId, sizeofFamily, sizeofSockAddr4, sizeofSockAddr6
 - `java/net/PlainSocketImpl` (11): initProto, socketAccept, socketAvailable, socketBind, socketClose0, socketConnect, socketCreate, socketGetOption, socketListen, socketSetOption0, socketShutdown
-- `jdk/internal/misc/Unsafe` (11): allocateMemory0, copyMemory0, copySwapMemory0, freeMemory0, reallocateMemory0, setMemory0, throwException, writeback0, defineClass0, getLoadAverage0, getUncompressedObject
 - `sun/java2d/pipe/ShapeSpanIterator` (11): addSegment, appendPoly, dispose, getNativeIterator, getPathBox, intersectClipBox, nextSpan, pathDone, setNormalize, setOutputAreaXYXY, setRule
 - `com/sun/imageio/plugins/jpeg/JPEGImageReader` (10): clearNativeReadAbortFlag, disposeReader, initJPEGImageReader, initReaderIDs, readImage, readImageHeader, resetLibraryState, resetReader, setOutColorSpace, setSource
 - `java/lang/invoke/MethodHandleNatives` (10): expand, getMemberVMInfo, getNamedCon, init, objectFieldOffset, resolve, staticFieldBase, staticFieldOffset, setCallSiteTargetNormal, clearCallSiteContext
@@ -152,7 +132,6 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `com/sun/imageio/plugins/jpeg/JPEGImageWriter` (7): disposeWriter, initJPEGImageWriter, initWriterIDs, resetWriter, setDest, writeImage, writeTables
 - `sun/awt/image/ImagingLib` (7): convolveBI, convolveRaster, init, lookupByteBI, lookupByteRaster, transformBI, transformRaster
 - `sun/awt/X11/XToolkit` (7): awt_toolkit_init, getDefaultXColormap, getEnv, getNumberOfButtonsImpl, nativeLoadSystemColors, waitForEvents, wakeup_poll
-- `java/lang/ProcessHandleImpl` (6): destroy0, getCurrentPid0, initNative, isAlive0, waitForProcessExit0, getProcessPids0
 - `java/lang/StackStreamFactory$AbstractStackWalker` (6): fetchStackFrames, setContinuation, callStackWalk
 - `sun/font/NativeFont` (6): countGlyphs, getFontMetrics, getGlyphAdvance, getGlyphImage, getGlyphImageNoDefault, fontExists
 - `sun/font/StrikeCache` (6): freeIntMemory, freeIntPointer, freeLongMemory, freeLongPointer, getGlyphCacheDescription, getInvisibleGlyphPtr
@@ -171,8 +150,6 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/io/Console` (3): encoding, ttyStatus, echo
 - `java/lang/invoke/MethodHandle` (3): invoke, invokeBasic, invokeExact
 - `java/lang/Object` (3): notify, notifyAll, wait
-- `java/lang/StackTraceElement` (3): initStackTraceElement, initStackTraceElements
-- `jdk/internal/platform/CgroupMetrics` (3): getTotalMemorySize0, getTotalSwapSize0, isUseContainerSupport
 - `sun/awt/DebugSettings` (3): setCTracingOn
 - `sun/awt/X11/XWindow` (3): getKeySymForAWTKeyCode, haveCurrentX11InputMethodInstance, x11inputMethodLookupString
 - `sun/font/FontConfigManager` (3): getFontConfigAASettings, getFontConfig, getFontConfigVersion
@@ -183,12 +160,10 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `sun/java2d/opengl/OGLSurfaceData` (3): initFBObject, initFlipBackbuffer, initTexture
 - `sun/java2d/pipe/SpanClipRenderer` (3): eraseTile, fillTile, initIDs
 - `sun/java2d/xr/XRSurfaceData` (3): freeXSDOPicture, initXRPicture, XRInitSurface
-- `sun/management/MemoryImpl` (3): getMemoryManagers0, getMemoryPools0, getMemoryUsage0
 - `sun/nio/ch/DatagramChannelImpl` (3): disconnect0, receive0, send0
 - `sun/security/jgss/wrapper/GSSLibStub` (3): getMechPtr, indicateMechs, init
 - `java/io/ObjectStreamClass` (2): hasStaticInitializer, initNative
 - `java/lang/invoke/LambdaProxyClassArchive` (2): addToArchive, findFromArchive
-- `java/lang/ProcessImpl` (2): forkAndExec, init
 - `java/lang/ref/Finalizer` (2): isFinalizationEnabled, reportComplete
 - `java/lang/Shutdown` (2): beforeHalt, halt0
 - `java/lang/StrictMath` (2): IEEEremainder, log1p
@@ -198,6 +173,7 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `jdk/internal/foreign/abi/NativeEntryPoint` (2): freeDowncallStub0, makeDowncallStub
 - `jdk/internal/misc/ScopedMemoryAccess` (2): closeScope0
 - `jdk/internal/misc/Signal` (2): findSignal0, handle0
+- `jdk/internal/platform/CgroupMetrics` (2): getTotalMemorySize0, getTotalSwapSize0
 - `jdk/internal/util/SystemProps$Raw` (2): platformProperties, vmProperties
 - `jdk/internal/vm/vector/VectorSupport` (2): getMaxLaneCount, registerNatives
 - `sun/awt/image/BufImgSurfaceData` (2): initIDs, initRaster
@@ -217,12 +193,8 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/io/FileCleanable` (1): cleanupClose0
 - `java/io/RandomAccessFile` (1): length
 - `java/lang/ClassLoader` (1): defineClass0
-- `java/lang/NullPointerException` (1): getExtendedNPEMessage
-- `java/lang/ProcessEnvironment` (1): environ
-- `java/lang/ProcessHandleImpl$Info` (1): info0
 - `java/lang/ref/Reference` (1): hasReferencePendingList
 - `java/lang/reflect/Executable` (1): getParameters0
-- `java/lang/Runtime` (1): gc
 - `java/lang/SecurityManager` (1): getClassContext
 - `java/net/AbstractPlainDatagramSocketImpl` (1): isReusePortAvailable0
 - `java/net/AbstractPlainSocketImpl` (1): isReusePortAvailable0
@@ -236,13 +208,11 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `jdk/internal/io/JdkConsoleImpl` (1): echo
 - `jdk/internal/loader/NativeLibrary` (1): findEntry0
 - `jdk/internal/loader/RawNativeLibraries` (1): load0
-- `jdk/internal/misc/PreviewFeatures` (1): isPreviewEnabled
 - `jdk/internal/perf/Perf` (1): createLong
 - `jdk/internal/reflect/DirectConstructorHandleAccessor$NativeAccessor` (1): newInstance0
 - `jdk/internal/reflect/DirectMethodHandleAccessor$NativeAccessor` (1): invoke0
 - `jdk/internal/reflect/NativeConstructorAccessorImpl` (1): newInstance0
 - `jdk/internal/reflect/NativeMethodAccessorImpl` (1): invoke0
-- `jdk/internal/vm/ContinuationSupport` (1): isSupported0
 - `jdk/internal/vm/ForeignLinkerSupport` (1): isSupported0
 - `jdk/vm/ci/runtime/JVMCI` (1): initializeRuntime
 - `sun/awt/FcFontManager` (1): getFontPathNative
@@ -281,7 +251,6 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `sun/net/sdp/SdpSupport` (1): convert0
 - `sun/net/spi/DefaultProxySelector` (1): init
 - `sun/nio/ch/DatagramDispatcher` (1): dup0
-- `sun/nio/ch/FileKey` (1): init
 - `sun/nio/ch/UnixFileDispatcherImpl` (1): setDirect0
 - `sun/nio/fs/UnixCopyFile` (1): transfer
 - `sun/nio/fs/UnixFileSystem` (1): bufferedCopy0
@@ -534,14 +503,14 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `org/lwjgl/system/SharedLibraryUtil`: 1
 - `org/lwjgl/util/vma/LibVma`: 1
 
-## Delete: host bodies for JDK methods that have real bytecode (1329)
+## Delete: host bodies for JDK methods that have real bytecode (1405)
 
-- `sun/misc/Unsafe` (76): addressSize, allocateInstance, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, copyMemory, freeMemory, fullFence, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetObject, getBoolean, getBooleanVolatile, getByte, getByteVolatile, getChar, getCharVolatile, getDouble, getDoubleVolatile, getFloat, getFloatVolatile, getInt, getIntVolatile, getLong, getLongVolatile, getObject, getObjectVolatile, getShort, getShortVolatile, loadFence, objectFieldOffset, pageSize, putBoolean, putBooleanVolatile, putByte, putByteVolatile, putChar, putCharVolatile, putDouble, putDoubleVolatile, putFloat, putFloatVolatile, putInt, putIntVolatile, putLong, putLongVolatile, putObject, putObjectVolatile, putOrderedInt, putOrderedLong, putOrderedObject, putShort, putShortVolatile, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, storeFence, unpark
-- `java/lang/String` (68): <init>, charAt, codePointAt, compareTo, concat, contains, endsWith, equals, equalsIgnoreCase, getBytes, getBytesUTF8NoRepl, getChars, hashCode, indexOf, isBlank, isEmpty, join, lastIndexOf, length, newStringNoRepl, newStringNoRepl1, newStringUTF8NoRepl, regionMatches, repeat, replace, startsWith, strip, subSequence, substring, toCharArray, toLowerCase, toString, toUpperCase, trim, valueOf
-- `java/lang/Class` (50): descriptorString, desiredAssertionStatus, enumConstantDirectory, forName, getCanonicalName, getClasses, getClassLoader, getConstructor, getConstructors, getDeclaredClasses, getDeclaredConstructor, getDeclaredConstructors, getDeclaredField, getDeclaredFields, getDeclaredMethod, getDeclaredMethods, getDeclaredPublicMethods, getDeclaringClass, getEnclosingClass, getEnumConstants, getEnumConstantsShared, getField, getFields, getInterfaces, getMethod, getMethods, getModule, getName, getNestHost, getNestMembers, getPackageName, getPermittedSubclasses, getProtectionDomain, getResource, getResourceAsStream, getSimpleName, getTypeName, getTypeParameters, isAnnotation, isAnonymousClass, isEnum, isLocalClass, isMemberClass, isNestmateOf, isRecord, isSealed, isSynthetic, newInstance
+- `jdk/internal/misc/Unsafe` (250): <init>, addressSize, alignToHeapWordSize, allocateMemory, allocateMemoryChecks, allocateUninitializedArray, arrayBaseOffset, arrayIndexScale, bool2byte, byte2bool, c2s, checkNativeAddress, checkOffset, checkPointer, checkPrimitiveArray, checkPrimitivePointer, checkSize, checkWritebackEnabled, checkWritebackMemory, compareAndExchangeBoolean, compareAndExchangeBooleanAcquire, compareAndExchangeBooleanRelease, compareAndExchangeChar, compareAndExchangeCharAcquire, compareAndExchangeCharRelease, compareAndExchangeDouble, compareAndExchangeDoubleAcquire, compareAndExchangeDoubleRelease, compareAndExchangeFloat, compareAndExchangeFloatAcquire, compareAndExchangeFloatRelease, compareAndExchangeObject, compareAndExchangeObjectAcquire, compareAndExchangeObjectRelease, compareAndSetBoolean, compareAndSetChar, compareAndSetDouble, compareAndSetFloat, compareAndSetObject, convEndian, copyMemory, copyMemoryChecks, copySwapMemory, copySwapMemoryChecks, dataCacheLineAlignDown, dataCacheLineFlushSize, defineClass, ensureClassInitialized, freeMemory, freeMemoryChecks, getAddress, getAndAddByteAcquire, getAndAddByteRelease, getAndAddChar, getAndAddCharAcquire, getAndAddCharRelease, getAndAddDouble, getAndAddDoubleAcquire, getAndAddDoubleRelease, getAndAddFloat, getAndAddFloatAcquire, getAndAddFloatRelease, getAndAddIntAcquire, getAndAddIntRelease, getAndAddLongAcquire, getAndAddLongRelease, getAndAddShortAcquire, getAndAddShortRelease, getAndBitwiseAndBoolean, getAndBitwiseAndBooleanAcquire, getAndBitwiseAndBooleanRelease, getAndBitwiseAndByte, getAndBitwiseAndByteAcquire, getAndBitwiseAndByteRelease, getAndBitwiseAndChar, getAndBitwiseAndCharAcquire, getAndBitwiseAndCharRelease, getAndBitwiseAndInt, getAndBitwiseAndIntAcquire, getAndBitwiseAndIntRelease, getAndBitwiseAndLong, getAndBitwiseAndLongAcquire, getAndBitwiseAndLongRelease, getAndBitwiseAndShort, getAndBitwiseAndShortAcquire, getAndBitwiseAndShortRelease, getAndBitwiseOrBoolean, getAndBitwiseOrBooleanAcquire, getAndBitwiseOrBooleanRelease, getAndBitwiseOrByte, getAndBitwiseOrByteAcquire, getAndBitwiseOrByteRelease, getAndBitwiseOrChar, getAndBitwiseOrCharAcquire, getAndBitwiseOrCharRelease, getAndBitwiseOrInt, getAndBitwiseOrIntAcquire, getAndBitwiseOrIntRelease, getAndBitwiseOrLong, getAndBitwiseOrLongAcquire, getAndBitwiseOrLongRelease, getAndBitwiseOrShort, getAndBitwiseOrShortAcquire, getAndBitwiseOrShortRelease, getAndBitwiseXorBoolean, getAndBitwiseXorBooleanAcquire, getAndBitwiseXorBooleanRelease, getAndBitwiseXorByte, getAndBitwiseXorByteAcquire, getAndBitwiseXorByteRelease, getAndBitwiseXorChar, getAndBitwiseXorCharAcquire, getAndBitwiseXorCharRelease, getAndBitwiseXorInt, getAndBitwiseXorIntAcquire, getAndBitwiseXorIntRelease, getAndBitwiseXorLong, getAndBitwiseXorLongAcquire, getAndBitwiseXorLongRelease, getAndBitwiseXorShort, getAndBitwiseXorShortAcquire, getAndBitwiseXorShortRelease, getAndSetBoolean, getAndSetBooleanAcquire, getAndSetBooleanRelease, getAndSetByteAcquire, getAndSetByteRelease, getAndSetChar, getAndSetCharAcquire, getAndSetCharRelease, getAndSetDouble, getAndSetDoubleAcquire, getAndSetDoubleRelease, getAndSetFloat, getAndSetFloatAcquire, getAndSetFloatRelease, getAndSetIntAcquire, getAndSetIntRelease, getAndSetLongAcquire, getAndSetLongRelease, getAndSetObject, getAndSetObjectAcquire, getAndSetObjectRelease, getAndSetReferenceAcquire, getAndSetReferenceRelease, getAndSetShortAcquire, getAndSetShortRelease, getByte, getChar, getCharUnaligned, getDouble, getFloat, getInt, getIntUnaligned, getLoadAverage, getLong, getLongUnaligned, getObject, getObjectAcquire, getObjectOpaque, getObjectVolatile, getShort, getShortUnaligned, getUnsafe, invalidInput, invokeCleaner, is32BitClean, isBigEndian, isWritebackEnabled, loadLoadFence, makeInt, makeLong, makeShort, objectFieldOffset, pageSize, pick, pickPos, putAddress, putByte, putChar, putCharUnaligned, putDouble, putFloat, putInt, putIntParts, putIntUnaligned, putLong, putLongParts, putLongUnaligned, putObject, putObjectOpaque, putObjectRelease, putObjectVolatile, putShort, putShortParts, putShortUnaligned, reallocateMemory, reallocateMemoryChecks, s2c, setMemory, setMemoryChecks, shouldBeInitialized, staticFieldBase, staticFieldOffset, throwIllegalAccessError, throwNoSuchMethodError, toUnsignedInt, toUnsignedLong, unalignedAccess, weakCompareAndSetBoolean, weakCompareAndSetBooleanAcquire, weakCompareAndSetBooleanPlain, weakCompareAndSetBooleanRelease, weakCompareAndSetChar, weakCompareAndSetCharAcquire, weakCompareAndSetCharPlain, weakCompareAndSetCharRelease, weakCompareAndSetDouble, weakCompareAndSetDoubleAcquire, weakCompareAndSetDoublePlain, weakCompareAndSetDoubleRelease, weakCompareAndSetFloat, weakCompareAndSetFloatAcquire, weakCompareAndSetFloatPlain, weakCompareAndSetFloatRelease, weakCompareAndSetObject, weakCompareAndSetObjectAcquire, weakCompareAndSetObjectPlain, weakCompareAndSetObjectRelease, writebackMemory
+- `sun/misc/Unsafe` (90): <init>, addressSize, allocateInstance, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, copyMemory, ensureClassInitialized, freeMemory, fullFence, getAddress, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetObject, getBoolean, getBooleanVolatile, getByte, getByteVolatile, getChar, getCharVolatile, getDouble, getDoubleVolatile, getFloat, getFloatVolatile, getInt, getIntVolatile, getLoadAverage, getLong, getLongVolatile, getObject, getObjectVolatile, getShort, getShortVolatile, getUnsafe, invokeCleaner, loadFence, objectFieldOffset, pageSize, park, putAddress, putBoolean, putBooleanVolatile, putByte, putByteVolatile, putChar, putCharVolatile, putDouble, putDoubleVolatile, putFloat, putFloatVolatile, putInt, putIntVolatile, putLong, putLongVolatile, putObject, putObjectVolatile, putOrderedInt, putOrderedLong, putOrderedObject, putShort, putShortVolatile, reallocateMemory, setMemory, shouldBeInitialized, staticFieldBase, staticFieldOffset, storeFence, throwException, unpark
+- `java/lang/String` (66): <init>, charAt, codePointAt, compareTo, concat, contains, endsWith, equals, equalsIgnoreCase, getBytes, getBytesUTF8NoRepl, getChars, hashCode, indexOf, isBlank, isEmpty, lastIndexOf, length, newStringNoRepl, newStringNoRepl1, newStringUTF8NoRepl, regionMatches, repeat, replace, startsWith, strip, subSequence, substring, toCharArray, toLowerCase, toString, toUpperCase, trim, valueOf
+- `java/lang/Class` (53): descriptorString, desiredAssertionStatus, enumConstantDirectory, forName, getCanonicalName, getClassData, getClasses, getClassLoader, getClassLoader0, getConstructor, getConstructors, getDeclaredClasses, getDeclaredConstructor, getDeclaredConstructors, getDeclaredField, getDeclaredFields, getDeclaredMethod, getDeclaredMethods, getDeclaredPublicMethods, getDeclaringClass, getEnclosingClass, getEnumConstants, getEnumConstantsShared, getField, getFields, getInterfaces, getMethod, getMethods, getModule, getName, getNestHost, getNestMembers, getPackageName, getPermittedSubclasses, getProtectionDomain, getResource, getResourceAsStream, getSimpleName, getTypeName, getTypeParameters, isAnnotation, isAnonymousClass, isEnum, isLocalClass, isMemberClass, isNestmateOf, isRecord, isSealed, isSynthetic, newInstance, protectionDomain
 - `sun/nio/fs/UnixNativeDispatcher` (48): <init>, access, birthtimeSupported, chmod, chown, close, copyToNativeBuffer, fchmod, fchown, fgetxattr, fremovexattr, fsetxattr, fstat, fstatat, futimens, futimensSupported, futimes, futimesSupported, getgrnam, getpwnam, lchown, link, lstat, lutimes, lutimesSupported, mkdir, mknod, open, openat, openatSupported, opendir, read, readdir, readlink, realpath, rename, renameat, rmdir, stat, stat2, statvfs, symlink, unlink, unlinkat, utimes, write, xattrSupported
 - `java/lang/StrictMath` (43): abs, acos, addExact, asin, atan, atan2, cbrt, ceil, clamp, cos, exp, floor, floorDiv, floorMod, fma, hypot, log, log10, max, min, multiplyExact, pow, round, signum, sin, subtractExact, tan, toDegrees, toIntExact, toRadians
-- `jdk/internal/misc/Unsafe` (39): addressSize, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndExchangeBoolean, compareAndExchangeChar, compareAndSetBoolean, compareAndSetChar, copyMemory, freeMemory, getAndSetObject, getByte, getChar, getObject, getObjectAcquire, getObjectOpaque, getObjectVolatile, getShort, isBigEndian, objectFieldOffset, pageSize, putByte, putChar, putDouble, putFloat, putInt, putLong, putObject, putObjectOpaque, putObjectRelease, putObjectVolatile, putShort, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, unalignedAccess
 - `java/util/Arrays` (32): asList, copyOf, copyOfRange, equals, fill, hashCode, sort, stream, toString
 - `java/lang/reflect/Field` (31): checkCanSetAccessible, equals, get, getBoolean, getByte, getChar, getDeclaringClass, getDouble, getFloat, getGenericType, getInt, getLong, getModifiers, getName, getShort, getType, hashCode, isEnumConstant, isSynthetic, set, setAccessible, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString, toString
 - `java/lang/StringBuffer` (31): <init>, append, charAt, getChars, length, setLength, subSequence, substring
@@ -549,16 +518,11 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/util/ArrayList` (29): <init>, add, addAll, addFirst, addLast, clear, contains, ensureCapacity, get, getFirst, getLast, indexOf, isEmpty, iterator, lastIndexOf, remove, removeFirst, removeLast, set, size, sort, subList, toArray, trimToSize
 - `java/nio/ByteBuffer` (28): allocate, allocateDirect, array, arrayOffset, clear, flip, get, hasArray, limit, mark, order, position, put, reset, rewind, wrap
 - `java/lang/AbstractStringBuilder` (27): <init>, append, charAt, getChars, length, setLength, subSequence, substring
-- `java/lang/invoke/MethodType` (27): appendParameterTypes, changeParameterType, changeReturnType, descriptorString, dropParameterTypes, fromMethodDescriptorString, generic, genericMethodType, hasPrimitives, insertParameterTypes, methodType, parameterArray, parameterCount, parameterList, parameterType, returnType, toMethodDescriptorString, toString, unwrap, wrap
 - `java/util/concurrent/ConcurrentHashMap` (26): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, newKeySet, put, putAll, putIfAbsent, remove, replace, size, toString, values
-- `java/util/Properties` (25): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, getProperty, isEmpty, keySet, put, putAll, putIfAbsent, remove, replace, setProperty, size, toString, values
-- `java/lang/invoke/VarHandle` (24): <init>, accessModeType, accessModeTypeUncached, acquireFence, asDirect, checkAccessModeThenIsDirect, coordinateTypes, describeConstable, fullFence, getMethodHandle, getMethodHandleUncached, hasInvokeExactBehavior, isAccessModeSupported, loadLoadFence, releaseFence, storeStoreFence, throwWrongMethodTypeException, toMethodHandle, toString, unsupported, updateVarForm, varType
-- `java/util/HashMap` (24): <init>, clear, computeIfAbsent, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, newHashMap, put, putAll, putIfAbsent, remove, replace, size, tableSizeFor, values
-- `java/lang/invoke/MethodHandles$Lookup` (23): accessClass, dropLookupMode, findConstructor, findGetter, findSetter, findSpecial, findStatic, findStaticGetter, findStaticSetter, findStaticVarHandle, findVarHandle, findVirtual, hasFullPrivilegeAccess, hasPrivateAccess, in, lookupClass, lookupModes, unreflect, unreflectConstructor, unreflectGetter, unreflectSetter, unreflectSpecial, unreflectVarHandle
 - `java/lang/reflect/Method` (23): checkCanSetAccessible, equals, getDeclaringClass, getExceptionTypes, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getModifiers, getName, getParameterCount, getParameterTypes, getReturnType, getSharedExceptionTypes, getSharedParameterTypes, hashCode, isBridge, isDefault, isSynthetic, isVarArgs, setAccessible, toGenericString, toShortSignature, toString
+- `java/util/HashMap` (23): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, newHashMap, put, putAll, putIfAbsent, remove, replace, size, tableSizeFor, values
 - `java/util/Hashtable` (23): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, put, putAll, putIfAbsent, remove, replace, size, toString, values
 - `java/lang/Integer` (22): byteValue, compare, compareTo, doubleValue, equals, floatValue, hashCode, highestOneBit, longValue, lowestOneBit, max, min, parseInt, rotateLeft, rotateRight, shortValue, signum, sum, toHexString, toString, toUnsignedLong
-- `java/lang/invoke/MethodHandles` (21): arrayConstructor, arrayLength, constant, dropArguments, empty, exactInvoker, explicitCastArguments, filterArguments, filterReturnValue, foldArguments, guardWithTest, identity, insertArguments, invoker, lookup, privateLookupIn, publicLookup, throwException, zero
 - `java/nio/file/Files` (21): createDirectories, createDirectory, createFile, delete, deleteIfExists, exists, isDirectory, isReadable, isRegularFile, isWritable, newInputStream, notExists, readAllBytes, readAllLines, readString, size, write, writeString
 - `java/lang/Long` (20): byteValue, compare, compareTo, doubleValue, floatValue, hashCode, highestOneBit, intValue, lowestOneBit, max, min, parseLong, rotateLeft, rotateRight, shortValue, signum, sum, toHexString, toString
 - `java/lang/Math` (20): acos, asin, atan, cbrt, clamp, floorDiv, floorMod, hypot, max, min, toDegrees, toIntExact, toRadians
@@ -576,18 +540,16 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/lang/Throwable` (12): <init>, addSuppressed, fillInStackTrace, getCause, getMessage, initCause, printStackTrace, toString
 - `java/nio/Buffer` (12): capacity, clear, flip, hasRemaining, limit, mark, position, remaining, reset, rewind
 - `java/util/Optional` (12): empty, equals, get, hashCode, isEmpty, isPresent, of, ofNullable, orElse, orElseThrow, stream, toString
-- `sun/management/VMManagementImpl` (12): getLoadedClassCount, getUptime, isBootClassPathSupported, isCompilationTimeMonitoringSupported, isCurrentThreadCpuTimeSupported, isGcNotificationSupported, isObjectMonitorUsageSupported, isOtherThreadCpuTimeSupported, isRemoteDiagnosticCommandsSupported, isSynchronizerUsageSupported, isThreadAllocatedMemorySupported, isThreadContentionMonitoringSupported
 - `java/io/PrintStream` (10): println
 - `java/lang/AssertionError` (10): <init>
 - `java/lang/Double` (10): byteValue, compareTo, floatValue, intValue, isNaN, longValue, max, min, shortValue
 - `java/lang/Float` (10): byteValue, compareTo, doubleValue, intValue, isNaN, longValue, max, min, shortValue
-- `java/lang/System` (10): clearProperty, getenv, getProperties, getProperty, lineSeparator, load, loadLibrary, setProperty
 - `java/lang/Byte` (9): compareTo, doubleValue, floatValue, intValue, longValue, shortValue, toUnsignedInt, toUnsignedLong
-- `java/lang/invoke/MethodHandle` (9): asFixedArity, asType, asVarargsCollector, bindTo, invokeWithArguments, isVarargsCollector, type, withVarargs
 - `java/lang/Short` (9): byteValue, compareTo, doubleValue, floatValue, intValue, longValue, toUnsignedInt, toUnsignedLong
 - `java/nio/file/Path` (8): compareTo, endsWith, of, resolve, resolveSibling, startsWith, toFile
 - `java/util/stream/Collectors` (8): counting, joining, toList, toSet, toUnmodifiableList, toUnmodifiableSet
 - `jdk/internal/misc/VM` (8): getSavedProperty, initLevel, isBooted, isModuleSystemInited, isShutdown, isSupportedClassFileVersion, isSupportedModuleDescriptorVersion, maxDirectMemory
+- `java/lang/System` (7): clearProperty, getProperty, lineSeparator, load, loadLibrary, setProperty
 - `java/util/stream/Stream` (7): concat, empty, mapMulti, of, ofNullable, toList
 - `java/util/concurrent/ConcurrentHashMap$CollectionView` (6): clear, isEmpty, size, toArray, toString
 - `java/util/concurrent/ConcurrentHashMap$KeySetView` (6): <init>, add, addAll, contains, iterator, remove
@@ -613,15 +575,12 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/io/RandomAccessFile` (3): readBytes, setLength, writeBytes
 - `java/lang/ArrayIndexOutOfBoundsException` (3): <init>
 - `java/lang/ClassNotFoundException` (3): <init>
-- `java/lang/invoke/ConstantCallSite` (3): dynamicInvoker, getTarget, setTarget
-- `java/lang/invoke/MutableCallSite` (3): dynamicInvoker, getTarget, setTarget
 - `java/lang/StringIndexOutOfBoundsException` (3): <init>
 - `java/lang/ArithmeticException` (2): <init>
 - `java/lang/Boolean` (2): compareTo
 - `java/lang/Character` (2): compareTo
 - `java/lang/ClassCastException` (2): <init>
 - `java/lang/IllegalAccessException` (2): <init>
-- `java/lang/invoke/LambdaMetafactory` (2): altMetafactory, metafactory
 - `java/lang/NoSuchFieldException` (2): <init>
 - `java/lang/NoSuchMethodException` (2): <init>
 - `java/lang/Number` (2): byteValue, shortValue
@@ -633,11 +592,11 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `java/nio/file/NoSuchFileException` (2): <init>
 - `java/util/AbstractCollection` (2): addAll, toString
 - `java/util/Collection` (2): stream, toArray
+- `jdk/nio/zipfs/ZipFileSystem` (2): checkUTF8, getParentOff
+- `jdk/nio/zipfs/ZipFileSystem$IndexNode` (2): normalize, pathHasDotOrDotDot
 - `java/lang/ClassLoader` (1): getResourceAsStream
-- `java/lang/invoke/CallSite` (1): type
 - `java/lang/Record` (1): <init>
 - `java/lang/reflect/Array` (1): newInstance
-- `java/lang/Runtime` (1): getRuntime
 - `java/net/Inet4AddressImpl` (1): lookupAllHostAddr
 - `java/net/Inet6AddressImpl` (1): lookupAllHostAddr
 - `java/nio/file/FileSystemException` (1): getMessage
@@ -649,8 +608,9 @@ The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFl
 - `jdk/internal/loader/BootLoader` (1): loadLibrary
 - `jdk/internal/loader/BuiltinClassLoader` (1): findClassOnClassPathOrNull
 - `jdk/internal/reflect/Reflection` (1): verifyMemberAccess
+- `jdk/nio/zipfs/ZipFileSystem$ParentLookup` (1): name
 
-## Host objects standing in behind interface/abstract methods (156)
+## Host objects standing in behind interface/abstract methods (150)
 Go when the class that implements them runs from the JDK.
 
 - `java/nio/ByteBuffer` (30): duplicate, get, getChar, getDouble, getFloat, getInt, getLong, getShort, put, putChar, putDouble, putFloat, putInt, putLong, putShort, slice
@@ -666,8 +626,6 @@ Go when the class that implements them runs from the JDK.
 - `java/util/concurrent/ConcurrentMap` (4): putIfAbsent, remove, replace
 - `java/lang/Appendable` (3): append
 - `java/lang/CharSequence` (3): charAt, length, subSequence
-- `java/lang/invoke/CallSite` (3): dynamicInvoker, getTarget, setTarget
-- `java/lang/invoke/VarHandle` (3): accessModeTypeUncached, withInvokeBehavior, withInvokeExactBehavior
 - `java/util/Map$Entry` (3): getKey, getValue, setValue
 - `java/nio/Buffer` (2): arrayOffset, hasArray
 - `java/util/Iterator` (2): hasNext, next
@@ -686,10 +644,10 @@ The real class is in the jars; all of these go.
 - `net/minecraft/network/codec/StreamCodec` (2): composite, map
 - `function` (1): toString()
 
-## Host bodies for methods JDK 21 does not have (452)
+## Host bodies for methods JDK 21 does not have (464)
 
 - `java/nio/Buffer` (68): allocate, allocateDirect, array, duplicate, get, getChar, getDouble, getFloat, getInt, getLong, getShort, limit, order, position, put, putChar, putDouble, putFloat, putInt, putLong, putShort, slice, wrap
-- `sun/misc/Unsafe` (59): arrayBaseOffset0, arrayIndexScale0, compareAndExchangeBoolean, compareAndExchangeByte, compareAndExchangeChar, compareAndExchangeInt, compareAndExchangeLong, compareAndExchangeReference, compareAndExchangeShort, compareAndSetBoolean, compareAndSetByte, compareAndSetChar, compareAndSetInt, compareAndSetLong, compareAndSetReference, compareAndSetShort, ensureClassInitialized0, getAndSetReference, getIntAcquire, getIntOpaque, getLongAcquire, getLongOpaque, getObjectAcquire, getObjectOpaque, getReference, getReferenceAcquire, getReferenceOpaque, getReferenceVolatile, isBigEndian, objectFieldOffset0, objectFieldOffset1, putIntOpaque, putIntRelease, putLongOpaque, putLongRelease, putObjectOpaque, putObjectRelease, putReference, putReferenceOpaque, putReferenceRelease, putReferenceVolatile, shouldBeInitialized0, staticFieldBase0, staticFieldOffset0, unalignedAccess, weakCompareAndSetInt, weakCompareAndSetIntAcquire, weakCompareAndSetIntPlain, weakCompareAndSetIntRelease, weakCompareAndSetLong, weakCompareAndSetLongAcquire, weakCompareAndSetLongPlain, weakCompareAndSetLongRelease, weakCompareAndSetReference, weakCompareAndSetReferenceAcquire, weakCompareAndSetReferencePlain, weakCompareAndSetReferenceRelease, writebackPostSync0, writebackPreSync0
+- `sun/misc/Unsafe` (57): arrayBaseOffset0, arrayIndexScale0, compareAndExchangeBoolean, compareAndExchangeByte, compareAndExchangeChar, compareAndExchangeInt, compareAndExchangeLong, compareAndExchangeReference, compareAndExchangeShort, compareAndSetBoolean, compareAndSetByte, compareAndSetChar, compareAndSetInt, compareAndSetLong, compareAndSetReference, compareAndSetShort, getAndSetReference, getIntAcquire, getIntOpaque, getLongAcquire, getLongOpaque, getObjectAcquire, getObjectOpaque, getReference, getReferenceAcquire, getReferenceOpaque, getReferenceVolatile, isBigEndian, objectFieldOffset0, objectFieldOffset1, putIntOpaque, putIntRelease, putLongOpaque, putLongRelease, putObjectOpaque, putObjectRelease, putReference, putReferenceOpaque, putReferenceRelease, putReferenceVolatile, staticFieldBase0, staticFieldOffset0, unalignedAccess, weakCompareAndSetInt, weakCompareAndSetIntAcquire, weakCompareAndSetIntPlain, weakCompareAndSetIntRelease, weakCompareAndSetLong, weakCompareAndSetLongAcquire, weakCompareAndSetLongPlain, weakCompareAndSetLongRelease, weakCompareAndSetReference, weakCompareAndSetReferenceAcquire, weakCompareAndSetReferencePlain, weakCompareAndSetReferenceRelease, writebackPostSync0, writebackPreSync0
 - `java/lang/reflect/AccessibleObject` (39): get, getBoolean, getByte, getChar, getDeclaringClass, getDouble, getExceptionTypes, getFloat, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getGenericType, getInt, getLong, getModifiers, getName, getParameterCount, getParameterTypes, getReturnType, getSharedExceptionTypes, getSharedParameterTypes, getShort, getType, isBridge, isDefault, isEnumConstant, isSynthetic, isVarArgs, set, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString, toShortSignature
 - `java/util/stream/BaseStream` (27): allMatch, anyMatch, collect, concat, count, distinct, empty, filter, findAny, findFirst, flatMap, forEach, forEachOrdered, limit, map, mapMulti, noneMatch, of, ofNullable, peek, reduce, skip, sorted, toArray, toList
 - `java/lang/CharSequence` (25): append, getChars, reverse, setLength, substring
@@ -698,24 +656,20 @@ The real class is in the jars; all of these go.
 - `java/nio/file/Paths` (21): compareTo, endsWith, get, getFileName, getParent, isAbsolute, normalize, of, resolve, resolveSibling, startsWith, toAbsolutePath, toRealPath
 - `java/lang/AbstractStringBuilder` (19): append, reverse
 - `java/lang/Iterable` (18): add, addAll, clear, contains, get, indexOf, isEmpty, newHashSet, newLinkedHashSet, remove, set, size, stream, subList, toArray
+- `java/io/WinNTFileSystem` (16): canonicalize0, checkAccess0, createDirectory0, createFileExclusively0, delete0, getBooleanAttributes0, getDriveDirectory, getLastModifiedTime0, getLength0, getNameMax0, getSpace0, list0, rename0, setLastModifiedTime0, setPermission0, setReadOnly0
 - `java/util/Collection` (16): *, add, ensureCapacity, get, getFirst, getLast, indexOf, lastIndexOf, newHashSet, newLinkedHashSet, remove, removeFirst, removeLast, set, subList, trimToSize
 - `java/lang/StringBuffer` (10): append, reverse
 - `sun/nio/fs/UnixNativeDispatcher` (9): endmntent, exists0, fchmodatNoFollowSupported0, getegid, geteuid, getgid, getmntent0, getuid, setmntent0
 - `java/lang/NoSuchElementException` (8): <init>, addSuppressed, fillInStackTrace, getCause, getMessage, initCause, printStackTrace, toString
 - `java/lang/StringBuilder` (8): append
+- `sun/nio/ch/UnixFileDispatcherImpl` (8): available0, canTransferToDirectly0, duplicateHandle, isOther0, maxDirectTransferSize0, needsPositionLock0, transferFrom0, transferTo0
 - `jdk/internal/misc/Unsafe` (6): compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, putOrderedInt, putOrderedLong, putOrderedObject
-- `sun/nio/ch/UnixFileDispatcherImpl` (6): available0, canTransferToDirectly0, isOther0, needsPositionLock0, transferFrom0, transferTo0
+- `sun/nio/ch/FileDispatcherImpl` (6): available0, canTransferToDirectly0, duplicateHandle, isOther0, maxDirectTransferSize0, needsPositionLock0
 - `java/lang/reflect/Constructor` (5): getGenericReturnType, getReturnType, isBridge, isDefault, toShortSignature
 - `java/lang/reflect/Executable` (5): getGenericReturnType, getReturnType, isBridge, isDefault, toShortSignature
 - `java/nio/file/Path` (5): get, of, toAbsolutePath, toRealPath
 - `java/io/RandomAccessFile` (4): available0, isRegularFile0, position0, skip0
-- `java/util/concurrent/ConcurrentMap` (4): getProperty, keySet, setProperty
-- `java/util/HashMap` (4): getProperty, keySet, setProperty
-- `java/util/Hashtable` (4): getProperty, keySet, setProperty
-- `java/util/LinkedHashMap` (4): getProperty, keySet, setProperty
-- `java/util/Map` (4): getProperty, keySet, setProperty
-- `sun/nio/ch/FileDispatcherImpl` (4): available0, canTransferToDirectly0, isOther0, needsPositionLock0
-- `java/util/concurrent/ConcurrentHashMap` (3): getProperty, setProperty
+- `jdk/net/WindowsSocketOptions` (4): *, incomingNapiIdSupported0, keepAliveOptionsSupported0, quickAckSupported0
 - `java/io/FileInputStream` (2): isRegularFile0, readBytes0
 - `java/lang/String` (2): newStringUTF8NoRepl, valueOf
 - `java/nio/MappedMemoryUtils` (2): init0, initIDs
@@ -723,16 +677,28 @@ The real class is in the jars; all of these go.
 - `java/util/List` (2): ensureCapacity, trimToSize
 - `java/util/Set` (2): newHashSet, newLinkedHashSet
 - `jdk/internal/misc/CDS` (2): getCDSConfigStatus, needsClassInitBarrier0
+- `sun/nio/fs/WindowsNativeDispatcher` (2): *, initIDs
 - `java/io/PrintStream$1` (1): lock
+- `java/io/UnixFileSystem` (1): getDriveDirectory
 - `java/lang/Math` (1): clamp
+- `java/lang/ProcessEnvironment` (1): environmentBlock
+- `java/lang/ProcessImpl` (1): getStillActive
 - `java/lang/StrictMath` (1): clamp
+- `java/util/concurrent/ConcurrentMap` (1): keySet
+- `java/util/HashMap` (1): keySet
 - `java/util/HashSet` (1): newLinkedHashSet
-- `java/util/Properties` (1): keySet
+- `java/util/Hashtable` (1): keySet
+- `java/util/LinkedHashMap` (1): keySet
+- `java/util/Map` (1): keySet
+- `sun/io/Win32ErrorMode` (1): setErrorMode
+- `sun/nio/ch/FileKey` (1): init
+- `sun/nio/fs/RegistryFileTypeDetector` (1): queryStringValue
+- `sun/security/provider/NativeSeedGenerator` (1): nativeGenerateSeed
 
-## Kept: HotSpot intrinsics the VM may also replace (139)
+## Kept: HotSpot intrinsics the VM may also replace (194)
 Each must match the bytecode bit for bit.
 
-- `jdk/internal/misc/Unsafe` (37): compareAndExchangeByte, compareAndExchangeShort, compareAndSetByte, compareAndSetShort, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetReference, getIntAcquire, getIntOpaque, getIntUnaligned, getLongAcquire, getLongOpaque, getLongUnaligned, getReferenceAcquire, getReferenceOpaque, loadFence, putIntOpaque, putIntRelease, putLongOpaque, putLongRelease, putReferenceOpaque, putReferenceRelease, storeFence, weakCompareAndSetInt, weakCompareAndSetIntAcquire, weakCompareAndSetIntPlain, weakCompareAndSetIntRelease, weakCompareAndSetLong, weakCompareAndSetLongAcquire, weakCompareAndSetLongPlain, weakCompareAndSetLongRelease, weakCompareAndSetReference, weakCompareAndSetReferenceAcquire, weakCompareAndSetReferencePlain, weakCompareAndSetReferenceRelease
+- `jdk/internal/misc/Unsafe` (91): allocateUninitializedArray0, compareAndExchangeByte, compareAndExchangeByteAcquire, compareAndExchangeByteRelease, compareAndExchangeIntAcquire, compareAndExchangeIntRelease, compareAndExchangeLongAcquire, compareAndExchangeLongRelease, compareAndExchangeReferenceAcquire, compareAndExchangeReferenceRelease, compareAndExchangeShort, compareAndExchangeShortAcquire, compareAndExchangeShortRelease, compareAndSetByte, compareAndSetShort, getAndAddByte, getAndAddInt, getAndAddLong, getAndAddShort, getAndSetByte, getAndSetInt, getAndSetLong, getAndSetReference, getAndSetShort, getBooleanAcquire, getBooleanOpaque, getByteAcquire, getByteOpaque, getCharAcquire, getCharOpaque, getCharUnaligned, getDoubleAcquire, getDoubleOpaque, getFloatAcquire, getFloatOpaque, getIntAcquire, getIntOpaque, getIntUnaligned, getLongAcquire, getLongOpaque, getLongUnaligned, getReferenceAcquire, getReferenceOpaque, getShortAcquire, getShortOpaque, getShortUnaligned, loadFence, putBooleanOpaque, putBooleanRelease, putByteOpaque, putByteRelease, putCharOpaque, putCharRelease, putCharUnaligned, putDoubleOpaque, putDoubleRelease, putFloatOpaque, putFloatRelease, putIntOpaque, putIntRelease, putIntUnaligned, putLongOpaque, putLongRelease, putLongUnaligned, putReferenceOpaque, putReferenceRelease, putShortOpaque, putShortRelease, putShortUnaligned, storeFence, storeStoreFence, weakCompareAndSetByte, weakCompareAndSetByteAcquire, weakCompareAndSetBytePlain, weakCompareAndSetByteRelease, weakCompareAndSetInt, weakCompareAndSetIntAcquire, weakCompareAndSetIntPlain, weakCompareAndSetIntRelease, weakCompareAndSetLong, weakCompareAndSetLongAcquire, weakCompareAndSetLongPlain, weakCompareAndSetLongRelease, weakCompareAndSetReference, weakCompareAndSetReferenceAcquire, weakCompareAndSetReferencePlain, weakCompareAndSetReferenceRelease, weakCompareAndSetShort, weakCompareAndSetShortAcquire, weakCompareAndSetShortPlain, weakCompareAndSetShortRelease
 - `java/lang/Math` (30): abs, addExact, atan2, ceil, cos, exp, floor, fma, log, log10, max, min, multiplyExact, pow, round, signum, sin, sqrt, subtractExact, tan
 - `java/lang/StringBuffer` (10): <init>, append
 - `java/lang/StringBuilder` (10): <init>, append
@@ -749,13 +715,14 @@ Each must match the bytecode bit for bit.
 - `java/lang/Object` (1): <init>
 - `java/lang/reflect/Method` (1): invoke
 - `java/lang/String` (1): <init>
+- `java/math/BigInteger` (1): implMulAdd
 - `jdk/internal/util/ArraysSupport` (1): vectorizedMismatch
 - `sun/security/provider/MD5` (1): implCompress0
 - `sun/security/provider/SHA` (1): implCompress0
 - `sun/security/provider/SHA2` (1): implCompress0
 - `sun/security/provider/SHA5` (1): implCompress0
 
-## Static field stand-ins (54)
+## Static field stand-ins (46)
 
 - `java/io/File pathSeparator`
 - `java/io/File pathSeparatorChar`
@@ -792,14 +759,6 @@ Each must match the bytecode bit for bit.
 - `java/lang/System err`
 - `java/lang/System out`
 - `java/lang/Void TYPE`
-- `java/lang/invoke/MethodHandles$Lookup IMPL_LOOKUP`
-- `java/lang/invoke/MethodHandles$Lookup MODULE`
-- `java/lang/invoke/MethodHandles$Lookup ORIGINAL`
-- `java/lang/invoke/MethodHandles$Lookup PACKAGE`
-- `java/lang/invoke/MethodHandles$Lookup PRIVATE`
-- `java/lang/invoke/MethodHandles$Lookup PROTECTED`
-- `java/lang/invoke/MethodHandles$Lookup PUBLIC`
-- `java/lang/invoke/MethodHandles$Lookup UNCONDITIONAL`
 - `java/nio/ByteOrder BIG_ENDIAN`
 - `java/nio/ByteOrder LITTLE_ENDIAN`
 - `java/util/Collections EMPTY_LIST`

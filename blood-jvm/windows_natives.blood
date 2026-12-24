@@ -225,14 +225,6 @@ pub fn try_windows_native(
     classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
-    // `ProcessHandle` is one class on both systems; `which` 4 is `getpid`.
-    if owner == "java/lang/ProcessHandleImpl" && !on_windows(state) {
-        if name == "initNative" { return done_void(mut state) }
-        if name == "getCurrentPid0" { return done(mut state, jval_long(AotBridgeC.posix_id(4i32))) }
-        // Only this process is known to be alive; 0 is "start time unknown".
-        if name == "isAlive0" && integer(args[0u64])? == AotBridgeC.posix_id(4i32) { return done(mut state, jval_long(0i64)) }
-        return .None
-    }
     if !on_windows(state) { return .None }
     match owner {
         "sun/nio/fs/WindowsNativeDispatcher" => windows_dispatcher_native(name, desc, args, classes, mut state)?

@@ -242,25 +242,6 @@ priv fn init_stack_trace_element(mut vm: Vm, element: u32, info: u32) fails { Jv
     fill_element(mut vm, element, mirror, cid, method_name)
 }
 
-/// `MemoryMXBean` usage. The heap figures are `Runtime`'s own (see the README); there is no non-heap
-/// memory to report. `.None`: not this native.
-/// @derived sun/management/MemoryImpl.getMemoryUsage0
-pub fn try_memory_native(mut vm: Vm, owner: str, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if owner != "sun/management/MemoryImpl" || name != "getMemoryUsage0" { return .None }
-    let heap = jval_as_int(args[1u64])? != 0i32
-    let cid = vm.ensure_class_loaded("java/lang/management/MemoryUsage")?
-    let fields: Vec<JvmVal> = Vec.new()
-    for d in vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of() {
-        fields.push(d)
-    }
-    let usage = vm.state.heap.alloc_instance(cid, move fields)
-    put_field(mut vm, usage, "init", jval_long(-1i64))
-    put_field(mut vm, usage, "used", jval_long(if heap { 1_073_741_824i64 } else { 0i64 }))
-    put_field(mut vm, usage, "committed", jval_long(if heap { 2_147_483_648i64 } else { 0i64 }))
-    put_field(mut vm, usage, "max", jval_long(if heap { 8_589_934_592i64 } else { -1i64 }))
-    .Some(.Some(.Ref { id: usage }))
-}
-
 /// The `Throwable`, `StackTraceElement` and `StackStreamFactory` natives. `.None`: not one of them.
 /// @derived java/lang/StackStreamFactory
 pub fn try_stack_native(

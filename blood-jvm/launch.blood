@@ -62,14 +62,6 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
         return 1u8
     }
 
-    // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list
-    // or map a pack got depended on load order. Link them first: a pack only sees the real ones.
-    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap"] {
-        if vm.classpath.class_entries.contains(jdk_class) {
-            let _linked = try vm.ensure_class_loaded(jdk_class)
-        }
-    }
-
     // Modules and classes answer `getClassLoader` with this; asked before the first `getSystemClassLoader`
     // call they answered null, the bootstrap loader, and lost the application's resources.
     if vm.classpath.class_entries.contains("java/lang/ClassLoader") {
@@ -232,6 +224,14 @@ pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { J
     // `Reference.<clinit>` installs `JavaLangRefAccess`, which `MethodType`'s intern table asks for.
     vm.init_class("java/lang/ref/Reference")?
     install_system_properties(mut vm)?
+    // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list or map a
+    // program got depended on load order, and `ModuleBootstrap`'s `new ArrayList<>(parents)` came out empty
+    // under `--limit-modules`. Link them first: Java only sees the real ones.
+    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap"] {
+        if vm.classpath.class_entries.contains(jdk_class) {
+            let _linked = try vm.ensure_class_loaded(jdk_class)
+        }
+    }
     // NIO natives report errors by throwing these, so they must exist before the module layer's first syscall.
     for failure in ["sun/nio/fs/UnixException", "sun/nio/fs/WindowsException"] {
         if vm.classpath.class_entries.contains(failure) { let _class = vm.ensure_class_loaded(failure)? }
