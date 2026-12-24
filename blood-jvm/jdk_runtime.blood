@@ -233,6 +233,20 @@ priv fn try_callback_host_native(
     sp: u64,
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // The VM's classpath is the application class path, so it answers the built-in loader's search of it.
+    if owner == "jdk/internal/loader/BuiltinClassLoader" && mname == "findClassOnClassPathOrNull" && call_args.len() >= 2u64 {
+        let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
+        let cname = binary.replace(".", "/")
+        let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .Some(.Some(jval_null())) }
+        if vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod || vm.try_ensure_class_loaded(cname)?.is_none() {
+            return .Some(.Some(jval_null()))
+        }
+        vm.state.native_calls += 1u64
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+    }
+    if owner == "java/lang/Class" && !has_recv && mname == "forName" {
+        if try_for_name_through(mdesc, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    }
     if owner == "java/lang/ClassLoader" && !has_recv {
         if try_define_class(mname, call_args, mut vm)? is .Some(done) { return .Some(done) }
     }

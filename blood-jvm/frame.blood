@@ -68,6 +68,21 @@ priv fn exec_frame(
     out?
 }
 
+/// The classes of the Java frames, innermost first, starting with the caller of the native.
+/// @derived java/lang/SecurityManager.getClassContext
+priv fn class_context(mut vm: Vm) -> u32 {
+    let names: Vec<str> = []
+    let i = vm.state.call_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vm.state.call_stack.view_of()[i] is .Method { cid, .. } { names.push(vm.classes.view_of()[cid.to_u64()].name.clone()) }
+    }
+    let mirrors: Vec<u32> = Vec.with_capacity(names.len())
+    for name in names.view_of() { mirrors.push(vm.state.heap.alloc_class_obj(name.clone())) }
+    vm.state.native_calls += 1u64
+    vm.state.heap.alloc_ref_array(move mirrors)
+}
+
 /// @derived JVMS §2.6 frames
 priv fn exec_method_frame(
     mut vm: Vm,
@@ -97,6 +112,9 @@ priv fn exec_method_frame(
                 let av = vm.state.locals_buf.view_of()[lslot]
                 native_args.push(av)
                 lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+            }
+            if cname == "java/lang/SecurityManager" && mname == "getClassContext" {
+                return .Some(.Ref { id: class_context(mut vm) })
             }
             if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {
                 return ret
@@ -165,7 +183,7 @@ priv fn exec_method_frame(
         }
         .Err(e) => {
             snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "")
-            if vm.state.trace_exceptions && vm.state.trace_exc_log.len() < 40u64 {
+            if vm.state.trace_exceptions {
                 let tag = match e {
                     .NullPointer { pc } => "NPE pc=$pc"
                     .UncaughtException { ref_id, pc } => {
@@ -185,6 +203,9 @@ priv fn exec_method_frame(
                     if vm.state.trace_exc_log.is_empty() || !vm.state.trace_exc_log.view_of()[vm.state.trace_exc_log.len() - 1u64].starts_with("$tag |") {
                         let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
                         vm.state.trace_exc_log.push("$tag | at $m_full_key | depth=${vm.state.call_depth}")
+                        if vm.state.trace_exc_log.len() > 40u64 {
+                            vm.state.trace_exc_log = vm.state.trace_exc_log.slice(1u64, vm.state.trace_exc_log.len())
+                        }
                     }
                 }
             }

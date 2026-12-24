@@ -113,6 +113,7 @@ public class Conf {
     lambdaTypes(r);
     generics(r);
     loaders(r);
+    services(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -213,6 +214,29 @@ public class Conf {
     @SuppressWarnings("unchecked") Supplier<String> plugin = (Supplier<String>) type.newInstance();
     r.append(plugin.get()).append(type.getClassLoader() == loader).append(Conf.class.getClassLoader() == loader)
       .append(loader.asked.toString().contains("Conf$PluginHelper")).append(type.getName()).append('|');
+  }
+
+  public interface Greeter { String greet(); }
+  public static class Hello implements Greeter { public Hello() {} public String greet() { return "hello-" + getClass().getClassLoader().getClass().getSimpleName(); } }
+
+  // A custom loader's ServiceLoader asks that loader for the service file and the provider class; a
+  // SecurityManager sees the calling classes.
+  static void services(StringBuilder r) throws Exception {
+    var file = java.nio.file.Files.createTempFile("conf", "svc"); java.nio.file.Files.writeString(file, "Conf$Hello\n");
+    var url = file.toUri().toURL();
+    ClassLoader only = new ClassLoader(Conf.class.getClassLoader()) {
+      @Override public Enumeration<java.net.URL> getResources(String name) throws java.io.IOException {
+        return name.equals("META-INF/services/Conf$Greeter") ? Collections.enumeration(List.of(url)) : super.getResources(name);
+      }
+      @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.equals("Conf$Hello")) r.append("asked-");
+        return super.loadClass(name, resolve);
+      }
+    };
+    for (Greeter g : ServiceLoader.load(Greeter.class, only)) r.append(g.greet());
+    r.append(ServiceLoader.load(Greeter.class, only).stream().count()).append(Class.forName("Conf$Hello", false, only) == Hello.class);
+    new Object() { void run() { new SecurityManager() { void look() { Class<?>[] c = getClassContext(); r.append(c[0].getSuperclass().getSimpleName()).append(c[c.length - 1].getSimpleName()); } }.look(); } }.run();
+    r.append('|');
   }
 
   public static class PluginBase { public String base() { return "base-"; } }

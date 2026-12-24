@@ -22,11 +22,16 @@ pub fn requesting_loader(state: VmState, name: str) -> u32 {
 /// Ask `loader.loadClass(name)` for the class. `.None` when the loader throws.
 /// @derived java/lang/ClassLoader.loadClass
 pub fn load_through(mut vm: Vm, loader: u32, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.class_map.lookup(name) is .Some(cid) && vm.state.initiated.contains((loader.to_u64() << 32u64) | cid.to_u64()) {
+        return .Some(cid)
+    }
     let sp = vm.state.frame_sp_top
     let locals = vm.state.frame_locals_top
     let binary: JvmVal = .Ref { id: vm.state.heap.alloc_string(name.replace("/", ".")) }
     let _mirror = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: loader }, binary], sp, locals)?
-    vm.class_map.lookup(name)
+    let found = vm.class_map.lookup(name)
+    if found is .Some(cid) { let _new = vm.state.initiated.insert((loader.to_u64() << 32u64) | cid.to_u64()) }
+    found
 }
 
 /// `ClassLoader.defineClass1` / `defineClass0`-free definition of real class bytes for `loader`.
@@ -79,4 +84,60 @@ pub fn try_define_class(mname: str, call_args: [JvmVal], mut vm: Vm) -> Option<O
     vm.classpath.defined += 1u64
     vm.classpath.loaded_order.push(name.clone())
     .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move name) }))
+}
+
+/// Whether `loader` is one Java code made, not a JDK built-in the VM's classpath stands for.
+/// @derived jdk/internal/loader/ClassLoaders
+pub fn is_custom_loader(vm: Vm, loader: u32) -> bool {
+    if loader == 0u32 || loader == vm.state.app_class_loader_ref { return false }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[loader.to_u64() - 1u64] else { return false }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+    !vm.classes.view_of()[cid.to_u64()].name.starts_with("jdk/internal/loader/ClassLoaders$$")
+}
+
+/// The reference held by the instance field `name` of `obj`; 0 when absent or null.
+/// @derived JVMS §2.3.2 instance variables
+priv fn ref_field(vm: Vm, obj: u32, name: str) -> u32 {
+    if obj == 0u32 { return 0u32 }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return 0u32 }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup(name) else { return 0u32 }
+    if vm.state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot] is .Ref { id } { id } else { 0u32 }
+}
+
+/// A `ServiceLoader` over a module layer or a custom class loader must see that layer's or loader's providers,
+/// which only the JDK's own lookup does.
+/// @derived java/util/ServiceLoader
+pub fn service_loader_needs_jdk(vm: Vm, service_loader: u32) -> bool {
+    ref_field(vm, service_loader, "layer") != 0u32 || is_custom_loader(vm, ref_field(vm, service_loader, "loader"))
+}
+
+/// `Class.forName` through a custom loader, or through the loader of a module (`Class.forName(Module, String)`).
+/// `.None` leaves the VM's classpath lookup to answer.
+/// @derived java/lang/Class.forName
+pub fn try_for_name_through(mdesc: str, call_args: [JvmVal], mut vm: Vm, sp: u64, next_local_base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let by_module = mdesc == "(Ljava/lang/Module;Ljava/lang/String;)Ljava/lang/Class;"
+    let by_loader = mdesc == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
+    if !(by_module || by_loader) || call_args.len() < 2u64 { return .None }
+    let loader = if by_module { ref_field(vm, jval_as_ref(call_args[0u64])?, "loader") } else { jval_as_ref(call_args[2u64])? }
+    if !is_custom_loader(vm, loader) { return .None }
+    let name_ref = jval_as_ref(call_args[if by_module { 1u64 } else { 0u64 }])?
+    let binary = heap_read_string(vm.state.heap, name_ref)?
+    if binary.starts_with("[") { return .None }
+    let internal = binary.replace(".", "/")
+    vm.state.native_calls += 1u64
+    let found: Option<u32> = if by_module {
+        let loaded = try load_through(mut vm, loader, internal)
+        match loaded {
+            .Ok(cid) => cid
+            // `forName(Module, String)` answers null for a class its loader cannot find.
+            .Err(.UncaughtException { .. }) => .None
+            .Err(e) => fail e
+        }
+    } else {
+        load_through(mut vm, loader, internal)?
+    }
+    let .Some(cid) = found else { return .Some(.Some(jval_null())) }
+    if by_loader && jval_as_int(call_args[1u64])? != 0i32 { ensure_class_init(mut vm, cid, sp, next_local_base)? }
+    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
 }
