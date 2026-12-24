@@ -71,9 +71,14 @@ priv fn read_fd_int(classes: [LoadedClass], state: VmState, fd_ref: u32) -> i32 
     let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
     if cid < classes.len() {
         if classes[cid].instance_field_slots.lookup("fd") is .Some(fslot) {
-            return match state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fslot] {
-                .Int { v } => v
-                _ => -1i32
+            if state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fslot] is .Int { v } && v >= 0i32 {
+                return v
+            }
+        }
+        // Windows keeps a file's descriptor in `handle`; `fd` is for sockets there.
+        if classes[cid].instance_field_slots.lookup("handle") is .Some(hslot) {
+            if state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[hslot] is .Long { v } {
+                return v.to_i32()
             }
         }
     }
@@ -235,7 +240,8 @@ pub fn try_unix_nio_native(
     if owner == "java/lang/System" && name == "mapLibraryName" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
         state.native_calls += 1u64
         let lib = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-        let mapped = "lib${lib}.so"
+        let windows = (state.sys_props.lookup("os.name") ?? "").starts_with("Windows")
+        let mapped = if windows { "$lib.dll" } else { "lib${lib}.so" }
         return .Some(.Some(.Ref { id: state.heap.alloc_string(move mapped) }))
     }
 

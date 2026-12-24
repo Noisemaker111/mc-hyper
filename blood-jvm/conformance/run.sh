@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every 500 safepoints.
 # The cases run side by side, so the suite costs about as long as its slowest one.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
@@ -12,7 +12,7 @@ check() { # <class> <label> [run-pack flags]
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
-    "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null | head -n 1 > "$work/expected" || true
+    (cd "$work" && "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null) | head -n 1 > "$work/expected" || true
     # Each program ends by throwing its result line, which HotSpot prints and run-pack reports as the blocker.
     if [ ! -s "$work/expected" ]; then
         "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
@@ -43,6 +43,7 @@ run Services Services
 run Arrays Arrays
 run Handles Handles
 run Gc Gc
+run Files Files
 run Gc "Gc --gc-stress" --gc-stress 500
 failed=0
 for job in $jobs; do

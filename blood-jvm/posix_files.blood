@@ -15,11 +15,33 @@ priv fn zeroed(n: u64) -> Vec<u8> {
     v
 }
 
+/// `/x` on Unix; `\x`, `\\host` and `C:...` as `WinNTFileSystem` writes them.
+/// @derived java/io/File.isAbsolute
+priv fn is_absolute_path(raw: [u8]) -> bool {
+    raw[0u64] == 47u8 || raw[0u64] == 92u8 || (raw.len() > 1u64 && raw[1u64] == 58u8)
+}
+
+/// @derived java/lang/System.props os.name
+priv fn on_windows(state: VmState) -> bool {
+    (state.sys_props.lookup("os.name") ?? "").starts_with("Windows")
+}
+
+/// A stream's descriptor goes where its `FileDescriptor` keeps a file: Windows' `handle`, Unix's `fd`.
+/// @derived java/io/FileDescriptor
+priv fn set_descriptor(mut state: VmState, classes: [LoadedClass], descriptor: u32, fd: i32) {
+    if instance_field(state, classes, descriptor, "handle") is .Some(_) {
+        set_field(mut state, classes, descriptor, "handle", jval_long(fd.to_i64()))
+        if fd < 0i32 { set_field(mut state, classes, descriptor, "fd", jval_int(-1i32)) }
+    } else {
+        set_field(mut state, classes, descriptor, "fd", jval_int(fd))
+    }
+}
+
 /// The path a relative name means: the server directory is the working directory.
 /// @derived sun/nio/fs/UnixNativeDispatcher.getcwd
 priv fn host_path(state: VmState, raw: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
-    if !raw.is_empty() && raw[0u64] != 47u8 && !state.pack_root.is_empty() {
+    if !raw.is_empty() && !is_absolute_path(raw) && !state.pack_root.is_empty() {
         for b in std.bytes.of_str(state.pack_root).view_of() { out.push(b) }
         out.push(47u8)
     }
@@ -239,6 +261,7 @@ pub fn try_posix_file_native(
         "java/io/RandomAccessFile" => random_access_native(name, desc, args, classes, mut state)?
         "java/io/FileDescriptor" => descriptor_native(name, args, classes, mut state)?
         "java/io/UnixFileSystem" => unix_file_system_native(name, desc, args, classes, mut state)?
+        "java/io/WinNTFileSystem" => unix_file_system_native(name, desc, args, classes, mut state)?
         "sun/nio/fs/UnixNativeDispatcher" => dispatcher_native(name, desc, args, classes, mut state)?
         "sun/nio/fs/LinuxNativeDispatcher" => linux_dispatcher_native(name, desc, args, classes, mut state)?
         "sun/nio/ch/UnixFileDispatcherImpl" => channel_native(name, desc, args, classes, mut state)?
@@ -268,6 +291,10 @@ pub fn try_posix_file_native(
                 if st.0 < 0i64 { fail io_error(mut state, st.0) }
                 set_field(mut state, classes, key, "st_dev", jval_long(st.1.view_of()[2u64]))
                 set_field(mut state, classes, key, "st_ino", jval_long(st.1.view_of()[1u64]))
+                // The same identity under Windows' field names.
+                set_field(mut state, classes, key, "dwVolumeSerialNumber", jval_long(st.1.view_of()[2u64]))
+                set_field(mut state, classes, key, "nFileIndexHigh", jval_long(st.1.view_of()[1u64] >> 32i64))
+                set_field(mut state, classes, key, "nFileIndexLow", jval_long(st.1.view_of()[1u64] & 4294967295i64))
                 return done_void(mut state)
             }
             .None
@@ -360,7 +387,7 @@ priv fn open_stream(mut state: VmState, classes: [LoadedClass], stream: JvmVal, 
         let _c = AotBridgeC.posix_close(fd.to_i32())
         fail java_io_error(mut state, "java/io/FileNotFoundException", path, EISDIR)
     }
-    set_field(mut state, classes, descriptor, "fd", jval_int(fd.to_i32()))
+    set_descriptor(mut state, classes, descriptor, fd.to_i32())
 }
 
 /// @derived java/io/FileOutputStream.writeBytes
@@ -467,7 +494,7 @@ priv fn close_descriptor(mut state: VmState, classes: [LoadedClass], descriptor:
     let fd = read_fd_int(classes, state, descriptor)
     if fd < 0i32 { return }
     let _r = AotBridgeC.posix_close(fd)
-    set_field(mut state, classes, descriptor, "fd", jval_int(-1i32))
+    set_descriptor(mut state, classes, descriptor, -1i32)
 }
 
 /// @derived java/io/FileDescriptor
@@ -487,7 +514,8 @@ priv fn descriptor_native(
         if r < 0i64 { fail java_io_error(mut state, "java/io/SyncFailedException", [], (-r).to_i32()) }
         return done_void(mut state)
     }
-    if name == "getHandle" { return done(mut state, jval_long(-1i64)) }
+    // Windows: the handles of the standard streams are the descriptors themselves here.
+    if name == "getHandle" { return done(mut state, jval_long(jval_as_int(args[0u64])?.to_i64())) }
     if name == "getAppend" { return done(mut state, jval_int(0i32)) }
     .None
 }
@@ -505,11 +533,19 @@ priv fn unix_file_system_native(
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if name == "canonicalize0" {
         let path = string_path(state, args[1u64])?
-        let resolved = canonical_path(path.view_of())
+        let resolved = if on_windows(state) {
+            windows_canonical_path(mut state, path.view_of())?
+        } else {
+            canonical_path(path.view_of())
+        }
         let s = state.heap.alloc_string(move resolved)
         return done(mut state, .Ref { id: s })
     }
-    if name == "getNameMax0" { return done(mut state, jval_long(255i64)) }
+    if name == "getNameMax0" { return done(mut state, if desc.ends_with("I") { jval_int(255i32) } else { jval_long(255i64) }) }
+    if name == "getDriveDirectory" {
+        let directory = windows_drive_directory(classes, mut state, jval_as_int(args[1u64])?.to_i64())?
+        return done(mut state, directory)
+    }
     if name == "createFileExclusively0" {
         let path = string_path(state, args[1u64])?
         // O_RDWR | O_CREAT | O_EXCL
@@ -856,7 +892,14 @@ priv fn channel_native(
     classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
-    if name == "allocationGranularity0" { return done(mut state, jval_long(4096i64)) }
+    // `MapViewOfFile` offsets are multiples of 64 KiB; `mmap` offsets of a page.
+    if name == "allocationGranularity0" { return done(mut state, jval_long(if on_windows(state) { 65536i64 } else { 4096i64 })) }
+    if name == "maxDirectTransferSize0" { return done(mut state, jval_int(2147483647i32)) }
+    if name == "duplicateHandle" {
+        let copy = AotBridgeC.posix_dup(jval_as_long(args[0u64])?.to_i32())
+        if copy < 0i64 { fail io_error(mut state, copy) }
+        return done(mut state, jval_long(copy))
+    }
     if name == "canTransferToDirectly0" || name == "needsPositionLock0" { return done(mut state, jval_int(0i32)) }
     // IOStatus.UNSUPPORTED: `FileChannelImpl` copies through a buffer instead.
     if name == "transferTo0" || name == "transferFrom0" { return done(mut state, jval_long(-4i64)) }
@@ -874,6 +917,8 @@ priv fn channel_native(
         let offset = if name == "pread0" || name == "pwrite0" { jval_as_long(args[3u64])? } else { -1i64 }
         let writing = name == "write0" || name == "pwrite0"
         let len = jval_as_int(args[2u64])?.to_u64()
+        // Windows passes `append` with `write0`; its handle was opened for any position.
+        if name == "write0" && args.len() > 3u64 && jval_as_int(args[3u64])? != 0i32 { let _end = AotBridgeC.posix_seek(fd, 0i64, 2i32) }
         let n = transfer_memory(state, fd, jval_as_long(args[1u64])?, len, offset, writing)?
         if n == (-EAGAIN).to_i64() { return done(mut state, jval_int(-2i32)) }
         if n < 0i64 { fail io_error(mut state, n) }
@@ -882,6 +927,7 @@ priv fn channel_native(
     }
     if name == "readv0" || name == "writev0" {
         let writing = name == "writev0"
+        if writing && args.len() > 3u64 && jval_as_int(args[3u64])? != 0i32 { let _end = AotBridgeC.posix_seek(fd, 0i64, 2i32) }
         let n = transfer_vector(state, fd, jval_as_long(args[1u64])?, jval_as_int(args[2u64])?.to_u64(), writing)?
         if n < 0i64 { fail io_error(mut state, n) }
         if n == 0i64 && !writing { return done(mut state, jval_long(-1i64)) }

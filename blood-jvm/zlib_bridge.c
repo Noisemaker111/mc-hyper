@@ -1,4 +1,4 @@
-// `java.util.zip.Deflater` on the system zlib, the compressor HotSpot uses, so archives and
+// `java.util.zip.Deflater` on zlib, the compressor HotSpot uses, so archives and
 // region files come out byte for byte.
 #include <stdint.h>
 #include <stdlib.h>
@@ -6,65 +6,8 @@
 #ifndef _WIN32
 #include <zlib.h>
 #else
-// Windows ships no zlib: the same calls into `zlib1.dll` from the search path, with zlib.h's x64 layout.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <stdio.h>
-typedef unsigned char Bytef;
-typedef unsigned int uInt;
-typedef unsigned long uLong;
-typedef struct {
-    const Bytef *next_in;
-    uInt avail_in;
-    uLong total_in;
-    Bytef *next_out;
-    uInt avail_out;
-    uLong total_out;
-    const char *msg;
-    void *state;
-    void *zalloc, *zfree, *opaque;
-    int data_type;
-    uLong adler, reserved;
-} z_stream;
-#define Z_OK 0
-#define Z_STREAM_END 1
-#define Z_STREAM_ERROR (-2)
-#define Z_MEM_ERROR (-4)
-#define Z_BUF_ERROR (-5)
-#define Z_DEFLATED 8
-#define MAX_WBITS 15
-
-static struct {
-    const char *(*version)(void);
-    int (*init)(z_stream *, int, int, int, int, int, const char *, int);
-    int (*deflate)(z_stream *, int);
-    int (*params)(z_stream *, int, int);
-    int (*dictionary)(z_stream *, const Bytef *, uInt);
-    int (*reset)(z_stream *);
-    int (*end)(z_stream *);
-} zlib;
-
-static void load_zlib(void) {
-    if (zlib.end) return;
-    HMODULE dll = LoadLibraryA("zlib1.dll");
-    static const char *const names[] = {"zlibVersion", "deflateInit2_", "deflate", "deflateParams",
-                                        "deflateSetDictionary", "deflateReset", "deflateEnd"};
-    FARPROC *into = (FARPROC *)&zlib;
-    for (int i = 0; i < 7; i++) {
-        into[i] = dll ? GetProcAddress(dll, names[i]) : NULL;
-        if (!into[i]) {
-            fprintf(stderr, "blood-jvm: java.util.zip needs zlib1.dll on PATH (%s not found)\n", names[i]);
-            abort();
-        }
-    }
-}
-#define deflateInit2(z, level, method, bits, mem, strategy) \
-    (load_zlib(), zlib.init(z, level, method, bits, mem, strategy, zlib.version(), (int)sizeof(z_stream)))
-#define deflate zlib.deflate
-#define deflateParams zlib.params
-#define deflateSetDictionary zlib.dictionary
-#define deflateReset zlib.reset
-#define deflateEnd zlib.end
+// Windows ships no zlib, so the package builds its own (`third_party/zlib`, 1.3.1, the compression half).
+#include "third_party/zlib/zlib.h"
 #endif
 
 typedef struct {

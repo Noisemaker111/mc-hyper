@@ -277,6 +277,8 @@ int64_t jvm_posix_remove(const uint8_t *p, size_t len) {
     PATH(path, p, len);
     DWORD attributes = GetFileAttributesW(path);
     if (attributes == INVALID_FILE_ATTRIBUTES) return last_error();
+    // `File.delete` removes read-only files too.
+    if (attributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attributes & ~FILE_ATTRIBUTE_READONLY);
     return ok_or_error(attributes & FILE_ATTRIBUTE_DIRECTORY ? RemoveDirectoryW(path) : DeleteFileW(path));
 }
 

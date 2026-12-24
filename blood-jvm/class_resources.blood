@@ -38,7 +38,10 @@ pub fn resource_url_text(cp: ClassPathIndex, path: str) -> Option<str> fails { J
     if !file.ends_with(".jar") && !file.ends_with(".zip") {
         fail .TypeMismatch { detail: "Class.getResource from an archive that is not a jar: $file" }
     }
-    .Some("jar:file:${url_path(file)}!/${url_path(path)}")
+    // A Windows path is `/C:/...` in a URL; without the slash the URI is opaque and no file system opens it.
+    let slashed = file.replace("\\", "/")
+    let rooted = if slashed.len() > 1u64 && slashed.byte(1u64) == 58u8 { "/$slashed" } else { move slashed }
+    .Some("jar:file:${url_path(rooted)}!/${url_path(path)}")
 }
 
 /// Percent-encodes the characters a URL path cannot hold as they are.

@@ -1,0 +1,120 @@
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.zip.Deflater;
+
+/** `java.io`, `java.nio.file`, channels and compression on the platform's own natives, in the working directory. */
+public class Files {
+    static final StringBuilder out = new StringBuilder("R:");
+
+    static void say(Object value) { out.append(value).append(' '); }
+
+    public static void main(String[] args) throws Exception {
+        File dir = new File("files-case/nested");
+        say(dir.mkdirs() || dir.isDirectory());
+        File a = new File(dir, "a.txt");
+        a.delete();
+        say(a.createNewFile());
+        say(a.createNewFile());
+        try (FileOutputStream o = new FileOutputStream(a)) { o.write("hello".getBytes()); o.write('!'); }
+        try (FileOutputStream o = new FileOutputStream(a, true)) { o.write("more".getBytes()); }
+        say(a.exists() + "," + a.isFile() + "," + a.length() + "," + (a.lastModified() > 0) + "," + a.canRead() + "," + a.canWrite());
+        try (FileInputStream i = new FileInputStream(a)) {
+            say(i.available() + "," + i.read() + "," + i.skip(3) + "," + new String(i.readAllBytes()));
+        }
+        try (RandomAccessFile r = new RandomAccessFile(a, "rw")) {
+            r.seek(2);
+            r.write('L');
+            r.setLength(8);
+            say(r.length() + "," + r.getFilePointer());
+        }
+        say(a.getCanonicalPath().endsWith("nested" + File.separator + "a.txt"));
+        say(new File("files-case/./nested/../nested/a.txt").getCanonicalPath().equals(a.getCanonicalPath()));
+        File b = new File(dir, "b.txt");
+        b.delete();
+        say(a.renameTo(b) + "," + a.exists() + "," + String.join("+", dir.list()));
+        say(b.setReadOnly() + "," + b.canWrite() + "," + b.setWritable(true) + "," + b.canWrite());
+        say(dir.getUsableSpace() > 0);
+
+        Path p = Path.of("files-case", "nio", "c.bin");
+        java.nio.file.Files.createDirectories(p.getParent());
+        java.nio.file.Files.write(p, "0123456789".getBytes(StandardCharsets.US_ASCII));
+        say(java.nio.file.Files.isRegularFile(p) + "," + java.nio.file.Files.size(p) + "," + java.nio.file.Files.readString(p));
+        say(java.nio.file.Files.isReadable(p) + "," + java.nio.file.Files.isWritable(p) + "," + java.nio.file.Files.exists(p.resolveSibling("none")));
+        try (FileChannel c = FileChannel.open(p, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            var map = c.map(FileChannel.MapMode.READ_WRITE, 2, 5);
+            map.put((byte) 'X');
+            map.force();
+            var lock = c.lock();
+            say(lock.isValid());
+            lock.release();
+            ByteBuffer head = ByteBuffer.allocate(4);
+            c.read(head, 1);
+            c.position(c.size());
+            c.write(ByteBuffer.wrap("ab".getBytes()));
+            say(new String(head.array()) + "," + c.size());
+        }
+        try (FileChannel c = FileChannel.open(p, StandardOpenOption.APPEND)) { c.write(ByteBuffer.wrap("Z".getBytes())); }
+        Path copy = p.resolveSibling("d.bin");
+        java.nio.file.Files.copy(p, copy, StandardCopyOption.REPLACE_EXISTING);
+        Path moved = p.resolveSibling("e.bin");
+        java.nio.file.Files.move(copy, moved, StandardCopyOption.REPLACE_EXISTING);
+        say(java.nio.file.Files.readString(moved));
+        try (var list = java.nio.file.Files.list(p.getParent())) {
+            say(String.join("+", list.map(x -> x.getFileName().toString()).sorted().toList()));
+        }
+        try (var walk = java.nio.file.Files.walk(Path.of("files-case"))) { say(walk.count() >= 5); }
+        say(p.toRealPath().endsWith(p));
+        say(java.nio.file.Files.getFileStore(p).getUsableSpace() > 0);
+        try {
+            java.nio.file.Files.readString(p.resolveSibling("none"));
+        } catch (NoSuchFileException e) {
+            say("missing");
+        }
+        java.nio.file.Files.delete(moved);
+        java.nio.file.Files.delete(p);
+
+        byte[] text = "blood blood blood blood blood".repeat(40).getBytes();
+        Deflater deflater = new Deflater(6);
+        deflater.setInput(text);
+        deflater.finish();
+        byte[] packed = new byte[4096];
+        int n = deflater.deflate(packed);
+        say(n + "," + deflater.getAdler() + "," + Arrays.hashCode(Arrays.copyOf(packed, n)));
+        deflater.end();
+
+        // A class-path resource opens through the zip file system, as the game reads its own assets.
+        var self = Files.class.getResource("Files.class").toURI();
+        try (var zip = java.nio.file.FileSystems.newFileSystem(self, java.util.Map.of())) {
+            say(java.nio.file.Files.size(Path.of(self)) > 0);
+        }
+
+        // Bulk buffer copies move every primitive array, as vertex and uniform uploads do.
+        var direct = ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.nativeOrder());
+        float[] floats = {1.5f, -2.25f, 3f, 0f, 5f, 6f, 7f, 8f};
+        direct.asFloatBuffer().put(floats);
+        float[] back = new float[8];
+        direct.asFloatBuffer().get(back);
+        double[] doubles = {0.1, -7.5};
+        direct.asDoubleBuffer().put(doubles);
+        direct.asDoubleBuffer().get(doubles);
+        say(Arrays.toString(back) + Arrays.toString(doubles));
+
+        byte[] seed = new byte[32];
+        new SecureRandom().nextBytes(seed);
+        say(Arrays.hashCode(seed) != Arrays.hashCode(new byte[32]));
+        say(ProcessHandle.current().pid() > 0);
+        System.out.println(out.toString().trim());
+        throw new RuntimeException(out.toString().trim());
+    }
+}

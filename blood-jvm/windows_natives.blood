@@ -1,0 +1,316 @@
+/// The natives only the Windows JDK declares, on Win32 through `jvm_win_call` (`windows_native.c`). The `java.io`
+/// streams and `FileDispatcherImpl` are the same classes on both systems and stay in `posix_files.blood`.
+namespace jvm
+
+/// The `jvm_win_call` number of every `WindowsNativeDispatcher` native that takes only integers and native
+/// addresses. Its descriptor's return type says what the result is. 0: not one of them.
+/// @derived sun/nio/fs/WindowsNativeDispatcher
+priv fn dispatcher_op(name: str) -> i32 {
+    match name {
+        "CreateFile0" => 1i32
+        "CloseHandle" => 2i32
+        "DeleteFile0" => 3i32
+        "CreateDirectory0" => 4i32
+        "RemoveDirectory0" => 5i32
+        "GetFileSizeEx" => 6i32
+        "FindFirstFile1" => 8i32
+        "FindNextFile0" => 9i32
+        "FindNextStream0" => 11i32
+        "FindClose" => 12i32
+        "GetFileInformationByHandle0" => 13i32
+        "CopyFileEx0" => 14i32
+        "MoveFileEx0" => 15i32
+        "GetFileAttributes0" => 16i32
+        "SetFileAttributes0" => 17i32
+        "GetFileAttributesEx0" => 18i32
+        "SetFileTime0" => 19i32
+        "SetEndOfFile" => 20i32
+        "GetLogicalDrives" => 21i32
+        "GetDriveType0" => 23i32
+        "GetVolumePathName0" => 26i32
+        "CreateHardLink0" => 27i32
+        "CreateSymbolicLink0" => 28i32
+        "GetFullPathName0" => 29i32
+        "GetFinalPathNameByHandle" => 30i32
+        "FormatMessage" => 31i32
+        "LocalFree" => 32i32
+        "DeviceIoControlGetReparsePoint" => 33i32
+        "DeviceIoControlSetSparse" => 34i32
+        "InitializeSecurityDescriptor" => 35i32
+        "InitializeAcl" => 36i32
+        "GetFileSecurity0" => 37i32
+        "SetFileSecurity0" => 38i32
+        "GetSecurityDescriptorOwner" => 39i32
+        "SetSecurityDescriptorOwner" => 40i32
+        "GetSecurityDescriptorDacl" => 41i32
+        "SetSecurityDescriptorDacl" => 42i32
+        "GetAce" => 44i32
+        "AddAccessAllowedAceEx" => 45i32
+        "AddAccessDeniedAceEx" => 46i32
+        "LookupAccountName0" => 48i32
+        "GetLengthSid" => 49i32
+        "ConvertSidToStringSid" => 50i32
+        "ConvertStringSidToSid0" => 51i32
+        "GetCurrentProcess" => 52i32
+        "GetCurrentThread" => 53i32
+        "OpenProcessToken" => 54i32
+        "OpenThreadToken" => 55i32
+        "DuplicateTokenEx" => 56i32
+        "SetThreadToken" => 57i32
+        "GetTokenInformation" => 58i32
+        "AdjustTokenPrivileges" => 59i32
+        "AccessCheck" => 60i32
+        "LookupPrivilegeValue0" => 61i32
+        _ => 0i32
+    }
+}
+
+/// @derived sun/nio/fs/WindowsException
+priv fn windows_error(classes: [LoadedClass], mut state: VmState, code: i32) -> JvmError {
+    let .Some(cid) = find_loaded_class_idx(state.class_map, "sun/nio/fs/WindowsException") else {
+        return .TypeMismatch { detail: "Win32 error $code before sun.nio.fs.WindowsException was loaded" }
+    }
+    let defs = classes[cid].instance_field_defaults.view_of()
+    let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+    for d in defs { fields.push(d) }
+    if classes[cid].instance_field_slots.lookup("lastError") is .Some(slot) { fields[slot] = jval_int(code) }
+    let ex = state.heap.alloc_instance(cid.to_u32(), move fields)
+    .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// One Win32 call: its result, or the `WindowsException` for its error. `out` receives what is not one integer.
+/// @derived sun/nio/fs/WindowsNativeDispatcher
+priv fn win(classes: [LoadedClass], mut state: VmState, op: i32, args: [i64], input: [u8], mut out: [u8]) -> i64 needs { AotBridgeC } fails { JvmError } {
+    let rc = AotBridgeC.win_call(op, args, input, mut out)
+    if rc < 0i64 { fail windows_error(classes, mut state, (-rc).to_i32()) }
+    rc
+}
+
+/// A Java `int`, `long` or `boolean` argument as the C side takes it.
+/// @derived JNI jint, jlong, jboolean
+priv fn integer(v: JvmVal) -> i64 fails { JvmError } {
+    match v {
+        .Long { v: wide } => wide
+        _ => jval_as_int(v)?.to_i64()
+    }
+}
+
+/// @derived JNI arguments
+priv fn integers(args: [JvmVal]) -> Vec<i64> fails { JvmError } {
+    let out: Vec<i64> = Vec.with_capacity(args.len())
+    for a in args { out.push(integer(a)?) }
+    out
+}
+
+/// @derived JNI GetStringUTFChars
+priv fn utf8_of(state: VmState, v: JvmVal) -> str fails { JvmError } {
+    let r = jval_as_ref(v)?
+    if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+    heap_read_string(state.heap, r)?
+}
+
+/// @derived Win32 little-endian integers in `jvm_win_call` output
+priv fn word(out: [u8], at: u64) -> i64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v = v | (out[at * 8u64 + i].to_u64() << (i * 8u64)) }
+    v.to_i64()
+}
+
+/// @derived JNI NewString
+priv fn java_string(mut state: VmState, raw: [u8]) -> JvmVal {
+    .Ref { id: state.heap.alloc_string(bytes_to_str(raw)) }
+}
+
+/// The NUL between two strings of one output.
+/// @derived sun/nio/fs/WindowsNativeDispatcher$Account
+priv fn split_at_nul(raw: [u8]) -> u64 {
+    let i = 0u64
+    while i < raw.len() && raw[i] != 0u8 { i += 1u64 }
+    i
+}
+
+/// Natives that fill a Java object passed as their last argument.
+/// @derived sun/nio/fs/WindowsNativeDispatcher$FirstFile
+priv fn dispatcher_fill(
+    name: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    let op: i32 = match name {
+        "FindFirstFile0" => 7i32
+        "FindFirstStream0" => 10i32
+        "GetVolumeInformation0" => 22i32
+        "GetDiskFreeSpaceEx0" => 24i32
+        "GetDiskFreeSpace0" => 25i32
+        "GetAclInformation0" => 43i32
+        "LookupAccountSid0" => 47i32
+        _ => return .None
+    }
+    let input: Vec<i64> = [integer(args[0u64])?]
+    let out = zeroed(4096u64)
+    let n = win(classes, mut state, op, input.view_of(), [], mut out.items.slice_mut(0u64, 4096u64))?.to_u64()
+    let obj = jval_as_ref(args[1u64])?
+    let bytes = out.view_of()
+    if op == 7i32 {
+        set_field(mut state, classes, obj, "handle", jval_long(word(bytes, 0u64)))
+        set_field(mut state, classes, obj, "attributes", jval_int(word(bytes, 1u64).to_i32()))
+        let file = java_string(mut state, bytes[16u64..n])
+        set_field(mut state, classes, obj, "name", file)
+    } else if op == 10i32 {
+        set_field(mut state, classes, obj, "handle", jval_long(word(bytes, 0u64)))
+        if n > 8u64 {
+            let stream = java_string(mut state, bytes[8u64..n])
+            set_field(mut state, classes, obj, "name", stream)
+        }
+    } else if op == 22i32 {
+        set_field(mut state, classes, obj, "volumeSerialNumber", jval_int(word(bytes, 0u64).to_i32()))
+        set_field(mut state, classes, obj, "flags", jval_int(word(bytes, 1u64).to_i32()))
+        let cut = 16u64 + split_at_nul(bytes[16u64..n])
+        let system = java_string(mut state, bytes[16u64..cut])
+        set_field(mut state, classes, obj, "fileSystemName", system)
+        let volume = java_string(mut state, bytes[cut + 1u64..n])
+        set_field(mut state, classes, obj, "volumeName", volume)
+    } else if op == 24i32 {
+        set_field(mut state, classes, obj, "freeBytesAvailable", jval_long(word(bytes, 0u64)))
+        set_field(mut state, classes, obj, "totalNumberOfBytes", jval_long(word(bytes, 1u64)))
+        set_field(mut state, classes, obj, "totalNumberOfFreeBytes", jval_long(word(bytes, 2u64)))
+    } else if op == 25i32 {
+        set_field(mut state, classes, obj, "bytesPerSector", jval_long(n.to_i64()))
+    } else if op == 43i32 {
+        set_field(mut state, classes, obj, "aceCount", jval_int(n.to_i32()))
+    } else {
+        set_field(mut state, classes, obj, "use", jval_int(word(bytes, 0u64).to_i32()))
+        let cut = 8u64 + split_at_nul(bytes[8u64..n])
+        let domain = java_string(mut state, bytes[8u64..cut])
+        set_field(mut state, classes, obj, "domain", domain)
+        let account = java_string(mut state, bytes[cut + 1u64..n])
+        set_field(mut state, classes, obj, "name", account)
+    }
+    done_void(mut state)
+}
+
+/// @derived sun/nio/fs/WindowsNativeDispatcher
+priv fn windows_dispatcher_native(
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "initIDs" { return done_void(mut state) }
+    if dispatcher_fill(name, args, classes, mut state)? is .Some(filled) { return .Some(filled) }
+    let op = dispatcher_op(name)
+    if op == 0i32 { return .None }
+    let input = integers(args)?
+    let cap: u64 = if desc.ends_with("String;") { 98304u64 } else { 8u64 }
+    let out = zeroed(cap)
+    let rc = win(classes, mut state, op, input.view_of(), [], mut out.items.slice_mut(0u64, cap))?
+    if desc.ends_with("V") { return done_void(mut state) }
+    if desc.ends_with("J") { return done(mut state, jval_long(rc)) }
+    if desc.ends_with("I") || desc.ends_with("Z") { return done(mut state, jval_int(rc.to_i32())) }
+    // `FindNextFile0` and `FindNextStream0` answer null at the end.
+    if rc == 0i64 && (op == 9i32 || op == 11i32) { return done(mut state, jval_null()) }
+    let text = java_string(mut state, out.view_of()[0u64..rc.to_u64()])
+    done(mut state, text)
+}
+
+/// The Windows-only natives of other JDK classes. `.None`: not one of them.
+/// @derived sun/io/Win32ErrorMode, java/lang/ProcessEnvironment, java/lang/ProcessHandleImpl, java/lang/ProcessImpl, sun/security/provider/NativeSeedGenerator, sun/nio/fs/RegistryFileTypeDetector
+pub fn try_windows_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    // `ProcessHandle` is one class on both systems; `which` 4 is `getpid`.
+    if owner == "java/lang/ProcessHandleImpl" && !on_windows(state) {
+        if name == "initNative" { return done_void(mut state) }
+        if name == "getCurrentPid0" { return done(mut state, jval_long(AotBridgeC.posix_id(4i32))) }
+        // Only this process is known to be alive; 0 is "start time unknown".
+        if name == "isAlive0" && integer(args[0u64])? == AotBridgeC.posix_id(4i32) { return done(mut state, jval_long(0i64)) }
+        return .None
+    }
+    if !on_windows(state) { return .None }
+    match owner {
+        "sun/nio/fs/WindowsNativeDispatcher" => windows_dispatcher_native(name, desc, args, classes, mut state)?
+        "sun/io/Win32ErrorMode" => {
+            if name != "setErrorMode" { return .None }
+            let mode: Vec<i64> = [integer(args[0u64])?]
+            let unused = zeroed(0u64)
+            let previous = win(classes, mut state, 72i32, mode.view_of(), [], mut unused.items.slice_mut(0u64, 0u64))?
+            done(mut state, jval_long(previous))
+        }
+        "java/lang/ProcessEnvironment" => {
+            if name != "environmentBlock" { return .None }
+            let out = zeroed(262144u64)
+            let n = win(classes, mut state, 73i32, [], [], mut out.items.slice_mut(0u64, 262144u64))?
+            let block = java_string(mut state, out.view_of()[0u64..n.to_u64()])
+            done(mut state, block)
+        }
+        "java/lang/ProcessHandleImpl" => {
+            if name == "initNative" { return done_void(mut state) }
+            if name == "getCurrentPid0" {
+                let unused = zeroed(0u64)
+                let pid = win(classes, mut state, 74i32, [], [], mut unused.items.slice_mut(0u64, 0u64))?
+                return done(mut state, jval_long(pid))
+            }
+            if name == "isAlive0" {
+                let pid: Vec<i64> = [integer(args[0u64])?]
+                let out = zeroed(8u64)
+                let _n = win(classes, mut state, 75i32, pid.view_of(), [], mut out.items.slice_mut(0u64, 8u64))?
+                return done(mut state, jval_long(word(out.view_of(), 0u64)))
+            }
+            .None
+        }
+        // The VM starts no processes (`Runtime.exec` says the same).
+        "java/lang/ProcessImpl" => {
+            if name == "getStillActive" { return done(mut state, jval_int(259i32)) }
+            if name != "create" { return .None }
+            let ex = state.heap.alloc_host_exception("java/io/IOException", "blood-jvm starts no subprocesses")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        "sun/security/provider/NativeSeedGenerator" => {
+            if name != "nativeGenerateSeed" { return .None }
+            let target = jval_as_ref(args[0u64])?
+            let .ByteArray { idx } = state.heap.kinds.view_of()[target.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "seed into a non-byte array" }
+            }
+            let len = state.heap.byte_arrays.view_of()[idx.to_u64()].len()
+            let out = zeroed(len)
+            let _n = win(classes, mut state, 76i32, [], [], mut out.items.slice_mut(0u64, len))?
+            for k in 0u64..len { state.heap.byte_arrays[idx.to_u64()][k] = byte_to_i8(out.view_of()[k].to_u16()) }
+            done(mut state, jval_int(1i32))
+        }
+        "sun/nio/fs/RegistryFileTypeDetector" => {
+            if name != "queryStringValue" { return .None }
+            let input = integers(args)?
+            let out = zeroed(4096u64)
+            // A missing key is null, not an error.
+            let n = AotBridgeC.win_call(77i32, input.view_of(), [], mut out.items.slice_mut(0u64, 4096u64))
+            let value = if n < 0i64 { jval_null() } else { java_string(mut state, out.view_of()[0u64..n.to_u64()]) }
+            done(mut state, value)
+        }
+        _ => .None
+    }
+}
+
+/// `WinNTFileSystem.canonicalize0`.
+/// @derived java/io/WinNTFileSystem.canonicalize0
+priv fn windows_canonical_path(mut state: VmState, path: [u8]) -> str needs { AotBridgeC } fails { JvmError } {
+    let out = zeroed(16384u64)
+    let n = AotBridgeC.win_call(70i32, [], path, mut out.items.slice_mut(0u64, 16384u64))
+    if n < 0i64 { fail java_io_error(mut state, "java/io/IOException", path, 22i32) }
+    bytes_to_str(out.view_of()[0u64..n.to_u64()])
+}
+
+/// The current directory of drive `drive` (1 is `A:`) without the drive letter, or null.
+/// @derived java/io/WinNTFileSystem.getDriveDirectory
+priv fn windows_drive_directory(classes: [LoadedClass], mut state: VmState, drive: i64) -> JvmVal needs { AotBridgeC } fails { JvmError } {
+    let input: Vec<i64> = [drive]
+    let out = zeroed(16384u64)
+    let n = win(classes, mut state, 71i32, input.view_of(), [], mut out.items.slice_mut(0u64, 16384u64))?
+    if n == 0i64 { jval_null() } else { java_string(mut state, out.view_of()[0u64..n.to_u64()]) }
+}

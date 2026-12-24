@@ -1,16 +1,20 @@
 // Windows side of `net_bridge.c` on Winsock, speaking the same Linux ABI: poll bits, socket option numbers and
 // `-errno` values. A socket's descriptor is `JVM_WIN_SOCKET_BASE` plus its slot, so it never collides with a
-// file descriptor. As on macOS there is no epoll or eventfd; interface listing is not built.
+// file descriptor. As on macOS there is no epoll or eventfd.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <io.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
+
+#pragma comment(lib, "iphlpapi")
 
 #define JVM_WIN_SOCKET_BASE 0x40000000
 #define JVM_WIN_PRECLOSE (JVM_WIN_SOCKET_BASE - 1)
@@ -477,19 +481,113 @@ int64_t jvm_net_reverse(const uint8_t *address, size_t len, uint8_t *out, size_t
 
 // ── Interfaces: not built on Windows ─────────────────────────────────────
 
+// Adapters as `GetAdaptersAddresses` lists them, under the names Java gives them on Windows: `lo`, `eth<n>`,
+// `wlan<n>`, then `net<n>` for any other kind.
+static IP_ADAPTER_ADDRESSES *adapters(void) {
+    ULONG size = 1 << 15;
+    for (int tries = 0; tries < 4; tries++) {
+        IP_ADAPTER_ADDRESSES *list = malloc(size);
+        if (!list) return NULL;
+        ULONG rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                        NULL, list, &size);
+        if (rc == NO_ERROR) return list;
+        free(list);
+        if (rc != ERROR_BUFFER_OVERFLOW) return NULL;
+    }
+    return NULL;
+}
+
+static void adapter_name(const IP_ADAPTER_ADDRESSES *a, char *out, size_t cap) {
+    const char *kind = a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? "lo" : a->IfType == IF_TYPE_ETHERNET_CSMACD ? "eth"
+        : a->IfType == IF_TYPE_IEEE80211 ? "wlan" : "net";
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) snprintf(out, cap, "lo");
+    else snprintf(out, cap, "%s%lu", kind, (unsigned long)(a->IfIndex ? a->IfIndex : a->Ipv6IfIndex));
+}
+
+static const IP_ADAPTER_ADDRESSES *adapter_named(const IP_ADAPTER_ADDRESSES *list, const uint8_t *name, size_t len) {
+    for (const IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
+        char n[32];
+        adapter_name(a, n, sizeof n);
+        if (strlen(n) == len && memcmp(n, name, len) == 0) return a;
+    }
+    return NULL;
+}
+
+// The lines `net_bridge.c` writes: `I <index> <name>` then `A <index> <family> <prefix> <hex> <scope> <bcast|->`.
 int64_t jvm_net_interfaces(uint8_t *out, size_t cap) {
-    (void)out, (void)cap;
-    return -L_ENOSYS;
+    start();
+    IP_ADAPTER_ADDRESSES *list = adapters();
+    if (!list) return -L_EIO;
+    size_t at_ = 0;
+#define LINE(...)                                                      \
+    do {                                                               \
+        int w = snprintf((char *)out + at_, cap - at_, __VA_ARGS__);   \
+        if (w < 0 || at_ + (size_t)w >= cap) {                         \
+            free(list);                                                \
+            return -L_ENOBUFS;                                         \
+        }                                                              \
+        at_ += (size_t)w;                                              \
+    } while (0)
+    for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
+        char n[32];
+        adapter_name(a, n, sizeof n);
+        unsigned long index = a->IfIndex ? a->IfIndex : a->Ipv6IfIndex;
+        LINE("I %lu %s\n", index, n);
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            uint8_t address[ADDR_BYTES];
+            put_address(u->Address.lpSockaddr, address);
+            int prefix = u->OnLinkPrefixLength;
+            char hex[33], cast[33] = "-";
+            uint32_t scope;
+            memcpy(&scope, address + 19, 4);
+            for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", address[3 + i]);
+            if (address[0] == 4 && a->IfType != IF_TYPE_SOFTWARE_LOOPBACK && prefix < 31)
+                for (int i = 0; i < 16; i++) {
+                    int bits = prefix - i * 8;
+                    uint8_t mask = bits >= 8 ? 0xff : bits <= 0 ? 0 : (uint8_t)(0xff << (8 - bits));
+                    snprintf(cast + i * 2, 3, "%02x", i < 4 ? (uint8_t)(address[3 + i] | ~mask) : 0);
+                }
+            LINE("A %lu %d %d %s %lu %s\n", index, address[0], prefix, hex, (unsigned long)ntohl(scope), cast);
+        }
+    }
+#undef LINE
+    free(list);
+    return (int64_t)at_;
 }
+
+// Linux `IFF_*`: UP 1, BROADCAST 2, LOOPBACK 8, POINTOPOINT 0x10, RUNNING 0x40, MULTICAST 0x1000.
 int64_t jvm_net_interface_flags(const uint8_t *name, size_t len) {
-    (void)name, (void)len;
-    return -L_ENOSYS;
+    IP_ADAPTER_ADDRESSES *list = adapters();
+    const IP_ADAPTER_ADDRESSES *a = adapter_named(list, name, len);
+    int64_t flags = -L_ENOENT;
+    if (a) {
+        flags = a->OperStatus == IfOperStatusUp ? 0x41 : 0;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) flags |= 8;
+        else if (a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL) flags |= 0x10;
+        else flags |= 2;
+        if (!(a->Flags & IP_ADAPTER_NO_MULTICAST)) flags |= 0x1000;
+    }
+    free(list);
+    return flags;
 }
+
 int64_t jvm_net_interface_mtu(const uint8_t *name, size_t len) {
-    (void)name, (void)len;
-    return -L_ENOSYS;
+    IP_ADAPTER_ADDRESSES *list = adapters();
+    const IP_ADAPTER_ADDRESSES *a = adapter_named(list, name, len);
+    int64_t mtu = a ? (int32_t)a->Mtu : -L_ENOENT;
+    free(list);
+    return mtu;
 }
+
+// Returns the address length, 0 when the interface has none.
 int64_t jvm_net_interface_mac(const uint8_t *name, size_t len, uint8_t *out, size_t cap) {
-    (void)name, (void)len, (void)out, (void)cap;
-    return -L_ENOSYS;
+    IP_ADAPTER_ADDRESSES *list = adapters();
+    const IP_ADAPTER_ADDRESSES *a = adapter_named(list, name, len);
+    int64_t n = -L_ENOENT;
+    if (a) {
+        n = a->PhysicalAddressLength <= cap ? (int64_t)a->PhysicalAddressLength : -L_EINVAL;
+        if (n > 0) memcpy(out, a->PhysicalAddress, (size_t)n);
+    }
+    free(list);
+    return n;
 }

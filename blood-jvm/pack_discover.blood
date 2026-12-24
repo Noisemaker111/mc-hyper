@@ -198,16 +198,17 @@ pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env 
     ""
 }
 
-/// `JAVA_VERSION="..."` of the JDK home; a home without one cannot say what it is.
+/// `KEY="..."` of the JDK home's `release`; a home without it cannot say what it is.
 /// @derived JDK `release` file
-priv fn release_java_version(java_home: str) -> str needs { std.sys.Fs } {
+priv fn release_value(java_home: str, key: str) -> str needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(java_home, "release")) catch {
         std.sys.IoError { .. } => { assert(false); return "" }
         std.Malformed { .. } => { assert(false); return "" }
     }
     for line in text.lines().view_of() {
-        if line.starts_with("JAVA_VERSION=\"") && line.len() > 15u64 {
-            return line[14u64..line.len() - 1u64].clone()
+        let prefix = "$key=\""
+        if line.starts_with(prefix) && line.len() > prefix.len() {
+            return line[prefix.len()..line.len() - 1u64].clone()
         }
     }
     assert(false)
@@ -258,9 +259,15 @@ priv fn push_module_option(mut props: Vec<(str, str)>, option: str, value: str) 
     props.push(("$kind.$n", value.clone()))
 }
 
+/// Whether the JDK at `java_home` is a Windows build: its classes, path syntax and natives differ.
+/// @derived JDK `release` file OS_NAME
+pub fn jdk_is_windows(java_home: str) -> bool needs { std.sys.Fs } {
+    release_value(java_home, "OS_NAME") == "Windows"
+}
+
 /// The properties HotSpot sets itself, for the class library in `jmods_dir`, run from `user_dir`.
 /// @derived java/lang/System.initPhase1
-pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
     // `--jmods` names a jmods directory, or the JDK home itself (the one with the `release` file).
     let java_home = if !jmods_dir.is_empty() && fs_exists(std.path.join(jmods_dir, "release")) {
         jmods_dir.clone()
@@ -272,7 +279,7 @@ pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, 
 
     // The properties describe the class library actually loaded, read from its `release` file.
     // With no class library there is no version to report; the run stops at `java/lang/Object`.
-    let java_version = if no_jdk { "" } else { release_java_version(java_home) }
+    let java_version = if no_jdk { "" } else { release_value(java_home, "JAVA_VERSION") }
     let java_feature = java_version.split(".").view_of()[0u64].clone()
     // Class file major version of the library's release (JVMS table 4.1-A).
     let class_version = if no_jdk { "" } else {
@@ -280,13 +287,25 @@ pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, 
         "${feature + 44u32}.0"
     }
 
+    // Path and line syntax belong to the class library: `WinNTFileSystem` reads these.
+    let windows = !no_jdk && jdk_is_windows(java_home)
+    let tmp = if !windows {
+        "/tmp"
+    } else if std.sys.Env.var("TEMP") is .Some(temp) {
+        temp.replace("/", "\\")
+    } else {
+        user_dir.replace("/", "\\")
+    }
+    let home = if windows { java_home.replace("/", "\\") } else { java_home.clone() }
+    let work = if windows { user_dir.replace("/", "\\") } else { user_dir.clone() }
+
     // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
     [
-        ("java.home", move java_home),
-        ("user.dir", user_dir.clone()),
-        ("user.home", user_dir.clone()),
+        ("java.home", move home),
+        ("user.dir", work.clone()),
+        ("user.home", work.clone()),
         ("user.name", "mchyper"),
-        ("java.io.tmpdir", "/tmp"),
+        ("java.io.tmpdir", move tmp),
         ("java.version", java_version.clone()),
         ("java.specification.version", java_feature.clone()),
         ("java.specification.name", "Java Platform API Specification"),
@@ -303,12 +322,12 @@ pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, 
         ("java.runtime.name", "Blood JVM Runtime Environment"),
         ("java.vendor", "MC Hyper"),
         ("java.vendor.url", "https://github.com/Noisemaker111"),
-        ("os.name", "Linux"),
+        ("os.name", if windows { "Windows 10" } else { "Linux" }),
         ("os.arch", "amd64"),
-        ("os.version", "6.8.0"),
-        ("file.separator", "/"),
-        ("path.separator", ":"),
-        ("line.separator", "\n"),
+        ("os.version", if windows { "10.0" } else { "6.8.0" }),
+        ("file.separator", if windows { "\\" } else { "/" }),
+        ("path.separator", if windows { ";" } else { ":" }),
+        ("line.separator", if windows { "\r\n" } else { "\n" }),
         ("file.encoding", "UTF-8"),
         ("native.encoding", "UTF-8"),
         ("sun.jnu.encoding", "UTF-8"),
@@ -586,17 +605,20 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         push_unique_path(mut extra_library_jars, mut seen_jars, j)
     }
 
+    let jmods_dir = find_jmods_dir(jmods_override)
+    let jmod_files = discover_jmod_files(jmods_dir)
+    let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     // With no launcher to say otherwise, the class path is the server jar and every library. The application
     // loader finds resources, so `ServiceLoader` providers, only along `java.class.path`.
     if loader == .Vanilla && fs_exists(std.path.join(pack_dir, "server.jar")) {
         let class_path: Vec<str> = [std.path.join(pack_dir, "server.jar")]
         for j in extra_library_jars.view_of() { class_path.push(j.clone()) }
-        sys_props.push(("java.class.path", std.text.join(class_path, ":")))
+        let separator = for bp in base_props.view_of() {
+            if bp.0 == "path.separator" { break bp.1.clone() }
+        } else { ":" }
+        sys_props.push(("java.class.path", std.text.join(class_path, separator)))
     }
 
-    let jmods_dir = find_jmods_dir(jmods_override)
-    let jmod_files = discover_jmod_files(jmods_dir)
-    let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     let merged_props: Vec<(str, str)> = []
     for bp in base_props.view_of() {
         merged_props.push((bp.0.clone(), bp.1.clone()))

@@ -289,6 +289,7 @@ int64_t jvm_posix_id(int32_t which) {
         case 0: return getuid();
         case 1: return geteuid();
         case 2: return getgid();
+        case 4: return getpid();
         default: return getegid();
     }
 }
@@ -372,4 +373,11 @@ int32_t jvm_posix_stack_room(void) {
     if (jvm_stack_top == 0) jvm_find_stack();
     if (at >= jvm_stack_top || at + JVM_STACK_WANTED + JVM_STACK_MARGIN < jvm_stack_top) return 2;
     return at < jvm_stack_floor ? 1 : 0;
+}
+
+// `windows_native.c` answers the natives only the Windows JDK declares; its class library never loads here.
+int64_t jvm_win_call(int32_t op, const int64_t *args, size_t na, const uint8_t *in, size_t in_len, uint8_t *out,
+                     size_t cap) {
+    (void)op, (void)args, (void)na, (void)in, (void)in_len, (void)out, (void)cap;
+    return -ENOSYS;
 }
