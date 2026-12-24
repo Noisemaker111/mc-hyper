@@ -48,6 +48,10 @@ Each jar (nested jars included) is split into native units of at most 4 MB of cl
 
 ATM10 8.7 (468 JARs, 539 units) used to run out of memory at 27 GB. On `dev-box`, capped at 2 GB, the server is now ready in about 20 seconds, peaks near 430 MB with its background compiler just started, and a protocol bot joins and walks the existing world, which stays unchanged. The largest unit measured so far peaked near 1.9 GB while compiling. **The whole pack has not finished compiling, no ATM10 native code has been run in a world, and modpack gameplay does not work.**
 
+### Not generated yet
+
+The live server does not load Mojang's structure templates, so **Trial Chambers do not generate**, although `/locate structure trial_chamber` still names a position. `blood-worldgen` assembles them when run on its own.
+
 ## Workspace Layout
 
 - Root `workspace.blood` + `package.lock` — unified Blood workspace uniting `blood-anvil/` (`anvil`, `anvil_bench`), `blood-worldgen/` (`worldgen`, read-only dependency of `mc_world`), and `blood-server/` (`mc-world`, `mc-tick`, `mc-proto`, `app`), with `verify` pinned as a `test_deps` dependency of `mc_world`.

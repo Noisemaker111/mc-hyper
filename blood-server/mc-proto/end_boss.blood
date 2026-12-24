@@ -6,7 +6,7 @@
 /// - Circling & Perching flight AI (`TeleportEntity 0x70` + `RotateHead 0x48`)
 /// - Dragon defeat (`HP 200 -> 0`): massive 12,000 XP drop (`AddExperienceOrb 0x02` +
 ///   `SetExperience 0x5C`), activation of central bedrock exit portal back to Overworld,
-///   and placement of `minecraft:dragon_egg` (`7416`) at `(0, 67, 0)` persisted to `DIM1/region/*.mca`
+///   and placement of `minecraft:dragon_egg` (`7416`) on the fountain's spire persisted to `DIM1/region/*.mca`
 namespace mc_proto
 
 pub const ENDER_DRAGON_ENTITY_ID: i32 = 900_001
@@ -147,7 +147,7 @@ priv fn ensure_central_end_fountain_chunks(mut host: WorldHost) needs { std.sys.
 }
 
 /// Initializes the Ender Dragon boss fight in `DIM1` upon first player entry:
-/// - Checks whether `minecraft:dragon_egg` (`7416`) already exists at `(0, 67, 0)` from a
+/// - Checks whether `minecraft:dragon_egg` (`7416`) already stands on the fountain's spire from a
 ///   persisted `DIM1/region/*.mca` save (if so, keeps the dragon defeated and portal open!).
 /// - Otherwise spawns the Ender Dragon (200 HP) + 10 End Crystals atop the exact `blood-worldgen`
 ///   Phase 3 `EndNoiseRouter` obsidian pillars and keeps the central exit portal inactive until defeat.
@@ -157,7 +157,9 @@ pub fn ensure_end_dragon_fight_initialized(mut host: WorldHost) needs { std.sys.
     }
     ensure_central_end_fountain_chunks(mut host)
 
-    let egg_pos = mc_world.BlockPos { x: 0, y: 67, z: 0 }
+    // `EndPodiumFeature.place`: the fountain stands on the island's surface, not at a fixed height.
+    let fy: i32 = host.end_gen.router.fountain_y
+    let egg_pos = mc_world.BlockPos { x: 0, y: fy + 4i32, z: 0 }
     let existing_egg_opt: Option<u16> = try host.get_block_in_dim(DIM_END, egg_pos)
     let existing_egg: u16 = existing_egg_opt ?? mc_world.AIR_STATE
     if existing_egg == mc_world.DRAGON_EGG_STATE {
@@ -176,7 +178,7 @@ pub fn ensure_end_dragon_fight_initialized(mut host: WorldHost) needs { std.sys.
         for dz in -3i32..=3i32 {
             let d2: i32 = dx * dx + dz * dz
             if d2 >= 1 && d2 <= 5 {
-                let p = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                let p = mc_world.BlockPos { x: dx, y: fy, z: dz }
                 if (try host.get_block_in_dim(DIM_END, p)) is .Ok(st) && st == mc_world.END_PORTAL_STATE {
                     set_block_dim_best_effort(mut host, DIM_END, p, mc_world.AIR_STATE)
                 }
@@ -295,38 +297,39 @@ pub fn remove_end_boss_from_player(mut conn: ConnState, host: WorldHost) {
     }
 }
 
-/// Activates the central End Exit Portal at `(0, 62, 0)` (filling all 12 portal blocks with
+/// Activates the central End Exit Portal on the island surface (filling all 12 portal blocks with
 /// `END_PORTAL_STATE = 7406`) and places the iconic `DRAGON_EGG_STATE (7416)` atop the central
-/// bedrock spire at `(0, 67, 0)`, broadcasting `BlockUpdate` and marking `DIM1` chunks dirty for `.mca` save.
+/// bedrock spire, broadcasting `BlockUpdate` and marking `DIM1` chunks dirty for `.mca` save.
 pub fn activate_end_exit_portal_and_egg(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
 ) needs { std.sys.Fs } {
     ensure_central_end_fountain_chunks(mut host)
 
-    // Ensure central bedrock fountain base, rim, and spire up to y=66
+    // Ensure the central bedrock fountain base, rim, and four-block spire (`EndPodiumFeature.place`)
+    let fy: i32 = host.end_gen.router.fountain_y
     for dx in -3i32..=3i32 {
         for dz in -3i32..=3i32 {
             let d2: i32 = dx * dx + dz * dz
             if d2 > 10 { continue }
-            let base_p = mc_world.BlockPos { x: dx, y: 61, z: dz }
+            let base_p = mc_world.BlockPos { x: dx, y: fy - 1i32, z: dz }
             if (try host.set_block_in_dim(DIM_END, base_p, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
                 broadcast_block_update_in_dim(mut slots, DIM_END, base_p, mc_world.BEDROCK_1211_STATE)
             }
             if dx == 0 && dz == 0 {
-                for wy in 62i32..=66i32 {
+                for wy in fy..=fy + 3i32 {
                     let sp = mc_world.BlockPos { x: 0, y: wy, z: 0 }
                     if (try host.set_block_in_dim(DIM_END, sp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
                         broadcast_block_update_in_dim(mut slots, DIM_END, sp, mc_world.BEDROCK_1211_STATE)
                     }
                 }
             } else if d2 <= 5 {
-                let pp = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                let pp = mc_world.BlockPos { x: dx, y: fy, z: dz }
                 if (try host.set_block_in_dim(DIM_END, pp, mc_world.END_PORTAL_STATE)) is .Ok(_) {
                     broadcast_block_update_in_dim(mut slots, DIM_END, pp, mc_world.END_PORTAL_STATE)
                 }
             } else {
-                let rp = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                let rp = mc_world.BlockPos { x: dx, y: fy, z: dz }
                 if (try host.set_block_in_dim(DIM_END, rp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
                     broadcast_block_update_in_dim(mut slots, DIM_END, rp, mc_world.BEDROCK_1211_STATE)
                 }
@@ -335,7 +338,7 @@ pub fn activate_end_exit_portal_and_egg(
     }
 
     // Place the iconic Dragon Egg atop the central bedrock spire at (0, 67, 0)
-    let egg_pos = mc_world.BlockPos { x: 0, y: 67, z: 0 }
+    let egg_pos = mc_world.BlockPos { x: 0, y: fy + 4i32, z: 0 }
     if (try host.set_block_in_dim(DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)) is .Ok(_) {
         broadcast_block_update_in_dim(mut slots, DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)
     }
