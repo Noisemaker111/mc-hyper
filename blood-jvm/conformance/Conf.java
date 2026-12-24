@@ -236,6 +236,9 @@ public class Conf {
     @SuppressWarnings("unchecked") Supplier<String> plugin = (Supplier<String>) type.newInstance();
     r.append(plugin.get()).append(type.getClassLoader() == loader).append(Conf.class.getClassLoader() == loader)
       .append(loader.asked.toString().contains("Conf$PluginHelper")).append(type.getName()).append('|');
+    // A reflected member's type belongs to the declaring class's loader before that loader has loaded it.
+    Class<?> late = type.getDeclaredField("late").getType();
+    r.append(late.isInterface()).append(late.getClassLoader() == loader).append('|');
   }
 
   // One name, two loaders: two classes (JVMS 5.3), and a signature that ties them is a LinkageError (5.3.4).
@@ -337,7 +340,9 @@ public class Conf {
 
   public static class PluginBase { public String base() { return "base-"; } }
   public static class PluginHelper { static int count = 41; public PluginHelper() {} public String name() { return "helper" + (++count) + getClass().getClassLoader().getClass().getSimpleName(); } }
+  public static class PluginLate {}
   public static class Plugin extends PluginBase implements Supplier<String> {
+    PluginLate late;
     public Plugin() {}
     public String get() { return base() + new PluginHelper().name() + capturing(); }
     // A lambda over `this` is built through a method handle, which adds no loading constraint of its own.

@@ -26,11 +26,21 @@ pub fn loaded_handle(state: VmState, loader: u32, name: str) -> str {
     name.clone()
 }
 
-/// The mirror name of a type in a descriptor of a member of `owner`.
+/// The mirror name of a type in a descriptor of a member of `owner`. A type `owner`'s loader has not loaded yet
+/// is remembered as that loader's, so asking the mirror anything loads it there and not by the application.
 /// @derived java/lang/reflect/Method.getParameterTypes
-pub fn member_type_handle(state: VmState, owner: str, desc: str) -> str {
+pub fn member_type_handle(mut state: VmState, owner: str, desc: str) -> str {
     let name = field_desc_to_class_name(desc)
-    loaded_handle(state, state.handle_loader.lookup(owner) ?? 0u32, name)
+    let loader = state.handle_loader.lookup(owner) ?? 0u32
+    let handle = loaded_handle(state, loader, name)
+    if loader != 0u32 && handle == name && !state.class_map.contains(name) && !name.starts_with("java/") {
+        // An array mirror asks for its element class by that class's own name.
+        let dims: u64 = 0u64
+        while dims < desc.len() && desc.byte(dims) == 91u8 { dims += 1u64 }
+        let element = field_desc_to_class_name(desc[dims..desc.len()].clone())
+        if element.len() > 1u64 && !element.starts_with("java/") { state.mirror_loaders.insert(move element, loader) }
+    }
+    handle
 }
 
 /// The class `loader` is the initiating loader of under `name`.
