@@ -45,6 +45,13 @@ pub fn format_simple_class_name(cname: str) -> str {
     }
 }
 
+/// `Class.getTypeName`: arrays read as `int[]`, not their descriptor.
+/// @derived java/lang/Class.getTypeName
+priv fn format_type_name(cname: str) -> str {
+    if !cname.starts_with("[") { return format_java_class_name(cname) }
+    "${format_type_name(field_desc_to_class_name(cname[1u64..cname.len()].clone()))}[]"
+}
+
 pub fn class_name_to_field_desc(cname: str) -> str {
     if is_primitive_class_name(cname) || cname.starts_with("[") {
         cname.clone()
@@ -480,7 +487,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 return .Some(.Some(.Ref { id: state.heap.alloc_string(class_name_to_field_desc(cname)) }))
             }
             if (name == "getCanonicalName" || name == "getTypeName") && desc == "()Ljava/lang/String;" {
-                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_java_class_name(cname)) }))
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_type_name(cname)) }))
             }
             if name == "desiredAssertionStatus" && desc == "()Z" {
                 return .Some(.Some(jval_int(0i32)))

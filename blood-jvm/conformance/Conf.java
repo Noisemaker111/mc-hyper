@@ -110,6 +110,7 @@ public class Conf {
     modules(r);
     lambdaReceivers(r);
     lambdaTypes(r);
+    generics(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -162,6 +163,20 @@ public class Conf {
     Object l = loud; Supplier<String> named = loud::name; loud.shout(r); r.append(loud.name()).append(((Named) l).name()).append(named.get()).append(l instanceof Named);
     Object marked = (Runnable & Marker & java.io.Serializable) () -> {};
     r.append(marked instanceof Marker).append(marked instanceof java.io.Serializable).append(marked instanceof Runnable).append('|');
+  }
+
+  static class Token<T> {
+    final java.lang.reflect.Type type = ((java.lang.reflect.ParameterizedType) getClass().getGenericSuperclass()).getActualTypeArguments()[0];
+  }
+  static abstract class Bound<K extends Number> extends AbstractList<K> implements Comparable<Bound<K>> {}
+
+  // Generic signatures, parsed by the JDK's own repositories.
+  static void generics(StringBuilder r) {
+    r.append(new Token<Map<String, List<? extends Number>>>() {}.type.getTypeName()).append(new Token<int[]>() {}.type.getTypeName());
+    var parent = (java.lang.reflect.ParameterizedType) Bound.class.getGenericSuperclass();
+    r.append(parent.getRawType() == AbstractList.class).append(parent.getActualTypeArguments()[0]).append(Bound.class.getTypeParameters()[0].getBounds()[0] == Number.class)
+      .append(Bound.class.getGenericInterfaces()[0].getTypeName()).append(Map.class.getTypeParameters().length).append(Sub.class.getGenericSuperclass() == Base.class)
+      .append(Sub.class.getGenericInterfaces().length).append(Object.class.getGenericSuperclass()).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}

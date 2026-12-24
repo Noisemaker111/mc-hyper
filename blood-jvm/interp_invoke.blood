@@ -97,6 +97,23 @@ priv fn exec_invoke_op(
         pc += step_len
 }
 
+/// The class whose natives serve a call made through one of its interfaces on a reflective mirror
+/// (`Type.getTypeName` on a `Class`).
+/// @derived java/lang/reflect/Type, java/lang/reflect/AnnotatedElement, java/lang/reflect/Member
+priv fn mirror_class(heap: JvmHeap, receiver: JvmVal, owner: str) -> Option<str> {
+    let .Ref { id } = receiver else { return .None }
+    if id == 0u32 || !(owner == "java/lang/reflect/Type" || owner == "java/lang/reflect/GenericDeclaration"
+        || owner == "java/lang/reflect/AnnotatedElement" || owner == "java/lang/reflect/Member") {
+        return .None
+    }
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .ClassObj { .. } => .Some("java/lang/Class")
+        .ReflectFieldObj { .. } => .Some("java/lang/reflect/Field")
+        .ReflectMethodObj { .. } => .Some("java/lang/reflect/Method")
+        _ => .None
+    }
+}
+
 /// @derived JVMS §5.4.3.3 method resolution at an unquickened site
 priv fn resolve_invoke(
     mut vm: Vm,
@@ -124,6 +141,9 @@ priv fn resolve_invoke(
     let has_receiver = op != 0xb8u8
     arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
     sp -= arg_count
+    if has_receiver {
+        if mirror_class(vm.state.heap, vm.state.eval_stack.view_of()[sp], owner) is .Some(concrete) { owner = concrete }
+    }
     let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
     let heap_done = try intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, scope)

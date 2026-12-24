@@ -1,0 +1,78 @@
+/// Generic reflection on a `Class`: the JDK's own `sun.reflect.generics` repositories parse the class file's
+/// `Signature`, so `ParameterizedType`, type variables and wildcards are exactly HotSpot's.
+namespace jvm
+
+/// `getTypeParameters`, `getGenericSuperclass` and `getGenericInterfaces` of the class `cname`; `.None` for any
+/// other method.
+/// @derived java/lang/Class.getGenericSuperclass
+pub fn try_generic_reflection(
+    mname: str,
+    mdesc: str,
+    class_ref: u32,
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let superclass = mname == "getGenericSuperclass" && mdesc == "()Ljava/lang/reflect/Type;"
+    let interfaces = mname == "getGenericInterfaces" && mdesc == "()[Ljava/lang/reflect/Type;"
+    let variables = mname == "getTypeParameters" && mdesc == "()[Ljava/lang/reflect/TypeVariable;"
+    if !(superclass || interfaces || variables) || vm.state.pack_root.is_empty() { return .None }
+    let .ClassObj { idx } = vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] else { return .None }
+    let cname = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+    let loaded: Option<u32> = if cname.starts_with("[") || is_primitive_class_name(cname) { .None } else { vm.try_ensure_class_loaded(cname)? }
+    let signature: str = match loaded {
+        .Some(cid) => vm.classes.view_of()[cid.to_u64()].signature.clone()
+        .None => ""
+    }
+    if signature.is_empty() {
+        if variables { return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array([]) })) }
+        let .Some(cid) = loaded else { return .Some(.Some(jval_null())) }
+        let cls = vm.classes.view_of()[cid.to_u64()]
+        if interfaces {
+            let names: Vec<str> = []
+            for name in cls.interface_names.view_of() { names.push(name.clone()) }
+            let mirrors: Vec<u32> = []
+            for name in names.view_of() { mirrors.push(vm.state.heap.alloc_class_obj(name.clone())) }
+            return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array(move mirrors) }))
+        }
+        if (cls.access_flags & ACC_INTERFACE) != 0u16 || cls.super_name.is_empty() { return .Some(.Some(jval_null())) }
+        let super_name = cls.super_name.clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move super_name) }))
+    }
+    let class_val: JvmVal = .Ref { id: class_ref }
+    let scope = call_java_static(mut vm, "sun/reflect/generics/scope/ClassScope", "make", "(Ljava/lang/Class;)Lsun/reflect/generics/scope/ClassScope;", [class_val], sp, next_local_base)?
+    let factory = call_java_static(mut vm, "sun/reflect/generics/factory/CoreReflectionFactory", "make", "(Ljava/lang/reflect/GenericDeclaration;Lsun/reflect/generics/scope/Scope;)Lsun/reflect/generics/factory/CoreReflectionFactory;", [class_val, scope], sp, next_local_base)?
+    let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move signature) }
+    let repository = call_java_static(mut vm, "sun/reflect/generics/repository/ClassRepository", "make", "(Ljava/lang/String;Lsun/reflect/generics/factory/GenericsFactory;)Lsun/reflect/generics/repository/ClassRepository;", [text, factory], sp, next_local_base)?
+    let (getter, desc) = if superclass {
+        ("getSuperclass", "()Ljava/lang/reflect/Type;")
+    } else if interfaces {
+        ("getSuperInterfaces", "()[Ljava/lang/reflect/Type;")
+    } else {
+        ("getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;")
+    }
+    .Some(invoke_receiver_dispatch(mut vm, getter, desc, [repository], sp, next_local_base)?)
+}
+
+/// @derived JVMS §6.5.invokestatic
+priv fn call_java_static(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cid = vm.ensure_class_loaded(owner)?
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let .Some(found) = resolve_method_walk_vm(mut vm, cid, "$name$desc")? else {
+        fail .MethodNotFound { class_name: owner.clone(), name: name.clone(), descriptor: desc.clone() }
+    }
+    let slot = next_local_base
+    for arg in args {
+        vm.state.locals_buf[slot] = arg
+        slot += if jval_is_cat2(arg) { 2u64 } else { 1u64 }
+    }
+    exec_frame(mut vm, found.0, found.1, sp, next_local_base)? ?? jval_null()
+}
