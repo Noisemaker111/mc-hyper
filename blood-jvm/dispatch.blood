@@ -529,6 +529,19 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
 
 /// @derived JVMS §6.5.checkcast
 priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let row = sub_cid.to_u64()
+    if row < vm.state.subtypes.len() {
+        if vm.state.subtypes.view_of()[row].lookup(target_name) is .Some(known) { return known }
+    }
+    let answer = walk_supertypes(mut vm, sub_cid, target_name)?
+    while vm.state.subtypes.len() <= row { vm.state.subtypes.push(Map.new()) }
+    vm.state.subtypes[row].insert(target_name.clone(), answer)
+    answer
+}
+
+/// The uncached walk. A loaded class never changes its supertypes, so the answer above is final.
+/// @derived JVMS §6.5.checkcast
+priv fn walk_supertypes(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
     if is_subclass_of(vm.classes.view_of(), sub_cid, target_name) {
         return true
     }

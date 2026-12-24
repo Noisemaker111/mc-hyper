@@ -26,6 +26,18 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 | Cartography on saved maps | stock 1.21.1 server, same world maps | 27 / 27 uses, 17 / 17 saved files | exploring paints no map |
 | Enchanting table | stock 1.21.1 server, same seeds (2026-12-24, not rerun since item components) | 2,504 / 2,504 offers and results | — |
 
+## Blood JVM edit loop (2026-12-24, OVH 8-core, load 11–18 with live ARK servers)
+
+| What | Exact input | Before | After |
+|---|---|---:|---:|
+| First 300M bytecode ops of a Vanilla 1.21.1 boot (`--max-steps 300000000`), CPU seconds, 2 runs each | Mojang 1.21.1 server, OpenJDK 21 `.jmod`s | 26.7 / 25.8 s | 13.3 / 13.2 s |
+
+Subtype checks are cached per class and target. Before, they were 45% of early boot. `run-pack` that stops on a missing JDK native now also lists every native on that class.
+
+`cd blood-jvm && blood test` runs 141 tests in about 2 minutes after a one-line edit. A run that goes far past that is usually not running tests: `blood` 0.0.19 loops forever, instead of reporting, when `blood-jvm` has a type error. `blood check` reports the same error in about 35 s.
+
+A cold boot still interprets from op 0. There is no VM checkpoint: Java frames live on the native stack, so a snapshot cannot be resumed by a rebuilt binary.
+
 ## Headless JVM startup — 1.21.1 and 1.20.1
 
 Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time and peak RSS are for the whole process up to its blocker; the packs did not reach a common runnable endpoint.

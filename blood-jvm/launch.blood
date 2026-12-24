@@ -153,6 +153,9 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
                 other => fmt_jvm_err(other)
             }
             write_line("PACK_BLOCKER $emsg")?
+            if err is .NativeMethodNotImplemented { class_name, .. } {
+                write_native_family(vm.classes.view_of(), class_name)?
+            }
             if !vm.state.unwound_stack.is_empty() {
                 write_line("PACK_STACK_TRACE (${vm.state.unwound_stack.len()} frames):")?
                 let fi = vm.state.unwound_stack.len()
@@ -163,6 +166,21 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
             }
             1u8
         }
+    }
+}
+
+/// Every native the blocking class declares, so one rebuild can implement the family instead of one per boot.
+/// @derived JVMS §4.6 ACC_NATIVE
+priv fn write_native_family(classes: [LoadedClass], owner: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for cls in classes {
+        if cls.name != owner { continue }
+        let natives: Vec<str> = []
+        for m in cls.methods.view_of() {
+            if (m.access_flags & ACC_NATIVE) != 0u16 { natives.push("${m.name}${m.descriptor}") }
+        }
+        let list = std.text.join(natives, " ")
+        write_line("PACK_NATIVE_FAMILY $owner (${natives.len()}, implement together; all gaps: docs/jvm-gaps.md): $list")?
+        return
     }
 }
 
