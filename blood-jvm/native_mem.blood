@@ -109,7 +109,8 @@ priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Op
         }
         return .Some(.None)
     }
-    if name == "copyMemory" && (desc == "(Ljava/lang/Object;JLjava/lang/Object;JJ)V" || desc == "(JJJ)V") {
+    let swapping = name == "copySwapMemory0" && desc == "(Ljava/lang/Object;JLjava/lang/Object;JJJ)V"
+    if swapping || (name == "copyMemory" && (desc == "(Ljava/lang/Object;JLjava/lang/Object;JJ)V" || desc == "(JJJ)V")) {
         state.native_calls += 1u64
         let absolute = desc == "(JJJ)V"
         let src: u32 = if absolute { 0u32 } else { jval_as_ref(args[1u64])? }
@@ -118,13 +119,18 @@ priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Op
         let dst_off = jval_as_long(args[if absolute { 2u64 } else { 4u64 }])?
         let count = jval_as_long(args[if absolute { 3u64 } else { 5u64 }])?
         if count <= 0i64 { return .Some(.None) }
-        if src == 0u32 && dst == 0u32 {
+        // `copySwapMemory` reverses the bytes of each element.
+        let element: u64 = if swapping { jval_as_long(args[6u64])?.to_u64() } else { 1u64 }
+        if src == 0u32 && dst == 0u32 && element == 1u64 {
             AotBridgeC.mem_copy(src_off.to_u64(), dst_off.to_u64(), count.to_u64())
             return .Some(.None)
         }
         let tmp: Vec<u64> = Vec.with_capacity(count.to_u64())
         for k in 0u64..count.to_u64() { tmp.push(load_bits(state, src, src_off + k.to_i64(), 1u64) ?? 0u64) }
-        for k in 0u64..count.to_u64() { let _ok = store_bits(mut state, dst, dst_off + k.to_i64(), 1u64, tmp.view_of()[k]) }
+        for k in 0u64..count.to_u64() {
+            let from = k - k % element + (element - 1u64 - k % element)
+            let _ok = store_bits(mut state, dst, dst_off + k.to_i64(), 1u64, tmp.view_of()[from])
+        }
         return .Some(.None)
     }
     .None

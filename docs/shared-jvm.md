@@ -36,25 +36,16 @@ System.out.println("BENCH " + (long) (sum * 1000000)); // 319992101
    with `launch_pack` (`launch.blood`), the same path `run-pack` takes.
 2. Done: `blood-jvm` reads a JDK's `lib/modules` (`jimage.blood`), so `--jmods <JDK 25 home>` works.
    Next: `vfs.blood` and `vfs_boundary.blood` (jar paths and resources).
-3. `blood-client-runtime/package.blood` depends on `jvm` by path and keeps only the LWJGL, off-heap
-   memory and `c/` files. Its `jdk_boundary*.blood`, `runtime_vm.blood`, `classfile.blood` and
-   `jar_zip.blood` are deleted.
+3. Done: `blood-client-runtime` depends on `jvm` through a locked Git dependency (`package.lock`), so worktrees
+   and the `door` runner need no sibling checkout; `blood pkg update jvm` moves it to a newer VM. The client
+   keeps only the LWJGL, off-heap memory and `c/` files.
 
-Open: the path dependency crosses two repos, so worktrees and the `door` runner need the sibling
-checkout at the same relative place. Settle that before step 3.
+## The client on blood-jvm
 
-## Clients on blood-jvm today
+Run it with the client repository's `probe` command; its README carries the live table. Measured 2026-12-24
+on an 8-thread host at load 15-25, before the fixes listed as not re-run:
 
-A directory holding the client as `server.jar` plus `libraries/`:
-
-```sh
-blood-jvm run-pack --pack <dir> --entry net/minecraft/client/main/Main --jmods <JDK jmods or home> --no-weave \
-  -- --version x --accessToken 0 --assetsDir . --gameDir . --username x
-```
-
-| client | JDK | classes | bytecode ops | stops at |
+| client | JDK | classes | bytecode ops | gets to |
 |---|---|---:|---:|---|
-| 1.21.1 | 21 | 3747 | 4.08 G (471 s, 3.7 GB RSS, host at load ~20) | `AtomicReference.setPlain`, in DataFixerUpper's type rewrite |
-| 26.3 | 25 | 134 | 32.9 k | `Class.getResource` (log4j start-up) |
-
-No frame is drawn: LWJGL natives are not wired into blood-jvm yet (step 1).
+| 1.21.1 | 21 | 14,957 | 9.65 G (1310 s) | window, resource reload, texture atlases; stopped at `Unsafe.copySwapMemory0` (added, not re-run) |
+| 26.3 | 25 | 6,684 | 2.40 G (337 s) | `Bootstrap.bootStrap`; stopped on a null block shape (boxing identity fixed, not re-run) |
