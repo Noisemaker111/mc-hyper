@@ -61,6 +61,19 @@ priv fn linkage_error(mut vm: Vm, detail: str) -> () fails { JvmError } {
     fail .UncaughtException { ref_id: ex, pc: 0u64 }
 }
 
+/// Which loader resolves to which class, for a `LinkageError`.
+/// @derived JVMS §5.3.4
+priv fn describe_seen(vm: Vm, loader: u32, cid: u32) -> str {
+    let definer = defining_loader(vm.state, cid)
+    "loader ${loader_name(vm, loader)} sees class ${vm.classes.view_of()[cid.to_u64()].handle} defined by ${loader_name(vm, definer)}"
+}
+
+/// @derived JVMS §5.3 creation and loading
+priv fn loader_name(vm: Vm, loader: u32) -> str {
+    if loader == 0u32 { return "application" }
+    "${heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), loader)}@$loader"
+}
+
 /// Every loader a chain of constraints ties to the first of `pairs` must resolve `name` to one class.
 /// @derived JVMS §5.3.4
 priv fn check_constraints_for(mut vm: Vm, name: str) fails { JvmError } {
@@ -72,6 +85,7 @@ priv fn check_constraints_for(mut vm: Vm, name: str) fails { JvmError } {
         let group: Vec<u32> = [first]
         let _seen = done.insert(first)
         let seen_class: Option<u32> = .None
+        let seen_loader: u32 = 0u32
         let at: u64 = 0u64
         while at < group.len() {
             let loader = group.view_of()[at]
@@ -79,9 +93,12 @@ priv fn check_constraints_for(mut vm: Vm, name: str) fails { JvmError } {
             let known = if loader == 0u32 { boot_class(vm, name) } else { initiated_class(vm, loader, name) }
             if known is .Some(cid) {
                 if seen_class is .Some(other) && other != cid {
-                    linkage_error(mut vm, "loading constraint violation: two loaders tied by a signature see different classes named ${name.replace("/", ".")}")?
+                    let one = describe_seen(vm, seen_loader, other)
+                    let two = describe_seen(vm, loader, cid)
+                    linkage_error(mut vm, "loading constraint violation: two loaders tied by a signature see different classes named ${name.replace("/", ".")}: $one; $two")?
                 }
                 seen_class = .Some(cid)
+                seen_loader = loader
             }
             for link in pairs.view_of() {
                 let a = (link >> 32u64).to_u32()

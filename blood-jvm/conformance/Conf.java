@@ -230,6 +230,7 @@ public class Conf {
     }
   }
   static void loaders(StringBuilder r) throws Exception {
+    r.append(new Plugin().capturing());
     ChildFirst loader = new ChildFirst();
     Class<?> type = loader.loadClass("Conf$Plugin");
     @SuppressWarnings("unchecked") Supplier<String> plugin = (Supplier<String>) type.newInstance();
@@ -338,7 +339,9 @@ public class Conf {
   public static class PluginHelper { static int count = 41; public PluginHelper() {} public String name() { return "helper" + (++count) + getClass().getClassLoader().getClass().getSimpleName(); } }
   public static class Plugin extends PluginBase implements Supplier<String> {
     public Plugin() {}
-    public String get() { return base() + new PluginHelper().name(); }
+    public String get() { return base() + new PluginHelper().name() + capturing(); }
+    // A lambda over `this` is built through a method handle, which adds no loading constraint of its own.
+    boolean capturing() { return java.util.stream.Stream.of(1).anyMatch(i -> getClass() != null); }
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}

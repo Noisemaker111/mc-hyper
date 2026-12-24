@@ -212,7 +212,7 @@ priv fn resolve_invoke(
         arg_count = found.2
         return .Some((found.0, found.1))
     }
-    let found = invoke_member(mut vm, cidx, method_idx, op, base_sp, next_local_base, move owner, move mname, move mdesc, move mkey, step_len, mut pc, mut sp, mut local_ops)?
+    let found = invoke_member(mut vm, cidx, method_idx, op, base_sp, next_local_base, move owner, move mname, move mdesc, move mkey, true, step_len, mut pc, mut sp, mut local_ops)?
     let .Some(target) = found else { return .None }
     let .MemberRef { descriptor: again, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
@@ -245,6 +245,7 @@ priv fn invoke_member(
     move mname: str,
     move mdesc: str,
     move mkey: str,
+    symbolic: bool,
     step_len: u64,
     mut pc: u64,
     mut sp: u64,
@@ -373,7 +374,8 @@ priv fn invoke_member(
             }
             fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
         }
-        constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)?
+        // Loading constraints come with resolving a constant-pool reference. A `MemberName` is already resolved.
+        if symbolic { constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)? }
         .Some((resolved_slow.0, resolved_slow.1, target_cid))
 }
 
