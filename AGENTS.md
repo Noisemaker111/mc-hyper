@@ -5,6 +5,7 @@ Drop-in pure-Blood Minecraft server (`hyper-v1` trunk: `blood-jvm/`, `blood-mixi
 ## Working in this repo
 
 - `../modding-accelerator` (MMT) owns shared loader/version knowledge and the Java-vs-Blood oracle (`mmt.cmd dev oracle blood-compat --all-known`, `mmt.cmd dev oracle check --blood`); run it first to batch whole missing subsystems instead of one-by-one fixes.
+- Before working a `blood-jvm/` stop, read [docs/jvm-gaps.md](docs/jvm-gaps.md) (`bun tools/jvm-gaps.ts` refreshes it): every missing native and every JDK stand-in to delete, for all server packs and both clients. Fix them by class, in batches.
 - Keep `blood-jvm/`, `blood-mixin/`, and `blood-mod-aot/` clean so they stay shareable with `../mc-client-hyper`, and update `scoreboard.md` after each measured step.
 - Verify against real read-only Mojang/modpack JARs and real `.nbt`/`.mca` data (using real Mojang `.nbt` and Jigsaw templates in `blood-worldgen/`) with bit-exact HotSpot parity; keep Mojang and mod JARs out of Git.
 - The Blood edit loop is one test run on Linux `dev-box`: `blood-t3 <pkg> -- test`. Use `blood-t3 <pkg> -- verify` (check, lint, scrubbed release tests) only for memory, FFI, or unsafe changes and releases. Keep `package.lock` at the workspace root and leave live ARK servers untouched.
