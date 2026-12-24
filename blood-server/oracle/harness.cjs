@@ -8,6 +8,7 @@ const net = require('node:net')
 const need = createRequire(join(__dirname, '../../blood-refract/e2e/package.json'))
 const { createClient } = need('minecraft-protocol')
 const data = need('minecraft-data')('1.21.1')
+need('./correct-protocol.cjs')('1.21.1')
 
 const Y = 200
 const PASSWORD = 'oracle'
@@ -40,7 +41,14 @@ function rcon (port) {
     pending.set(seq, [resolve, reject])
     socket.write(p)
   })
-  return { socket, login: () => send(3, PASSWORD), run: async text => { const r = await send(2, text); if (process.env.TRACE) console.log("rcon", text, "->", r.slice(0, 100)); return r } }
+  // Stock reads one packet per read and hangs up on two at once, so commands go one at a time.
+  let last = Promise.resolve()
+  const run = text => {
+    const next = last.then(() => send(2, text))
+    last = next.catch(() => {})
+    return next
+  }
+  return { socket, login: () => send(3, PASSWORD), run: async text => { const r = await run(text); if (process.env.TRACE) console.log("rcon", text, "->", r.slice(0, 100)); return r } }
 }
 
 const freePort = () => new Promise(resolve => {

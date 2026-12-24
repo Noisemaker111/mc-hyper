@@ -233,27 +233,8 @@ pub fn ItemStack.is_empty(s: ItemStack) -> bool {
 
 /// Returns the Vanilla max stack size for `item_id` (1 for tools/weapons/filled buckets, 16 for signs/empty buckets, 64 for blocks/materials).
 pub fn item_max_stack(item_id: i32) -> i32 {
-    if (item_id >= ITEM_WOODEN_SWORD && item_id <= ITEM_NETHERITE_SWORD)
-        || (item_id >= ITEM_IRON_HELMET && item_id <= ITEM_GOLDEN_BOOTS)
-        || item_id == ITEM_ENCHANTED_BOOK
-        || item_id == ITEM_WATER_BUCKET
-        || item_id == ITEM_LAVA_BUCKET
-        || item_id == ITEM_FLINT_AND_STEEL
-        || item_id == ITEM_MINECART
-        || item_id == ITEM_SADDLE
-        || item_id == ITEM_ELYTRA
-        || item_id == ITEM_BOW
-        || item_id == ITEM_CROSSBOW
-        || item_id == ITEM_IRON_HORSE_ARMOR
-        || item_id == ITEM_GOLDEN_HORSE_ARMOR
-        || item_id == ITEM_DIAMOND_HORSE_ARMOR
-    {
-        return 1
-    }
-    if item_id == ITEM_BUCKET || item_id == ITEM_OAK_SIGN || item_id == ITEM_ENDER_PEARL {
-        return 16
-    }
-    MAX_STACK_COUNT
+    let .Some(at) = table_find(STACK_ITEM, item_id) else { return MAX_STACK_COUNT }
+    STACK_MAX[at].to_u64().to_i64().to_i32()
 }
 
 /// Starter 36-slot player inventory (`0..9` hotbar populated with real building blocks,
@@ -1116,179 +1097,13 @@ priv fn tool_sword_for_mat(mat: i32) -> i32 {
     }
 }
 
-/// Evaluates a live 2x2 (`dim = 2`, 4 cells) or 3x3 (`dim = 3`, 9 cells) Vanilla crafting grid
-/// and returns the resulting `ItemStack` (or `.None` if no Vanilla recipe matches).
+/// The stock result of a 2x2 (`dim = 2`) or 3x3 (`dim = 3`) crafting grid.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
 pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
-    if dim != 2u64 && dim != 3u64 {
-        return .None
-    }
-    let min_r: u64 = dim
-    let max_r: u64 = 0u64
-    let min_c: u64 = dim
-    let max_c: u64 = 0u64
-    let occupied: u64 = 0u64
-    let single_id: i32 = 0
-
-    for r in 0u64..dim {
-        for c in 0u64..dim {
-            let id: i32 = grid_cell_id(grid, dim, r, c)
-            if id > 0 {
-                occupied += 1u64
-                single_id = id
-                if r < min_r { min_r = r }
-                if r > max_r { max_r = r }
-                if c < min_c { min_c = c }
-                if c > max_c { max_c = c }
-            }
-        }
-    }
-    if occupied == 0u64 {
-        return .None
-    }
-
-    let h: u64 = max_r - min_r + 1u64
-    let w: u64 = max_c - min_c + 1u64
-
-    // 1x1 shapeless conversions
-    if occupied == 1u64 {
-        if single_id == ITEM_OAK_LOG {
-            return .Some(ItemStack { item_id: ITEM_OAK_PLANKS, count: 4 })
-        }
-        if single_id == ITEM_IRON_BLOCK {
-            return .Some(ItemStack { item_id: ITEM_IRON_INGOT, count: 9 })
-        }
-        if single_id == ITEM_GOLD_BLOCK {
-            return .Some(ItemStack { item_id: ITEM_GOLD_INGOT, count: 9 })
-        }
-        if single_id == ITEM_DIAMOND_BLOCK {
-            return .Some(ItemStack { item_id: ITEM_DIAMOND, count: 9 })
-        }
-        return .None
-    }
-
-    // 1x2 vertical recipes (2x2 & 3x3): sticks, torches
-    if w == 1u64 && h == 2u64 && occupied == 2u64 {
-        let top: i32 = grid_cell_id(grid, dim, min_r, min_c)
-        let bot: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c)
-        if top == ITEM_OAK_PLANKS && bot == ITEM_OAK_PLANKS {
-            return .Some(ItemStack { item_id: ITEM_STICK, count: 4 })
-        }
-        if (top == ITEM_COAL || top == ITEM_CHARCOAL) && bot == ITEM_STICK {
-            return .Some(ItemStack { item_id: ITEM_TORCH, count: 4 })
-        }
-        return .None
-    }
-
-    // 2x2 recipes (2x2 & 3x3): crafting_table, sandstone, bricks
-    if w == 2u64 && h == 2u64 && occupied == 4u64 {
-        let a: i32 = grid_cell_id(grid, dim, min_r, min_c)
-        let b: i32 = grid_cell_id(grid, dim, min_r, min_c + 1u64)
-        let c: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c)
-        let d: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c + 1u64)
-        if a == b && b == c && c == d {
-            if a == ITEM_OAK_PLANKS {
-                return .Some(ItemStack { item_id: ITEM_CRAFTING_TABLE, count: 1 })
-            }
-            if a == ITEM_SAND {
-                return .Some(ItemStack { item_id: ITEM_SANDSTONE, count: 1 })
-            }
-            // net/minecraft/data/recipes/RecipeProvider.buildRecipes: four brick items make one bricks block
-            if a == ITEM_BRICK {
-                return .Some(ItemStack { item_id: ITEM_BRICKS, count: 1 })
-            }
-        }
-        return .None
-    }
-
-    // Remaining recipes require a 3x3 crafting table
-    if dim < 3u64 {
-        return .None
-    }
-
-    // 1x3 vertical recipes: shovel (M / S / S) and sword (M / M / S)
-    if w == 1u64 && h == 3u64 && occupied == 3u64 {
-        let r0: i32 = grid_cell_id(grid, dim, 0u64, min_c)
-        let r1: i32 = grid_cell_id(grid, dim, 1u64, min_c)
-        let r2: i32 = grid_cell_id(grid, dim, 2u64, min_c)
-        if r1 == ITEM_STICK && r2 == ITEM_STICK {
-            let shov: i32 = tool_shovel_for_mat(r0)
-            if shov > 0 {
-                return .Some(ItemStack { item_id: shov, count: 1 })
-            }
-        }
-        if r0 == r1 && r2 == ITEM_STICK {
-            let sw: i32 = tool_sword_for_mat(r0)
-            if sw > 0 {
-                return .Some(ItemStack { item_id: sw, count: 1 })
-            }
-        }
-        return .None
-    }
-
-    // 2x3 recipes: axe (MM / MS / _S or mirrored MM / SM / S_)
-    if w == 2u64 && h == 3u64 && occupied == 5u64 {
-        let c00: i32 = grid_cell_id(grid, dim, 0u64, min_c)
-        let c01: i32 = grid_cell_id(grid, dim, 0u64, min_c + 1u64)
-        let c10: i32 = grid_cell_id(grid, dim, 1u64, min_c)
-        let c11: i32 = grid_cell_id(grid, dim, 1u64, min_c + 1u64)
-        let c20: i32 = grid_cell_id(grid, dim, 2u64, min_c)
-        let c21: i32 = grid_cell_id(grid, dim, 2u64, min_c + 1u64)
-        if c00 == c01 && c00 == c10 && c11 == ITEM_STICK && c20 == 0 && c21 == ITEM_STICK {
-            let ax: i32 = tool_axe_for_mat(c00)
-            if ax > 0 { return .Some(ItemStack { item_id: ax, count: 1 }) }
-        }
-        if c00 == c01 && c00 == c11 && c10 == ITEM_STICK && c20 == ITEM_STICK && c21 == 0 {
-            let ax: i32 = tool_axe_for_mat(c00)
-            if ax > 0 { return .Some(ItemStack { item_id: ax, count: 1 }) }
-        }
-        return .None
-    }
-
-    // 3x3 recipes: pickaxe, chest, furnace, 9x mineral blocks
-    if w == 3u64 && h == 3u64 {
-        let c00: i32 = grid_cell_id(grid, dim, 0u64, 0u64)
-        let c01: i32 = grid_cell_id(grid, dim, 0u64, 1u64)
-        let c02: i32 = grid_cell_id(grid, dim, 0u64, 2u64)
-        let c10: i32 = grid_cell_id(grid, dim, 1u64, 0u64)
-        let c11: i32 = grid_cell_id(grid, dim, 1u64, 1u64)
-        let c12: i32 = grid_cell_id(grid, dim, 1u64, 2u64)
-        let c20: i32 = grid_cell_id(grid, dim, 2u64, 0u64)
-        let c21: i32 = grid_cell_id(grid, dim, 2u64, 1u64)
-        let c22: i32 = grid_cell_id(grid, dim, 2u64, 2u64)
-
-        // Pickaxe: MMM / _S_ / _S_
-        if occupied == 5u64 && c00 == c01 && c01 == c02 && c10 == 0 && c11 == ITEM_STICK && c12 == 0 && c20 == 0 && c21 == ITEM_STICK && c22 == 0 {
-            let pk: i32 = tool_pickaxe_for_mat(c00)
-            if pk > 0 {
-                return .Some(ItemStack { item_id: pk, count: 1 })
-            }
-        }
-
-        // Ring (chest / furnace): 8 identical around empty center
-        if occupied == 8u64 && c11 == 0 && c00 == c01 && c00 == c02 && c00 == c10 && c00 == c12 && c00 == c20 && c00 == c21 && c00 == c22 {
-            if c00 == ITEM_OAK_PLANKS {
-                return .Some(ItemStack { item_id: ITEM_CHEST, count: 1 })
-            }
-            if c00 == ITEM_COBBLESTONE {
-                return .Some(ItemStack { item_id: ITEM_FURNACE, count: 1 })
-            }
-        }
-
-        // Full 3x3 mineral storage blocks
-        if occupied == 9u64 && c00 == c01 && c00 == c02 && c00 == c10 && c00 == c11 && c00 == c12 && c00 == c20 && c00 == c21 && c00 == c22 {
-            if c00 == ITEM_IRON_INGOT {
-                return .Some(ItemStack { item_id: ITEM_IRON_BLOCK, count: 1 })
-            }
-            if c00 == ITEM_GOLD_INGOT {
-                return .Some(ItemStack { item_id: ITEM_GOLD_BLOCK, count: 1 })
-            }
-            if c00 == ITEM_DIAMOND {
-                return .Some(ItemStack { item_id: ITEM_DIAMOND_BLOCK, count: 1 })
-            }
-        }
-    }
-
-    .None
+    if dim != 2u64 && dim != 3u64 { return .None }
+    let .Some(recipe) = match_crafting(grid, dim) else { return .None }
+    .Some(crafting_result(recipe))
 }
 
 /// Builds the full wire slot array for `ContainerSetContentS2C` (`0x13`):
@@ -1419,14 +1234,7 @@ pub fn apply_container_click(
                 if cur_res.item_id != result.item_id { break }
                 let (added, _) = hotbar_add_item(mut inv, cur_res.item_id, cur_res.count)
                 if added < cur_res.count { break }
-                for gi in 0u64..grid_cells {
-                    if !craft_grid[gi].is_empty() {
-                        craft_grid[gi].count -= 1
-                        if craft_grid[gi].count <= 0 {
-                            craft_grid[gi] = ItemStack.empty()
-                        }
-                    }
-                }
+                consume_grid(mut craft_grid, grid_cells, mut inv)
                 cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim)
                 cycles += 1
             }
@@ -1447,14 +1255,7 @@ pub fn apply_container_click(
         } else {
             ItemStack { item_id: carried.item_id, count: carried.count + result.count }
         }
-        for gi in 0u64..grid_cells {
-            if !craft_grid[gi].is_empty() {
-                craft_grid[gi].count -= 1
-                if craft_grid[gi].count <= 0 {
-                    craft_grid[gi] = ItemStack.empty()
-                }
-            }
-        }
+        consume_grid(mut craft_grid, grid_cells, mut inv)
         return next_carried
     }
 
@@ -1527,105 +1328,6 @@ pub fn apply_container_click(
     nc
 }
 
-/// Executes a survival crafting recipe via `/craft <recipe>` against player inventory.
-pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, recipe: str) -> Result<str, str> {
-    let r: str = if recipe.starts_with("minecraft:") {
-        recipe[10u64..recipe.len()].clone()
-    } else {
-        recipe.clone()
-    }
-    if r == "oak_planks" {
-        if !hotbar_consume_item(mut inv, ITEM_OAK_LOG, 1) {
-            return .Err("Need 1x oak_log to craft 4x oak_planks")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_OAK_PLANKS, 4)
-        return .Ok("Crafted ${added}x oak_planks from 1x oak_log")
-    }
-    if r == "stick" || r == "sticks" {
-        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 2) {
-            return .Err("Need 2x oak_planks to craft 4x stick")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_STICK, 4)
-        return .Ok("Crafted ${added}x stick from 2x oak_planks")
-    }
-    if r == "crafting_table" {
-        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 4) {
-            return .Err("Need 4x oak_planks to craft 1x crafting_table")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_CRAFTING_TABLE, 1)
-        return .Ok("Crafted ${added}x crafting_table from 4x oak_planks")
-    }
-    if r == "chest" {
-        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 8) {
-            return .Err("Need 8x oak_planks to craft 1x chest")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_CHEST, 1)
-        return .Ok("Crafted ${added}x chest from 8x oak_planks")
-    }
-    if r == "furnace" {
-        if !hotbar_consume_item(mut inv, ITEM_COBBLESTONE, 8) {
-            return .Err("Need 8x cobblestone to craft 1x furnace")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_FURNACE, 1)
-        return .Ok("Crafted ${added}x furnace from 8x cobblestone")
-    }
-    // net/minecraft/data/recipes/RecipeProvider.buildRecipes
-    if r == "bricks" {
-        if !hotbar_consume_item(mut inv, ITEM_BRICK, 4) {
-            return .Err("Need 4x brick to craft 1x bricks")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_BRICKS, 1)
-        return .Ok("Crafted ${added}x bricks from 4x brick")
-    }
-    if r == "torch" {
-        if hotbar_consume_item(mut inv, ITEM_COAL, 1) && hotbar_consume_item(mut inv, ITEM_STICK, 1) {
-            let (added, _) = hotbar_add_item(mut inv, ITEM_TORCH, 4)
-            return .Ok("Crafted ${added}x torch from 1x coal + 1x stick")
-        }
-        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 1) {
-            return .Err("Need 1x coal + 1x stick (or 1x oak_planks) to craft 4x torch")
-        }
-        let (added, _) = hotbar_add_item(mut inv, ITEM_TORCH, 4)
-        return .Ok("Crafted ${added}x torch from 1x oak_planks")
-    }
-    if r == "wooden_pickaxe" {
-        if hotbar_count_item(inv.view_of(), ITEM_OAK_PLANKS) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
-            return .Err("Need 3x oak_planks + 2x stick to craft 1x wooden_pickaxe")
-        }
-        let _ = hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 3)
-        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
-        let (added, _) = hotbar_add_item(mut inv, ITEM_WOODEN_PICKAXE, 1)
-        return .Ok("Crafted ${added}x wooden_pickaxe")
-    }
-    if r == "stone_pickaxe" {
-        if hotbar_count_item(inv.view_of(), ITEM_COBBLESTONE) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
-            return .Err("Need 3x cobblestone + 2x stick to craft 1x stone_pickaxe")
-        }
-        let _ = hotbar_consume_item(mut inv, ITEM_COBBLESTONE, 3)
-        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
-        let (added, _) = hotbar_add_item(mut inv, ITEM_STONE_PICKAXE, 1)
-        return .Ok("Crafted ${added}x stone_pickaxe")
-    }
-    if r == "iron_pickaxe" {
-        if hotbar_count_item(inv.view_of(), ITEM_IRON_INGOT) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
-            return .Err("Need 3x iron_ingot + 2x stick to craft 1x iron_pickaxe")
-        }
-        let _ = hotbar_consume_item(mut inv, ITEM_IRON_INGOT, 3)
-        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
-        let (added, _) = hotbar_add_item(mut inv, ITEM_IRON_PICKAXE, 1)
-        return .Ok("Crafted ${added}x iron_pickaxe")
-    }
-    if r == "diamond_pickaxe" {
-        if hotbar_count_item(inv.view_of(), ITEM_DIAMOND) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
-            return .Err("Need 3x diamond + 2x stick to craft 1x diamond_pickaxe")
-        }
-        let _ = hotbar_consume_item(mut inv, ITEM_DIAMOND, 3)
-        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
-        let (added, _) = hotbar_add_item(mut inv, ITEM_DIAMOND_PICKAXE, 1)
-        return .Ok("Crafted ${added}x diamond_pickaxe")
-    }
-    .Err("Unknown recipe '${recipe}'. Try: oak_planks, stick, crafting_table, chest, furnace, bricks, torch, wooden_pickaxe, stone_pickaxe, iron_pickaxe, diamond_pickaxe")
-}
 
 /// Checks whether a block at `pos` is within player reach distance from eye position `(px, py+1.62, pz)`.
 pub fn is_within_reach(px: f64, py: f64, pz: f64, pos: mc_world.BlockPos, game_mode: i32) -> bool {

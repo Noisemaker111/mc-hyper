@@ -619,6 +619,19 @@ pub fn handle_anvil_container_click(mut conn: ConnState, pkt: ClickContainerPack
     } else {
         .None
     }
+    // Shift sends the stack to the first free input slot.
+    if pkt.mode == 1 && inv_idx_opt is .Some(from) && from < conn.hotbar.len() {
+        for si in 0u64..2u64 {
+            if conn.hotbar[from].is_empty() || !conn.station_slots[si].is_empty() { continue }
+            conn.station_slots[si] = conn.hotbar[from]
+            conn.station_names[si] = conn.item_custom_names[from].clone()
+            conn.hotbar[from] = ItemStack.empty()
+            conn.item_custom_names[from] = ""
+        }
+        recompute_anvil_output(mut conn)
+        sync_anvil_window(mut conn, pkt.window_id)
+        return
+    }
     if inv_idx_opt is .Some(inv_idx) && inv_idx < conn.hotbar.len() {
         let prev_slot = conn.hotbar[inv_idx]
         let prev_name: str = conn.item_custom_names[inv_idx].clone()

@@ -14,14 +14,15 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = ['1.8.9', '1.12.2', '1.16.5', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.16.2', '1.16.3', '1.16.5', '1.18.1', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
 // Before the flattening there are no registry reports, and mobs keep their numbers from 1.8 to 1.12.
-const numeric = v => v === '1.8.9' || v === '1.12.2'
+const numeric = v => ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2'].includes(v)
 const bare = name => name.replace(/^minecraft:/, '')
 const host = '127.0.0.1'
+const correctProtocol = require('./correct-protocol.cjs')
 
 const reports = {}
 function report (version, registry) {
@@ -36,7 +37,9 @@ function names (version, kind) {
   if (!numeric(version)) return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
   const data = mcData(version)
   const out = []
-  for (const e of { entity: data.entitiesArray, sound: data.soundsArray, item: data.itemsArray }[kind]) out[e.id] = e.name
+  for (const e of { entity: data.entitiesArray, sound: data.soundsArray ?? [], item: data.itemsArray }[kind]) out[e.id] = e.name
+  // The 1.12 releases share one sound registry, which only 1.12.2's data lists.
+  if (kind === 'sound' && version.startsWith('1.12') && !out.length) return names('1.12.2', kind)
   return out
 }
 const lookup = (list, name) => {
@@ -62,28 +65,6 @@ function soundFiles (version) {
     return out
   }
   return files
-}
-
-// The parsing library takes its numbering from minecraft-data, which is wrong for some registries:
-// give it Mojang's before it compiles a protocol.
-function correctProtocol (version) {
-  if (numeric(version)) return
-  const protocol = mcData(version).protocol
-  const fix = (node) => {
-    if (!node || typeof node !== 'object') return
-    if (Array.isArray(node) && node[0] === 'mapper') {
-      const values = Object.values(node[1].mappings)
-      for (const registry of ['recipe_serializer', 'particle_type']) {
-        const real = report(version, registry)
-        if (values.length >= 8 && values.filter(v => real.includes(bare(v))).length >= 0.7 * Math.max(values.length, real.length)) {
-          const prefix = values[0].startsWith('minecraft:') ? 'minecraft:' : ''
-          node[1].mappings = Object.fromEntries(real.map((n, id) => [id, prefix + n]))
-        }
-      }
-    }
-    Object.values(node).forEach(fix)
-  }
-  fix(protocol)
 }
 
 // Mojang's own recipe files: what every recipe id makes and takes.

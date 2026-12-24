@@ -4,6 +4,7 @@ namespace refract
 
 pub const SERVER_PROTO: i32 = 767
 pub const P_1_8: i32 = 47
+pub const P_1_11: i32 = 315
 pub const P_1_12_2: i32 = 340
 pub const P_1_16_5: i32 = 754
 pub const P_1_17: i32 = 755
@@ -83,7 +84,9 @@ pub fn classic_play(proto: i32) -> bool { proto < P_1_19 }
 /// Flattened item ids with the pre-component Slot encoding (1.19.4 to 1.20.4).
 pub fn nbt_slots(proto: i32) -> bool { !numeric(proto) && proto < P_1_20_6 }
 /// Blocks and items are numbers with metadata, from before the flattening.
-pub fn numeric(proto: i32) -> bool { proto == P_1_8 || proto == P_1_12_2 }
+pub fn numeric(proto: i32) -> bool { proto <= P_1_12_2 }
+/// 1.9 to 1.12.2: an item the client lacks is a numbered diamond hoe its resource pack retextures.
+pub fn numbered_hoe(proto: i32) -> bool { numeric(proto) && proto != P_1_8 }
 /// The client's world holds heights 0 to 255 only, and window clicks are confirmed (before 1.17).
 pub fn low_world(proto: i32) -> bool { proto < P_1_17 }
 /// Text components travel as JSON strings (before 1.20.3).
@@ -297,7 +300,7 @@ priv fn mark_same(mut t: Tables) {
         let name = t.client.packets[i].name.clone()
         if carries_ids(name) { continue }
         // 1.12.2 names plugin channels differently.
-        if t.proto == P_1_12_2 && name == "custom_payload" { continue }
+        if numbered_hoe(t.proto) && name == "custom_payload" { continue }
         for dir in 0..2 {
             let d = if dir == 0 { "c" } else { "s" }
             let .Some(ci) = t.client.packet_by_name("play", d, name) else { continue }

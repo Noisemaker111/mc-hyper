@@ -11,10 +11,19 @@ const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json
 const SERVER = "1.21.1";
 // Every connectable version, oldest first: adding one here generates its tables. `pack` is its
 // resource-pack format, for the items it lacks.
-const VERSIONS = [
+// `as` names the version whose blocks an otherwise separate protocol shares.
+const VERSIONS: { name: string; pack: number; as?: string }[] = [
   { name: "1.8.9", pack: 1 },
+  { name: "1.9.4", pack: 2 },
+  { name: "1.10.2", pack: 2 },
+  { name: "1.11.2", pack: 3 },
+  { name: "1.12", pack: 3 },
+  { name: "1.12.1", pack: 3 },
   { name: "1.12.2", pack: 3 },
+  { name: "1.16.2", pack: 6, as: "1.16.5" },
+  { name: "1.16.3", pack: 6, as: "1.16.5" },
   { name: "1.16.5", pack: 6 },
+  { name: "1.18.1", pack: 8, as: "1.18.2" },
   { name: "1.18.2", pack: 8 },
   { name: "1.19.4", pack: 13 },
   { name: "1.20.1", pack: 15 },
@@ -27,11 +36,11 @@ const VERSIONS = [
 ];
 const CLIENTS = VERSIONS.map((v) => v.name);
 // Versions from before the flattening address blocks and items by numeric id and metadata.
-const NUMERIC = ["1.8.9", "1.12.2"];
+const NUMERIC = ["1.8.9", "1.9.4", "1.10.2", "1.11.2", "1.12", "1.12.1", "1.12.2"];
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
 const CHECKPOINTS = ["1.8.9", "1.12.2", "1.13.2", "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
-const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
+const data: Record<string, any> = Object.fromEntries([...new Set([...CHECKPOINTS, ...CLIENTS])].map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
   if (a < 0 || b < 0) throw new Error(`Unknown registry checkpoint: ${from} -> ${to}`);
@@ -289,7 +298,8 @@ function numericBlockEdge(from: string, to: string): number[] {
       const props = stateProps(b, s - b.minStateId);
       let best = entries[0], score = -Infinity;
       for (const e of entries) {
-        const sc = Object.entries(e.props).reduce((n, [k, v]) => n + (props[k] === v ? 1 : -1), 0);
+        // Which half or part of a two-cell block this is outweighs how it is turned or hinged.
+        const sc = Object.entries(e.props).reduce((n, [k, v]) => n + (props[k] === v ? 1 : -1) * (k === "half" || k === "part" ? 8 : 1), 0);
         if (sc > score) { best = e; score = sc; }
       }
       out[s] = best.key;
@@ -307,7 +317,8 @@ const registry = (v: string, kind: keyof typeof REPORT): string[] => {
   if (stocks[v]) return reportNames(stocks[v], REPORT[kind]);
   const d = data[v];
   const list: any[] = kind === "item" ? d.itemsArray : kind === "entity" ? d.entitiesArray
-    : kind === "particle" ? d.particlesArray : d.soundsArray;
+    // The 1.12 releases share one sound registry, which minecraft-data lists only for 1.12.2.
+    : kind === "particle" ? d.particlesArray : d.soundsArray ?? data["1.12.2"].soundsArray;
   const out: string[] = [];
   for (const e of list) out[e.id] = e.name;
   return out;
@@ -506,7 +517,7 @@ for (const v of CLIENTS) {
     // Particle names lost their underscores' places at the flattening.
     table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
-    table("B", compose(route(SERVER, v), blockEdge));
+    table("B", compose(route(SERVER, VERSIONS.find((x) => x.name === v)!.as ?? v), blockEdge));
     const custom = customItems(v);
     const items = nameMap(SERVER, v, "item");
     for (const c of custom) items[c.id] = dst.itemsByName[c.base].id;

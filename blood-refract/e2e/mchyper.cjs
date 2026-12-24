@@ -12,6 +12,8 @@ const mcData = require('minecraft-data')
 const Chunk = require('prismarine-chunk')
 const { Vec3 } = require('vec3')
 const { addRegistryColumn } = require('./registry-column.cjs')
+const correctProtocol = require('./correct-protocol.cjs')
+const useWindows = require('./windows.cjs')
 const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
@@ -22,14 +24,14 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = ['1.8.9', '1.12.2', '1.16.5', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.16.2', '1.16.3', '1.16.5', '1.18.1', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 // Pre-flattening clients address items and blocks by number; clients before 1.17 hold heights 0 to 255.
-const numeric = v => v === '1.8.9' || v === '1.12.2'
-const lifted = v => numeric(v) || v === '1.16.5'
+const numeric = v => ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2'].includes(v)
+const lifted = v => numeric(v) || v.startsWith('1.16.')
 const nbtSlots = v => mcData(v).version.version < 766 && !numeric(v)
 const password = 'local-refract-test'
 const host = '127.0.0.1'
-const deadline = AbortSignal.timeout(600000)
+const deadline = AbortSignal.timeout(Number(process.env.REFRACT_DEADLINE ?? 600000))
 
 function rcon (port) {
   const socket = net.connect(port, host).setNoDelay(true)
@@ -100,11 +102,13 @@ async function placeAll (client, version, data, admin, at, held, seen, wait, flu
     const location = { x, y: y - 1 + lift, z }
     client.write('block_place', version === '1.8.9'
       ? { location, direction: 1, heldItem: held.get(p.id), cursorX: 8, cursorY: 16, cursorZ: 8 }
-      : { hand: 0, location, direction: 1, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
+      : mcData(version).version.version < 315
+        ? { hand: 0, location, direction: 1, cursorX: 8, cursorY: 16, cursorZ: 8 }
+        : { hand: 0, location, direction: 1, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
     await flush()
     for (const [dx, dy, dz, state] of [[0, 0, 0, p.state], ...p.extras]) {
       const got = seen.get(`${x + dx},${y + dy + lift},${z + dz}`)
-      if (got !== translate(state)) wrong.push(`${source.items[p.id].name}: ${got} != ${translate(state)}`)
+      if (got !== translate(state)) wrong.push(`${source.items[p.id].name}@${dx},${dy},${dz}: ${got} != ${translate(state)}`)
     }
   }
   return { placed: placements.length, wrong }
@@ -157,7 +161,7 @@ async function verify (version, port, admin, fixture, lane) {
   let reply = ''
   let position, chunk, tags, pack, boss, failure
   let wake = () => {}
-  client.on('error', e => { failure = e; wake() })
+  client.on('error', e => { failure = new Error(`${version}: ${e.message.slice(0, 300)}`); wake() })
   client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
   client.on('packet', (p, meta, buf) => {
     packets.add(`${meta.state}/${meta.name}`)
@@ -244,7 +248,7 @@ async function verify (version, port, admin, fixture, lane) {
         const old = listed && known(listed[0]) ? listed : (namesake !== undefined && !legacy[`${namesake}:0`] ? [namesake, 0] : undefined)
         if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, `${version}: ${item.name}`)
         else {
-          if (version === '1.12.2') {
+          if (version !== '1.8.9') {
             assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
             assert.ok(actual.itemDamage > 0 && actual.nbtData?.value?.Unbreakable, item.name)
           } else {
@@ -306,16 +310,27 @@ async function verify (version, port, admin, fixture, lane) {
       await wait(() => replies > before, 'command reply')
     }
     const placing = await placeAll(client, version, data, admin, [fixture.x * 16 + 2 + lane * 3, 150, fixture.z * 16 + 8], itemsOnWire, seen, wait, flush)
+    const windows = await useWindows({ client, version, data, source, admin, at: [fixture.x * 16 + 2 + lane * 3, 160, fixture.z * 16 + 8], held: itemsOnWire, wait, flush })
     client.chat('/dim end')
     const dragon = await wait(() => boss, 'real Ender Dragon boss bar after the dimension command')
     assert.match(JSON.stringify(dragon.title), /dragon/i)
     assert.ok(dragon.health > 0 && dragon.health <= 1)
     return { version, chunk, items, custom, packBytes, recipes: recipes.length - recipeGaps.length, recipeGaps,
-      placing, packets: packets.size, registries: Object.keys(registries).length,
+      placing, windows, packets: packets.size, registries: Object.keys(registries).length,
       tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
   } finally {
     deadline.removeEventListener('abort', abort)
     client.end()
+  }
+}
+
+// Block states count through their properties with the last one fastest.
+function stateHalf (block, state) {
+  let index = state - block.minStateId
+  for (let i = block.states.length - 1; i >= 0; i--) {
+    const prop = block.states[i]
+    if (prop.name === 'half') return prop.values[index % prop.num_values]
+    index = Math.floor(index / prop.num_values)
   }
 }
 
@@ -327,8 +342,8 @@ function checkChunk (native, translated, fixture) {
   const column = new (Chunk(version))({ minY: low ? 0 : -64, worldHeight: low ? 256 : 384 })
   // The old direct palette uses 13 wire bits, not the bit width of minecraft-data's highest
   // registered ID (12). See ViaVersion ChunkSectionType1_9.GLOBAL_PALETTE.
-  if (version === '1.12.2') column.maxBitsPerBlock = 13
-  if (version === '1.16.5') column.maxBitsPerBlock = 15
+  if (old && version !== '1.8.9') column.maxBitsPerBlock = 13
+  if (version.startsWith('1.16.')) column.maxBitsPerBlock = 15
   const oracle = new (Chunk('1.21.1'))({ minY: -64, worldHeight: 384 })
   oracle.load(native.chunkData)
   assert.deepEqual([chunk.x, chunk.z], [native.x, native.z], 'compared chunk coordinates')
@@ -352,6 +367,15 @@ function checkChunk (native, translated, fixture) {
       assert.ok(old ? oldStates[`${id >> 4}:${id & 15}`] && data.blocks[id >> 4] : data.blocksByStateId?.[id] ?? data.blocksArray.some(b => id >= b.minStateId && id <= b.maxStateId), `${version}: invalid target state ${id}`)
     }
   }
+  // Two-cell doors stay two cells: the old games keep the upper half in the fourth metadata bit.
+  if (old) {
+    for (const block of source.blocksArray.filter(b => b.name.endsWith('_door'))) {
+      for (let s = block.minStateId; s <= block.maxStateId; s++) {
+        const upper = stateHalf(block, s) === 'upper'
+        assert.equal((map[s] & 15) >= 8, upper, `${version}: ${block.name} state ${s} changes half`)
+      }
+    }
+  }
   const states = new Set()
   const blocks = new Set()
   let cells = 0
@@ -371,6 +395,7 @@ function checkChunk (native, translated, fixture) {
 }
 
 async function main () {
+  versions.forEach(correctProtocol)
   const root = mkdtempSync(join(tmpdir(), 'refract-proof-'))
   let server, exited, admin
   try {
@@ -401,6 +426,7 @@ async function main () {
     assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')
     for (const r of results) {
       const blocks = checkChunk(native.chunk, r, fixture)
+      console.log(`${r.version}: ${r.windows} block windows opened and used`)
       console.log(`${r.version}: ${r.placing.placed} block items placed, ${r.placing.wrong.length} wrong cells ${r.placing.wrong.slice(0, 8).join('; ')}`)
       assert.equal(r.placing.wrong.length, 0, `${r.version}: placed blocks differ from stock`)
       assert.equal(r.recipes, native.recipes, `${r.version}: live crafting differs from native`)

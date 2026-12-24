@@ -1,0 +1,59 @@
+/// Windows whose layout an older client lacks. Such a window is shown as a 3x3 grid holding the
+/// server's slots in order, the rest of the grid blank, so every slot can still be clicked.
+///
+/// @derived net/minecraft/world/inventory/MenuType
+namespace refract
+
+pub const MENU_GENERIC_3X3: i64 = 6
+priv const MENU_BREWING_STAND: i64 = 11
+priv const MENU_GRINDSTONE: i64 = 15
+priv const MENU_SMITHING: i64 = 21
+priv const GRID: i64 = 9
+
+/// Server slots of `menu` when a client of `proto` has to see it as a grid; 0 when it has the window.
+/// The template slot joined the smithing table in 1.19.4; before the flattening there was no
+/// grindstone or smithing table, and 1.8's brewing stand had no fuel slot.
+pub fn grid_slots(proto: i32, menu: i64) -> i64 {
+    if menu == MENU_SMITHING && proto < P_1_19_4 { return 4 }
+    if numeric(proto) && menu == MENU_GRINDSTONE { return 3 }
+    if proto == P_1_8 && menu == MENU_BREWING_STAND { return 5 }
+    0
+}
+
+/// Fits a packet of the open grid window to the client; `false` for one it has no place for.
+pub fn pad_down(mut s: Session, mut d: Doc, name: str, root: u32) -> bool {
+    if s.grid_slots == 0 || d.num(root, "windowId") != s.window_id { return true }
+    // A grid has no progress bars.
+    if name == "craft_progress_bar" { return false }
+    let blank = GRID - s.grid_slots
+    if name == "set_slot" {
+        let slot = d.num(root, "slot")
+        if slot >= s.grid_slots { d.set_int(root, "slot", slot + blank) }
+    } else if name == "window_items" && d.find(root, "items") is .Some(list) && d.count(list) >= s.grid_slots.to_u64() {
+        let kids: Vec<u32> = []
+        for i in 0..d.count(list) {
+            if i == s.grid_slots.to_u64() {
+                for _ in 0..blank {
+                    let empty = d.add(Node { kind: K_STRUCT, slot: true })
+                    let zero = d.int(0)
+                    d.set(empty, "itemCount", zero)
+                    kids.push(empty)
+                }
+            }
+            kids.push(d.at(list, i))
+        }
+        d.n[list.to_u64()].kids = kids
+    }
+    true
+}
+
+/// Numbers a click in the grid window the way the server does; a blank cell becomes no slot.
+pub fn pad_up(s: Session, mut d: Doc, name: str, root: u32) {
+    if s.grid_slots == 0 || name != "window_click" || d.num(root, "windowId") != s.window_id { return }
+    let slot = d.num(root, "slot")
+    if slot >= GRID {
+        d.set_int(root, "slot", slot - (GRID - s.grid_slots))
+    } else if slot >= s.grid_slots {
+        d.set_int(root, "slot", -1)
+    }
+}

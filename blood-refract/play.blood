@@ -251,7 +251,8 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         let menu = d.num(root, "inventoryType")
         s.window_menu = menu
         s.window_id = d.num(root, "windowId")
-        d.set_int(root, "inventoryType", t.menu(menu))
+        s.grid_slots = grid_slots(t.proto, menu)
+        d.set_int(root, "inventoryType", t.menu(if s.grid_slots > 0 { MENU_GENERIC_3X3 } else { menu }))
         if json_text(t.proto) && menu == MENU_CRAFTER {
             // These clients have no words for the crafter's own title.
             let title = d.add(Node { kind: K_STR, tag: 8u8, s: "Autocrafter" })
@@ -259,6 +260,7 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         }
     } else if name == "set_slot" || name == "window_items" || name == "craft_progress_bar" {
         if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
+        if !pad_down(mut s, mut d, name, root) { return false }
         if json_text(t.proto) && drop_crafter_result(mut s, mut d, name, root) { return false }
     } else if name == "sound_effect" || name == "entity_sound_effect" {
         if !remap_sound(t, mut d, root, name) { return false }
@@ -464,8 +466,10 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         if d.find(root, "location") is .Some(at) { lift(mut d, at, -LOW_LIFT) }
     }
     if t.proto == P_1_8 { to = protocol_18_up(s, mut d, name, root) }
+    // 1.9 and 1.10 send the clicked point in sixteenths of a block, as 1.8 did.
+    if t.proto > P_1_8 && t.proto < P_1_11 && name == "block_place" { cursor_fractions(mut d, root) }
     if to == "held_item_slot" { s.held = d.num(root, "slotId").to_u64() % 9 }
-    if t.proto == P_1_12_2 && name == "block_place" && d.num(root, "hand") == 0 {
+    if numbered_hoe(t.proto) && name == "block_place" && d.num(root, "hand") == 0 {
         let held = s.hotbar[s.held]
         if t.custom_by_server.lookup(held) is .Some(at) && !t.custom[at].block {
             s.pending_use = s.sequence
@@ -473,6 +477,7 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if classic_play(t.proto) { to = classic_up(mut s, mut d, to, root) }
     if display_protocol(t.proto) { recipe_name_up(s, mut d, name, root) }
+    pad_up(s, mut d, to, root)
     if name == "close_window" { s.window_menu = -1 }
     if t.proto == P_1_19_4 && name == "update_sign" { d.set_int(root, "isFrontText", 1) }
     convert_slots(t, mut d, root, true)

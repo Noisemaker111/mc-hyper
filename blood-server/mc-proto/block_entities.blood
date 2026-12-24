@@ -36,6 +36,10 @@ pub enum BlockEntityKind {
     Dispenser,
     Dropper,
     Sign,
+    TrappedChest,
+    Barrel,
+    ShulkerBox,
+    Crafter,
 }
 
 pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
@@ -49,13 +53,20 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Dispenser => "minecraft:dispenser",
         .Dropper => "minecraft:dropper",
         .Sign => "minecraft:sign",
+        .TrappedChest => "minecraft:trapped_chest",
+        .Barrel => "minecraft:barrel",
+        .ShulkerBox => "minecraft:shulker_box",
+        .Crafter => "minecraft:crafter",
     }
 }
 
 pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
     match id {
         "minecraft:chest" => .Some(.Chest),
-        "minecraft:trapped_chest" => .Some(.Chest),
+        "minecraft:trapped_chest" => .Some(.TrappedChest),
+        "minecraft:barrel" => .Some(.Barrel),
+        "minecraft:shulker_box" => .Some(.ShulkerBox),
+        "minecraft:crafter" => .Some(.Crafter),
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
@@ -70,34 +81,8 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
 }
 
 pub fn block_entity_kind_for_state(state_id: u16) -> Option<BlockEntityKind> {
-    if mc_world.is_chest_state(state_id) {
-        return .Some(.Chest)
-    }
-    if mc_world.is_furnace_state(state_id) {
-        return .Some(.Furnace)
-    }
-    if mc_world.is_blast_furnace_state(state_id) {
-        return .Some(.BlastFurnace)
-    }
-    if mc_world.is_smoker_state(state_id) {
-        return .Some(.Smoker)
-    }
-    if mc_world.is_brewing_stand_state(state_id) {
-        return .Some(.BrewingStand)
-    }
-    if mc_world.is_hopper_state(state_id) {
-        return .Some(.Hopper)
-    }
-    if mc_world.is_dispenser_state(state_id) {
-        return .Some(.Dispenser)
-    }
-    if mc_world.is_dropper_state(state_id) {
-        return .Some(.Dropper)
-    }
-    if mc_world.is_sign_state(state_id) {
-        return .Some(.Sign)
-    }
-    .None
+    if mc_world.is_sign_state(state_id) { return .Some(.Sign) }
+    menu_block_entity(block_menu(state_id))
 }
 
 pub fn furnace_cook_total_ticks(kind: BlockEntityKind) -> i16 {
@@ -124,53 +109,21 @@ pub fn furnace_window_title(kind: BlockEntityKind) -> str {
     }
 }
 
-/// Vanilla 1.21.1 smelting recipes (`input_item_id` -> `output_item_id`).
+/// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
 pub fn furnace_smelt_result(input_item_id: i32, kind: BlockEntityKind) -> Option<i32> {
-    // Ores & raw metals (Furnace + Blast Furnace)
-    let is_metal_smelter: bool = kind == .Furnace || kind == .BlastFurnace
-    if is_metal_smelter {
-        if input_item_id == ITEM_IRON_ORE || input_item_id == ITEM_RAW_IRON {
-            return .Some(ITEM_IRON_INGOT)
-        }
-        if input_item_id == ITEM_GOLD_ORE || input_item_id == ITEM_RAW_GOLD {
-            return .Some(ITEM_GOLD_INGOT)
-        }
-        if input_item_id == ITEM_RAW_COPPER {
-            return .Some(ITEM_COPPER_INGOT)
-        }
+    let cooker: u8 = match kind {
+        .Furnace => COOK_SMELTING,
+        .BlastFurnace => COOK_BLASTING,
+        .Smoker => COOK_SMOKING,
+        _ => 0u8,
     }
-    // Food cooking (Furnace + Smoker)
-    let is_food_cooker: bool = kind == .Furnace || kind == .Smoker
-    if is_food_cooker {
-        if input_item_id == ITEM_BEEF { return .Some(ITEM_COOKED_BEEF) }
-        if input_item_id == ITEM_PORKCHOP { return .Some(ITEM_COOKED_PORKCHOP) }
-        if input_item_id == ITEM_MUTTON { return .Some(ITEM_COOKED_MUTTON) }
-        if input_item_id == ITEM_CHICKEN { return .Some(ITEM_COOKED_CHICKEN) }
-    }
-    // General smelting (regular Furnace only)
-    if kind == .Furnace {
-        if input_item_id == ITEM_COBBLESTONE { return .Some(ITEM_STONE) }
-        if input_item_id == ITEM_SAND { return .Some(ITEM_GLASS) }
-        if input_item_id == ITEM_OAK_LOG { return .Some(ITEM_CHARCOAL) }
-    }
-    .None
+    let .Some((out, _)) = cooking_result(input_item_id, cooker) else { return .None }
+    .Some(out)
 }
 
-/// Vanilla 1.21.1 fuel burn duration in server ticks (20 TPS).
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.getBurnDuration
 pub fn furnace_fuel_burn_ticks(fuel_item_id: i32) -> i16 {
-    if fuel_item_id == ITEM_COAL || fuel_item_id == ITEM_CHARCOAL {
-        return 1600i16
-    }
-    if fuel_item_id == ITEM_OAK_LOG || fuel_item_id == ITEM_OAK_PLANKS {
-        return 300i16
-    }
-    if fuel_item_id == ITEM_STICK {
-        return 100i16
-    }
-    if fuel_item_id == ITEM_LAVA_BUCKET {
-        return 20000i16
-    }
-    0i16
+    fuel_ticks(fuel_item_id)
 }
 
 pub struct LiveBlockEntity {
@@ -205,6 +158,8 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .Dispenser => DISPENSER_SLOT_COUNT,
         .Dropper => DISPENSER_SLOT_COUNT,
         .Sign => 0u64,
+        .TrappedChest | .Barrel | .ShulkerBox => CHEST_SLOT_COUNT,
+        .Crafter => DISPENSER_SLOT_COUNT,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
     let slot_enchants = Vec.with_capacity<Vec<ItemEnchantment>>(n_slots)
@@ -465,22 +420,6 @@ pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_wor
 // Vanilla 1.21.1 Chest (63 slots) & Furnace (39 slots) Container Windows
 // ---------------------------------------------------------------------------
 
-/// Builds the 63-slot wire array for `minecraft:generic_9x3` Chest (`window_type = 2`):
-/// `0..=26` chest, `27..=53` main player inventory (`9..36`), `54..=62` hotbar (`0..9`).
-pub fn build_chest_window_slots(chest_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
-    let out = Vec.with_capacity<ItemStack>(63u64)
-    for i in 0u64..CHEST_SLOT_COUNT {
-        out.push(if i < chest_slots.len() { chest_slots[i] } else { ItemStack.empty() })
-    }
-    for i in 9u64..36u64 {
-        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
-    }
-    for i in 0u64..9u64 {
-        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
-    }
-    out
-}
-
 /// Builds the 39-slot wire array for Furnace / Blast Furnace / Smoker:
 /// `0` input, `1` fuel, `2` output, `3..=29` main inv (`9..36`), `30..=38` hotbar (`0..9`).
 pub fn build_furnace_window_slots(furnace_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
@@ -497,333 +436,6 @@ pub fn build_furnace_window_slots(furnace_slots: [ItemStack], inv: [ItemStack]) 
     out
 }
 
-priv fn container_insert_into_range(
-    mut dst: Vec<ItemStack>,
-    start: u64,
-    end_excl: u64,
-    item_id: i32,
-    count: i32,
-) -> i32 {
-    let max_st: i32 = item_max_stack(item_id)
-    let rem: i32 = count
-    for i in start..end_excl {
-        if rem <= 0 { break }
-        if i < dst.len() && dst[i].item_id == item_id && dst[i].count < max_st {
-            let space: i32 = max_st - dst[i].count
-            let take: i32 = if rem < space { rem } else { space }
-            dst[i].count += take
-            rem -= take
-        }
-    }
-    for i in start..end_excl {
-        if rem <= 0 { break }
-        if i < dst.len() && dst[i].is_empty() {
-            let take: i32 = if rem < max_st { rem } else { max_st }
-            dst[i] = ItemStack { item_id, count: take }
-            rem -= take
-        }
-    }
-    count - rem
-}
-
-/// Builds the parallel 63-slot enchantment array for a Chest window (`0..=26` chest, `27..=62` player).
-pub fn build_chest_window_enchants(
-    chest_enchants: [Vec<ItemEnchantment>],
-    inv_enchants: [Vec<ItemEnchantment>],
-) -> Vec<Vec<ItemEnchantment>> {
-    let out = Vec.with_capacity<Vec<ItemEnchantment>>(63u64)
-    for i in 0u64..CHEST_SLOT_COUNT {
-        out.push(if i < chest_enchants.len() { chest_enchants[i].clone() } else { [] })
-    }
-    for i in 9u64..36u64 {
-        out.push(if i < inv_enchants.len() { inv_enchants[i].clone() } else { [] })
-    }
-    for i in 0u64..9u64 {
-        out.push(if i < inv_enchants.len() { inv_enchants[i].clone() } else { [] })
-    }
-    out
-}
-
-/// Builds the parallel 63-slot custom-name array for a Chest window.
-pub fn build_chest_window_names(inv_names: [str]) -> Vec<str> {
-    let out = Vec.with_capacity<str>(63u64)
-    for _ in 0u64..CHEST_SLOT_COUNT {
-        out.push("")
-    }
-    for i in 9u64..36u64 {
-        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
-    }
-    for i in 0u64..9u64 {
-        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
-    }
-    out
-}
-
-/// Applies one `ClickContainerC2S (0x0E)` click on a Chest window while preserving
-/// per-slot `minecraft:enchantments` between player inventory, cursor, and chest slots.
-pub fn apply_chest_click_with_enchants(
-    mut inv: Vec<ItemStack>,
-    mut inv_enchants: Vec<Vec<ItemEnchantment>>,
-    mut chest_slots: Vec<ItemStack>,
-    mut chest_enchants: Vec<Vec<ItemEnchantment>>,
-    carried: ItemStack,
-    mut carried_enchants: Vec<ItemEnchantment>,
-    slot: i16,
-    button: i8,
-    mode: i32,
-) -> ItemStack {
-    if slot < 0i16 {
-        return carried
-    }
-    let s: u64 = slot.to_u64()
-    if s < CHEST_SLOT_COUNT && s < chest_slots.len() {
-        if mode == 1 {
-            if !chest_slots[s].is_empty() {
-                let ench_copy = if s < chest_enchants.len() { chest_enchants[s].clone() } else { [] }
-                let (added, touched) = hotbar_add_item(mut inv, chest_slots[s].item_id, chest_slots[s].count)
-                if added > 0 && touched >= 0i16 && touched.to_u64() < inv_enchants.len() && ench_copy.len() > 0u64 {
-                    inv_enchants[touched.to_u64()] = move ench_copy
-                }
-                chest_slots[s].count -= added
-                if chest_slots[s].count <= 0 {
-                    chest_slots[s] = ItemStack.empty()
-                    if s < chest_enchants.len() { chest_enchants[s].clear() }
-                }
-            }
-            return carried
-        }
-        let prev_slot = chest_slots[s]
-        let prev_s_ench = if s < chest_enchants.len() { chest_enchants[s].clone() } else { [] }
-        let prev_c_ench = carried_enchants.clone()
-        let (nt, nc) = apply_slot_pickup_place(prev_slot, carried, button)
-        chest_slots[s] = nt
-        if s < chest_enchants.len() {
-            if nt.is_empty() {
-                chest_enchants[s].clear()
-            } else if prev_slot.is_empty() && !carried.is_empty() {
-                chest_enchants[s] = prev_c_ench
-            } else if !prev_slot.is_empty() && !carried.is_empty() && prev_slot.item_id != carried.item_id {
-                chest_enchants[s] = prev_c_ench
-            }
-        }
-        if nc.is_empty() {
-            carried_enchants.clear()
-        } else if carried.is_empty() && !prev_slot.is_empty() {
-            carried_enchants.clear()
-            for ei in 0u64..prev_s_ench.len() { carried_enchants.push(prev_s_ench[ei]) }
-        } else if !prev_slot.is_empty() && !carried.is_empty() && prev_slot.item_id != carried.item_id {
-            carried_enchants.clear()
-            for ei in 0u64..prev_s_ench.len() { carried_enchants.push(prev_s_ench[ei]) }
-        }
-        return nc
-    }
-
-    let inv_idx_opt: Option<u64> = if s >= 27u64 && s <= 53u64 {
-        .Some(s - 18u64)
-    } else if s >= 54u64 && s <= 62u64 {
-        .Some(s - 54u64)
-    } else {
-        .None
-    }
-    let .Some(inv_idx) = inv_idx_opt else { return carried }
-    if inv_idx >= inv.len() { return carried }
-
-    if mode == 1 {
-        if !inv[inv_idx].is_empty() {
-            let st = inv[inv_idx]
-            let ench_copy = if inv_idx < inv_enchants.len() { inv_enchants[inv_idx].clone() } else { [] }
-            let placed_slot: i32 = -1
-            for ci in 0u64..CHEST_SLOT_COUNT {
-                if ci < chest_slots.len() && chest_slots[ci].is_empty() {
-                    chest_slots[ci] = st
-                    if ci < chest_enchants.len() {
-                        chest_enchants[ci] = move ench_copy
-                    }
-                    placed_slot = ci.to_i32()
-                    break
-                }
-            }
-            if placed_slot >= 0 {
-                inv[inv_idx] = ItemStack.empty()
-                if inv_idx < inv_enchants.len() { inv_enchants[inv_idx].clear() }
-            }
-        }
-        return carried
-    }
-    let prev_slot = inv[inv_idx]
-    let prev_s_ench = if inv_idx < inv_enchants.len() { inv_enchants[inv_idx].clone() } else { [] }
-    let prev_c_ench = carried_enchants.clone()
-    let (nt, nc) = apply_slot_pickup_place(prev_slot, carried, button)
-    inv[inv_idx] = nt
-    if inv_idx < inv_enchants.len() {
-        if nt.is_empty() {
-            inv_enchants[inv_idx].clear()
-        } else if prev_slot.is_empty() && !carried.is_empty() {
-            inv_enchants[inv_idx] = prev_c_ench
-        } else if !prev_slot.is_empty() && !carried.is_empty() && prev_slot.item_id != carried.item_id {
-            inv_enchants[inv_idx] = prev_c_ench
-        }
-    }
-    if nc.is_empty() {
-        carried_enchants.clear()
-    } else if carried.is_empty() && !prev_slot.is_empty() {
-        carried_enchants.clear()
-        for ei in 0u64..prev_s_ench.len() { carried_enchants.push(prev_s_ench[ei]) }
-    } else if !prev_slot.is_empty() && !carried.is_empty() && prev_slot.item_id != carried.item_id {
-        carried_enchants.clear()
-        for ei in 0u64..prev_s_ench.len() { carried_enchants.push(prev_s_ench[ei]) }
-    }
-    nc
-}
-
-/// Applies one `ClickContainerC2S (0x0E)` click on a Chest window (`0..=26` chest, `27..=62` player).
-pub fn apply_chest_click(
-    mut inv: Vec<ItemStack>,
-    mut chest_slots: Vec<ItemStack>,
-    carried: ItemStack,
-    slot: i16,
-    button: i8,
-    mode: i32,
-) -> ItemStack {
-    if slot < 0i16 {
-        return carried
-    }
-    let s: u64 = slot.to_u64()
-    if s < CHEST_SLOT_COUNT && s < chest_slots.len() {
-        if mode == 1 {
-            if !chest_slots[s].is_empty() {
-                let (added, _) = hotbar_add_item(mut inv, chest_slots[s].item_id, chest_slots[s].count)
-                chest_slots[s].count -= added
-                if chest_slots[s].count <= 0 {
-                    chest_slots[s] = ItemStack.empty()
-                }
-            }
-            return carried
-        }
-        let (nt, nc) = apply_slot_pickup_place(chest_slots[s], carried, button)
-        chest_slots[s] = nt
-        return nc
-    }
-    let inv_idx_opt: Option<u64> = if s >= 27u64 && s <= 53u64 {
-        .Some(s - 18u64) // 27..=53 -> 9..=35
-    } else if s >= 54u64 && s <= 62u64 {
-        .Some(s - 54u64) // 54..=62 -> 0..=8
-    } else {
-        .None
-    }
-    let .Some(inv_idx) = inv_idx_opt else { return carried }
-    if inv_idx >= inv.len() { return carried }
-
-    if mode == 1 {
-        if !inv[inv_idx].is_empty() {
-            let moved: i32 = container_insert_into_range(
-                mut chest_slots,
-                0u64,
-                CHEST_SLOT_COUNT,
-                inv[inv_idx].item_id,
-                inv[inv_idx].count,
-            )
-            inv[inv_idx].count -= moved
-            if inv[inv_idx].count <= 0 {
-                inv[inv_idx] = ItemStack.empty()
-            }
-        }
-        return carried
-    }
-    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
-    inv[inv_idx] = nt
-    nc
-}
-
-/// Applies one `ClickContainerC2S (0x0E)` click on a Furnace / Blast Furnace / Smoker window
-/// (`0` input, `1` fuel, `2` output, `3..=29` main inv, `30..=38` hotbar).
-pub fn apply_furnace_click(
-    mut inv: Vec<ItemStack>,
-    mut fslots: Vec<ItemStack>,
-    kind: BlockEntityKind,
-    carried: ItemStack,
-    slot: i16,
-    button: i8,
-    mode: i32,
-) -> ItemStack {
-    if slot < 0i16 {
-        return carried
-    }
-    let s: u64 = slot.to_u64()
-    if s < FURNACE_SLOT_COUNT && s < fslots.len() {
-        if mode == 1 {
-            if !fslots[s].is_empty() {
-                let (added, _) = hotbar_add_item(mut inv, fslots[s].item_id, fslots[s].count)
-                fslots[s].count -= added
-                if fslots[s].count <= 0 {
-                    fslots[s] = ItemStack.empty()
-                }
-            }
-            return carried
-        }
-        // Output slot (2): can only take out, never place into
-        if s == 2u64 {
-            if fslots[2].is_empty() {
-                return carried
-            }
-            if carried.is_empty() {
-                let taken = fslots[2]
-                fslots[2] = ItemStack.empty()
-                return taken
-            }
-            if carried.item_id == fslots[2].item_id && carried.count + fslots[2].count <= item_max_stack(carried.item_id) {
-                let merged = ItemStack { item_id: carried.item_id, count: carried.count + fslots[2].count }
-                fslots[2] = ItemStack.empty()
-                return merged
-            }
-            return carried
-        }
-        let (nt, nc) = apply_slot_pickup_place(fslots[s], carried, button)
-        fslots[s] = nt
-        return nc
-    }
-
-    let inv_idx_opt: Option<u64> = if s >= 3u64 && s <= 29u64 {
-        .Some(s + 6u64) // 3..=29 -> 9..=35
-    } else if s >= 30u64 && s <= 38u64 {
-        .Some(s - 30u64) // 30..=38 -> 0..=8
-    } else {
-        .None
-    }
-    let .Some(inv_idx) = inv_idx_opt else { return carried }
-    if inv_idx >= inv.len() { return carried }
-
-    if mode == 1 {
-        if !inv[inv_idx].is_empty() {
-            let st = inv[inv_idx]
-            let target_slot: u64 = if furnace_smelt_result(st.item_id, kind).is_some() {
-                0u64
-            } else if furnace_fuel_burn_ticks(st.item_id) > 0i16 {
-                1u64
-            } else {
-                99u64
-            }
-            if target_slot < 2u64 {
-                let moved: i32 = container_insert_into_range(
-                    mut fslots,
-                    target_slot,
-                    target_slot + 1u64,
-                    st.item_id,
-                    st.count,
-                )
-                inv[inv_idx].count -= moved
-                if inv[inv_idx].count <= 0 {
-                    inv[inv_idx] = ItemStack.empty()
-                }
-            }
-        }
-        return carried
-    }
-    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
-    inv[inv_idx] = nt
-    nc
-}
-
 /// Builds the 41-slot wire array for `minecraft:brewing_stand` (`window_type = 11`):
 /// `0..=2` bottles, `3` ingredient, `4` blaze_powder fuel, `5..=31` main inv, `32..=40` hotbar.
 pub fn build_brewing_window_slots(brew_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
@@ -838,124 +450,6 @@ pub fn build_brewing_window_slots(brew_slots: [ItemStack], inv: [ItemStack]) -> 
         out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
     }
     out
-}
-
-/// Applies one `ClickContainerC2S (0x0E)` click on a Brewing Stand window (`0..=4` stand, `5..=40` player).
-pub fn apply_brewing_click(
-    mut inv: Vec<ItemStack>,
-    mut bslots: Vec<ItemStack>,
-    carried: ItemStack,
-    slot: i16,
-    button: i8,
-    mode: i32,
-) -> ItemStack {
-    if slot < 0i16 {
-        return carried
-    }
-    let s: u64 = slot.to_u64()
-    if s < BREWING_SLOT_COUNT && s < bslots.len() {
-        if mode == 1 {
-            if !bslots[s].is_empty() {
-                let (added, _) = hotbar_add_item(mut inv, bslots[s].item_id, bslots[s].count)
-                bslots[s].count -= added
-                if bslots[s].count <= 0 {
-                    bslots[s] = ItemStack.empty()
-                }
-            }
-            return carried
-        }
-        let (nt, nc) = apply_slot_pickup_place(bslots[s], carried, button)
-        bslots[s] = nt
-        return nc
-    }
-    let inv_idx_opt: Option<u64> = if s >= 5u64 && s <= 31u64 {
-        .Some(s + 4u64) // 5..=31 -> 9..=35
-    } else if s >= 32u64 && s <= 40u64 {
-        .Some(s - 32u64) // 32..=40 -> 0..=8
-    } else {
-        .None
-    }
-    let .Some(inv_idx) = inv_idx_opt else { return carried }
-    if inv_idx >= inv.len() { return carried }
-    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
-    inv[inv_idx] = nt
-    nc
-}
-
-/// Builds a generic container window (`slot_count` container slots + 27 main inv + 9 hotbar)
-/// for Hoppers (`5 + 36 = 41`) and Dispensers/Droppers (`9 + 36 = 45`).
-pub fn build_generic_container_slots(cslots: [ItemStack], slot_count: u64, inv: [ItemStack]) -> Vec<ItemStack> {
-    let out = Vec.with_capacity<ItemStack>(slot_count + 36u64)
-    for i in 0u64..slot_count {
-        out.push(if i < cslots.len() { cslots[i] } else { ItemStack.empty() })
-    }
-    for i in 9u64..36u64 {
-        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
-    }
-    for i in 0u64..9u64 {
-        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
-    }
-    out
-}
-
-/// Applies one `ClickContainerC2S (0x0E)` click on a Hopper (`slot_count=5`) or
-/// Dispenser/Dropper (`slot_count=9`) window.
-pub fn apply_generic_container_click(
-    mut inv: Vec<ItemStack>,
-    mut cslots: Vec<ItemStack>,
-    slot_count: u64,
-    carried: ItemStack,
-    slot: i16,
-    button: i8,
-    mode: i32,
-) -> ItemStack {
-    if slot < 0i16 {
-        return carried
-    }
-    let s: u64 = slot.to_u64()
-    if s < slot_count && s < cslots.len() {
-        if mode == 1 {
-            if !cslots[s].is_empty() {
-                let (added, _) = hotbar_add_item(mut inv, cslots[s].item_id, cslots[s].count)
-                cslots[s].count -= added
-                if cslots[s].count <= 0 {
-                    cslots[s] = ItemStack.empty()
-                }
-            }
-            return carried
-        }
-        let (nt, nc) = apply_slot_pickup_place(cslots[s], carried, button)
-        cslots[s] = nt
-        return nc
-    }
-    let inv_idx_opt: Option<u64> = if s >= slot_count && s < slot_count + 27u64 {
-        .Some(s - slot_count + 9u64)
-    } else if s >= slot_count + 27u64 && s < slot_count + 36u64 {
-        .Some(s - slot_count - 27u64)
-    } else {
-        .None
-    }
-    let .Some(inv_idx) = inv_idx_opt else { return carried }
-    if inv_idx >= inv.len() { return carried }
-    if mode == 1 {
-        if !inv[inv_idx].is_empty() {
-            let moved: i32 = container_insert_into_range(
-                mut cslots,
-                0u64,
-                slot_count,
-                inv[inv_idx].item_id,
-                inv[inv_idx].count,
-            )
-            inv[inv_idx].count -= moved
-            if inv[inv_idx].count <= 0 {
-                inv[inv_idx] = ItemStack.empty()
-            }
-        }
-        return carried
-    }
-    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
-    inv[inv_idx] = nt
-    nc
 }
 
 /// Sends live `ContainerSetDataS2C (0x14)` brewing stand properties (`0 = brew_time`, `1 = fuel`).
@@ -1105,8 +599,8 @@ pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u
             if fuel_ticks > 0i16 {
                 host.block_entities.entries[i].burn_time = fuel_ticks
                 host.block_entities.entries[i].burn_duration = fuel_ticks
-                if fuel_st.item_id == ITEM_LAVA_BUCKET {
-                    host.block_entities.entries[i].slots[1] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
+                if crafting_remainder(fuel_st.item_id) > 0 && fuel_st.count == 1 {
+                    host.block_entities.entries[i].slots[1] = ItemStack { item_id: crafting_remainder(fuel_st.item_id), count: 1 }
                 } else {
                     host.block_entities.entries[i].slots[1].count -= 1
                     if host.block_entities.entries[i].slots[1].count <= 0 {

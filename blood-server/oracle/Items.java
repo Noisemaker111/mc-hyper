@@ -1,0 +1,88 @@
+// Prints what recipes.ts cannot read from Mojang's data files: the item and block rules that live
+// in 1.21.1's code. Run by recipes.ts against the named jar; one fact per line.
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.item.*;
+import net.minecraft.world.item.alchemy.PotionBrewing;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+public class Items {
+    static int id(Item item) {
+        return BuiltInRegistries.ITEM.getId(item);
+    }
+
+    public static void main(String[] args) throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        // Most fuels are listed by tag, and tags are empty until data binds them: args[0] holds
+        // one "name id id ..." line per item tag.
+        Map<TagKey<Item>, List<Holder<Item>>> tags = new HashMap<>();
+        for (String line : Files.readAllLines(Path.of(args[0]))) {
+            String[] word = line.split(" ");
+            List<Holder<Item>> holders = new ArrayList<>();
+            for (int i = 1; i < word.length; i++) holders.add(BuiltInRegistries.ITEM.getHolder(Integer.parseInt(word[i])).orElseThrow());
+            tags.put(TagKey.create(Registries.ITEM, ResourceLocation.parse(word[0])), holders);
+        }
+        BuiltInRegistries.ITEM.bindTags(tags);
+        AbstractFurnaceBlockEntity.getFuel().forEach((item, ticks) -> System.out.println("fuel " + id(item) + " " + ticks));
+        PotionBrewing brewing = PotionBrewing.bootstrap(FeatureFlags.DEFAULT_FLAGS);
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (brewing.isIngredient(new ItemStack(item))) System.out.println("brew " + id(item));
+            Item left = item.getCraftingRemainingItem();
+            if (left != null) System.out.println("remainder " + id(item) + " " + id(left));
+            if (item instanceof DyeItem) System.out.println("dye " + id(item));
+            if (item instanceof BannerItem) System.out.println("banner " + id(item));
+            if (item instanceof BannerPatternItem) System.out.println("banner_pattern " + id(item));
+        }
+        // ChestBlock.isChestBlockedAt: a full block that conducts redstone keeps a lid shut.
+        int lo = -1, last = -1;
+        for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
+            int at = Block.getId(state);
+            if (state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
+                if (lo < 0) lo = at;
+                last = at;
+            } else if (lo >= 0) {
+                System.out.println("conductor " + lo + " " + last);
+                lo = -1;
+            }
+        }
+        if (lo >= 0) System.out.println("conductor " + lo + " " + last);
+        // ShulkerBoxBlock.canOpen: the lid sweeps the near half of the cell it opens into. One bit
+        // per facing that the state there would stop, in the block report's order.
+        Direction[] facings = { Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST, Direction.UP, Direction.DOWN };
+        int from = 0, held = 0, end = -1;
+        for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
+            int at = Block.getId(state), mask = 0;
+            for (AABB box : state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).toAabbs()) {
+                if (box.maxZ > 0.5) mask |= 1;
+                if (box.minX < 0.5) mask |= 2;
+                if (box.minZ < 0.5) mask |= 4;
+                if (box.maxX > 0.5) mask |= 8;
+                if (box.minY < 0.5) mask |= 16;
+                if (box.maxY > 0.5) mask |= 32;
+            }
+            if (mask != held) {
+                if (held != 0) System.out.println("lid " + from + " " + end + " " + held);
+                from = at;
+                held = mask;
+            }
+            end = at;
+        }
+        if (held != 0) System.out.println("lid " + from + " " + end + " " + held);
+    }
+}

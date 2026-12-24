@@ -1,0 +1,900 @@
+/// The windows blocks open: which block opens which, what each slot takes, what a click does and
+/// what a work station makes. Recipes and item rules come from `recipes_1211.blood`.
+/// Merchant, anvil and enchanting windows live in `trading_and_stations.blood`.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.clicked
+namespace mc_proto
+
+pub const CONTAINER_STORAGE: u8 = 11u8
+pub const CONTAINER_STATION: u8 = 12u8
+
+/// The part of a connection only block windows use.
+pub struct MenuState {
+    /// `BLOCK_MENU_*` of the open window.
+    pub block: u8 = 0u8
+    /// Input slots of an open work station; they go back to the player when it closes.
+    pub inputs: Vec<ItemStack> = []
+    pub input_names: Vec<str> = []
+    pub input_enchants: Vec<Vec<ItemEnchantment>> = []
+    /// The stonecutter button last pressed.
+    pub pick: i32 = -1
+    /// The player's ender chest, and its print as loaded from `playerdata`.
+    pub ender: Vec<ItemStack> = []
+    pub ender_enchants: Vec<Vec<ItemEnchantment>> = []
+    pub ender_loaded: str = ""
+}
+
+pub fn MenuState.new() -> MenuState {
+    let out = MenuState {}
+    for _ in 0u64..CHEST_SLOT_COUNT {
+        out.ender.push(ItemStack.empty())
+        out.ender_enchants.push([])
+    }
+    out
+}
+
+/// The window a bare click on `state` opens: a `BLOCK_MENU_*`, or 0.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getMenuProvider
+pub fn block_menu(state: u16) -> u8 {
+    let lo: u64 = 0u64
+    let hi: u64 = MENU_LO.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if state < MENU_LO[mid] {
+            hi = mid
+        } else if state > MENU_HI[mid] {
+            lo = mid + 1u64
+        } else {
+            return MENU_OF[mid]
+        }
+    }
+    0u8
+}
+
+priv fn conducts(state: u16) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = CONDUCTOR_LO.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if state < CONDUCTOR_LO[mid] {
+            hi = mid
+        } else if state > CONDUCTOR_HI[mid] {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// The state at `pos`; air where no chunk is loaded.
+priv fn block_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
+    if (try host.get_block_in_dim(dim, pos)) is .Ok(state) { state } else { 0u16 }
+}
+
+priv fn is_storage(block: u8) -> bool {
+    block == BLOCK_MENU_CHEST || block == BLOCK_MENU_TRAPPED_CHEST || block == BLOCK_MENU_BARREL || block == BLOCK_MENU_SHULKER_BOX
+        || block == BLOCK_MENU_ENDER_CHEST || block == BLOCK_MENU_HOPPER || block == BLOCK_MENU_DISPENSER || block == BLOCK_MENU_DROPPER
+        || block == BLOCK_MENU_CRAFTER
+}
+
+priv fn is_cooker(block: u8) -> bool {
+    block == BLOCK_MENU_FURNACE || block == BLOCK_MENU_BLAST_FURNACE || block == BLOCK_MENU_SMOKER
+}
+
+priv fn is_station(block: u8) -> bool {
+    block == BLOCK_MENU_STONECUTTER || block == BLOCK_MENU_SMITHING_TABLE || block == BLOCK_MENU_GRINDSTONE
+        || block == BLOCK_MENU_CARTOGRAPHY_TABLE || block == BLOCK_MENU_LOOM || block == BLOCK_MENU_BEACON
+}
+
+pub fn menu_block_entity(block: u8) -> Option<BlockEntityKind> {
+    if block == BLOCK_MENU_CHEST { return .Some(.Chest) }
+    if block == BLOCK_MENU_TRAPPED_CHEST { return .Some(.TrappedChest) }
+    if block == BLOCK_MENU_BARREL { return .Some(.Barrel) }
+    if block == BLOCK_MENU_SHULKER_BOX { return .Some(.ShulkerBox) }
+    if block == BLOCK_MENU_HOPPER { return .Some(.Hopper) }
+    if block == BLOCK_MENU_DISPENSER { return .Some(.Dispenser) }
+    if block == BLOCK_MENU_DROPPER { return .Some(.Dropper) }
+    if block == BLOCK_MENU_CRAFTER { return .Some(.Crafter) }
+    if block == BLOCK_MENU_FURNACE { return .Some(.Furnace) }
+    if block == BLOCK_MENU_BLAST_FURNACE { return .Some(.BlastFurnace) }
+    if block == BLOCK_MENU_SMOKER { return .Some(.Smoker) }
+    if block == BLOCK_MENU_BREWING_STAND { return .Some(.BrewingStand) }
+    .None
+}
+
+/// Window type id and title, from the `minecraft:menu` registry.
+///
+/// @derived net/minecraft/world/inventory/MenuType.register
+priv fn window_of(block: u8, double: bool) -> (i32, str) {
+    if block == BLOCK_MENU_CHEST || block == BLOCK_MENU_TRAPPED_CHEST {
+        return if double { (5, "Large Chest") } else { (2, "Chest") }
+    }
+    if block == BLOCK_MENU_BARREL { return (2, "Barrel") }
+    if block == BLOCK_MENU_ENDER_CHEST { return (2, "Ender Chest") }
+    if block == BLOCK_MENU_SHULKER_BOX { return (20, "Shulker Box") }
+    if block == BLOCK_MENU_HOPPER { return (WINDOW_TYPE_HOPPER, "Item Hopper") }
+    if block == BLOCK_MENU_DISPENSER { return (WINDOW_TYPE_GENERIC_3X3, "Dispenser") }
+    if block == BLOCK_MENU_DROPPER { return (WINDOW_TYPE_GENERIC_3X3, "Dropper") }
+    if block == BLOCK_MENU_CRAFTER { return (7, "Crafter") }
+    if block == BLOCK_MENU_FURNACE { return (WINDOW_TYPE_FURNACE, "Furnace") }
+    if block == BLOCK_MENU_BLAST_FURNACE { return (WINDOW_TYPE_BLAST_FURNACE, "Blast Furnace") }
+    if block == BLOCK_MENU_SMOKER { return (WINDOW_TYPE_SMOKER, "Smoker") }
+    if block == BLOCK_MENU_BREWING_STAND { return (WINDOW_TYPE_BREWING_STAND, "Brewing Stand") }
+    if block == BLOCK_MENU_STONECUTTER { return (24, "Stonecutter") }
+    if block == BLOCK_MENU_SMITHING_TABLE { return (21, "Upgrade Gear") }
+    if block == BLOCK_MENU_GRINDSTONE { return (15, "Repair & Disenchant") }
+    if block == BLOCK_MENU_CARTOGRAPHY_TABLE { return (23, "Cartography Table") }
+    if block == BLOCK_MENU_LOOM { return (18, "Loom") }
+    if block == BLOCK_MENU_BEACON { return (9, "Beacon") }
+    (WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+}
+
+/// Slots a window has above the player's inventory.
+priv fn menu_size(block: u8, parts: u64) -> u64 {
+    if block == BLOCK_MENU_HOPPER || block == BLOCK_MENU_BREWING_STAND { return 5u64 }
+    if block == BLOCK_MENU_DISPENSER || block == BLOCK_MENU_DROPPER || block == BLOCK_MENU_CRAFTER { return 9u64 }
+    if is_cooker(block) { return 3u64 }
+    if block == BLOCK_MENU_STONECUTTER { return 2u64 }
+    if block == BLOCK_MENU_SMITHING_TABLE || block == BLOCK_MENU_LOOM { return 4u64 }
+    if block == BLOCK_MENU_GRINDSTONE || block == BLOCK_MENU_CARTOGRAPHY_TABLE { return 3u64 }
+    if block == BLOCK_MENU_BEACON { return 1u64 }
+    CHEST_SLOT_COUNT * (if parts == 2u64 { 2u64 } else { 1u64 })
+}
+
+/// The station slot that only gives, if it has one.
+priv fn result_slot(block: u8) -> Option<u64> {
+    if !is_station(block) || block == BLOCK_MENU_BEACON { return .None }
+    .Some(menu_size(block, 1u64) - 1u64)
+}
+
+/// The block positions whose slots a window shows: one, or both halves of a double chest with
+/// the right half first.
+///
+/// @derived net/minecraft/world/level/block/ChestBlock.combine
+priv fn menu_parts(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> Vec<mc_world.BlockPos> {
+    let .Some(at) = table_find(CHEST_STATE, state.to_i32()) else { return [pos] }
+    let half: u8 = CHEST_HALF[at]
+    if half == 0u8 { return [pos] }
+    let facing: u8 = CHEST_FACING[at]
+    // A left half joins clockwise of its facing, a right half counter-clockwise.
+    let (cx, cz): (i32, i32) = if facing == 0u8 {
+        (1, 0)
+    } else if facing == 1u8 {
+        (-1, 0)
+    } else if facing == 2u8 {
+        (0, -1)
+    } else {
+        (0, 1)
+    }
+    let sign: i32 = if half == 1u8 { 1 } else { -1 }
+    let other = mc_world.BlockPos { x: pos.x + cx * sign, y: pos.y, z: pos.z + cz * sign }
+    let theirs: u16 = block_at(host, dim, other)
+    let .Some(o) = table_find(CHEST_STATE, theirs.to_i32()) else { return [pos] }
+    if block_menu(theirs) != block_menu(state) || CHEST_FACING[o] != facing || CHEST_HALF[o] != 3u8 - half { return [pos] }
+    if half == 2u8 { [pos, other] } else { [other, pos] }
+}
+
+/// @derived net/minecraft/world/level/block/ChestBlock.isChestBlockedAt
+priv fn lid_blocked(host: WorldHost, dim: u8, state: u16, block: u8, parts: [mc_world.BlockPos]) -> bool {
+    if block == BLOCK_MENU_SHULKER_BOX {
+        // A shulker box opens the way it faces: north, east, south, west, up, down.
+        let facing: u16 = shulker_facing(state)
+        let (dx, dy, dz): (i32, i32, i32) = if facing == 0u16 {
+            (0, 0, -1)
+        } else if facing == 1u16 {
+            (1, 0, 0)
+        } else if facing == 2u16 {
+            (0, 0, 1)
+        } else if facing == 3u16 {
+            (-1, 0, 0)
+        } else if facing == 4u16 {
+            (0, 1, 0)
+        } else {
+            (0, -1, 0)
+        }
+        let p = mc_world.BlockPos { x: parts[0].x + dx, y: parts[0].y + dy, z: parts[0].z + dz }
+        return lid_stops(block_at(host, dim, p)).to_u64() & (1u64 << facing.to_u64()) != 0u64
+    }
+    if block != BLOCK_MENU_CHEST && block != BLOCK_MENU_TRAPPED_CHEST && block != BLOCK_MENU_ENDER_CHEST { return false }
+    for part in parts {
+        let above = mc_world.BlockPos { x: part.x, y: part.y + 1, z: part.z }
+        if conducts(block_at(host, dim, above)) { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/ShulkerBoxBlock.canOpen
+priv fn lid_stops(state: u16) -> u8 {
+    let lo: u64 = 0u64
+    let hi: u64 = LID_LO.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if state < LID_LO[mid] {
+            hi = mid
+        } else if state > LID_HI[mid] {
+            lo = mid + 1u64
+        } else {
+            return LID_STOPS[mid]
+        }
+    }
+    0u8
+}
+
+priv fn shulker_facing(state: u16) -> u16 {
+    for i in 0u64..MENU_LO.len() {
+        if state >= MENU_LO[i] && state <= MENU_HI[i] { return state - MENU_LO[i] }
+    }
+    4u16
+}
+
+// ---- slots ----------------------------------------------------------------------
+
+/// One slot's stack with what travels beside it.
+pub struct Cell {
+    pub stack: ItemStack
+    pub name: str = ""
+    pub enchants: Vec<ItemEnchantment> = []
+}
+
+priv fn empty_cell() -> Cell { Cell { stack: ItemStack.empty() } }
+
+priv fn copy_cell(c: Cell) -> Cell { Cell { stack: c.stack, name: c.name.clone(), enchants: c.enchants.clone() } }
+
+priv fn same_item(a: Cell, b: Cell) -> bool {
+    if a.stack.item_id != b.stack.item_id || a.name != b.name || a.enchants.len() != b.enchants.len() { return false }
+    for i in 0u64..a.enchants.len() {
+        if a.enchants[i].id != b.enchants[i].id || a.enchants[i].level != b.enchants[i].level { return false }
+    }
+    true
+}
+
+priv fn cell_at(items: [ItemStack], names: [str], enchants: [Vec<ItemEnchantment>], i: u64) -> Cell {
+    if i >= items.len() || items[i].is_empty() { return empty_cell() }
+    Cell {
+        stack: items[i],
+        name: if i < names.len() { names[i].clone() } else { "" },
+        enchants: if i < enchants.len() { enchants[i].clone() } else { [] },
+    }
+}
+
+priv fn read_parts(store: BlockEntityStore, parts: [mc_world.BlockPos], size: u64, mut cells: Vec<Cell>) {
+    let each: u64 = size / parts.len()
+    for part in parts {
+        let found: Option<u64> = store.get_index(part)
+        for i in 0u64..each {
+            if found is .Some(be) {
+                cells.push(cell_at(store.entries[be].slots.view_of(), [], store.entries[be].slot_enchants.view_of(), i))
+            } else {
+                cells.push(empty_cell())
+            }
+        }
+    }
+}
+
+priv fn write_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], size: u64, cells: [Cell]) {
+    let each: u64 = size / parts.len()
+    for p in 0u64..parts.len() {
+        let .Some(be) = store.get_index(parts[p]) else { continue }
+        for i in 0u64..each {
+            if i >= store.entries[be].slots.len() { break }
+            store.entries[be].slots[i] = cells[p * each + i].stack
+            if i < store.entries[be].slot_enchants.len() {
+                store.entries[be].slot_enchants[i] = cells[p * each + i].enchants.clone()
+            }
+        }
+        store.entries[be].dirty_save = true
+    }
+}
+
+/// Inventory index of window slot `n + i`: the main rows (`9..36`), then the hotbar.
+priv fn inv_index(i: u64) -> u64 {
+    if i < 27u64 { i + 9u64 } else { i - 27u64 }
+}
+
+/// Every slot of the open window: its own, then the player's 36.
+priv fn window_cells(conn: ConnState, host: WorldHost, parts: [mc_world.BlockPos]) -> Vec<Cell> {
+    let block: u8 = conn.menu.block
+    let size: u64 = menu_size(block, parts.len())
+    let cells = Vec.with_capacity<Cell>(size + 36u64)
+    if block == BLOCK_MENU_ENDER_CHEST {
+        for i in 0u64..size {
+            cells.push(cell_at(conn.menu.ender.view_of(), [], conn.menu.ender_enchants.view_of(), i))
+        }
+    } else if is_station(block) {
+        for i in 0u64..conn.menu.inputs.len() {
+            cells.push(cell_at(conn.menu.inputs.view_of(), conn.menu.input_names.view_of(), conn.menu.input_enchants.view_of(), i))
+        }
+        if result_slot(block) is .Some(_) {
+            let made = station_result(conn, cells.view_of())
+            cells.push(move made)
+        }
+    } else if conn.dimension == DIM_NETHER {
+        read_parts(host.nether.block_entities, parts, size, mut cells)
+    } else if conn.dimension == DIM_END {
+        read_parts(host.the_end.block_entities, parts, size, mut cells)
+    } else {
+        read_parts(host.block_entities, parts, size, mut cells)
+    }
+    for i in 0u64..36u64 {
+        cells.push(cell_at(conn.hotbar.view_of(), conn.item_custom_names.view_of(), conn.item_enchants.view_of(), inv_index(i)))
+    }
+    if block == BLOCK_MENU_CRAFTER {
+        // The crafter previews its grid in one more slot, after the player's.
+        let grid = Vec.with_capacity<ItemStack>(9u64)
+        for i in 0u64..9u64 {
+            grid.push(cells[i].stack)
+        }
+        cells.push(Cell { stack: evaluate_crafting_grid(grid.view_of(), 3u64) ?? ItemStack.empty() })
+    }
+    cells
+}
+
+priv fn store_cells(mut conn: ConnState, mut host: WorldHost, parts: [mc_world.BlockPos], cells: [Cell]) {
+    let block: u8 = conn.menu.block
+    let size: u64 = menu_size(block, parts.len())
+    for i in 0u64..36u64 {
+        let at: u64 = inv_index(i)
+        conn.hotbar[at] = cells[size + i].stack
+        conn.item_custom_names[at] = cells[size + i].name.clone()
+        conn.item_enchants[at] = cells[size + i].enchants.clone()
+    }
+    if block == BLOCK_MENU_ENDER_CHEST {
+        for i in 0u64..size {
+            conn.menu.ender[i] = cells[i].stack
+            conn.menu.ender_enchants[i] = cells[i].enchants.clone()
+        }
+        return
+    }
+    if is_station(block) {
+        for i in 0u64..conn.menu.inputs.len() {
+            conn.menu.inputs[i] = cells[i].stack
+            conn.menu.input_names[i] = cells[i].name.clone()
+            conn.menu.input_enchants[i] = cells[i].enchants.clone()
+        }
+        return
+    }
+    let dim: u8 = conn.dimension
+    if dim == DIM_NETHER {
+        write_parts(mut host.nether.block_entities, parts, size, cells)
+    } else if dim == DIM_END {
+        write_parts(mut host.the_end.block_entities, parts, size, cells)
+    } else {
+        write_parts(mut host.block_entities, parts, size, cells)
+    }
+    for part in parts {
+        host.mark_chunk_dirty_save_in_dim(dim, part.chunk_pos())
+    }
+}
+
+// ---- what slots take --------------------------------------------------------------
+
+priv fn item_in(table: [u16], id: i32) -> bool { table_find(table, id) is .Some(_) }
+
+/// Whether window slot `i` of this menu takes `item`.
+///
+/// @derived net/minecraft/world/inventory/Slot.mayPlace
+priv fn takes(block: u8, i: u64, item: Cell) -> bool {
+    let id: i32 = item.stack.item_id
+    if result_slot(block) is .Some(out) && i == out { return false }
+    if is_cooker(block) { return i != 2u64 }
+    if block == BLOCK_MENU_BREWING_STAND {
+        let name: str = item_name_1211(id)
+        return if i < 3u64 {
+            name == "glass_bottle" || name == "potion" || name == "splash_potion" || name == "lingering_potion"
+        } else if i == 3u64 {
+            item_in(BREW_INGREDIENT_ITEMS, id)
+        } else {
+            name == "blaze_powder"
+        }
+    }
+    if block == BLOCK_MENU_SHULKER_BOX { return !item_name_1211(id).ends_with("shulker_box") }
+    if block == BLOCK_MENU_SMITHING_TABLE {
+        return if i == 0u64 {
+            item_in(SMITH_TEMPLATE_ITEMS, id)
+        } else if i == 1u64 {
+            item_in(SMITH_BASE_ITEMS, id)
+        } else {
+            item_in(SMITH_ADDITION_ITEMS, id)
+        }
+    }
+    if block == BLOCK_MENU_GRINDSTONE { return item_in(DAMAGEABLE_ITEMS, id) || id == ITEM_ENCHANTED_BOOK || !item.enchants.is_empty() }
+    if block == BLOCK_MENU_CARTOGRAPHY_TABLE {
+        let name: str = item_name_1211(id)
+        return if i == 0u64 { name == "filled_map" } else { name == "paper" || name == "map" || name == "glass_pane" }
+    }
+    if block == BLOCK_MENU_LOOM {
+        return if i == 0u64 {
+            item_in(BANNER_ITEMS, id)
+        } else if i == 1u64 {
+            item_in(DYE_ITEMS, id)
+        } else {
+            item_in(BANNER_PATTERN_ITEMS, id)
+        }
+    }
+    if block == BLOCK_MENU_BEACON { return item_in(BEACON_PAYMENT_ITEMS, id) }
+    true
+}
+
+/// Whether a shift-click from the inventory may send `item` to window slot `i`.
+///
+/// @derived net/minecraft/world/inventory/AbstractFurnaceMenu.quickMoveStack
+priv fn shift_takes(block: u8, i: u64, item: Cell) -> bool {
+    if !takes(block, i, item) { return false }
+    let id: i32 = item.stack.item_id
+    if block == BLOCK_MENU_STONECUTTER { return !stonecuts_of(id).is_empty() }
+    // A beacon takes a shift-clicked payment only one item at a time.
+    if block == BLOCK_MENU_BEACON { return item.stack.count == 1 }
+    if is_cooker(block) {
+        let kind: u8 = if block == BLOCK_MENU_FURNACE { COOK_SMELTING } else if block == BLOCK_MENU_BLAST_FURNACE { COOK_BLASTING } else { COOK_SMOKING }
+        return if cooking_result(item.stack.item_id, kind).is_some() { i == 0u64 } else { i == 1u64 && fuel_ticks(id) > 0i16 }
+    }
+    true
+}
+
+priv fn slot_limit(block: u8, i: u64, item_id: i32) -> i32 {
+    if (block == BLOCK_MENU_BEACON && i == 0u64) || (block == BLOCK_MENU_BREWING_STAND && i < 3u64) { return 1 }
+    item_max_stack(item_id)
+}
+
+// ---- stations ---------------------------------------------------------------------
+
+priv fn is_curse(id: i32) -> bool { enchantment_id_to_name(id).contains("curse") }
+
+/// @derived net/minecraft/world/inventory/GrindstoneMenu.computeResult
+priv fn grind(a: Cell, b: Cell) -> Cell {
+    let both: bool = !a.stack.is_empty() && !b.stack.is_empty()
+    if both && (a.stack.item_id != b.stack.item_id || item_max_stack(a.stack.item_id) != 1) { return empty_cell() }
+    let from = if a.stack.is_empty() { copy_cell(b) } else { copy_cell(a) }
+    if from.stack.is_empty() || from.stack.count != 1 { return empty_cell() }
+    if !both && from.enchants.is_empty() { return empty_cell() }
+    let kept: Vec<ItemEnchantment> = []
+    for e in from.enchants.view_of() {
+        if is_curse(e.id) { kept.push(e) }
+    }
+    if both {
+        for e in b.enchants.view_of() {
+            if is_curse(e.id) && !kept.contains(e) { kept.push(e) }
+        }
+    }
+    if from.stack.item_id == ITEM_ENCHANTED_BOOK && kept.is_empty() { from.stack.item_id = ITEM_BOOK }
+    from.enchants = move kept
+    from
+}
+
+/// What the station's inputs (`cells[0..out]`) make. Banner patterns, maps and armour trims are
+/// item components MC Hyper does not hold, so the loom, the cartography table and a trim offer
+/// nothing.
+priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
+    let block: u8 = conn.menu.block
+    if block == BLOCK_MENU_STONECUTTER {
+        if cells[0].stack.is_empty() || conn.menu.pick < 0 { return empty_cell() }
+        let cuts = stonecuts_of(cells[0].stack.item_id)
+        let pick: u64 = conn.menu.pick.to_i64().to_u64()
+        if pick >= cuts.len() { return empty_cell() }
+        return Cell { stack: ItemStack { item_id: CUT_OUT[cuts[pick]].to_i32(), count: CUT_N[cuts[pick]].to_i32() } }
+    }
+    if block == BLOCK_MENU_SMITHING_TABLE {
+        if cells[0].stack.is_empty() || cells[1].stack.is_empty() || cells[2].stack.is_empty() { return empty_cell() }
+        let .Some(out) = smithing_result(cells[0].stack.item_id, cells[1].stack.item_id, cells[2].stack.item_id) else { return empty_cell() }
+        return Cell { stack: ItemStack { item_id: out, count: 1 }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
+    }
+    if block == BLOCK_MENU_GRINDSTONE { return grind(cells[0], cells[1]) }
+    empty_cell()
+}
+
+/// Uses up the inputs of one result.
+priv fn station_consume(block: u8, mut cells: Vec<Cell>) {
+    let used: u64 = if block == BLOCK_MENU_STONECUTTER { 1u64 } else if block == BLOCK_MENU_SMITHING_TABLE { 3u64 } else { 2u64 }
+    for i in 0u64..used {
+        if block == BLOCK_MENU_GRINDSTONE {
+            cells[i] = empty_cell()
+        } else {
+            cells[i].stack.count -= 1
+            if cells[i].stack.count <= 0 { cells[i] = empty_cell() }
+        }
+    }
+}
+
+// ---- clicks -----------------------------------------------------------------------
+
+/// Moves as much of `cells[from]` as fits into the slots of `targets`: onto like stacks first,
+/// then into empty ones. Returns whether anything moved.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.moveItemStackTo
+priv fn move_into(block: u8, size: u64, mut cells: Vec<Cell>, from: u64, targets: [u64]) -> bool {
+    let moving = copy_cell(cells[from])
+    let moved = false
+    for empties in 0u64..2u64 {
+        for t in targets {
+            if moving.stack.is_empty() { break }
+            if t == from || (t < size && !shift_takes(block, t, moving)) { continue }
+            let limit: i32 = if t < size { slot_limit(block, t, moving.stack.item_id) } else { item_max_stack(moving.stack.item_id) }
+            if empties == 0u64 {
+                if cells[t].stack.is_empty() || !same_item(cells[t], moving) { continue }
+                let n: i32 = std.num.min(limit - cells[t].stack.count, moving.stack.count)
+                if n <= 0 { continue }
+                cells[t].stack.count += n
+                moving.stack.count -= n
+                moved = true
+            } else {
+                if !cells[t].stack.is_empty() { continue }
+                let n: i32 = std.num.min(limit, moving.stack.count)
+                cells[t] = copy_cell(moving)
+                cells[t].stack.count = n
+                moving.stack.count -= n
+                moved = true
+            }
+        }
+    }
+    if moving.stack.is_empty() { cells[from] = empty_cell() } else { cells[from] = move moving }
+    moved
+}
+
+priv fn player_slots(size: u64, from_end: bool) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(36u64)
+    for i in 0u64..36u64 {
+        out.push(if from_end { size + 35u64 - i } else { size + i })
+    }
+    out
+}
+
+priv fn shift_click(block: u8, size: u64, mut cells: Vec<Cell>, at: u64) {
+    if at < size {
+        let targets = player_slots(size, true)
+        let _ = move_into(block, size, mut cells, at, targets.view_of())
+        return
+    }
+    let own = Vec.with_capacity<u64>(size)
+    for i in 0u64..size {
+        // A brewing stand tries blaze powder as fuel before it tries it as an ingredient.
+        own.push(if block == BLOCK_MENU_BREWING_STAND && i >= 3u64 { 7u64 - i } else { i })
+    }
+    if move_into(block, size, mut cells, at, own.view_of()) || is_storage(block) { return }
+    // A grindstone with a free input leaves what it cannot take where it is.
+    if block == BLOCK_MENU_GRINDSTONE && (cells[0].stack.is_empty() || cells[1].stack.is_empty()) { return }
+    // Nothing in the window wants it: between the main rows and the hotbar.
+    let (start, end): (u64, u64) = if at < size + 27u64 { (size + 27u64, size + 36u64) } else { (size, size + 27u64) }
+    let other = Vec.with_capacity<u64>(end - start)
+    for i in start..end {
+        other.push(i)
+    }
+    let _ = move_into(block, size, mut cells, at, other.view_of())
+}
+
+/// Left or right click of the cursor on one slot.
+priv fn pick_or_place(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Cell, at: u64, button: i8) {
+    if button != 0i8 && button != 1i8 { return }
+    let accepts: bool = at >= size || takes(block, at, cursor)
+    if cursor.stack.is_empty() {
+        let (left, held) = apply_slot_pickup_place(cells[at].stack, ItemStack.empty(), button)
+        cursor = copy_cell(cells[at])
+        cursor.stack = held
+        cells[at].stack = left
+        if left.is_empty() { cells[at] = empty_cell() }
+        if held.is_empty() { cursor = empty_cell() }
+        return
+    }
+    if !accepts {
+        // A slot that only gives hands its stack to a like cursor.
+        if same_item(cells[at], cursor) && cursor.stack.count + cells[at].stack.count <= item_max_stack(cursor.stack.item_id) {
+            cursor.stack.count += cells[at].stack.count
+            cells[at] = empty_cell()
+        }
+        return
+    }
+    let limit: i32 = if at < size { slot_limit(block, at, cursor.stack.item_id) } else { item_max_stack(cursor.stack.item_id) }
+    if cells[at].stack.is_empty() || same_item(cells[at], cursor) {
+        let have: i32 = if cells[at].stack.is_empty() { 0 } else { cells[at].stack.count }
+        let n: i32 = std.num.min(limit - have, if button == 0i8 { cursor.stack.count } else { 1 })
+        if n <= 0 { return }
+        cells[at] = copy_cell(cursor)
+        cells[at].stack.count = have + n
+        cursor.stack.count -= n
+        if cursor.stack.count <= 0 { cursor = empty_cell() }
+    } else if cursor.stack.count <= limit {
+        let held = copy_cell(cells[at])
+        cells[at] = copy_cell(cursor)
+        cursor = move held
+    }
+}
+
+/// One `ClickContainerC2S` on the open window.
+priv fn click(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Cell, slot: i16, button: i8, mode: i32) {
+    // Nothing is taken from or put into the crafter's preview.
+    if slot < 0i16 || slot.to_u64() >= cells.len() || (block == BLOCK_MENU_CRAFTER && slot.to_u64() == size + 36u64) { return }
+    let at: u64 = slot.to_u64()
+    if mode == 0 {
+        pick_or_place(block, size, mut cells, mut cursor, at, button)
+    } else if mode == 1 {
+        if !cells[at].stack.is_empty() { shift_click(block, size, mut cells, at) }
+    } else if mode == 2 {
+        // Number keys swap with a hotbar slot.
+        if button < 0i8 || button > 8i8 { return }
+        let other: u64 = size + 27u64 + button.to_u64()
+        if other == at || (at < size && !cells[other].stack.is_empty() && !takes(block, at, cells[other])) { return }
+        let a = copy_cell(cells[at])
+        cells[at] = copy_cell(cells[other])
+        cells[other] = move a
+    } else if mode == 6 {
+        // Double click gathers like stacks onto the cursor.
+        if cursor.stack.is_empty() { return }
+        let limit: i32 = item_max_stack(cursor.stack.item_id)
+        for i in 0u64..cells.len() {
+            if result_slot(block) is .Some(out) && i == out { continue }
+            if cells[i].stack.is_empty() || !same_item(cells[i], cursor) { continue }
+            let n: i32 = std.num.min(limit - cursor.stack.count, cells[i].stack.count)
+            cursor.stack.count += n
+            cells[i].stack.count -= n
+            if cells[i].stack.count <= 0 { cells[i] = empty_cell() }
+        }
+    }
+}
+
+/// A click on a station's result slot: takes one result, or with shift as many as fit.
+priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Cell>, mut cursor: Cell, mode: i32) {
+    let out: u64 = size - 1u64
+    if cells[out].stack.is_empty() { return }
+    if mode == 0 {
+        if cursor.stack.is_empty() {
+            cursor = copy_cell(cells[out])
+        } else if same_item(cursor, cells[out]) && cursor.stack.count + cells[out].stack.count <= item_max_stack(cursor.stack.item_id) {
+            cursor.stack.count += cells[out].stack.count
+        } else {
+            return
+        }
+        station_consume(block, mut cells)
+        cells[out] = station_result(conn, cells.view_of())
+    } else if mode == 1 {
+        let made: i32 = cells[out].stack.item_id
+        let targets = player_slots(size, true)
+        while cells[out].stack.item_id == made && !cells[out].stack.is_empty() {
+            // The whole result must fit, or none of it moves.
+            let room: i32 = 0
+            for t in targets.view_of() {
+                if cells[t].stack.is_empty() {
+                    room += item_max_stack(made)
+                } else if same_item(cells[t], cells[out]) {
+                    room += item_max_stack(made) - cells[t].stack.count
+                }
+            }
+            if room < cells[out].stack.count { break }
+            let _ = move_into(block, size, mut cells, out, targets.view_of())
+            station_consume(block, mut cells)
+            cells[out] = station_result(conn, cells.view_of())
+        }
+    }
+}
+
+// ---- windows ------------------------------------------------------------------------
+
+priv fn open_parts(conn: ConnState, host: WorldHost) -> Vec<mc_world.BlockPos> {
+    let pos = conn.open_container_pos
+    menu_parts(host, conn.dimension, pos, block_at(host, conn.dimension, pos))
+}
+
+/// Sends every slot of the open window, and its progress bars.
+pub fn send_window(mut conn: ConnState, host: WorldHost) {
+    let parts = open_parts(conn, host)
+    let cells = window_cells(conn, host, parts.view_of())
+    let stacks = Vec.with_capacity<ItemStack>(cells.len())
+    let names = Vec.with_capacity<str>(cells.len())
+    let enchants = Vec.with_capacity<Vec<ItemEnchantment>>(cells.len())
+    for c in cells.view_of() {
+        stacks.push(c.stack)
+        names.push(c.name.clone())
+        enchants.push(c.enchants.clone())
+    }
+    conn.inv_state_id += 1
+    let wid: u8 = conn.open_window_id
+    let pkt = encode_container_set_content_full(
+        wid,
+        conn.inv_state_id,
+        stacks.view_of(),
+        names.view_of(),
+        enchants.view_of(),
+        conn.carried,
+        conn.carried_name,
+        conn.carried_enchants.view_of(),
+    )
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+    let block: u8 = conn.menu.block
+    if block == BLOCK_MENU_STONECUTTER {
+        let data = encode_container_set_data(wid, 0i16, conn.menu.pick.to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
+    }
+    if !is_cooker(block) && block != BLOCK_MENU_BREWING_STAND { return }
+    let pos = conn.open_container_pos
+    if conn.dimension == DIM_NETHER {
+        send_progress(mut conn, host.nether.block_entities, pos)
+    } else if conn.dimension == DIM_END {
+        send_progress(mut conn, host.the_end.block_entities, pos)
+    } else {
+        send_progress(mut conn, host.block_entities, pos)
+    }
+}
+
+priv fn send_progress(mut conn: ConnState, store: BlockEntityStore, pos: mc_world.BlockPos) {
+    let .Some(be) = store.get_index(pos) else { return }
+    let wid: u8 = conn.open_window_id
+    if conn.menu.block == BLOCK_MENU_BREWING_STAND {
+        sync_brewing_data(mut conn, wid, store.entries[be])
+    } else {
+        sync_furnace_data(mut conn, wid, store.entries[be])
+    }
+}
+
+/// Makes sure every part has its block entity, rolling any loot it still owes.
+priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], kind: BlockEntityKind, seed: u64) -> u64 {
+    let rolled: u64 = 0u64
+    for part in parts {
+        let at: u64 = store.ensure_at(part, kind)
+        if resolve_chest_loot_table_if_pending(mut store.entries[at], seed) > 0u64 { rolled += 1u64 }
+    }
+    rolled
+}
+
+priv fn next_window(mut conn: ConnState) -> u8 {
+    let wid: u8 = conn.next_window_id
+    conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+    wid
+}
+
+/// Handles a click on a block that opens a window; `false` for any other block.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.openMenu
+pub fn open_block_menu(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    state: u16,
+    sequence: i32,
+    mut host: WorldHost,
+) -> bool {
+    let block: u8 = block_menu(state)
+    if block == 0u8 { return false }
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    let parts = menu_parts(host, dim, pos, state)
+    if lid_blocked(host, dim, state, block, parts.view_of()) { return true }
+    if block == BLOCK_MENU_ANVIL {
+        open_anvil_screen(mut slots[actor_idx].conn, pos)
+        return true
+    }
+    if block == BLOCK_MENU_ENCHANTING_TABLE {
+        open_enchanting_screen(mut slots[actor_idx].conn, host, pos)
+        return true
+    }
+    if menu_block_entity(block) is .Some(kind) {
+        let rolled: u64 = if dim == DIM_NETHER {
+            ensure_parts(mut host.nether.block_entities, parts.view_of(), kind, host.seed)
+        } else if dim == DIM_END {
+            ensure_parts(mut host.the_end.block_entities, parts.view_of(), kind, host.seed)
+        } else {
+            ensure_parts(mut host.block_entities, parts.view_of(), kind, host.seed)
+        }
+        host.loot_chests_resolved += rolled
+    }
+    let wid: u8 = next_window(mut slots[actor_idx].conn)
+    slots[actor_idx].conn.open_window_id = wid
+    slots[actor_idx].conn.open_container_pos = pos
+    slots[actor_idx].conn.open_container_kind = if block == BLOCK_MENU_CRAFTING_TABLE {
+        CONTAINER_CRAFTING_TABLE
+    } else if is_cooker(block) {
+        CONTAINER_FURNACE
+    } else if block == BLOCK_MENU_BREWING_STAND {
+        CONTAINER_BREWING_STAND
+    } else if is_storage(block) {
+        CONTAINER_STORAGE
+    } else {
+        CONTAINER_STATION
+    }
+    slots[actor_idx].conn.menu.block = block
+    slots[actor_idx].conn.menu.pick = -1
+    slots[actor_idx].conn.menu.inputs.clear()
+    slots[actor_idx].conn.menu.input_names.clear()
+    slots[actor_idx].conn.menu.input_enchants.clear()
+    if is_station(block) {
+        let inputs: u64 = if block == BLOCK_MENU_BEACON { 1u64 } else { menu_size(block, 1u64) - 1u64 }
+        for _ in 0u64..inputs {
+            slots[actor_idx].conn.menu.inputs.push(ItemStack.empty())
+            slots[actor_idx].conn.menu.input_names.push("")
+            slots[actor_idx].conn.menu.input_enchants.push([])
+        }
+    }
+    let (window_type, title) = window_of(block, parts.len() == 2u64)
+    let open = encode_open_screen(wid.to_i32(), window_type, title)
+    send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open.view_of())
+    if block == BLOCK_MENU_CRAFTING_TABLE {
+        for i in 0u64..slots[actor_idx].conn.craft_grid.len() {
+            slots[actor_idx].conn.craft_grid[i] = ItemStack.empty()
+        }
+        sync_container_window(mut slots[actor_idx].conn, wid)
+        return true
+    }
+    send_window(mut slots[actor_idx].conn, host)
+    true
+}
+
+/// A click in an open storage, furnace, brewing or station window.
+pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, mut host: WorldHost) {
+    let parts = open_parts(slots[actor_idx].conn, host)
+    let cells = window_cells(slots[actor_idx].conn, host, parts.view_of())
+    let block: u8 = slots[actor_idx].conn.menu.block
+    let size: u64 = menu_size(block, parts.len())
+    let cursor = Cell {
+        stack: slots[actor_idx].conn.carried,
+        name: slots[actor_idx].conn.carried_name.clone(),
+        enchants: slots[actor_idx].conn.carried_enchants.clone(),
+    }
+    let input: i32 = if cells.is_empty() || cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }
+    if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out {
+        take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode)
+    } else {
+        click(block, size, mut cells, mut cursor, pkt.slot, pkt.button, pkt.mode)
+    }
+    // A different input has a different list of cuts.
+    if block == BLOCK_MENU_STONECUTTER && input != (if cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }) {
+        slots[actor_idx].conn.menu.pick = -1
+    }
+    slots[actor_idx].conn.carried = cursor.stack
+    slots[actor_idx].conn.carried_name = cursor.name.clone()
+    slots[actor_idx].conn.carried_enchants = cursor.enchants.clone()
+    store_cells(mut slots[actor_idx].conn, mut host, parts.view_of(), cells.view_of())
+    send_window(mut slots[actor_idx].conn, host)
+    if is_station(block) || block == BLOCK_MENU_ENDER_CHEST { return }
+    // Everyone else looking into the same block sees the change.
+    let dim: u8 = slots[actor_idx].conn.dimension
+    for i in 0u64..slots.len() {
+        if i == actor_idx || !slots[i].active || slots[i].conn.open_window_id == 0u8 || slots[i].conn.dimension != dim { continue }
+        let kind: u8 = slots[i].conn.open_container_kind
+        if kind != CONTAINER_STORAGE && kind != CONTAINER_FURNACE && kind != CONTAINER_BREWING_STAND { continue }
+        if parts.contains(slots[i].conn.open_container_pos) { send_window(mut slots[i].conn, host) }
+    }
+}
+
+/// A button in the open window: a stonecutter's cut.
+///
+/// @derived net/minecraft/world/inventory/StonecutterMenu.clickMenuButton
+pub fn menu_button(mut conn: ConnState, button: u8, host: WorldHost) {
+    if conn.open_container_kind != CONTAINER_STATION || conn.menu.block != BLOCK_MENU_STONECUTTER { return }
+    if conn.menu.inputs[0].is_empty() || button.to_u64() >= stonecuts_of(conn.menu.inputs[0].item_id).len() { return }
+    conn.menu.pick = button.to_i32()
+    send_window(mut conn, host)
+}
+
+/// Hands a closing station's inputs back to the player.
+pub fn close_menu(mut conn: ConnState) {
+    for i in 0u64..conn.menu.inputs.len() {
+        let st = conn.menu.inputs[i]
+        if st.is_empty() { continue }
+        let (added, touched) = hotbar_add_item(mut conn.hotbar, st.item_id, st.count)
+        if added > 0 && touched >= 0i16 && touched.to_u64() < conn.item_custom_names.len() {
+            if conn.menu.input_names[i] != "" { conn.item_custom_names[touched.to_u64()] = conn.menu.input_names[i].clone() }
+            if !conn.menu.input_enchants[i].is_empty() { conn.item_enchants[touched.to_u64()] = conn.menu.input_enchants[i].clone() }
+        }
+        conn.menu.inputs[i] = ItemStack.empty()
+    }
+    conn.menu.block = 0u8
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 97u8 { c - 87u8 } else { c - 48u8 }
+}
+
+/// Sends the client every stock recipe, which its stonecutter and smithing table read.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+pub fn send_recipes(mut conn: ConnState) {
+    let out = std.bytes.Bytes.with_capacity(131072u64)
+    for part in recipe_packet_hex_1211() {
+        let i: u64 = 0u64
+        while i + 1u64 < part.len() {
+            out.push_byte(hex_nibble(part.byte(i)) * 16u8 + hex_nibble(part.byte(i + 1u64)))
+            i += 2u64
+        }
+    }
+    send_packet(mut conn, S2C_UPDATE_RECIPES, out.view_of())
+}

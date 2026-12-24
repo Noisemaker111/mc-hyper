@@ -109,6 +109,7 @@ pub struct ConnState {
     pub enchant_ids: Vec<i32>
     pub enchant_levels: Vec<i32>
     pub next_window_id: u8
+    pub menu: MenuState
     pub inv_state_id: i32
     pub is_dead: bool
     pub hurt_cooldown: u8
@@ -258,6 +259,7 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         enchant_ids: filled_i32_vec(3u64, -1),
         enchant_levels: filled_i32_vec(3u64, -1),
         next_window_id: 1u8,
+        menu: MenuState.new(),
         inv_state_id: 1,
         is_dead: false,
         hurt_cooldown: 0u8,
@@ -384,7 +386,7 @@ priv fn sync_all_hotbar_slots(mut conn: ConnState) {
     }
 }
 
-priv fn sync_container_window(mut conn: ConnState, window_id: u8) {
+pub fn sync_container_window(mut conn: ConnState, window_id: u8) {
     conn.inv_state_id += 1
     let wslots = build_container_window_slots(
         conn.hotbar.view_of(),
@@ -647,6 +649,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
     write_f32_be(mut spawn, 0.0f32)
     send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+    send_recipes(mut conn)
 
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)
@@ -905,13 +908,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
         let (slot, stack) = decode_set_creative_mode_slot(payload)?
-        if conn.game_mode == 1 && slot >= 0i16 {
+        // Stock drops a stack larger than its item holds.
+        if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
             let su: u64 = slot.to_u64()
-            if su >= 36u64 && su <= 44u64 {
-                conn.hotbar[su - 36u64] = stack
-            } else if su >= 9u64 && su <= 35u64 {
-                conn.hotbar[su] = stack
-            }
+            let at: u64 = if su >= 36u64 { su - 36u64 } else { su }
+            conn.hotbar[at] = stack
+            conn.item_custom_names[at] = ""
+            conn.item_enchants[at].clear()
         }
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
@@ -1391,187 +1394,8 @@ pub fn dispatch_client_actions(
 
                 // A click goes to the block first, unless the player sneaks with something in hand.
                 if existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
-                    if ex_st == STATE_CRAFTING_TABLE {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_CRAFTING_TABLE
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
-                            slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
-                        }
-                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        sync_container_window(mut slots[actor_idx].conn, wid)
-                        continue
-                    }
+                    if open_block_menu(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                     if try_use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
-                    if mc_world.is_chest_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_CHEST
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_GENERIC_9X3, "Chest")
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        slots[actor_idx].conn.inv_state_id += 1
-                        let (wslots, wench): (Vec<ItemStack>, Vec<Vec<ItemEnchantment>>) = if dim == DIM_NETHER {
-                            let be_idx: u64 = host.nether.block_entities.ensure_at(clicked, BlockEntityKind.Chest)
-                            let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.nether.block_entities.entries[be_idx], host.seed)
-                            if r_n > 0u64 {
-                                host.loot_chests_resolved += 1u64
-                                host.mark_chunk_dirty_save_in_dim(dim, clicked.chunk_pos())
-                            }
-                            (
-                                build_chest_window_slots(host.nether.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of()),
-                                build_chest_window_enchants(host.nether.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of()),
-                            )
-                        } else if dim == DIM_END {
-                            let be_idx: u64 = host.the_end.block_entities.ensure_at(clicked, BlockEntityKind.Chest)
-                            let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.the_end.block_entities.entries[be_idx], host.seed)
-                            if r_n > 0u64 {
-                                host.loot_chests_resolved += 1u64
-                                host.mark_chunk_dirty_save_in_dim(dim, clicked.chunk_pos())
-                            }
-                            (
-                                build_chest_window_slots(host.the_end.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of()),
-                                build_chest_window_enchants(host.the_end.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of()),
-                            )
-                        } else {
-                            let be_idx: u64 = host.block_entities.ensure_at(clicked, BlockEntityKind.Chest)
-                            let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
-                            if r_n > 0u64 {
-                                host.loot_chests_resolved += 1u64
-                                host.mark_chunk_dirty_save(clicked.chunk_pos())
-                            }
-                            (
-                                build_chest_window_slots(host.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of()),
-                                build_chest_window_enchants(host.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of()),
-                            )
-                        }
-                        let wnames = build_chest_window_names(slots[actor_idx].conn.item_custom_names.view_of())
-                        let cpkt = encode_container_set_content_full(
-                            wid,
-                            slots[actor_idx].conn.inv_state_id,
-                            wslots.view_of(),
-                            wnames.view_of(),
-                            wench.view_of(),
-                            slots[actor_idx].conn.carried,
-                            slots[actor_idx].conn.carried_name,
-                            slots[actor_idx].conn.carried_enchants.view_of(),
-                        )
-                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        continue
-                    }
-                    if mc_world.is_hopper_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let be_idx: u64 = host.block_entities.ensure_at(clicked, BlockEntityKind.Hopper)
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_HOPPER
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_HOPPER, "Item Hopper")
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        slots[actor_idx].conn.inv_state_id += 1
-                        let wslots = build_generic_container_slots(
-                            host.block_entities.entries[be_idx].slots.view_of(),
-                            HOPPER_SLOT_COUNT,
-                            slots[actor_idx].conn.hotbar.view_of(),
-                        )
-                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        continue
-                    }
-                    if mc_world.is_dispenser_or_dropper_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let is_d: bool = mc_world.is_dispenser_state(ex_st)
-                        let be_kind = if is_d { BlockEntityKind.Dispenser } else { BlockEntityKind.Dropper }
-                        let be_idx: u64 = host.block_entities.ensure_at(clicked, be_kind)
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = if is_d { CONTAINER_DISPENSER } else { CONTAINER_DROPPER }
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_GENERIC_3X3, if is_d { "Dispenser" } else { "Dropper" })
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        slots[actor_idx].conn.inv_state_id += 1
-                        let wslots = build_generic_container_slots(
-                            host.block_entities.entries[be_idx].slots.view_of(),
-                            DISPENSER_SLOT_COUNT,
-                            slots[actor_idx].conn.hotbar.view_of(),
-                        )
-                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        continue
-                    }
-                    if mc_world.is_any_furnace_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let fkind = if mc_world.is_blast_furnace_state(ex_st) {
-                            BlockEntityKind.BlastFurnace
-                        } else if mc_world.is_smoker_state(ex_st) {
-                            BlockEntityKind.Smoker
-                        } else {
-                            BlockEntityKind.Furnace
-                        }
-                        let be_idx: u64 = host.block_entities.ensure_at(clicked, fkind)
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_FURNACE
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        let open_pkt = encode_open_screen(wid.to_i32(), furnace_window_type(fkind), furnace_window_title(fkind))
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        slots[actor_idx].conn.inv_state_id += 1
-                        let wslots = build_furnace_window_slots(
-                            host.block_entities.entries[be_idx].slots.view_of(),
-                            slots[actor_idx].conn.hotbar.view_of(),
-                        )
-                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        sync_furnace_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
-                        continue
-                    }
-                    if mc_world.is_anvil_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        open_anvil_screen(mut slots[actor_idx].conn, clicked)
-                        continue
-                    }
-                    if ex_st == mc_world.ENCHANTING_TABLE_STATE {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        open_enchanting_screen(mut slots[actor_idx].conn, host, clicked)
-                        continue
-                    }
-                    if mc_world.is_brewing_stand_state(ex_st) {
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                        let be_idx: u64 = host.block_entities.ensure_at(clicked, BlockEntityKind.BrewingStand)
-                        let wid: u8 = slots[actor_idx].conn.next_window_id
-                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
-                        slots[actor_idx].conn.open_window_id = wid
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_BREWING_STAND
-                        slots[actor_idx].conn.open_container_pos = clicked
-                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_BREWING_STAND, "Brewing Stand")
-                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-                        slots[actor_idx].conn.inv_state_id += 1
-                        let wslots = build_brewing_window_slots(
-                            host.block_entities.entries[be_idx].slots.view_of(),
-                            slots[actor_idx].conn.hotbar.view_of(),
-                        )
-                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        sync_brewing_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
-                        continue
-                    }
                     if use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                 }
 
@@ -1584,180 +1408,25 @@ pub fn dispatch_client_actions(
                     let ckind: u8 = slots[actor_idx].conn.open_container_kind
                     if ckind == CONTAINER_CRAFTING_TABLE {
                         apply_conn_container_click(mut slots[actor_idx].conn, pkt)
-                    } else if ckind == CONTAINER_CHEST {
-                        let bpos = slots[actor_idx].conn.open_container_pos
-                        let dim: u8 = slots[actor_idx].conn.dimension
-                        let handled = false
-                        let wslots: Vec<ItemStack> = []
-                        let wench: Vec<Vec<ItemEnchantment>> = []
-                        if dim == DIM_NETHER {
-                            if host.nether.block_entities.get_index(bpos) is .Some(be_idx) {
-                                let prev_c = slots[actor_idx].conn.carried
-                                let next_c = apply_chest_click_with_enchants(
-                                    mut slots[actor_idx].conn.hotbar,
-                                    mut slots[actor_idx].conn.item_enchants,
-                                    mut host.nether.block_entities.entries[be_idx].slots,
-                                    mut host.nether.block_entities.entries[be_idx].slot_enchants,
-                                    prev_c,
-                                    mut slots[actor_idx].conn.carried_enchants,
-                                    pkt.slot,
-                                    pkt.button,
-                                    pkt.mode,
-                                )
-                                slots[actor_idx].conn.carried = next_c
-                                host.nether.block_entities.entries[be_idx].dirty_save = true
-                                host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
-                                wslots = build_chest_window_slots(host.nether.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of())
-                                wench = build_chest_window_enchants(host.nether.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of())
-                                handled = true
-                            }
-                        } else if dim == DIM_END {
-                            if host.the_end.block_entities.get_index(bpos) is .Some(be_idx) {
-                                let prev_c = slots[actor_idx].conn.carried
-                                let next_c = apply_chest_click_with_enchants(
-                                    mut slots[actor_idx].conn.hotbar,
-                                    mut slots[actor_idx].conn.item_enchants,
-                                    mut host.the_end.block_entities.entries[be_idx].slots,
-                                    mut host.the_end.block_entities.entries[be_idx].slot_enchants,
-                                    prev_c,
-                                    mut slots[actor_idx].conn.carried_enchants,
-                                    pkt.slot,
-                                    pkt.button,
-                                    pkt.mode,
-                                )
-                                slots[actor_idx].conn.carried = next_c
-                                host.the_end.block_entities.entries[be_idx].dirty_save = true
-                                host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
-                                wslots = build_chest_window_slots(host.the_end.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of())
-                                wench = build_chest_window_enchants(host.the_end.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of())
-                                handled = true
-                            }
-                        } else if host.block_entities.get_index(bpos) is .Some(be_idx) {
-                            let prev_c = slots[actor_idx].conn.carried
-                            let next_c = apply_chest_click_with_enchants(
-                                mut slots[actor_idx].conn.hotbar,
-                                mut slots[actor_idx].conn.item_enchants,
-                                mut host.block_entities.entries[be_idx].slots,
-                                mut host.block_entities.entries[be_idx].slot_enchants,
-                                prev_c,
-                                mut slots[actor_idx].conn.carried_enchants,
-                                pkt.slot,
-                                pkt.button,
-                                pkt.mode,
-                            )
-                            slots[actor_idx].conn.carried = next_c
-                            host.block_entities.entries[be_idx].dirty_save = true
-                            host.mark_chunk_dirty_save(bpos.chunk_pos())
-                            wslots = build_chest_window_slots(host.block_entities.entries[be_idx].slots.view_of(), slots[actor_idx].conn.hotbar.view_of())
-                            wench = build_chest_window_enchants(host.block_entities.entries[be_idx].slot_enchants.view_of(), slots[actor_idx].conn.item_enchants.view_of())
-                            handled = true
-                        }
-                        if handled {
-                            slots[actor_idx].conn.inv_state_id += 1
-                            let wnames = build_chest_window_names(slots[actor_idx].conn.item_custom_names.view_of())
-                            let cpkt = encode_container_set_content_full(
-                                pkt.window_id,
-                                slots[actor_idx].conn.inv_state_id,
-                                wslots.view_of(),
-                                wnames.view_of(),
-                                wench.view_of(),
-                                slots[actor_idx].conn.carried,
-                                slots[actor_idx].conn.carried_name,
-                                slots[actor_idx].conn.carried_enchants.view_of(),
-                            )
-                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        }
-                    } else if ckind == CONTAINER_HOPPER || ckind == CONTAINER_DISPENSER || ckind == CONTAINER_DROPPER {
-                        let bpos = slots[actor_idx].conn.open_container_pos
-                        let slot_cnt: u64 = if ckind == CONTAINER_HOPPER { HOPPER_SLOT_COUNT } else { DISPENSER_SLOT_COUNT }
-                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
-                            let prev_c = slots[actor_idx].conn.carried
-                            let next_c = apply_generic_container_click(
-                                mut slots[actor_idx].conn.hotbar,
-                                mut host.block_entities.entries[be_idx].slots,
-                                slot_cnt,
-                                prev_c,
-                                pkt.slot,
-                                pkt.button,
-                                pkt.mode,
-                            )
-                            slots[actor_idx].conn.carried = next_c
-                            host.block_entities.entries[be_idx].dirty_save = true
-                            host.mark_chunk_dirty_save(bpos.chunk_pos())
-                            slots[actor_idx].conn.inv_state_id += 1
-                            let wslots = build_generic_container_slots(
-                                host.block_entities.entries[be_idx].slots.view_of(),
-                                slot_cnt,
-                                slots[actor_idx].conn.hotbar.view_of(),
-                            )
-                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                        }
-                    } else if ckind == CONTAINER_FURNACE {
-                        let bpos = slots[actor_idx].conn.open_container_pos
-                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
-                            let prev_c = slots[actor_idx].conn.carried
-                            let fkind = host.block_entities.entries[be_idx].kind
-                            let next_c = apply_furnace_click(
-                                mut slots[actor_idx].conn.hotbar,
-                                mut host.block_entities.entries[be_idx].slots,
-                                fkind,
-                                prev_c,
-                                pkt.slot,
-                                pkt.button,
-                                pkt.mode,
-                            )
-                            slots[actor_idx].conn.carried = next_c
-                            host.block_entities.entries[be_idx].dirty_save = true
-                            host.mark_chunk_dirty_save(bpos.chunk_pos())
-                            slots[actor_idx].conn.inv_state_id += 1
-                            let wslots = build_furnace_window_slots(
-                                host.block_entities.entries[be_idx].slots.view_of(),
-                                slots[actor_idx].conn.hotbar.view_of(),
-                            )
-                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                            sync_furnace_data(mut slots[actor_idx].conn, pkt.window_id, host.block_entities.entries[be_idx])
-                        }
+                    } else if ckind == CONTAINER_STORAGE || ckind == CONTAINER_FURNACE || ckind == CONTAINER_BREWING_STAND || ckind == CONTAINER_STATION {
+                        menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
                         handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
                     } else if ckind == CONTAINER_ANVIL {
                         handle_anvil_container_click(mut slots[actor_idx].conn, pkt)
                     } else if ckind == CONTAINER_ENCHANTING {
                         handle_enchant_container_click(mut slots[actor_idx].conn, pkt)
-                    } else if ckind == CONTAINER_BREWING_STAND {
-                        let bpos = slots[actor_idx].conn.open_container_pos
-                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
-                            let prev_c = slots[actor_idx].conn.carried
-                            let next_c = apply_brewing_click(
-                                mut slots[actor_idx].conn.hotbar,
-                                mut host.block_entities.entries[be_idx].slots,
-                                prev_c,
-                                pkt.slot,
-                                pkt.button,
-                                pkt.mode,
-                            )
-                            slots[actor_idx].conn.carried = next_c
-                            host.block_entities.entries[be_idx].dirty_save = true
-                            host.mark_chunk_dirty_save(bpos.chunk_pos())
-                            slots[actor_idx].conn.inv_state_id += 1
-                            let wslots = build_brewing_window_slots(
-                                host.block_entities.entries[be_idx].slots.view_of(),
-                                slots[actor_idx].conn.hotbar.view_of(),
-                            )
-                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
-                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
-                            sync_brewing_data(mut slots[actor_idx].conn, pkt.window_id, host.block_entities.entries[be_idx])
-                        }
                     }
                 }
             },
             ClientAction.ContainerButtonClick { window_id, button_id } => {
                 handle_enchant_button_click(mut slots[actor_idx].conn, window_id, button_id)
+                if window_id == slots[actor_idx].conn.open_window_id { menu_button(mut slots[actor_idx].conn, button_id, host) }
             },
             ClientAction.ContainerClose { window_id } => {
                 // Return any items remaining in crafting grid, merchant/anvil/enchanting slots, or cursor back into inventory
                 if window_id == 0u8 || window_id == slots[actor_idx].conn.open_window_id {
+                    close_menu(mut slots[actor_idx].conn)
                     for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
                         let st = slots[actor_idx].conn.craft_grid[gi]
                         if !st.is_empty() {

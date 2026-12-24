@@ -130,6 +130,12 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     link_child(mut nodes, n_gm, n_gm_mode)
     link_child(mut nodes, n_gm_mode, n_gm_target)
 
+    // /clear [<targets>]
+    let n_clear_cmd = add_literal_node(mut nodes, "clear", true)
+    let n_clear_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, true, 0, 0x02u8)
+    link_child(mut nodes, 0, n_clear_cmd)
+    link_child(mut nodes, n_clear_cmd, n_clear_target)
+
     // /give <targets> <item> [<count>]
     let n_give = add_literal_node(mut nodes, "give", false)
     let n_give_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, false, 0, 0x02u8)
@@ -495,6 +501,16 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
                 match set {
                     .Ok(old) => {
                         if old != state {
+                            // A replaced container takes its contents with it.
+                            if block_entity_kind_for_state(old) != block_entity_kind_for_state(state) {
+                                if dim == DIM_NETHER {
+                                    let _ = host.nether.block_entities.remove_at(pos)
+                                } else if dim == DIM_END {
+                                    let _ = host.the_end.block_entities.remove_at(pos)
+                                } else {
+                                    let _ = host.block_entities.remove_at(pos)
+                                }
+                            }
                             changed += 1i64
                             origins.push(pos)
                             let upd = encode_block_update(pos, state.to_i32())
@@ -508,6 +524,35 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
     }
     settle_and_announce(mut slots, mut host, dim, origins.view_of())
     "Changed ${changed} block(s)"
+}
+
+/// `/gamerule randomTickSpeed [value]`.
+priv fn gamerule_command(tokens: [str], mut host: WorldHost) -> str {
+    if tokens.len() < 2u64 || (tokens[1] != "randomTickSpeed" && tokens[1] != "randomtickspeed") {
+        return "Usage: /gamerule randomTickSpeed [value]"
+    }
+    if tokens.len() < 3u64 { return "Gamerule randomTickSpeed is currently set to: ${host.random_ticks.random_tick_speed}" }
+    let parsed: Option<u64> = try std.num.parse_u64(tokens[2])
+    let .Some(v) = parsed else { return "Invalid integer '${tokens[2]}' for randomTickSpeed" }
+    let clamped: u32 = if v > 4096u64 { 4096u32 } else { v.to_u32() }
+    host.random_ticks.random_tick_speed = clamped
+    "Gamerule randomTickSpeed is now set to: ${clamped}"
+}
+
+/// `/clear [player]`: empties a player's inventory.
+priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+    let target: Option<u64> = if tokens.len() >= 2u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
+    let .Some(tidx) = target else { return "No player was found" }
+    let removed: i32 = 0
+    for i in 0u64..slots[tidx].conn.hotbar.len() {
+        if !slots[tidx].conn.hotbar[i].is_empty() { removed += slots[tidx].conn.hotbar[i].count }
+        slots[tidx].conn.hotbar[i] = ItemStack.empty()
+        slots[tidx].conn.item_custom_names[i] = ""
+        slots[tidx].conn.item_enchants[i].clear()
+    }
+    sync_container_window(mut slots[tidx].conn, 0u8)
+    let name = slots[tidx].conn.username.clone()
+    if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
 }
 
 /// Unified operator & player slash-command executor shared by in-game `C2S_CHAT_COMMAND`
@@ -829,23 +874,9 @@ pub fn execute_admin_command(
             reply = "Usage: /weather <clear|rain|thunder> [seconds]"
         }
     } else if head == "gamerule" {
-        if tokens.len() >= 2u64 && (tokens[1] == "randomTickSpeed" || tokens[1] == "randomtickspeed") {
-            if tokens.len() >= 3u64 {
-                let parsed: Option<u64> = try std.num.parse_u64(tokens[2])
-                match parsed {
-                    .Some(v) => {
-                        let clamped: u32 = if v > 4096u64 { 4096u32 } else { v.to_u32() }
-                        host.random_ticks.random_tick_speed = clamped
-                        reply = "Gamerule randomTickSpeed is now set to: ${clamped}"
-                    },
-                    .None => { reply = "Invalid integer '${tokens[2]}' for randomTickSpeed" },
-                }
-            } else {
-                reply = "Gamerule randomTickSpeed is currently set to: ${host.random_ticks.random_tick_speed}"
-            }
-        } else {
-            reply = "Usage: /gamerule randomTickSpeed [value]"
-        }
+        reply = gamerule_command(tokens.view_of(), mut host)
+    } else if head == "clear" {
+        reply = clear_command(actor_idx_opt, tokens.view_of(), mut slots)
     } else if head == "give" {
         if tokens.len() >= 2u64 {
             let target_opt: Option<u64> = actor_idx_opt
