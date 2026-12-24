@@ -355,7 +355,11 @@ priv fn invoke_member(
             cid
         }
 
-        let .Some(resolved_slow) = resolve_method_walk_vm(mut vm, target_cid, mkey)? else {
+        // A private method is its own selection: `invokevirtual` on one never reaches a subclass's method of the
+        // same name (nestmates call private methods this way).
+        let own: Option<(u32, u64)> = if op == 0xb6u8 || op == 0xb9u8 { private_method(mut vm, owner, mkey)? } else { .None }
+        let selected: Option<(u32, u64)> = if own is .Some(found) { .Some(found) } else { resolve_method_walk_vm(mut vm, target_cid, mkey)? }
+        let .Some(resolved_slow) = selected else {
             // Fall back to java/lang/Object methods (equals/hashCode/toString/clone) if not overridden
             if op == 0xb6u8 || op == 0xb9u8 {
                 if try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)? is .Some(ret_opt) {
@@ -371,6 +375,16 @@ priv fn invoke_member(
         }
         constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)?
         .Some((resolved_slow.0, resolved_slow.1, target_cid))
+}
+
+/// The private method `owner` declares under `key`, if it declares one.
+/// @derived JVMS §5.4.6 method selection
+priv fn private_method(mut vm: Vm, owner: str, key: str) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let handle = handle_for(mut vm, owner.clone())?
+    let .Some(cid) = vm.try_ensure_class_loaded(handle)? else { return .None }
+    let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else { return .None }
+    if (vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].access_flags & ACC_PRIVATE) == 0u16 { return .None }
+    .Some((cid, midx))
 }
 
 /// @derived java/util/Collection host receivers

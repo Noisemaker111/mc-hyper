@@ -32,12 +32,16 @@ public class Dispatch {
             .append(c.getEnclosingClass() == null ? "-" : c.getEnclosingClass().getName()).append(']');
     }
 
+    // A private method call never lands in a subclass's method of the same name.
+    static class Handler { private String open() { return "handler"; } String set() { return open(); } }
+    static class Stream extends Handler { private String open() { return "stream:" + set(); } String go() { return open(); } }
     public static void main(String[] args) {
         StringBuilder out = new StringBuilder("R:");
         User leaf = new User() {};
         for (int i = 0; i < 3; i++) new Composite(new Composite(leaf), leaf).visit(out);
         Sub sub = new Sub();
         for (int i = 0; i < 3; i++) out.append(sub.both(sub));
+        out.append(' ').append(new Stream().go());
         long wall = System.currentTimeMillis();
         out.append(' ').append(wall > 1_700_000_000_000L);
         class Local { class InLocal {} }
