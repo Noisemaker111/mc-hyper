@@ -129,6 +129,7 @@ pub fn DimWorld.ensure_chunk_loaded(
     cp: mc_world.ChunkPos,
     mut nether_gen: mc_world.NetherGenEngine,
     mut end_gen: mc_world.EndGenEngine,
+    mut books: BookStore,
 ) -> (u64, bool) needs { std.sys.Fs } {
     if dw.chunk_index.lookup(cp) is .Some(existing) {
         return (existing, false)
@@ -165,7 +166,7 @@ pub fn DimWorld.ensure_chunk_loaded(
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
-                                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of())
+                                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
                                 }
                                 disk_nbt = move raw_buf
                             }
@@ -189,7 +190,7 @@ pub fn DimWorld.ensure_chunk_loaded(
                 // Phase 7/11: real 5-biome pre-lit Nether (`DIM-1`) terrain + Fortress/Bastion loot chests via `blood-worldgen`!
                 let (wg_chunk, wg_nbt) = nether_gen.generate_chunk(cp)
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of())
+                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
                 }
                 disk_nbt = move wg_nbt
                 used_wg = true
@@ -198,7 +199,7 @@ pub fn DimWorld.ensure_chunk_loaded(
                 // Phase 8/9: real 5-biome pre-lit The End (`DIM1`) terrain + End City loot chests via `blood-worldgen`!
                 let (wg_chunk, wg_nbt) = end_gen.generate_chunk(cp)
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of())
+                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
                 }
                 disk_nbt = move wg_nbt
                 used_wg = true
@@ -343,6 +344,7 @@ pub fn DimWorld.save_dirty_chunks(
     mut dw: DimWorld,
     world_dir: str,
     last_update: i64,
+    books: BookStore,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
     if world_dir == "" {
         return 0u64
@@ -410,7 +412,7 @@ pub fn DimWorld.save_dirty_chunks(
             let .Some(bucket) = dw.regions.share_bucket(rp) else {
                 continue
             }
-            let chunk_bes = dw.block_entities.collect_for_chunk(cp, dw.chunk_cache[ci].base_nbt_bytes.len() > 0u64)
+            let chunk_bes = dw.block_entities.collect_for_chunk(cp, dw.chunk_cache[ci].base_nbt_bytes.len() > 0u64, books)
             let new_raw_nbt: Vec<u8> = if dw.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
                 let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
                     r.compute_chunk_heightmap_for_dim(cp, min_y, max_y)
@@ -468,7 +470,7 @@ pub fn DimWorld.save_dirty_chunks(
                 dw.chunk_cache[ci].dirty_save = false
                 dw.chunk_cache[ci].pending_edits.clear()
                 let saved_cp = mc_world.ChunkPos { x: dw.chunk_cache[ci].cx, z: dw.chunk_cache[ci].cz }
-                dw.block_entities.mark_chunk_saved(saved_cp)
+                dw.block_entities.mark_chunk_saved(saved_cp, books)
                 total_saved += 1u64
             }
         }
@@ -902,7 +904,7 @@ pub fn try_place_eye_of_ender(
         if slots[actor_idx].conn.hotbar[hs].count <= 0 {
             slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
         }
-        sync_hotbar_slot(mut slots[actor_idx].conn, hs)
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
     }
 
     let ack = encode_ack_block_change(sequence)

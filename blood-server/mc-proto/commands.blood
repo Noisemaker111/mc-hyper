@@ -378,7 +378,7 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
-priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id: i32, count: i32) -> str {
+priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id: i32, count: i32, books: BookStore) -> str {
     let hs: u64 = slots[target_idx].conn.held_slot.to_u64()
     let placed_slot: i16 = -1i16
     let max_st: i32 = item_max_stack(item_id)
@@ -401,13 +401,13 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id:
         }
     }
     if placed_slot >= 0i16 {
-        sync_all_hotbar_slots(mut slots[target_idx].conn)
+        sync_all_hotbar_slots(mut slots[target_idx].conn, books)
         "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username} (slot ${placed_slot})"
     } else {
         slots[target_idx].conn.hotbar[hs] = ItemStack { item_id, count }
         slots[target_idx].conn.item_custom_names[hs] = ""
         slots[target_idx].conn.item_enchants[hs].clear()
-        sync_hotbar_slot(mut slots[target_idx].conn, hs)
+        sync_hotbar_slot(mut slots[target_idx].conn, hs, books)
         "Gave ${count}x ${item_name_1211(item_id)} into held slot ${hs}"
     }
 }
@@ -544,7 +544,7 @@ priv fn gamerule_command(tokens: [str], mut host: WorldHost) -> str {
 /// `/clear [player]`: empties a player's inventory.
 ///
 /// @derived net/minecraft/server/commands/ClearInventoryCommands.register
-priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, books: BookStore) -> str {
     let target: Option<u64> = if tokens.len() >= 2u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
     let .Some(tidx) = target else { return "No player was found" }
     let removed: i32 = 0
@@ -554,7 +554,7 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
         slots[tidx].conn.item_custom_names[i] = ""
         slots[tidx].conn.item_enchants[i].clear()
     }
-    sync_container_window(mut slots[tidx].conn, 0u8)
+    sync_container_window(mut slots[tidx].conn, 0u8, books)
     let name = slots[tidx].conn.username.clone()
     if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
 }
@@ -880,7 +880,7 @@ pub fn execute_admin_command(
     } else if head == "gamerule" {
         reply = gamerule_command(tokens.view_of(), mut host)
     } else if head == "clear" {
-        reply = clear_command(actor_idx_opt, tokens.view_of(), mut slots)
+        reply = clear_command(actor_idx_opt, tokens.view_of(), mut slots, host.books)
     } else if head == "give" {
         if tokens.len() >= 2u64 {
             let target_opt: Option<u64> = actor_idx_opt
@@ -912,7 +912,7 @@ pub fn execute_admin_command(
                     } else {
                         1
                     }
-                    reply = give_item_to_slot(mut slots, tidx, item_id, count)
+                    reply = give_item_to_slot(mut slots, tidx, item_id, count, host.books)
                 } else {
                     reply = "Target player not found (usage: /give <player> <item> [count])"
                 }
@@ -927,7 +927,7 @@ pub fn execute_admin_command(
                     } else {
                         1
                     }
-                    let _g = give_item_to_slot(mut slots, tidx, mi.base_item_id, count)
+                    let _g = give_item_to_slot(mut slots, tidx, mi.base_item_id, count, host.books)
                     reply = "Gave ${count}x ${mi.id} (mod_item#${mi.numeric_id}) to ${slots[tidx].conn.username}"
                 } else {
                     reply = "Target player not found (usage: /give <player> <item> [count])"
@@ -972,7 +972,7 @@ pub fn execute_admin_command(
             let craft_res = try_craft_in_hotbar(mut slots[ai].conn.hotbar, tokens[1])
             match craft_res {
                 .Ok(msg) => {
-                    sync_all_hotbar_slots(mut slots[ai].conn)
+                    sync_all_hotbar_slots(mut slots[ai].conn, host.books)
                     reply = msg
                 },
                 .Err(msg) => { reply = msg },

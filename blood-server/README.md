@@ -21,6 +21,10 @@ On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, 
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 
+### Books
+
+A book and quill is written and signed (`edit_book`), a written book opens when used from the main hand, and the crafting grid copies it (original to copy to copy of a copy, no further), with stock's page, title and size limits. Pages, title, author and generation are saved in the player's inventory and in containers in stock's component form. `oracle/books.cjs <server-1.21.1.jar> <mchyper-blood>` runs the same session on stock and MC Hyper and has each read the other's saved player. Missing: lecterns, the off hand, and resolving selectors in command-given books.
+
 ### Plugins
 
 Real `plugin.yml` / `paper-plugin.yml` are read and ordered by dependencies, and each plugin's `onEnable` runs on the pure-Blood JVM (`blood-jvm`), with JDK classes from the installed JDK's `jmods/` and the folder's `libraries/`. Commands call the plugin's `onCommand` from chat and RCON. `/plugins` shows what happened to each.

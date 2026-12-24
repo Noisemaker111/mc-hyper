@@ -6,7 +6,7 @@ fn put(name: str) -> ItemStack {
 
 fn read_back(buf: [u8]) -> ItemStack {
     try {
-        let (read, _, _, end) = read_wire_slot_full(buf, 0u64)?
+        let (read, _, _, end) = read_wire_slot_full(buf, 0u64, mut BookStore {})?
         if end == buf.len() { read } else { ItemStack.empty() }
     } catch {
         _ => ItemStack.empty(),
@@ -30,17 +30,17 @@ test "a rocket keeps its stars through the wire and disk forms" {
     let rocket = special_result(grid.view_of(), 3u64) ?? ItemStack.empty()
     assert rocket.count == 3
     let wire = std.bytes.Bytes.new()
-    write_wire_slot(mut wire, rocket)
+    write_wire_slot(mut wire, rocket, BookStore {})
     assert read_back(wire.view_of()) == rocket
     let comps = anvil.NbtCompound.new()
-    push_item_data(mut comps, rocket.data)
-    assert read_item_data(comps) == rocket.data
+    push_item_data(mut comps, rocket.data, BookStore {})
+    assert read_item_data(comps, mut BookStore {}) == rocket.data
 }
 
 test "banner layers, a map and a pot survive disk" {
     let data = ItemData { banner: banner_add(banner_add(0u64, 5u64, 14u64), 33u64, 0u64), map_id: 4, base_color: 12, pot: 1u64 << 16u64 | 2u64, dye: 7 }
     let comps = anvil.NbtCompound.new()
-    push_item_data(mut comps, data)
+    push_item_data(mut comps, data, BookStore {})
     assert banner_size(data.banner) == 2u64
-    assert read_item_data(comps) == data
+    assert read_item_data(comps, mut BookStore {}) == data
 }

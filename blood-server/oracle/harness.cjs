@@ -90,9 +90,10 @@ function ready (proc, pattern) {
   })
 }
 
-async function bot (index, port, admin, stock) {
+async function bot (index, port, admin, stock, tap) {
   const name = `oracle${index}`
   const client = createClient({ host: '127.0.0.1', port, version: '1.21.1', username: name, auth: 'offline' })
+  tap?.(client)
   const world = new Map()
   const waiting = []
   const chunks = new Set()

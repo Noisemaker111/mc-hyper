@@ -97,9 +97,9 @@ pub fn parse_region_header(bytes: [u8]) -> RegionHeader fails { McaError } {
             if sector_off < 2u32 || sector_cnt == 0u8 {
                 fail .InvalidLocation { slot, offset_sectors: sector_off, sector_count: sector_cnt }
             }
-            let start: u64 = sector_off.to_u64() * SECTOR_BYTES
-            let cap: u64 = sector_cnt.to_u64() * SECTOR_BYTES
-            if start + cap > bytes.len() {
+            // Stock pads a region's last sector only on a clean close, so a file left by a
+            // stopped server may end inside it.
+            if sector_off.to_u64() * SECTOR_BYTES >= bytes.len() {
                 fail .InvalidLocation { slot, offset_sectors: sector_off, sector_count: sector_cnt }
             }
             populated += 1u64
@@ -131,12 +131,12 @@ pub fn decompress_chunk_loc_into(
     out.clear()
     let start: u64 = loc.offset_sectors.to_u64() * SECTOR_BYTES
     let cap: u64 = loc.sector_count.to_u64() * SECTOR_BYTES
-    if start + cap > bytes.len() || cap < 5u64 {
+    if start + 5u64 > bytes.len() || cap < 5u64 {
         fail .InvalidLocation { slot, offset_sectors: loc.offset_sectors, sector_count: loc.sector_count }
     }
     let length: u32 = std.bytes.load_u32_be(bytes, start)
     let len_u64: u64 = length.to_u64()
-    if len_u64 == 0u64 || len_u64 + 4u64 > cap {
+    if len_u64 == 0u64 || len_u64 + 4u64 > cap || start + 4u64 + len_u64 > bytes.len() {
         fail .InvalidChunkLength { slot, length, capacity: cap }
     }
     let compression: u8 = bytes[start + 4u64]

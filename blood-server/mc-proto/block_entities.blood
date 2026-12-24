@@ -261,6 +261,7 @@ pub fn BlockEntityStore.remove_at(mut store: BlockEntityStore, pos: mc_world.Blo
 pub fn BlockEntityStore.hydrate_from_disk(
     mut store: BlockEntityStore,
     disk_bes: [mc_world.DiskBlockEntity],
+    mut books: BookStore,
 ) -> u64 {
     let loaded: u64 = 0u64
     for i in 0u64..disk_bes.len() {
@@ -278,7 +279,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             let sidx: u64 = it.slot.to_u64()
             if sidx < be.slots.len() {
                 if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
-                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: read_item_data(it.data) }
+                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: read_item_data(it.data, mut books) }
                     if sidx < be.slot_enchants.len() {
                         be.slot_enchants[sidx].clear()
                         for ei in 0u64..it.enchants.len() {
@@ -306,7 +307,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             }
         }
         be.dirty_save = false
-        be.loaded_as = disk_print(disk_record(be))
+        be.loaded_as = disk_print(disk_record(be, books))
         let idx: u64 = store.entries.len()
         store.entries.push(move be)
         store.pos_index.insert(pos, idx)
@@ -317,7 +318,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
 }
 
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
-priv fn disk_record(be: LiveBlockEntity) -> mc_world.DiskBlockEntity {
+priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlockEntity {
     let items: Vec<mc_world.DiskSlotItem> = []
     for s in 0u64..be.slots.len() {
         let st = be.slots[s]
@@ -335,7 +336,7 @@ priv fn disk_record(be: LiveBlockEntity) -> mc_world.DiskBlockEntity {
                     }
                 }
                 let held = anvil.NbtCompound.with_capacity(2u64)
-                push_item_data(mut held, st.data)
+                push_item_data(mut held, st.data, books)
                 items.push(mc_world.DiskSlotItem {
                     slot: s.to_u8(),
                     item_id_str: "minecraft:${nm}",
@@ -389,7 +390,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
 pub fn BlockEntityStore.collect_for_chunk(
     store: BlockEntityStore,
     cp: mc_world.ChunkPos,
-    only_changed: bool,
+    only_changed: bool, books: BookStore
 ) -> Vec<mc_world.DiskBlockEntity> {
     let out: Vec<mc_world.DiskBlockEntity> = []
     for i in 0u64..store.entries.len() {
@@ -400,7 +401,7 @@ pub fn BlockEntityStore.collect_for_chunk(
         if !be.dirty_save && be.removed {
             continue
         }
-        let record = disk_record(be)
+        let record = disk_record(be, books)
         if only_changed && !be.loaded_as.is_empty() && disk_print(record) == be.loaded_as {
             continue
         }
@@ -409,13 +410,13 @@ pub fn BlockEntityStore.collect_for_chunk(
     out
 }
 
-pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_world.ChunkPos) {
+pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_world.ChunkPos, books: BookStore) {
     for i in 0u64..store.entries.len() {
         if store.entries[i].pos.chunk_pos() == cp {
             store.entries[i].dirty_save = false
             // The saved NBT now holds this state; a later change back must be written again.
             if !store.entries[i].loaded_as.is_empty() {
-                store.entries[i].loaded_as = disk_print(disk_record(store.entries[i]))
+                store.entries[i].loaded_as = disk_print(disk_record(store.entries[i], books))
             }
         }
     }
@@ -537,7 +538,7 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
                                 host.block_entities.entries[i].slots.view_of(),
                                 slots[si].conn.hotbar.view_of(),
                             )
-                            let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried)
+                            let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried, host.books)
                             send_packet(mut slots[si].conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
                         }
                     }
@@ -658,7 +659,7 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
                             host.block_entities.entries[i].slots.view_of(),
                             slots[si].conn.hotbar.view_of(),
                         )
-                        let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried)
+                        let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried, host.books)
                         send_packet(mut slots[si].conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
                     }
                 }

@@ -971,9 +971,9 @@ pub struct ItemEnchantment {
 }
 
 /// Writes one 1.21.1 `Slot` with an optional `minecraft:custom_name` (`id = 5`) anonymous NBT component.
-pub fn write_wire_slot_named(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str) {
+pub fn write_wire_slot_named(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str, books: BookStore) {
     let empty_e: Vec<ItemEnchantment> = []
-    write_wire_slot_full(mut out, st, custom_name, empty_e.view_of())
+    write_wire_slot_full(mut out, st, custom_name, empty_e.view_of(), books)
 }
 
 pub fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireError } {
@@ -1015,7 +1015,7 @@ pub fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireErr
 
 /// Reads one 1.21.1 `Slot`, leaving out its components.
 pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError } {
-    let (stack, _name, _enchants, end) = read_wire_slot_full(buf, pos)?
+    let (stack, _name, _enchants, end) = read_wire_slot_full(buf, pos, mut BookStore {})?
     (stack, end)
 }
 
@@ -1029,7 +1029,7 @@ pub fn encode_container_set_content_full(
     enchants: [Vec<ItemEnchantment>],
     carried: ItemStack,
     carried_name: str,
-    carried_enchants: [ItemEnchantment],
+    carried_enchants: [ItemEnchantment], books: BookStore
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64 + slots.len() * 14u64)
     out.push_byte(window_id)
@@ -1039,12 +1039,12 @@ pub fn encode_container_set_content_full(
     for i in 0u64..slots.len() {
         let nm: str = if i < names.len() { names[i].clone() } else { "" }
         if i < enchants.len() {
-            write_wire_slot_full(mut out, slots[i], nm, enchants[i].view_of())
+            write_wire_slot_full(mut out, slots[i], nm, enchants[i].view_of(), books)
         } else {
-            write_wire_slot_full(mut out, slots[i], nm, empty_e.view_of())
+            write_wire_slot_full(mut out, slots[i], nm, empty_e.view_of(), books)
         }
     }
-    write_wire_slot_full(mut out, carried, carried_name, carried_enchants)
+    write_wire_slot_full(mut out, carried, carried_name, carried_enchants, books)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1055,13 +1055,13 @@ pub fn encode_container_set_slot_full(
     slot: i16,
     st: ItemStack,
     custom_name: str,
-    enchants: [ItemEnchantment],
+    enchants: [ItemEnchantment], books: BookStore
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     out.push_byte(window_id)
     write_varint(mut out, state_id)
     write_i16_be(mut out, slot)
-    write_wire_slot_full(mut out, st, custom_name, enchants)
+    write_wire_slot_full(mut out, st, custom_name, enchants, books)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1157,7 +1157,7 @@ pub fn encode_container_set_content_named(
     slots: [ItemStack],
     names: [str],
     carried: ItemStack,
-    carried_name: str,
+    carried_name: str, books: BookStore
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64 + slots.len() * 12u64)
     out.push_byte(window_id)
@@ -1165,19 +1165,19 @@ pub fn encode_container_set_content_named(
     write_varint(mut out, slots.len().to_i32())
     for i in 0u64..slots.len() {
         let nm: str = if i < names.len() { names[i].clone() } else { "" }
-        write_wire_slot_named(mut out, slots[i], nm)
+        write_wire_slot_named(mut out, slots[i], nm, books)
     }
-    write_wire_slot_named(mut out, carried, carried_name)
+    write_wire_slot_named(mut out, carried, carried_name, books)
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes `ContainerSetSlotS2C` (0x15) for Vanilla 1.21.1.
-pub fn encode_container_set_slot(window_id: u8, state_id: i32, slot: i16, item_count: i32, item_id: i32) -> Vec<u8> {
+pub fn encode_container_set_slot(window_id: u8, state_id: i32, slot: i16, item_count: i32, item_id: i32, books: BookStore) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(20u64)
     out.push_byte(window_id)
     write_varint(mut out, state_id)
     write_i16_be(mut out, slot)
-    write_wire_slot(mut out, ItemStack { item_id, count: item_count })
+    write_wire_slot(mut out, ItemStack { item_id, count: item_count }, books)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1186,16 +1186,16 @@ pub fn encode_container_set_content(
     window_id: u8,
     state_id: i32,
     slots: [ItemStack],
-    carried: ItemStack,
+    carried: ItemStack, books: BookStore
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64 + slots.len() * 8u64)
     out.push_byte(window_id)
     write_varint(mut out, state_id)
     write_varint(mut out, slots.len().to_i32())
     for i in 0u64..slots.len() {
-        write_wire_slot(mut out, slots[i])
+        write_wire_slot(mut out, slots[i], books)
     }
-    write_wire_slot(mut out, carried)
+    write_wire_slot(mut out, carried, books)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1240,9 +1240,9 @@ pub fn decode_click_container(payload: [u8]) -> ClickContainerPacket fails { Wir
 }
 
 /// Strictly decodes `SetCreativeModeSlotC2S` (`0x32`).
-pub fn decode_set_creative_mode_slot(payload: [u8]) -> (i16, ItemStack, str, Vec<ItemEnchantment>) fails { WireError } {
+pub fn decode_set_creative_mode_slot(payload: [u8], mut books: BookStore) -> (i16, ItemStack, str, Vec<ItemEnchantment>) fails { WireError } {
     let (slot, p1) = read_i16_be(payload, 0u64)?
-    let (stack, name, enchants, _end) = read_wire_slot_full(payload, p1)?
+    let (stack, name, enchants, _end) = read_wire_slot_full(payload, p1, mut books)?
     (slot, stack, name, enchants)
 }
 

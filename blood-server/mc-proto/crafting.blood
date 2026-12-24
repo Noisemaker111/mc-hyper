@@ -149,6 +149,28 @@ pub fn consume_grid(mut grid: Vec<ItemStack>, cells: u64, mut inv: Vec<ItemStack
     }
 }
 
+/// A shift-clicked grid cell goes back onto like stacks, then into empty slots, the main rows
+/// before the hotbar. Returns how many fit.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.quickMoveStack
+pub fn return_to_inventory(mut inv: Vec<ItemStack>, from: ItemStack) -> i32 {
+    let left: i32 = from.count
+    let max: i32 = item_max_stack(from.item_id)
+    for empties in 0u64..2u64 {
+        for n in 0u64..36u64 {
+            let at: u64 = (n + 9u64) % 36u64
+            if left <= 0 || at >= inv.len() { continue }
+            let fits: bool = if empties == 0u64 { inv[at].item_id == from.item_id && inv[at].data == from.data && inv[at].count < max } else { inv[at].is_empty() }
+            if !fits { continue }
+            let held: i32 = if empties == 0u64 { inv[at].count } else { 0 }
+            let moved: i32 = std.num.min(left, max - held)
+            inv[at] = stack_of(from, held + moved)
+            left -= moved
+        }
+    }
+    from.count - left
+}
+
 /// Output and cook time of `item_id` in a furnace of `kind`.
 ///
 /// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.serverTick

@@ -363,3 +363,19 @@ test "real Vanilla 1.21.1 and Modded ATM10 .mca region decode and bit-for-bit NB
         }
     }
 }
+
+test "a region file whose last sector was never padded still reads and patches" {
+    let root = NbtCompound.new()
+    root.push("xPos", .Int { v: 0i32 })
+    let raw: Vec<u8> = encode_nbt(NbtRoot.unnamed(move root))
+    let whole: Vec<u8> = patch_region_chunk_raw([], 0u64, 1u32, COMPRESSION_ZLIB, raw.view_of(), DEFAULT_ZLIB_LEVEL)?
+    let length: u64 = std.bytes.load_u32_be(whole.view_of(), HEADER_BYTES).to_u64()
+    let short = whole[0u64..HEADER_BYTES + 4u64 + length]
+    let header = parse_region_header(short)?
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<u8> = []
+    let _ = decompress_chunk_loc_into(short, 0u64, header.locations[0u64], mut scratch, mut out)?
+    assert out.view_of() == raw.view_of()
+    let patched: Vec<u8> = patch_region_chunk_raw(short, 1u64, 2u32, COMPRESSION_ZLIB, raw.view_of(), DEFAULT_ZLIB_LEVEL)?
+    assert parse_region_header(patched.view_of())?.populated_count == 2u64
+}

@@ -1,0 +1,496 @@
+/// What books say: the pages, title and author of `writable_book_content` and
+/// `written_book_content`, in their 1.21.1 wire and saved forms.
+///
+/// A stack holds only the id of its content (`ItemData.book`) and its copy generation, so it stays
+/// a small value. Equal content gets one id, so stacks compare as stock compares components.
+///
+/// @derived net/minecraft/world/item/component/WrittenBookContent
+namespace mc_proto
+
+pub const COMPONENT_WRITABLE_BOOK: i32 = 33
+pub const COMPONENT_WRITTEN_BOOK: i32 = 34
+pub const S2C_OPEN_BOOK: i32 = 0x32
+pub const C2S_EDIT_BOOK: i32 = 0x14
+
+/// Pages the server keeps from one edit.
+priv const EDIT_PAGES: u64 = 100u64
+priv const PAGE_CHARS: u64 = 1024u64
+priv const TITLE_CHARS: u64 = 32u64
+/// What one `edit_book` packet may carry before stock drops the connection.
+priv const PACKET_PAGES: i32 = 200
+priv const PACKET_PAGE_BYTES: u64 = 32768u64
+priv const PACKET_TITLE_BYTES: u64 = 512u64
+priv const COMPONENT_DEPTH: u64 = 64u64
+
+pub struct BookPage {
+    /// Raw text of a book and quill; the text component as JSON of a written book.
+    pub text: str
+    pub filtered: Option<str> = .None
+}
+
+pub struct Book {
+    pub written: bool = false
+    pub title: str = ""
+    pub title_filtered: Option<str> = .None
+    pub author: str = ""
+    pub pages: Vec<BookPage> = []
+    pub resolved: bool = false
+}
+
+/// Every book content the server has seen; ids start at 1.
+pub struct BookStore {
+    pub all: Vec<Book> = []
+    pub ids: Map<str, i32> = Map.new()
+}
+
+priv fn push_part(mut key: str, part: str) {
+    key.push("${part.len()}:")
+    key.push(part)
+}
+
+priv fn push_maybe(mut key: str, part: Option<str>) {
+    if part is .Some(text) { push_part(mut key, text) } else { key.push("-") }
+}
+
+priv fn book_key(book: Book) -> str {
+    let key = "${book.written} ${book.resolved} "
+    push_part(mut key, book.title.clone())
+    push_maybe(mut key, book.title_filtered.clone())
+    push_part(mut key, book.author.clone())
+    for i in 0u64..book.pages.len() {
+        push_part(mut key, book.pages[i].text.clone())
+        push_maybe(mut key, book.pages[i].filtered.clone())
+    }
+    key
+}
+
+/// The id of `book`, the same for equal content. A book and quill with no pages is the item's
+/// default content, id 0.
+pub fn BookStore.intern(mut store: BookStore, move book: Book) -> i32 {
+    if !book.written && book.pages.is_empty() { return 0 }
+    let key: str = book_key(book)
+    if store.ids.lookup(key) is .Some(id) { return id }
+    store.all.push(move book)
+    let id: i32 = store.all.len().to_u32().to_i32()
+    store.ids.insert(move key, id)
+    id
+}
+
+// ---- edits ------------------------------------------------------------------------
+
+pub struct BookEdit {
+    pub slot: i32
+    pub pages: Vec<str>
+    pub title: Option<str>
+}
+
+priv fn read_bounded(buf: [u8], pos: u64, max: u64) -> (str, u64) fails { WireError } {
+    let (text, end) = read_string(buf, pos)?
+    if text.len() > max { fail WireError.InvalidData }
+    (text, end)
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundEditBookPacket.STREAM_CODEC
+pub fn decode_edit_book(payload: [u8]) -> BookEdit fails { WireError } {
+    let (slot, p1) = read_varint(payload, 0u64)?
+    let (count, p2) = read_varint(payload, p1)?
+    if count < 0 || count > PACKET_PAGES { fail WireError.InvalidData }
+    let pages: Vec<str> = []
+    let at: u64 = p2
+    for _ in 0i32..count {
+        let (page, end) = read_bounded(payload, at, PACKET_PAGE_BYTES)?
+        pages.push(move page)
+        at = end
+    }
+    let (titled, p3) = read_bool(payload, at)?
+    let title: Option<str> = .None
+    if titled {
+        let (text, _end) = read_bounded(payload, p3, PACKET_TITLE_BYTES)?
+        title = .Some(move text)
+    }
+    BookEdit { slot, pages, title }
+}
+
+/// The length Java counts: UTF-16 units.
+priv fn chars_in(text: str) -> u64 {
+    let n: u64 = 0u64
+    for c in text.chars() { n += if c >= 0x10000u32 { 2u64 } else { 1u64 } }
+    n
+}
+
+/// What `edit_book` makes of a book and quill: new pages, or with a title a signed book by
+/// `author`. `.None` leaves the stack as it is.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.signBook
+pub fn BookStore.edited(mut store: BookStore, stack: ItemStack, edit: BookEdit, author: str) -> Option<ItemStack> {
+    if stack.is_empty() || item_name_1211(stack.item_id) != "writable_book" { return .None }
+    let kept: u64 = std.num.min(edit.pages.len(), EDIT_PAGES)
+    let pages: Vec<BookPage> = []
+    let signing: bool = edit.title.is_some()
+    for i in 0u64..kept {
+        if chars_in(edit.pages[i]) > PAGE_CHARS { return .None }
+        let text: str = if signing { json_string(edit.pages[i]) } else { edit.pages[i].clone() }
+        pages.push(BookPage { text: move text })
+    }
+    let out: ItemStack = stack
+    if edit.title is .Some(title) {
+        if chars_in(title) > TITLE_CHARS { return .None }
+        let .Some(written) = parse_item_name_1211("minecraft:written_book") else { return .None }
+        out.item_id = written
+        out.data.book = store.intern(Book { written: true, title: title.clone(), author: author.clone(), pages: move pages, resolved: true })
+        out.data.generation = 0
+    } else {
+        out.data.book = store.intern(Book { pages: move pages })
+    }
+    .Some(out)
+}
+
+// ---- wire -------------------------------------------------------------------------
+
+priv fn write_maybe(mut out: std.bytes.Bytes, text: Option<str>) {
+    write_bool(mut out, text.is_some())
+    if text is .Some(value) { write_string(mut out, value) }
+}
+
+/// Whether a stack's book content differs from its item's default.
+pub fn has_book(data: ItemData) -> bool { data.book > 0 || data.generation > 0 }
+
+/// A stack's content. Only a written book counts copies, so a copy of one with no content of its
+/// own is an empty written book.
+priv fn content(books: BookStore, data: ItemData) -> Book {
+    if books.all.get_view((data.book - 1).to_i64().to_u64()) is .Some(book) { return book.to_owned() }
+    Book { written: true, resolved: true }
+}
+
+/// The component id and value a stack's book writes, when `has_book`.
+pub fn write_book_component(mut out: std.bytes.Bytes, books: BookStore, data: ItemData) {
+    let book = content(books, data)
+    if !book.written {
+        write_varint(mut out, COMPONENT_WRITABLE_BOOK)
+        write_varint(mut out, book.pages.len().to_u32().to_i32())
+        for i in 0u64..book.pages.len() {
+            write_string(mut out, book.pages[i].text)
+            write_maybe(mut out, book.pages[i].filtered.clone())
+        }
+        return
+    }
+    write_varint(mut out, COMPONENT_WRITTEN_BOOK)
+    write_string(mut out, book.title)
+    write_maybe(mut out, book.title_filtered.clone())
+    write_string(mut out, book.author)
+    write_varint(mut out, data.generation)
+    write_varint(mut out, book.pages.len().to_u32().to_i32())
+    for i in 0u64..book.pages.len() {
+        write_wire_component(mut out, book.pages[i].text)
+        write_bool(mut out, book.pages[i].filtered.is_some())
+        if book.pages[i].filtered is .Some(json) { write_wire_component(mut out, json) }
+    }
+    write_bool(mut out, book.resolved)
+}
+
+priv fn read_maybe(buf: [u8], pos: u64) -> (Option<str>, u64) fails { WireError } {
+    let (present, at) = read_bool(buf, pos)?
+    if !present { return (.None, at) }
+    let (text, end) = read_string(buf, at)?
+    (.Some(move text), end)
+}
+
+/// Reads a book component's value at `pos` into the store and `data`; `.None` for another
+/// component.
+pub fn read_book_component(buf: [u8], pos: u64, component: i32, mut books: BookStore, mut data: ItemData) -> Option<u64> fails { WireError } {
+    if component != COMPONENT_WRITABLE_BOOK && component != COMPONENT_WRITTEN_BOOK { return .None }
+    let book = Book { written: component == COMPONENT_WRITTEN_BOOK }
+    let at: u64 = pos
+    if book.written {
+        let (title, p1) = read_string(buf, at)?
+        let (filtered, p2) = read_maybe(buf, p1)?
+        let (author, p3) = read_string(buf, p2)?
+        let (generation, p4) = read_varint(buf, p3)?
+        if generation < 0 || generation > 3 { fail WireError.InvalidData }
+        book.title = move title
+        book.title_filtered = move filtered
+        book.author = move author
+        data.generation = generation
+        at = p4
+    }
+    let (count, start) = read_varint(buf, at)?
+    if count < 0 || count.to_i64().to_u64() > buf.len() { fail WireError.InvalidData }
+    at = start
+    for _ in 0i32..count {
+        let page = BookPage { text: "" }
+        if book.written {
+            let (json, p1) = read_wire_component(buf, at)?
+            let (present, p2) = read_bool(buf, p1)?
+            page.text = move json
+            at = p2
+            if present {
+                let (other, p3) = read_wire_component(buf, at)?
+                page.filtered = .Some(move other)
+                at = p3
+            }
+        } else {
+            let (text, p1) = read_string(buf, at)?
+            let (filtered, p2) = read_maybe(buf, p1)?
+            page.text = move text
+            page.filtered = move filtered
+            at = p2
+        }
+        book.pages.push(move page)
+    }
+    if book.written {
+        let (resolved, end) = read_bool(buf, at)?
+        book.resolved = resolved
+        at = end
+    }
+    data.book = books.intern(move book)
+    .Some(at)
+}
+
+// ---- text components --------------------------------------------------------------
+
+/// `text` as a JSON string, which is the component for plain text.
+pub fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn json_to_nbt(c: std.json.Cursor, depth: u64) -> anvil.NbtTag fails { std.json.Bad, WireError } {
+    if depth > COMPONENT_DEPTH { fail WireError.InvalidData }
+    let kind = c.kind()?
+    if kind == std.json.Kind.Str { return anvil.NbtTag.String { v: c.as_str()? } }
+    if kind == std.json.Kind.Bool {
+        let on: bool = c.as_bool()?
+        return anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } }
+    }
+    if kind == std.json.Kind.Number {
+        let whole: Option<i64> = try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+        if whole is .Some(v) { return anvil.NbtTag.Int { v: v.to_i32() } }
+        return anvil.NbtTag.Float { v: c.as_f64()?.to_f32() }
+    }
+    if kind == std.json.Kind.Object {
+        let out = anvil.NbtCompound.with_capacity(4u64)
+        let fields = c
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            let name: str = field.key_str()?
+            out.push(move name, json_to_nbt(field.value, depth + 1u64)?)
+        }
+        return anvil.NbtTag.Compound { compound: move out }
+    }
+    if kind != std.json.Kind.Array { fail WireError.InvalidData }
+    let items: Vec<anvil.NbtTag> = []
+    let elems = c
+    loop {
+        let .Some(elem) = elems.next_elem()? else { break }
+        items.push(json_to_nbt(elem, depth + 1u64)?)
+    }
+    anvil.NbtTag.List { list: uniform_list(move items) }
+}
+
+/// An NBT list holds one type, so a mixed component array is written as compounds.
+priv fn uniform_list(move items: Vec<anvil.NbtTag>) -> anvil.NbtList {
+    if items.is_empty() { return anvil.NbtList.new(anvil.TAG_END, []) }
+    let id: u8 = items[0].id()
+    let mixed: bool = false
+    for i in 1u64..items.len() {
+        if items[i].id() != id { mixed = true }
+    }
+    if !mixed { return anvil.NbtList.new(id, move items) }
+    let wrapped: Vec<anvil.NbtTag> = []
+    for i in 0u64..items.len() {
+        if items[i].id() == anvil.TAG_COMPOUND {
+            wrapped.push(items[i].clone())
+        } else {
+            let one = anvil.NbtCompound.with_capacity(1u64)
+            one.push("", items[i].clone())
+            wrapped.push(anvil.NbtTag.Compound { compound: move one })
+        }
+    }
+    anvil.NbtList.new(anvil.TAG_COMPOUND, move wrapped)
+}
+
+/// Writes a JSON text component as the anonymous NBT 1.21.1 sends. Text that is not JSON is sent
+/// as the plain words.
+priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
+    let raw = std.bytes.of_str(json)
+    let tag: anvil.NbtTag = try {
+        json_to_nbt(std.json.Cursor.new(raw.view_of()), 0u64)?
+    } catch {
+        std.json.Bad { .. } => anvil.NbtTag.String { v: json.clone() },
+        WireError.InvalidData | WireError.Truncated | WireError.VarIntTooLong | WireError.InvalidLength | WireError.DecompressFailed => anvil.NbtTag.String { v: json.clone() },
+    }
+    let id: u8 = tag.id()
+    let root = anvil.NbtCompound.with_capacity(1u64)
+    root.push("", move tag)
+    // A compound holding one unnamed tag is: its type, two bytes of root name, then the tag's
+    // type, two bytes of name and the value, and the end byte.
+    let bytes = anvil.encode_nbt(anvil.NbtRoot { name: "", value: move root })
+    out.push_byte(id)
+    let all = bytes.view_of()
+    out.push_bytes(all[6u64..all.len() - 1u64])
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, tag: anvil.NbtTag) {
+    match tag {
+        .String { v } => out.push_str(json_string(v)),
+        .Byte { v } => out.push_str(if v != 0i8 { "true" } else { "false" }),
+        .Short { v } => out.push_i64(v.to_i64()),
+        .Int { v } => out.push_i64(v.to_i64()),
+        .Long { v } => out.push_i64(v),
+        .Float { v } => out.push_str(std.text.show(v)),
+        .Double { v } => out.push_str(std.text.show(v)),
+        .List { list } => {
+            out.push_byte('[')
+            for i in 0u64..list.items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                push_json(mut out, list.items[i])
+            }
+            out.push_byte(']')
+        },
+        .IntArray { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_i64(items[i].to_i64())
+            }
+            out.push_byte(']')
+        },
+        .Compound { compound } => {
+            // The wrapper of a mixed list.
+            if compound.entries.len() == 1u64 && compound.entries[0].name == "" {
+                push_json(mut out, compound.entries[0].tag)
+                return
+            }
+            out.push_byte('{')
+            for i in 0u64..compound.entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(json_string(compound.entries[i].name))
+                out.push_byte(':')
+                push_json(mut out, compound.entries[i].tag)
+            }
+            out.push_byte('}')
+        },
+        .End => out.push_str("\"\""),
+        .ByteArray { .. } => out.push_str("[]"),
+        .LongArray { .. } => out.push_str("[]"),
+    }
+}
+
+/// Reads one anonymous NBT text component as JSON.
+priv fn read_wire_component(buf: [u8], pos: u64) -> (str, u64) fails { WireError } {
+    let (id, start) = read_u8(buf, pos)?
+    if id == 0u8 { fail WireError.InvalidData }
+    let end: u64 = skip_anon_nbt_tag(buf, start, id)?
+    let framed = std.bytes.Bytes.with_capacity(end - start + 8u64)
+    framed.push_byte(10u8)
+    framed.push_byte(0u8)
+    framed.push_byte(0u8)
+    framed.push_byte(id)
+    framed.push_byte(0u8)
+    framed.push_byte(0u8)
+    framed.push_bytes(buf[start..end])
+    framed.push_byte(0u8)
+    let .Ok(root) = try anvil.decode_nbt(framed.view_of()) else { fail WireError.InvalidData }
+    let .Some(at) = root.value.find_index("") else { fail WireError.InvalidData }
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, root.value.entries[at].tag)
+    let json: str = out.to_str() catch { std.Malformed { .. } => fail WireError.InvalidData }
+    (move json, end)
+}
+
+// ---- NBT --------------------------------------------------------------------------
+
+/// @derived net/minecraft/server/network/Filterable.codec
+priv fn filterable(text: str, filtered: Option<str>) -> anvil.NbtTag {
+    let out = anvil.NbtCompound.with_capacity(2u64)
+    out.push("raw", anvil.NbtTag.String { v: text.clone() })
+    if filtered is .Some(other) { out.push("filtered", anvil.NbtTag.String { v: other.clone() }) }
+    anvil.NbtTag.Compound { compound: move out }
+}
+
+/// A saved filterable value: `{raw, filtered}`, or the bare string.
+priv fn read_filterable(tag: anvil.NbtTag) -> Option<BookPage> {
+    match tag {
+        .String { v } => .Some(BookPage { text: v.clone() }),
+        .Compound { compound } => {
+            let raw: str = pd_str(compound, "raw")
+            let filtered: Option<str> = if compound.find_index("filtered").is_some() { .Some(pd_str(compound, "filtered")) } else { .None }
+            .Some(BookPage { text: move raw, filtered: move filtered })
+        },
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/world/item/component/WrittenBookContent.CODEC
+pub fn push_book_nbt(mut comps: anvil.NbtCompound, books: BookStore, data: ItemData) {
+    let book = content(books, data)
+    let pages: Vec<anvil.NbtTag> = []
+    for i in 0u64..book.pages.len() {
+        pages.push(filterable(book.pages[i].text, book.pages[i].filtered.clone()))
+    }
+    let out = anvil.NbtCompound.with_capacity(5u64)
+    if book.written {
+        out.push("title", filterable(book.title, book.title_filtered.clone()))
+        out.push("author", anvil.NbtTag.String { v: book.author.clone() })
+        if data.generation != 0 { out.push("generation", anvil.NbtTag.Int { v: data.generation }) }
+    }
+    if !pages.is_empty() { out.push("pages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pages) }) }
+    if book.written && book.resolved { out.push("resolved", anvil.NbtTag.Byte { v: 1i8 }) }
+    let name: str = if book.written { "minecraft:written_book_content" } else { "minecraft:writable_book_content" }
+    comps.push(move name, anvil.NbtTag.Compound { compound: move out })
+}
+
+/// @derived net/minecraft/world/item/component/WrittenBookContent.CODEC
+pub fn read_book_nbt(comps: anvil.NbtCompound, mut books: BookStore, mut data: ItemData) {
+    let written: bool = comps.find_index("minecraft:written_book_content").is_some()
+    let name: str = if written { "minecraft:written_book_content" } else { "minecraft:writable_book_content" }
+    let .Some(at) = comps.find_index(name) else { return }
+    let .Compound { compound: c } = comps.entries[at].tag else { return }
+    let book = Book { written }
+    if written {
+        if c.find_index("title") is .Some(t) && read_filterable(c.entries[t].tag) is .Some(title) {
+            book.title = title.text.clone()
+            book.title_filtered = title.filtered.clone()
+        }
+        book.author = pd_str(c, "author")
+        book.resolved = (pd_int(c, "resolved") ?? 0i64) != 0i64
+        data.generation = (pd_int(c, "generation") ?? 0i64).to_i32()
+    }
+    if c.find_index("pages") is .Some(p) && c.entries[p].tag is .List { list } {
+        for i in 0u64..list.items.len() {
+            if read_filterable(list.items[i]) is .Some(page) { book.pages.push(move page) }
+        }
+    }
+    data.book = books.intern(move book)
+}
+
+// ---- play -------------------------------------------------------------------------
+
+/// Writes or signs the book and quill in the hotbar slot an edit names.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleEditBook
+pub fn handle_edit_book(mut conn: ConnState, payload: [u8], mut books: BookStore) fails { WireError } {
+    let edit: BookEdit = decode_edit_book(payload)?
+    // Stock also takes the off hand (slot 40), which this server does not hold.
+    if edit.slot < 0 || edit.slot >= HOTBAR_SLOTS.to_u32().to_i32() { return }
+    let at: u64 = edit.slot.to_i64().to_u64()
+    let author: str = conn.username.clone()
+    let .Some(made) = books.edited(conn.hotbar[at], edit, author) else { return }
+    conn.hotbar[at] = made
+    sync_hotbar_slot(mut conn, at, books)
+}
+
+/// Shows a written book used from the main hand; false for any other item. A book and quill
+/// opens on the client alone.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.openItemGui
+pub fn open_held_book(mut conn: ConnState) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
+    if item_name_1211(conn.hotbar[at].item_id) != "written_book" { return false }
+    let out = std.bytes.Bytes.with_capacity(1u64)
+    write_varint(mut out, 0)
+    send_packet(mut conn, S2C_OPEN_BOOK, out.view_of())
+    true
+}

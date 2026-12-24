@@ -338,7 +338,7 @@ priv fn abs_f64(v: f64) -> f64 {
     if v < 0.0 { -v } else { v }
 }
 
-fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
+pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
     if slot_idx >= HOTBAR_SLOTS || slot_idx >= conn.hotbar.len() {
         return
     }
@@ -354,6 +354,7 @@ fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
             st,
             nm,
             conn.item_enchants[slot_idx].view_of(),
+            books,
         )
     } else {
         encode_container_set_slot_full(
@@ -363,18 +364,19 @@ fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
             st,
             nm,
             empty_e.view_of(),
+            books,
         )
     }
     send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
 }
 
-priv fn sync_all_hotbar_slots(mut conn: ConnState) {
+priv fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) {
     for i in 0u64..HOTBAR_SLOTS {
-        sync_hotbar_slot(mut conn, i)
+        sync_hotbar_slot(mut conn, i, books)
     }
 }
 
-pub fn sync_container_window(mut conn: ConnState, window_id: u8) {
+pub fn sync_container_window(mut conn: ConnState, window_id: u8, books: BookStore) {
     conn.inv_state_id += 1
     let wslots = build_container_window_slots(
         conn.hotbar.view_of(),
@@ -407,11 +409,12 @@ pub fn sync_container_window(mut conn: ConnState, window_id: u8) {
             conn.carried,
             conn.carried_name,
             conn.carried_enchants.view_of(),
+            books,
         )
         send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
         return
     }
-    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried)
+    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }
 
@@ -602,7 +605,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.z = host.spawn_z
     conn.game_mode = cfg.game_mode
     if !host.playerdata_dir.is_empty() {
-        let _had_file = load_playerdata(mut conn, host.playerdata_dir)
+        let _had_file = load_playerdata(mut conn, host.playerdata_dir, mut host.books)
         if !host.world_read_only {
             conn.playerdata_dir = host.playerdata_dir.clone()
         }
@@ -644,9 +647,9 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     held.push_byte(conn.held_slot.to_u8())
     send_packet(mut conn, S2C_SET_HELD_ITEM, held.view_of())
     if host.playerdata_dir.is_empty() {
-        sync_all_hotbar_slots(mut conn)
+        sync_all_hotbar_slots(mut conn, host.books)
     } else {
-        sync_container_window(mut conn, 0u8)
+        sync_container_window(mut conn, 0u8, host.books)
     }
     let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
@@ -787,7 +790,7 @@ priv fn check_chunk_crossing(conn: ConnState, mut actions: Vec<ClientAction>) {
     }
 }
 
-priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>) fails { WireError } {
+priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut books: BookStore) fails { WireError } {
     if packet_id == C2S_CONFIRM_TELEPORT {
         let (_tid, _end) = read_varint(payload, 0u64)?
         conn.teleports_confirmed += 1u64
@@ -886,6 +889,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_RENAME_ITEM {
         let (name, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.RenameItem { name })
+    } else if packet_id == C2S_EDIT_BOOK {
+        handle_edit_book(mut conn, payload, mut books)?
     } else if packet_id == C2S_SELECT_TRADE {
         let (slot, _end) = read_varint(payload, 0u64)?
         actions.push(ClientAction.SelectTrade { slot })
@@ -895,7 +900,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
-        let (slot, stack, name, enchants) = decode_set_creative_mode_slot(payload)?
+        let (slot, stack, name, enchants) = decode_set_creative_mode_slot(payload, mut books)?
         // Stock drops a stack larger than its item holds.
         if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
             let su: u64 = slot.to_u64()
@@ -996,7 +1001,7 @@ pub fn process_conn_rx(
                 ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared)?,
                 ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
-                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions)?,
+                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host.books)?,
                 ConnPhase.Closed => { conn.should_close = true },
             }
             true
@@ -1149,7 +1154,7 @@ priv fn handle_slash_command(
     need_vis
 }
 
-priv fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket) {
+priv fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, books: BookStore) {
     let prev_carried = conn.carried
     let new_carried = apply_container_click(
         mut conn.hotbar,
@@ -1161,7 +1166,7 @@ priv fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacke
         pkt.mode,
     )
     conn.carried = new_carried
-    sync_container_window(mut conn, pkt.window_id)
+    sync_container_window(mut conn, pkt.window_id, books)
 }
 
 /// Dispatches cross-player actions produced while decoding packets for `slots[actor_idx]`.
@@ -1322,7 +1327,7 @@ pub fn dispatch_client_actions(
                     if slots[actor_idx].conn.hotbar[hs].count <= 0 {
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
-                    sync_hotbar_slot(mut slots[actor_idx].conn, hs)
+                    sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
                     let drop = host.drops.spawn_stack(
                         ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data },
                         slots[actor_idx].conn.x + 1.5,
@@ -1374,7 +1379,7 @@ pub fn dispatch_client_actions(
                         if slots[actor_idx].conn.hotbar[hs0].count <= 0 {
                             slots[actor_idx].conn.hotbar[hs0] = ItemStack.empty()
                         }
-                        sync_hotbar_slot(mut slots[actor_idx].conn, hs0)
+                        sync_hotbar_slot(mut slots[actor_idx].conn, hs0, host.books)
                     }
                     continue
                 }
@@ -1390,11 +1395,11 @@ pub fn dispatch_client_actions(
             },
             ClientAction.ContainerClick { pkt } => {
                 if pkt.window_id == 0u8 {
-                    apply_conn_container_click(mut slots[actor_idx].conn, pkt)
+                    apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
                 } else if pkt.window_id == slots[actor_idx].conn.open_window_id {
                     let ckind: u8 = slots[actor_idx].conn.open_container_kind
                     if ckind == CONTAINER_CRAFTING_TABLE {
-                        apply_conn_container_click(mut slots[actor_idx].conn, pkt)
+                        apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
                     } else if ckind == CONTAINER_STORAGE || ckind == CONTAINER_FURNACE || ckind == CONTAINER_BREWING_STAND || ckind == CONTAINER_STATION {
                         menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
@@ -1457,7 +1462,7 @@ pub fn dispatch_client_actions(
                         slots[actor_idx].conn.open_window_id = 0u8
                         slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
                     }
-                    sync_container_window(mut slots[actor_idx].conn, 0u8)
+                    sync_container_window(mut slots[actor_idx].conn, 0u8, host.books)
                 }
             },
             ClientAction.InteractEntity { pkt } => {
@@ -1474,7 +1479,9 @@ pub fn dispatch_client_actions(
                 handle_select_trade(mut slots[actor_idx].conn, slot, host)
             },
             ClientAction.UseHeldItem => {
-                let _ = handle_player_eat_food(mut slots, actor_idx)
+                if !open_held_book(mut slots[actor_idx].conn) {
+                    let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
+                }
             },
             ClientAction.PerformRespawn => {
                 handle_player_perform_respawn(mut slots, actor_idx, mut host)
@@ -1710,7 +1717,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 if dx * dx + dy * dy + dz * dz <= ITEM_PICKUP_RANGE_SQ {
                     let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data })
                     if added > 0 {
-                        sync_all_hotbar_slots(mut slots[si].conn)
+                        sync_all_hotbar_slots(mut slots[si].conn, host.books)
                         remove_drop = true
                         break
                     }

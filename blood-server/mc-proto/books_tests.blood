@@ -1,0 +1,63 @@
+namespace mc_proto
+
+priv fn quill() -> ItemStack {
+    let .Some(id) = parse_item_name_1211("minecraft:writable_book") else { return ItemStack.empty() }
+    ItemStack { item_id: id, count: 1 }
+}
+
+test "a signed book keeps its words through wire and disk, and equal books are one" {
+    let books = BookStore {}
+    let written = books.edited(quill(), BookEdit { slot: 0, pages: ["Once \"upon\"", "é 你"], title: .Some("Tale") }, "Steve")
+    let .Some(book) = written else {
+        assert false
+        return
+    }
+    assert item_name_1211(book.item_id) == "written_book"
+    let wire = std.bytes.Bytes.new()
+    write_wire_slot(mut wire, book, books)
+    let back = try { read_wire_slot_full(wire.view_of(), 0u64, mut books)? } catch {
+        WireError.Truncated | WireError.VarIntTooLong | WireError.InvalidLength | WireError.InvalidData | WireError.DecompressFailed => {
+            assert false
+            return
+        },
+    }
+    assert back.0 == book
+    assert back.3 == wire.len()
+    let comps = anvil.NbtCompound.with_capacity(2u64)
+    push_item_data(mut comps, book.data, books)
+    assert read_item_data(comps, mut books) == book.data
+    assert books.all.len() == 1u64
+}
+
+test "only a book and quill is edited, within stock's limits" {
+    let books = BookStore {}
+    let long = std.bytes.Bytes.new()
+    for _ in 0u64..1025u64 { long.push_byte('a') }
+    let page: str = long.to_str() catch { std.Malformed { .. } => "" }
+    assert books.edited(quill(), BookEdit { slot: 0, pages: [page], title: .None }, "Steve").is_none()
+    assert books.edited(ItemStack { item_id: 1, count: 1 }, BookEdit { slot: 0, pages: [], title: .None }, "Steve").is_none()
+    let .Some(blank) = books.edited(quill(), BookEdit { slot: 0, pages: [], title: .None }, "Steve") else {
+        assert false
+        return
+    }
+    assert blank == quill()
+}
+
+test "a written book copies twice and stays in the grid" {
+    let books = BookStore {}
+    let .Some(original) = books.edited(quill(), BookEdit { slot: 0, pages: ["x"], title: .Some("T") }, "Steve") else {
+        assert false
+        return
+    }
+    let grid = [original, quill(), quill(), ItemStack.empty()]
+    let .Some(copies) = special_result(grid, 2u64) else {
+        assert false
+        return
+    }
+    assert copies.count == 2 && copies.data.generation == 1 && copies.data.book == original.data.book
+    assert kept_cell(grid, 4u64) == 0u64
+    let second = copies
+    second.data.generation = 2
+    let again = [second, quill(), ItemStack.empty(), ItemStack.empty()]
+    assert special_result(again, 2u64).is_none()
+}

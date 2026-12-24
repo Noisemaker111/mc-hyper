@@ -237,6 +237,21 @@ priv fn map_copy(items: [ItemStack]) -> Option<ItemStack> {
     .Some(out)
 }
 
+/// One written book, not already a copy of a copy, and a book and quill for each copy made.
+///
+/// @derived net/minecraft/world/item/crafting/BookCloningRecipe.assemble
+priv fn book_copy(items: [ItemStack]) -> Option<ItemStack> {
+    let .Some((book, blanks)) = split_one(items, { s: ItemStack => named(s, "written_book") }) else { return .None }
+    if blanks.is_empty() || book.data.generation >= 2 { return .None }
+    for b in blanks.view_of() {
+        if !named(b, "writable_book") { return .None }
+    }
+    let out: ItemStack = book
+    out.count = blanks.len().to_u32().to_i32()
+    out.data.generation += 1
+    .Some(out)
+}
+
 /// @derived net/minecraft/world/item/crafting/ShulkerBoxColoring.assemble
 priv fn shulker_color(items: [ItemStack]) -> Option<ItemStack> {
     if items.len() != 2u64 { return .None }
@@ -326,11 +341,12 @@ pub fn special_result(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
     if banner_copy(items.view_of()) is .Some(out) { return .Some(out) }
     if shield_pattern(items.view_of()) is .Some(out) { return .Some(out) }
     if map_copy(items.view_of()) is .Some(out) { return .Some(out) }
+    if book_copy(items.view_of()) is .Some(out) { return .Some(out) }
     if shulker_color(items.view_of()) is .Some(out) { return .Some(out) }
     stew(items.view_of())
 }
 
-/// The cell a craft leaves untouched: a copied banner stays where it was.
+/// The cell a craft leaves untouched: a copied banner or book stays where it was.
 ///
 /// @derived net/minecraft/world/item/crafting/BannerDuplicateRecipe.getRemainingItems
 pub fn kept_cell(grid: [ItemStack], cells: u64) -> u64 {
@@ -338,6 +354,11 @@ pub fn kept_cell(grid: [ItemStack], cells: u64) -> u64 {
     if banner_copy(items.view_of()).is_some() {
         for i in 0u64..cells {
             if !grid[i].is_empty() && grid[i].data.banner != 0u64 { return i }
+        }
+    }
+    if book_copy(items.view_of()).is_some() {
+        for i in 0u64..cells {
+            if !grid[i].is_empty() && named(grid[i], "written_book") { return i }
         }
     }
     cells

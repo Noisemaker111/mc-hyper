@@ -243,6 +243,8 @@ pub linear struct WorldHost {
     pub random_ticks: RandomTickState
     pub villager_trades: Map<i32, VillagerTradeState>
     pub block_entities: BlockEntityStore
+    /// What every book item in this world says; a stack holds an id into it.
+    pub books: BookStore
     pub mech: MechanicalState
     pub mods: ModRuntimeHost
     pub plugins: PluginHost
@@ -517,6 +519,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         random_ticks: RandomTickState.new(seed),
         villager_trades: Map.new<i32, VillagerTradeState>(),
         block_entities: BlockEntityStore.new(),
+        books: BookStore {},
         mech: MechanicalState.new(seed),
         mods: ModRuntimeHost.empty(),
         plugins: PluginHost.empty(),
@@ -665,6 +668,7 @@ pub fn WorldHost.load_or_generate(
     let mobs = mc_tick.MobPool.new(1024u64, seed)
     let drops = ItemDropPool.new()
     let block_entities = BlockEntityStore.new()
+    let books = BookStore {}
     let disk_loaded: u64 = 0u64
     let gen_loaded: u64 = 0u64
     let disk_items_loaded: u64 = 0u64
@@ -697,7 +701,7 @@ pub fn WorldHost.load_or_generate(
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
                         if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
-                            let _ = block_entities.hydrate_from_disk(bes.view_of())
+                            let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                         }
                     }
                 }
@@ -741,7 +745,7 @@ pub fn WorldHost.load_or_generate(
                     // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
                     if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                        let _ = block_entities.hydrate_from_disk(bes.view_of())
+                        let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                     }
                     wg_generated += 1u64
                     disk_nbt = move wg_nbt
@@ -839,6 +843,7 @@ pub fn WorldHost.load_or_generate(
         random_ticks: RandomTickState.new(effective_seed.to_u64()),
         villager_trades: Map.new<i32, VillagerTradeState>(),
         block_entities,
+        books: move books,
         mech: MechanicalState.new(effective_seed.to_u64()),
         mods: ModRuntimeHost.empty(),
         plugins: PluginHost.empty(),
@@ -911,7 +916,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
-                                    let _ = host.block_entities.hydrate_from_disk(bes.view_of())
+                                    let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                                 }
                                 disk_nbt = move raw_buf
                             }
@@ -938,7 +943,7 @@ pub fn WorldHost.ensure_chunk_loaded(
             host.worldgen_chunks_generated += 1u64
             let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
             if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                let _ = host.block_entities.hydrate_from_disk(bes.view_of())
+                let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
             }
             disk_nbt = move wg_nbt
             move wg_chunk
@@ -1065,7 +1070,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
     cp: mc_world.ChunkPos,
 ) -> u64 needs { std.sys.Fs } {
     if dim == DIM_NETHER {
-        let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen)
+        let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
         if used_wg {
             host.worldgen_chunks_generated += 1u64
             host.nether_worldgen_chunks_generated += 1u64
@@ -1073,7 +1078,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
         return idx
     }
     if dim == DIM_END {
-        let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen)
+        let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
         if used_wg {
             host.worldgen_chunks_generated += 1u64
             host.end_worldgen_chunks_generated += 1u64
@@ -1546,7 +1551,7 @@ pub fn WorldHost.save_dirty_chunks(
                 let .Some(bucket) = host.regions.share_bucket(rp) else {
                     continue
                 }
-                let chunk_bes = host.block_entities.collect_for_chunk(cp, host.chunk_cache[ci].base_nbt_bytes.len() > 0u64)
+                let chunk_bes = host.block_entities.collect_for_chunk(cp, host.chunk_cache[ci].base_nbt_bytes.len() > 0u64, host.books)
                 let new_raw_nbt: Vec<u8> = if host.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
                     let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
                         r.compute_chunk_heightmap(cp)
@@ -1604,7 +1609,7 @@ pub fn WorldHost.save_dirty_chunks(
                     host.chunk_cache[ci].dirty_save = false
                     host.chunk_cache[ci].pending_edits.clear()
                     let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
-                    host.block_entities.mark_chunk_saved(saved_cp)
+                    host.block_entities.mark_chunk_saved(saved_cp, host.books)
                     total_saved += 1u64
                 }
             }
@@ -1612,8 +1617,8 @@ pub fn WorldHost.save_dirty_chunks(
     }
 
     // Also flush dirty Nether (`DIM-1/region`) and The End (`DIM1/region`) chunks atomically
-    total_saved += host.nether.save_dirty_chunks(host.world_dir, last_update)?
-    total_saved += host.the_end.save_dirty_chunks(host.world_dir, last_update)?
+    total_saved += host.nether.save_dirty_chunks(host.world_dir, last_update, host.books)?
+    total_saved += host.the_end.save_dirty_chunks(host.world_dir, last_update, host.books)?
 
     // Flush live mobs & dropped items losslessly to `entities/r.<rx>.<rz>.mca`
     let _ent_saved: u64 = host.save_entities_mca()?

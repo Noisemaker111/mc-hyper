@@ -32,6 +32,10 @@ pub struct ItemData {
     pub fire_meta: u32 = 0u32
     /// Up to seven explosions, two words each; a firework star uses the first.
     pub fire: [u64; 14] = [0u64; 14]
+    /// A book's content id in `BookStore` (`books.blood`); 0 is the default, empty one.
+    pub book: i32 = 0
+    /// How many copies a written book is from its original.
+    pub generation: i32 = 0
 }
 
 // ---- durability -------------------------------------------------------------------
@@ -86,7 +90,7 @@ pub fn worn_stack(stack: ItemStack, points: i32, unbreaking: i32, mut r: JavaRan
 /// Wears the tool in hand of a survival player, after a block broken or a blow struck.
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
-pub fn wear_held(mut conn: ConnState, points: i32, seed: i32) {
+pub fn wear_held(mut conn: ConnState, points: i32, seed: i32, books: BookStore) {
     if conn.game_mode != 0 || points <= 0 { return }
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || max_damage(conn.hotbar[at].item_id) == 0 { return }
@@ -102,7 +106,7 @@ pub fn wear_held(mut conn: ConnState, points: i32, seed: i32) {
         if at < conn.item_enchants.len() { conn.item_enchants[at].clear() }
         if at < conn.item_custom_names.len() { conn.item_custom_names[at] = "" }
     }
-    sync_hotbar_slot(mut conn, at)
+    sync_hotbar_slot(mut conn, at, books)
 }
 
 /// Two worn pieces of one item as one: their durability added, and `bonus` percent more (an anvil
@@ -166,15 +170,15 @@ pub fn potion_by_name(name: str) -> i32 {
 // ---- wire -------------------------------------------------------------------------
 
 /// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
-pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
-    write_wire_slot_full(mut out, st, "", [])
+pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore) {
+    write_wire_slot_full(mut out, st, "", [], books)
 }
 
 /// Writes one 1.21.1 `Slot` with the components the stack holds and the custom name and
 /// enchantments that travel beside it.
 ///
 /// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
-pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str, enchants: [ItemEnchantment]) {
+pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str, enchants: [ItemEnchantment], books: BookStore) {
     if st.is_empty() {
         write_varint(mut out, 0)
         return
@@ -186,6 +190,7 @@ pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name
     if st.data.repair_cost > 0 { added += 1 }
     if st.data.potion > 0 { added += 1 }
     added += decor_count(st.data)
+    if has_book(st.data) { added += 1 }
     write_varint(mut out, st.count)
     write_varint(mut out, st.item_id)
     write_varint(mut out, added)
@@ -211,6 +216,7 @@ pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name
         write_varint(mut out, 0) // custom effects
     }
     write_decor(mut out, st.data)
+    if has_book(st.data) { write_book_component(mut out, books, st.data) }
     if enchants.len() > 0u64 {
         write_varint(mut out, if st.item_id == ITEM_ENCHANTED_BOOK { DATA_COMPONENT_STORED_ENCHANTMENTS } else { DATA_COMPONENT_ENCHANTMENTS })
         write_varint(mut out, enchants.len().to_i32())
@@ -256,7 +262,7 @@ pub fn read_data_component(buf: [u8], pos: u64, component: i32, mut data: ItemDa
 // ---- NBT --------------------------------------------------------------------------
 
 /// @derived net/minecraft/world/item/ItemStack.save
-pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData) {
+pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData, books: BookStore) {
     if data.damage > 0 { comps.push("minecraft:damage", anvil.NbtTag.Int { v: data.damage }) }
     if data.repair_cost > 0 { comps.push("minecraft:repair_cost", anvil.NbtTag.Int { v: data.repair_cost }) }
     if data.potion > 0 {
@@ -265,4 +271,5 @@ pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData) {
         comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
     }
     push_decor(mut comps, data)
+    if has_book(data) { push_book_nbt(mut comps, books, data) }
 }

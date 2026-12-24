@@ -138,7 +138,7 @@ priv fn write_item_cost_1211(mut out: std.bytes.Bytes, st: ItemStack) {
 /// Encodes `MerchantOffersS2C` (`0x2D`, Protocol 767).
 pub fn encode_merchant_offers(
     window_id: i32,
-    state: VillagerTradeState,
+    state: VillagerTradeState, books: BookStore
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64 + state.trades.len() * 48u64)
     write_varint(mut out, window_id)
@@ -146,7 +146,7 @@ pub fn encode_merchant_offers(
     for i in 0u64..state.trades.len() {
         let tr = state.trades[i]
         write_item_cost_1211(mut out, tr.cost_a)
-        write_wire_slot(mut out, tr.output)
+        write_wire_slot(mut out, tr.output, books)
         if !tr.cost_b.is_empty() {
             write_bool(mut out, true)
             write_item_cost_1211(mut out, tr.cost_b)
@@ -205,10 +205,10 @@ pub fn ensure_villager_trades(mut host: WorldHost, villager_eid: i32) {
     }
 }
 
-priv fn sync_merchant_window(mut conn: ConnState, window_id: u8) {
+priv fn sync_merchant_window(mut conn: ConnState, window_id: u8, books: BookStore) {
     conn.inv_state_id += 1
     let wslots = build_station_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
-    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried)
+    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }
 
@@ -251,9 +251,9 @@ pub fn open_villager_trading(
 
     let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_MERCHANT, vt.profession_name)
     send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
-    let offers_pkt = encode_merchant_offers(wid.to_i32(), vt)
+    let offers_pkt = encode_merchant_offers(wid.to_i32(), vt, host.books)
     send_packet(mut slots[actor_idx].conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
-    sync_merchant_window(mut slots[actor_idx].conn, wid)
+    sync_merchant_window(mut slots[actor_idx].conn, wid, host.books)
     true
 }
 
@@ -294,11 +294,11 @@ pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHos
     conn.station_slots[2] = ItemStack.empty()
 
     let .Some(vt) = host.villager_trades.get_view(conn.open_merchant_eid) else {
-        sync_merchant_window(mut conn, conn.open_window_id)
+        sync_merchant_window(mut conn, conn.open_window_id, host.books)
         return
     }
     if trade_index < 0 || trade_index.to_u64() >= vt.trades.len() {
-        sync_merchant_window(mut conn, conn.open_window_id)
+        sync_merchant_window(mut conn, conn.open_window_id, host.books)
         return
     }
     conn.selected_trade_index = trade_index
@@ -326,7 +326,7 @@ pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHos
         }
         refresh_merchant_output(mut conn, host)
     }
-    sync_merchant_window(mut conn, conn.open_window_id)
+    sync_merchant_window(mut conn, conn.open_window_id, host.books)
 }
 
 /// Applies one `ClickContainerC2S (0x0E)` click inside an open Merchant trading window.
@@ -344,13 +344,13 @@ pub fn handle_merchant_container_click(
         refresh_merchant_output(mut conn, host)
         let out_st = conn.station_slots[2]
         if out_st.is_empty() {
-            sync_merchant_window(mut conn, pkt.window_id)
+            sync_merchant_window(mut conn, pkt.window_id, host.books)
             return
         }
         let eid: i32 = conn.open_merchant_eid
         let tidx_i: i32 = conn.selected_trade_index
         let .Some(vt) = host.villager_trades.remove(eid) else {
-            sync_merchant_window(mut conn, pkt.window_id)
+            sync_merchant_window(mut conn, pkt.window_id, host.books)
             return
         }
         let tidx: u64 = tidx_i.to_u64()
@@ -392,14 +392,14 @@ pub fn handle_merchant_container_click(
                 traded = true
             }
         }
-        let offers_pkt = encode_merchant_offers(pkt.window_id.to_i32(), vt)
+        let offers_pkt = encode_merchant_offers(pkt.window_id.to_i32(), vt, host.books)
         host.villager_trades.insert(eid, move vt)
         if traded {
             award_player_xp(mut conn, xp_gain)
             send_packet(mut conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
         }
         refresh_merchant_output(mut conn, host)
-        sync_merchant_window(mut conn, pkt.window_id)
+        sync_merchant_window(mut conn, pkt.window_id, host.books)
         return
     }
 
@@ -418,7 +418,7 @@ pub fn handle_merchant_container_click(
             conn.carried = nc
         }
         refresh_merchant_output(mut conn, host)
-        sync_merchant_window(mut conn, pkt.window_id)
+        sync_merchant_window(mut conn, pkt.window_id, host.books)
         return
     }
 
@@ -435,5 +435,5 @@ pub fn handle_merchant_container_click(
         conn.carried = nc
     }
     refresh_merchant_output(mut conn, host)
-    sync_merchant_window(mut conn, pkt.window_id)
+    sync_merchant_window(mut conn, pkt.window_id, host.books)
 }

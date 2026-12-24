@@ -102,11 +102,11 @@ priv fn find_free_slot(mut slots: Vec<SessionSlot>) -> u64 {
 }
 
 /// @derived net/minecraft/server/players/PlayerList.remove
-priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64, mut books: BookStore) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     if !slots[idx].active {
         return
     }
-    let _saved = save_playerdata(slots[idx].conn, slots[idx].conn.playerdata_dir)
+    let _saved = save_playerdata(slots[idx].conn, slots[idx].conn.playerdata_dir, mut books)
     slots[idx].conn.loaded_slots.clear()
     announce_player_disconnect(mut slots, idx)
     if slots[idx].raw_fd >= 0 {
@@ -178,7 +178,7 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
             }
             let drop_conn = slots[i].conn.should_close || !poll_flush_tx(mut slots[i])
             if drop_conn {
-                poll_close_slot(mut poller, mut slots, i)
+                poll_close_slot(mut poller, mut slots, i, mut host.books)
             } else {
                 poll_update_interest(mut poller, mut slots[i], i + TOKEN_CONN_BASE)
             }
@@ -402,7 +402,7 @@ pub fn serve_live_20tps_with_rcon(
                             std.sys.IoError { .. } => false,
                         }
                         if !reg_ok {
-                            poll_close_slot(mut poller, mut slots, idx)
+                            poll_close_slot(mut poller, mut slots, idx, mut host.books)
                         }
                     }
                 } else if ev.token.raw == TOKEN_RCON_LISTENER && rcon_raw_fd >= 0 {
@@ -532,7 +532,7 @@ pub fn serve_live_20tps_with_rcon(
                                 }
                             }
                             if drop_conn {
-                                poll_close_slot(mut poller, mut slots, idx)
+                                poll_close_slot(mut poller, mut slots, idx, mut host.books)
                                 flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
                             } else {
                                 poll_update_interest(mut poller, mut slots[idx], idx + TOKEN_CONN_BASE)
@@ -565,7 +565,7 @@ pub fn serve_live_20tps_with_rcon(
                 host.save_players_requested = false
                 for s in 0u64..slots.len() {
                     if slots[s].active {
-                        let _saved = save_playerdata(slots[s].conn, slots[s].conn.playerdata_dir)
+                        let _saved = save_playerdata(slots[s].conn, slots[s].conn.playerdata_dir, mut host.books)
                     }
                 }
             }
@@ -583,7 +583,7 @@ pub fn serve_live_20tps_with_rcon(
     // Graceful shutdown: close all client & RCON sockets, flush dirty chunks atomically to .mca,
     // release linear WorldRegions, and close watchers.
     for j in 0u64..slots.len() {
-        poll_close_slot(mut poller, mut slots, j)
+        poll_close_slot(mut poller, mut slots, j, mut host.books)
     }
     for rj in 0u64..rslots.len() {
         poll_close_rcon_slot(mut poller, mut rslots, rj)
