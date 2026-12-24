@@ -15,8 +15,23 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
   - Topological superclass linking (`Vm.link_classes`), automatic JVMS §5.5 lazy `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`, `StringConcatFactory`, `ObjectMethods`), `multianewarray`, `athrow` + `exception_table` unwinding, and native `mc/World` + event hook bridge.
 - `shims.blood` — expanded JDK native boundary shims (`Integer.reverseBytes`/bit ops, `Long.reverseBytes`/bit ops, `Float.floatToRawIntBits`/`floatToIntBits`/`intBitsToFloat`, `Double.doubleToRawLongBits`/`doubleToLongBits`/`longBitsToDouble`, zero-allocation overlap-safe `System.arraycopy`, full/range `Arrays.fill`/`copyOf`/`copyOfRange`/`hashCode`, `Math`/`StrictMath` `clamp`/`floorDiv`/`floorMod`/`fma`, `Objects.requireNonNull`/`checkIndex`, zero-Vec-alloc `StringBuilder` fast append + `reverse`, `HashMap`/`ArrayList` core paths, `HostExceptionObj`, `StringConcatFactory`, `Codec`/`StreamCodec` stubs)
 - `java/lang/MmtTrace` calls (in `interp.blood`) — observations for `mmt diff-trace --runtime server --call Class.method --jar x.jar` (modding-accelerator), which names the first call where `blood-jvm` differs from HotSpot; one stderr line each
-- `main.blood` — CLI (`scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
+- `intrinsics.blood` — bodies HotSpot replaces with hand-written kernels: MD5/SHA-1/SHA-256/SHA-512 `implCompress0`, `ArraysSupport.vectorizedMismatch`, `Unsafe.getLongUnaligned`/`getIntUnaligned`
+- `conformance/` — Java program run both by `blood-jvm` and a real JDK 21; `conformance/run.sh <blood-jvm> <JDK home>` prints `conformance: match` or the differing lines
+- `main.blood` — CLI (`run-pack`, `scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
 - `jvm_tests.blood` — 11 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool` + `phase3_composite_cache_key_and_extended_jdk_shims`)
+
+## Booting real server packs (`run-pack`)
+
+`blood-jvm run-pack --pack <server dir> --jmods <JDK jmods> [--entry pkg/Main] [--no-weave] [--trace-exceptions] [--profile-ops]` executes the pack's real classpath and stops at the first thing it cannot run (`PACK_BLOCKER`, with the Java stack). The default step ceiling is 100 billion (`--max-steps`).
+
+How it executes:
+
+- Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.
+- Field references resolve from the class named in the constant pool (JVMS §5.4.3.2), so obfuscated subclasses that reuse a field name read the right slot.
+- Field and method sites cache their resolution per receiver class after first use.
+- Classes from pack JARs report a stable `Module` (named per JAR on module-path launches).
+
+No server pack boots yet, and there is no garbage collector, so memory only grows. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
 
 ## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
 

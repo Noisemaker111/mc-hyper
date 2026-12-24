@@ -418,6 +418,14 @@ pub fn java_string_hash(s: str) -> i32 {
     let n = s.len()
     for i in 0u64..n {
         let c = s.byte(i).to_i32()
+        if c >= 128i32 {
+            // Non-ASCII: Java hashes UTF-16 code units, not UTF-8 bytes.
+            let wide: i32 = 0i32
+            for u in str_to_utf16_units(s).view_of() {
+                wide = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, wide), u.to_i32())
+            }
+            return wide
+        }
         h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), c)
     }
     h
@@ -1354,7 +1362,9 @@ priv fn try_phase2_java_base_native(
                         let items = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
                         let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
                         for it in items { snap.push(it) }
-                        return .Some(.Some(.Ref { id: state.heap.alloc_iterator(move snap) }))
+                        let iid = state.heap.alloc_iterator(move snap)
+                        state.heap.iterators[state.heap.iterators.len() - 1u64].source = jval_as_ref(args[0u64])?
+                        return .Some(.Some(.Ref { id: iid }))
                     }
                     if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
                         let items = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
@@ -2532,6 +2542,136 @@ priv fn array_list_sublist(lidx: u64, from_i: i32, to_i: i32, mut state: VmState
 }
 
 // ── Extended JDK + MC Host Bridge Dispatch ──────────────────────────────────
+
+/// The index and case shims below address host strings by byte, which equals Java's UTF-16 indexing
+/// only for ASCII. Anything else runs the real `java/lang/String` bytecode instead.
+/// @derived java/lang/String.indexOf
+priv fn string_needs_jdk(name: str, args: [JvmVal], heap: JvmHeap) -> bool {
+    let by_index = name == "substring" || name == "subSequence" || name == "indexOf" || name == "lastIndexOf"
+        || name == "startsWith" || name == "regionMatches" || name == "codePointAt" || name == "replace"
+        || name == "toLowerCase" || name == "toUpperCase"
+    if !by_index { return false }
+    let takes_char = name == "indexOf" || name == "lastIndexOf" || name == "replace"
+    let k = 0u64
+    for a in args {
+        match a {
+            .Int { v } => {
+                if takes_char && k >= 1u64 && k <= 2u64 && v > 127i32 { return true }
+            }
+            .Ref { id } => {
+                if id != 0u32 {
+                    if heap.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { idx } {
+                        let text = heap.strings.view_of()[idx.to_u64()]
+                        for i in 0u64..text.len() {
+                            if text.byte(i) >= 128u8 { return true }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// `Iterator.remove`: drop the last element returned by `next` from the collection the iterator walks.
+/// @derived java/util/Iterator.remove
+priv fn iterator_remove(iidx: u64, mut state: VmState) fails { JvmError } {
+    let pos = state.heap.iterators.view_of()[iidx].pos
+    let source = state.heap.iterators.view_of()[iidx].source
+    let removed = state.heap.iterators.view_of()[iidx].removed
+    if source == 0u32 {
+        let ex = state.heap.alloc_host_exception("java/lang/UnsupportedOperationException", "remove")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    if pos == 0u64 || pos <= removed {
+        let ex = state.heap.alloc_host_exception("java/lang/IllegalStateException", "")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    let item = state.heap.iterators.view_of()[iidx].items.view_of()[pos - 1u64]
+    match state.heap.kinds.view_of()[source.to_u64() - 1u64] {
+        .ArrayListObj { idx } => {
+            let at = pos - 1u64 - removed
+            let old = state.heap.array_lists.view_of()[idx.to_u64()].view_of()
+            if at < old.len() {
+                let rebuilt: Vec<JvmVal> = Vec.with_capacity(old.len() - 1u64)
+                for k in 0u64..old.len() {
+                    if k != at { rebuilt.push(old[k]) }
+                }
+                state.heap.array_lists[idx.to_u64()] = move rebuilt
+            }
+        }
+        .HashSetObj { idx } => {
+            let old = state.heap.hash_sets.view_of()[idx.to_u64()].view_of()
+            let rebuilt: Vec<JvmVal> = Vec.with_capacity(old.len())
+            for k in 0u64..old.len() {
+                if old[k] != item { rebuilt.push(old[k]) }
+            }
+            state.heap.hash_sets[idx.to_u64()] = move rebuilt
+        }
+        _ => {}
+    }
+    state.heap.iterators[iidx].removed = removed + 1u64
+}
+
+/// `ArrayList` methods kept out of the dispatch body: capacity hints, reverse search and `SequencedCollection` ends.
+/// @derived java/util/ArrayList.trimToSize
+pub fn try_array_list_ext(owner: str, name: str, desc: str, args: [JvmVal], mut state: VmState) -> Option<Option<JvmVal>> fails { JvmError } {
+    if owner == "java/util/Iterator" && name == "remove" && !args.is_empty() {
+        let ir = if args[0u64] is .Ref { id } { id } else { 0u32 }
+        if ir == 0u32 { return .None }
+        let .IteratorObj { idx: itx } = state.heap.kinds.view_of()[ir.to_u64() - 1u64] else { return .None }
+        iterator_remove(itx.to_u64(), mut state)?
+        return .Some(.None)
+    }
+    let sink_call = owner == "java/util/function/Consumer" && name == "accept"
+    if (owner != "java/util/ArrayList" && owner != "java/util/List" && owner != "java/util/Collection" && !sink_call) || args.is_empty() { return .None }
+    let lr = if args[0u64] is .Ref { id } { id } else { 0u32 }
+    if lr == 0u32 { return .None }
+    let .ArrayListObj { idx } = state.heap.kinds.view_of()[lr.to_u64() - 1u64] else { return .None }
+    let lidx = idx.to_u64()
+    // `Stream.mapMulti` hands the mapper a list as its downstream `Consumer`.
+    if sink_call {
+        if desc != "(Ljava/lang/Object;)V" { return .None }
+        state.heap.array_lists[lidx].push(args[1u64])
+        return .Some(.None)
+    }
+    // Capacity is a hint; the arena-backed list grows on demand.
+    if (name == "trimToSize" && desc == "()V") || (name == "ensureCapacity" && desc == "(I)V") {
+        return .Some(.None)
+    }
+    if name == "lastIndexOf" && desc == "(Ljava/lang/Object;)I" {
+        let items = state.heap.array_lists.view_of()[lidx].view_of()
+        let k = items.len()
+        while k > 0u64 {
+            k -= 1u64
+            if jval_equals(items[k], args[1u64], state.heap) {
+                return .Some(.Some(jval_int(k.to_i32())))
+            }
+        }
+        return .Some(.Some(jval_int(-1i32)))
+    }
+    if (name == "getFirst" || name == "getLast" || name == "removeFirst" || name == "removeLast") && desc == "()Ljava/lang/Object;" {
+        let ln = state.heap.array_lists.view_of()[lidx].len()
+        if ln == 0u64 {
+            let ex = state.heap.alloc_host_exception("java/util/NoSuchElementException", "")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        let at = if name == "getFirst" || name == "removeFirst" { 0u64 } else { ln - 1u64 }
+        let old = state.heap.array_lists.view_of()[lidx].view_of()
+        let got = old[at]
+        if name == "removeFirst" || name == "removeLast" {
+            let rebuilt: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+            for k in 0u64..ln {
+                if k != at { rebuilt.push(old[k]) }
+            }
+            state.heap.array_lists[lidx] = move rebuilt
+        }
+        return .Some(.Some(got))
+    }
+    .None
+}
 
 pub fn try_extended_host_native(
     owner: str,
@@ -3802,7 +3942,7 @@ pub fn try_extended_host_native(
     }
 
     // ── Extended java/lang/String ──
-    if owner == "java/lang/String" {
+    if owner == "java/lang/String" && !string_needs_jdk(name, args, state.heap) {
         state.native_calls += 1u64
         if name == "<init>" {
             if try_string_init_native(desc, args, mut state)? is .Some(res) {
@@ -4415,6 +4555,7 @@ pub fn try_extended_host_native(
                         let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
                         for it in items { snap.push(it) }
                         let iid = state.heap.alloc_iterator(move snap)
+                        state.heap.iterators[state.heap.iterators.len() - 1u64].source = jval_as_ref(args[0u64])?
                         return .Some(.Some(.Ref { id: iid }))
                     }
                     if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
@@ -6705,9 +6846,12 @@ priv fn try_phase3_stream_and_reflect_native(
         if mr != 0u32 && state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HostStub { .. } {
             state.native_calls += 1u64
             if name == "isNamed" && desc == "()Z" {
-                return .Some(.Some(jval_int(0i32)))
+                return .Some(.Some(jval_int(if state.module_names.contains(mr) { 1i32 } else { 0i32 })))
             }
             if name == "getName" && desc == "()Ljava/lang/String;" {
+                if state.module_names.lookup(mr) is .Some(mn) {
+                    return .Some(.Some(.Ref { id: state.heap.alloc_string(move mn) }))
+                }
                 return .Some(.Some(jval_null()))
             }
             if (name == "canUse" || name == "isExported" || name == "isOpen" || name == "canRead") && desc.ends_with(")Z") {
@@ -6759,7 +6903,7 @@ priv fn try_phase3_stream_and_reflect_native(
     }
 
     // ── java/io/FileInputStream & FileOutputStream (POSIX fd JNI boundary, read-only on pack) ──
-    if owner == "java/io/FileInputStream" || owner == "java/io/FileOutputStream" {
+    if owner == "java/io/FileInputStream" || owner == "java/io/FileOutputStream" || owner == "java/io/RandomAccessFile" {
         if try_file_stream_jni_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
             return .Some(res)
         }
@@ -7060,9 +7204,9 @@ priv fn try_phase3_stream_and_reflect_native(
             state.native_calls += 1u64
             let n = state.call_stack.len()
             let frame_s: str = if n >= 2u64 {
-                state.call_stack.view_of()[n - 2u64].clone()
+                frame_name(classes, state.call_stack.view_of()[n - 2u64])
             } else if n == 1u64 {
-                state.call_stack.view_of()[0u64].clone()
+                frame_name(classes, state.call_stack.view_of()[0u64])
             } else {
                 "java/lang/Object.main"
             }
@@ -7383,6 +7527,39 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
         state.heap.strings[sidx.to_u64()] = if src_r == 0u32 { "" } else { heap_read_string(state.heap, src_r)? }
         return .Some(.None)
     }
+    // Package-private `String(byte[] value, byte coder)`: LATIN1 (0) or native little-endian UTF16 (1).
+    if desc == "([BB)V" {
+        let br = jval_as_ref(args[1u64])?
+        if br == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let coder = jval_as_int(args[2u64])?
+        if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+            let tb = std.text.Builder.new()
+            let n = src.len()
+            if coder == 0i32 {
+                for k in 0u64..n {
+                    let _n = tb.push_scalar(src[k].to_u8().to_u32())
+                }
+            } else {
+                let k = 0u64
+                while k + 1u64 < n {
+                    let cu = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
+                    k += 2u64
+                    if cu >= 0xd800u32 && cu < 0xdc00u32 && k + 1u64 < n {
+                        let lo = src[k].to_u8().to_u32() | (src[k + 1u64].to_u8().to_u32() << 8u32)
+                        if lo >= 0xdc00u32 && lo < 0xe000u32 {
+                            k += 2u64
+                            let _n = tb.push_scalar(0x10000u32 + ((cu - 0xd800u32) << 10u32) + (lo - 0xdc00u32))
+                            continue
+                        }
+                    }
+                    let _n = tb.push_scalar(cu)
+                }
+            }
+            state.heap.strings[sidx.to_u64()] = tb.finish()
+        }
+        return .Some(.None)
+    }
     if desc == "([III)V" {
         let ir = jval_as_ref(args[1u64])?
         if ir == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -7510,8 +7687,22 @@ priv fn try_file_stream_jni_native(
         state.native_calls += 1u64
         return .Some(.None)
     }
-    if owner == "java/io/FileInputStream" {
-        if name == "open0" && desc == "(Ljava/lang/String;)V" {
+    // `RandomAccessFile` shares the descriptor table; its natives differ only in spelling.
+    let random = owner == "java/io/RandomAccessFile"
+    if random && name == "seek0" && desc == "(J)V" {
+        state.native_calls += 1u64
+        let target = jval_as_long(args[1u64])?
+        if target < 0i64 {
+            let ex = state.heap.alloc_host_exception("java/io/IOException", "Negative seek offset")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        if read_stream_fd_slot(args[0u64], classes, state.heap)? is .Some(fi) {
+            if fi < state.open_files.len() { state.open_files[fi].pos = target.to_u64() }
+        }
+        return .Some(.None)
+    }
+    if owner == "java/io/FileInputStream" || random {
+        if (name == "open0" && desc == "(Ljava/lang/String;)V") || (random && name == "open0" && desc == "(Ljava/lang/String;I)V") {
             state.native_calls += 1u64
             let raw = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
             let norm = nio_normalize_path(raw)
@@ -7555,7 +7746,7 @@ priv fn try_file_stream_jni_native(
             state.open_files[fi].pos = p + 1u64
             return .Some(.Some(jval_int(b)))
         }
-        if name == "readBytes" && desc == "([BII)I" {
+        if (name == "readBytes" || name == "readBytes0") && desc == "([BII)I" {
             state.native_calls += 1u64
             let .Some(fi) = read_stream_fd_slot(args[0u64], classes, state.heap)? else {
                 return .Some(.Some(jval_int(-1i32)))
@@ -7607,7 +7798,7 @@ priv fn try_file_stream_jni_native(
             }
             return .Some(.Some(jval_long(0i64)))
         }
-        if name == "length0" && desc == "()J" {
+        if (name == "length0" || name == "length") && desc == "()J" {
             state.native_calls += 1u64
             let .Some(fi) = read_stream_fd_slot(args[0u64], classes, state.heap)? else {
                 return .Some(.Some(jval_long(0i64)))
@@ -7617,7 +7808,7 @@ priv fn try_file_stream_jni_native(
             }
             return .Some(.Some(jval_long(0i64)))
         }
-        if name == "position0" && desc == "()J" {
+        if (name == "position0" || name == "getFilePointer") && desc == "()J" {
             state.native_calls += 1u64
             let .Some(fi) = read_stream_fd_slot(args[0u64], classes, state.heap)? else {
                 return .Some(.Some(jval_long(0i64)))

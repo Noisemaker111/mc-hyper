@@ -1485,8 +1485,8 @@ test "pack_bootstrap_hotspot_boundaries" {
         assert(try_host_native("java/lang/Class", "desiredAssertionStatus", "()Z", [.Ref { id: int_cls }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(0i32))))
 
         // 5. Reflection.getCallerClass uses real call_stack
-        vm.state.call_stack.push("org/slf4j/LoggerFactory.bind()V")
-        vm.state.call_stack.push("java/util/ServiceLoader.load(Ljava/lang/Class;)Ljava/util/ServiceLoader;")
+        vm.state.call_stack.push(.Named { full_key: "org/slf4j/LoggerFactory.bind()V" })
+        vm.state.call_stack.push(.Named { full_key: "java/util/ServiceLoader.load(Ljava/lang/Class;)Ljava/util/ServiceLoader;" })
         let .Some(.Some(.Ref { id: caller_cls })) = try_host_native("jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", [], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(caller_cls == vm.state.heap.alloc_class_obj("org/slf4j/LoggerFactory"))
     }
@@ -1959,4 +1959,19 @@ test "batch_c_hashmap_virtual_keys_string_ci_and_getbytes" {
         let .Some(.Some(.Ref { id: ver_r })) = try_host_native("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;", [], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, ver_r)? == "21.0")
     }
+}
+
+test "intrinsic_mismatch_and_unaligned_reads" {
+    let state = Vm.new().state
+    let a: Vec<i8> = [1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, -1i8, 9i8]
+    let b: Vec<i8> = [1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, -1i8, 8i8]
+    let ar = state.heap.alloc_byte_array(move a)
+    let br = state.heap.alloc_byte_array(move b)
+    let ra: JvmVal = .Ref { id: ar }
+    let rb: JvmVal = .Ref { id: br }
+    assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(9i32), state.heap) == .Some(.Some(jval_int(8i32))))
+    assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(8i32), state.heap) == .Some(.Some(jval_int(-1i32))))
+    // Out of bounds falls back to the bytecode, which throws.
+    assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(10i32), state.heap) == .None)
+    assert(load_le(ra, jval_long(16i64), 8u64, state.heap) == .Some(0xff07_0605_0403_0201u64))
 }

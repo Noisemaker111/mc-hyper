@@ -67,7 +67,7 @@ pub fn jval_as_double(v: JvmVal) -> f64 fails { JvmError } {
 pub fn jval_as_ref(v: JvmVal) -> u32 fails { JvmError } {
     match v {
         .Ref { id } => id
-        _ => fail .TypeMismatch { detail: "expected ref" }
+        other => fail .TypeMismatch { detail: "expected ref, got $other" }
     }
 }
 
@@ -387,6 +387,9 @@ pub fn hashmap_find_raw(m: HashMapData, k: JvmVal, kh: i32, has_h: bool, heap: J
 pub struct IteratorData {
     pub items: Vec<JvmVal>
     pub pos: u64
+    /// Heap ref of the list or set `items` snapshots, so `Iterator.remove` can reach it; 0 = read-only.
+    pub source: u32
+    pub removed: u64
 }
 
 pub struct CollectorData {
@@ -665,7 +668,7 @@ pub fn JvmHeap.alloc_boxed_short(mut h: JvmHeap, value: i16) -> u32 {
 
 pub fn JvmHeap.alloc_iterator(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
     let idx = h.iterators.len().to_u32()
-    h.iterators.push(IteratorData { items: move items, pos: 0u64 })
+    h.iterators.push(IteratorData { items: move items, pos: 0u64, source: 0u32, removed: 0u64 })
     h.kinds.push(.IteratorObj { idx })
     h.kinds.len().to_u32()
 }
@@ -1038,6 +1041,8 @@ pub struct LoadedMethod {
     pub max_locals: u16
     pub bytecode: Vec<u8>
     pub exception_table: Vec<ExceptionHandler>
+    /// `INTRINSIC_*` id assigned at class load; 0 runs the bytecode.
+    pub intrinsic: u8
 }
 
 pub struct LoadedClass {
@@ -1079,7 +1084,54 @@ pub struct JvmOpenFile {
 
 // ── Mutable VM execution state ──────────────────────────────────────────────
 
+/// Quickened bytecode site. `key` 0 = unresolved; field, static-field, `invokestatic` and `invokespecial`
+/// sites use 1; virtual/interface sites use `receiver class id + 2`.
+@derive(Copy)
+pub struct SiteCache {
+    pub key: u32
+    pub cid: u32
+    pub slot: u32
+    pub argc: u32
+}
+
+/// One Java call-stack entry; `Named` covers frames that have no loaded method.
+pub enum FrameRef {
+    Method { cid: u32, midx: u32 }
+    Named { full_key: str }
+}
+
+/// `pkg/Class.method(desc)ret` of a frame.
+/// @derived java/lang/Throwable.getStackTrace
+pub fn frame_name(classes: [LoadedClass], frame: FrameRef) -> str {
+    match frame {
+        .Method { cid, midx } => classes[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key.clone()
+        .Named { full_key } => full_key.clone()
+    }
+}
+
+/// @derived JVMS §5.4.3
+priv fn site_get(state: VmState, cidx: u64, idx: u64) -> SiteCache {
+    if cidx < state.sites.len() && idx < state.sites.view_of()[cidx].len() {
+        state.sites.view_of()[cidx].view_of()[idx]
+    } else {
+        SiteCache { key: 0u32, cid: 0u32, slot: 0u32, argc: 0u32 }
+    }
+}
+
+/// @derived JVMS §5.4.3
+priv fn site_put(mut state: VmState, cidx: u64, idx: u64, site: SiteCache) {
+    while state.sites.len() <= cidx {
+        state.sites.push([])
+    }
+    while state.sites.view_of()[cidx].len() <= idx {
+        state.sites[cidx].push(SiteCache { key: 0u32, cid: 0u32, slot: 0u32, argc: 0u32 })
+    }
+    state.sites[cidx][idx] = site
+}
+
 pub struct VmState {
+    /// Per class, per constant-pool index: resolved field slot / method target of a bytecode site.
+    pub sites: Vec<Vec<SiteCache>>
     pub eval_stack: Vec<JvmVal>
     pub locals_buf: Vec<JvmVal>
     pub heap: JvmHeap
@@ -1107,7 +1159,15 @@ pub struct VmState {
     pub open_dirs: Vec<JvmOpenDir>
     pub native_mem: Vec<u8>
     pub defined_modules_by_pkg: Map<str, u32>
-    pub call_stack: Vec<str>
+    /// Stable `Module` objects for pack classes: one named module per module name, one unnamed module.
+    pub named_module_refs: Map<str, u32>
+    pub module_names: Map<u32, str>
+    pub unnamed_module_ref: u32
+    /// Lazily materialized `String.value` arrays (string arena index -> `byte[]` ref) for real `String` bytecode.
+    pub string_value_refs: Map<u32, u32>
+    pub call_stack: Vec<FrameRef>
+    /// Ops already attributed to callees of the running frame, so `--profile-ops` reports self time.
+    pub profile_child_ops: u64
     pub unwound_stack: Vec<str>
     pub trace_exceptions: bool
     pub trace_exc_log: Vec<str>
@@ -1139,6 +1199,7 @@ pub fn Vm.new() -> Vm {
         needs_link: false,
         classpath: ClassPathIndex.new(),
         state: VmState {
+            sites: [],
             eval_stack: move eval_stack,
             locals_buf: move locals_buf,
             heap: JvmHeap.new(),
@@ -1166,7 +1227,12 @@ pub fn Vm.new() -> Vm {
             open_dirs: [],
             native_mem: [],
             defined_modules_by_pkg: Map.new(),
+            named_module_refs: Map.new(),
+            module_names: Map.new(),
+            unnamed_module_ref: 0u32,
+            string_value_refs: Map.new(),
             call_stack: [],
+            profile_child_ops: 0u64,
             unwound_stack: [],
             trace_exceptions: false,
             trace_exc_log: [],
@@ -1179,6 +1245,33 @@ pub fn Vm.new() -> Vm {
 
 pub fn Vm.set_classpath(mut vm: Vm, move cp: ClassPathIndex) {
     vm.classpath = move cp
+}
+
+/// `Module` for a class that comes from a pack JAR; `None` for JDK, generated and already-defined packages.
+/// @derived java/lang/Class.getModule
+pub fn Vm.pack_module_of(mut vm: Vm, cname: str) -> Option<u32> {
+    let slash = 0u64
+    for k in 0u64..cname.len() {
+        if cname.byte(k) == 47u8 { slash = k }
+    }
+    if slash > 0u64 && vm.state.defined_modules_by_pkg.contains(cname[0u64..slash].clone()) {
+        return .None
+    }
+    let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .None }
+    let arc = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+    if arc.is_jmod { return .None }
+    if vm.classpath.module_launch && !arc.module_name.is_empty() {
+        let mname = arc.module_name.clone()
+        if vm.state.named_module_refs.lookup(mname) is .Some(r) { return .Some(r) }
+        let r = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+        vm.state.named_module_refs.insert(mname.clone(), r)
+        vm.state.module_names.insert(r, move mname)
+        return .Some(r)
+    }
+    if vm.state.unnamed_module_ref == 0u32 {
+        vm.state.unnamed_module_ref = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+    }
+    .Some(vm.state.unnamed_module_ref)
 }
 
 pub fn Vm.set_sys_prop(mut vm: Vm, key: str, val: str) {
@@ -1386,6 +1479,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
         let key = "${m.name}${m.descriptor}"
         let full_key = "$name.${m.name}${m.descriptor}"
         method_map.insert(move key, midx)
+        let intrinsic = intrinsic_id(name, m.name, m.descriptor)
         let lm = match m.code {
             .Some(ca) => {
                 let bc: Vec<u8> = Vec.with_capacity(ca.bytecode.len())
@@ -1402,6 +1496,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
                     max_locals: ca.max_locals,
                     bytecode: move bc,
                     exception_table: move exs,
+                    intrinsic,
                 }
             }
             .None => LoadedMethod {
@@ -1414,6 +1509,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
                 max_locals: 0u16,
                 bytecode: [],
                 exception_table: [],
+                intrinsic,
             }
         }
         methods.push(move lm)
@@ -2168,6 +2264,9 @@ priv fn try_host_native(
         }
     }
 
+    if try_array_list_ext(owner, name, desc, args, mut state)? is .Some(res) {
+        return .Some(res)
+    }
     try_extended_host_native(owner, name, desc, args, classes, mut state)?
 }
 
@@ -2238,6 +2337,62 @@ pub fn str_utf16_char_at(s: str, idx: i32) -> i32 fails { JvmError } {
 }
 
 // ── Class / Method / Static-field resolution & JVMS §5.5 <clinit> chains ────
+
+/// Slot of the instance field named by the Fieldref at constant-pool `idx`. JVMS §5.4.3.2 resolves it
+/// from the referenced class, not the receiver's, so a subclass field with the same name (routine in
+/// obfuscated jars) never shadows it. Layouts are prefix-inherited: the slot holds for every subclass.
+/// @derived JVMS §5.4.3.2
+priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { std.sys.Fs } fails { JvmError } {
+    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "field access non-Fieldref" }
+    }
+    let owner = r_owner.clone()
+    let name = r_name.clone()
+    let ocid = vm.ensure_class_loaded(owner)?
+    let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(name) else {
+        fail .FieldNotFound { class_name: move owner, name: move name }
+    }
+    slot
+}
+
+/// @derived JVMS §2.3.1
+priv fn byte_to_i8(b: u16) -> i8 {
+    if b < 128u16 { b.to_i8() } else { (b.to_i32() - 256i32).to_i8() }
+}
+
+/// Instance fields of the immutable JDK values that live in host heap arenas (`String`, boxed primitives).
+/// @derived java/lang/String.value
+priv fn host_value_field(mut state: VmState, obj_ref: u32, fname: str) -> Option<JvmVal> {
+    match state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
+        .StringObj { idx } => {
+            if fname == "hash" || fname == "hashIsZero" { return .Some(jval_int(0i32)) }
+            if fname != "value" && fname != "coder" { return .None }
+            let units = str_to_utf16_units(state.heap.strings.view_of()[idx.to_u64()])
+            let latin1 = for u in units.view_of() {
+                if u > 255u16 { break false }
+            } else { true }
+            if fname == "coder" { return .Some(jval_int(if latin1 { 0i32 } else { 1i32 })) }
+            if state.string_value_refs.lookup(idx) is .Some(r) { return .Some(.Ref { id: r }) }
+            let bytes: Vec<i8> = Vec.with_capacity(if latin1 { units.len() } else { units.len() * 2u64 })
+            for u in units.view_of() {
+                bytes.push(byte_to_i8(u & 0xffu16))
+                if !latin1 { bytes.push(byte_to_i8(u >> 8u16)) }
+            }
+            let r = state.heap.alloc_byte_array(move bytes)
+            state.string_value_refs.insert(idx, r)
+            .Some(.Ref { id: r })
+        }
+        .BoxedInt { value } => if fname == "value" { .Some(jval_int(value)) } else { .None }
+        .BoxedLong { value } => if fname == "value" { .Some(jval_long(value)) } else { .None }
+        .BoxedFloat { bits } => if fname == "value" { .Some(.Float { bits }) } else { .None }
+        .BoxedDouble { bits } => if fname == "value" { .Some(.Double { bits }) } else { .None }
+        .BoxedBool { value } => if fname == "value" { .Some(jval_int(if value { 1i32 } else { 0i32 })) } else { .None }
+        .BoxedChar { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        .BoxedByte { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        .BoxedShort { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        _ => .None
+    }
+}
 
 priv fn resolve_method_walk(
     classes: [LoadedClass],
@@ -2699,10 +2854,13 @@ priv fn invoke_lambda_closure(
         let target_cid: u32 = if impl_ref_kind == 5u8 || impl_ref_kind == 9u8 {
             let recv_ref = jval_as_ref(full_args.view_of()[0u64])?
             if recv_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
-            let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] else {
-                fail .TypeMismatch { detail: "lambda virtual target on non-instance" }
+            if vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+            } else {
+                // Method reference on a host value (`String::codePoints`): run the real JDK bytecode.
+                let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                vm.ensure_class_loaded(recv_cls)?
             }
-            vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
         } else {
             let cid = vm.ensure_class_loaded(impl_owner)?
             if impl_ref_kind == 6u8 {
@@ -2933,9 +3091,26 @@ priv fn try_optional_callback_native(
     .None
 }
 
+/// The enum constants array of `cid`, as HotSpot reads it: the static `values()` method, which
+/// survives obfuscation (the backing `$$VALUES` field does not). `None` for non-enum classes.
+/// @derived java/lang/Class.getEnumConstantsShared
+priv fn enum_values(mut vm: Vm, cid: u32, cname: str, sp: u64, next_local_base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if (vm.classes.view_of()[cid.to_u64()].access_flags & ACC_ENUM) == 0u16 {
+        return .None
+    }
+    if resolve_method_walk_vm(mut vm, cid, "values()[L$cname;")? is .Some(vm_values) {
+        return exec_frame(mut vm, vm_values.0, vm_values.1, sp, next_local_base)?
+    }
+    if vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup("$$VALUES") is .Some(vslot) {
+        return .Some(vm.state.statics.view_of()[cid.to_u64()].view_of()[vslot])
+    }
+    .None
+}
+
 /// Higher-order callback & reflective-execution host shims that may re-enter the JVM
 /// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
 /// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
+/// @derived java/util/stream/ReferencePipeline
 priv fn try_callback_host_native(
     owner: str,
     mname: str,
@@ -2992,9 +3167,37 @@ priv fn try_callback_host_native(
                             for sub_it in vm.state.heap.streams.view_of()[sub_i.to_u64()].view_of() {
                                 out.push(sub_it)
                             }
+                        } else {
+                            // A real `java.util.stream` pipeline: drain it through its own `toArray`.
+                            let ta_args: Vec<JvmVal> = [r]
+                            let arr = invoke_receiver_dispatch(mut vm, "toArray", "()[Ljava/lang/Object;", ta_args.view_of(), sp, next_local_base)? ?? jval_null()
+                            let ar = jval_as_ref(arr)?
+                            if ar != 0u32 {
+                                if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                                    for e in vm.state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                                        out.push(.Ref { id: e })
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
+            }
+            if mname == "mapMulti" && mdesc == "(Ljava/util/function/BiConsumer;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                // The downstream `Consumer` is a host list; its `accept` appends.
+                let sink = vm.state.heap.alloc_array_list()
+                let .ArrayListObj { idx: sink_i } = vm.state.heap.kinds.view_of()[sink.to_u64() - 1u64] else {
+                    fail .TypeMismatch { detail: "mapMulti sink" }
+                }
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it, .Ref { id: sink }]
+                    let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                let out: Vec<JvmVal> = []
+                for r in vm.state.heap.array_lists.view_of()[sink_i.to_u64()].view_of() { out.push(r) }
                 return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
             }
             if mname == "peek" && mdesc == "(Ljava/util/function/Consumer;)Ljava/util/stream/Stream;" {
@@ -3535,10 +3738,26 @@ priv fn try_callback_host_native(
         return .Some(.Some(.Ref { id: bis_ref }))
     }
 
-    // ── java/lang/Module.getLayer() -> boot layer (or EMPTY_LAYER) for unnamed HostStub modules in a pack ──
+    // ── java/lang/Class.getModule() for pack JAR classes: named on a module path, else the unnamed module ──
+    if has_recv && owner == "java/lang/Class" && mname == "getModule" && mdesc == "()Ljava/lang/Module;" {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if vm.pack_module_of(cn) is .Some(mref) {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(.Ref { id: mref }))
+            }
+        }
+    }
+
+    // ── java/lang/Module.getLayer() -> boot layer (or EMPTY_LAYER) for HostStub modules in a pack, null for unnamed ──
     if has_recv && owner == "java/lang/Module" && mname == "getLayer" && mdesc == "()Ljava/lang/ModuleLayer;" {
         if !vm.state.pack_root.is_empty() {
             let mr = jval_as_ref(call_args[0u64])?
+            if mr != 0u32 && mr == vm.state.unnamed_module_ref {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(jval_null()))
+            }
             if mr != 0u32 && vm.state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HostStub { .. } {
                 vm.state.native_calls += 1u64
                 if vm.try_ensure_class_loaded("java/lang/ModuleLayer")? is .Some(mlcid) {
@@ -3771,8 +3990,7 @@ priv fn try_callback_host_native(
             }
             if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
                 ensure_class_init(mut vm, cid, sp, next_local_base)?
-                if vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup("$$VALUES") is .Some(vslot) {
-                    let vv = vm.state.statics.view_of()[cid.to_u64()].view_of()[vslot]
+                if enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
                     if vv is .Ref { id: ar } && ar != 0u32 {
                         if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: rai } {
                             let elems_len = vm.state.heap.ref_arrays.view_of()[rai.to_u64()].len()
@@ -3841,8 +4059,7 @@ priv fn try_callback_host_native(
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
             if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
                 ensure_class_init(mut vm, cid, sp, next_local_base)?
-                if vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup("$$VALUES") is .Some(vslot) {
-                    let vv = vm.state.statics.view_of()[cid.to_u64()].view_of()[vslot]
+                if enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
                     return .Some(.Some(vv))
                 }
             }
@@ -4365,7 +4582,8 @@ priv fn handle_aot_host_req(
             fail .TypeMismatch { detail: "aot getfield on non-instance" }
         }
         let inst = vm.state.heap.instances.view_of()[iidx.to_u64()]
-        let .Some(slot) = vm.classes.view_of()[inst.class_id.to_u64()].instance_field_slots.lookup(fname) else {
+        let scid = vm.class_map.lookup(owner) ?? inst.class_id
+        let .Some(slot) = vm.classes.view_of()[scid.to_u64()].instance_field_slots.lookup(fname) else {
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
         return pack_jval_u64(inst.fields.view_of()[slot])
@@ -4379,7 +4597,7 @@ priv fn handle_aot_host_req(
         let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[a0.to_u64() - 1u64] else {
             fail .TypeMismatch { detail: "aot putfield on non-instance" }
         }
-        let ocid = vm.state.heap.instances[iidx.to_u64()].class_id
+        let ocid = vm.class_map.lookup(owner) ?? vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
         let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(fname) else {
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
@@ -5200,13 +5418,14 @@ priv fn exec_aot_entry(
 
 // ── Core Bytecode Dispatch Loop ─────────────────────────────────────────────
 
-priv fn snapshot_call_stack_if_empty(mut state: VmState, extra: str) {
+/// @derived java/lang/Throwable.fillInStackTrace
+priv fn snapshot_call_stack_if_empty(mut state: VmState, classes: [LoadedClass], extra: str) {
     if !state.unwound_stack.is_empty() {
         return
     }
     let n = state.call_stack.len()
     for fi in 0u64..n {
-        let f = state.call_stack.view_of()[fi].clone()
+        let f = frame_name(classes, state.call_stack.view_of()[fi])
         state.unwound_stack.push(move f)
     }
     if !extra.is_empty() {
@@ -5253,16 +5472,33 @@ priv fn exec_frame(
     let cidx = class_id.to_u64()
     let has_code = vm.classes.view_of()[cidx].methods.view_of()[method_idx].has_code
     let m_flags = vm.classes.view_of()[cidx].methods.view_of()[method_idx].access_flags
-    let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
     if !has_code {
         let cname = vm.classes.view_of()[cidx].name.clone()
         let mname = vm.classes.view_of()[cidx].methods.view_of()[method_idx].name.clone()
         let mdesc = vm.classes.view_of()[cidx].methods.view_of()[method_idx].descriptor.clone()
         if (m_flags & ACC_NATIVE) != 0u16 {
-            snapshot_call_stack_if_empty(mut vm.state, "${cname}.${mname}${mdesc} [native]")
+            // Virtual / interface dispatch lands here with the declaring class known only now.
+            let slots = count_method_args(mdesc) + (if (m_flags & ACC_STATIC) != 0u16 { 0u64 } else { 1u64 })
+            let native_args: Vec<JvmVal> = Vec.with_capacity(slots)
+            let lslot = base_local
+            for _ in 0u64..slots {
+                let av = vm.state.locals_buf.view_of()[lslot]
+                native_args.push(av)
+                lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+            }
+            if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {
+                return ret
+            }
+            snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "${cname}.${mname}${mdesc} [native]")
             fail .NativeMethodNotImplemented { class_name: move cname, name: move mname, descriptor: move mdesc }
         }
         fail .NoCode { class_name: move cname, name: move mname }
+    }
+    let intrinsic = vm.classes.view_of()[cidx].methods.view_of()[method_idx].intrinsic
+    if intrinsic != INTRINSIC_NONE {
+        if run_intrinsic(intrinsic, vm.classes.view_of(), base_local, mut vm.state) is .Some(ret) {
+            return ret
+        }
     }
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_stack.to_u64()
@@ -5271,16 +5507,21 @@ priv fn exec_frame(
     }
 
     vm.state.call_depth += 1u32
-    vm.state.call_stack.push(m_full_key.clone())
+    vm.state.call_stack.push(.Method { cid: class_id, midx: method_idx.to_u32() })
     let prof_on = vm.state.profile_ops
     let ops0 = if prof_on { vm.state.ops_executed } else { 0u64 }
-    let res = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals, m_full_key)
+    let outer_child = vm.state.profile_child_ops
+    vm.state.profile_child_ops = 0u64
+    let res = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals)
     if prof_on {
+        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
         let delta = vm.state.ops_executed - ops0
+        let self_ops = if delta > vm.state.profile_child_ops { delta - vm.state.profile_child_ops } else { 0u64 }
+        vm.state.profile_child_ops = outer_child + delta
         let prev_c = vm.state.profile_method_calls.lookup(m_full_key) ?? 0u64
         vm.state.profile_method_calls.insert(m_full_key.clone(), prev_c + 1u64)
         let prev_o = vm.state.profile_method_ops.lookup(m_full_key) ?? 0u64
-        vm.state.profile_method_ops.insert(m_full_key.clone(), prev_o + delta)
+        vm.state.profile_method_ops.insert(m_full_key.clone(), prev_o + self_ops)
     }
     match res {
         .Ok(v) => {
@@ -5289,7 +5530,7 @@ priv fn exec_frame(
             v
         }
         .Err(e) => {
-            snapshot_call_stack_if_empty(mut vm.state, "")
+            snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "")
             if vm.state.trace_exceptions && vm.state.trace_exc_log.len() < 40u64 {
                 let tag = match e {
                     .NullPointer { pc } => "NPE pc=$pc"
@@ -5315,6 +5556,7 @@ priv fn exec_frame(
                 }
                 if tag.starts_with("NPE") || tag.starts_with("EXC") || tag.starts_with("NMNI") || tag.starts_with("TM") {
                     if vm.state.trace_exc_log.is_empty() || !vm.state.trace_exc_log.view_of()[vm.state.trace_exc_log.len() - 1u64].starts_with("$tag |") {
+                        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
                         vm.state.trace_exc_log.push("$tag | at $m_full_key | depth=${vm.state.call_depth}")
                     }
                 }
@@ -5333,7 +5575,6 @@ priv fn exec_frame_body(
     base_sp: u64,
     base_local: u64,
     max_locals: u64,
-    m_full_key: str,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     let cidx = class_id.to_u64()
     let bc_len = vm.classes.view_of()[cidx].methods.view_of()[method_idx].bytecode.len()
@@ -5344,6 +5585,7 @@ priv fn exec_frame_body(
 
     // Live Hybrid AOT Dispatch: route `AOT_LOWERED` methods straight to `libmod_native.so`!
     if !vm.state.aot.method_index.is_empty() {
+        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
         if vm.state.aot.method_index.lookup(m_full_key) is .Some(aot_entry) {
             return exec_aot_entry(mut vm, aot_entry, base_sp, base_local, next_local_base)?
         }
@@ -6318,6 +6560,13 @@ priv fn exec_frame_body(
             // ── Fields ──────────────────────────────────────────────────────
             0xb2u8 => { // getstatic
                 let idx = read_be_u16(code, pc + 1u64)
+                let site = site_get(vm.state, cidx, idx)
+                if site.key != 0u32 {
+                    vm.state.eval_stack[sp] = vm.state.statics.view_of()[site.cid.to_u64()].view_of()[site.slot.to_u64()]
+                    sp += 1u64
+                    pc += 3u64
+                    continue
+                }
                 let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
                     fail .TypeMismatch { detail: "getstatic non-Fieldref" }
                 }
@@ -6351,6 +6600,9 @@ priv fn exec_frame_body(
                     vm.state.ops_executed += local_ops
                     local_ops = 0u64
                     ensure_class_init(mut vm, found.0, sp, next_local_base)?
+                    if vm.state.class_init_state.view_of()[found.0.to_u64()] == .Initialized {
+                        site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: found.0, slot: found.1.to_u32(), argc: 0u32 })
+                    }
                     let v = vm.state.statics.view_of()[found.0.to_u64()].view_of()[found.1]
                     vm.state.eval_stack[sp] = v
                     sp += 1u64
@@ -6367,6 +6619,12 @@ priv fn exec_frame_body(
                 let idx = read_be_u16(code, pc + 1u64)
                 sp -= 1u64
                 let v = vm.state.eval_stack.view_of()[sp]
+                let site = site_get(vm.state, cidx, idx)
+                if site.key != 0u32 {
+                    vm.state.statics[site.cid.to_u64()][site.slot.to_u64()] = v
+                    pc += 3u64
+                    continue
+                }
                 let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
                     fail .TypeMismatch { detail: "putstatic non-Fieldref" }
                 }
@@ -6379,6 +6637,9 @@ priv fn exec_frame_body(
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
                 ensure_class_init(mut vm, found.0, sp, next_local_base)?
+                if vm.state.class_init_state.view_of()[found.0.to_u64()] == .Initialized {
+                    site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: found.0, slot: found.1.to_u32(), argc: 0u32 })
+                }
                 vm.state.statics[found.0.to_u64()][found.1] = v
                 pc += 3u64
             }
@@ -6386,19 +6647,26 @@ priv fn exec_frame_body(
                 let idx = read_be_u16(code, pc + 1u64)
                 let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
                 if obj_ref == 0u32 { fail .NullPointer { pc } }
-                let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
-                    fail .TypeMismatch { detail: "getfield non-Fieldref" }
+                if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                    let site = site_get(vm.state, cidx, idx)
+                    let slot: u64 = if site.key != 0u32 {
+                        site.slot.to_u64()
+                    } else {
+                        let found = field_slot(mut vm, cidx, idx)?
+                        site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: 0u32, slot: found.to_u32(), argc: 0u32 })
+                        found
+                    }
+                    vm.state.eval_stack[sp - 1u64] = vm.state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
+                } else {
+                    let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+                        fail .TypeMismatch { detail: "getfield non-Fieldref" }
+                    }
+                    let fname = r_fname.clone()
+                    let .Some(hv) = host_value_field(mut vm.state, obj_ref, fname) else {
+                        fail .TypeMismatch { detail: "getfield on non-instance" }
+                    }
+                    vm.state.eval_stack[sp - 1u64] = hv
                 }
-                let owner = r_owner.clone()
-                let fname = r_fname.clone()
-                let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else {
-                    fail .TypeMismatch { detail: "getfield on non-instance" }
-                }
-                let inst = vm.state.heap.instances.view_of()[iidx.to_u64()]
-                let .Some(slot) = vm.classes.view_of()[inst.class_id.to_u64()].instance_field_slots.lookup(fname) else {
-                    fail .FieldNotFound { class_name: move owner, name: move fname }
-                }
-                vm.state.eval_stack[sp - 1u64] = inst.fields.view_of()[slot]
                 pc += 3u64
             }
             0xb5u8 => { // putfield
@@ -6407,19 +6675,25 @@ priv fn exec_frame_body(
                 let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
                 let v = vm.state.eval_stack.view_of()[sp + 1u64]
                 if obj_ref == 0u32 { fail .NullPointer { pc } }
-                let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
-                    fail .TypeMismatch { detail: "putfield non-Fieldref" }
+                if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
+                    let site = site_get(vm.state, cidx, idx)
+                    let slot: u64 = if site.key != 0u32 {
+                        site.slot.to_u64()
+                    } else {
+                        let found = field_slot(mut vm, cidx, idx)?
+                        site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: 0u32, slot: found.to_u32(), argc: 0u32 })
+                        found
+                    }
+                    vm.state.heap.instances[iidx.to_u64()].fields[slot] = v
+                } else {
+                    let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+                        fail .TypeMismatch { detail: "putfield non-Fieldref" }
+                    }
+                    // `String.hashCode()` caches into fields the host string does not need.
+                    if !((r_fname == "hash" || r_fname == "hashIsZero") && vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .StringObj { .. }) {
+                        fail .TypeMismatch { detail: "putfield on non-instance" }
+                    }
                 }
-                let owner = r_owner.clone()
-                let fname = r_fname.clone()
-                let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else {
-                    fail .TypeMismatch { detail: "putfield on non-instance" }
-                }
-                let ocid = vm.state.heap.instances[iidx.to_u64()].class_id
-                let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(fname) else {
-                    fail .FieldNotFound { class_name: move owner, name: move fname }
-                }
-                vm.state.heap.instances[iidx.to_u64()].fields[slot] = v
                 pc += 3u64
             }
 
@@ -6427,6 +6701,20 @@ priv fn exec_frame_body(
             0xb6u8 | 0xb7u8 | 0xb8u8 | 0xb9u8 => { // invokevirtual / invokespecial / invokestatic / invokeinterface
                 let idx = read_be_u16(code, pc + 1u64)
                 let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
+                // Quickened site: an earlier execution went straight to bytecode for this receiver class.
+                let site = site_get(vm.state, cidx, idx)
+                let site_hit = site.key != 0u32 && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+                    .Ref { id: rr } if rr != 0u32 => (op == 0xb7u8 && site.key == 1u32) || match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
+                        .Instance { idx: ri } => vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 2u32 == site.key
+                        _ => false
+                    }
+                    _ => false
+                })
+                let arg_count: u64 = if site_hit { site.argc.to_u64() } else { 0u64 }
+                let resolved = if site_hit {
+                    sp -= arg_count
+                    (site.cid, site.slot.to_u64())
+                } else {
                 let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
                     fail .TypeMismatch { detail: "invoke non-Methodref" }
                 }
@@ -6435,7 +6723,7 @@ priv fn exec_frame_body(
                 let mdesc = r_mdesc.clone()
                 let mkey = r_mkey.clone()
                 let has_receiver = op != 0xb8u8
-                let arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
+                arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
                 sp -= arg_count
 
                 // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
@@ -6846,7 +7134,8 @@ priv fn exec_frame_body(
                         sp += 1u64
                     }
                     pc += step_len
-                } else {
+                    continue
+                }
                     // Check if receiver is a synthesized LambdaObj or native JDK object (e.g. Object.equals/toString)
                     if op == 0xb6u8 || op == 0xb9u8 {
                         let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
@@ -6994,11 +7283,18 @@ priv fn exec_frame_body(
                     let target_cid: u32 = if op == 0xb6u8 || op == 0xb9u8 {
                         let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
                         if recv_ref == 0u32 { fail .NullPointer { pc } }
-                        let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] else {
-                            let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
-                            fail .MethodNotFound { class_name: move recv_cls, name: move mname, descriptor: move mdesc }
+                        match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
+                            .Instance { idx: iidx } => vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+                            // Immutable host values run the real JDK bytecode for anything without a shim.
+                            .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
+                                let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                                vm.ensure_class_loaded(recv_cls)?
+                            }
+                            _ => {
+                                let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                                fail .MethodNotFound { class_name: move recv_cls, name: move mname, descriptor: move mdesc }
+                            }
                         }
-                        vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                     } else {
                         let cid = vm.ensure_class_loaded(owner)?
                         if op == 0xb8u8 {
@@ -7009,7 +7305,7 @@ priv fn exec_frame_body(
                         cid
                     }
 
-                    let .Some(resolved) = resolve_method_walk_vm(mut vm, target_cid, mkey)? else {
+                    let .Some(resolved_slow) = resolve_method_walk_vm(mut vm, target_cid, mkey)? else {
                         // Fall back to java/lang/Object methods (equals/hashCode/toString/clone) if not overridden
                         if op == 0xb6u8 || op == 0xb9u8 {
                             if try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)? is .Some(ret_opt) {
@@ -7023,6 +7319,16 @@ priv fn exec_frame_body(
                         }
                         fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
                     }
+                    let site_key: u32 = match op {
+                        0xb8u8 => if vm.state.class_init_state.view_of()[target_cid.to_u64()] == .Initialized { 1u32 } else { 0u32 }
+                        0xb7u8 => 1u32
+                        _ => target_cid + 2u32
+                    }
+                    if site_key != 0u32 {
+                        site_put(mut vm.state, cidx, idx, SiteCache { key: site_key, cid: resolved_slow.0, slot: resolved_slow.1.to_u32(), argc: arg_count.to_u32() })
+                    }
+                    resolved_slow
+                }
 
                     // Copy arguments from eval_stack into callee's locals_buf slice (respecting 2-slot J/D locals)
                     let lslot: u64 = next_local_base
@@ -7083,7 +7389,6 @@ priv fn exec_frame_body(
                         sp += 1u64
                     }
                     pc += step_len
-                }
             }
 
             // ── invokedynamic (0xba): LambdaMetafactory, StringConcatFactory, ObjectMethods ──

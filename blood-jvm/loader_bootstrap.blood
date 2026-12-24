@@ -15,6 +15,7 @@ pub struct JarManifestInfo {
     pub main_class: str
     pub class_path: Vec<str>
     pub multi_release: bool
+    pub automatic_module_name: str
 }
 
 /// Parsed fields from `fabric-server-launch.properties` or `quilt-server-launch.properties`.
@@ -76,16 +77,19 @@ pub fn parse_jar_manifest(raw: [u8]) -> JarManifestInfo {
     let empty_cp: Vec<str> = []
     let text = std.text.from_utf8_slice(raw) catch {
         std.Malformed { .. } => {
-            return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
+            return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false, automatic_module_name: "" }
         }
     }
     let main_class: str = ""
     let class_path: Vec<str> = []
     let multi_release = false
+    let automatic_module_name: str = ""
 
     let lines = unfold_manifest_lines(text)
     for ln in lines.view_of() {
-        if ln.starts_with("Main-Class:") {
+        if ln.starts_with("Automatic-Module-Name:") {
+            automatic_module_name = ln[22u64..ln.len()].trim()
+        } else if ln.starts_with("Main-Class:") {
             main_class = ln[11u64..ln.len()].trim().replace(".", "/")
         } else if ln.starts_with("Class-Path:") {
             let rest = ln[11u64..ln.len()].trim()
@@ -107,6 +111,7 @@ pub fn parse_jar_manifest(raw: [u8]) -> JarManifestInfo {
         main_class: move main_class,
         class_path: move class_path,
         multi_release,
+        automatic_module_name: move automatic_module_name,
     }
 }
 

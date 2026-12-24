@@ -1,0 +1,51 @@
+import java.util.*;
+import java.util.regex.*;
+import java.util.stream.*;
+import java.util.function.*;
+import java.security.MessageDigest;
+
+public class Conf {
+  enum Color { RED, GREEN, BLUE }
+  static class Base { private String b="name"; int n=1; String name(){ return b; } }
+  static class Sub extends Base { private boolean b=true; int n=2; String both(){ return name()+b+n+((Base)this).n; } }
+  static String hex(byte[] b){ StringBuilder s=new StringBuilder(); for(byte x:b){ s.append(Character.forDigit((x>>4)&15,16)); s.append(Character.forDigit(x&15,16)); } return s.toString(); }
+  static String digest(String alg) throws Exception {
+    MessageDigest md=MessageDigest.getInstance(alg);
+    byte[] data=new byte[1000]; for(int i=0;i<data.length;i++) data[i]=(byte)(i*31+7);
+    md.update(data,0,129); md.update(data,129,871);
+    return hex(md.digest()).substring(0,24);
+  }
+  public static void main(String[] args) throws Exception {
+    StringBuilder r=new StringBuilder("R:");
+    r.append(Pattern.compile("a+(\\d+)").matcher("xaaa42y").find()).append('|');
+    Matcher m=Pattern.compile("(\\w+)=(\\w+)").matcher("k=v;x=y"); while(m.find()) r.append(m.group(2)); r.append('|');
+    r.append("a,b,c".split(",").length).append('|');
+    r.append("Hello".compareToIgnoreCase("hello")).append('|');
+    r.append("héllo".codePoints().sum()).append('|');
+    CharSequence cs="abcdef"; r.append(cs.length()).append(cs.charAt(2)).append('|');
+    r.append(Color.valueOf("GREEN").ordinal()).append(Color.class.getEnumConstants().length).append('|');
+    EnumMap<Color,Integer> em=new EnumMap<>(Color.class); em.put(Color.BLUE,3); r.append(em.get(Color.BLUE)).append(em.size()).append('|');
+    r.append(Stream.of(1,2,3).mapMulti((x,sink)->{sink.accept(x);sink.accept(x);}).map(String::valueOf).collect(Collectors.joining())).append('|');
+    r.append(Stream.of("ab","cd").flatMap(s->s.chars().mapToObj(c->""+(char)c)).collect(Collectors.joining("-"))).append('|');
+    ArrayList<Integer> al=new ArrayList<>(); al.add(5); al.add(6); al.add(5); al.trimToSize(); r.append(al.lastIndexOf(5)).append('|');
+    Function<String,Integer> len=String::length; r.append(len.apply("four")).append('|');
+    Object boxed=Integer.valueOf(77); r.append(boxed.hashCode()).append('|');
+    r.append(digest("SHA-1")).append(',').append(digest("SHA-256")).append(',').append(digest("MD5")).append(',').append(digest("SHA-512")).append(',').append(digest("SHA-384")).append('|');
+    r.append(Arrays.equals(new byte[]{1,2,3},new byte[]{1,2,3})).append(Arrays.mismatch(new byte[]{1,2,3},new byte[]{1,9,3})).append('|');
+    byte[] u="café".getBytes("UTF-8"); r.append(u.length).append(new String(u,"UTF-8").length()).append('|');
+    Boolean bt=true; r.append(bt.toString()).append(String.valueOf(bt)).append(bt.hashCode()).append(bt.booleanValue()).append(bt.compareTo(false)).append(bt.equals(true)).append('|');
+    Integer iv=300; r.append(iv.toString()).append(iv.intValue()).append(iv.compareTo(5)).append(iv.equals(300)).append('|');
+    Long lv=5L; Double dv=2.5; Character ch='q'; Float fv=1.5f;
+    r.append(lv.toString()).append(dv.toString()).append(ch.toString()).append(fv.toString()).append(dv.intValue()).append(lv.hashCode()).append(dv.hashCode()).append('|');
+    Comparable<Boolean> cb=bt; r.append(cb.toString()).append(cb.compareTo(false)).append('|');
+    r.append(Boolean.toString(false)).append(Integer.toString(42,2)).append(Boolean.parseBoolean("TRUE")).append('|');
+    r.append(new Sub().both()).append('|');
+    String sec="a\u00a7b\u00e9c"; r.append(sec.length()).append((int)sec.charAt(1)).append(sec.substring(1,3).length()).append(sec.indexOf('b')).append(sec.lastIndexOf('c')).append(sec.indexOf("\u00e9")).append(sec.codePointCount(0,sec.length())).append(sec.codePointAt(3)).append(sec.toCharArray().length).append(sec.substring(3)).append('|');
+    r.append(Pattern.compile("(?i)\u00a7[0-9A-FK-OR]").matcher("x\u00a7ay").replaceAll("")).append('|');
+    r.append(sec.hashCode()).append(sec.startsWith("b",2)).append(sec.regionMatches(1,"\u00a7b",0,2)).append(sec.toUpperCase().length()).append(sec.replace('b','d')).append('|');
+    List<Integer> nums=new ArrayList<>(List.of(1,2,3,4,5,6)); for(Iterator<Integer> it=nums.iterator(); it.hasNext();) if(it.next()%2==0) it.remove();
+    for(Integer x:nums) r.append(x); r.append('|');
+    System.out.println(r);
+    throw new RuntimeException(r.toString());
+  }
+}

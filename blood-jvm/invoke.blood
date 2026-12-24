@@ -190,10 +190,10 @@ priv fn resolve_field_desc_in_hierarchy(classes: [LoadedClass], start_cid: u32, 
 }
 
 /// @derived java/lang/invoke/MethodHandles.lookup
-priv fn caller_internal_class_name(state: VmState) -> str {
+priv fn caller_internal_class_name(state: VmState, classes: [LoadedClass]) -> str {
     let n = state.call_stack.len()
     let frame_s: str = if n >= 1u64 {
-        state.call_stack.view_of()[n - 1u64].clone()
+        frame_name(classes, state.call_stack.view_of()[n - 1u64])
     } else {
         "java/lang/Object.main"
     }
@@ -1324,7 +1324,7 @@ pub fn try_invoke_package_native(
     if owner == "java/lang/invoke/MethodHandles" && !has_recv {
         if mname == "lookup" && mdesc == "()Ljava/lang/invoke/MethodHandles$$Lookup;" {
             vm.state.native_calls += 1u64
-            let caller = caller_internal_class_name(vm.state)
+            let caller = caller_internal_class_name(vm.state, vm.classes.view_of())
             return .Some(.Some(.Ref { id: vm.state.heap.alloc_lookup(move caller, 0x7fi32) }))
         }
         if mname == "publicLookup" && mdesc == "()Ljava/lang/invoke/MethodHandles$$Lookup;" {
