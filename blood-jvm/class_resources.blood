@@ -1,0 +1,48 @@
+/// `Class.getResource` and the name rules it shares with `getResourceAsStream`.
+namespace jvm
+
+/// A leading `/` is absolute; otherwise a `Class` resolves against its own package.
+/// @derived java/lang/Class.resolveName
+pub fn resource_path(state: VmState, receiver: JvmVal, owner: str, raw_name: str) -> str fails { JvmError } {
+    if raw_name.starts_with("/") { return raw_name[1u64..raw_name.len()].clone() }
+    if owner != "java/lang/Class" { return raw_name.clone() }
+    let cr = jval_as_ref(receiver)?
+    if cr == 0u32 { return raw_name.clone() }
+    let .ClassObj { idx } = state.heap.kinds.view_of()[cr.to_u64() - 1u64] else { return raw_name.clone() }
+    let cn = state.heap.class_objs.view_of()[idx.to_u64()].clone()
+    let last_slash: Option<u64> = .None
+    for k in 0u64..cn.len() {
+        if cn.byte(k) == 47u8 { last_slash = .Some(k) }
+    }
+    match last_slash {
+        .Some(at) => "${cn[0u64..at + 1u64]}$raw_name"
+        .None => raw_name.clone()
+    }
+}
+
+/// The URL of a classpath resource: `jar:file:` for a pack archive, `jrt:/` for a JDK module. Reading it
+/// goes through the JDK's own handlers and zip code.
+/// @derived jdk/internal/loader/URLClassPath$JarLoader.findResource, java/net/URL
+pub fn resource_url_text(cp: ClassPathIndex, path: str) -> Option<str> fails { JvmError } {
+    let .Some(loc) = resource_location(cp, path) else { return .None }
+    let archive = cp.archives.view_of()[loc.archive_idx.to_u64()]
+    if !archive.nested_entry.is_empty() {
+        fail .TypeMismatch { detail: "Class.getResource of a jar nested inside another jar has no URL the JDK can open" }
+    }
+    let file = archive.path.clone()
+    if archive.is_jmod {
+        let slash = file.split("/")
+        let base = slash.view_of()[slash.len() - 1u64]
+        return .Some("jrt:/${base.replace(".jmod", "")}/${url_path(path)}")
+    }
+    if !file.ends_with(".jar") && !file.ends_with(".zip") {
+        fail .TypeMismatch { detail: "Class.getResource from an archive that is not a jar: $file" }
+    }
+    .Some("jar:file:${url_path(file)}!/${url_path(path)}")
+}
+
+/// Percent-encodes the characters a URL path cannot hold as they are.
+/// @derived sun/net/www/ParseUtil.encodePath
+priv fn url_path(path: str) -> str {
+    path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F")
+}

@@ -283,26 +283,7 @@ priv fn try_callback_host_native_c(
         let nr = jval_as_ref(call_args[1u64])?
         if nr == 0u32 { fail .NullPointer { pc: 0u64 } }
         let raw_name = heap_read_string(vm.state.heap, nr)?
-        let res_path: str = if raw_name.starts_with("/") {
-            raw_name[1u64..raw_name.len()].clone()
-        } else if owner == "java/lang/Class" {
-            let cr = jval_as_ref(call_args[0u64])?
-            if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
-                let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()]
-                let last_slash: Option<u64> = .None
-                for k in 0u64..cn.len() {
-                    if cn.byte(k) == 47u8 { last_slash = .Some(k) }
-                }
-                match last_slash {
-                    .Some(ls) => "${cn[0u64..ls + 1u64]}$raw_name"
-                    .None => raw_name.clone()
-                }
-            } else {
-                raw_name.clone()
-            }
-        } else {
-            raw_name.clone()
-        }
+        let res_path = resource_path(vm.state, call_args[0u64], owner, raw_name)?
         vm.state.native_calls += 1u64
         let .Some(raw_bytes) = vm.classpath.read_resource_bytes(res_path) else {
             return .Some(.Some(jval_null()))
@@ -322,6 +303,19 @@ priv fn try_callback_host_native_c(
             let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
         }
         return .Some(.Some(.Ref { id: bis_ref }))
+    }
+
+    if has_recv && owner == "java/lang/Class" && mname == "getResource" && mdesc == "(Ljava/lang/String;)Ljava/net/URL;" {
+        let nr = jval_as_ref(call_args[1u64])?
+        if nr == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let res_path = resource_path(vm.state, call_args[0u64], owner, heap_read_string(vm.state.heap, nr)?)?
+        vm.state.native_calls += 1u64
+        let .Some(text) = resource_url_text(vm.classpath, res_path)? else {
+            return .Some(.Some(jval_null()))
+        }
+        let text_ref = vm.state.heap.alloc_string(move text)
+        let url = construct_real(mut vm, "java/net/URL", "(Ljava/lang/String;)V", [.Ref { id: text_ref }], sp + call_args.len(), next_local_base)?
+        return .Some(.Some(.Ref { id: url }))
     }
 
     // ── java/lang/Class.getModule() for pack JAR classes: named on a module path, else the unnamed module ──

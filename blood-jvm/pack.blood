@@ -781,6 +781,14 @@ pub fn ClassPathIndex.read_class_manifest_attrs(
     out
 }
 
+/// Class files are resources too; they are indexed under their class name.
+/// @derived java/lang/ClassLoader.findResource
+pub fn resource_location(cp: ClassPathIndex, path: str) -> Option<ClassLoc> {
+    if cp.resource_entries.lookup(path) is .Some(loc) { return .Some(loc) }
+    if path.ends_with(".class") { return cp.class_entries.lookup(path[0u64..path.len() - 6u64].clone()) }
+    .None
+}
+
 /// @derived java/lang/Class.getResourceAsStream
 pub fn ClassPathIndex.read_resource_bytes(
     mut cp: ClassPathIndex,
@@ -791,7 +799,7 @@ pub fn ClassPathIndex.read_resource_bytes(
     } else {
         resource_path.clone()
     }
-    let .Some(loc) = cp.resource_entries.lookup(clean) else {
+    let .Some(loc) = resource_location(cp, clean) else {
         return .None
     }
     let aidx = loc.archive_idx

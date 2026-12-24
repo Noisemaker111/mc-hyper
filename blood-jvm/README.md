@@ -27,6 +27,7 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 
 How it executes:
 
+- `Class.getResource` returns a `jar:file:` or `jrt:/` URL that the JDK's own handlers read.
 - Files are real. A pack reads and writes its directory as `java -jar` started there would, so run a throwaway copy of any pack you want to keep unchanged.
 - Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.
 - In a pack, `StringBuilder` and `StringBuffer` are the JDK's own classes; natives read their `value`/`coder`/`count`. Only the single-jar commands, which run without a JDK, keep a host builder.
