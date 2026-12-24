@@ -108,6 +108,7 @@ public class Conf {
 
   // The same calls on a real disk: java.io, java.nio.file, channels, zip and directory streams.
   static void files(StringBuilder r) throws Exception {
+    java.io.StringWriter sw = new java.io.StringWriter(); sw.write("a\u00e9"); sw.write("\ud83d\ude00"); r.append(sw.toString()).append(new StringBuffer("x\u00fc").toString()).append('|');
     java.net.URL self = Conf.class.getResource("Conf.class");
     try (var in = self.openStream()) { r.append(self.getProtocol()).append(in.read()).append(Conf.class.getResource("/no/such")).append(String.valueOf("abcd".toCharArray(), 1, 2)).append(new StringBuilder("a\ud83d\ude00").substring(1)).append('|'); }
     java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("conf");

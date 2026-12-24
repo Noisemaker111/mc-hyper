@@ -311,10 +311,33 @@ priv fn exec_putfield_op(
         let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
             fail .TypeMismatch { detail: "putfield non-Fieldref" }
         }
-        // `String.hashCode()` caches into fields the host string does not need.
-        if !((r_fname == "hash" || r_fname == "hashIsZero") && vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .StringObj { .. }) {
+        if !store_string_field(mut vm.state, obj_ref, r_fname.clone(), v) {
             fail .TypeMismatch { detail: "putfield on non-instance" }
         }
     }
     pc += 3u64
+}
+
+/// A `String` constructor without a host body assigns `value` and `coder`; the host string follows them.
+/// `hash` and `hashIsZero` are caches the host string does not need.
+/// @derived java/lang/String.<init>
+priv fn store_string_field(mut state: VmState, obj_ref: u32, fname: str, v: JvmVal) -> bool {
+    let .StringObj { idx } = state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else { return false }
+    if fname == "hash" || fname == "hashIsZero" { return true }
+    if fname == "value" {
+        let .Ref { id } = v else { return false }
+        state.string_value_refs.insert(idx, id)
+    } else if fname == "coder" {
+        let .Int { v: coder } = v else { return false }
+        state.string_coders.insert(idx, coder)
+    } else {
+        return false
+    }
+    let .Some(bytes) = state.string_value_refs.lookup(idx) else { return true }
+    let .ByteArray { idx: bi } = state.heap.kinds.view_of()[bytes.to_u64() - 1u64] else { return false }
+    let coder = state.string_coders.lookup(idx) ?? 0i32
+    let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+    let count = if coder == 0i32 { src.len() } else { src.len() / 2u64 }
+    state.heap.strings[idx.to_u64()] = decode_java_bytes(src, coder, count)
+    true
 }
