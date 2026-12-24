@@ -4,6 +4,9 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.item.alchemy.Potion;
+import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
@@ -24,6 +27,12 @@ import java.util.*;
 public class Items {
     static int id(Item item) {
         return BuiltInRegistries.ITEM.getId(item);
+    }
+
+    static Object part(Object record, String name) throws Exception {
+        var field = record.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(record);
     }
 
     public static void main(String[] args) throws Exception {
@@ -49,6 +58,31 @@ public class Items {
             if (item instanceof DyeItem) System.out.println("dye " + id(item));
             if (item instanceof BannerItem) System.out.println("banner " + id(item));
             if (item instanceof BannerPatternItem) System.out.println("banner_pattern " + id(item));
+        }
+        // What wears, what mends it and what a use costs.
+        for (Item item : BuiltInRegistries.ITEM) {
+            ItemStack stack = new ItemStack(item);
+            if (!stack.isDamageableItem()) continue;
+            var tool = item.components().get(DataComponents.TOOL);
+            int attack = item instanceof DiggerItem ? 2 : item instanceof SwordItem || item instanceof TridentItem || item instanceof MaceItem ? 1 : 0;
+            System.out.println("wear " + id(item) + " " + stack.getMaxDamage() + " " + (tool == null ? 0 : tool.damagePerBlock()) + " " + attack);
+            for (Item with : BuiltInRegistries.ITEM) {
+                if (item.isValidRepairItem(stack, new ItemStack(with))) System.out.println("repair " + id(item) + " " + id(with));
+            }
+        }
+        // PotionBrewing keeps its mixes to itself.
+        for (String kind : new String[] { "containerMixes", "potionMixes" }) {
+            var field = PotionBrewing.class.getDeclaredField(kind);
+            field.setAccessible(true);
+            for (Object mix : (List<?>) field.get(brewing)) {
+                Object from = part(mix, "from"), to = part(mix, "to");
+                for (ItemStack with : ((Ingredient) part(mix, "ingredient")).getItems()) {
+                    boolean potion = kind.equals("potionMixes");
+                    int a = potion ? BuiltInRegistries.POTION.getId((Potion) ((Holder<?>) from).value()) : id((Item) ((Holder<?>) from).value());
+                    int b = potion ? BuiltInRegistries.POTION.getId((Potion) ((Holder<?>) to).value()) : id((Item) ((Holder<?>) to).value());
+                    System.out.println((potion ? "potion_mix " : "container_mix ") + a + " " + id(with.getItem()) + " " + b);
+                }
+            }
         }
         // ChestBlock.isChestBlockedAt: a full block that conducts redstone keeps a lid shut.
         int lo = -1, last = -1;

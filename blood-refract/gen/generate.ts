@@ -145,8 +145,16 @@ function nameMetadataTypes(v: string, protocol: any) {
   protocol.types.entityMetadataItem[1].fields = Object.fromEntries(Object.entries(cases).map(([i, shape]) => [names[Number(i)], shape]));
 }
 
+// PotionContents has no custom name before 1.21.2, whatever minecraft-data says.
+function dropEarlyPotionName(v: string, protocol: any) {
+  if (data[v].version.version >= 768) return;
+  const potion = protocol.types.SlotComponent?.[1].find((f: any) => f.name === "data")?.type[1].fields.potion_contents;
+  if (potion) potion[1] = potion[1].filter((f: any) => f.name !== "customName");
+}
+
 function emitSchema(v: string) {
   const p = structuredClone(data[v].protocol);
+  dropEarlyPotionName(v, p);
   nameMetadataTypes(v, p);
   const named: string[] = [];
   const index = new Map<string, number>();
@@ -637,6 +645,7 @@ emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
    ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
+   ...reportNames(stocks[SERVER], "potion").map((n, id) => `P ${id} ${n}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
 
 // The version list itself, so no Blood code names a version's tables. A release in `also` speaks

@@ -1,0 +1,66 @@
+/// The brewing stand: blaze powder fuels twenty brews, each takes twenty seconds and turns every
+/// bottle the ingredient mixes with. `cook_time` is the time left and `burn_time` the fuel.
+///
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.serverTick
+namespace mc_proto
+
+priv const BREW_TICKS: i16 = 400i16
+priv const BREWS_PER_POWDER: i16 = 20i16
+
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.isBrewable
+priv fn brewable(be: LiveBlockEntity) -> bool {
+    let with: ItemStack = be.slots[3]
+    if with.is_empty() { return false }
+    for bottle in 0u64..3u64 {
+        if brewed(be.slots[bottle], with.item_id).is_some() { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.doBrew
+priv fn brew(mut be: LiveBlockEntity) -> i32 {
+    let with: i32 = be.slots[3].item_id
+    for bottle in 0u64..3u64 {
+        if brewed(be.slots[bottle], with) is .Some(made) { be.slots[bottle] = made }
+    }
+    let left: i32 = crafting_remainder(with)
+    be.slots[3].count -= 1
+    if be.slots[3].count > 0 { return left }
+    be.slots[3] = if left > 0 { ItemStack { item_id: left, count: 1 } } else { ItemStack.empty() }
+    0
+}
+
+/// One tick: whether the progress shown changed, whether any slot did, and the emptied container
+/// (or 0) that no longer fits and spills out of the stand.
+///
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.serverTick
+pub fn step_brewing(mut be: LiveBlockEntity) -> (bool, bool, i32) {
+    let changed = false
+    let moved = false
+    let spilled: i32 = 0
+    if be.burn_time <= 0i16 && be.slots[4].item_id == ITEM_BLAZE_POWDER && be.slots[4].count > 0 {
+        be.burn_time = BREWS_PER_POWDER
+        be.slots[4].count -= 1
+        if be.slots[4].count <= 0 { be.slots[4] = ItemStack.empty() }
+        changed = true
+        moved = true
+    }
+    if be.cook_time > 0i16 {
+        changed = true
+        if !brewable(be) {
+            // The ingredient or the last bottle was taken out.
+            be.cook_time = 0i16
+        } else {
+            be.cook_time -= 1i16
+            if be.cook_time == 0i16 {
+                spilled = brew(mut be)
+                moved = true
+            }
+        }
+    } else if be.burn_time > 0i16 && brewable(be) {
+        be.burn_time -= 1i16
+        be.cook_time = BREW_TICKS
+        changed = true
+    }
+    (changed, moved, spilled)
+}

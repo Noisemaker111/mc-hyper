@@ -221,6 +221,7 @@ pub const ITEM_ENTITY_ID_BASE: i32 = 50_000
 pub struct ItemStack {
     pub item_id: i32
     pub count: i32
+    pub data: ItemData = ItemData {}
 }
 
 pub fn ItemStack.empty() -> ItemStack {
@@ -1102,6 +1103,7 @@ priv fn tool_sword_for_mat(mat: i32) -> i32 {
 /// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
 pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
     if dim != 2u64 && dim != 3u64 { return .None }
+    if repaired_grid(grid, dim) is .Some(mended) { return .Some(mended) }
     let .Some(recipe) = match_crafting(grid, dim) else { return .None }
     .Some(crafting_result(recipe))
 }
@@ -1232,7 +1234,7 @@ pub fn apply_container_click(
             while cycles < 64 {
                 let .Some(cur_res) = cur_res_opt else { break }
                 if cur_res.item_id != result.item_id { break }
-                let (added, _) = hotbar_add_item(mut inv, cur_res.item_id, cur_res.count)
+                let (added, _) = hotbar_add_stack(mut inv, cur_res)
                 if added < cur_res.count { break }
                 consume_grid(mut craft_grid, grid_cells, mut inv)
                 cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim)
@@ -1270,7 +1272,7 @@ pub fn apply_container_click(
         if mode == 1 {
             // Shift-click from grid back to inventory
             if !craft_grid[gi].is_empty() {
-                let (added, _) = hotbar_add_item(mut inv, craft_grid[gi].item_id, craft_grid[gi].count)
+                let (added, _) = hotbar_add_stack(mut inv, craft_grid[gi])
                 craft_grid[gi].count -= added
                 if craft_grid[gi].count <= 0 {
                     craft_grid[gi] = ItemStack.empty()
@@ -1432,6 +1434,7 @@ pub struct DroppedItem {
     pub entity_id: i32
     pub item_id: i32
     pub count: i32
+    pub data: ItemData = ItemData {}
     pub x: f64
     pub y: f64
     pub z: f64
@@ -1451,6 +1454,25 @@ pub fn ItemDropPool.new() -> ItemDropPool {
         items: Vec.with_capacity<DroppedItem>(64u64),
         next_entity_id: ITEM_ENTITY_ID_BASE,
     }
+}
+
+/// `spawn` for a stack that keeps its components on the ground.
+pub fn ItemDropPool.spawn_stack(mut pool: ItemDropPool, stack: ItemStack, x: f64, y: f64, z: f64) -> DroppedItem {
+    let drop = pool.spawn(stack.item_id, stack.count, x, y, z)
+    pool.items[pool.items.len() - 1u64].data = stack.data
+    drop
+}
+
+/// `hotbar_add_item` for a stack with components, which shares a slot with nothing.
+pub fn hotbar_add_stack(mut inv: Vec<ItemStack>, stack: ItemStack) -> (i32, i16) {
+    if stack.data == (ItemData {}) { return hotbar_add_item(mut inv, stack.item_id, stack.count) }
+    for i in 0u64..inv.len() {
+        if inv[i].is_empty() {
+            inv[i] = stack
+            return (stack.count, i.to_i16())
+        }
+    }
+    (0, -1i16)
 }
 
 /// Spawns a dropped item entity at `(x, y, z)` and returns the newly spawned `DroppedItem`.

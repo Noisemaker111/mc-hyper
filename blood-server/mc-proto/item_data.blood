@@ -1,0 +1,244 @@
+/// The item components a stack carries with it (wear, anvil repair cost and potion), their wire and
+/// NBT forms, and the durability, repair and brewing rules over the tables in `items_1211.blood`.
+///
+/// @derived net/minecraft/core/component/DataComponents.register
+namespace mc_proto
+
+/// What one stack holds beside its item and count. All zero is a stock item as it is made.
+@derive(Copy, Eq, Show)
+pub struct ItemData {
+    pub damage: i32 = 0
+    pub repair_cost: i32 = 0
+    /// Potion registry id plus one; 0 has none.
+    pub potion: i32 = 0
+}
+
+// ---- durability -------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/ItemStack.getMaxDamage
+pub fn max_damage(item_id: i32) -> i32 {
+    let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
+    WEAR_MAX[at].to_u64().to_i64().to_i32()
+}
+
+/// @derived net/minecraft/world/item/Item.mineBlock
+pub fn mining_wear(item_id: i32) -> i32 {
+    let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
+    WEAR_MINE[at].to_u64().to_i64().to_i32()
+}
+
+/// @derived net/minecraft/world/item/Item.postHurtEnemy
+pub fn attack_wear(item_id: i32) -> i32 {
+    let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
+    WEAR_ATTACK[at].to_u64().to_i64().to_i32()
+}
+
+/// Whether an anvil mends `item_id` with `with`.
+///
+/// @derived net/minecraft/world/item/Item.isValidRepairItem
+pub fn repairs_with(item_id: i32, with: i32) -> bool {
+    for i in 0u64..REPAIR_ITEM.len() {
+        if REPAIR_ITEM[i].to_i32() == item_id && REPAIR_WITH[i].to_i32() == with { return true }
+    }
+    false
+}
+
+/// `stack` after `points` of wear; each point is spared with chance level / (level + 1) of
+/// Unbreaking. A stack worn through is gone.
+///
+/// @derived net/minecraft/world/item/ItemStack.hurtAndBreak
+pub fn worn_stack(stack: ItemStack, points: i32, unbreaking: i32, mut r: JavaRandom) -> ItemStack {
+    let max: i32 = max_damage(stack.item_id)
+    if stack.is_empty() || max == 0 || points <= 0 { return stack }
+    let lost: i32 = points
+    if unbreaking > 0 {
+        for _ in 0i32..points {
+            if java_next_int(mut r, unbreaking + 1) > 0 { lost -= 1 }
+        }
+    }
+    let out: ItemStack = stack
+    out.data.damage += lost
+    if out.data.damage >= max { return ItemStack.empty() }
+    out
+}
+
+/// Wears the tool in hand of a survival player, after a block broken or a blow struck.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+pub fn wear_held(mut conn: ConnState, points: i32, seed: i32) {
+    if conn.game_mode != 0 || points <= 0 { return }
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || max_damage(conn.hotbar[at].item_id) == 0 { return }
+    let unbreaking: i32 = 0
+    if at < conn.item_enchants.len() {
+        for e in conn.item_enchants[at].view_of() {
+            if enchantment_id_to_name(e.id) == "minecraft:unbreaking" { unbreaking = e.level }
+        }
+    }
+    let r = JavaRandom.new(seed)
+    conn.hotbar[at] = worn_stack(conn.hotbar[at], points, unbreaking, mut r)
+    if conn.hotbar[at].is_empty() {
+        if at < conn.item_enchants.len() { conn.item_enchants[at].clear() }
+        if at < conn.item_custom_names.len() { conn.item_custom_names[at] = "" }
+    }
+    sync_hotbar_slot(mut conn, at)
+}
+
+/// Two worn pieces of one item as one: their durability added, and `bonus` percent more (an anvil
+/// gives 12, a grindstone and the crafting grid 5).
+///
+/// @derived net/minecraft/world/inventory/GrindstoneMenu.mergeItems
+pub fn merged_damage(item_id: i32, a: i32, b: i32, bonus: i32) -> i32 {
+    let max: i32 = max_damage(item_id)
+    std.num.max(0, max - ((max - a) + (max - b) + max * bonus / 100))
+}
+
+// ---- brewing ----------------------------------------------------------------------
+
+/// What `ingredient` makes of one bottle, if the two brew.
+///
+/// @derived net/minecraft/world/item/alchemy/PotionBrewing.mix
+pub fn brewed(bottle: ItemStack, ingredient: i32) -> Option<ItemStack> {
+    if bottle.is_empty() || bottle.data.potion == 0 { return .None }
+    for i in 0u64..CONTAINER_MIX_FROM.len() {
+        if CONTAINER_MIX_FROM[i].to_i32() == bottle.item_id && CONTAINER_MIX_WITH[i].to_i32() == ingredient {
+            return .Some(ItemStack { item_id: CONTAINER_MIX_TO[i].to_i32(), count: 1, data: bottle.data })
+        }
+    }
+    // Only the three bottles hold potions that a mix changes.
+    if !is_potion_bottle(bottle.item_id) { return .None }
+    let potion: i32 = bottle.data.potion - 1
+    for i in 0u64..POTION_MIX_FROM.len() {
+        if POTION_MIX_FROM[i].to_i32() == potion && POTION_MIX_WITH[i].to_i32() == ingredient {
+            let out: ItemStack = bottle
+            out.data.potion = POTION_MIX_TO[i].to_i32() + 1
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/alchemy/PotionBrewing.isContainer
+priv fn is_potion_bottle(item_id: i32) -> bool {
+    let name: str = item_name_1211(item_id)
+    name == "potion" || name == "splash_potion" || name == "lingering_potion"
+}
+
+/// `minecraft:<name>` of a stack's potion, or "".
+///
+/// @derived net/minecraft/world/item/alchemy/PotionContents.CODEC
+pub fn potion_name(potion: i32) -> str {
+    let names = POTION_NAMES.split(" ")
+    if potion <= 0 || potion.to_i64().to_u64() > names.len() { return "" }
+    "minecraft:${names[potion.to_i64().to_u64() - 1]}"
+}
+
+/// @derived net/minecraft/world/item/alchemy/PotionContents.CODEC
+pub fn potion_by_name(name: str) -> i32 {
+    let names = POTION_NAMES.split(" ")
+    for i in 0u64..names.len() {
+        if name == "minecraft:${names[i]}" { return i.to_u32().to_i32() + 1 }
+    }
+    0
+}
+
+// ---- wire -------------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
+pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
+    write_wire_slot_full(mut out, st, "", [])
+}
+
+/// Writes one 1.21.1 `Slot` with the components the stack holds and the custom name and
+/// enchantments that travel beside it.
+///
+/// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
+pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str, enchants: [ItemEnchantment]) {
+    if st.is_empty() {
+        write_varint(mut out, 0)
+        return
+    }
+    let added: i32 = 0
+    if custom_name != "" { added += 1 }
+    if enchants.len() > 0u64 { added += 1 }
+    if st.data.damage > 0 { added += 1 }
+    if st.data.repair_cost > 0 { added += 1 }
+    if st.data.potion > 0 { added += 1 }
+    write_varint(mut out, st.count)
+    write_varint(mut out, st.item_id)
+    write_varint(mut out, added)
+    write_varint(mut out, 0) // removed components
+    if custom_name != "" {
+        write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
+        let nbt = nbt_plain_text(custom_name)
+        out.push_bytes(nbt.view_of())
+    }
+    if st.data.damage > 0 {
+        write_varint(mut out, COMPONENT_DAMAGE)
+        write_varint(mut out, st.data.damage)
+    }
+    if st.data.repair_cost > 0 {
+        write_varint(mut out, COMPONENT_REPAIR_COST)
+        write_varint(mut out, st.data.repair_cost)
+    }
+    if st.data.potion > 0 {
+        write_varint(mut out, COMPONENT_POTION_CONTENTS)
+        write_bool(mut out, true)
+        write_varint(mut out, st.data.potion - 1)
+        write_bool(mut out, false) // custom colour
+        write_varint(mut out, 0) // custom effects
+    }
+    if enchants.len() > 0u64 {
+        write_varint(mut out, if st.item_id == ITEM_ENCHANTED_BOOK { DATA_COMPONENT_STORED_ENCHANTMENTS } else { DATA_COMPONENT_ENCHANTMENTS })
+        write_varint(mut out, enchants.len().to_i32())
+        for i in 0u64..enchants.len() {
+            write_varint(mut out, enchants[i].id)
+            write_varint(mut out, enchants[i].level)
+        }
+        write_bool(mut out, true) // show_in_tooltip
+    }
+}
+
+/// Reads one of this file's components at `pos` into `data` and says where it ends; `.None` for any
+/// other component.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn read_data_component(buf: [u8], pos: u64, component: i32, mut data: ItemData) -> Option<u64> fails { WireError } {
+    if component == COMPONENT_DAMAGE {
+        let (v, end) = read_varint(buf, pos)?
+        data.damage = v
+        return .Some(end)
+    }
+    if component == COMPONENT_REPAIR_COST {
+        let (v, end) = read_varint(buf, pos)?
+        data.repair_cost = v
+        return .Some(end)
+    }
+    if component != COMPONENT_POTION_CONTENTS { return .None }
+    let (has_potion, at) = read_bool(buf, pos)?
+    let p: u64 = at
+    if has_potion {
+        let (potion, next) = read_varint(buf, p)?
+        data.potion = potion + 1
+        p = next
+    }
+    let (has_color, after) = read_bool(buf, p)?
+    p = if has_color { after + 4u64 } else { after }
+    let (effects, end) = read_varint(buf, p)?
+    // Custom effects are not held, and skipping them would hand back a different potion.
+    if effects != 0 { fail WireError.InvalidData }
+    .Some(end)
+}
+
+// ---- NBT --------------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/ItemStack.save
+pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData) {
+    if data.damage > 0 { comps.push("minecraft:damage", anvil.NbtTag.Int { v: data.damage }) }
+    if data.repair_cost > 0 { comps.push("minecraft:repair_cost", anvil.NbtTag.Int { v: data.repair_cost }) }
+    if data.potion > 0 {
+        let potion = anvil.NbtCompound.with_capacity(1u64)
+        potion.push("potion", anvil.NbtTag.String { v: potion_name(data.potion) })
+        comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
+    }
+}

@@ -77,6 +77,8 @@ function cases () {
   out.push({ name: 'split and gather', block: 'chest', hotbar: [[id('stone'), 33]], clicks: [['right', 'hotbar', 0], ['left', 'menu', 3], ['right', 'hotbar', 0], ['right', 'menu', 4], ['left', 'menu', 5], ['left', 'menu', 4], ['double', 'menu', 4]] })
   anvilCases(out)
   dragCases(out)
+  wearCases(out)
+  brewCases(out)
   out.push({ name: 'number key swap', block: 'barrel', hotbar: [[id('stone'), 2], [id('dirt'), 7]], clicks: [['shift', 0], ['key', 'menu', 0, 1]] })
   return out
 }
@@ -84,7 +86,7 @@ function cases () {
 // Enchantment ids are the registry's order, which is by name.
 const ENCHANTS = readdirSync(join(stockData, 'enchantment')).sort().map(f => f.slice(0, -5))
 const ench = (name, level) => ({ id: ENCHANTS.indexOf(name), level })
-// `[item, count, enchantments, name]` as a creative client writes it.
+// `[item, count, enchantments, name, {damage, repair_cost, potion}]` as a creative client writes it.
 const anvil = (name, left, right, extra = {}) => ({ name: `anvil ${name}`, block: 'anvil', hotbar: [left, right].filter(Boolean), clicks: [['shift', 0], ...(right ? [['shift', 1]] : [])], ...extra })
 
 const excluded = new Map()
@@ -130,6 +132,35 @@ function anvilCases (out) {
   }
 }
 
+// Durability: the anvil, the grindstone and the crafting grid mend as stock does.
+function wearCases (out) {
+  const worn = (item, damage, repair_cost, enchants = []) => [id(item), 1, enchants, undefined, { damage, repair_cost }]
+  for (const [item, material] of [['iron_pickaxe', 'iron_ingot'], ['diamond_sword', 'diamond'], ['elytra', 'phantom_membrane'], ['wooden_axe', 'oak_planks'], ['netherite_chestplate', 'netherite_ingot'], ['bow', 'string']]) {
+    for (const [damage, units] of [[1, 1], [40, 1], [55, 4]]) {
+      out.push(anvil(`mend ${item} ${damage} with ${units}`, worn(item, damage), [id(material), units], { take: true, survival: true }))
+    }
+    out.push(anvil(`combine ${item}`, worn(item, 50, 1), worn(item, 30, 3), { take: true, survival: true }))
+    out.push(anvil(`combine ${item} enchanted`, worn(item, 20, 0, [ench('unbreaking', 2)]), worn(item, 25, 0, [ench('unbreaking', 2)]), { rename: 'twin' }))
+    out.push({ name: `grind worn ${item}`, block: 'grindstone', hotbar: [worn(item, 45, 3, [ench('unbreaking', 1)]), worn(item, 40)], clicks: [['shift', 0], ['shift', 1]] })
+    out.push({ name: `craft mend ${item}`, block: 'crafting_table', hotbar: [worn(item, 45), worn(item, 40)], clicks: [['shift', 0], ['shift', 1]] })
+  }
+  out.push(anvil('rename after much work', worn('iron_pickaxe', 5, 63), undefined, { rename: 'old hand', survival: true }))
+  out.push(anvil('too much work', worn('iron_pickaxe', 100, 31), [id('iron_ingot'), 2], { survival: true }))
+}
+
+// One brew per case: fuel, ingredient and three bottles, then the stand is waited for.
+function brewCases (out) {
+  const bottle = (potion, item = 'potion') => [id(item), 1, [], undefined, { potion }]
+  const brew = (name, ingredient, bottles) => out.push({ name: `brew ${name}`, block: 'brewing_stand', hotbar: [...bottles, [id(ingredient), 2], [id('blaze_powder'), 2]], clicks: bottles.map((_, i) => ['shift', i]).concat([['shift', bottles.length], ['shift', bottles.length + 1]]), until: 0, brewed: ingredient })
+  brew('awkward', 'nether_wart', [bottle('water'), bottle('water'), bottle('water', 'splash_potion')])
+  brew('swiftness', 'sugar', [bottle('awkward')])
+  brew('long', 'redstone', [bottle('swiftness'), bottle('leaping'), bottle('water')])
+  brew('strong', 'glowstone_dust', [bottle('leaping'), bottle('poison')])
+  brew('splash', 'gunpowder', [bottle('swiftness'), bottle('water')])
+  brew('lingering', 'dragon_breath', [bottle('healing', 'splash_potion')])
+  brew('corrupt', 'fermented_spider_eye', [bottle('night_vision'), bottle('leaping')])
+}
+
 function dragCases (out) {
   const drag = (name, block, kind, slots, count = 33, before = []) => out.push({ name: `drag ${name}`, block, hotbar: [[id('stone'), count], [id('stone'), 60], [id('coal'), 9]], clicks: [...before, ['left', 'hotbar', 0], ['drag', kind, slots]] })
   drag('split five', 'chest', 0, [0, 1, 2, 3, 4])
@@ -153,14 +184,21 @@ function watch (b) {
   b.client.on('craft_progress_bar', p => { if (state.window?.id === p.windowId && p.property === 0) state.value = p.value })
   return state
 }
-const stack = ([item, count, enchants, name]) => {
+const POTIONS = Object.entries(json(join(process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract'), '1.21.1/generated/reports/registries.json'))['minecraft:potion'].entries)
+  .sort((a, b) => a[1].protocol_id - b[1].protocol_id).map(([k]) => k.slice(10))
+const stack = ([item, count, enchants, name, parts = {}]) => {
   const components = []
+  if (parts.damage) components.push({ type: 'damage', data: parts.damage })
+  if (parts.repair_cost) components.push({ type: 'repair_cost', data: parts.repair_cost })
+  if (parts.potion) components.push({ type: 'potion_contents', data: { potionId: POTIONS.indexOf(parts.potion), customEffects: [] } })
   if (enchants?.length) components.push({ type: item === id('enchanted_book') ? 'stored_enchantments' : 'enchantments', data: { enchantments: enchants, showTooltip: true } })
   if (name) components.push({ type: 'custom_name', data: { type: 'string', value: name } })
   return { itemCount: count, itemId: item, addedComponentCount: components.length, removedComponentCount: 0, components, removeComponents: [] }
 }
-// The components MC Hyper holds: enchantments and the custom name.
+// The components MC Hyper holds: wear, repair cost, potion, enchantments and the custom name.
 const extras = item => (item.components ?? []).flatMap(c => {
+  if (c.type === 'damage' || c.type === 'repair_cost') return c.data ? [`${c.type}=${c.data}`] : []
+  if (c.type === 'potion_contents') return [`potion=${POTIONS[c.data.potionId] ?? 'none'}`]
   if (c.type === 'custom_name') return [`"${c.data.value?.text?.value ?? c.data.value}"`]
   if (c.type !== 'enchantments' && c.type !== 'stored_enchantments') return []
   return c.data.enchantments.map(e => `${c.type === 'stored_enchantments' ? 'stored:' : ''}${ENCHANTS[e.id]}${e.level}`)
@@ -244,7 +282,14 @@ async function run (b, admin, state, c) {
     price = ` cost ${state.value ?? 0}`
     if (c.take) await press(2, 0, 1)
   }
-  if (c.until !== undefined) await b.until(() => state.slots[c.until]?.itemCount > 0)
+  // A brew is done when the ingredient slot has lost one.
+  // Four hundred ticks outlast one wait.
+  if (c.brewed) {
+    // Window packets alone never wake a waiter, so ask in a loop; 400 ticks pass well within it.
+    const late = Date.now() + 40000
+    while (state.slots[3]?.itemCount !== 1 && Date.now() < late) await b.sync()
+  }
+  else if (c.until !== undefined) await b.until(() => state.slots[c.until]?.itemCount > 0)
   await b.sync()
   await b.sync()
   // A grid's ingredients are what was put there; the result is what the server made of them.

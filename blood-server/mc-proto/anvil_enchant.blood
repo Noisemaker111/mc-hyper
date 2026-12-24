@@ -1,9 +1,6 @@
 /// What the anvil and the enchanting table make, as stock 1.21.1 computes it. The enchantments and
 /// which items take them come from `enchants_1211.blood`; the windows are in `menus.blood`.
 ///
-/// MC Hyper holds no durability and no repair cost on a stack, so an anvil repairs nothing and
-/// charges no prior-work penalty.
-///
 /// @derived net/minecraft/world/inventory/AnvilMenu.createResult
 namespace mc_proto
 
@@ -233,6 +230,8 @@ pub struct AnvilOffer {
     pub out: Cell
     /// Levels it asks for.
     pub cost: i32 = 0
+    /// Units of repair material it takes; 0 takes the whole right-hand stack.
+    pub units: i32 = 0
 }
 
 /// Combines enchantments from `right` onto `left` and applies the typed name. An empty `rename`
@@ -245,11 +244,27 @@ pub fn anvil_offer(left: Cell, right: Cell, rename: str, creative: bool) -> Anvi
     let out = copy_cell(left)
     let cost: i32 = 0
     let renaming: i32 = 0
-    if !right.stack.is_empty() {
+    let units: i32 = 0
+    let max: i32 = max_damage(left.stack.item_id)
+    if !right.stack.is_empty() && max > 0 && repairs_with(left.stack.item_id, right.stack.item_id) {
+        // Each unit of material mends up to a quarter.
+        let mend: i32 = std.num.min(out.stack.data.damage, max / 4)
+        if mend <= 0 { return nothing }
+        while mend > 0 && units < right.stack.count {
+            out.stack.data.damage -= mend
+            cost += 1
+            units += 1
+            mend = std.num.min(out.stack.data.damage, max / 4)
+        }
+    } else if !right.stack.is_empty() {
         let book: bool = right.stack.item_id == ITEM_ENCHANTED_BOOK && !right.enchants.is_empty()
-        // Without durability two like tools only pass enchantments on; a material repairs nothing.
-        if !book && (right.stack.item_id != left.stack.item_id || table_find(DAMAGEABLE_ITEMS, left.stack.item_id).is_none()) {
-            return nothing
+        if !book && (right.stack.item_id != left.stack.item_id || max == 0) { return nothing }
+        if !book {
+            let mended: i32 = merged_damage(left.stack.item_id, left.stack.data.damage, right.stack.data.damage, 12)
+            if mended < out.stack.data.damage {
+                out.stack.data.damage = mended
+                cost += 2
+            }
         }
         let fitted: bool = false
         let refused: bool = false
@@ -299,10 +314,14 @@ pub fn anvil_offer(left: Cell, right: Cell, rename: str, creative: bool) -> Anvi
         out.name = ""
     }
     if cost <= 0 { return nothing }
-    // Renaming alone is never too dear.
-    let price: i32 = if renaming == cost && cost >= 40 { 39 } else { cost }
+    // Work already done on either input is charged again. Renaming alone is never too dear.
+    let price: i32 = cost + left.stack.data.repair_cost + right.stack.data.repair_cost
+    let only_named: bool = renaming == cost
+    if only_named && price >= 40 { price = 39 }
     if price >= 40 && !creative { return AnvilOffer { out: empty_cell(), cost: price } }
-    AnvilOffer { out, cost: price }
+    out.stack.data.repair_cost = std.num.max(out.stack.data.repair_cost, right.stack.data.repair_cost)
+    if !only_named { out.stack.data.repair_cost = out.stack.data.repair_cost * 2 + 1 }
+    AnvilOffer { out, cost: price, units }
 }
 
 /// The three offers as the window shows them.

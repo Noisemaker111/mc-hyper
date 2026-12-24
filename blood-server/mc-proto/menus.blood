@@ -273,7 +273,7 @@ pub fn copy_cell(c: Cell) -> Cell { Cell { stack: c.stack, name: c.name.clone(),
 
 /// @derived net/minecraft/world/item/ItemStack.isSameItemSameComponents
 priv fn same_item(a: Cell, b: Cell) -> bool {
-    if a.stack.item_id != b.stack.item_id || a.name != b.name || a.enchants.len() != b.enchants.len() { return false }
+    if a.stack.item_id != b.stack.item_id || a.stack.data != b.stack.data || a.name != b.name || a.enchants.len() != b.enchants.len() { return false }
     for i in 0u64..a.enchants.len() {
         if a.enchants[i].id != b.enchants[i].id || a.enchants[i].level != b.enchants[i].level { return false }
     }
@@ -486,10 +486,12 @@ priv fn slot_limit(block: u8, i: u64, item_id: i32) -> i32 {
 
 /// @derived net/minecraft/world/inventory/GrindstoneMenu.computeResult
 priv fn grind(a: Cell, b: Cell) -> Cell {
+    if a.stack.count > 1 || b.stack.count > 1 { return empty_cell() }
     let both: bool = !a.stack.is_empty() && !b.stack.is_empty()
-    if both && (a.stack.item_id != b.stack.item_id || item_max_stack(a.stack.item_id) != 1) { return empty_cell() }
+    let wears: bool = max_damage(a.stack.item_id) > 0
+    if both && (a.stack.item_id != b.stack.item_id || !wears && item_max_stack(a.stack.item_id) != 1) { return empty_cell() }
     let from = if a.stack.is_empty() { copy_cell(b) } else { copy_cell(a) }
-    if from.stack.is_empty() || from.stack.count != 1 { return empty_cell() }
+    if from.stack.is_empty() { return empty_cell() }
     if !both && from.enchants.is_empty() { return empty_cell() }
     let kept: Vec<ItemEnchantment> = []
     for e in from.enchants.view_of() {
@@ -499,7 +501,11 @@ priv fn grind(a: Cell, b: Cell) -> Cell {
         for e in b.enchants.view_of() {
             if is_curse(e.id) && !kept.contains(e) { kept.push(e) }
         }
+        if wears { from.stack.data.damage = merged_damage(a.stack.item_id, a.stack.data.damage, b.stack.data.damage, 5) }
     }
+    // The penalty starts over, one step for each curse that stays.
+    from.stack.data.repair_cost = 0
+    for _ in 0u64..kept.len() { from.stack.data.repair_cost = from.stack.data.repair_cost * 2 + 1 }
     if from.stack.item_id == ITEM_ENCHANTED_BOOK && kept.is_empty() { from.stack.item_id = ITEM_BOOK }
     from.enchants = move kept
     from
@@ -522,20 +528,26 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
     if block == BLOCK_MENU_SMITHING_TABLE {
         if cells[0].stack.is_empty() || cells[1].stack.is_empty() || cells[2].stack.is_empty() { return empty_cell() }
         let .Some(out) = smithing_result(cells[0].stack.item_id, cells[1].stack.item_id, cells[2].stack.item_id) else { return empty_cell() }
-        return Cell { stack: ItemStack { item_id: out, count: 1 }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
+        return Cell { stack: ItemStack { item_id: out, count: 1, data: cells[1].stack.data }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
     }
     if block == BLOCK_MENU_GRINDSTONE { return grind(cells[0], cells[1]) }
     if block == BLOCK_MENU_ANVIL { return anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).out }
     empty_cell()
 }
 
-/// Uses up the inputs of one result.
+/// Uses up the inputs of one result; a repair by material takes only the units it needed.
 ///
 /// @derived net/minecraft/world/inventory/SmithingMenu.onTake
-priv fn station_consume(block: u8, mut cells: Vec<Cell>) {
+priv fn station_consume(conn: ConnState, block: u8, mut cells: Vec<Cell>) {
+    if block == BLOCK_MENU_ANVIL {
+        let units: i32 = anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).units
+        cells[0] = empty_cell()
+        if units > 0 && cells[1].stack.count > units { cells[1].stack.count -= units } else { cells[1] = empty_cell() }
+        return
+    }
     let used: u64 = if block == BLOCK_MENU_STONECUTTER { 1u64 } else if block == BLOCK_MENU_SMITHING_TABLE { 3u64 } else { 2u64 }
     for i in 0u64..used {
-        if block == BLOCK_MENU_GRINDSTONE || block == BLOCK_MENU_ANVIL {
+        if block == BLOCK_MENU_GRINDSTONE {
             cells[i] = empty_cell()
         } else {
             cells[i].stack.count -= 1
@@ -784,7 +796,7 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
             return
         }
         pay(mut conn, block, cells.view_of())
-        station_consume(block, mut cells)
+        station_consume(conn, block, mut cells)
         cells[out] = station_result(conn, cells.view_of())
     } else if mode == 1 {
         let made: i32 = cells[out].stack.item_id
@@ -802,7 +814,7 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
             if room < cells[out].stack.count { break }
             pay(mut conn, block, cells.view_of())
             let _ = move_into(block, size, mut cells, out, targets.view_of())
-            station_consume(block, mut cells)
+            station_consume(conn, block, mut cells)
             cells[out] = station_result(conn, cells.view_of())
         }
     }
@@ -1091,7 +1103,7 @@ pub fn close_menu(mut conn: ConnState) {
     for i in 0u64..conn.menu.inputs.len() {
         let st = conn.menu.inputs[i]
         if st.is_empty() { continue }
-        let (added, touched) = hotbar_add_item(mut conn.hotbar, st.item_id, st.count)
+        let (added, touched) = hotbar_add_stack(mut conn.hotbar, st)
         if added > 0 && touched >= 0i16 && touched.to_u64() < conn.item_custom_names.len() {
             if conn.menu.input_names[i] != "" { conn.item_custom_names[touched.to_u64()] = conn.menu.input_names[i].clone() }
             if !conn.menu.input_enchants[i].is_empty() { conn.item_enchants[touched.to_u64()] = conn.menu.input_enchants[i].clone() }

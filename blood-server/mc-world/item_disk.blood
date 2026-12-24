@@ -1,0 +1,60 @@
+/// One stack of a container as its `.mca` compound holds it: enchantments, wear, repair cost and
+/// potion.
+///
+/// @derived net/minecraft/world/item/ItemStack.save
+namespace mc_world
+
+/// One persisted item enchantment entry (`minecraft:sharpness` -> level `4`).
+pub struct DiskItemEnchant {
+    pub id_str: str
+    pub level: i32
+}
+
+/// One inventory slot item stored inside a `.mca` block entity (`Items` NBT list),
+/// including optional Vanilla 1.21.1 `components."minecraft:enchantments".levels`.
+pub struct DiskSlotItem {
+    pub slot: u8
+    pub item_id_str: str
+    pub count: i32
+    pub enchants: Vec<DiskItemEnchant>
+    /// The `minecraft:damage`, `minecraft:repair_cost` and potion components.
+    pub damage: i32 = 0
+    pub repair_cost: i32 = 0
+    pub potion: str = ""
+}
+
+/// @derived net/minecraft/world/item/ItemStack.parse
+pub fn read_item_components(item: anvil.NbtCompound, mut out: DiskSlotItem) {
+    let .Some(at) = item.find_index("components") else { return }
+    let .Compound { compound: comps } = item.entries[at].tag else { return }
+    out.damage = compound_int_or(comps, "minecraft:damage", 0)
+    out.repair_cost = compound_int_or(comps, "minecraft:repair_cost", 0)
+    if comps.find_index("minecraft:potion_contents") is .Some(p) && comps.entries[p].tag is .Compound { compound: potion } {
+        out.potion = compound_str_or(potion, "potion", "")
+    }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+pub fn push_item_components(mut item: anvil.NbtCompound, it: DiskSlotItem) {
+    let comps = anvil.NbtCompound.with_capacity(4u64)
+    if it.enchants.len() > 0u64 {
+        let lvls = anvil.NbtCompound.with_capacity(it.enchants.len())
+        for ei in 0u64..it.enchants.len() {
+            if it.enchants[ei].level > 0 && it.enchants[ei].id_str != "" {
+                lvls.push(it.enchants[ei].id_str.clone(), anvil.NbtTag.Int { v: it.enchants[ei].level })
+            }
+        }
+        let ecomp = anvil.NbtCompound.with_capacity(2u64)
+        ecomp.push("levels", anvil.NbtTag.Compound { compound: move lvls })
+        ecomp.push("show_in_tooltip", anvil.NbtTag.Byte { v: 1i8 })
+        comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ecomp })
+    }
+    if it.damage > 0 { comps.push("minecraft:damage", anvil.NbtTag.Int { v: it.damage }) }
+    if it.repair_cost > 0 { comps.push("minecraft:repair_cost", anvil.NbtTag.Int { v: it.repair_cost }) }
+    if it.potion != "" {
+        let potion = anvil.NbtCompound.with_capacity(1u64)
+        potion.push("potion", anvil.NbtTag.String { v: it.potion.clone() })
+        comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
+    }
+    if comps.entries.len() > 0u64 { item.push("components", anvil.NbtTag.Compound { compound: move comps }) }
+}

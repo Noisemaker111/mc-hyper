@@ -1,0 +1,20 @@
+namespace mc_proto
+
+test "tools wear out and keep their wear on disk" {
+    let r = JavaRandom.new(1)
+    let pick = ItemStack { item_id: parse_item_name_1211("iron_pickaxe") ?? 0, count: 1 }
+    let used = worn_stack(pick, 3, 0, mut r)
+    assert used.data.damage == 3
+    assert worn_stack(used, max_damage(pick.item_id) - 3, 0, mut r).is_empty()
+    let spared = worn_stack(pick, 100, 3, mut r)
+    assert spared.data.damage > 0 && spared.data.damage < 100
+
+    let potion = ItemStack { item_id: parse_item_name_1211("potion") ?? 0, count: 1, data: ItemData { potion: potion_by_name("minecraft:swiftness") } }
+    for stack in [used, potion] {
+        let .Compound { compound: saved } = slot_tag(0u64, stack, "", []) else {
+            assert false
+            return
+        }
+        assert read_slot(saved).item == stack
+    }
+}

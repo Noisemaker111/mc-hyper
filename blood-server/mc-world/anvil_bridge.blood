@@ -845,7 +845,7 @@ pub struct LevelDatInfo {
     pub has_seed: bool
 }
 
-priv fn compound_int_or(c: anvil.NbtCompound, key: str, fallback: i32) -> i32 {
+pub fn compound_int_or(c: anvil.NbtCompound, key: str, fallback: i32) -> i32 {
     let .Some(idx) = c.find_index(key) else { return fallback }
     match c.entries[idx].tag {
         .Int { v } => v,
@@ -873,7 +873,7 @@ priv fn compound_float_or(c: anvil.NbtCompound, key: str, fallback: f32) -> f32 
     }
 }
 
-priv fn compound_str_or(c: anvil.NbtCompound, key: str, fallback: str) -> str {
+pub fn compound_str_or(c: anvil.NbtCompound, key: str, fallback: str) -> str {
     let .Some(idx) = c.find_index(key) else { return fallback.clone() }
     match c.entries[idx].tag {
         .String { v } => v.clone(),
@@ -1198,21 +1198,6 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
     out
 }
 
-/// One persisted item enchantment entry (`minecraft:sharpness` -> level `4`).
-pub struct DiskItemEnchant {
-    pub id_str: str
-    pub level: i32
-}
-
-/// One inventory slot item stored inside a `.mca` block entity (`Items` NBT list),
-/// including optional Vanilla 1.21.1 `components."minecraft:enchantments".levels`.
-pub struct DiskSlotItem {
-    pub slot: u8
-    pub item_id_str: str
-    pub count: i32
-    pub enchants: Vec<DiskItemEnchant>
-}
-
 /// One Minecraft 1.21.1 block entity decoded from or persisted to a `.mca` chunk's
 /// `block_entities` NBT list (`minecraft:chest`, `minecraft:furnace`,
 /// `minecraft:blast_furnace`, `minecraft:smoker`, `minecraft:brewing_stand`,
@@ -1327,12 +1312,14 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                                 }
                             }
                         }
-                        items.push(DiskSlotItem {
+                        let entry = DiskSlotItem {
                             slot: slot_i.to_u8(),
                             item_id_str: move item_id,
                             count: final_cnt,
                             enchants: move enchants,
-                        })
+                        }
+                        read_item_components(ic, mut entry)
+                        items.push(move entry)
                     }
                 }
             }
@@ -1434,20 +1421,7 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
             ic.push("Slot", anvil.NbtTag.Byte { v: it.slot.to_i8() })
             ic.push("id", anvil.NbtTag.String { v: it.item_id_str.clone() })
             ic.push("count", anvil.NbtTag.Int { v: it.count })
-            if it.enchants.len() > 0u64 {
-                let lvls = anvil.NbtCompound.with_capacity(it.enchants.len())
-                for ei in 0u64..it.enchants.len() {
-                    if it.enchants[ei].level > 0 && it.enchants[ei].id_str != "" {
-                        lvls.push(it.enchants[ei].id_str.clone(), anvil.NbtTag.Int { v: it.enchants[ei].level })
-                    }
-                }
-                let ecomp = anvil.NbtCompound.with_capacity(2u64)
-                ecomp.push("levels", anvil.NbtTag.Compound { compound: move lvls })
-                ecomp.push("show_in_tooltip", anvil.NbtTag.Byte { v: 1i8 })
-                let comps = anvil.NbtCompound.with_capacity(1u64)
-                comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ecomp })
-                ic.push("components", anvil.NbtTag.Compound { compound: move comps })
-            }
+            push_item_components(mut ic, it)
             item_tags.push(anvil.NbtTag.Compound { compound: move ic })
         }
         c.push("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move item_tags) })

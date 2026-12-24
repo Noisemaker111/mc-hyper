@@ -32,4 +32,10 @@ module.exports = function correctProtocol (version) {
     Object.values(node).forEach(fix)
   }
   fix(mcData(version).protocol)
+  // PotionContents has no custom name before 1.21.2.
+  if (mcData(version).version.version < 768) {
+    const fields = mcData(version).protocol.types.SlotComponent?.[1].find(f => f.name === 'data')?.type[1].fields
+    const potion = fields?.potion_contents
+    if (potion) potion[1] = potion[1].filter(f => f.name !== 'customName')
+  }
 }

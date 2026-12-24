@@ -963,60 +963,11 @@ pub fn encode_player_info_game_mode(uuid: [u8], game_mode: i32) -> Vec<u8> {
 }
 
 /// Writes one 1.21.1 `Slot` (`ItemStack.OPTIONAL_STREAM_CODEC`) with empty component patch.
-pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
-    if st.is_empty() {
-        write_varint(mut out, 0)
-    } else {
-        write_varint(mut out, st.count)
-        write_varint(mut out, st.item_id)
-        write_varint(mut out, 0) // added data components
-        write_varint(mut out, 0) // removed data components
-    }
-}
 /// One Vanilla 1.21.1 item enchantment (`minecraft:enchantment` registry index + level `1..=5`).
 @derive(Copy, Eq, Show)
 pub struct ItemEnchantment {
     pub id: i32
     pub level: i32
-}
-
-/// Writes one 1.21.1 `Slot` with optional `minecraft:custom_name` (`id = 5`) and
-/// `minecraft:enchantments` (`id = 9`, `ItemEnchantments.STREAM_CODEC`) components.
-pub fn write_wire_slot_full(
-    mut out: std.bytes.Bytes,
-    st: ItemStack,
-    custom_name: str,
-    enchants: [ItemEnchantment],
-) {
-    if st.is_empty() {
-        write_varint(mut out, 0)
-        return
-    }
-    let has_name: bool = custom_name != ""
-    let has_ench: bool = enchants.len() > 0u64
-    if !has_name && !has_ench {
-        write_wire_slot(mut out, st)
-        return
-    }
-    let added: i32 = (if has_name { 1 } else { 0 }) + (if has_ench { 1 } else { 0 })
-    write_varint(mut out, st.count)
-    write_varint(mut out, st.item_id)
-    write_varint(mut out, added)
-    write_varint(mut out, 0)
-    if has_name {
-        write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
-        let nbt = nbt_plain_text(custom_name)
-        out.push_bytes(nbt.view_of())
-    }
-    if has_ench {
-        write_varint(mut out, if st.item_id == ITEM_ENCHANTED_BOOK { DATA_COMPONENT_STORED_ENCHANTMENTS } else { DATA_COMPONENT_ENCHANTMENTS })
-        write_varint(mut out, enchants.len().to_i32())
-        for i in 0u64..enchants.len() {
-            write_varint(mut out, enchants[i].id)
-            write_varint(mut out, enchants[i].level)
-        }
-        write_bool(mut out, true) // show_in_tooltip
-    }
 }
 
 /// Writes one 1.21.1 `Slot` with an optional `minecraft:custom_name` (`id = 5`) anonymous NBT component.

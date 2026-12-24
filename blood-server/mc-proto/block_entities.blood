@@ -275,7 +275,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             let sidx: u64 = it.slot.to_u64()
             if sidx < be.slots.len() {
                 if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
-                    be.slots[sidx] = ItemStack { item_id, count: it.count }
+                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: ItemData { damage: it.damage, repair_cost: it.repair_cost, potion: potion_by_name(it.potion) } }
                     if sidx < be.slot_enchants.len() {
                         be.slot_enchants[sidx].clear()
                         for ei in 0u64..it.enchants.len() {
@@ -336,6 +336,9 @@ priv fn disk_record(be: LiveBlockEntity) -> mc_world.DiskBlockEntity {
                     item_id_str: "minecraft:${nm}",
                     count: st.count,
                     enchants: move disk_ench,
+                    damage: st.data.damage,
+                    repair_cost: st.data.repair_cost,
+                    potion: potion_name(st.data.potion),
                 })
             }
         }
@@ -369,7 +372,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
         out.push(line)
     }
     for it in r.items.view_of() {
-        out.push("\n${it.slot} ${it.item_id_str} ${it.count}")
+        out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.damage} ${it.repair_cost} ${it.potion}")
         for e in it.enchants.view_of() {
             out.push(" ${e.id_str}=${e.level}")
         }
@@ -502,55 +505,13 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         }
         let kind = host.block_entities.entries[i].kind
         if kind == .BrewingStand {
-            // Refuel blaze_powder (slot 4 -> fuel = 20)
-            let b_changed = false
-            let b_items_changed = false
-            if host.block_entities.entries[i].burn_time <= 0i16
-                && host.block_entities.entries[i].slots[4].item_id == ITEM_BLAZE_POWDER
-                && host.block_entities.entries[i].slots[4].count > 0
-            {
-                host.block_entities.entries[i].burn_time = 20i16
-                host.block_entities.entries[i].slots[4].count -= 1
-                if host.block_entities.entries[i].slots[4].count <= 0 {
-                    host.block_entities.entries[i].slots[4] = ItemStack.empty()
-                }
-                b_changed = true
-                b_items_changed = true
+            let (b_changed, b_items_changed, spilled) = step_brewing(mut host.block_entities.entries[i])
+            if spilled > 0 {
+                let at = host.block_entities.entries[i].pos
+                let drop = host.drops.spawn(spilled, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 1.0, at.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
             }
-            let ing_id: i32 = host.block_entities.entries[i].slots[3].item_id
-            let valid_ing: bool = ing_id == ITEM_NETHER_WART || ing_id == ITEM_SUGAR || ing_id == ITEM_REDSTONE || ing_id == ITEM_GLOWSTONE
-            let any_bottle: bool = for bi in 0u64..3u64 {
-                let bid: i32 = host.block_entities.entries[i].slots[bi].item_id
-                if bid == ITEM_GLASS_BOTTLE || bid == ITEM_POTION { break true }
-            } else { false }
-
-            if valid_ing && any_bottle && host.block_entities.entries[i].burn_time > 0i16 {
-                active_count += 1u64
-                if host.block_entities.entries[i].cook_time <= 0i16 {
-                    host.block_entities.entries[i].cook_time = 400i16
-                    b_changed = true
-                } else {
-                    host.block_entities.entries[i].cook_time -= 1i16
-                    b_changed = true
-                    if host.block_entities.entries[i].cook_time == 0i16 {
-                        host.block_entities.entries[i].burn_time -= 1i16
-                        host.block_entities.entries[i].slots[3].count -= 1
-                        if host.block_entities.entries[i].slots[3].count <= 0 {
-                            host.block_entities.entries[i].slots[3] = ItemStack.empty()
-                        }
-                        for bi in 0u64..3u64 {
-                            let bid: i32 = host.block_entities.entries[i].slots[bi].item_id
-                            if bid == ITEM_GLASS_BOTTLE || bid == ITEM_POTION {
-                                host.block_entities.entries[i].slots[bi] = ItemStack { item_id: ITEM_POTION, count: 1 }
-                            }
-                        }
-                        b_items_changed = true
-                    }
-                }
-            } else if host.block_entities.entries[i].cook_time > 0i16 {
-                host.block_entities.entries[i].cook_time = 0i16
-                b_changed = true
-            }
+            if host.block_entities.entries[i].cook_time > 0i16 { active_count += 1u64 }
 
             let bpos = host.block_entities.entries[i].pos
             if b_items_changed {
