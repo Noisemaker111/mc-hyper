@@ -1,0 +1,539 @@
+/// How a block takes its shape from the blocks around it: fences, panes, bars, walls, stairs,
+/// redstone wire, chests, doors, fence gates, double plants and beds.
+///
+/// One rule per block class, as in stock. What a neighbour offers each class (which sides it
+/// accepts, whether it covers a wall) is not decided here: `shapes_1211.blood` records the answer
+/// Mojang's own methods give for every block state.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.updateShape
+namespace mc_proto
+
+/// Bit numbers of a fact word; `oracle/Connections.java` writes them in this order. A four-bit
+/// group is indexed by the side the neighbour is on: north, south, west, east.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
+const FACT_STURDY_DOWN: u64 = 0
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
+const FACT_STURDY_UP: u64 = 1
+/// @derived net/minecraft/world/level/block/FenceBlock.connectsTo
+const FACT_FENCE_WOOD: u64 = 6
+/// @derived net/minecraft/world/level/block/FenceBlock.connectsTo
+const FACT_FENCE_NETHER: u64 = 10
+/// @derived net/minecraft/world/level/block/IronBarsBlock.attachsTo
+const FACT_PANE: u64 = 14
+/// @derived net/minecraft/world/level/block/WallBlock.connectsTo
+const FACT_WALL: u64 = 18
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.shouldConnectTo
+const FACT_WIRE: u64 = 22
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isRedstoneConductor
+const FACT_CONDUCTOR: u64 = 26
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.canSurviveOn
+const FACT_WIRE_FLOOR: u64 = 27
+/// @derived net/minecraft/world/level/block/WallBlock.isCovered
+const FACT_COVERS_POST: u64 = 28
+/// @derived net/minecraft/world/level/block/WallBlock.isCovered
+const FACT_COVERS_SIDE: u64 = 29
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isCollisionShapeFullBlock
+const FACT_FULL: u64 = 33
+/// @derived net/minecraft/tags/BlockTags.WALLS
+const FACT_WALL_TAG: u64 = 34
+/// @derived net/minecraft/tags/BlockTags.WALL_POST_OVERRIDE
+const FACT_POST_OVERRIDE: u64 = 35
+/// @derived net/minecraft/world/level/block/TrapDoorBlock
+const FACT_TRAPDOOR: u64 = 36
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.shouldConnectTo
+const FACT_WIRE_ABOVE: u64 = 37
+/// @derived net/minecraft/world/level/block/Block
+const FACT_KIND: u64 = 38
+
+/// @derived net/minecraft/world/level/block/state/properties/BlockSetType.canOpenByHand
+const FACT_HAND_OPENS: u64 = 42
+
+/// @derived net/minecraft/world/level/block/FenceBlock
+const KIND_FENCE_WOOD: u64 = 1
+/// @derived net/minecraft/world/level/block/FenceBlock
+const KIND_FENCE_NETHER: u64 = 2
+/// @derived net/minecraft/world/level/block/IronBarsBlock
+const KIND_PANE: u64 = 3
+/// @derived net/minecraft/world/level/block/WallBlock
+const KIND_WALL: u64 = 4
+/// @derived net/minecraft/world/level/block/StairBlock
+const KIND_STAIR: u64 = 5
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock
+const KIND_WIRE: u64 = 6
+/// @derived net/minecraft/world/level/block/ChestBlock
+const KIND_CHEST: u64 = 7
+/// @derived net/minecraft/world/level/block/DoorBlock
+const KIND_DOOR: u64 = 8
+/// @derived net/minecraft/world/level/block/FenceGateBlock
+const KIND_GATE: u64 = 9
+/// @derived net/minecraft/world/level/block/DoublePlantBlock
+const KIND_DOUBLE_PLANT: u64 = 10
+/// @derived net/minecraft/world/level/block/BedBlock
+const KIND_BED: u64 = 11
+
+/// @derived net/minecraft/world/level/block/FlowerPotBlock.useWithoutItem
+const KIND_EMPTY_POT: u64 = 12
+
+/// Directions in stock's order: down, up, north, south, west, east. `NO_SIDE` recomputes all.
+///
+/// @derived net/minecraft/core/Direction
+const DOWN: u64 = 0
+/// @derived net/minecraft/core/Direction
+const UP: u64 = 1
+/// @derived net/minecraft/core/Direction
+const NORTH: u64 = 2
+/// @derived net/minecraft/core/Direction
+const SOUTH: u64 = 3
+/// @derived net/minecraft/core/Direction
+const WEST: u64 = 4
+/// @derived net/minecraft/core/Direction
+const EAST: u64 = 5
+/// @derived net/minecraft/core/Direction
+const NO_SIDE: u64 = 6
+
+/// @derived net/minecraft/core/Direction.getSerializedName
+priv fn side_name(dir: u64) -> str {
+    if dir == NORTH { "north" } else if dir == SOUTH { "south" } else if dir == WEST { "west" } else { "east" }
+}
+
+/// @derived net/minecraft/core/Direction.getSerializedName
+priv fn side_of(name: str) -> u64 {
+    if name == "north" { NORTH } else if name == "south" { SOUTH } else if name == "west" { WEST } else { EAST }
+}
+
+/// @derived net/minecraft/core/Direction.getOpposite
+priv fn opposite(dir: u64) -> u64 { if dir % 2u64 == 0u64 { dir + 1u64 } else { dir - 1u64 } }
+
+/// @derived net/minecraft/core/Direction.getClockWise
+priv fn clockwise(dir: u64) -> u64 {
+    if dir == NORTH { EAST } else if dir == EAST { SOUTH } else if dir == SOUTH { WEST } else { NORTH }
+}
+
+/// @derived net/minecraft/core/Direction.getCounterClockWise
+priv fn counter_clockwise(dir: u64) -> u64 { opposite(clockwise(dir)) }
+
+/// @derived net/minecraft/core/Direction.getAxis
+priv fn same_axis(a: u64, b: u64) -> bool { a / 2u64 == b / 2u64 }
+
+/// @derived net/minecraft/core/BlockPos.relative
+pub fn step(pos: mc_world.BlockPos, dir: u64) -> mc_world.BlockPos {
+    let dx: i32 = if dir == WEST { -1i32 } else if dir == EAST { 1i32 } else { 0i32 }
+    let dy: i32 = if dir == DOWN { -1i32 } else if dir == UP { 1i32 } else { 0i32 }
+    let dz: i32 = if dir == NORTH { -1i32 } else if dir == SOUTH { 1i32 } else { 0i32 }
+    mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+}
+
+/// The state at `pos`; an unloaded cell reads as air, as stock's empty chunks do.
+///
+/// @derived net/minecraft/world/level/BlockGetter.getBlockState
+priv fn peek(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
+    let res = try host.get_block_in_dim(dim, pos)
+    match res {
+        .Ok(state) => state,
+        .Err(_) => mc_world.AIR_STATE,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
+priv fn fact(state: u16, bit: u64) -> bool { (shape_facts_1211(state) >> bit) & 1u64 == 1u64 }
+
+/// @derived net/minecraft/world/level/block/Block
+priv fn kind_of(state: u16) -> u64 { (shape_facts_1211(state) >> FACT_KIND) & 15u64 }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+priv fn shape_prop(state: u16, key: str) -> str { worldgen.state_get_prop_1211(state, key) ?? "" }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.setValue
+priv fn shape_with(state: u16, key: str, value: str) -> u16 { worldgen.state_with_prop_1211(state, key, value) }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.setValue
+priv fn with_flag(state: u16, key: str, on: bool) -> u16 { shape_with(state, key, if on { "true" } else { "false" }) }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+priv fn same_block(a: u16, b: u16) -> bool {
+    worldgen.state_id_to_block_name_1211(a) == worldgen.state_id_to_block_name_1211(b)
+}
+
+/// Fences, panes and bars: one flag per side, set by what that neighbour accepts.
+///
+/// @derived net/minecraft/world/level/block/FenceBlock.updateShape
+priv fn cross_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, group: u64, from: u64) -> u16 {
+    let out: u16 = state
+    for dir in NORTH..(EAST + 1u64) {
+        if from == NO_SIDE || from == dir {
+            out = with_flag(out, side_name(dir), fact(peek(host, dim, step(pos, dir)), group + dir - NORTH))
+        }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/WallBlock.updateShape
+priv fn wall_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    if from == DOWN { return state }
+    let above: u16 = peek(host, dim, step(pos, UP))
+    let out: u16 = state
+    let tall: [bool; 4] = [false, false, false, false]
+    let linked: [bool; 4] = [false, false, false, false]
+    for i in 0u64..4u64 {
+        let dir: u64 = NORTH + i
+        linked[i] = if from == NO_SIDE || from == dir {
+            fact(peek(host, dim, step(pos, dir)), FACT_WALL + i)
+        } else {
+            shape_prop(state, side_name(dir)) != "none"
+        }
+        tall[i] = linked[i] && fact(above, FACT_COVERS_SIDE + i)
+        out = shape_with(out, side_name(dir), if !linked[i] { "none" } else if tall[i] { "tall" } else { "low" })
+    }
+    with_flag(out, "up", wall_post(above, linked, tall))
+}
+
+/// @derived net/minecraft/world/level/block/WallBlock.shouldRaisePost
+priv fn wall_post(above: u16, linked: [bool; 4], tall: [bool; 4]) -> bool {
+    if kind_of(above) == KIND_WALL && shape_prop(above, "up") == "true" { return true }
+    let n: bool = !linked[0u64]
+    let s: bool = !linked[1u64]
+    let w: bool = !linked[2u64]
+    let e: bool = !linked[3u64]
+    if (n && s && w && e) || n != s || w != e { return true }
+    if (tall[0u64] && tall[1u64]) || (tall[2u64] && tall[3u64]) { return false }
+    fact(above, FACT_POST_OVERRIDE) || fact(above, FACT_COVERS_POST)
+}
+
+/// @derived net/minecraft/world/level/block/StairBlock.canTakeShape
+priv fn can_take_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, side: u64) -> bool {
+    let other: u16 = peek(host, dim, step(pos, side))
+    kind_of(other) != KIND_STAIR || shape_prop(other, "facing") != shape_prop(state, "facing") || shape_prop(other, "half") != shape_prop(state, "half")
+}
+
+/// @derived net/minecraft/world/level/block/StairBlock.getStairsShape
+priv fn stair_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> str {
+    let facing: u64 = side_of(shape_prop(state, "facing"))
+    let half: str = shape_prop(state, "half")
+    let front: u16 = peek(host, dim, step(pos, facing))
+    if kind_of(front) == KIND_STAIR && shape_prop(front, "half") == half {
+        let turn: u64 = side_of(shape_prop(front, "facing"))
+        if !same_axis(turn, facing) && can_take_shape(host, dim, pos, state, opposite(turn)) {
+            return if turn == counter_clockwise(facing) { "outer_left" } else { "outer_right" }
+        }
+    }
+    let back: u16 = peek(host, dim, step(pos, opposite(facing)))
+    if kind_of(back) == KIND_STAIR && shape_prop(back, "half") == half {
+        let turn: u64 = side_of(shape_prop(back, "facing"))
+        if !same_axis(turn, facing) && can_take_shape(host, dim, pos, state, turn) {
+            return if turn == counter_clockwise(facing) { "inner_left" } else { "inner_right" }
+        }
+    }
+    "straight"
+}
+
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.getConnectingSide
+priv fn wire_side(host: WorldHost, dim: u8, pos: mc_world.BlockPos, dir: u64, open_above: bool) -> str {
+    let at: mc_world.BlockPos = step(pos, dir)
+    let state: u16 = peek(host, dim, at)
+    if open_above && (fact(state, FACT_TRAPDOOR) || fact(state, FACT_WIRE_FLOOR))
+        && fact(peek(host, dim, step(at, UP)), FACT_WIRE_ABOVE) {
+        // Bits 2..5 are the neighbour's side faces; the one facing the wire is the opposite one.
+        return if fact(state, opposite(dir)) { "up" } else { "side" }
+    }
+    if fact(state, FACT_WIRE + dir - NORTH) { return "side" }
+    if !fact(state, FACT_CONDUCTOR) && fact(peek(host, dim, step(at, DOWN)), FACT_WIRE_ABOVE) { return "side" }
+    "none"
+}
+
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.isDot
+priv fn wire_is_dot(state: u16) -> bool {
+    shape_prop(state, "north") == "none" && shape_prop(state, "south") == "none" && shape_prop(state, "west") == "none" && shape_prop(state, "east") == "none"
+}
+
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.getConnectionState
+priv fn wire_connections(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> u16 {
+    let was_dot: bool = wire_is_dot(state)
+    let open_above: bool = !fact(peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
+    let out: u16 = state
+    for dir in NORTH..(EAST + 1u64) {
+        out = shape_with(out, side_name(dir), wire_side(host, dim, pos, dir, open_above))
+    }
+    if was_dot && wire_is_dot(out) { return out }
+    let no_ns: bool = shape_prop(out, "north") == "none" && shape_prop(out, "south") == "none"
+    let no_we: bool = shape_prop(out, "west") == "none" && shape_prop(out, "east") == "none"
+    if no_ns && shape_prop(out, "west") == "none" { out = shape_with(out, "west", "side") }
+    if no_ns && shape_prop(out, "east") == "none" { out = shape_with(out, "east", "side") }
+    if no_we && shape_prop(out, "north") == "none" { out = shape_with(out, "north", "side") }
+    if no_we && shape_prop(out, "south") == "none" { out = shape_with(out, "south", "side") }
+    out
+}
+
+/// Every side `side`, keeping the power: what stock starts a fresh wire from.
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.getStateForPlacement
+priv fn wire_cross(state: u16) -> u16 {
+    shape_with(shape_with(shape_with(shape_with(state, "north", "side"), "south", "side"), "west", "side"), "east", "side")
+}
+
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateShape
+priv fn wire_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    if from == DOWN {
+        return if fact(peek(host, dim, step(pos, DOWN)), FACT_WIRE_FLOOR) { state } else { mc_world.AIR_STATE }
+    }
+    if from == NO_SIDE { return wire_connections(host, dim, pos, wire_cross(state)) }
+    if from == UP { return wire_connections(host, dim, pos, state) }
+    let open_above: bool = !fact(peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
+    let side: str = wire_side(host, dim, pos, from, open_above)
+    let was: str = shape_prop(state, side_name(from))
+    let cross: bool = shape_prop(state, "north") != "none" && shape_prop(state, "south") != "none"
+        && shape_prop(state, "west") != "none" && shape_prop(state, "east") != "none"
+    if (side != "none") == (was != "none") && !cross { return shape_with(state, side_name(from), side) }
+    wire_connections(host, dim, pos, shape_with(wire_cross(state), side_name(from), side))
+}
+
+/// The side a chest's other half is on.
+///
+/// @derived net/minecraft/world/level/block/ChestBlock.getConnectedDirection
+priv fn chest_partner(state: u16) -> u64 {
+    let facing: u64 = side_of(shape_prop(state, "facing"))
+    if shape_prop(state, "type") == "left" { clockwise(facing) } else { counter_clockwise(facing) }
+}
+
+/// @derived net/minecraft/world/level/block/ChestBlock.updateShape
+priv fn chest_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    let other: u16 = peek(host, dim, step(pos, from))
+    if from >= NORTH && same_block(state, other) {
+        let kind: str = shape_prop(other, "type")
+        if shape_prop(state, "type") == "single" && kind != "single" && shape_prop(state, "facing") == shape_prop(other, "facing")
+            && chest_partner(other) == opposite(from) {
+            return shape_with(state, "type", if kind == "left" { "right" } else { "left" })
+        }
+    } else if chest_partner(state) == from {
+        return shape_with(state, "type", "single")
+    }
+    state
+}
+
+/// @derived net/minecraft/world/level/block/ChestBlock.candidatePartnerFacing
+priv fn chest_candidate(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, side: u64) -> u64 {
+    let other: u16 = peek(host, dim, step(pos, side))
+    if same_block(state, other) && shape_prop(other, "type") == "single" { side_of(shape_prop(other, "facing")) } else { NO_SIDE }
+}
+
+/// A new chest joins a single chest of the same kind facing the same way beside it.
+///
+/// @derived net/minecraft/world/level/block/ChestBlock.getStateForPlacement
+priv fn chest_placement(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> u16 {
+    let facing: u64 = side_of(shape_prop(state, "facing"))
+    let kind: str = if chest_candidate(host, dim, pos, state, clockwise(facing)) == facing {
+        "left"
+    } else if chest_candidate(host, dim, pos, state, counter_clockwise(facing)) == facing {
+        "right"
+    } else {
+        "single"
+    }
+    shape_with(state, "type", kind)
+}
+
+/// Which side a new door's hinge is on, from the walls and doors beside it and where the click
+/// landed (`hit_x`, `hit_z` are 0..1 within the target cell).
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.getHinge
+priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64, hit_x: f32, hit_z: f32) -> str {
+    let above: mc_world.BlockPos = step(pos, UP)
+    let left: u64 = counter_clockwise(facing)
+    let right: u64 = clockwise(facing)
+    let low_left: u16 = peek(host, dim, step(pos, left))
+    let low_right: u16 = peek(host, dim, step(pos, right))
+    let weight: i32 = 0i32
+    if fact(low_left, FACT_FULL) { weight -= 1i32 }
+    if fact(peek(host, dim, step(above, left)), FACT_FULL) { weight -= 1i32 }
+    if fact(low_right, FACT_FULL) { weight += 1i32 }
+    if fact(peek(host, dim, step(above, right)), FACT_FULL) { weight += 1i32 }
+    let door_left: bool = kind_of(low_left) == KIND_DOOR && shape_prop(low_left, "half") == "lower"
+    let door_right: bool = kind_of(low_right) == KIND_DOOR && shape_prop(low_right, "half") == "lower"
+    if (door_left && !door_right) || weight > 0i32 { return "right" }
+    if (door_right && !door_left) || weight < 0i32 { return "left" }
+    let right_of_middle: bool = (facing == EAST && hit_z < 0.5f32) || (facing == WEST && hit_z > 0.5f32)
+        || (facing == SOUTH && hit_x > 0.5f32) || (facing == NORTH && hit_x < 0.5f32)
+    if right_of_middle { "right" } else { "left" }
+}
+
+/// @derived net/minecraft/world/level/block/FenceGateBlock.updateShape
+priv fn gate_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    let across: u64 = clockwise(side_of(shape_prop(state, "facing")))
+    if from != NO_SIDE && (from < NORTH || !same_axis(across, from)) { return state }
+    let side: u64 = if from == NO_SIDE { across } else { from }
+    let walled: bool = fact(peek(host, dim, step(pos, side)), FACT_WALL_TAG)
+        || fact(peek(host, dim, step(pos, opposite(side))), FACT_WALL_TAG)
+    with_flag(state, "in_wall", walled)
+}
+
+/// Doors and double plants: the two halves stand or fall together, and a door's halves agree.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.updateShape
+priv fn halves_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64, kind: u64) -> u16 {
+    let lower: bool = shape_prop(state, "half") == "lower"
+    if (from == UP && lower) || (from == DOWN && !lower) {
+        let other: u16 = peek(host, dim, step(pos, from))
+        let pairs: bool = shape_prop(other, "half") != shape_prop(state, "half")
+            && (if kind == KIND_DOOR { kind_of(other) == KIND_DOOR } else { same_block(state, other) })
+        if !pairs {
+            // Tall seagrass leaves its water behind.
+            return if worldgen.state_id_to_block_name_1211(state) == "minecraft:tall_seagrass" { mc_world.WATER_STATE } else { mc_world.AIR_STATE }
+        }
+        return if kind == KIND_DOOR { shape_with(other, "half", shape_prop(state, "half")) } else { state }
+    }
+    if kind == KIND_DOOR && from == DOWN && lower && !fact(peek(host, dim, step(pos, DOWN)), FACT_STURDY_UP) {
+        return mc_world.AIR_STATE
+    }
+    state
+}
+
+/// @derived net/minecraft/world/level/block/BedBlock.updateShape
+priv fn bed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    if from < NORTH { return state }
+    let facing: u64 = side_of(shape_prop(state, "facing"))
+    let partner: u64 = if shape_prop(state, "part") == "foot" { facing } else { opposite(facing) }
+    if from != partner { return state }
+    let other: u16 = peek(host, dim, step(pos, from))
+    if same_block(state, other) && shape_prop(other, "part") != shape_prop(state, "part") {
+        shape_with(state, "occupied", shape_prop(other, "occupied"))
+    } else {
+        mc_world.AIR_STATE
+    }
+}
+
+/// What `state` at `pos` becomes when the neighbour on side `from` changes.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+pub fn updated_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    let kind: u64 = kind_of(state)
+    if kind == 0u64 { return state }
+    if kind == KIND_WALL { return wall_shape(host, dim, pos, state, from) }
+    if kind == KIND_WIRE { return wire_shape(host, dim, pos, state, from) }
+    if kind == KIND_DOOR || kind == KIND_DOUBLE_PLANT { return halves_shape(host, dim, pos, state, from, kind) }
+    if kind == KIND_BED { return bed_shape(host, dim, pos, state, from) }
+    if kind == KIND_CHEST { return if from == NO_SIDE { state } else { chest_shape(host, dim, pos, state, from) } }
+    if kind == KIND_GATE { return gate_shape(host, dim, pos, state, from) }
+    if from == DOWN || from == UP { return state }
+    if kind == KIND_STAIR { return shape_with(state, "shape", stair_shape(host, dim, pos, state)) }
+    let group: u64 = if kind == KIND_FENCE_WOOD { FACT_FENCE_WOOD } else if kind == KIND_FENCE_NETHER { FACT_FENCE_NETHER } else { FACT_PANE }
+    cross_shape(host, dim, pos, state, group, from)
+}
+
+/// The state a player's block takes in the cell it is placed into, before its neighbours react.
+///
+/// @derived net/minecraft/world/item/BlockItem.getPlacementState
+pub fn placed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, hit_x: f32, hit_z: f32) -> u16 {
+    let kind: u64 = kind_of(state)
+    if kind == KIND_CHEST { return chest_placement(host, dim, pos, state) }
+    if kind == KIND_DOOR {
+        return shape_with(state, "hinge", door_hinge(host, dim, pos, side_of(shape_prop(state, "facing")), hit_x, hit_z))
+    }
+    // The halves of a door, plant or bed are placed together; they have nothing to react to yet.
+    if kind == KIND_DOUBLE_PLANT || kind == KIND_BED { return state }
+    if kind == KIND_WIRE { return wire_connections(host, dim, pos, wire_cross(state)) }
+    updated_shape(host, dim, pos, state, NO_SIDE)
+}
+
+/// Whether a new block of `state` may stand at `pos`. Doors and wire say so themselves; what
+/// else a block needs under it is in its placement row.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.canSurvive
+pub fn placement_stands(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
+    let kind: u64 = kind_of(state)
+    if kind != KIND_DOOR && kind != KIND_WIRE { return true }
+    let below: u16 = peek(host, dim, step(pos, DOWN))
+    fact(below, if kind == KIND_DOOR { FACT_STURDY_UP } else { FACT_WIRE_FLOOR })
+}
+
+/// Right-clicking a door, trapdoor or fence gate that opens by hand swings it; a bed takes the
+/// click whether or not anyone can sleep, as does an empty flower pot. False leaves the click to place the held block.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.useWithoutItem
+pub fn try_use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+    let kind: u64 = kind_of(state)
+    let opens: bool = fact(state, FACT_HAND_OPENS)
+    if !opens && kind != KIND_BED && kind != KIND_EMPTY_POT { return false }
+    let dim: u8 = slots[actor_idx].conn.dimension
+    if opens {
+        let was_open: bool = shape_prop(state, "open") == "true"
+        let next: u16 = with_flag(state, "open", !was_open)
+        // A gate swings away from whoever opens it.
+        if kind == KIND_GATE && !was_open {
+            let looking: u64 = side_of(look_side(slots[actor_idx].conn.yaw))
+            if side_of(shape_prop(state, "facing")) == opposite(looking) { next = shape_with(next, "facing", side_name(looking)) }
+        }
+        if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
+            broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
+            if dim == DIM_OVERWORLD { schedule_updates_around(mut host, pos, host.world_age) }
+            settle_and_announce(mut slots, mut host, dim, [pos])
+            return true
+        }
+    }
+    reject_block_change(mut slots, actor_idx, pos, sequence, host)
+    true
+}
+
+/// @derived net/minecraft/core/Direction.fromYRot
+priv fn look_side(yaw: f32) -> str {
+    let turns: i64 = std.f64.floor(yaw.to_f64() / 90.0 + 0.5).to_i64()
+    let quadrant: i64 = ((turns % 4i64) + 4i64) % 4i64
+    if quadrant == 0i64 { "south" } else if quadrant == 1i64 { "west" } else if quadrant == 2i64 { "north" } else { "east" }
+}
+
+/// One cell the change at its neighbour has to be reconsidered for.
+priv struct Pending {
+    pos: mc_world.BlockPos
+    from: u64
+}
+
+/// The six neighbours of `pos`, and the wires diagonally above and below its sides.
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateIndirectNeighbourShapes
+priv fn wake_around(host: WorldHost, dim: u8, pos: mc_world.BlockPos, mut queue: Vec<Pending>) {
+    for dir in DOWN..(EAST + 1u64) {
+        queue.push(Pending { pos: step(pos, dir), from: opposite(dir) })
+    }
+    for dir in NORTH..(EAST + 1u64) {
+        for up in DOWN..(UP + 1u64) {
+            let at: mc_world.BlockPos = step(step(pos, dir), up)
+            if kind_of(peek(host, dim, at)) == KIND_WIRE { queue.push(Pending { pos: at, from: opposite(dir) }) }
+        }
+    }
+}
+
+/// Lets every block around the changed cells take its new shape, and theirs in turn. Returns the
+/// cells that changed, in order, for the caller to announce.
+///
+/// @derived net/minecraft/world/level/Level.updateNeighbourShapes
+pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) -> Vec<(mc_world.BlockPos, u16)> {
+    let queue: Vec<Pending> = []
+    let changed: Vec<(mc_world.BlockPos, u16)> = []
+    for i in 0u64..origins.len() { wake_around(host, dim, origins[i], mut queue) }
+    let next: u64 = 0u64
+    while next < queue.len() {
+        let at: mc_world.BlockPos = queue[next].pos
+        let from: u64 = queue[next].from
+        next += 1u64
+        let old: u16 = peek(host, dim, at)
+        let new: u16 = updated_shape(host, dim, at, old, from)
+        if new == old { continue }
+        let res = try host.set_block_in_dim(dim, at, new)
+        if res is .Ok(_) {
+            changed.push((at, new))
+            wake_around(host, dim, at, mut queue)
+        }
+    }
+    changed
+}
+
+/// `settle_shapes`, telling every player and rescheduling the ticks each change wakes.
+///
+/// @derived net/minecraft/world/level/Level.sendBlockUpdated
+pub fn settle_and_announce(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) {
+    let changed = settle_shapes(mut host, dim, origins)
+    for i in 0u64..changed.len() {
+        let (at, state) = changed[i]
+        let upd = encode_block_update(at, state.to_i32())
+        broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+        if dim == DIM_OVERWORLD { schedule_updates_around(mut host, at, host.world_age) }
+    }
+}

@@ -17,8 +17,8 @@ cobblestone; it now uses brick.
 
 ## Not done
 
-- Placement ignores neighbours: fences, panes and walls don't connect, stairs don't form corners,
-  and support rules are only checked for the top face.
+- Right-click behaviour of most blocks with menus (shulker box, command block, note block), planting
+  into a flower pot, and support rules beyond the floor table, doors and wire.
 - Blocks a client version lacks still show as a stand-in block.
 - Versions that still can't join: 1.8.9, 1.13–1.17.1, 1.19–1.19.3, 1.20, 1.20.3, 1.20.5, 1.21,
   1.21.2 and 1.21.5+.
@@ -27,9 +27,16 @@ cobblestone; it now uses brick.
 
 ## Next
 
-1. Neighbour-driven block states, recorded and checked the same way as placement.
-2. Protocol hops: 1.16.5 (pre-1.17 chunk, height and window-confirmation formats), then 1.8.9.
-3. Recipe books for 1.21.3+ (recipe displays) and 1.12.2 (numeric ids).
+1. Protocol hops: 1.16.5 (pre-1.17 chunk, height and window-confirmation formats), then 1.8.9.
+2. Recipe books for 1.21.3+ (recipe displays) and 1.12.2 (numeric ids).
 
 Since this handoff, 1.18.2, 1.20.2, 1.20.4, 1.20.6 and 1.21.3 joined and a per-id check landed;
 current coverage is in [blood-refract/README.md](../blood-refract/README.md).
+
+Neighbour connections landed too (`blood-server/mc-proto/connections.blood`). On the merged server:
+
+| Check | Result |
+| --- | --- |
+| `oracle/connections.cjs`, 600 random build-and-break scenarios vs stock 1.21.1 (seed 7) | 16,189 / 16,200 cells. The 11 differences: menu or note blocks placed against, candles without support, live coral stock has not yet dried out |
+| `oracle/placement.cjs check` | 109,920 / 109,920 |
+| `e2e/mchyper.cjs`, all ten client versions | 897 placements each, 0 wrong cells; 0 craft mismatches |

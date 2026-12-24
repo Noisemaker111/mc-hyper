@@ -486,6 +486,7 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
     let volume: i64 = (hi_x - lo_x + 1).to_i64() * (hi_y - lo_y + 1).to_i64() * (hi_z - lo_z + 1).to_i64()
     if volume > 32768i64 { return "Too many blocks in the specified area (maximum 32768)" }
     let changed: i64 = 0i64
+    let origins: Vec<mc_world.BlockPos> = []
     for x in lo_x..(hi_x + 1) {
         for y in lo_y..(hi_y + 1) {
             for z in lo_z..(hi_z + 1) {
@@ -495,6 +496,7 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
                     .Ok(old) => {
                         if old != state {
                             changed += 1i64
+                            origins.push(pos)
                             let upd = encode_block_update(pos, state.to_i32())
                             broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
                         }
@@ -504,6 +506,7 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
             }
         }
     }
+    settle_and_announce(mut slots, mut host, dim, origins.view_of())
     "Changed ${changed} block(s)"
 }
 

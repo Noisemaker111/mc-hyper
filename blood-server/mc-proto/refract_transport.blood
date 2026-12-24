@@ -70,6 +70,8 @@ pub fn drive_connection(lib: refract.Library, mut slots: Vec<SessionSlot>, idx: 
                 slots[idx].conn.rx.push_bytes(slots[idx].relay.to_server.view_of())
                 slots[idx].relay.to_server.clear()
             }
+            // Decoding stops at each action; go round again while packets are left behind one.
+            let more = false
             if slots[idx].conn.rx.len() > 0u64 {
                 actions.clear()
                 if slots[idx].relay.mode != refract.M_PASSTHROUGH && !slots[idx].relay.client_has_uuid {
@@ -82,12 +84,16 @@ pub fn drive_connection(lib: refract.Library, mut slots: Vec<SessionSlot>, idx: 
                 if actions.len() > 0u64 {
                     worked = true
                     dispatch_client_actions(mut slots, idx, actions.view_of(), mut host)
+                    more = slots[idx].conn.rx.len() > 0u64
                 }
             }
-            if slots[idx].relay.mode == refract.M_PASSTHROUGH || slots[idx].conn.tx.len() == 0u64 { break }
+            if slots[idx].relay.mode == refract.M_PASSTHROUGH || slots[idx].conn.tx.len() == 0u64 {
+                if more { continue }
+                break
+            }
             let output = std.mem.take(mut slots[idx].conn.tx)
             refract.feed_server(lib, mut slots[idx].relay, output.view_of())?
-            if slots[idx].relay.to_server.len() == 0u64 { break }
+            if slots[idx].relay.to_server.len() == 0u64 && !more { break }
         }
     } catch {
         refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate => {

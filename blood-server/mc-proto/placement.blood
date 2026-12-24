@@ -190,7 +190,8 @@ pub fn stacked_state(existing: u16, placed: u16, clicked_face: i32, cursor_y: f3
 /// Places what the player is holding against the block they clicked.
 ///
 /// @derived net/minecraft/world/item/BlockItem.place
-fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor_y: f32, sequence: i32, existing_res: Result<u16, mc_world.WorldError>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC } {
+fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, existing_res: Result<u16, mc_world.WorldError>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC } {
+    let (cursor_x, cursor_y, cursor_z) = cursor
     let gm: i32 = slots[actor_idx].conn.game_mode
     let dim: u8 = slots[actor_idx].conn.dimension
     // Resolve the held item first: stacking on itself keeps the clicked cell.
@@ -276,7 +277,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             .Ok(existing) => existing,
             .Err(_) => mc_world.AIR_STATE,
         }
-        let clear = face != 1i32 || placement_supported(row, under)
+        let clear = (face != 1i32 || placement_supported(row, under)) && placement_stands(host, dim, target_pos, blocks[0u64].state)
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
             let spot_res = try host.get_block_in_dim(dim, at)
@@ -307,19 +308,27 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     } else {
         blocks[0u64].state
     }
+    // Where the click landed within the target cell, for the hinge of a door.
+    let hit_x: f32 = cursor_x + (clicked.x - target_pos.x).to_f32()
+    let hit_z: f32 = cursor_z + (clicked.z - target_pos.z).to_f32()
+    let shaped: u16 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
+    let origins: Vec<mc_world.BlockPos> = [target_pos]
     if merged is .None {
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
-            let set_res = try host.set_block_in_dim(dim, at, blocks[k].state)
+            // A second half copies what the first became (a door's hinge).
+            let part: u16 = companion_state(shaped, place_state, blocks[k].state)
+            let set_res = try host.set_block_in_dim(dim, at, part)
             if set_res is .Ok(_) {
-                broadcast_block_update(mut slots, actor_idx, at, blocks[k].state, sequence)
+                origins.push(at)
+                broadcast_block_update(mut slots, actor_idx, at, part, sequence)
             }
         }
     }
-    let res = try host.set_block_in_dim(dim, target_pos, place_state)
+    let res = try host.set_block_in_dim(dim, target_pos, shaped)
     if res is .Ok(_) {
         host.metrics.blocks_placed += 1u64
-        if dim == DIM_OVERWORLD && block_entity_kind_for_state(place_state) is .Some(be_kind) {
+        if dim == DIM_OVERWORLD && block_entity_kind_for_state(shaped) is .Some(be_kind) {
             let _ = host.block_entities.ensure_at(target_pos, be_kind)
             host.mark_chunk_dirty_save(target_pos.chunk_pos())
         }
@@ -335,14 +344,24 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             }
             sync_hotbar_slot(mut slots[actor_idx].conn, hs)
         }
-        broadcast_block_update(mut slots, actor_idx, target_pos, place_state, sequence)
+        broadcast_block_update(mut slots, actor_idx, target_pos, shaped, sequence)
         if dim == DIM_OVERWORLD {
             schedule_updates_around(mut host, target_pos, host.world_age)
         }
+        settle_and_announce(mut slots, mut host, dim, origins.view_of())
     } else {
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     }
+}
+
+/// @derived net/minecraft/world/level/block/DoorBlock.setPlacedBy
+priv fn companion_state(shaped: u16, recorded: u16, part: u16) -> u16 {
+    if shaped == recorded { return part }
+    if worldgen.state_get_prop_1211(shaped, "hinge") is .Some(hinge) {
+        return worldgen.state_with_prop_1211(part, "hinge", hinge)
+    }
+    part
 }
 
 /// A rail with no rail beside it runs the way the player faces.

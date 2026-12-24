@@ -31,7 +31,7 @@ pub enum ClientAction {
     AbortDig { sequence: i32 },
     FinishDig { pos: mc_world.BlockPos, sequence: i32 },
     DropHeldItem { drop_all: bool },
-    PlaceBlock { clicked: mc_world.BlockPos, face: i32, cursor_y: f32, sequence: i32 },
+    PlaceBlock { clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32 },
     ContainerClick { pkt: ClickContainerPacket },
     ContainerButtonClick { window_id: u8, button_id: u8 },
     ContainerClose { window_id: u8 },
@@ -930,15 +930,15 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (_hand, p1) = read_varint(payload, 0u64)?
         let (packed, p2) = read_u64_be(payload, p1)?
         let (face, p3) = read_varint(payload, p2)?
-        let (_cx, p4) = read_f32_be(payload, p3)?
+        let (cursor_x, p4) = read_f32_be(payload, p3)?
         let (cursor_y, p5) = read_f32_be(payload, p4)?
-        let (_cz, p6) = read_f32_be(payload, p5)?
+        let (cursor_z, p6) = read_f32_be(payload, p5)?
         let (_inside, p7) = read_bool(payload, p6)?
         let (sequence, _p8) = read_varint(payload, p7)?
         actions.push(ClientAction.PlaceBlock {
             clicked: unpack_block_pos_1211(packed),
             face,
-            cursor_y,
+            cursor: (cursor_x, cursor_y, cursor_z),
             sequence,
         })
     }
@@ -1014,6 +1014,20 @@ pub fn process_conn_rx(
             conn.should_close = true
             return
         }
+        // A block action reads what the player held and faced when it was sent, so it is carried
+        // out before the packets behind it change either.
+        if actions.len() > 0u64 && reads_held_or_view(actions[actions.len() - 1u64]) { return }
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+priv fn reads_held_or_view(action: ClientAction) -> bool {
+    match action {
+        .PlaceBlock { .. } => true,
+        .StartDig { .. } => true,
+        .FinishDig { .. } => true,
+        .DropHeldItem { .. } => true,
+        _ => false,
     }
 }
 
@@ -1136,91 +1150,6 @@ priv fn handle_slash_command(
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
     }
     need_vis
-}
-
-/// Helper: executes a validated block break at `pos`, broadcasts `BlockUpdate` + `Ack`,
-/// and spawns a survival dropped `ItemEntity` when `gm == 0` and harvestable.
-priv fn complete_block_break(
-    mut slots: Vec<SessionSlot>,
-    actor_idx: u64,
-    pos: mc_world.BlockPos,
-    sequence: i32,
-    held_item_id: i32,
-    enforce_harvest: bool,
-    mut host: WorldHost,
-) needs { jvm.AotBridgeC } {
-    let gm: i32 = slots[actor_idx].conn.game_mode
-    let dim: u8 = slots[actor_idx].conn.dimension
-    let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
-    if res is .Ok(old_state) {
-        host.metrics.blocks_broken += 1u64
-        let _mod_brk = host.mods.fire_block_break(pos, old_state)
-        broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
-        if dim == DIM_OVERWORLD {
-            // Resolve any unopened loot table chest before dropping contents on break
-            if host.block_entities.get_index(pos) is .Some(be_idx) {
-                let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
-                if r_n > 0u64 {
-                    host.loot_chests_resolved += 1u64
-                }
-            }
-            // Drop stored block entity contents (e.g. chest / furnace / hopper / dispenser items) & clean up BE
-            let be_drops = host.block_entities.remove_at(pos)
-            for bi in 0u64..be_drops.len() {
-                let st = be_drops[bi]
-                if !st.is_empty() {
-                    let d = host.drops.spawn(
-                        st.item_id,
-                        st.count,
-                        pos.x.to_f64() + 0.5,
-                        pos.y.to_f64() + 0.35,
-                        pos.z.to_f64() + 0.5,
-                    )
-                    broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
-                }
-            }
-            // Trigger neighbor fluid & redstone ticks
-            schedule_updates_around(mut host, pos, host.world_age)
-        }
-        if gm == 0 {
-            let harvest_ok: bool = if enforce_harvest {
-                can_harvest_block(old_state, held_item_id)
-            } else {
-                true
-            }
-            if harvest_ok {
-                if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                    let drop = host.drops.spawn(
-                        drop_item_id,
-                        1,
-                        pos.x.to_f64() + 0.5,
-                        pos.y.to_f64() + 0.35,
-                        pos.z.to_f64() + 0.5,
-                    )
-                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
-                }
-            }
-        }
-    } else {
-        let ack = encode_ack_block_change(sequence)
-        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-    }
-}
-
-fn reject_block_change(
-    mut slots: Vec<SessionSlot>,
-    actor_idx: u64,
-    pos: mc_world.BlockPos,
-    sequence: i32,
-    host: WorldHost,
-) {
-    let dim: u8 = slots[actor_idx].conn.dimension
-    let ack = encode_ack_block_change(sequence)
-    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-    if (try host.get_block_in_dim(dim, pos)) is .Ok(cur_st) {
-        let resync = encode_block_update(pos, cur_st.to_i32())
-        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
-    }
 }
 
 priv fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket) {
@@ -1408,7 +1337,7 @@ pub fn dispatch_client_actions(
                     broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
                 }
             },
-            ClientAction.PlaceBlock { clicked, face, cursor_y, sequence } => {
+            ClientAction.PlaceBlock { clicked, face, cursor, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let dim: u8 = slots[actor_idx].conn.dimension
                 let existing_res = try host.get_block_in_dim(dim, clicked)
@@ -1455,7 +1384,7 @@ pub fn dispatch_client_actions(
                 }
 
                 // Right-clicking interactive blocks (crafting_table, chest, furnace/blast_furnace/smoker,
-                // lever, repeater, oak_door) before falling back to block placement.
+                // lever, repeater, doors, gates, beds) before falling back to block placement.
                 if existing_res is .Ok(ex_st) {
                     if ex_st == STATE_CRAFTING_TABLE {
                         let ack = encode_ack_block_change(sequence)
@@ -1489,29 +1418,7 @@ pub fn dispatch_client_actions(
                         }
                         continue
                     }
-                    if mc_world.is_oak_door_state(ex_st) {
-                        let now_open: bool = !mc_world.is_door_open(ex_st)
-                        let dflags = mc_world.DoorStateFlags { open: now_open, powered: now_open }
-                        let next_st: u16 = mc_world.door_with_state(ex_st, dflags)
-                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
-                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
-                        }
-                        let above_p = mc_world.BlockPos { x: clicked.x, y: clicked.y + 1, z: clicked.z }
-                        if (try host.get_block(above_p)) is .Ok(ast) && mc_world.is_oak_door_state(ast) {
-                            let nast = mc_world.door_with_state(ast, dflags)
-                            if (try host.set_block(above_p, nast)) is .Ok(_) {
-                                broadcast_block_update(mut slots, actor_idx, above_p, nast, sequence)
-                            }
-                        }
-                        let below_p = mc_world.BlockPos { x: clicked.x, y: clicked.y - 1, z: clicked.z }
-                        if (try host.get_block(below_p)) is .Ok(bst) && mc_world.is_oak_door_state(bst) {
-                            let nbst = mc_world.door_with_state(bst, dflags)
-                            if (try host.set_block(below_p, nbst)) is .Ok(_) {
-                                broadcast_block_update(mut slots, actor_idx, below_p, nbst, sequence)
-                            }
-                        }
-                        continue
-                    }
+                    if try_use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                     if mc_world.is_chest_state(ex_st) {
                         let ack = encode_ack_block_change(sequence)
                         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
@@ -1678,7 +1585,7 @@ pub fn dispatch_client_actions(
                     }
                 }
 
-                place_held_block(mut slots, actor_idx, clicked, face, cursor_y, sequence, existing_res, mut host)
+                place_held_block(mut slots, actor_idx, clicked, face, cursor, sequence, existing_res, mut host)
             },
             ClientAction.ContainerClick { pkt } => {
                 if pkt.window_id == 0u8 {

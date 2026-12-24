@@ -1,0 +1,92 @@
+/// A player's validated block break, and the answer to a refused change.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+namespace mc_proto
+
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+/// Helper: executes a validated block break at `pos`, broadcasts `BlockUpdate` + `Ack`,
+/// and spawns a survival dropped `ItemEntity` when `gm == 0` and harvestable.
+fn complete_block_break(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    sequence: i32,
+    held_item_id: i32,
+    enforce_harvest: bool,
+    mut host: WorldHost,
+) needs { jvm.AotBridgeC } {
+    let gm: i32 = slots[actor_idx].conn.game_mode
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
+    if res is .Ok(old_state) {
+        host.metrics.blocks_broken += 1u64
+        let _mod_brk = host.mods.fire_block_break(pos, old_state)
+        broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
+        if dim == DIM_OVERWORLD {
+            // Resolve any unopened loot table chest before dropping contents on break
+            if host.block_entities.get_index(pos) is .Some(be_idx) {
+                let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
+                if r_n > 0u64 {
+                    host.loot_chests_resolved += 1u64
+                }
+            }
+            // Drop stored block entity contents (e.g. chest / furnace / hopper / dispenser items) & clean up BE
+            let be_drops = host.block_entities.remove_at(pos)
+            for bi in 0u64..be_drops.len() {
+                let st = be_drops[bi]
+                if !st.is_empty() {
+                    let d = host.drops.spawn(
+                        st.item_id,
+                        st.count,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 0.35,
+                        pos.z.to_f64() + 0.5,
+                    )
+                    broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
+                }
+            }
+            // Trigger neighbor fluid & redstone ticks
+            schedule_updates_around(mut host, pos, host.world_age)
+        }
+        settle_and_announce(mut slots, mut host, dim, [pos])
+        if gm == 0 {
+            let harvest_ok: bool = if enforce_harvest {
+                can_harvest_block(old_state, held_item_id)
+            } else {
+                true
+            }
+            if harvest_ok {
+                if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
+                    let drop = host.drops.spawn(
+                        drop_item_id,
+                        1,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 0.35,
+                        pos.z.to_f64() + 0.5,
+                    )
+                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+                }
+            }
+        }
+    } else {
+        let ack = encode_ack_block_change(sequence)
+        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+fn reject_block_change(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    sequence: i32,
+    host: WorldHost,
+) {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    if (try host.get_block_in_dim(dim, pos)) is .Ok(cur_st) {
+        let resync = encode_block_update(pos, cur_st.to_i32())
+        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
+    }
+}

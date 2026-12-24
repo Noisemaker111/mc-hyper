@@ -3,22 +3,15 @@
 //   node placement.cjs record <server-1.21.1.jar>      writes ../mc-proto/placement_1211.blood
 //   node placement.cjs check  <mchyper-blood binary>   replays against MC Hyper, exits 1 on a mismatch
 // Needs `bun install` in ../../blood-refract/e2e. `ONLY=bricks,oak_stairs` narrows a check.
-const { spawn } = require('node:child_process')
 const { mkdtempSync, writeFileSync, readFileSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
-const { join, resolve } = require('node:path')
-const { createRequire } = require('node:module')
-const net = require('node:net')
-const need = createRequire(join(__dirname, '../../blood-refract/e2e/package.json'))
-const { createClient } = need('minecraft-protocol')
-const data = need('minecraft-data')('1.21.1')
+const { join } = require('node:path')
+const { data, rcon, start, bot, calm, stop } = require('./harness.cjs')
 
 const [mode, artifact] = process.argv.slice(2)
 if (!['record', 'check'].includes(mode) || !artifact) throw new Error('usage: placement.cjs record|check <jar|binary>')
 const table = join(__dirname, '../mc-proto/placement_1211.blood')
 const BOTS = 12
-const Y = 200
-const PASSWORD = 'oracle'
 
 // Context order is the table's index: faces 0,1 (down, up) x yaw x pitch, then faces 2..5 x yaw x
 // pitch x cursor half.
@@ -39,145 +32,6 @@ const DELTA = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 
 const CELLS = []
 for (const dx of [-3, 0, 3]) for (const dz of [-3, 0, 3]) if (dx || dz) CELLS.push([dx, dz])
 const EXTRA = [[0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
-
-function rcon (port) {
-  const socket = net.connect(port, '127.0.0.1').setNoDelay(true)
-  let buf = Buffer.alloc(0)
-  let seq = 0
-  const pending = new Map()
-  socket.on('data', bytes => {
-    buf = Buffer.concat([buf, bytes])
-    while (buf.length >= 4 && buf.length >= 4 + buf.readInt32LE()) {
-      const size = 4 + buf.readInt32LE()
-      const id = buf.readInt32LE(4)
-      pending.get(id)?.(buf.toString('utf8', 12, size - 2))
-      pending.delete(id)
-      buf = buf.subarray(size)
-    }
-  })
-  const send = (type, text) => new Promise(resolve => {
-    const b = Buffer.from(text)
-    const p = Buffer.alloc(b.length + 14)
-    p.writeInt32LE(b.length + 10)
-    p.writeInt32LE(++seq, 4)
-    p.writeInt32LE(type, 8)
-    b.copy(p, 12)
-    pending.set(seq, resolve)
-    socket.write(p)
-  })
-  return { socket, login: () => send(3, PASSWORD), run: async text => { const r = await send(2, text); if (process.env.TRACE) console.log("rcon", text, "->", r.slice(0, 100)); return r } }
-}
-
-const freePort = () => new Promise(resolve => {
-  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
-})
-
-async function start (dir) {
-  if (mode === 'record') {
-    const port = await freePort()
-    const rport = await freePort()
-    writeFileSync(join(dir, 'eula.txt'), 'eula=true\n')
-    writeFileSync(join(dir, 'server.properties'), [
-      `server-port=${port}`, 'server-ip=127.0.0.1', 'online-mode=false', 'enable-rcon=true', `rcon.port=${rport}`,
-      `rcon.password=${PASSWORD}`, 'level-type=minecraft\\:flat', 'generate-structures=false', 'gamemode=creative',
-      'difficulty=peaceful', 'spawn-protection=0', 'view-distance=3', 'simulation-distance=3', 'max-players=40',
-      'allow-flight=true', 'sync-chunk-writes=false', 'broadcast-rcon-to-ops=false'].join('\n') + '\n')
-    const proc = spawn('java', ['-Xmx2G', '-jar', resolve(artifact), 'nogui'], { cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] })
-    await ready(proc, /RCON running on/)
-    return { proc, port, rport }
-  }
-  const proc = spawn(resolve(artifact), ['--host', '127.0.0.1', '--port', '0', '--rcon-port', '0', '--rcon-password', PASSWORD,
-    '--radius', '2', '--mobs', '0', '--max-players', '40'], { cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] })
-  const m = await ready(proc, /READY .*?\bport=(\d+) rcon_port=(\d+)/)
-  return { proc, port: Number(m[1]), rport: Number(m[2]) }
-}
-
-function ready (proc, pattern) {
-  return new Promise((resolve, reject) => {
-    let text = ''
-    proc.once('error', reject)
-    proc.once('exit', code => text === null || reject(new Error(`server exited (${code}): ${text.slice(-2000)}`)))
-    proc.stdout.on('data', chunk => {
-      if (text === null) return
-      text += chunk
-      const m = pattern.exec(text)
-      if (m) { text = null; resolve(m) }
-    })
-  })
-}
-
-async function bot (index, port, admin) {
-  const name = `oracle${index}`
-  const client = createClient({ host: '127.0.0.1', port, version: '1.21.1', username: name, auth: 'offline' })
-  const world = new Map()
-  const waiting = []
-  let ack = 0
-  let dead
-  const wake = () => { for (let i = waiting.length - 1; i >= 0; i--) if (waiting[i].test()) waiting.splice(i, 1)[0].done() }
-  const wait = test => new Promise((resolve, reject) => {
-    if (dead) return reject(dead)
-    if (test()) return resolve()
-    const timer = setTimeout(() => reject(new Error(`${name}: no answer in 20 s`)), 20000)
-    waiting.push({ test, done: () => { clearTimeout(timer); resolve() } })
-  })
-  let replies = 0
-  client.on('error', e => { dead = e })
-  client.on('end', why => { dead = new Error(`${name} disconnected: ${why}`) })
-  client.on('kick_disconnect', p => { dead = new Error(`${name} kicked: ${JSON.stringify(p)}`) })
-  client.on('position', p => { client.write('teleport_confirm', { teleportId: p.teleportId }); ack = Math.max(ack, 0); replies++; wake() })
-  client.on('chunk_batch_finished', () => client.write('chunk_batch_received', { chunksPerTick: 50 }))
-  client.on('block_change', p => { world.set(`${p.location.x},${p.location.y},${p.location.z}`, p.type); wake() })
-  client.on('multi_block_change', p => {
-    const c = p.chunkCoordinates
-    for (const r of p.records) {
-      const x = c.x * 16 + ((r >> 8) & 15)
-      const z = c.z * 16 + ((r >> 4) & 15)
-      const y = c.y * 16 + (r & 15)
-      world.set(`${x},${y},${z}`, Math.floor(r / 4096))
-    }
-    wake()
-  })
-  client.on('acknowledge_player_digging', p => { ack = p.sequenceId; wake() })
-  client.on('system_chat', () => { replies++; wake() })
-  await new Promise((resolve, reject) => { client.once('position', resolve); client.once('end', reject); client.once('error', reject) })
-  // Far enough apart that bots never touch each other's cells.
-  const home = [8 + (index % 4) * 24, Y, 8 + Math.floor(index / 4) * 24]
-  await admin.run(`gamemode creative ${name}`)
-  await admin.run(`op ${name}`)
-  let sequence = 0
-  return {
-    name,
-    home,
-    client,
-    world,
-    async look (yaw, pitch) {
-      client.write('position_look', { x: home[0] + 0.5, y: home[1], z: home[2] + 0.5, yaw, pitch, flags: { onGround: false, hasHorizontalCollision: false }, onGround: false })
-    },
-    // A command round trip: everything sent before it has been handled when the reply arrives.
-    command: command => client.write('chat_command', { command }),
-    async sync () {
-      const seen = replies
-      client.write('chat_command', { command: 'seed' })
-      await wait(() => replies > seen)
-    },
-    async tp () {
-      const seen = replies
-      await admin.run(`tp ${name} ${home[0] + 0.5} ${home[1]} ${home[2] + 0.5}`)
-      await wait(() => replies > seen)
-      client.write('abilities', { flags: 2 })
-    },
-    hold (id) {
-      client.write('set_creative_slot', { slot: 36, item: { itemCount: 1, itemId: id, addedComponentCount: 0, removedComponentCount: 0, components: [], removeComponents: [] } })
-      client.write('held_item_slot', { slotId: 0 })
-    },
-    async click (location, face, half) {
-      const n = ++sequence
-      client.write('block_place', { hand: 0, location, direction: face, cursorX: 0.5, cursorY: face === 1 ? 1 : face === 0 ? 0 : half ? 0.75 : 0.25, cursorZ: 0.5, insideBlock: false, sequence: n })
-      return n
-    },
-    acked: n => wait(() => ack >= n)
-  }
-}
 
 const AIR = 0
 const key = p => `${p[0]},${p[1]},${p[2]}`
@@ -264,16 +118,13 @@ async function main () {
   const bots = []
   process.once('SIGINT', () => { server?.proc.kill('SIGKILL'); rmSync(dir, { recursive: true, force: true }); process.exit(130) })
   try {
-    server = await start(dir)
+    server = await start(artifact, dir)
     process.once("exit", () => server.proc.kill("SIGKILL"))
     console.log('server up')
     admin = rcon(server.rport)
     await admin.login()
-    for (let i = 0; i < BOTS; i++) bots.push(await bot(i, server.port, admin))
-    if (mode === 'record') {
-      for (const rule of ['doDaylightCycle false', 'doWeatherCycle false', 'randomTickSpeed 0', 'doMobSpawning false', 'doTileDrops false', 'sendCommandFeedback true', 'announceAdvancements false']) await admin.run(`gamerule ${rule}`)
-      await admin.run('tick rate 100')
-    }
+    for (let i = 0; i < BOTS; i++) bots.push(await bot(i, server.port, admin, server.stock))
+    if (mode === 'record') await calm(admin)
     console.log('bots joined')
     for (const b of bots) await b.tp()
     console.log('bots placed')
@@ -354,13 +205,7 @@ ${parts.map((_, i) => `    parts.push(PLACEMENT_${i}.clone())`).join('\n')}
       process.exitCode = wrong ? 1 : 0
     }
   } finally {
-    for (const b of bots) b.client.end()
-    admin?.socket.destroy()
-    if (server) {
-      const gone = new Promise(resolve => server.proc.once('exit', resolve))
-      server.proc.kill('SIGTERM')
-      await gone
-    }
+    await stop(server, admin, bots)
     rmSync(dir, { recursive: true, force: true })
   }
 }
