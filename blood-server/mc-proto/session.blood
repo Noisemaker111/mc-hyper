@@ -101,13 +101,7 @@ pub struct ConnState {
     pub open_container_pos: mc_world.BlockPos
     pub open_merchant_eid: i32
     pub selected_trade_index: i32
-    pub anvil_rename_text: str
-    pub anvil_repair_cost: i32
     pub enchant_seed: i32
-    pub enchant_bookshelves: i32
-    pub enchant_costs: Vec<i32>
-    pub enchant_ids: Vec<i32>
-    pub enchant_levels: Vec<i32>
     pub next_window_id: u8
     pub menu: MenuState
     pub inv_state_id: i32
@@ -251,13 +245,7 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         open_container_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
         open_merchant_eid: 0,
         selected_trade_index: 0,
-        anvil_rename_text: "",
-        anvil_repair_cost: 0,
         enchant_seed: (entity_id * 7919 + 1211) & 0x7FFF,
-        enchant_bookshelves: 0,
-        enchant_costs: filled_i32_vec(3u64, 0),
-        enchant_ids: filled_i32_vec(3u64, -1),
-        enchant_levels: filled_i32_vec(3u64, -1),
         next_window_id: 1u8,
         menu: MenuState.new(),
         inv_state_id: 1,
@@ -907,14 +895,14 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
-        let (slot, stack) = decode_set_creative_mode_slot(payload)?
+        let (slot, stack, name, enchants) = decode_set_creative_mode_slot(payload)?
         // Stock drops a stack larger than its item holds.
         if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
             let su: u64 = slot.to_u64()
             let at: u64 = if su >= 36u64 { su - 36u64 } else { su }
             conn.hotbar[at] = stack
-            conn.item_custom_names[at] = ""
-            conn.item_enchants[at].clear()
+            conn.item_custom_names[at] = name.clone()
+            conn.item_enchants[at] = enchants.clone()
         }
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
@@ -1412,19 +1400,14 @@ pub fn dispatch_client_actions(
                         menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
                         handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
-                    } else if ckind == CONTAINER_ANVIL {
-                        handle_anvil_container_click(mut slots[actor_idx].conn, pkt)
-                    } else if ckind == CONTAINER_ENCHANTING {
-                        handle_enchant_container_click(mut slots[actor_idx].conn, pkt)
                     }
                 }
             },
             ClientAction.ContainerButtonClick { window_id, button_id } => {
-                handle_enchant_button_click(mut slots[actor_idx].conn, window_id, button_id)
                 if window_id == slots[actor_idx].conn.open_window_id { menu_button(mut slots[actor_idx].conn, button_id, host) }
             },
             ClientAction.ContainerClose { window_id } => {
-                // Return any items remaining in crafting grid, merchant/anvil/enchanting slots, or cursor back into inventory
+                // Return any items remaining in crafting grid, merchant slots, or cursor back into inventory
                 if window_id == 0u8 || window_id == slots[actor_idx].conn.open_window_id {
                     close_menu(mut slots[actor_idx].conn)
                     for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
@@ -1474,7 +1457,6 @@ pub fn dispatch_client_actions(
                     if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
                         slots[actor_idx].conn.open_window_id = 0u8
                         slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
-                        slots[actor_idx].conn.anvil_rename_text = ""
                     }
                     sync_container_window(mut slots[actor_idx].conn, 0u8)
                 }
@@ -1487,7 +1469,7 @@ pub fn dispatch_client_actions(
                 }
             },
             ClientAction.RenameItem { name } => {
-                handle_anvil_rename_item(mut slots[actor_idx].conn, name)
+                menu_rename(mut slots[actor_idx].conn, name, host)
             },
             ClientAction.SelectTrade { slot } => {
                 handle_select_trade(mut slots[actor_idx].conn, slot, host)

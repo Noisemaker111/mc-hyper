@@ -157,7 +157,8 @@ priv fn read_slot(c: anvil.NbtCompound) -> SlotState {
     if !json.is_empty() {
         out.name = custom_name_text(json)
     }
-    let .Some(ei) = comps.find_index("minecraft:enchantments") else { return out }
+    let kept: str = if out.item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+    let .Some(ei) = comps.find_index(kept) else { return out }
     let .Compound { compound: ench } = comps.entries[ei].tag else { return out }
     let .Some(li) = ench.find_index("levels") else { return out }
     let .Compound { compound: levels } = ench.entries[li].tag else { return out }
@@ -191,7 +192,8 @@ priv fn slot_tag(slot: u64, item: ItemStack, name: str, enchants: [ItemEnchantme
             }
             let ench = anvil.NbtCompound.with_capacity(1u64)
             ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
-            comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ench })
+            let kept: str = if item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+            comps.push(kept, anvil.NbtTag.Compound { compound: move ench })
         }
         c.push("components", anvil.NbtTag.Compound { compound: move comps })
     }
@@ -261,6 +263,12 @@ pub fn load_playerdata(mut conn: ConnState, dir: str) -> bool needs { std.sys.Fs
     conn.food = food.to_i32()
     let saturation: f64 = pd_float(data, "foodSaturationLevel") ?? 5.0
     conn.saturation = saturation.to_f32()
+    let levels: i64 = pd_int(data, "XpLevel") ?? 0i64
+    conn.xp_level = levels.to_i32()
+    conn.xp_total = (pd_int(data, "XpTotal") ?? 0i64).to_i32()
+    conn.xp_progress = (pd_float(data, "XpP") ?? 0.0).to_f32()
+    // The enchanting table's offers follow this seed; stock keeps one per player.
+    if pd_int(data, "XpSeed") is .Some(seed) && seed != 0i64 { conn.enchant_seed = seed.to_i32() }
     let mode: i64 = pd_int(data, "playerGameType") ?? conn.game_mode.to_i64()
     if mode >= 0i64 && mode <= 3i64 {
         conn.game_mode = mode.to_i32()
@@ -447,6 +455,10 @@ pub fn save_playerdata(conn: ConnState, dir: str) -> bool needs { std.sys.Fs } {
     root.value.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
     root.value.set("foodSaturationLevel", anvil.NbtTag.Float { v: conn.saturation })
     root.value.set("playerGameType", anvil.NbtTag.Int { v: conn.game_mode })
+    root.value.set("XpLevel", anvil.NbtTag.Int { v: conn.xp_level })
+    root.value.set("XpTotal", anvil.NbtTag.Int { v: conn.xp_total })
+    root.value.set("XpP", anvil.NbtTag.Float { v: conn.xp_progress })
+    root.value.set("XpSeed", anvil.NbtTag.Int { v: conn.enchant_seed })
     let dim: str = if conn.dimension == DIM_NETHER {
         "minecraft:the_nether"
     } else if conn.dimension == DIM_END {

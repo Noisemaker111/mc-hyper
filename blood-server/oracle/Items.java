@@ -45,6 +45,7 @@ public class Items {
             if (brewing.isIngredient(new ItemStack(item))) System.out.println("brew " + id(item));
             Item left = item.getCraftingRemainingItem();
             if (left != null) System.out.println("remainder " + id(item) + " " + id(left));
+            if (item.getEnchantmentValue() > 0) System.out.println("enchantability " + id(item) + " " + item.getEnchantmentValue());
             if (item instanceof DyeItem) System.out.println("dye " + id(item));
             if (item instanceof BannerItem) System.out.println("banner " + id(item));
             if (item instanceof BannerPatternItem) System.out.println("banner_pattern " + id(item));

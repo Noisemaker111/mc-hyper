@@ -16,6 +16,10 @@ pub struct MenuState {
     pub inputs: Vec<ItemStack> = []
     pub input_names: Vec<str> = []
     pub input_enchants: Vec<Vec<ItemEnchantment>> = []
+    /// What was last typed into the anvil.
+    pub rename: str = ""
+    /// Slots the cursor has been dragged over, in a drag that has not ended.
+    pub drag: Vec<u64> = []
     /// The stonecutter button last pressed.
     pub pick: i32 = -1
     /// The player's ender chest, and its print as loaded from `playerdata`.
@@ -93,7 +97,13 @@ priv fn is_cooker(block: u8) -> bool {
 priv fn is_station(block: u8) -> bool {
     block == BLOCK_MENU_STONECUTTER || block == BLOCK_MENU_SMITHING_TABLE || block == BLOCK_MENU_GRINDSTONE
         || block == BLOCK_MENU_CARTOGRAPHY_TABLE || block == BLOCK_MENU_LOOM || block == BLOCK_MENU_BEACON
+        || block == BLOCK_MENU_ANVIL || block == BLOCK_MENU_ENCHANTING_TABLE
 }
+
+/// Station windows with no result slot of their own.
+///
+/// @derived net/minecraft/world/inventory/BeaconMenu.<init>
+priv fn all_inputs(block: u8) -> bool { block == BLOCK_MENU_BEACON || block == BLOCK_MENU_ENCHANTING_TABLE }
 
 /// @derived net/minecraft/world/level/block/BaseEntityBlock.newBlockEntity
 pub fn menu_block_entity(block: u8) -> Option<BlockEntityKind> {
@@ -136,6 +146,8 @@ priv fn window_of(block: u8, double: bool) -> (i32, str) {
     if block == BLOCK_MENU_CARTOGRAPHY_TABLE { return (23, "Cartography Table") }
     if block == BLOCK_MENU_LOOM { return (18, "Loom") }
     if block == BLOCK_MENU_BEACON { return (9, "Beacon") }
+    if block == BLOCK_MENU_ANVIL { return (8, "Repair & Name") }
+    if block == BLOCK_MENU_ENCHANTING_TABLE { return (13, "Enchant") }
     (WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
 }
 
@@ -150,6 +162,8 @@ priv fn menu_size(block: u8, parts: u64) -> u64 {
     if block == BLOCK_MENU_SMITHING_TABLE || block == BLOCK_MENU_LOOM { return 4u64 }
     if block == BLOCK_MENU_GRINDSTONE || block == BLOCK_MENU_CARTOGRAPHY_TABLE { return 3u64 }
     if block == BLOCK_MENU_BEACON { return 1u64 }
+    if block == BLOCK_MENU_ANVIL { return 3u64 }
+    if block == BLOCK_MENU_ENCHANTING_TABLE { return 2u64 }
     CHEST_SLOT_COUNT * (if parts == 2u64 { 2u64 } else { 1u64 })
 }
 
@@ -157,7 +171,7 @@ priv fn menu_size(block: u8, parts: u64) -> u64 {
 ///
 /// @derived net/minecraft/world/inventory/ItemCombinerMenu.createResultSlot
 priv fn result_slot(block: u8) -> Option<u64> {
-    if !is_station(block) || block == BLOCK_MENU_BEACON { return .None }
+    if !is_station(block) || all_inputs(block) { return .None }
     .Some(menu_size(block, 1u64) - 1u64)
 }
 
@@ -252,10 +266,10 @@ pub struct Cell {
 }
 
 /// @derived net/minecraft/world/item/ItemStack.isEmpty
-priv fn empty_cell() -> Cell { Cell { stack: ItemStack.empty() } }
+pub fn empty_cell() -> Cell { Cell { stack: ItemStack.empty() } }
 
 /// @derived net/minecraft/world/item/ItemStack.copy
-priv fn copy_cell(c: Cell) -> Cell { Cell { stack: c.stack, name: c.name.clone(), enchants: c.enchants.clone() } }
+pub fn copy_cell(c: Cell) -> Cell { Cell { stack: c.stack, name: c.name.clone(), enchants: c.enchants.clone() } }
 
 /// @derived net/minecraft/world/item/ItemStack.isSameItemSameComponents
 priv fn same_item(a: Cell, b: Cell) -> bool {
@@ -403,7 +417,8 @@ priv fn item_in(table: [u16], id: i32) -> bool { table_find(table, id) is .Some(
 priv fn takes(block: u8, i: u64, item: Cell) -> bool {
     let id: i32 = item.stack.item_id
     if result_slot(block) is .Some(out) && i == out { return false }
-    if is_cooker(block) { return i != 2u64 }
+    // The fuel slot takes fuel and the empty bucket a lava bucket leaves.
+    if is_cooker(block) { return i == 0u64 || i == 1u64 && (fuel_ticks(id) > 0i16 || item_name_1211(id) == "bucket") }
     if block == BLOCK_MENU_BREWING_STAND {
         let name: str = item_name_1211(id)
         return if i < 3u64 {
@@ -414,6 +429,7 @@ priv fn takes(block: u8, i: u64, item: Cell) -> bool {
             name == "blaze_powder"
         }
     }
+    if block == BLOCK_MENU_ENCHANTING_TABLE { return i == 0u64 || item_name_1211(id) == "lapis_lazuli" }
     if block == BLOCK_MENU_SHULKER_BOX { return !item_name_1211(id).ends_with("shulker_box") }
     if block == BLOCK_MENU_SMITHING_TABLE {
         return if i == 0u64 {
@@ -448,6 +464,8 @@ priv fn takes(block: u8, i: u64, item: Cell) -> bool {
 priv fn shift_takes(block: u8, i: u64, item: Cell) -> bool {
     if !takes(block, i, item) { return false }
     let id: i32 = item.stack.item_id
+    // Lapis goes to its own slot and anything else to the item slot.
+    if block == BLOCK_MENU_ENCHANTING_TABLE { return (item_name_1211(id) == "lapis_lazuli") == (i == 1u64) }
     if block == BLOCK_MENU_STONECUTTER { return !stonecuts_of(id).is_empty() }
     // A beacon takes a shift-clicked payment only one item at a time.
     if block == BLOCK_MENU_BEACON { return item.stack.count == 1 }
@@ -460,14 +478,11 @@ priv fn shift_takes(block: u8, i: u64, item: Cell) -> bool {
 
 /// @derived net/minecraft/world/inventory/Slot.getMaxStackSize
 priv fn slot_limit(block: u8, i: u64, item_id: i32) -> i32 {
-    if (block == BLOCK_MENU_BEACON && i == 0u64) || (block == BLOCK_MENU_BREWING_STAND && i < 3u64) { return 1 }
+    if (all_inputs(block) && i == 0u64) || (block == BLOCK_MENU_BREWING_STAND && i < 3u64) { return 1 }
     item_max_stack(item_id)
 }
 
 // ---- stations ---------------------------------------------------------------------
-
-/// @derived net/minecraft/world/inventory/GrindstoneMenu.removeNonCursesFrom
-priv fn is_curse(id: i32) -> bool { enchantment_id_to_name(id).contains("curse") }
 
 /// @derived net/minecraft/world/inventory/GrindstoneMenu.computeResult
 priv fn grind(a: Cell, b: Cell) -> Cell {
@@ -510,6 +525,7 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
         return Cell { stack: ItemStack { item_id: out, count: 1 }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
     }
     if block == BLOCK_MENU_GRINDSTONE { return grind(cells[0], cells[1]) }
+    if block == BLOCK_MENU_ANVIL { return anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).out }
     empty_cell()
 }
 
@@ -519,7 +535,7 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
 priv fn station_consume(block: u8, mut cells: Vec<Cell>) {
     let used: u64 = if block == BLOCK_MENU_STONECUTTER { 1u64 } else if block == BLOCK_MENU_SMITHING_TABLE { 3u64 } else { 2u64 }
     for i in 0u64..used {
-        if block == BLOCK_MENU_GRINDSTONE {
+        if block == BLOCK_MENU_GRINDSTONE || block == BLOCK_MENU_ANVIL {
             cells[i] = empty_cell()
         } else {
             cells[i].stack.count -= 1
@@ -637,6 +653,63 @@ priv fn pick_or_place(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Ce
 
 /// One `ClickContainerC2S` on the open window.
 ///
+/// Whether a drag may take in slot `at`: it takes the cursor's item and has room for it.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.canItemQuickReplace
+priv fn drags_into(block: u8, size: u64, cells: [Cell], cursor: Cell, at: u64) -> bool {
+    if block == BLOCK_MENU_CRAFTER && at == size + 36u64 { return false }
+    if at < size && !takes(block, at, cursor) { return false }
+    cells[at].stack.is_empty() || same_item(cells[at], cursor) && cells[at].stack.count <= item_max_stack(cursor.stack.item_id)
+}
+
+/// Dragging the cursor over slots: `button` holds the stage (start, add, end) and the kind (split
+/// evenly, one each, or a creative full stack each).
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+priv fn drag_click(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Cell, mut over: Vec<u64>, slot: i16, button: i8, creative: bool) {
+    let code: i32 = button.to_i32()
+    let stage: i32 = code & 3
+    let kind: i32 = (code >> 2) & 3
+    if cursor.stack.is_empty() || kind > 2 || (kind == 2 && !creative) {
+        over.clear()
+        return
+    }
+    if stage == 0 {
+        over.clear()
+        return
+    }
+    if stage == 1 {
+        if slot < 0i16 || slot.to_u64() >= cells.len() { return }
+        let at: u64 = slot.to_u64()
+        if over.contains(at) || !drags_into(block, size, cells.view_of(), cursor, at) { return }
+        if kind != 2 && cursor.stack.count.to_i64().to_u64() <= over.len() { return }
+        over.push(at)
+        return
+    }
+    if stage != 2 || over.is_empty() { return }
+    // A drag over one slot is a plain click on it.
+    if over.len() == 1u64 {
+        let at: u64 = over[0]
+        over.clear()
+        pick_or_place(block, size, mut cells, mut cursor, at, kind.to_i8())
+        return
+    }
+    let held: i32 = cursor.stack.count
+    let left: i32 = held
+    let share: i32 = if kind == 0 { held / over.len().to_u32().to_i32() } else if kind == 1 { 1 } else { item_max_stack(cursor.stack.item_id) }
+    for at in over.view_of() {
+        if !drags_into(block, size, cells.view_of(), cursor, at) { continue }
+        let limit: i32 = if at < size { slot_limit(block, at, cursor.stack.item_id) } else { item_max_stack(cursor.stack.item_id) }
+        let have: i32 = if cells[at].stack.is_empty() { 0 } else { cells[at].stack.count }
+        let total: i32 = std.num.min(share + have, limit)
+        cells[at] = copy_cell(cursor)
+        cells[at].stack.count = total
+        left -= total - have
+    }
+    over.clear()
+    if left <= 0 { cursor = empty_cell() } else { cursor.stack.count = left }
+}
+
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
 priv fn click(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Cell, slot: i16, button: i8, mode: i32) {
     // Nothing is taken from or put into the crafter's preview.
@@ -669,12 +742,39 @@ priv fn click(block: u8, size: u64, mut cells: Vec<Cell>, mut cursor: Cell, slot
     }
 }
 
+/// Whether the player has the levels the anvil asks for.
+///
+/// @derived net/minecraft/world/inventory/AnvilMenu.mayPickup
+priv fn can_pay(conn: ConnState, block: u8, cells: [Cell]) -> bool {
+    if block != BLOCK_MENU_ANVIL { return true }
+    let cost: i32 = anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).cost
+    conn.game_mode == 1 || cost > 0 && conn.xp_level >= cost
+}
+
+/// @derived net/minecraft/world/inventory/AnvilMenu.onTake
+priv fn pay(mut conn: ConnState, block: u8, cells: [Cell]) {
+    if block != BLOCK_MENU_ANVIL || conn.game_mode == 1 { return }
+    spend_levels(mut conn, anvil_offer(cells[0], cells[1], conn.menu.rename, false).cost)
+}
+
+/// @derived net/minecraft/world/entity/player/Player.giveExperienceLevels
+priv fn spend_levels(mut conn: ConnState, levels: i32) {
+    conn.xp_level -= levels
+    if conn.xp_level < 0 {
+        conn.xp_level = 0
+        conn.xp_progress = 0.0f32
+        conn.xp_total = 0
+    }
+    let xp = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
+    send_packet(mut conn, S2C_SET_EXPERIENCE, xp.view_of())
+}
+
 /// A click on a station's result slot: takes one result, or with shift as many as fit.
 ///
 /// @derived net/minecraft/world/inventory/ResultSlot.onTake
 priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Cell>, mut cursor: Cell, mode: i32) {
     let out: u64 = size - 1u64
-    if cells[out].stack.is_empty() { return }
+    if cells[out].stack.is_empty() || !can_pay(conn, block, cells.view_of()) { return }
     if mode == 0 {
         if cursor.stack.is_empty() {
             cursor = copy_cell(cells[out])
@@ -683,12 +783,13 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
         } else {
             return
         }
+        pay(mut conn, block, cells.view_of())
         station_consume(block, mut cells)
         cells[out] = station_result(conn, cells.view_of())
     } else if mode == 1 {
         let made: i32 = cells[out].stack.item_id
         let targets = player_slots(size, true)
-        while cells[out].stack.item_id == made && !cells[out].stack.is_empty() {
+        while cells[out].stack.item_id == made && !cells[out].stack.is_empty() && can_pay(conn, block, cells.view_of()) {
             // The whole result must fit, or none of it moves.
             let room: i32 = 0
             for t in targets.view_of() {
@@ -699,6 +800,7 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
                 }
             }
             if room < cells[out].stack.count { break }
+            pay(mut conn, block, cells.view_of())
             let _ = move_into(block, size, mut cells, out, targets.view_of())
             station_consume(block, mut cells)
             cells[out] = station_result(conn, cells.view_of())
@@ -746,6 +848,12 @@ pub fn send_window(mut conn: ConnState, host: WorldHost) {
         let data = encode_container_set_data(wid, 0i16, conn.menu.pick.to_i16())
         send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
     }
+    if block == BLOCK_MENU_ANVIL {
+        let offer = anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1)
+        let data = encode_container_set_data(wid, 0i16, offer.cost.to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
+    }
+    if block == BLOCK_MENU_ENCHANTING_TABLE { send_offers(mut conn, host, cells[0]) }
     if !is_cooker(block) && block != BLOCK_MENU_BREWING_STAND { return }
     let pos = conn.open_container_pos
     if conn.dimension == DIM_NETHER {
@@ -755,6 +863,66 @@ pub fn send_window(mut conn: ConnState, host: WorldHost) {
     } else {
         send_progress(mut conn, host.block_entities, pos)
     }
+}
+
+/// The enchanting table's ten numbers: costs, the seed, and each offer's clue.
+///
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.<init>
+priv fn send_offers(mut conn: ConnState, host: WorldHost, item: Cell) {
+    let offers = offers_for(conn, host, item)
+    let wid: u8 = conn.open_window_id
+    let values = [offers.costs[0], offers.costs[1], offers.costs[2], conn.enchant_seed,
+        offers.ids[0], offers.ids[1], offers.ids[2], offers.levels[0], offers.levels[1], offers.levels[2]]
+    for i in 0u64..10u64 {
+        // The data slot is a short: the seed keeps its low bits.
+        let bits: i32 = values[i] & 0xFFFF
+        let low: i32 = if bits >= 32768 { bits - 65536 } else { bits }
+        let data = encode_container_set_data(wid, i.to_u32().to_i32().to_i16(), low.to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
+    }
+}
+
+priv fn offers_for(conn: ConnState, host: WorldHost, item: Cell) -> TableOffers {
+    let shelves: i32 = count_nearby_bookshelves(host, conn.dimension, conn.open_container_pos)
+    let id: i32 = if item.stack.is_empty() { 0 } else { item.stack.item_id }
+    table_offers(conn.enchant_seed, id, item.enchants.len(), shelves)
+}
+
+/// Pays levels and lapis for offer `button` and puts its enchantments on the item.
+///
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.clickMenuButton
+priv fn enchant(mut conn: ConnState, button: u8, host: WorldHost) {
+    if button > 2u8 || conn.menu.inputs.len() < 2u64 { return }
+    let slot: u64 = button.to_u64()
+    let item = Cell { stack: conn.menu.inputs[0], enchants: conn.menu.input_enchants[0].clone() }
+    let offers = offers_for(conn, host, item)
+    let cost: i32 = offers.costs[slot]
+    let price: i32 = button.to_i32() + 1
+    let creative: bool = conn.game_mode == 1
+    let lapis = conn.menu.inputs[1]
+    if cost <= 0 || item.stack.is_empty() { return }
+    if !creative && (lapis.is_empty() || lapis.count < price || conn.xp_level < price || conn.xp_level < cost) { return }
+    let r = JavaRandom.new(conn.enchant_seed.wrapping_add(button.to_i32()))
+    let list = table_enchantments(mut r, item.stack.item_id, cost)
+    if list.is_empty() { return }
+    spend_levels(mut conn, price)
+    if !creative {
+        conn.menu.inputs[1].count -= price
+        if conn.menu.inputs[1].count <= 0 { conn.menu.inputs[1] = ItemStack.empty() }
+    }
+    if item.stack.item_id == ITEM_BOOK { conn.menu.inputs[0].item_id = ITEM_ENCHANTED_BOOK }
+    conn.menu.input_enchants[0] = move list
+    conn.enchant_seed = java_next_int(mut r, 2147483647)
+    send_window(mut conn, host)
+}
+
+/// The name typed into an open anvil.
+///
+/// @derived net/minecraft/world/inventory/AnvilMenu.setItemName
+pub fn menu_rename(mut conn: ConnState, name: str, host: WorldHost) {
+    if conn.open_container_kind != CONTAINER_STATION || conn.menu.block != BLOCK_MENU_ANVIL || name.len() > 50u64 { return }
+    conn.menu.rename = name.clone()
+    send_window(mut conn, host)
 }
 
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
@@ -805,14 +973,6 @@ pub fn open_block_menu(
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     let parts = menu_parts(host, dim, pos, state)
     if lid_blocked(host, dim, state, block, parts.view_of()) { return true }
-    if block == BLOCK_MENU_ANVIL {
-        open_anvil_screen(mut slots[actor_idx].conn, pos)
-        return true
-    }
-    if block == BLOCK_MENU_ENCHANTING_TABLE {
-        open_enchanting_screen(mut slots[actor_idx].conn, host, pos)
-        return true
-    }
     if menu_block_entity(block) is .Some(kind) {
         let rolled: u64 = if dim == DIM_NETHER {
             ensure_parts(mut host.nether.block_entities, parts.view_of(), kind, host.seed)
@@ -839,11 +999,13 @@ pub fn open_block_menu(
     }
     slots[actor_idx].conn.menu.block = block
     slots[actor_idx].conn.menu.pick = -1
+    slots[actor_idx].conn.menu.rename = ""
+    slots[actor_idx].conn.menu.drag.clear()
     slots[actor_idx].conn.menu.inputs.clear()
     slots[actor_idx].conn.menu.input_names.clear()
     slots[actor_idx].conn.menu.input_enchants.clear()
     if is_station(block) {
-        let inputs: u64 = if block == BLOCK_MENU_BEACON { 1u64 } else { menu_size(block, 1u64) - 1u64 }
+        let inputs: u64 = menu_size(block, 1u64) - (if all_inputs(block) { 0u64 } else { 1u64 })
         for _ in 0u64..inputs {
             slots[actor_idx].conn.menu.inputs.push(ItemStack.empty())
             slots[actor_idx].conn.menu.input_names.push("")
@@ -880,6 +1042,9 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     let input: i32 = if cells.is_empty() || cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }
     if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out {
         take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode)
+    } else if pkt.mode == 5 {
+        let creative: bool = slots[actor_idx].conn.game_mode == 1
+        drag_click(block, size, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt.slot, pkt.button, creative)
     } else {
         click(block, size, mut cells, mut cursor, pkt.slot, pkt.button, pkt.mode)
     }
@@ -903,11 +1068,16 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     }
 }
 
-/// A button in the open window: a stonecutter's cut.
+/// A button in the open window: a stonecutter's cut or an enchanting offer.
 ///
 /// @derived net/minecraft/world/inventory/StonecutterMenu.clickMenuButton
 pub fn menu_button(mut conn: ConnState, button: u8, host: WorldHost) {
-    if conn.open_container_kind != CONTAINER_STATION || conn.menu.block != BLOCK_MENU_STONECUTTER { return }
+    if conn.open_container_kind != CONTAINER_STATION { return }
+    if conn.menu.block == BLOCK_MENU_ENCHANTING_TABLE {
+        enchant(mut conn, button, host)
+        return
+    }
+    if conn.menu.block != BLOCK_MENU_STONECUTTER { return }
     if conn.menu.inputs[0].is_empty() || button.to_u64() >= stonecuts_of(conn.menu.inputs[0].item_id).len() { return }
     conn.menu.pick = button.to_i32()
     send_window(mut conn, host)

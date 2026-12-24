@@ -18,9 +18,7 @@ pub const CONTAINER_CRAFTING_TABLE: u8 = 1u8
 pub const CONTAINER_CHEST: u8 = 2u8
 pub const CONTAINER_FURNACE: u8 = 3u8
 pub const CONTAINER_MERCHANT: u8 = 4u8
-pub const CONTAINER_ANVIL: u8 = 5u8
 pub const CONTAINER_BREWING_STAND: u8 = 6u8
-pub const CONTAINER_ENCHANTING: u8 = 7u8
 pub const CONTAINER_HOPPER: u8 = 8u8
 pub const CONTAINER_DISPENSER: u8 = 9u8
 pub const CONTAINER_DROPPER: u8 = 10u8
@@ -472,11 +470,25 @@ pub fn sync_furnace_data(mut conn: ConnState, window_id: u8, be: LiveBlockEntity
     send_packet(mut conn, S2C_CONTAINER_SET_DATA, p3.view_of())
 }
 
-/// Ticks all active furnaces (`minecraft:furnace`, `minecraft:blast_furnace`, `minecraft:smoker`)
-/// at 20 TPS: burns fuel, advances cook progress, produces smelted output, flips block `lit`
-/// state with `BlockUpdateS2C`, marks chunks dirty for `.mca` persistence, and pushes live
-/// `ContainerSetDataS2C` / `ContainerSetContentS2C` to open viewers.
+/// Ticks the furnaces and brewing stands of every dimension.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickBlockEntities
 pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let active: u64 = step_furnaces_in(mut slots, mut host, DIM_OVERWORLD)
+    // The other dimensions keep their own block entities: each takes the overworld's place in turn.
+    std.mem.swap(mut host.block_entities, mut host.nether.block_entities)
+    active += step_furnaces_in(mut slots, mut host, DIM_NETHER)
+    std.mem.swap(mut host.block_entities, mut host.nether.block_entities)
+    std.mem.swap(mut host.block_entities, mut host.the_end.block_entities)
+    active += step_furnaces_in(mut slots, mut host, DIM_END)
+    std.mem.swap(mut host.block_entities, mut host.the_end.block_entities)
+    active
+}
+
+/// Ticks `host.block_entities`, which holds dimension `dim`: burns fuel, advances cook progress,
+/// produces smelted output, flips the block's `lit` state, marks chunks dirty for `.mca`
+/// persistence, and pushes progress and slots to open viewers.
+priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) -> u64 {
     let n: u64 = host.block_entities.entries.len()
     if n == 0u64 {
         return 0u64
@@ -541,11 +553,11 @@ pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u
             let bpos = host.block_entities.entries[i].pos
             if b_items_changed {
                 host.block_entities.entries[i].dirty_save = true
-                host.mark_chunk_dirty_save(bpos.chunk_pos())
+                host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
             }
             if b_changed || b_items_changed {
                 for si in 0u64..slots.len() {
-                    if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+                    if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim { continue }
                     if slots[si].conn.open_window_id != 0u8
                         && slots[si].conn.open_container_kind == CONTAINER_BREWING_STAND
                         && slots[si].conn.open_container_pos == bpos
@@ -642,17 +654,20 @@ pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u
         let bpos = host.block_entities.entries[i].pos
         if items_changed || (now_lit != was_lit) {
             host.block_entities.entries[i].dirty_save = true
-            host.mark_chunk_dirty_save(bpos.chunk_pos())
+            host.mark_chunk_dirty_save_in_dim(dim, bpos.chunk_pos())
         }
 
         // Sync furnace block `lit` state to world & nearby players when transitioning
         if now_lit != was_lit {
-            if (try host.get_block(bpos)) is .Ok(cur_st) && mc_world.is_any_furnace_state(cur_st) {
+            if (try host.get_block_in_dim(dim, bpos)) is .Ok(cur_st) && mc_world.is_any_furnace_state(cur_st) {
                 let next_st: u16 = mc_world.furnace_with_lit(cur_st, now_lit)
                 if next_st != cur_st {
-                    if (try host.set_block(bpos, next_st)) is .Ok(_) {
+                    if (try host.set_block_in_dim(dim, bpos, next_st)) is .Ok(_) {
                         let upd = encode_block_update(bpos, next_st.to_i32())
-                        broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                        for si in 0u64..slots.len() {
+                            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim { continue }
+                            send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
+                        }
                     }
                 }
             }
@@ -661,7 +676,7 @@ pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u
         // Push live ContainerSetData & ContainerSetContent to any player viewing this furnace
         if state_changed || items_changed {
             for si in 0u64..slots.len() {
-                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim {
                     continue
                 }
                 if slots[si].conn.open_window_id != 0u8

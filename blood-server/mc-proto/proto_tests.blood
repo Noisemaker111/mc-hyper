@@ -1536,7 +1536,9 @@ priv fn run_phase7_survival_features(
     slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
     slots[0].conn.tx.clear()
     send_use_item_on_test(mut slots, 0u64, anvil_p.x, anvil_p.y, anvil_p.z, 1, 300, cfg, shared, mut host)
-    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_ANVIL
+    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_STATION
+    assert slots[0].conn.menu.block == BLOCK_MENU_ANVIL
+    slots[0].conn.xp_level = 5 // a survival rename costs one level
     let awid: u8 = slots[0].conn.open_window_id
 
     // Move diamond_sword from hotbar slot 1 (wire slot 31) into anvil slot 0, send RenameItem("Excalibur"), take output slot 2
@@ -1751,8 +1753,9 @@ priv fn run_phase8_end_dragon_and_enchanting(
     slots[0].conn.tx.clear()
 
     send_use_item_on_test(mut slots, 0u64, et_p.x, et_p.y, et_p.z, 1, 500, cfg, shared, mut host)
-    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_ENCHANTING
-    assert slots[0].conn.enchant_bookshelves == 15
+    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_STATION
+    slots[0].conn.xp_level = 40
+    slots[0].conn.enchant_seed = 1211
     let ewid: u8 = slots[0].conn.open_window_id
 
     // Shift-click diamond sword (hotbar 0 -> wire slot 29) & lapis (hotbar 1 -> wire slot 30) into table
@@ -1763,8 +1766,12 @@ priv fn run_phase8_end_dragon_and_enchanting(
     actions.clear()
     process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
-    assert slots[0].conn.enchant_costs[2] == 30
-    assert slots[0].conn.enchant_ids[2] == ENCHANT_SHARPNESS
+    // Fifteen shelves always make the top offer cost 30; `oracle/enchant.cjs` checks the rest.
+    let offers = table_offers(1211, ITEM_DIAMOND_SWORD, 0u64, 15)
+    assert offers.costs[2] == 30
+    let roll = JavaRandom.new(1211 + 2)
+    let expected = table_enchantments(mut roll, ITEM_DIAMOND_SWORD, 30)
+    assert !expected.is_empty()
 
     // Click tier-3 enchant button (button_id = 2) via ContainerButtonClick (0x0D)
     let xp_before: i32 = slots[0].conn.xp_level
@@ -1784,9 +1791,10 @@ priv fn run_phase8_end_dragon_and_enchanting(
         if slots[0].conn.hotbar[i].item_id == ITEM_DIAMOND_SWORD { break i }
     } else { 99u64 }
     assert sword_slot < slots[0].conn.hotbar.len()
-    assert slots[0].conn.item_enchants[sword_slot].len() == 2u64
-    assert slots[0].conn.item_enchants[sword_slot][0] == ItemEnchantment { id: ENCHANT_SHARPNESS, level: 4 }
-    assert slots[0].conn.item_enchants[sword_slot][1] == ItemEnchantment { id: ENCHANT_UNBREAKING, level: 3 }
+    assert slots[0].conn.item_enchants[sword_slot].len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert slots[0].conn.item_enchants[sword_slot][i] == expected[i]
+    }
 
     // 6. Store enchanted diamond sword in a Chest and save all 3 dimensions atomically to .mca!
     let chest_p = mc_world.BlockPos { x: 4, y: 72, z: 7 }
@@ -1824,14 +1832,12 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
         if host2.block_entities.get_index(mc_world.BlockPos { x: 4, y: 72, z: 7 }) is .Some(ci) {
             let st = host2.block_entities.entries[ci].slots[0]
             let en = host2.block_entities.entries[ci].slot_enchants[0].view_of()
-            let exp0 = ItemEnchantment { id: ENCHANT_SHARPNESS, level: 4 }
-            let exp1 = ItemEnchantment { id: ENCHANT_UNBREAKING, level: 3 }
-            if st.item_id == ITEM_DIAMOND_SWORD
-                && en.len() == 2u64
-                && en[0] == exp0
-                && en[1] == exp1
-            {
-                chest_ok = true
+            let roll = JavaRandom.new(1211 + 2)
+            let expected = table_enchantments(mut roll, ITEM_DIAMOND_SWORD, 30)
+            if st.item_id == ITEM_DIAMOND_SWORD && en.len() == expected.len() {
+                chest_ok = for i in 0u64..expected.len() {
+                    if en[i] != expected[i] { break false }
+                } else { true }
             }
         }
         host2.release()

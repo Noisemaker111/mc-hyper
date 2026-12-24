@@ -1,0 +1,328 @@
+/// What the anvil and the enchanting table make, as stock 1.21.1 computes it. The enchantments and
+/// which items take them come from `enchants_1211.blood`; the windows are in `menus.blood`.
+///
+/// MC Hyper holds no durability and no repair cost on a stack, so an anvil repairs nothing and
+/// charges no prior-work penalty.
+///
+/// @derived net/minecraft/world/inventory/AnvilMenu.createResult
+namespace mc_proto
+
+priv const ENCHANT_COUNT: i32 = 42
+
+/// `minecraft:<name>` of an enchantment id, or "" for an id no enchantment has.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.getFullname
+pub fn enchantment_id_to_name(id: i32) -> str {
+    let names = ENCHANT_NAMES.split(" ")
+    if id < 0 || id.to_i64().to_u64() >= names.len() { return "" }
+    "minecraft:${names[id.to_i64().to_u64()]}"
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.getFullname
+pub fn enchantment_name_to_id(raw: str) -> Option<i32> {
+    let name: str = if raw.starts_with("minecraft:") { raw[10u64..raw.len()].clone() } else { raw.clone() }
+    let names = ENCHANT_NAMES.split(" ")
+    for i in 0u64..names.len() {
+        if names[i] == name { return .Some(i.to_u32().to_i32()) }
+    }
+    .None
+}
+
+priv fn ench_row(item_id: i32) -> Option<u64> { table_find(ENCH_ITEM, item_id) }
+
+priv fn has_bit(mask: u64, id: i32) -> bool { id >= 0 && id < ENCHANT_COUNT && (mask >> id.to_i64().to_u64()) & 1u64 == 1u64 }
+
+/// @derived net/minecraft/world/inventory/GrindstoneMenu.removeNonCursesFrom
+pub fn is_curse(id: i32) -> bool { has_bit(ENCH_CURSES[0], id) }
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.isSupportedItem
+priv fn supports(id: i32, item_id: i32) -> bool {
+    let .Some(row) = ench_row(item_id) else { return false }
+    has_bit(ENCH_SUPPORTED[row], id)
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.areCompatible
+priv fn compatible(a: i32, b: i32) -> bool {
+    a != b && !has_bit(ENCH_EXCLUSIVE[a.to_i64().to_u64()], b) && !has_bit(ENCH_EXCLUSIVE[b.to_i64().to_u64()], a)
+}
+
+/// @derived net/minecraft/world/item/Item.getEnchantmentValue
+priv fn enchant_value(item_id: i32) -> i32 {
+    let .Some(row) = ench_row(item_id) else { return 0 }
+    ENCH_VALUE[row].to_u64().to_i64().to_i32()
+}
+
+// ---- java.util.Random ------------------------------------------------------------
+
+priv const JAVA_MULT: u64 = 0x5DEECE66Du64
+priv const JAVA_MASK: u64 = 0xFFFFFFFFFFFFu64
+
+/// The generator stock seeds with a player's enchantment seed.
+///
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
+pub struct JavaRandom {
+    pub seed: u64
+}
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
+@overflow(wrap)
+pub fn JavaRandom.new(seed: i32) -> JavaRandom {
+    JavaRandom { seed: (seed.to_i64().to_u64() ^ JAVA_MULT) & JAVA_MASK }
+}
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
+@overflow(wrap)
+priv fn next_bits(mut r: JavaRandom, bits: u64) -> u64 {
+    r.seed = (r.seed * JAVA_MULT + 0xBu64) & JAVA_MASK
+    r.seed >> (48u64 - bits)
+}
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+pub fn java_next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    let wide: u64 = bound.to_i64().to_u64()
+    if wide & (wide - 1u64) == 0u64 { return ((wide * next_bits(mut r, 31u64)) >> 31u64).to_u32().to_i32() }
+    loop {
+        let bits: u64 = next_bits(mut r, 31u64)
+        let value: u64 = bits % wide
+        // The last partial block of 31-bit values is drawn again.
+        if bits - value + (wide - 1u64) <= 0x7FFFFFFFu64 { return value.to_u32().to_i32() }
+    }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextFloat
+priv fn next_float(mut r: JavaRandom) -> f32 {
+    next_bits(mut r, 24u64).to_u32().to_i32().to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+// ---- the enchanting table --------------------------------------------------------
+
+/// The level each of the three offers asks for; 0 where there is none.
+///
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.slotsChanged
+pub fn table_costs(seed: i32, item_id: i32, shelves: i32) -> [i32; 3] {
+    let out: [i32; 3] = [0, 0, 0]
+    if enchant_value(item_id) <= 0 { return out }
+    let power: i32 = std.num.min(shelves, 15)
+    let r = JavaRandom.new(seed)
+    for slot in 0u64..3u64 {
+        let base: i32 = java_next_int(mut r, 8) + 1 + (power / 2) + java_next_int(mut r, power + 1)
+        let cost: i32 = if slot == 0u64 {
+            std.num.max(base / 3, 1)
+        } else if slot == 1u64 {
+            base * 2 / 3 + 1
+        } else {
+            std.num.max(base, power * 2)
+        }
+        out[slot] = if cost < slot.to_u32().to_i32() + 1 { 0 } else { cost }
+    }
+    out
+}
+
+/// The highest level of `id` whose cost window holds `power`, or 0.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getAvailableEnchantmentResults
+priv fn level_at(id: i32, power: i32) -> i32 {
+    let at: u64 = id.to_i64().to_u64()
+    let level: i32 = ENCH_MAX_LEVEL[at].to_i32()
+    while level >= 1 {
+        let low: i32 = ENCH_MIN_BASE[at].to_i32() + ENCH_MIN_PER[at].to_i32() * (level - 1)
+        let high: i32 = ENCH_MAX_BASE[at].to_i32() + ENCH_MAX_PER[at].to_i32() * (level - 1)
+        if power >= low && power <= high { return level }
+        level -= 1
+    }
+    0
+}
+
+/// @derived net/minecraft/util/random/WeightedRandom.getRandomItem
+priv fn pick_weighted(mut r: JavaRandom, choices: [ItemEnchantment]) -> ItemEnchantment {
+    let total: i32 = 0
+    for c in choices { total += ENCH_WEIGHT[c.id.to_i64().to_u64()].to_i32() }
+    let at: i32 = java_next_int(mut r, total)
+    let i: u64 = 0u64
+    loop {
+        at -= ENCH_WEIGHT[choices[i].id.to_i64().to_u64()].to_i32()
+        if at < 0 { return choices[i] }
+        i += 1u64
+    }
+}
+
+/// What an offer of cost `cost` would put on the item. `r` is the table's generator seeded with the
+/// player's seed plus the offer's slot; the clue is drawn from it next.
+///
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.getEnchantmentList
+pub fn table_enchantments(mut r: JavaRandom, item_id: i32, cost: i32) -> Vec<ItemEnchantment> {
+    let out: Vec<ItemEnchantment> = []
+    let value: i32 = enchant_value(item_id)
+    if value <= 0 { return out }
+    let book: bool = item_id == ITEM_BOOK
+    let mask: u64 = if ench_row(item_id) is .Some(row) { ENCH_PRIMARY[row] } else { 0u64 }
+    // EnchantmentHelper.selectEnchantment
+    let first: i32 = java_next_int(mut r, value / 4 + 1)
+    let second: i32 = java_next_int(mut r, value / 4 + 1)
+    let level: i32 = cost + 1 + first + second
+    let a: f32 = next_float(mut r)
+    let b: f32 = next_float(mut r)
+    let spread: f32 = (a + b - 1.0f32) * 0.15f32
+    level = std.num.max((level.to_f32() + level.to_f32() * spread + 0.5f32).floor().to_i32(), 1)
+    let choices: Vec<ItemEnchantment> = []
+    for i in 0u64..ENCH_TABLE.len() {
+        let id: i32 = ENCH_TABLE[i].to_u64().to_i64().to_i32()
+        if !book && !has_bit(mask, id) { continue }
+        let at: i32 = level_at(id, level)
+        if at > 0 { choices.push(ItemEnchantment { id, level: at }) }
+    }
+    if choices.is_empty() { return out }
+    out.push(pick_weighted(mut r, choices.view_of()))
+    while java_next_int(mut r, 50) <= level {
+        let last: i32 = out[out.len() - 1u64].id
+        let kept: Vec<ItemEnchantment> = []
+        for c in choices.view_of() {
+            if compatible(last, c.id) { kept.push(c) }
+        }
+        choices = move kept
+        if choices.is_empty() { break }
+        out.push(pick_weighted(mut r, choices.view_of()))
+        level /= 2
+    }
+    // A book keeps one fewer than an item would get.
+    if book && out.len() > 1u64 {
+        let drop: u64 = java_next_int(mut r, out.len().to_u32().to_i32()).to_i64().to_u64()
+        let kept: Vec<ItemEnchantment> = []
+        for i in 0u64..out.len() {
+            if i != drop { kept.push(out[i]) }
+        }
+        out = move kept
+    }
+    out
+}
+
+/// Whether the table offers anything for this stack: a single item that can still be enchanted.
+///
+/// @derived net/minecraft/world/item/Item.isEnchantable
+pub fn can_table_enchant(item_id: i32, enchants: u64) -> bool {
+    enchants == 0u64 && (item_id == ITEM_BOOK || item_max_stack(item_id) == 1 && table_find(DAMAGEABLE_ITEMS, item_id) is .Some(_))
+}
+
+/// Bookshelves the table draws on: the ring two blocks out, each with a clear gap before it.
+///
+/// @derived net/minecraft/world/level/block/EnchantingTableBlock.isValidBookShelf
+pub fn count_nearby_bookshelves(host: WorldHost, dim: u8, table_pos: mc_world.BlockPos) -> i32 {
+    let count: i32 = 0
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            if dx != -2 && dx != 2 && dz != -2 && dz != 2 { continue }
+            for dy in 0i32..=1i32 {
+                let gap = mc_world.BlockPos { x: table_pos.x + dx / 2, y: table_pos.y + dy, z: table_pos.z + dz / 2 }
+                let between: Option<u16> = try host.get_block_in_dim(dim, gap)
+                if !mc_world.is_air_state(between ?? mc_world.STONE_STATE) { continue }
+                let shelf = mc_world.BlockPos { x: table_pos.x + dx, y: table_pos.y + dy, z: table_pos.z + dz }
+                let state: Option<u16> = try host.get_block_in_dim(dim, shelf)
+                if (state ?? mc_world.AIR_STATE) == mc_world.BOOKSHELF_STATE { count += 1 }
+            }
+        }
+    }
+    count
+}
+
+// ---- the anvil -------------------------------------------------------------------
+
+/// What an anvil offers for its two inputs.
+pub struct AnvilOffer {
+    pub out: Cell
+    /// Levels it asks for.
+    pub cost: i32 = 0
+}
+
+/// Combines enchantments from `right` onto `left` and applies the typed name. An empty `rename`
+/// takes a custom name off.
+///
+/// @derived net/minecraft/world/inventory/AnvilMenu.createResult
+pub fn anvil_offer(left: Cell, right: Cell, rename: str, creative: bool) -> AnvilOffer {
+    let nothing = AnvilOffer { out: empty_cell() }
+    if left.stack.is_empty() { return nothing }
+    let out = copy_cell(left)
+    let cost: i32 = 0
+    let renaming: i32 = 0
+    if !right.stack.is_empty() {
+        let book: bool = right.stack.item_id == ITEM_ENCHANTED_BOOK && !right.enchants.is_empty()
+        // Without durability two like tools only pass enchantments on; a material repairs nothing.
+        if !book && (right.stack.item_id != left.stack.item_id || table_find(DAMAGEABLE_ITEMS, left.stack.item_id).is_none()) {
+            return nothing
+        }
+        let fitted: bool = false
+        let refused: bool = false
+        for e in right.enchants.view_of() {
+            let have: i32 = 0
+            for h in out.enchants.view_of() {
+                if h.id == e.id { have = h.level }
+            }
+            let level: i32 = if have == e.level { e.level + 1 } else { std.num.max(e.level, have) }
+            let fits: bool = creative || left.stack.item_id == ITEM_ENCHANTED_BOOK || supports(e.id, left.stack.item_id)
+            for h in out.enchants.view_of() {
+                if h.id != e.id && !compatible(e.id, h.id) {
+                    fits = false
+                    cost += 1
+                }
+            }
+            if !fits {
+                refused = true
+                continue
+            }
+            fitted = true
+            let at: u64 = e.id.to_i64().to_u64()
+            level = std.num.min(level, ENCH_MAX_LEVEL[at].to_i32())
+            let placed: bool = false
+            for i in 0u64..out.enchants.len() {
+                if out.enchants[i].id == e.id {
+                    out.enchants[i].level = level
+                    placed = true
+                }
+            }
+            if !placed { out.enchants.push(ItemEnchantment { id: e.id, level }) }
+            let each: i32 = ENCH_ANVIL_COST[at].to_i32()
+            cost += (if book { std.num.max(1, each / 2) } else { each }) * level
+            if left.stack.count > 1 { cost = 40 }
+        }
+        if refused && !fitted { return nothing }
+    }
+    if !rename.trim().is_empty() {
+        if rename != left.name {
+            renaming = 1
+            cost += 1
+            out.name = rename.clone()
+        }
+    } else if !left.name.is_empty() {
+        renaming = 1
+        cost += 1
+        out.name = ""
+    }
+    if cost <= 0 { return nothing }
+    // Renaming alone is never too dear.
+    let price: i32 = if renaming == cost && cost >= 40 { 39 } else { cost }
+    if price >= 40 && !creative { return AnvilOffer { out: empty_cell(), cost: price } }
+    AnvilOffer { out, cost: price }
+}
+
+/// The three offers as the window shows them.
+pub struct TableOffers {
+    pub costs: [i32; 3]
+    pub ids: [i32; 3]
+    pub levels: [i32; 3]
+}
+
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.slotsChanged
+pub fn table_offers(seed: i32, item_id: i32, enchants: u64, shelves: i32) -> TableOffers {
+    let offers = TableOffers { costs: [0, 0, 0], ids: [-1, -1, -1], levels: [-1, -1, -1] }
+    if item_id <= 0 || !can_table_enchant(item_id, enchants) { return offers }
+    offers.costs = table_costs(seed, item_id, shelves)
+    for slot in 0u64..3u64 {
+        if offers.costs[slot] <= 0 { continue }
+        let r = JavaRandom.new(seed.wrapping_add(slot.to_u32().to_i32()))
+        let list = table_enchantments(mut r, item_id, offers.costs[slot])
+        if list.is_empty() { continue }
+        let clue = list[java_next_int(mut r, list.len().to_u32().to_i32()).to_i64().to_u64()]
+        offers.ids[slot] = clue.id
+        offers.levels[slot] = clue.level
+    }
+    offers
+}

@@ -56,7 +56,7 @@ const freePort = () => new Promise(resolve => {
 })
 
 // A jar is stock Mojang; anything else is MC Hyper.
-async function start (artifact, dir) {
+async function start (artifact, dir, extra = []) {
   if (artifact.endsWith('.jar')) {
     const port = await freePort()
     const rport = await freePort()
@@ -71,7 +71,7 @@ async function start (artifact, dir) {
     return { proc, port, rport, stock: true }
   }
   const proc = spawn(resolve(artifact), ['--host', '127.0.0.1', '--port', '0', '--rcon-port', '0', '--rcon-password', PASSWORD,
-    '--radius', '6', '--mobs', '0', '--max-players', '40'], { cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] })
+    '--radius', '6', '--mobs', '0', '--max-players', '40', ...extra], { cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] })
   const m = await ready(proc, /READY .*?\bport=(\d+) rcon_port=(\d+)/)
   return { proc, port: Number(m[1]), rport: Number(m[2]) }
 }

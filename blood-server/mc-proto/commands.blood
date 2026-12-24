@@ -877,6 +877,8 @@ pub fn execute_admin_command(
         } else {
             reply = "Usage: /weather <clear|rain|thunder> [seconds]"
         }
+    } else if head == "xp" || head == "experience" {
+        reply = experience_command(tokens.view_of(), mut slots)
     } else if head == "gamerule" {
         reply = gamerule_command(tokens.view_of(), mut host)
     } else if head == "clear" {
@@ -1096,4 +1098,23 @@ priv fn run_plugin_command(
         }
     }
     std.text.join(reply, "\n")
+}
+
+/// `/xp set|add <player> <levels> levels`.
+///
+/// @derived net/minecraft/server/commands/ExperienceCommand.register
+priv fn experience_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+    let usage: str = "Usage: /xp <set|add> <player> <amount> levels"
+    if tokens.len() != 5u64 || tokens[4] != "levels" || tokens[1] != "set" && tokens[1] != "add" { return usage }
+    let .Some(at) = find_player_slot_by_name(slots.view_of(), tokens[2]) else { return "Player '${tokens[2]}' not found" }
+    let amount: i64 = std.num.parse_i64(tokens[3]) catch {
+        std.Malformed { .. } => return usage,
+        std.Overflow { .. } => return usage,
+    }
+    let held: i64 = if tokens[1] == "add" { slots[at].conn.xp_level.to_i64() } else { 0i64 }
+    let level: i64 = std.num.max(0i64, std.num.min(held + std.num.max(-1000000i64, std.num.min(amount, 1000000i64)), 1000000i64))
+    slots[at].conn.xp_level = level.to_i32()
+    let xp = encode_set_experience(slots[at].conn.xp_progress, slots[at].conn.xp_level, slots[at].conn.xp_total)
+    send_packet(mut slots[at].conn, S2C_SET_EXPERIENCE, xp.view_of())
+    "Set ${slots[at].conn.username}'s experience levels to $level"
 }

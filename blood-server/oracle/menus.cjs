@@ -75,8 +75,72 @@ function cases () {
   out.push({ name: 'grind two pickaxes', block: 'grindstone', hotbar: [[id('iron_pickaxe'), 1], [id('iron_pickaxe'), 1]], clicks: [['shift', 0], ['shift', 1]] })
   out.push({ name: 'shulker refuses shulker', block: 'white_shulker_box', hotbar: [[id('red_shulker_box'), 1]], clicks: [['left', 'hotbar', 0], ['left', 'menu', 0]] })
   out.push({ name: 'split and gather', block: 'chest', hotbar: [[id('stone'), 33]], clicks: [['right', 'hotbar', 0], ['left', 'menu', 3], ['right', 'hotbar', 0], ['right', 'menu', 4], ['left', 'menu', 5], ['left', 'menu', 4], ['double', 'menu', 4]] })
+  anvilCases(out)
+  dragCases(out)
   out.push({ name: 'number key swap', block: 'barrel', hotbar: [[id('stone'), 2], [id('dirt'), 7]], clicks: [['shift', 0], ['key', 'menu', 0, 1]] })
   return out
+}
+
+// Enchantment ids are the registry's order, which is by name.
+const ENCHANTS = readdirSync(join(stockData, 'enchantment')).sort().map(f => f.slice(0, -5))
+const ench = (name, level) => ({ id: ENCHANTS.indexOf(name), level })
+// `[item, count, enchantments, name]` as a creative client writes it.
+const anvil = (name, left, right, extra = {}) => ({ name: `anvil ${name}`, block: 'anvil', hotbar: [left, right].filter(Boolean), clicks: [['shift', 0], ...(right ? [['shift', 1]] : [])], ...extra })
+
+const excluded = new Map()
+function excludes (a, b) {
+  if (!excluded.has(a)) {
+    const set = json(join(stockData, 'enchantment', `${ENCHANTS[a]}.json`)).exclusive_set
+    const list = v => v.startsWith('#') ? json(join(stockData, `tags/enchantment/${v.slice(11)}.json`)).values.flatMap(list) : [ENCHANTS.indexOf(v.slice(10))]
+    excluded.set(a, new Set([set ?? []].flat().flatMap(list)))
+  }
+  return excluded.get(a).has(b)
+}
+
+function anvilCases (out) {
+  const sword = (...e) => [id('diamond_sword'), 1, e]
+  const book = (...e) => [id('enchanted_book'), 1, e]
+  out.push(anvil('sharpness stacks', sword(ench('sharpness', 1)), sword(ench('sharpness', 1))))
+  out.push(anvil('book on sword', sword(), book(ench('sharpness', 3), ench('looting', 2), ench('unbreaking', 3), ench('mending', 1))))
+  out.push(anvil('two books', book(ench('protection', 3)), book(ench('protection', 3), ench('thorns', 1))))
+  out.push(anvil('rename only', sword(), undefined, { rename: 'Excalibur' }))
+  out.push(anvil('name removed', [id('diamond_sword'), 1, [], 'Old'], undefined, { rename: '' }))
+  out.push(anvil('name kept', [id('diamond_sword'), 1, [], 'Old'], undefined, { rename: 'Old' }))
+  out.push(anvil('material repairs nothing unworn', [id('iron_pickaxe'), 1], [id('iron_ingot'), 4]))
+  out.push(anvil('unlike items', sword(), [id('iron_sword'), 1, [ench('sharpness', 1)]]))
+  // Every enchantment pair that the data lets an item hold or refuse, then random mixtures.
+  let seed = 7
+  const next = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n }
+  const items = ['diamond_sword', 'iron_pickaxe', 'golden_axe', 'bow', 'crossbow', 'trident', 'mace', 'fishing_rod', 'diamond_helmet', 'netherite_boots', 'elytra', 'shears', 'book', 'stick', 'enchanted_book', 'carved_pumpkin']
+  const some = () => {
+    const picked = new Map()
+    // One item never holds two that exclude each other: stock walks its own in hash order.
+    for (let i = next(4); i >= 0; i--) {
+      const e = next(ENCHANTS.length)
+      if (![...picked.keys()].some(o => excludes(o, e) || excludes(e, o))) picked.set(e, { id: e, level: 1 + next(5) })
+    }
+    return [...picked.values()]
+  }
+  for (let n = 0; n < 240; n++) {
+    const item = id(items[next(items.length)])
+    const right = next(3) === 0 ? [item, 1, some()] : [id('enchanted_book'), 1, some()]
+    const survival = next(2) === 0
+    out.push(anvil(`random ${n}`, [item, 1, next(3) ? some() : []], right, { survival, rename: next(4) === 0 ? `n${n}` : undefined }))
+    if (next(3) === 0) out.at(-1).take = true
+  }
+}
+
+function dragCases (out) {
+  const drag = (name, block, kind, slots, count = 33, before = []) => out.push({ name: `drag ${name}`, block, hotbar: [[id('stone'), count], [id('stone'), 60], [id('coal'), 9]], clicks: [...before, ['left', 'hotbar', 0], ['drag', kind, slots]] })
+  drag('split five', 'chest', 0, [0, 1, 2, 3, 4])
+  drag('one each', 'chest', 1, [0, 1, 2, 3, 4])
+  drag('onto stacks', 'chest', 0, [0, 1, 2], 33, [['left', 'hotbar', 1], ['left', 'menu', 1]])
+  drag('fewer than slots', 'chest', 0, [0, 1, 2, 3, 4], 3)
+  drag('single slot', 'chest', 0, [2])
+  drag('single slot right', 'chest', 1, [2])
+  drag('creative fill', 'chest', 2, [0, 1])
+  drag('into furnace', 'furnace', 0, [0, 1, 2])
+  drag('into hopper', 'hopper', 1, [0, 1, 2, 3, 4])
 }
 
 // ---- one client working through cases ------------------------------------------------
@@ -86,10 +150,22 @@ function watch (b) {
   b.client.on('open_window', p => { state.window = { id: p.windowId, type: p.inventoryType }; state.slots = []; state.opened++ })
   b.client.on('window_items', p => { if (state.window?.id === p.windowId) { state.slots = [...p.items]; state.stateId = p.stateId } })
   b.client.on('set_slot', p => { if (state.window?.id === p.windowId) { put(p.slot, p.item); state.stateId = p.stateId } })
+  b.client.on('craft_progress_bar', p => { if (state.window?.id === p.windowId && p.property === 0) state.value = p.value })
   return state
 }
-const stack = ([item, count]) => ({ itemCount: count, itemId: item, addedComponentCount: 0, removedComponentCount: 0, components: [], removeComponents: [] })
-const shown = item => item?.itemCount ? `${data.items[item.itemId].name}x${item.itemCount}` : ''
+const stack = ([item, count, enchants, name]) => {
+  const components = []
+  if (enchants?.length) components.push({ type: item === id('enchanted_book') ? 'stored_enchantments' : 'enchantments', data: { enchantments: enchants, showTooltip: true } })
+  if (name) components.push({ type: 'custom_name', data: { type: 'string', value: name } })
+  return { itemCount: count, itemId: item, addedComponentCount: components.length, removedComponentCount: 0, components, removeComponents: [] }
+}
+// The components MC Hyper holds: enchantments and the custom name.
+const extras = item => (item.components ?? []).flatMap(c => {
+  if (c.type === 'custom_name') return [`"${c.data.value?.text?.value ?? c.data.value}"`]
+  if (c.type !== 'enchantments' && c.type !== 'stored_enchantments') return []
+  return c.data.enchantments.map(e => `${c.type === 'stored_enchantments' ? 'stored:' : ''}${ENCHANTS[e.id]}${e.level}`)
+}).sort()
+const shown = item => item?.itemCount ? `${data.items[item.itemId].name}x${item.itemCount}${extras(item).length ? `{${extras(item)}}` : ''}` : ''
 
 async function run (b, admin, state, c) {
   const [x, y, z] = b.home
@@ -109,8 +185,15 @@ async function run (b, admin, state, c) {
     await admin.run(`setblock ${at.x + clockwise[0] * sign} ${at.y} ${at.z + clockwise[1] * sign} ${other}`)
   }
   state.window = null
+  state.value = undefined
   for (let i = 0; i < 9; i++) b.client.write('set_creative_slot', { slot: 36 + i, item: c.hotbar?.[i] ? stack(c.hotbar[i]) : EMPTY })
   b.client.write('held_item_slot', { slotId: 8 })
+  if (c.survival) {
+    // Creative slots only land in creative mode, so the switch waits for them.
+    await b.sync()
+    await admin.run(`gamemode survival ${b.name}`)
+    await admin.run(`xp set ${b.name} 30 levels`)
+  }
   await b.click(at, 4, false)
   await b.sync()
   if (!state.window) return 'no window'
@@ -141,11 +224,25 @@ async function run (b, admin, state, c) {
     // Window snapshots follow each click, so the next one quotes the right state.
     await b.sync()
     if (kind === 'shift') await press(rest[0] === 0 && !c.name.startsWith('cut') ? hot(0) : c.name.startsWith('cut') ? (rest[0] === 0 ? hot(0) : 1) : c.name.startsWith('smith') && rest[0] === 3 ? 3 : hot(rest[0]), 0, 1)
+    else if (kind === 'drag') {
+      const [type, slots] = rest
+      await press(-999, type * 4, 5)
+      for (const slot of slots) await press(slot, type * 4 + 1, 5)
+      await press(-999, type * 4 + 2, 5)
+    }
     else if (kind === 'button') b.client.write('enchant_item', { windowId: state.window.id, enchantment: rest[0] })
     else if (kind === 'left') await press(where(rest[0], rest[1]), 0, 0)
     else if (kind === 'right') await press(where(rest[0], rest[1]), 1, 0)
     else if (kind === 'double') await press(where(rest[0], rest[1]), 0, 6)
     else if (kind === 'key') await press(where(rest[0], rest[1]), rest[2], 2)
+  }
+  if (c.rename !== undefined) b.client.write('name_item', { name: c.rename })
+  let price = ''
+  if (c.block === 'anvil') {
+    await b.sync()
+    await b.sync()
+    price = ` cost ${state.value ?? 0}`
+    if (c.take) await press(2, 0, 1)
   }
   if (c.until !== undefined) await b.until(() => state.slots[c.until]?.itemCount > 0)
   await b.sync()
@@ -156,7 +253,8 @@ async function run (b, admin, state, c) {
   const out = `type ${state.window.type} [${(c.grid ? own.slice(0, 1) : own).join(',')}]${c.grid ? '' : ` inv ${rest.join(',')}`}`
   b.client.write('close_window', { windowId: state.window.id })
   await b.sync()
-  return out
+  if (c.survival) await admin.run(`gamemode creative ${b.name}`)
+  return out + price
 }
 
 async function answers (artifact, list) {
