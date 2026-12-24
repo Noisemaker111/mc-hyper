@@ -131,3 +131,14 @@ Real server packs copied, one run each, both booting in parallel on a shared 8-t
 | ATM10 8.7 | 1,946 (498) / 315 s / 1,611,996 KiB | 2,413 (1,019) / 595 s / 2,021,984 KiB | coremod loading |
 
 Forge loads fewer classes because it used to skip every mod (16 false "Missing language" errors) and reach a server startup failure without them; it now loads them and stops in coremods. Both packs stop because Nashorn's `Timing.<clinit>` reads a class annotation and `Class.getAnnotation` answers null. `PACK_WOVEN` reads `transformed=0 generated=0 mixin_classes=0 mixin_handler_calls=0` for both: no woven code has executed yet, and no pack reaches a server tick.
+
+### blood-jvm runtime annotations (2026-12-24)
+
+Same pack copies, one run each on a shared 8-thread host, both on JDK 21 jmods, so wall times are not a speed comparison. Before is the class identity row above. Forge ran `980d898e8`; ATM10 ran `a5ebaa3cd`.
+
+| Real input | Before: classes (defined) / wall / peak RSS | After: classes (defined) / wall / peak RSS | After stops at |
+|---|---:|---:|---|
+| Forge 47.4.28, 1.20.1 | 1,980 (724) / 293 s / 546,924 KiB | 2,128 (775) / 255 s / 649,544 KiB | `MethodHandle.rebind` in Nashorn start-up |
+| ATM10 8.7 | 2,413 (1,019) / 595 s / 2,021,984 KiB | 2,561 (1,070) / 540 s / 2,022,888 KiB | `MethodHandle.rebind` in Nashorn start-up |
+
+Both report `transformed=0 generated=2 mixin_handler_calls=0`: no woven class or coremod has run yet. On JDK 17 jmods Forge stops much earlier, at `UnixNativeDispatcher.stat1`.
