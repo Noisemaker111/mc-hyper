@@ -172,7 +172,7 @@ async function main() {
     stdout: "pipe",
     stderr: "inherit",
   });
-  const deadline = setTimeout(() => server.kill("SIGKILL"), 20 * 60_000);
+  const deadline = setTimeout(() => server.kill("SIGKILL"), 5 * 60_000);
   let ready = false;
   let tail = "";
   for await (const chunk of server.stdout.pipeThrough(new TextDecoderStream())) {
