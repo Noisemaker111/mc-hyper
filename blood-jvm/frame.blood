@@ -105,6 +105,79 @@ priv fn method_monitor(mut vm: Vm, class_id: u32, flags: u16, base_local: u64) -
     jval_as_ref(vm.state.locals_buf.view_of()[base_local])?.to_u64()
 }
 
+/// A method without bytecode: bound by the VM, a host library, or nothing.
+/// @derived JNI §"Resolving Native Method Names"
+@inline(never)
+priv fn exec_native_frame(
+    mut vm: Vm,
+    class_id: u32,
+    method_idx: u64,
+    base_sp: u64,
+    base_local: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cidx = class_id.to_u64()
+    let m_flags = vm.classes.view_of()[cidx].methods.view_of()[method_idx].access_flags
+    let cname = vm.classes.view_of()[cidx].name.clone()
+    let mname = vm.classes.view_of()[cidx].methods.view_of()[method_idx].name.clone()
+    let mdesc = vm.classes.view_of()[cidx].methods.view_of()[method_idx].descriptor.clone()
+    if (m_flags & ACC_NATIVE) != 0u16 {
+        // Virtual / interface dispatch lands here with the declaring class known only now.
+        let slots = count_method_args(mdesc) + (if (m_flags & ACC_STATIC) != 0u16 { 0u64 } else { 1u64 })
+        let native_args: Vec<JvmVal> = Vec.with_capacity(slots)
+        let lslot = base_local
+        for _ in 0u64..slots {
+            let av = vm.state.locals_buf.view_of()[lslot]
+            native_args.push(av)
+            lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+        }
+        if cname == "java/lang/SecurityManager" && mname == "getClassContext" {
+            return .Some(.Ref { id: class_context(mut vm) })
+        }
+        if cname == "java/lang/Object" && (mname == "notify" || mname == "notifyAll") {
+            green_notify(mut vm.state, jval_as_ref(native_args.view_of()[0u64])?.to_u64(), mname == "notifyAll")
+            return .None
+        }
+        // JDK 17 declares these blocking points natively under the names later releases wrap.
+        let blocking = if cname == "java/lang/Object" && mname == "wait" {
+            "wait0"
+        } else if cname == "java/lang/Thread" && mname == "sleep" {
+            "sleepMillis"
+        } else if cname == "java/lang/Thread" && mname == "yield" {
+            "yield0"
+        } else {
+            mname.clone()
+        }
+        if try_net_native(mut vm, cname, mname, mdesc, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_process_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if linkage_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_stack_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_record_native(mut vm, cname, mname, native_args.view_of())? is .Some(ret) {
+            return ret
+        }
+        if try_green_native(mut vm, cname, blocking, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {
+            return ret
+        }
+        // Its arguments are copied out, so the host may reuse the slots above them.
+        if run_host_native(mut vm, cname, mname, mdesc, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "${cname}.${mname}${mdesc} [native]")
+        fail .NativeMethodNotImplemented { class_name: move cname, name: move mname, descriptor: move mdesc }
+    }
+    fail .NoCode { class_name: move cname, name: move mname }
+}
+
 /// @derived JVMS §2.6 frames
 priv fn exec_method_frame(
     mut vm: Vm,
@@ -123,65 +196,7 @@ priv fn exec_method_frame(
     let has_code = vm.classes.view_of()[cidx].methods.view_of()[method_idx].has_code
     let m_flags = vm.classes.view_of()[cidx].methods.view_of()[method_idx].access_flags
     if !has_code {
-        let cname = vm.classes.view_of()[cidx].name.clone()
-        let mname = vm.classes.view_of()[cidx].methods.view_of()[method_idx].name.clone()
-        let mdesc = vm.classes.view_of()[cidx].methods.view_of()[method_idx].descriptor.clone()
-        if (m_flags & ACC_NATIVE) != 0u16 {
-            // Virtual / interface dispatch lands here with the declaring class known only now.
-            let slots = count_method_args(mdesc) + (if (m_flags & ACC_STATIC) != 0u16 { 0u64 } else { 1u64 })
-            let native_args: Vec<JvmVal> = Vec.with_capacity(slots)
-            let lslot = base_local
-            for _ in 0u64..slots {
-                let av = vm.state.locals_buf.view_of()[lslot]
-                native_args.push(av)
-                lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
-            }
-            if cname == "java/lang/SecurityManager" && mname == "getClassContext" {
-                return .Some(.Ref { id: class_context(mut vm) })
-            }
-            if cname == "java/lang/Object" && (mname == "notify" || mname == "notifyAll") {
-                green_notify(mut vm.state, jval_as_ref(native_args.view_of()[0u64])?.to_u64(), mname == "notifyAll")
-                return .None
-            }
-            // JDK 17 declares these blocking points natively under the names later releases wrap.
-            let blocking = if cname == "java/lang/Object" && mname == "wait" {
-                "wait0"
-            } else if cname == "java/lang/Thread" && mname == "sleep" {
-                "sleepMillis"
-            } else if cname == "java/lang/Thread" && mname == "yield" {
-                "yield0"
-            } else {
-                mname.clone()
-            }
-            if try_net_native(mut vm, cname, mname, mdesc, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if try_process_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if linkage_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if try_stack_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if try_record_native(mut vm, cname, mname, native_args.view_of())? is .Some(ret) {
-                return ret
-            }
-            if try_green_native(mut vm, cname, blocking, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {
-                return ret
-            }
-            // Its arguments are copied out, so the host may reuse the slots above them.
-            if run_host_native(mut vm, cname, mname, mdesc, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
-                return ret
-            }
-            snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "${cname}.${mname}${mdesc} [native]")
-            fail .NativeMethodNotImplemented { class_name: move cname, name: move mname, descriptor: move mdesc }
-        }
-        fail .NoCode { class_name: move cname, name: move mname }
+        return exec_native_frame(mut vm, class_id, method_idx, base_sp, base_local)?
     }
     let intrinsic = vm.classes.view_of()[cidx].methods.view_of()[method_idx].intrinsic
     if intrinsic != INTRINSIC_NONE {

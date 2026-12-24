@@ -1,0 +1,227 @@
+/// `ldc` and the array and type-check opcodes, apart from the opcode loop: their locals would otherwise be set
+/// up and dropped by every Java frame.
+namespace jvm
+
+/// Push the constant at `idx` at `sp`.
+/// @derived JVMS §6.5.ldc
+@inline(never)
+priv fn exec_ldc(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // Number constants are read in place; the other entries own strings, so matching one copies it.
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Int { v } {
+        vm.state.eval_stack[sp] = jval_int(v)
+        return
+    }
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Float { bits } {
+        vm.state.eval_stack[sp] = JvmVal.Float { bits }
+        return
+    }
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Long { v } {
+        vm.state.eval_stack[sp] = jval_long(v)
+        return
+    }
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Double { bits } {
+        vm.state.eval_stack[sp] = JvmVal.Double { bits }
+        return
+    }
+    let v: JvmVal = match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+        .StringLit { text } => {
+            let id = vm.state.heap.intern_string(text.clone())
+            .Ref { id }
+        }
+        .ClassRef { name } => {
+            let cname = handle_for(mut vm, name.clone())?
+            let id = vm.state.heap.alloc_class_obj(move cname)
+            .Ref { id }
+        }
+        .MethodTypeLit { .. } | .MethodHandleLit { .. } | .Dynamic { .. } => link_constant(mut vm, cidx, idx, sp, next_local_base)?
+        _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
+    }
+    vm.state.eval_stack[sp] = v
+}
+
+/// @derived JVMS §6.5.newarray
+@inline(never)
+priv fn exec_newarray_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let atype = code[pc + 1u64]
+    let count = jval_as_int(vm.state.eval_stack.view_of()[sp - 1u64])?
+    if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+    let n = count.to_u64()
+    let id: u32 = match atype {
+        4u8 | 8u8 => { // T_BOOLEAN / T_BYTE
+            let v: Vec<i8> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0i8) }
+            vm.state.heap.alloc_byte_array(move v)
+        }
+        5u8 => { // T_CHAR
+            let v: Vec<u16> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0u16) }
+            vm.state.heap.alloc_char_array(move v)
+        }
+        6u8 => { // T_FLOAT
+            let v: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0.0f32) }
+            vm.state.heap.alloc_float_array(move v)
+        }
+        7u8 => { // T_DOUBLE
+            let v: Vec<f64> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0.0f64) }
+            vm.state.heap.alloc_double_array(move v)
+        }
+        9u8 => { // T_SHORT
+            let v: Vec<i16> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0i16) }
+            vm.state.heap.alloc_short_array(move v)
+        }
+        10u8 => { // T_INT
+            let v: Vec<i32> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0i32) }
+            vm.state.heap.alloc_int_array(move v)
+        }
+        11u8 => { // T_LONG
+            let v: Vec<i64> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(0i64) }
+            vm.state.heap.alloc_long_array(move v)
+        }
+        _ => fail .TypeMismatch { detail: "unknown newarray atype" }
+    }
+    vm.state.eval_stack[sp - 1u64] = .Ref { id }
+    pc += 2u64
+}
+
+/// @derived JVMS §6.5.anewarray
+@inline(never)
+priv fn exec_anewarray_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let array_class = anewarray_class(mut vm, cidx, idx)?
+    let count = jval_as_int(vm.state.eval_stack.view_of()[sp - 1u64])?
+    if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
+    let n = count.to_u64()
+    let data: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { data.push(0u32) }
+    let id = vm.state.heap.alloc_ref_array(array_class, move data)
+    vm.state.eval_stack[sp - 1u64] = .Ref { id }
+    pc += 3u64
+}
+
+/// @derived JVMS §6.5.checkcast
+@inline(never)
+priv fn exec_checkcast_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
+    if obj_ref != 0u32 {
+        if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
+            let target = handle_for(mut vm, r_target.clone())?
+            if checkcast_failure(mut vm, obj_ref, target)? is .Some(sub_cn) {
+                let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${plain_name(target)}")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ex,
+                    vm.state,
+                )
+                if hpc_opt is .Some(hpc) {
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ex }
+                    sp += 1u64
+                    pc = hpc
+                    return
+                }
+                fail .UncaughtException { ref_id: ex, pc }
+            }
+        }
+    }
+    pc += 3u64
+}
+
+/// @derived JVMS §6.5.instanceof
+@inline(never)
+priv fn exec_instanceof_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
+    let matched: i32 = if obj_ref == 0u32 {
+        0i32
+    } else if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
+        let target = handle_for(mut vm, r_target.clone())?
+        let ok = instance_of(mut vm, obj_ref, target)?
+        if ok { 1i32 } else { 0i32 }
+    } else {
+        0i32
+    }
+    vm.state.eval_stack[sp - 1u64] = jval_int(matched)
+    pc += 3u64
+}
+
+/// @derived JVMS §6.5.multianewarray
+@inline(never)
+priv fn exec_multianewarray_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let dims = code[pc + 3u64].to_u64()
+    if dims == 0u64 {
+        fail .TypeMismatch { detail: "multianewarray dims == 0" }
+    }
+    let .ClassRef { name: r_adesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "multianewarray non-Class" }
+    }
+    let adesc = r_adesc.clone()
+    sp -= dims
+    let counts: Vec<i32> = Vec.with_capacity(dims)
+    for di in 0u64..dims {
+        counts.push(jval_as_int(vm.state.eval_stack.view_of()[sp + di])?)
+    }
+    let id = alloc_multi_array(mut vm.state.heap, adesc, 0u64, counts.view_of())?
+    vm.state.eval_stack[sp] = .Ref { id }
+    sp += 1u64
+    pc += 4u64
+}
