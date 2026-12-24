@@ -8,7 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(__x86_64__) || !defined(__linux__)
+/* Blood builds a dependency's C (the client's copy of this file) without inline assembly: that build switches
+ * fibers with ucontext. */
+#if defined(__x86_64__) && defined(__linux__) && __has_extension(gnu_asm)
+#define AOT_ASM_SWITCH 1
+#else
 #include <ucontext.h>
 #endif
 
@@ -55,7 +59,7 @@ typedef struct AotFiber {
     uint64_t resp;
 
     uint8_t *stack;
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
     void *host_sp;
     void *aot_sp;
 #else
@@ -66,7 +70,7 @@ typedef struct AotFiber {
 
 static AotFiber g_fibers[AOT_MAX_FIBERS];
 
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
 __attribute__((naked, noinline))
 static void aot_ctx_switch(void **save_sp, void *load_sp) {
     __asm__ volatile(
@@ -127,7 +131,7 @@ static uint64_t aot_fiber_dispatch(
     for (uint32_t i = 0; i < n; i++) {
         f->req_extra[i] = extra_args[i];
     }
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->aot_sp, f->host_sp);
 #else
     swapcontext(&f->aot_uc, &f->host_uc);
@@ -146,7 +150,7 @@ static void aot_fiber_entry(int32_t fid) {
         f->ret_val = fn(ctx_raw, f->args[0], f->args[1], f->args[2], f->args[3], f->args[4], f->args[5]);
     }
     f->done = 1;
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->aot_sp, f->host_sp);
 #else
     swapcontext(&f->aot_uc, &f->host_uc);
@@ -254,7 +258,7 @@ static int32_t aot_fiber_launch(int32_t fid) {
     f->req_op = 0u;
     f->req_extra_argc = 0u;
 
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
     uintptr_t top_addr = ((uintptr_t)(f->stack + AOT_FIBER_STACK_SIZE)) & ~(uintptr_t)15;
     uint64_t *top = (uint64_t *)top_addr;
     top[-1] = (uint64_t)(uintptr_t)aot_fiber_trampoline; // popped by ret -> rsp == top (16B aligned!)
@@ -324,7 +328,7 @@ int32_t jvm_aot_fiber_resume(int32_t fid, uint64_t resp, uint32_t set_exc) {
     } else if (set_exc == 2u) {
         f->ctx.has_exception = 0u;
     }
-#if defined(__x86_64__) && defined(__linux__)
+#ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->host_sp, f->aot_sp);
 #else
     swapcontext(&f->host_uc, &f->aot_uc);
