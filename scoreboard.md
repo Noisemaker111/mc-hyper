@@ -109,3 +109,14 @@ Each pair is the same commit with and without `gc.blood`, same inputs, one run e
 | ATM10 8.7, cached weave | 1,619 / 194 s / 1,455,036 KiB | 1,619 / 249 s / 546,060 KiB | 7, 1.4 s / 0.30 s | `NoCode(UnionPathFilter.test)` |
 
 Before the collector, a Vanilla boot held tens of millions of dead objects: the object table and instance array alone were 1.5 GB of 3.1 GB live allocations.
+
+### blood-jvm real class loaders (2026-12-24, `eed3b883`)
+
+Real server packs, one run each, both packs booting in parallel except the last Forge run, on a shared 8-thread host; wall times are not a speed comparison.
+
+| Real input | Classes (defined by Java loaders) | Wall | Peak RSS | Stops at |
+|---|---:|---:|---:|---|
+| Forge 47.4.28, 1.20.1 (`eed3b883`) | 2,185 (863) | 158 s | 584,512 KiB | server startup catches `ClassNotFoundException: net.minecraftforge.gametest.ForgeGameTestHooks` |
+| ATM10 8.7 (`f2b6e5e4`) | 1,946 (498) | 196 s | 1,047,028 KiB | a second loader defines `com.google.gson.reflect.TypeToken`; the VM holds one class per name |
+
+The `PACK_PROGRESS` `woven=` counter reads only classes the VM loaded from its own pre-woven directory: it read 2 for Forge at `785af948` and 0 once the pack's ModLauncher defines classes itself. No pack reaches a server tick.
