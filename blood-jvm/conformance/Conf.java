@@ -101,7 +101,39 @@ public class Conf {
     ArrayList<Color> filled = new ArrayList<>(3); Collections.addAll(filled, Color.values()); r.append(filled.size()).append(filled.toArray().length).append('|');
     java.io.PrintStream original = System.err; java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream(); System.setErr(new java.io.PrintStream(captured)); System.err.print("redirected"); System.setErr(original); r.append(captured).append('|');
     java.nio.file.Path locked = java.nio.file.Files.createTempFile("conf", "lock"); try (var channel = java.nio.channels.FileChannel.open(locked, java.nio.file.StandardOpenOption.WRITE); var lock = channel.lock()) { r.append(lock.isValid()).append('|'); }
+    files(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
+  }
+
+  // The same calls on a real disk: java.io, java.nio.file, channels, zip and directory streams.
+  static void files(StringBuilder r) throws Exception {
+    java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("conf");
+    java.io.File f = new java.io.File(dir.toFile(), "a.txt");
+    try (var out = new java.io.FileOutputStream(f)) { out.write("hello".getBytes("UTF-8")); out.write('!'); }
+    try (var out = new java.io.FileOutputStream(f, true)) { out.write(" more".getBytes("UTF-8")); }
+    r.append(f.length()).append(f.exists()).append(f.isFile()).append(f.canRead()).append(f.lastModified() > 1_600_000_000_000L).append('|');
+    try (var in = new java.io.FileInputStream(f)) { r.append((char) in.read()).append(in.available()).append(in.skip(2)).append(new String(in.readAllBytes(), "UTF-8")).append(in.read()).append('|'); }
+    try (var raf = new java.io.RandomAccessFile(f, "rw")) { raf.seek(6); raf.write("MORE".getBytes("UTF-8")); raf.setLength(9); raf.seek(0); byte[] all = new byte[(int) raf.length()]; raf.readFully(all); r.append(new String(all, "UTF-8")).append(raf.getFilePointer()).append('|'); }
+    var p = dir.resolve("sub/deeper"); java.nio.file.Files.createDirectories(p);
+    var q = p.resolve("b.bin"); java.nio.file.Files.write(q, new byte[] {1, 2, 3, 4, 5});
+    r.append(java.nio.file.Files.size(q)).append(java.nio.file.Files.isDirectory(p)).append(java.nio.file.Files.readAllBytes(q)[4]).append('|');
+    var moved = dir.resolve("c.bin"); java.nio.file.Files.move(q, moved); java.nio.file.Files.copy(moved, q);
+    r.append(java.nio.file.Files.exists(q)).append(java.nio.file.Files.mismatch(q, moved)).append('|');
+    try (var ch = java.nio.channels.FileChannel.open(moved, java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
+      var buf = java.nio.ByteBuffer.allocate(3); ch.position(1); ch.read(buf); r.append(buf.get(0)).append(buf.get(2)).append(ch.position()).append(ch.size());
+      var map = ch.map(java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, 5); map.put(0, (byte) 9); map.force(); ch.truncate(2); r.append(ch.size());
+    }
+    r.append(java.nio.file.Files.readAllBytes(moved)[0]).append('|');
+    try (var names = java.nio.file.Files.list(dir)) { r.append(names.map(x -> x.getFileName().toString()).sorted().collect(Collectors.joining(","))).append('|'); }
+    var lines = dir.resolve("l.txt"); java.nio.file.Files.writeString(lines, "x\ny\n"); r.append(java.nio.file.Files.readAllLines(lines)).append('|');
+    var zip = dir.resolve("z.zip");
+    try (var z = new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(zip))) { z.putNextEntry(new java.util.zip.ZipEntry("in/side.txt")); z.write("zipped".getBytes("UTF-8")); }
+    try (var z = new java.util.zip.ZipFile(zip.toFile())) { r.append(new String(z.getInputStream(z.getEntry("in/side.txt")).readAllBytes(), "UTF-8")).append(z.size()).append('|'); }
+    try { java.nio.file.Files.readAllBytes(dir.resolve("none")); } catch (java.nio.file.NoSuchFileException ex) { r.append("NoSuchFile|"); }
+    try { new java.io.FileInputStream(dir.toFile()); } catch (java.io.FileNotFoundException ex) { r.append(ex.getMessage().endsWith("(Is a directory)")).append('|'); }
+    r.append(new java.io.File(dir.toFile(), "sub").delete()).append(java.nio.file.Files.deleteIfExists(lines)).append(new java.io.File(dir.toFile(), "sub").list().length).append('|');
+    try (var walk = java.nio.file.Files.walk(dir)) { walk.sorted(Comparator.reverseOrder()).forEach(x -> x.toFile().delete()); }
+    r.append(java.nio.file.Files.exists(dir)).append('|');
   }
 }

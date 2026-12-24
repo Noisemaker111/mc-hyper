@@ -1,0 +1,136 @@
+/// `java.util.zip.Deflater` natives, as JDK 17 and 21 declare them.
+namespace jvm
+
+priv fn zlib_failure(mut state: VmState, class_name: str, code: i32) -> JvmError {
+    let ex = state.heap.alloc_host_exception(class_name.clone(), "zlib error $code")
+    .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// Where a `Deflater` buffer argument lives: a `byte[]` region or off-heap memory.
+priv struct ZlibSpan {
+    array: Option<u64>
+    /// Start index in the array, or the off-heap address.
+    at: u64
+    len: u64
+}
+
+priv fn array_span(state: VmState, arr: JvmVal, off: JvmVal, len: JvmVal) -> ZlibSpan fails { JvmError } {
+    let r = jval_as_ref(arr)?
+    if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .ByteArray { idx } = state.heap.kinds.view_of()[r.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Deflater buffer is not a byte[]" }
+    }
+    ZlibSpan { array: .Some(idx.to_u64()), at: jval_as_int(off)?.to_u64(), len: jval_as_int(len)?.to_u64() }
+}
+
+priv fn memory_span(addr: JvmVal, len: JvmVal) -> ZlibSpan fails { JvmError } {
+    ZlibSpan { array: .None, at: jval_as_long(addr)?.to_u64(), len: jval_as_int(len)?.to_u64() }
+}
+
+priv fn read_span(state: VmState, span: ZlibSpan) -> Vec<u8> needs { AotBridgeC } {
+    let out: Vec<u8> = Vec.with_capacity(span.len)
+    if span.array is .Some(bi) {
+        let src = state.heap.byte_arrays.view_of()[bi].view_of()
+        for k in 0u64..span.len { out.push(src[span.at + k].to_u8()) }
+    } else {
+        for _ in 0u64..span.len { out.push(0u8) }
+        AotBridgeC.mem_read(span.at, mut out.items.slice_mut(0u64, span.len))
+    }
+    out
+}
+
+priv fn write_span(mut state: VmState, span: ZlibSpan, move data: Vec<u8>, n: u64) needs { AotBridgeC } {
+    if span.array is .Some(bi) {
+        for k in 0u64..n { state.heap.byte_arrays[bi][span.at + k] = byte_to_i8(data.view_of()[k].to_u16()) }
+    } else {
+        AotBridgeC.mem_write(span.at, data.slice(0u64, n).view_of())
+    }
+}
+
+/// Packs the result the way `Deflater.deflate` unpacks it: read, written, finished, params pending.
+priv fn run_deflate(mut state: VmState, id: i64, input: ZlibSpan, output: ZlibSpan, flush: JvmVal, params: JvmVal) -> JvmVal needs { AotBridgeC } fails { JvmError } {
+    let source = read_span(state, input)
+    let dest: Vec<u8> = Vec.with_capacity(output.len)
+    for _ in 0u64..output.len { dest.push(0u8) }
+    let out: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    let rc = AotBridgeC.zlib_deflate(id, source.view_of(), mut dest.items.slice_mut(0u64, output.len), jval_as_int(flush)?, jval_as_int(params)?, mut out.items.slice_mut(0u64, 4u64))
+    if rc != 0i32 { fail zlib_failure(mut state, "java/lang/InternalError", rc) }
+    let v = out.view_of()
+    write_span(mut state, output, move dest, v[1u64].to_u64())
+    let packed = v[0u64].to_u64() | (v[1u64].to_u64() << 31u64) | (v[2u64].to_u64() << 62u64) | (v[3u64].to_u64() << 63u64)
+    jval_long(if packed >= 0x8000_0000_0000_0000u64 {
+        std.i64.MIN + (packed - 0x8000_0000_0000_0000u64).to_i64()
+    } else {
+        packed.to_i64()
+    })
+}
+
+/// @derived java/util/zip/Deflater
+pub fn try_deflater_native(
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "init" && desc == "(IIZ)J" {
+        let id = AotBridgeC.zlib_deflate_init(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?)
+        if id <= 0i64 { fail zlib_failure(mut state, "java/lang/IllegalArgumentException", id.to_i32()) }
+        state.native_calls += 1u64
+        return .Some(.Some(jval_long(id)))
+    }
+    // Instance natives take `this` first, then the stream address.
+    if name == "deflateBytesBytes" && desc == "(J[BII[BIIII)J" {
+        let input = array_span(state, args[2u64], args[3u64], args[4u64])?
+        let output = array_span(state, args[5u64], args[6u64], args[7u64])?
+        let v = run_deflate(mut state, jval_as_long(args[1u64])?, input, output, args[8u64], args[9u64])?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "deflateBytesBuffer" && desc == "(J[BIIJIII)J" {
+        let input = array_span(state, args[2u64], args[3u64], args[4u64])?
+        let output = memory_span(args[5u64], args[6u64])?
+        let v = run_deflate(mut state, jval_as_long(args[1u64])?, input, output, args[7u64], args[8u64])?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "deflateBufferBytes" && desc == "(JJI[BIIII)J" {
+        let input = memory_span(args[2u64], args[3u64])?
+        let output = array_span(state, args[4u64], args[5u64], args[6u64])?
+        let v = run_deflate(mut state, jval_as_long(args[1u64])?, input, output, args[7u64], args[8u64])?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "deflateBufferBuffer" && desc == "(JJIJIII)J" {
+        let input = memory_span(args[2u64], args[3u64])?
+        let output = memory_span(args[4u64], args[5u64])?
+        let v = run_deflate(mut state, jval_as_long(args[1u64])?, input, output, args[6u64], args[7u64])?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if (name == "setDictionary" && desc == "(J[BII)V") || (name == "setDictionaryBuffer" && desc == "(JJI)V") {
+        let dict = if name == "setDictionary" {
+            array_span(state, args[1u64], args[2u64], args[3u64])?
+        } else {
+            memory_span(args[1u64], args[2u64])?
+        }
+        let rc = AotBridgeC.zlib_dictionary(jval_as_long(args[0u64])?, read_span(state, dict).view_of())
+        if rc != 0i32 { fail zlib_failure(mut state, "java/lang/IllegalArgumentException", rc) }
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    if name == "getAdler" && desc == "(J)I" {
+        let v = AotBridgeC.zlib_adler(jval_as_long(args[0u64])?).to_u64()
+        let signed = if v >= 0x8000_0000u64 { (v.to_i64() - 0x1_0000_0000i64).to_i32() } else { v.to_i32() }
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(signed)))
+    }
+    if (name == "reset" || name == "end") && desc == "(J)V" {
+        let id = jval_as_long(args[0u64])?
+        let rc = if name == "reset" { AotBridgeC.zlib_reset(id) } else { AotBridgeC.zlib_end(id) }
+        if rc != 0i32 { fail zlib_failure(mut state, "java/lang/InternalError", rc) }
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    .None
+}

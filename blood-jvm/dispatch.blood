@@ -17,6 +17,16 @@ priv fn try_host_native(
     if try_string_get_bytes_into(owner, name, desc, args, mut state)? is .Some(res) {
         return .Some(res)
     }
+    if owner.starts_with("java/io/") || owner.starts_with("sun/nio/") || owner == "java/nio/MappedMemoryUtils" {
+        if try_posix_file_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+    }
+    if owner == "java/util/zip/Deflater" {
+        if try_deflater_native(name, desc, args, classes, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+    }
     // ── Minecraft World Host Bridge (`mc/World` / `net/minecraft/world/World`) ──
     if owner == "mc/World" || owner == "net/minecraft/world/World" {
         state.native_calls += 1u64
@@ -364,7 +374,7 @@ pub fn str_utf16_char_at(s: str, idx: i32) -> i32 fails { JvmError } {
 /// from the referenced class, not the receiver's, so a subclass field with the same name (routine in
 /// obfuscated jars) never shadows it. Layouts are prefix-inherited: the slot holds for every subclass.
 /// @derived JVMS §5.4.3.2
-priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { std.sys.Fs } fails { JvmError } {
+priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "field access non-Fieldref" }
     }
@@ -492,7 +502,7 @@ priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -
 }
 
 /// @derived JVMS §6.5.checkcast
-priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { std.sys.Fs } fails { JvmError } {
+priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if is_subclass_of(vm.classes.view_of(), sub_cid, target_name) {
         return true
     }
@@ -538,7 +548,7 @@ priv fn resolve_method_walk_vm(
     mut vm: Vm,
     start_cid: u32,
     key: str,
-) -> Option<(u32, u64)> needs { std.sys.Fs } fails { JvmError } {
+) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if resolve_method_walk(vm.classes.view_of(), start_cid, key) is .Some(found) {
         return .Some(found)
     }
@@ -587,7 +597,7 @@ priv fn resolve_static_field_walk_vm(
     mut vm: Vm,
     start_cid: u32,
     fname: str,
-) -> Option<(u32, u64)> needs { std.sys.Fs } fails { JvmError } {
+) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if resolve_static_field_walk(vm.classes.view_of(), start_cid, fname) is .Some(found) {
         return .Some(found)
     }
