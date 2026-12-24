@@ -550,36 +550,119 @@ priv fn Vm.invoke_member(
     fail .MethodNotFound { class_name: owner, name: name.clone(), descriptor: desc.clone() }
 }
 
+/// The entries the VM keeps resolved; the natives that need raw pool indices or tags are not served.
 /// @derived jdk/internal/reflect/ConstantPool
 priv fn constant_pool_native(
     mname: str,
     call_args: [JvmVal],
     mut vm: Vm,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if call_args.len() < 3u64 || !mname.ends_with("At0") { return .None }
+    let sized = mname == "getSize0"
+    let member = mname == "getMethodAt0" || mname == "getMethodAtIfLoaded0" || mname == "getFieldAt0" || mname == "getFieldAtIfLoaded0"
+    let typed = mname == "getClassAt0" || mname == "getClassAtIfLoaded0" || mname == "getMemberRefInfoAt0" || mname == "getStringAt0"
+        || mname == "getIntAt0" || mname == "getLongAt0" || mname == "getFloatAt0" || mname == "getDoubleAt0" || mname == "getUTF8At0"
+    if !(sized || member || typed) || call_args.len() < (if sized { 2u64 } else { 3u64 }) { return .None }
     let .Some(holder) = annotated_of(vm.state.heap, jval_as_ref(call_args[1u64])?) else { return .None }
     let .Some(cid) = annotated_class(mut vm, holder.owner)? else { return .None }
-    let at = jval_as_int(call_args[2u64])?.to_u64()
-    let c = vm.classes.view_of()[cid.to_u64()]
+    vm.state.native_calls += 1u64
+    let len = vm.classes.view_of()[cid.to_u64()].cp_resolved.len()
+    if sized { return .Some(.Some(jval_int(len.to_i32()))) }
+    let index = jval_as_int(call_args[2u64])?
+    if index < 0i32 || index.to_u64() >= len { fail illegal_argument(mut vm, "Constant pool index out of bounds") }
+    let at = index.to_u64()
     if mname == "getUTF8At0" {
+        let c = vm.classes.view_of()[cid.to_u64()]
         if at >= c.reflect.utf8.len() {
-            fail .TypeMismatch { detail: "ConstantPool.getUTF8At: index is not a UTF-8 entry" }
+            fail .TypeMismatch { detail: "ConstantPool.getUTF8At: the pool's UTF-8 entries are kept only for annotated classes" }
         }
         let text = c.reflect.utf8.view_of()[at].clone()
         return .Some(.Some(.Ref { id: vm.state.heap.alloc_string(move text) }))
     }
-    if at >= c.cp_resolved.len() {
-        fail .TypeMismatch { detail: "ConstantPool index out of bounds" }
+    if member {
+        let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[at] else {
+            fail illegal_argument(mut vm, "Wrong type at constant pool index")
+        }
+        let owner = o.clone()
+        let name = n.clone()
+        let descriptor = d.clone()
+        let field = mname.starts_with("getFieldAt")
+        if field == descriptor.starts_with("(") { fail illegal_argument(mut vm, "Wrong type at constant pool index") }
+        if mname.ends_with("IfLoaded0") && vm.state.class_map.lookup(owner) is .None { return .Some(.Some(jval_null())) }
+        let found = if field {
+            pool_field(mut vm, owner.clone(), name, descriptor)?
+        } else {
+            pool_method(mut vm, owner, name, descriptor)?
+        }
+        let .Some(mirror) = found else {
+            let ex = vm.state.heap.alloc_host_exception("java/lang/RuntimeException", "Unable to look up ${if field { "field" } else { "method" }} in target class")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        return .Some(.Some(.Ref { id: mirror }))
     }
-    let value: Option<JvmVal> = match c.cp_resolved.view_of()[at] {
+    let value: Option<JvmVal> = match vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[at] {
         .Int { v } => if mname == "getIntAt0" { .Some(jval_int(v)) } else { .None }
         .Long { v } => if mname == "getLongAt0" { .Some(.Long { v }) } else { .None }
         .Float { bits } => if mname == "getFloatAt0" { .Some(.Float { bits }) } else { .None }
         .Double { bits } => if mname == "getDoubleAt0" { .Some(.Double { bits }) } else { .None }
+        .StringLit { text } => if mname == "getStringAt0" { .Some(.Ref { id: vm.state.heap.intern_string(text.clone()) }) } else { .None }
+        .ClassRef { name } => if mname == "getClassAt0" || mname == "getClassAtIfLoaded0" {
+            let handle = name.clone()
+            if mname == "getClassAtIfLoaded0" && vm.state.class_map.lookup(handle) is .None {
+                .Some(jval_null())
+            } else {
+                let _cid = annotated_class(mut vm, handle)?
+                .Some(class_mirror(mut vm, handle))
+            }
+        } else { .None }
+        .MemberRef { owner, name, descriptor, .. } => if mname == "getMemberRefInfoAt0" {
+            let parts: [str; 3] = [plain_name(owner), name.clone(), descriptor.clone()]
+            let refs: Vec<u32> = Vec.with_capacity(3u64)
+            for part in parts { refs.push(vm.state.heap.intern_string(part.clone())) }
+            .Some(.Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move refs) })
+        } else { .None }
         _ => .None
     }
-    let .Some(found) = value else {
-        fail .TypeMismatch { detail: "ConstantPool entry has another type" }
-    }
+    let .Some(found) = value else { fail illegal_argument(mut vm, "Wrong type at constant pool index") }
     .Some(.Some(found))
+}
+
+/// @derived java/lang/IllegalArgumentException
+priv fn illegal_argument(mut vm: Vm, message: str) -> JvmError {
+    let ex = vm.state.heap.alloc_host_exception("java/lang/IllegalArgumentException", message.clone())
+    .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// The method or constructor `owner` itself declares, as HotSpot's `find_method` does.
+/// @derived jdk/internal/reflect/ConstantPool.getMethodAt
+priv fn pool_method(mut vm: Vm, owner: str, name: str, descriptor: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(cid) = annotated_class(mut vm, owner)? else { return .None }
+    let flags: Option<u16> = for m in vm.classes.view_of()[cid.to_u64()].methods.view_of() {
+        if m.name == name && m.descriptor == descriptor { break .Some(m.access_flags) }
+    } else {
+        .None
+    }
+    let .Some(access) = flags else { return .None }
+    .Some(vm.state.heap.alloc_reflect_method(owner.clone(), name.clone(), descriptor.clone(), (access & ACC_STATIC) != 0u16, access))
+}
+
+/// The field `owner` declares or inherits (JVMS §5.4.3.2).
+/// @derived jdk/internal/reflect/ConstantPool.getFieldAt
+priv fn pool_field(mut vm: Vm, owner: str, name: str, descriptor: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let pending: Vec<str> = [owner.clone()]
+    while pending.len() > 0u64 {
+        let handle = pending.pop() catch { NotFound => break }
+        let .Some(cid) = annotated_class(mut vm, handle)? else { continue }
+        let flags: Option<u16> = for f in vm.classes.view_of()[cid.to_u64()].fields_meta.view_of() {
+            if f.name == name && f.descriptor == descriptor { break .Some(f.access_flags) }
+        } else {
+            .None
+        }
+        if flags is .Some(access) {
+            return .Some(vm.state.heap.alloc_reflect_field(handle.clone(), name.clone(), descriptor.clone(), (access & ACC_STATIC) != 0u16, access))
+        }
+        let c = vm.classes.view_of()[cid.to_u64()]
+        if !c.super_name.is_empty() { pending.push(c.super_name.clone()) }
+        for i in c.interface_names.view_of() { pending.push(i.clone()) }
+    }
+    .None
 }
