@@ -120,3 +120,14 @@ Real server packs, one run each, both packs booting in parallel except the last 
 | ATM10 8.7 (`f2b6e5e4`) | 1,946 (498) | 196 s | 1,047,028 KiB | a second loader defines `com.google.gson.reflect.TypeToken`; the VM holds one class per name |
 
 The `PACK_PROGRESS` `woven=` counter reads only classes the VM loaded from its own pre-woven directory: it read 2 for Forge at `785af948` and 0 once the pack's ModLauncher defines classes itself. No pack reaches a server tick.
+
+### blood-jvm class identity (2026-12-24)
+
+Real server packs copied, one run each, both booting in parallel on a shared 8-thread host (load 9-20), so wall times are not a speed comparison. Before is `f7a7898`; after is the commit that adds this table.
+
+| Real input | Before: classes (defined) / wall / peak RSS | After: classes (defined) / wall / peak RSS | After stops at |
+|---|---:|---:|---|
+| Forge 47.4.28, 1.20.1 | 2,185 (863) / 304 s / 586,596 KiB | 1,980 (724) / 293 s / 546,924 KiB | coremod loading |
+| ATM10 8.7 | 1,946 (498) / 315 s / 1,611,996 KiB | 2,413 (1,019) / 595 s / 2,021,984 KiB | coremod loading |
+
+Forge loads fewer classes because it used to skip every mod (16 false "Missing language" errors) and reach a server startup failure without them; it now loads them and stops in coremods. Both packs stop because Nashorn's `Timing.<clinit>` reads a class annotation and `Class.getAnnotation` answers null. `PACK_WOVEN` reads `transformed=0 generated=0 mixin_classes=0 mixin_handler_calls=0` for both: no woven code has executed yet, and no pack reaches a server tick.

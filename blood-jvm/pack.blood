@@ -735,14 +735,14 @@ pub fn ClassPathIndex.read_class_bytes(
     .Some((move bytes, kind))
 }
 
-/// Read unfolded `META-INF/MANIFEST.MF` headers from the specific JAR archive that owns `class_name`.
+/// The `META-INF/MANIFEST.MF` headers that describe `class_name`'s package in the JAR archive that owns it.
 /// @derived java/lang/Class.getPackage
 pub fn ClassPathIndex.read_class_manifest_attrs(
     mut cp: ClassPathIndex,
     class_name: str,
 ) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
-    let .Some(loc) = cp.class_entries.lookup(class_name) else {
+    let .Some(loc) = cp.class_entries.lookup(plain_name(class_name)) else {
         return out
     }
     let aidx = loc.archive_idx
@@ -771,17 +771,7 @@ pub fn ClassPathIndex.read_class_manifest_attrs(
     let text = std.text.from_utf8_slice(raw.view_of()) catch {
         std.Malformed { .. } => return out
     }
-    for ln in unfold_manifest_lines(text).view_of() {
-        let ci_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound { .. } => .None }
-        if ci_opt is .Some(ci) {
-            let k = ln[0u64..ci].trim().clone()
-            let v = ln[ci + 1u64..ln.len()].trim().clone()
-            if !k.is_empty() && !out.contains(k) {
-                out.insert(move k, move v)
-            }
-        }
-    }
-    out
+    manifest_package_attrs(text, class_name)
 }
 
 /// Class files are resources too; they are indexed under their class name.

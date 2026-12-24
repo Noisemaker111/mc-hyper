@@ -114,6 +114,7 @@ public class Conf {
     generics(r);
     loaders(r);
     twins(r);
+    r.append(System.in != null).append(new javax.script.SimpleScriptContext().getReader() != null).append(Conf.class.getModule().getClassLoader() == Conf.class.getClassLoader()).append(ClassLoader.getSystemClassLoader().getResource("Conf.class") != null).append('|');
     services(r);
     signers(r);
     System.out.println(r);

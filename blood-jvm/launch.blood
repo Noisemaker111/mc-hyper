@@ -73,6 +73,13 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
         let _unix = try vm.ensure_class_loaded("sun/nio/fs/UnixException")
     }
 
+    // Before `main`'s arguments exist: it allocates, and nothing roots them until the call.
+    let stdin = try open_standard_input(mut vm)
+    if stdin is .Err(_) {
+        write_line("PACK_BLOCKER System.in could not be opened")?
+        return 1u8
+    }
+
     // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
     let main_argv = if opts.program_args.is_empty() { spec.program_args.view_of() } else { opts.program_args.view_of() }
     let arg_refs: Vec<u32> = Vec.with_capacity(main_argv.len())
@@ -238,4 +245,14 @@ pub fn fmt_jvm_err(e: JvmError) -> str {
         .StepLimitExceeded { steps } => "StepLimitExceeded($steps)"
         .DaemonParked => "DaemonParked"
     }
+}
+
+/// `System.in` over file descriptor 0, as `System.initPhase1` builds it.
+/// @derived java/lang/System.initPhase1
+priv fn open_standard_input(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.classpath.class_entries.contains("java/io/FileInputStream") { return }
+    let descriptor = vm.new_instance("java/io/FileDescriptor", "(I)V", [jval_int(0i32)])?
+    let file = vm.new_instance("java/io/FileInputStream", "(Ljava/io/FileDescriptor;)V", [.Ref { id: descriptor }])?
+    let buffered = vm.new_instance("java/io/BufferedInputStream", "(Ljava/io/InputStream;)V", [.Ref { id: file }])?
+    vm.state.std_streams.insert("in", .Ref { id: buffered })
 }

@@ -71,6 +71,37 @@ pub fn unfold_manifest_lines(text: str) -> Vec<str> {
     out
 }
 
+/// The attributes a manifest gives `class_name`'s package: the main section, overridden by the section named
+/// for that package. Sections of other packages say nothing about it.
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#package-sealing
+pub fn manifest_package_attrs(text: str, class_name: str) -> Map<str, str> {
+    let end: u64 = 0u64
+    for i in 0u64..class_name.len() {
+        if class_name.byte(i) == 47u8 { end = i + 1u64 }
+    }
+    let package = class_name[0u64..end].clone()
+    let main: Map<str, str> = Map.new()
+    let own: Map<str, str> = Map.new()
+    let section: str = ""
+    for ln in unfold_manifest_lines(text).view_of() {
+        let ci_opt: Option<u64> = try { .Some(ln.find(":")?) } catch { NotFound { .. } => .None }
+        let .Some(ci) = ci_opt else { continue }
+        let key = ln[0u64..ci].trim().clone()
+        let value = ln[ci + 1u64..ln.len()].trim().clone()
+        if key == "Name" {
+            section = move value
+        } else if section.is_empty() {
+            main.insert(move key, move value)
+        } else if section == package {
+            own.insert(move key, move value)
+        }
+    }
+    for key in ["Specification-Title", "Specification-Version", "Specification-Vendor", "Implementation-Title", "Implementation-Version", "Implementation-Vendor"] {
+        if own.lookup(key) is .None && main.lookup(key) is .Some(value) { own.insert(key.clone(), value.clone()) }
+    }
+    own
+}
+
 /// Parse `Main-Class`, `Class-Path`, and `Multi-Release` from a JAR `META-INF/MANIFEST.MF`.
 /// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#main-attributes
 pub fn parse_jar_manifest(raw: [u8]) -> JarManifestInfo {
