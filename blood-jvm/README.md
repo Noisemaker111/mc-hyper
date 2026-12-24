@@ -154,6 +154,6 @@ blood build jvm_cli.main --release -o blood-jvm
 
 The VM builds natively on Windows x86-64 (`windows_files.c`, `windows_net.c`, `windows_green.c`; `aot_bridge.c` and `zlib_bridge.c` carry their own Windows branches). The bridges speak the Linux ABI the VM expects. `java.util.zip` needs `zlib1.dll` on `PATH`; interface listing returns an error.
 
-No Java program runs on it yet. With a Windows JDK 21 the boot stops in `sun.nio.fs.WindowsFileSystem`, "Default directory is not an absolute path": the VM still sets Unix system properties and implements only the Unix JDK's file natives. JDK 25 has no `.jmod` files, which `run-pack` needs.
+No Java program runs on it yet. With a Windows JDK 21 the boot stops at the native `java/io/WinNTFileSystem.canonicalize0`: the VM implements only the Unix JDK's file natives and sets Unix system properties (pass `--pack` as an absolute path). JDK 25 has no `.jmod` files, which `run-pack` needs.
 
 No file in a Blood package may carry the Unix executable bit: Windows cannot keep it, so the package's hash never matches there.
