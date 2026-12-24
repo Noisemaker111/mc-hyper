@@ -11,7 +11,7 @@ The single place for live progress and gaps. Update the affected row after each 
 | Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
 | Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |
 | Plugins | A small test plugin's command works | No published plugin command completes; `a_real_plugin_enables_and_runs_its_command_on_the_blood_vm` failed at the last Refract run |
-| Modpacks on `blood-jvm` | ATM10 runs past its script coremods into NeoForge mod discovery (module descriptors for the mod jars); no stop found in 16 billion bytecode steps | No woven code has run and no pack reaches a server tick; a boot does not yet finish inside a 5-minute probe |
+| Modpacks on `blood-jvm` | ATM10 runs past its script coremods into NeoForge mod discovery (module descriptors for the mod jars); no stop found in 16 billion bytecode steps. Forge 47.4.28 gets through module setup to ModLauncher's first log lines again (a module limit had stopped it in 2 s) | No woven code has run and no pack reaches a server tick; a boot does not yet finish inside a 5-minute probe |
 | Speed | Component benchmarks only | Gameplay A/B against stock once stock-client play passes |
 
 Missing natives and JDK stand-ins, by pack: [docs/jvm-gaps.md](docs/jvm-gaps.md). The dated sections below are measurement history; where they disagree with this table, the table is newer.

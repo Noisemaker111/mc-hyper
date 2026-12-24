@@ -10,6 +10,7 @@ pub fn ensure_boot_layer(mut vm: Vm, sp: u64, next_local_base: u64) -> u32 needs
     if vm.state.pack_root.is_empty() { return 0u32 }
     let .Some(cid) = vm.try_ensure_class_loaded("jdk/internal/module/ModuleBootstrap")? else { return 0u32 }
     vm.state.booting_layer = true
+    hide_flight_recorder(mut vm)?
     ensure_class_init(mut vm, cid, sp, next_local_base)?
     let .Some(boot) = resolve_method_walk_vm(mut vm, cid, "boot()Ljava/lang/ModuleLayer;")? else {
         fail .MethodNotFound { class_name: "jdk/internal/module/ModuleBootstrap", name: "boot", descriptor: "()Ljava/lang/ModuleLayer;" }
@@ -18,4 +19,79 @@ pub fn ensure_boot_layer(mut vm: Vm, sp: u64, next_local_base: u64) -> u32 needs
     if layer is .Some(.Ref { id }) { vm.state.boot_layer_ref = id }
     vm.state.booting_layer = false
     vm.state.boot_layer_ref
+}
+
+/// This VM has no flight recorder, so it shows Java the module graph of a `jlink` image built without
+/// `jdk.jfr`: code that asks for the module (Minecraft's profiler does) then takes its no-recorder path.
+/// A module limit also hides every module path module it does not name, so those are named too. A launch
+/// with its own `--limit-modules` keeps it.
+/// @derived jdk/internal/module/ModuleBootstrap.limitFinder
+priv fn hide_flight_recorder(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.sys_props.contains("jdk.module.limitmods") { return }
+    let kept = modules_without_jfr(vm.state.sys_props.lookup("java.home") ?? "")
+    if kept.is_empty() { return }
+    let path = vm.state.sys_props.lookup("jdk.module.path") ?? ""
+    if !path.is_empty() {
+        for name in module_path_names(mut vm, path)?.view_of() {
+            kept.push(",")
+            kept.push(name)
+        }
+    }
+    let key: JvmVal = .Ref { id: vm.state.heap.alloc_string("jdk.module.limitmods") }
+    let value: JvmVal = .Ref { id: vm.state.heap.alloc_string(move kept) }
+    let _old = vm.invoke_static("java/lang/System", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", [key, value])?
+}
+
+/// The system modules of the JDK's `release` file other than the flight recorder's; empty when it lists none.
+/// @derived jdk/internal/module/ModuleBootstrap.limitFinder
+priv fn modules_without_jfr(java_home: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(java_home, "release")) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let kept: Vec<str> = []
+    for line in text.lines().view_of() {
+        if !line.starts_with("MODULES=\"") || line.len() <= 10u64 { continue }
+        let listed = line.replace("MODULES=", "").replace("\"", "")
+        for name in listed.split(" ").view_of() {
+            if name != "jdk.jfr" && name != "jdk.management.jfr" { kept.push(name.clone()) }
+        }
+    }
+    std.text.join(kept, ",")
+}
+
+/// The names the JDK's own `ModuleFinder` gives the modules on the module path, automatic ones included.
+/// @derived java/lang/module/ModuleFinder.of, findAll
+priv fn module_path_names(mut vm: Vm, path: str) -> Vec<str> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let paths: Vec<u32> = []
+    for entry in path.split(vm.state.sys_props.lookup("path.separator") ?? ":").view_of() {
+        if entry.is_empty() { continue }
+        let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(entry.clone()) }
+        let none: JvmVal = .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/String;", []) }
+        paths.push(pinned(mut vm, vm.invoke_static("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [text, none])?)?)
+    }
+    let entries: JvmVal = .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/nio/file/Path;", paths.clone()) }
+    let finder = pinned(mut vm, vm.invoke_static("java/lang/module/ModuleFinder", "of", "([Ljava/nio/file/Path;)Ljava/lang/module/ModuleFinder;", [entries])?)?
+    let found = pinned(mut vm, vm.invoke_instance(finder, "findAll", "()Ljava/util/Set;", [])?)?
+    let array = pinned(mut vm, vm.invoke_instance(found, "toArray", "()[Ljava/lang/Object;", [])?)?
+    let names: Vec<str> = []
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] else { fail .TypeMismatch { detail: "toArray returned no array" } }
+    for reference in vm.state.heap.ref_arrays.view_of()[idx.to_u64()].clone().view_of() {
+        let descriptor = pinned(mut vm, vm.invoke_instance(reference, "descriptor", "()Ljava/lang/module/ModuleDescriptor;", [])?)?
+        let name = pinned(mut vm, vm.invoke_instance(descriptor, "name", "()Ljava/lang/String;", [])?)?
+        names.push(heap_read_string(vm.state.heap, name)?)
+        vm.unpin(name)
+        vm.unpin(descriptor)
+    }
+    for held in paths.view_of() { vm.unpin(held) }
+    for held in [finder, found, array] { vm.unpin(held) }
+    move names
+}
+
+/// Keeps a returned object alive across the next Java call; the caller unpins it.
+/// @derived JNI NewGlobalRef
+priv fn pinned(mut vm: Vm, value: Option<JvmVal>) -> u32 fails { JvmError } {
+    let .Some(.Ref { id }) = value else { fail .TypeMismatch { detail: "expected an object" } }
+    vm.pin(id)
+    id
 }
