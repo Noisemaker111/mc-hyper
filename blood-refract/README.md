@@ -16,7 +16,8 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
 - All missing older items receive distinct keys: a durability override in 1.12.2 or
   CustomModelData in 1.19.4 and 1.20.1. The optional resource pack builds item models/textures from an
   operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
-  Placed blocks use fallback states.
+  Placed blocks use fallback states. Blocks and items Mojang only renamed (`grass`/`short_grass`,
+  `scute`/`turtle_scute`) map to each other, and a 1.12.2 id stands for one server item only.
 - 1.21.4 configuration sends the 325 entries of all 12 vanilla synced registries, and 546 tags
   in 13 registries. The tag generator resolves nested tags using Mojang's vanilla definitions
   and exact client IDs, and requires the result to match a clean Mojang server's configuration.
@@ -48,7 +49,8 @@ wire column, and verify all 1,332 giveable items through MC Hyper's real invento
 1.21.4 client checks every registry packet byte against stock,
 and every tag membership against stock (set order is irrelevant). Pass the optional client JAR
 to also download both packs from the game port, verify their hashes, and check a model is present
-for every missing item. Each bot exercises all recipes advertised by MC Hyper's craft command
+for every missing item. Each bot also places every ground-placeable block item with its own packets and sees back the stock
+result in its own block ids. Each bot exercises all recipes advertised by MC Hyper's craft command
 with actual vanilla ingredients, then enters the End and checks the Ender Dragon boss bar. The
 wire tests separately cover sound IDs, scoreboard updates, particles, and the 1.20.1 recipe adapter.
 

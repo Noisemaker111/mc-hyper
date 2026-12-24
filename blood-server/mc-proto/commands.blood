@@ -406,6 +406,107 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id:
     }
 }
 
+/// `/locate structure|biome <name>` from the player, or from spawn for the console.
+///
+/// @derived net/minecraft/server/commands/LocateCommand.locateStructure
+priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str {
+    let reply: str = ""
+    let (ox, oz): (i32, i32) = match actor_idx_opt {
+        .Some(ai) => (floor_f64_i32_cmd(slots[ai].conn.x), floor_f64_i32_cmd(slots[ai].conn.z)),
+        .None => (floor_f64_i32_cmd(host.spawn_x), floor_f64_i32_cmd(host.spawn_z)),
+    }
+    if tokens.len() >= 3u64 && tokens[1] == "structure" {
+        let skind = tokens[2]
+        let is_nether_struct: bool = skind == "fortress"
+            || skind == "minecraft:fortress"
+            || skind == "nether_fortress"
+            || skind == "minecraft:nether_fortress"
+            || skind == "bastion_remnant"
+            || skind == "minecraft:bastion_remnant"
+            || skind == "bastion"
+            || skind == "minecraft:bastion"
+        let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
+            mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
+        } else {
+            mc_world.locate_overworld_structure(host.seed.to_i64(), host.overworld_gen.router, skind, ox, oz)
+        }
+        if loc_res is .Some((sx, sy, sz)) {
+            let ddx: f64 = (sx - ox).to_f64()
+            let ddz: f64 = (sz - oz).to_f64()
+            let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
+            reply = "The nearest ${skind} is at [${sx}, ${sy}, ${sz}] (${dist} blocks away)"
+        } else {
+            reply = "Could not find a structure of type '${skind}' within reasonable distance"
+        }
+    } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
+        let bkind = tokens[2]
+        if mc_world.locate_overworld_biome(host.overworld_gen.router, bkind, ox, oz) is .Some((bx, by, bz)) {
+            let ddx: f64 = (bx - ox).to_f64()
+            let ddz: f64 = (bz - oz).to_f64()
+            let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
+            reply = "The nearest ${bkind} is at [${bx}, ${by}, ${bz}] (${dist} blocks away)"
+        } else {
+            reply = "Could not find a biome of type '${bkind}' within reasonable distance"
+        }
+    } else {
+        reply = "Usage: /locate <structure|biome> <name>"
+    }
+    reply
+}
+
+/// `/setblock <x y z> <block>` and `/fill <x y z> <x y z> <block>`, absolute coordinates.
+///
+/// @derived net/minecraft/server/commands/FillCommand.fillBlocks
+priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let usage: str = if fill { "Usage: /fill <x y z> <x y z> <block>" } else { "Usage: /setblock <x y z> <block>" }
+    let corners: u64 = if fill { 2u64 } else { 1u64 }
+    if tokens.len() != 2u64 + corners * 3u64 { return usage }
+    let at: Vec<i32> = []
+    for i in 1u64..(1u64 + corners * 3u64) {
+        let v: i64 = std.num.parse_i64(tokens[i]) catch {
+            std.Malformed { .. } => 2000000000i64,
+            std.Overflow { .. } => 2000000000i64,
+        }
+        if v == 2000000000i64 { return usage }
+        at.push(v.to_i32())
+    }
+    if !fill {
+        for i in 0u64..3u64 { at.push(at[i]) }
+    }
+    let spec: str = tokens[tokens.len() - 1u64].clone()
+    let cut: u64 = spec.find("[") catch { NotFound => spec.len() }
+    if worldgen.block_default_state_1211(spec[0u64..cut].clone()) is .None { return "Unknown block '${spec}'" }
+    let state: u16 = worldgen.parse_block_state_str_1211(spec)
+    let lo_x: i32 = if at[0u64] < at[3u64] { at[0u64] } else { at[3u64] }
+    let lo_y: i32 = if at[1u64] < at[4u64] { at[1u64] } else { at[4u64] }
+    let lo_z: i32 = if at[2u64] < at[5u64] { at[2u64] } else { at[5u64] }
+    let hi_x: i32 = if at[0u64] < at[3u64] { at[3u64] } else { at[0u64] }
+    let hi_y: i32 = if at[1u64] < at[4u64] { at[4u64] } else { at[1u64] }
+    let hi_z: i32 = if at[2u64] < at[5u64] { at[5u64] } else { at[2u64] }
+    let volume: i64 = (hi_x - lo_x + 1).to_i64() * (hi_y - lo_y + 1).to_i64() * (hi_z - lo_z + 1).to_i64()
+    if volume > 32768i64 { return "Too many blocks in the specified area (maximum 32768)" }
+    let changed: i64 = 0i64
+    for x in lo_x..(hi_x + 1) {
+        for y in lo_y..(hi_y + 1) {
+            for z in lo_z..(hi_z + 1) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let set = try host.set_block_in_dim(dim, pos, state)
+                match set {
+                    .Ok(old) => {
+                        if old != state {
+                            changed += 1i64
+                            let upd = encode_block_update(pos, state.to_i32())
+                            broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                        }
+                    },
+                    .Err(_) => return "That position is not loaded",
+                }
+            }
+        }
+    }
+    "Changed ${changed} block(s)"
+}
+
 /// Unified operator & player slash-command executor shared by in-game `C2S_CHAT_COMMAND`
 /// (`actor_idx_opt = .Some(idx)`) and remote RCON TCP `SERVERDATA_EXECCOMMAND` (`actor_idx_opt = .None`).
 /// Returns `(reply_text, need_visibility_sync)`.
@@ -510,46 +611,13 @@ pub fn execute_admin_command(
             }
         }
     } else if head == "locate" {
-        let (ox, oz): (i32, i32) = match actor_idx_opt {
-            .Some(ai) => (floor_f64_i32_cmd(slots[ai].conn.x), floor_f64_i32_cmd(slots[ai].conn.z)),
-            .None => (floor_f64_i32_cmd(host.spawn_x), floor_f64_i32_cmd(host.spawn_z)),
+        reply = locate_command(tokens.view_of(), actor_idx_opt, slots.view_of(), mut host)
+    } else if head == "setblock" || head == "fill" {
+        let dim: u8 = match actor_idx_opt {
+            .Some(ai) => slots[ai].conn.dimension,
+            .None => DIM_OVERWORLD,
         }
-        if tokens.len() >= 3u64 && tokens[1] == "structure" {
-            let skind = tokens[2]
-            let is_nether_struct: bool = skind == "fortress"
-                || skind == "minecraft:fortress"
-                || skind == "nether_fortress"
-                || skind == "minecraft:nether_fortress"
-                || skind == "bastion_remnant"
-                || skind == "minecraft:bastion_remnant"
-                || skind == "bastion"
-                || skind == "minecraft:bastion"
-            let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
-                mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
-            } else {
-                mc_world.locate_overworld_structure(host.seed.to_i64(), host.overworld_gen.router, skind, ox, oz)
-            }
-            if loc_res is .Some((sx, sy, sz)) {
-                let ddx: f64 = (sx - ox).to_f64()
-                let ddz: f64 = (sz - oz).to_f64()
-                let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-                reply = "The nearest ${skind} is at [${sx}, ${sy}, ${sz}] (${dist} blocks away)"
-            } else {
-                reply = "Could not find a structure of type '${skind}' within reasonable distance"
-            }
-        } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
-            let bkind = tokens[2]
-            if mc_world.locate_overworld_biome(host.overworld_gen.router, bkind, ox, oz) is .Some((bx, by, bz)) {
-                let ddx: f64 = (bx - ox).to_f64()
-                let ddz: f64 = (bz - oz).to_f64()
-                let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-                reply = "The nearest ${bkind} is at [${bx}, ${by}, ${bz}] (${dist} blocks away)"
-            } else {
-                reply = "Could not find a biome of type '${bkind}' within reasonable distance"
-            }
-        } else {
-            reply = "Usage: /locate <structure|biome> <name>"
-        }
+        reply = set_blocks_command(tokens.view_of(), head == "fill", dim, mut slots, mut host)
     } else if head == "summon" {
         if tokens.len() >= 2u64 {
             let raw_ent = tokens[1]

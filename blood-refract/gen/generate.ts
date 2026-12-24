@@ -28,6 +28,10 @@ const compose = (path: string[], edge: (from: string, to: string) => number[]) =
   if (!out) throw new Error(`Expected at least one registry edge: ${path.join(" -> ")}`);
   return out;
 };
+// Mojang's own renames (DataFixers), so a renamed block or item is the same thing on both ends.
+const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"]];
+const renamed = <T>(name: string, find: (n: string) => T | undefined): T | undefined =>
+  find(name) ?? RENAMES.flatMap(([a, b]) => (name === a ? [b] : name === b ? [a] : [])).map(find).find((hit) => hit !== undefined);
 const proto = (v: string) => data[v].version.version as number;
 
 // ---- packet schema -> compact token stream ----------------------------------
@@ -194,7 +198,7 @@ function blockEdge(from: string, to: string): number[] {
   const src = data[from], dst = data[to];
   const out: number[] = [];
   for (const b of src.blocksArray) {
-    const target = dst.blocksByName[b.name] ?? bestBlock(src, b, dst);
+    const target: any = renamed(b.name, (n) => dst.blocksByName[n]) ?? bestBlock(src, b, dst);
     for (let s = b.minStateId; s <= b.maxStateId; s++) {
       out[s] = stateId(target, stateProps(b, s - b.minStateId));
     }
@@ -249,7 +253,7 @@ function nameMap(src: any[], dst: any[], fallback: (name: string, has: (n: strin
   }
   return out;
 }
-const same = (n: string, has: (n: string) => boolean) => (has(n) ? n : undefined);
+const same = (n: string, has: (n: string) => boolean) => renamed(n, (x) => (has(x) ? x : undefined));
 const registry = (v: string, kind: string): any[] => {
   const d = data[v];
   if (kind === "item") return d.itemsArray;
@@ -279,7 +283,10 @@ function items112() {
     if (!byFlat.has(st.name)) byFlat.set(st.name, id * 65536 + meta);
   }
   const old = data["1.12.2"];
-  for (const e of old.itemsArray) if (!byFlat.has(e.name)) byFlat.set(e.name, e.id * 65536);
+  // A 1.12 name only stands for a server item when the flattening didn't give that id to another
+  // one: 1.12's `stone_stairs` is today's `cobblestone_stairs`, its `pumpkin` today's `carved_pumpkin`.
+  const claimed = new Set(byFlat.values());
+  for (const e of old.itemsArray) if (!byFlat.has(e.name) && !claimed.has(e.id * 65536)) byFlat.set(e.name, e.id * 65536);
   const out: number[] = [];
   const custom: { id: number; name: string; display: string; damage: number; block: boolean }[] = [];
   for (const e of src.itemsArray) {

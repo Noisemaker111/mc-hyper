@@ -20,7 +20,7 @@ if (!binary || !world || !stockConfig) throw new Error('Usage: node mchyper.cjs 
 const stock = JSON.parse(readFileSync(stockConfig, 'utf8'))
 const password = 'local-refract-test'
 const host = '127.0.0.1'
-const deadline = AbortSignal.timeout(45000)
+const deadline = AbortSignal.timeout(300000)
 
 function rcon (port) {
   const socket = net.connect(port, host).setNoDelay(true)
@@ -52,6 +52,52 @@ function rcon (port) {
   return { socket, login: () => send(3, password), run: text => send(2, text) }
 }
 
+// What stock places when each block item is used on the top of its support, facing south
+// (context 13 of blood-server/oracle/placement.cjs).
+const placements = []
+for (const [, id, support, runs] of readFileSync(join(__dirname, '../../blood-server/mc-proto/placement_1211.blood'), 'utf8').matchAll(/(?:^|r#")P (\d+) (\S+) ([^\n]+)/gm)) {
+  const values = runs.split(' ').flatMap(w => w.includes('*') ? Array(Number(w.split('*')[0])).fill(w.split('*')[1]) : [w])
+  const [state, ...rest] = values[13].split(':').map(Number)
+  const extras = []
+  for (let i = 0; i < rest.length; i += 4) extras.push(rest.slice(i, i + 4))
+  if (state) placements.push({ id: Number(id), support: support.split(',')[0], state, extras })
+}
+function translation (data, version) {
+  if (version === '1.21.1') return state => state
+  const file = readFileSync(join(__dirname, `../tables/maps_${data.version.version}.blood`), 'utf8')
+  const map = []
+  for (const [, row] of file.matchAll(/(?:^|r#")B ([^\n]+)/gm)) {
+    const f = row.trim().split(' ').map(Number)
+    for (let i = 0; i < f.length; i += 3) for (let j = 0; j < f[i]; j++) map.push(f[i + 1] + j * f[i + 2])
+  }
+  return state => map[state]
+}
+
+// Every block item, placed by this client with its own packets, seen back in its own block ids.
+async function placeAll (client, version, data, admin, at, held, seen, wait, flush) {
+  const lift = version === '1.12.2' ? 64 : 0
+  const translate = translation(data, version)
+  const [x, y, z] = at
+  await admin.run(`tp ${client.username} ${x + 0.5} ${y} ${z - 2.5}`)
+  const wrong = []
+  let sequence = 0
+  for (const p of placements) {
+    await admin.run(`fill ${x - 1} ${y} ${z - 1} ${x + 1} ${y + 1} ${z + 1} air`)
+    await admin.run(`setblock ${x} ${y - 1} ${z} ${p.support === 'farmland' ? 'farmland[moisture=7]' : p.support}`)
+    client.write('set_creative_slot', { slot: 36, item: { ...held.get(p.id), itemCount: 1 } })
+    client.write('held_item_slot', { slotId: 0 })
+    await flush()
+    seen.clear()
+    client.write('block_place', { hand: 0, location: { x, y: y - 1 + lift, z }, direction: 1, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
+    await flush()
+    for (const [dx, dy, dz, state] of [[0, 0, 0, p.state], ...p.extras]) {
+      const got = seen.get(`${x + dx},${y + dy + lift},${z + dz}`)
+      if (got !== translate(state)) wrong.push(`${source.items[p.id].name}: ${got} != ${translate(state)}`)
+    }
+  }
+  return { placed: placements.length, wrong }
+}
+
 const normalize = groups => Object.fromEntries(groups.map(({ tagType, tags }) =>
   [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [tagName, [...entries].sort((a, b) => a - b)]))]))
 function packModels (zip) {
@@ -69,6 +115,7 @@ function packModels (zip) {
   }
   return names
 }
+const renames = { short_grass: 'grass', turtle_scute: 'scute' }
 const oldNames = new Map()
 for (const [id, full] of Object.entries(legacy)) {
   const name = full.split('[')[0].slice(10)
@@ -85,7 +132,7 @@ function chatText (value) {
   return ''
 }
 
-async function verify (version, port, admin, fixture) {
+async function verify (version, port, admin, fixture, lane) {
   const name = 'hyper' + version.replaceAll('.', '')
   const client = createClient({ host, port, version, username: name, auth: 'offline' })
   const data = mcData(version)
@@ -93,6 +140,8 @@ async function verify (version, port, admin, fixture) {
   const packets = new Set()
   const slots = new Map()
   const itemsOnWire = new Map()
+  const seen = new Map()
+  let replies = 0
   let reply = ''
   let position, chunk, tags, pack, boss, failure
   let wake = () => {}
@@ -107,9 +156,13 @@ async function verify (version, port, admin, fixture) {
       client.write('teleport_confirm', { teleportId: p.teleportId })
     }
     if (meta.name === 'map_chunk' && p.x === fixture.x && p.z === fixture.z && !chunk) chunk = p
+    if (meta.name === 'block_change') seen.set(`${p.location.x},${p.location.y},${p.location.z}`, p.type)
     if (meta.name === 'resource_pack_send') pack = p
     if (meta.name === 'boss_bar' && p.action === 0) boss = p
-    if (meta.name === 'system_chat' || meta.name === 'chat') reply = chatText(p.content ?? p.message)
+    if (meta.name === 'system_chat' || meta.name === 'chat') {
+      reply = chatText(p.content ?? p.message)
+      if (reply.startsWith('Seed:')) replies++
+    }
     if (meta.name === 'chunk_batch_finished') client.write('chunk_batch_received', { chunksPerTick: 25 })
     if (meta.name === 'set_slot' && p.windowId === 0) slots.set(p.slot, p.item)
     wake()
@@ -158,7 +211,9 @@ async function verify (version, port, admin, fixture) {
       assert.equal(actual.itemCount, 1, item.name)
       itemsOnWire.set(item.id, actual)
       if (version === '1.12.2') {
-        const old = oldNames.get(item.name) ?? (data.itemsByName[item.name] && [data.itemsByName[item.name].id, 0])
+        // A 1.12 name counts only when the flattening didn't give its id to another item.
+        const namesake = data.itemsByName[item.name]?.id
+        const old = oldNames.get(item.name) ?? (namesake !== undefined && !legacy[`${namesake}:0`] ? [namesake, 0] : undefined)
         if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, item.name)
         else {
           assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
@@ -167,8 +222,8 @@ async function verify (version, port, admin, fixture) {
           customNames.add(item.name)
           custom++
         }
-      } else if (data.itemsByName[item.name]) {
-        assert.equal(actual.itemId, data.itemsByName[item.name].id, `${version}: ${item.name}`)
+      } else if (data.itemsByName[renames[item.name] ?? item.name] ?? data.itemsByName[item.name]) {
+        assert.equal(actual.itemId, (data.itemsByName[item.name] ?? data.itemsByName[renames[item.name]]).id, `${version}: ${item.name}`)
       } else {
         assert.ok(data.items[actual.itemId] && actual.nbtData?.value?.CustomModelData, item.name)
         assert.equal(JSON.parse(actual.nbtData.value.display.value.Name.value).text, item.displayName)
@@ -205,12 +260,19 @@ async function verify (version, port, admin, fixture) {
       }
       if (!matches) recipeGaps.push(recipe)
     }
+    // A command round trip: everything sent before it has been handled when the reply arrives.
+    const flush = async () => {
+      const before = replies
+      client.chat('/seed')
+      await wait(() => replies > before, 'command reply')
+    }
+    const placing = await placeAll(client, version, data, admin, [fixture.x * 16 + 2 + lane * 3, 150, fixture.z * 16 + 8], itemsOnWire, seen, wait, flush)
     client.chat('/dim end')
     const dragon = await wait(() => boss, 'real Ender Dragon boss bar after the dimension command')
     assert.match(JSON.stringify(dragon.title), /dragon/i)
     assert.ok(dragon.health > 0 && dragon.health <= 1)
     return { version, chunk, items, custom, packBytes, recipes: recipes.length - recipeGaps.length, recipeGaps,
-      packets: packets.size, registries: Object.keys(registries).length,
+      placing, packets: packets.size, registries: Object.keys(registries).length,
       tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
   } finally {
     deadline.removeEventListener('abort', abort)
@@ -290,11 +352,13 @@ async function main () {
     })
     admin = rcon(rconPort)
     await admin.login()
-    const results = await Promise.all(['1.12.2', '1.19.4', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin, fixture)))
+    const results = await Promise.all(['1.12.2', '1.19.4', '1.20.1', '1.21.1', '1.21.4'].map((v, lane) => verify(v, port, admin, fixture, lane)))
     const native = results.find(r => r.version === '1.21.1')
     assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')
     for (const r of results) {
       const blocks = checkChunk(native.chunk, r, fixture)
+      console.log(`${r.version}: ${r.placing.placed} block items placed, ${r.placing.wrong.length} wrong cells ${r.placing.wrong.slice(0, 8).join('; ')}`)
+      assert.equal(r.placing.wrong.length, 0, `${r.version}: placed blocks differ from stock`)
       assert.equal(r.recipes, native.recipes, `${r.version}: live crafting differs from native`)
       assert.deepEqual(r.recipeGaps, native.recipeGaps, `${r.version}: recipe gaps differ from native`)
       console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.recipes} live vanilla crafts (${r.recipeGaps.length} server mismatches: ${r.recipeGaps.join(', ')}), ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags${r.packBytes ? `, ${r.packBytes} resource pack bytes` : ''}`)

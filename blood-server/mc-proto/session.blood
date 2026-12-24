@@ -31,7 +31,7 @@ pub enum ClientAction {
     AbortDig { sequence: i32 },
     FinishDig { pos: mc_world.BlockPos, sequence: i32 },
     DropHeldItem { drop_all: bool },
-    PlaceBlock { clicked: mc_world.BlockPos, face: i32, sequence: i32 },
+    PlaceBlock { clicked: mc_world.BlockPos, face: i32, cursor_y: f32, sequence: i32 },
     ContainerClick { pkt: ClickContainerPacket },
     ContainerButtonClick { window_id: u8, button_id: u8 },
     ContainerClose { window_id: u8 },
@@ -346,7 +346,7 @@ priv fn abs_f64(v: f64) -> f64 {
     if v < 0.0 { -v } else { v }
 }
 
-priv fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
+fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
     if slot_idx >= HOTBAR_SLOTS || slot_idx >= conn.hotbar.len() {
         return
     }
@@ -423,7 +423,7 @@ priv fn sync_container_window(mut conn: ConnState, window_id: u8) {
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }
 
-priv fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
+fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
     match face {
         0 => mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z },
         1 => mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z },
@@ -931,13 +931,14 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (packed, p2) = read_u64_be(payload, p1)?
         let (face, p3) = read_varint(payload, p2)?
         let (_cx, p4) = read_f32_be(payload, p3)?
-        let (_cy, p5) = read_f32_be(payload, p4)?
+        let (cursor_y, p5) = read_f32_be(payload, p4)?
         let (_cz, p6) = read_f32_be(payload, p5)?
         let (_inside, p7) = read_bool(payload, p6)?
         let (sequence, _p8) = read_varint(payload, p7)?
         actions.push(ClientAction.PlaceBlock {
             clicked: unpack_block_pos_1211(packed),
             face,
+            cursor_y,
             sequence,
         })
     }
@@ -1050,7 +1051,7 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
 }
 
 /// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players in the same dimension within tracking range.
-priv fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
+fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
     let ack = encode_ack_block_change(sequence)
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
 
@@ -1206,7 +1207,7 @@ priv fn complete_block_break(
     }
 }
 
-priv fn reject_block_change(
+fn reject_block_change(
     mut slots: Vec<SessionSlot>,
     actor_idx: u64,
     pos: mc_world.BlockPos,
@@ -1407,7 +1408,7 @@ pub fn dispatch_client_actions(
                     broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
                 }
             },
-            ClientAction.PlaceBlock { clicked, face, sequence } => {
+            ClientAction.PlaceBlock { clicked, face, cursor_y, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let dim: u8 = slots[actor_idx].conn.dimension
                 let existing_res = try host.get_block_in_dim(dim, clicked)
@@ -1677,110 +1678,7 @@ pub fn dispatch_client_actions(
                     }
                 }
 
-                let target_pos: mc_world.BlockPos = match existing_res {
-                    .Ok(existing) => {
-                        if !mc_world.is_air_state(existing) && !mc_world.is_fluid_state(existing) {
-                            offset_by_face(clicked, face)
-                        } else {
-                            clicked
-                        }
-                    },
-                    .Err(_) => offset_by_face(clicked, face),
-                }
-
-                // Reach validation
-                let reach_ok: bool = is_within_reach(
-                    slots[actor_idx].conn.x,
-                    slots[actor_idx].conn.y,
-                    slots[actor_idx].conn.z,
-                    target_pos,
-                    gm,
-                )
-                // Player & mob AABB collision validation
-                let collides = false
-                if reach_ok {
-                    for pi in 0u64..slots.len() {
-                        if slots[pi].active && slots[pi].conn.phase == ConnPhase.Play {
-                            if block_intersects_player(target_pos, slots[pi].conn.x, slots[pi].conn.y, slots[pi].conn.z) {
-                                collides = true
-                                break
-                            }
-                        }
-                    }
-                }
-                if reach_ok && !collides && host.mobs.len() > 0u64 {
-                    let mv = host.mobs.mobs.view_of()
-                    for mi in 0u64..host.mobs.len() {
-                        if block_intersects_mob(target_pos, mv.x[mi], mv.y[mi], mv.z[mi]) {
-                            collides = true
-                            break
-                        }
-                    }
-                }
-
-                // Resolve held hotbar item stack
-                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-                let held_stack = if hs < slots[actor_idx].conn.hotbar.len() {
-                    slots[actor_idx].conn.hotbar[hs]
-                } else {
-                    ItemStack.empty()
-                }
-                let place_state_opt: Option<u16> = if held_stack.is_empty() {
-                    .None
-                } else {
-                    item_id_to_block_state(held_stack.item_id)
-                }
-
-                if !reach_ok || collides || place_state_opt.is_none() {
-                    reject_block_change(mut slots, actor_idx, target_pos, sequence, host)
-                    continue
-                }
-
-                let .Some(base_place_state) = place_state_opt else { continue }
-                let place_state: u16 = if held_stack.item_id == ITEM_HOPPER {
-                    compute_hopper_placement_state(face)
-                } else if held_stack.item_id == ITEM_PISTON {
-                    mc_world.piston_state(facing_toward_player(slots[actor_idx].conn.yaw, slots[actor_idx].conn.pitch), false)
-                } else if held_stack.item_id == ITEM_STICKY_PISTON {
-                    mc_world.sticky_piston_state(facing_toward_player(slots[actor_idx].conn.yaw, slots[actor_idx].conn.pitch), false)
-                } else if held_stack.item_id == ITEM_DISPENSER {
-                    mc_world.dispenser_state(facing_toward_player(slots[actor_idx].conn.yaw, slots[actor_idx].conn.pitch), false)
-                } else if held_stack.item_id == ITEM_DROPPER {
-                    mc_world.dropper_state(facing_toward_player(slots[actor_idx].conn.yaw, slots[actor_idx].conn.pitch), false)
-                } else if held_stack.item_id == ITEM_RAIL && dim == DIM_OVERWORLD {
-                    compute_rail_placement_state(host, target_pos, false)
-                } else if held_stack.item_id == ITEM_POWERED_RAIL && dim == DIM_OVERWORLD {
-                    compute_rail_placement_state(host, target_pos, true)
-                } else {
-                    base_place_state
-                }
-                let res = try host.set_block_in_dim(dim, target_pos, place_state)
-                if res is .Ok(_) {
-                    host.metrics.blocks_placed += 1u64
-                    if dim == DIM_OVERWORLD && block_entity_kind_for_state(place_state) is .Some(be_kind) {
-                        let _ = host.block_entities.ensure_at(target_pos, be_kind)
-                        host.mark_chunk_dirty_save(target_pos.chunk_pos())
-                    }
-                    // Consume 1 item in Survival mode (or empty a filled bucket) and sync ContainerSetSlotS2C
-                    if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {
-                        if held_stack.item_id == ITEM_WATER_BUCKET || held_stack.item_id == ITEM_LAVA_BUCKET {
-                            slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
-                        } else {
-                            slots[actor_idx].conn.hotbar[hs].count -= 1
-                            if slots[actor_idx].conn.hotbar[hs].count <= 0 {
-                                slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
-                            }
-                        }
-                        sync_hotbar_slot(mut slots[actor_idx].conn, hs)
-                    }
-                    broadcast_block_update(mut slots, actor_idx, target_pos, place_state, sequence)
-                    if dim == DIM_OVERWORLD {
-                        schedule_updates_around(mut host, target_pos, host.world_age)
-                    }
-                } else {
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                }
+                place_held_block(mut slots, actor_idx, clicked, face, cursor_y, sequence, existing_res, mut host)
             },
             ClientAction.ContainerClick { pkt } => {
                 if pkt.window_id == 0u8 {
