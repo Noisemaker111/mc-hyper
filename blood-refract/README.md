@@ -1,6 +1,6 @@
 # Refract: cross-version Minecraft on MC Hyper
 
-Connect a **1.12.2, 1.20.1, 1.21.1, or 1.21.4** Java Edition client to the normal
+Connect a **1.12.2, 1.19.4, 1.20.1, 1.21.1, or 1.21.4** Java Edition client to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
 required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
@@ -14,7 +14,7 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   actual pre-flattening ID/metadata table at the legacy boundary. Packet adapters still run
   directly between the endpoint protocols.
 - All missing older items receive distinct keys: a durability override in 1.12.2 or
-  CustomModelData in 1.20.1. The optional resource pack builds item models/textures from an
+  CustomModelData in 1.19.4 and 1.20.1. The optional resource pack builds item models/textures from an
   operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
   Placed blocks use fallback states.
 - 1.21.4 configuration sends the 325 entries of all 12 vanilla synced registries, and 546 tags
@@ -43,7 +43,7 @@ blood build refract_proxy.main -o ./refract-proxy
 
 `e2e/mchyper.cjs` boots the actual server on an ephemeral port with a disposable copy of an
 existing 1.21.1 world. It fills one section of the copied spawn column with the default states
-of all 1,060 registered blocks. Four clients compare every translated cell with that same native
+of all 1,060 registered blocks. Five clients compare every translated cell with that same native
 wire column, and verify all 1,332 giveable items through MC Hyper's real inventory path. The
 1.21.4 client checks every registry packet byte against stock,
 and every tag membership against stock (set order is irrelevant). Pass the optional client JAR
@@ -73,5 +73,5 @@ from `gen/`. The capture and JARs stay outside Git.
 Registry/slot coverage is not gameplay parity. 1.12.2 displays a 256-block vertical window
 starting at server Y −64 and cannot represent all newer particles, sounds, or command metadata.
 The 1.12.2 numeric recipe book and the 1.21.4 recipe-display protocol remain open, and MC Hyper
-does not yet expose its full recipe/advancement registry in Play. Versions other than the four
+does not yet expose its full recipe/advancement registry in Play. Versions other than the five
 listed above are not supported yet.

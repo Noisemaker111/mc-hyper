@@ -14,6 +14,7 @@ pub const M_CLOSED: u8 = 6
 /// Tables for every client version, loaded once and shared by all sessions.
 pub struct Library {
     pub v340: Tables
+    pub v762: Tables
     pub v763: Tables
     pub v767: Tables
     pub v769: Tables
@@ -24,6 +25,7 @@ pub struct Library {
 pub fn Library.load() -> Library fails { Bad } {
     Library {
         v340: Tables.load(P_1_12_2)?,
+        v762: Tables.load(P_1_19_4)?,
         v763: Tables.load(P_1_20_1)?,
         v767: Tables.load(P_1_21_1)?,
         v769: Tables.load(P_1_21_4)?,
@@ -179,7 +181,7 @@ priv fn handshake(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
         s.mode = M_STATUS
     } else {
         s.mode = M_LOGIN
-        if !supported(s.proto) { refuse(lib, mut s, "Use Minecraft 1.12.2, 1.20.1, 1.21.1 or 1.21.4 on this server.") }
+        if !supported(s.proto) { refuse(lib, mut s, "Use Minecraft 1.12.2, 1.19.4, 1.20.1, 1.21.1 or 1.21.4 on this server.") }
         if lib.packs.lookup(s.proto) is .Some(pack) {
             let origin = if lib.pack_base_url.is_empty() { pack_origin(host, port) } else { lib.pack_base_url.clone() }
             if !origin.is_empty() {
@@ -204,7 +206,7 @@ priv fn status(mut s: Session, body: [u8]) fails { Bad } {
 }
 
 pub fn Library.client(lib: Library, proto: i32) -> view Tables {
-    if proto == P_1_12_2 { lib.v340 } else if proto == P_1_20_1 { lib.v763 } else if proto == P_1_21_4 { lib.v769 } else { lib.v767 }
+    if proto == P_1_12_2 { lib.v340 } else if proto == P_1_19_4 { lib.v762 } else if proto == P_1_20_1 { lib.v763 } else if proto == P_1_21_4 { lib.v769 } else { lib.v767 }
 }
 
 /// Starts the server side of the login once the client has said who it is.
@@ -270,7 +272,7 @@ priv fn server_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
             let text = if uuid is .Some(u) { dashed(d.n[u.to_u64()].b.view_of()) } else { "" }
             d.set_str(root, "uuid", text)
             s.mode = M_PLAY
-        } else if s.proto == P_1_20_1 {
+        } else if t.client.packet_by_name("login", "s", "login_acknowledged").is_none() {
             s.mode = M_PLAY
         }
         emit(t.client, mut s, true, "login", "success", d, root)

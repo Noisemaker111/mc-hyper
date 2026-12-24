@@ -7,10 +7,10 @@ const mcData = require("minecraft-data");
 const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json");
 
 const SERVER = "1.21.1";
-const CLIENTS = ["1.12.2", "1.20.1", "1.21.1", "1.21.4"];
+const CLIENTS = ["1.12.2", "1.19.4", "1.20.1", "1.21.1", "1.21.4"];
 // Registry compatibility checkpoints need no packet codec. Compose the numeric edges once
 // at generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.20.1", "1.20.6", "1.21.1", "1.21.4"];
+const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.19.4", "1.20.1", "1.20.6", "1.21.1", "1.21.4"];
 const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -369,7 +369,7 @@ for (const v of CLIENTS) {
     lines.push(...wrapWords("E", rle(entities.map((id) => id < 0 ? dst.entitiesByName.armor_stand.id : id))));
     // Serverbound items map back by name.
     lines.push(...wrapWords("R", rle(registryPath(v, SERVER, "item").map((id) => Math.max(id, 0)))));
-    if (v === "1.20.1") lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
+    if (!dst.protocol.configuration) lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
   }
   lines.push(...wrapWords("Q", rle(registryPath(SERVER, v, "sound"))));
   lines.push(...wrapWords("P", rle(registryPath(SERVER, v, "particle"))));
