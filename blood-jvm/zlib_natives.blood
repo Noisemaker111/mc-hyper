@@ -1,4 +1,4 @@
-/// `java.util.zip.Deflater` natives, as JDK 17 and 21 declare them.
+/// `java.util.zip.Deflater` and `Inflater` natives, as JDK 17 and 21 declare them.
 namespace jvm
 
 /// @derived java/util/zip/Deflater
@@ -77,7 +77,6 @@ pub fn try_deflater_native(
     name: str,
     desc: str,
     args: [JvmVal],
-    classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
     if name == "init" && desc == "(IIZ)J" {
@@ -140,4 +139,78 @@ pub fn try_deflater_native(
         return .Some(.None)
     }
     .None
+}
+
+/// Packs the result the way `Inflater.inflate` unpacks it: read, written, finished, needs a dictionary.
+/// @derived java/util/zip/Inflater.inflate
+priv fn run_inflate(mut state: VmState, id: i64, input: ZlibSpan, output: ZlibSpan) -> JvmVal needs { AotBridgeC } fails { JvmError } {
+    // A full output buffer never takes more input than its own size plus block headers, so a large
+    // input fed to a small buffer is not copied again on every call.
+    let take = output.len + output.len / 8u64 + 65536u64
+    let source = read_span(state, ZlibSpan { array: input.array, at: input.at, len: if input.len < take { input.len } else { take } })
+    let dest: Vec<u8> = Vec.with_capacity(output.len)
+    for _ in 0u64..output.len { dest.push(0u8) }
+    let out: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    let rc = AotBridgeC.zlib_inflate(id, source.view_of(), mut dest.items.slice_mut(0u64, output.len), mut out.items.slice_mut(0u64, 4u64))
+    // Z_DATA_ERROR
+    if rc == -3i32 { fail zlib_failure(mut state, "java/util/zip/DataFormatException", rc) }
+    if rc != 0i32 { fail zlib_failure(mut state, "java/lang/InternalError", rc) }
+    let v = out.view_of()
+    write_span(mut state, output, move dest, v[1u64].to_u64())
+    let packed = v[0u64].to_u64() | (v[1u64].to_u64() << 31u64) | (v[2u64].to_u64() << 62u64) | (v[3u64].to_u64() << 63u64)
+    jval_long(if packed >= 0x8000_0000_0000_0000u64 {
+        std.i64.MIN + (packed - 0x8000_0000_0000_0000u64).to_i64()
+    } else {
+        packed.to_i64()
+    })
+}
+
+/// @derived java/util/zip/Inflater
+pub fn try_inflater_native(
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if name == "initIDs" && desc == "()V" {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    if name == "init" && desc == "(Z)J" {
+        let id = AotBridgeC.zlib_inflate_init(jval_as_int(args[0u64])?)
+        if id <= 0i64 { fail zlib_failure(mut state, "java/lang/InternalError", id.to_i32()) }
+        state.native_calls += 1u64
+        return .Some(.Some(jval_long(id)))
+    }
+    // Instance natives take `this` first, then the stream address.
+    if name == "inflateBytesBytes" && desc == "(J[BII[BII)J" {
+        let input = array_span(state, args[2u64], args[3u64], args[4u64])?
+        let output = array_span(state, args[5u64], args[6u64], args[7u64])?
+        let v = run_inflate(mut state, jval_as_long(args[1u64])?, input, output)?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "inflateBytesBuffer" && desc == "(J[BIIJI)J" {
+        let input = array_span(state, args[2u64], args[3u64], args[4u64])?
+        let output = memory_span(args[5u64], args[6u64])?
+        let v = run_inflate(mut state, jval_as_long(args[1u64])?, input, output)?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "inflateBufferBytes" && desc == "(JJI[BII)J" {
+        let input = memory_span(args[2u64], args[3u64])?
+        let output = array_span(state, args[4u64], args[5u64], args[6u64])?
+        let v = run_inflate(mut state, jval_as_long(args[1u64])?, input, output)?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    if name == "inflateBufferBuffer" && desc == "(JJIJI)J" {
+        let input = memory_span(args[2u64], args[3u64])?
+        let output = memory_span(args[4u64], args[5u64])?
+        let v = run_inflate(mut state, jval_as_long(args[1u64])?, input, output)?
+        state.native_calls += 1u64
+        return .Some(.Some(v))
+    }
+    // The dictionary, checksum, reset and end natives are the same calls as `Deflater`'s.
+    try_deflater_native(name, desc, args, mut state)?
 }

@@ -94,6 +94,45 @@ priv fn store_bits(mut state: VmState, base: u32, offset: i64, width: u64, bits:
     true
 }
 
+/// `count` bytes from off-heap memory or a primitive array. A `byte[]` or off-heap range is one pass; other
+/// arrays go element by element.
+/// @derived jdk/internal/misc/Unsafe.copyMemory
+priv fn read_bytes(state: VmState, base: u32, offset: i64, count: u64) -> Vec<u8> needs { AotBridgeC } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    if base == 0u32 {
+        for _ in 0u64..count { out.push(0u8) }
+        AotBridgeC.mem_read(offset.to_u64(), mut out.items.slice_mut(0u64, count))
+        return out
+    }
+    if state.heap.kinds.view_of()[base.to_u64() - 1u64] is .ByteArray { idx } {
+        let src = state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+        let start = array_start(offset)
+        if start <= src.len() && count <= src.len() - start {
+            for x in src[start..start + count] { out.push(x.to_u8()) }
+            return out
+        }
+    }
+    for k in 0u64..count { out.push((load_bits(state, base, offset + k.to_i64(), 1u64) ?? 0u64).to_u8()) }
+    out
+}
+
+/// @derived jdk/internal/misc/Unsafe.copyMemory
+priv fn write_bytes(mut state: VmState, base: u32, offset: i64, data: [u8]) needs { AotBridgeC } {
+    if base == 0u32 {
+        AotBridgeC.mem_write(offset.to_u64(), data)
+        return
+    }
+    if state.heap.kinds.view_of()[base.to_u64() - 1u64] is .ByteArray { idx } {
+        let start = array_start(offset)
+        let len = state.heap.byte_arrays.view_of()[idx.to_u64()].len()
+        if start <= len && data.len() <= len - start {
+            for k in 0u64..data.len() { state.heap.byte_arrays[idx.to_u64()][start + k] = byte_to_i8(data[k].to_u16()) }
+            return
+        }
+    }
+    for k in 0u64..data.len() { let _ok = store_bits(mut state, base, offset + k.to_i64(), 1u64, data[k].to_u64()) }
+}
+
 /// @derived JVMS §2.3 value bits as Unsafe stores them
 priv fn value_bits(v: JvmVal) -> u64 {
     match v {
@@ -173,11 +212,13 @@ priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Op
             AotBridgeC.mem_copy(src_off.to_u64(), dst_off.to_u64(), count.to_u64())
             return .Some(.None)
         }
-        let tmp: Vec<u64> = Vec.with_capacity(count.to_u64())
-        for k in 0u64..count.to_u64() { tmp.push(load_bits(state, src, src_off + k.to_i64(), 1u64) ?? 0u64) }
-        for k in 0u64..count.to_u64() {
-            let from = k - k % element + (element - 1u64 - k % element)
-            let _ok = store_bits(mut state, dst, dst_off + k.to_i64(), 1u64, tmp.view_of()[from])
+        let tmp = read_bytes(state, src, src_off, count.to_u64())
+        if element > 1u64 {
+            let swapped: Vec<u8> = Vec.with_capacity(tmp.len())
+            for k in 0u64..tmp.len() { swapped.push(tmp.view_of()[k - k % element + (element - 1u64 - k % element)]) }
+            write_bytes(mut state, dst, dst_off, swapped.view_of())
+        } else {
+            write_bytes(mut state, dst, dst_off, tmp.view_of())
         }
         return .Some(.None)
     }

@@ -19,6 +19,31 @@ public class Files {
 
     static void say(Object value) { out.append(value).append(' '); }
 
+    // `Inflater` streams: input a few bytes at a time, output in small pieces, a gzip stream, a bad one.
+    static void inflate(byte[] packed) throws Exception {
+        var inflater = new java.util.zip.Inflater();
+        byte[] chunk = new byte[100];
+        int at = 0, total = 0, calls = 0;
+        while (!inflater.finished()) {
+            if (inflater.needsInput()) { int len = Math.min(7, packed.length - at); inflater.setInput(packed, at, len); at += len; }
+            total += inflater.inflate(chunk);
+            calls++;
+        }
+        say(total + "," + calls + "," + inflater.getAdler() + "," + inflater.getBytesRead() + "," + inflater.getRemaining());
+        inflater.reset();
+        inflater.setInput(packed);
+        var direct = ByteBuffer.allocateDirect(2000);
+        say(inflater.inflate(direct) + "," + inflater.finished() + "," + direct.get(1199));
+        inflater.reset();
+        inflater.setInput(new byte[] {1, 2, 3, 4});
+        try { inflater.inflate(chunk); say("no error"); } catch (java.util.zip.DataFormatException e) { say("bad"); }
+        inflater.end();
+        var zipped = new java.io.ByteArrayOutputStream();
+        try (var gz = new java.util.zip.GZIPOutputStream(zipped)) { for (int i = 0; i < 5000; i++) gz.write(i * 31); }
+        byte[] plain = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(zipped.toByteArray())).readAllBytes();
+        say(plain.length + "," + Arrays.hashCode(plain));
+    }
+
     public static void main(String[] args) throws Exception {
         File dir = new File("files-case/nested");
         say(dir.mkdirs() || dir.isDirectory());
@@ -92,6 +117,7 @@ public class Files {
         int n = deflater.deflate(packed);
         say(n + "," + deflater.getAdler() + "," + Arrays.hashCode(Arrays.copyOf(packed, n)));
         deflater.end();
+        inflate(Arrays.copyOf(packed, n));
 
         // A class-path resource opens through the zip file system, as the game reads its own assets.
         var self = Files.class.getResource("Files.class").toURI();
