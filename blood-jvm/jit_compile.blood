@@ -12,6 +12,7 @@ priv struct JitFix {
 }
 
 /// Bytes taken by the instruction at `pc`; 0 when it cannot be told.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_insn_len(code: [u8], pc: u64) -> u64 {
     let op = code[pc]
     match op {
@@ -42,12 +43,14 @@ priv fn jit_insn_len(code: [u8], pc: u64) -> u64 {
     }
 }
 
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_load(mut out: Vec<u8>, idx: u64) {
     value_load(mut out, 0u8, LOCALS, (idx * 16u64).to_i32())
     value_store(mut out, 0u8, TOP, 0i32)
     bump(mut out, 1i32)
 }
 
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_store(mut out: Vec<u8>, idx: u64) {
     bump(mut out, -1i32)
     value_load(mut out, 0u8, TOP, 0i32)
@@ -55,6 +58,7 @@ priv fn jit_store(mut out: Vec<u8>, idx: u64) {
 }
 
 /// Push a constant: the tag, then the payload sign-extended from `v`.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_const(mut out: Vec<u8>, tag: i32, v: i32) {
     store_imm(mut out, true, TOP, 0i32, tag)
     store_imm(mut out, true, TOP, 8i32, v)
@@ -62,6 +66,7 @@ priv fn jit_const(mut out: Vec<u8>, tag: i32, v: i32) {
 }
 
 /// A float or double constant given by the top half of its bits; the low half is zero.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_const_bits(mut out: Vec<u8>, tag: i32, low: i32, high: i32) {
     store_imm(mut out, true, TOP, 0i32, tag)
     store_imm(mut out, false, TOP, 8i32, low)
@@ -70,6 +75,7 @@ priv fn jit_const_bits(mut out: Vec<u8>, tag: i32, low: i32, high: i32) {
 }
 
 /// `add`, `sub`, `and`, `or`, `xor` and `imul` on the two top values.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_int_binary(mut out: Vec<u8>, wide: bool, two: bool, opcode: u8) {
     mem(mut out, 0u8, wide, false, 0x8bu8, RAX, TOP, -24i32)
     mem(mut out, 0u8, wide, two, opcode, RAX, TOP, -8i32)
@@ -77,6 +83,7 @@ priv fn jit_int_binary(mut out: Vec<u8>, wide: bool, two: bool, opcode: u8) {
     bump(mut out, -1i32)
 }
 
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_float_binary(mut out: Vec<u8>, double: bool, opcode: u8) {
     let prefix = if double { 0xf2u8 } else { 0xf3u8 }
     mem(mut out, prefix, false, true, 0x10u8, 0u8, TOP, -24i32)
@@ -87,6 +94,7 @@ priv fn jit_float_binary(mut out: Vec<u8>, double: bool, opcode: u8) {
 
 /// `idiv`/`irem` and the long forms: a zero divisor is left to the interpreter to throw, and `-1` avoids the fault
 /// x86 raises for `MIN / -1`.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_divide(mut out: Vec<u8>, wide: bool, remainder: bool, pc: u64, epilogue: u64) {
     mem(mut out, 0u8, wide, false, 0x8bu8, RCX, TOP, -8i32)
     if wide { out.push(0x48u8) }
@@ -116,6 +124,7 @@ priv fn jit_divide(mut out: Vec<u8>, wide: bool, remainder: bool, pc: u64, epilo
 }
 
 /// Shift by the int on top; `ext` is the ModRM byte choosing `shl`, `shr` or `sar`.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_shift(mut out: Vec<u8>, wide: bool, ext: u8) {
     load32(mut out, RCX, TOP, -8i32)
     mem(mut out, 0u8, wide, false, 0x8bu8, RAX, TOP, -24i32)
@@ -126,12 +135,14 @@ priv fn jit_shift(mut out: Vec<u8>, wide: bool, ext: u8) {
 }
 
 /// `-1`, `0` or `1` in `ecx` from the flags, as `above`/`below` say, stored as an int over the second value.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_compare_result(mut out: Vec<u8>, above: u8, below: u8) {
     emit(mut out, [0x0fu8, 0x90u8 | above, 0xc1u8]) // set<above> cl
     emit(mut out, [0x0fu8, 0x90u8 | below, 0xc2u8]) // set<below> dl
     emit(mut out, [0x0fu8, 0xb6u8, 0xc9u8, 0x0fu8, 0xb6u8, 0xd2u8, 0x29u8, 0xd1u8]) // movzx, movzx, sub ecx, edx
 }
 
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_store_compare(mut out: Vec<u8>) {
     store64(mut out, RCX, TOP, -24i32)
     store_imm(mut out, true, TOP, -32i32, 0i32)
@@ -139,6 +150,7 @@ priv fn jit_store_compare(mut out: Vec<u8>) {
 }
 
 /// `fcmpl`/`fcmpg`/`dcmpl`/`dcmpg`: `unordered` is what a NaN gives.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_float_compare(mut out: Vec<u8>, double: bool, unordered: i32) {
     mem(mut out, if double { 0xf2u8 } else { 0xf3u8 }, false, true, 0x10u8, 0u8, TOP, -24i32)
     mem(mut out, if double { 0x66u8 } else { 0u8 }, false, true, 0x2eu8, 0u8, TOP, -8i32) // ucomis
@@ -151,6 +163,7 @@ priv fn jit_float_compare(mut out: Vec<u8>, double: bool, unordered: i32) {
 }
 
 /// Convert the top value: load with `(prefix, wide, opcode)`, then store a `double`, `float` or integer result.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_convert(mut out: Vec<u8>, prefix: u8, wide: bool, opcode: u8, tag: i32) {
     if tag >= 2i32 {
         mem(mut out, prefix, wide, true, opcode, 0u8, TOP, -8i32)
@@ -164,6 +177,7 @@ priv fn jit_convert(mut out: Vec<u8>, prefix: u8, wide: bool, opcode: u8, tag: i
 
 /// Jump to `target` when `cc` holds (always, for `cc == 0xff`). A back-edge spends budget and returns at `target`
 /// when none is left, so loops reach a safepoint.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_branch(mut out: Vec<u8>, cc: u8, pc: u64, target: u64, epilogue: u64, mut fixes: Vec<JitFix>) {
     if target > pc {
         let at = if cc == 0xffu8 { jmp_fwd(mut out) } else { jcc_fwd(mut out, cc) }
@@ -179,12 +193,14 @@ priv fn jit_branch(mut out: Vec<u8>, cc: u8, pc: u64, target: u64, epilogue: u64
 }
 
 /// The target of the branch offset at `at`, or `code.len()` when it leaves the method.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_target(code: [u8], pc: u64, offset: i32) -> u64 {
     let t = pc.to_i64() + offset.to_i64()
     if t < 0i64 || t.to_u64() >= code.len() { code.len() } else { t.to_u64() }
 }
 
 /// `tableswitch` and `lookupswitch` as a chain of comparisons; large or backward ones stay interpreted.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_switch(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>) -> bool {
     let base = (pc + 4u64) / 4u64 * 4u64
     let table = code[pc] == 0xaau8
@@ -216,6 +232,7 @@ priv fn jit_switch(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>
 }
 
 /// Loads, stores, constants and stack shuffles. False when the interpreter must run it.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_move_op(mut out: Vec<u8>, code: [u8], pc: u64) -> bool {
     let op = code[pc]
     match op {
@@ -266,6 +283,7 @@ priv fn jit_move_op(mut out: Vec<u8>, code: [u8], pc: u64) -> bool {
 }
 
 /// Arithmetic, conversions and comparisons. False when the interpreter must run it.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_math_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64) -> bool {
     let op = code[pc]
     match op {
@@ -322,6 +340,7 @@ priv fn jit_math_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64) -> boo
 }
 
 /// Branches and switches. False when the interpreter must run it.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_flow_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64, mut fixes: Vec<JitFix>) -> bool {
     let op = code[pc]
     // The condition codes of `eq ne lt ge gt le`, in opcode order.
@@ -357,6 +376,7 @@ priv fn jit_flow_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64, mut fi
 }
 
 /// An entry that would run one instruction and leave again is not worth taking.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
     for i in 0u64..starts.len() {
         if i + 1u64 == starts.len() || entries.view_of()[starts[i + 1u64]] == JIT_NOT_NATIVE { entries[starts[i]] = JIT_NOT_NATIVE }
@@ -364,6 +384,7 @@ priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
 }
 
 /// Compile a method and install it: its handle, or 0 when nothing in it can run natively.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 fn jit_compile(code: [u8]) -> u32 needs { AotBridgeC } {
     let code_len = code.len()
     if code_len == 0u64 || code_len > 16000u64 { return 0u32 }

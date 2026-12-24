@@ -22,10 +22,12 @@ priv const CC_A: u8 = 0x7u8
 priv const CC_B: u8 = 0x2u8
 priv const CC_P: u8 = 0xau8
 
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit(mut out: Vec<u8>, bytes: [u8]) {
     for b in bytes { out.push(b) }
 }
 
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_u32(mut out: Vec<u8>, v: u32) {
     out.push((v & 0xffu32).to_u8())
     out.push(((v >> 8u32) & 0xffu32).to_u8())
@@ -33,6 +35,7 @@ priv fn emit_u32(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24u32) & 0xffu32).to_u8())
 }
 
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn patch_u32(mut out: Vec<u8>, at: u64, v: u32) {
     out[at] = (v & 0xffu32).to_u8()
     out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
@@ -41,12 +44,14 @@ priv fn patch_u32(mut out: Vec<u8>, at: u64, v: u32) {
 }
 
 /// Make the rel32 at `at` reach `target`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn patch_rel(mut out: Vec<u8>, at: u64, target: u64) {
     let rel = target.to_i64() - (at.to_i64() + 4i64)
     patch_u32(mut out, at, std.i32.cast_unsigned(rel.to_i32()))
 }
 
 /// `prefix` (0 for none), REX, opcode (`two` adds the 0x0F escape), then the ModRM for `[base + disp]`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn mem(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg: u8, base: u8, disp: i32) {
     if prefix != 0u8 { out.push(prefix) }
     let rex = (if wide { 8u8 } else { 0u8 }) | (if reg >= 8u8 { 4u8 } else { 0u8 }) | (if base >= 8u8 { 1u8 } else { 0u8 })
@@ -57,21 +62,28 @@ priv fn mem(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg
     emit_u32(mut out, std.i32.cast_unsigned(disp))
 }
 
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn load32(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, false, 0x8bu8, reg, base, disp) }
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn load64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, true, false, 0x8bu8, reg, base, disp) }
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn store64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, true, false, 0x89u8, reg, base, disp) }
 
 /// A whole 16-byte value through `xmm` register `x`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn value_load(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x10u8, x, base, disp) }
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn value_store(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x11u8, x, base, disp) }
 
 /// `mov dword/qword [base + disp], imm`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn store_imm(mut out: Vec<u8>, wide: bool, base: u8, disp: i32, v: i32) {
     mem(mut out, 0u8, wide, false, 0xc7u8, 0u8, base, disp)
     emit_u32(mut out, std.i32.cast_unsigned(v))
 }
 
 /// Grow or shrink the operand stack by `slots` values.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn bump(mut out: Vec<u8>, slots: i32) {
     let bytes = std.i32.cast_unsigned(slots * 16i32)
     emit(mut out, [0x49u8, 0x81u8, 0xc6u8])
@@ -79,6 +91,7 @@ priv fn bump(mut out: Vec<u8>, slots: i32) {
 }
 
 /// A jump whose rel32 is patched later; returns where it is.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn jmp_fwd(mut out: Vec<u8>) -> u64 {
     out.push(0xe9u8)
     let at = out.len()
@@ -86,6 +99,7 @@ priv fn jmp_fwd(mut out: Vec<u8>) -> u64 {
     at
 }
 
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn jcc_fwd(mut out: Vec<u8>, cc: u8) -> u64 {
     out.push(0x0fu8)
     out.push(0x80u8 | cc)
@@ -95,6 +109,7 @@ priv fn jcc_fwd(mut out: Vec<u8>, cc: u8) -> u64 {
 }
 
 /// Save the callee-saved registers, take the arguments, and jump to the entry point in `rsi`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_prologue(mut out: Vec<u8>) {
     emit(mut out, [0x53u8, 0x41u8, 0x54u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8]) // push rbx, r12, r14, r15
     emit(mut out, [0x48u8, 0x89u8, 0xfbu8]) // mov rbx, rdi
@@ -105,6 +120,7 @@ priv fn emit_prologue(mut out: Vec<u8>) {
 }
 
 /// With the next `pc` in `eax`: return `pc << 32 | sp`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_epilogue(mut out: Vec<u8>) {
     emit(mut out, [0x4cu8, 0x89u8, 0xf2u8]) // mov rdx, r14
     emit(mut out, [0x4cu8, 0x29u8, 0xe2u8]) // sub rdx, r12
@@ -115,6 +131,7 @@ priv fn emit_epilogue(mut out: Vec<u8>) {
 }
 
 /// Leave compiled code so the interpreter runs the instruction at `pc`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_exit(mut out: Vec<u8>, pc: u64, epilogue: u64) {
     out.push(0xb8u8)
     emit_u32(mut out, pc.to_u32())

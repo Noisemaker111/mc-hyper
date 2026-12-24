@@ -17,6 +17,7 @@ priv struct JitFrame {
 }
 
 /// Compile the method now if it has not been tried.
+/// @derived JVMS §2.6 frames
 priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
     let none = JitFrame { handle: 0u32, locals: 0u64, stack: 0u64 }
     if vm.state.jit_after == 0u32 || vm.state.profile_ops { return none }
@@ -30,6 +31,7 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame
 }
 
 /// Count a frame of the method and give it the compiled code once it is hot.
+/// @derived JVMS §2.6 frames
 priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
     let calls = vm.classes.view_of()[cidx].methods.view_of()[midx].calls
     if calls < vm.state.jit_after {
@@ -40,12 +42,14 @@ priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> J
 }
 
 /// Whether compiled code may start at `op`; the others go straight to the interpreter.
+/// @derived JVMS §2.6 frames
 @inline
 priv fn jit_may_run(op: u8) -> bool {
     op < 0x12u8 || (op >= 0x15u8 && op <= 0x2du8) || (op >= 0x36u8 && op <= 0x4eu8) || (op >= 0x57u8 && op <= 0xabu8) || (op >= 0xc6u8 && op <= 0xc8u8)
 }
 
 /// Run compiled code from `pc` until the next instruction the interpreter must run.
+/// @derived JVMS §2.6 frames
 priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
     let budget: [u64; 1] = [JIT_BUDGET]
     let at = AotBridgeC.jit_run(jit.handle, pc.to_u32(), jit.locals, jit.stack, sp, mut budget[0u64..1u64])
@@ -61,6 +65,7 @@ priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top
 }
 
 /// Every 65536 interpreted instructions of a frame: a safepoint, the step limit, and compiling the loop it is in.
+/// @derived JVMS §2.6 frames
 priv fn frame_tick(mut vm: Vm, cidx: u64, midx: u64, sp: u64, base_local: u64, locals_top: u64) -> JitFrame needs { AotBridgeC } fails { JvmError } {
     vm.state.ops_executed += 0x10000u64
     loop_safepoint(mut vm, sp, locals_top)
