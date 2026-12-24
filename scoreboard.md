@@ -23,10 +23,10 @@ Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time
 
 | Real input | Before: classes / wall / peak RSS | After: classes / wall / peak RSS | Furthest stage and next blocker |
 |---|---:|---:|---|
-| Mojang Vanilla 1.21.1, `net.minecraft.server.Main` | 1,821 / 113.76 s / 2,517,248 KiB | 1,912 / 122.77 s / 2,542,316 KiB | Completes `OctahedralGroup` initialization; stops in `RecordCodecBuilder` with `getfield on non-instance` during block registration. |
-| ATM10 8.7, 468 mods, NeoForge 21.1.268 | 1,371 / 65.84 s / 4,289,516 KiB | 1,415 / 48.39 s / 4,277,432 KiB | Passes Mixin environment startup and reaches NeoForge mod discovery; missing `Stream.isParallel` on a host stream. 3,609 mixins woven, zero woven classes loaded at the blocker. Baseline weave was cold (21.50 s), after was cached (1.33 s). Interpreter time was 42.32 → 43.73 s. |
-| Forge 47.4.28, Minecraft 1.20.1, loader-only install | 1,050 / 53.58 s / 1,700,124 KiB | 1,049 / 55.10 s / 1,699,452 KiB | Gets past the missing `findLoadedClass0` native; the parent delegation path needs `ClassLoader.findBootstrapClass`. |
-| Fabric Loader 0.16.14, Minecraft 1.21.1, installer 1.0.3 launcher | 233 / 0.37 s / 87,808 KiB | 354 / 0.61 s / 107,008 KiB | Reads `install.properties` from its real JAR and enters loader validation; missing `StringBuilder.getChars`. |
+| Mojang Vanilla 1.21.1, `net.minecraft.server.Main` | 1,821 / 113.76 s / 2,517,248 KiB | 2,068 / 122.56 s / 2,626,064 KiB | Completes `OctahedralGroup` and runs the real DataFixerUpper codecs and schema builder; stops at `Stream.reduce(BinaryOperator)` in schema construction. |
+| ATM10 8.7, 468 mods, NeoForge 21.1.268 | 1,371 / 49.17 s / 4,277,476 KiB | 1,418 / 48.87 s / 4,277,940 KiB | Passes Mixin environment startup and reaches NeoForge mod discovery; missing `Stream.isParallel` on a host stream. 3,609 mixins woven, zero woven classes loaded at the blocker. Both runs hit the weave cache; the cold baseline was 65.84 s / 4,289,516 KiB, including 21.50 s weaving. Interpreter time was 42.40 → 44.47 s. |
+| Forge 47.4.28, Minecraft 1.20.1, loader-only install | 1,050 / 53.58 s / 1,700,124 KiB | 1,062 / 53.61 s / 1,699,492 KiB | Passes both loaded-class lookup and bootstrap delegation in ModLauncher; Log4j stops at `Class.newInstance()`. |
+| Fabric Loader 0.16.14, Minecraft 1.21.1, installer 1.0.3 launcher | 233 / 0.37 s / 87,808 KiB | 370 / 0.64 s / 106,880 KiB | Reads `install.properties` from its real JAR and passes the date formatter's UTF-16 copy; loader validation stops when `ResourceBundle` sees its caller as a named module. |
 
 HotSpot conformance matches and the original Mojang 1.21.1 `OctahedralGroup` passes all 48 inverse checks on both runtimes. Blood JVM tests: 23/23. No garbage collector or live pack tick demonstrated in this run.
 

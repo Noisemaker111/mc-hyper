@@ -92,7 +92,6 @@ priv fn try_vm_management_native(name: str, desc: str, classes: [LoadedClass], m
 // ── Host stub tags (for framework objects like DFU Codec / StreamCodec / PrintStream) ──
 
 pub const HOST_STUB_GENERIC: u32 = 1u32
-pub const HOST_STUB_CODEC: u32 = 2u32
 pub const HOST_STUB_STREAM_CODEC: u32 = 3u32
 pub const HOST_STUB_PRINTSTREAM: u32 = 4u32
 pub const HOST_STUB_BYTEORDER_BE: u32 = 5u32
@@ -1091,9 +1090,6 @@ priv fn format_slf4j_message(fmt: str, fmt_args: [JvmVal], heap: JvmHeap, classe
 // ── External static field bridge (JDK constants & MC framework singletons) ──
 
 pub fn try_host_static_field(owner: str, name: str, mut state: VmState) -> Option<JvmVal> {
-    if owner == "com/mojang/serialization/Codec" || owner == "com/mojang/serialization/codecs/PrimitiveCodec" {
-        return .Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_CODEC) })
-    }
     if owner == "net/minecraft/network/codec/ByteBufCodecs" {
         return .Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_STREAM_CODEC) })
     }
@@ -2719,13 +2715,6 @@ pub fn try_extended_host_native(
         }
     }
 
-    // ── DFU Codec / StreamCodec lightweight host stubs (for MC <clinit> chains) ──
-    if owner == "com/mojang/serialization/Codec" || owner == "com/mojang/serialization/codecs/PrimitiveCodec" {
-        state.native_calls += 1u64
-        if name == "comapFlatMap" || name == "stable" || name == "xmap" || name == "flatXmap" || name == "validate" {
-            return .Some(.Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_CODEC) }))
-        }
-    }
     if owner == "net/minecraft/network/codec/StreamCodec" {
         state.native_calls += 1u64
         if name == "composite" || name == "map" {
@@ -7475,6 +7464,33 @@ priv fn try_string_builder_native(
         let part = format_jval_with_desc(args[1u64], pd, state.heap, classes)
         state.heap.string_builders[sbidx.to_u64()].push(part)
         return .Some(.Some(.Ref { id: sb_ref }))
+    }
+    // AbstractStringBuilder.getChars checks the source first, then the destination.
+    if name == "getChars" && desc == "(II[CI)V" {
+        let src = str_to_utf16_units(state.heap.string_builders.view_of()[sbidx.to_u64()])
+        let begin = jval_as_int(args[1u64])?
+        let end = jval_as_int(args[2u64])?
+        if begin < 0i32 || end < begin || end.to_u64() > src.len() {
+            let ex = state.heap.alloc_host_exception("java/lang/StringIndexOutOfBoundsException", "Range [$begin, $end) out of bounds for length ${src.len()}")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        let dst = jval_as_ref(args[3u64])?
+        if dst == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let .CharArray { idx } = state.heap.kinds.view_of()[dst.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "getChars requires a char array" }
+        }
+        let offset = jval_as_int(args[4u64])?
+        let dst_len = state.heap.char_arrays.view_of()[idx.to_u64()].len()
+        let span = (end - begin).to_u64()
+        if offset < 0i32 || offset.to_u64() + span > dst_len {
+            let dst_end = std.i32.wrapping_add(offset, span.to_i32())
+            let ex = state.heap.alloc_host_exception("java/lang/IndexOutOfBoundsException", "Range [$offset, $dst_end) out of bounds for length $dst_len")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        for i in 0u64..span {
+            state.heap.char_arrays[idx.to_u64()][offset.to_u64() + i] = src.view_of()[begin.to_u64() + i]
+        }
+        return .Some(.None)
     }
     if name == "charAt" && desc == "(I)C" {
         let idx = jval_as_int(args[1u64])?

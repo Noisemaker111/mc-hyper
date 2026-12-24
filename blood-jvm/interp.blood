@@ -3249,6 +3249,27 @@ priv fn try_callback_host_native(
         }
         return .Some(.Some(jval_null()))
     }
+    if !has_recv && owner == "java/lang/ClassLoader" && mname == "findBootstrapClass" && mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" {
+        let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[0u64])?)?
+        let cname = binary.replace(".", "/")
+        let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .Some(.Some(jval_null())) }
+        let archive = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+        if !archive.is_jmod { return .Some(.Some(jval_null())) }
+        // The selected JDK defines which modules the bootstrap loader owns.
+        let module_name = archive.module_name.clone()
+        let map_class = vm.ensure_class_loaded("jdk/internal/module/ModuleLoaderMap")?
+        ensure_class_init(mut vm, map_class, sp, next_local_base)?
+        let .Some(getter) = resolve_method_walk_vm(mut vm, map_class, "bootModules()Ljava/util/Set;")? else {
+            fail .MethodNotFound { class_name: "jdk/internal/module/ModuleLoaderMap", name: "bootModules", descriptor: "()Ljava/util/Set;" }
+        }
+        let modules = exec_frame(mut vm, getter.0, getter.1, sp, next_local_base)? ?? jval_null()
+        let args: Vec<JvmVal> = [modules, .Ref { id: vm.state.heap.alloc_string(move module_name) }]
+        let found = invoke_receiver_dispatch(mut vm, "contains", "(Ljava/lang/Object;)Z", args.view_of(), sp, next_local_base)?
+        if found == .Some(jval_int(1i32)) && vm.try_ensure_class_loaded(cname)?.is_some() {
+            return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+        }
+        return .Some(.Some(jval_null()))
+    }
     // These JDK helpers call virtual methods on their arguments. In particular,
     // composite map keys must get the same hash and equality as direct calls.
     if !has_recv && owner == "java/util/Objects" {
@@ -3987,13 +4008,22 @@ priv fn try_callback_host_native(
                         let svc_internal = vm.state.heap.class_objs.view_of()[sci.to_u64()].clone()
                         let svc_dotted = svc_internal.replace("/", ".")
                         let prov_names: Vec<str> = vm.classpath.service_providers.lookup(svc_dotted) ?? []
-                        let prov_objs: Vec<JvmVal> = []
+                        let prov_objs: Vec<u32> = Vec.with_capacity(prov_names.len())
                         for pfqcn in prov_names.view_of() {
                             let pinternal = pfqcn.replace(".", "/")
-                            let pid = vm.state.heap.alloc_service_provider(move pinternal)
-                            prov_objs.push(.Ref { id: pid })
+                            prov_objs.push(vm.state.heap.alloc_service_provider(move pinternal))
                         }
-                        return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move prov_objs) }))
+                        let array = vm.state.heap.alloc_ref_array(move prov_objs)
+                        // Execute the JDK factory itself so the discovered providers enter
+                        // a real BaseStream with spliterator, close and execution-mode semantics.
+                        let arrays = vm.ensure_class_loaded("java/util/Arrays")?
+                        ensure_class_init(mut vm, arrays, sp, next_local_base)?
+                        let desc = "([Ljava/lang/Object;)Ljava/util/stream/Stream;"
+                        let .Some(factory) = resolve_method_walk_vm(mut vm, arrays, "stream$desc")? else {
+                            fail .MethodNotFound { class_name: "java/util/Arrays", name: "stream", descriptor: desc }
+                        }
+                        vm.state.locals_buf[next_local_base] = .Ref { id: array }
+                        return .Some(exec_frame(mut vm, factory.0, factory.1, sp, next_local_base)?)
                     }
                 }
             }

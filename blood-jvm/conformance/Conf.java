@@ -73,6 +73,15 @@ public class Conf {
     r.append(composite.get(new Composite(new Key("key")))).append(Objects.hashCode(key)).append(Objects.toString(key)).append((Object)key).append('|');
     Object missing = args.length == 0 ? null : args[0];
     try { missing.toString(); } catch (NullPointerException ex) { r.append("caught-null|"); }
+    StringBuilder utf16 = new StringBuilder("a\ud83d\ude00z");
+    char[] dest = new char[4];
+    utf16.getChars(1, 3, dest, 1);
+    r.append((int)dest[1]).append(',').append((int)dest[2]).append('|');
+    try { utf16.getChars(-1, 3, dest, 0); } catch (StringIndexOutOfBoundsException ex) { r.append("source-range|"); }
+    try { utf16.getChars(1, 3, dest, 3); } catch (IndexOutOfBoundsException ex) { r.append(ex.getClass().getSimpleName()).append('|'); }
+    ClassLoader isolated = new ClassLoader(null) {};
+    r.append(isolated.loadClass("java.lang.String") == String.class).append('|');
+    try { isolated.loadClass("Conf"); } catch (ClassNotFoundException ex) { r.append("not-bootstrap|"); }
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
