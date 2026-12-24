@@ -107,6 +107,7 @@ public class Conf {
     files(r);
     records(r);
     methodRefs(r);
+    modules(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -119,6 +120,15 @@ public class Conf {
   static void methodRefs(StringBuilder r) {
     Object o = new RefSub(); ToIntFunction<Object> hash = Object::hashCode;
     r.append(apply(Object::toString, o)).append(apply(Objects::toString, o)).append(apply(String::valueOf, o)).append(apply(String::valueOf, 7)).append(hash.applyAsInt(o)).append('|');
+  }
+
+  // The boot layer is the JDK's own, built by ModuleBootstrap.
+  static void modules(StringBuilder r) {
+    ModuleLayer boot = ModuleLayer.boot();
+    Module base = boot.findModule("java.base").get();
+    r.append(base.getName()).append(boot.findModule("java.logging").isPresent()).append(boot.findModule("no.such").isPresent())
+      .append(boot.configuration().findModule("java.base").isPresent()).append(Object.class.getModule().getName())
+      .append(Object.class.getModule() == base).append(base.getLayer() == boot).append(Conf.class.getModule().isNamed()).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}

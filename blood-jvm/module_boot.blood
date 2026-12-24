@@ -1,0 +1,21 @@
+/// The boot module layer. HotSpot builds it in `System.initPhase2` by running the JDK's own
+/// `ModuleBootstrap.boot()`; the VM runs the same bytecode the first time Java asks for `System.bootLayer`.
+namespace jvm
+
+/// The boot `ModuleLayer`, building it on first use. Null while `ModuleBootstrap` itself is running, as in
+/// HotSpot, and for the single-jar commands, which run without a JDK.
+/// @derived java/lang/System.initPhase2, jdk/internal/module/ModuleBootstrap.boot
+pub fn ensure_boot_layer(mut vm: Vm, sp: u64, next_local_base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.boot_layer_ref != 0u32 || vm.state.booting_layer { return vm.state.boot_layer_ref }
+    if vm.state.pack_root.is_empty() { return 0u32 }
+    let .Some(cid) = vm.try_ensure_class_loaded("jdk/internal/module/ModuleBootstrap")? else { return 0u32 }
+    vm.state.booting_layer = true
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let .Some(boot) = resolve_method_walk_vm(mut vm, cid, "boot()Ljava/lang/ModuleLayer;")? else {
+        fail .MethodNotFound { class_name: "jdk/internal/module/ModuleBootstrap", name: "boot", descriptor: "()Ljava/lang/ModuleLayer;" }
+    }
+    let layer = exec_frame(mut vm, boot.0, boot.1, sp, next_local_base)?
+    if layer is .Some(.Ref { id }) { vm.state.boot_layer_ref = id }
+    vm.state.booting_layer = false
+    vm.state.boot_layer_ref
+}

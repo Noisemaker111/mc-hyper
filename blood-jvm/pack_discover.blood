@@ -241,6 +241,23 @@ priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// The `java` launcher hands each module option to `ModuleBootstrap` as `jdk.module.<option>.<n>`.
+/// @derived jdk/internal/module/ModuleBootstrap.addExtraExportsAndOpens
+priv fn push_module_option(mut props: Vec<(str, str)>, option: str, value: str) {
+    let kind = match option {
+        "--add-modules" => "jdk.module.addmods"
+        "--add-opens" => "jdk.module.addopens"
+        "--add-exports" => "jdk.module.addexports"
+        _ => "jdk.module.addreads"
+    }
+    let prefix = "$kind."
+    let n: u64 = 0u64
+    for p in props.view_of() {
+        if p.0.starts_with(prefix) { n += 1u64 }
+    }
+    props.push(("$kind.$n", value.clone()))
+}
+
 /// Dynamically inspect ANY Minecraft server pack directory (NeoForge, Forge, Fabric, or Vanilla)
 /// without hardcoded versions or mod lists.
 pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std.sys.Fs, std.sys.Env } {
@@ -354,6 +371,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
                 sys_props.push(("java.class.path", raw_cp.clone()))
                 i += 2u64
             } else if (t == "--add-modules" || t == "--add-opens" || t == "--add-exports" || t == "--add-reads") && i + 1u64 < all_toks.len() {
+                push_module_option(mut sys_props, t, all_toks.view_of()[i + 1u64])
                 i += 2u64
             } else if t.starts_with("-D") && t.len() > 2u64 {
                 let rest = t[2u64..t.len()]

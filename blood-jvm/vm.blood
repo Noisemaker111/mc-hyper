@@ -241,6 +241,9 @@ pub struct VmState {
     pub named_module_refs: Map<str, u32>
     pub module_names: Map<u32, str>
     pub unnamed_module_ref: u32
+    /// `System.bootLayer`, built on first use (`module_boot.blood`).
+    pub boot_layer_ref: u32
+    pub booting_layer: bool
     pub call_stack: Vec<FrameRef>
     /// Ops already attributed to callees of the running frame, so `--profile-ops` reports self time.
     pub profile_child_ops: u64
@@ -309,6 +312,8 @@ pub fn Vm.new() -> Vm {
             named_module_refs: Map.new(),
             module_names: Map.new(),
             unnamed_module_ref: 0u32,
+            boot_layer_ref: 0u32,
+            booting_layer: false,
             call_stack: [],
             profile_child_ops: 0u64,
             unwound_stack: [],
@@ -325,15 +330,16 @@ pub fn Vm.set_classpath(mut vm: Vm, move cp: ClassPathIndex) {
     vm.classpath = move cp
 }
 
-/// `Module` for a class that comes from a pack JAR; `None` for JDK, generated and already-defined packages.
+/// `Module` for a package a module layer defined, or a class from a pack JAR; `None` for other JDK and generated
+/// classes.
 /// @derived java/lang/Class.getModule
 pub fn Vm.pack_module_of(mut vm: Vm, cname: str) -> Option<u32> {
     let slash = 0u64
     for k in 0u64..cname.len() {
         if cname.byte(k) == 47u8 { slash = k }
     }
-    if slash > 0u64 && vm.state.defined_modules_by_pkg.contains(cname[0u64..slash].clone()) {
-        return .None
+    if slash > 0u64 && vm.state.defined_modules_by_pkg.lookup(cname[0u64..slash].clone()) is .Some(defined) {
+        return .Some(defined)
     }
     let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .None }
     let arc = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
