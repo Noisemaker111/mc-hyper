@@ -17,21 +17,16 @@ pub struct DiskSlotItem {
     pub item_id_str: str
     pub count: i32
     pub enchants: Vec<DiskItemEnchant>
-    /// The `minecraft:damage`, `minecraft:repair_cost` and potion components.
-    pub damage: i32 = 0
-    pub repair_cost: i32 = 0
-    pub potion: str = ""
+    /// Every other component the server holds, as NBT, and its printed form for change checks.
+    pub data: anvil.NbtCompound
+    pub print: str = ""
 }
 
 /// @derived net/minecraft/world/item/ItemStack.parse
 pub fn read_item_components(item: anvil.NbtCompound, mut out: DiskSlotItem) {
     let .Some(at) = item.find_index("components") else { return }
     let .Compound { compound: comps } = item.entries[at].tag else { return }
-    out.damage = compound_int_or(comps, "minecraft:damage", 0)
-    out.repair_cost = compound_int_or(comps, "minecraft:repair_cost", 0)
-    if comps.find_index("minecraft:potion_contents") is .Some(p) && comps.entries[p].tag is .Compound { compound: potion } {
-        out.potion = compound_str_or(potion, "potion", "")
-    }
+    out.data = comps.clone()
 }
 
 /// @derived net/minecraft/world/item/ItemStack.save
@@ -49,12 +44,8 @@ pub fn push_item_components(mut item: anvil.NbtCompound, it: DiskSlotItem) {
         ecomp.push("show_in_tooltip", anvil.NbtTag.Byte { v: 1i8 })
         comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ecomp })
     }
-    if it.damage > 0 { comps.push("minecraft:damage", anvil.NbtTag.Int { v: it.damage }) }
-    if it.repair_cost > 0 { comps.push("minecraft:repair_cost", anvil.NbtTag.Int { v: it.repair_cost }) }
-    if it.potion != "" {
-        let potion = anvil.NbtCompound.with_capacity(1u64)
-        potion.push("potion", anvil.NbtTag.String { v: it.potion.clone() })
-        comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
+    for e in it.data.entries.view_of() {
+        comps.push(e.name.clone(), e.tag.clone())
     }
     if comps.entries.len() > 0u64 { item.push("components", anvil.NbtTag.Compound { compound: move comps }) }
 }

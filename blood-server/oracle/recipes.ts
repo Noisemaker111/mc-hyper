@@ -47,7 +47,7 @@ writeFileSync(tagFile, [...new Bun.Glob("**/*.json").scanSync({ cwd: tagRoot })]
 const java = Bun.spawnSync(["java", "-cp", classpath, join(import.meta.dir, "Items.java"), tagFile], { cwd: s.dir });
 if (java.exitCode !== 0) throw new Error(`Items.java failed:\n${java.stderr}`);
 const facts = new Map<string, number[][]>();
-for (const [, what, rest] of java.stdout.toString().matchAll(/(?:^|STDOUT\]: )(fuel|remainder|enchantability|dye|banner|banner_pattern|brew|conductor|lid|wear|repair|potion_mix|container_mix) ([\d ]+)$/gm)) {
+for (const [, what, rest] of java.stdout.toString().matchAll(/(?:^|STDOUT\]: )(fuel|remainder|enchantability|dye|banner|banner_pattern|brew|conductor|lid|wear|repair|potion_mix|container_mix|color|banner_color|shulker|stew) ([\d ]+)$/gm)) {
   if (!facts.has(what)) facts.set(what, []);
   facts.get(what)!.push(rest.split(" ").map(Number));
 }
@@ -403,6 +403,36 @@ for (const [name, mixes] of [["POTION", potionMixes], ["CONTAINER", containerMix
 }
 made += `/// @derived ${brewing}\npub const POTION_NAMES: str = "${potions.join(" ")}"\n\n`;
 for (const name of ["damage", "repair_cost", "potion_contents"]) {
+  const id = components.get(`minecraft:${name}`);
+  if (id === undefined) throw new Error(`no data component ${name}`);
+  made += `/// @derived net/minecraft/core/component/DataComponents.register\npub const COMPONENT_${name.toUpperCase()}: i32 = ${id}\n`;
+}
+
+// Coded crafting recipes and the loom.
+const special = "net/minecraft/world/item/crafting/CustomRecipe.assemble";
+const column = (name: string, type: string, what: string, i: number) => array(name, type, fact(what).map((x) => x[i]), special);
+made += column("COLOR_ITEM", "u16", "color", 0) + column("COLOR_ID", "u8", "color", 1) + column("COLOR_RGB", "u32", "color", 2) + column("COLOR_FIREWORK", "u32", "color", 3);
+made += column("BANNER_COLOR_ITEM", "u16", "banner_color", 0) + column("BANNER_COLOR_ID", "u8", "banner_color", 1);
+made += column("SHULKER_ITEM", "u16", "shulker", 0) + column("SHULKER_COLOR", "u8", "shulker", 1);
+made += column("STEW_ITEM", "u16", "stew", 0) + column("STEW_EFFECT", "u16", "stew", 1) + column("STEW_TICKS", "u16", "stew", 2);
+made += array("DYEABLE_ITEMS", "u16", tag("minecraft:dyeable"), special);
+const words = (name: string, list: string[], source: string) => `/// @derived ${source}\npub const ${name}: str = "${list.join(" ")}"\n\n`;
+const bare = (name: string) => name.replace("minecraft:", "");
+made += words("EFFECT_NAMES", [...registry("mob_effect")].sort((a, b) => a[1] - b[1]).map(([name]) => bare(name)), special);
+// Banner patterns are a datapack registry: numbered in the order the server syncs them.
+const patterns: string[] = s.capture.registries["minecraft:banner_pattern"].entries.map((e: any) => bare(e.key));
+if (patterns.length > 63) throw new Error("banner layers hold 63 patterns");
+const loomMenu = "net/minecraft/world/inventory/LoomMenu.getSelectablePatterns";
+const patternTag = (file: string): number[] => json(join(s.data, "data/minecraft/tags/banner_pattern", file)).values.map((v: string) => {
+  const at = patterns.indexOf(bare(v));
+  if (at < 0) throw new Error(`unknown banner pattern ${v}`);
+  return at;
+});
+made += words("PATTERN_NAMES", patterns, loomMenu) + array("PATTERNS_FREE", "u8", patternTag("no_item_required.json"), loomMenu);
+const patternItems = [...items].filter(([name]) => name.endsWith("_banner_pattern"))
+  .flatMap(([name, id]) => patternTag(`pattern_item/${bare(name).replace("_banner_pattern", "")}.json`).map((p) => [id, p]));
+made += array("PATTERN_ITEM", "u16", patternItems.map((x) => x[0]), loomMenu) + array("PATTERN_OF", "u8", patternItems.map((x) => x[1]), loomMenu);
+for (const name of ["dyed_color", "map_id", "banner_patterns", "base_color", "suspicious_stew_effects", "fireworks", "firework_explosion", "pot_decorations"]) {
   const id = components.get(`minecraft:${name}`);
   if (id === undefined) throw new Error(`no data component ${name}`);
   made += `/// @derived net/minecraft/core/component/DataComponents.register\npub const COMPONENT_${name.toUpperCase()}: i32 = ${id}\n`;

@@ -511,9 +511,8 @@ priv fn grind(a: Cell, b: Cell) -> Cell {
     from
 }
 
-/// What the station's inputs (`cells[0..out]`) make. Banner patterns, maps and armour trims are
-/// item components MC Hyper does not hold, so the loom, the cartography table and a trim offer
-/// nothing.
+/// What the station's inputs (`cells[0..out]`) make. A smithing trim is a component the server
+/// does not hold, so it offers nothing.
 ///
 /// @derived net/minecraft/world/inventory/ItemCombinerMenu.createResult
 priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
@@ -531,6 +530,12 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
         return Cell { stack: ItemStack { item_id: out, count: 1, data: cells[1].stack.data }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
     }
     if block == BLOCK_MENU_GRINDSTONE { return grind(cells[0], cells[1]) }
+    if block == BLOCK_MENU_LOOM {
+        return Cell { stack: loom_result(cells[0].stack, cells[1].stack, cells[2].stack, conn.menu.pick), name: cells[0].name.clone(), enchants: cells[0].enchants.clone() }
+    }
+    if block == BLOCK_MENU_CARTOGRAPHY_TABLE {
+        return Cell { stack: cartography_result(cells[0].stack, cells[1].stack), name: cells[0].name.clone(), enchants: cells[0].enchants.clone() }
+    }
     if block == BLOCK_MENU_ANVIL { return anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).out }
     empty_cell()
 }
@@ -860,6 +865,10 @@ pub fn send_window(mut conn: ConnState, host: WorldHost) {
         let data = encode_container_set_data(wid, 0i16, conn.menu.pick.to_i16())
         send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
     }
+    if block == BLOCK_MENU_LOOM {
+        let data = encode_container_set_data(wid, 0i16, loom_pick(cells[0].stack, cells[1].stack, cells[2].stack, conn.menu.pick).to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
+    }
     if block == BLOCK_MENU_ANVIL {
         let offer = anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1)
         let data = encode_container_set_data(wid, 0i16, offer.cost.to_i16())
@@ -1053,6 +1062,7 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
         enchants: slots[actor_idx].conn.carried_enchants.clone(),
     }
     let input: i32 = if cells.is_empty() || cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }
+    let pattern: i32 = if block != BLOCK_MENU_LOOM || cells[2].stack.is_empty() { 0 } else { cells[2].stack.item_id }
     if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out {
         take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode)
     } else if pkt.mode == 5 {
@@ -1063,6 +1073,12 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     }
     // A different input has a different list of cuts.
     if block == BLOCK_MENU_STONECUTTER && input != (if cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }) {
+        slots[actor_idx].conn.menu.pick = -1
+    }
+    // A loom forgets its choice when the pattern item changes or the banner or dye runs out.
+    if block == BLOCK_MENU_LOOM
+        && (cells[0].stack.is_empty() || cells[1].stack.is_empty() || pattern != (if cells[2].stack.is_empty() { 0 } else { cells[2].stack.item_id }))
+    {
         slots[actor_idx].conn.menu.pick = -1
     }
     slots[actor_idx].conn.carried = cursor.stack
@@ -1088,6 +1104,12 @@ pub fn menu_button(mut conn: ConnState, button: u8, host: WorldHost) {
     if conn.open_container_kind != CONTAINER_STATION { return }
     if conn.menu.block == BLOCK_MENU_ENCHANTING_TABLE {
         enchant(mut conn, button, host)
+        return
+    }
+    if conn.menu.block == BLOCK_MENU_LOOM {
+        if button.to_u64() >= loom_patterns(conn.menu.inputs[2]).len() { return }
+        conn.menu.pick = button.to_i32()
+        send_window(mut conn, host)
         return
     }
     if conn.menu.block != BLOCK_MENU_STONECUTTER { return }

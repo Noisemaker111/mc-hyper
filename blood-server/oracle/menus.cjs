@@ -79,6 +79,7 @@ function cases () {
   dragCases(out)
   wearCases(out)
   brewCases(out)
+  decorCases(out)
   out.push({ name: 'number key swap', block: 'barrel', hotbar: [[id('stone'), 2], [id('dirt'), 7]], clicks: [['shift', 0], ['key', 'menu', 0, 1]] })
   return out
 }
@@ -161,6 +162,62 @@ function brewCases (out) {
   brew('corrupt', 'fermented_spider_eye', [bottle('night_vision'), bottle('leaping')])
 }
 
+// The coded crafting recipes, the loom and the cartography table.
+function decorCases (out) {
+  const s = (item, parts) => [id(item), 1, [], undefined, parts]
+  const craft = (name, grid, extra = {}) => out.push({ name: `decor ${name}`, block: 'crafting_table', grid, ...extra })
+  const dyes = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black']
+  const dye = c => id(`${c}_dye`)
+  for (const [i, c] of dyes.entries()) {
+    craft(`dye tunic ${c}`, [id('leather_chestplate'), dye(c)])
+    craft(`dye dyed ${c}`, [s('leather_boots', { dye: 0x123456 + i * 0x0a0b0c }), dye(c), dye(dyes[(i + 5) % 16])])
+    craft(`shulker ${c}`, [id('shulker_box'), dye(c)])
+    craft(`star ${c}`, [id('gunpowder'), dye(c), dye(dyes[(i + 3) % 16])])
+  }
+  craft('dye eight', [id('leather_helmet'), ...dyes.slice(0, 8).map(dye)])
+  craft('recolor shulker', [id('red_shulker_box'), dye('blue')])
+  craft('two dyeables', [id('leather_helmet'), id('leather_boots'), dye('red')])
+  for (const shape of ['fire_charge', 'gold_nugget', 'feather', 'creeper_head', 'skeleton_skull', 'piglin_head']) craft(`star shaped ${shape}`, [id('gunpowder'), dye('red'), id(shape), id('diamond'), id('glowstone_dust')])
+  craft('star two shapes', [id('gunpowder'), dye('red'), id('feather'), id('gold_nugget')])
+  const star = (shape, colors, fade = []) => s('firework_star', { explosion: { shape, colors, fadeColors: fade, hasTrail: true, hasTwinkle: false } })
+  const red = 11743532; const blue = 2437522
+  craft('star fade', [star('star', [red]), dye('blue'), dye('white')])
+  craft('star fade again', [star('burst', [red, blue], [red]), dye('lime')])
+  for (const n of [1, 2, 3, 4]) craft(`rocket ${n} powder`, [id('paper'), ...Array(n).fill(id('gunpowder'))])
+  craft('rocket stars', [id('paper'), id('gunpowder'), id('gunpowder'), star('star', [red, blue]), star('large_ball', [blue], [red])])
+  for (const flower of ['dandelion', 'poppy', 'blue_orchid', 'allium', 'azure_bluet', 'red_tulip', 'orange_tulip', 'white_tulip', 'pink_tulip', 'oxeye_daisy', 'cornflower', 'lily_of_the_valley', 'wither_rose', 'torchflower']) {
+    craft(`stew ${flower}`, [id('bowl'), id('red_mushroom'), id('brown_mushroom'), id(flower)])
+  }
+  for (const potion of ['swiftness', 'long_poison', 'water']) {
+    const a = id('arrow')
+    craft(`tipped ${potion}`, [a, a, a, a, s('lingering_potion', { potion }), a, a, a, a])
+  }
+  const sherd = n => id(`${n}_pottery_sherd`)
+  const brick = id('brick')
+  const diamond = (a, b, c, d) => [undefined, a, undefined, b, undefined, c, undefined, d]
+  craft('pot sherds', diamond(sherd('angler'), sherd('archer'), brick, sherd('blade')))
+  craft('pot bricks', diamond(brick, brick, brick, brick))
+  const layers = [[5, 14], [33, 0]]
+  craft('banner copy', [s('white_banner', { layers }), id('white_banner')], { take: true })
+  craft('banner copy other colour', [s('white_banner', { layers }), id('red_banner')])
+  craft('banner copy both', [s('white_banner', { layers }), s('white_banner', { layers })])
+  craft('shield banner', [id('shield'), s('blue_banner', { layers })])
+  craft('shield plain banner', [id('shield'), id('lime_banner')])
+  craft('shield worn', [s('shield', { damage: 40 }), id('black_banner')])
+  craft('map copy', [s('filled_map', { map: 0 }), id('map')])
+  craft('map copy eight', [s('filled_map', { map: 3 }), ...Array(8).fill(id('map'))])
+  const window = (name, block, hotbar, clicks) => out.push({ name: `decor ${name}`, block, hotbar, clicks })
+  // The table offers nothing for a map with no saved data, and these worlds have none.
+  const loom = (name, hotbar, button, take = true) => window(`loom ${name}`, 'loom', hotbar, [...hotbar.map((_, i) => ['shift', i]), ...(button === undefined ? [] : [['button', button]]), ...(take ? [['take', 3]] : [])])
+  for (let button = 0; button <= 34; button++) loom(`button ${button}`, [[id('white_banner'), 2], [dye(dyes[button % 16]), 2]], button)
+  for (const item of ['flower', 'creeper', 'skull', 'mojang', 'globe', 'piglin', 'flow', 'guster']) loom(`with ${item}`, [[id('white_banner'), 2], [dye('red'), 2], [id(`${item}_banner_pattern`), 1]], undefined)
+  loom('second layer', [s('cyan_banner', { layers }), [dye('red'), 1]], 7)
+  // A pattern item chooses itself, so the six-layer limit applies. (A button press in stock skips it,
+  // which only a modified client can do.)
+  loom('full banner', [s('cyan_banner', { layers: Array(6).fill([3, 2]) }), [dye('red'), 1], [id('creeper_banner_pattern'), 1]], undefined)
+  loom('unpicked', [[id('white_banner'), 1], [dye('red'), 1]], undefined)
+}
+
 function dragCases (out) {
   const drag = (name, block, kind, slots, count = 33, before = []) => out.push({ name: `drag ${name}`, block, hotbar: [[id('stone'), count], [id('stone'), 60], [id('coal'), 9]], clicks: [...before, ['left', 'hotbar', 0], ['drag', kind, slots]] })
   drag('split five', 'chest', 0, [0, 1, 2, 3, 4])
@@ -193,10 +250,16 @@ const stack = ([item, count, enchants, name, parts = {}]) => {
   if (parts.potion) components.push({ type: 'potion_contents', data: { potionId: POTIONS.indexOf(parts.potion), customEffects: [] } })
   if (enchants?.length) components.push({ type: item === id('enchanted_book') ? 'stored_enchantments' : 'enchantments', data: { enchantments: enchants, showTooltip: true } })
   if (name) components.push({ type: 'custom_name', data: { type: 'string', value: name } })
+  if (parts.dye !== undefined) components.push({ type: 'dyed_color', data: { color: parts.dye, showTooltip: true } })
+  if (parts.map !== undefined) components.push({ type: 'map_id', data: parts.map })
+  if (parts.layers) components.push({ type: 'banner_patterns', data: { layers: parts.layers.map(([patternId, colorId]) => ({ pattern: { patternId }, colorId })) } })
+  if (parts.explosion) components.push({ type: 'firework_explosion', data: parts.explosion })
   return { itemCount: count, itemId: item, addedComponentCount: components.length, removedComponentCount: 0, components, removeComponents: [] }
 }
-// The components MC Hyper holds: wear, repair cost, potion, enchantments and the custom name.
+// The components MC Hyper holds.
+const DECOR = ['dyed_color', 'map_id', 'banner_patterns', 'base_color', 'suspicious_stew_effects', 'fireworks', 'firework_explosion', 'pot_decorations']
 const extras = item => (item.components ?? []).flatMap(c => {
+  if (DECOR.includes(c.type)) return [`${c.type}=${JSON.stringify(c.data)}`]
   if (c.type === 'damage' || c.type === 'repair_cost') return c.data ? [`${c.type}=${c.data}`] : []
   if (c.type === 'potion_contents') return [`potion=${POTIONS[c.data.potionId] ?? 'none'}`]
   if (c.type === 'custom_name') return [`"${c.data.value?.text?.value ?? c.data.value}"`]
@@ -243,20 +306,26 @@ async function run (b, admin, state, c) {
   const where = (kind, i) => kind === 'hotbar' ? hot(i) : i
   if (c.grid) {
     // One stack per distinct item: pick it up, drop one into each of its cells.
-    const kinds = [...new Set(c.grid.filter(v => v !== undefined))]
+    const keys = c.grid.map(v => v === undefined ? undefined : JSON.stringify(v))
+    const kinds = [...new Set(keys.filter(v => v !== undefined))]
     for (let k = 0; k < kinds.length; k++) {
-      const cells = c.grid.flatMap((v, i) => v === kinds[k] ? [i] : [])
+      const cells = keys.flatMap((v, i) => v === kinds[k] ? [i] : [])
+      const made = [JSON.parse(kinds[k])].flat()
       // Buckets and the like hold one, so they go in a cell at a time.
-      const per = Math.min(data.items[kinds[k]].stackSize, cells.length)
+      const per = Math.min(data.items[made[0]].stackSize, cells.length)
       for (let from = 0; from < cells.length; from += per) {
         const batch = cells.slice(from, from + per)
-        b.client.write('set_creative_slot', { slot: 36, item: stack([kinds[k], batch.length]) })
+        b.client.write('set_creative_slot', { slot: 36, item: stack([made[0], batch.length, ...made.slice(2)]) })
         await b.sync()
         await press(hot(0), 0, 0)
         for (const cell of batch) await press(cell + 1, 1, 0)
         await b.sync()
       }
     }
+  }
+  if (c.grid && c.take) {
+    await b.sync()
+    await press(0, 0, 1)
   }
   for (const [kind, ...rest] of c.clicks ?? []) {
     // Window snapshots follow each click, so the next one quotes the right state.
@@ -268,6 +337,7 @@ async function run (b, admin, state, c) {
       for (const slot of slots) await press(slot, type * 4 + 1, 5)
       await press(-999, type * 4 + 2, 5)
     }
+    else if (kind === 'take') await press(rest[0], 0, 1)
     else if (kind === 'button') b.client.write('enchant_item', { windowId: state.window.id, enchantment: rest[0] })
     else if (kind === 'left') await press(where(rest[0], rest[1]), 0, 0)
     else if (kind === 'right') await press(where(rest[0], rest[1]), 1, 0)
@@ -295,7 +365,7 @@ async function run (b, admin, state, c) {
   // A grid's ingredients are what was put there; the result is what the server made of them.
   const own = state.slots.slice(0, size()).map(shown)
   const rest = state.slots.slice(size()).map((item, i) => shown(item) && `${i}=${shown(item)}`).filter(Boolean)
-  const out = `type ${state.window.type} [${(c.grid ? own.slice(0, 1) : own).join(',')}]${c.grid ? '' : ` inv ${rest.join(',')}`}`
+  const out = `type ${state.window.type} [${(c.grid && !c.take ? own.slice(0, 1) : own).join(',')}]${c.grid && !c.take ? '' : ` inv ${rest.join(',')}`}`
   b.client.write('close_window', { windowId: state.window.id })
   await b.sync()
   if (c.survival) await admin.run(`gamemode creative ${b.name}`)

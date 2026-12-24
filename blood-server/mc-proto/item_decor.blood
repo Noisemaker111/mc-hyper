@@ -1,0 +1,481 @@
+/// The components the loom, the cartography table and the coded crafting recipes put on a stack:
+/// dye colour, banner patterns, map, stew effect, fireworks and pot sherds, in their 1.21.1 wire
+/// and NBT forms.
+///
+/// @derived net/minecraft/core/component/DataComponents.register
+namespace mc_proto
+
+/// How many banner layers a stack holds; a loom stops at six.
+pub const BANNER_LAYERS: u64 = 6u64
+/// Stars one rocket holds: nine cells less paper and gunpowder.
+pub const ROCKET_STARS: u64 = 7u64
+
+priv const DYE_NAMES: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
+priv const SHAPE_NAMES: str = "small_ball large_ball star creeper burst"
+
+/// One firework explosion: dye ids for its colours, a shape and its two effects.
+@derive(Copy, Eq, Show)
+pub struct Explosion {
+    pub colors: u64 = 0u64
+    pub meta: u64 = 0u64
+}
+
+// ---- packing ----------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/component/BannerPatternLayers.layers
+pub fn banner_size(banner: u64) -> u64 {
+    for i in 0u64..BANNER_LAYERS {
+        if (banner >> (i * 10u64)) & 1023u64 == 0u64 { return i }
+    }
+    BANNER_LAYERS
+}
+
+/// `banner` with one more layer of `pattern` in dye `color`; the caller has checked there is room.
+///
+/// @derived net/minecraft/world/item/component/BannerPatternLayers$Builder.add
+pub fn banner_add(banner: u64, pattern: u64, color: u64) -> u64 {
+    banner | ((pattern + 1u64) | (color << 6u64)) << (banner_size(banner) * 10u64)
+}
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+pub fn Explosion.colors_len(e: Explosion) -> u64 { (e.meta >> 1u64) & 15u64 }
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+pub fn Explosion.fade_len(e: Explosion) -> u64 { (e.meta >> 5u64) & 15u64 }
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+pub fn Explosion.present(e: Explosion) -> bool { e.meta & 1u64 != 0u64 }
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+pub fn Explosion.of(shape: u64, trail: bool, twinkle: bool) -> Explosion {
+    Explosion { meta: 1u64 | shape << 9u64 | (if trail { 1u64 << 12u64 } else { 0u64 }) | (if twinkle { 1u64 << 13u64 } else { 0u64 }) }
+}
+
+/// Adds one dye to the colours, or to the fade colours; false when eight are already held.
+///
+/// @derived net/minecraft/world/item/component/FireworkExplosion.withFadeColors
+pub fn Explosion.add(mut e: Explosion, fade: bool, dye: u64) -> bool {
+    let n: u64 = if fade { e.fade_len() } else { e.colors_len() }
+    if n >= 8u64 { return false }
+    e.colors = e.colors | dye << (n * 4u64 + (if fade { 32u64 } else { 0u64 }))
+    e.meta += 1u64 << (if fade { 5u64 } else { 1u64 })
+    true
+}
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn Explosion.dye_at(e: Explosion, fade: bool, i: u64) -> u64 {
+    (e.colors >> (i * 4u64 + (if fade { 32u64 } else { 0u64 }))) & 15u64
+}
+
+/// The explosion a firework star carries, or one of a rocket's.
+///
+/// @derived net/minecraft/world/item/component/Fireworks
+pub fn star_at(data: ItemData, i: u64) -> Explosion {
+    Explosion { colors: data.fire[i * 2u64], meta: data.fire[i * 2u64 + 1u64] }
+}
+
+/// @derived net/minecraft/world/item/component/Fireworks
+pub fn set_star(mut data: ItemData, i: u64, e: Explosion) {
+    data.fire[i * 2u64] = e.colors
+    data.fire[i * 2u64 + 1u64] = e.meta
+}
+
+/// `fire_meta` of a rocket: present, how long it flies and how many stars it holds.
+///
+/// @derived net/minecraft/world/item/component/Fireworks
+pub fn rocket_meta(flight: u64, stars: u64) -> u32 {
+    (1u64 | flight << 8u64 | stars << 16u64).to_u32()
+}
+
+/// @derived net/minecraft/world/item/component/Fireworks
+priv fn rocket_flight(data: ItemData) -> u64 { (data.fire_meta.to_u64() >> 8u64) & 255u64 }
+/// @derived net/minecraft/world/item/component/Fireworks
+priv fn rocket_stars(data: ItemData) -> u64 { (data.fire_meta.to_u64() >> 16u64) & 15u64 }
+
+/// @derived net/minecraft/world/item/DyeColor.getFireworkColor
+priv fn firework_rgb(dye: u64) -> i32 {
+    for i in 0u64..COLOR_ID.len() {
+        if COLOR_ID[i].to_u64() == dye { return COLOR_FIREWORK[i].to_u64().to_i64().to_i32() }
+    }
+    0
+}
+
+/// @derived net/minecraft/world/item/DyeColor.byFireworkColor
+priv fn firework_dye(rgb: i32) -> Option<u64> {
+    for i in 0u64..COLOR_ID.len() {
+        if COLOR_FIREWORK[i].to_u64().to_i64().to_i32() == rgb { return .Some(COLOR_ID[i].to_u64()) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/DyeColor.getSerializedName
+priv fn nth_word(list: str, i: u64) -> str {
+    let words = list.split(" ")
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+/// @derived net/minecraft/world/item/DyeColor.byName
+priv fn word_at(list: str, name: str) -> Option<u64> {
+    let words = list.split(" ")
+    for i in 0u64..words.len() {
+        if name == "minecraft:${words[i]}" || name == words[i] { return .Some(i) }
+    }
+    .None
+}
+
+// ---- wire -------------------------------------------------------------------------
+
+/// How many of this file's components `write_decor` writes for `data`.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn decor_count(data: ItemData) -> i32 {
+    let n: i32 = 0
+    if data.dye > 0 { n += 1 }
+    if data.map_id > 0 { n += 1 }
+    if data.base_color > 0 { n += 1 }
+    if data.banner != 0u64 { n += 1 }
+    if data.pot != 0u64 { n += 1 }
+    if data.stew > 0 { n += 1 }
+    if data.fire_meta != 0u32 { n += 1 }
+    if data.fire_meta == 0u32 && star_at(data, 0u64).present() { n += 1 }
+    n
+}
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn write_explosion(mut out: std.bytes.Bytes, e: Explosion) {
+    write_varint(mut out, ((e.meta >> 9u64) & 7u64).to_u32().to_i32())
+    for fade in [false, true] {
+        let n: u64 = if fade { e.fade_len() } else { e.colors_len() }
+        write_varint(mut out, n.to_u32().to_i32())
+        for i in 0u64..n {
+            out.push_u32_be(firework_rgb(e.dye_at(fade, i)).to_i64().to_u64().to_u32())
+        }
+    }
+    write_bool(mut out, e.meta & (1u64 << 12u64) != 0u64)
+    write_bool(mut out, e.meta & (1u64 << 13u64) != 0u64)
+}
+
+/// @derived net/minecraft/world/item/component/BannerPatternLayers.STREAM_CODEC
+pub fn write_decor(mut out: std.bytes.Bytes, data: ItemData) {
+    if data.dye > 0 {
+        write_varint(mut out, COMPONENT_DYED_COLOR)
+        out.push_u32_be((data.dye - 1).to_i64().to_u64().to_u32())
+        write_bool(mut out, true) // show_in_tooltip
+    }
+    if data.map_id > 0 {
+        write_varint(mut out, COMPONENT_MAP_ID)
+        write_varint(mut out, data.map_id - 1)
+    }
+    if data.base_color > 0 {
+        write_varint(mut out, COMPONENT_BASE_COLOR)
+        write_varint(mut out, data.base_color - 1)
+    }
+    if data.banner != 0u64 {
+        write_varint(mut out, COMPONENT_BANNER_PATTERNS)
+        let n: u64 = banner_size(data.banner)
+        write_varint(mut out, n.to_u32().to_i32())
+        for i in 0u64..n {
+            let layer: u64 = data.banner >> (i * 10u64)
+            // A registry holder on the wire is its id plus one.
+            write_varint(mut out, (layer & 63u64).to_u32().to_i32())
+            write_varint(mut out, ((layer >> 6u64) & 15u64).to_u32().to_i32())
+        }
+    }
+    if data.pot != 0u64 {
+        write_varint(mut out, COMPONENT_POT_DECORATIONS)
+        write_varint(mut out, 4)
+        for i in 0u64..4u64 {
+            write_varint(mut out, ((data.pot >> (i * 16u64)) & 65535u64).to_u32().to_i32())
+        }
+    }
+    if data.stew > 0 {
+        write_varint(mut out, COMPONENT_SUSPICIOUS_STEW_EFFECTS)
+        write_varint(mut out, 1)
+        write_varint(mut out, data.stew - 1)
+        write_varint(mut out, data.stew_ticks)
+    }
+    if data.fire_meta != 0u32 {
+        write_varint(mut out, COMPONENT_FIREWORKS)
+        write_varint(mut out, rocket_flight(data).to_u32().to_i32())
+        write_varint(mut out, rocket_stars(data).to_u32().to_i32())
+        for i in 0u64..rocket_stars(data) {
+            write_explosion(mut out, star_at(data, i))
+        }
+    } else if star_at(data, 0u64).present() {
+        write_varint(mut out, COMPONENT_FIREWORK_EXPLOSION)
+        write_explosion(mut out, star_at(data, 0u64))
+    }
+}
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn read_explosion(buf: [u8], pos: u64) -> (Explosion, u64) fails { WireError } {
+    let (shape, p) = read_varint(buf, pos)?
+    if shape < 0 || shape > 4 { fail WireError.InvalidData }
+    let e = Explosion.of(shape.to_i64().to_u64(), false, false)
+    let at: u64 = p
+    for fade in [false, true] {
+        let (n, start) = read_varint(buf, at)?
+        at = start
+        if n < 0 || n > 8 { fail WireError.InvalidData }
+        for _ in 0i32..n {
+            let (rgb, next) = read_u32_be(buf, at)?
+            // Only the sixteen dye colours are held.
+            let .Some(dye) = firework_dye(rgb.to_u64().to_i64().to_i32()) else { fail WireError.InvalidData }
+            let _ = e.add(fade, dye)
+            at = next
+        }
+    }
+    let (trail, after) = read_bool(buf, at)?
+    let (twinkle, end) = read_bool(buf, after)?
+    if trail { e.meta = e.meta | 1u64 << 12u64 }
+    if twinkle { e.meta = e.meta | 1u64 << 13u64 }
+    (e, end)
+}
+
+/// Reads one of this file's components at `pos` into `data` and says where it ends; `.None` for any
+/// other component. A value the server cannot hold fails rather than changing the item.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn read_decor(buf: [u8], pos: u64, component: i32, mut data: ItemData) -> Option<u64> fails { WireError } {
+    if component == COMPONENT_DYED_COLOR {
+        let (rgb, p) = read_u32_be(buf, pos)?
+        let (show, end) = read_bool(buf, p)?
+        if !show || rgb > 0xffffffu32 { fail WireError.InvalidData }
+        data.dye = rgb.to_u64().to_i64().to_i32() + 1
+        return .Some(end)
+    }
+    if component == COMPONENT_MAP_ID || component == COMPONENT_BASE_COLOR {
+        let (v, end) = read_varint(buf, pos)?
+        if v < 0 { fail WireError.InvalidData }
+        if component == COMPONENT_MAP_ID { data.map_id = v + 1 } else { data.base_color = v + 1 }
+        return .Some(end)
+    }
+    if component == COMPONENT_BANNER_PATTERNS {
+        let (n, p) = read_varint(buf, pos)?
+        if n < 0 || n > 6 { fail WireError.InvalidData }
+        let at: u64 = p
+        for _ in 0i32..n {
+            let (holder, c) = read_varint(buf, at)?
+            let (color, next) = read_varint(buf, c)?
+            if holder <= 0 || holder > 63 || color < 0 || color > 15 { fail WireError.InvalidData }
+            data.banner = banner_add(data.banner, (holder - 1).to_i64().to_u64(), color.to_i64().to_u64())
+            at = next
+        }
+        return .Some(at)
+    }
+    if component == COMPONENT_POT_DECORATIONS {
+        let (n, p) = read_varint(buf, pos)?
+        if n != 4 { fail WireError.InvalidData }
+        let at: u64 = p
+        for i in 0u64..4u64 {
+            let (item, next) = read_varint(buf, at)?
+            if item < 0 || item > 65535 { fail WireError.InvalidData }
+            data.pot = data.pot | item.to_i64().to_u64() << (i * 16u64)
+            at = next
+        }
+        return .Some(at)
+    }
+    if component == COMPONENT_SUSPICIOUS_STEW_EFFECTS {
+        let (n, p) = read_varint(buf, pos)?
+        if n != 1 { fail WireError.InvalidData }
+        let (effect, t) = read_varint(buf, p)?
+        let (ticks, end) = read_varint(buf, t)?
+        data.stew = effect + 1
+        data.stew_ticks = ticks
+        return .Some(end)
+    }
+    if component == COMPONENT_FIREWORKS {
+        let (flight, p) = read_varint(buf, pos)?
+        let (n, start) = read_varint(buf, p)?
+        if flight < 0 || flight > 255 || n < 0 || n > 7 { fail WireError.InvalidData }
+        let at: u64 = start
+        for i in 0u64..n.to_i64().to_u64() {
+            let (e, next) = read_explosion(buf, at)?
+            set_star(mut data, i, e)
+            at = next
+        }
+        data.fire_meta = if flight == 1 && n == 0 { 0u32 } else { rocket_meta(flight.to_i64().to_u64(), n.to_i64().to_u64()) }
+        return .Some(at)
+    }
+    if component == COMPONENT_FIREWORK_EXPLOSION {
+        let (e, end) = read_explosion(buf, pos)?
+        set_star(mut data, 0u64, e)
+        return .Some(end)
+    }
+    .None
+}
+
+// ---- NBT --------------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn explosion_nbt(e: Explosion) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.with_capacity(5u64)
+    out.push("shape", anvil.NbtTag.String { v: nth_word(SHAPE_NAMES, (e.meta >> 9u64) & 7u64) })
+    for fade in [false, true] {
+        let n: u64 = if fade { e.fade_len() } else { e.colors_len() }
+        let rgb: Vec<i32> = []
+        for i in 0u64..n {
+            rgb.push(firework_rgb(e.dye_at(fade, i)))
+        }
+        if n > 0u64 { out.push(if fade { "fade_colors" } else { "colors" }, anvil.NbtTag.IntArray { items: move rgb }) }
+    }
+    if e.meta & (1u64 << 12u64) != 0u64 { out.push("has_trail", anvil.NbtTag.Byte { v: 1i8 }) }
+    if e.meta & (1u64 << 13u64) != 0u64 { out.push("has_twinkle", anvil.NbtTag.Byte { v: 1i8 }) }
+    out
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+pub fn push_decor(mut comps: anvil.NbtCompound, data: ItemData) {
+    if data.dye > 0 {
+        let dyed = anvil.NbtCompound.with_capacity(1u64)
+        dyed.push("rgb", anvil.NbtTag.Int { v: data.dye - 1 })
+        comps.push("minecraft:dyed_color", anvil.NbtTag.Compound { compound: move dyed })
+    }
+    if data.map_id > 0 { comps.push("minecraft:map_id", anvil.NbtTag.Int { v: data.map_id - 1 }) }
+    if data.base_color > 0 { comps.push("minecraft:base_color", anvil.NbtTag.String { v: nth_word(DYE_NAMES, (data.base_color - 1).to_i64().to_u64()) }) }
+    if data.banner != 0u64 {
+        let layers: Vec<anvil.NbtTag> = []
+        for i in 0u64..banner_size(data.banner) {
+            let layer: u64 = data.banner >> (i * 10u64)
+            let one = anvil.NbtCompound.with_capacity(2u64)
+            one.push("pattern", anvil.NbtTag.String { v: "minecraft:${nth_word(PATTERN_NAMES, (layer & 63u64) - 1u64)}" })
+            one.push("color", anvil.NbtTag.String { v: nth_word(DYE_NAMES, (layer >> 6u64) & 15u64) })
+            layers.push(anvil.NbtTag.Compound { compound: move one })
+        }
+        comps.push("minecraft:banner_patterns", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move layers) })
+    }
+    if data.pot != 0u64 {
+        let sherds: Vec<anvil.NbtTag> = []
+        for i in 0u64..4u64 {
+            sherds.push(anvil.NbtTag.String { v: "minecraft:${item_name_1211(((data.pot >> (i * 16u64)) & 65535u64).to_u32().to_i32())}" })
+        }
+        comps.push("minecraft:pot_decorations", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move sherds) })
+    }
+    if data.stew > 0 {
+        let one = anvil.NbtCompound.with_capacity(2u64)
+        one.push("id", anvil.NbtTag.String { v: "minecraft:${nth_word(EFFECT_NAMES, (data.stew - 1).to_i64().to_u64())}" })
+        one.push("duration", anvil.NbtTag.Int { v: data.stew_ticks })
+        let effects: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: move one }]
+        comps.push("minecraft:suspicious_stew_effects", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move effects) })
+    }
+    if data.fire_meta != 0u32 {
+        let rocket = anvil.NbtCompound.with_capacity(2u64)
+        rocket.push("flight_duration", anvil.NbtTag.Byte { v: rocket_flight(data).to_u8().to_i8() })
+        let stars: Vec<anvil.NbtTag> = []
+        for i in 0u64..rocket_stars(data) {
+            stars.push(anvil.NbtTag.Compound { compound: explosion_nbt(star_at(data, i)) })
+        }
+        rocket.push("explosions", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move stars) })
+        comps.push("minecraft:fireworks", anvil.NbtTag.Compound { compound: move rocket })
+    } else if star_at(data, 0u64).present() {
+        comps.push("minecraft:firework_explosion", anvil.NbtTag.Compound { compound: explosion_nbt(star_at(data, 0u64)) })
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getInt
+priv fn tag_int(t: anvil.NbtTag) -> Option<i32> {
+    match t {
+        .Byte { v } => .Some(v.to_i32()),
+        .Short { v } => .Some(v.to_i32()),
+        .Int { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getInt
+priv fn field_int(c: anvil.NbtCompound, key: str) -> Option<i32> {
+    let .Some(at) = c.find_index(key) else { return .None }
+    tag_int(c.entries[at].tag)
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getString
+priv fn field_str(c: anvil.NbtCompound, key: str) -> str {
+    let .Some(at) = c.find_index(key) else { return "" }
+    if c.entries[at].tag is .String { v } { return v.clone() }
+    ""
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getList
+priv fn list_of(c: anvil.NbtCompound, key: str) -> Vec<anvil.NbtTag> {
+    let out: Vec<anvil.NbtTag> = []
+    let .Some(at) = c.find_index(key) else { return out }
+    if c.entries[at].tag is .List { list } {
+        for t in list.items.view_of() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// `.None` when a colour is not a dye's, a shape is unknown or there are more than eight colours.
+///
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn explosion_of(c: anvil.NbtCompound) -> Option<Explosion> {
+    let .Some(shape) = word_at(SHAPE_NAMES, field_str(c, "shape")) else { return .None }
+    let e = Explosion.of(shape, (field_int(c, "has_trail") ?? 0) != 0, (field_int(c, "has_twinkle") ?? 0) != 0)
+    for fade in [false, true] {
+        let .Some(at) = c.find_index(if fade { "fade_colors" } else { "colors" }) else { continue }
+        let .IntArray { items } = c.entries[at].tag else { return .None }
+        for rgb in items.view_of() {
+            let .Some(dye) = firework_dye(rgb) else { return .None }
+            if !e.add(fade, dye) { return .None }
+        }
+    }
+    .Some(e)
+}
+
+/// Reads this file's components out of a stack's `components` compound. One the server cannot hold
+/// is left off the stack, and the saved tag stays while the stack is unchanged.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.CODEC
+pub fn read_decor_nbt(comps: anvil.NbtCompound, mut data: ItemData) {
+    if comps.find_index("minecraft:dyed_color") is .Some(at) {
+        let rgb: Option<i32> = if comps.entries[at].tag is .Compound { compound: dyed } { field_int(dyed, "rgb") } else { tag_int(comps.entries[at].tag) }
+        if rgb is .Some(v) { data.dye = (v & 0xffffff) + 1 }
+    }
+    if field_int(comps, "minecraft:map_id") is .Some(id) && id >= 0 { data.map_id = id + 1 }
+    if word_at(DYE_NAMES, field_str(comps, "minecraft:base_color")) is .Some(c) { data.base_color = c.to_u32().to_i32() + 1 }
+    let layers = list_of(comps, "minecraft:banner_patterns")
+    if layers.len() <= BANNER_LAYERS {
+        let banner: u64 = 0u64
+        let whole: bool = true
+        for t in layers.view_of() {
+            let .Compound { compound: one } = t else { whole = false
+                break }
+            let pattern = word_at(PATTERN_NAMES, field_str(one, "pattern"))
+            let color = word_at(DYE_NAMES, field_str(one, "color"))
+            if pattern is .Some(p) && color is .Some(c) {
+                banner = banner_add(banner, p, c)
+            } else {
+                whole = false
+            }
+        }
+        if whole { data.banner = banner }
+    }
+    let sherds = list_of(comps, "minecraft:pot_decorations")
+    if sherds.len() == 4u64 {
+        for i in 0u64..4u64 {
+            if sherds[i] is .String { v } && parse_item_name_1211(v) is .Some(id) { data.pot = data.pot | id.to_i64().to_u64() << (i * 16u64) }
+        }
+    }
+    let effects = list_of(comps, "minecraft:suspicious_stew_effects")
+    if effects.len() == 1u64 && effects[0] is .Compound { compound: one } && word_at(EFFECT_NAMES, field_str(one, "id")) is .Some(id) {
+        data.stew = id.to_u32().to_i32() + 1
+        data.stew_ticks = field_int(one, "duration") ?? 160
+    }
+    if comps.find_index("minecraft:fireworks") is .Some(at) && comps.entries[at].tag is .Compound { compound: rocket } {
+        let list = list_of(rocket, "explosions")
+        let stars: u64 = 0u64
+        for t in list.view_of() {
+            if stars < ROCKET_STARS && t is .Compound { compound: one } && explosion_of(one) is .Some(e) {
+                set_star(mut data, stars, e)
+                stars += 1u64
+            }
+        }
+        let flight: i32 = field_int(rocket, "flight_duration") ?? 0
+        if stars == list.len() && flight >= 0 && !(flight == 1 && stars == 0u64) { data.fire_meta = rocket_meta(flight.to_i64().to_u64(), stars) }
+    }
+    if comps.find_index("minecraft:firework_explosion") is .Some(at) && comps.entries[at].tag is .Compound { compound: one } && explosion_of(one) is .Some(e) {
+        set_star(mut data, 0u64, e)
+    }
+}

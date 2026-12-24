@@ -62,6 +62,13 @@ under the recipe's name.
 uncounted chunk palettes, clock updates and fluid counts (26.1), and input packets for sneaking and
 attacking. Their clicks carry item hashes; the server keeps its own stacks and corrects any slot.
 
+Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew)
+keep those components on 1.21.1 to 26.1 clients. Not translated: clients before 1.20.5 see the plain
+item (no old-NBT form is written), pot sherds are dropped on every client but 1.21–1.21.1, and
+creative-mode copies from a translated client lose all components. 1.20.5/1.20.6 decoration is
+untested: minecraft-data's 1.20.6 recipe list has one serializer a stock server does not, so the
+test client cannot finish reading the join.
+
 ### What a client is shown
 
 `e2e/parity.cjs` sends all 130 entity types, 1,611 sound ids and (where translated) the 1,290

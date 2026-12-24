@@ -17,6 +17,8 @@ import net.minecraft.world.item.*;
 import net.minecraft.world.item.alchemy.PotionBrewing;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ShulkerBoxBlock;
+import net.minecraft.world.level.block.SuspiciousEffectHolder;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
@@ -58,6 +60,23 @@ public class Items {
             if (item instanceof DyeItem) System.out.println("dye " + id(item));
             if (item instanceof BannerItem) System.out.println("banner " + id(item));
             if (item instanceof BannerPatternItem) System.out.println("banner_pattern " + id(item));
+        }
+        // What the coded crafting recipes and the loom read off an item.
+        for (Item item : BuiltInRegistries.ITEM) {
+            if (item instanceof DyeItem dye) {
+                DyeColor c = dye.getDyeColor();
+                System.out.println("color " + id(item) + " " + c.getId() + " " + (c.getTextureDiffuseColor() & 0xffffff) + " " + c.getFireworkColor());
+            }
+            if (item instanceof BannerItem banner) System.out.println("banner_color " + id(item) + " " + banner.getColor().getId());
+            if (item instanceof BlockItem held && held.getBlock() instanceof ShulkerBoxBlock box) {
+                System.out.println("shulker " + id(item) + " " + (box.getColor() == null ? 16 : box.getColor().getId()));
+            }
+            SuspiciousEffectHolder stew = SuspiciousEffectHolder.tryGet(item);
+            if (stew != null) {
+                for (var effect : stew.getSuspiciousEffects().effects()) {
+                    System.out.println("stew " + id(item) + " " + BuiltInRegistries.MOB_EFFECT.getId(effect.effect().value()) + " " + effect.duration());
+                }
+            }
         }
         // What wears, what mends it and what a use costs.
         for (Item item : BuiltInRegistries.ITEM) {

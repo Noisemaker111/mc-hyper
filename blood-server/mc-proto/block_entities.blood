@@ -275,7 +275,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             let sidx: u64 = it.slot.to_u64()
             if sidx < be.slots.len() {
                 if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
-                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: ItemData { damage: it.damage, repair_cost: it.repair_cost, potion: potion_by_name(it.potion) } }
+                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: read_item_data(it.data) }
                     if sidx < be.slot_enchants.len() {
                         be.slot_enchants[sidx].clear()
                         for ei in 0u64..it.enchants.len() {
@@ -331,14 +331,15 @@ priv fn disk_record(be: LiveBlockEntity) -> mc_world.DiskBlockEntity {
                         })
                     }
                 }
+                let held = anvil.NbtCompound.with_capacity(2u64)
+                push_item_data(mut held, st.data)
                 items.push(mc_world.DiskSlotItem {
                     slot: s.to_u8(),
                     item_id_str: "minecraft:${nm}",
                     count: st.count,
                     enchants: move disk_ench,
-                    damage: st.data.damage,
-                    repair_cost: st.data.repair_cost,
-                    potion: potion_name(st.data.potion),
+                    data: move held,
+                    print: std.text.show(st.data),
                 })
             }
         }
@@ -372,7 +373,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
         out.push(line)
     }
     for it in r.items.view_of() {
-        out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.damage} ${it.repair_cost} ${it.potion}")
+        out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.print}")
         for e in it.enchants.view_of() {
             out.push(" ${e.id_str}=${e.level}")
         }

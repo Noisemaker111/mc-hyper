@@ -136,8 +136,9 @@ pub fn crafting_remainder(item_id: i32) -> i32 {
 ///
 /// @derived net/minecraft/world/inventory/ResultSlot.onTake
 pub fn consume_grid(mut grid: Vec<ItemStack>, cells: u64, mut inv: Vec<ItemStack>) {
+    let kept: u64 = kept_cell(grid.view_of(), cells)
     for i in 0u64..cells {
-        if grid[i].is_empty() { continue }
+        if grid[i].is_empty() || i == kept { continue }
         let left: i32 = crafting_remainder(grid[i].item_id)
         grid[i].count -= 1
         if grid[i].count <= 0 {
@@ -238,4 +239,37 @@ pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, name: str) -> Result<str, st
     }
     if !known { return .Err("Unknown recipe: ${wanted}") }
     .Err("Need the ingredients of ${wanted} in your inventory")
+}
+
+/// `of` with another count: splitting or joining a stack keeps its components.
+///
+/// @derived net/minecraft/world/item/ItemStack.copyWithCount
+fn stack_of(of: ItemStack, count: i32) -> ItemStack {
+    ItemStack { item_id: of.item_id, count, data: of.data }
+}
+
+/// A shift-clicked result goes to the far end of the inventory first: onto like stacks, then into
+/// empty slots, hotbar before the main rows, each from the right. Returns how many fit.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.quickMoveStack
+pub fn take_to_inventory(mut inv: Vec<ItemStack>, made: ItemStack) -> i32 {
+    let left: i32 = made.count
+    let max: i32 = item_max_stack(made.item_id)
+    for empties in 0u64..2u64 {
+        for n in 0u64..36u64 {
+            let at: u64 = if n < 9u64 { 8u64 - n } else { 44u64 - n }
+            if left <= 0 || at >= inv.len() { continue }
+            if empties == 0u64 {
+                if inv[at].item_id != made.item_id || inv[at].data != made.data || inv[at].count >= max { continue }
+                let n2: i32 = std.num.min(left, max - inv[at].count)
+                inv[at].count += n2
+                left -= n2
+            } else if inv[at].is_empty() {
+                let n2: i32 = std.num.min(left, max)
+                inv[at] = stack_of(made, n2)
+                left -= n2
+            }
+        }
+    }
+    made.count - left
 }

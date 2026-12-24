@@ -1,0 +1,395 @@
+/// The coded crafting recipes, which read the items' own components, and what the loom and the
+/// cartography table make.
+///
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+namespace mc_proto
+
+/// The filled cells of a grid, in reading order.
+///
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+priv fn filled(grid: [ItemStack], dim: u64) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(9u64)
+    for i in 0u64..std.num.min(grid.len(), dim * dim) {
+        if !grid[i].is_empty() { out.push(grid[i]) }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+priv fn named(stack: ItemStack, name: str) -> bool {
+    item_name_1211(stack.item_id) == name
+}
+
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+priv fn one_of(name: str) -> ItemStack {
+    ItemStack { item_id: parse_item_name_1211(name) ?? 0, count: 1 }
+}
+
+/// The dye id of a dye item.
+///
+/// @derived net/minecraft/world/item/DyeItem.getDyeColor
+pub fn dye_of(item_id: i32) -> Option<u64> {
+    let .Some(at) = table_find(COLOR_ITEM, item_id) else { return .None }
+    .Some(COLOR_ID[at].to_u64())
+}
+
+/// @derived net/minecraft/world/item/BannerItem.getColor
+priv fn banner_color(item_id: i32) -> Option<u64> {
+    let .Some(at) = table_find(BANNER_COLOR_ITEM, item_id) else { return .None }
+    .Some(BANNER_COLOR_ID[at].to_u64())
+}
+
+/// The one stack of `items` that `want` accepts and the others; `.None` unless there is exactly one.
+///
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+priv fn split_one(items: [ItemStack], want: (ItemStack) -> bool) -> Option<(ItemStack, Vec<ItemStack>)> {
+    let found = ItemStack.empty()
+    let rest = Vec.with_capacity<ItemStack>(items.len())
+    for it in items {
+        if want(it) {
+            if !found.is_empty() { return .None }
+            found = it
+        } else {
+            rest.push(it)
+        }
+    }
+    if found.is_empty() { .None } else { .Some((found, move rest)) }
+}
+
+/// @derived net/minecraft/world/item/crafting/CustomRecipe.matches
+priv fn all_dyes(items: [ItemStack]) -> bool {
+    for it in items {
+        if dye_of(it.item_id).is_none() { return false }
+    }
+    !items.is_empty()
+}
+
+// ---- dyeing -----------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/component/DyedItemColor.applyDyes
+pub fn dyed(piece: ItemStack, dyes: [ItemStack]) -> ItemStack {
+    let colors: Vec<i64> = []
+    if piece.data.dye > 0 { colors.push((piece.data.dye - 1).to_i64()) }
+    for d in dyes {
+        if table_find(COLOR_ITEM, d.item_id) is .Some(at) { colors.push(COLOR_RGB[at].to_u64().to_i64()) }
+    }
+    let r: i64 = 0i64
+    let g: i64 = 0i64
+    let b: i64 = 0i64
+    let brightest: i64 = 0i64
+    for c in colors.view_of() {
+        let (cr, cg, cb): (i64, i64, i64) = ((c >> 16i64) & 255i64, (c >> 8i64) & 255i64, c & 255i64)
+        brightest += std.num.max(cr, std.num.max(cg, cb))
+        r += cr
+        g += cg
+        b += cb
+    }
+    let n: i64 = colors.len().to_i64()
+    r /= n
+    g /= n
+    b /= n
+    // Stock scales the average back to the average brightness, in single precision.
+    let want: f32 = brightest.to_f64().to_f32() / n.to_f64().to_f32()
+    let have: f32 = std.num.max(r, std.num.max(g, b)).to_f64().to_f32()
+    let out: ItemStack = piece
+    out.count = 1
+    out.data.dye = (brighten(r, want, have) << 16i64 | brighten(g, want, have) << 8i64 | brighten(b, want, have)).to_i32() + 1
+    out
+}
+
+/// @derived net/minecraft/world/item/component/DyedItemColor.applyDyes
+priv fn brighten(v: i64, want: f32, have: f32) -> i64 {
+    (v.to_f64().to_f32() * want / have).to_f64().to_i64()
+}
+
+// ---- fireworks --------------------------------------------------------------------
+
+/// The explosion shape an ingredient gives a star.
+///
+/// @derived net/minecraft/world/item/crafting/FireworkStarRecipe.assemble
+priv fn shape_of(stack: ItemStack) -> Option<u64> {
+    let name: str = item_name_1211(stack.item_id)
+    if name == "fire_charge" { return .Some(1u64) }
+    if name == "gold_nugget" { return .Some(2u64) }
+    if name == "feather" { return .Some(4u64) }
+    if name == "skeleton_skull" || name == "wither_skeleton_skull" || name == "creeper_head" || name == "player_head"
+        || name == "dragon_head" || name == "zombie_head" || name == "piglin_head"
+    {
+        return .Some(3u64)
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/crafting/FireworkStarRecipe.matches
+priv fn firework_star(items: [ItemStack]) -> Option<ItemStack> {
+    let powder: i32 = 0
+    let shapes: i32 = 0
+    let diamonds: i32 = 0
+    let glow: i32 = 0
+    let shape: u64 = 0u64
+    let dyes: Vec<u64> = []
+    for it in items {
+        if shape_of(it) is .Some(s) {
+            shape = s
+            shapes += 1
+        } else if named(it, "gunpowder") {
+            powder += 1
+        } else if named(it, "diamond") {
+            diamonds += 1
+        } else if named(it, "glowstone_dust") {
+            glow += 1
+        } else if dye_of(it.item_id) is .Some(d) {
+            dyes.push(d)
+        } else {
+            return .None
+        }
+    }
+    if powder != 1 || shapes > 1 || diamonds > 1 || glow > 1 || dyes.is_empty() { return .None }
+    let e = Explosion.of(shape, diamonds == 1, glow == 1)
+    for d in dyes.view_of() {
+        if !e.add(false, d) { return .None }
+    }
+    let out = one_of("firework_star")
+    set_star(mut out.data, 0u64, e)
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/FireworkStarFadeRecipe.assemble
+priv fn firework_fade(items: [ItemStack]) -> Option<ItemStack> {
+    let .Some((star, dyes)) = split_one(items, { s: ItemStack => named(s, "firework_star") }) else { return .None }
+    if !all_dyes(dyes.view_of()) { return .None }
+    let e = star_at(star.data, 0u64)
+    if !e.present() { e = Explosion.of(0u64, false, false) }
+    // The new fade colours replace the old ones.
+    e.colors = e.colors & 0xffffffffu64
+    e.meta = e.meta & ~(15u64 << 5u64)
+    for d in dyes.view_of() {
+        if dye_of(d.item_id) is .Some(id) && !e.add(true, id) { return .None }
+    }
+    let out: ItemStack = star
+    out.count = 1
+    set_star(mut out.data, 0u64, e)
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/FireworkRocketRecipe.assemble
+priv fn firework_rocket(items: [ItemStack]) -> Option<ItemStack> {
+    let paper: i32 = 0
+    let powder: u64 = 0u64
+    let stars: u64 = 0u64
+    let out = one_of("firework_rocket")
+    for it in items {
+        if named(it, "paper") {
+            paper += 1
+        } else if named(it, "gunpowder") {
+            powder += 1u64
+        } else if named(it, "firework_star") {
+            let e = star_at(it.data, 0u64)
+            if e.present() && stars < ROCKET_STARS {
+                set_star(mut out.data, stars, e)
+                stars += 1u64
+            }
+        } else {
+            return .None
+        }
+    }
+    if paper != 1 || powder < 1u64 || powder > 3u64 { return .None }
+    out.count = 3
+    // One charge of powder and no stars is the rocket as the item is made.
+    out.data.fire_meta = if powder == 1u64 && stars == 0u64 { 0u32 } else { rocket_meta(powder, stars) }
+    .Some(out)
+}
+
+// ---- the rest ---------------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/crafting/BannerDuplicateRecipe.matches
+priv fn banner_copy(items: [ItemStack]) -> Option<ItemStack> {
+    if items.len() != 2u64 || items[0].item_id != items[1].item_id || banner_color(items[0].item_id).is_none() { return .None }
+    let first: bool = items[0].data.banner != 0u64
+    if first == (items[1].data.banner != 0u64) { return .None }
+    let out: ItemStack = if first { items[0] } else { items[1] }
+    out.count = 1
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/ShieldDecorationRecipe.assemble
+priv fn shield_pattern(items: [ItemStack]) -> Option<ItemStack> {
+    if items.len() != 2u64 { return .None }
+    let .Some((shield, rest)) = split_one(items, { s: ItemStack => named(s, "shield") }) else { return .None }
+    let .Some(color) = banner_color(rest[0].item_id) else { return .None }
+    if shield.data.banner != 0u64 { return .None }
+    let out: ItemStack = shield
+    out.count = 1
+    out.data.banner = rest[0].data.banner
+    out.data.base_color = color.to_u32().to_i32() + 1
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/MapCloningRecipe.assemble
+priv fn map_copy(items: [ItemStack]) -> Option<ItemStack> {
+    let .Some((map, blanks)) = split_one(items, { s: ItemStack => named(s, "filled_map") }) else { return .None }
+    if blanks.is_empty() { return .None }
+    for b in blanks.view_of() {
+        if !named(b, "map") { return .None }
+    }
+    let out: ItemStack = map
+    out.count = blanks.len().to_u32().to_i32() + 1
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/ShulkerBoxColoring.assemble
+priv fn shulker_color(items: [ItemStack]) -> Option<ItemStack> {
+    if items.len() != 2u64 { return .None }
+    let .Some((boxed, rest)) = split_one(items, { s: ItemStack => table_find(SHULKER_ITEM, s.item_id).is_some() }) else { return .None }
+    let .Some(color) = dye_of(rest[0].item_id) else { return .None }
+    for i in 0u64..SHULKER_ITEM.len() {
+        if SHULKER_COLOR[i].to_u64() == color {
+            return .Some(ItemStack { item_id: SHULKER_ITEM[i].to_i32(), count: 1, data: boxed.data })
+        }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/crafting/SuspiciousStewRecipe.matches
+priv fn stew(items: [ItemStack]) -> Option<ItemStack> {
+    if items.len() != 4u64 { return .None }
+    let brown: i32 = 0
+    let red: i32 = 0
+    let bowl: i32 = 0
+    let flower: Option<u64> = .None
+    for it in items {
+        if named(it, "brown_mushroom") {
+            brown += 1
+        } else if named(it, "red_mushroom") {
+            red += 1
+        } else if named(it, "bowl") {
+            bowl += 1
+        } else {
+            flower = table_find(STEW_ITEM, it.item_id)
+        }
+    }
+    let .Some(at) = flower else { return .None }
+    if brown != 1 || red != 1 || bowl != 1 { return .None }
+    let out = one_of("suspicious_stew")
+    out.data.stew = STEW_EFFECT[at].to_i32() + 1
+    out.data.stew_ticks = STEW_TICKS[at].to_i32()
+    .Some(out)
+}
+
+/// @derived net/minecraft/world/item/crafting/TippedArrowRecipe.assemble
+priv fn tipped_arrows(grid: [ItemStack]) -> Option<ItemStack> {
+    for i in 0u64..9u64 {
+        if !named(grid[i], if i == 4u64 { "lingering_potion" } else { "arrow" }) { return .None }
+    }
+    let out = one_of("tipped_arrow")
+    out.count = 8
+    out.data.potion = grid[4].data.potion
+    .Some(out)
+}
+
+/// Four bricks or sherds in a diamond make a pot that remembers them.
+///
+/// @derived net/minecraft/world/item/crafting/DecoratedPotRecipe.assemble
+priv fn decorated_pot(grid: [ItemStack]) -> Option<ItemStack> {
+    let out = one_of("decorated_pot")
+    let sherds: u64 = 0u64
+    let bricks: u64 = 0u64
+    for i in 0u64..9u64 {
+        if i % 2u64 == 0u64 {
+            if !grid[i].is_empty() { return .None }
+            continue
+        }
+        let name: str = item_name_1211(grid[i].item_id)
+        if name == "brick" { bricks += 1u64 } else if !name.ends_with("_pottery_sherd") { return .None }
+        sherds = sherds | grid[i].item_id.to_i64().to_u64() << (i / 2u64 * 16u64)
+    }
+    if bricks < 4u64 { out.data.pot = sherds }
+    .Some(out)
+}
+
+/// What a grid makes by a coded recipe, if any.
+///
+/// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
+pub fn special_result(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
+    let items = filled(grid, dim)
+    if items.is_empty() { return .None }
+    if dim == 3u64 && grid.len() >= 9u64 {
+        if tipped_arrows(grid) is .Some(out) { return .Some(out) }
+        if decorated_pot(grid) is .Some(out) { return .Some(out) }
+    }
+    if split_one(items.view_of(), { s: ItemStack => item_in(DYEABLE_ITEMS, s.item_id) }) is .Some((piece, dyes)) && all_dyes(dyes.view_of()) {
+        return .Some(dyed(piece, dyes.view_of()))
+    }
+    if firework_rocket(items.view_of()) is .Some(out) { return .Some(out) }
+    if firework_star(items.view_of()) is .Some(out) { return .Some(out) }
+    if firework_fade(items.view_of()) is .Some(out) { return .Some(out) }
+    if banner_copy(items.view_of()) is .Some(out) { return .Some(out) }
+    if shield_pattern(items.view_of()) is .Some(out) { return .Some(out) }
+    if map_copy(items.view_of()) is .Some(out) { return .Some(out) }
+    if shulker_color(items.view_of()) is .Some(out) { return .Some(out) }
+    stew(items.view_of())
+}
+
+/// The cell a craft leaves untouched: a copied banner stays where it was.
+///
+/// @derived net/minecraft/world/item/crafting/BannerDuplicateRecipe.getRemainingItems
+pub fn kept_cell(grid: [ItemStack], cells: u64) -> u64 {
+    let items = filled(grid, if cells == 4u64 { 2u64 } else { 3u64 })
+    if banner_copy(items.view_of()).is_some() {
+        for i in 0u64..cells {
+            if !grid[i].is_empty() && grid[i].data.banner != 0u64 { return i }
+        }
+    }
+    cells
+}
+
+// ---- loom and cartography ---------------------------------------------------------
+
+/// The patterns a loom offers for what is in its pattern slot.
+///
+/// @derived net/minecraft/world/inventory/LoomMenu.getSelectablePatterns
+pub fn loom_patterns(pattern_item: ItemStack) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pattern_item.is_empty() {
+        for i in 0u64..PATTERNS_FREE.len() {
+            out.push(PATTERNS_FREE[i].to_u64())
+        }
+    } else {
+        for i in 0u64..PATTERN_ITEM.len() {
+            if PATTERN_ITEM[i].to_i32() == pattern_item.item_id { out.push(PATTERN_OF[i].to_u64()) }
+        }
+    }
+    out
+}
+
+/// The chosen button of a loom: a lone pattern chooses itself.
+///
+/// @derived net/minecraft/world/inventory/LoomMenu.slotsChanged
+pub fn loom_pick(banner: ItemStack, dye: ItemStack, pattern_item: ItemStack, pick: i32) -> i32 {
+    if banner.is_empty() || dye.is_empty() { return -1 }
+    let n: u64 = loom_patterns(pattern_item).len()
+    if n == 1u64 { return 0 }
+    if pick >= 0 && pick.to_i64().to_u64() < n { pick } else { -1 }
+}
+
+/// @derived net/minecraft/world/inventory/LoomMenu.setupResultSlot
+pub fn loom_result(banner: ItemStack, dye: ItemStack, pattern_item: ItemStack, pick: i32) -> ItemStack {
+    let at: i32 = loom_pick(banner, dye, pattern_item, pick)
+    if at < 0 || banner_size(banner.data.banner) >= BANNER_LAYERS { return ItemStack.empty() }
+    let .Some(color) = dye_of(dye.item_id) else { return ItemStack.empty() }
+    let out: ItemStack = banner
+    out.count = 1
+    out.data.banner = banner_add(banner.data.banner, loom_patterns(pattern_item)[at.to_i64().to_u64()], color)
+    out
+}
+
+/// A cartography table's copy of a map. Locking and scaling make new map data, which the server
+/// does not keep, so paper and glass panes make nothing.
+///
+/// @derived net/minecraft/world/inventory/CartographyTableMenu.setupResultSlot
+pub fn cartography_result(map: ItemStack, with: ItemStack) -> ItemStack {
+    if map.is_empty() || !named(map, "filled_map") || !named(with, "map") { return ItemStack.empty() }
+    let out: ItemStack = map
+    out.count = 2
+    out
+}

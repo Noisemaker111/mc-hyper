@@ -1104,6 +1104,7 @@ priv fn tool_sword_for_mat(mat: i32) -> i32 {
 pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
     if dim != 2u64 && dim != 3u64 { return .None }
     if repaired_grid(grid, dim) is .Some(mended) { return .Some(mended) }
+    if special_result(grid, dim) is .Some(made) { return .Some(made) }
     let .Some(recipe) = match_crafting(grid, dim) else { return .None }
     .Some(crafting_result(recipe))
 }
@@ -1170,14 +1171,14 @@ pub fn apply_slot_pickup_place(target: ItemStack, carried: ItemStack, button: i8
         if target.is_empty() {
             return (carried, ItemStack.empty())
         }
-        if target.item_id == carried.item_id {
+        if target.item_id == carried.item_id && target.data == carried.data {
             let max_st: i32 = item_max_stack(target.item_id)
             let space: i32 = max_st - target.count
             if space > 0 {
                 let take: i32 = if carried.count < space { carried.count } else { space }
-                let nt = ItemStack { item_id: target.item_id, count: target.count + take }
+                let nt = stack_of(target, target.count + take)
                 let rem: i32 = carried.count - take
-                let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
+                let nc = if rem > 0 { stack_of(carried, rem) } else { ItemStack.empty() }
                 return (nt, nc)
             }
         }
@@ -1190,18 +1191,18 @@ pub fn apply_slot_pickup_place(target: ItemStack, carried: ItemStack, button: i8
             }
             let take: i32 = (target.count + 1) / 2
             let rem: i32 = target.count - take
-            let nt = if rem > 0 { ItemStack { item_id: target.item_id, count: rem } } else { ItemStack.empty() }
-            return (nt, ItemStack { item_id: target.item_id, count: take })
+            let nt = if rem > 0 { stack_of(target, rem) } else { ItemStack.empty() }
+            return (nt, stack_of(target, take))
         }
         if target.is_empty() {
             let rem: i32 = carried.count - 1
-            let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
-            return (ItemStack { item_id: carried.item_id, count: 1 }, nc)
+            let nc = if rem > 0 { stack_of(carried, rem) } else { ItemStack.empty() }
+            return (stack_of(carried, 1), nc)
         }
-        if target.item_id == carried.item_id && target.count < item_max_stack(target.item_id) {
+        if target.item_id == carried.item_id && target.data == carried.data && target.count < item_max_stack(target.item_id) {
             let rem: i32 = carried.count - 1
-            let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
-            return (ItemStack { item_id: target.item_id, count: target.count + 1 }, nc)
+            let nc = if rem > 0 { stack_of(carried, rem) } else { ItemStack.empty() }
+            return (stack_of(target, target.count + 1), nc)
         }
     }
     (target, carried)
@@ -1233,8 +1234,8 @@ pub fn apply_container_click(
             let cycles: i32 = 0
             while cycles < 64 {
                 let .Some(cur_res) = cur_res_opt else { break }
-                if cur_res.item_id != result.item_id { break }
-                let (added, _) = hotbar_add_stack(mut inv, cur_res)
+                if cur_res.item_id != result.item_id || cur_res.data != result.data { break }
+                let added: i32 = take_to_inventory(mut inv, cur_res)
                 if added < cur_res.count { break }
                 consume_grid(mut craft_grid, grid_cells, mut inv)
                 cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim)
@@ -1246,7 +1247,7 @@ pub fn apply_container_click(
         let can_take: bool = if carried.is_empty() {
             true
         } else {
-            carried.item_id == result.item_id
+            carried.item_id == result.item_id && carried.data == result.data
                 && (carried.count + result.count) <= item_max_stack(result.item_id)
         }
         if !can_take {
@@ -1255,7 +1256,7 @@ pub fn apply_container_click(
         let next_carried = if carried.is_empty() {
             result
         } else {
-            ItemStack { item_id: carried.item_id, count: carried.count + result.count }
+            ItemStack { item_id: carried.item_id, count: carried.count + result.count, data: carried.data }
         }
         consume_grid(mut craft_grid, grid_cells, mut inv)
         return next_carried

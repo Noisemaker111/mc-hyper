@@ -11,6 +11,23 @@ pub struct ItemData {
     pub repair_cost: i32 = 0
     /// Potion registry id plus one; 0 has none.
     pub potion: i32 = 0
+    /// Dyed colour as RGB plus one.
+    pub dye: i32 = 0
+    /// Map id plus one.
+    pub map_id: i32 = 0
+    /// A shield's banner colour, dye id plus one.
+    pub base_color: i32 = 0
+    /// Banner layers, ten bits each from the bottom: pattern id plus one, then dye id.
+    pub banner: u64 = 0u64
+    /// A decorated pot's four sherd items, sixteen bits each; 0 is all brick.
+    pub pot: u64 = 0u64
+    /// Suspicious stew effect id plus one, and how long it lasts.
+    pub stew: i32 = 0
+    pub stew_ticks: i32 = 0
+    /// A rocket's presence, flight and star count (`rocket_meta`); 0 for anything else.
+    pub fire_meta: u32 = 0u32
+    /// Up to seven explosions, two words each; a firework star uses the first.
+    pub fire: [u64; 14] = [0u64; 14]
 }
 
 // ---- durability -------------------------------------------------------------------
@@ -164,6 +181,7 @@ pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name
     if st.data.damage > 0 { added += 1 }
     if st.data.repair_cost > 0 { added += 1 }
     if st.data.potion > 0 { added += 1 }
+    added += decor_count(st.data)
     write_varint(mut out, st.count)
     write_varint(mut out, st.item_id)
     write_varint(mut out, added)
@@ -188,6 +206,7 @@ pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name
         write_bool(mut out, false) // custom colour
         write_varint(mut out, 0) // custom effects
     }
+    write_decor(mut out, st.data)
     if enchants.len() > 0u64 {
         write_varint(mut out, if st.item_id == ITEM_ENCHANTED_BOOK { DATA_COMPONENT_STORED_ENCHANTMENTS } else { DATA_COMPONENT_ENCHANTMENTS })
         write_varint(mut out, enchants.len().to_i32())
@@ -214,7 +233,7 @@ pub fn read_data_component(buf: [u8], pos: u64, component: i32, mut data: ItemDa
         data.repair_cost = v
         return .Some(end)
     }
-    if component != COMPONENT_POTION_CONTENTS { return .None }
+    if component != COMPONENT_POTION_CONTENTS { return read_decor(buf, pos, component, mut data)? }
     let (has_potion, at) = read_bool(buf, pos)?
     let p: u64 = at
     if has_potion {
@@ -241,4 +260,5 @@ pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData) {
         potion.push("potion", anvil.NbtTag.String { v: potion_name(data.potion) })
         comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
     }
+    push_decor(mut comps, data)
 }
