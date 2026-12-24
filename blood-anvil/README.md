@@ -21,7 +21,7 @@ Uses Blood's standard library `std.compress.deflate` and `std.compress.gzip` dir
 - `anvil_tests.blood`, `arena_tape_tests.blood`, `world_tools_tests.blood` — unit, SIMD, `@budget(max_heap_allocs: 0)` reuse, round-trip, atomic disk, multi-dimension synthetic world, and real Vanilla 1.21.1 & Modded ATM10 `.mca` world tests.
 - `bench/` — standalone binary (`anvil_bench.main`) serving both `mchyper-anvil` CLI subcommands (`scan`, `defrag`, `trim`, `find-block`, `find-entity`, `find-nbt-key`) and the paired region benchmark (`bench-anvil`).
 
-## Verified Results on `dev-box` (`v0.0.19 #5e13f0cd`, Intel Xeon E3-1270 v6 4C/8T)
+## Verified Results on the Linux build host (`v0.0.19 #5e13f0cd`, Intel Xeon E3-1270 v6 4C/8T)
 
 - **Quality gates:**
   - `blood check --all-errors`: `ok: check`
@@ -63,7 +63,7 @@ Exact 6-field checksum verified across all modes (`chunks=1024`, `sumX=15872`, `
 | **ATM10 1.21.1** (`30.88 MiB`) | `mca_tape` (inflate + tape) | **30.92** (30.05) | 33,116 | 998.6 | **9.54** (9.25) | 107,322 | 3,236.2 |
 | **ATM10 1.21.1** (`30.88 MiB`) | `mca_arena` (inflate + arena) | **35.58** (35.16) | 28,780 | 867.9 | **11.13** (9.84) | 92,016 | 2,774.7 |
 
-## Running on `dev-box`
+## Running on the Linux build host
 
 ```sh
 blood check --all-errors

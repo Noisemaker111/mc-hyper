@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
-// Paired Same-Machine Head-to-Head Modded Server Benchmark on `dev-box`:
+// Paired Same-Machine Head-to-Head Modded Server Benchmark on the Linux build host:
 //   `mchyper-blood --mods-dir` (Pure Blood 0.0.19, BLOOD_RT_SCRUB=1, 4 real mods:
 //     ferritecore, lithium, waystones, MixinExtras woven mod)
 //   vs
 //   Stock Mojang `1.21.1/server.jar` (OpenJDK 25, -Xms512M -Xmx2G)
 //
 // Runs sequentially on the exact same machine loading fresh identical copies of real
-// Vanilla 1.21.1 `.mca` save `/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`:
+// Vanilla 1.21.1 `.mca` save `$HOME/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`:
 //   - Boot-to-Ready (Cold & Warm)
 //   - Idle, Steady, and Peak RSS (`VmRSS` / `VmHWM`)
 //   - Live 20-player + 500-mob MSPT (avg / p95 / p99) & TPS
@@ -667,8 +667,8 @@ async function benchMojangVanilla(opts: {
 async function main() {
   const a = process.argv.slice(2);
   let bloodBin = "./mchyper-blood";
-  let mojangJar = "/srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar";
-  let worldSrc = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world";
+  let mojangJar = `${process.env.HOME}/.mmt/mc-hyper/vanilla/1.21.1/server.jar`;
+  let worldSrc = `${process.env.HOME}/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`;
   let modsDir = "/tmp/mc-p10-live/mods";
   let targetJar = "/tmp/p2-e2e-proof/target.jar";
   let radius = 5;
@@ -692,7 +692,7 @@ async function main() {
     if (!existsSync(p)) throw new Error(`Missing required input: ${p}`);
   }
 
-  console.log(`=== PHASE 11 PAIRED MODDED SERVER BENCHMARK (dev-box) ===`);
+  console.log(`=== PHASE 11 PAIRED MODDED SERVER BENCHMARK (build host) ===`);
   console.log(`world=${worldSrc} radius=${radius} players=${bots} mobs=${mobs} duration=${durationSec}s`);
 
   const blood = await benchBloodModded({ bloodBin, worldSrc, modsDir, targetJar, radius, bots, mobs, durationSec });

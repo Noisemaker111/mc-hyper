@@ -235,27 +235,27 @@ fn real_multi_era_packs_rlcraft_1_12_2_and_fabric_1_14_to_26_2() {
     let eras: &[(&str, PathBuf)] = &[
         (
             "1.12.2-rlcraft",
-            PathBuf::from("/srv/t3/.mmt/packs/rlcraft-2.9.3/server/mods"),
+            PathBuf::from(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server/mods")),
         ),
         (
             "1.14.4-fabric",
-            PathBuf::from("/srv/t3/.mmt/exposure/jars/fabric-1.14.4"),
+            PathBuf::from(concat!(env!("HOME"), "/.mmt/exposure/jars/fabric-1.14.4")),
         ),
         (
             "1.16.5-fabric",
-            PathBuf::from("/srv/t3/.mmt/exposure/jars/fabric-1.16.5"),
+            PathBuf::from(concat!(env!("HOME"), "/.mmt/exposure/jars/fabric-1.16.5")),
         ),
         (
             "1.20.1-fabric",
-            PathBuf::from("/srv/t3/.mmt/exposure/jars/fabric-1.20.1"),
+            PathBuf::from(concat!(env!("HOME"), "/.mmt/exposure/jars/fabric-1.20.1")),
         ),
         (
             "26.2-fabric",
-            PathBuf::from("/srv/t3/.mmt/exposure/jars/fabric-26.2"),
+            PathBuf::from(concat!(env!("HOME"), "/.mmt/exposure/jars/fabric-26.2")),
         ),
     ];
     if eras.iter().any(|(_, dir)| !dir.is_dir()) {
-        eprintln!("SKIP real multi-era corpora absent (/srv/t3/.mmt not present)");
+        eprintln!("SKIP real multi-era corpora absent ($HOME/.mmt not present)");
         return;
     }
     eprintln!("era | jars | classes | lifted | skipped | f1 | any_opt | elapsed_ms");

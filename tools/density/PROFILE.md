@@ -97,7 +97,7 @@ So the compiled fill halves `selectCellYZ` and takes a third off `fillSlice`;
 the phases that are still stock (aquifer, per-block interpolator updates, block
 writes) cost what they did and now make up most of the fill. The milliseconds
 come from a loaded box and two separate captures: they place the phases, they
-are not a speed claim. Across this session's dev-box runs the compiled fill was
+are not a speed claim. Across this session's build host runs the compiled fill was
 1.2–1.5× stock per repeat with identical blocks (1,024 chunks, one JVM,
 interleaved: 37.6 and 40.7 ms stock against 32.2 and 27.2 ms compiled; a
 compiled-only JVM: 22.3 and 22.1 ms). The quiet-machine A/B is the Lead's.

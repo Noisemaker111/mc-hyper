@@ -305,7 +305,7 @@ fn unsupported_and_suppressed_handlers_fail_closed_without_panic() {
 
 #[test]
 fn real_atm10_jars_safe_load_proof() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real ATM10 safe-load proof");
         return;

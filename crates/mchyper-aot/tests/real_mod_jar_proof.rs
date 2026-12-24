@@ -585,7 +585,7 @@ fn atm10_jar_candidates() -> Vec<std::path::PathBuf> {
             "functionalstorage-1.21.1-1.5.8.jar",
         ];
         let mut bases = vec![std::path::PathBuf::from(
-            "/srv/t3/.mmt/packs/atm10-8.7/server/mods",
+            concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"),
         )];
         for env_key in ["HOME", "USERPROFILE"] {
             if let Ok(home) = std::env::var(env_key) {
@@ -789,7 +789,7 @@ fn real_atm10_multi_jar_verification_summary_when_present() {
 
 fn atm10_mods_dir() -> Option<PathBuf> {
     let mut bases = vec![PathBuf::from(
-        "/srv/t3/.mmt/packs/atm10-8.7/server/mods",
+        concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"),
     )];
     for env_key in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(env_key) {

@@ -12,7 +12,7 @@
 - [`main.blood`](main.blood) — CLI (`roundtrip`, `inspect`, `weave`).
 - [`mixin_tests.blood`](mixin_tests.blood) — Unit & round-trip test suite.
 
-## Build & Gates (Linux `dev-box`)
+## Build & Gates (the Linux build host)
 
 ```sh
 blood check --all-errors
@@ -23,7 +23,7 @@ blood build -o blood-mixin
 
 Checked 2026-12-24: `BLOOD_RT_SCRUB=1 blood test -k "mixin." --release` **12/12 passed**; release binary **1.6 MiB** (1,710,616 bytes); lint reports 1 warning (`empty_catch_swallow` in `extract_quilt_refs`).
 
-## Verified Real-JAR Results (`dev-box`, JDK 25 `javap -v` + `java -Xverify:all`)
+## Verified Real-JAR Results (Linux build host, JDK 25 `javap -v` + `java -Xverify:all`)
 
 As recorded in [`scoreboard.md`](../scoreboard.md); update both together after a new measured run.
 

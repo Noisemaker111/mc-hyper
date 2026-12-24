@@ -4,7 +4,7 @@
 //! echoes the pack MOTD/cap, a compressed vanilla login streams real
 //! chunks into Play, client input mutates live server state, and the
 //! pre-existing pack files stay byte-for-byte untouched. The real
-//! ATM10 8.7 / RLCraft 2.9.3 packs on `dev-box` are doctor-inspected
+//! ATM10 8.7 / RLCraft 2.9.3 packs on the Linux build host are doctor-inspected
 //! read-only with independently counted jar/Map-row cross-checks.
 
 use std::collections::BTreeSet;
@@ -40,8 +40,8 @@ use mchyper_server::pack_runner::{
 use mchyper_server::world_store::WorldStore;
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 
-const ATM10_PACK: &str = "/srv/t3/.mmt/packs/atm10-8.7/server";
-const RLCRAFT_PACK: &str = "/srv/t3/.mmt/packs/rlcraft-2.9.3/server";
+const ATM10_PACK: &str = concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server");
+const RLCRAFT_PACK: &str = concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server");
 const USERNAME: &str = "DropInSteve";
 
 fn temp_pack_root(tag: &str) -> PathBuf {
@@ -1758,12 +1758,12 @@ fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
     assert!(removed.is_ok(), "cleanup temp root failed: {removed:?}");
 }
 
-/// Real dev-box smoke: the captured ATM10 world boots read-only at
+/// Real build host smoke: the captured ATM10 world boots read-only at
 /// its real `level.dat` spawn (-32,67,0) streaming the full
 /// configured view, including the inner 25 spawn-centered chunks.
 #[test]
 fn real_atm10_world_level_dat_spawn_smoke() {
-    let pack_root = Path::new("/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d");
+    let pack_root = Path::new(concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d"));
     let world = pack_root.join("world");
     if !world.join("level.dat").is_file() || !world.join("region").is_dir() {
         eprintln!("skipping ATM10 level.dat smoke: {pack_root:?} not present");

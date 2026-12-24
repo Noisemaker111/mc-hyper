@@ -265,7 +265,7 @@ fn deterministic_nested_scripts_type_mod_and_missing_dir() {
 
 #[test]
 fn real_atm10_kubejs_scripts_proof() {
-    let pack = PathBuf::from("/srv/t3/.mmt/packs/atm10-8.7/server");
+    let pack = PathBuf::from(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"));
     let scripts_dir = pack.join("kubejs").join("server_scripts");
     if !scripts_dir.is_dir() || !pack.join("mods").is_dir() {
         println!(

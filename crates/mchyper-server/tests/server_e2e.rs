@@ -1,7 +1,7 @@
 //! End-to-end proofs for the pure-Rust 1.21.1 server: auto-generated
 //! layout tables, a live TCP session with save -> shutdown -> reload
 //! persistence over a real `.mca` region, and loading the production
-//! Vanilla 1.21.1 world on `dev-box`.
+//! Vanilla 1.21.1 world on the Linux build host.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use mchyper_world::mca::{COMPRESSION_ZLIB, RegionChunk, RegionFile};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag};
 
 const VANILLA_REGION_DIR: &str =
-    "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region";
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region");
 
 fn temp_world_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -372,7 +372,7 @@ fn real_vanilla_1_21_1_world_loads_fast() {
     );
     assert_eq!(stats.regions, 4);
     assert_eq!(stats.chunks, 2809);
-    // 15s cap: debug builds under parallel worktree load on dev-box
+    // 15s cap: debug builds under parallel worktree load on the build host
     // must not flake on a 2s wall-clock bound.
     assert!(
         elapsed < Duration::from_secs(15),

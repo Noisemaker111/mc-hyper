@@ -3,7 +3,7 @@
 //! discovered deterministically and audited cleanly across eras;
 //! four populated dimensions tick 50 ticks sequentially vs in
 //! parallel bit-identically with exact item conservation; and any
-//! real world under `/srv/t3/.mmt/mc-hyper/worlds/` is audited
+//! real world under `$HOME/.mmt/mc-hyper/worlds/` is audited
 //! loudly (graceful skip only when absent).
 
 use std::collections::BTreeMap;
@@ -497,7 +497,7 @@ fn parallel_dimension_ticking_matches_sequential_bit_identically() {
     );
 }
 
-const REAL_WORLDS_ROOT: &str = "/srv/t3/.mmt/mc-hyper/worlds";
+const REAL_WORLDS_ROOT: &str = concat!(env!("HOME"), "/.mmt/mc-hyper/worlds");
 
 #[test]
 fn live_dev_box_worlds_audit_cleanly_when_present() {

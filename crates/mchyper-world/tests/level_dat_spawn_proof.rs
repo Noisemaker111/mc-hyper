@@ -1,7 +1,7 @@
 //! `level.dat` reader + spawn-window proof: synthetic modern (1.21.1)
 //! and legacy (1.12.2) `level.dat` round-trips (gzip and raw), garbage
 //! rejection, a synthetic radius-1 spawn window at a non-zero spawn,
-//! and a real dev-box world proof over live `level.dat` + `.mca`
+//! and a real build host world proof over live `level.dat` + `.mca`
 //! windows (graceful skip only when the worlds are absent).
 
 use std::io::Write as _;
@@ -301,8 +301,8 @@ fn synthetic_spawn_window_loads_exact_radius1_chunks() {
     assert_eq!(single[0].pos, ChunkPos::new(3, -2));
 }
 
-const REAL_WORLDS_ROOT: &str = "/srv/t3/.mmt/mc-hyper/worlds";
-const FINGERPRINT_ROOT: &str = "/srv/t3/.mmt/packs/fingerprint-worlds";
+const REAL_WORLDS_ROOT: &str = concat!(env!("HOME"), "/.mmt/mc-hyper/worlds");
+const FINGERPRINT_ROOT: &str = concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds");
 
 fn sorted_entries(root: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(root)

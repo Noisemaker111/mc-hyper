@@ -4,7 +4,7 @@
 //!    exact invariant counts, zero mutation of `pack_dir`, and `InvalidInput`
 //!    refusal when `cache_dir` lies inside or equals `pack_dir`.
 //! 2. Real RLCraft 2.9.3 cold + warm proof when
-//!    `/srv/t3/.mmt/packs/rlcraft-2.9.3/server` is present (skipped gracefully
+//!    `$HOME/.mmt/packs/rlcraft-2.9.3/server` is present (skipped gracefully
 //!    on Windows or hosts without the fixture pack).
 
 use std::collections::BTreeMap;
@@ -462,7 +462,7 @@ ServerEvents.recipes(event => {
 
 #[test]
 fn real_rlcraft_full_pack_pipeline_cold_and_warm_proof() {
-    let pack_dir = PathBuf::from("/srv/t3/.mmt/packs/rlcraft-2.9.3/server");
+    let pack_dir = PathBuf::from(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"));
     if !pack_dir.is_dir() {
         eprintln!(
             "skipping real_rlcraft_full_pack_pipeline_cold_and_warm_proof: {} not present",

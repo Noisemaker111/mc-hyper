@@ -376,7 +376,7 @@ async function waitForQuietBox(run: Run) {
     if (Date.now() - watchStart > 60 * 60_000) throw new RunFailure("other server JVMs still running after 60 min; rerun with --no-wait to stack anyway");
     await Bun.sleep(10_000); // watch-run: ok (another tool's JVM has no event we can subscribe to)
   }
-  // the live ARK servers alone use ~1.5 cores on the dev-box: wait while everything else uses more than maxBusyCores
+  // the live ARK servers alone use ~1.5 cores on the build host: wait while everything else uses more than maxBusyCores
   const maxBusyCores = Number(process.env.MCHYPER_MAX_BUSY ?? 2.5);
   const box = () => { const p = read("/proc/stat").split("\n")[0].trim().split(/\s+/).slice(1).map(Number); const idle = p[3] + p[4]; const total = p.reduce((a, b) => a + b, 0); return { busy: total - idle, total }; };
   for (let i = 0; ; i++) {

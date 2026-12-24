@@ -1,6 +1,6 @@
 # Feedback while editing MC Hyper
 
-## Active pure-Blood (`v0.0.19`) loop on `dev-box`
+## Active pure-Blood (`v0.0.19`) loop on the Linux build host
 
 For active work in `blood-anvil/`, `blood-server/`, `blood-jvm/`, or `blood-mod-aot/`, run Blood's native checks directly:
 

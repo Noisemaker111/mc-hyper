@@ -6,11 +6,22 @@
 /// - Anvil `.mca` header, GZip / Zlib / Uncompressed round-trip, zero-byte empty regions
 /// - Atomic `.mca` file write & sector-preserving single-chunk patch on disk
 /// - 1.21.1 chunk section decoding (DOM + streaming parity, single & indirect palettes, biomes, Heightmaps, block_entities)
-/// - Real Vanilla 1.21.1 & Modded ATM10 `.mca` full-region verification on dev-box
+/// - Real Vanilla 1.21.1 & Modded ATM10 `.mca` full-region verification on the build host
 namespace anvil
 
-priv const TEST_VANILLA_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca"
-priv const TEST_ATM10_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca"
+priv fn home_path(rel: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => std.path.join(home, rel),
+        .None => rel,
+    }
+}
+
+priv fn test_vanilla_mca() -> str needs { std.sys.Env } {
+    home_path(".mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca")
+}
+priv fn test_atm10_mca() -> str needs { std.sys.Env } {
+    home_path(".mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca")
+}
 
 priv fn build_all_13_tags_compound() -> NbtCompound {
     let c = NbtCompound.new()
@@ -330,7 +341,7 @@ test "1.21.1 paletted bit-packing round-trip and chunk section DOM vs streaming 
 
 test "real Vanilla 1.21.1 and Modded ATM10 .mca region decode and bit-for-bit NBT round-trip" {
     provide { std.sys.Host } {
-        let paths: Vec<str> = [TEST_VANILLA_MCA, TEST_ATM10_MCA]
+        let paths: Vec<str> = [test_vanilla_mca(), test_atm10_mca()]
         let scratch = std.compress.deflate.InflateScratch.new()
         let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
         let reenc: Vec<u8> = Vec.with_capacity_u8(131_072u64)

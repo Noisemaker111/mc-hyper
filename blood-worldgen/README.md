@@ -24,7 +24,7 @@
 - [`worldgen_tests.blood`](worldgen_tests.blood): Scrubbed release test suite (`BLOOD_RT_SCRUB=1 blood test --release`, 20 tests covering all 53 Overworld + 5 Nether + 5 End biomes, sub-biome block features, real-JAR `.nbt`/Jigsaw assembly, 15 multi-chunk structures incl. Trial Chambers, Woodland Mansions, Igloos, Swamp Huts, Nether Fortresses, Bastion Remnants, Ocean Monuments & Ancient Cities, lighting, zero-alloc gates, `.mca` round-trips, disk voxel seam audit, and `1T == PoolTasks` BLAKE3 determinism).
 - [`bench_vs_mojang.ts`](bench_vs_mojang.ts): Reproducible paired same-machine world-generation benchmark comparing `mchyper-worldgen gen-world` head-to-head against stock Mojang `1.21.1/server.jar` (OpenJDK 25, `-Xms512M -Xmx2G`) generating identical fresh spawn chunk radii with matching seed and real `.mca` + `level.dat` disk writes.
 
-## Usage (Linux `dev-box`, Blood `0.0.19`)
+## Usage (the Linux build host, Blood `0.0.19`)
 
 Overworld `gen-world` needs a real, read-only Mojang 1.21.1 server JAR: pass `--jar <path>` or set `MC_1211_SERVER_JAR` (known local caches are checked too). It fails without one.
 
@@ -47,14 +47,14 @@ blood build -o mchyper-worldgen
 ./mchyper-worldgen gen-world --seed 123456789 --radius 16 --center-cx 80 --center-cz 0 --out /tmp/test-end-outer --dimension end --verify
 
 # Paired same-machine benchmark vs Stock Mojang 1.21.1/server.jar (OpenJDK 25)
-bun ./bench_vs_mojang.ts --blood-bin ./mchyper-worldgen --mojang-jar /srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar --seed 123456789 --radius 12
+bun ./bench_vs_mojang.ts --blood-bin ./mchyper-worldgen --mojang-jar $HOME/.mmt/mc-hyper/vanilla/1.21.1/server.jar --seed 123456789 --radius 12
 ```
 
-## Paired Same-Machine Benchmark vs Stock Mojang `1.21.1/server.jar` (`dev-box`, Intel Xeon E3-1270 v6 8 threads, OpenJDK 25)
+## Paired Same-Machine Benchmark vs Stock Mojang `1.21.1/server.jar` (Linux build host, Intel Xeon E3-1270 v6 8 threads, OpenJDK 25)
 
 > **These numbers, and the two measurement sections after them, predate real `.nbt`/Jigsaw structure assembly** (they were taken with hand-written structure builders and no server JAR loading). Re-run before quoting any speedup or size for the current generator.
 
-Measured sequentially on `dev-box` with `bench_vs_mojang.ts` (`BLOOD_THREADS=8`, `seed=123456789`) generating fresh `25×25` (`radius=12`, `625` target chunks) and `32×32` (`size=32`, `1,024` full region chunks) worlds in **Overworld** and **Nether (`DIM-1`)** written to real `.mca` + `level.dat` on disk. Mojang's bundler JAR is pre-unpacked before timing, `max-tick-time=-1` prevents Mojang's tick watchdog from killing large `forceload` flushes, and kernel peak RSS (`Maximum resident set size`) is measured via `/usr/bin/time -v`.
+Measured sequentially on the Linux build host with `bench_vs_mojang.ts` (`BLOOD_THREADS=8`, `seed=123456789`) generating fresh `25×25` (`radius=12`, `625` target chunks) and `32×32` (`size=32`, `1,024` full region chunks) worlds in **Overworld** and **Nether (`DIM-1`)** written to real `.mca` + `level.dat` on disk. Mojang's bundler JAR is pre-unpacked before timing, `max-tick-time=-1` prevents Mojang's tick watchdog from killing large `forceload` flushes, and kernel peak RSS (`Maximum resident set size`) is measured via `/usr/bin/time -v`.
 
 | Paired Benchmark (`seed=123456789`, `BLOOD_THREADS=8`) | `mchyper-worldgen` (Pure Blood 0.0.19) | Stock Mojang `1.21.1/server.jar` (OpenJDK 25, `-Xms512M -Xmx2G`) | Wall Speedup | Gen+Flush Speedup | Peak RSS Ratio |
 |---|---:|---:|---:|---:|---:|
@@ -70,17 +70,17 @@ Measured sequentially on `dev-box` with `bench_vs_mojang.ts` (`BLOOD_THREADS=8`,
   - `25×25` Overworld + Nether (`1,250` chunks, `25,000` sections, `102.4M` blocks): **`corrupt_files=0 corrupt_chunks=0`** (`27.71 ms`).
   - `32×32` Overworld + Nether (`2,048` chunks, `40,960` sections, `167.8M` blocks): **`corrupt_files=0 corrupt_chunks=0`** (`43.57 ms`).
   - `65×65` Overworld + Nether (`8,450` chunks, `169,000` sections, `709.38 MiB` uncomp): **`corrupt_files=0 corrupt_chunks=0`** (`84.60 ms`, `99,876 ch/s`).
-- **Phase 6 Cross-Platform Determinism, Integrity & Benchmarks (`dev-box` Linux x86-64-v3 + Windows x86-64, Blood `0.0.19`):**
-  - **Staged release binaries:** Linux `/srv/t3/.cache/blood-bins/mchyper-worldgen` = **1,312,392 bytes (1.25 MiB)**, Windows `C:\Users\Jk101\.cache\blood-bins\mchyper-worldgen.exe` = **1,328,640 bytes (1.27 MiB)**.
+- **Phase 6 Cross-Platform Determinism, Integrity & Benchmarks (Linux build host Linux x86-64-v3 + Windows x86-64, Blood `0.0.19`):**
+  - **Staged release binaries:** Linux `$HOME/.cache/blood-bins/mchyper-worldgen` = **1,312,392 bytes (1.25 MiB)**, Windows `%USERPROFILE%\.cache\blood-bins\mchyper-worldgen.exe` = **1,328,640 bytes (1.27 MiB)**.
   - **Bit-exact cross-OS & parallel determinism (`32×32` Overworld `r.0.0.mca`, `6,057,984` bytes, `39` block entities incl. `6` `trial_spawner` + `4` `vault`, `BLOOD_THREADS=1` vs `BLOOD_THREADS=8`, Linux & Windows):**
     - Identical BLAKE3 `a161558fad2105b156aa5ed8f4e3ac635f384ae8e6b8ba4876666faea3f7d5a9` & SHA-256 `fef39d160bba1afcd978a225da3973f4660c8fa9650f4be90d4243a8e18f83e8` across Linux 1T (`3,293.1 ms`, `36.25 MiB` RSS), Linux 8T (`1,074.3 ms`, `3.07×`, `45.88 MiB` RSS), Windows 1T (`2,977.5 ms`), and Windows 8T (`555.6 ms`, `5.36×`).
-  - **Paired `25×25` Overworld vs Stock Mojang `1.21.1/server.jar` (`dev-box`, `BLOOD_THREADS=8`):** `1,100.8 ms` wall (`1,088.6 ms` gen, `36.25 MiB` RSS) vs `61,467.6 ms` wall (`41,590.8 ms` gen, `1,200.57 MiB` RSS) — **`55.8×` wall speedup**, **`38.2×` gen+flush speedup**, **`33.1×` smaller peak RSS**.
+  - **Paired `25×25` Overworld vs Stock Mojang `1.21.1/server.jar` (Linux build host, `BLOOD_THREADS=8`):** `1,100.8 ms` wall (`1,088.6 ms` gen, `36.25 MiB` RSS) vs `61,467.6 ms` wall (`41,590.8 ms` gen, `1,200.57 MiB` RSS) — **`55.8×` wall speedup**, **`38.2×` gen+flush speedup**, **`33.1×` smaller peak RSS**.
   - **`mchyper-anvil scan` & `audit-seams` (Phase 6):** `6,404` generated chunks across Overworld (`32×32` + `33×33`), Nether (`32×32` + `33×33`), and End Central/Outer (`33×33` × 2): **`corrupt_files=0 corrupt_chunks=0`**, and **`10,432` X+Z chunk seams audited with `sky_errors=0 block_errors=0 decode_errors=0`**.
-  - **Phase 6 `bench` (`1,024` chunks, `dev-box`, `0` hot allocs):** Overworld `528.0` (1T) -> **`2,268.6 ch/s`** (`0.441 ms/ch`, `4.297×` @ 8T); Nether `749.1` (1T) -> **`3,213.7 ch/s`** (`0.311 ms/ch`, `4.290×` @ 8T); End `3,280.3` (1T) -> **`12,295.6 ch/s`** (`0.081 ms/ch`, `3.748×` @ 8T).
+  - **Phase 6 `bench` (`1,024` chunks, Linux build host, `0` hot allocs):** Overworld `528.0` (1T) -> **`2,268.6 ch/s`** (`0.441 ms/ch`, `4.297×` @ 8T); Nether `749.1` (1T) -> **`3,213.7 ch/s`** (`0.311 ms/ch`, `4.290×` @ 8T); End `3,280.3` (1T) -> **`12,295.6 ch/s`** (`0.081 ms/ch`, `3.748×` @ 8T).
 - **Binary size:** `mchyper-worldgen` release binary = **1,312,392 bytes (1.25 MiB)** Linux / **1,328,640 bytes (1.27 MiB)** Windows (vs 49.24 MiB `server.jar` + OpenJDK 25 — **39.4× smaller JAR alone**).
 - **Honest scope differences** (current generator): Stock Mojang `1.21.1/server.jar` runs the full Java dedicated server (datapack/registry initialization, the full Mojang `DensityFunction` router, every structure and its processor lists, entity/mob spawning, scheduled ticks, and an extra partial proto-chunk halo around forced chunks). `mchyper-worldgen` is a standalone pure-Blood generator with its own terrain/biome router, real Jigsaw or `.nbt` assembly only for the structures listed under `structures.blood`, hand-written builders for the rest, and only a few named template processors. It spawns no entities and is not bit-for-bit Vanilla terrain.
 
-## Measured Performance (`dev-box`, 8 cores, Blood `0.0.19`)
+## Measured Performance (Linux build host, 8 cores, Blood `0.0.19`)
 
 | Workload | Threads | Throughput | Latency / Chunk | Hot Allocs | Peak RSS |
 |---|---:|---:|---:|---:|---:|

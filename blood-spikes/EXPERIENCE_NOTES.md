@@ -1,6 +1,6 @@
 # Blood v0.0.19 Hands-On Experience Notes (MC Hyper Spikes 1 & 3)
 
-Real lessons, compiler diagnostics, ownership ergonomics, performance findings, and sharp edges hit while writing, profiling, and benchmarking real MC Hyper server kernels in Blood `v0.0.19 (#5e13f0cd)` on `dev-box` (Intel Xeon E3-1270 v6, 4C/8T, AVX2/x86-64-v3, Ubuntu 24.04).
+Real lessons, compiler diagnostics, ownership ergonomics, performance findings, and sharp edges hit while writing, profiling, and benchmarking real MC Hyper server kernels in Blood `v0.0.19 (#5e13f0cd)` on the Linux build host (Intel Xeon E3-1270 v6, 4C/8T, AVX2/x86-64-v3, Ubuntu 24.04).
 
 ---
 

@@ -426,7 +426,7 @@ fn synthetic_4jar_manifest_suppression_corruption_and_invalidation() {
 
 #[test]
 fn real_atm10_64_jar_parallel_manifest_proof() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real 64-jar manifest proof");
         return;

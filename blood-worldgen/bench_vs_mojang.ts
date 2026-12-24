@@ -19,7 +19,7 @@
 // Usage:
 //   bun blood-worldgen/bench_vs_mojang.ts \
 //     --blood-bin ./mchyper-worldgen \
-//     --mojang-jar /srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar \
+//     --mojang-jar $HOME/.mmt/mc-hyper/vanilla/1.21.1/server.jar \
 //     --seed 123456789 --radius 12
 
 import { spawn, spawnSync } from "node:child_process";
@@ -375,7 +375,7 @@ async function benchMojangWorldgen(
 function parseArgs() {
   const a = process.argv.slice(2);
   let bloodBin = "./mchyper-worldgen";
-  let mojangJar = "/srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar";
+  let mojangJar = `${process.env.HOME}/.mmt/mc-hyper/vanilla/1.21.1/server.jar`;
   let seed = 123456789;
   let radius = 12;
   let size = 0;

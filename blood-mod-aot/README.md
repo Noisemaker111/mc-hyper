@@ -15,7 +15,7 @@ Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod + 
 - `main.blood` — CLI (`compile`, `weave-and-aot`, `inspect`, `run`, `bench`, `mc-proof`, `cache-list`)
 - `aot_tests.blood` — self-contained unit & integration tests (passes under `BLOOD_RT_SCRUB=1 blood test --release`)
 
-## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, OpenJDK `25.0.5.1`)
+## Verified Measurements (Linux build host, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, OpenJDK `25.0.5.1`)
 
 ### 1. Real Unmodified Mod & MC 26.3 JAR AOT Coverage (Phase 1 -> Phase 2 -> Phase 3 `try/catch` + `synchronized`)
 

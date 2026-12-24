@@ -13,7 +13,7 @@ Standalone pure-Blood (`v0.0.19`) Minecraft 1.21.1 (protocol `767`) TCP server a
   - `std.sys.Uring` (Linux `io_uring` multishot recv + provided buffer ring + zero-copy owned send buffers) with automatic fallback to `std.sys.Poll` (`epoll`/`kqueue`) + `std.sys.Signals` (`signalfd`) clean shutdown.
 - `bench/` (`zlib_bench`): Reads 64 real uncompressed chunk NBT payloads from any Anvil `.mca` region file, verifies bit-for-bit inflate round-trip, and benchmarks pure-Blood `std.compress.deflate.deflate_zlib_level_with_scratch_into` against a tiny `extern service Libdeflate` C-FFI wrapper (`c/libdeflate_shim.c` resolving `libdeflate.so.0` via `dlopen`).
 
-## Commands (run on Linux / `dev-box` with `blood 0.0.19`)
+## Commands (run on the Linux build host with `blood 0.0.19`)
 
 ```sh
 cd blood-mc-proto
@@ -32,7 +32,7 @@ bun ../tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --protoco
 ./build/zlib_bench /path/to/r.0.0.mca 30
 ```
 
-## Measured Results (`dev-box`, Linux `6.8.0-155-generic`, `blood 0.0.19`)
+## Measured Results (Linux build host, Linux `6.8.0-155-generic`, `blood 0.0.19`)
 
 - **Check / Test / Lint**: `blood check` OK, 5/5 native tests passed, 0 lint findings.
 - **Compile time & binary size**:

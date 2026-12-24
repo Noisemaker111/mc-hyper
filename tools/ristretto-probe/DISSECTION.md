@@ -1,11 +1,11 @@
-# One NeoForge startup run, dissected (2026-12-18, contabo)
+# One NeoForge startup run, dissected (2026-12-18, cloud box)
 
 Run: unmodified NeoForge 21.1.268 `--initSettings` on the pure-Rust Ristretto fork
 (v0.36.0 + `module.patch`), JDK 25 class libraries, `perf record` at ~1ms CPU
 sampling + monotonic log timeline + scheduler counters (`trace.sh`), hard-capped
 at 1500s by the *profiling wrapper* (`--seconds 1500`), not by any server limit.
 Exit 124 (cap), **no `server.properties` generated** — startup never finished.
-Raw artifacts: `/tmp/mch-init-slajeu0u` on contabo (`cpu.data`, `samples.tsv`,
+Raw artifacts: `/tmp/mch-init-slajeu0u` on the cloud box (`cpu.data`, `samples.tsv`,
 `stages.jsonl`, `events.jsonl`); local copy of decoded tables in `.runs/ristretto-dissection/`.
 
 Headline: **wall 1506.1s, CPU user 1767.9s + kernel 60.2s, peak RSS 2251 MB,
@@ -127,10 +127,10 @@ Floor note: stock HotSpot boots this same folder to settings in seconds
 (re-measure apples-to-apples with the identical harness); the gap to close is
 the 83.8% silent minecraft stage, not the 5.7s vm-start.
 
-## Appendix: 5-critic swarm synthesis (2026-12-18, all citations verified on contabo)
+## Appendix: 5-critic swarm synthesis (2026-12-18, all citations verified on the cloud box)
 
 Five read-only Ember critics attacked the fix order above. Lead verified every
-load-bearing `file:line` against `/tmp/mch-probe/upstream` on contabo (Beat 1),
+load-bearing `file:line` against `/tmp/mch-probe/upstream` on the cloud box (Beat 1),
 then attacked the critics' own math (Beat 2). Surviving conclusions:
 
 1. **"Crossing tax dominates" is plausible, not proven (C4+C5).** Guard self-time
@@ -185,7 +185,7 @@ order falsified; pivot to intrinsic-dispatch fast-path measurement.
 Patched binary (stack-buffer walk in `FastStackSyncGuard::enter`, exact-capacity
 extras Vec, entry-PC save/restore in `thread.rs` — full fork diff saved as
 `fork-full.patch`; sealed-class check SEALED_OK) ran the identical trace at a
-300s cap (`/tmp/mch-init-9rwtfkji` on contabo). Stage-marker offsets vs the
+300s cap (`/tmp/mch-init-9rwtfkji` on the cloud box). Stage-marker offsets vs the
 1506s baseline: launcher-end 115.5s vs 117.4s, mixin-end 146.2s vs 147.3s,
 minecraft-start 245.0s vs 243.6s — all within ±1.6% noise. **Verdict: the
 guard's allocations were never the tax; fix order #1 is demoted.** Keep the
@@ -225,7 +225,7 @@ field per call, so `MutableCallSite.setTarget` stays correct; skips the
 300s A/B vs guard-only baseline: minecraft-start 245.0s → 278.8s (+13.8%),
 launcher-end 115.5s → 136.0s, total entries 28.31M → 24.14M. **No win —
 reverted** (patch preserved in `fork-full.patch` git history via the saved
-diff). Caveat applying to all three A/Bs above: contabo is shared
+diff). Caveat applying to all three A/Bs above: the cloud box is shared
 (load 1.35–1.85, 9 users) and each lever got a single run, so ±5–15% deltas
 cannot be fully separated from load noise; what *can* be said is none of the
 three showed the ≥10% win its hypothesis required. Future A/Bs need

@@ -15,7 +15,7 @@
 //!    traversal.
 //! 3. Real ATM10 multi-jar `compile_pack_with_manifest` -> warm
 //!    `CachedObjectExecutor::open` + lazy `.o` load (skipped gracefully
-//!    when `/srv/t3/.mmt/packs/atm10-8.7/server/mods` is absent).
+//!    when `$HOME/.mmt/packs/atm10-8.7/server/mods` is absent).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -943,7 +943,7 @@ extern "C" fn stub_dynamic_hook(_ctx: *mut (), _arg0: i32, _arg1: i32) -> i32 {
 
 #[test]
 fn real_atm10_multi_jar_manifest_warm_open_and_lazy_load() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real ATM10 multi-jar warm executor proof");
         return;

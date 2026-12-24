@@ -673,7 +673,7 @@ fn coded_method_names(class: &ParsedClass) -> Vec<String> {
 
 #[test]
 fn atm10_multi_jar_native_object_aot_warm_cache_proof() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping multi-jar AOT proof");
         return;

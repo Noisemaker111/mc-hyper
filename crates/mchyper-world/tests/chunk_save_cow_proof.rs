@@ -6,7 +6,7 @@
 //!    have `unexpected_diffs == 0` on every non-`block_states` tag.
 //! 2. Negative controls: fail-closed on missing region/chunk/section without
 //!    corrupting existing `.mca` bytes.
-//! 3. Real ATM10 8.7 `.mca` surgical CoW proof on `dev-box` (copies ONE `.mca`
+//! 3. Real ATM10 8.7 `.mca` surgical CoW proof on the Linux build host (copies ONE `.mca`
 //!    into a temp dir, mutates 5 blocks across 3 real chunks, asserts
 //!    `unexpected_diffs == 0`; skips gracefully if absent).
 
@@ -663,10 +663,10 @@ fn cow_flusher_negative_controls_and_single_valued_palette_behavior() {
     assert_eq!(std::fs::read(&r_path).expect("read back"), orig);
 }
 
-const ATM10_WORLDS_ROOT: &str = "/srv/t3/.mmt/mc-hyper/worlds";
+const ATM10_WORLDS_ROOT: &str = concat!(env!("HOME"), "/.mmt/mc-hyper/worlds");
 const ATM10_REGION_CANDIDATES: &[&str] = &[
-    "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world/region",
-    "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/region",
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world/region"),
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/region"),
 ];
 
 fn find_atm10_region_dir() -> Option<PathBuf> {

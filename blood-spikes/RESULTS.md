@@ -1,6 +1,6 @@
 # MC Hyper Blood Spikes 1 & 3 — Exact Benchmark & Verification Results
 
-Measured on `dev-box`: **Intel Xeon E3-1270 v6 @ 3.80 GHz** (4 physical cores / 8 threads, AVX2 + FMA, x86-64-v3), Ubuntu 24.04 (Linux 6.8.0-155).
+Measured on the Linux build host: **Intel Xeon E3-1270 v6 @ 3.80 GHz** (4 physical cores / 8 threads, AVX2 + FMA, x86-64-v3), Ubuntu 24.04 (Linux 6.8.0-155).
 Toolchains: **Blood `0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)`** vs **`rustc 1.99.1`** (`-O -C target-cpu=x86-64-v3`, plus `-C overflow-checks=yes` for checked-arithmetic parity).
 
 ---

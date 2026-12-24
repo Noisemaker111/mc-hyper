@@ -3,7 +3,7 @@
 //!    classifications and fail-closed `"found"` / zero-hash rejection.
 //! 2. Fingerprinted external disk cache hit, pack-dir write refusal,
 //!    jar-mutation invalidation, and corrupt-cache regeneration.
-//! 3. Real RLCraft 2.9.3 warm reload proof when `/srv/t3/.mmt/packs/...`
+//! 3. Real RLCraft 2.9.3 warm reload proof when `$HOME/.mmt/packs/...`
 //!    is mounted (gracefully skipped on Windows / environments without it).
 
 use std::collections::BTreeMap;
@@ -416,7 +416,7 @@ fn auto_map_disk_cache_hit_and_jar_mutation_invalidation() {
 
 #[test]
 fn real_rlcraft_cached_auto_map_warm_reload_proof() {
-    let pack_dir = Path::new("/srv/t3/.mmt/packs/rlcraft-2.9.3/server");
+    let pack_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"));
     if !pack_dir.is_dir() {
         eprintln!("skipping real_rlcraft_cached_auto_map_warm_reload_proof: {} absent", pack_dir.display());
         return;

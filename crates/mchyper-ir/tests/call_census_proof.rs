@@ -1,5 +1,5 @@
 //! Call-census proof: a synthetic two-class jar with known internal and
-//! external references, plus a graceful real-ATM10 scan on dev-box.
+//! external references, plus a graceful real-ATM10 scan on the build host.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -349,7 +349,7 @@ fn synthetic_multi_class_jar_call_census_and_coverage_math() {
 
 #[test]
 fn real_atm10_pipe_and_storage_jar_call_census() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.exists() {
         eprintln!("skipping real ATM10 census: {mods_dir:?} absent on this host");
         return;

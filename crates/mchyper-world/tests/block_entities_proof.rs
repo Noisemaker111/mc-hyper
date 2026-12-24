@@ -8,7 +8,7 @@
 //!    `Count: Byte` + `tag` items, lowercase `energy`, and `FluidName`+`Amount`.
 //! 3. Negative controls: fail-closed on missing region/chunk/block entity and
 //!    panic-free on malformed entries.
-//! 4. Real ATM10 8.7 `.mca` BlockEntity audit on `dev-box` (skips gracefully
+//! 4. Real ATM10 8.7 `.mca` BlockEntity audit on the Linux build host (skips gracefully
 //!    when absent on Windows).
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use mchyper_world::nbt::{NbtCompound, NbtList, NbtRoot, NbtTag, diff_compound_nb
 use mchyper_world::palette::{bits_per_entry_for_palette, pack_section_indices};
 
 const ATM10_REGION_DIR: &str =
-    "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world/region";
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world/region");
 
 struct TempDir(PathBuf);
 

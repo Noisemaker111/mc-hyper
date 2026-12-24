@@ -3,15 +3,15 @@
 //   `mchyper-blood` (pure Blood 0.0.19) vs Stock Mojang `1.21.1/server.jar` (OpenJDK 25)
 //
 // Runs sequentially on the exact same machine loading fresh copies of the exact same real
-// Vanilla 1.21.1 `.mca` world (`/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`)
+// Vanilla 1.21.1 `.mca` world (`$HOME/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`)
 // with identical `view-distance=8` (`--radius 8`, 289 chunks) and identical Protocol-767
 // workload (10 moving bots + real `.mca` mobs + live redstone & furnace activity).
 //
 // Usage:
 //   bun blood-server/bench_vs_mojang.ts \
 //     --blood-bin ./mchyper-blood \
-//     --mojang-jar /srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar \
-//     --world /srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world \
+//     --mojang-jar $HOME/.mmt/mc-hyper/vanilla/1.21.1/server.jar \
+//     --world $HOME/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world \
 //     --bots 10 --duration-sec 10 --radius 8
 
 import { spawn, spawnSync } from "node:child_process";
@@ -591,8 +591,8 @@ async function benchMojang(
 function parseArgs() {
   const a = process.argv.slice(2);
   let bloodBin = "./mchyper-blood";
-  let mojangJar = "/srv/t3/.mmt/mc-hyper/vanilla/1.21.1/server.jar";
-  let world = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world";
+  let mojangJar = `${process.env.HOME}/.mmt/mc-hyper/vanilla/1.21.1/server.jar`;
+  let world = `${process.env.HOME}/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world`;
   let bots = 10;
   let durationSec = 10;
   let radius = 8;

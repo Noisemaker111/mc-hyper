@@ -13,7 +13,7 @@
 //!    negative controls (`UnresolvedSymbol`, `Parse`, `SymbolNotFound`,
 //!    `NoExecutableSections`).
 //! 3. Real ATM10 jar `.o` loading and resolution on disk (when
-//!    `/srv/t3/.mmt/packs/atm10-8.7/server/mods` is present).
+//!    `$HOME/.mmt/packs/atm10-8.7/server/mods` is present).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -890,7 +890,7 @@ extern "C" fn stub_dynamic_hook(_ctx: *mut (), _arg0: i32, _arg1: i32) -> i32 {
 
 #[test]
 fn real_atm10_jar_dot_o_loads_and_resolves_from_disk() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real ATM10 jar object_loader proof");
         return;

@@ -1,14 +1,26 @@
 # MC Hyper scoreboard
 
-The [README](README.md#player-acceptance) defines real drop-in play and recovery. **North Star:** any unmodified Java Edition mod, modpack, and Minecraft version (`1.7.10`–`26.x`) across `Fabric`, `NeoForge`, `Forge`, `Quilt`, and `Paper`, running drop-in with zero JVM on our **pure-Blood (`v0.0.19`) server (`mc-hyper`)** and **pure-Blood 3D client (`mc-client-hyper/blood-client/`)**, backed by **MMT (`modding-accelerator`)**.
+The single place for live progress and gaps. Update the affected row after each measured step. Player acceptance gates are in the [README](README.md#player-acceptance).
 
-Every row below names the **exact real input** (Vanilla 1.21.1 / Modded ATM10 `.mca` world, real Mojang server/`client.jar`, or real Fabric/NeoForge mod JAR) and separates **real stock-client / game parity** from **partial protocol-bot / component slices**. Update the affected row after each measured step.
+## Summary
+
+| Area | Furthest point | Next gap |
+| --- | --- | --- |
+| Stock client play | No graphical client has been run | Join a stock 1.21.1 client, break and place, restart, reopen the world in stock |
+| Vanilla world serving | Headless: loads, serves and saves a real 1.21.1 world | Nether and End player positions, authentication, live structure templates |
+| Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
+| Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |
+| Plugins | A small test plugin's command works | No published plugin command completes; `a_real_plugin_enables_and_runs_its_command_on_the_blood_vm` failed at the last Refract run |
+| Modpacks on `blood-jvm` | Forge 1.20.1 and ATM10 stop in Nashorn start-up; Fabric stops in its logger or classTweaker read | No woven code has run and no pack reaches a server tick |
+| Speed | Component benchmarks only | Gameplay A/B against stock once stock-client play passes |
+
+Missing natives and JDK stand-ins, by pack: [docs/jvm-gaps.md](docs/jvm-gaps.md). The dated sections below are measurement history; where they disagree with this table, the table is newer.
 
 ## Active pure-Blood (`v0.0.19`) stack status
 
 All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`crates/`) and Horizon Rust client fork are **stopped / reference-only**.
 
-| Component | Proof class | Exact real input tested | Latest verified result (`dev-box` / RTX 3070) | First remaining gap |
+| Component | Proof class | Exact real input tested | Latest verified result (Linux build host / RTX 3070) | First remaining gap |
 | --- | --- | --- | --- | --- |
 | `blood-anvil/` (`.mca` + NBT + `NbtArena` + SIMD `NbtTape`) | **Real 1:1 data parity** | Real Vanilla 1.21.1 `r.0.0.mca` (`22.94 MiB`, 1,024 chunks / 24,576 sections) & Modded ATM10 `r.0.0.mca` (`30.88 MiB`, 1,024 chunks / 24,576 sections) | Bit-for-bit 6-field checksum match (`chunks=1024`, `sumX=15872`, `sumZ=15872`, `sumDv=4049920`, `sections=24576`), `BLOOD_RT_SCRUB=1` **29/29 tests**, 0 lint findings. ATM10 `mca_tape` 8T median **9.54 ms** (**3.24 GB/s**), `raw_tape` 8T **1.94 ms** (**15.91 GB/s**); Vanilla `mca_tape` 8T **10.35 ms** (**2.22 GB/s**). Binary **605.8 KB** | Multi-era pre-1.21 chunk schema support (`1.12.2`, `1.20.1`) and block-entity round-trip audit under live modded edits |
 | `blood-server/` (`mchyper-blood`, 1.21.1 protocol 767) | **Partial live slice** (real `.mca` boot + `blood-client/` + protocol bots; **not yet stock desktop client**) | Real Vanilla 1.21.1 `r.0.0.mca` (`--world`, 9–25 disk chunks, 236,044 non-air blocks, 45 Vanilla states); synthetic procedural chunks for multi-region streaming & bot stress | `BLOOD_RT_SCRUB=1 blood test --release` **26/26 passed** (incl. `pkg/verify` DPOR region-lock proofs), 0 lint findings. Real `r.0.0.mca` boot **22 ms** load / **98 ms** boot-to-join (`tools/client-probe.ts`), atomic `.mca` save **0–1 ms** per dirty region across `SIGTERM` restart. Binary **1.16 MiB**. *(Note: 50-bot / 1,000-mob 20 TPS `2.47 ms` MSPT run is a protocol-bot + simplified SoA mob slice, not stock Minecraft AI/physics parity.)* **Drop-in folder slice (`--pack` / run inside the folder, disposable copies, protocol bot):** real Vanilla 1.21.1 folder ready in **<1 s** (289 chunks, 70 mobs, ~69 MiB peak RSS); 7 real plugin JARs (EssentialsX + Spawn 2.22.1, LuckPerms 5.5.95, Chunky 1.4.40, ViaVersion, FancyNpcs, FancyHolograms) listed and ordered, **no plugin code runs**; real Forge 1.20.1 folder refused by world version, unchanged; real ATM10 8.7 folder ready after **242 s** / **27 GB** peak RSS with mod AOT failing `arena_out_of_memory`, world served read-only and unchanged. | Real unmodified Vanilla 1.21.1 desktop client join + block break/place + stock world reopen; wiring `blood-jvm/` + `blood-mod-aot/` into the live tick loop; plugin bytecode execution; mod AOT memory on 468 JARs |
@@ -122,7 +134,7 @@ Component probes (region decoding, wire handshakes, static JAR scans, or protoco
 
 ### blood-jvm garbage collector (2026-12-24)
 
-Each pair is the same commit with and without `gc.blood`, same inputs, one run each on dev-box (8 threads) at load 10-22, so wall times are not a speed comparison. Vanilla is at 46f60fe; ATM10 is at fa56945, the last commit where it reached mod discovery (at 46f60fe it stops at 677 classes on `FindException: Module org.objectweb.asm not found`, with or without the collector).
+Each pair is the same commit with and without `gc.blood`, same inputs, one run each on the build host (8 threads) at load 10-22, so wall times are not a speed comparison. Vanilla is at 46f60fe; ATM10 is at fa56945, the last commit where it reached mod discovery (at 46f60fe it stops at 677 classes on `FindException: Module org.objectweb.asm not found`, with or without the collector).
 
 | Real input | Without: classes / wall / peak RSS | With: classes / wall / peak RSS | Collections, pause total / worst | Blocker (both) |
 |---|---:|---:|---:|---|
@@ -166,7 +178,7 @@ Both report `transformed=0 generated=2 mixin_handler_calls=0`: no woven class or
 
 ### blood-jvm lambda plans and green threads (2026-12-24)
 
-One run each on a shared 8-thread dev-box at load 9-17, server packs copied, `--no-weave` for Vanilla and the client, so wall times are not a controlled speed comparison. "Before" is `f7a7898`.
+One run each on a shared 8-thread build host at load 9-17, server packs copied, `--no-weave` for Vanilla and the client, so wall times are not a controlled speed comparison. "Before" is `f7a7898`.
 
 | Real input | Before: classes / wall / peak RSS | After: classes / wall / peak RSS | Stops at now |
 |---|---:|---:|---|

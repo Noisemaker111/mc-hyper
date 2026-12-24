@@ -4,14 +4,25 @@
 /// Usage:
 ///   bench-anvil [path1.mca path2.mca ...]
 ///
-/// When invoked with no arguments on dev-box, verifies bit-exact 6-field checksum parity
+/// When invoked with no arguments on the build host, verifies bit-exact 6-field checksum parity
 /// and runs 7-iteration median & best benchmarks (1T and `BLOOD_THREADS`T) on both:
 /// - Real Vanilla 1.21.1 Overworld (`r.0.0.mca`)
 /// - Real Modded ATM10 1.21.1 Overworld (`r.0.0.mca`)
 namespace anvil_bench
 
-priv const DEFAULT_VANILLA_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca"
-priv const DEFAULT_ATM10_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca"
+priv fn home_path(rel: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => std.path.join(home, rel),
+        .None => rel,
+    }
+}
+
+priv fn default_vanilla_mca() -> str needs { std.sys.Env } {
+    home_path(".mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca")
+}
+priv fn default_atm10_mca() -> str needs { std.sys.Env } {
+    home_path(".mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca")
+}
 priv const BENCH_REPS: u64 = 7u64
 
 priv const MODE_INFLATE: u8 = 0u8
@@ -591,17 +602,17 @@ priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Task
             bench_region_file("arg${i}", args[i], pool_w)?
         }
     } else {
-        let has_vanilla: bool = std.sys.Fs.exists(DEFAULT_VANILLA_MCA) catch {
+        let has_vanilla: bool = std.sys.Fs.exists(default_vanilla_mca()) catch {
             e => fail BenchError.Io { msg: "${e}" },
         }
         if has_vanilla {
-            bench_region_file("vanilla-1.21.1/r.0.0.mca", DEFAULT_VANILLA_MCA, pool_w)?
+            bench_region_file("vanilla-1.21.1/r.0.0.mca", default_vanilla_mca(), pool_w)?
         }
-        let has_atm10: bool = std.sys.Fs.exists(DEFAULT_ATM10_MCA) catch {
+        let has_atm10: bool = std.sys.Fs.exists(default_atm10_mca()) catch {
             e => fail BenchError.Io { msg: "${e}" },
         }
         if has_atm10 {
-            bench_region_file("atm10-1.21.1/r.0.0.mca", DEFAULT_ATM10_MCA, pool_w)?
+            bench_region_file("atm10-1.21.1/r.0.0.mca", default_atm10_mca(), pool_w)?
         }
     }
 }

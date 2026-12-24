@@ -72,7 +72,7 @@ Not collected yet: classes are never unloaded, `WeakReference`/`SoftReference`/`
 
 Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 
-## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
+## Verified Measurements (Linux build host, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
 
 ### 1. Live End-to-End Hybrid AOT + Interpreter Proof (`--aot-cache`, Zero JVM)
 

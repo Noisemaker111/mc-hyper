@@ -265,7 +265,7 @@ fn synthetic_chunk_decode_mutate_and_wire_encode() {
 }
 
 const VANILLA_REGION_DIR: &str =
-    "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region";
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region");
 
 #[test]
 fn real_vanilla_1_21_1_world_decodes_all_chunks() {

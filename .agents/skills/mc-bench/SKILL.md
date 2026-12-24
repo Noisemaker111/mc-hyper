@@ -9,7 +9,7 @@ Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real
 
 ## Pick the right tier
 
-- Edit loop (on `dev-box`): one `blood test`. Only for memory, FFI, unsafe or release changes, add `blood check --all-errors` and `BLOOD_RT_SCRUB=1 blood test --release`.
+- Edit loop (on the Linux build host): one `blood test`. Only for memory, FFI, unsafe or release changes, add `blood check --all-errors` and `BLOOD_RT_SCRUB=1 blood test --release`.
 - Real `.mca` Anvil/NBT benchmark (Vanilla 1.21.1 & Modded ATM10 `r.0.0.mca`): `blood build anvil_bench.main -o ./bench-anvil && BLOOD_RT_SCRUB=1 BLOOD_THREADS=8 ./bench-anvil`.
 - Real unmodified Mojang/mod JAR bytecode proof (`blood-jvm/`): `cd blood-jvm && blood test && blood build -o ./blood-jvm && ./blood-jvm mc-proof <extracted_server.jar> <server.jar>`.
 - Fast Bun tool checks (`<1s` on Windows or Linux): `bun run test:fast` (lint, map finders, profile, density summary, status, tool unit checks).

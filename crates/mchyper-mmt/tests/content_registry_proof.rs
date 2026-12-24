@@ -1,7 +1,7 @@
 //! Multi-era proof for the Universal Modded Content Registry
 //! Extractor: synthetic modern+legacy jars with an exact-count
 //! oracle and a malformed-recipe negative control, plus real
-//! ATM10 / RLCraft extraction on dev-box (skipped when absent).
+//! ATM10 / RLCraft extraction on the build host (skipped when absent).
 
 use std::hint::black_box;
 use std::io;
@@ -351,7 +351,7 @@ fn shaped_recipe_grids_and_nested_item_tags_resolve() {
 // ------------------------------------------------------------ real packs
 
 fn real_pack(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(format!("/srv/t3/.mmt/packs/{name}/server"));
+    let path = PathBuf::from(format!("{}/.mmt/packs/{name}/server", env!("HOME")));
     path.join("mods").is_dir().then_some(path)
 }
 
@@ -869,7 +869,7 @@ fn find_real_server_mojang_jar() -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from(
-        "/srv/t3/.mmt/packs/minecraft/1.21.1/server-mojang.jar",
+        concat!(env!("HOME"), "/.mmt/packs/minecraft/1.21.1/server-mojang.jar"),
     ));
     candidates.into_iter().find(|path| path.is_file())
 }

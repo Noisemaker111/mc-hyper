@@ -1,5 +1,5 @@
 //! Matching Rust baseline for MC Hyper Blood Spike 1 (SoA f64x4 trackXZ + parallel 256-chunk mesher).
-//! Compile on dev-box:
+//! Compile on the build host:
 //!   rustc -O -C target-cpu=x86-64-v3 bench_spikes.rs -o bin/bench_rust
 //!   rustc -O -C target-cpu=x86-64-v3 -C overflow-checks=yes bench_spikes.rs -o bin/bench_rust_checked
 

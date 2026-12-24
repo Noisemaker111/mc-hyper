@@ -1,44 +1,40 @@
 # MC Hyper
 
-**North-Star Goal:** Run **any mod, any plugin, any version, and any mod loader** — `NeoForge`, `Fabric`, `Forge`, `Quilt`, `Paper`/`Spigot`/`Bukkit` plugins, and `Vanilla` (e.g. ATM10, Forge 1.20.1, Vanilla 1.21.1, 26.x, 1.12.2, 1.7.10) — **super fast and rewritten/compiled in pure Blood (`v0.0.19`)** with zero JVM.
+MC Hyper is a Minecraft: Java Edition **server** written in [Blood](https://github.com/anomalyco/blood). The goal is to drop it onto an existing Vanilla, modded or plugin server folder, run the same unmodified JARs, configs and worlds faster with no JVM, and leave the world readable by stock Minecraft.
 
-- **Drop-in onto any existing Minecraft server:** point MC Hyper at an existing server or modpack directory (`--pack` / drop-in launcher), keep the unmodified JARs, plugins, configs, and world saves you already have, and run it faster in Blood without hand-rewriting every mod—leaving the world intact if you reopen it in stock Minecraft.
-- **Derive, never invent ("Make THAT Blood"):** real game, mod, and plugin bytecode runs through `blood-mixin/` + `blood-mod-aot/` + `blood-jvm/` (zero-JVM weaving, content-addressed AOT compilation to native Blood, and bytecode execution), and real Mojang `.nbt` structures and Jigsaw templates drive `blood-worldgen/`.
+> [!IMPORTANT]
+> **Early work. No modpack and no published plugin is playable yet, and no graphical Minecraft client has joined it.**
 
-### Goal vs. Current Status
+## The repositories
 
-- **Active primary stack: pure Blood (`v0.0.19`) on `hyper-v1`.** The legacy Rust server (`crates/`) and Horizon Rust client fork are **stopped and reference-only**—do not add features to Rust crates; inspect them only as protocol, bytecode, or parity reference.
-- **What exists on `hyper-v1` today:** the core zero-JVM compiler, weaver, and runtime pieces (`blood-mixin/`, `blood-mod-aot/`, `blood-jvm/`), bit-exact Anvil/NBT storage (`blood-anvil/`), real Mojang `.nbt`/Jigsaw worldgen (`blood-worldgen/`), and a live 1.21.1 TCP server (`blood-server/`) are all landed and individually verified on real JARs and `.mca` worlds.
-- **What does NOT work yet:** the version-agnostic `--pack` bootstrap across ATM10, Vanilla, Forge, Fabric, Quilt, and Paper/Spigot/Bukkit is actively being built. **Real full modpack servers (such as ATM10 or Forge 1.20.1 packs) do not yet boot end-to-end to playable multiplayer**, and full stock-client drop-in play across versions/loaders/plugins is not yet wired. Always use disposable copies of packs and saves.
+| Repository | What it is |
+| --- | --- |
+| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The server, and the Java runtime in Blood (`blood-jvm/`) that the client also uses. Private for now |
+| [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper) | The client: runs the unmodified `client.jar` on the same runtime |
+| [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): a tool for mod authors and pack owners, and the shared version knowledge and Java comparison suite |
 
-## One workspace, three repositories
+## Where it stands (2026-12-24)
 
-| Checkout | Status & responsibility | Starting point |
-| --- | --- | --- |
-| `mc-hyper` on `hyper-v1` | **Active (pure Blood `v0.0.19`).** Zero-JVM Minecraft server: Anvil/NBT, real `.nbt`/Jigsaw worldgen, 1.21.1 TCP server, Mixin bytecode weaver, per-mod/pack-hash AOT compiler, and JVMS §4 loader/runtime | `workspace.blood`, [blood-anvil/](blood-anvil/README.md), [blood-worldgen/](blood-worldgen/README.md), [blood-server/](blood-server/README.md), [blood-mixin/](blood-mixin/README.md), [blood-mod-aot/](blood-mod-aot/README.md), [blood-jvm/](blood-jvm/README.md) |
-| `mc-client-hyper` on `main` | **Active (pure Blood `v0.0.19` + thin `wgpu-native` C shim).** Runs the unmodified `client.jar` and mod bytecode in Blood (`blood-client-runtime/`); still bootstrapping, real clients do not play end-to-end yet. The hand-written `blood-client/` prototype is **frozen legacy**; the upstream Horizon Rust fork (`crates/`) is **stopped / retired** | `mc-client-hyper/blood-client-runtime/README.md` |
-| `modding-accelerator` on `main` | **Active.** Shared oracle hub for server and client: version and loader knowledge, Java reference oracle, and compatibility checks | [Minecraft Modding Tools](https://github.com/Noisemaker111/minecraft-modding-tools) |
+Live progress and every open gap are in **[scoreboard.md](scoreboard.md)**, the one file to update.
 
-## Active pure-Blood layout
+| For a player | State |
+| --- | --- |
+| **Works with a stock client** | Nothing yet. No graphical client has been run against this server |
+| **Works in headless tests only** | Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots ([blood-refract](blood-refract/README.md)); a small test plugin answering its command |
+| **Not working or not built** | Modpacks (no Fabric, NeoForge or Forge pack reaches a server tick), published plugin commands, structures from Mojang templates on the live server, stock-client parity, any gameplay speed comparison |
 
-The core Blood components are landed on `hyper-v1` and listed in [`workspace.blood`](workspace.blood):
+## Layout
 
-| Path | Role | Landed status & open gap |
-| --- | --- | --- |
-| [`blood-anvil/`](blood-anvil/README.md) | Pure-Blood Anvil `.mca` + full binary NBT (`NbtRoot`, flat `NbtArena`, zero-copy SIMD `NbtTape`) + 1.21.1 chunk codec | **Landed.** Bit-for-bit verified on real Vanilla 1.21.1 and Modded ATM10 `r.0.0.mca` regions (1,024 chunks, 24,576 sections each; `9.54 ms` ATM10 8T / `3.24 GB/s` `mca_tape`). Pre-1.21 chunk schemas (`1.20.1`, `1.12.2`, etc.) still open |
-| [`blood-worldgen/`](blood-worldgen/README.md) | Pure-Blood 3-dimension (Overworld, Nether, End) worldgen loading real Mojang 1.21.1 `.nbt` structures and `template_pool/*.json` Jigsaw templates from the real server JAR | **Landed.** Deterministic multi-threaded `.mca` generation, 26,684-state codec, real `.nbt`/Jigsaw assembly, authentic End Island terrain, and zero-seam disk lighting audit. Multi-version worldgen data pipelines still open |
-| [`blood-server/`](blood-server/README.md) | Unified `mchyper-blood` 1.21.1 (protocol 767) TCP multiplayer server (`mc-world`, `mc-tick`, `mc-proto`, `app`) | **Landed.** Boots real Vanilla 1.21.1 `.mca` worlds (`--world`), atomic `.mca` saves, DPOR-verified region locks, live 3D multiplayer exercised with the now-frozen `blood-client/` prototype and protocol probes. [Drops into an existing server folder](blood-server/README.md#drop-into-an-existing-server-folder) (`--pack`) loads and saves vanilla playerdata, and runs plugin bytecode on `blood-jvm`. **Some tiny published plugins enable but no published plugin command works yet; stock desktop client parity and full modpack play still open** |
-| [`blood-mixin/`](blood-mixin/README.md) | Pure-Blood JVMS §4 classfile writer + SpongePowered `@Mixin` / MixinExtras / refmap / AW / AT weaver + tolerant JAR reader | **Landed.** Loads 468/468 ATM10 JARs, weaves Sodium+Nvidium (383/383 `javap -v`) and ATM10 (1,083/1,083 `javap -v`), and passes `java -Xverify:all` on Phase 2/3 MixinExtras suites. Remaining edge `@At`/redirect targets open |
-| [`blood-mod-aot/`](blood-mod-aot/README.md) | Content-addressed per-mod & composite-modpack-hash `weave-and-aot` compiler lowering unmodified Java bytecode into cached native Blood `.so` libraries | **Landed.** Lowers real unmodified Fabric/NeoForge/MC 26.3 JARs (including `try/catch` and `synchronized`) into cached native Blood code with zero manual mod rewrites. Live modpack server execution coverage still open |
-| [`blood-jvm/`](blood-jvm/README.md) | Pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar (`META-INF/jars/*.jar`), `<clinit>`, `invokedynamic`, bytecode interpreter, and live `dlopen`/`VmHostCtx` hybrid AOT runtime | **Landed.** Scans 468/468 ATM10 JARs and executes unmodified MC 26.3 + woven MixinExtras/stream/reflect bytecode bit-for-bit vs HotSpot JDK 25. Broad JDK/loader/plugin native boundary coverage and full modpack boot still open |
-
-| [`blood-refract/`](blood-refract/README.md) | Embedded version translator with optional standalone TCP proxy | **Headless verified on MC Hyper.** Releases from 1.8 to 26.4.1 (not every one in between; see its README) share the normal server port and receive the full 1.21.1 item registry. Packet-family and gameplay coverage are partial. |
-
-### Stopped / reference-only directories
-
-- `crates/` (`mchyper-server`, `mchyper-jvmrt`, `mchyper-aot`, `mchyper-world`, `mchyper-proto`, `mchyper-mmt`, `mchyper-ir`, `mchyper-core`) — **stopped Rust server rewrite.** Do not add features here; consult only as protocol, bytecode, or parity reference.
-- `blood-spikes/` and `blood-mc-proto/` — completed prototype spikes already folded into `blood-server/` and `blood-anvil/`.
-- `agent/` and `native/` — archived Java `-javaagent` and JNI baselines kept for reference and stock benchmark comparisons (`docs/HISTORY.md`, `PERF.md`).
+| Path | Role |
+| --- | --- |
+| [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server |
+| [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter, garbage collector and JDK boundary, shared with the client |
+| [`blood-mixin/`](blood-mixin/README.md) | Mixin, MixinExtras, access widener and access transformer weaver |
+| [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |
+| [`blood-anvil/`](blood-anvil/README.md) | `.mca` and NBT storage |
+| [`blood-worldgen/`](blood-worldgen/README.md) | World generation from Mojang data |
+| [`blood-refract/`](blood-refract/README.md) | Other client versions on the same port |
+| `crates/`, `agent/`, `native/`, `blood-spikes/`, `blood-mc-proto/` | Stopped or reference only. Add no features here |
 
 ## Real 1:1 verification standard
 
@@ -59,11 +55,11 @@ Use the same launcher profile, unmodified mod/plugin JARs, and server folder a p
 
 The [scoreboard](scoreboard.md) tracks real progress against these gates.
 
-## Building and testing on `dev-box`
+## Building and testing on Linux
 
 `door` invokes `blood test` directly on changed Blood paths. Refract has its own fast wire and registry suite. The Blood JVM gate runs its classfile and archive tests; the full type and ownership check, JVM suite, and server protocol suite run after landing because cold interpreter compilation can exceed the pre-landing budget. The server entry and session paths also run targeted native integration tests after landing.
 
-Heavy Blood (`v0.0.19`) builds and scrubbed tests run on Linux (`dev-box`, `ssh t3`). Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
+Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
 ```sh
 # Unified root Blood workspace (blood-anvil, blood-worldgen, blood-server, blood-mixin, blood-mod-aot, blood-jvm)
@@ -105,4 +101,4 @@ Measured on a quiet 8-vCPU cloud machine (AMD EPYC 7B12, 1,024 new chunks, seed 
 | All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
 | RLCraft (2.9.3, Forge 1.12.2)\* | 28–30 s | 54–56 s | 4.0–4.1 GB | 64–71 s |
 
-\*RLCraft ran on `dev-box` using Forge's `/forge gen` (737–786 new chunks per round on the main thread; compare CPU time rather than wall time).
+\*RLCraft ran on the Linux build host using Forge's `/forge gen` (737–786 new chunks per round on the main thread; compare CPU time rather than wall time).

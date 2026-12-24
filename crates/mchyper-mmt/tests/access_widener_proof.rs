@@ -355,8 +355,8 @@ fn parser_negative_controls_and_monotonic_flags() {
 
 #[test]
 fn real_atm10_and_fabric_pack_access_widener_proof() {
-    let atm10 = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server");
-    let fabric = Path::new("/srv/t3/.mmt/exposure/jars/fabric-1.21.1");
+    let atm10 = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"));
+    let fabric = Path::new(concat!(env!("HOME"), "/.mmt/exposure/jars/fabric-1.21.1"));
 
     if !atm10.is_dir() {
         eprintln!("skipping ATM10 access proof: {} absent", atm10.display());

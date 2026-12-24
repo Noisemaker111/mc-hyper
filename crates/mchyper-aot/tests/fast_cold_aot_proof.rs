@@ -2,7 +2,7 @@
 //! - Giant-Method Budget Guard (`max_insts_per_method`, `max_blocks_per_method`)
 //! - Fast-tier Cranelift `opt_level = "none"` vs `"speed"` + policy cache invalidation
 //! - Largest-Jar-First parallel scheduling with deterministic alphabetical `per_jar` output
-//! - Real ATM10 fast-cold benchmark hook (dev-box only, skips gracefully on Windows)
+//! - Real ATM10 fast-cold benchmark hook (build host only, skips gracefully on Windows)
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -563,7 +563,7 @@ fn largest_jar_first_8_jar_deterministic_ordering_proof() {
 
 #[test]
 fn real_atm10_fast_cold_aot_benchmark_hook() {
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real ATM10 fast-cold benchmark hook");
         return;

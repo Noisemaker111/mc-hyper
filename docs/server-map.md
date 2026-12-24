@@ -81,7 +81,7 @@ ATM10 8.7 census (`bun tools/map/scan.ts ~/.mmt/packs/atm10-8.7/server/mods --ou
 
 All seven expected cases in `map/atm10-8.7.expect.json` match (the scan exits 1 on a miss): Functional Storage `ControllerInventoryHandler.getStackInSlot`/`insertItem`/`extractItem` (F1 held-list, loop in other jars, element `IItemHandler`: unknown, an interface, so the fix needs the runtime class), Pipez `PipeTileEntity.addToDirtyList` (F1 visited-list, `ArrayList` and `LinkedList` of `BlockPos`, equality both) and `markPipesDirty` (F2), Sophisticated Core `ControllerBlockEntityBase` setting `setChanged()` per storage through `onLoad` → `forEach` → `Optional.ifPresent` (F3), Create `ItemHelper.extract` (F4, nested loop).
 
-Time: 144.6 s wall, 89.7 s user + 9.7 s system CPU, 8.3 GB peak RSS on the dev-box at load 41 on 8 threads (ARK servers, other builds). That is not a timing claim. The slowest jars alone take 3.2 s (minecolonies) and 5.4 s (ars_nouveau) of CPU, so a quiet 8-core machine should finish in roughly 15 s; it needs a `compute --need quiet` run to say so.
+Time: 144.6 s wall, 89.7 s user + 9.7 s system CPU, 8.3 GB peak RSS on the build host at load 41 on 8 threads (ARK servers, other builds). That is not a timing claim. The slowest jars alone take 3.2 s (minecolonies) and 5.4 s (ars_nouveau) of CPU, so a quiet 8-core machine should finish in roughly 15 s; it needs a `compute --need quiet` run to say so.
 
 F1 hand-check (`bun tools/map/inspect.ts map/atm10-8.7.jsonl --mods <mods> --finder F1 --random 20 --seed 7` and `--top 10`), each row judged from its disassembly as a real O(n²) risk on a running server, the real shape with small n or off the tick path (load, GUI build, datagen), or a false positive (the list is bounded and tiny, or GUI-only):
 

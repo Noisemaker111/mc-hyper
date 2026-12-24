@@ -406,14 +406,14 @@ fn modern_26_3_string_palette_entries() {
 }
 
 const REAL_WORLDS: &[&str] = &[
-    "/srv/t3/.mmt/packs/fingerprint-worlds/1.15-0",
-    "/srv/t3/.mmt/packs/fingerprint-worlds/1.16-0",
-    "/srv/t3/.mmt/packs/fingerprint-worlds/1.18-0",
-    "/srv/t3/.mmt/packs/fingerprint-worlds/1.21-0",
-    "/srv/t3/.mmt/packs/fingerprint-worlds/26.1-0",
-    "/srv/t3/.mmt/packs/fingerprint-worlds/26.3-0",
-    "/srv/t3/.mmt/mc-hyper/worlds/forge-1.20.1-d2a58043ce",
-    "/srv/t3/.mmt/packs/rlcraft-2.9.3/server/world",
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/1.15-0"),
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/1.16-0"),
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/1.18-0"),
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/1.21-0"),
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/26.1-0"),
+    concat!(env!("HOME"), "/.mmt/packs/fingerprint-worlds/26.3-0"),
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/forge-1.20.1-d2a58043ce"),
+    concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server/world"),
 ];
 
 const MAX_CHUNKS_PER_WORLD: usize = 256;
@@ -555,7 +555,7 @@ fn real_world_multi_era_corpus_decodes_cleanly() {
             "world {world_str}: chunks={chunks} non_air={non_air_total} failures={failures}"
         );
     }
-    // On dev-box the fingerprint/forge worlds exist; on machines
+    // On build host the fingerprint/forge worlds exist; on machines
     // without them every world skips gracefully and this stays 0.
     println!("present_worlds={present_worlds}");
 }

@@ -221,8 +221,8 @@ ServerEvents.lootTables(event => {
 #[test]
 fn real_dev_box_atm10_and_rlcraft_pack_config_proof() {
     let targets = [
-        ("atm10-8.7", Path::new("/srv/t3/.mmt/packs/atm10-8.7/server")),
-        ("rlcraft-2.9.3", Path::new("/srv/t3/.mmt/packs/rlcraft-2.9.3/server")),
+        ("atm10-8.7", Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"))),
+        ("rlcraft-2.9.3", Path::new(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"))),
     ];
 
     for (name, path) in targets {

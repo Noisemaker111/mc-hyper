@@ -62,7 +62,7 @@ export const loadavg = () => Number(read("/proc/loadavg").split(" ")[0]) || 0;
 export const ownCgroup = () => read("/proc/self/cgroup").match(/^0::(.*)$/m)?.[1]?.trim() ?? "";
 
 function hasUserSystemd(): boolean {
-  if (process.env.MCHYPER_NO_SYSTEMD) return false; // lets the dev-box rehearse the VM/container path
+  if (process.env.MCHYPER_NO_SYSTEMD) return false; // lets the build host rehearse the VM/container path
   if (!which("systemd-run") || !which("systemctl")) return false;
   try { return Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0; } catch { return false; }
 }
@@ -222,7 +222,7 @@ const installHint = (b: string) => {
 
 /**
  * Installs missing programs, only where that is the machine's purpose: a container, a compute job's own VM or CI (never
- * the shared dev-box, whose packages are Jon's), as root or with passwordless sudo. Returns what it could not install.
+ * the shared build host, whose packages are Jon's), as root or with passwordless sudo. Returns what it could not install.
  * The same apt and rustup lines modding-accelerator's .github/workflows/portable.yml runs on its bare runners.
  */
 export function installMissing(bins: string[], log: (m: string) => void): string[] {

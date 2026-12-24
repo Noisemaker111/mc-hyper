@@ -28,7 +28,7 @@ use mchyper_world::nbt::{NbtCompound, NbtList, NbtRoot, NbtTag};
 use mchyper_world::palette::pack_section_indices;
 
 const VANILLA_REGION_DIR: &str =
-    "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region";
+    concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/vanilla-1.21.1-8ba0ab394f/world/region");
 const THRESHOLD: i32 = 256;
 
 /// TCP reader counting every byte pulled off the socket, so compressed

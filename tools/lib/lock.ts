@@ -57,7 +57,7 @@ export async function acquireBox(log: (m: string) => void, note: string, check: 
 
 /** The server slot: one Minecraft server (or other game JVM run) on this host at a time, taken by every run, --no-wait
  * included. --no-wait skips only the measured-run lease and the quiet-CPU wait, never this: on 2026-12-14 two stacked
- * ATM10 correctness runs (8 GB each) took the shared dev-box, which serves live ARK players, to load 37 on 8 cores. */
+ * ATM10 correctness runs (8 GB each) took the shared build host, which serves live ARK players, to load 37 on 8 cores. */
 export async function acquireServerSlot(log: (m: string) => void, note: string, check: () => void = () => {}) {
   await acquire("server-slot", log, note, check);
 }

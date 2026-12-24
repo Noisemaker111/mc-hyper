@@ -371,7 +371,7 @@ fn real_fixture_and_atm10_jar_classes_compile_to_native_machine_code() {
         println!("fixture Pusher.{name} native_bytes={bytes}");
     }
 
-    let mods_dir = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server/mods");
+    let mods_dir = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server/mods"));
     if !mods_dir.is_dir() {
         println!("atm10_mods_dir absent; skipping real jar compilation");
         return;

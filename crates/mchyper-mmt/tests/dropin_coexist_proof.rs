@@ -383,8 +383,8 @@ fn synthetic_hybrid_server_with_perf_mixins_and_paper_plugins() {
 
 #[test]
 fn real_atm10_and_rlcraft_dropin_doctor() {
-    let atm10 = Path::new("/srv/t3/.mmt/packs/atm10-8.7/server");
-    let rlcraft = Path::new("/srv/t3/.mmt/packs/rlcraft-2.9.3/server");
+    let atm10 = Path::new(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"));
+    let rlcraft = Path::new(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"));
     if !atm10.is_dir() {
         eprintln!("skipping ATM10 proof: {} absent", atm10.display());
     }

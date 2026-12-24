@@ -377,8 +377,8 @@ fn print_real_pack_report(pack_label: &str, report: &DepGraphReport) {
 #[test]
 fn real_atm10_and_rlcraft_pack_dependency_graph_proof() {
     let packs = [
-        ("atm10-8.7", PathBuf::from("/srv/t3/.mmt/packs/atm10-8.7/server")),
-        ("rlcraft-2.9.3", PathBuf::from("/srv/t3/.mmt/packs/rlcraft-2.9.3/server")),
+        ("atm10-8.7", PathBuf::from(concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"))),
+        ("rlcraft-2.9.3", PathBuf::from(concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"))),
     ];
 
     for (label, pack_dir) in &packs {

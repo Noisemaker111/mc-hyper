@@ -1,6 +1,6 @@
 // The run lifecycle against real processes, one test per incident class in docs/HISTORY.md Stage 0 (Calcite's bench-common.sh
 // promises the same: one exit path, every child stopped). Fake children are tiny bun scripts so this runs anywhere in
-// seconds; the OOM case needs a systemd user session (dev-box) and is skipped elsewhere.
+// seconds; the OOM case needs a systemd user session (build host) and is skipped elsewhere.
 import { test, expect, beforeAll } from "bun:test";
 import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -154,7 +154,7 @@ test("an RCON request to a frozen server ends with the cause instead of waiting 
   silent.close();
 }, 30_000);
 
-test("--no-wait runs still queue for the server slot: a second game run waits until the first one ends (dev-box load 37, 2026-12-14)", async () => {
+test("--no-wait runs still queue for the server slot: a second game run waits until the first one ends (build host load 37, 2026-12-14)", async () => {
   const cache = join(T, "slot-cache");
   rmSync(cache, { recursive: true, force: true });
   const holder = script("slot-holder", `import { acquireServerSlot } from ${JSON.stringify(join(ROOT, "tools/lib/lock.ts"))};

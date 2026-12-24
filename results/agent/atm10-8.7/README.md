@@ -1,6 +1,6 @@
 # MC Hyper agent on ATM10 8.7 (NeoForge 21.1.268, 468 mods)
 
-Agent at commit f6c1366, `mode=patch,shadow=all`, under `bun tools/bench.ts run --target pack:~/.mmt/packs/atm10-8.7/server --scenario load|heavy` on the shared dev-box (load 5 to 27): these runs prove behaviour only, their timings are not evidence.
+Agent at commit f6c1366, `mode=patch,shadow=all`, under `bun tools/bench.ts run --target pack:~/.mmt/packs/atm10-8.7/server --scenario load|heavy` on the shared linux-box (load 5 to 27): these runs prove behaviour only, their timings are not evidence.
 
 - `verdict.txt`: shadow mismatches 0 on Load (deflate 15,951 calls checked, inflate 84) and Super-Heavy (deflate 61,383, inflate 496).
 - `check.txt`: every found class graded `ok` against runtime (Mojang) names. `phys.vec3` and `phys.aabb` are `not-found` at run time though the jar has them: a mod's `@Mutable` accessor strips `final` from Vec3's x/y/z and AABB's six doubles, and the rules require final doubles. Discover-only rules, so nothing changes; tracking pass 2 now refuses a position type whose coordinates are not final as loaded.

@@ -46,7 +46,7 @@ fn wait_until<F>(what: &str, mut condition: F)
 where
     F: FnMut() -> bool,
 {
-    // 15s safety bound: parallel cargo builds on dev-box can starve
+    // 15s safety bound: parallel cargo builds on the build host can starve
     // server threads well past tighter wall-clock budgets.
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {

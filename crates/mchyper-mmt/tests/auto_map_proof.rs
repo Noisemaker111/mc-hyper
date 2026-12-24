@@ -3,7 +3,7 @@
 //!    pack_dir write refusal + atomic JSONL round-trip + all 12
 //!    structural family classifiers (`F1`–`F12`).
 //! 2. Real multi-era pack proof on RLCraft 2.9.3 (Forge 1.12.2) and
-//!    ATM10 8.7 (NeoForge 1.21.1) when `/srv/t3/.mmt/packs/...` is
+//!    ATM10 8.7 (NeoForge 1.21.1) when `$HOME/.mmt/packs/...` is
 //!    present (gracefully skipped on Windows / environments without them).
 
 use std::collections::BTreeSet;
@@ -564,8 +564,8 @@ fn classifier_covers_all_twelve_structural_families() {
 #[test]
 fn real_multi_era_packs_rlcraft_and_atm10_auto_map() {
     let packs: &[(&str, &str, usize)] = &[
-        ("rlcraft-2.9.3", "/srv/t3/.mmt/packs/rlcraft-2.9.3/server", 100),
-        ("atm10-8.7", "/srv/t3/.mmt/packs/atm10-8.7/server", 1000),
+        ("rlcraft-2.9.3", concat!(env!("HOME"), "/.mmt/packs/rlcraft-2.9.3/server"), 100),
+        ("atm10-8.7", concat!(env!("HOME"), "/.mmt/packs/atm10-8.7/server"), 1000),
     ];
 
     let available: Vec<_> = packs
@@ -573,7 +573,7 @@ fn real_multi_era_packs_rlcraft_and_atm10_auto_map() {
         .filter(|(_, p, _)| Path::new(p).is_dir())
         .collect();
     if available.is_empty() {
-        eprintln!("skipping real pack auto-map proof: /srv/t3/.mmt/packs absent");
+        eprintln!("skipping real pack auto-map proof: $HOME/.mmt/packs absent");
         return;
     }
 

@@ -904,7 +904,7 @@ fn fail_closed_unknown_dimension_and_read_only_open() {
 
 #[test]
 fn real_atm10_world_multi_dim_discovery_and_window_load() {
-    let atm10_world = Path::new("/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world");
+    let atm10_world = Path::new(concat!(env!("HOME"), "/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world"));
     if !atm10_world.is_dir() {
         println!(
             "real_atm10_multidim: skipped=absent path={}",
