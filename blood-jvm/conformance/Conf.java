@@ -92,6 +92,10 @@ public class Conf {
     r.append(java.nio.file.Files.deleteIfExists(java.nio.file.Path.of("conf-no-such-file"))).append('|');
     try { Object[] none = new Object[1]; none[0].toString(); } catch (NullPointerException ex) { ex.printStackTrace(System.err); r.append(ex.getClass().getSimpleName()).append(ex.getCause() == null).append(ex.getSuppressed().length).append('|'); }
     try { int[] two = new int[2]; two[5] = 1; } catch (ArrayIndexOutOfBoundsException ex) { StackTraceElement[] st = ex.getStackTrace(); r.append(st != null).append('|'); }
+    r.append(Stream.of(new ArrayList<>(List.of("m","n")), new HashSet<>(List.of("o"))).flatMap(Collection::stream).collect(Collectors.joining())).append(Stream.of(Optional.of("q"),Optional.empty()).flatMap(Optional::stream).count()).append('|');
+    Thread worker = new Thread(() -> r.append("ran-").append(Thread.currentThread().getName()), "w1"); worker.start(); worker.join(); r.append(worker.isAlive()).append(Thread.currentThread().getName()).append('|');
+    java.util.concurrent.CompletableFuture<String> later = new java.util.concurrent.CompletableFuture<>(); new Thread(() -> later.complete("done")).start(); r.append(later.get(5, java.util.concurrent.TimeUnit.SECONDS)).append('|');
+    Object plain = new Made(); r.append(plain.toString().startsWith("Conf$Made@")).append(String.valueOf(new Object[]{plain}.length)).append(("" + plain).startsWith("Conf$Made@")).append(plain.equals(plain)).append(plain.getClass().getSimpleName()).append(java.util.function.Function.<Object>identity().andThen(Object::toString).apply(plain).startsWith("Conf$Made@")).append('|');
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }

@@ -1362,7 +1362,7 @@ priv fn try_phase2_java_base_native(
                         state.heap.iterators[state.heap.iterators.len() - 1u64].source = jval_as_ref(args[0u64])?
                         return .Some(.Some(.Ref { id: iid }))
                     }
-                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" && state.pack_root.is_empty() {
                         let items = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
                         let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
                         for it in items { snap.push(it) }
@@ -2308,7 +2308,7 @@ priv fn try_phase2_java_base_native(
             }
             return .Some(.Some(inner))
         }
-        if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+        if name == "stream" && desc == "()Ljava/util/stream/Stream;" && state.pack_root.is_empty() {
             let items: Vec<JvmVal> = if present { [inner] } else { [] }
             return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
         }
@@ -2437,7 +2437,7 @@ priv fn try_phase2_java_base_native(
         if name == "getLogger" {
             state.native_calls += 1u64
             let lname: str = if !args.is_empty() {
-                let r = jval_as_ref(args[0u64])?
+                let r = if args[0u64] is .Ref { id } { id } else { 0u32 }
                 if r != 0u32 {
                     match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
                         .StringObj { idx: sidx } => state.heap.strings.view_of()[sidx.to_u64()].clone()
@@ -4417,7 +4417,7 @@ pub fn try_extended_host_native(
             return .Some(.Some(.Ref { id: lid }))
         }
         if !args.is_empty() {
-            let lr = jval_as_ref(args[0u64])?
+            let lr = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if lr != 0u32 {
                 if state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
                     state.native_calls += 1u64
@@ -4558,7 +4558,7 @@ pub fn try_extended_host_native(
                         state.heap.iterators[state.heap.iterators.len() - 1u64].source = jval_as_ref(args[0u64])?
                         return .Some(.Some(.Ref { id: iid }))
                     }
-                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" && state.pack_root.is_empty() {
                         let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
                         let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
                         for it in items { snap.push(it) }
@@ -5662,7 +5662,7 @@ priv fn try_phase3_stream_and_reflect_native(
         }
 
         if !args.is_empty() {
-            let sr = jval_as_ref(args[0u64])?
+            let sr = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
             if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StreamObj { idx: sidx } {
                 state.native_calls += 1u64
@@ -5811,7 +5811,7 @@ priv fn try_phase3_stream_and_reflect_native(
             return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move prim) }))
         }
         if !args.is_empty() {
-            let cr = jval_as_ref(args[0u64])?
+            let cr = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
             let cname: str = match state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
                 .ClassObj { idx: cidx } => state.heap.class_objs.view_of()[cidx.to_u64()].clone()
@@ -6108,7 +6108,7 @@ priv fn try_phase3_stream_and_reflect_native(
     // ── java/lang/reflect/Field ──
     if owner == "java/lang/reflect/Field" || owner == "java/lang/reflect/AccessibleObject" {
         if !args.is_empty() {
-            let fref = jval_as_ref(args[0u64])?
+            let fref = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if fref != 0u32 {
                 if state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
                     state.native_calls += 1u64
@@ -6187,7 +6187,7 @@ priv fn try_phase3_stream_and_reflect_native(
     // ── java/lang/reflect/Method & Constructor ──
     if owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" {
         if !args.is_empty() {
-            let mref = jval_as_ref(args[0u64])?
+            let mref = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if mref != 0u32 {
                 if state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
                     state.native_calls += 1u64
@@ -6555,7 +6555,7 @@ priv fn try_phase3_stream_and_reflect_native(
 
     if owner == "java/nio/file/Files" {
         if !args.is_empty() {
-            let pr = jval_as_ref(args[0u64])?
+            let pr = if args[0u64] is .Ref { id } { id } else { 0u32 }
             if pr == 0u32 { fail .NullPointer { pc: 0u64 } }
             if state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .PathObj { .. } {
             let raw_p = heap_read_path_str(state.heap, pr)?

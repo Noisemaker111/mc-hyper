@@ -112,6 +112,8 @@ pub enum JvmError {
     ClassFormat { err: ClassError }
     UncaughtException { ref_id: u32, pc: u64 }
     StepLimitExceeded { steps: u64 }
+    /// A daemon thread blocked with nothing left to run: it stays parked for the rest of the VM.
+    DaemonParked
 }
 
 /// JVMS §5.5 class initialization lifecycle state.
@@ -1161,6 +1163,11 @@ pub struct VmState {
     pub native_mem: Vec<u8>
     /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
     pub protection_domains: Map<u32, u32>
+    /// Started threads that have not run yet, oldest first.
+    pub pending_threads: Vec<u32>
+    pub idle_blocks: u64
+    /// How many started threads are running on top of `main`.
+    pub thread_depth: u32
     pub defined_modules_by_pkg: Map<str, u32>
     /// Stable `Module` objects for pack classes: one named module per module name, one unnamed module.
     pub named_module_refs: Map<str, u32>
@@ -1188,12 +1195,12 @@ pub struct Vm {
 }
 
 pub fn Vm.new() -> Vm {
-    let eval_stack: Vec<JvmVal> = Vec.with_capacity(8192u64)
-    for _ in 0u64..8192u64 {
+    let eval_stack: Vec<JvmVal> = Vec.with_capacity(65536u64)
+    for _ in 0u64..65536u64 {
         eval_stack.push(jval_int(0i32))
     }
-    let locals_buf: Vec<JvmVal> = Vec.with_capacity(8192u64)
-    for _ in 0u64..8192u64 {
+    let locals_buf: Vec<JvmVal> = Vec.with_capacity(65536u64)
+    for _ in 0u64..65536u64 {
         locals_buf.push(jval_int(0i32))
     }
     Vm {
@@ -1230,6 +1237,9 @@ pub fn Vm.new() -> Vm {
             open_dirs: [],
             native_mem: [],
             protection_domains: Map.new(),
+            pending_threads: [],
+            idle_blocks: 0u64,
+            thread_depth: 0u32,
             defined_modules_by_pkg: Map.new(),
             named_module_refs: Map.new(),
             module_names: Map.new(),
@@ -1988,6 +1998,12 @@ priv fn branch_target(pc: u64, offset: i32) -> u64 {
 /// Attempt to satisfy a method invocation via a pure-Blood host function.
 /// Returns `.Some(Option<JvmVal>)` if handled natively (inner `Option` is the Java return value),
 /// or `.None` if this call should resolve to loaded JVM bytecode.
+priv fn is_collection_factory(owner: str, name: str) -> bool {
+    ((owner == "java/util/List" || owner == "java/util/Set" || owner == "java/util/Map") && (name == "of" || name == "copyOf" || name == "ofEntries" || name == "entry"))
+        || (owner == "java/util/Collections" && (name.starts_with("empty") || name.starts_with("singleton") || name.starts_with("unmodifiable") || name.starts_with("synchronized") || name == "newSetFromMap"))
+        || (owner == "java/util/Arrays" && name == "asList")
+}
+
 priv fn try_host_native(
     owner: str,
     name: str,
@@ -1996,6 +2012,10 @@ priv fn try_host_native(
     classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+    // Packs build collections with the JDK's own factories, never stand-ins.
+    if !state.pack_root.is_empty() && is_collection_factory(owner, name) {
+        return .None
+    }
     if try_string_get_bytes_into(owner, name, desc, args, mut state)? is .Some(res) {
         return .Some(res)
     }
@@ -2556,6 +2576,11 @@ priv fn resolve_method_walk_vm(
             }
         }
     }
+    // Every class chain ends at `java.lang.Object`; constructors are never inherited.
+    if !key.starts_with("<") && vm.try_ensure_class_loaded("java/lang/Object")? is .Some(root)
+        && vm.classes.view_of()[root.to_u64()].method_map.lookup(key) is .Some(midx) {
+        return .Some((root, midx))
+    }
     .None
 }
 
@@ -2949,7 +2974,13 @@ priv fn invoke_lambda_closure(
             cid
         }
         let key = "$impl_name$impl_desc"
-        let .Some(resolved) = resolve_method_walk_vm(mut vm, target_cid, key)? else {
+        // A private interface method captured on a lambda receiver is found on its declaring class.
+        let found = resolve_method_walk_vm(mut vm, target_cid, key)?
+        let declared = if found.is_none() {
+            let owner_cid = vm.ensure_class_loaded(impl_owner)?
+            resolve_method_walk_vm(mut vm, owner_cid, key)?
+        } else { found }
+        let .Some(resolved) = declared else {
             fail .MethodNotFound { class_name: impl_owner.clone(), name: impl_name.clone(), descriptor: impl_desc.clone() }
         }
         let lslot: u64 = next_local_base
@@ -3313,6 +3344,77 @@ priv fn materialize_host_exception(
     cid
 }
 
+/// Cooperative scheduling: a started thread runs, to completion, at the next point where the running
+/// thread would block or yield (`park`, `wait`, `sleep`, `yield`, or the end of `main`). `java.util.concurrent`
+/// permits spurious wakeups, so the blocked thread rechecks its condition afterwards.
+/// @derived java/lang/Thread.start
+pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if vm.state.pending_threads.is_empty() { return false }
+    let thread = vm.state.pending_threads.view_of()[0u64]
+    let rest: Vec<u32> = []
+    for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
+    vm.state.pending_threads = move rest
+    let caller = vm.state.main_thread_ref
+    vm.state.main_thread_ref = thread
+    vm.state.thread_depth += 1u32
+    let outcome = try invoke_receiver_dispatch(mut vm, "run", "()V", [.Ref { id: thread }], sp, next_local_base)
+    vm.state.thread_depth -= 1u32
+    vm.state.main_thread_ref = caller
+    if outcome is .Err(.DaemonParked) {
+        vm.state.unwound_stack.clear()
+        return true
+    }
+    set_thread_status(mut vm, thread, false, 2i32)
+    match outcome {
+        .Ok(_) => {}
+        .Err(err) => {
+            // HotSpot reports an uncaught exception and ends only that thread.
+            if !(err is .UncaughtException { .. }) { fail err }
+            if err is .UncaughtException { ref_id, .. } {
+                let detail = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+                vm.state.world.event_log.push("uncaught in thread: $detail")
+                vm.state.unwound_stack.clear()
+            }
+        }
+    }
+    true
+}
+
+priv fn instance_slot(vm: Vm, object: u32, name: str) -> Option<(u64, u64)> {
+    if object == 0u32 { return .None }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[object.to_u64() - 1u64] else { return .None }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let slot = vm.classes.view_of()[cid].instance_field_slots.lookup(name)?
+    .Some((idx.to_u64(), slot))
+}
+
+/// @derived java/lang/Thread.alive
+priv fn set_thread_status(mut vm: Vm, thread: u32, alive: bool, status: i32) {
+    if instance_slot(vm, thread, "eetop") is .Some(at) {
+        vm.state.heap.instances[at.0].fields[at.1] = jval_long(if alive { 1i64 } else { 0i64 })
+    }
+    if instance_slot(vm, thread, "holder") is .Some(at) {
+        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+            if instance_slot(vm, holder, "threadStatus") is .Some(inner) {
+                vm.state.heap.instances[inner.0].fields[inner.1] = jval_int(status)
+            }
+        }
+    }
+}
+
+/// Whether the JVM waits for this thread before exiting.
+/// @derived java/lang/Thread.isDaemon
+pub fn thread_is_daemon(vm: Vm, thread: u32) -> bool {
+    if instance_slot(vm, thread, "holder") is .Some(at) {
+        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+            if instance_slot(vm, holder, "daemon") is .Some(inner) {
+                return vm.state.heap.instances.view_of()[inner.0].fields.view_of()[inner.1] == jval_int(1i32)
+            }
+        }
+    }
+    false
+}
+
 /// A real `java.util.stream` pipeline over elements a host object holds, so every
 /// operation (spliterator, close, execution mode, reductions) is the JDK's own bytecode.
 /// @derived java/util/Arrays.stream
@@ -3490,6 +3592,33 @@ priv fn try_callback_host_native(
                 return .Some(.Some(.Ref { id: class_protection_domain(mut vm, cname, above, next_local_base)? }))
             }
             return .Some(.Some(.Ref { id: construct_real(mut vm, cname, "()V", [], above, next_local_base)? }))
+        }
+    }
+
+    if !vm.state.pack_root.is_empty() {
+        if has_recv && owner == "java/lang/Thread" && mname == "start0" {
+            vm.state.native_calls += 1u64
+            let thread = jval_as_ref(call_args[0u64])?
+            set_thread_status(mut vm, thread, true, 5i32)
+            vm.state.pending_threads.push(thread)
+            return .Some(.None)
+        }
+        let parks = owner == "jdk/internal/misc/Unsafe" && mname == "park"
+        let waits = has_recv && owner == "java/lang/Object" && mname == "wait0"
+        if parks || waits || (owner == "java/lang/Thread" && (mname == "sleepNanos0" || mname == "yield0")) {
+            vm.state.native_calls += 1u64
+            if run_pending_thread(mut vm, sp + call_args.len(), next_local_base)? {
+                vm.state.idle_blocks = 0u64
+            } else if (parks || waits) && vm.state.thread_depth > 0u32 && thread_is_daemon(vm, vm.state.main_thread_ref) {
+                fail .DaemonParked
+            } else if (waits && call_args[1u64] == jval_long(0i64)) || (parks && call_args[2u64] == jval_long(0i64)) {
+                // Untimed blocks with nobody to wake them; timed ones run out on the clock.
+                vm.state.idle_blocks += 1u64
+                if vm.state.idle_blocks > 100_000u64 {
+                    fail .TypeMismatch { detail: "deadlock: the running thread blocks and no other thread can run" }
+                }
+            }
+            return .Some(.None)
         }
     }
 
@@ -7419,7 +7548,7 @@ priv fn exec_frame_body(
                         continue
                     }
                 }
-                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
                     || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
                     || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
                         && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder")) {

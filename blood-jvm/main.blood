@@ -99,6 +99,7 @@ priv fn fmt_jvm_err(e: JvmError) -> str {
         }
         .UncaughtException { ref_id, pc } => "UncaughtException(ref=$ref_id pc=$pc)"
         .StepLimitExceeded { steps } => "StepLimitExceeded($steps)"
+        .DaemonParked => "DaemonParked"
     }
 }
 
@@ -904,6 +905,14 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let _jla = try vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
     }
 
+    // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list
+    // or map a pack got depended on load order. Link them first: a pack only sees the real ones.
+    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap", "java/util/BitSet", "java/util/UUID", "java/util/Optional"] {
+        if vm.classpath.class_entries.contains(jdk_class) {
+            let _linked = try vm.ensure_class_loaded(jdk_class)
+        }
+    }
+
     // NIO natives report errno by throwing this class, so it must exist before the first syscall.
     if vm.classpath.class_entries.contains("sun/nio/fs/UnixException") {
         let _unix = try vm.ensure_class_loaded("sun/nio/fs/UnixException")
@@ -920,6 +929,16 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let t_exec0 = std.perf.now_ns()
     let exec_err: Option<JvmError> = try {
         let _r = vm.invoke_static(entry_class, "main", "([Ljava/lang/String;)V", main_args.view_of())?
+        // Like HotSpot, stay up until the non-daemon threads `main` started have finished.
+        while vm.state.pending_threads.view_of().len() > 0u64 {
+            if thread_is_daemon(vm, vm.state.pending_threads.view_of()[0u64]) {
+                let rest: Vec<u32> = []
+                for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
+                vm.state.pending_threads = move rest
+            } else {
+                let _ran = run_pending_thread(mut vm, 0u64, 0u64)?
+            }
+        }
         .None
     } catch {
         err => .Some(move err)
