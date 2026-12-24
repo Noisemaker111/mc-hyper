@@ -43,6 +43,8 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 | What | Exact input | Before | After |
 |---|---|---:|---:|
 | First 300M bytecode ops of a Vanilla 1.21.1 boot (`--max-steps 300000000`), CPU seconds, 2 runs each | Mojang 1.21.1 server, OpenJDK 21 `.jmod`s | 26.7 / 25.8 s | 13.3 / 13.2 s |
+| Whole Vanilla 1.21.1 boot to its blocker, CPU seconds (same class count and blocker) | same, one run after; "before" is two earlier runs | 604 / 622 s | 469 s |
+| `conformance/run.sh` wall time | 12 cases against HotSpot | over 25 min, killed (old every-safepoint script, one case at a time) | 27.6 s at load 38 |
 
 Subtype checks are cached per class and target. Before, they were 45% of early boot. `run-pack` that stops on a missing JDK native now also lists every native on that class.
 

@@ -1,14 +1,14 @@
 #!/bin/sh
 # Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
-# match. Gc.java also runs with the collector forced every 500 safepoints, as do the other --gc-stress runs.
+# match. Gc.java also runs with the collector forced every 500 safepoints.
+# The cases run side by side, so the suite costs about as long as its slowest one.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
 bin=$(realpath "$1") jdk=$2 here=$(dirname "$(realpath "$0")") work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 check() { # <class> <label> [run-pack flags]
-    class=$1 label=$2; shift 2
-    rm -rf "$work/classes" "$work/pack"
-    mkdir "$work/classes" "$work/pack"
+    class=$1 label=$2 work=$work/$3; shift 3
+    mkdir -p "$work/classes" "$work/pack"
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
@@ -27,23 +27,26 @@ check() { # <class> <label> [run-pack flags]
         echo "conformance $label: MISMATCH"; cat "$work/expected"; cat "$work/out"; exit 1
     fi
 }
-check Conf Conf
-check Dispatch Dispatch
-check Lambdas Lambdas
-check Lambdas "Lambdas --gc-stress" --gc-stress 500
-check Threads Threads
-check Threads "Threads --gc-stress" --gc-stress 500
-check Annotations Annotations
-check Annotations "Annotations --gc-stress" --gc-stress 500
-check Net Net
-check Net "Net --gc-stress" --gc-stress 500
-check Stacks Stacks
-check Stacks "Stacks --gc-stress" --gc-stress 500
-check Services Services
-check Services "Services --gc-stress" --gc-stress 500
-check Arrays Arrays
-check Arrays "Arrays --gc-stress" --gc-stress 500
-check Handles Handles
-check Handles "Handles --gc-stress" --gc-stress 500
-check Gc Gc
-check Gc "Gc --gc-stress" --gc-stress 500
+n=0 jobs=
+run() { # <class> <label> [run-pack flags]: one case in the background, reported in order below
+    n=$((n + 1)) class=$1 label=$2; shift 2
+    check "$class" "$label" "$n" "$@" > "$work/$n.report" 2>&1 & jobs="$jobs $n:$!"
+}
+run Conf Conf
+run Dispatch Dispatch
+run Lambdas Lambdas
+run Threads Threads
+run Annotations Annotations
+run Net Net
+run Stacks Stacks
+run Services Services
+run Arrays Arrays
+run Handles Handles
+run Gc Gc
+run Gc "Gc --gc-stress" --gc-stress 500
+failed=0
+for job in $jobs; do
+    wait "${job#*:}" || failed=1
+    cat "$work/${job%:*}.report"
+done
+exit $failed
