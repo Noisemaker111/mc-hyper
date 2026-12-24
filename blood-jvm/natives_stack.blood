@@ -31,7 +31,7 @@ priv fn next_java_frame(stack: [FrameRef], from: u64) -> Option<(u64, u32, u32)>
 
 /// Fill `frames[start..start+batch]` from the stack below `from`. Returns the end index and where to go on.
 /// @derived java/lang/StackStreamFactory$AbstractStackWalker.fetchStackFrames
-priv fn fill_frames(mut vm: Vm, mode: i64, from: u64, start: u64, batch: u64, frames: u32) -> (u64, u64) fails { JvmError } {
+priv fn fill_frames(mut vm: Vm, mode: i64, from: u64, start: u64, batch: u64, frames: u32) -> (u64, u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let .RefArray { idx: array } = vm.state.heap.kinds.view_of()[frames.to_u64() - 1u64] else {
         fail .TypeMismatch { detail: "stack walk into a non-array buffer" }
     }
@@ -43,10 +43,13 @@ priv fn fill_frames(mut vm: Vm, mode: i64, from: u64, start: u64, batch: u64, fr
         position = frame.0
         let cid = frame.1
         let mirror = vm.state.heap.alloc_class_obj(vm.classes.view_of()[cid.to_u64()].handle.clone())
-        if (mode & FILL_CLASS_REFS_ONLY) != 0i64 {
+        // Up to JDK 21 a class-only walk fills a `Class<?>[]`; since, it fills preallocated `ClassFrameInfo`s.
+        let info = vm.state.heap.ref_arrays.view_of()[array.to_u64()].view_of()[at]
+        let class_buffer = (mode & FILL_CLASS_REFS_ONLY) != 0i64
+            && instance_field(vm.state, vm.classes.view_of(), info, "classOrMemberName") is .None
+        if class_buffer {
             vm.state.heap.ref_arrays[array.to_u64()][at] = mirror
         } else {
-            let info = vm.state.heap.ref_arrays.view_of()[array.to_u64()].view_of()[at]
             fill_frame_info(mut vm, info, mirror, cid, frame.2.to_u64())?
         }
         at += 1u64
@@ -54,10 +57,10 @@ priv fn fill_frames(mut vm: Vm, mode: i64, from: u64, start: u64, batch: u64, fr
     (at, position)
 }
 
-/// One `StackFrameInfo`: its `MemberName` names the method.
+/// One `StackFrameInfo`. Up to JDK 21 its `MemberName` names the method; since, the frame holds a
+/// `ResolvedMethodName` (a `ClassFrameInfo` that is not a `StackFrameInfo` holds the class) and its own name and type.
 /// @derived java/lang/StackFrameInfo
-priv fn fill_frame_info(mut vm: Vm, info: u32, mirror: u32, cid: u32, midx: u64) fails { JvmError } {
-    let member = jval_as_ref(object_field(vm, info, "memberName")?)?
+priv fn fill_frame_info(mut vm: Vm, info: u32, mirror: u32, cid: u32, midx: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let method_name = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].name.clone()
     let descriptor = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].descriptor.clone()
     let access = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].access_flags.to_i32()
@@ -68,11 +71,41 @@ priv fn fill_frame_info(mut vm: Vm, info: u32, mirror: u32, cid: u32, midx: u64)
     let flags = access | (if constructor { MN_IS_CONSTRUCTOR } else { MN_IS_METHOD }) | (kind << 24i32)
     let name = vm.state.heap.intern_string(method_name)
     let signature = vm.state.heap.intern_string(descriptor)
-    put_field(mut vm, member, "clazz", .Ref { id: mirror })
-    put_field(mut vm, member, "name", .Ref { id: name })
-    put_field(mut vm, member, "type", .Ref { id: signature })
-    put_field(mut vm, member, "flags", jval_int(flags))
+    if instance_field(vm.state, vm.classes.view_of(), info, "memberName") is .Some(_) {
+        let member = jval_as_ref(object_field(vm, info, "memberName")?)?
+        put_field(mut vm, member, "clazz", .Ref { id: mirror })
+        put_field(mut vm, member, "name", .Ref { id: name })
+        put_field(mut vm, member, "type", .Ref { id: signature })
+        put_field(mut vm, member, "flags", jval_int(flags))
+    } else {
+        // The frame's constructor set `RETAIN_CLASS_REF_BIT`; the rest is HotSpot's `MEMBER_INFO_FLAGS`.
+        let retain = jval_as_int(object_field(vm, info, "flags")?)? & 0x0800_0000i32
+        put_field(mut vm, info, "flags", jval_int(retain | (flags & 0x00ff_ffffi32)))
+        if instance_field(vm.state, vm.classes.view_of(), info, "bci") is .None {
+            put_field(mut vm, info, "classOrMemberName", .Ref { id: mirror })
+            return
+        }
+        let holder = vm.ensure_class_loaded("java/lang/invoke/ResolvedMethodName")?
+        let fields: Vec<JvmVal> = Vec.new()
+        for d in vm.classes.view_of()[holder.to_u64()].instance_field_defaults.view_of() {
+            fields.push(d)
+        }
+        let resolved = vm.state.heap.alloc_instance(holder, move fields)
+        put_field(mut vm, resolved, "vmholder", .Ref { id: mirror })
+        put_field(mut vm, info, "classOrMemberName", .Ref { id: resolved })
+        put_field(mut vm, info, "name", .Ref { id: name })
+        put_field(mut vm, info, "type", .Ref { id: signature })
+    }
     put_field(mut vm, info, "bci", jval_int(-1i32))
+}
+
+/// The walk mode: a `long` up to JDK 21, an `int` since.
+/// @derived java/lang/StackStreamFactory$AbstractStackWalker.callStackWalk
+priv fn walk_mode(v: JvmVal) -> i64 fails { JvmError } {
+    match v {
+        .Int { v } => v.to_i64()
+        _ => jval_as_long(v)?
+    }
 }
 
 /// `callStackWalk`: fill the first batch below the walk machinery, then run `doStackWalk`, which fetches the rest.
@@ -80,7 +113,7 @@ priv fn fill_frame_info(mut vm: Vm, info: u32, mirror: u32, cid: u32, midx: u64)
 priv fn call_stack_walk(mut vm: Vm, args: [JvmVal], sp: u64, top: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let n = args.len()
     let walker = jval_as_ref(args[0u64])?
-    let mode = jval_as_long(args[1u64])?
+    let mode = walk_mode(args[1u64])?
     let skip = jval_as_int(args[2u64])?
     let batch = jval_as_int(args[n - 3u64])?.to_u64()
     let start = jval_as_int(args[n - 2u64])?.to_u64()
@@ -167,20 +200,65 @@ priv fn init_stack_trace_elements(mut vm: Vm, args: [JvmVal]) fails { JvmError }
         let entry = vm.state.heap.long_arrays.view_of()[longs.to_u64()].view_of()[i]
         let cid = (entry >> 32i64).to_u32()
         let midx = (entry & 0xffff_ffffi64).to_u64()
-        let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
-        let class_name = format_java_class_name(vm.classes.view_of()[cid.to_u64()].name)
         let method = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].name.clone()
-        let file = vm.classes.view_of()[cid.to_u64()].source_file.clone()
-        let mirror = vm.state.heap.alloc_class_obj(move handle)
-        let declaring = vm.state.heap.intern_string(move class_name)
-        let name = vm.state.heap.intern_string(move method)
-        let source_file = if file.is_empty() { 0u32 } else { vm.state.heap.intern_string(move file) }
-        put_field(mut vm, element, "declaringClassObject", .Ref { id: mirror })
-        put_field(mut vm, element, "declaringClass", .Ref { id: declaring })
-        put_field(mut vm, element, "methodName", .Ref { id: name })
-        put_field(mut vm, element, "fileName", .Ref { id: source_file })
-        put_field(mut vm, element, "lineNumber", jval_int(-1i32))
+        let mirror = vm.state.heap.alloc_class_obj(vm.classes.view_of()[cid.to_u64()].handle.clone())
+        fill_element(mut vm, element, mirror, cid, method)
     }
+}
+
+/// Name one `StackTraceElement`'s class, method and source file.
+/// @derived java/lang/StackTraceElement
+priv fn fill_element(mut vm: Vm, element: u32, mirror: u32, cid: u32, method: str) {
+    let class_name = format_java_class_name(vm.classes.view_of()[cid.to_u64()].name)
+    let file = vm.classes.view_of()[cid.to_u64()].source_file.clone()
+    let declaring = vm.state.heap.intern_string(move class_name)
+    let name = vm.state.heap.intern_string(method.clone())
+    let source_file = if file.is_empty() { 0u32 } else { vm.state.heap.intern_string(move file) }
+    put_field(mut vm, element, "declaringClassObject", .Ref { id: mirror })
+    put_field(mut vm, element, "declaringClass", .Ref { id: declaring })
+    put_field(mut vm, element, "methodName", .Ref { id: name })
+    put_field(mut vm, element, "fileName", .Ref { id: source_file })
+    put_field(mut vm, element, "lineNumber", jval_int(-1i32))
+}
+
+/// `initStackTraceElement`: the element for one walked frame, filled by `fill_frame_info`.
+/// @derived java/lang/StackTraceElement.of
+priv fn init_stack_trace_element(mut vm: Vm, element: u32, info: u32) fails { JvmError } {
+    let (mirror, method) = if instance_field(vm.state, vm.classes.view_of(), info, "memberName") is .Some(_) {
+        let member = jval_as_ref(object_field(vm, info, "memberName")?)?
+        (jval_as_ref(object_field(vm, member, "clazz")?)?, jval_as_ref(object_field(vm, member, "name")?)?)
+    } else {
+        let resolved = jval_as_ref(object_field(vm, info, "classOrMemberName")?)?
+        (jval_as_ref(object_field(vm, resolved, "vmholder")?)?, jval_as_ref(object_field(vm, info, "name")?)?)
+    }
+    let .ClassObj { idx } = vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "a walked frame whose class is not a Class" }
+    }
+    let handle = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+    let .Some(cid) = vm.state.class_map.lookup(handle) else {
+        fail .TypeMismatch { detail: "a walked frame whose class is not loaded" }
+    }
+    let method_name = heap_read_string(vm.state.heap, method)?
+    fill_element(mut vm, element, mirror, cid, method_name)
+}
+
+/// `MemoryMXBean` usage. The heap figures are `Runtime`'s own (see `docs/jvm-gaps.md`); there is no non-heap
+/// memory to report. `.None`: not this native.
+/// @derived sun/management/MemoryImpl.getMemoryUsage0
+pub fn try_memory_native(mut vm: Vm, owner: str, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != "sun/management/MemoryImpl" || name != "getMemoryUsage0" { return .None }
+    let heap = jval_as_int(args[1u64])? != 0i32
+    let cid = vm.ensure_class_loaded("java/lang/management/MemoryUsage")?
+    let fields: Vec<JvmVal> = Vec.new()
+    for d in vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of() {
+        fields.push(d)
+    }
+    let usage = vm.state.heap.alloc_instance(cid, move fields)
+    put_field(mut vm, usage, "init", jval_long(-1i64))
+    put_field(mut vm, usage, "used", jval_long(if heap { 1_073_741_824i64 } else { 0i64 }))
+    put_field(mut vm, usage, "committed", jval_long(if heap { 2_147_483_648i64 } else { 0i64 }))
+    put_field(mut vm, usage, "max", jval_long(if heap { 8_589_934_592i64 } else { -1i64 }))
+    .Some(.Some(.Ref { id: usage }))
 }
 
 /// The `Throwable`, `StackTraceElement` and `StackStreamFactory` natives. `.None`: not one of them.
@@ -203,6 +281,11 @@ pub fn try_stack_native(
         init_stack_trace_elements(mut vm, args)?
         return .Some(.None)
     }
+    if owner == "java/lang/StackTraceElement" && name == "initStackTraceElement" {
+        vm.state.native_calls += 1u64
+        init_stack_trace_element(mut vm, jval_as_ref(args[0u64])?, jval_as_ref(args[1u64])?)?
+        return .Some(.None)
+    }
     if !owner.starts_with("java/lang/StackStreamFactory") { return .None }
     if name == "checkStackWalkModes" {
         vm.state.native_calls += 1u64
@@ -221,9 +304,9 @@ pub fn try_stack_native(
 }
 
 /// @derived java/lang/StackStreamFactory$AbstractStackWalker.fetchStackFrames
-priv fn fetch_frames(mut vm: Vm, args: [JvmVal]) -> Option<JvmVal> fails { JvmError } {
+priv fn fetch_frames(mut vm: Vm, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let n = args.len()
-    let mode = jval_as_long(args[1u64])?
+    let mode = walk_mode(args[1u64])?
     let anchor = jval_as_long(args[2u64])?.to_u64()
     let batch = jval_as_int(args[n - 3u64])?.to_u64()
     let start = jval_as_int(args[n - 2u64])?.to_u64()

@@ -254,10 +254,31 @@ priv fn try_extended_host_native_a(
         state.native_calls += 1u64
         return .Some(.None)
     }
+    // This VM has its own collector and no HotSpot memory pools, so it exposes no memory managers.
+    if owner == "sun/management/MemoryImpl" && (name == "getMemoryManagers0" || name == "getMemoryPools0") {
+        state.native_calls += 1u64
+        let kind = if name == "getMemoryPools0" { "MemoryPoolMXBean" } else { "MemoryManagerMXBean" }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/management/$kind;", []) }))
+    }
     // As `-XX:-UseContainerSupport`: the management beans report the host's figures, not cgroup limits.
     if owner == "jdk/internal/platform/CgroupMetrics" && name == "isUseContainerSupport" {
         state.native_calls += 1u64
         return .Some(.Some(jval_int(0i32)))
+    }
+    // As HotSpot on a platform without continuations: virtual threads run on platform threads.
+    if owner == "jdk/internal/vm/ContinuationSupport" && name == "isSupported0" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(0i32)))
+    }
+    // The VM has no `--enable-preview`.
+    if owner == "jdk/internal/misc/PreviewFeatures" && name == "isPreviewEnabled" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(0i32)))
+    }
+    // As `-XX:-ShowCodeDetailsInExceptionMessages`: no computed message.
+    if owner == "java/lang/NullPointerException" && name == "getExtendedNPEMessage" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_null()))
     }
     if is_known_host_exception_class(owner) && !args.is_empty() {
         let is_host_ex = match args[0u64] {

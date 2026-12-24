@@ -168,6 +168,15 @@ pub enum HeapKind {
     Free
 }
 
+/// Whether the JDK's own modules hold the class. A package name cannot tell: `com.sun.jna` is an application library.
+/// @derived jdk/internal/loader/ClassLoaders
+priv fn is_jdk_class(classpath: ClassPathIndex, name: str) -> bool {
+    match classpath.class_entries.lookup(name.clone()) {
+        .Some(loc) => classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod
+        .None => name.starts_with("java/") || name.starts_with("jdk/") || name.starts_with("sun/")
+    }
+}
+
 /// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
 /// @derived JVMS §2.10
 priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: JvmError) -> Option<(u64, u32)> {
@@ -184,7 +193,7 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
         // to probe whether their `.so` is loaded (`io/netty/channel/epoll/Native.<clinit>`). The JDK's own are the
         // VM's to implement, so a missing one of those stays fatal.
         .NativeMethodNotImplemented { class_name, name, .. } => {
-            if class_name.starts_with("java/") || class_name.starts_with("jdk/") || class_name.starts_with("sun/") || class_name.starts_with("com/sun/") { return .None }
+            if is_jdk_class(vm.classpath, class_name) { return .None }
             vm.state.heap.alloc_host_exception("java/lang/UnsatisfiedLinkError", "${class_name.replace("/", ".")}.$name")
         }
         _ => return .None

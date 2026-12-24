@@ -29,6 +29,8 @@ pub struct JvmHeap {
     pub collectors: Vec<CollectorData>
     pub class_objs: Vec<str>
     pub class_obj_cache: Map<str, u32>
+    /// JLS §5.1.7 boxing identity: the one object for each small boxed value, always a root.
+    pub boxes: Map<u64, u32>
     /// JLS §3.10.5 interned strings, held weakly: the collector drops an entry with its string.
     pub interned: Map<str, u32>
     pub reflect_fields: Vec<ReflectFieldData>
@@ -78,6 +80,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         collectors: [],
         class_objs: [],
         class_obj_cache: Map.new(),
+        boxes: Map.new(),
         interned: Map.new(),
         reflect_fields: [],
         reflect_methods: [],
@@ -217,10 +220,24 @@ pub fn JvmHeap.alloc_args(mut h: JvmHeap, move vals: Vec<JvmVal>) -> u32 {
 }
 
 pub fn JvmHeap.alloc_boxed_byte(mut h: JvmHeap, value: i8) -> u32 {
+    if true {
+        let key = (3u64 << 32u64) | (value.to_i32() + 128i32).to_u64()
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedByte { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedByte { value })
 }
 
 pub fn JvmHeap.alloc_boxed_short(mut h: JvmHeap, value: i16) -> u32 {
+    if value >= -128i16 && value <= 127i16 {
+        let key = (4u64 << 32u64) | (value.to_i32() + 128i32).to_u64()
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedShort { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedShort { value })
 }
 
@@ -294,10 +311,24 @@ pub fn JvmHeap.alloc_map_entry(mut h: JvmHeap, key: JvmVal, val: JvmVal) -> u32 
 }
 
 pub fn JvmHeap.alloc_boxed_int(mut h: JvmHeap, value: i32) -> u32 {
+    if value >= -128i32 && value <= 127i32 {
+        let key = (1u64 << 32u64) | (value + 128i32).to_u64()
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedInt { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedInt { value })
 }
 
 pub fn JvmHeap.alloc_boxed_long(mut h: JvmHeap, value: i64) -> u32 {
+    if value >= -128i64 && value <= 127i64 {
+        let key = (2u64 << 32u64) | (value + 128i64).to_u64()
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedLong { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedLong { value })
 }
 
@@ -310,10 +341,24 @@ pub fn JvmHeap.alloc_boxed_double(mut h: JvmHeap, bits: u64) -> u32 {
 }
 
 pub fn JvmHeap.alloc_boxed_bool(mut h: JvmHeap, value: bool) -> u32 {
+    if true {
+        let key = (6u64 << 32u64) | (if value { 1u64 } else { 0u64 })
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedBool { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedBool { value })
 }
 
 pub fn JvmHeap.alloc_boxed_char(mut h: JvmHeap, value: u16) -> u32 {
+    if value <= 127u16 {
+        let key = (5u64 << 32u64) | value.to_u64()
+        if h.boxes.lookup(key) is .Some(id) { return id }
+        let id = h.new_object(.BoxedChar { value })
+        h.boxes.insert(key, id)
+        return id
+    }
     h.new_object(.BoxedChar { value })
 }
 

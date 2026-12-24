@@ -58,6 +58,7 @@ public class Conf {
     ArrayList<Integer> al=new ArrayList<>(); al.add(5); al.add(6); al.add(5); al.trimToSize(); r.append(al.lastIndexOf(5)).append('|');
     Function<String,Integer> len=String::length; r.append(len.apply("four")).append('|');
     Object boxed=Integer.valueOf(77); r.append(boxed.hashCode()).append('|');
+    { int small=Integer.parseInt("100"), big=Integer.parseInt("1000"); r.append((Object)Integer.valueOf(small)==(Object)Integer.valueOf(small)).append((Object)Integer.valueOf(big)==(Object)Integer.valueOf(big)).append((Object)Long.valueOf(small)==(Object)Long.valueOf(small)).append((Object)Boolean.valueOf(small>0)==Boolean.TRUE).append((Object)Character.valueOf((char)small)==(Object)Character.valueOf((char)small)).append(new Integer(small)==Integer.valueOf(small)).append(Integer.valueOf(small).intValue()).append('|'); }
     r.append(digest("SHA-1")).append(',').append(digest("SHA-256")).append(',').append(digest("MD5")).append(',').append(digest("SHA-512")).append(',').append(digest("SHA-384")).append('|');
     r.append(Arrays.equals(new byte[]{1,2,3},new byte[]{1,2,3})).append(Arrays.mismatch(new byte[]{1,2,3},new byte[]{1,9,3})).append('|');
     byte[] u="café".getBytes("UTF-8"); r.append(u.length).append(new String(u,"UTF-8").length()).append('|');

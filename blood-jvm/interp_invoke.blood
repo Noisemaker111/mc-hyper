@@ -133,7 +133,8 @@ priv fn call_from_stack(
 priv fn mirror_class(heap: JvmHeap, receiver: JvmVal, owner: str) -> Option<str> {
     let .Ref { id } = receiver else { return .None }
     if id == 0u32 || !(owner == "java/lang/reflect/Type" || owner == "java/lang/reflect/GenericDeclaration"
-        || owner == "java/lang/reflect/AnnotatedElement" || owner == "java/lang/reflect/Member") {
+        || owner == "java/lang/reflect/AnnotatedElement" || owner == "java/lang/reflect/Member"
+        || owner == "java/lang/invoke/TypeDescriptor" || owner == "java/lang/invoke/TypeDescriptor$$OfField") {
         return .None
     }
     match heap.kinds.view_of()[id.to_u64() - 1u64] {
@@ -290,7 +291,7 @@ priv fn invoke_member(
                 .Instance { idx: iidx } => vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                 // Immutable host values run the real JDK bytecode for anything without a shim.
                  .HostExceptionObj { .. } => materialize_host_exception(mut vm, recv_ref, sp + arg_count, next_local_base)?
-                 .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
+                 .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .ClassObj { .. } => {
                     let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
                     vm.ensure_class_loaded(recv_cls)?
                 }
@@ -593,7 +594,6 @@ priv fn intercept_jdk_invoke(
     mut local_ops: u64,
 ) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" || owner == "jdk/internal/reflect/ConstantPool" || owner == "java/lang/ClassLoader" || owner == "jdk/internal/loader/BuiltinClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
-        || (owner == "java/lang/System" && mname == "getProperties")
         || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
         || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
             && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder")) {

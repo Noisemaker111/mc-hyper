@@ -274,6 +274,11 @@ pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, 
     // With no class library there is no version to report; the run stops at `java/lang/Object`.
     let java_version = if no_jdk { "" } else { release_java_version(java_home) }
     let java_feature = java_version.split(".").view_of()[0u64].clone()
+    // Class file major version of the library's release (JVMS table 4.1-A).
+    let class_version = if no_jdk { "" } else {
+        let feature = std.num.parse_u32(java_feature) catch { _ => 0u32 }
+        "${feature + 44u32}.0"
+    }
 
     // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
     [
@@ -283,10 +288,21 @@ pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, 
         ("user.name", "mchyper"),
         ("java.io.tmpdir", "/tmp"),
         ("java.version", java_version.clone()),
-        ("java.specification.version", move java_feature),
+        ("java.specification.version", java_feature.clone()),
+        ("java.specification.name", "Java Platform API Specification"),
+        ("java.specification.vendor", "Oracle Corporation"),
+        ("java.class.version", move class_version),
         ("java.runtime.version", "$java_version+blood"),
         ("java.vm.name", "Blood JVM"),
         ("java.vm.vendor", "MC Hyper"),
+        ("java.vm.version", java_version.clone()),
+        ("java.vm.info", "interpreted mode"),
+        ("java.vm.specification.name", "Java Virtual Machine Specification"),
+        ("java.vm.specification.vendor", "Oracle Corporation"),
+        ("java.vm.specification.version", move java_feature),
+        ("java.runtime.name", "Blood JVM Runtime Environment"),
+        ("java.vendor", "MC Hyper"),
+        ("java.vendor.url", "https://github.com/Noisemaker111"),
         ("os.name", "Linux"),
         ("os.arch", "amd64"),
         ("os.version", "6.8.0"),
