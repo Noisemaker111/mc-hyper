@@ -14,7 +14,7 @@ priv fn exec_invoke_op(
     mut sp: u64,
     mut local_ops: u64,
     base_local: u64,
-) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+) -> Option<FrameSwitch> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     gc_safepoint(mut vm.state, sp, next_local_base)
     // Call-heavy code never runs one frame long enough for the loop safepoint to report.
     if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of()) }
@@ -24,7 +24,7 @@ priv fn exec_invoke_op(
     if site.key == OBJECT_INIT_SITE {
         sp -= 1u64
         pc += step_len
-        return
+        return .None
     }
     if site.key == LEAF_SITE {
         let at = sp - site.argc.to_u64()
@@ -33,13 +33,13 @@ priv fn exec_invoke_op(
             sp = at
             let target = vm.state.leaf_target
             call_from_stack(mut vm, cidx, method_idx, target.0, target.1, 2u64, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
-            return
+            return .None
         }
         if done != LEAF_MISS {
             vm.state.native_calls += 1u64
             sp = if done == LEAF_VALUE { at + 1u64 } else { at }
             pc += step_len
-            return
+            return .None
         }
     }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
@@ -78,14 +78,19 @@ priv fn exec_invoke_op(
     } else if site.key == POLY_SITE {
         arg_count = site.argc.to_u64()
         sp -= arg_count
-        let .Some(found) = polymorphic_call(mut vm, cidx, method_idx, idx, site.cid, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? else { return }
+        let .Some(found) = polymorphic_call(mut vm, cidx, method_idx, idx, site.cid, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? else { return .None }
         arg_count = found.2
         (found.0, found.1)
     } else {
-        let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, mut arg_count)? else { return }
+        let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, mut arg_count)? else { return .None }
         found
     }
+    if runs_inline(vm, resolved.0, resolved.1) {
+        copy_args(mut vm.state, sp, arg_count, next_local_base)
+        return .Some(.Call { cid: resolved.0, midx: resolved.1, step_len })
+    }
     call_from_stack(mut vm, cidx, method_idx, resolved.0, resolved.1, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+    .None
 }
 
 /// A call site (class and constant-pool index, 16 bits) as one receiver class reaches it.
@@ -112,13 +117,7 @@ priv fn call_from_stack(
     mut local_ops: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let resolved = (target_cid, target_midx)
-        // Copy arguments from eval_stack into callee's locals_buf slice (respecting 2-slot J/D locals)
-        let lslot: u64 = next_local_base
-        for ai in 0u64..arg_count {
-            let av = vm.state.eval_stack.view_of()[sp + ai]
-            vm.state.locals_buf[lslot] = av
-            lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
-        }
+        copy_args(mut vm.state, sp, arg_count, next_local_base)
 
         let res = try {
             exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?

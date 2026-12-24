@@ -270,21 +270,18 @@ priv fn exec_method_frame(
     vm.state.profile_child_ops = 0u64
     let monitor = if (m_flags & ACC_SYNCHRONIZED) != 0u16 { method_monitor(mut vm, class_id, m_flags, base_local)? } else { 0u64 }
     if monitor != 0u64 { monitor_enter(mut vm, monitor, base_sp, base_local + max_locals) }
-    // A handler in this frame catches what any of its instructions raises, VM errors included.
+    // A handler catches what any instruction of its frame raises, VM errors included.
     let pc: u64 = 0u64
     let thrown: u32 = 0u32
-    let code = vm.classes[cidx].methods[method_idx].spare_code.pop() catch {
-        std.NotFound => vm.classes.view_of()[cidx].methods.view_of()[method_idx].bytecode.clone()
-    }
+    let cur = JavaFrame { cid: class_id, midx: method_idx, base_sp, base_local, max_locals }
+    let callers: Vec<Suspended> = []
     let res = loop {
-        let attempt = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals, mut pc, thrown, code.view_of())
+        let attempt = try exec_frame_body(mut vm, mut cur, mut callers, mut pc, thrown)
         let .Err(fault) = attempt else { break attempt }
-        let .Some(handler) = catch_in_frame(mut vm, cidx, method_idx, pc, fault) else { break attempt }
-        pc = handler.0
-        thrown = handler.1
-        vm.state.unwound_stack.clear()
+        if unwind_to_handler(mut vm, mut cur, mut callers, mut pc, mut thrown, fault.clone()) is .Some(uncaught) {
+            break .Err(move uncaught)
+        }
     }
-    vm.classes[cidx].methods[method_idx].spare_code.push(move code)
     if monitor != 0u64 { monitor_exit(mut vm.state, monitor)? }
     if prof_on { note_frame_profile(mut vm, cidx, method_idx, ops0, outer_child) }
     match res {

@@ -226,28 +226,18 @@ priv fn report_progress(mut state: VmState, classes: [LoadedClass]) needs { AotB
 
 priv fn exec_frame_body(
     mut vm: Vm,
-    class_id: u32,
-    method_idx: u64,
-    base_sp: u64,
-    base_local: u64,
-    max_locals: u64,
+    mut cur: JavaFrame,
+    mut callers: Vec<Suspended>,
     mut pc: u64,
     thrown: u32,
-    code: [u8],
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let cidx = class_id.to_u64()
-    let code_len = code.len()
-    let next_local_base = base_local + max_locals
-
     if !vm.state.aot.method_index.is_empty() {
-        let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
-        if vm.state.aot.method_index.lookup(m_full_key) is .Some(aot_entry) {
-            return run_aot_entry(mut vm, aot_entry, base_sp, base_local, next_local_base)?
+        if aot_entry_of(mut vm, cur.cid, cur.midx) is .Some(aot_entry) {
+            return run_aot_entry(mut vm, aot_entry, cur.base_sp, cur.base_local, cur.base_local + cur.max_locals)?
         }
-        vm.state.aot.interp_calls += 1u64
     }
 
-    let sp: u64 = base_sp
+    let sp: u64 = cur.base_sp
     if thrown != 0u32 {
         vm.state.eval_stack[sp] = .Ref { id: thrown }
         sp += 1u64
@@ -256,6 +246,21 @@ priv fn exec_frame_body(
     if vm.state.ops_executed > vm.state.max_steps {
         fail .StepLimitExceeded { steps: vm.state.ops_executed }
     }
+
+    // One pass per frame: a plain bytecode call or return switches frames here instead of recursing.
+    let next_code: Vec<u8> = []
+    loop {
+    let class_id = cur.cid
+    let method_idx = cur.midx
+    let base_sp = cur.base_sp
+    let base_local = cur.base_local
+    let max_locals = cur.max_locals
+    let cidx = class_id.to_u64()
+    let code_vec = if next_code.is_empty() { take_code(mut vm, cidx, method_idx) } else { std.mem.take(mut next_code) }
+    let code = code_vec.view_of()
+    let code_len = code.len()
+    let next_local_base = base_local + max_locals
+    let next: FrameSwitch = .Return { value: .None }
 
     let jit = jit_enter_method(mut vm, cidx, method_idx, base_local)
     while pc < code_len {
@@ -1164,13 +1169,10 @@ priv fn exec_frame_body(
 
             // ── Returns ─────────────────────────────────────────────────────
             0xacu8 | 0xadu8 | 0xaeu8 | 0xafu8 | 0xb0u8 => { // ireturn/lreturn/freturn/dreturn/areturn
-                vm.state.ops_executed += local_ops
-                return .Some(vm.state.eval_stack.view_of()[sp - 1u64])
+                next = .Return { value: .Some(vm.state.eval_stack.view_of()[sp - 1u64]) }
+                break
             }
-            0xb1u8 => { // return (void)
-                vm.state.ops_executed += local_ops
-                return .None
-            }
+            0xb1u8 => { break } // return (void)
 
             // ── Fields ──────────────────────────────────────────────────────
             0xb2u8 => { // getstatic
@@ -1207,7 +1209,10 @@ priv fn exec_frame_body(
 
             // ── Method invocations ──────────────────────────────────────────
             0xb6u8 | 0xb7u8 | 0xb8u8 | 0xb9u8 => { // invokevirtual / invokespecial / invokestatic / invokeinterface
-                exec_invoke_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, base_local)?
+                if exec_invoke_op(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, base_local)? is .Some(call) {
+                    next = call
+                    break
+                }
             }
 
             // ── invokedynamic (0xba): LambdaMetafactory, StringConcatFactory, ObjectMethods ──
@@ -1226,43 +1231,11 @@ priv fn exec_frame_body(
                 exec_anewarray_op(mut vm, cidx, method_idx, code, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
             }
             0xbeu8 => { // arraylength
-                let arr_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
-                if arr_ref == 0u32 { fail .NullPointer { pc } }
-                let alen: u64 = match vm.state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] {
-                    .IntArray { idx: aidx } => vm.state.heap.int_arrays.view_of()[aidx.to_u64()].len()
-                    .LongArray { idx: aidx } => vm.state.heap.long_arrays.view_of()[aidx.to_u64()].len()
-                    .FloatArray { idx: aidx } => vm.state.heap.float_arrays.view_of()[aidx.to_u64()].len()
-                    .DoubleArray { idx: aidx } => vm.state.heap.double_arrays.view_of()[aidx.to_u64()].len()
-                    .ByteArray { idx: aidx } => vm.state.heap.byte_arrays.view_of()[aidx.to_u64()].len()
-                    .CharArray { idx: aidx } => vm.state.heap.char_arrays.view_of()[aidx.to_u64()].len()
-                    .ShortArray { idx: aidx } => vm.state.heap.short_arrays.view_of()[aidx.to_u64()].len()
-                    .RefArray { idx: aidx } => vm.state.heap.ref_arrays.view_of()[aidx.to_u64()].len()
-                    _ => fail .TypeMismatch { detail: "arraylength on non-array" }
-                }
-                vm.state.eval_stack[sp - 1u64] = jval_int(alen.to_i32())
+                array_length_op(mut vm.state, sp, pc)?
                 pc += 1u64
             }
             0xbfu8 => { // athrow
-                sp -= 1u64
-                let ex_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
-                if ex_ref == 0u32 { fail .NullPointer { pc } }
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ex_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ex_ref }
-                    sp += 1u64
-                    pc = hpc
-                } else {
-                    vm.state.ops_executed += local_ops
-                    fail .UncaughtException { ref_id: ex_ref, pc }
-                }
+                exec_athrow_op(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, mut local_ops)?
             }
             0xc0u8 => { // checkcast
                 if quick_checkcast(vm.state, cidx, read_be_u16(code, pc + 1u64), sp) { pc += 3u64 } else { exec_checkcast_op(mut vm, cidx, method_idx, code, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? }
@@ -1307,6 +1280,27 @@ priv fn exec_frame_body(
         }
     }
 
-    vm.state.ops_executed += local_ops
-    .None
+    match next {
+        .Call { cid, midx, step_len } => {
+            next_code = enter_frame(mut vm, mut cur, mut callers, cid, midx, step_len, move code_vec, pc, sp)?
+            pc = 0u64
+            sp = cur.base_sp
+        }
+        .Return { value } => {
+            give_code_back(mut vm, cidx, method_idx, move code_vec)
+            if callers.is_empty() {
+                vm.state.ops_executed += local_ops
+                return value
+            }
+            let caller = leave_frame(mut vm, mut cur, mut callers)
+            next_code = std.mem.take(mut caller.code)
+            pc = caller.pc + caller.step_len
+            sp = caller.sp
+            if value is .Some(rv) {
+                vm.state.eval_stack[sp] = rv
+                sp += 1u64
+            }
+        }
+    }
+    }
 }

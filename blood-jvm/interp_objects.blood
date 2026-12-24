@@ -254,3 +254,55 @@ priv fn exec_wide_op(mut state: VmState, code: [u8], base_local: u64, mut pc: u6
         fail .UnsupportedOpcode { opcode: wop, pc }
     }
 }
+
+/// @derived JVMS §6.5.arraylength
+@inline(never)
+priv fn array_length_op(mut state: VmState, sp: u64, pc: u64) fails { JvmError } {
+    let arr_ref = jval_as_ref(state.eval_stack.view_of()[sp - 1u64])?
+    if arr_ref == 0u32 { fail .NullPointer { pc } }
+    let alen: u64 = match state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] {
+        .IntArray { idx: aidx } => state.heap.int_arrays.view_of()[aidx.to_u64()].len()
+        .LongArray { idx: aidx } => state.heap.long_arrays.view_of()[aidx.to_u64()].len()
+        .FloatArray { idx: aidx } => state.heap.float_arrays.view_of()[aidx.to_u64()].len()
+        .DoubleArray { idx: aidx } => state.heap.double_arrays.view_of()[aidx.to_u64()].len()
+        .ByteArray { idx: aidx } => state.heap.byte_arrays.view_of()[aidx.to_u64()].len()
+        .CharArray { idx: aidx } => state.heap.char_arrays.view_of()[aidx.to_u64()].len()
+        .ShortArray { idx: aidx } => state.heap.short_arrays.view_of()[aidx.to_u64()].len()
+        .RefArray { idx: aidx } => state.heap.ref_arrays.view_of()[aidx.to_u64()].len()
+        _ => fail .TypeMismatch { detail: "arraylength on non-array" }
+    }
+    state.eval_stack[sp - 1u64] = jval_int(alen.to_i32())
+}
+
+/// @derived JVMS §6.5.athrow
+@inline(never)
+priv fn exec_athrow_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    base_sp: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    sp -= 1u64
+    let ex_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+    if ex_ref == 0u32 { fail .NullPointer { pc } }
+    let hpc_opt = find_exception_handler(
+        vm.classes.view_of(),
+        vm.classes.view_of()[cidx],
+        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+        pc,
+        ex_ref,
+        vm.state,
+    )
+    if hpc_opt is .Some(hpc) {
+        sp = base_sp
+        vm.state.eval_stack[sp] = .Ref { id: ex_ref }
+        sp += 1u64
+        pc = hpc
+    } else {
+        vm.state.ops_executed += local_ops
+        fail .UncaughtException { ref_id: ex_ref, pc }
+    }
+}

@@ -1,0 +1,175 @@
+/// Java frames. A plain bytecode call pushes one and the opcode loop carries on in the callee; natives, intrinsics,
+/// `synchronized` methods, AOT code and calls from the VM go through `exec_frame`, which recurses.
+namespace jvm
+
+/// Java frames the loop will stack before `StackOverflowError`. They take no native stack, so this is what ends
+/// runaway recursion.
+/// @derived JVMS §2.5.2 StackOverflowError
+const MAX_JAVA_DEPTH: u32 = 16_384u32
+
+/// The frame the opcode loop is running.
+/// @derived JVMS §2.6 frames
+@derive(Copy)
+pub struct JavaFrame {
+    pub cid: u32
+    pub midx: u64
+    pub base_sp: u64
+    pub base_local: u64
+    pub max_locals: u64
+}
+
+/// A caller waiting on the frame above it, stopped at its invoke instruction.
+/// @derived JVMS §2.6 frames
+pub struct Suspended {
+    pub frame: JavaFrame
+    pub code: Vec<u8>
+    pub pc: u64
+    pub step_len: u64
+    /// Where the result goes.
+    pub sp: u64
+    pub sp_top: u64
+    pub locals_top: u64
+}
+
+/// Why the opcode loop left the current method's instructions.
+/// @derived JVMS §2.6 frames
+pub enum FrameSwitch {
+    /// The arguments are already in the callee's locals.
+    Call { cid: u32, midx: u64, step_len: u64 }
+    Return { value: Option<JvmVal> }
+}
+
+/// @derived JVMS §2.6.1 local variables: `long` and `double` take two slots
+@inline(always)
+priv fn copy_args(mut state: VmState, sp: u64, arg_count: u64, next_local_base: u64) {
+    let lslot = next_local_base
+    for ai in 0u64..arg_count {
+        let av = state.eval_stack.view_of()[sp + ai]
+        state.locals_buf[lslot] = av
+        lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+    }
+}
+
+/// @derived JVMS §2.6 frames
+@inline(always)
+priv fn runs_inline(vm: Vm, cid: u32, midx: u64) -> bool {
+    let c = cid.to_u64()
+    vm.classes.view_of()[c].methods.view_of()[midx].has_code
+        && (vm.classes.view_of()[c].methods.view_of()[midx].access_flags & ACC_SYNCHRONIZED) == 0u16
+        && vm.classes.view_of()[c].methods.view_of()[midx].intrinsic == INTRINSIC_NONE
+        && vm.state.aot.method_index.is_empty()
+        && !vm.state.profile_ops
+}
+
+/// A frame runs from its own copy of the bytecode, so its instructions may load classes. Returned frames give the
+/// copy back, so a method is copied once per depth of recursion, not once per call.
+/// @derived JVMS §4.7.3 Code
+priv fn take_code(mut vm: Vm, cidx: u64, midx: u64) -> Vec<u8> {
+    let n = vm.classes.view_of()[cidx].methods.view_of()[midx].spare_code.len()
+    if n == 0u64 { return vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.clone() }
+    let code = std.mem.take(mut vm.classes[cidx].methods[midx].spare_code[n - 1u64])
+    vm.classes[cidx].methods[midx].spare_code.truncate(n - 1u64)
+    code
+}
+
+/// @derived JVMS §4.7.3 Code
+priv fn give_code_back(mut vm: Vm, cidx: u64, midx: u64, move code: Vec<u8>) {
+    vm.classes[cidx].methods[midx].spare_code.push(move code)
+}
+
+/// Suspend `cur` at its invoke and make the callee current. Returns the callee's code.
+/// @derived JVMS §2.6 frames
+priv fn enter_frame(
+    mut vm: Vm,
+    mut cur: JavaFrame,
+    mut callers: Vec<Suspended>,
+    cid: u32,
+    midx: u64,
+    step_len: u64,
+    move code: Vec<u8>,
+    pc: u64,
+    sp: u64,
+) -> Vec<u8> fails { JvmError } {
+    let c = cid.to_u64()
+    let base_local = cur.base_local + cur.max_locals
+    let max_locals = vm.classes.view_of()[c].methods.view_of()[midx].max_locals.to_u64()
+    let max_stack = vm.classes.view_of()[c].methods.view_of()[midx].max_stack.to_u64()
+    if vm.state.call_depth >= MAX_JAVA_DEPTH {
+        note_overflow(mut vm.state, vm.classes.view_of(), "Java depth")
+        fail .StackOverflow { pc: 0u64 }
+    }
+    if base_local + max_locals + 256u64 > vm.state.locals_buf.len() || sp + max_stack + 8u64 > vm.state.eval_stack.len() {
+        note_overflow(mut vm.state, vm.classes.view_of(), "operand arena")
+        fail .StackOverflow { pc: 0u64 }
+    }
+    gc_safepoint(mut vm.state, sp, base_local + max_locals)
+    vm.state.call_depth += 1u32
+    vm.state.call_stack.push(.Method { cid, midx: midx.to_u32() })
+    callers.push(Suspended { frame: cur, code: move code, pc, step_len, sp, sp_top: vm.state.frame_sp_top, locals_top: vm.state.frame_locals_top })
+    vm.state.frame_sp_top = sp + max_stack + 8u64
+    vm.state.frame_locals_top = base_local + max_locals
+    cur = JavaFrame { cid, midx, base_sp: sp, base_local, max_locals }
+    take_code(mut vm, c, midx)
+}
+
+/// Drop the current frame and make its caller current again. `callers` is not empty.
+/// @derived JVMS §2.6 frames
+priv fn leave_frame(mut vm: Vm, mut cur: JavaFrame, mut callers: Vec<Suspended>) -> Suspended {
+    // No `catch` or `try` here: this runs on every return.
+    let n = callers.len() - 1u64
+    let frame = callers.view_of()[n].frame
+    let pc = callers.view_of()[n].pc
+    let step_len = callers.view_of()[n].step_len
+    let sp = callers.view_of()[n].sp
+    let sp_top = callers.view_of()[n].sp_top
+    let locals_top = callers.view_of()[n].locals_top
+    let code = std.mem.take(mut callers[n].code)
+    let caller = Suspended { frame, code, pc, step_len, sp, sp_top, locals_top }
+    callers.truncate(n)
+    let depth = vm.state.call_stack.len()
+    vm.state.call_stack.truncate(depth - 1u64)
+    vm.state.call_depth -= 1u32
+    vm.state.frame_sp_top = caller.sp_top
+    vm.state.frame_locals_top = caller.locals_top
+    cur = caller.frame
+    caller
+}
+
+/// Find the handler for `fault`, leaving frames that have none. `.None`: `cur`, `pc` and `thrown` are at the
+/// handler. `.Some`: nothing above the first frame catches it, and `cur` is that frame.
+/// @derived JVMS §2.10 exceptions
+priv fn unwind_to_handler(
+    mut vm: Vm,
+    mut cur: JavaFrame,
+    mut callers: Vec<Suspended>,
+    mut pc: u64,
+    mut thrown: u32,
+    move fault: JvmError,
+) -> Option<JvmError> {
+    let pending = fault
+    loop {
+        if catch_in_frame(mut vm, cur.cid.to_u64(), cur.midx, pc, pending) is .Some(handler) {
+            pc = handler.0
+            thrown = handler.1
+            vm.state.unwound_stack.clear()
+            return .None
+        }
+        if callers.is_empty() { return .Some(move pending) }
+        snapshot_call_stack_if_empty(mut vm.state, vm.classes.view_of(), "")
+        if vm.state.trace_exceptions { note_frame_fault(mut vm, cur.cid.to_u64(), cur.midx, pending) }
+        let caller = leave_frame(mut vm, mut cur, mut callers)
+        pc = caller.pc
+        give_code_back(mut vm, cur.cid.to_u64(), cur.midx, std.mem.take(mut caller.code))
+        if pending is .UncaughtException { ref_id, .. } {
+            pending = .UncaughtException { ref_id, pc }
+        }
+    }
+}
+
+/// @derived JVMS §6.5 invoke of a method with compiled code
+priv fn aot_entry_of(mut vm: Vm, cid: u32, midx: u64) -> Option<AotMethodEntry> {
+    let m_full_key = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].full_key.clone()
+    let found = vm.state.aot.method_index.lookup(m_full_key)
+    if found.is_none() { vm.state.aot.interp_calls += 1u64 }
+    found
+}
