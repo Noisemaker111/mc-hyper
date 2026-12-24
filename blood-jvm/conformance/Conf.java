@@ -106,8 +106,19 @@ public class Conf {
     java.nio.file.Path locked = java.nio.file.Files.createTempFile("conf", "lock"); try (var channel = java.nio.channels.FileChannel.open(locked, java.nio.file.StandardOpenOption.WRITE); var lock = channel.lock()) { r.append(lock.isValid()).append('|'); }
     files(r);
     records(r);
+    methodRefs(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
+  }
+
+  static class Named { @Override public String toString(){ return "named"; } @Override public int hashCode(){ return 41; } }
+  static final class Sub extends Named {}
+  static String apply(Function<Object,String> f, Object o){ return f.apply(o); }
+
+  // Method references to Object methods reach the object's own override.
+  static void methodRefs(StringBuilder r) {
+    Object o = new Sub(); ToIntFunction<Object> hash = Object::hashCode;
+    r.append(apply(Object::toString, o)).append(apply(Objects::toString, o)).append(apply(String::valueOf, o)).append(apply(String::valueOf, 7)).append(hash.applyAsInt(o)).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}

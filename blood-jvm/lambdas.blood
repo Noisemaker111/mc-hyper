@@ -1,6 +1,34 @@
 /// Lambda closures and receiver dispatch.
 namespace jvm
 
+/// Whether a method reference must reach the object's own `toString`, `hashCode`
+/// or `equals`, so no host shim may answer for it (`Object::toString`, `String::valueOf`).
+/// @derived JVMS §6.5 invokevirtual
+priv fn runs_object_bytecode(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    needs_recv: bool,
+    args: [JvmVal],
+) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if args.is_empty() { return false }
+    let .Ref { id } = args[0u64] else { return false }
+    if id == 0u32 { return false }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    if !needs_recv {
+        return owner == "java/util/Objects"
+            || (owner == "java/lang/String" && name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;")
+    }
+    let object_method = (name == "toString" && desc == "()Ljava/lang/String;")
+        || (name == "hashCode" && desc == "()I")
+        || (name == "equals" && desc == "(Ljava/lang/Object;)Z")
+    if !object_method { return false }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+    let .Some(found) = resolve_method_walk_vm(mut vm, cid, "$name$desc")? else { return false }
+    vm.classes.view_of()[found.0.to_u64()].name != "java/lang/Object"
+}
+
 /// Invoke a synthesized `LambdaMetafactory` closure (supports static, virtual, special,
 /// interface, and `REF_newInvokeSpecial` constructor method references with auto box/unbox).
 priv fn invoke_lambda_closure(
@@ -93,7 +121,13 @@ priv fn invoke_lambda_closure_body(
         full_args.push(adapt_jval_for_desc(raw_args.view_of()[i], src, exp, mut vm.state.heap))
     }
 
-    let raw_ret: Option<JvmVal> = if try_host_native(impl_owner, impl_name, impl_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(nret) {
+    let virtual_first = runs_object_bytecode(mut vm, impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of())?
+    let host_ret: Option<Option<JvmVal>> = if virtual_first {
+        .None
+    } else {
+        try_host_native(impl_owner, impl_name, impl_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)?
+    }
+    let raw_ret: Option<JvmVal> = if host_ret is .Some(nret) {
         nret
     } else if try_callback_host_native(impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(cret) {
         // Method reference to a host-held receiver (`ServiceLoader.Provider::get`).
