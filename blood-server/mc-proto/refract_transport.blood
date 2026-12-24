@@ -1,0 +1,70 @@
+/// The in-process socket adapter. Refract drives the real server connection's state machine.
+namespace mc_proto
+
+/// Flush already translated wire bytes (or native frames), retaining partial socket writes.
+pub fn poll_flush_wire(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while tx.len() > 0u64 {
+        let fd = std.os.from_raw(raw_fd)
+        let res = try {
+            let n = std.sys.Net.send_from(fd, tx, 0u64)?
+            (true, n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { (true, 0u64) } else { (false, 0u64) }
+            },
+        }
+        let _ = std.os.into_raw(move fd)
+        let (ok, n) = res
+        if !ok { return false }
+        if n == 0u64 { return true }
+        tx.consume(n)
+    }
+    true
+}
+
+/// Configuration acknowledgements and legacy chunk credits feed straight back to the server;
+/// Play actions, world state, and the TCP socket still belong to the ordinary MC Hyper session.
+pub fn drive_connection(lib: refract.Library, mut slots: Vec<SessionSlot>, idx: u64,
+    cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost, received: bool,
+    mut actions: Vec<ClientAction>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } {
+    let online = count_online_players(slots.view_of())
+    let worked = false
+    try {
+        if received && slots[idx].relay.mode != refract.M_PASSTHROUGH {
+            let input = std.mem.take(mut slots[idx].conn.rx)
+            slots[idx].relay.online = online
+            refract.feed_client(lib, mut slots[idx].relay, input.view_of())?
+        }
+        loop {
+            if slots[idx].relay.to_server.len() > 0u64 {
+                slots[idx].conn.rx.push_bytes(slots[idx].relay.to_server.view_of())
+                slots[idx].relay.to_server.clear()
+            }
+            if slots[idx].conn.rx.len() > 0u64 {
+                actions.clear()
+                if slots[idx].relay.mode != refract.M_PASSTHROUGH && !slots[idx].relay.client_has_uuid {
+                    let local = cfg.clone()
+                    local.offline_uuids = true
+                    process_conn_rx(mut slots[idx].conn, local, shared, online, mut host, mut actions)
+                } else {
+                    process_conn_rx(mut slots[idx].conn, cfg, shared, online, mut host, mut actions)
+                }
+                if actions.len() > 0u64 {
+                    worked = true
+                    dispatch_client_actions(mut slots, idx, actions.view_of(), mut host)
+                }
+            }
+            if slots[idx].relay.mode == refract.M_PASSTHROUGH || slots[idx].conn.tx.len() == 0u64 { break }
+            let output = std.mem.take(mut slots[idx].conn.tx)
+            refract.feed_server(lib, mut slots[idx].relay, output.view_of())?
+            if slots[idx].relay.to_server.len() == 0u64 { break }
+        }
+    } catch {
+        refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate => {
+            std.sys.Stdio.eprintln("mchyper-blood: invalid Refract stream (${slots[idx].relay.proto}, phase ${slots[idx].relay.mode}/${slots[idx].relay.up})")
+            slots[idx].conn.should_close = true
+        },
+    }
+    worked
+}

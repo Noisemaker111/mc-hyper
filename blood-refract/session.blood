@@ -43,13 +43,7 @@ pub struct Session {
     pub name: str = ""
     pub server_biomes: Vec<str> = []
     pub server_dimensions: Vec<str> = []
-    /// Every registry the server listed, by name: tags refer to entries by number.
-    pub server_registries: Map<str, Vec<str>> = Map.new()
-    /// The server's tags packet, for a client that must be sent its own copy.
-    pub server_tags: Vec<u8> = []
     pub client_waiting: bool = false
-    /// The client said it has its own vanilla registry data.
-    pub client_has_core: bool = false
     pub biome_map: Vec<i32> = []
     pub client_biomes: u64 = 64
     pub client_dimensions: Vec<str> = []
@@ -78,6 +72,9 @@ pub struct Session {
     pub forwarded: u64 = 0
     pub translated: u64 = 0
     pub motd: str = "A Minecraft server"
+    pub max_players: i32 = 20
+    pub online: i32 = 0
+    pub client_has_uuid: bool = false
 }
 
 pub fn Session.new() -> Session {
@@ -143,7 +140,7 @@ priv fn status_json(t: Session, proto: i32) -> str {
     out.push_str("{\"version\":{\"name\":\"Refract 1.12.2-1.21.4\",\"protocol\":")
     let shown = if supported(proto) { proto } else { SERVER_PROTO }
     out.push_i64(shown.to_i64())
-    out.push_str("},\"players\":{\"max\":20,\"online\":0},\"description\":{\"text\":")
+    out.push_str("},\"players\":{\"max\":${t.max_players},\"online\":${t.online}},\"description\":{\"text\":")
     json_quote(t.motd, mut out)
     out.push_str("}}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
@@ -206,13 +203,13 @@ priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     let t = lib.client(s.proto)
     let .Some(r) = read_head(t.client, "login", "s", body)? else { return }
     if r.name == "login_acknowledged" {
-        start_client_config(t, mut s)?
+        start_client_config(t, mut s)
         return
     }
     if r.name != "login_start" { return }
     let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
     s.name = x.doc.string(x.root, "username")
-    let d = Doc {}
+    let d = x.doc
     let hs = d.object()
     d.set_int(hs, "protocolVersion", SERVER_PROTO.to_i64())
     d.set_str(hs, "serverHost", "localhost")
@@ -221,6 +218,10 @@ priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     emit(lib.v767.server, mut s, false, "handshaking", "set_protocol", d, hs)
     let start = d.object()
     d.set_str(start, "username", s.name)
+    if d.find(x.root, "playerUUID") is .Some(uuid) && d.n[uuid.to_u64()].b.len() == 16 {
+        s.client_has_uuid = true
+        d.set(start, "playerUUID", uuid)
+    }
     emit(lib.v767.server, mut s, false, "login", "login_start", d, start)
     s.up = M_LOGIN
 }
@@ -293,19 +294,12 @@ priv fn server_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     } else if r.name == "registry_data" {
         let id = d.string(root, "id")
         if d.find(root, "entries") is .Some(list) {
-            let keys: Vec<str> = []
-            for i in 0..d.count(list) {
-                keys.push(d.string(d.at(list, i), "key"))
-            }
-            s.server_registries.insert(id.clone(), keys)
             for i in 0..d.count(list) {
                 let key = d.string(d.at(list, i), "key")
                 if id == "minecraft:worldgen/biome" { s.server_biomes.push(key.clone()) }
                 if id == "minecraft:dimension_type" { s.server_dimensions.push(key.clone()) }
             }
         }
-    } else if r.name == "tags" {
-        s.server_tags = copy_bytes(body)
     } else if r.name == "keep_alive" {
         emit(server, mut s, false, "configuration", "keep_alive", d, root)
     } else if r.name == "ping" {
@@ -319,7 +313,7 @@ priv fn server_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
         build_biome_map(lib.client(s.proto), mut s)
         if s.client_waiting {
             s.client_waiting = false
-            finish_client_config(lib.client(s.proto), mut s)?
+            finish_client_config(lib.client(s.proto), mut s)
         }
         flush_waiting(lib, mut s)?
     }
@@ -337,10 +331,7 @@ priv fn client_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     let t = lib.client(s.proto)
     let .Some(r) = read_head(t.client, "configuration", "s", body)? else { return }
     if r.name == "select_known_packs" {
-        let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
-        s.client_has_core = x.doc.find(x.root, "packs") is .Some(list) && x.doc.count(list) > 0
-        // The tags sent with the registries are the server's, so it must have sent them.
-        if s.up == M_PLAY { finish_client_config(t, mut s)? } else { s.client_waiting = true }
+        if s.up == M_PLAY { finish_client_config(t, mut s) } else { s.client_waiting = true }
     } else if r.name == "finish_configuration" {
         s.mode = M_PLAY
         flush_waiting(lib, mut s)?

@@ -37,6 +37,8 @@ pub struct Tables {
     pub custom_by_server: Map<i64, u64> = Map.new()
     /// The client's vanilla registry codec (clients from 1.14 on).
     pub codec: str = ""
+    pub configuration: Vec<Vec<u8>> = []
+    pub registry_keys: Map<str, Vec<str>> = Map.new()
     pub item_names: Vec<str> = []
     pub item_display: Vec<str> = []
     pub entity_names: Vec<str> = []
@@ -108,6 +110,17 @@ pub fn Tables.load(proto: i32) -> Tables fails { Bad } {
         }
     }
     if proto == SERVER_PROTO { return t }
+    if proto == P_1_21_4 {
+        t.configuration = load_registry_packets(config_769())?
+        let lines = registry_keys_769().lines()
+        for i in 0..lines.len() {
+            let keys = lines[i].split(" ")
+            if keys.len() < 2 { fail Bad.Schema }
+            let entries: Vec<str> = []
+            for k in 1..keys.len() { entries.push(keys[k].clone()) }
+            t.registry_keys.insert(keys[0].clone(), entries)
+        }
+    }
 
     let text = if proto == P_1_12_2 { maps_340() } else if proto == P_1_20_1 { maps_763() } else { maps_769() }
     let lines = text.lines()

@@ -19,6 +19,14 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 ## Cross-version & loader matrix (honest end-to-end status)
 
+**Refract / embedded MC Hyper, headless:** 1.12.2, 1.20.1, 1.21.1 and 1.21.4 each received all
+1,332 giveable 1.21.1 stacks (693 and 80 custom models for the older clients respectively) on
+a copy of the ATM10 8.7 base `.mca` world. The same real chunk contained 41 distinct source blocks
+and 42 states on the wire: 65,536 cell comparisons for 1.12.2, 98,304 per modern version against
+native 1.21.1. The generated table covers all 1,060 blocks / 26,684 states; those totals are not
+live-placement coverage. The 1.21.4 login matches the unmodified Mojang server JAR's 325 synced
+entries in 12 registries and 546 tags in 13 registries. Recipe/gameplay parity remains open.
+
 Component probes (region decoding, wire handshakes, static JAR scans, or protocol-bot runs) never count as playable modpack support.
 
 | Version / loader | Pure-Blood server (`mc-hyper`) | Pure-Blood client (`blood-client/`) | MMT data & oracle (`modding-accelerator`) | Distance to drop-in play |

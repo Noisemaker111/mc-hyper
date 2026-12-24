@@ -25,13 +25,6 @@ priv fn read_as(schema: Schema, state: str, mut out: std.bytes.Bytes) -> (str, D
     (r.name.clone(), x)
 }
 
-priv fn item_id(t: Tables, name: str) -> i64 {
-    for i in 0..t.item_names.len() {
-        if t.item_names[i] == name { return i.to_i64() }
-    }
-    -1
-}
-
 priv fn server_stack(mut d: Doc, id: i64, count: i64) -> u32 {
     let s = d.object()
     d.set_int(s, "itemCount", count)
@@ -69,45 +62,35 @@ test "a truncated or oversized packet is refused, not read past its end" {
     assert got2.is_err()
 }
 
-test "newer blocks and items map to what each client has" {
-    let old = Tables.load(P_1_12_2)?
-    let wind = item_id(old, "wind_charge")
-    let .Some(at) = old.custom_by_server.lookup(wind) else { fail Bad.Schema }
-    // A numbered, unbreakable diamond hoe, which the resource pack draws as a Wind Charge.
-    assert old.custom[at].base_id == 293 && old.custom[at].display == "Wind Charge"
-    assert old.items[wind.to_u64()] == 293 * 65536 + old.custom[at].key
-    // Stone keeps its number; copper (block 24 of the newer game) shows as orange terracotta.
-    assert old.block(1) == 16
-    let found = false
-    for i in 0..old.blocks.len() {
-        if old.blocks[i] == 159 * 16 + 1 { found = true }
+test "all item IDs encode, and all generated stand-ins round trip to their own identity" {
+    let protocols = [P_1_12_2, P_1_20_1, P_1_21_4]
+    for v in 0..protocols.len() {
+        let t = Tables.load(protocols[v])?
+        assert t.items.len() == t.item_names.len() && t.blocks.len() == 26684
+        for i in 1..t.items.len() {
+            assert t.items[i] > 0
+            let d = Doc {}
+            let root = d.object()
+            d.set_int(root, "windowId", 0)
+            d.set_int(root, "slot", 36)
+            let stack = server_stack(mut d, i.to_i64(), 1)
+            d.set(root, "item", stack)
+            convert_slots(t, mut d, root, false)
+            let out = packet(t.client, "play", "c", "set_slot", d, root)?
+            let body = out.view_of()
+            let .Some(h) = read_head(t.client, "play", "c", body)? else { fail Bad.Schema }
+            let back = decode_packet(t.client, h.at, body[h.id_len..body.len()])?
+            let .Some(item) = back.doc.find(back.root, "item") else { fail Bad.Schema }
+            assert back.doc.num(item, "itemCount") == 1
+            let doc = back.doc
+            convert_slots(t, mut doc, back.root, true)
+            assert doc.num(item, "itemCount") == 1
+            // Some historical native IDs encode multiple names; custom models must never alias.
+            if protocols[v] != P_1_12_2 || t.custom_by_server.contains(i.to_i64()) {
+                assert doc.num(item, "itemId") == i.to_i64()
+            }
+        }
     }
-    assert found
-    let v763 = Tables.load(P_1_20_1)?
-    assert v763.custom_by_server.contains(item_id(v763, "wind_charge"))
-    let v769 = Tables.load(P_1_21_4)?
-    assert v769.custom.is_empty()
-}
-
-test "a Wind Charge reaches 1.12.2 as a named stand-in and comes back as itself" {
-    let t = Tables.load(P_1_12_2)?
-    let wind = item_id(t, "wind_charge")
-    let d = Doc {}
-    let root = d.object()
-    d.set_int(root, "windowId", 0)
-    d.set_int(root, "slot", 36)
-    let stack = server_stack(mut d, wind, 16)
-    d.set(root, "item", stack)
-    convert_slots(t, mut d, root, false)
-    let out = packet(t.client, "play", "c", "set_slot", d, root)?
-    let .Some(at) = t.client.packet_by_name("play", "c", "set_slot") else { fail Bad.Schema }
-    let body = out.view_of()
-    let back = decode_packet(t.client, at, body[1..body.len()])?
-    let .Some(item) = back.doc.find(back.root, "item") else { fail Bad.Schema }
-    assert back.doc.num(item, "blockId") == 293 && back.doc.num(item, "itemCount") == 16
-    let doc = back.doc
-    convert_slots(t, mut doc, back.root, true)
-    assert doc.num(item, "itemId") == wind && doc.num(item, "itemCount") == 16
 }
 
 test "a 1.12.2 client logs in through a 1.21.1 server and reads chat in its own format" {
@@ -163,14 +146,35 @@ test "a client on the server's own version is forwarded byte for byte" {
     assert s.to_client.view_of() == raw.view_of()
 }
 
-test "every tag 1.21.4's registry data mentions is declared, even when the server sends none" {
+test "1.21.4 configuration includes the complete vanilla registry and tag packets without upstream tags" {
     let t = Tables.load(P_1_21_4)?
-    let names = referenced_tags(t)
-    assert names.contains("minecraft:enchantable/head_armor")
-    let d = Doc {}
-    let groups: Vec<u32> = []
-    declare_missing_tags(t, mut d, mut groups)
-    assert groups.len() == 5 && d.string(groups[0], "tagType") == "minecraft:item"
-    let .Some(tags) = d.find(groups[0], "tags") else { fail Bad.Schema }
-    assert d.count(tags) == names.len()
+    let s = Session.new()
+    finish_client_config(t, mut s)
+    let n = 0u64
+    for _ in 0..12 {
+        let (name, x) = read_as(t.client, "configuration", mut s.to_client)?
+        assert name == "registry_data"
+        let keys = codec_keys(t, x.doc.string(x.root, "id"))
+        let .Some(entries) = x.doc.find(x.root, "entries") else { fail Bad.Schema }
+        assert keys.len() == x.doc.count(entries)
+        for i in 0..keys.len() {
+            let entry = x.doc.at(entries, i)
+            assert x.doc.string(entry, "key") == keys[i] && x.doc.find(entry, "value").is_some()
+        }
+        n += keys.len()
+    }
+    assert n == 325
+    let (name, x) = read_as(t.client, "configuration", mut s.to_client)?
+    assert name == "tags"
+    let .Some(groups) = x.doc.find(x.root, "tags") else { fail Bad.Schema }
+    assert x.doc.count(groups) == 13
+    let total = 0u64
+    for i in 0..x.doc.count(groups) {
+        let group = x.doc.at(groups, i)
+        let .Some(tags) = x.doc.find(group, "tags") else { fail Bad.Schema }
+        total += x.doc.count(tags)
+    }
+    assert total == 546
+    let (finish, _) = read_as(t.client, "configuration", mut s.to_client)?
+    assert finish == "finish_configuration" && s.to_client.is_empty()
 }

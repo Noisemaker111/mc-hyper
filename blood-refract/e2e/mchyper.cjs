@@ -1,0 +1,213 @@
+// Headless proof through MC Hyper's public socket; the only server process is mchyper-blood.
+const assert = require('node:assert/strict')
+const { mkdtempSync, cpSync, rmSync, readFileSync } = require('node:fs')
+const { spawn } = require('node:child_process')
+const { once } = require('node:events')
+const net = require('node:net')
+const { tmpdir } = require('node:os')
+const { join, resolve } = require('node:path')
+const { createClient } = require('minecraft-protocol')
+const mcData = require('minecraft-data')
+const Chunk = require('prismarine-chunk')
+const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
+const source = mcData('1.21.1')
+const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
+
+const [binary, world, stockConfig] = process.argv.slice(2)
+if (!binary || !world || !stockConfig) throw new Error('Usage: node mchyper.cjs <mchyper-blood> <real 1.21.1 world> <1.21.4 stock config capture.json>')
+const stock = JSON.parse(readFileSync(stockConfig, 'utf8'))
+const password = 'local-refract-test'
+const host = '127.0.0.1'
+const deadline = AbortSignal.timeout(45000)
+
+function rcon (port) {
+  const socket = net.connect(port, host).setNoDelay(true)
+  let buf = Buffer.alloc(0)
+  const pending = new Map()
+  let seq = 0
+  socket.on('data', bytes => {
+    buf = Buffer.concat([buf, bytes])
+    while (buf.length >= 4 && buf.length >= 4 + buf.readInt32LE()) {
+      const size = 4 + buf.readInt32LE()
+      const id = buf.readInt32LE(4)
+      pending.get(id)?.resolve(buf.toString('utf8', 12, size - 2))
+      pending.delete(id)
+      buf = buf.subarray(size)
+    }
+  })
+  socket.on('error', error => { for (const p of pending.values()) p.reject(error) })
+  deadline.addEventListener('abort', () => { for (const p of pending.values()) p.reject(new Error('RCON timed out')) })
+  const send = (type, text) => new Promise((resolve, reject) => {
+    const b = Buffer.from(text)
+    const p = Buffer.alloc(b.length + 14)
+    p.writeInt32LE(b.length + 10)
+    p.writeInt32LE(++seq, 4)
+    p.writeInt32LE(type, 8)
+    b.copy(p, 12)
+    pending.set(seq, { resolve, reject })
+    socket.write(p)
+  })
+  return { socket, login: () => send(3, password), run: text => send(2, text) }
+}
+
+const normalize = groups => Object.fromEntries(groups.map(({ tagType, tags }) =>
+  [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [tagName, [...entries].sort((a, b) => a - b)]))]))
+const oldNames = new Map()
+for (const [id, full] of Object.entries(legacy)) {
+  const name = full.split('[')[0].slice(10)
+  if (!oldNames.has(name)) oldNames.set(name, id.split(':').map(Number))
+}
+
+async function verify (version, port, admin) {
+  const name = 'hyper' + version.replaceAll('.', '')
+  const client = createClient({ host, port, version, username: name, auth: 'offline' })
+  const data = mcData(version)
+  const registries = {}
+  const packets = new Set()
+  const slots = new Map()
+  let position, chunk, tags, failure
+  let wake = () => {}
+  client.on('error', e => { failure = e; wake() })
+  client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
+  client.on('packet', (p, meta, buf) => {
+    packets.add(`${meta.state}/${meta.name}`)
+    if (meta.state === 'configuration' && meta.name === 'registry_data') registries[p.id] = buf.toString('hex')
+    if (meta.state === 'configuration' && meta.name === 'tags') tags = p.tags
+    if (meta.state === 'play' && meta.name === 'position') {
+      position = p
+      client.write('teleport_confirm', { teleportId: p.teleportId })
+    }
+    if (meta.name === 'map_chunk') chunk = p
+    if (meta.name === 'chunk_batch_finished') client.write('chunk_batch_received', { chunksPerTick: 25 })
+    if (meta.name === 'set_slot' && p.windowId === 0) slots.set(p.slot, p.item)
+    wake()
+  })
+  const abort = () => wake()
+  deadline.addEventListener('abort', abort)
+  async function wait (predicate, text) {
+    for (;;) {
+      if (failure) throw failure
+      if (deadline.aborted) throw new Error(`${version} timed out waiting for ${text}`)
+      const got = predicate()
+      if (got) return got
+      await new Promise(resolve => { wake = resolve })
+    }
+  }
+  try {
+    await wait(() => position && chunk, 'play position and a real chunk')
+    if (version === '1.21.4') {
+      assert.deepEqual(registries, Object.fromEntries(Object.entries(stock.registries).map(([id, r]) => [id, r.wire])))
+      assert.deepEqual(normalize(tags), normalize(stock.tags))
+    }
+    let items = 0, custom = 0
+    for (const item of source.itemsArray) {
+      if (!item.id) continue // air is the empty stack
+      slots.clear()
+      const reply = await admin.run(`give ${name} minecraft:${item.name} 1`)
+      const match = /^Gave 1x .* slot (\d+)\)?$/.exec(reply) ?? /^Gave 1x .*\(slot (\d+)\)$/.exec(reply)
+      assert.ok(match, `${version} ${item.name}: ${reply}`)
+      const actual = await wait(() => slots.get(36 + Number(match[1])), item.name)
+      assert.equal(actual.itemCount, 1, item.name)
+      if (version === '1.12.2') {
+        const old = oldNames.get(item.name) ?? (data.itemsByName[item.name] && [data.itemsByName[item.name].id, 0])
+        if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, item.name)
+        else {
+          assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
+          assert.ok(actual.itemDamage > 0 && actual.nbtData?.value?.Unbreakable, item.name)
+          assert.equal(actual.nbtData.value.display.value.Name.value, item.displayName)
+          custom++
+        }
+      } else if (data.itemsByName[item.name]) {
+        assert.equal(actual.itemId, data.itemsByName[item.name].id, `${version}: ${item.name}`)
+      } else {
+        assert.ok(data.items[actual.itemId] && actual.nbtData?.value?.CustomModelData, item.name)
+        assert.equal(JSON.parse(actual.nbtData.value.display.value.Name.value).text, item.displayName)
+        custom++
+      }
+      items++
+    }
+    return { version, chunk, items, custom, packets: packets.size, registries: Object.keys(registries).length,
+      tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
+  } finally {
+    deadline.removeEventListener('abort', abort)
+    client.end()
+  }
+}
+
+function checkChunk (native, translated) {
+  const { version, chunk } = translated
+  const data = mcData(version)
+  const old = version === '1.12.2'
+  const column = new (Chunk(version))({ minY: old ? 0 : -64, worldHeight: old ? 256 : 384 })
+  const oracle = new (Chunk('1.21.1'))({ minY: -64, worldHeight: 384 })
+  oracle.load(native.chunkData)
+  assert.deepEqual([chunk.x, chunk.z], [native.x, native.z], 'compared chunk coordinates')
+  column.load(chunk.chunkData, chunk.bitMap, true, chunk.groundUp)
+  const map = []
+  if (version !== '1.21.1') {
+    const file = readFileSync(join(__dirname, `../tables/maps_${data.version.version}.blood`), 'utf8')
+    for (const [, row] of file.matchAll(/(?:^|r#")B ([^\n]+)/gm)) {
+      const fields = row.trim().split(' ').map(Number)
+      for (let i = 0; i < fields.length; i += 3) {
+        for (let j = 0; j < fields[i]; j++) map.push(fields[i + 1] + j * fields[i + 2])
+      }
+    }
+    assert.equal(map.length, source.blocksArray.at(-1).maxStateId + 1, `${version}: full block-state table`)
+    for (const id of map) {
+      assert.ok(old ? oldStates[`${id >> 4}:${id & 15}`] : data.blocksByStateId[id], `${version}: invalid target state ${id}`)
+    }
+  }
+  const states = new Set()
+  const blocks = new Set()
+  let cells = 0
+  for (let y = -64; y < (old ? 192 : 320); y++) {
+    for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
+      const state = oracle.getBlockStateId({ x, y, z })
+      const expected = map.length ? map[state] : state
+      const got = column.getBlockStateId({ x, y: old ? y + 64 : y, z })
+      assert.equal(got, expected, `${version} block at ${x},${y},${z}`)
+      states.add(state)
+      blocks.add(source.blocksByStateId[state].id)
+      cells++
+    }
+  }
+  return `${blocks.size} blocks/${states.size} states (${cells} live chunk cells)`
+}
+
+async function main () {
+  const root = mkdtempSync(join(tmpdir(), 'refract-proof-'))
+  cpSync(world, join(root, 'world'), { recursive: true })
+  rmSync(join(root, 'world/playerdata'), { force: true, recursive: true })
+  const server = spawn(resolve(binary), ['--host', host, '--port', '0', '--rcon-port', '0', '--rcon-password', password,
+    '--world', join(root, 'world'), '--radius', '1', '--compress', '256'], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
+  const exited = once(server, 'exit')
+  let admin
+  try {
+    const [port, rconPort] = await new Promise((resolve, reject) => {
+      let text = ''
+      server.once('error', reject)
+      server.once('exit', code => reject(new Error(`MC Hyper exited (${code}): ${text}`)))
+      server.stdout.on('data', buf => {
+        text += buf
+        const match = /READY .*?\bport=(\d+) rcon_port=(\d+)/.exec(text)
+        if (match) resolve(match.slice(1).map(Number))
+      })
+      deadline.addEventListener('abort', () => reject(new Error(`No READY: ${text}`)), { once: true })
+    })
+    admin = rcon(rconPort)
+    await admin.login()
+    const results = await Promise.all(['1.12.2', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin)))
+    const native = results.find(r => r.version === '1.21.1').chunk
+    for (const r of results) {
+      const blocks = checkChunk(native, r)
+      console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags`)
+    }
+  } finally {
+    admin?.socket.destroy()
+    server.kill('SIGTERM')
+    await exited
+    rmSync(root, { force: true, recursive: true })
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1 })

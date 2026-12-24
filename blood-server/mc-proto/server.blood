@@ -125,6 +125,7 @@ priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>,
     slots[idx].conn.phase = ConnPhase.Closed
     slots[idx].conn.rx.clear()
     slots[idx].conn.tx.clear()
+    slots[idx].relay = refract.Session.new()
     slots[idx].conn.known_peers.clear()
     slots[idx].conn.tab_peers.clear()
     slots[idx].conn.known_mobs.clear()
@@ -135,7 +136,7 @@ priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, 
     if !slot.active || slot.raw_fd < 0 {
         return
     }
-    let need_w: bool = slot.conn.tx.len() > 0u64
+    let need_w: bool = slot.conn.tx.len() > 0u64 || slot.relay.to_client.len() > 0u64
     if need_w == slot.want_write {
         return
     }
@@ -155,48 +156,27 @@ priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, 
     }
 }
 
-/// Flushes queued `tx` bytes non-blockingly; returns `false` on fatal socket error.
 priv fn poll_flush_tx(mut slot: SessionSlot) -> bool needs { std.sys.Net } {
-    while slot.conn.tx.len() > 0u64 {
-        let fd = std.os.from_raw(slot.raw_fd)
-        let res = try {
-            let n = std.sys.Net.send_from(fd, slot.conn.tx, 0u64)?
-            (true, n)
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == std.sys.IoKind.WouldBlock {
-                    (true, 0u64)
-                } else {
-                    (false, 0u64)
-                }
-            },
-        }
-        let _ = std.os.into_raw(move fd)
-        let (ok, n) = res
-        if !ok {
-            return false
-        }
-        if n == 0u64 {
-            return true
-        }
-        slot.conn.tx.consume(n)
+    if slot.relay.mode == refract.M_PASSTHROUGH {
+        return poll_flush_wire(slot.raw_fd, mut slot.conn.tx)
     }
-    true
+    poll_flush_wire(slot.raw_fd, mut slot.relay.to_client) &&
+        !(slot.relay.mode == refract.M_CLOSED && slot.relay.to_client.len() == 0u64)
 }
 
 /// Flushes all active sockets that have pending outgoing bytes, closing any broken peers.
 ///
 /// @derived net/minecraft/server/players/PlayerList.saveAll
-priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, lib: refract.Library,
+    cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost, mut actions: Vec<ClientAction>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } {
     let i: u64 = 0u64
     while i < slots.len() {
         if slots[i].active {
-            let drop_conn: bool = slots[i].conn.should_close
-            if !drop_conn && slots[i].conn.tx.len() > 0u64 {
-                if !poll_flush_tx(mut slots[i]) {
-                    drop_conn = true
-                }
+            if !slots[i].conn.should_close && slots[i].relay.mode != refract.M_PASSTHROUGH && slots[i].conn.tx.len() > 0u64 {
+                let _ = drive_connection(lib, mut slots, i, cfg, shared, mut host, false, mut actions)
             }
+            let drop_conn = slots[i].conn.should_close || !poll_flush_tx(mut slots[i])
             if drop_conn {
                 poll_close_slot(mut poller, mut slots, i)
             } else {
@@ -250,6 +230,12 @@ pub fn serve_live_20tps_with_rcon(
     shared: SharedPayloads,
     move host: WorldHost,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } fails { std.sys.IoError } {
+    let lib = try { refract.Library.load()? } catch {
+        refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate => {
+            host.release()
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "Refract protocol tables" }
+        },
+    }
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -391,6 +377,8 @@ pub fn serve_live_20tps_with_rcon(
                             want_write: false,
                             conn: new_conn_state(cid, eid, host.spawn_x, host.spawn_y, host.spawn_z),
                         }
+                        slots[idx].relay.motd = cfg.motd.clone()
+                        slots[idx].relay.max_players = cfg.max_players
                         let tok = std.sys.Token { raw: idx + TOKEN_CONN_BASE }
                         let reg_ok: bool = try {
                             std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
@@ -463,7 +451,7 @@ pub fn serve_live_20tps_with_rcon(
                                 if nv {
                                     let _ = sync_player_visibility_simd(mut slots, mut host)
                                 }
-                                flush_all_pending(mut poller, mut slots)
+                                flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
                                 if rslots[ridx].should_close {
                                     drop_r = true
                                 }
@@ -511,12 +499,8 @@ pub fn serve_live_20tps_with_rcon(
                                 }
                             }
                             if slots[idx].conn.rx.len() > 0u64 {
-                                let online: i32 = count_online_players(slots.view_of())
-                                actions.clear()
-                                process_conn_rx(mut slots[idx].conn, cfg, shared, online, mut host, mut actions)
-                                if actions.len() > 0u64 {
-                                    dispatch_client_actions(mut slots, idx, actions.view_of(), mut host)
-                                    flush_all_pending(mut poller, mut slots)
+                                if drive_connection(lib, mut slots, idx, cfg, shared, mut host, true, mut actions) {
+                                    flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
                                     if host.stop_requested {
                                         stopping = true
                                     }
@@ -527,14 +511,14 @@ pub fn serve_live_20tps_with_rcon(
                             }
                         }
                         if idx < slots.len() && slots[idx].active {
-                            if !drop_conn && (ev.writable || slots[idx].conn.tx.len() > 0u64) {
+                            if !drop_conn {
                                 if !poll_flush_tx(mut slots[idx]) {
                                     drop_conn = true
                                 }
                             }
                             if drop_conn {
                                 poll_close_slot(mut poller, mut slots, idx)
-                                flush_all_pending(mut poller, mut slots)
+                                flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
                             } else {
                                 poll_update_interest(mut poller, mut slots[idx], idx + TOKEN_CONN_BASE)
                             }
@@ -552,7 +536,7 @@ pub fn serve_live_20tps_with_rcon(
             let interval_ns: u64 = tick_now - last_tick_ns
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
-            flush_all_pending(mut poller, mut slots)
+            flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64
             if autosave {
                 flush_dirty_world_logged(mut host, "autosave")

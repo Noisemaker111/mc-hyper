@@ -1,13 +1,28 @@
-# blood-refract: older and newer clients on one server
+# Refract: cross-version Minecraft on MC Hyper
 
-Players on other Minecraft versions join a 1.21.1 server and get its newer items as stand-ins with
-real names and, on older games, a resource pack. Pure Blood, no JVM. The design is inspired by
-[TrygveDev/refract](https://github.com/TrygveDev/refract) (MIT); tables come from
-[PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data) (MIT). See [NOTICE](../NOTICE).
+Connect a **1.12.2, 1.20.1, 1.21.1, or 1.21.4** Java Edition client to the normal
+`mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
+required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
-## Run it
+## Registries and assets
 
-In front of any **offline-mode** 1.21.1 server:
+- Item, block-state, and sound tables come from real version data in
+  [PrismarineJS/minecraft-data](https://github.com/PrismarineJS/minecraft-data) (MIT).
+  The generator composes registry edges through 1.13.2, 1.16.5 and 1.20.6 on the way to older
+  versions. These are **data checkpoints**, not additional connectable versions. It ranks
+  unknown blocks by real collision shapes, state properties, material and names, then uses the
+  actual pre-flattening ID/metadata table at the legacy boundary. Packet adapters still run
+  directly between the endpoint protocols.
+- All missing older items receive distinct keys: a durability override in 1.12.2 or
+  CustomModelData in 1.20.1. The optional resource pack builds item models/textures from an
+  operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
+  Placed blocks use fallback states. The embedded server does not yet build or host packs.
+- 1.21.4 configuration sends the 325 entries of all 12 vanilla synced registries, and 546 tags
+  in 13 registries. The tag generator resolves nested tags using Mojang's vanilla definitions
+  and exact client IDs, and requires the result to match a clean Mojang server's configuration.
+  This is the target client's vanilla configuration; custom datapack registries/tags aren't translated.
+
+The optional standalone adapter can still serve packs in front of an offline 1.21.1 server:
 
 ```sh
 blood build refract_proxy.main -o ./refract-proxy
@@ -15,53 +30,33 @@ blood build refract_proxy.main -o ./refract-proxy
     --client-jar client-1.21.1.jar --pack-listen 0.0.0.0:8163 --pack-url http://my.host:8163
 ```
 
-`--client-jar` is your own copy of Mojang's 1.21.1 client; the packs for older players are built
-from it at start. Without it they see stand-ins without the newer textures.
+## Headless proof
 
-## Where it stands
+`e2e/mchyper.cjs` boots the actual server on an ephemeral port with a disposable copy of an
+existing 1.21.1 world. Four clients connect directly, compare the translated block states in
+the same chunk with the native wire stream, and verify all 1,332 giveable items through MC
+Hyper's real inventory path. The 1.21.4 client checks every registry packet byte against stock,
+and every tag membership against stock (set order is irrelevant).
 
-| Client | Real Mojang client against a real 1.21.1 server | Protocol bot (`e2e/showcase.js`) |
-|---|---|---|
-| 1.12.2 | Joins; textures for newer items; throws a Wind Charge and is launched; sees copper and the Autocrafter; fills it and it crafts | all checks pass |
-| 1.20.1 | Joins; textures; Wind Charge launches; opens the Autocrafter | all checks pass |
-| 1.21.1 | forwarded byte for byte | |
-| 1.21.4 | Joins a vanilla server; Wind Charge launches; opens the native Crafter. Behind MC Hyper it failed on missing tags; fixed and tested headless, **not retried with a real client** | all checks pass (vanilla server) |
-
-In front of MC Hyper's own server, protocol bots on all four versions join, stand on the ground and
-get items. A real 1.21.1 client joins MC Hyper directly.
-
-## How it works
-
-`Session` takes bytes from each side and returns bytes for the other, with no I/O, so the proxy and
-an embedding server can drive the same code. Each version's packet layout is data
-(`tables/schema_*`): a packet is decoded by the source layout into named values and written by the
-target's, so fields only need code where their meaning changed. A packet whose layout and ids match
-both ends is forwarded undecoded.
-
-The steps are not yet one per adjacent release. 1.20.1 and 1.21.4 translate straight to and from
-1.21.1, and 1.12.2 is one direct step (`legacy.blood`) that sends only the packets it knows.
-
-## Limits
-
-- Offline mode only, both sides.
-- 1.12.2 sees heights -64 to 191. Newer blocks show as the closest old block.
-- 1.12.2 has no particles for wind bursts, no recipe book, commands list, scoreboards, boss bars or
-  mob metadata; most sounds are silent. Only dropped items carry their look.
-- 1.20.1 and 1.21.4 get no recipes, advancements, particles or entity attributes.
-- A 1.12.2 player who right-clicks a block holding a newer usable item sends one extra "use" once
-  the server has answered without opening a window.
-
-## Tables and tests
+From `blood-refract/`, with a clean offline Mojang 1.21.4 server running locally:
 
 ```sh
-cd gen && bun install && bun generate.ts     # regenerate tables/ from minecraft-data
+bun install --cwd e2e
+node e2e/capture-config.cjs 1.21.4 <stock-port> /tmp/stock-config.json
 blood test refract_tests.blood
-cd e2e && bun install                        # needs a running 1.21.1 server with RCON, and the proxy
-node showcase.js --port 25565 --rcon 25575 --rcon-password <pw>
+node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> /tmp/stock-config.json
 ```
 
-## Provenance
+To regenerate protocol/registry tables, run `bun install && bun generate.ts` in `gen/`.
+For 1.21.4 Configuration, use the same stock capture plus the same version's Mojang data
+generator (`java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports` in a
+scratch directory) and extract `data/*/tags/*` from the unpacked `versions/1.21.4/server-1.21.4.jar`.
+Then run `bun vanilla-tags.ts 1.21.4 <generated/reports> <extracted-data-root> <stock-config.json>`
+from `gen/`. The capture and JARs stay outside Git.
 
-`reference.json` lists this folder under `ignore`: it is not a port of original game code, so there
-is no function to cite. Its packet layouts and ids are generated from minecraft-data, and what it
-claims is checked against a real Mojang server and clients and by `refract_tests.blood`.
+## Remaining gaps
+
+Registry/slot coverage is not gameplay parity. 1.12.2 displays a 256-block vertical window
+starting at server Y −64. Recipe books, advancements, particles and multiple other packet
+families still have translation gaps; cross-version scoreboard, boss bar and command coverage
+is incomplete. Versions other than the four listed above are not supported yet.

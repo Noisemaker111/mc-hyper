@@ -8,7 +8,26 @@ const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json
 
 const SERVER = "1.21.1";
 const CLIENTS = ["1.12.2", "1.20.1", "1.21.1", "1.21.4"];
-const data: Record<string, any> = Object.fromEntries(CLIENTS.map((v) => [v, mcData(v)]));
+// Registry compatibility checkpoints need no packet codec. Compose the numeric edges once
+// at generation time, so translating a chunk does one lookup per palette entry.
+const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.20.1", "1.20.6", "1.21.1", "1.21.4"];
+const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
+function route(from: string, to: string) {
+  const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
+  if (a < 0 || b < 0) throw new Error(`Unknown registry checkpoint: ${from} -> ${to}`);
+  return a <= b ? CHECKPOINTS.slice(a, b + 1) : CHECKPOINTS.slice(b, a + 1).reverse();
+}
+const compose = (path: string[], edge: (from: string, to: string) => number[]) => {
+  let out: number[] | undefined;
+  for (let i = 1; i < path.length; i++) {
+    const next = edge(path[i - 1], path[i]);
+    if (out) {
+      out = out.map((id) => id < 0 ? id : next[id] ?? -1);
+    } else out = next;
+  }
+  if (!out) throw new Error(`Expected at least one registry edge: ${path.join(" -> ")}`);
+  return out;
+};
 const proto = (v: string) => data[v].version.version as number;
 
 // ---- packet schema -> compact token stream ----------------------------------
@@ -118,38 +137,32 @@ function rle(values: number[]): string {
   return out.join(" ");
 }
 
-// Newer block/item names that older games lack, rewritten until a name exists.
-const STAND_IN: [RegExp, string][] = [
-  [/^waxed_/, ""],
-  [/^(exposed|weathered|oxidized)_/, ""],
-  [/copper_bulb|copper_grate|chiseled_copper|cut_copper|copper_block|^copper_(ore|door|trapdoor)$/, "@copper"],
-  [/^raw_copper_block$/, "@copper"],
-  [/^crafter$/, "dropper"],
-  [/pale_oak|cherry|mangrove|bamboo|crimson|warped/, "@wood"],
-  [/^polished_tuff|^tuff_brick|^chiseled_tuff/, "stone_bricks"],
-  [/^tuff/, "andesite"],
-  [/deepslate.*_ore$/, "@deepslate_ore"],
-  [/deepslate|blackstone|basalt/, "cobblestone"],
-  [/^wind_charge$/, "snowball"],
-  [/^mace$/, "iron_axe"],
-  [/^breeze_rod$/, "blaze_rod"],
-  [/spawn_egg$/, "egg"],
-];
-const WOODS = /pale_oak|cherry|mangrove|bamboo|crimson|warped/;
-function standInName(name: string, has: (n: string) => boolean): string | undefined {
-  let n = name;
-  for (let pass = 0; pass < 4; pass++) {
-    if (has(n)) return n;
-    for (const [re, to] of STAND_IN) {
-      if (!re.test(n)) continue;
-      if (to === "@copper") n = has("copper_block") ? "copper_block" : "orange_terracotta";
-      else if (to === "@wood") n = n.replace(WOODS, "oak").replace("oak_stem", "oak_log").replace("oak_hyphae", "oak_wood").replace("oak_nylium", "grass_block");
-      else if (to === "@deepslate_ore") n = n.replace("deepslate_", "");
-      else n = n.replace(re, to);
-      break;
-    }
+// Missing blocks are ranked from actual registry features. Rank shape before names so a
+// newer fence, pane or slab doesn't turn into a cube just because it shares a material name.
+const tokens = (name: string) => new Set(name.split("_"));
+const propNames = (b: any) => new Set<string>((b.states ?? []).map((p: any) => p.name));
+const shared = <T>(a: Set<T>, b: Set<T>) => [...a].filter((v) => b.has(v)).length;
+const bounds = (d: any, name: string): string => {
+  const shape = d.blockCollisionShapes?.blocks?.[name];
+  if (shape === undefined) return d.blocksByName[name].boundingBox;
+  const boxes = Array.isArray(shape) ? shape : [shape];
+  return boxes.every((id: number) => id === 0) ? "empty" : boxes.every((id: number) => id === 1) ? "full" : "partial";
+};
+function bestBlock(src: any, b: any, dst: any, candidates: any[] = dst.blocksArray) {
+  const words = tokens(b.name), properties = propNames(b), shape = bounds(src, b.name);
+  let winner: any, score = -Infinity;
+  for (const candidate of candidates) {
+    const name = candidate.name, parts = tokens(name), props = propNames(candidate);
+    const match = (shape === bounds(dst, name) ? 64 : 0)
+      + 8 * shared(properties, props) - Math.abs(properties.size - props.size)
+      + 4 * shared(words, parts) - Math.abs(words.size - parts.size)
+      + (b.material && b.material === candidate.material ? 4 : 0)
+      + (b.transparent === candidate.transparent ? 2 : 0)
+      + (b.emitLight === candidate.emitLight ? 1 : 0);
+    if (match > score) { winner = candidate; score = match; }
   }
-  return has(n) ? n : undefined;
+  if (!winner) throw new Error(`No stand-in candidates for ${b.name}`);
+  return winner;
 }
 
 // State id for a block's properties: mixed radix in declaration order, last property fastest.
@@ -177,26 +190,19 @@ function stateId(block: any, props: Record<string, string>): number {
   }
   return block.minStateId + id;
 }
-const emptyShape = (d: any, name: string) => d.blockCollisionShapes?.blocks?.[name] === 0;
-
-function blockMap(to: string): number[] {
-  const src = data[SERVER], dst = data[to];
+function blockEdge(from: string, to: string): number[] {
+  const src = data[from], dst = data[to];
   const out: number[] = [];
   for (const b of src.blocksArray) {
-    const target = standInName(b.name, (n) => !!dst.blocksByName[n]);
+    const target = dst.blocksByName[b.name] ?? bestBlock(src, b, dst);
     for (let s = b.minStateId; s <= b.maxStateId; s++) {
-      if (target) out[s] = stateId(dst.blocksByName[target], stateProps(b, s - b.minStateId));
-      else out[s] = dst.blocksByName[emptyShape(src, b.name) ? "air" : "stone"].defaultState;
+      out[s] = stateId(target, stateProps(b, s - b.minStateId));
     }
   }
   return out;
 }
 
-// ---- 1.12.2: flattened 1.21.1 names -> (id << 4 | meta) ------------------------
-const RENAMES_112: Record<string, string> = {
-  short_grass: "grass", dirt_path: "grass_path", oak_sign: "sign", oak_wall_sign: "wall_sign",
-  oak_door: "oak_door", nether_bricks: "nether_bricks", snow: "snow", snow_block: "snow_block",
-};
+// ---- Flattening boundary: real legacy numeric id and metadata registry --------
 const parseState = (s: string) => {
   const m = /^minecraft:([a-z0-9_]+)(?:\[(.*)\])?$/.exec(s)!;
   return { name: m[1], props: Object.fromEntries((m[2] ?? "").split(",").filter(Boolean).map((kv) => kv.split("="))) as Record<string, string> };
@@ -211,29 +217,17 @@ function legacyBlocks(): Map<string, { key: number; props: Record<string, string
   }
   return byName;
 }
-const COPPER_112 = 159 * 16 + 1; // orange stained terracotta
-function blockMap112(): number[] {
-  const src = data[SERVER];
+function blockEdge112(from: string): number[] {
+  const src = data[from];
   const table = legacyBlocks();
-  const find = (n: string) => table.get(n) ?? table.get(RENAMES_112[n] ?? "");
+  const candidates = src.blocksArray.filter((b: any) => table.has(b.name));
   const out: number[] = [];
   for (const b of src.blocksArray) {
-    let entries = find(b.name);
-    let fixed: number | undefined;
-    if (!entries) {
-      if (/copper/.test(b.name) && !/ore|door|trapdoor|raw/.test(b.name)) fixed = COPPER_112;
-      else if (b.name === "crafter") fixed = 158 * 16; // dropper
-      else {
-        const n = standInName(b.name, (x) => !!find(x));
-        if (n) entries = find(n);
-        else fixed = emptyShape(src, b.name) || /air$/.test(b.name) ? 0 : 1 * 16;
-      }
-    }
+    const entries = table.get(b.name) ?? table.get(bestBlock(src, b, src, candidates).name)!;
     for (let s = b.minStateId; s <= b.maxStateId; s++) {
-      if (fixed !== undefined) { out[s] = fixed; continue; }
       const props = stateProps(b, s - b.minStateId);
-      let best = entries![0], score = -1;
-      for (const e of entries!) {
+      let best = entries[0], score = -Infinity;
+      for (const e of entries) {
         const sc = Object.entries(e.props).reduce((n, [k, v]) => n + (props[k] === v ? 1 : -1), 0);
         if (sc > score) { best = e; score = sc; }
       }
@@ -264,11 +258,12 @@ const registry = (v: string, kind: string): any[] => {
   if (kind === "sound") return d.soundsArray ?? Object.values(d.sounds ?? {});
   return [];
 };
+const registryPath = (from: string, to: string, kind: string) => compose(route(from, to), (a, b) =>
+  nameMap(registry(a, kind), registry(b, kind), same, -1));
 
 // 1.12.2 items: (id << 16 | damage). Items the game lacks become a numbered unbreakable diamond hoe
 // that the generated resource pack retextures; `custom` lists them.
 const DIAMOND_HOE = 293;
-const PLAIN_112: Record<string, string> = { snowball: "snowball", short_grass: "tallgrass", clock: "clock", oak_sign: "sign" };
 function items112() {
   const src = data[SERVER];
   const byFlat = new Map<string, number>();
@@ -279,7 +274,6 @@ function items112() {
   }
   const old = data["1.12.2"];
   for (const e of old.itemsArray) if (!byFlat.has(e.name)) byFlat.set(e.name, e.id * 65536);
-  for (const [n, o] of Object.entries(PLAIN_112)) if (old.itemsByName[o]) byFlat.set(n, old.itemsByName[o].id * 65536);
   const out: number[] = [];
   const custom: { id: number; name: string; display: string; damage: number; block: boolean }[] = [];
   for (const e of src.itemsArray) {
@@ -297,10 +291,12 @@ function items112() {
 // Items newer than `to`: CustomModelData on a stand-in base item.
 function customItems(to: string) {
   const src = data[SERVER], dst = data[to];
+  const path = registryPath(SERVER, to, "item");
   const out: { id: number; name: string; display: string; base: string; cmd: number; block: boolean }[] = [];
   for (const e of src.itemsArray) {
-    if (dst.itemsByName[e.name]) continue;
-    const base = standInName(e.name, (n) => !!dst.itemsByName[n]) ?? "paper";
+    if (path[e.id] >= 0) continue;
+    // A single ordinary stackable carrier. Its model overrides distinguish every missing item.
+    const base = dst.itemsByName.paper.name;
     out.push({ id: e.id, name: e.name, display: e.displayName, base, cmd: 7300 + out.length, block: !!src.blocksByName[e.name] });
   }
   return out;
@@ -345,7 +341,7 @@ for (const v of CLIENTS) {
   const p = proto(v), dst = data[v];
   const lines: string[] = [];
   if (v === "1.12.2") {
-    lines.push(...wrapWords("B", rle(blockMap112())));
+    lines.push(...wrapWords("B", rle(compose(route(SERVER, v), (a, b) => b === v ? blockEdge112(a) : blockEdge(a, b)))));
     const { out, custom } = items112();
     lines.push(...wrapWords("I", rle(out)));
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${DIAMOND_HOE} ${c.damage} ${c.block ? 1 : 0} ${c.display}`);
@@ -357,20 +353,19 @@ for (const v of CLIENTS) {
     for (let i = 0; i < ent.length; i++) ent[i] ??= 0;
     lines.push(...wrapWords("E", rle(ent)));
   } else {
-    lines.push(...wrapWords("B", rle(blockMap(v))));
+    lines.push(...wrapWords("B", rle(compose(route(SERVER, v), blockEdge))));
     const custom = customItems(v);
-    const items = nameMap(server.itemsArray, dst.itemsArray, (n, has) => standInName(n, has) ?? "paper", 0);
+    const items = registryPath(SERVER, v, "item");
+    for (const c of custom) items[c.id] = dst.itemsByName[c.base].id;
     lines.push(...wrapWords("I", rle(items)));
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${dst.itemsByName[c.base].id} ${c.cmd} ${c.block ? 1 : 0} ${c.display}`);
-    lines.push(...wrapWords("E", rle(nameMap(server.entitiesArray, dst.entitiesArray, (n, has) => standInName(n, has) ?? (n === "bogged" ? "skeleton" : n === "breeze" ? "blaze" : "armor_stand"), 0))));
-    // Block registry ids (tags name blocks, not states).
-    lines.push(...wrapWords("K", rle(nameMap(server.blocksArray, dst.blocksArray, (n, has) => standInName(n, has), 0))));
+    const entities = registryPath(SERVER, v, "entity");
+    lines.push(...wrapWords("E", rle(entities.map((id) => id < 0 ? dst.entitiesByName.armor_stand.id : id))));
     // Serverbound items map back by name.
-    lines.push(...wrapWords("R", rle(nameMap(dst.itemsArray, server.itemsArray, same, 0))));
-    const codec = dst.loginPacket?.dimensionCodec ?? mcData("1.21.3").loginPacket.dimensionCodec;
-    lines.push("J " + JSON.stringify(codec).replaceAll(`"#`, `"\\u0023`));
+    lines.push(...wrapWords("R", rle(registryPath(v, SERVER, "item").map((id) => Math.max(id, 0)))));
+    if (v === "1.20.1") lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
   }
-  lines.push(...wrapWords("Q", rle(nameMap(registry(SERVER, "sound"), registry(v, "sound"), same, -1))));
+  lines.push(...wrapWords("Q", rle(registryPath(SERVER, v, "sound"))));
   emitFile(`maps_${p}`, `maps_${p}`, lines.join("\n"));
 }
 

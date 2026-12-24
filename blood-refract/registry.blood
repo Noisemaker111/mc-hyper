@@ -1,25 +1,39 @@
-/// The configuration phase a 1.21.4 client expects, and biome and dimension numbering for
-/// clients whose registries come from their own version's data.
+/// Configuration packets and biome/dimension numbering for translated clients.
 namespace refract
 
+priv fn hex_digit(b: u8) -> u8 fails { Bad } {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    fail Bad.Schema
+}
 
-/// The entry names of one registry in the client's codec, in id order.
+pub fn load_registry_packets(hex: Vec<Vec<str>>) -> Vec<Vec<u8>> fails { Bad } {
+    let packets: Vec<Vec<u8>> = []
+    for i in 0..hex.len() {
+        let packet: Vec<u8> = []
+        for j in 0..hex[i].len() {
+            let part = hex[i][j]
+            if part.len() % 2 != 0 { fail Bad.Schema }
+            for k in 0..(part.len() / 2) {
+                packet.push((hex_digit(part.byte(k * 2))? << 4u8) | hex_digit(part.byte(k * 2 + 1))?)
+            }
+        }
+        packets.push(packet)
+    }
+    packets
+}
+
+/// The entry names of a client registry in the same order as its wire IDs.
 pub fn codec_keys(t: Tables, registry: str) -> Vec<str> {
+    if t.proto == P_1_21_4 { return t.registry_keys.lookup(registry) ?? [] }
     let out: Vec<str> = []
     if t.codec.is_empty() { return out }
     let bytes = std.bytes.of_str(t.codec)
     try {
         let top = std.json.Cursor.new(bytes.view_of())
-        if t.proto == P_1_20_1 {
-            let list = top.field("value")?.field(registry)?.field("value")?.field("value")?.field("value")?.field("value")?
-            while list.next_elem()? is .Some(e) {
-                out.push(e.field("name")?.field("value")?.as_str()?)
-            }
-        } else {
-            let list = top.field(registry)?.field("entries")?
-            while list.next_elem()? is .Some(e) {
-                out.push(e.field("key")?.as_str()?)
-            }
+        let list = top.field("value")?.field(registry)?.field("value")?.field("value")?.field("value")?.field("value")?
+        while list.next_elem()? is .Some(e) {
+            out.push(e.field("name")?.field("value")?.as_str()?)
         }
     } catch {
         std.json.Bad { .. } => out.clear(),
@@ -27,194 +41,32 @@ pub fn codec_keys(t: Tables, registry: str) -> Vec<str> {
     out
 }
 
-/// Maps the server's biome ids onto the ids of the codec the client is given.
+/// Maps server biome IDs by name, in the order the target client receives the codec.
 pub fn build_biome_map(t: Tables, mut s: Session) {
     let theirs = codec_keys(t, "minecraft:worldgen/biome")
     s.client_dimensions = codec_keys(t, "minecraft:dimension_type")
     if theirs.is_empty() { return }
     s.client_biomes = theirs.len()
-    let plains: i32 = 0
-    for i in 0..theirs.len() {
-        if theirs[i] == "minecraft:plains" { plains = i.to_i32() }
-    }
+    let ids: Map<str, i32> = Map.new()
+    for i in 0..theirs.len() { ids.insert(theirs[i].clone(), i.to_i32()) }
+    let plains = ids.lookup("minecraft:plains") ?? 0
     let map: Vec<i32> = []
-    for i in 0..s.server_biomes.len() {
-        let to = plains
-        for k in 0..theirs.len() {
-            if theirs[k] == s.server_biomes[i] {
-                to = k.to_i32()
-                break
-            }
-        }
-        map.push(to)
-    }
+    for i in 0..s.server_biomes.len() { map.push(ids.lookup(s.server_biomes[i]) ?? plains) }
     s.biome_map = map
 }
 
-/// Every `#minecraft:...` tag the client's registry data mentions.
-priv fn referenced_tags(t: Tables) -> Vec<str> {
-    let out: Vec<str> = []
-    // The generated table writes a leading `#` as its JSON escape.
-    let parts = t.codec.split("\"\\u0023minecraft:")
-    let seen: Set<str> = Set.new()
-    for i in 1..parts.len() {
-        let part = parts[i].clone()
-        let end = try { part.find("\"")? } catch { NotFound => continue }
-        let name = "minecraft:${part[0..end]}"
-        if seen.insert(name.clone()) { out.push(name) }
-    }
-    out
-}
-
-/// A client will not load registry data that mentions a tag it was never told about, and not
-/// every server sends them all (MC Hyper sends a handful). Declare the rest as empty.
-priv fn declare_missing_tags(t: Tables, mut d: Doc, mut groups: Vec<u32>) {
-    let names = referenced_tags(t)
-    let registries = ["minecraft:item", "minecraft:block", "minecraft:entity_type", "minecraft:enchantment", "minecraft:damage_type"]
-    for r in 0..5 {
-        let found: Option<u32> = .None
-        for g in 0..groups.len() {
-            if d.string(groups[g], "tagType") == registries[r] { found = .Some(groups[g]) }
-        }
-        let group: u32 = found ?? d.object()
-        if found.is_none() {
-            d.set_str(group, "tagType", registries[r])
-            let none = d.list()
-            d.set(group, "tags", none)
-            groups.push(group)
-        }
-        let .Some(tags) = d.find(group, "tags") else { continue }
-        let have: Set<str> = Set.new()
-        for i in 0..d.count(tags) {
-            let _ = have.insert(d.string(d.at(tags, i), "tagName"))
-        }
-        for i in 0..names.len() {
-            if have.contains(names[i]) { continue }
-            let tag = d.object()
-            d.set_str(tag, "tagName", names[i])
-            let entries = d.list()
-            d.set(tag, "entries", entries)
-            d.push(tags, tag)
-        }
-    }
-}
-
-/// The server's tags renumbered for the client. A registry that cannot be renumbered by name is
-/// left out.
-priv fn send_tags(t: Tables, mut s: Session) fails { Bad } {
-    if s.server_tags.is_empty() { return }
-    let tags_body = s.server_tags.clone()
-    let .Some(r) = read_head(t.server, "configuration", "c", tags_body.view_of())? else { return }
-    let all = tags_body.view_of()
-    let x = decode_packet(t.server, r.at, all[r.id_len..all.len()])?
-    let d = x.doc
-    let .Some(groups) = d.find(x.root, "tags") else { return }
-    let kept: Vec<u32> = []
-    for g in 0..d.count(groups) {
-        let group = d.at(groups, g)
-        let registry = d.string(group, "tagType")
-        let table: Vec<i32> = []
-        if registry == "minecraft:item" {
-            table = t.items.clone()
-        } else if registry == "minecraft:block" {
-            table = t.block_ids.clone()
-        } else if registry == "minecraft:entity_type" {
-            table = t.entities.clone()
-        } else if registry == "minecraft:fluid" {
-            table = [0, 1, 2, 3, 4]
-        } else {
-            let ours = codec_keys(t, registry)
-            let theirs = s.server_registries.lookup(registry) ?? []
-            if ours.is_empty() || theirs.is_empty() { continue }
-            for i in 0..theirs.len() {
-                let to: i32 = -1
-                for k in 0..ours.len() {
-                    if ours[k] == theirs[i] {
-                        to = k.to_i32()
-                        break
-                    }
-                }
-                table.push(to)
-            }
-        }
-        let .Some(tags) = d.find(group, "tags") else { continue }
-        for i in 0..d.count(tags) {
-            let .Some(entries) = d.find(d.at(tags, i), "entries") else { continue }
-            let ids: Vec<u32> = []
-            for k in 0..d.count(entries) {
-                let e = d.at(entries, k)
-                let v = d.as_int(e)
-                if v < 0 || v.to_u64() >= table.len() { continue }
-                let to = table[v.to_u64()]
-                if to < 0 { continue }
-                d.n[e.to_u64()].i = to.to_i64()
-                ids.push(e)
-            }
-            d.n[entries.to_u64()].kids = ids
-        }
-        kept.push(group)
-    }
-    declare_missing_tags(t, mut d, mut kept)
-    d.n[groups.to_u64()].kids = kept
-    emit(t.client, mut s, true, "configuration", "tags", d, x.root)
-}
-
-/// Opens configuration with a 1.21.4 client: it has its own vanilla registry data, so ask for it
-/// by name and then list only the entries.
-pub fn start_client_config(t: Tables, mut s: Session) fails { Bad } {
+pub fn start_client_config(t: Tables, mut s: Session) {
     s.mode = M_CONFIG
     let d = Doc {}
     let root = d.object()
-    let packs = d.list()
-    let core = d.object()
-    d.set_str(core, "namespace", "minecraft")
-    d.set_str(core, "id", "core")
-    d.set_str(core, "version", version_name(t.proto))
-    d.push(packs, core)
-    d.set(root, "packs", packs)
+    // Send the exact vanilla entries with their data to every client, so the tag membership
+    // always resolves against the same registry IDs (including clients with no known packs).
+    d.set(root, "packs", d.list())
     emit(t.client, mut s, true, "configuration", "select_known_packs", d, root)
 }
 
-/// The client has answered: list each registry's entries in the order ids refer to (with their
-/// data only for a client that has none of its own), send the server's tags, and end
-/// configuration.
-pub fn finish_client_config(t: Tables, mut s: Session) fails { Bad } {
-    let bytes = std.bytes.of_str(t.codec)
-    try {
-        let top = std.json.Cursor.new(bytes.view_of())
-        while top.next_field()? is .Some(reg) {
-            let id = utf8(reg.key_raw)?
-            let keys = codec_keys(t, id)
-            let d = Doc {}
-            let root = d.object()
-            d.set_str(root, "id", id)
-            let entries = d.list()
-            if s.client_has_core {
-                for i in 0..keys.len() {
-                    let entry = d.object()
-                    d.set_str(entry, "key", keys[i])
-                    d.push(entries, entry)
-                }
-            } else {
-                let list = reg.value.field("entries")?
-                while list.next_elem()? is .Some(e) {
-                    let entry = d.object()
-                    d.set_str(entry, "key", e.field("key")?.as_str()?)
-                    if e.get_field("value")? is .Some(v) && !(v.kind()? is .Null) {
-                        let value = nbt_from_typed_json(v, mut d)?
-                        d.set(entry, "value", value)
-                    }
-                    d.push(entries, entry)
-                }
-            }
-            d.set(root, "entries", entries)
-            emit(t.client, mut s, true, "configuration", "registry_data", d, root)
-        }
-    } catch {
-        std.json.Bad { .. } => s.close("bad registry data for ${version_name(t.proto)}"),
-        _ => ?,
-    }
-    send_tags(t, mut s)?
+pub fn finish_client_config(t: Tables, mut s: Session) {
+    for i in 0..t.configuration.len() { s.send_down(t.configuration[i].view_of()) }
     let d = Doc {}
     let done = d.object()
     emit(t.client, mut s, true, "configuration", "finish_configuration", d, done)
