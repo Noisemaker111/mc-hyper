@@ -16,6 +16,8 @@ priv fn exec_invoke_op(
     base_local: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     gc_safepoint(mut vm.state, sp, next_local_base)
+    // Call-heavy code never runs one frame long enough for the loop safepoint to report.
+    if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of()) }
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     let site = site_get(vm.state, cidx, idx)

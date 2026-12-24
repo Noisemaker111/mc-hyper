@@ -990,6 +990,9 @@ priv fn try_phase3_stream_and_reflect_native_d(
             for _ in 0u64..n { d.push(0u32) }
             return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_of(comp), move d) }))
         }
+        if name == "multiNewArray" && desc == "(Ljava/lang/Class;[I)Ljava/lang/Object;" {
+            return .Some(.Some(.Ref { id: reflect_multi_array(mut state, args[0u64], args[1u64])? }))
+        }
         if name == "getLength" && desc == "(Ljava/lang/Object;)I" {
             let ar = jval_as_ref(args[0u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -1250,4 +1253,33 @@ priv fn try_phase3_stream_and_reflect_native_d(
         }
     }
     .None
+}
+
+/// `Array.newInstance(component, int...)`: every dimension is checked before anything is allocated.
+/// @derived java/lang/reflect/Array.multiNewArray
+priv fn reflect_multi_array(mut state: VmState, component: JvmVal, dims: JvmVal) -> u32 fails { JvmError } {
+    let cr = jval_as_ref(component)?
+    let dr = jval_as_ref(dims)?
+    if cr == 0u32 || dr == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .ClassObj { idx: ci } = state.heap.kinds.view_of()[cr.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Array.newInstance expected Class" }
+    }
+    let .IntArray { idx: di } = state.heap.kinds.view_of()[dr.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Array.newInstance expected int[]" }
+    }
+    let comp = state.heap.class_objs.view_of()[ci.to_u64()].clone()
+    let counts: Vec<i32> = state.heap.int_arrays.view_of()[di.to_u64()].clone()
+    if counts.is_empty() || counts.len() > 255u64 || comp == "V" {
+        let ex = state.heap.alloc_host_exception("java/lang/IllegalArgumentException", "")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    let desc: str = if comp.len() == 1u64 || comp.starts_with("[") { comp.clone() } else { "L$comp;" }
+    for n in counts.view_of() {
+        if n < 0i32 {
+            let ex = state.heap.alloc_host_exception("java/lang/NegativeArraySizeException", "$n")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        desc = "[$desc"
+    }
+    alloc_multi_array(mut state.heap, desc, 0u64, counts.view_of())?
 }

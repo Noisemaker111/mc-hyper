@@ -46,6 +46,14 @@ public class Arrays {
             note(w.getLowerBounds().length);
         }
         note(type.hashCode() == type.hashCode());
+        // Several dimensions at once, as chunk and noise caches build them.
+        int[][][] cube = (int[][][]) java.lang.reflect.Array.newInstance(int.class, 2, 3, 4);
+        cube[1][2][3] = 7;
+        note(cube.length * cube[0].length * cube[0][0].length + cube[1][2][3] + cube.getClass().getName());
+        Object names = java.lang.reflect.Array.newInstance(String[].class, 2, 0);
+        note(names.getClass().getName() + java.lang.reflect.Array.getLength(names));
+        try { java.lang.reflect.Array.newInstance(long.class, 1, -1); } catch (NegativeArraySizeException e) { note("negative"); }
+        try { java.lang.reflect.Array.newInstance(long.class, new int[0]); } catch (IllegalArgumentException e) { note("empty"); }
         throw new RuntimeException("R:" + OUT);
     }
 }
