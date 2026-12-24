@@ -214,10 +214,13 @@ const REPORT_STEPS: u64 = 2_000_000_000u64
 
 /// A long boot says where it is on stderr, so a run that is cut off still shows how far it got.
 /// @derived JVMS §2.6 frames
-priv fn report_progress(mut state: VmState, classes: [LoadedClass], cidx: u64, method_idx: u64) needs { AotBridgeC } {
+priv fn report_progress(mut state: VmState, classes: [LoadedClass]) needs { AotBridgeC } {
+    let depth = state.call_stack.len()
+    if depth == 0u64 { return }
+    let .Method { cid, midx } = state.call_stack.view_of()[depth - 1u64] else { return }
     state.next_report = state.ops_executed + REPORT_STEPS
     let seconds = (std.perf.now_ns() - state.started_ns) / 1_000_000_000u64
-    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} in ${classes[cidx].methods.view_of()[method_idx].full_key}"
+    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} in ${classes[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key}"
     AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
 }
 
@@ -262,7 +265,6 @@ priv fn exec_frame_body(
             vm.state.ops_executed += 0x10000u64
             local_ops = 0u64
             loop_safepoint(mut vm, sp, next_local_base)
-            if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of(), cidx, method_idx) }
             if vm.state.ops_executed > limit {
                 fail .StepLimitExceeded { steps: vm.state.ops_executed }
             }

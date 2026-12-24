@@ -475,9 +475,10 @@ priv fn dump_line(text: str) needs { AotBridgeC } {
     let _written = AotBridgeC.posix_dump_line(std.bytes.of_str(text).view_of())
 }
 
-/// Every 65,536 instructions of a frame: the collector's turn, and a requested thread dump.
+/// Every 65,536 instructions of a frame: the collector's turn, a progress line and a requested thread dump.
 /// @derived HotSpot safepoint polling
 priv fn loop_safepoint(mut vm: Vm, stack_top: u64, locals_top: u64) needs { AotBridgeC } {
     gc_safepoint(mut vm.state, stack_top, locals_top)
+    if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of()) }
     if AotBridgeC.posix_dump_wanted() != 0i64 { dump_threads(vm) }
 }
