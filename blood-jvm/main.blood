@@ -739,7 +739,8 @@ priv fn cmd_run_woven(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     0u8
 }
 
-priv fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> str {
+/// @derived java/lang/Throwable.toString
+fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> str {
     let out = ""
     let cur = ref_id
     let depth: u64 = 0u64
@@ -855,6 +856,12 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         return 1u8
     }
 
+    // Java's default directory must be absolute, so a relative `--pack` is resolved here.
+    if !pack_dir.starts_with("/") {
+        let cwd: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
+        if cwd is .Some(dir) { pack_dir = if pack_dir == "." { dir.clone() } else { "$dir/$pack_dir" } }
+    }
+
     let t_total0 = std.perf.now_ns()
     let spec = discover_pack(pack_dir, jmods_dir)
     let entry_class = if !entry_override.is_empty() { entry_override } else { spec.main_class.clone() }
@@ -907,7 +914,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
 
     // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list
     // or map a pack got depended on load order. Link them first: a pack only sees the real ones.
-    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap", "java/util/BitSet", "java/util/UUID", "java/util/Optional"] {
+    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap"] {
         if vm.classpath.class_entries.contains(jdk_class) {
             let _linked = try vm.ensure_class_loaded(jdk_class)
         }

@@ -30,6 +30,19 @@ Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time
 
 HotSpot conformance matches and the original Mojang 1.21.1 `OctahedralGroup` passes all 48 inverse checks on both runtimes. Blood JVM tests: 23/23. No garbage collector or live pack tick demonstrated in this run.
 
+### Batch G, module split and cooperative threads (2026-12-24)
+
+Same four inputs, one run each, at host load about 17-27, so wall times are not a speed comparison. Packs run further, so wall time and RSS rose. There is still no garbage collector, no woven class is loaded, and no pack reaches a server tick. Java threads run to completion cooperatively; they are not preempted.
+
+| Real input | Before: classes / woven / wall / peak RSS | After: classes / woven / wall / peak RSS | Next blocker |
+|---|---:|---:|---|
+| Vanilla 1.21.1 | 2,068 / 0 / 267 s / 2,637,948 KiB | 3,938 / 0 / 524.05 s / 3,925,264 KiB | `Class.getResource` in `Main.main` data loading |
+| ATM10 8.7 | 1,418 (mod 8) / 0 / 120 s / 4,278,184 KiB | 1,614 (mod 17) / 0 / 202.76 s / 4,600,968 KiB | `NoCode(UnionPathFilter.test)` while NeoForge discovers mods |
+| Forge 47.4.28, 1.20.1 | 1,062 / 0 / 128.7 s / 1,715,556 KiB | 1,342 / 0 / 238.84 s / 3,013,072 KiB | `ClassCastException` in ModLauncher `TypesafeMap.get` |
+| Fabric Loader 0.16.14, 1.21.1 | 425 / 0 / 1.2 s / 87,504 KiB | 578 / 0 / 4.96 s / 311,212 KiB | The server jar the bundler extracts is not visible to the NIO read path |
+
+Cached classpath index, same binary: Fabric 798 ms scanned to 28 ms cached; Vanilla 287 ms to 40 ms. A rebuilt VM rescans once. A one-line rebuild took 10.0 s after the module split and 36.3 s before it (one sample each). HotSpot conformance matches; Blood JVM tests 23/23.
+
 ## Cross-version & loader matrix (honest end-to-end status)
 
 **Refract / embedded MC Hyper, headless:** 1.12.2, 1.20.1, 1.21.1 and 1.21.4 each received all

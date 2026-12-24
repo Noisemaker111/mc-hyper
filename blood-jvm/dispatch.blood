@@ -6,12 +6,6 @@ namespace jvm
 /// Attempt to satisfy a method invocation via a pure-Blood host function.
 /// Returns `.Some(Option<JvmVal>)` if handled natively (inner `Option` is the Java return value),
 /// or `.None` if this call should resolve to loaded JVM bytecode.
-priv fn is_collection_factory(owner: str, name: str) -> bool {
-    ((owner == "java/util/List" || owner == "java/util/Set" || owner == "java/util/Map") && (name == "of" || name == "copyOf" || name == "ofEntries" || name == "entry"))
-        || (owner == "java/util/Collections" && (name.starts_with("empty") || name.starts_with("singleton") || name.starts_with("unmodifiable") || name.starts_with("synchronized") || name == "newSetFromMap"))
-        || (owner == "java/util/Arrays" && name == "asList")
-}
-
 priv fn try_host_native(
     owner: str,
     name: str,
@@ -20,10 +14,6 @@ priv fn try_host_native(
     classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
-    // Packs build collections with the JDK's own factories, never stand-ins.
-    if !state.pack_root.is_empty() && is_collection_factory(owner, name) {
-        return .None
-    }
     if try_string_get_bytes_into(owner, name, desc, args, mut state)? is .Some(res) {
         return .Some(res)
     }

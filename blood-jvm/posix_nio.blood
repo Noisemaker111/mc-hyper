@@ -77,6 +77,16 @@ priv fn resolve_posix_host_path(state: VmState, raw: str) -> str {
     }
 }
 
+/// Deterministic inode from the normalized path, so file keys of one file compare equal.
+/// @derived sun/nio/fs/UnixFileKey
+priv fn inode_of_path(path_key: str) -> i64 {
+    let ino: u64 = 14695981039346656037u64
+    for i in 0u64..path_key.len() {
+        ino = std.u64.wrapping_mul(ino ^ path_key.byte(i).to_u64(), 1099511628211u64)
+    }
+    (ino & 0x7fff_ffff_ffff_ffffu64).to_i64()
+}
+
 /// @derived sun/nio/fs/UnixException
 priv fn throw_unix_exception(classes: [LoadedClass], mut state: VmState, errno: i32) -> JvmError {
     if find_loaded_class_idx(classes, "sun/nio/fs/UnixException") is .Some(ucid) {
@@ -115,12 +125,7 @@ priv fn fill_unix_file_attrs(
     if slots.lookup("st_uid") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(1000i32) }
     if slots.lookup("st_gid") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_int(1000i32) }
     if slots.lookup("st_dev") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1i64) }
-    // Deterministic inode hash from normalized path so UnixFileKey equality works
-    let ino: u64 = 14695981039346656037u64
-    for i in 0u64..path_key.len() {
-        ino = std.u64.wrapping_mul(ino ^ path_key.byte(i).to_u64(), 1099511628211u64)
-    }
-    if slots.lookup("st_ino") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long((ino & 0x7fff_ffff_ffff_ffffu64).to_i64()) }
+    if slots.lookup("st_ino") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(inode_of_path(path_key)) }
     if slots.lookup("st_mtime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
     if slots.lookup("st_atime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
     if slots.lookup("st_ctime_sec") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1_700_000_000i64) }
@@ -961,6 +966,21 @@ pub fn try_unix_nio_native(
             }
             return .Some(.None)
         }
+    }
+
+    if owner == "sun/nio/ch/FileKey" && name == "init" && desc == "(Ljava/io/FileDescriptor;)V" {
+        state.native_calls += 1u64
+        let key = jval_as_ref(args[0u64])?
+        let fd = read_fd_int(classes, state, jval_as_ref(args[1u64])?)
+        if fd < 100i32 || (fd - 100i32).to_u64() >= state.open_files.len() { fail throw_unix_exception(classes, mut state, 9i32) }
+        let path = state.open_files.view_of()[(fd - 100i32).to_u64()].path.clone()
+        if key != 0u32 && state.heap.kinds.view_of()[key.to_u64() - 1u64] is .Instance { idx } {
+            let cid = state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+            let slots = classes[cid].instance_field_slots
+            if slots.lookup("st_dev") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(1i64) }
+            if slots.lookup("st_ino") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(inode_of_path(path)) }
+        }
+        return .Some(.None)
     }
 
     // ── sun/nio/ch/UnixFileDispatcherImpl & FileDispatcherImpl (POSIX fd pread/read/size/seek JNI) ──
