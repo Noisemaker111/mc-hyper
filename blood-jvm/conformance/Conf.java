@@ -33,6 +33,9 @@ public class Conf {
   }
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
+    var ref = new java.util.concurrent.atomic.AtomicReference<String>();
+    ref.setPlain("a"); ref.setRelease(ref.getPlain() + "b"); ref.setOpaque(ref.getAcquire() + "c");
+    r.append(ref.getOpaque()).append(ref.compareAndExchange("x", "y")).append(ref.weakCompareAndSetVolatile(ref.get(), "z")).append(ref.get()).append('|');
     try { new Bad(); r.append("made"); } catch(Throwable t) { r.append(t.getClass().getSimpleName()).append(t.getCause().getClass().getSimpleName()); }
     try { Bad.touch(); r.append("ran"); } catch(Throwable t) { r.append(t.getClass().getSimpleName()); }
     try { r.append(Worse.v); } catch(ExceptionInInitializerError t) { r.append(t.getCause().getMessage()); }

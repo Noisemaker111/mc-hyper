@@ -358,10 +358,11 @@ priv fn try_phase2_java_base_native_e(
             if args.len() >= 2u64 { state.heap.atomics[ai] = args[1u64] }
             return .Some(.None)
         }
-        if name == "get" {
+        // One thread runs Java at a time, so every memory-order variant is the plain access.
+        if name == "get" || name == "getPlain" || name == "getOpaque" || name == "getAcquire" {
             return .Some(.Some(state.heap.atomics.view_of()[ai]))
         }
-        if name == "set" || name == "lazySet" {
+        if name == "set" || name == "lazySet" || name == "setPlain" || name == "setOpaque" || name == "setRelease" {
             state.heap.atomics[ai] = args[1u64]
             return .Some(.None)
         }
@@ -370,7 +371,13 @@ priv fn try_phase2_java_base_native_e(
             state.heap.atomics[ai] = args[1u64]
             return .Some(.Some(prev))
         }
-        if name == "compareAndSet" || name == "weakCompareAndSet" || name == "weakCompareAndSetPlain" {
+        if name == "compareAndExchange" || name == "compareAndExchangeAcquire" || name == "compareAndExchangeRelease" {
+            let cur = state.heap.atomics.view_of()[ai]
+            if cur == args[1u64] { state.heap.atomics[ai] = args[2u64] }
+            return .Some(.Some(cur))
+        }
+        if name == "compareAndSet" || name == "weakCompareAndSet" || name == "weakCompareAndSetPlain"
+            || name == "weakCompareAndSetVolatile" || name == "weakCompareAndSetAcquire" || name == "weakCompareAndSetRelease" {
             let cur = state.heap.atomics.view_of()[ai]
             let ok = cur == args[1u64]
             if ok { state.heap.atomics[ai] = args[2u64] }
