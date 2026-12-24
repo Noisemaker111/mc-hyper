@@ -52,6 +52,8 @@ Subtype checks are cached per class and target. Before, they were 45% of early b
 
 A cold boot still interprets from op 0. There is no VM checkpoint: Java frames live on the native stack, so a snapshot cannot be resumed by a rebuilt binary.
 
+Compiling DataFixerUpper with `blood-mod-aot` during boot was tried and is not wired in: 3,739 methods loaded, the same 2,703 classes, and 21.8 CPU seconds against 15.6 without it (one run each). All but 49 of the compiled methods call back into the VM.
+
 ## Headless JVM startup — 1.21.1 and 1.20.1
 
 Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time and peak RSS are for the whole process up to its blocker; the packs did not reach a common runnable endpoint.
