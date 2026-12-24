@@ -878,12 +878,14 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     // 2. Build zero-decompression priority-ordered lazy ClassPathIndex
-    let built = build_pack_classpath(spec, woven_dir)
+    let archives = ordered_pack_archives(spec)
+    let built = build_cached_classpath(archives.view_of(), !spec.module_path_jars.is_empty(), woven_dir, jvm_cache_root())
     let cp = built.0
     cp.trace_loads = trace_loads
     let cp_stats = built.1
     let idx_ms = cp_stats.elapsed_ns.to_f64() / 1_000_000.0f64
-    write_line("PACK_INDEX archives=${cp_stats.archives_indexed} classes=${cp_stats.classes_indexed}(woven=${cp_stats.woven_indexed},server=${cp_stats.server_indexed},lib=${cp_stats.lib_indexed},mod=${cp_stats.mod_indexed},jmod=${cp_stats.jmod_indexed}) services=${cp_stats.services_indexed} | ${idx_ms} ms")?
+    let index_status = if built.2 { "CACHE_HIT" } else { "SCANNED" }
+    write_line("PACK_INDEX archives=${cp_stats.archives_indexed} classes=${cp_stats.classes_indexed}(woven=${cp_stats.woven_indexed},server=${cp_stats.server_indexed},lib=${cp_stats.lib_indexed},mod=${cp_stats.mod_indexed},jmod=${cp_stats.jmod_indexed}) services=${cp_stats.services_indexed} | ${idx_ms} ms status=$index_status")?
 
     // 3. Configure VM with lazy classpath, real pack `-D` system properties, and read-only pack_root
     let vm = Vm.new()
@@ -900,6 +902,11 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     // 4. HotSpot Phase-1 bootstrap: install OpenJDK's real `JavaLangAccess` (`System$1`) into `SharedSecrets`
     if vm.classpath.class_entries.contains("java/lang/System") {
         let _jla = try vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
+    }
+
+    // NIO natives report errno by throwing this class, so it must exist before the first syscall.
+    if vm.classpath.class_entries.contains("sun/nio/fs/UnixException") {
+        let _unix = try vm.ensure_class_loaded("sun/nio/fs/UnixException")
     }
 
     // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`

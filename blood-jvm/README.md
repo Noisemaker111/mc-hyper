@@ -30,6 +30,9 @@ How it executes:
 - Field references resolve from the class named in the constant pool (JVMS §5.4.3.2), so obfuscated subclasses that reuse a field name read the right slot.
 - A `<clinit>` that throws is caught by the instruction that triggered it (`ExceptionInInitializerError`, then `NoClassDefFoundError`). `Unsafe` field offsets are not HotSpot's byte layout, so layout probes such as JOML's fall back to their safe path.
 - Field and method sites cache their resolution per receiver class after first use.
+- Packs run the JDK's own `java.util.stream`, including over host-held lists and sets. `Class.getProtectionDomain` points at the archive that defined the class, and `Class.newInstance` runs its constructor.
+- VM-raised exceptions (null, array bounds, divide by zero) are catchable in the frame that raised them, and become real JDK objects the first time Java asks for behavior a shim lacks.
+- The archive index is cached under `~/.cache/mc-hyper/jar-index`, keyed by every archive's content and the `blood-jvm` binary; a second run of a pack reads it back (`PACK_INDEX ... status=CACHE_HIT`).
 - Classes from pack JARs report a stable `Module` (named per JAR on module-path launches).
 - `Objects` equality, hashing and string conversion call the Java overrides on real objects. `StringBuilder.append(Object)` and `StringBuffer.append(Object)` use the object's `toString()`, including when the JDK constructs a JAR URL. Invoking an instance method on null throws into the invoking method's Java exception table.
 - `ClassLoader.findLoadedClass` queries classes already defined in the indexed application classpath for that loader; it does not start a load or expose those classes as already loaded by arbitrary custom loaders.

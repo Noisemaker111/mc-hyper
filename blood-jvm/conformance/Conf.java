@@ -10,6 +10,7 @@ public class Conf {
   static class Worse { static int v; static { if(true) throw new IllegalStateException("x"); } }
   static class Base { private String b="name"; int n=1; String name(){ return b; } }
   static class Sub extends Base { private boolean b=true; int n=2; String both(){ return name()+b+n+((Base)this).n; } }
+  public static class Made { int n = 7; public Made() {} }
   static class Key {
     final String value;
     Key(String value) { this.value = value; }
@@ -82,6 +83,15 @@ public class Conf {
     ClassLoader isolated = new ClassLoader(null) {};
     r.append(isolated.loadClass("java.lang.String") == String.class).append('|');
     try { isolated.loadClass("Conf"); } catch (ClassNotFoundException ex) { r.append("not-bootstrap|"); }
+    r.append(Stream.of(1,2,3,4).reduce(Integer::sum).get()).append(Stream.<Integer>empty().reduce(Integer::max).isPresent()).append(Stream.of(1).isParallel()).append('|');
+    r.append(Stream.concat(al.stream(), new HashSet<>(List.of("z")).stream()).map(String::valueOf).collect(Collectors.joining(","))).append('|');
+    r.append(Stream.iterate(1,x->x*2).skip(2).limit(4).toList()).append(Arrays.stream(new String[]{"b","a","b"}).distinct().sorted().toList()).append(Optional.of("o").stream().count()).append('|');
+    try (Stream<String> closing = List.of("c").stream().onClose(()->r.append("closed"))) { r.append(closing.findFirst().get()); }
+    r.append(IntStream.range(0,5).boxed().collect(Collectors.groupingBy(x->x%2))).append('|');
+    r.append(Made.class.newInstance().n).append(Conf.class.getProtectionDomain().getCodeSource().getLocation().getPath().endsWith("server.jar")).append(String.class.getProtectionDomain().getCodeSource()).append('|');
+    r.append(java.nio.file.Files.deleteIfExists(java.nio.file.Path.of("conf-no-such-file"))).append('|');
+    try { Object[] none = new Object[1]; none[0].toString(); } catch (NullPointerException ex) { ex.printStackTrace(System.err); r.append(ex.getClass().getSimpleName()).append(ex.getCause() == null).append(ex.getSuppressed().length).append('|'); }
+    try { int[] two = new int[2]; two[5] = 1; } catch (ArrayIndexOutOfBoundsException ex) { StackTraceElement[] st = ex.getStackTrace(); r.append(st != null).append('|'); }
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }

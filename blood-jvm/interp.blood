@@ -1159,6 +1159,8 @@ pub struct VmState {
     pub open_files: Vec<JvmOpenFile>
     pub open_dirs: Vec<JvmOpenDir>
     pub native_mem: Vec<u8>
+    /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
+    pub protection_domains: Map<u32, u32>
     pub defined_modules_by_pkg: Map<str, u32>
     /// Stable `Module` objects for pack classes: one named module per module name, one unnamed module.
     pub named_module_refs: Map<str, u32>
@@ -1227,6 +1229,7 @@ pub fn Vm.new() -> Vm {
             open_files: [],
             open_dirs: [],
             native_mem: [],
+            protection_domains: Map.new(),
             defined_modules_by_pkg: Map.new(),
             named_module_refs: Map.new(),
             module_names: Map.new(),
@@ -3219,6 +3222,133 @@ priv fn try_host_collection_ref(
     .Some(.None)
 }
 
+/// `new cname(args)` through the class's own constructor bytecode.
+priv fn construct_real(
+    mut vm: Vm,
+    cname: str,
+    ctor_desc: str,
+    ctor_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let cid = vm.ensure_class_loaded(cname)?
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let .Some(ctor) = resolve_method_walk_vm(mut vm, cid, "<init>$ctor_desc")? else {
+        fail .MethodNotFound { class_name: cname.clone(), name: "<init>", descriptor: ctor_desc.clone() }
+    }
+    let new_ref = alloc_object_by_name(mut vm, cname, sp, next_local_base)?
+    vm.state.locals_buf[next_local_base] = .Ref { id: new_ref }
+    let slot = next_local_base + 1u64
+    for arg in ctor_args {
+        vm.state.locals_buf[slot] = arg
+        slot += if jval_is_cat2(arg) { 2u64 } else { 1u64 }
+    }
+    let _done = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+    new_ref
+}
+
+/// The domain HotSpot's class loaders give a class: the code source is the archive that
+/// defined it (woven classes keep their original archive), and JDK modules have none.
+priv fn class_protection_domain(
+    mut vm: Vm,
+    cname: str,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let archive: u32 = 0xffff_ffffu32
+    if vm.classpath.class_entries.lookup(cname) is .Some(loc) {
+        let found = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+        if !found.is_jmod {
+            archive = if found.parent_archive == 0xffff_ffffu32 { loc.archive_idx } else { found.parent_archive }
+        }
+    }
+    if vm.state.protection_domains.lookup(archive) is .Some(domain) { return domain }
+    let source: u32 = 0u32
+    if archive != 0xffff_ffffu32 {
+        let path = vm.state.heap.alloc_string(vm.classpath.archives.view_of()[archive.to_u64()].path.clone())
+        let file = construct_real(mut vm, "java/io/File", "(Ljava/lang/String;)V", [.Ref { id: path }], sp, next_local_base)?
+        let uri = invoke_receiver_dispatch(mut vm, "toURI", "()Ljava/net/URI;", [.Ref { id: file }], sp, next_local_base)? ?? jval_null()
+        let url = invoke_receiver_dispatch(mut vm, "toURL", "()Ljava/net/URL;", [uri], sp, next_local_base)? ?? jval_null()
+        source = construct_real(mut vm, "java/security/CodeSource", "(Ljava/net/URL;[Ljava/security/cert/Certificate;)V", [url, jval_null()], sp, next_local_base)?
+    }
+    let domain = construct_real(mut vm, "java/security/ProtectionDomain", "(Ljava/security/CodeSource;Ljava/security/PermissionCollection;)V", [.Ref { id: source }, jval_null()], sp, next_local_base)?
+    vm.state.protection_domains.insert(archive, domain)
+    domain
+}
+
+/// VM-raised exceptions are host records until Java asks one for behavior no shim has: then it
+/// becomes, in place (same reference), a real instance that runs the JDK's `Throwable` bytecode.
+priv fn materialize_host_exception(
+    mut vm: Vm,
+    ref_id: u32,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let slot = ref_id.to_u64() - 1u64
+    let .HostExceptionObj { idx } = vm.state.heap.kinds.view_of()[slot] else {
+        fail .TypeMismatch { detail: "materialize of a non-exception" }
+    }
+    let data = vm.state.heap.exceptions.view_of()[idx.to_u64()]
+    let cname = data.class_name.clone()
+    let message = data.message.clone()
+    let cause = data.cause_ref
+    let cid = vm.ensure_class_loaded(cname)?
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
+    let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+    for d in defs { fields.push(d) }
+    if !message.is_empty() && vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(at) {
+        fields[at] = .Ref { id: vm.state.heap.alloc_string(move message) }
+    }
+    if vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup("cause") is .Some(at) {
+        fields[at] = .Ref { id: if cause != 0u32 { cause } else { ref_id } }
+    }
+    let real = vm.state.heap.alloc_instance(cid, move fields)
+    let kind = vm.state.heap.kinds.view_of()[real.to_u64() - 1u64]
+    let _placeholder = try vm.state.heap.kinds.pop()
+    vm.state.heap.kinds[slot] = kind
+    cid
+}
+
+/// A real `java.util.stream` pipeline over elements a host object holds, so every
+/// operation (spliterator, close, execution mode, reductions) is the JDK's own bytecode.
+priv fn real_array_stream(
+    move refs: Vec<u32>,
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let array = vm.state.heap.alloc_ref_array(move refs)
+    let arrays = vm.ensure_class_loaded("java/util/Arrays")?
+    ensure_class_init(mut vm, arrays, sp, next_local_base)?
+    let desc = "([Ljava/lang/Object;)Ljava/util/stream/Stream;"
+    let .Some(factory) = resolve_method_walk_vm(mut vm, arrays, "stream$desc")? else {
+        fail .MethodNotFound { class_name: "java/util/Arrays", name: "stream", descriptor: desc }
+    }
+    vm.state.locals_buf[next_local_base] = .Ref { id: array }
+    exec_frame(mut vm, factory.0, factory.1, sp, next_local_base)?
+}
+
+/// Elements of a host collection or `Optional`, in iteration order.
+priv fn host_element_refs(receiver: u32, heap: JvmHeap) -> Option<Vec<u32>> {
+    let items: [JvmVal] = match heap.kinds.view_of()[receiver.to_u64() - 1u64] {
+        .ArrayListObj { idx } => heap.array_lists.view_of()[idx.to_u64()].view_of()
+        .HashSetObj { idx } => heap.hash_sets.view_of()[idx.to_u64()].view_of()
+        .OptionalObj { idx } => {
+            let value = heap.optionals.view_of()[idx.to_u64()]
+            let one: Vec<u32> = []
+            if value is .Ref { id } && id != 0u32 { one.push(id) }
+            return .Some(move one)
+        }
+        _ => return .None
+    }
+    let refs: Vec<u32> = Vec.with_capacity(items.len())
+    for item in items {
+        refs.push(match item { .Ref { id } => id, _ => 0u32 })
+    }
+    .Some(move refs)
+}
+
 /// Higher-order callback & reflective-execution host shims that may re-enter the JVM
 /// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
 /// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
@@ -3334,6 +3464,28 @@ priv fn try_callback_host_native(
         }
         vm.state.locals_buf[next_local_base] = jval_int(8i32)
         return .Some(exec_frame(mut vm, alloc.0, alloc.1, sp + call_args.len(), next_local_base)?)
+    }
+
+    if has_recv && mname == "stream" && mdesc == "()Ljava/util/stream/Stream;" && !vm.state.pack_root.is_empty() {
+        let receiver = jval_as_ref(call_args[0u64])?
+        if receiver != 0u32 && host_element_refs(receiver, vm.state.heap) is .Some(refs) {
+            vm.state.native_calls += 1u64
+            return .Some(real_array_stream(move refs, mut vm, sp, next_local_base)?)
+        }
+    }
+
+    if has_recv && owner == "java/lang/Class" && !vm.state.pack_root.is_empty()
+        && ((mname == "getProtectionDomain" && mdesc == "()Ljava/security/ProtectionDomain;") || (mname == "newInstance" && mdesc == "()Ljava/lang/Object;")) {
+        let class_ref = jval_as_ref(call_args[0u64])?
+        if class_ref != 0u32 && vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            vm.state.native_calls += 1u64
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            let above = sp + call_args.len()
+            if mname == "getProtectionDomain" {
+                return .Some(.Some(.Ref { id: class_protection_domain(mut vm, cname, above, next_local_base)? }))
+            }
+            return .Some(.Some(.Ref { id: construct_real(mut vm, cname, "()V", [], above, next_local_base)? }))
+        }
     }
 
     // ── java/util/stream/Stream higher-order operations ──
@@ -4013,17 +4165,7 @@ priv fn try_callback_host_native(
                             let pinternal = pfqcn.replace(".", "/")
                             prov_objs.push(vm.state.heap.alloc_service_provider(move pinternal))
                         }
-                        let array = vm.state.heap.alloc_ref_array(move prov_objs)
-                        // Execute the JDK factory itself so the discovered providers enter
-                        // a real BaseStream with spliterator, close and execution-mode semantics.
-                        let arrays = vm.ensure_class_loaded("java/util/Arrays")?
-                        ensure_class_init(mut vm, arrays, sp, next_local_base)?
-                        let desc = "([Ljava/lang/Object;)Ljava/util/stream/Stream;"
-                        let .Some(factory) = resolve_method_walk_vm(mut vm, arrays, "stream$desc")? else {
-                            fail .MethodNotFound { class_name: "java/util/Arrays", name: "stream", descriptor: desc }
-                        }
-                        vm.state.locals_buf[next_local_base] = .Ref { id: array }
-                        return .Some(exec_frame(mut vm, factory.0, factory.1, sp, next_local_base)?)
+                        return .Some(real_array_stream(move prov_objs, mut vm, sp, next_local_base)?)
                     }
                 }
             }
@@ -5734,7 +5876,17 @@ priv fn exec_frame(
     let ops0 = if prof_on { vm.state.ops_executed } else { 0u64 }
     let outer_child = vm.state.profile_child_ops
     vm.state.profile_child_ops = 0u64
-    let res = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals)
+    // A handler in this frame catches what any of its instructions raises, VM errors included.
+    let pc: u64 = 0u64
+    let thrown: u32 = 0u32
+    let res = loop {
+        let attempt = try exec_frame_body(mut vm, class_id, method_idx, base_sp, base_local, max_locals, mut pc, thrown)
+        let .Err(fault) = attempt else { break attempt }
+        let .Some(handler) = catch_in_frame(mut vm, cidx, method_idx, pc, fault) else { break attempt }
+        pc = handler.0
+        thrown = handler.1
+        vm.state.unwound_stack.clear()
+    }
     if prof_on {
         let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
         let delta = vm.state.ops_executed - ops0
@@ -5790,6 +5942,27 @@ priv fn exec_frame(
     }
 }
 
+/// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
+priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: JvmError) -> Option<(u64, u32)> {
+    if vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.is_empty() { return .None }
+    let ex: u32 = match fault {
+        .UncaughtException { ref_id, .. } => ref_id
+        .NullPointer { .. } => vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+        .Arithmetic { detail } => vm.state.heap.alloc_host_exception("java/lang/ArithmeticException", detail.clone())
+        .ArrayIndexOutOfBounds { index, len } => vm.state.heap.alloc_host_exception("java/lang/ArrayIndexOutOfBoundsException", "Index $index out of bounds for length $len")
+        _ => return .None
+    }
+    let handler = find_exception_handler(
+        vm.classes.view_of(),
+        vm.classes.view_of()[cidx],
+        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+        pc,
+        ex,
+        vm.state.heap,
+    )?
+    .Some((handler, ex))
+}
+
 priv fn exec_frame_body(
     mut vm: Vm,
     class_id: u32,
@@ -5797,6 +5970,8 @@ priv fn exec_frame_body(
     base_sp: u64,
     base_local: u64,
     max_locals: u64,
+    mut pc: u64,
+    thrown: u32,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     let cidx = class_id.to_u64()
     let bc_len = vm.classes.view_of()[cidx].methods.view_of()[method_idx].bytecode.len()
@@ -5814,8 +5989,11 @@ priv fn exec_frame_body(
         vm.state.aot.interp_calls += 1u64
     }
 
-    let pc: u64 = 0u64
     let sp: u64 = base_sp
+    if thrown != 0u32 {
+        vm.state.eval_stack[sp] = .Ref { id: thrown }
+        sp += 1u64
+    }
     let local_ops: u64 = 0u64
     let limit = vm.state.max_steps
     if vm.state.ops_executed > limit {
@@ -7235,7 +7413,7 @@ priv fn exec_frame_body(
                         continue
                     }
                 }
-                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
                     || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
                     || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
                         && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder")) {
@@ -7517,6 +7695,7 @@ priv fn exec_frame_body(
                         match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
                             .Instance { idx: iidx } => vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                             // Immutable host values run the real JDK bytecode for anything without a shim.
+                             .HostExceptionObj { .. } => materialize_host_exception(mut vm, recv_ref, sp + arg_count, next_local_base)?
                              .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
                                 let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
                                 vm.ensure_class_loaded(recv_cls)?
