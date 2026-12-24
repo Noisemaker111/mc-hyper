@@ -1,0 +1,342 @@
+/// The recipe book from 1.21.2 on. The client no longer receives recipes: it gets the item sets its
+/// workstations accept, the stonecutter's offers, and a numbered "display" for every recipe it has
+/// unlocked. The server's 1.21.1 recipes are kept per session and drawn as those displays.
+namespace refract
+
+/// The server's recipes, by the number the client knows each one by.
+pub struct RecipeBook {
+    pub doc: Doc
+    pub list: u32 = 0
+    pub ids: Map<str, u64> = Map.new()
+    /// Recipe groups, numbered for the client.
+    pub groups: Map<str, i64> = Map.new()
+}
+
+/// A deep copy of one value into another tree; displays reuse ingredients, and item translation
+/// rewrites a stack in place.
+priv fn copy_value(from: Doc, id: u32, mut to: Doc) -> u32 {
+    let i = id.to_u64()
+    let kids: Vec<u32> = []
+    for k in 0..from.n[i].kids.len() { kids.push(copy_value(from, from.n[i].kids[k], mut to)) }
+    to.add(Node {
+        kind: from.n[i].kind,
+        tag: from.n[i].tag,
+        slot: from.n[i].slot,
+        name: from.n[i].name.clone(),
+        i: from.n[i].i,
+        f: from.n[i].f,
+        s: from.n[i].s.clone(),
+        b: copy_bytes(from.n[i].b.view_of()),
+        kids: kids,
+    })
+}
+
+priv fn slot_display(mut d: Doc, kind: str) -> u32 {
+    let out = d.object()
+    d.set_str(out, "type", kind)
+    out
+}
+
+priv fn item_display(t: Tables, mut d: Doc, name: str) -> u32 {
+    for id in 0..t.item_names.len() {
+        if t.item_names[id] != name { continue }
+        let out = slot_display(mut d, "item")
+        let mapped = if id < t.items.len() { t.items[id].to_i64() } else { 0 }
+        d.set_int(out, "data", mapped)
+        return out
+    }
+    slot_display(mut d, "empty")
+}
+
+/// One server stack as the client shows it.
+priv fn stack_display(t: Tables, book: Doc, stack: u32, mut d: Doc) -> u32 {
+    if book.num(stack, "itemCount") <= 0 { return slot_display(mut d, "empty") }
+    let out = slot_display(mut d, "item_stack")
+    let copy = copy_value(book, stack, mut d)
+    d.set(out, "data", copy)
+    convert_slots(t, mut d, out, false)
+    out
+}
+
+/// An ingredient: any one of its stacks.
+priv fn choice_display(t: Tables, book: Doc, ingredient: u32, mut d: Doc) -> u32 {
+    let n = book.count(ingredient)
+    if n == 0 { return slot_display(mut d, "empty") }
+    if n == 1 { return stack_display(t, book, book.at(ingredient, 0), mut d) }
+    let list = d.list()
+    for i in 0..n {
+        let one = stack_display(t, book, book.at(ingredient, i), mut d)
+        d.push(list, one)
+    }
+    let out = slot_display(mut d, "composite")
+    d.set(out, "data", list)
+    out
+}
+
+/// The client item ids of an ingredient's stacks, without repeats.
+priv fn add_items(t: Tables, book: Doc, ingredient: u32, mut seen: Set<i64>, mut d: Doc, list: u32) {
+    for i in 0..book.count(ingredient) {
+        let id = book.num(book.at(ingredient, i), "itemId")
+        if id < 0 || id.to_u64() >= t.items.len() { continue }
+        let mapped = t.items[id.to_u64()].to_i64()
+        if !seen.insert(mapped) { continue }
+        let v = d.int(mapped)
+        d.push(list, v)
+    }
+}
+
+priv fn property_set(t: Tables, b: RecipeBook, name: str, kind: str, field: str, mut d: Doc) -> u32 {
+    let items = d.list()
+    let seen: Set<i64> = Set.new()
+    for i in 0..b.doc.count(b.list) {
+        let recipe = b.doc.at(b.list, i)
+        let type_of = b.doc.string(recipe, "type")
+        if !(type_of == kind || kind == "smithing" && type_of.starts_with("minecraft:smithing_")) { continue }
+        let .Some(data) = b.doc.find(recipe, "data") else { continue }
+        if b.doc.find(data, field) is .Some(ingredient) { add_items(t, b.doc, ingredient, mut seen, mut d, items) }
+    }
+    let out = d.object()
+    d.set_str(out, "name", "minecraft:$name")
+    d.set(out, "items", items)
+    out
+}
+
+/// What each workstation takes, and what the stonecutter makes.
+priv fn declare(t: Tables, mut s: Session, b: RecipeBook) {
+    let d = Doc {}
+    let root = d.object()
+    let sets = d.list()
+    let wanted = [
+        ("furnace_input", "minecraft:smelting", "ingredient"), ("blast_furnace_input", "minecraft:blasting", "ingredient"),
+        ("smoker_input", "minecraft:smoking", "ingredient"), ("campfire_input", "minecraft:campfire_cooking", "ingredient"),
+        ("smithing_template", "smithing", "template"), ("smithing_base", "smithing", "base"), ("smithing_addition", "smithing", "addition"),
+    ]
+    for i in 0..7 {
+        let (name, kind, field) = wanted[i]
+        let set = property_set(t, b, name, kind, field, mut d)
+        d.push(sets, set)
+    }
+    d.set(root, "recipes", sets)
+    let cuts = d.list()
+    for i in 0..b.doc.count(b.list) {
+        let recipe = b.doc.at(b.list, i)
+        if b.doc.string(recipe, "type") != "minecraft:stonecutting" { continue }
+        let .Some(data) = b.doc.find(recipe, "data") else { continue }
+        let .Some(ingredient) = b.doc.find(data, "ingredient") else { continue }
+        let .Some(result) = b.doc.find(data, "result") else { continue }
+        let ids = d.list()
+        let seen: Set<i64> = Set.new()
+        add_items(t, b.doc, ingredient, mut seen, mut d, ids)
+        let input = d.object()
+        d.set(input, "ids", ids)
+        let cut = d.object()
+        d.set(cut, "input", input)
+        let shown = stack_display(t, b.doc, result, mut d)
+        d.set(cut, "slotDisplay", shown)
+        d.push(cuts, cut)
+    }
+    d.set(root, "stoneCutterRecipes", cuts)
+    emit(t.client, mut s, true, "play", "declare_recipes", d, root)
+}
+
+/// The book's tab for a recipe, as the display protocol numbers it.
+priv fn category(kind: str, old: i64) -> i64 {
+    if kind == "minecraft:smelting" { 4 + old }
+    else if kind == "minecraft:blasting" { if old == 1 { 7 } else { 8 } }
+    else if kind == "minecraft:smoking" { 9 }
+    else if kind == "minecraft:stonecutting" { 10 }
+    else if kind.starts_with("minecraft:smithing_") { 11 }
+    else if kind == "minecraft:campfire_cooking" { 12 }
+    else { old }
+}
+
+priv fn station(kind: str) -> str {
+    if kind == "minecraft:smelting" { "furnace" }
+    else if kind == "minecraft:blasting" { "blast_furnace" }
+    else if kind == "minecraft:smoking" { "smoker" }
+    else if kind == "minecraft:campfire_cooking" { "campfire" }
+    else if kind == "minecraft:stonecutting" { "stonecutter" }
+    else if kind.starts_with("minecraft:smithing_") { "smithing_table" }
+    else { "crafting_table" }
+}
+
+/// The display of recipe `at` and the items it needs; nothing for the recipes the game makes up
+/// while crafting (dyeing, cloning), which have no page in the book.
+priv fn display_of(t: Tables, b: RecipeBook, at: u64, mut d: Doc, needs: u32) -> Option<u32> {
+    let recipe = b.doc.at(b.list, at)
+    let kind = b.doc.string(recipe, "type")
+    let .Some(data) = b.doc.find(recipe, "data") else { return .None }
+    let out = d.object()
+    let fields = d.object()
+    let inputs: Vec<u32> = []
+    if kind == "minecraft:crafting_shaped" || kind == "minecraft:crafting_shapeless" {
+        let .Some(grid) = b.doc.find(data, "ingredients") else { return .None }
+        let shaped = kind == "minecraft:crafting_shaped"
+        d.set_str(out, "type", if shaped { "crafting_shaped" } else { "crafting_shapeless" })
+        let list = d.list()
+        for i in 0..b.doc.count(grid) {
+            let cell = b.doc.at(grid, i)
+            // A shaped grid is read column by row; flattened it is the order on the wire.
+            let n = if shaped { b.doc.count(cell) } else { 1 }
+            for k in 0..n {
+                let ingredient = if shaped { b.doc.at(cell, k) } else { cell }
+                let one = choice_display(t, b.doc, ingredient, mut d)
+                d.push(list, one)
+                inputs.push(ingredient)
+            }
+        }
+        if shaped {
+            d.set_int(fields, "width", b.doc.num(data, "gridWidth"))
+            d.set_int(fields, "height", b.doc.num(data, "gridHeight"))
+        }
+        d.set(fields, "ingredients", list)
+    } else {
+        let smithing = kind.starts_with("minecraft:smithing_")
+        let names = if smithing { ["template", "base", "addition"] } else { ["ingredient", "", ""] }
+        if !smithing && b.doc.find(data, "ingredient").is_none() { return .None }
+        d.set_str(out, "type", if smithing { "smithing" } else if kind == "minecraft:stonecutting" { "stonecutter" } else { "furnace" })
+        for i in 0..3 {
+            if names[i].is_empty() { continue }
+            let .Some(ingredient) = b.doc.find(data, names[i]) else { return .None }
+            let one = choice_display(t, b.doc, ingredient, mut d)
+            d.set(fields, names[i], one)
+            inputs.push(ingredient)
+        }
+        if !smithing && kind != "minecraft:stonecutting" {
+            let fuel = slot_display(mut d, "any_fuel")
+            d.set(fields, "fuel", fuel)
+            d.set_int(fields, "duration", b.doc.num(data, "cookTime"))
+            d.set_float(fields, "experience", b.doc.real(data, "experience"))
+        }
+    }
+    let result = if b.doc.find(data, "result") is .Some(stack) {
+        stack_display(t, b.doc, stack, mut d)
+    } else {
+        // An armour trim makes the piece it was given.
+        let .Some(base) = b.doc.find(data, "base") else { return .None }
+        choice_display(t, b.doc, base, mut d)
+    }
+    d.set(fields, "result", result)
+    let at_table = item_display(t, mut d, station(kind))
+    d.set(fields, "craftingStation", at_table)
+    d.set(out, "data", fields)
+    for i in 0..inputs.len() {
+        if b.doc.count(inputs[i]) == 0 { continue }
+        let ids = d.list()
+        let seen: Set<i64> = Set.new()
+        add_items(t, b.doc, inputs[i], mut seen, mut d, ids)
+        let set = d.object()
+        d.set(set, "ids", ids)
+        d.push(needs, set)
+    }
+    .Some(out)
+}
+
+priv fn add_entries(t: Tables, mut s: Session, b: RecipeBook, d_in: Doc, names: u32, highlight: Set<str>, replace: bool) {
+    let d = Doc {}
+    let root = d.object()
+    let entries = d.list()
+    for i in 0..d_in.count(names) {
+        let name = d_in.n[d_in.at(names, i).to_u64()].s.clone()
+        let .Some(at) = b.ids.lookup(name) else { continue }
+        let needs = d.list()
+        let .Some(display) = display_of(t, b, at, mut d, needs) else { continue }
+        let recipe = b.doc.at(b.list, at)
+        let data = b.doc.find(recipe, "data") ?? recipe
+        let entry = d.object()
+        d.set_int(entry, "displayId", at.to_i64())
+        d.set(entry, "display", display)
+        let group = b.doc.string(data, "group")
+        d.set_int(entry, "group", if group.is_empty() { 0 } else { (b.groups.lookup(group) ?? -1) + 1 })
+        d.set_int(entry, "category", category(b.doc.string(recipe, "type"), b.doc.num(data, "category")))
+        d.set(entry, "craftingRequirements", needs)
+        let row = d.object()
+        d.set(row, "recipe", entry)
+        d.set_int(row, "flags", if highlight.contains(name) { 3 } else { 0 })
+        d.push(entries, row)
+    }
+    d.set(root, "entries", entries)
+    d.set_int(root, "replace", if replace { 1 } else { 0 })
+    emit(t.client, mut s, true, "play", "recipe_book_add", d, root)
+}
+
+priv fn settings(t: Tables, mut s: Session, d_in: Doc, root_in: u32) {
+    let d = Doc {}
+    let root = d.object()
+    let pairs = [
+        ("craftingGuiOpen", "craftingBookOpen"), ("craftingFilteringCraftable", "filteringCraftable"),
+        ("smeltingGuiOpen", "smeltingBookOpen"), ("smeltingFilteringCraftable", "filteringSmeltable"),
+        ("blastGuiOpen", "blastFurnaceOpen"), ("blastFilteringCraftable", "filteringBlastFurnace"),
+        ("smokerGuiOpen", "smokerBookOpen"), ("smokerFilteringCraftable", "filteringSmoker"),
+    ]
+    for i in 0..8 {
+        let (to, from) = pairs[i]
+        d.set_int(root, to, d_in.num(root_in, from))
+    }
+    emit(t.client, mut s, true, "play", "recipe_book_settings", d, root)
+}
+
+/// A server recipe packet, for a client that reads displays.
+pub fn display_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
+    if name == "declare_recipes" {
+        let .Some(list) = d.find(root, "recipes") else { return }
+        let b = RecipeBook { doc: Doc {}, list: 0 }
+        b.list = copy_value(d, list, mut b.doc)
+        for i in 0..b.doc.count(b.list) {
+            let recipe = b.doc.at(b.list, i)
+            b.ids.insert(b.doc.string(recipe, "name"), i)
+            if b.doc.find(recipe, "data") is .Some(data) {
+                let group = b.doc.string(data, "group")
+                if !group.is_empty() && !b.groups.contains(group) { b.groups.insert(group, b.groups.len().to_i64()) }
+            }
+        }
+        declare(t, mut s, b)
+        s.book = .Some(b)
+    } else if s.book is .Some(b) {
+        if name == "craft_recipe_response" {
+            let .Some(at) = b.ids.lookup(d.string(root, "recipe")) else { return }
+            let x = Doc {}
+            let out = x.object()
+            x.set_int(out, "windowId", d.num(root, "windowId"))
+            let needs = x.list()
+            let .Some(display) = display_of(t, b, at, mut x, needs) else { return }
+            x.set(out, "recipeDisplay", display)
+            emit(t.client, mut s, true, "play", "craft_recipe_response", x, out)
+            return
+        }
+        let action = d.num(root, "action")
+        let .Some(first) = d.find(root, "recipes1") else { return }
+        if action == 2 {
+            let x = Doc {}
+            let out = x.object()
+            let ids = x.list()
+            for i in 0..d.count(first) {
+                if b.ids.lookup(d.n[d.at(first, i).to_u64()].s) is .Some(at) {
+                    let v = x.int(at.to_i64())
+                    x.push(ids, v)
+                }
+            }
+            x.set(out, "recipeIds", ids)
+            emit(t.client, mut s, true, "play", "recipe_book_remove", x, out)
+            return
+        }
+        let highlight: Set<str> = Set.new()
+        // On joining, the second list is what to highlight; an addition highlights what it adds.
+        let fresh: Option<u32> = if action == 0 { d.find(root, "recipes2") } else { .Some(first) }
+        if fresh is .Some(list) {
+            for i in 0..d.count(list) { let _ = highlight.insert(d.n[d.at(list, i).to_u64()].s.clone()) }
+        }
+        if action == 0 { settings(t, mut s, d, root) }
+        add_entries(t, mut s, b, d, first, highlight, action == 0)
+    }
+}
+
+/// A clicked recipe goes back to the server by name.
+pub fn recipe_name_up(s: Session, mut d: Doc, name: str, root: u32) {
+    let field = if name == "craft_recipe_request" { "recipeId" } else if name == "displayed_recipe" { "recipeId" } else { return }
+    let .Some(b) = s.book else { return }
+    let at = d.num(root, field)
+    if at < 0 || at.to_u64() >= b.doc.count(b.list) { return }
+    let recipe = b.doc.string(b.doc.at(b.list, at.to_u64()), "name")
+    d.set_str(root, if name == "craft_recipe_request" { "recipe" } else { "recipeId" }, recipe)
+}

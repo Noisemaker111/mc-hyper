@@ -4,9 +4,14 @@ namespace refract
 
 pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
     if name != "declare_recipes" && name != "unlock_recipes" && name != "craft_recipe_response" { return false }
-    if numeric(t.proto) || display_protocol(t.proto) {
-        // 1.8 and 1.12.2 use frozen numeric recipe IDs; 1.21.2 on uses the recipe display protocol.
+    if numeric(t.proto) {
+        // 1.8 builds its recipes in and 1.12.2 numbers its own: neither can be told the server's.
         s.drop_packet(name)
+        return true
+    }
+    if display_protocol(t.proto) {
+        display_recipes(t, mut s, name, mut d, root)
+        s.translated += 1
         return true
     }
     if name == "declare_recipes" && !t.serializers.is_empty() { keep_known_recipes(t, mut d, root) }

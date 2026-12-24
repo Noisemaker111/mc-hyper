@@ -32,8 +32,11 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   server of that version sends. Custom datapack registries/tags aren't translated.
 
 The Play adapters translate scoreboard updates, boss bars, advancements, positional sounds and
-particles where the target protocol can represent them. The 1.18.2–1.20.6 adapters also project 1.21.1
-recipe declarations by serializer and converts ingredient/result stacks through the item tables.
+particles where the target protocol can represent them. The 1.16.5–1.21.1 adapters also send 1.21.1
+recipe declarations by serializer, with ingredient and result stacks converted through the item tables.
+1.21.3 and 1.21.4 get their recipe book instead (`recipe_book.blood`): one numbered display per unlocked
+recipe, the workstation item sets and the stonecutter's offers, and their book clicks reach the server
+under the recipe's name.
 
 ### What a client is shown
 
@@ -52,7 +55,7 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 | 1.20.4 | 126 / 4 / 0 | 1,538 / 6 / 67 | 1,290 |
 | 1.20.6 | 130 / 0 / 0 | 1,605 / 0 / 6 | 1,290 |
 | 1.21.1 | 130 / 0 / 0 | 1,611 / 0 / 0 | 1,290 |
-| 1.21.3, 1.21.4 | 128 / 2 / 0 | 1,609 / 0 / 2 | not translated |
+| 1.21.3, 1.21.4 | 128 / 2 / 0 | 1,609 / 0 / 2 | 1,276 (14 special crafting recipes have no page) |
 
 A silent sound is one whose audio the client does not ship. MC Hyper itself sends no recipe
 packets; the recipe column applies to the standalone adapter in front of a stock server.
@@ -106,5 +109,6 @@ to record it again.
 Registry/slot coverage is not gameplay parity. Clients before 1.17 display a 256-block vertical
 window starting at server Y −64; 1.8.9 and 1.12.2 cannot represent all newer particles, sounds, or
 command metadata, and 1.8.9 has no boss bar packet (it draws one from the dragon) and no resource
-pack. The 1.8.9 and 1.12.2 numeric recipe book and the recipe-display protocol of 1.21.3 and later remain open, and MC Hyper
+pack. 1.8.9 and 1.12.2 get no recipe packets (1.8.9 builds its book itself; 1.12.2 numbers recipes
+itself), and MC Hyper
 does not yet expose its full recipe/advancement registry in Play. Versions not listed above are not supported yet.

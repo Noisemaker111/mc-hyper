@@ -138,11 +138,32 @@ function play (client, entities, sounds, recipes) {
     client.write('entity_sound_effect', { sound, soundCategory: 0, entityId: 1000 + id, volume: 1, pitch: 1, seed: [0, 0] })
   }
   client.writeRaw(recipes)
+  // Unlock the whole book: from 1.21.2 a client only ever hears of unlocked recipes.
+  client.write('unlock_recipes', { action: 0, craftingBookOpen: false, filteringCraftable: false, smeltingBookOpen: false, filteringSmeltable: false, blastFurnaceOpen: false, filteringBlastFurnace: false, smokerBookOpen: false, filteringSmoker: false, recipes1: [...vanillaRecipes().keys()], recipes2: [] })
   client.write('system_chat', { content: { type: 'string', value: 'end-of-registries' }, isActionBar: false })
+  // A click in the book must reach the server as the recipe's name; say back what arrived.
+  const say = value => client.write('system_chat', { content: { type: 'string', value }, isActionBar: false })
+  client.on('craft_recipe_request', p => say(`asked ${p.recipe}`))
+  client.on('displayed_recipe', p => say(`shown ${p.recipeId}`))
 }
 
-async function collect (version, port) {
-  const got = { spawned: new Map(), named: new Map(), sounds: new Map(), entitySounds: new Map(), recipes: null, errors: [] }
+async function checkClicks (version, client, got) {
+  const ids = [got.book[0], got.book[got.book.length - 1]].map(e => e.recipe.displayId)
+  const heard = []
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${version}: recipe clicks unanswered (${heard})`)), 10000)
+    client.on('system_chat', p => {
+      heard.push(text(p.content))
+      if (heard.length === 2) { clearTimeout(timer); resolve() }
+    })
+    client.write('craft_recipe_request', { windowId: 0, recipeId: ids[0], makeAll: false })
+    client.write('displayed_recipe', { recipeId: ids[1] })
+  })
+  assert.deepEqual(heard, [`asked ${got.sent[ids[0]]}`, `shown ${got.sent[ids[1]]}`], `${version}: recipe clicks`)
+}
+
+async function collect (version, port, sent) {
+  const got = { spawned: new Map(), named: new Map(), sounds: new Map(), entitySounds: new Map(), recipes: null, errors: [], sent }
   const client = createClient({ host, port, version, username: 'p' + version.replaceAll('.', ''), auth: 'offline' })
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${version}: no end marker (${got.spawned.size} entities, ${got.sounds.size} sounds; ${got.errors[0] ?? 'no errors'})`)), 60000)
@@ -165,10 +186,15 @@ async function collect (version, port) {
         const protocol = mcData(version).version.version
         if (n === 'entity_sound_effect') got.entitySounds.set(p.entityId - 1000, p.sound?.soundId ?? (protocol < 759 ? p.soundId : p.soundId - 1))
       }
-      if (n === 'declare_recipes') got.recipes = p.recipes
+      if (n === 'declare_recipes') {
+        if (p.stoneCutterRecipes) got.workstations = p
+        else got.recipes = p.recipes
+      }
+      if (n === 'recipe_book_add') got.book = p.entries
       if ((n === 'system_chat' || n === 'chat') && text(p.content ?? p.message) === 'end-of-registries') { clearTimeout(timer); resolve() }
     })
   })
+  if (got.book) await checkClicks(version, client, got)
   client.removeAllListeners('end')
   client.end()
   assert.deepEqual(got.errors, [], `${version}: packets the client could not parse`)
@@ -245,7 +271,49 @@ function checkSounds (version, got, sounds) {
   return { total: server.length, exact, renamed, silent }
 }
 
+// From 1.21.2 a client gets one numbered display per unlocked recipe; match them to Mojang's files by
+// what they make and take.
+function checkBook (version, got, recipes) {
+  const theirs = names(version, 'item')
+  const itemsByName = mcData(SERVER).itemsByName
+  const slot = shown => {
+    if (shown.type === 'empty' || shown.type === 'any_fuel') return []
+    if (shown.type === 'composite') return shown.data.flatMap(slot)
+    assert.equal(shown.type, 'item_stack', `${version}: ${shown.type} display`)
+    const custom = shown.data.components?.find(c => c.type === 'item_name')?.data
+    if (custom === undefined) return [theirs[shown.data.itemId]]
+    return [Object.keys(itemsByName).find(n => itemsByName[n].displayName === text(custom))]
+  }
+  const known = names => names.map(n => renames[n] && !itemsByName[n] ? renames[n] : n)
+  const kind = type => type.startsWith('crafting_') ? type : type.startsWith('smithing_') ? 'smithing' : type === 'stonecutting' ? 'stonecutter' : 'furnace'
+  const paged = [...recipes].filter(([, r]) => !bare(r.type).startsWith('crafting_special_') && bare(r.type) !== 'crafting_decorated_pot' && bare(r.type) !== 'crafting_transmute')
+  assert.ok(got.book, `${version}: no recipe book`)
+  assert.equal(got.book.length, paged.length, `${version}: recipes in the book`)
+  let results = 0; let inputs = 0
+  const order = new Map(got.sent.map((id, at) => [at, id]))
+  for (const { recipe } of got.book) {
+    const id = order.get(recipe.displayId)
+    const want = recipes.get(id)
+    assert.ok(want, `${version}: display ${recipe.displayId} names no recipe`)
+    const { type, data } = recipe.display
+    assert.equal(type, kind(bare(want.type)), `${version} ${id}: display type`)
+    const taken = [data.ingredients, data.ingredient, data.template, data.base, data.addition].flat().filter(Boolean).flatMap(slot)
+    for (const name of known(taken)) assert.ok(want.inputs.has(name) || want.inputs.has(renames[name]), `${version} ${id}: takes ${name}`)
+    assert.ok(!want.inputs.size || taken.length, `${version} ${id}: no ingredients`)
+    inputs += taken.length
+    if (want.result) {
+      const [name] = known(slot(data.result))
+      assert.ok(name === want.result.name || name === renames[want.result.name], `${version} ${id}: makes ${name}, not ${want.result.name}`)
+      results++
+    }
+  }
+  const cut = [...recipes.values()].filter(r => bare(r.type) === 'stonecutting').length
+  assert.equal(got.workstations.stoneCutterRecipes.length, cut, `${version}: stonecutter offers`)
+  return { total: recipes.size, translated: got.book.length, results, inputs }
+}
+
 function checkRecipes (version, got, recipes) {
+  if (got.book) return checkBook(version, got, recipes)
   if (!got.recipes) return { total: recipes.size, translated: 0 }
   const theirs = names(version, 'item')
   // Stand-ins share display names (every smithing template is "Smithing Template"), so one is
@@ -303,10 +371,18 @@ function checkRecipes (version, got, recipes) {
   return { total: recipes.size, translated: got.recipes.length, results, inputs }
 }
 
+// The recipe names in the order the stock server's packet lists them.
+function sentOrder (packet) {
+  const { createDeserializer } = require('minecraft-protocol')
+  const parser = createDeserializer({ state: 'play', isServer: false, version: SERVER })
+  return parser.parsePacketBuffer(packet).data.params.recipes.map(r => r.name)
+}
+
 async function main () {
   versions.forEach(correctProtocol)
   const capture = JSON.parse(readFileSync(join(cache, SERVER, 'capture.json'), 'utf8'))
   const recipePacket = Buffer.from(capture.recipes, 'hex')
+  const sent = sentOrder(recipePacket)
   const recipes = vanillaRecipes()
   const entities = names(SERVER, 'entity'); const sounds = names(SERVER, 'sound')
   const soundCache = new Map()
@@ -325,7 +401,7 @@ async function main () {
     const failures = []
     for (const version of versions) {
       try {
-        const got = await collect(version, proxyPort)
+        const got = await collect(version, proxyPort, sent)
         const e = checkEntities(version, got)
         const s = checkSounds(version, got, soundsOf)
         const r = checkRecipes(version, got, recipes)
