@@ -1,0 +1,56 @@
+/// The embedded listener also serves immutable generated packs to the game's HTTP downloader.
+namespace refract
+
+pub fn pack_filename(proto: i32, hash: str) -> str { "refract-$proto-$hash.zip" }
+
+pub fn pack_origin(host: str, port: u64) -> str {
+    // The handshake host becomes a URL authority. Accept DNS and IPv4 only here; an operator
+    // can set an explicit origin when a reverse proxy, SRV record or IPv6 needs another one.
+    if host.is_empty() || port == 0 { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !valid { return "" }
+    }
+    "http://$host:$port"
+}
+
+pub fn looks_like_pack_get(rx: [u8]) -> bool {
+    let signature = "GET /"
+    let seen = if rx.len() < signature.len() { rx.len() } else { signature.len() }
+    for i in 0..seen { if rx[i] != signature.byte(i) { return false } }
+    seen > 0u64
+}
+
+pub fn answer_pack_get(lib: Library, mut s: Session) fails { Bad } {
+    let request = s.client_rx.view_of()
+    // Limit parsing to one HTTP request header. Don't interpret any trailing body or pipeline.
+    if request.len() > 8192u64 { fail Bad.Length }
+    let end = 0u64
+    for i in 3..request.len() {
+        if request[i - 3] == '\r' && request[i - 2] == '\n' && request[i - 1] == '\r' && request[i] == '\n' {
+            end = i + 1
+            break
+        }
+    }
+    if end == 0u64 { return }
+    let head = utf8(request[0..end])?
+    let lines = head.lines()
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "GET" || (words[2].trim() != "HTTP/1.1" && words[2].trim() != "HTTP/1.0") {
+        fail Bad.Schema
+    }
+    let versions = [P_1_12_2, P_1_20_1]
+    for i in 0..versions.len() {
+        let proto = versions[i]
+        if lib.packs.lookup(proto) is .Some(pack) && words[1] == "/${pack_filename(proto, pack.hash)}" {
+            s.to_client.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: ${pack.zip.len()}\r\nConnection: close\r\n\r\n")
+            s.to_client.push_bytes(pack.zip.view_of())
+            s.close("resource pack sent")
+            return
+        }
+    }
+    s.to_client.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    s.close("unknown resource pack")
+}

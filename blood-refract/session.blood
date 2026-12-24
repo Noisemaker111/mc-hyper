@@ -17,6 +17,8 @@ pub struct Library {
     pub v763: Tables
     pub v767: Tables
     pub v769: Tables
+    pub packs: Map<i32, Pack> = Map.new()
+    pub pack_base_url: str = ""
 }
 
 pub fn Library.load() -> Library fails { Bad } {
@@ -165,8 +167,8 @@ priv fn handshake(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     let id = get_var(body, mut c)?
     if id != 0 { fail Bad.Schema }
     s.proto = get_var(body, mut c)?
-    let _ = get_str(body, mut c)?
-    let _ = get_be(body, mut c, 2)?
+    let host = get_str(body, mut c)?
+    let port = get_be(body, mut c, 2)?
     let next = get_var(body, mut c)?
     if s.proto == SERVER_PROTO {
         s.mode = M_PASSTHROUGH
@@ -178,6 +180,13 @@ priv fn handshake(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     } else {
         s.mode = M_LOGIN
         if !supported(s.proto) { refuse(lib, mut s, "Use Minecraft 1.12.2, 1.20.1, 1.21.1 or 1.21.4 on this server.") }
+        if lib.packs.lookup(s.proto) is .Some(pack) {
+            let origin = if lib.pack_base_url.is_empty() { pack_origin(host, port) } else { lib.pack_base_url.clone() }
+            if !origin.is_empty() {
+                s.pack_hash = pack.hash.clone()
+                s.pack_url = "$origin/${pack_filename(s.proto, pack.hash)}"
+            }
+        }
     }
 }
 
@@ -352,6 +361,10 @@ pub fn feed_client(lib: Library, mut s: Session, data: [u8]) fails { Bad } {
         return
     }
     s.client_rx.push_bytes(data)
+    if s.mode == M_HANDSHAKE && !lib.packs.is_empty() && looks_like_pack_get(s.client_rx.view_of()) {
+        answer_pack_get(lib, mut s)?
+        return
+    }
     while s.mode != M_CLOSED && s.mode != M_PASSTHROUGH {
         let .Some(f) = next_frame(s.client_rx.view_of(), -1)? else { break }
         consume(mut s.client_rx, f.consumed)

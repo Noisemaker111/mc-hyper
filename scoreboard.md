@@ -26,6 +26,8 @@ and 42 states on the wire: 65,536 cell comparisons for 1.12.2, 98,304 per modern
 native 1.21.1. The generated table covers all 1,060 blocks / 26,684 states; those totals are not
 live-placement coverage. The 1.21.4 login matches the unmodified Mojang server JAR's 325 synced
 entries in 12 registries and 546 tags in 13 registries. Recipe/gameplay parity remains open.
+With the unmodified Mojang 1.21.1 client JAR, the same MC Hyper port also served both packs:
+693/693 item models for 1.12.2 and 80/80 for 1.20.1, downloaded headlessly with matching hashes.
 
 Component probes (region decoding, wire handshakes, static JAR scans, or protocol-bot runs) never count as playable modpack support.
 

@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict')
 const { mkdtempSync, cpSync, rmSync, readFileSync } = require('node:fs')
 const { spawn } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const { once } = require('node:events')
 const net = require('node:net')
 const { tmpdir } = require('node:os')
@@ -13,8 +14,8 @@ const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
 
-const [binary, world, stockConfig] = process.argv.slice(2)
-if (!binary || !world || !stockConfig) throw new Error('Usage: node mchyper.cjs <mchyper-blood> <real 1.21.1 world> <1.21.4 stock config capture.json>')
+const [binary, world, stockConfig, clientJar] = process.argv.slice(2)
+if (!binary || !world || !stockConfig) throw new Error('Usage: node mchyper.cjs <mchyper-blood> <real 1.21.1 world> <1.21.4 stock config capture.json> [1.21.1 client.jar]')
 const stock = JSON.parse(readFileSync(stockConfig, 'utf8'))
 const password = 'local-refract-test'
 const host = '127.0.0.1'
@@ -52,6 +53,21 @@ function rcon (port) {
 
 const normalize = groups => Object.fromEntries(groups.map(({ tagType, tags }) =>
   [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [tagName, [...entries].sort((a, b) => a - b)]))]))
+function packModels (zip) {
+  const eocd = zip.length - 22 // generated archives have no ZIP comment
+  assert.equal(zip.readUInt32LE(eocd), 0x06054b50)
+  let offset = zip.readUInt32LE(eocd + 16)
+  const names = new Set()
+  for (let i = 0; i < zip.readUInt16LE(eocd + 10); i++) {
+    assert.equal(zip.readUInt32LE(offset), 0x02014b50)
+    const size = zip.readUInt16LE(offset + 28)
+    const file = zip.toString('utf8', offset + 46, offset + 46 + size)
+    const item = /^assets\/refract\/models\/item\/(.+)\.json$/.exec(file)
+    if (item) names.add(item[1])
+    offset += 46 + size + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32)
+  }
+  return names
+}
 const oldNames = new Map()
 for (const [id, full] of Object.entries(legacy)) {
   const name = full.split('[')[0].slice(10)
@@ -65,7 +81,7 @@ async function verify (version, port, admin) {
   const registries = {}
   const packets = new Set()
   const slots = new Map()
-  let position, chunk, tags, failure
+  let position, chunk, tags, pack, failure
   let wake = () => {}
   client.on('error', e => { failure = e; wake() })
   client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
@@ -78,6 +94,7 @@ async function verify (version, port, admin) {
       client.write('teleport_confirm', { teleportId: p.teleportId })
     }
     if (meta.name === 'map_chunk') chunk = p
+    if (meta.name === 'resource_pack_send') pack = p
     if (meta.name === 'chunk_batch_finished') client.write('chunk_batch_received', { chunksPerTick: 25 })
     if (meta.name === 'set_slot' && p.windowId === 0) slots.set(p.slot, p.item)
     wake()
@@ -95,11 +112,27 @@ async function verify (version, port, admin) {
   }
   try {
     await wait(() => position && chunk, 'play position and a real chunk')
+    let packBytes = 0, models
+    if (clientJar && (version === '1.12.2' || version === '1.20.1')) {
+      const offer = await wait(() => pack, 'generated resource pack offer')
+      const url = new URL(offer.url)
+      assert.equal(url.host, `${host}:${port}`)
+      const response = await fetch(url, { signal: deadline })
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('content-type'), 'application/zip')
+      const bytes = Buffer.from(await response.arrayBuffer())
+      assert.equal(createHash('sha1').update(bytes).digest('hex'), offer.hash)
+      assert.equal(bytes.readUInt32LE(0), 0x04034b50, 'ZIP local file signature')
+      models = packModels(bytes)
+      assert.equal((await fetch(new URL('/missing.zip', url), { signal: deadline })).status, 404)
+      packBytes = bytes.length
+    }
     if (version === '1.21.4') {
       assert.deepEqual(registries, Object.fromEntries(Object.entries(stock.registries).map(([id, r]) => [id, r.wire])))
       assert.deepEqual(normalize(tags), normalize(stock.tags))
     }
     let items = 0, custom = 0
+    const customNames = new Set()
     for (const item of source.itemsArray) {
       if (!item.id) continue // air is the empty stack
       slots.clear()
@@ -115,6 +148,7 @@ async function verify (version, port, admin) {
           assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
           assert.ok(actual.itemDamage > 0 && actual.nbtData?.value?.Unbreakable, item.name)
           assert.equal(actual.nbtData.value.display.value.Name.value, item.displayName)
+          customNames.add(item.name)
           custom++
         }
       } else if (data.itemsByName[item.name]) {
@@ -122,11 +156,13 @@ async function verify (version, port, admin) {
       } else {
         assert.ok(data.items[actual.itemId] && actual.nbtData?.value?.CustomModelData, item.name)
         assert.equal(JSON.parse(actual.nbtData.value.display.value.Name.value).text, item.displayName)
+        customNames.add(item.name)
         custom++
       }
       items++
     }
-    return { version, chunk, items, custom, packets: packets.size, registries: Object.keys(registries).length,
+    if (models) assert.deepEqual(models, customNames, `${version}: model for every missing item`)
+    return { version, chunk, items, custom, packBytes, packets: packets.size, registries: Object.keys(registries).length,
       tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
   } finally {
     deadline.removeEventListener('abort', abort)
@@ -179,7 +215,8 @@ async function main () {
   cpSync(world, join(root, 'world'), { recursive: true })
   rmSync(join(root, 'world/playerdata'), { force: true, recursive: true })
   const server = spawn(resolve(binary), ['--host', host, '--port', '0', '--rcon-port', '0', '--rcon-password', password,
-    '--world', join(root, 'world'), '--radius', '1', '--compress', '256'], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
+    '--world', join(root, 'world'), '--radius', '1', '--compress', '256',
+    ...(clientJar ? ['--refract-client-jar', resolve(clientJar)] : [])], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
   const exited = once(server, 'exit')
   let admin
   try {
@@ -200,7 +237,7 @@ async function main () {
     const native = results.find(r => r.version === '1.21.1').chunk
     for (const r of results) {
       const blocks = checkChunk(native, r)
-      console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags`)
+      console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags${r.packBytes ? `, ${r.packBytes} resource pack bytes` : ''}`)
     }
   } finally {
     admin?.socket.destroy()

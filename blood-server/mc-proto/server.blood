@@ -220,7 +220,13 @@ pub fn serve_live_20tps(
     shared: SharedPayloads,
     move host: WorldHost,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } fails { std.sys.IoError } {
-    serve_live_20tps_with_rcon(listener, -1, cfg, shared, move host)?
+    let lib = load_refract("", "") catch {
+        std.sys.IoError { kind, path } => {
+            host.release()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    serve_live_20tps_with_rcon(listener, -1, cfg, shared, lib, move host)?
 }
 
 pub fn serve_live_20tps_with_rcon(
@@ -228,14 +234,9 @@ pub fn serve_live_20tps_with_rcon(
     rcon_raw_fd: i32,
     cfg: ServerConfig,
     shared: SharedPayloads,
+    lib: refract.Library,
     move host: WorldHost,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC } fails { std.sys.IoError } {
-    let lib = try { refract.Library.load()? } catch {
-        refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate => {
-            host.release()
-            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "Refract protocol tables" }
-        },
-    }
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -637,6 +638,8 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
         }
     }
 
+    let refract_jar = ""
+    let refract_origin = ""
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -697,6 +700,12 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
         } else if a == "--target-jar" && i + 1u64 < args.len() {
             cfg.target_jar = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--refract-client-jar" && i + 1u64 < args.len() {
+            refract_jar = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--refract-pack-url" && i + 1u64 < args.len() {
+            refract_origin = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--autosave-ticks" && i + 1u64 < args.len() {
             let at: u64 = std.num.parse_u64(args[i + 1u64]) catch {
                 std.Malformed { .. } => DEFAULT_AUTOSAVE_TICKS,
@@ -733,6 +742,12 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
         }
     }
 
+    let lib = load_refract(refract_jar, refract_origin) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("mchyper-blood: Refract startup failed ($kind): $path")
+            return 2u8
+        },
+    }
     let ip = std.sys.Ipv4Addr.parse(cfg.host) catch {
         std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST,
     }
@@ -811,7 +826,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     }
 
     let exit_code: u8 = try {
-        serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, move host)?
+        serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)?
         0u8
     } catch {
         std.sys.IoError { .. } => {

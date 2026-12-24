@@ -73,6 +73,7 @@ BLOOD_RT_SCRUB=1 blood test --release
 # Build and run the live 1.21.1 Blood server on a disposable real .mca world copy
 blood build mchyper_blood.main -o ./mchyper-blood
 ./mchyper-blood --host 127.0.0.1 --port 25565 --radius 2 --compress 256 --world /path/to/world
+# Optional: add --refract-client-jar /path/to/1.21.1/client.jar to serve older clients' item packs on this port.
 
 # Real .mca Anvil/NBT benchmark (Vanilla 1.21.1 & Modded ATM10 r.0.0.mca)
 blood build anvil_bench.main -o ./bench-anvil

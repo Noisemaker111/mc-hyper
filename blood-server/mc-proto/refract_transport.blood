@@ -1,6 +1,36 @@
 /// The in-process socket adapter. Refract drives the real server connection's state machine.
 namespace mc_proto
 
+pub fn load_refract(client_jar: str, origin: str) -> refract.Library needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let lib = refract.Library.load()?
+        if client_jar.is_empty() {
+            if !origin.is_empty() { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "--refract-pack-url requires --refract-client-jar" } }
+            return lib
+        }
+        if !origin.is_empty() && !origin.starts_with("http://") && !origin.starts_with("https://") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "--refract-pack-url requires an HTTP(S) base URL" }
+        }
+        let end = origin.len()
+        while end > 0 && origin.byte(end - 1) == '/' { end -= 1 }
+        lib.pack_base_url = origin[0..end].clone()
+        let jar = std.sys.Fs.read(client_jar)?
+        let versions = [refract.P_1_12_2, refract.P_1_20_1]
+        for i in 0..versions.len() {
+            let v = versions[i]
+            let pack = refract.build_pack(lib.client(v), jar.view_of())?
+            if pack.items == 0 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "--refract-client-jar has no usable 1.21.1 assets" } }
+            std.sys.Stdio.eprintln("mchyper-blood: Refract ${refract.version_name(v)} item pack: ${pack.items} models, ${pack.untextured} use base appearance")
+            lib.packs.insert(v, pack)
+        }
+        lib
+    } catch {
+        refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate =>
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "Refract tables or 1.21.1 client JAR" },
+        _ => ?,
+    }
+}
+
 /// Flush already translated wire bytes (or native frames), retaining partial socket writes.
 pub fn poll_flush_wire(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
     while tx.len() > 0u64 {

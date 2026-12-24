@@ -16,13 +16,18 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
 - All missing older items receive distinct keys: a durability override in 1.12.2 or
   CustomModelData in 1.20.1. The optional resource pack builds item models/textures from an
   operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
-  Placed blocks use fallback states. The embedded server does not yet build or host packs.
+  Placed blocks use fallback states.
 - 1.21.4 configuration sends the 325 entries of all 12 vanilla synced registries, and 546 tags
   in 13 registries. The tag generator resolves nested tags using Mojang's vanilla definitions
   and exact client IDs, and requires the result to match a clean Mojang server's configuration.
   This is the target client's vanilla configuration; custom datapack registries/tags aren't translated.
 
-The optional standalone adapter can still serve packs in front of an offline 1.21.1 server:
+Start MC Hyper with `--refract-client-jar /path/to/1.21.1/client.jar` to build and serve the
+packs on the normal server port. If players need a different advertised HTTP(S) origin, supply
+`--refract-pack-url https://your-minecraft-host`; that origin must forward pack GETs to the
+MC Hyper listener. Without the JAR, older players see the named stand-ins in their base appearance.
+
+The optional standalone adapter can also serve packs in front of an offline 1.21.1 server:
 
 ```sh
 blood build refract_proxy.main -o ./refract-proxy
@@ -36,7 +41,9 @@ blood build refract_proxy.main -o ./refract-proxy
 existing 1.21.1 world. Four clients connect directly, compare the translated block states in
 the same chunk with the native wire stream, and verify all 1,332 giveable items through MC
 Hyper's real inventory path. The 1.21.4 client checks every registry packet byte against stock,
-and every tag membership against stock (set order is irrelevant).
+and every tag membership against stock (set order is irrelevant). Pass the optional client JAR
+to also download both packs from the game port, verify their hashes, and check a model is present
+for every missing item.
 
 From `blood-refract/`, with a clean offline Mojang 1.21.4 server running locally:
 
@@ -44,7 +51,7 @@ From `blood-refract/`, with a clean offline Mojang 1.21.4 server running locally
 bun install --cwd e2e
 node e2e/capture-config.cjs 1.21.4 <stock-port> /tmp/stock-config.json
 blood test refract_tests.blood
-node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> /tmp/stock-config.json
+node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> /tmp/stock-config.json [client-1.21.1.jar]
 ```
 
 To regenerate protocol/registry tables, run `bun install && bun generate.ts` in `gen/`.
