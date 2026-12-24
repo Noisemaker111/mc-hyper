@@ -12,7 +12,7 @@ namespace jvm
 
 /// Compact tagged JVM stack/local/field value.
 /// Floats/doubles store raw IEEE-754 bits so `Eq` and NaN preservation match JVMS.
-@derive(Copy, Eq, Show)
+@repr(C, u32) @derive(Copy, Eq, Show)
 pub enum JvmVal {
     Int { v: i32 }
     Long { v: i64 }
@@ -253,21 +253,21 @@ priv fn exec_frame_body(
         sp += 1u64
     }
     let local_ops: u64 = 0u64
-    let limit = vm.state.max_steps
-    if vm.state.ops_executed > limit {
+    if vm.state.ops_executed > vm.state.max_steps {
         fail .StepLimitExceeded { steps: vm.state.ops_executed }
     }
 
+    let jit = jit_enter_method(mut vm, cidx, method_idx, base_local)
     while pc < code_len {
+        if jit.handle != 0u32 && jit_may_run(code[pc]) {
+            jit_step(mut vm, jit, mut pc, mut sp, next_local_base)?
+            if pc >= code_len { break }
+        }
         let op = code[pc]
         local_ops += 1u64
         if (local_ops & 0xffffu64) == 0u64 {
-            vm.state.ops_executed += 0x10000u64
             local_ops = 0u64
-            loop_safepoint(mut vm, sp, next_local_base)
-            if vm.state.ops_executed > limit {
-                fail .StepLimitExceeded { steps: vm.state.ops_executed }
-            }
+            jit = frame_tick(mut vm, cidx, method_idx, sp, base_local, next_local_base)?
         }
 
         match op {

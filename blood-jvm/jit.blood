@@ -1,0 +1,71 @@
+/// When a method is compiled and how a frame enters its compiled code. A method is compiled once it has been called
+/// `VmState.jit_after` times, or as soon as one frame of it reaches a safepoint in a long loop.
+namespace jvm
+
+pub const JIT_AFTER_CALLS: u32 = 64u32
+
+/// Back-edges compiled code takes before it returns for a safepoint.
+priv const JIT_BUDGET: u64 = 65536u64
+
+/// A frame's way into its compiled code: the handle (0 when interpreted) and where its values are. A frame stays on
+/// one green thread, so the addresses hold for as long as it runs.
+@derive(Copy)
+priv struct JitFrame {
+    handle: u32
+    locals: u64
+    stack: u64
+}
+
+/// Compile the method now if it has not been tried.
+priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
+    let none = JitFrame { handle: 0u32, locals: 0u64, stack: 0u64 }
+    if vm.state.jit_after == 0u32 || vm.state.profile_ops { return none }
+    let handle = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
+    if handle == JIT_NOT_NATIVE { return none }
+    let built = if handle != 0u32 { handle } else { jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()) }
+    if handle == 0u32 { vm.classes[cidx].methods[midx].jit = if built == 0u32 { JIT_NOT_NATIVE } else { built } }
+    if built == 0u32 { return none }
+    let locals = AotBridgeC.jit_addr(vm.state.locals_buf.view_of()) + base_local * 16u64
+    JitFrame { handle: built, locals, stack: AotBridgeC.jit_addr(vm.state.eval_stack.view_of()) }
+}
+
+/// Count a frame of the method and give it the compiled code once it is hot.
+priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
+    let calls = vm.classes.view_of()[cidx].methods.view_of()[midx].calls
+    if calls < vm.state.jit_after {
+        vm.classes[cidx].methods[midx].calls = calls + 1u32
+        return JitFrame { handle: 0u32, locals: 0u64, stack: 0u64 }
+    }
+    jit_force(mut vm, cidx, midx, base_local)
+}
+
+/// Whether compiled code may start at `op`; the others go straight to the interpreter.
+@inline
+priv fn jit_may_run(op: u8) -> bool {
+    op < 0x12u8 || (op >= 0x15u8 && op <= 0x2du8) || (op >= 0x36u8 && op <= 0x4eu8) || (op >= 0x57u8 && op <= 0xabu8) || (op >= 0xc6u8 && op <= 0xc8u8)
+}
+
+/// Run compiled code from `pc` until the next instruction the interpreter must run.
+priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
+    let budget: [u64; 1] = [JIT_BUDGET]
+    let at = AotBridgeC.jit_run(jit.handle, pc.to_u32(), jit.locals, jit.stack, sp, mut budget[0u64..1u64])
+    pc = at >> 32u64
+    sp = at & 0xffffffffu64
+    if budget[0u64] == 0u64 {
+        vm.state.ops_executed += JIT_BUDGET
+        loop_safepoint(mut vm, sp, locals_top)
+        if vm.state.ops_executed > vm.state.max_steps {
+            fail .StepLimitExceeded { steps: vm.state.ops_executed }
+        }
+    }
+}
+
+/// Every 65536 interpreted instructions of a frame: a safepoint, the step limit, and compiling the loop it is in.
+priv fn frame_tick(mut vm: Vm, cidx: u64, midx: u64, sp: u64, base_local: u64, locals_top: u64) -> JitFrame needs { AotBridgeC } fails { JvmError } {
+    vm.state.ops_executed += 0x10000u64
+    loop_safepoint(mut vm, sp, locals_top)
+    if vm.state.ops_executed > vm.state.max_steps {
+        fail .StepLimitExceeded { steps: vm.state.ops_executed }
+    }
+    jit_force(mut vm, cidx, midx, base_local)
+}

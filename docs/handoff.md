@@ -15,18 +15,16 @@ matches HotSpot), and the world no longer crashes on `jdk.jfr` (the module is le
 
 A new world (no `world/` directory) was not run to the end this time.
 
-## Blocker
+## Long runs
 
-A boot cannot be run from an agent session any more: the shell kills every command at 2 minutes (it was 30 and
-then 5 earlier the same day), and a boot takes over 10. Nothing past `Preparing level` can be checked until a
-long run is allowed for it, or the VM is fast enough.
+Commands are killed at 2 minutes, so a boot (over 10 minutes) has to be started detached.
 
 ## Next
 
-1. Compiled code in `blood-jvm`. Interpreting cannot meet the target: stock HotSpot `-Xint` was still at
-   `Preparing level` after 280 s on this world and host, and `blood-jvm` is several times slower per operation than
-   `-Xint` (per-loop times: static call 305 ns against 37, field 126 against 19, `new` 357 against 43).
-2. With a long run: `kill -3 <pid>` at `Preparing level`, then
+1. Compiled code (`jit*.blood`) covers loop arithmetic and control flow only, and the boot is not yet measurably faster.
+   Next: fields and arrays in compiled code, then calls without leaving it. Compare boots by classes loaded and
+   natives run: `ops` counts interpreted instructions only.
+2. With a detached boot: `kill -3 <pid>` at `Preparing level`, then
    `bun tools/client-probe.ts --mode status|play --port <p> --timeout-ms 90000` (joins a stock 1.21.1 server,
    checked 2026-12-24).
 

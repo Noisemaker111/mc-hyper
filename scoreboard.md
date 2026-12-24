@@ -53,6 +53,20 @@ Subtype checks are cached per class and target. Before, they were 45% of early b
 
 A cold boot still interprets from op 0. There is no VM checkpoint: Java frames live on the native stack, so a snapshot cannot be resumed by a rebuilt binary.
 
+Hot loops are compiled to x86-64 (2026-12-24, OVH, load 7-8, Java loops of 2M iterations, ns per iteration; the same build with compiling switched off, then on):
+
+| Loop | Interpreter only | With compiled loops |
+|---|---|---|
+| int/long arithmetic | 92 | 13 |
+| static call | 173 | 153 |
+| virtual call | 201 | 202 |
+| interface call | 308 | 243 |
+| instance field | 75 | 39 |
+| array | 92 | 73 |
+| `new` | 294 | 308 |
+
+HotSpot `-Xint` took 9 ns for the arithmetic loop. An earlier alternating pair on the same host was 1.5-2x slower on every interpreted loop, so treat small differences as noise. The Vanilla boot is **not shown to be faster**: in two runs each the compiled build was level to somewhat ahead, within the host's run-to-run swing.
+
 Compiling DataFixerUpper with `blood-mod-aot` during boot was tried and is not wired in: 3,739 methods loaded, the same 2,703 classes, and 21.8 CPU seconds against 15.6 without it (one run each). All but 49 of the compiled methods call back into the VM.
 
 Object creation and `Object.<init>` are looked up once per call site (2026-12-24, OVH, load 15, one run each): `new` in a loop 1,558 → 357 ns, first 400M ops of the boot 17.4 → 16.0 CPU seconds.

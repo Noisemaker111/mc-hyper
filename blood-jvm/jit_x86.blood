@@ -1,0 +1,123 @@
+/// The x86-64 encodings the baseline compiler emits. Memory operands are `[base + disp32]` with a base of `rbx`,
+/// `r14` or `r15`, none of which needs a SIB byte.
+namespace jvm
+
+priv const RAX: u8 = 0u8
+priv const RCX: u8 = 1u8
+priv const RDX: u8 = 2u8
+/// The frame's local variables.
+priv const LOCALS: u8 = 3u8
+/// The base of the operand arena, its top, and the back-edge budget.
+priv const STACK: u8 = 12u8
+priv const TOP: u8 = 14u8
+priv const BUDGET: u8 = 15u8
+
+priv const CC_E: u8 = 0x4u8
+priv const CC_NE: u8 = 0x5u8
+priv const CC_L: u8 = 0xcu8
+priv const CC_GE: u8 = 0xdu8
+priv const CC_LE: u8 = 0xeu8
+priv const CC_G: u8 = 0xfu8
+priv const CC_A: u8 = 0x7u8
+priv const CC_B: u8 = 0x2u8
+priv const CC_P: u8 = 0xau8
+
+priv fn emit(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes { out.push(b) }
+}
+
+priv fn emit_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn patch_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Make the rel32 at `at` reach `target`.
+priv fn patch_rel(mut out: Vec<u8>, at: u64, target: u64) {
+    let rel = target.to_i64() - (at.to_i64() + 4i64)
+    patch_u32(mut out, at, std.i32.cast_unsigned(rel.to_i32()))
+}
+
+/// `prefix` (0 for none), REX, opcode (`two` adds the 0x0F escape), then the ModRM for `[base + disp]`.
+priv fn mem(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg: u8, base: u8, disp: i32) {
+    if prefix != 0u8 { out.push(prefix) }
+    let rex = (if wide { 8u8 } else { 0u8 }) | (if reg >= 8u8 { 4u8 } else { 0u8 }) | (if base >= 8u8 { 1u8 } else { 0u8 })
+    if rex != 0u8 { out.push(0x40u8 | rex) }
+    if two { out.push(0x0fu8) }
+    out.push(opcode)
+    out.push(0x80u8 | ((reg & 7u8) * 8u8) | (base & 7u8))
+    emit_u32(mut out, std.i32.cast_unsigned(disp))
+}
+
+priv fn load32(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, false, 0x8bu8, reg, base, disp) }
+priv fn load64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, true, false, 0x8bu8, reg, base, disp) }
+priv fn store64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, true, false, 0x89u8, reg, base, disp) }
+
+/// A whole 16-byte value through `xmm` register `x`.
+priv fn value_load(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x10u8, x, base, disp) }
+priv fn value_store(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x11u8, x, base, disp) }
+
+/// `mov dword/qword [base + disp], imm`.
+priv fn store_imm(mut out: Vec<u8>, wide: bool, base: u8, disp: i32, v: i32) {
+    mem(mut out, 0u8, wide, false, 0xc7u8, 0u8, base, disp)
+    emit_u32(mut out, std.i32.cast_unsigned(v))
+}
+
+/// Grow or shrink the operand stack by `slots` values.
+priv fn bump(mut out: Vec<u8>, slots: i32) {
+    let bytes = std.i32.cast_unsigned(slots * 16i32)
+    emit(mut out, [0x49u8, 0x81u8, 0xc6u8])
+    emit_u32(mut out, bytes)
+}
+
+/// A jump whose rel32 is patched later; returns where it is.
+priv fn jmp_fwd(mut out: Vec<u8>) -> u64 {
+    out.push(0xe9u8)
+    let at = out.len()
+    emit_u32(mut out, 0u32)
+    at
+}
+
+priv fn jcc_fwd(mut out: Vec<u8>, cc: u8) -> u64 {
+    out.push(0x0fu8)
+    out.push(0x80u8 | cc)
+    let at = out.len()
+    emit_u32(mut out, 0u32)
+    at
+}
+
+/// Save the callee-saved registers, take the arguments, and jump to the entry point in `rsi`.
+priv fn emit_prologue(mut out: Vec<u8>) {
+    emit(mut out, [0x53u8, 0x41u8, 0x54u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8]) // push rbx, r12, r14, r15
+    emit(mut out, [0x48u8, 0x89u8, 0xfbu8]) // mov rbx, rdi
+    emit(mut out, [0x49u8, 0x89u8, 0xd4u8]) // mov r12, rdx
+    emit(mut out, [0x49u8, 0x89u8, 0xceu8]) // mov r14, rcx
+    emit(mut out, [0x4du8, 0x89u8, 0xc7u8]) // mov r15, r8
+    emit(mut out, [0xffu8, 0xe6u8]) // jmp rsi
+}
+
+/// With the next `pc` in `eax`: return `pc << 32 | sp`.
+priv fn emit_epilogue(mut out: Vec<u8>) {
+    emit(mut out, [0x4cu8, 0x89u8, 0xf2u8]) // mov rdx, r14
+    emit(mut out, [0x4cu8, 0x29u8, 0xe2u8]) // sub rdx, r12
+    emit(mut out, [0x48u8, 0xc1u8, 0xeau8, 0x04u8]) // shr rdx, 4
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x20u8]) // shl rax, 32
+    emit(mut out, [0x48u8, 0x09u8, 0xd0u8]) // or rax, rdx
+    emit(mut out, [0x41u8, 0x5fu8, 0x41u8, 0x5eu8, 0x41u8, 0x5cu8, 0x5bu8, 0xc3u8]) // pops, ret
+}
+
+/// Leave compiled code so the interpreter runs the instruction at `pc`.
+priv fn emit_exit(mut out: Vec<u8>, pc: u64, epilogue: u64) {
+    out.push(0xb8u8)
+    emit_u32(mut out, pc.to_u32())
+    let at = jmp_fwd(mut out)
+    patch_rel(mut out, at, epilogue)
+}
