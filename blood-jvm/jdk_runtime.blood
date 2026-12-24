@@ -233,6 +233,18 @@ priv fn try_callback_host_native(
     sp: u64,
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner == "java/lang/Class" && (mname == "setSigners" || mname == "getSigners") && !call_args.is_empty() {
+        let class_ref = jval_as_ref(call_args[0u64])?
+        if vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx } {
+            let cname = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+            vm.state.native_calls += 1u64
+            if mname == "getSigners" {
+                return .Some(.Some(.Ref { id: vm.state.class_signers.lookup(cname) ?? 0u32 }))
+            }
+            vm.state.class_signers.insert(move cname, jval_as_ref(call_args[1u64])?)
+            return .Some(.None)
+        }
+    }
     if owner == "java/lang/Class" && mname == "getDeclaredPublicMethods" && call_args.len() >= 3u64 {
         vm.state.native_calls += 1u64
         return .Some(.Some(declared_public_methods(call_args, mut vm, sp, next_local_base)?))

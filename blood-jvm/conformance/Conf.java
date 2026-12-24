@@ -114,6 +114,7 @@ public class Conf {
     generics(r);
     loaders(r);
     services(r);
+    signers(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -215,6 +216,15 @@ public class Conf {
     r.append(plugin.get()).append(type.getClassLoader() == loader).append(Conf.class.getClassLoader() == loader)
       .append(loader.asked.toString().contains("Conf$PluginHelper")).append(type.getName()).append('|');
   }
+
+  // A loader's setSigners is what getSigners reports.
+  static void signers(StringBuilder r) {
+    class Signing extends ClassLoader { void sign(Class<?> c) { setSigners(c, new Object[]{"me"}); } Class<?> define() throws Exception {
+      try (var in = Conf.class.getResourceAsStream("/Conf$Signed.class")) { byte[] b = in.readAllBytes(); return defineClass("Conf$Signed", b, 0, b.length); } } }
+    try { Signing s = new Signing(); Class<?> c = s.define(); r.append(c.getSigners()); s.sign(c); r.append(c.getSigners()[0]).append('|'); }
+    catch (Exception e) { r.append(e); }
+  }
+  static final class Signed {}
 
   public interface Greeter { String greet(); }
   public static class Hello implements Greeter { public Hello() {} public String greet() { return "hello-" + getClass().getClassLoader().getClass().getSimpleName(); } }
