@@ -665,3 +665,12 @@ pub fn try_array_list_ext(owner: str, name: str, desc: str, args: [JvmVal], mut 
     }
     .None
 }
+
+/// @derived org/apache/logging/log4j/Level.name
+priv fn field_string(heap: JvmHeap, classes: [LoadedClass], obj: u32, name: str) -> str fails { JvmError } {
+    if obj == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = heap.kinds.view_of()[obj.to_u64() - 1u64] else { fail .TypeMismatch { detail: "field read on a host value" } }
+    let cid = heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let .Some(slot) = classes[cid].instance_field_slots.lookup(name) else { fail .TypeMismatch { detail: "missing field" } }
+    heap_read_string(heap, jval_as_ref(heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot])?)?
+}

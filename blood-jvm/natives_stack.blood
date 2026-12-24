@@ -9,10 +9,6 @@ priv const WALKER: str = "java/lang/StackStreamFactory$$AbstractStackWalker"
 /// `FILL_CLASS_REFS_ONLY`: the buffer is a `Class<?>[]` rather than `StackFrameInfo[]`.
 priv const FILL_CLASS_REFS_ONLY: i64 = 2i64
 
-/// `MemberName` flags: `MN_IS_METHOD`, `MN_IS_CONSTRUCTOR` and the reference kind above them.
-priv const MN_IS_METHOD: i32 = 65536i32
-priv const MN_IS_CONSTRUCTOR: i32 = 131072i32
-
 /// Frames of the walk machinery itself, which no walk reports.
 /// @derived java/lang/StackStreamFactory$AbstractStackWalker.callStackWalk
 priv fn is_walker_frame(classes: [LoadedClass], cid: u32) -> bool {
@@ -118,7 +114,76 @@ priv fn call_stack_walk(mut vm: Vm, args: [JvmVal], sp: u64, top: u64) -> Option
     out?
 }
 
-/// The `StackStreamFactory` natives. `.None`: not one of them.
+/// `Throwable.fillInStackTrace`: the backtrace is a `long[]` of `class << 32 | method`, innermost first. As HotSpot
+/// does, it leaves out the filling frames, the throwable's own constructors and hidden classes. Frames keep no `pc`,
+/// so line numbers are unknown.
+/// @derived java/lang/Throwable.fillInStackTrace
+priv fn fill_in_stack_trace(mut vm: Vm, throwable: u32) {
+    let frames: Vec<i64> = []
+    let at = vm.state.call_stack.len()
+    let filling = true
+    while next_java_frame(vm.state.call_stack.view_of(), at) is .Some(frame) {
+        at = frame.0
+        let cid = frame.1
+        if filling {
+            let method = vm.classes.view_of()[cid.to_u64()].methods.view_of()[frame.2.to_u64()].name
+            if method == "fillInStackTrace" || (method == "<init>" && is_throwable_class(vm.classes.view_of(), cid)) { continue }
+            filling = false
+        }
+        if is_hidden_handle(vm.classes.view_of()[cid.to_u64()].handle) { continue }
+        frames.push((cid.to_i64() << 32i64) | frame.2.to_i64())
+    }
+    let depth = frames.len().to_i32()
+    let backtrace = vm.state.heap.alloc_long_array(move frames)
+    put_field(mut vm, throwable, "backtrace", .Ref { id: backtrace })
+    put_field(mut vm, throwable, "depth", jval_int(depth))
+}
+
+/// @derived java/lang/Throwable
+priv fn is_throwable_class(classes: [LoadedClass], cid: u32) -> bool {
+    let cur: Option<u32> = .Some(cid)
+    while cur is .Some(c) {
+        if classes[c.to_u64()].name == "java/lang/Throwable" { return true }
+        cur = classes[c.to_u64()].super_id
+    }
+    false
+}
+
+/// `initStackTraceElements`: JDK 17 passes the throwable, later releases its backtrace and depth.
+/// @derived java/lang/StackTraceElement.of
+priv fn init_stack_trace_elements(mut vm: Vm, args: [JvmVal]) fails { JvmError } {
+    let .RefArray { idx: array } = vm.state.heap.kinds.view_of()[jval_as_ref(args[0u64])?.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "initStackTraceElements without an array" }
+    }
+    let source = jval_as_ref(args[1u64])?
+    let backtrace = if args.len() == 2u64 { jval_as_ref(object_field(vm, source, "backtrace")?)? } else { source }
+    if backtrace == 0u32 { return }
+    let .LongArray { idx: longs } = vm.state.heap.kinds.view_of()[backtrace.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "a backtrace that is not a long[]" }
+    }
+    let count = std.num.min(vm.state.heap.ref_arrays.view_of()[array.to_u64()].len(), vm.state.heap.long_arrays.view_of()[longs.to_u64()].len())
+    for i in 0u64..count {
+        let element = vm.state.heap.ref_arrays.view_of()[array.to_u64()].view_of()[i]
+        let entry = vm.state.heap.long_arrays.view_of()[longs.to_u64()].view_of()[i]
+        let cid = (entry >> 32i64).to_u32()
+        let midx = (entry & 0xffff_ffffi64).to_u64()
+        let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+        let class_name = format_java_class_name(vm.classes.view_of()[cid.to_u64()].name)
+        let method = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].name.clone()
+        let file = vm.classes.view_of()[cid.to_u64()].source_file.clone()
+        let mirror = vm.state.heap.alloc_class_obj(move handle)
+        let declaring = vm.state.heap.intern_string(move class_name)
+        let name = vm.state.heap.intern_string(move method)
+        let source_file = if file.is_empty() { 0u32 } else { vm.state.heap.intern_string(move file) }
+        put_field(mut vm, element, "declaringClassObject", .Ref { id: mirror })
+        put_field(mut vm, element, "declaringClass", .Ref { id: declaring })
+        put_field(mut vm, element, "methodName", .Ref { id: name })
+        put_field(mut vm, element, "fileName", .Ref { id: source_file })
+        put_field(mut vm, element, "lineNumber", jval_int(-1i32))
+    }
+}
+
+/// The `Throwable`, `StackTraceElement` and `StackStreamFactory` natives. `.None`: not one of them.
 /// @derived java/lang/StackStreamFactory
 pub fn try_stack_native(
     mut vm: Vm,
@@ -128,6 +193,16 @@ pub fn try_stack_native(
     sp: u64,
     top: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner == "java/lang/Throwable" && name == "fillInStackTrace" {
+        vm.state.native_calls += 1u64
+        fill_in_stack_trace(mut vm, jval_as_ref(args[0u64])?)
+        return .Some(.Some(args[0u64]))
+    }
+    if owner == "java/lang/StackTraceElement" && name == "initStackTraceElements" {
+        vm.state.native_calls += 1u64
+        init_stack_trace_elements(mut vm, args)?
+        return .Some(.None)
+    }
     if !owner.starts_with("java/lang/StackStreamFactory") { return .None }
     if name == "checkStackWalkModes" {
         vm.state.native_calls += 1u64

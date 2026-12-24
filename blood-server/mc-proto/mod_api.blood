@@ -1178,7 +1178,7 @@ priv fn build_server_world_shim_class(cls: str) -> jvm.ClassFile {
 // ── Live VM Shim Installation & Hydration ───────────────────────────────────
 
 priv fn set_static_field(mut vm: jvm.Vm, cls_name: str, field_name: str, val: jvm.JvmVal) {
-    let .Some(cid) = vm.class_map.lookup(cls_name) else { return }
+    let .Some(cid) = vm.state.class_map.lookup(cls_name) else { return }
     let ci = cid.to_u64()
     if ci >= vm.classes.len() || ci >= vm.state.statics.len() { return }
     let .Some(slot) = vm.classes[ci].static_field_slots.lookup(field_name) else { return }
@@ -1274,12 +1274,12 @@ pub fn install_fabric_neoforge_shims(
     vm.link_classes()
 
     // 2. Hydrate FabricLoader.INSTANCE, ModList.INSTANCE, and FMLPaths.CONFIGDIR with real mod containers
-    let ver_cid = vm.class_map.lookup("net/fabricmc/loader/api/Version") ?? 0u32
-    let meta_cid = vm.class_map.lookup("net/fabricmc/loader/api/metadata/ModMetadata") ?? 0u32
-    let cont_cid = vm.class_map.lookup("net/fabricmc/loader/api/ModContainer") ?? 0u32
-    let fl_cid = vm.class_map.lookup("net/fabricmc/loader/api/FabricLoader") ?? 0u32
-    let ml_cid = vm.class_map.lookup("net/neoforged/fml/ModList") ?? 0u32
-    let fml_cid = vm.class_map.lookup("net/neoforged/fml/loading/FMLPaths") ?? 0u32
+    let ver_cid = vm.state.class_map.lookup("net/fabricmc/loader/api/Version") ?? 0u32
+    let meta_cid = vm.state.class_map.lookup("net/fabricmc/loader/api/metadata/ModMetadata") ?? 0u32
+    let cont_cid = vm.state.class_map.lookup("net/fabricmc/loader/api/ModContainer") ?? 0u32
+    let fl_cid = vm.state.class_map.lookup("net/fabricmc/loader/api/FabricLoader") ?? 0u32
+    let ml_cid = vm.state.class_map.lookup("net/neoforged/fml/ModList") ?? 0u32
+    let fml_cid = vm.state.class_map.lookup("net/neoforged/fml/loading/FMLPaths") ?? 0u32
 
     let mod_map_ref = vm.state.heap.alloc_hash_map()
     let all_mods_ref = vm.state.heap.alloc_array_list()
@@ -1351,7 +1351,7 @@ pub fn install_fabric_neoforge_shims(
     set_static_field(mut vm, "net/neoforged/fml/loading/FMLPaths", "CONFIGDIR", jvm.JvmVal.Ref { id: fml_inst })
 
     // 3. Hydrate ServerLifecycleEvents, ServerTickEvents, and CommandRegistrationCallback static Events
-    let ev_cid = vm.class_map.lookup("net/fabricmc/fabric/api/event/Event") ?? 0u32
+    let ev_cid = vm.state.class_map.lookup("net/fabricmc/fabric/api/event/Event") ?? 0u32
     let ev_starting = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STARTING)
     let ev_started = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STARTED)
     let ev_stopping = alloc_vm_event_obj(mut vm, ev_cid, EV_SERVER_STOPPING)
@@ -1374,8 +1374,8 @@ pub fn install_fabric_neoforge_shims(
     set_static_field(mut vm, "net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback", "EVENT", jvm.JvmVal.Ref { id: ev_cmd })
 
     // 4. Hydrate Registries (Fabric/Yarn) & BuiltInRegistries (NeoForge/Mojmap)
-    let reg_y_cid = vm.class_map.lookup("net/minecraft/registry/Registry") ?? 0u32
-    let reg_m_cid = vm.class_map.lookup("net/minecraft/core/Registry") ?? 0u32
+    let reg_y_cid = vm.state.class_map.lookup("net/minecraft/registry/Registry") ?? 0u32
+    let reg_m_cid = vm.state.class_map.lookup("net/minecraft/core/Registry") ?? 0u32
     let y_item = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_ITEM)
     let y_block = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_BLOCK)
     let y_ent = alloc_vm_registry_obj(mut vm, reg_y_cid, REG_PREFIX_ENTITY)
@@ -1391,21 +1391,21 @@ pub fn install_fabric_neoforge_shims(
     set_static_field(mut vm, "net/minecraft/core/registries/BuiltInRegistries", "ENTITY_TYPE", jvm.JvmVal.Ref { id: m_ent })
 
     // 5. Allocate live MinecraftServer, ServerWorld, and CommandDispatcher host objects
-    let srv_cid = vm.class_map.lookup("net/minecraft/server/MinecraftServer") ?? 0u32
+    let srv_cid = vm.state.class_map.lookup("net/minecraft/server/MinecraftServer") ?? 0u32
     let motd_ref = vm.state.heap.alloc_string("MC Hyper Pure-Blood 1.21.1 Server")
     api.server_obj_ref = vm.state.heap.alloc_instance(srv_cid, [
         jvm.jval_int(0i32),
         jvm.JvmVal.Ref { id: motd_ref },
     ])
 
-    let sw_cid = vm.class_map.lookup("net/minecraft/server/world/ServerWorld") ?? 0u32
+    let sw_cid = vm.state.class_map.lookup("net/minecraft/server/world/ServerWorld") ?? 0u32
     let dim_ref = vm.state.heap.alloc_string("minecraft:overworld")
     api.world_obj_ref = vm.state.heap.alloc_instance(sw_cid, [
         jvm.JvmVal.Ref { id: dim_ref },
         jvm.jval_int(0i32),
     ])
 
-    let disp_cid = vm.class_map.lookup("com/mojang/brigadier/CommandDispatcher") ?? 0u32
+    let disp_cid = vm.state.class_map.lookup("com/mojang/brigadier/CommandDispatcher") ?? 0u32
     let empty_f: Vec<jvm.JvmVal> = []
     api.dispatcher_obj_ref = vm.state.heap.alloc_instance(disp_cid, move empty_f)
     api.shims_installed = true

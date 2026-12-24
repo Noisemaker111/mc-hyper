@@ -189,3 +189,16 @@ One run each on a shared 8-thread build host at load 9-17, server packs copied, 
 A comparator-chain sort over 700 records went from 37 s to 1.0 s: `Arrays.sort` was a host insertion sort, and each lambda call parsed descriptors. In the Vanilla boot, comparator lambda calls fell from 105 M to 4 M.
 
 Removing the stand-in logger was tried and not landed: Fabric then reaches 1,588 classes (stops reading `fabric-biome-api-v1`'s classTweaker file), but Mojang's `LogUtils` needs `StackWalker` natives and Vanilla falls to 355 classes.
+
+### blood-jvm runs the JDK's java.lang.invoke (2026-12-24)
+
+Same Mojang 1.21.1 server copy, OpenJDK 21 `.jmod`s, both release builds run side by side on a loaded host before the merge with the subtype cache; both stop at `ProcessHandleImpl.initNative`.
+
+| Vanilla 1.21.1 | classes | transformed / woven | bytecode ops | processor time | wall | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| trunk `000e0cf`, VM stand-ins | 5,965 | 0 / 0 | 11.12 G | 604 s | 912 s | 1,281,004 KiB |
+| JDK method handles and lambdas | 13,432 (7,022 generated) | 0 / 0 | 10.82 G | 534 s | 771 s | 1,305,828 KiB |
+
+Before the class lookup used the handle map, the same change took 927 s against trunk's 622 s of processor time: hidden classes doubled a list every type check scanned.
+
+Forge 47.4.28 / 1.20.1 now passes Mixin config creation and applies mixins: 6,657 classes, 3 transformed, 1 mixin class, 997,232 KiB, then `TypeMismatch(expected ref, got JvmVal.Long)` in Mixin's `CallbackInjector.injectCancellationCode`.

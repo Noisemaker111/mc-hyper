@@ -658,60 +658,13 @@ test "clinit_chain_superclass_first_and_reverse_load_order" {
 
 // ── Test 7: invokedynamic LambdaMetafactory + StringConcatFactory + multianewarray ──
 
-test "invokedynamic_lambda_string_concat_and_multianewarray" {
+test "invokedynamic_string_concat_and_multianewarray" {
     provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
     let cb = ClassBuilder.new()
     cb.this_class_idx = cb.add_class("test/IndyDemo")
     cb.super_class_idx = cb.add_class("java/lang/Object")
 
-    // Helper static lambda target: lambda$mulAdd(int captured, int x) -> x * 3 + captured
-    let impl_ref = cb.add_member_ref(CP_METHODREF, "test/IndyDemo", "lambda$$mulAdd", "(II)I")
-    let impl_bc: Vec<u8> = [
-        0x1bu8, 0x06u8, 0x68u8, 0x1au8, 0x60u8, 0xacu8, // iload_1; iconst_3; imul; iload_0; iadd; ireturn
-    ]
-    cb.add_method(ACC_PRIVATE | ACC_STATIC, "lambda$$mulAdd", "(II)I", 3u16, 2u16, impl_bc.view_of())
-
-    // BSM 0: LambdaMetafactory.metafactory
-    let lmf_mref = cb.add_member_ref(
-        CP_METHODREF,
-        "java/lang/invoke/LambdaMetafactory",
-        "metafactory",
-        "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
-    )
-    let lmf_mh = cb.cp_count
-    let mh0 = std.bytes.Bytes.new()
-    mh0.push_byte(CP_METHOD_HANDLE)
-    mh0.push_byte(6u8) // REF_invokeStatic
-    mh0.push_u16_be(lmf_mref)
-    cb.cp.push(move mh0)
-    cb.cp_count += 1u16
-
-    let sam_desc_u = cb.add_utf8("(I)I")
-    let sam_mt = cb.cp_count
-    let mt0 = std.bytes.Bytes.new()
-    mt0.push_byte(CP_METHOD_TYPE)
-    mt0.push_u16_be(sam_desc_u)
-    cb.cp.push(move mt0)
-    cb.cp_count += 1u16
-
-    let impl_mh = cb.cp_count
-    let mh1 = std.bytes.Bytes.new()
-    mh1.push_byte(CP_METHOD_HANDLE)
-    mh1.push_byte(6u8) // REF_invokeStatic
-    mh1.push_u16_be(impl_ref)
-    cb.cp.push(move mh1)
-    cb.cp_count += 1u16
-
-    let indy_lambda_nat = cb.add_nat("applyAsInt", "(I)Ljava/util/function/IntUnaryOperator;")
-    let indy_lambda = cb.cp_count
-    let id0 = std.bytes.Bytes.new()
-    id0.push_byte(CP_INVOKE_DYNAMIC)
-    id0.push_u16_be(0u16) // BSM index 0
-    id0.push_u16_be(indy_lambda_nat)
-    cb.cp.push(move id0)
-    cb.cp_count += 1u16
-
-    // BSM 1: StringConcatFactory.makeConcatWithConstants with recipe "k=\u0001,v=\u0001\u0002" + const "!"
+    // BSM 0: StringConcatFactory.makeConcatWithConstants with recipe "k=\u0001,v=\u0001\u0002" + const "!"
     let scf_mref = cb.add_member_ref(
         CP_METHODREF,
         "java/lang/invoke/StringConcatFactory",
@@ -742,42 +695,25 @@ test "invokedynamic_lambda_string_concat_and_multianewarray" {
     let indy_concat = cb.cp_count
     let id1 = std.bytes.Bytes.new()
     id1.push_byte(CP_INVOKE_DYNAMIC)
-    id1.push_u16_be(1u16) // BSM index 1
+    id1.push_u16_be(0u16) // BSM index 0
     id1.push_u16_be(indy_concat_nat)
     cb.cp.push(move id1)
     cb.cp_count += 1u16
 
-    let apply_if = cb.add_member_ref(CP_INTERFACE_METHODREF, "java/util/function/IntUnaryOperator", "applyAsInt", "(I)I")
     let mat_cls = cb.add_class("[[I")
 
     // BootstrapMethods attribute (2 entries)
     let bsm_name = cb.add_utf8("BootstrapMethods")
     let bsm = std.bytes.Bytes.new()
     bsm.push_u16_be(bsm_name)
-    bsm.push_u32_be(20u32) // 2 + (2+2+6) + (2+2+4) = 20
-    bsm.push_u16_be(2u16)
-    // Entry 0: LambdaMetafactory(sam, impl, inst)
-    bsm.push_u16_be(lmf_mh)
-    bsm.push_u16_be(3u16)
-    bsm.push_u16_be(sam_mt)
-    bsm.push_u16_be(impl_mh)
-    bsm.push_u16_be(sam_mt)
-    // Entry 1: StringConcatFactory(recipe, "!")
+    bsm.push_u32_be(10u32) // 2 + (2+2+4) = 10
+    bsm.push_u16_be(1u16)
+    // Entry 0: StringConcatFactory(recipe, "!")
     bsm.push_u16_be(scf_mh)
     bsm.push_u16_be(2u16)
     bsm.push_u16_be(recipe_str)
     bsm.push_u16_be(bang_str)
     cb.class_attrs.push(move bsm)
-
-    // Method testLambda(int cap, int x): captures cap, invokes applyAsInt(x) -> x*3 + cap
-    let lam_bc: Vec<u8> = [
-        0x1au8, // iload_0 (cap)
-        0xbau8, (indy_lambda >> 8u16).to_u8(), (indy_lambda & 0xffu16).to_u8(), 0u8, 0u8, // invokedynamic
-        0x1bu8, // iload_1 (x)
-        0xb9u8, (apply_if >> 8u16).to_u8(), (apply_if & 0xffu16).to_u8(), 2u8, 0u8,       // invokeinterface applyAsInt
-        0xacu8,
-    ]
-    cb.add_method(ACC_PUBLIC | ACC_STATIC, "testLambda", "(II)I", 4u16, 2u16, lam_bc.view_of())
 
     // Method testConcat(int n): returns "k=mc,v=" + n + "!"
     let cat_bc: Vec<u8> = [
@@ -803,14 +739,9 @@ test "invokedynamic_lambda_string_concat_and_multianewarray" {
     let vm = Vm.new()
     let _cid = vm.load_class_bytes(cb.build(ACC_PUBLIC | ACC_SUPER).view_of())?
 
-    let a_lam: Vec<JvmVal> = [jval_int(10i32), jval_int(7i32)]
-    let r_lam = vm.invoke_static("test/IndyDemo", "testLambda", "(II)I", a_lam.view_of())?
-    assert(r_lam == .Some(jval_int(31i32))) // 7 * 3 + 10
-    assert(vm.state.indy_calls >= 1u64)
-    assert(vm.state.lambda_calls >= 1u64)
-
     let a_cat: Vec<JvmVal> = [jval_int(42i32)]
     let r_cat = vm.invoke_static("test/IndyDemo", "testConcat", "(I)Ljava/lang/String;", a_cat.view_of())?
+    assert(vm.state.indy_calls >= 1u64)
     let .Some(.Ref { id: sref }) = r_cat else { assert(false); return }
     assert(heap_read_string(vm.state.heap, sref)? == "k=mc,v=42!")
 
@@ -1193,74 +1124,12 @@ test "phase3_stream_collectors_and_reflect_shims" {
     }
 }
 
-test "phase12_optional_lambdas_and_nio_path_files_shims" {
+test "phase12_nio_path_files_shims" {
     provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
         let vm = Vm.new()
-        let cb = ClassBuilder.new()
-        cb.this_class_idx = cb.add_class("test/OptHelper")
-        cb.super_class_idx = cb.add_class("java/lang/Object")
-        // static String fallback() -> returns "fb"
-        let s_fb = cb.add_string("fb")
-        let fb_code: Vec<u8> = [0x13u8, ((s_fb >> 8u16) & 0xffu16).to_u8(), (s_fb & 0xffu16).to_u8(), 0xb0u8]
-        cb.add_method(ACC_PUBLIC | ACC_STATIC, "fallback", "()Ljava/lang/String;", 2u16, 0u16, fb_code)
-        // static String upper(String s) -> returns s.toUpperCase()
-        let m_up = cb.add_member_ref(10u8, "java/lang/String", "toUpperCase", "()Ljava/lang/String;")
-        let up_code: Vec<u8> = [0x2au8, 0xb6u8, ((m_up >> 8u16) & 0xffu16).to_u8(), (m_up & 0xffu16).to_u8(), 0xb0u8]
-        cb.add_method(ACC_PUBLIC | ACC_STATIC, "upper", "(Ljava/lang/String;)Ljava/lang/String;", 2u16, 1u16, up_code)
-        // static boolean isNonEmpty(String s) -> returns !s.isEmpty()
-        let m_emp = cb.add_member_ref(10u8, "java/lang/String", "isEmpty", "()Z")
-        let ne_code: Vec<u8> = [
-            0x2au8, 0xb6u8, ((m_emp >> 8u16) & 0xffu16).to_u8(), (m_emp & 0xffu16).to_u8(),
-            0x04u8, 0x82u8, 0xacu8, // iconst_1; ixor; ireturn
-        ]
-        cb.add_method(ACC_PUBLIC | ACC_STATIC, "isNonEmpty", "(Ljava/lang/String;)Z", 2u16, 1u16, ne_code)
-        // static void record(String s) -> mc/World.log(s)
-        let m_log = cb.add_member_ref(10u8, "mc/World", "log", "(Ljava/lang/String;)V")
-        let rec_code: Vec<u8> = [0x2au8, 0xb8u8, ((m_log >> 8u16) & 0xffu16).to_u8(), (m_log & 0xffu16).to_u8(), 0xb1u8]
-        cb.add_method(ACC_PUBLIC | ACC_STATIC, "record", "(Ljava/lang/String;)V", 2u16, 1u16, rec_code)
-        let raw = cb.build(ACC_PUBLIC | ACC_SUPER)
-        let _cid = vm.load_class_bytes(raw.view_of())?
-        vm.link_classes()
-        let _cls_v = vm.classes.view_of()
 
-        // 1. Optional.orElseThrow(Supplier) on present vs empty (REF_newInvokeSpecial NullPointerException::new)
-        let v_hi = vm.state.heap.alloc_string("lithium-0.15.2")
-        let opt_p = vm.state.heap.alloc_optional(.Ref { id: v_hi })
-        let opt_e = vm.state.heap.alloc_optional(jval_null())
-        let npe_sup = test_lambda(mut vm, ["get", "()Ljava/lang/Object;", "()Ljava/lang/NullPointerException;"], 8u8, ["java/lang/NullPointerException", "<init>", "()V"])?
-        let r_pres = try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_p }, .Ref { id: npe_sup }], mut vm, 0u64, 0u64, 0u64)?
-        assert(r_pres == .Some(.Some(.Ref { id: v_hi })))
-
-        let threw_npe = false
-        let r_emp = try try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: npe_sup }], mut vm, 0u64, 0u64, 0u64)
-        if r_emp is .Err(JvmError.UncaughtException { ref_id, .. }) {
-            threw_npe = heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), ref_id, "java/lang/NullPointerException")
-        }
-        assert(threw_npe)
-
-        // 2. Optional.orElseGet / map / filter / ifPresent / stream
-        let fb_sup = test_lambda(mut vm, ["get", "()Ljava/lang/Object;", "()Ljava/lang/String;"], 6u8, ["test/OptHelper", "fallback", "()Ljava/lang/String;"])?
-        let .Some(.Some(.Ref { id: got_fb })) = try_optional_callback_native("orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: fb_sup }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
-        assert(heap_read_string(vm.state.heap, got_fb)? == "fb")
-
-        let up_fn = test_lambda(mut vm, ["apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "(Ljava/lang/String;)Ljava/lang/String;"], 6u8, ["test/OptHelper", "upper", "(Ljava/lang/String;)Ljava/lang/String;"])?
-        let .Some(.Some(.Ref { id: mapped_opt })) = try_optional_callback_native("map", "(Ljava/util/function/Function;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: up_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mapped_s })) = try_extended_host_native("java/util/Optional", "get", "()Ljava/lang/Object;", [.Ref { id: mapped_opt }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
-        assert(heap_read_string(vm.state.heap, mapped_s)? == "LITHIUM-0.15.2")
-
-        let pred_fn = test_lambda(mut vm, ["test", "(Ljava/lang/Object;)Z", "(Ljava/lang/String;)Z"], 6u8, ["test/OptHelper", "isNonEmpty", "(Ljava/lang/String;)Z"])?
-        let .Some(.Some(.Ref { id: filt_p })) = try_optional_callback_native("filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: pred_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
-        assert(filt_p == opt_p)
-
-        let rec_con = test_lambda(mut vm, ["accept", "(Ljava/lang/Object;)V", "(Ljava/lang/String;)V"], 6u8, ["test/OptHelper", "record", "(Ljava/lang/String;)V"])?
-        let _ip = try_optional_callback_native("ifPresent", "(Ljava/util/function/Consumer;)V", [.Ref { id: opt_p }, .Ref { id: rec_con }], mut vm, 0u64, 0u64, 0u64)?
-        assert(vm.state.world.event_log.len() == 1u64 && vm.state.world.event_log.view_of()[0u64] == "lithium-0.15.2")
-
-        let .Some(.Some(.Ref { id: st_opt })) = try_extended_host_native("java/util/Optional", "stream", "()Ljava/util/stream/Stream;", [.Ref { id: opt_p }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
-        assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_opt }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_long(1i64))))
-
-        // 3. java/nio/file/Path + Paths + Files config-path VFS shims
-        let empty_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [])
+        // java/nio/file/Path + Paths + Files config-path VFS shims
+        let empty_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/String;", [])
         let cfg_s = vm.state.heap.alloc_string("/srv/server/config")
         let .Some(.Some(.Ref { id: cfg_p })) = try_extended_host_native("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_s }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         let prop_s = vm.state.heap.alloc_string("lithium.properties")
@@ -1408,122 +1277,17 @@ test "pack_bootstrap_hotspot_boundaries" {
     }
 }
 
-test "slice2_invoke_varhandle_posix_utf16" {
+test "slice2_utf16_and_offheap_unsafe" {
     provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
         let vm = Vm.new()
 
-        // Build a tiny class `demo/Box` with instance field `val:I`, static field `counter:I`,
-        // constructor `<init>(I)V`, instance method `add(I)I`, and static method `mul(II)I`.
-        let b = ClassBuilder.new()
-        let cls_idx = b.add_class("demo/Box")
-        let obj_idx = b.add_class("java/lang/Object")
-        b.this_class_idx = cls_idx
-        b.super_class_idx = obj_idx
-
-        let f_val_ref = b.add_member_ref(CP_FIELDREF, "demo/Box", "val", "I")
-        b.add_field(ACC_PUBLIC, "val", "I")
-        b.add_field(ACC_PUBLIC | ACC_STATIC, "counter", "I")
-
-        // <init>(I)V: aload_0; iload_1; putfield demo/Box.val:I; return
-        let init_code = std.bytes.Bytes.new()
-        init_code.push_byte(0x2au8) // aload_0
-        init_code.push_byte(0x1bu8) // iload_1
-        init_code.push_byte(0xb5u8) // putfield
-        init_code.push_u16_be(f_val_ref)
-        init_code.push_byte(0xb1u8) // return
-        b.add_method(ACC_PUBLIC, "<init>", "(I)V", 2u16, 2u16, init_code.view_of())
-
-        // add(I)I: aload_0; getfield val; iload_1; iadd; ireturn
-        let add_code = std.bytes.Bytes.new()
-        add_code.push_byte(0x2au8) // aload_0
-        add_code.push_byte(0xb4u8) // getfield
-        add_code.push_u16_be(f_val_ref)
-        add_code.push_byte(0x1bu8) // iload_1
-        add_code.push_byte(0x60u8) // iadd
-        add_code.push_byte(0xacu8) // ireturn
-        b.add_method(ACC_PUBLIC, "add", "(I)I", 2u16, 2u16, add_code.view_of())
-
-        // mul(II)I: iload_0; iload_1; imul; ireturn
-        let mul_code = std.bytes.Bytes.new()
-        mul_code.push_byte(0x1au8) // iload_0
-        mul_code.push_byte(0x1bu8) // iload_1
-        mul_code.push_byte(0x68u8) // imul
-        mul_code.push_byte(0xacu8) // ireturn
-        b.add_method(ACC_PUBLIC | ACC_STATIC, "mul", "(II)I", 2u16, 2u16, mul_code.view_of())
-
-        let _cid = vm.load_class_bytes(b.build(ACC_PUBLIC | ACC_SUPER).view_of())?
-        vm.link_classes()
-
-        // 1. MethodHandles.lookup() + Lookup.in(Class) + Lookup.lookupClass()
-        let box_cls = vm.state.heap.alloc_class_obj("demo/Box")
-        let int_cls = vm.state.heap.alloc_class_obj("I")
-        let void_cls = vm.state.heap.alloc_class_obj("V")
-        let .Some(.Some(.Ref { id: lkp })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$$Lookup;", false, [], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: box_lkp })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "in", "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$$Lookup;", true, [.Ref { id: lkp }, .Ref { id: box_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "lookupClass", "()Ljava/lang/Class;", true, [.Ref { id: box_lkp }], mut vm, 0u64, 0u64)? == .Some(.Some(.Ref { id: box_cls })))
-
-        // 2. MethodType construction & descriptor formatting
-        let .Some(.Some(.Ref { id: mt_i_to_i })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: int_cls }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mt_desc_ref })) = try_invoke_package_native("java/lang/invoke/MethodType", "toMethodDescriptorString", "()Ljava/lang/String;", true, [.Ref { id: mt_i_to_i }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(heap_read_string(vm.state.heap, mt_desc_ref)? == "(I)I")
-
-        // 3. Lookup.findConstructor + MethodHandle.invokeExact
-        let .Some(.Some(.Ref { id: mt_ctor })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: void_cls }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_ctor })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findConstructor", "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: mt_ctor }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: box_inst })) = try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)Ldemo/Box;", true, [.Ref { id: mh_ctor }, jval_int(10i32)], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(box_inst != 0u32)
-
-        // 4. Lookup.findGetter / findSetter / findVirtual / findStatic + bindTo
-        let val_name = vm.state.heap.alloc_string("val")
-        let add_name = vm.state.heap.alloc_string("add")
-        let mul_name = vm.state.heap.alloc_string("mul")
-        let .Some(.Some(.Ref { id: mh_get })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findGetter", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: val_name }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_set })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findSetter", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: val_name }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(Ldemo/Box;)I", true, [.Ref { id: mh_get }, .Ref { id: box_inst }], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(10i32))))
-        let _ = try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(Ldemo/Box;I)V", true, [.Ref { id: mh_set }, .Ref { id: box_inst }, jval_int(25i32)], mut vm, 0u64, 0u64)?
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(Ldemo/Box;)I", true, [.Ref { id: mh_get }, .Ref { id: box_inst }], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(25i32))))
-
-        let .Some(.Some(.Ref { id: mh_add })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findVirtual", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: add_name }, .Ref { id: mt_i_to_i }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_bound })) = try_invoke_package_native("java/lang/invoke/MethodHandle", "bindTo", "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: mh_add }, .Ref { id: box_inst }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_bound }, jval_int(17i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(42i32))))
-
-        let p2_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [int_cls, int_cls])
-        let .Some(.Some(.Ref { id: mt_ii_to_i })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: int_cls }, .Ref { id: p2_arr }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_mul })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: mul_name }, .Ref { id: mt_ii_to_i }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(II)I", true, [.Ref { id: mh_mul }, jval_int(6i32), jval_int(7i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(42i32))))
-
-        // 5. VarHandle: instance field + static field + arrayElementVarHandle + byteArrayViewVarHandle (BE & LE)
-        let ctr_name = vm.state.heap.alloc_string("counter")
-        let .Some(.Some(.Ref { id: vh_inst })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findVarHandle", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: val_name }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "compareAndSet", "(Ldemo/Box;II)Z", true, [.Ref { id: vh_inst }, .Ref { id: box_inst }, jval_int(25i32), jval_int(100i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(1i32))))
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "getAndAdd", "(Ldemo/Box;I)I", true, [.Ref { id: vh_inst }, .Ref { id: box_inst }, jval_int(5i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(100i32))))
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "getVolatile", "(Ldemo/Box;)I", true, [.Ref { id: vh_inst }, .Ref { id: box_inst }], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(105i32))))
-
-        let .Some(.Some(.Ref { id: vh_stat })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStaticVarHandle", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: ctr_name }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let _ = try_invoke_package_native("java/lang/invoke/VarHandle", "setRelease", "(I)V", true, [.Ref { id: vh_stat }, jval_int(7i32)], mut vm, 0u64, 0u64)?
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "getAcquire", "()I", true, [.Ref { id: vh_stat }], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(7i32))))
-
-        let int_arr_cls = vm.state.heap.alloc_class_obj("[I")
-        let .Some(.Some(.Ref { id: vh_arr })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "arrayElementVarHandle", "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", false, [.Ref { id: int_arr_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let ia = vm.state.heap.alloc_int_array([1i32, 2i32, 3i32])
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "getAndSet", "([III)I", true, [.Ref { id: vh_arr }, .Ref { id: ia }, jval_int(1i32), jval_int(99i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(2i32))))
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "get", "([II)I", true, [.Ref { id: vh_arr }, .Ref { id: ia }, jval_int(1i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(99i32))))
-
-        let be_stub = vm.state.heap.alloc_host_stub(HOST_STUB_BYTEORDER_BE)
-        let le_stub = vm.state.heap.alloc_host_stub(HOST_STUB_BYTEORDER_LE)
-        let .Some(.Some(.Ref { id: vh_be })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "byteArrayViewVarHandle", "(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;", false, [.Ref { id: int_arr_cls }, .Ref { id: be_stub }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: vh_le })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "byteArrayViewVarHandle", "(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;", false, [.Ref { id: int_arr_cls }, .Ref { id: le_stub }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let ba = vm.state.heap.alloc_byte_array([0x01i8, 0x02i8, 0x03i8, 0x04i8])
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "get", "([BI)I", true, [.Ref { id: vh_be }, .Ref { id: ba }, jval_int(0i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(0x01020304i32))))
-        assert(try_invoke_package_native("java/lang/invoke/VarHandle", "get", "([BI)I", true, [.Ref { id: vh_le }, .Ref { id: ba }, jval_int(0i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(0x04030201i32))))
-
-        // 6. UTF-16 String length/charAt (BMP replacement char = 1 unit, supplementary emoji = 2 surrogates)
+        // UTF-16 String length/charAt (BMP replacement char = 1 unit, supplementary emoji = 2 surrogates)
         assert(str_utf16_len("abc") == 3u64)
         assert(str_utf16_len("\u{FFFD}") == 1u64)
         assert(str_utf16_char_at("\u{FFFD}", 0i32)? == 0xfffdi32)
         assert(str_utf16_len("\u{1F600}") == 2u64)
 
-        // 7. Off-heap native_mem allocation & Unsafe little-endian getInt/getByte
+        // Off-heap native_mem allocation & Unsafe little-endian getInt/getByte
         let addr = AotBridgeC.mem_alloc(16u64).to_i64()
         AotBridgeC.mem_poke(addr.to_u64(), 4u32, 0x12345678u64)
         assert(try_unsafe_mem_native("getInt", "(Ljava/lang/Object;J)I", [jval_null(), jval_null(), jval_long(addr)], mut vm.state)? == .Some(.Some(jval_int(0x12345678i32))))
@@ -1656,7 +1420,7 @@ test "cross_loader_quilt_pack_and_jarjar_classpath_index" {
     }
 }
 
-test "batch_a_jdk_nio_reflect_invoke" {
+test "batch_a_jdk_nio_reflect" {
     provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
         let vm = Vm.new()
 
@@ -1744,33 +1508,7 @@ test "batch_a_jdk_nio_reflect_invoke" {
         assert(try_host_native("jdk/internal/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I", [jval_null(), .Ref { id: inst }, jval_long(off), jval_int(6i32)], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(19i32))))
         assert(try_host_native("jdk/internal/misc/Unsafe", "getAndSetInt", "(Ljava/lang/Object;JI)I", [jval_null(), .Ref { id: inst }, jval_long(off), jval_int(77i32)], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(25i32))))
 
-        // 5. MethodHandles combinators: guardWithTest, filterArguments, exactInvoker, Lookup.accessClass
-        let int_cls = vm.state.heap.alloc_class_obj("I")
-        let bool_cls = vm.state.heap.alloc_class_obj("Z")
-        let .Some(.Some(.Ref { id: lkp })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$$Lookup;", false, [], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "accessClass", "(Ljava/lang/Class;)Ljava/lang/Class;", true, [.Ref { id: lkp }, .Ref { id: item_cls }], mut vm, 0u64, 0u64)? == .Some(.Some(.Ref { id: item_cls })))
-
-        let .Some(.Some(.Ref { id: mt_iz })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: bool_cls }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mt_ii })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: int_cls }, .Ref { id: int_cls }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let pred_n = vm.state.heap.alloc_string("pred")
-        let twice_n = vm.state.heap.alloc_string("twice")
-        let inc_n = vm.state.heap.alloc_string("inc")
-        let .Some(.Some(.Ref { id: mh_pred })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: lkp }, .Ref { id: item_cls }, .Ref { id: pred_n }, .Ref { id: mt_iz }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_twice })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: lkp }, .Ref { id: item_cls }, .Ref { id: twice_n }, .Ref { id: mt_ii }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        let .Some(.Some(.Ref { id: mh_inc })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: lkp }, .Ref { id: item_cls }, .Ref { id: inc_n }, .Ref { id: mt_ii }], mut vm, 0u64, 0u64)? else { assert(false); return }
-
-        let .Some(.Some(.Ref { id: mh_guard })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "guardWithTest", "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;", false, [.Ref { id: mh_pred }, .Ref { id: mh_twice }, .Ref { id: mh_inc }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_guard }, jval_int(5i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(10i32))))
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_guard }, jval_int(0i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(1i32))))
-
-        let filt_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [mh_inc])
-        let .Some(.Some(.Ref { id: mh_filt })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "filterArguments", "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;", false, [.Ref { id: mh_twice }, jval_int(0i32), .Ref { id: filt_arr }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_filt }, jval_int(5i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(12i32))))
-
-        let .Some(.Some(.Ref { id: mh_inv })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "exactInvoker", "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", false, [.Ref { id: mt_ii }], mut vm, 0u64, 0u64)? else { assert(false); return }
-        assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(Ljava/lang/invoke/MethodHandle;I)I", true, [.Ref { id: mh_inv }, .Ref { id: mh_twice }, jval_int(8i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(16i32))))
-
-        // 6. ArrayList.subList
+        // 5. ArrayList.subList
         let al = vm.state.heap.alloc_array_list()
         let _ = try_host_native("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z", [.Ref { id: al }, .Ref { id: vm.state.heap.alloc_string("a") }], vm.classes.view_of(), mut vm.state)?
         let _ = try_host_native("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z", [.Ref { id: al }, .Ref { id: vm.state.heap.alloc_string("b") }], vm.classes.view_of(), mut vm.state)?
@@ -1880,20 +1618,4 @@ test "intrinsic_mismatch_and_unaligned_reads" {
     // Out of bounds falls back to the bytecode, which throws.
     assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(10i32), state.heap) == .None)
     assert(load_le(ra, jval_long(16i64), 8u64, state.heap) == .Some(0xff07_0605_0403_0201u64))
-}
-
-/// A capture-free closure: `sam` is name, erased and instantiated descriptor; `target` is owner, name, descriptor.
-priv fn test_lambda(mut vm: Vm, sam: [str], kind: u8, target: [str]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let shape = add_lambda_shape(mut vm, LambdaShape {
-        sam_name: sam[0u64].clone(),
-        sam_desc: sam[1u64].clone(),
-        instantiated_desc: sam[2u64].clone(),
-        impl_ref_kind: kind,
-        impl_owner: target[0u64].clone(),
-        impl_name: target[1u64].clone(),
-        impl_desc: target[2u64].clone(),
-        types: [],
-        plans: [],
-    })?
-    vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: [] })
 }

@@ -17,7 +17,6 @@ pub struct JvmHeap {
     pub array_class_names: Vec<str>
     pub array_class_ids: Map<str, u32>
     pub strings: Vec<str>
-    pub lambdas: Vec<LambdaClosure>
     pub string_builders: Vec<str>
     pub array_lists: Vec<Vec<JvmVal>>
     pub hash_maps: Vec<HashMapData>
@@ -35,10 +34,6 @@ pub struct JvmHeap {
     pub reflect_fields: Vec<ReflectFieldData>
     pub reflect_methods: Vec<ReflectMethodData>
     pub paths: Vec<str>
-    pub lookups: Vec<LookupData>
-    pub method_types: Vec<MethodTypeData>
-    pub method_handles: Vec<MethodHandleData>
-    pub var_handles: Vec<VarHandleData>
     pub map_entries: Vec<(JvmVal, JvmVal)>
     /// Field slots of the JDK's `StringBuilder` and `StringBuffer`, by class id, for natives that read one.
     pub builder_layouts: Map<u32, BuilderLayout>
@@ -49,15 +44,7 @@ pub struct JvmHeap {
     pub string_value_refs: Map<u32, u32>
     /// `coder` as a running `String` constructor last assigned it.
     pub string_coders: Map<u32, i32>
-    /// What the closures of one call site share, with their cached call plans (`lambda_plans.blood`).
-    pub lambda_shapes: Vec<LambdaShape>
-    /// Ids of the methods called on lambdas, by name then descriptor; plans and quickened sites hold the id.
-    pub lambda_sigs: Map<str, Vec<(str, u32)>>
-    pub lambda_sig_count: u32
     /// Shape and capture count of each `invokedynamic` or compiled-code site that has linked.
-    pub lambda_sites: Map<u64, (u32, u32)>
-    /// Shapes made through `MethodHandle` factories, by everything that defines them.
-    pub lambda_factory_shapes: Map<str, u32>
     /// Reclaimed object ids and arena slots, and the collector's own state (`gc.blood`).
     pub free: HeapFree
     pub gc: GcState
@@ -79,12 +66,6 @@ pub fn JvmHeap.new() -> JvmHeap {
         array_class_names: [],
         array_class_ids: Map.new(),
         strings: [],
-        lambdas: [],
-        lambda_shapes: [],
-        lambda_sigs: Map.new(),
-        lambda_sig_count: 0u32,
-        lambda_sites: Map.new(),
-        lambda_factory_shapes: Map.new(),
         string_builders: [],
         array_lists: [],
         hash_maps: [],
@@ -101,10 +82,6 @@ pub fn JvmHeap.new() -> JvmHeap {
         reflect_fields: [],
         reflect_methods: [],
         paths: [],
-        lookups: [],
-        method_types: [],
-        method_handles: [],
-        var_handles: [],
         map_entries: [],
         builder_layouts: Map.new(),
         vfs_dirs: Set.new(),
@@ -184,11 +161,6 @@ pub fn JvmHeap.intern_string(mut h: JvmHeap, move text: str) -> u32 {
     let id = h.alloc_string(text.clone())
     h.interned.insert(move text, id)
     id
-}
-
-pub fn JvmHeap.alloc_lambda(mut h: JvmHeap, move closure: LambdaClosure) -> u32 {
-    let idx = arena_put(mut h.lambdas, mut h.free.lambdas, move closure)
-    h.new_object(.LambdaObj { idx })
 }
 
 pub fn JvmHeap.alloc_string_builder(mut h: JvmHeap, move init: str) -> u32 {
@@ -315,39 +287,10 @@ pub fn JvmHeap.alloc_reflect_method(
     h.new_object(.ReflectMethodObj { idx })
 }
 
-/// @derived java/lang/invoke/MethodHandles.lookup
-pub fn JvmHeap.alloc_lookup(mut h: JvmHeap, move lookup_class: str, allowed_modes: i32) -> u32 {
-    let idx = arena_put(mut h.lookups, mut h.free.lookups, LookupData { lookup_class: move lookup_class, allowed_modes })
-    h.new_object(.LookupObj { idx })
-}
-
-/// @derived java/lang/invoke/MethodType.methodType
-pub fn JvmHeap.alloc_method_type(mut h: JvmHeap, move ret_desc: str, move param_descs: Vec<str>) -> u32 {
-    let idx = arena_put(mut h.method_types, mut h.free.method_types, MethodTypeData { ret_desc: move ret_desc, param_descs: move param_descs })
-    h.new_object(.MethodTypeObj { idx })
-}
-
-/// @derived java/lang/invoke/MethodHandle.type
-pub fn JvmHeap.alloc_method_handle(mut h: JvmHeap, move data: MethodHandleData) -> u32 {
-    let idx = arena_put(mut h.method_handles, mut h.free.method_handles, move data)
-    h.new_object(.MethodHandleObj { idx })
-}
-
-/// @derived java/lang/invoke/VarHandle.varType
-pub fn JvmHeap.alloc_var_handle(mut h: JvmHeap, move data: VarHandleData) -> u32 {
-    let idx = arena_put(mut h.var_handles, mut h.free.var_handles, move data)
-    h.new_object(.VarHandleObj { idx })
-}
-
 /// @derived java/util/Map.entry
 pub fn JvmHeap.alloc_map_entry(mut h: JvmHeap, key: JvmVal, val: JvmVal) -> u32 {
     let idx = arena_put(mut h.map_entries, mut h.free.map_entries, (key, val))
     h.new_object(.MapEntryObj { idx })
-}
-
-/// @derived java/lang/invoke/CallSite.getTarget
-pub fn JvmHeap.alloc_call_site(mut h: JvmHeap, target_mh: u32) -> u32 {
-    h.new_object(.CallSiteObj { target_mh })
 }
 
 pub fn JvmHeap.alloc_boxed_int(mut h: JvmHeap, value: i32) -> u32 {
@@ -467,7 +410,6 @@ pub struct HeapFree {
     pub slots: Vec<u32>
     pub instances: Vec<u32>
     pub strings: Vec<u32>
-    pub lambdas: Vec<u32>
     pub string_builders: Vec<u32>
     pub array_lists: Vec<u32>
     pub hash_maps: Vec<u32>
@@ -481,10 +423,6 @@ pub struct HeapFree {
     pub class_objs: Vec<u32>
     pub reflect_fields: Vec<u32>
     pub reflect_methods: Vec<u32>
-    pub lookups: Vec<u32>
-    pub method_types: Vec<u32>
-    pub method_handles: Vec<u32>
-    pub var_handles: Vec<u32>
     pub map_entries: Vec<u32>
     pub exceptions: Vec<u32>
     pub paths: Vec<u32>
@@ -504,7 +442,6 @@ pub fn HeapFree.new() -> HeapFree {
         slots: [],
         instances: [],
         strings: [],
-        lambdas: [],
         string_builders: [],
         array_lists: [],
         hash_maps: [],
@@ -518,10 +455,6 @@ pub fn HeapFree.new() -> HeapFree {
         class_objs: [],
         reflect_fields: [],
         reflect_methods: [],
-        lookups: [],
-        method_types: [],
-        method_handles: [],
-        var_handles: [],
         map_entries: [],
         exceptions: [],
         paths: [],

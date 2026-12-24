@@ -1,6 +1,8 @@
 /// invokedynamic and field opcodes.
 namespace jvm
 
+/// `invokedynamic`: the JDK's own linkage, except string concatenation and record methods, which the VM
+/// runs itself.
 /// @derived JVMS §6.5 invokedynamic
 priv fn exec_invokedynamic_op(
     mut vm: Vm,
@@ -15,99 +17,58 @@ priv fn exec_invokedynamic_op(
     mut local_ops: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     gc_safepoint(mut vm.state, sp, next_local_base)
-    let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[base_sp..sp])
-    let out = try exec_invokedynamic_op_body(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)
-    gc_leave(mut vm.state.heap, scope)
-    out?
+    let idx = read_be_u16(code, pc + 1u64)
+    let site_key = (cidx << 32u64) | idx
+    let linked: LinkedCall = if vm.state.linked_sites.lookup(site_key) is .Some(known) {
+        known
+    } else {
+        let .InvokeDynamic { bsm_idx, name: r_iname, descriptor: r_idesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+            fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
+        }
+        let indy_name = r_iname.clone()
+        let indy_desc = r_idesc.clone()
+        let bi = bsm_idx.to_u64()
+        if bi >= vm.classes.view_of()[cidx].bootstrap_methods.len() {
+            fail .TypeMismatch { detail: "BootstrapMethods index out of bounds" }
+        }
+        let bsm_owner = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner
+        if bsm_owner == "java/lang/invoke/StringConcatFactory" || bsm_owner == "java/lang/runtime/ObjectMethods" {
+            let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[base_sp..sp])
+            let out = try exec_host_indy(mut vm, cidx, bi, indy_name, indy_desc, next_local_base, mut pc, mut sp, mut local_ops)
+            gc_leave(mut vm.state.heap, scope)
+            return out?
+        }
+        link_dynamic_site(mut vm, cidx, site_key, bi, indy_name, indy_desc, sp, next_local_base)?
+    }
+    let .InvokeDynamic { descriptor: site_desc, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
+    }
+    let argc = count_method_args(site_desc)
+    sp -= argc
+    vm.state.indy_calls += 1u64
+    if linked.appendix != 0u32 {
+        vm.state.eval_stack[sp + argc] = .Ref { id: linked.appendix }
+        argc += 1u64
+    }
+    call_from_stack(mut vm, cidx, method_idx, linked.cid, linked.midx.to_u64(), argc, 5u64, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
 }
 
-/// @derived JNI local references
-priv fn exec_invokedynamic_op_body(
+/// @derived java/lang/invoke/StringConcatFactory, java/lang/runtime/ObjectMethods
+priv fn exec_host_indy(
     mut vm: Vm,
     cidx: u64,
-    method_idx: u64,
-    code: [u8],
-    op: u8,
-    base_sp: u64,
+    bi: u64,
+    indy_name: str,
+    indy_desc: str,
     next_local_base: u64,
     mut pc: u64,
     mut sp: u64,
     mut local_ops: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let idx = read_be_u16(code, pc + 1u64)
-    // A linked lambda site only captures: its shape holds everything the bootstrap said.
-    let site_key = (cidx << 32u64) | idx
-    if vm.state.heap.lambda_sites.lookup(site_key) is .Some(linked) {
-        let argc = linked.1.to_u64()
-        sp -= argc
-        vm.state.indy_calls += 1u64
-        let captures: Vec<JvmVal> = Vec.with_capacity(argc)
-        for ai in 0u64..argc {
-            captures.push(vm.state.eval_stack.view_of()[sp + ai])
-        }
-        let lid = vm.state.heap.alloc_lambda(LambdaClosure { shape: linked.0, captures: move captures })
-        vm.state.eval_stack[sp] = .Ref { id: lid }
-        sp += 1u64
-        pc += 5u64
-        return
-    }
-    let .InvokeDynamic { bsm_idx, name: r_iname, descriptor: r_idesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
-        fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
-    }
-    let indy_name = r_iname.clone()
-    let indy_desc = r_idesc.clone()
-    let bi = bsm_idx.to_u64()
-    if bi >= vm.classes.view_of()[cidx].bootstrap_methods.len() {
-        fail .TypeMismatch { detail: "BootstrapMethods index out of bounds" }
-    }
-    let bsm_owner = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner.clone()
-    let bsm_name = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].name.clone()
     let argc = count_method_args(indy_desc)
     sp -= argc
     vm.state.indy_calls += 1u64
-
-    if bsm_owner == "java/lang/invoke/LambdaMetafactory" && (bsm_name == "metafactory" || bsm_name == "altMetafactory") {
-        let bsm = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi]
-        if bsm.args.len() < 3u64 {
-            fail .TypeMismatch { detail: "LambdaMetafactory missing BSM args" }
-        }
-        let sam_desc: str = match bsm.args.view_of()[0u64] {
-            .MethodType { desc: d } => d.clone()
-            _ => fail .TypeMismatch { detail: "LambdaMetafactory samMethodType" }
-        }
-        let impl_mh = match bsm.args.view_of()[1u64] {
-            .MethodHandle { ref_kind, owner: io, name: iname, desc: idesc } => (ref_kind, io.clone(), iname.clone(), idesc.clone())
-            _ => fail .TypeMismatch { detail: "LambdaMetafactory implMethod" }
-        }
-        let inst_desc: str = match bsm.args.view_of()[2u64] {
-            .MethodType { desc: d } => d.clone()
-            _ => sam_desc.clone()
-        }
-        let captures: Vec<JvmVal> = Vec.with_capacity(argc)
-        for ai in 0u64..argc {
-            captures.push(vm.state.eval_stack.view_of()[sp + ai])
-        }
-        let lambda_types = lambda_interface_of(indy_desc)
-        if bsm_name == "altMetafactory" { push_alt_interfaces(bsm, mut lambda_types) }
-        let handles: Vec<str> = []
-        for t in lambda_types.view_of() { handles.push(handle_for(mut vm, t)?) }
-        let shape = add_lambda_shape(mut vm, LambdaShape {
-            sam_name: move indy_name,
-            sam_desc: move sam_desc,
-            instantiated_desc: move inst_desc,
-            impl_ref_kind: impl_mh.0,
-            impl_owner: handle_for(mut vm, impl_mh.1)?,
-            impl_name: move impl_mh.2,
-            impl_desc: move impl_mh.3,
-            types: move handles,
-            plans: [],
-        })?
-        vm.state.heap.lambda_sites.insert(site_key, (shape, argc.to_u32()))
-        let lid = vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: move captures })
-        vm.state.eval_stack[sp] = .Ref { id: lid }
-        sp += 1u64
-        pc += 5u64
-    } else if bsm_owner == "java/lang/invoke/StringConcatFactory" && (bsm_name == "makeConcatWithConstants" || bsm_name == "makeConcat") {
+    if vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner == "java/lang/invoke/StringConcatFactory" {
         // If any dynamic arg is a loaded Instance overriding toString(), invoke it first!
         let dyn_vals: Vec<JvmVal> = Vec.with_capacity(argc)
         for ai in 0u64..argc {
@@ -139,7 +100,7 @@ priv fn exec_invokedynamic_op_body(
         vm.state.eval_stack[sp] = .Ref { id: sid }
         sp += 1u64
         pc += 5u64
-    } else if bsm_owner == "java/lang/runtime/ObjectMethods" && bsm_name == "bootstrap" {
+    } else {
         // Java 16+ record synthetic methods (toString / hashCode / equals).
         let this = vm.state.eval_stack.view_of()[sp]
         let other: JvmVal = if argc > 1u64 { vm.state.eval_stack.view_of()[sp + 1u64] } else { jval_null() }
@@ -147,8 +108,6 @@ priv fn exec_invokedynamic_op_body(
         vm.state.eval_stack[sp] = out
         sp += 1u64
         pc += 5u64
-    } else {
-        fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move bsm_name }
     }
 }
 
@@ -299,10 +258,15 @@ priv fn exec_getfield_op(
         }
         vm.state.eval_stack[sp - 1u64] = vm.state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
     } else {
-        let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        let .MemberRef { name: r_fname, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
             fail .TypeMismatch { detail: "getfield non-Fieldref" }
         }
         let fname = r_fname.clone()
+        if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .ClassObj { .. } {
+            vm.state.eval_stack[sp - 1u64] = vm.state.mirror_fields.lookup("${obj_ref}.$fname") ?? default_for_desc(descriptor)
+            pc += 3u64
+            return
+        }
         let .Some(hv) = host_value_field(mut vm.state, obj_ref, fname) else {
             fail .TypeMismatch { detail: "getfield on non-instance" }
         }
@@ -343,11 +307,33 @@ priv fn exec_putfield_op(
         let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
             fail .TypeMismatch { detail: "putfield non-Fieldref" }
         }
-        if !store_string_field(mut vm.state, obj_ref, r_fname.clone(), v) {
+        if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .ClassObj { .. } {
+            vm.state.mirror_fields.insert("${obj_ref}.${r_fname}", v)
+        } else if !store_box_field(mut vm.state.heap, obj_ref, r_fname, v) && !store_string_field(mut vm.state, obj_ref, r_fname.clone(), v) {
             fail .TypeMismatch { detail: "putfield on non-instance" }
         }
     }
     pc += 3u64
+}
+
+/// A box constructor assigns `value`; the host box follows it.
+/// @derived java/lang/Integer.<init>
+priv fn store_box_field(mut heap: JvmHeap, obj_ref: u32, fname: str, v: JvmVal) -> bool {
+    if fname != "value" { return false }
+    let at = obj_ref.to_u64() - 1u64
+    let filled: HeapKind = match (heap.kinds.view_of()[at], v) {
+        (.BoxedInt { .. }, .Int { v: x }) => .BoxedInt { value: x }
+        (.BoxedLong { .. }, .Long { v: x }) => .BoxedLong { value: x }
+        (.BoxedFloat { .. }, .Float { bits }) => .BoxedFloat { bits }
+        (.BoxedDouble { .. }, .Double { bits }) => .BoxedDouble { bits }
+        (.BoxedBool { .. }, .Int { v: x }) => .BoxedBool { value: x != 0i32 }
+        (.BoxedChar { .. }, .Int { v: x }) => .BoxedChar { value: x.to_u32().to_u16() }
+        (.BoxedByte { .. }, .Int { v: x }) => .BoxedByte { value: x.to_i8() }
+        (.BoxedShort { .. }, .Int { v: x }) => .BoxedShort { value: x.to_i16() }
+        _ => return false
+    }
+    heap.kinds[at] = filled
+    true
 }
 
 /// A `String` constructor without a host body assigns `value` and `coder`; the host string follows them.
@@ -372,4 +358,13 @@ priv fn store_string_field(mut state: VmState, obj_ref: u32, fname: str, v: JvmV
     let count = if coder == 0i32 { src.len() } else { src.len() / 2u64 }
     state.heap.strings[idx.to_u64()] = decode_java_bytes(src, coder, count)
     true
+}
+
+/// @derived JVMS §2.3 and §2.4 default values by field descriptor
+priv fn default_for_desc(desc: str) -> JvmVal {
+    if desc == "J" { return jval_long(0i64) }
+    if desc == "F" { return jval_float(0.0f32) }
+    if desc == "D" { return jval_double(0.0f64) }
+    if desc.starts_with("L") || desc.starts_with("[") { return jval_null() }
+    jval_int(0i32)
 }

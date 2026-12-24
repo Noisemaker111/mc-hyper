@@ -85,7 +85,7 @@ pub fn is_host_exception_subclass(sub_name: str, target_name: str) -> bool {
 }
 
 priv fn exception_ref_matches(
-    classes: [LoadedClass],
+    classes: [LoadedClass], index: Map<str, u32>,
     heap: JvmHeap,
     ex_ref: u32,
     catch_name: str,
@@ -97,7 +97,7 @@ priv fn exception_ref_matches(
         .Instance { idx: iidx } => {
             let ex_cid = heap.instances.view_of()[iidx.to_u64()].class_id
             if ex_cid.to_u64() < classes.len() {
-                if is_subclass_of(classes, ex_cid, catch_name) {
+                if is_subclass_of(classes, index, ex_cid, catch_name) {
                     return true
                 }
             }
@@ -131,7 +131,7 @@ priv fn find_exception_handler(
             if cidx < cls.cp_resolved.len() {
                 if cls.cp_resolved.view_of()[cidx] is .ClassRef { name: catch_name } {
                     let loader = state.class_loader_of.lookup(cls.class_id) ?? 0u32
-                    if exception_ref_matches(classes, state.heap, ex_ref, loaded_handle(state, loader, catch_name)) {
+                    if exception_ref_matches(classes, state.class_map, state.heap, ex_ref, loaded_handle(state, loader, catch_name)) {
                         return .Some(h.handler_pc.to_u64())
                     }
                 }

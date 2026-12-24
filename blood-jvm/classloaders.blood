@@ -28,7 +28,7 @@ pub fn load_through(mut vm: Vm, loader: u32, name: str) -> Option<u32> needs { s
     let mirror = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: loader }, binary], sp, locals)?
     let found: Option<u32> = if mirror is .Some(.Ref { id }) && id != 0u32 && vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .ClassObj { idx } {
         let handle = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
-        vm.class_map.lookup(handle)
+        vm.state.class_map.lookup(handle)
     } else {
         .None
     }
@@ -106,7 +106,7 @@ priv fn class_bytes(mut vm: Vm, source: u32, from: u64, len: u64, direct: bool) 
     bytes
 }
 
-/// Definition of real class bytes for `loader`. Hidden classes (`defineClass0`) are not handled here.
+/// Definition of real class bytes for `loader`.
 /// @derived java/lang/ClassLoader.defineClass1
 pub fn try_define_class(mname: str, call_args: [JvmVal], mut vm: Vm) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if (mname != "defineClass1" && mname != "defineClass2") || call_args.len() < 6u64 { return .None }
@@ -216,4 +216,69 @@ pub fn try_for_name_through(mdesc: str, call_args: [JvmVal], mut vm: Vm, sp: u64
     if by_loader && jval_as_int(call_args[1u64])? != 0i32 { ensure_class_init(mut vm, cid, sp, next_local_base)? }
     let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
     .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
+}
+
+/// A hidden class's handle is its `Class.getName`: the binary name, `/0x`, and an id.
+/// @derived JEP 371 hidden class names
+pub fn is_hidden_handle(handle: str) -> bool {
+    handle.contains("/0x")
+}
+
+/// @derived JEP 371 hidden classes
+priv const HIDDEN_NESTMATE: i32 = 1i32
+
+/// `ClassLoader.defineClass0`: the class joins the lookup class's loader and domain under a name no constant
+/// pool can spell, and keeps its class data.
+/// @derived java/lang/ClassLoader.defineClass0
+pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // (loader, lookup, name, b, off, len, pd, initialize, flags, classData)
+    let lookup = jval_as_ref(args[1u64])?
+    let .ClassObj { idx: at } = vm.state.heap.kinds.view_of()[lookup.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "defineClass0 without a lookup class" }
+    }
+    let host = vm.state.heap.class_objs.view_of()[at.to_u64()].clone()
+    let host_cid = vm.ensure_class_loaded(host)?
+    let loader = defining_loader(vm.state, host_cid)
+    let bytes = class_bytes(mut vm, jval_as_ref(args[3u64])?, jval_as_int(args[4u64])?.to_u64(), jval_as_int(args[5u64])?.to_u64(), false)?
+    let cf = try { parse_class(bytes.view_of())? } catch {
+        err => fail .ClassFormat { err }
+    }
+    let spelled = cf.this_name.clone()
+    let handle = "$spelled/0x${vm.classes.len()}"
+    cf.this_name = handle.clone()
+    let super_handle = supertype_handle(mut vm, loader, cf.super_name)?
+    let interface_handles: Vec<str> = []
+    for i in cf.interface_names.view_of() { interface_handles.push(supertype_handle(mut vm, loader, i)?) }
+    let cid = vm.load_class_as(cf, handle.clone(), move super_handle, move interface_handles)?
+    rename_self_references(mut vm, cid.to_u64(), spelled, handle)
+    vm.link_single_class(cid)
+    vm.needs_link = false
+    if loader != 0u32 {
+        vm.state.class_loader_of.insert(cid, loader)
+        vm.state.handle_loader.insert(handle.clone(), loader)
+    }
+    let domain = jval_as_ref(args[6u64])?
+    if domain != 0u32 { vm.state.class_domain_of.insert(cid, domain) }
+    if (jval_as_int(args[8u64])? & HIDDEN_NESTMATE) != 0i32 { vm.state.nest_hosts.insert(cid, host_cid) }
+    let data = jval_as_ref(args[9u64])?
+    if data != 0u32 { vm.state.class_data.insert(cid, data) }
+    vm.classpath.defined += 1u64
+    let mirror = vm.state.heap.alloc_class_obj(move handle)
+    if jval_as_int(args[7u64])? != 0i32 { ensure_class_init(mut vm, cid, sp, next_local_base)? }
+    .Ref { id: mirror }
+}
+
+/// The class's own constant pool names itself by the spelled name.
+/// @derived JEP 371
+priv fn rename_self_references(mut vm: Vm, cid: u64, spelled: str, handle: str) {
+    for i in 0u64..vm.classes.view_of()[cid].cp_resolved.len() {
+        let renamed: ResolvedCp = match vm.classes.view_of()[cid].cp_resolved.view_of()[i] {
+            .ClassRef { name } => if name == spelled { .ClassRef { name: handle.clone() } } else { continue }
+            .MemberRef { owner, name, descriptor, key } => if owner == spelled {
+                .MemberRef { owner: handle.clone(), name: name.clone(), descriptor: descriptor.clone(), key: key.clone() }
+            } else { continue }
+            _ => continue
+        }
+        vm.classes[cid].cp_resolved[i] = move renamed
+    }
 }

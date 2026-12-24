@@ -139,7 +139,6 @@ pub enum HeapKind {
     ShortArray { idx: u32 }
     RefArray { idx: u32 }
     StringObj { idx: u32 }
-    LambdaObj { idx: u32 }
     StringBuilderObj { idx: u32 }
     ArrayListObj { idx: u32 }
     HashMapObj { idx: u32 }
@@ -154,11 +153,6 @@ pub enum HeapKind {
     ReflectFieldObj { idx: u32 }
     ReflectMethodObj { idx: u32 }
     PathObj { idx: u32 }
-    LookupObj { idx: u32 }
-    MethodTypeObj { idx: u32 }
-    MethodHandleObj { idx: u32 }
-    VarHandleObj { idx: u32 }
-    CallSiteObj { target_mh: u32 }
     MapEntryObj { idx: u32 }
     BoxedInt { value: i32 }
     BoxedLong { value: i64 }
@@ -368,33 +362,7 @@ priv fn exec_frame_body(
                         let id = vm.state.heap.alloc_class_obj(move cname)
                         .Ref { id }
                     }
-                    .MethodTypeLit { desc } => {
-                        let ps = parse_method_param_descs(desc)
-                        let rt = parse_method_return_desc(desc)
-                        let id = vm.state.heap.alloc_method_type(move rt, move ps)
-                        .Ref { id }
-                    }
-                    .MethodHandleLit { ref_kind, owner, name, desc } => {
-                        let o = owner.clone()
-                        let n = name.clone()
-                        let d = desc.clone()
-                        let td = build_mh_external_type_desc(ref_kind, o, d)
-                        let id = vm.state.heap.alloc_method_handle(MethodHandleData {
-                            kind: ref_kind,
-                            owner: move o,
-                            name: move n,
-                            desc: move d,
-                            type_desc: move td,
-                            bound_args: [],
-                            const_val: jval_null(),
-                            has_const_val: false,
-                            target_mh: 0u32,
-                            aux_mh: 0u32,
-                            arg_pos: 0u64,
-                            drop_count: 0u64,
-                        })
-                        .Ref { id }
-                    }
+                    .MethodTypeLit { .. } | .MethodHandleLit { .. } | .Dynamic { .. } => link_constant(mut vm, cidx, idx, sp, next_local_base)?
                     _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
                 }
                 vm.state.eval_stack[sp] = v
@@ -1233,7 +1201,7 @@ priv fn exec_frame_body(
                 let cname = handle_for(mut vm, r_cname.clone())?
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
-                let known = if is_host_class(vm.state, cname) { vm.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
+                let known = if is_host_class(vm.state, cname) { vm.state.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
                 if known is .Some(ncid) {
                     if init_for_site(mut vm, ncid, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
                         sp = base_sp

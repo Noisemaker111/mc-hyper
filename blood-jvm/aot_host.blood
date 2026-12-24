@@ -24,7 +24,7 @@ priv fn handle_aot_host_req(
             fail .TypeMismatch { detail: "aot getfield on non-instance" }
         }
         let inst = vm.state.heap.instances.view_of()[iidx.to_u64()]
-        let scid = vm.class_map.lookup(owner) ?? inst.class_id
+        let scid = vm.state.class_map.lookup(owner) ?? inst.class_id
         let .Some(slot) = vm.classes.view_of()[scid.to_u64()].instance_field_slots.lookup(fname) else {
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
@@ -39,7 +39,7 @@ priv fn handle_aot_host_req(
         let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[a0.to_u64() - 1u64] else {
             fail .TypeMismatch { detail: "aot putfield on non-instance" }
         }
-        let ocid = vm.class_map.lookup(owner) ?? vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+        let ocid = vm.state.class_map.lookup(owner) ?? vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
         let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(fname) else {
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
@@ -245,7 +245,7 @@ priv fn handle_aot_host_req(
     if op == 11u32 {
         if a0 == 0u32 { return 0u64 }
         let target = vm.state.aot.modules[mi].host_types[a1.to_u64()].clone()
-        return if heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), a0, target) { 1u64 } else { 0u64 }
+        return if heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, a0, target) { 1u64 } else { 0u64 }
     }
     // 12 = CHECKCAST (a0=obj_ref, a1=type_id)
     if op == 12u32 {
@@ -254,7 +254,7 @@ priv fn handle_aot_host_req(
             match vm.state.heap.kinds.view_of()[a0.to_u64() - 1u64] {
                 .Instance { idx: iidx } => {
                     let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
-                    if !is_subclass_of(vm.classes.view_of(), ocid, target) {
+                    if !is_subclass_of(vm.classes.view_of(), vm.state.class_map, ocid, target) {
                         fail .TypeMismatch { detail: "ClassCastException" }
                     }
                 }
@@ -513,11 +513,6 @@ priv fn aot_invoke(
         let recv_ref = jval_as_ref(call_args[0u64])?
         if recv_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
         match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
-            .LambdaObj { idx: lidx } => {
-                let sub_args = call_args.view_of()[1u64..argc]
-                let lres = invoke_lambda_closure(mut vm, lidx, mname, mdesc, sub_args, sp, next_local_base)?
-                return match lres { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
-            }
             .HostStub { tag } => {
                 vm.state.native_calls += 1u64
                 let ret_desc = parse_method_return_desc(mdesc)
@@ -533,7 +528,7 @@ priv fn aot_invoke(
                     return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                 }
             }
-            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .OptionalObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .LookupObj { .. } | .MethodTypeObj { .. } | .MethodHandleObj { .. } | .VarHandleObj { .. } | .CallSiteObj { .. } | .MapEntryObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
+            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .OptionalObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .MapEntryObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                 if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret_opt) {
                     return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                 }
@@ -607,43 +602,6 @@ priv fn aot_op_14(
         dyn_args.push(unpack_u64_by_desc(raw, pdesc) ?? jval_int(0i32))
     }
     vm.state.indy_calls += 1u64
-    // The high bit keeps compiled-code sites apart from interpreted ones.
-    let site_key = 0x8000000000000000u64 | (mi << 32u64) | a0.to_u64()
-    if vm.state.heap.lambda_sites.lookup(site_key) is .Some(linked) {
-        return vm.state.heap.alloc_lambda(LambdaClosure { shape: linked.0, captures: move dyn_args }).to_u64()
-    }
-    if bsm_owner == "java/lang/invoke/LambdaMetafactory" && (bsm_name == "metafactory" || bsm_name == "altMetafactory") {
-        let bsm = vm.classes.view_of()[ocid.to_u64()].bootstrap_methods.view_of()[bsm_idx.to_u64()]
-        let sam_desc: str = match bsm.args.view_of()[0u64] {
-            .MethodType { desc: d } => d.clone()
-            _ => fail .TypeMismatch { detail: "LambdaMetafactory samMethodType" }
-        }
-        let impl_mh = match bsm.args.view_of()[1u64] {
-            .MethodHandle { ref_kind, owner: io, name: iname, desc: idesc } => (ref_kind, io.clone(), iname.clone(), idesc.clone())
-            _ => fail .TypeMismatch { detail: "LambdaMetafactory implMethod" }
-        }
-        let inst_desc: str = match bsm.args.view_of()[2u64] {
-            .MethodType { desc: d } => d.clone()
-            _ => sam_desc.clone()
-        }
-        let lambda_types = lambda_interface_of(indy_desc)
-        if bsm_name == "altMetafactory" { push_alt_interfaces(bsm, mut lambda_types) }
-        let handles: Vec<str> = []
-        for t in lambda_types.view_of() { handles.push(handle_for(mut vm, t)?) }
-        let shape = add_lambda_shape(mut vm, LambdaShape {
-            sam_name: move indy_name,
-            sam_desc: move sam_desc,
-            instantiated_desc: move inst_desc,
-            impl_ref_kind: impl_mh.0,
-            impl_owner: handle_for(mut vm, impl_mh.1)?,
-            impl_name: move impl_mh.2,
-            impl_desc: move impl_mh.3,
-            types: move handles,
-            plans: [],
-        })?
-        vm.state.heap.lambda_sites.insert(site_key, (shape, argc.to_u32()))
-        return vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: move dyn_args }).to_u64()
-    }
     if bsm_owner == "java/lang/invoke/StringConcatFactory" && (bsm_name == "makeConcatWithConstants" || bsm_name == "makeConcat") {
         let resolved_vals: Vec<JvmVal> = Vec.with_capacity(argc)
         for av in dyn_args.view_of() {
@@ -679,7 +637,20 @@ priv fn aot_op_14(
             _ => fail .TypeMismatch { detail: "ObjectMethods: unexpected result" }
         }
     }
-    fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move indy_name }
+    // Everything else is the JDK's linkage. The high bit keeps compiled-code sites apart from interpreted ones.
+    let site_key = 0x8000000000000000u64 | (mi << 32u64) | a0.to_u64()
+    let linked = link_dynamic_site(mut vm, ocid.to_u64(), site_key, bsm_idx.to_u64(), indy_name, indy_desc, sp, next_local_base)?
+    let slot = next_local_base
+    for av in dyn_args.view_of() {
+        vm.state.locals_buf[slot] = av
+        slot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+    }
+    if linked.appendix != 0u32 { vm.state.locals_buf[slot] = .Ref { id: linked.appendix } }
+    let made = exec_frame(mut vm, linked.cid, linked.midx.to_u64(), sp, next_local_base)?
+    return match made {
+        .Some(rv) => pack_jval_u64(rv)
+        .None => 0u64
+    }
 }
 
 
@@ -704,7 +675,7 @@ priv fn try_match_aot_catch(
     }
     match err {
         .UncaughtException { ref_id, .. } => {
-            if catch_all || exception_ref_matches(classes, state.heap, ref_id, catch_name) {
+            if catch_all || exception_ref_matches(classes, state.class_map, state.heap, ref_id, catch_name) {
                 .Some(ref_id)
             } else {
                 .None

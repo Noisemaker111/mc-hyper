@@ -587,7 +587,7 @@ priv fn try_bind_bridged_hook(
     fixed_arg0: i32,
     fixed_arg1: i32,
 ) -> bool {
-    if rt.vm.class_map.lookup(target.class_name).is_none() {
+    if rt.vm.state.class_map.lookup(target.class_name).is_none() {
         return false
     }
     let key = "${target.class_name}.${target.method_name}${target.descriptor}"
@@ -860,7 +860,7 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
             }
             if dot_cls.is_empty() { continue }
             let internal = dot_cls.replace(".", "/")
-            if rt.vm.class_map.lookup(internal).is_none() { continue }
+            if rt.vm.state.class_map.lookup(internal).is_none() { continue }
             rt.api.entrypoints_invoked += 1u64
             let empty_args: Vec<jvm.JvmVal> = []
             let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
@@ -1624,7 +1624,7 @@ pub fn ModRuntimeHost.load_mods_dir(
     }
     for hci in 0u64..hook_class_names.len() {
         let cname = hook_class_names[hci]
-        if rt.vm.class_map.lookup(cname).is_some() { continue }
+        if rt.vm.state.class_map.lookup(cname).is_some() { continue }
         let cpath = "${hook_classes_dir}/${cname}.class"
         if (try std.sys.Fs.read(cpath)) is .Ok(cbytes) {
             let _cid = try rt.vm.load_class_bytes(cbytes.view_of())
@@ -1758,14 +1758,14 @@ priv fn ensure_class_unit(mut rt: ModRuntimeHost, class_name: str) needs { std.s
                         }
                     }
                 }
-                if rt.vm.class_map.lookup(class_name).is_none() {
+                if rt.vm.state.class_map.lookup(class_name).is_none() {
                     load_jar_into_vm(mut rt, parts[0])
                 }
                 return
             }
         }
     }
-    if rt.vm.class_map.lookup(class_name).is_some() || rt.all_jar_classes_loaded || rt.units_total > EAGER_UNIT_LIMIT {
+    if rt.vm.state.class_map.lookup(class_name).is_some() || rt.all_jar_classes_loaded || rt.units_total > EAGER_UNIT_LIMIT {
         return
     }
     if !rt.target_jar.is_empty() {
@@ -1826,7 +1826,7 @@ pub fn ModRuntimeHost.invoke_live_method(
     }
 
     // Bridged AOT (VmHostCtx + woven MixinExtras) or interpreter fallback path
-    if rt.vm.class_map.lookup(class_name).is_none() {
+    if rt.vm.state.class_map.lookup(class_name).is_none() {
         ensure_class_unit(mut rt, class_name)
     }
     let jargs: Vec<jvm.JvmVal> = Vec.with_capacity(int_args.len())

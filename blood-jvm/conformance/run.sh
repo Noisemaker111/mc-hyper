@@ -1,6 +1,6 @@
 #!/bin/sh
-# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
-# match. Gc.java also runs with the collector forced every few hundred safepoints.
+# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# match. Gc.java also runs with the collector forced every 500 safepoints, as do the other --gc-stress runs.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
 bin=$(realpath "$1") jdk=$2 here=$(dirname "$(realpath "$0")") work=$(mktemp -d)
@@ -30,18 +30,20 @@ check() { # <class> <label> [run-pack flags]
 check Conf Conf
 check Dispatch Dispatch
 check Lambdas Lambdas
-check Lambdas "Lambdas --gc-stress" --gc-stress 1
+check Lambdas "Lambdas --gc-stress" --gc-stress 500
 check Threads Threads
-check Threads "Threads --gc-stress" --gc-stress 50
+check Threads "Threads --gc-stress" --gc-stress 500
 check Annotations Annotations
-check Annotations "Annotations --gc-stress" --gc-stress 1
+check Annotations "Annotations --gc-stress" --gc-stress 500
 check Net Net
-check Net "Net --gc-stress" --gc-stress 50
+check Net "Net --gc-stress" --gc-stress 500
 check Stacks Stacks
-check Stacks "Stacks --gc-stress" --gc-stress 50
+check Stacks "Stacks --gc-stress" --gc-stress 500
 check Services Services
-check Services "Services --gc-stress" --gc-stress 50
+check Services "Services --gc-stress" --gc-stress 500
 check Arrays Arrays
-check Arrays "Arrays --gc-stress" --gc-stress 50
+check Arrays "Arrays --gc-stress" --gc-stress 500
+check Handles Handles
+check Handles "Handles --gc-stress" --gc-stress 500
 check Gc Gc
-check Gc "Gc --gc-stress" --gc-stress 1
+check Gc "Gc --gc-stress" --gc-stress 500

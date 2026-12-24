@@ -38,21 +38,21 @@ pub fn member_type_handle(state: VmState, owner: str, desc: str) -> str {
 pub fn initiated_class(vm: Vm, loader: u32, name: str) -> Option<u32> {
     let .Some(names) = vm.state.initiated.get_view(loader) else { return .None }
     let .Some(handle) = names.lookup(name) else { return .None }
-    vm.class_map.lookup(handle)
+    vm.state.class_map.lookup(handle)
 }
 
 /// The application or bootstrap class named `name`, when the VM has loaded one.
 /// @derived JVMS §5.3.1 loading using the bootstrap class loader
 pub fn boot_class(vm: Vm, name: str) -> Option<u32> {
     if initiated_class(vm, 0u32, name) is .Some(cid) { return .Some(cid) }
-    let .Some(cid) = vm.class_map.lookup(name) else { return .None }
+    let .Some(cid) = vm.state.class_map.lookup(name) else { return .None }
     if defining_loader(vm.state, cid) == 0u32 { .Some(cid) } else { .None }
 }
 
 /// The handle a new class named `name` gets.
 /// @derived JVMS §5.3 creation and loading
 pub fn new_handle(vm: Vm, name: str) -> str {
-    if vm.class_map.contains(name) { "$name;${vm.classes.len()}" } else { name.clone() }
+    if vm.state.class_map.contains(name) { "$name;${vm.classes.len()}" } else { name.clone() }
 }
 
 /// @derived JVMS §5.3.4 loading constraints
@@ -165,7 +165,7 @@ pub fn constrain_overrides(mut vm: Vm, cid: u32) fails { JvmError } {
         cur = vm.classes.view_of()[s.to_u64()].super_id
     }
     for iname in vm.classes.view_of()[cid.to_u64()].interface_names.view_of() {
-        if vm.class_map.lookup(iname) is .Some(i) && defining_loader(vm.state, i) != loader { supers.push(i) }
+        if vm.state.class_map.lookup(iname) is .Some(i) && defining_loader(vm.state, i) != loader { supers.push(i) }
     }
     for s in supers.view_of() {
         if vm.classes.view_of()[s.to_u64()].name.starts_with("java/") { continue }
@@ -186,15 +186,15 @@ pub fn constrain_overrides(mut vm: Vm, cid: u32) fails { JvmError } {
 /// of that name, or none, is what the VM holds.
 /// @derived JVMS §5.4.3.1 class and interface resolution
 pub fn handle_for(mut vm: Vm, name: str) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.state.handle_loader.len() == 0u64 || name.is_empty() || name.starts_with("[") || is_shadow_handle(name) || is_heap_native_class(name) {
+    if vm.state.handle_loader.len() == 0u64 || name.is_empty() || name.starts_with("[") || is_primitive_class_name(name) || is_shadow_handle(name) || is_heap_native_class(name) {
         return name.clone()
     }
     let loader = requesting_loader(vm.state, name)
     let found: Option<u32> = if loader != 0u32 {
-        if vm.class_map.lookup(name) is .Some(cid) && defining_loader(vm.state, cid) == loader { return name.clone() }
+        if vm.state.class_map.lookup(name) is .Some(cid) && defining_loader(vm.state, cid) == loader { return name.clone() }
         load_through(mut vm, loader, name)?
     } else {
-        let .Some(cid) = vm.class_map.lookup(name) else { return name.clone() }
+        let .Some(cid) = vm.state.class_map.lookup(name) else { return name.clone() }
         if defining_loader(vm.state, cid) == 0u32 || !running_in_app_class(vm) { return name.clone() }
         vm.try_ensure_app_class(name)?
     }
@@ -233,11 +233,11 @@ pub fn Vm.try_ensure_app_class(mut vm: Vm, name: str) -> Option<u32> needs { std
         let _scid = vm.try_ensure_app_class(sname)?
     }
     for iname in cf.interface_names.view_of() {
-        if vm.class_map.contains(iname) && boot_class(vm, iname).is_none() {
+        if vm.state.class_map.contains(iname) && boot_class(vm, iname).is_none() {
             let _icid = vm.try_ensure_app_class(iname)?
         }
     }
-    let shadowed = vm.class_map.contains(name)
+    let shadowed = vm.state.class_map.contains(name)
     let cid = vm.load_class(cf)?
     vm.link_single_class(cid)
     vm.needs_link = false

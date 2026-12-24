@@ -18,6 +18,7 @@ priv fn resolve_bsm_arg(cp_view: [CpEntry], idx: u16) -> BsmArg fails { ClassErr
             let mh = cp_method_handle(cp_view, idx)?
             .MethodHandle { ref_kind: mh.0, owner: move mh.1, name: move mh.2, desc: move mh.3 }
         }
+        .Dynamic { .. } => .Dynamic { index: idx }
         _ => .Int { v: 0i32 }
     }
 }
@@ -43,7 +44,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
 pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_name: str, move interface_names: Vec<str>) -> u32 fails { JvmError } {
     let class_id = vm.classes.len().to_u32()
     let name = cf.this_name.clone()
-    let super_id = vm.class_map.lookup(super_name)
+    let super_id = vm.state.class_map.lookup(super_name)
 
     let fields_meta: Vec<LoadedFieldMeta> = Vec.with_capacity(cf.fields.len())
     let own_instance_fields: Vec<OwnFieldSpec> = []
@@ -124,6 +125,10 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
                 .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
                     let nt = cp_name_and_type(cp_view, name_and_type_index)?
                     .InvokeDynamic { bsm_idx: bootstrap_method_attr_index, name: move nt.0, descriptor: move nt.1 }
+                }
+                .Dynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                    let nt = cp_name_and_type(cp_view, name_and_type_index)?
+                    .Dynamic { bsm_idx: bootstrap_method_attr_index, name: move nt.0, descriptor: move nt.1 }
                 }
                 _ => .None
             }
@@ -226,10 +231,11 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
         methods: move methods,
         method_map: move method_map,
         signature: cf.signature.clone(),
+        source_file: cf.source_file.clone(),
         reflect: copy_reflect(cf.reflect),
     }
     vm.classes.push(move lc)
-    vm.class_map.insert(move handle, class_id)
+    vm.state.class_map.insert(move handle, class_id)
     vm.needs_link = true
     class_id
 }
@@ -245,7 +251,7 @@ pub fn Vm.link_classes(mut vm: Vm) {
     // Pass 1: link all super_id references
     for i in 0u64..n {
         let sname = vm.classes.view_of()[i].super_name.clone()
-        vm.classes[i].super_id = vm.class_map.lookup(sname)
+        vm.classes[i].super_id = vm.state.class_map.lookup(sname)
     }
     // Pass 2: build inherited field layouts (walk chain from root superclass to subclass)
     for i in 0u64..n {
@@ -329,22 +335,13 @@ pub fn is_heap_native_class(cname: str) -> bool {
         || cname == "java/nio/file/Path"
         || cname == "java/nio/file/Paths"
         || cname == "java/nio/file/Files"
-        || cname == "java/lang/invoke/MethodHandles"
-        || cname == "java/lang/invoke/MethodHandles$$Lookup"
-        || cname == "java/lang/invoke/MethodHandle"
-        || cname == "java/lang/invoke/VarHandle"
-        || cname == "java/lang/invoke/MethodType"
-        || cname == "java/lang/invoke/LambdaMetafactory"
-        || cname == "java/lang/invoke/CallSite"
-        || cname == "java/lang/invoke/ConstantCallSite"
-        || cname == "java/lang/invoke/MutableCallSite"
 }
 
 /// Incrementally link one newly loaded class (`super_id` + inherited field layout) in O(depth).
 pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
     let i = cid.to_u64()
     let sname = vm.classes.view_of()[i].super_name.clone()
-    vm.classes[i].super_id = vm.class_map.lookup(sname)
+    vm.classes[i].super_id = vm.state.class_map.lookup(sname)
     let chain: Vec<u32> = []
     let cur: Option<u32> = .Some(cid)
     let guard: u32 = 0u32
@@ -383,7 +380,7 @@ pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
 pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     // A name the VM holds is a handle (a mirror, a supertype link, a member owner): exactly that class.
     // Constant-pool names go through `handle_for` first, which asks the referring class's loader.
-    if vm.class_map.lookup(name) is .Some(cid) { return .Some(cid) }
+    if vm.state.class_map.lookup(name) is .Some(cid) { return .Some(cid) }
     if is_shadow_handle(name) { return .None }
     let loader = requesting_loader(vm.state, name)
     if loader != 0u32 && !name.is_empty() && !name.starts_with("[") && !is_heap_native_class(name) {

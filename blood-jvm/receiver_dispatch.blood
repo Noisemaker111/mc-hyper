@@ -1,0 +1,258 @@
+/// Calls the VM makes on a receiver for its host-held collections and optionals.
+namespace jvm
+
+/// @derived java/util/List.sort
+priv fn sort_jvals_with_comparator(
+    mut vm: Vm,
+    mut items: Vec<JvmVal>,
+    comp_ref: u32,
+    sp: u64,
+    next_local_base: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = items.view_of()[i]
+        let j = i
+        while j > 0u64 {
+            let prev = items.view_of()[j - 1u64]
+            let cmp: i32 = if comp_ref != 0u32 {
+                let cb_args: Vec<JvmVal> = [.Ref { id: comp_ref }, prev, key]
+                let rv = invoke_receiver_dispatch(mut vm, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                jval_as_int(rv)?
+            } else {
+                let cb_args: Vec<JvmVal> = [prev, key]
+                let rv = invoke_receiver_dispatch(mut vm, "compareTo", "(Ljava/lang/Object;)I", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                jval_as_int(rv)?
+            }
+            if cmp > 0i32 {
+                items[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+/// @derived JVMS §6.5 invokevirtual / invokeinterface
+/// Dispatch a virtual/interface call given `call_args` where `call_args[0]` is the receiver ref.
+priv fn invoke_receiver_dispatch(
+    mut vm: Vm,
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, call_args)
+    let out = try invoke_receiver_dispatch_body(mut vm, mname, mdesc, call_args, sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn invoke_receiver_dispatch_body(
+    mut vm: Vm,
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let recv_ref = jval_as_ref(call_args[0u64])?
+    if recv_ref == 0u32 {
+        fail .NullPointer { pc: 0u64 }
+    }
+    match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
+        .Instance { idx: iidx } => {
+            let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+            let key = "$mname$mdesc"
+            let .Some(resolved) = resolve_method_walk_vm(mut vm, ocid, key)? else {
+                let cname = vm.classes.view_of()[ocid.to_u64()].name.clone()
+                fail .MethodNotFound { class_name: move cname, name: mname.clone(), descriptor: mdesc.clone() }
+            }
+            let lslot: u64 = next_local_base
+            for av in call_args {
+                vm.state.locals_buf[lslot] = av
+                lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+            }
+            exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
+        }
+        _ => {
+            let owner = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+            if owner == "java/util/Optional" {
+                if try_optional_callback_native(mname, mdesc, call_args, mut vm, sp, next_local_base, 0u64)? is .Some(rv) {
+                    return rv
+                }
+            }
+            if try_host_native(owner, mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)? is .Some(rv) {
+                return rv
+            }
+            if try_host_native("java/lang/Object", mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)? is .Some(rv) {
+                return rv
+            }
+            fail .TypeMismatch { detail: "dispatch on a receiver with no method table" }
+        }
+    }
+}
+
+/// @derived java/util/Optional
+/// Higher-order `java/util/Optional` lambda-dispatching methods (`ifPresent`,
+/// `ifPresentOrElse`, `map`, `flatMap`, `filter`, `or`, `orElseGet`, `orElseThrow(Supplier)`).
+priv fn try_optional_callback_native(
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+    pc: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if call_args.is_empty() {
+        return .None
+    }
+    let or = jval_as_ref(call_args[0u64])?
+    if or == 0u32 { fail .NullPointer { pc } }
+    let .OptionalObj { idx: oidx } = vm.state.heap.kinds.view_of()[or.to_u64() - 1u64] else {
+        return .None
+    }
+    let inner = vm.state.heap.optionals.view_of()[oidx.to_u64()]
+    let present = !(inner is .Ref { id } && id == 0u32)
+
+    if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
+        vm.state.native_calls += 1u64
+        if present {
+            let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+            let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+        }
+        return .Some(.None)
+    }
+    if mname == "ifPresentOrElse" && mdesc == "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V" {
+        vm.state.native_calls += 1u64
+        if present {
+            let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+            let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+        } else {
+            let cb_args: Vec<JvmVal> = [call_args[2u64]]
+            let _r = invoke_receiver_dispatch(mut vm, "run", "()V", cb_args.view_of(), sp, next_local_base)?
+        }
+        return .Some(.None)
+    }
+    if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+        vm.state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let mapped = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_optional(mapped) }))
+    }
+    if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+        vm.state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let mapped = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(mapped))
+    }
+    if mname == "filter" && mdesc == "(Ljava/util/function/Predicate;)Ljava/util/Optional;" {
+        vm.state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let keep = invoke_receiver_dispatch(mut vm, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+        if jval_as_int(keep)? != 0i32 {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_optional(jval_null()) }))
+    }
+    if mname == "or" && mdesc == "(Ljava/util/function/Supplier;)Ljava/util/Optional;" {
+        vm.state.native_calls += 1u64
+        if present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let res = invoke_receiver_dispatch(mut vm, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(res))
+    }
+    if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+        vm.state.native_calls += 1u64
+        if present {
+            return .Some(.Some(inner))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let res = invoke_receiver_dispatch(mut vm, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(res))
+    }
+    if mname == "orElseThrow" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+        vm.state.native_calls += 1u64
+        if present {
+            return .Some(.Some(inner))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let ex_val = invoke_receiver_dispatch(mut vm, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        let ex_ref = jval_as_ref(ex_val)?
+        if ex_ref == 0u32 {
+            let npe = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "Optional.orElseThrow supplier returned null")
+            fail .UncaughtException { ref_id: npe, pc }
+        }
+        fail .UncaughtException { ref_id: ex_ref, pc }
+    }
+    .None
+}
+
+/// The enum constants array of `cid`, as HotSpot reads it: the static `values()` method, which
+/// survives obfuscation (the backing `$$VALUES` field does not). `None` for non-enum classes.
+/// @derived java/lang/Class.getEnumConstantsShared
+priv fn enum_values(mut vm: Vm, cid: u32, cname: str, sp: u64, next_local_base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if (vm.classes.view_of()[cid.to_u64()].access_flags & ACC_ENUM) == 0u16 {
+        return .None
+    }
+    if resolve_method_walk_vm(mut vm, cid, "values()[L$cname;")? is .Some(vm_values) {
+        return exec_frame(mut vm, vm_values.0, vm_values.1, sp, next_local_base)?
+    }
+    if vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup("$$VALUES") is .Some(vslot) {
+        return .Some(vm.state.statics.view_of()[cid.to_u64()].view_of()[vslot])
+    }
+    .None
+}
+
+/// Method references reach host collections (`list::forEach`) without the call-site paths.
+/// @derived java/lang/Iterable.forEach
+priv fn try_host_collection_ref(
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if call_args.is_empty() { return .None }
+    let rr = if call_args[0u64] is .Ref { id } { id } else { 0u32 }
+    if rr == 0u32 { return .None }
+    if vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .HashMapObj { idx: hidx } {
+        return try_hashmap_vm_method(mut vm, hidx.to_u64(), mname, mdesc, call_args, sp, next_local_base)?
+    }
+    if mname != "forEach" || mdesc != "(Ljava/util/function/Consumer;)V" { return .None }
+    let snap: Vec<JvmVal> = []
+    match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
+        .ArrayListObj { idx: lidx } => {
+            for it in vm.state.heap.array_lists.view_of()[lidx.to_u64()].view_of() { snap.push(it) }
+        }
+        .HashSetObj { idx: sidx } => {
+            for it in vm.state.heap.hash_sets.view_of()[sidx.to_u64()].view_of() { snap.push(it) }
+        }
+        _ => return .None
+    }
+    vm.state.native_calls += 1u64
+    for it in snap.view_of() {
+        let cb_args: Vec<JvmVal> = [call_args[1u64], it]
+        let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp + call_args.len(), next_local_base)?
+    }
+    .Some(.None)
+}

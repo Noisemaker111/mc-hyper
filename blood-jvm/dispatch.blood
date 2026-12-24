@@ -468,7 +468,7 @@ priv fn resolve_static_field_walk(
     .None
 }
 
-priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -> bool {
+priv fn is_subclass_of(classes: [LoadedClass], index: Map<str, u32>, sub_cid: u32, target_name: str) -> bool {
     if target_name == "java/lang/Object" {
         return true
     }
@@ -495,7 +495,7 @@ priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -
     while qi < iface_queue.len() {
         let cur_iname = iface_queue.view_of()[qi].clone()
         qi += 1u64
-        if find_loaded_class_idx(classes, cur_iname) is .Some(icid) {
+        if find_loaded_class_idx(index, cur_iname) is .Some(icid) {
             for parent_in in classes[icid].interface_names.view_of() {
                 if parent_in == target_name {
                     return true
@@ -509,8 +509,8 @@ priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -
     false
 }
 
-/// The receiver's class name when `checkcast` to `target` must throw. Class instances and lambdas are checked;
-/// the VM's other host objects are not yet.
+/// The receiver's class name when `checkcast` to `target` must throw. Class instances are checked; the VM's
+/// host objects are not yet.
 /// @derived JVMS §6.5.checkcast
 pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
     match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
@@ -519,17 +519,13 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
             if is_subclass_of_vm(mut vm, cid, target)? { return .None }
             .Some(vm.classes.view_of()[cid.to_u64()].name.clone())
         }
-        .LambdaObj { .. } => {
-            if heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target) { return .None }
-            .Some("lambda")
-        }
         .RefArray { .. } => {
             let source = vm.state.heap.array_class_of(obj_ref)
             let fits = match array_cast(source, target) {
                 .Yes => true
                 .No => false
                 .Elements { from, to } => {
-                    if vm.try_ensure_class_loaded(from)? is .Some(cid) { is_subclass_of_vm(mut vm, cid, to)? } else { loaded_array_cast(vm.classes.view_of(), source, target) }
+                    if vm.try_ensure_class_loaded(from)? is .Some(cid) { is_subclass_of_vm(mut vm, cid, to)? } else { loaded_array_cast(vm.classes.view_of(), vm.state.class_map, source, target) }
                 }
             }
             if fits { .None } else { .Some(move source) }
@@ -544,7 +540,7 @@ pub fn instance_of(mut vm: Vm, obj_ref: u32, target: str) -> bool needs { HostLi
     match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
         .Instance { idx } => is_subclass_of_vm(mut vm, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, target)?
         .RefArray { .. } => checkcast_failure(mut vm, obj_ref, target)?.is_none()
-        _ => heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target)
+        _ => heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, obj_ref, target)
     }
 }
 
@@ -572,7 +568,7 @@ priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool ne
 /// The uncached walk. A loaded class never changes its supertypes, so the answer above is final.
 /// @derived JVMS §6.5.checkcast
 priv fn walk_supertypes(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
-    if is_subclass_of(vm.classes.view_of(), sub_cid, target_name) {
+    if is_subclass_of(vm.classes.view_of(), vm.state.class_map, sub_cid, target_name) {
         return true
     }
     let iface_queue: Vec<str> = []
@@ -738,7 +734,7 @@ priv fn ensure_class_init(
         .Err(e) => {
             vm.state.class_init_state[cidx] = .Erroneous
             if e is .UncaughtException { ref_id, pc } {
-                if !exception_ref_matches(vm.classes.view_of(), vm.state.heap, ref_id, "java/lang/Error") {
+                if !exception_ref_matches(vm.classes.view_of(), vm.state.class_map, vm.state.heap, ref_id, "java/lang/Error") {
                     let wrap = vm.state.heap.alloc_host_exception("java/lang/ExceptionInInitializerError", "")
                     if vm.state.heap.kinds.view_of()[wrap.to_u64() - 1u64] is .HostExceptionObj { idx: eidx } {
                         vm.state.heap.exceptions[eidx.to_u64()].cause_ref = ref_id
@@ -834,7 +830,8 @@ priv fn alloc_object_by_name(
             }
             return vm.state.heap.alloc_instance(cid, move fields)
         }
-    } else if vm.class_map.lookup(cname) is .Some(cid) {
+    } else if cname != "java/util/UUID" && vm.state.class_map.lookup(cname) is .Some(cid) {
+        // `UUID` stays host-backed even once the JDK has loaded its real bytecode.
         ensure_class_init(mut vm, cid, sp, next_local_base)?
         let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
         let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
@@ -861,6 +858,15 @@ priv fn alloc_object_by_name(
     if cname == "java/lang/Object" {
         return vm.state.heap.alloc_instance(0u32, [])
     }
+    // `new Byte(b)`: the box starts zeroed and the constructor's `putfield value` fills it.
+    if cname == "java/lang/Integer" { return vm.state.heap.alloc_boxed_int(0i32) }
+    if cname == "java/lang/Long" { return vm.state.heap.alloc_boxed_long(0i64) }
+    if cname == "java/lang/Float" { return vm.state.heap.alloc_boxed_float(0u32) }
+    if cname == "java/lang/Double" { return vm.state.heap.alloc_boxed_double(0u64) }
+    if cname == "java/lang/Boolean" { return vm.state.heap.alloc_boxed_bool(false) }
+    if cname == "java/lang/Character" { return vm.state.heap.alloc_boxed_char(0u16) }
+    if cname == "java/lang/Byte" { return vm.state.heap.alloc_boxed_byte(0i8) }
+    if cname == "java/lang/Short" { return vm.state.heap.alloc_boxed_short(0i16) }
     if cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
         || cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable"
     {

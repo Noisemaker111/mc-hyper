@@ -44,6 +44,34 @@ priv fn unsafe_read_slot(obj_ref: u32, offset: i64, heap: JvmHeap) -> Option<Jvm
                 if idx < arr.len() { .Some(jval_int(arr[idx].to_i32())) } else { .None }
             } else { .None }
         }
+        .CharArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 2i64).to_u64()
+                let arr = heap.char_arrays.view_of()[ai.to_u64()].view_of()
+                if idx < arr.len() { .Some(jval_int(arr[idx].to_i32())) } else { .None }
+            } else { .None }
+        }
+        .ShortArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 2i64).to_u64()
+                let arr = heap.short_arrays.view_of()[ai.to_u64()].view_of()
+                if idx < arr.len() { .Some(jval_int(arr[idx].to_i32())) } else { .None }
+            } else { .None }
+        }
+        .FloatArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 4i64).to_u64()
+                let arr = heap.float_arrays.view_of()[ai.to_u64()].view_of()
+                if idx < arr.len() { .Some(jval_float(arr[idx])) } else { .None }
+            } else { .None }
+        }
+        .DoubleArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 8i64).to_u64()
+                let arr = heap.double_arrays.view_of()[ai.to_u64()].view_of()
+                if idx < arr.len() { .Some(jval_double(arr[idx])) } else { .None }
+            } else { .None }
+        }
         _ => .None
     }
 }
@@ -104,8 +132,75 @@ priv fn unsafe_write_slot(obj_ref: u32, offset: i64, val: JvmVal, mut heap: JvmH
             }
             false
         }
+        .CharArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 2i64).to_u64()
+                if idx < heap.char_arrays.view_of()[ai.to_u64()].len() {
+                    heap.char_arrays[ai.to_u64()][idx] = jval_as_int(val)?.to_u16()
+                    return true
+                }
+            }
+            false
+        }
+        .ShortArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 2i64).to_u64()
+                if idx < heap.short_arrays.view_of()[ai.to_u64()].len() {
+                    heap.short_arrays[ai.to_u64()][idx] = jval_as_int(val)?.to_i16()
+                    return true
+                }
+            }
+            false
+        }
+        .FloatArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 4i64).to_u64()
+                if idx < heap.float_arrays.view_of()[ai.to_u64()].len() {
+                    heap.float_arrays[ai.to_u64()][idx] = jval_as_float(val)?
+                    return true
+                }
+            }
+            false
+        }
+        .DoubleArray { idx: ai } => {
+            if offset >= 16i64 {
+                let idx = ((offset - 16i64) / 8i64).to_u64()
+                if idx < heap.double_arrays.view_of()[ai.to_u64()].len() {
+                    heap.double_arrays[ai.to_u64()][idx] = jval_as_double(val)?
+                    return true
+                }
+            }
+            false
+        }
         _ => false
     }
+}
+
+/// Static field offsets carry this bit, so a `Class` base means its statics and never the mirror's own fields.
+pub const STATIC_OFFSET: i64 = 1099511627776i64
+
+/// @derived jdk/internal/misc/Unsafe.staticFieldBase and staticFieldOffset: the class and slot behind a (base, offset)
+priv fn static_slot(obj_ref: u32, offset: i64, classes: [LoadedClass], index: Map<str, u32>, heap: JvmHeap) -> Option<(u64, u64)> {
+    if obj_ref == 0u32 || offset < STATIC_OFFSET { return .None }
+    let .ClassObj { idx } = heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else { return .None }
+    let name = heap.class_objs.view_of()[idx.to_u64()].clone()
+    let .Some(cid) = find_loaded_class_idx(index, name) else { return .None }
+    .Some((cid, ((offset - STATIC_OFFSET) / 8i64 - 1i64).to_u64()))
+}
+
+/// @derived jdk/internal/misc/Unsafe.getReference
+priv fn unsafe_read(obj_ref: u32, offset: i64, classes: [LoadedClass], state: VmState) -> Option<JvmVal> {
+    if static_slot(obj_ref, offset, classes, state.class_map, state.heap) is .Some(at) { return .Some(state.statics.view_of()[at.0].view_of()[at.1]) }
+    unsafe_read_slot(obj_ref, offset, state.heap)
+}
+
+/// @derived jdk/internal/misc/Unsafe.putReference
+priv fn unsafe_write(obj_ref: u32, offset: i64, val: JvmVal, classes: [LoadedClass], mut state: VmState) -> bool fails { JvmError } {
+    if static_slot(obj_ref, offset, classes, state.class_map, state.heap) is .Some(at) {
+        state.statics[at.0][at.1] = val
+        return true
+    }
+    unsafe_write_slot(obj_ref, offset, val, mut state.heap)?
 }
 
 priv fn try_unsafe_native(
@@ -135,7 +230,7 @@ priv fn try_unsafe_native(
         let fname = heap_read_string(state.heap, jval_as_ref(args[2u64])?)?
         if cr != 0u32 && state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = state.heap.class_objs.view_of()[ci.to_u64()].clone()
-            if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                 if classes[cid].instance_field_slots.lookup(fname) is .Some(slot) {
                     return .Some(.Some(jval_long((slot.to_i64() + 1i64) * 8i64)))
                 }
@@ -149,7 +244,7 @@ priv fn try_unsafe_native(
         if fr != 0u32 && state.heap.kinds.view_of()[fr.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
             let cname = state.heap.reflect_fields.view_of()[rfi.to_u64()].owner.clone()
             let fname = state.heap.reflect_fields.view_of()[rfi.to_u64()].name.clone()
-            if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                 if classes[cid].instance_field_slots.lookup(fname) is .Some(slot) {
                     return .Some(.Some(jval_long((slot.to_i64() + 1i64) * 8i64)))
                 }
@@ -163,13 +258,13 @@ priv fn try_unsafe_native(
         if fr != 0u32 && state.heap.kinds.view_of()[fr.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
             let cname = state.heap.reflect_fields.view_of()[rfi.to_u64()].owner.clone()
             let fname = state.heap.reflect_fields.view_of()[rfi.to_u64()].name.clone()
-            if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                 if classes[cid].static_field_slots.lookup(fname) is .Some(slot) {
-                    return .Some(.Some(jval_long((slot.to_i64() + 1i64) * 8i64)))
+                    return .Some(.Some(jval_long(STATIC_OFFSET + (slot.to_i64() + 1i64) * 8i64)))
                 }
             }
         }
-        return .Some(.Some(jval_long(8i64)))
+        return .Some(.Some(jval_long(STATIC_OFFSET + 8i64)))
     }
     if (name == "staticFieldBase0" || name == "staticFieldBase") && desc == "(Ljava/lang/reflect/Field;)Ljava/lang/Object;" {
         state.native_calls += 1u64
@@ -179,14 +274,6 @@ priv fn try_unsafe_native(
             return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move cname) }))
         }
         return .Some(.Some(jval_null()))
-    }
-    if name == "shouldBeInitialized0" && desc == "(Ljava/lang/Class;)Z" {
-        state.native_calls += 1u64
-        return .Some(.Some(jval_int(0i32)))
-    }
-    if name == "ensureClassInitialized0" && desc == "(Ljava/lang/Class;)V" {
-        state.native_calls += 1u64
-        return .Some(.None)
     }
     if (name == "fullFence" || name == "loadFence" || name == "storeFence" || name == "writebackPreSync0" || name == "writebackPostSync0") && desc == "()V" {
         state.native_calls += 1u64
@@ -209,7 +296,7 @@ priv fn try_unsafe_native(
         let cr = jval_as_ref(args[1u64])?
         if cr != 0u32 && state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = state.heap.class_objs.view_of()[ci.to_u64()].clone()
-            if find_loaded_class_idx(classes, cname) is .Some(cid) {
+            if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                 let defs = classes[cid].instance_field_defaults.view_of()
                 let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
                 for d in defs { fs.push(d) }
@@ -223,42 +310,42 @@ priv fn try_unsafe_native(
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32)
+        let v = unsafe_read(obj, off, classes, state) ?? jval_int(0i32)
         return .Some(.Some(v))
     }
     if (name == "getLong" || name == "getLongVolatile") && desc == "(Ljava/lang/Object;J)J" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64)
+        let v = unsafe_read(obj, off, classes, state) ?? jval_long(0i64)
         return .Some(.Some(v))
     }
     if (name == "getReference" || name == "getReferenceVolatile" || name == "getObject" || name == "getObjectVolatile") && desc == "(Ljava/lang/Object;J)Ljava/lang/Object;" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_null()
+        let v = unsafe_read(obj, off, classes, state) ?? jval_null()
         return .Some(.Some(v))
     }
     if (name == "getBoolean" || name == "getBooleanVolatile" || name == "getByte" || name == "getByteVolatile" || name == "getShort" || name == "getShortVolatile" || name == "getChar" || name == "getCharVolatile") && args.len() == 3u64 {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32)
+        let v = unsafe_read(obj, off, classes, state) ?? jval_int(0i32)
         return .Some(.Some(v))
     }
     if (name == "getFloat" || name == "getFloatVolatile") && desc == "(Ljava/lang/Object;J)F" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_float(0.0f32)
+        let v = unsafe_read(obj, off, classes, state) ?? jval_float(0.0f32)
         return .Some(.Some(v))
     }
     if (name == "getDouble" || name == "getDoubleVolatile") && desc == "(Ljava/lang/Object;J)D" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let v = unsafe_read_slot(obj, off, state.heap) ?? jval_double(0.0f64)
+        let v = unsafe_read(obj, off, classes, state) ?? jval_double(0.0f64)
         return .Some(.Some(v))
     }
     // Field/Array writes (plain & Volatile)
@@ -271,7 +358,7 @@ priv fn try_unsafe_native(
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        let _ok = unsafe_write(obj, off, args[3u64], classes, mut state)?
         return .Some(.None)
     }
     // CAS operations (sub-word: boolean, byte, short, char)
@@ -280,9 +367,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -292,9 +379,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
         }
         return .Some(.Some(jval_int(cur)))
     }
@@ -304,9 +391,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -316,9 +403,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
         }
         return .Some(.Some(jval_int(cur)))
     }
@@ -327,9 +414,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_long(args[3u64])?
-        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
+        let cur = jval_as_long(unsafe_read(obj, off, classes, state) ?? jval_long(0i64))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -339,9 +426,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_long(args[3u64])?
-        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
+        let cur = jval_as_long(unsafe_read(obj, off, classes, state) ?? jval_long(0i64))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
         }
         return .Some(.Some(jval_long(cur)))
     }
@@ -350,9 +437,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_ref(args[3u64])?
-        let cur = jval_as_ref(unsafe_read_slot(obj, off, state.heap) ?? jval_null())?
+        let cur = jval_as_ref(unsafe_read(obj, off, classes, state) ?? jval_null())?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -362,25 +449,25 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_ref(args[3u64])?
-        let cur_v = unsafe_read_slot(obj, off, state.heap) ?? jval_null()
+        let cur_v = unsafe_read(obj, off, classes, state) ?? jval_null()
         let cur = jval_as_ref(cur_v)?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
         }
         return .Some(.Some(cur_v))
     }
     // Weak CAS & acquire/opaque/release/ordered aliases
     if (name == "getIntAcquire" || name == "getIntOpaque") && desc == "(Ljava/lang/Object;J)I" {
         state.native_calls += 1u64
-        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_int(0i32)))
+        return .Some(.Some(unsafe_read(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, classes, state) ?? jval_int(0i32)))
     }
     if (name == "getLongAcquire" || name == "getLongOpaque") && desc == "(Ljava/lang/Object;J)J" {
         state.native_calls += 1u64
-        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_long(0i64)))
+        return .Some(.Some(unsafe_read(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, classes, state) ?? jval_long(0i64)))
     }
     if (name == "getReferenceAcquire" || name == "getReferenceOpaque" || name == "getObjectAcquire" || name == "getObjectOpaque") && desc == "(Ljava/lang/Object;J)Ljava/lang/Object;" {
         state.native_calls += 1u64
-        return .Some(.Some(unsafe_read_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, state.heap) ?? jval_null()))
+        return .Some(.Some(unsafe_read(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, classes, state) ?? jval_null()))
     }
     if (name == "putIntRelease" || name == "putIntOpaque" || name == "putOrderedInt"
         || name == "putLongRelease" || name == "putLongOpaque" || name == "putOrderedLong"
@@ -388,7 +475,7 @@ priv fn try_unsafe_native(
         || name == "putObjectRelease" || name == "putObjectOpaque") && args.len() == 4u64
     {
         state.native_calls += 1u64
-        let _ok = unsafe_write_slot(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, args[3u64], mut state.heap)?
+        let _ok = unsafe_write(jval_as_ref(args[1u64])?, jval_as_long(args[2u64])?, args[3u64], classes, mut state)?
         return .Some(.None)
     }
     if name == "getAndAddInt" && desc == "(Ljava/lang/Object;JI)I" {
@@ -396,8 +483,8 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let delta = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
-        let _ok = unsafe_write_slot(obj, off, jval_int(std.i32.wrapping_add(cur, delta)), mut state.heap)?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
+        let _ok = unsafe_write(obj, off, jval_int(std.i32.wrapping_add(cur, delta)), classes, mut state)?
         return .Some(.Some(jval_int(cur)))
     }
     if name == "getAndAddLong" && desc == "(Ljava/lang/Object;JJ)J" {
@@ -405,32 +492,32 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let delta = jval_as_long(args[3u64])?
-        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
-        let _ok = unsafe_write_slot(obj, off, jval_long(std.i64.wrapping_add(cur, delta)), mut state.heap)?
+        let cur = jval_as_long(unsafe_read(obj, off, classes, state) ?? jval_long(0i64))?
+        let _ok = unsafe_write(obj, off, jval_long(std.i64.wrapping_add(cur, delta)), classes, mut state)?
         return .Some(.Some(jval_long(cur)))
     }
     if name == "getAndSetInt" && desc == "(Ljava/lang/Object;JI)I" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32)
-        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        let cur = unsafe_read(obj, off, classes, state) ?? jval_int(0i32)
+        let _ok = unsafe_write(obj, off, args[3u64], classes, mut state)?
         return .Some(.Some(cur))
     }
     if name == "getAndSetLong" && desc == "(Ljava/lang/Object;JJ)J" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64)
-        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        let cur = unsafe_read(obj, off, classes, state) ?? jval_long(0i64)
+        let _ok = unsafe_write(obj, off, args[3u64], classes, mut state)?
         return .Some(.Some(cur))
     }
     if (name == "getAndSetReference" || name == "getAndSetObject") && desc == "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;" {
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
-        let cur = unsafe_read_slot(obj, off, state.heap) ?? jval_null()
-        let _ok = unsafe_write_slot(obj, off, args[3u64], mut state.heap)?
+        let cur = unsafe_read(obj, off, classes, state) ?? jval_null()
+        let _ok = unsafe_write(obj, off, args[3u64], classes, mut state)?
         return .Some(.Some(cur))
     }
     if (name == "weakCompareAndSetInt" || name == "weakCompareAndSetIntPlain" || name == "weakCompareAndSetIntAcquire" || name == "weakCompareAndSetIntRelease") && desc == "(Ljava/lang/Object;JII)Z" {
@@ -438,9 +525,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_int(args[3u64])?
-        let cur = jval_as_int(unsafe_read_slot(obj, off, state.heap) ?? jval_int(0i32))?
+        let cur = jval_as_int(unsafe_read(obj, off, classes, state) ?? jval_int(0i32))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -450,9 +537,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_long(args[3u64])?
-        let cur = jval_as_long(unsafe_read_slot(obj, off, state.heap) ?? jval_long(0i64))?
+        let cur = jval_as_long(unsafe_read(obj, off, classes, state) ?? jval_long(0i64))?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))
@@ -462,9 +549,9 @@ priv fn try_unsafe_native(
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
         let expected = jval_as_ref(args[3u64])?
-        let cur = jval_as_ref(unsafe_read_slot(obj, off, state.heap) ?? jval_null())?
+        let cur = jval_as_ref(unsafe_read(obj, off, classes, state) ?? jval_null())?
         if cur == expected {
-            let _ok = unsafe_write_slot(obj, off, args[4u64], mut state.heap)?
+            let _ok = unsafe_write(obj, off, args[4u64], classes, mut state)?
             return .Some(.Some(jval_int(1i32)))
         }
         return .Some(.Some(jval_int(0i32)))

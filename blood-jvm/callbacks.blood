@@ -202,7 +202,7 @@ priv fn try_callback_host_native_c(
             let cr = jval_as_ref(call_args[0u64])?
             if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
                 let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
-                if vm.class_map.lookup(cn) is .Some(cid) && defining_loader(vm.state, cid) != 0u32 {
+                if vm.state.class_map.lookup(cn) is .Some(cid) && defining_loader(vm.state, cid) != 0u32 {
                     vm.state.native_calls += 1u64
                     return .Some(.Some(.Ref { id: defining_loader(vm.state, cid) }))
                 }
@@ -383,19 +383,8 @@ priv fn try_callback_host_native_d(
                 vm.state.native_calls += 1u64
                 let super_cn = vm.state.heap.class_objs.view_of()[ci0.to_u64()].clone()
                 let sub_cn = vm.state.heap.class_objs.view_of()[ci1.to_u64()].clone()
-                if super_cn == sub_cn {
-                    return .Some(.Some(jval_int(1i32)))
-                }
-                if super_cn == "java/lang/Object" && !is_primitive_class_name(sub_cn) {
-                    return .Some(.Some(jval_int(1i32)))
-                }
-                if !is_primitive_class_name(sub_cn) && !sub_cn.starts_with("[") {
-                    if vm.try_ensure_class_loaded(sub_cn)? is .Some(sub_cid) {
-                        let ok = is_subclass_of_vm(mut vm, sub_cid, super_cn)?
-                        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
-                    }
-                }
-                return .Some(.Some(jval_int(0i32)))
+                let ok = class_assignable(mut vm, super_cn, sub_cn)?
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
             }
         }
     }
@@ -414,7 +403,7 @@ priv fn try_callback_host_native_d(
                     true
                 } else if !is_primitive_class_name(sub_cn) && !sub_cn.starts_with("[") {
                     if vm.try_ensure_class_loaded(sub_cn)? is .Some(sub_cid) {
-                        is_subclass_of(vm.classes.view_of(), sub_cid, super_cn)
+                        is_subclass_of(vm.classes.view_of(), vm.state.class_map, sub_cid, super_cn)
                     } else { false }
                 } else { false }
                 if !ok {
@@ -495,6 +484,12 @@ priv fn try_callback_host_native_d(
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             vm.state.native_calls += 1u64
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            // Anything else has no constants: the JDK's own method throws "is not an enum class".
+            let _loaded = vm.try_ensure_class_loaded(cname)?
+            if !is_enum_type(vm.classes.view_of(), vm.state.class_map, cname) {
+                let ex = vm.state.heap.alloc_host_exception("java/lang/IllegalArgumentException", "${format_java_class_name(cname)} is not an enum class")
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
             let mid = vm.state.heap.alloc_hash_map()
             let .HashMapObj { idx: midx } = vm.state.heap.kinds.view_of()[mid.to_u64() - 1u64] else {
                 fail .TypeMismatch { detail: "enumConstantDirectory" }
@@ -535,7 +530,7 @@ priv fn try_callback_host_native_d(
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
             if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
                 ensure_class_init(mut vm, cid, sp, next_local_base)?
-                if enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
+                if is_enum_type(vm.classes.view_of(), vm.state.class_map, cname) && enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
                     return .Some(.Some(vv))
                 }
             }
@@ -700,7 +695,7 @@ priv fn try_callback_host_native_e(
         let cr = jval_as_ref(call_args[0u64])?
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
-            if !is_primitive_class_name(cname) && !cname.starts_with("[") && !cname.starts_with("java/lang/invoke/") {
+            if !is_primitive_class_name(cname) && !cname.starts_with("[") {
                 let _loaded = vm.try_ensure_class_loaded(cname)?
                 // Member methods come from every supertype, loaded or not yet.
                 if mname == "getMethod" || mname == "getMethods" { load_supertypes(mut vm, cname)? }
@@ -739,4 +734,21 @@ priv fn load_supertypes(mut vm: Vm, cname: str) needs { std.sys.Fs, AotBridgeC, 
         if !c.super_name.is_empty() && c.super_name != "java/lang/Object" { pending.push(c.super_name.clone()) }
         for i in c.interface_names.view_of() { pending.push(i.clone()) }
     }
+}
+
+/// Whether a `sub_cn` value may be used as a `super_cn`; reference arrays are covariant.
+/// @derived JVMS §6.5 checkcast
+priv fn class_assignable(mut vm: Vm, super_cn: str, sub_cn: str) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if super_cn == sub_cn { return true }
+    if is_primitive_class_name(super_cn) || is_primitive_class_name(sub_cn) { return false }
+    if super_cn == "java/lang/Object" { return true }
+    if sub_cn.starts_with("[") {
+        if super_cn == "java/lang/Cloneable" || super_cn == "java/io/Serializable" { return true }
+        if !super_cn.starts_with("[") { return false }
+        let inner_super = field_desc_to_class_name(super_cn[1u64..super_cn.len()].clone())
+        let inner_sub = field_desc_to_class_name(sub_cn[1u64..sub_cn.len()].clone())
+        return class_assignable(mut vm, inner_super, inner_sub)?
+    }
+    let .Some(sub_cid) = vm.try_ensure_class_loaded(sub_cn)? else { return false }
+    is_subclass_of_vm(mut vm, sub_cid, super_cn)?
 }

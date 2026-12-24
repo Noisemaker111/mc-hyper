@@ -50,7 +50,7 @@ priv fn resolve_posix_host_path(state: VmState, raw: str) -> str {
 
 /// @derived sun/nio/fs/UnixException
 priv fn throw_unix_exception(classes: [LoadedClass], mut state: VmState, errno: i32) -> JvmError {
-    if find_loaded_class_idx(classes, "sun/nio/fs/UnixException") is .Some(ucid) {
+    if find_loaded_class_idx(state.class_map, "sun/nio/fs/UnixException") is .Some(ucid) {
         let defs = classes[ucid].instance_field_defaults.view_of()
         let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
         for d in defs { fs.push(d) }
@@ -202,6 +202,8 @@ pub fn try_unix_nio_native(
         state.native_calls += 1u64
         let mod_ref = jval_as_ref(args[0u64])?
         let pkgs_ref = jval_as_ref(args[4u64])?
+        // Two loaders may define one package in two modules, so a module with a loader is also keyed by it.
+        let loader = module_loader(state.heap, classes, mod_ref)
         if mod_ref != 0u32 && pkgs_ref != 0u32 {
             if state.heap.kinds.view_of()[pkgs_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
                 let arr = state.heap.ref_arrays.view_of()[ri.to_u64()].view_of()
@@ -209,6 +211,7 @@ pub fn try_unix_nio_native(
                     if arr[k] != 0u32 {
                         let pkg = (try heap_read_string(state.heap, arr[k])).ok() ?? ""
                         if !pkg.is_empty() {
+                            if loader != 0u32 { state.defined_modules_by_pkg.insert("$loader ${pkg.replace(".", "/")}", mod_ref) }
                             state.defined_modules_by_pkg.insert(pkg.replace(".", "/"), mod_ref)
                         }
                     }
@@ -249,4 +252,13 @@ pub fn try_unix_nio_native(
     }
 
     .None
+}
+
+/// @derived java/lang/Module.loader
+priv fn module_loader(heap: JvmHeap, classes: [LoadedClass], mod_ref: u32) -> u32 {
+    if mod_ref == 0u32 { return 0u32 }
+    let .Instance { idx } = heap.kinds.view_of()[mod_ref.to_u64() - 1u64] else { return 0u32 }
+    let cid = heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let .Some(slot) = classes[cid].instance_field_slots.lookup("loader") else { return 0u32 }
+    if heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot] is .Ref { id } { id } else { 0u32 }
 }

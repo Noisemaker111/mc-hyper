@@ -55,9 +55,11 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     }
     vm.set_classpath(move cp)
 
-    // 4. HotSpot Phase-1 bootstrap: install OpenJDK's real `JavaLangAccess` (`System$1`) into `SharedSecrets`
-    if vm.classpath.class_entries.contains("java/lang/System") {
-        let _jla = try vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
+    // 4. HotSpot's start-up phases, as far as user code can see them
+    let started = try boot_jdk(mut vm)
+    if started is .Err(err) {
+        report_blocker(vm, err)?
+        return 1u8
     }
 
     // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list
@@ -100,7 +102,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
 
     write_line("PACK_WOVEN transformed=${vm.state.transformed_classes} generated=${vm.state.generated_classes} mixin_classes=${vm.state.mixin_classes} mixin_handler_calls=${vm.state.woven_handlers_run} same_name=${vm.state.shadowed_classes}")?
-    write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod},defined=${vm.classpath.defined}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
+    write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod},defined=${vm.classpath.defined}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
     let gc = vm.state.heap.gc
     write_line("PACK_GC collections=${gc.collections} freed=${gc.freed_objects} live=${gc.live_objects} pause_total=${gc.pause_ns / 1000000u64} ms pause_max=${gc.max_pause_ns / 1000000u64} ms")?
     if !vm.state.clinit_order.is_empty() {
@@ -148,22 +150,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
             0u8
         }
         .Some(err) => {
-            let emsg = match err {
-                .UncaughtException { ref_id, pc } => "UncaughtException(${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)} at pc=$pc)"
-                other => fmt_jvm_err(other)
-            }
-            write_line("PACK_BLOCKER $emsg")?
-            if err is .NativeMethodNotImplemented { class_name, .. } {
-                write_native_family(vm.classes.view_of(), class_name)?
-            }
-            if !vm.state.unwound_stack.is_empty() {
-                write_line("PACK_STACK_TRACE (${vm.state.unwound_stack.len()} frames):")?
-                let fi = vm.state.unwound_stack.len()
-                while fi > 0u64 {
-                    fi -= 1u64
-                    write_line("  at ${vm.state.unwound_stack.view_of()[fi]}")?
-                }
-            }
+            report_blocker(vm, err)?
             1u8
         }
     }
@@ -181,6 +168,98 @@ priv fn write_native_family(classes: [LoadedClass], owner: str) needs { std.sys.
         let list = std.text.join(natives, " ")
         write_line("PACK_NATIVE_FAMILY $owner (${natives.len()}, implement together; all gaps: docs/jvm-gaps.md): $list")?
         return
+    }
+}
+
+
+/// What `System.initPhase1` to `initPhase3` leave behind that the JDK's own code reads: `JavaLangAccess`,
+/// `JavaLangRefAccess`, the module layer and the system class loader. Every embedder calls this after
+/// `set_classpath` with a JDK on it. Method handle access checks read the module system, so building it on
+/// first use would recurse into itself.
+/// @derived java/lang/System.initPhase1, initPhase2, initPhase3
+pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.classpath.class_entries.contains("java/lang/System") { return }
+    let _jla = vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])?
+    // `Reference.<clinit>` installs `JavaLangRefAccess`, which `MethodType`'s intern table asks for.
+    vm.init_class("java/lang/ref/Reference")?
+    install_system_properties(mut vm)?
+    if !vm.classpath.class_entries.contains("jdk/internal/module/ModuleBootstrap") { return }
+    let _layer = ensure_boot_layer(mut vm, 0u64, 0u64)?
+    let _loader = vm.invoke_static("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", [])?
+}
+
+/// A VM for the commands that load loose classes or one jar: the installed JDK is on its class path and started,
+/// since lambdas and method handles run its `java.lang.invoke`. `.Err` says why there is none.
+/// @derived java/lang/System.initPhase1
+pub fn new_jdk_vm() -> Result<Vm, str> needs { std.sys.Fs, std.sys.Env, AotBridgeC, HostLibs } {
+    let jmods_dir = find_jmods_dir("")
+    let jmods = discover_jmod_files(jmods_dir)
+    if jmods.is_empty() { return .Err("no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)") }
+    let cp = ClassPathIndex.new()
+    let stats = ClassPathStats {
+        archives_indexed: 0u64,
+        classes_indexed: 0u64,
+        woven_indexed: 0u64,
+        server_indexed: 0u64,
+        lib_indexed: 0u64,
+        mod_indexed: 0u64,
+        jmod_indexed: 0u64,
+        services_indexed: 0u64,
+        elapsed_ns: 0u64,
+    }
+    for jmod in jmods.view_of() { cp.add_archive(jmod, .JdkJmod, mut stats) }
+    let cwd: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
+    let dir = cwd ?? "/"
+    let vm = Vm.new()
+    vm.set_pack_root(dir)
+    for sp in jdk_base_props(jmods_dir, false, dir).view_of() { vm.set_sys_prop(sp.0, sp.1) }
+    vm.set_classpath(move cp)
+    let booted = try boot_jdk(mut vm)
+    if booted is .Err(err) { return .Err("the JDK did not start: ${match err { .UncaughtException { ref_id, .. } => fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id), other => fmt_jvm_err(other) }} ${std.text.join(vm.state.unwound_stack, " < ")}") }
+    .Ok(move vm)
+}
+
+/// Put the `-D` properties into a real `java.util.Properties` behind `System.props`. From here on the `System`
+/// property methods run the JDK's own bytecode.
+/// @derived java/lang/System.initPhase1
+priv fn install_system_properties(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // `Properties` holds its entries in a `ConcurrentHashMap`, which `new` only makes real once it is linked.
+    let _map = vm.ensure_class_loaded("java/util/concurrent/ConcurrentHashMap")?
+    let props = vm.new_instance("java/util/Properties", "()V", [])?
+    let names: Vec<str> = []
+    for name in vm.state.sys_props.keys_view() { names.push(name.clone()) }
+    for name in names.view_of() {
+        let value = vm.state.sys_props.lookup(name) ?? ""
+        let key: JvmVal = .Ref { id: vm.state.heap.alloc_string(name.clone()) }
+        let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move value) }
+        let _old = vm.invoke_instance(props, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", [key, text])?
+    }
+    let system = vm.ensure_class_loaded("java/lang/System")?
+    let .Some(slot) = vm.classes.view_of()[system.to_u64()].static_field_slots.lookup("props") else {
+        fail .FieldNotFound { class_name: "java/lang/System", name: "props" }
+    }
+    vm.state.statics[system.to_u64()][slot] = .Ref { id: props }
+    vm.state.system_props_installed = true
+}
+
+/// The failure that stopped the run, with the Java stack it unwound.
+/// @derived JVMS §2.10
+priv fn report_blocker(vm: Vm, err: JvmError) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let emsg = match err {
+        .UncaughtException { ref_id, pc } => "UncaughtException(${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)} at pc=$pc)"
+        other => fmt_jvm_err(other)
+    }
+    write_line("PACK_BLOCKER $emsg")?
+    if err is .NativeMethodNotImplemented { class_name, .. } {
+        write_native_family(vm.classes.view_of(), class_name)?
+    }
+    if !vm.state.unwound_stack.is_empty() {
+        write_line("PACK_STACK_TRACE (${vm.state.unwound_stack.len()} frames):")?
+        let fi = vm.state.unwound_stack.len()
+        while fi > 0u64 {
+            fi -= 1u64
+            write_line("  at ${vm.state.unwound_stack.view_of()[fi]}")?
+        }
     }
 }
 

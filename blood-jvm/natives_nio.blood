@@ -355,7 +355,7 @@ priv fn try_phase3_stream_and_reflect_native_f(
         if (name == "currentThread" || name == "currentCarrierThread") && desc == "()Ljava/lang/Thread;" {
             state.native_calls += 1u64
             if state.main_thread_ref == 0u32 {
-                if find_loaded_class_idx(classes, "java/lang/Thread") is .Some(tcid) {
+                if find_loaded_class_idx(state.class_map, "java/lang/Thread") is .Some(tcid) {
                     let defs = classes[tcid].instance_field_defaults.view_of()
                     let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
                     for d in defs { fs.push(d) }
@@ -521,6 +521,11 @@ priv fn try_phase3_stream_and_reflect_native_g(
         if name == "getCallerClass" && desc == "()Ljava/lang/Class;" {
             state.native_calls += 1u64
             let n = state.call_stack.len()
+            // The class as its own loader knows it: a second class of one name has its own handle.
+            if n >= 2u64 && state.call_stack.view_of()[n - 2u64] is .Method { cid, .. } {
+                let handle = classes[cid.to_u64()].handle.clone()
+                return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move handle) }))
+            }
             let frame_s: str = if n >= 2u64 {
                 frame_name(classes, state.call_stack.view_of()[n - 2u64])
             } else if n == 1u64 {
@@ -537,7 +542,7 @@ priv fn try_phase3_stream_and_reflect_native_g(
             let cr = jval_as_ref(args[0u64])?
             let mods: i32 = if cr != 0u32 && state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
                 let cname = state.heap.class_objs.view_of()[ci.to_u64()].clone()
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     classes[cid].access_flags.to_i32()
                 } else { 1i32 }
             } else { 1i32 }

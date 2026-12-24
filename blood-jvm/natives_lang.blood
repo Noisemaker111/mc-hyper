@@ -249,10 +249,6 @@ priv fn try_extended_host_native_a(
         state.native_calls += 1u64
         return .Some(.None)
     }
-    if owner == "java/lang/Throwable" && name == "fillInStackTrace" && desc == "(I)Ljava/lang/Throwable;" {
-        state.native_calls += 1u64
-        return .Some(.Some(args[0u64]))
-    }
     if is_known_host_exception_class(owner) && !args.is_empty() {
         let is_host_ex = match args[0u64] {
             .Ref { id: er } if er != 0u32 => state.heap.kinds.view_of()[er.to_u64() - 1u64] is .HostExceptionObj { .. }
@@ -447,6 +443,9 @@ priv fn try_extended_host_native_b(
         if name == "nanoTime" && desc == "()J" {
             state.native_calls += 1u64
             return .Some(.Some(jval_long(std.perf.now_ns().to_i64())))
+        }
+        if state.system_props_installed && (name == "getProperty" || name == "setProperty" || name == "clearProperty" || name == "getProperties") {
+            return .None
         }
         if name == "getProperty" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
             state.native_calls += 1u64

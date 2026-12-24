@@ -1,0 +1,896 @@
+/// The VM's half of `java.lang.invoke`: everything else is the JDK's own bytecode.
+///
+/// HotSpot links a call site by calling up into `MethodHandleNatives`, which answers with a `MemberName` and an
+/// appendix argument; `invokedynamic`, `invokeExact`/`invoke`, `VarHandle` accesses, `ldc` method handles,
+/// method types and dynamic constants all go that way. Inside lambda forms, `invokeBasic` and `linkTo*` are
+/// calls to the method a `MemberName` names. A resolved `MemberName.method` holds an index into `VmState.members`.
+namespace jvm
+
+pub const MEMBER_METHOD: u8 = 0u8
+pub const MEMBER_FIELD: u8 = 1u8
+pub const MEMBER_STATIC_FIELD: u8 = 2u8
+
+/// What a resolved `MemberName` names.
+/// @derived java/lang/invoke/ResolvedMethodName
+pub struct MemberEntry {
+    pub kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub cid: u32
+    /// Method index, or field slot.
+    pub slot: u32
+}
+
+/// A linked call site: the adapter method the JDK chose and its trailing argument (0 when it takes none).
+/// @derived JVMS §5.4.3.6 call site specifier resolution
+@derive(Copy)
+pub struct LinkedCall {
+    pub cid: u32
+    pub midx: u32
+    pub appendix: u32
+}
+
+/// Field slots every method handle call reads.
+/// @derived java/lang/invoke/MethodHandle.form
+@derive(Copy)
+pub struct HandleSlots {
+    pub form: u64
+    pub vmentry: u64
+    pub method: u64
+}
+
+pub const POLY_NONE: u32 = 0u32
+pub const POLY_BASIC: u32 = 1u32
+pub const POLY_LINK_STATIC: u32 = 2u32
+pub const POLY_LINK_SPECIAL: u32 = 3u32
+pub const POLY_LINK_VIRTUAL: u32 = 4u32
+pub const POLY_LINK_INTERFACE: u32 = 5u32
+pub const POLY_INVOKER: u32 = 6u32
+pub const POLY_ACCESS: u32 = 7u32
+
+/// `SiteCache.key` of a signature-polymorphic call site; `cid` then holds its `POLY_*` kind.
+pub const POLY_SITE: u32 = 0xffffffffu32
+
+/// @derived java/lang/invoke/VarHandle$AccessMode
+priv fn is_access_mode(name: str) -> bool {
+    for mode in ["get", "set", "getVolatile", "setVolatile", "getAcquire", "setRelease", "getOpaque", "setOpaque",
+        "compareAndSet", "compareAndExchange", "compareAndExchangeAcquire", "compareAndExchangeRelease",
+        "weakCompareAndSetPlain", "weakCompareAndSet", "weakCompareAndSetAcquire", "weakCompareAndSetRelease",
+        "getAndSet", "getAndSetAcquire", "getAndSetRelease", "getAndAdd", "getAndAddAcquire", "getAndAddRelease",
+        "getAndBitwiseOr", "getAndBitwiseOrAcquire", "getAndBitwiseOrRelease", "getAndBitwiseAnd",
+        "getAndBitwiseAndAcquire", "getAndBitwiseAndRelease", "getAndBitwiseXor", "getAndBitwiseXorAcquire",
+        "getAndBitwiseXorRelease"] {
+        if name == mode { return true }
+    }
+    false
+}
+
+/// @derived JVMS §2.9.3 signature polymorphic methods
+pub fn polymorphic_kind(owner: str, name: str) -> u32 {
+    if owner == "java/lang/invoke/MethodHandle" {
+        if name == "invokeBasic" { return POLY_BASIC }
+        if name == "invokeExact" || name == "invoke" { return POLY_INVOKER }
+        if name == "linkToStatic" { return POLY_LINK_STATIC }
+        if name == "linkToSpecial" { return POLY_LINK_SPECIAL }
+        if name == "linkToVirtual" { return POLY_LINK_VIRTUAL }
+        if name == "linkToInterface" { return POLY_LINK_INTERFACE }
+    } else if owner == "java/lang/invoke/VarHandle" && is_access_mode(name) {
+        return POLY_ACCESS
+    }
+    POLY_NONE
+}
+
+// ── Heap helpers ────────────────────────────────────────────────────────────
+
+/// @derived JVMS §4.4.1 class constants
+priv fn class_obj_handle(heap: JvmHeap, id: u32) -> Option<str> {
+    if id == 0u32 { return .None }
+    let .ClassObj { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return .None }
+    .Some(heap.class_objs.view_of()[idx.to_u64()].clone())
+}
+
+/// @derived JVMS §5.4.3.2 field resolution
+priv fn field_slot_named(vm: Vm, obj: u32, name: str) -> u64 fails { JvmError } {
+    if obj == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "no field $name on a host value" }
+    }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup(name) else {
+        let cname = vm.classes.view_of()[cid].name.clone()
+        fail .FieldNotFound { class_name: move cname, name: name.clone() }
+    }
+    slot
+}
+
+/// @derived JVMS §2.7 representation of objects
+priv fn read_slot(heap: JvmHeap, obj: u32, slot: u64) -> JvmVal fails { JvmError } {
+    if obj == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = heap.kinds.view_of()[obj.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "field read on a host value" }
+    }
+    heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot]
+}
+
+/// @derived JVMS §2.7
+priv fn read_field(vm: Vm, obj: u32, name: str) -> JvmVal fails { JvmError } {
+    read_slot(vm.state.heap, obj, field_slot_named(vm, obj, name)?)?
+}
+
+/// @derived JVMS §2.7
+priv fn write_field(mut vm: Vm, obj: u32, name: str, value: JvmVal) fails { JvmError } {
+    let slot = field_slot_named(vm, obj, name)?
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "field write on a host value" }
+    }
+    vm.state.heap.instances[idx.to_u64()].fields[slot] = value
+}
+
+/// The mirror a descriptor in the running class means.
+/// @derived JVMS §5.4.3.5 method type and method handle resolution
+priv fn mirror_for_desc(mut vm: Vm, desc: str) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let name = handle_for(mut vm, field_desc_to_class_name(desc))?
+    .Ref { id: vm.state.heap.alloc_class_obj(move name) }
+}
+
+/// @derived JVMS §4.3.2 field descriptors
+priv fn mirror_desc(heap: JvmHeap, v: JvmVal) -> str fails { JvmError } {
+    let .Some(handle) = class_obj_handle(heap, jval_as_ref(v)?) else {
+        fail .TypeMismatch { detail: "expected a Class" }
+    }
+    class_name_to_field_desc(plain_name(handle))
+}
+
+/// The descriptor of a `MemberName.type`: a `MethodType`, `Class`, `String` or `Object[] {rtype, ptypes}`.
+/// @derived java/lang/invoke/MemberName.getMethodDescriptor
+priv fn type_descriptor(vm: Vm, ty: JvmVal) -> str fails { JvmError } {
+    let id = jval_as_ref(ty)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let rtype: JvmVal = jval_null()
+    let ptypes: JvmVal = jval_null()
+    match vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .ClassObj { .. } => return mirror_desc(vm.state.heap, ty)?
+        .StringObj { idx } => return vm.state.heap.strings.view_of()[idx.to_u64()].clone()
+        .RefArray { idx } => {
+            let parts = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()
+            rtype = .Ref { id: parts[0u64] }
+            ptypes = .Ref { id: parts[1u64] }
+        }
+        _ => {
+            rtype = read_field(vm, id, "rtype")?
+            ptypes = read_field(vm, id, "ptypes")?
+        }
+    }
+    let desc: str = "("
+    let array = jval_as_ref(ptypes)?
+    if array != 0u32 && vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] is .RefArray { idx } {
+        for p in vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of() {
+            desc.push(mirror_desc(vm.state.heap, .Ref { id: p })?)
+        }
+    }
+    desc.push(")")
+    desc.push(mirror_desc(vm.state.heap, rtype)?)
+    desc
+}
+
+// ── Upcalls ─────────────────────────────────────────────────────────────────
+
+/// Run a static method of the JDK for the VM.
+/// @derived JVMS §5.4.3.6
+priv fn upcall(
+    mut vm: Vm,
+    cname: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(cid) = vm.try_ensure_app_class(cname)? else {
+        fail .UnsupportedInvokeDynamic { owner: cname.clone(), name: "$name needs the JDK's java.base (pass --jmods)" }
+    }
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let .Some(found) = resolve_method_walk_vm(mut vm, cid, "$name$desc")? else {
+        fail .MethodNotFound { class_name: cname.clone(), name: name.clone(), descriptor: desc.clone() }
+    }
+    push_locals(mut vm.state, args, next_local_base)
+    exec_frame(mut vm, found.0, found.1, sp, next_local_base)?
+}
+
+/// @derived JVMS §2.6.1 local variables
+priv fn push_locals(mut state: VmState, args: [JvmVal], next_local_base: u64) {
+    let slot = next_local_base
+    for a in args {
+        state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+}
+
+priv const MHN: str = "java/lang/invoke/MethodHandleNatives"
+
+/// @derived java/lang/invoke/MethodHandleNatives.findMethodHandleType
+priv fn method_type_of(mut vm: Vm, desc: str, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let ret = mirror_for_desc(mut vm, parse_method_return_desc(desc))?
+    let params: Vec<u32> = []
+    for p in parse_method_param_descs(desc).view_of() {
+        params.push(jval_as_ref(mirror_for_desc(mut vm, p.clone())?)?)
+    }
+    let array: JvmVal = .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Class;", move params) }
+    upcall(mut vm, MHN, "findMethodHandleType", "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", [ret, array], sp, next_local_base)?
+        ?? jval_null()
+}
+
+/// @derived java/lang/invoke/MethodHandleNatives.linkMethodHandleConstant
+priv fn method_handle_of(
+    mut vm: Vm,
+    cidx: u64,
+    ref_kind: u8,
+    owner: str,
+    name: str,
+    desc: str,
+    sp: u64,
+    next_local_base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let caller: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(vm.classes.view_of()[cidx].handle.clone()) }
+    let defc: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(handle_for(mut vm, owner.clone())?) }
+    let text: JvmVal = .Ref { id: vm.state.heap.intern_string(name.clone()) }
+    let ty = if ref_kind <= 4u8 { mirror_for_desc(mut vm, desc)? } else { method_type_of(mut vm, desc, sp, next_local_base)? }
+    upcall(mut vm, MHN, "linkMethodHandleConstant",
+        "(Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+        [caller, jval_int(ref_kind.to_i32()), defc, text, ty], sp, next_local_base)? ?? jval_null()
+}
+
+/// @derived JVMS §4.7.23 BootstrapMethods
+priv fn clone_bsm_arg(a: BsmArg) -> BsmArg {
+    match a {
+        .Int { v } => .Int { v }
+        .Long { v } => .Long { v }
+        .Float { bits } => .Float { bits }
+        .Double { bits } => .Double { bits }
+        .StringLit { text } => .StringLit { text: text.clone() }
+        .ClassRef { name } => .ClassRef { name: name.clone() }
+        .MethodType { desc } => .MethodType { desc: desc.clone() }
+        .MethodHandle { ref_kind, owner, name, desc } => .MethodHandle { ref_kind, owner: owner.clone(), name: name.clone(), desc: desc.clone() }
+        .Dynamic { index } => .Dynamic { index }
+    }
+}
+
+/// One static argument as the object `CallSite.makeSite` receives.
+/// @derived JVMS §5.4.3.6
+priv fn bsm_arg_object(mut vm: Vm, cidx: u64, arg: BsmArg, sp: u64, next_local_base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let value: JvmVal = match arg {
+        .Int { v } => .Ref { id: vm.state.heap.alloc_boxed_int(v) }
+        .Long { v } => .Ref { id: vm.state.heap.alloc_boxed_long(v) }
+        .Float { bits } => .Ref { id: vm.state.heap.alloc_boxed_float(bits) }
+        .Double { bits } => .Ref { id: vm.state.heap.alloc_boxed_double(bits) }
+        .StringLit { text } => .Ref { id: vm.state.heap.intern_string(text.clone()) }
+        .ClassRef { name } => .Ref { id: vm.state.heap.alloc_class_obj(handle_for(mut vm, name.clone())?) }
+        .MethodType { desc } => method_type_of(mut vm, desc, sp, next_local_base)?
+        .MethodHandle { ref_kind, owner, name, desc } => method_handle_of(mut vm, cidx, ref_kind, owner, name, desc, sp, next_local_base)?
+        .Dynamic { index } => box_constant(mut vm, cidx, index.to_u64(), sp, next_local_base)?
+    }
+    jval_as_ref(value)?
+}
+
+/// The bootstrap method handle and static arguments of entry `bsm_idx` of class `cidx`.
+/// @derived JVMS §4.7.23
+priv fn bootstrap_of(mut vm: Vm, cidx: u64, bsm_idx: u64, sp: u64, next_local_base: u64) -> (JvmVal, JvmVal) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if bsm_idx >= vm.classes.view_of()[cidx].bootstrap_methods.len() {
+        fail .TypeMismatch { detail: "BootstrapMethods index out of bounds" }
+    }
+    let ref_kind = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bsm_idx].ref_kind
+    let owner = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bsm_idx].owner.clone()
+    let name = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bsm_idx].name.clone()
+    let desc = vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bsm_idx].desc.clone()
+    let args: Vec<BsmArg> = []
+    for a in vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bsm_idx].args.view_of() { args.push(clone_bsm_arg(a)) }
+    let handle = method_handle_of(mut vm, cidx, ref_kind, owner, name, desc, sp, next_local_base)?
+    let objects: Vec<u32> = []
+    for i in 0u64..args.len() {
+        objects.push(bsm_arg_object(mut vm, cidx, clone_bsm_arg(args.view_of()[i]), sp, next_local_base)?)
+    }
+    (handle, .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", move objects) })
+}
+
+/// The method a linker `MemberName` names, with the appendix the linker left.
+/// @derived java/lang/invoke/MethodHandleNatives.linkMethod
+priv fn linked_call(vm: Vm, member: Option<JvmVal>, appendix: u32) -> LinkedCall fails { JvmError } {
+    let entry = member_index(vm, jval_as_ref(member ?? jval_null())?)?
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[appendix.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "linker appendix is not an array" }
+    }
+    LinkedCall {
+        cid: vm.state.members.view_of()[entry].cid,
+        midx: vm.state.members.view_of()[entry].slot,
+        appendix: vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[0u64],
+    }
+}
+
+/// Link an `invokedynamic` through `MethodHandleNatives.linkCallSite` once per site.
+/// @derived JVMS §5.4.3.6
+pub fn link_dynamic_site(
+    mut vm: Vm,
+    cidx: u64,
+    key: u64,
+    bsm_idx: u64,
+    name: str,
+    desc: str,
+    sp: u64,
+    next_local_base: u64,
+) -> LinkedCall needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.linked_sites.lookup(key) is .Some(found) { return found }
+    let scope = gc_enter(mut vm.state.heap, [])
+    let out = try link_dynamic_body(mut vm, cidx, bsm_idx, name, desc, sp, next_local_base)
+    if out is .Ok(made) && made.appendix != 0u32 { vm.pin(made.appendix) }
+    gc_leave(mut vm.state.heap, scope)
+    let made = out?
+    vm.state.linked_sites.insert(key, made)
+    made
+}
+
+/// @derived java/lang/invoke/MethodHandleNatives.linkCallSite
+priv fn link_dynamic_body(
+    mut vm: Vm,
+    cidx: u64,
+    bsm_idx: u64,
+    name: str,
+    desc: str,
+    sp: u64,
+    next_local_base: u64,
+) -> LinkedCall needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let boot = bootstrap_of(mut vm, cidx, bsm_idx, sp, next_local_base)?
+    let caller: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(vm.classes.view_of()[cidx].handle.clone()) }
+    let text: JvmVal = .Ref { id: vm.state.heap.intern_string(name.clone()) }
+    let ty = method_type_of(mut vm, desc, sp, next_local_base)?
+    let appendix = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [0u32])
+    let member = upcall(mut vm, MHN, "linkCallSite",
+        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/invoke/MemberName;",
+        [caller, boot.0, text, ty, boot.1, .Ref { id: appendix }], sp, next_local_base)?
+    linked_call(vm, member, appendix)?
+}
+
+/// Link `invokeExact`, `invoke` or a `VarHandle` access through `MethodHandleNatives.linkMethod`.
+/// @derived java/lang/invoke/MethodHandleNatives.linkMethod
+priv fn link_method_site(
+    mut vm: Vm,
+    cidx: u64,
+    idx: u64,
+    sp: u64,
+    next_local_base: u64,
+) -> LinkedCall needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let key = (cidx << 32u64) | idx
+    if vm.state.linked_sites.lookup(key) is .Some(found) { return found }
+    let .MemberRef { owner: r_owner, name: r_name, descriptor: r_desc, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "invoke non-Methodref" }
+    }
+    let owner = r_owner.clone()
+    let name = r_name.clone()
+    let desc = r_desc.clone()
+    let scope = gc_enter(mut vm.state.heap, [])
+    let caller: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(vm.classes.view_of()[cidx].handle.clone()) }
+    let defc: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(move owner) }
+    let text: JvmVal = .Ref { id: vm.state.heap.intern_string(move name) }
+    let ty: JvmVal = .Ref { id: vm.state.heap.alloc_string(move desc) }
+    let appendix = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [0u32])
+    let out = try upcall(mut vm, MHN, "linkMethod",
+        "(Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/String;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/invoke/MemberName;",
+        [caller, jval_int(5i32), defc, text, ty, .Ref { id: appendix }], sp, next_local_base)
+    let linked: Option<LinkedCall> = if out is .Ok(member) { .Some(linked_call(vm, member, appendix)?) } else { .None }
+    if linked is .Some(made) && made.appendix != 0u32 { vm.pin(made.appendix) }
+    gc_leave(mut vm.state.heap, scope)
+    let _rethrow = out?
+    let .Some(made) = linked else { fail .TypeMismatch { detail: "method linkage produced nothing" } }
+    vm.state.linked_sites.insert(key, made)
+    made
+}
+
+// ── Constants ───────────────────────────────────────────────────────────────
+
+/// `ldc` of a method type, method handle or dynamic constant: one value per constant pool entry.
+/// @derived JVMS §5.4.3.5, §5.4.3.6
+pub fn link_constant(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let key = (cidx << 32u64) | idx
+    if vm.state.linked_constants.lookup(key) is .Some(known) { return known }
+    let scope = gc_enter(mut vm.state.heap, [])
+    let out = try link_constant_body(mut vm, cidx, idx, sp, next_local_base)
+    if out is .Ok(.Ref { id }) && id != 0u32 { vm.pin(id) }
+    gc_leave(mut vm.state.heap, scope)
+    let value = out?
+    vm.state.linked_constants.insert(key, value)
+    value
+}
+
+/// @derived JVMS §5.4.3.6 dynamically-computed constant resolution
+priv fn link_constant_body(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+        .MethodTypeLit { desc } => {
+            let d = desc.clone()
+            method_type_of(mut vm, d, sp, next_local_base)?
+        }
+        .MethodHandleLit { ref_kind, owner, name, desc } => {
+            let o = owner.clone()
+            let n = name.clone()
+            let d = desc.clone()
+            method_handle_of(mut vm, cidx, ref_kind, o, n, d, sp, next_local_base)?
+        }
+        .Dynamic { bsm_idx, name, descriptor } => {
+            let n = name.clone()
+            let d = descriptor.clone()
+            let boot = bootstrap_of(mut vm, cidx, bsm_idx.to_u64(), sp, next_local_base)?
+            let caller: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(vm.classes.view_of()[cidx].handle.clone()) }
+            let text: JvmVal = .Ref { id: vm.state.heap.intern_string(move n) }
+            let ty = mirror_for_desc(mut vm, d)?
+            let boxed = upcall(mut vm, MHN, "linkDynamicConstant",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                [caller, boot.0, text, ty, boot.1], sp, next_local_base)? ?? jval_null()
+            if d.starts_with("L") || d.starts_with("[") { boxed } else { unbox_jval(vm.state.heap, boxed, d)? }
+        }
+        _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
+    }
+}
+
+/// A constant as a bootstrap argument: primitives boxed.
+/// @derived JVMS §5.4.3.6
+priv fn box_constant(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let desc: str = match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+        .Dynamic { descriptor, .. } => descriptor.clone()
+        _ => "Ljava/lang/Object;"
+    }
+    let value = link_constant(mut vm, cidx, idx, sp, next_local_base)?
+    if desc.starts_with("L") || desc.starts_with("[") { return value }
+    adapt_jval_for_desc(value, desc, "Ljava/lang/Object;", mut vm.state.heap)
+}
+
+/// @derived JLS §5.1.8 unboxing conversion
+priv fn unbox_jval(heap: JvmHeap, boxed: JvmVal, desc: str) -> JvmVal fails { JvmError } {
+    let id = jval_as_ref(boxed)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .BoxedInt { value } => jval_int(value)
+        .BoxedLong { value } => jval_long(value)
+        .BoxedFloat { bits } => .Float { bits }
+        .BoxedDouble { bits } => .Double { bits }
+        .BoxedBool { value } => jval_int(if value { 1i32 } else { 0i32 })
+        .BoxedChar { value } => jval_int(value.to_i32())
+        .BoxedByte { value } => jval_int(value.to_i32())
+        .BoxedShort { value } => jval_int(value.to_i32())
+        _ => fail .TypeMismatch { detail: "dynamic constant of type $desc is not boxed" }
+    }
+}
+
+// ── Signature-polymorphic calls ─────────────────────────────────────────────
+
+/// @derived java/lang/invoke/LambdaForm.vmentry
+priv fn handle_slots(mut vm: Vm, handle: u32) -> HandleSlots fails { JvmError } {
+    if vm.state.handle_slots is .Some(slots) { return slots }
+    let form_slot = field_slot_named(vm, handle, "form")?
+    let form = jval_as_ref(read_slot(vm.state.heap, handle, form_slot)?)?
+    let vmentry_slot = field_slot_named(vm, form, "vmentry")?
+    let member = jval_as_ref(read_slot(vm.state.heap, form, vmentry_slot)?)?
+    let slots = HandleSlots { form: form_slot, vmentry: vmentry_slot, method: field_slot_named(vm, member, "method")? }
+    vm.state.handle_slots = .Some(slots)
+    slots
+}
+
+/// @derived java/lang/invoke/MemberName.method
+priv fn member_index(vm: Vm, member: u32) -> u64 fails { JvmError } {
+    let method = jval_as_ref(read_field(vm, member, "method")?)?
+    entry_of(vm.state.heap, method)?
+}
+
+/// @derived java/lang/invoke/ResolvedMethodName
+priv fn entry_of(heap: JvmHeap, method: u32) -> u64 fails { JvmError } {
+    if method == 0u32 { fail .TypeMismatch { detail: "unresolved MemberName" } }
+    let .BoxedInt { value } = heap.kinds.view_of()[method.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "MemberName.method is not a member index" }
+    }
+    value.to_u64()
+}
+
+/// The lambda form method `invokeBasic` on `handle` runs.
+/// @derived java/lang/invoke/MethodHandle.invokeBasic
+priv fn basic_target(mut vm: Vm, handle: JvmVal) -> (u32, u64) fails { JvmError } {
+    let id = jval_as_ref(handle)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let slots = handle_slots(mut vm, id)?
+    let form = jval_as_ref(read_slot(vm.state.heap, id, slots.form)?)?
+    let member = jval_as_ref(read_slot(vm.state.heap, form, slots.vmentry)?)?
+    let entry = entry_of(vm.state.heap, jval_as_ref(read_slot(vm.state.heap, member, slots.method)?)?)?
+    (vm.state.members.view_of()[entry].cid, vm.state.members.view_of()[entry].slot.to_u64())
+}
+
+/// Turn the operands of a signature-polymorphic call, `count` values from `sp`, into an ordinary call: the
+/// method to run and how many operands it takes. `.None` when a `linkTo*` target was served on the spot.
+/// @derived JVMS §6.5 invokevirtual of a signature polymorphic method
+priv fn polymorphic_call(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    idx: u64,
+    kind: u32,
+    count: u64,
+    step_len: u64,
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> Option<(u32, u64, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if kind == POLY_BASIC {
+        let target = basic_target(mut vm, vm.state.eval_stack.view_of()[sp])?
+        return .Some((target.0, target.1, count))
+    }
+    if kind == POLY_INVOKER || kind == POLY_ACCESS {
+        if vm.state.eval_stack.view_of()[sp] == jval_null() { fail .NullPointer { pc } }
+        let linked = link_method_site(mut vm, cidx, idx, sp + count, next_local_base)?
+        let argc = count
+        if linked.appendix != 0u32 {
+            vm.state.eval_stack[sp + argc] = .Ref { id: linked.appendix }
+            argc += 1u64
+        }
+        return .Some((linked.cid, linked.midx.to_u64(), argc))
+    }
+    // linkTo*: the trailing `MemberName` names the target, and the rest are its operands.
+    let argc = count - 1u64
+    let entry = member_index(vm, jval_as_ref(vm.state.eval_stack.view_of()[sp + argc])?)?
+    let target_kind = polymorphic_kind(vm.state.members.view_of()[entry].owner, vm.state.members.view_of()[entry].name)
+    if target_kind == POLY_BASIC {
+        let target = basic_target(mut vm, vm.state.eval_stack.view_of()[sp])?
+        return .Some((target.0, target.1, argc))
+    }
+    if target_kind != POLY_NONE {
+        fail .UnsupportedInvokeDynamic { owner: "java/lang/invoke/MethodHandle", name: "linkTo* of a polymorphic method" }
+    }
+    let receiver_key: u32 = if kind == POLY_LINK_STATIC {
+        0u32
+    } else {
+        let recv = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+        if recv == 0u32 { fail .NullPointer { pc } }
+        if vm.state.heap.kinds.view_of()[recv.to_u64() - 1u64] is .Instance { idx: ri } {
+            vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 1u32
+        } else {
+            0xffffffffu32
+        }
+    }
+    let cache_key = (entry << 34u64) | (kind.to_u64() << 32u64) | receiver_key.to_u64()
+    if receiver_key != 0xffffffffu32 && vm.state.member_dispatch.lookup(cache_key) is .Some(known) {
+        return .Some((known.0, known.1.to_u64(), argc))
+    }
+    let owner = vm.state.members.view_of()[entry].owner.clone()
+    let name = vm.state.members.view_of()[entry].name.clone()
+    let desc = vm.state.members.view_of()[entry].desc.clone()
+    let key = "$name$desc"
+    let op: u8 = if kind == POLY_LINK_STATIC { 0xb8u8 } else if kind == POLY_LINK_SPECIAL { 0xb7u8 } else if kind == POLY_LINK_VIRTUAL { 0xb6u8 } else { 0xb9u8 }
+    let top = sp + argc
+    let found = invoke_member(mut vm, cidx, method_idx, op, base_sp, next_local_base, move owner, move name, move desc, move key, step_len, mut pc, mut top, mut local_ops)?
+    let .Some(target) = found else {
+        sp = top
+        return .None
+    }
+    if receiver_key != 0xffffffffu32 && (kind != POLY_LINK_STATIC || vm.state.class_init_state.view_of()[target.0.to_u64()] == .Initialized) {
+        vm.state.member_dispatch.insert(cache_key, (target.0, target.1.to_u32()))
+    }
+    .Some((target.0, target.1, argc))
+}
+
+// ── Member resolution ───────────────────────────────────────────────────────
+
+priv const MN_IS_METHOD: i32 = 0x10000i32
+priv const MN_IS_CONSTRUCTOR: i32 = 0x20000i32
+priv const MN_IS_FIELD: i32 = 0x40000i32
+priv const MN_CALLER_SENSITIVE: i32 = 0x100000i32
+priv const MN_TRUSTED_FINAL: i32 = 0x200000i32
+
+/// @derived java/lang/invoke/MethodHandleNatives.resolve
+priv fn member_entry(mut state: VmState, kind: u8, owner: str, name: str, desc: str, cid: u32, slot: u32) -> u64 {
+    let key = "$kind $owner $name $desc"
+    if state.member_ids.lookup(key) is .Some(known) { return known.to_u64() }
+    let index = state.members.len()
+    state.members.push(MemberEntry { kind, owner: owner.clone(), name: name.clone(), desc: desc.clone(), cid, slot })
+    state.member_ids.insert(move key, index.to_u32())
+    index
+}
+
+/// @derived JVMS §4.7.16 element_value
+priv fn skip_element_value(data: [u8], at: u64) -> u64 {
+    let tag = data[at]
+    let next = at + 1u64
+    if tag == 101u8 { return next + 4u64 }
+    if tag == 64u8 { return skip_annotation(data, next) }
+    if tag == 91u8 {
+        let n = read_be_u16(data, next)
+        let p = next + 2u64
+        for _ in 0u64..n { p = skip_element_value(data, p) }
+        return p
+    }
+    next + 2u64
+}
+
+/// @derived JVMS §4.7.16 annotation
+priv fn skip_annotation(data: [u8], at: u64) -> u64 {
+    let pairs = read_be_u16(data, at + 2u64)
+    let p = at + 4u64
+    for _ in 0u64..pairs { p = skip_element_value(data, p + 2u64) }
+    p
+}
+
+/// @derived jdk/internal/reflect/CallerSensitive
+priv fn is_caller_sensitive(classes: [LoadedClass], cid: u32, key: str) -> bool {
+    let cls = classes[cid.to_u64()]
+    let .Some(attrs) = cls.reflect.members.get_view(key) else { return false }
+    let data = attrs.annotations.view_of()
+    if data.len() < 2u64 { return false }
+    let count = read_be_u16(data, 0u64)
+    let at: u64 = 2u64
+    for _ in 0u64..count {
+        if cls.reflect.utf8.get_view(read_be_u16(data, at)) is .Some(text) && text == "Ljdk/internal/reflect/CallerSensitive;" { return true }
+        at = skip_annotation(data, at)
+    }
+    false
+}
+
+/// Resolve `name desc` against `owner` as `MethodHandleNatives.resolve` does: the declaring class, the flags
+/// and the member index. `.None` when there is no such member.
+/// @derived JVMS §5.4.3.2 field resolution, §5.4.3.3 method resolution
+priv fn resolve_member(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    flags: i32,
+) -> Option<(str, i32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let ref_kind = (flags >> 24i32) & 0xfi32
+    if (flags & MN_IS_FIELD) != 0i32 { return resolve_field_member(mut vm, owner, name, desc, ref_kind)? }
+    let poly = polymorphic_kind(owner, name)
+    if poly != POLY_NONE {
+        let is_static = poly != POLY_BASIC && poly != POLY_INVOKER && poly != POLY_ACCESS
+        let modifiers: i32 = 0x0181i32 | (if is_static { 0x0008i32 } else { 0x0010i32 })
+        let entry = member_entry(mut vm.state, MEMBER_METHOD, owner, name, desc, 0u32, 0u32)
+        return .Some((owner.clone(), modifiers | MN_IS_METHOD | (ref_kind << 24i32), entry))
+    }
+    let search: str = if owner.starts_with("[") { "java/lang/Object" } else { owner.clone() }
+    let .Some(start) = vm.try_ensure_class_loaded(search)? else { return .None }
+    let key = "$name$desc"
+    let found: Option<(u32, u64)> = if name.starts_with("<") {
+        if vm.classes.view_of()[start.to_u64()].method_map.lookup(key) is .Some(midx) { .Some((start, midx)) } else { .None }
+    } else {
+        resolve_method_walk_vm(mut vm, start, key)?
+    }
+    let .Some(method) = found else { return .None }
+    let cid = method.0.to_u64()
+    let access = vm.classes.view_of()[cid].methods.view_of()[method.1].access_flags
+    let is_static = (access & ACC_STATIC) != 0u16
+    if is_static != (ref_kind == 6i32) { return .None }
+    let in_interface = (vm.classes.view_of()[cid].access_flags & ACC_INTERFACE) != 0u16
+    let bound = (access & (ACC_PRIVATE | ACC_FINAL)) != 0u16 || (vm.classes.view_of()[cid].access_flags & ACC_FINAL) != 0u16
+    let kind = if (ref_kind == 5i32 || ref_kind == 9i32) && bound {
+        7i32
+    } else if ref_kind == 9i32 && !in_interface {
+        5i32
+    } else {
+        ref_kind
+    }
+    let what = if name == "<init>" { MN_IS_CONSTRUCTOR } else { MN_IS_METHOD }
+    let sensitive = if is_caller_sensitive(vm.classes.view_of(), method.0, key) { MN_CALLER_SENSITIVE } else { 0i32 }
+    let declaring = if owner.starts_with("[") { owner.clone() } else { vm.classes.view_of()[cid].handle.clone() }
+    let entry = member_entry(mut vm.state, MEMBER_METHOD, declaring, name, desc, method.0, method.1.to_u32())
+    .Some((move declaring, access.to_u32().to_i32() | what | sensitive | (kind << 24i32), entry))
+}
+
+/// @derived JVMS §5.4.3.2
+priv fn resolve_field_member(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    ref_kind: i32,
+) -> Option<(str, i32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let queue: Vec<str> = [owner.clone()]
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let current = queue.view_of()[at].clone()
+        at += 1u64
+        let .Some(cid) = vm.try_ensure_class_loaded(current)? else { continue }
+        let i = cid.to_u64()
+        for f in 0u64..vm.classes.view_of()[i].fields_meta.len() {
+            if vm.classes.view_of()[i].fields_meta.view_of()[f].name != name
+                || vm.classes.view_of()[i].fields_meta.view_of()[f].descriptor != desc { continue }
+            let access = vm.classes.view_of()[i].fields_meta.view_of()[f].access_flags
+            let is_static = (access & ACC_STATIC) != 0u16
+            if is_static != (ref_kind == 2i32 || ref_kind == 4i32) { return .None }
+            let slot: Option<u64> = if is_static {
+                vm.classes.view_of()[i].static_field_slots.lookup(name)
+            } else {
+                vm.classes.view_of()[i].instance_field_slots.lookup(name)
+            }
+            let .Some(s) = slot else { return .None }
+            let declaring = vm.classes.view_of()[i].handle.clone()
+            let trusted = if (access & ACC_FINAL) != 0u16 && (is_static || vm.classes.view_of()[i].super_name == "java/lang/Record" || is_hidden_handle(declaring)) {
+                MN_TRUSTED_FINAL
+            } else {
+                0i32
+            }
+            let entry = member_entry(mut vm.state, if is_static { MEMBER_STATIC_FIELD } else { MEMBER_FIELD }, declaring, name, desc, cid, s.to_u32())
+            return .Some((move declaring, access.to_u32().to_i32() | MN_IS_FIELD | trusted | (ref_kind << 24i32), entry))
+        }
+        for iname in vm.classes.view_of()[i].interface_names.view_of() { queue.push(iname.clone()) }
+        if vm.classes.view_of()[i].super_id is .Some(sid) { queue.push(vm.classes.view_of()[sid.to_u64()].handle.clone()) }
+    }
+    .None
+}
+
+/// Fill a `MemberName` with what it resolved to.
+/// @derived java/lang/invoke/MethodHandleNatives.resolve
+priv fn fill_member(mut vm: Vm, member: u32, resolved: (str, i32, u64)) fails { JvmError } {
+    write_field(mut vm, member, "clazz", .Ref { id: vm.state.heap.alloc_class_obj(resolved.0.clone()) })?
+    write_field(mut vm, member, "flags", jval_int(resolved.1))?
+    write_field(mut vm, member, "method", .Ref { id: vm.state.heap.alloc_boxed_int(resolved.2.to_i32()) })?
+}
+
+/// @derived java/lang/invoke/MethodHandleNatives.resolve
+priv fn mhn_resolve(
+    mut vm: Vm,
+    member: u32,
+    speculative: bool,
+    sp: u64,
+    next_local_base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let flags = jval_as_int(read_field(vm, member, "flags")?)?
+    let .Some(owner) = class_obj_handle(vm.state.heap, jval_as_ref(read_field(vm, member, "clazz")?)?) else {
+        fail .NullPointer { pc: 0u64 }
+    }
+    let name = heap_read_string(vm.state.heap, jval_as_ref(read_field(vm, member, "name")?)?)?
+    let desc = type_descriptor(vm, read_field(vm, member, "type")?)?
+    if resolve_member(mut vm, owner, name, desc, flags)? is .Some(resolved) {
+        fill_member(mut vm, member, resolved)?
+        return .Ref { id: member }
+    }
+    if speculative { return jval_null() }
+    let error = if (flags & MN_IS_FIELD) != 0i32 { "java/lang/NoSuchFieldError" } else { "java/lang/NoSuchMethodError" }
+    let message: JvmVal = .Ref { id: vm.state.heap.alloc_string("${plain_name(owner).replace("/", ".")}.$name$desc") }
+    let ex = construct_real(mut vm, error, "(Ljava/lang/String;)V", [message], sp, next_local_base)?
+    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// `MemberName(Method|Constructor|Field)`: the VM fills the class, flags and member; Java fills name and type.
+/// @derived java/lang/invoke/MethodHandleNatives.init
+priv fn mhn_init(mut vm: Vm, member: u32, reflected: u32) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if reflected == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let resolved: Option<(str, i32, u64)> = match vm.state.heap.kinds.view_of()[reflected.to_u64() - 1u64] {
+        .ReflectFieldObj { idx } => {
+            let owner = vm.state.heap.reflect_fields.view_of()[idx.to_u64()].owner.clone()
+            let name = vm.state.heap.reflect_fields.view_of()[idx.to_u64()].name.clone()
+            let desc = vm.state.heap.reflect_fields.view_of()[idx.to_u64()].desc.clone()
+            let kind = if vm.state.heap.reflect_fields.view_of()[idx.to_u64()].is_static { 2i32 } else { 1i32 }
+            resolve_member(mut vm, owner, name, desc, MN_IS_FIELD | (kind << 24i32))?
+        }
+        .ReflectMethodObj { idx } => {
+            let owner = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].owner.clone()
+            let name = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].name.clone()
+            let desc = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].desc.clone()
+            let access = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].access_flags
+            let cid = vm.ensure_class_loaded(owner)?
+            let in_interface = (vm.classes.view_of()[cid.to_u64()].access_flags & ACC_INTERFACE) != 0u16
+            let kind = if vm.state.heap.reflect_methods.view_of()[idx.to_u64()].is_static {
+                6i32
+            } else if name == "<init>" || (access & ACC_PRIVATE) != 0u16 {
+                7i32
+            } else if in_interface {
+                9i32
+            } else {
+                5i32
+            }
+            let what = if name == "<init>" { MN_IS_CONSTRUCTOR } else { MN_IS_METHOD }
+            resolve_member(mut vm, owner, name, desc, what | (kind << 24i32))?
+        }
+        _ => fail .TypeMismatch { detail: "MethodHandleNatives.init on a non-member" }
+    }
+    let .Some(found) = resolved else { fail .TypeMismatch { detail: "reflected member does not resolve" } }
+    fill_member(mut vm, member, found)?
+}
+
+// ── Natives ─────────────────────────────────────────────────────────────────
+
+/// @derived java/lang/invoke/MethodHandleNatives
+priv fn method_handle_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "registerNatives" { return .Some(.None) }
+    if name == "getNamedCon" { return .Some(.Some(jval_int(0i32))) }
+    if args.is_empty() { return .None }
+    let first = jval_as_ref(args[0u64])?
+    if name == "resolve" {
+        let speculative = jval_as_int(args[args.len() - 1u64])? != 0i32
+        return .Some(.Some(mhn_resolve(mut vm, first, speculative, sp, next_local_base)?))
+    }
+    if name == "init" {
+        mhn_init(mut vm, first, jval_as_ref(args[1u64])?)?
+        return .Some(.None)
+    }
+    if name == "expand" {
+        let entry = member_index(vm, first)?
+        if read_field(vm, first, "name")? == jval_null() {
+            let text: JvmVal = .Ref { id: vm.state.heap.intern_string(vm.state.members.view_of()[entry].name.clone()) }
+            write_field(mut vm, first, "name", text)?
+        }
+        if read_field(vm, first, "type")? == jval_null() {
+            let desc = vm.state.members.view_of()[entry].desc.clone()
+            let ty: JvmVal = if vm.state.members.view_of()[entry].kind == MEMBER_METHOD {
+                .Ref { id: vm.state.heap.alloc_string(move desc) }
+            } else {
+                mirror_for_desc(mut vm, desc)?
+            }
+            write_field(mut vm, first, "type", ty)?
+        }
+        return .Some(.None)
+    }
+    if name == "objectFieldOffset" || name == "staticFieldOffset" {
+        let entry = member_index(vm, first)?
+        let base = if name == "staticFieldOffset" { STATIC_OFFSET } else { 0i64 }
+        return .Some(.Some(jval_long(base + (vm.state.members.view_of()[entry].slot.to_i64() + 1i64) * 8i64)))
+    }
+    if name == "staticFieldBase" {
+        let entry = member_index(vm, first)?
+        let owner = vm.state.members.view_of()[entry].owner.clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move owner) }))
+    }
+    if name == "setCallSiteTargetNormal" || name == "setCallSiteTargetVolatile" {
+        write_field(mut vm, first, "target", args[1u64])?
+        return .Some(.None)
+    }
+    .None
+}
+
+/// The natives linkage needs that must run Java or define classes.
+/// @derived java/lang/invoke/MethodHandleNatives, java/lang/ClassLoader.defineClass0, jdk/internal/misc/Unsafe
+priv fn linkage_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let is_handles = owner == MHN
+    let is_define = owner == "java/lang/ClassLoader" && name == "defineClass0"
+    let is_init = owner == "jdk/internal/misc/Unsafe" && (name == "ensureClassInitialized0" || name == "shouldBeInitialized0")
+    if !is_handles && !is_define && !is_init { return .None }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try linkage_native_body(mut vm, owner, name, args, sp, next_local_base)
+    if out is .Ok(.Some(.Some(.Ref { id }))) && id != 0u32 { vm.state.heap.gc.roots.push(id) }
+    gc_leave(mut vm.state.heap, scope)
+    let done = out?
+    if done is .Some(_) { vm.state.native_calls += 1u64 }
+    done
+}
+
+/// @derived JNI §5 local references
+priv fn linkage_native_body(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner == MHN { return method_handle_native(mut vm, name, args, sp, next_local_base)? }
+    if name == "defineClass0" { return .Some(.Some(define_hidden_class(mut vm, args, sp, next_local_base)?)) }
+    let .Some(handle) = class_obj_handle(vm.state.heap, jval_as_ref(args[args.len() - 1u64])?) else {
+        fail .NullPointer { pc: 0u64 }
+    }
+    if handle.starts_with("[") || is_primitive_class_name(handle) {
+        return .Some(if name == "shouldBeInitialized0" { .Some(jval_int(0i32)) } else { .None })
+    }
+    let cid = vm.ensure_class_loaded(handle)?
+    if name == "shouldBeInitialized0" {
+        let pending = vm.state.class_init_state.view_of()[cid.to_u64()] != .Initialized
+        return .Some(.Some(jval_int(if pending { 1i32 } else { 0i32 })))
+    }
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    .Some(.None)
+}

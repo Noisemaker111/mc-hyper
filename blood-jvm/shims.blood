@@ -93,35 +93,14 @@ pub const HOST_STUB_PRINTSTREAM: u32 = 4u32
 pub const HOST_STUB_BYTEORDER_BE: u32 = 5u32
 pub const HOST_STUB_BYTEORDER_LE: u32 = 6u32
 
-/// Whether the lambda's class implements `target`: one of its interfaces or a superinterface of one. Lambdas the
-/// VM makes without naming an interface (host tests) are only `Object`s.
-/// @derived java/lang/invoke/LambdaMetafactory
-priv fn lambda_implements(heap: JvmHeap, classes: [LoadedClass], idx: u32, target: str) -> bool {
-    let queue: Vec<str> = []
-    let shape = heap.lambdas.view_of()[idx.to_u64()].shape.to_u64()
-    for t in heap.lambda_shapes.view_of()[shape].types.view_of() { queue.push(t.clone()) }
-    let qi: u64 = 0u64
-    while qi < queue.len() {
-        let name = queue.view_of()[qi].clone()
-        qi += 1u64
-        if name == target { return true }
-        if find_loaded_class_idx(classes, name) is .Some(cid) {
-            for parent in classes[cid].interface_names.view_of() {
-                if !queue.contains(parent.clone()) { queue.push(parent.clone()) }
-            }
-        }
-    }
-    false
-}
-
 /// Type check for `instanceof` / `checkcast` across both loaded Java classes and native JDK heap objects.
-pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, target: str) -> bool {
+pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], index: Map<str, u32>, rid: u32, target: str) -> bool {
     if rid == 0u32 { return false }
     if target == "java/lang/Object" { return true }
     match heap.kinds.view_of()[rid.to_u64() - 1u64] {
         .Instance { idx: iidx } => {
             let ocid = heap.instances.view_of()[iidx.to_u64()].class_id
-            is_subclass_of(classes, ocid, target)
+            is_subclass_of(classes, index, ocid, target)
         }
         .HostExceptionObj { idx: eidx } => {
             let ec = heap.exceptions.view_of()[eidx.to_u64()].class_name
@@ -142,11 +121,6 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .ReflectFieldObj { .. } => target == "java/lang/reflect/Field" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
         .ReflectMethodObj { idx: midx } => target == (if heap.reflect_methods.view_of()[midx.to_u64()].name == "<init>" { "java/lang/reflect/Constructor" } else { "java/lang/reflect/Method" }) || target == "java/lang/reflect/Executable" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
         .PathObj { .. } => target == "java/nio/file/Path" || target == "java/lang/Comparable" || target == "java/lang/Iterable"
-        .LookupObj { .. } => target == "java/lang/invoke/MethodHandles$$Lookup"
-        .MethodTypeObj { .. } => target == "java/lang/invoke/MethodType" || target == "java/lang/invoke/TypeDescriptor$$OfMethod" || target == "java/lang/invoke/TypeDescriptor" || target == "java/io/Serializable"
-        .MethodHandleObj { .. } => target == "java/lang/invoke/MethodHandle"
-        .VarHandleObj { .. } => target == "java/lang/invoke/VarHandle"
-        .CallSiteObj { .. } => target == "java/lang/invoke/CallSite" || target == "java/lang/invoke/ConstantCallSite" || target == "java/lang/invoke/MutableCallSite"
         .MapEntryObj { .. } => target == "java/util/Map$$Entry" || target == "java/util/AbstractMap$$SimpleEntry" || target == "java/util/AbstractMap$$SimpleImmutableEntry"
         .IntArray { .. } => target == "[I" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .LongArray { .. } => target == "[J" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
@@ -155,7 +129,7 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .ByteArray { .. } => target == "[B" || target == "[Z" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .CharArray { .. } => target == "[C" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .ShortArray { .. } => target == "[S" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
-        .RefArray { .. } => loaded_array_cast(classes, heap.array_class_of(rid), target)
+        .RefArray { .. } => loaded_array_cast(classes, index, heap.array_class_of(rid), target)
         .BoxedInt { .. } => target == "java/lang/Integer" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedLong { .. } => target == "java/lang/Long" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedFloat { .. } => target == "java/lang/Float" || target == "java/lang/Number" || target == "java/lang/Comparable"
@@ -165,7 +139,6 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .BoxedBool { .. } => target == "java/lang/Boolean" || target == "java/lang/Comparable"
         .BoxedChar { .. } => target == "java/lang/Character" || target == "java/lang/Comparable"
         .HostStub { tag } => (tag == HOST_STUB_BYTEORDER_BE || tag == HOST_STUB_BYTEORDER_LE) && target == "java/nio/ByteOrder"
-        .LambdaObj { idx } => lambda_implements(heap, classes, idx, target)
         .Free => false
     }
 }
@@ -343,16 +316,6 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     "${format_java_class_name(rm.owner)}.${rm.name}${rm.desc}"
                 }
                 .PathObj { idx: pidx } => heap.paths.view_of()[pidx.to_u64()].clone()
-                .LookupObj { idx: lidx } => format_java_class_name(heap.lookups.view_of()[lidx.to_u64()].lookup_class)
-                .MethodTypeObj { idx: mtidx } => format_method_type_str(heap.method_types.view_of()[mtidx.to_u64()])
-                .MethodHandleObj { idx: mhidx } => {
-                    let mh = heap.method_handles.view_of()[mhidx.to_u64()]
-                    "MethodHandle${mh.type_desc}"
-                }
-                .VarHandleObj { idx: vhidx } => {
-                    let vh = heap.var_handles.view_of()[vhidx.to_u64()]
-                    "VarHandle[${vh.owner}.${vh.field_name}:${vh.field_desc}]"
-                }
                 .MapEntryObj { idx: meidx } => {
                     let me = heap.map_entries.view_of()[meidx.to_u64()]
                     let ks = format_jval_with_desc(me.0, "Ljava/lang/Object;", heap, classes)
@@ -372,7 +335,6 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                         "Object@$id"
                     }
                 }
-                .LambdaObj { .. } => "Lambda@$id"
                 .ArrayListObj { idx: lidx } => {
                     let items = heap.array_lists.view_of()[lidx.to_u64()].view_of()
                     let b = std.text.Builder.new()
@@ -501,13 +463,6 @@ pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
         .PathObj { idx: ia } => {
             if kb is .PathObj { idx: ib } {
                 nio_normalize_path(heap.paths.view_of()[ia.to_u64()]) == nio_normalize_path(heap.paths.view_of()[ib.to_u64()])
-            } else { false }
-        }
-        .MethodTypeObj { idx: ia } => {
-            if kb is .MethodTypeObj { idx: ib } {
-                let ma = heap.method_types.view_of()[ia.to_u64()]
-                let mb = heap.method_types.view_of()[ib.to_u64()]
-                format_method_type_desc(ma.ret_desc, ma.param_descs.view_of()) == format_method_type_desc(mb.ret_desc, mb.param_descs.view_of())
             } else { false }
         }
         _ => false
@@ -1073,16 +1028,6 @@ pub fn try_host_static_field(owner: str, name: str, mut state: VmState) -> Optio
     }
     if owner == "java/lang/Void" {
         if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("V") }) }
-    }
-    if owner == "java/lang/invoke/MethodHandles$$Lookup" {
-        if name == "PUBLIC" { return .Some(jval_int(1i32)) }
-        if name == "PRIVATE" { return .Some(jval_int(2i32)) }
-        if name == "PROTECTED" { return .Some(jval_int(4i32)) }
-        if name == "PACKAGE" { return .Some(jval_int(8i32)) }
-        if name == "MODULE" { return .Some(jval_int(16i32)) }
-        if name == "UNCONDITIONAL" { return .Some(jval_int(32i32)) }
-        if name == "ORIGINAL" { return .Some(jval_int(64i32)) }
-        if name == "IMPL_LOOKUP" { return .Some(.Ref { id: state.heap.alloc_lookup("java/lang/Object", -1i32) }) }
     }
     if owner == "jdk/internal/misc/UnsafeConstants" {
         if name == "ADDRESS_SIZE0" { return .Some(jval_int(8i32)) }

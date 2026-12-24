@@ -36,7 +36,7 @@ priv fn class_protection_domain(
     sp: u64,
     next_local_base: u64,
 ) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.class_map.lookup(cname) is .Some(cid) && vm.state.class_domain_of.lookup(cid) is .Some(domain) { return domain }
+    if vm.state.class_map.lookup(cname) is .Some(cid) && vm.state.class_domain_of.lookup(cid) is .Some(domain) { return domain }
     let archive: u32 = 0xffff_ffffu32
     if vm.classpath.class_entries.lookup(cname) is .Some(loc) {
         let found = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
@@ -381,13 +381,13 @@ priv fn try_callback_host_native_a(
     }
 
     if has_recv && owner == "java/lang/Class" && !vm.state.pack_root.is_empty()
-        && ((mname == "getProtectionDomain" && mdesc == "()Ljava/security/ProtectionDomain;") || (mname == "newInstance" && mdesc == "()Ljava/lang/Object;")) {
+        && (((mname == "getProtectionDomain" || mname == "protectionDomain") && mdesc == "()Ljava/security/ProtectionDomain;") || (mname == "newInstance" && mdesc == "()Ljava/lang/Object;")) {
         let class_ref = jval_as_ref(call_args[0u64])?
         if class_ref != 0u32 && vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx: ci } {
             vm.state.native_calls += 1u64
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
             let above = sp + call_args.len()
-            if mname == "getProtectionDomain" {
+            if mname != "newInstance" {
                 return .Some(.Some(.Ref { id: class_protection_domain(mut vm, cname, above, next_local_base)? }))
             }
             return .Some(.Some(.Ref { id: construct_real(mut vm, cname, "()V", [], above, next_local_base)? }))

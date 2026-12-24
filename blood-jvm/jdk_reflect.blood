@@ -7,8 +7,8 @@
 namespace jvm
 
 /// @derived java/lang/Class.isAssignableFrom
-priv fn reflect_is_assignable_from(
-    classes: [LoadedClass],
+pub fn reflect_is_assignable_from(
+    classes: [LoadedClass], index: Map<str, u32>,
     target_cname: str,
     src_cname: str,
 ) -> bool {
@@ -27,12 +27,12 @@ priv fn reflect_is_assignable_from(
         }
         let tc = field_desc_to_class_name(target_cname[1u64..target_cname.len()].clone())
         let sc = field_desc_to_class_name(src_cname[1u64..src_cname.len()].clone())
-        return reflect_is_assignable_from(classes, tc, sc)
+        return reflect_is_assignable_from(classes, index, tc, sc)
     }
     if src_cname.starts_with("[") {
         return target_cname == "java/lang/Cloneable" || target_cname == "java/io/Serializable"
     }
-    let .Some(start_cid) = find_loaded_class_idx(classes, src_cname) else {
+    let .Some(start_cid) = find_loaded_class_idx(index, src_cname) else {
         return false
     }
     // BFS over superclass and superinterface graph (bounded by class count + 1)
@@ -62,7 +62,7 @@ priv fn reflect_is_assignable_from(
             if iname == target_cname {
                 return true
             }
-            if find_loaded_class_idx(classes, iname) is .Some(icid) {
+            if find_loaded_class_idx(index, iname) is .Some(icid) {
                 queue.push(icid)
             }
         }
@@ -132,12 +132,12 @@ priv fn reflect_format_modifiers(flags: u16) -> str {
 /// first, then the instance methods of every superinterface, each signature once. An interface does not
 /// list `Object`'s methods.
 /// @derived java/lang/Class.getMethods
-pub fn public_methods(classes: [LoadedClass], cname: str) -> Vec<(u64, u64)> {
+pub fn public_methods(classes: [LoadedClass], index: Map<str, u32>, cname: str) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let seen: Set<str> = Set.new()
     let interfaces: Vec<str> = []
     let is_interface = false
-    let cur_opt = find_loaded_class_idx(classes, cname)
+    let cur_opt = find_loaded_class_idx(index, cname)
     if cur_opt is .Some(cid) { is_interface = (classes[cid].access_flags & ACC_INTERFACE) != 0u16 }
     while cur_opt is .Some(cid) {
         for i in 0u64..classes[cid].methods.len() {
@@ -161,7 +161,7 @@ pub fn public_methods(classes: [LoadedClass], cname: str) -> Vec<(u64, u64)> {
         let iname = interfaces.view_of()[at].clone()
         at += 1u64
         if visited.contains(iname) { continue }
-        let found = find_loaded_class_idx(classes, iname)
+        let found = find_loaded_class_idx(index, iname)
         let _v = visited.insert(move iname)
         let .Some(cid) = found else { continue }
         for i in 0u64..classes[cid].methods.len() {
@@ -189,7 +189,7 @@ pub fn try_jdk_reflect_class_ext(
 ) -> Option<Option<JvmVal>> fails { JvmError } {
     if name == "getInterfaces" && desc == "()[Ljava/lang/Class;" {
         let refs: Vec<u32> = []
-        if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             for iname in classes[cid].interface_names.view_of() {
                 refs.push(state.heap.alloc_class_obj(iname.clone()))
             }
@@ -206,13 +206,13 @@ pub fn try_jdk_reflect_class_ext(
             .StringObj { idx: si } => state.heap.strings.view_of()[si.to_u64()].clone()
             _ => fail .TypeMismatch { detail: "Class.isAssignableFrom expected Class" }
         }
-        let ok = reflect_is_assignable_from(classes, cname, other_cn)
+        let ok = reflect_is_assignable_from(classes, state.class_map, cname, other_cn)
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "getFields" && desc == "()[Ljava/lang/reflect/Field;" {
         let refs: Vec<u32> = []
         let seen: Set<str> = Set.new()
-        let cur_opt = find_loaded_class_idx(classes, cname)
+        let cur_opt = find_loaded_class_idx(state.class_map, cname)
         let depth: u32 = 0u32
         while cur_opt is .Some(cid) && depth < 64u32 {
             for fm in classes[cid].fields_meta.view_of() {
@@ -238,7 +238,7 @@ pub fn try_jdk_reflect_class_ext(
     }
     if name == "getMethods" && desc == "()[Ljava/lang/reflect/Method;" {
         let refs: Vec<u32> = []
-        for found in public_methods(classes, cname).view_of() {
+        for found in public_methods(classes, state.class_map, cname).view_of() {
             let c = classes[found.0]
             let m = c.methods.view_of()[found.1]
             let is_st = (m.access_flags & ACC_STATIC) != 0u16
@@ -246,7 +246,7 @@ pub fn try_jdk_reflect_class_ext(
         }
         return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Method;", move refs) }))
     }
-    if name == "getClassLoader" && desc == "()Ljava/lang/ClassLoader;" {
+    if (name == "getClassLoader" || name == "getClassLoader0") && desc == "()Ljava/lang/ClassLoader;" {
         let is_boot = is_primitive_class_name(cname)
             || cname.starts_with("java/")
             || cname.starts_with("javax/")
@@ -265,7 +265,7 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(jval_null()))
     }
     if name == "isAnnotation" && desc == "()Z" {
-        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        let ok = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             (classes[cid].access_flags & ACC_ANNOTATION) != 0u16
         } else {
             false
@@ -273,7 +273,7 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "isSynthetic" && desc == "()Z" {
-        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        let ok = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             (classes[cid].access_flags & ACC_SYNTHETIC) != 0u16
         } else {
             false
@@ -281,15 +281,22 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "isRecord" && desc == "()Z" {
-        let ok = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        let ok = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             classes[cid].super_name == "java/lang/Record"
         } else {
             false
         }
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
-    if (name == "isSealed" || name == "isHidden" || name == "isLocalClass") && desc == "()Z" {
+    if (name == "isSealed" || name == "isLocalClass") && desc == "()Z" {
         return .Some(.Some(jval_int(0i32)))
+    }
+    if name == "isHidden" && desc == "()Z" {
+        return .Some(.Some(jval_int(if is_hidden_handle(cname) { 1i32 } else { 0i32 })))
+    }
+    if name == "getClassData" && desc == "()Ljava/lang/Object;" {
+        let data: u32 = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) { state.class_data.lookup(cid.to_u32()) ?? 0u32 } else { 0u32 }
+        return .Some(.Some(.Ref { id: data }))
     }
     if name == "isAnonymousClass" && desc == "()Z" {
         let ok = reflect_is_anonymous_class_name(cname)
@@ -300,6 +307,9 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "getNestHost" && desc == "()Ljava/lang/Class;" {
+        if hidden_nest_host(cname, classes, state.class_map, state) is .Some(host) {
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(host) }))
+        }
         if reflect_enclosing_binary_name(cname) is .Some(enc) {
             return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, enc)) }))
         }
@@ -314,8 +324,10 @@ pub fn try_jdk_reflect_class_ext(
             .ClassObj { idx: ci } => state.heap.class_objs.view_of()[ci.to_u64()].clone()
             _ => ""
         }
-        let h1 = reflect_enclosing_binary_name(cname) ?? cname.clone()
-        let h2 = reflect_enclosing_binary_name(other_cn) ?? other_cn
+        let own = hidden_nest_host(cname, classes, state.class_map, state) ?? cname.clone()
+        let theirs = hidden_nest_host(other_cn, classes, state.class_map, state) ?? other_cn
+        let h1 = reflect_enclosing_binary_name(own) ?? own.clone()
+        let h2 = reflect_enclosing_binary_name(theirs) ?? theirs.clone()
         return .Some(.Some(jval_int(if h1 == h2 { 1i32 } else { 0i32 })))
     }
     if (name == "getClasses" || name == "getDeclaredClasses" || name == "getPermittedSubclasses" || name == "getTypeParameters" || name == "getSigners") && desc.starts_with("()[") {
@@ -330,16 +342,11 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(jval_null()))
     }
     if name == "getEnumConstants" && desc == "()[Ljava/lang/Object;" {
-        let is_en = if find_loaded_class_idx(classes, cname) is .Some(cid) {
-            (classes[cid].access_flags & ACC_ENUM) != 0u16
-        } else {
-            false
-        }
-        if !is_en {
+        if !is_enum_type(classes, state.class_map, cname) {
             return .Some(.Some(jval_null()))
         }
         let refs: Vec<u32> = []
-        if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             if cid < state.statics.len() {
                 for fm in classes[cid].fields_meta.view_of() {
                     if (fm.access_flags & ACC_ENUM) != 0u16 && (fm.access_flags & ACC_STATIC) != 0u16 {
@@ -357,7 +364,7 @@ pub fn try_jdk_reflect_class_ext(
     if name == "toString" && desc == "()Ljava/lang/String;" {
         let prefix = if is_primitive_class_name(cname) {
             ""
-        } else if find_loaded_class_idx(classes, cname) is .Some(cid) {
+        } else if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
             if (classes[cid].access_flags & ACC_INTERFACE) != 0u16 { "interface " } else { "class " }
         } else {
             "class "
@@ -508,7 +515,7 @@ pub fn try_jdk_reflect_member_ext(
                     }
                     if name == "isDefault" && desc == "()Z" {
                         state.native_calls += 1u64
-                        let is_iface = if find_loaded_class_idx(classes, rm_owner) is .Some(cid) {
+                        let is_iface = if find_loaded_class_idx(state.class_map, rm_owner) is .Some(cid) {
                             (classes[cid].access_flags & ACC_INTERFACE) != 0u16
                         } else {
                             false
@@ -533,7 +540,7 @@ pub fn try_jdk_reflect_member_ext(
                     if (name == "getExceptionTypes" || name == "getSharedExceptionTypes" || name == "getGenericExceptionTypes") && desc.starts_with("()[") {
                         state.native_calls += 1u64
                         let thrown: Vec<u32> = []
-                        if find_loaded_class_idx(classes, rm_owner) is .Some(cid) {
+                        if find_loaded_class_idx(state.class_map, rm_owner) is .Some(cid) {
                             let member = "${rm_name}${rm_desc}"
                             if classes[cid].reflect.members.get_view(member) is .Some(attrs) {
                                 for ex in attrs.exceptions.view_of() {
@@ -582,4 +589,12 @@ pub fn try_jdk_reflect_member_ext(
     }
 
     .None
+}
+
+/// The class a `NESTMATE` hidden class was defined into.
+/// @derived java/lang/Class.getNestHost
+priv fn hidden_nest_host(cname: str, classes: [LoadedClass], index: Map<str, u32>, state: VmState) -> Option<str> {
+    let .Some(cid) = find_loaded_class_idx(index, cname) else { return .None }
+    let .Some(host) = state.nest_hosts.lookup(cid.to_u32()) else { return .None }
+    .Some(classes[host.to_u64()].name.clone())
 }

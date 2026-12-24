@@ -214,7 +214,7 @@ priv fn release_java_version(java_home: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if jmods_dir.is_empty() || !fs_exists(jmods_dir) {
         return out
@@ -256,6 +256,52 @@ priv fn push_module_option(mut props: Vec<(str, str)>, option: str, value: str) 
         if p.0.starts_with(prefix) { n += 1u64 }
     }
     props.push(("$kind.$n", value.clone()))
+}
+
+/// The properties HotSpot sets itself, for the class library in `jmods_dir`, run from `user_dir`.
+/// @derived java/lang/System.initPhase1
+pub fn jdk_base_props(jmods_dir: str, no_jdk: bool, user_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    // `--jmods` names a jmods directory, or the JDK home itself (the one with the `release` file).
+    let java_home = if !jmods_dir.is_empty() && fs_exists(std.path.join(jmods_dir, "release")) {
+        jmods_dir.clone()
+    } else if !jmods_dir.is_empty() {
+        std.path.parent(jmods_dir) catch { NotFound { .. } => "/usr/lib/jvm/java-21" }
+    } else {
+        "/usr/lib/jvm/java-21"
+    }
+
+    // The properties describe the class library actually loaded, read from its `release` file.
+    // With no class library there is no version to report; the run stops at `java/lang/Object`.
+    let java_version = if no_jdk { "" } else { release_java_version(java_home) }
+    let java_feature = java_version.split(".").view_of()[0u64].clone()
+
+    // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
+    [
+        ("java.home", move java_home),
+        ("user.dir", user_dir.clone()),
+        ("user.home", user_dir.clone()),
+        ("user.name", "mchyper"),
+        ("java.io.tmpdir", "/tmp"),
+        ("java.version", java_version.clone()),
+        ("java.specification.version", move java_feature),
+        ("java.runtime.version", "$java_version+blood"),
+        ("java.vm.name", "Blood JVM"),
+        ("java.vm.vendor", "MC Hyper"),
+        ("os.name", "Linux"),
+        ("os.arch", "amd64"),
+        ("os.version", "6.8.0"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+        ("line.separator", "\n"),
+        ("file.encoding", "UTF-8"),
+        ("native.encoding", "UTF-8"),
+        ("sun.jnu.encoding", "UTF-8"),
+        ("stdin.encoding", "UTF-8"),
+        ("stdout.encoding", "UTF-8"),
+        ("stderr.encoding", "UTF-8"),
+        ("user.language", "en"),
+        ("user.country", "US"),
+    ]
 }
 
 /// Dynamically inspect ANY Minecraft server pack directory (NeoForge, Forge, Fabric, or Vanilla)
@@ -534,47 +580,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
 
     let jmods_dir = find_jmods_dir(jmods_override)
     let jmod_files = discover_jmod_files(jmods_dir)
-    // `--jmods` names a jmods directory, or the JDK home itself (the one with the `release` file).
-    let java_home = if !jmods_dir.is_empty() && fs_exists(std.path.join(jmods_dir, "release")) {
-        jmods_dir.clone()
-    } else if !jmods_dir.is_empty() {
-        std.path.parent(jmods_dir) catch { NotFound { .. } => "/usr/lib/jvm/java-21" }
-    } else {
-        "/usr/lib/jvm/java-21"
-    }
-
-    // The properties describe the class library actually loaded, read from its `release` file.
-    // With no class library there is no version to report; the run stops at `java/lang/Object`.
-    let java_version = if jmod_files.is_empty() { "" } else { release_java_version(java_home) }
-    let java_feature = java_version.split(".").view_of()[0u64].clone()
-
-    // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
-    let base_props: Vec<(str, str)> = [
-        ("java.home", move java_home),
-        ("user.dir", pack_dir.clone()),
-        ("user.home", pack_dir.clone()),
-        ("user.name", "mchyper"),
-        ("java.io.tmpdir", "/tmp"),
-        ("java.version", java_version.clone()),
-        ("java.specification.version", move java_feature),
-        ("java.runtime.version", "$java_version+blood"),
-        ("java.vm.name", "Blood JVM"),
-        ("java.vm.vendor", "MC Hyper"),
-        ("os.name", "Linux"),
-        ("os.arch", "amd64"),
-        ("os.version", "6.8.0"),
-        ("file.separator", "/"),
-        ("path.separator", ":"),
-        ("line.separator", "\n"),
-        ("file.encoding", "UTF-8"),
-        ("native.encoding", "UTF-8"),
-        ("sun.jnu.encoding", "UTF-8"),
-        ("stdin.encoding", "UTF-8"),
-        ("stdout.encoding", "UTF-8"),
-        ("stderr.encoding", "UTF-8"),
-        ("user.language", "en"),
-        ("user.country", "US"),
-    ]
+    let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     let merged_props: Vec<(str, str)> = []
     for bp in base_props.view_of() {
         merged_props.push((bp.0.clone(), bp.1.clone()))

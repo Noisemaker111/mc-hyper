@@ -214,7 +214,11 @@ priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.s
         }
     }
 
-    let vm = Vm.new()
+    let booted = new_jdk_vm()
+    let .Ok(vm) = booted else {
+        if booted is .Err(why) { write_line("LOAD_FAIL: $why")? }
+        return 1u8
+    }
     defer { vm.close_aot() }
     let load_target = if path.ends_with(".jar") && !load_all_jar { class_name.clone() } else { "" }
     try { load_input_into_vm(mut vm, path, load_target)? } catch {
@@ -251,7 +255,7 @@ priv fn cmd_run(args: [str], load_all_jar: bool) -> u8 needs { std.sys.Fs, std.s
     let dt = std.perf.now_ns() - t0
     let ms = dt.to_f64() / 1_000_000.0f64
     let rv = fmt_val(res, vm.state.heap)
-    write_line("RESULT $class_name.$method_name$descriptor => $rv | aot=$aot_info aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
+    write_line("RESULT $class_name.$method_name$descriptor => $rv | aot=$aot_info aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | ${ms} ms")?
     0u8
 }
 
@@ -282,7 +286,7 @@ priv fn load_mc_proof_classes(mut vm: Vm, extracted_path: str, bundler_path: str
     }
 }
 
-priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, AotBridgeC, HostLibs } fails { std.sys.IoError } {
+priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC, HostLibs } fails { std.sys.IoError } {
     if args.len() < 3u64 {
         write_line("usage: blood-jvm mc-proof <extracted_server.jar> <bundler_server.jar>")?
         return 1u8
@@ -291,7 +295,11 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, AotBr
     let bundler_path = args[2u64]
     let t_start = std.perf.now_ns()
 
-    let vm = Vm.new()
+    let booted = new_jdk_vm()
+    let .Ok(vm) = booted else {
+        if booted is .Err(why) { write_line("LOAD_FAIL: $why")? }
+        return 1u8
+    }
     try {
         load_mc_proof_classes(mut vm, extracted_path, bundler_path)?
     } catch {
@@ -365,7 +373,7 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, AotBr
     for line in report.view_of() {
         write_line(line)?
     }
-    write_line("MC_STATS ops=${vm.state.ops_executed} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
+    write_line("MC_STATS ops=${vm.state.ops_executed} indy=${vm.state.indy_calls} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
     0u8
 }
 
@@ -398,7 +406,11 @@ priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             return 1u8
         }
     }
-    let vm = Vm.new()
+    let booted = new_jdk_vm()
+    let .Ok(vm) = booted else {
+        if booted is .Err(why) { write_line("LOAD_FAIL: $why")? }
+        return 1u8
+    }
     defer { vm.close_aot() }
     for cf in bundle.classes.view_of() {
         let _cid = try { vm.load_class(cf)? } catch {
@@ -468,7 +480,7 @@ priv fn cmd_mod_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         write_line("MOD_LOG: $log_line")?
     }
     write_line("MOD_WORLD non_air=${vm.state.world.non_air_count()} hooks=${vm.state.world.hooks.len()} set_calls=${vm.state.world.set_calls} get_calls=${vm.state.world.get_calls} block(10,64,-5)=${vm.state.world.peek_block(10i32, 64i32, -5i32)}")?
-    write_line("MOD_STATS aot=[$aot_summary] aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
+    write_line("MOD_STATS aot=[$aot_summary] aot_calls=${vm.state.aot.aot_calls}(direct=${vm.state.aot.aot_direct_calls},bridged=${vm.state.aot.aot_bridged_calls},cb=${vm.state.aot.host_callbacks}) interp=${vm.state.aot.interp_calls} clinit=${vm.state.clinit_count} indy=${vm.state.indy_calls} ops=${vm.state.ops_executed} native=${vm.state.native_calls} | load=${load_ms} ms exec=${exec_ms} ms total=${load_ms + exec_ms} ms")?
     0u8
 }
 
@@ -527,7 +539,11 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
             ai += 1u64
         }
     }
-    let vm = Vm.new()
+    let booted = new_jdk_vm()
+    let .Ok(vm) = booted else {
+        if booted is .Err(why) { write_line("LOAD_FAIL: $why")? }
+        return 1u8
+    }
     defer { vm.close_aot() }
     try { load_input_into_vm(mut vm, jar_path, "")? } catch {
         err => {
@@ -567,7 +583,7 @@ priv fn cmd_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         out.push(run_bench_case(mut vm, t_world, a_world.view_of(), 10u64)?)
 
         // Optional Phase 2 lambda + string concat + collections benchmark if present
-        if vm.class_map.lookup("bench/Phase2Bench") is .Some(_) {
+        if vm.state.class_map.lookup("bench/Phase2Bench") is .Some(_) {
             let a_lam: Vec<JvmVal> = [jval_int(20_000i32)]
             let t_lam = BenchTarget { label: "lambda_capture_loop(20k)", class_name: "bench/Phase2Bench", method_name: "lambdaCaptureBench", desc: "(I)I" }
             out.push(run_bench_case(mut vm, t_lam, a_lam.view_of(), 5u64)?)
@@ -643,7 +659,11 @@ priv fn cmd_run_woven(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         jargs.push(jval_int(v.to_i32()))
     }
 
-    let vm = Vm.new()
+    let booted = new_jdk_vm()
+    let .Ok(vm) = booted else {
+        if booted is .Err(why) { write_line("LOAD_FAIL: $why")? }
+        return 1u8
+    }
     defer { vm.close_aot() }
 
     // 1. Resolve composite BLAKE3 cache -> weave+AOT on miss, <5 ms dlopen on warm hit

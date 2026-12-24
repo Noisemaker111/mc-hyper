@@ -19,18 +19,10 @@ priv fn exec_invoke_op(
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     let site = site_get(vm.state, cidx, idx)
-    if site.key == LAMBDA_SITE && vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] is .Ref { id: lr } && lr != 0u32
-        && vm.state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .LambdaObj { idx: li } {
-        sp -= site.argc.to_u64()
-        vm.state.ops_executed += local_ops
-        local_ops = 0u64
-        invoke_on_lambda(mut vm, cidx, method_idx, code, li.to_u64(), site.cid, site.argc.to_u64(), base_sp, next_local_base, mut pc, mut sp)?
-        return
-    }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
     // `super.m()` and `x.m()` can name one constant, so a cached virtual target (`class id + 2`) must never
     // answer `invokespecial` (1).
-    let site_hit = site.key != 0u32 && site.key != LAMBDA_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+    let site_hit = site.key != 0u32 && site.key != POLY_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
         .Ref { id: rr } if rr != 0u32 => if op == 0xb7u8 {
             site.key == 1u32
         } else {
@@ -43,11 +35,37 @@ priv fn exec_invoke_op(
     let resolved = if site_hit {
         sp -= arg_count
         (site.cid, site.slot.to_u64())
+    } else if site.key == POLY_SITE {
+        arg_count = site.argc.to_u64()
+        sp -= arg_count
+        let .Some(found) = polymorphic_call(mut vm, cidx, method_idx, idx, site.cid, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? else { return }
+        arg_count = found.2
+        (found.0, found.1)
     } else {
-        let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, base_local, mut arg_count)? else { return }
+        let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, mut arg_count)? else { return }
         found
     }
+    call_from_stack(mut vm, cidx, method_idx, resolved.0, resolved.1, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+}
 
+/// Call a bytecode (or native) method on the `arg_count` operands at `sp`, landing the result or the
+/// exception in the calling frame.
+/// @derived JVMS §2.6 frames
+priv fn call_from_stack(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    target_cid: u32,
+    target_midx: u64,
+    arg_count: u64,
+    step_len: u64,
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let resolved = (target_cid, target_midx)
         // Copy arguments from eval_stack into callee's locals_buf slice (respecting 2-slot J/D locals)
         let lslot: u64 = next_local_base
         for ai in 0u64..arg_count {
@@ -138,7 +156,6 @@ priv fn resolve_invoke(
     mut pc: u64,
     mut sp: u64,
     mut local_ops: u64,
-    base_local: u64,
     mut arg_count: u64,
 ) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
@@ -150,8 +167,53 @@ priv fn resolve_invoke(
     let mname = r_mname.clone()
     let mdesc = r_mdesc.clone()
     let mkey = r_mkey.clone()
+    let poly = polymorphic_kind(owner, mname)
+    if poly != POLY_NONE {
+        arg_count = count_method_args(mdesc) + (if op == 0xb8u8 { 0u64 } else { 1u64 })
+        site_put(mut vm.state, cidx, idx, SiteCache { key: POLY_SITE, cid: poly, slot: 0u32, argc: arg_count.to_u32() })
+        sp -= arg_count
+        let .Some(found) = polymorphic_call(mut vm, cidx, method_idx, idx, poly, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? else { return .None }
+        arg_count = found.2
+        return .Some((found.0, found.1))
+    }
+    let found = invoke_member(mut vm, cidx, method_idx, op, base_sp, next_local_base, move owner, move mname, move mdesc, move mkey, step_len, mut pc, mut sp, mut local_ops)?
+    let .Some(target) = found else { return .None }
+    let .MemberRef { descriptor: again, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "invoke non-Methodref" }
+    }
+    arg_count = count_method_args(again) + (if op == 0xb8u8 { 0u64 } else { 1u64 })
+    let site_key: u32 = match op {
+        0xb8u8 => if vm.state.class_init_state.view_of()[target.2.to_u64()] == .Initialized { 1u32 } else { 0u32 }
+        0xb7u8 => 1u32
+        _ => target.2 + 2u32
+    }
+    if site_key != 0u32 {
+        site_put(mut vm.state, cidx, idx, SiteCache { key: site_key, cid: target.0, slot: target.1.to_u32(), argc: arg_count.to_u32() })
+    }
+    .Some((target.0, target.1))
+}
+
+/// Resolve `owner.mname mdesc` for the operands below `sp`. `.Some((class, method, receiver class))` leaves
+/// `sp` at the first operand; `.None` means a host body already ran the call and moved `sp` and `pc`.
+/// @derived JVMS §5.4.3.3 method resolution, §5.4.6 method selection
+priv fn invoke_member(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    move owner: str,
+    move mname: str,
+    move mdesc: str,
+    move mkey: str,
+    step_len: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> Option<(u32, u64, u32)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let has_receiver = op != 0xb8u8
-    arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
+    let arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
     sp -= arg_count
     if has_receiver {
         if mirror_class(vm.state.heap, vm.state.eval_stack.view_of()[sp], owner) is .Some(concrete) { owner = concrete }
@@ -164,19 +226,11 @@ priv fn resolve_invoke(
     let jdk_done = try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, jdk_scope)
     if jdk_done? { return .None }
-        // Check if receiver is a synthesized LambdaObj or native JDK object (e.g. Object.equals/toString)
+        // Calls on host-held receivers.
         if op == 0xb6u8 || op == 0xb9u8 {
             let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
             if recv_ref == 0u32 { fail .NullPointer { pc } }
             match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
-                .LambdaObj { idx: lidx } => {
-                    vm.state.ops_executed += local_ops
-                    local_ops = 0u64
-                    let sig = lambda_sig(mut vm.state.heap, mname, mdesc)
-                    site_put(mut vm.state, cidx, idx, SiteCache { key: LAMBDA_SITE, cid: sig, slot: 0u32, argc: arg_count.to_u32() })
-                    invoke_on_lambda(mut vm, cidx, method_idx, code, lidx.to_u64(), sig, arg_count, base_sp, next_local_base, mut pc, mut sp)?
-                    return .None
-                }
                 .HostStub { tag } => {
                     vm.state.native_calls += 1u64
                     let ret_desc = parse_method_return_desc(mdesc)
@@ -213,7 +267,7 @@ priv fn resolve_invoke(
                         return .None
                     }
                 }
-                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .OptionalObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .LookupObj { .. } | .MethodTypeObj { .. } | .MethodHandleObj { .. } | .VarHandleObj { .. } | .CallSiteObj { .. } | .MapEntryObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .OptionalObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .MapEntryObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                     let fallback = try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)?
                     if fallback is .Some(ret_opt) {
                         if ret_opt is .Some(rv) {
@@ -242,6 +296,7 @@ priv fn resolve_invoke(
                 }
                 _ => {
                     let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                    vm.state.unwound_stack.clear()
                     fail .MethodNotFound { class_name: move recv_cls, name: move mname, descriptor: move mdesc }
                 }
             }
@@ -277,15 +332,7 @@ priv fn resolve_invoke(
             fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
         }
         constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)?
-        let site_key: u32 = match op {
-            0xb8u8 => if vm.state.class_init_state.view_of()[target_cid.to_u64()] == .Initialized { 1u32 } else { 0u32 }
-            0xb7u8 => 1u32
-            _ => target_cid + 2u32
-        }
-        if site_key != 0u32 {
-            site_put(mut vm.state, cidx, idx, SiteCache { key: site_key, cid: resolved_slow.0, slot: resolved_slow.1.to_u32(), argc: arg_count.to_u32() })
-        }
-        .Some(resolved_slow)
+        .Some((resolved_slow.0, resolved_slow.1, target_cid))
 }
 
 /// @derived java/util/Collection host receivers
@@ -526,7 +573,7 @@ priv fn intercept_heap_invoke(
     false
 }
 
-/// @derived java/lang/invoke/MethodHandleNatives VM boundary
+/// @derived JNI host bodies of JDK methods
 priv fn intercept_jdk_invoke(
     mut vm: Vm,
     cidx: u64,
@@ -545,66 +592,6 @@ priv fn intercept_jdk_invoke(
     mut sp: u64,
     mut local_ops: u64,
 ) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if owner == "java/lang/invoke/MethodHandles" || owner == "java/lang/invoke/MethodHandles$$Lookup" || owner == "java/lang/invoke/MethodHandle" || owner == "java/lang/invoke/VarHandle" || owner == "java/lang/invoke/MethodType" || owner == "java/lang/invoke/LambdaMetafactory" || owner == "java/lang/invoke/CallSite" || owner == "java/lang/invoke/ConstantCallSite" || owner == "java/lang/invoke/MutableCallSite" {
-        let inv_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
-        for ai in 0u64..arg_count {
-            inv_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
-        }
-        let inv_res = try {
-            try_invoke_package_native(owner, mname, mdesc, has_receiver, inv_call_args.view_of(), mut vm, sp, next_local_base)?
-        } catch {
-            JvmError.UncaughtException { ref_id, pc: _epc } => {
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ref_id,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .UncaughtException { ref_id, pc }
-            }
-            JvmError.NullPointer { pc: _epc } => {
-                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    npe_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .NullPointer { pc }
-            }
-            err => fail err
-        }
-        if inv_res is .Some(ret_opt) {
-            vm.state.ops_executed += local_ops
-            local_ops = 0u64
-            if ret_opt is .Some(rv) {
-                vm.state.eval_stack[sp] = rv
-                sp += 1u64
-            }
-            pc += step_len
-            return true
-        }
-    }
     if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" || owner == "jdk/internal/reflect/ConstantPool" || owner == "java/lang/ClassLoader" || owner == "jdk/internal/loader/BuiltinClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
         || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
         || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")

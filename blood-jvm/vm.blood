@@ -75,6 +75,8 @@ pub enum BsmArg {
     ClassRef { name: str }
     MethodType { desc: str }
     MethodHandle { ref_kind: u8, owner: str, name: str, desc: str }
+    /// A dynamically-computed constant, by constant pool index.
+    Dynamic { index: u16 }
 }
 
 pub struct ResolvedBsm {
@@ -97,6 +99,7 @@ pub enum ResolvedCp {
     MethodHandleLit { ref_kind: u8, owner: str, name: str, desc: str }
     MemberRef { owner: str, name: str, descriptor: str, key: str }
     InvokeDynamic { bsm_idx: u16, name: str, descriptor: str }
+    Dynamic { bsm_idx: u16, name: str, descriptor: str }
 }
 
 pub struct OwnFieldSpec {
@@ -148,6 +151,8 @@ pub struct LoadedClass {
     pub method_map: Map<str, u64>
     /// The class file's generic `Signature`; empty when the class is not generic.
     pub signature: str
+    /// The `SourceFile` attribute, for stack traces.
+    pub source_file: str
     /// Annotation and `Exceptions` attributes (`annotations.blood`).
     pub reflect: ReflectAttrs
 }
@@ -225,7 +230,6 @@ pub struct VmState {
     pub stack_walks: Map<u64, u64>
     pub stack_walk_next: u64
     pub indy_calls: u64
-    pub lambda_calls: u64
     pub world: WorldHost
     pub ops_executed: u64
     pub native_calls: u64
@@ -237,6 +241,8 @@ pub struct VmState {
     pub monitor_enters: u64
     pub monitor_exits: u64
     pub sys_props: Map<str, str>
+    /// `boot_jdk` has moved the properties into `System.props`.
+    pub system_props_installed: bool
     pub pack_root: str
     pub main_thread_ref: u32
     pub app_class_loader_ref: u32
@@ -257,6 +263,19 @@ pub struct VmState {
     pub booting_layer: bool
     /// Defining loader and `ProtectionDomain` of classes Java loaders defined (`classloaders.blood`).
     pub class_loader_of: Map<u32, u32>
+    /// Hidden classes: what `MethodHandles.classData` answers, and the nest they joined.
+    /// Instance fields Java code sets on `Class` mirrors (`classValueMap`), keyed `id.name`.
+    pub mirror_fields: Map<str, JvmVal>
+    pub class_data: Map<u32, u32>
+    pub nest_hosts: Map<u32, u32>
+    /// What resolved `MemberName`s name (`linkage.blood`), and where `linkTo*` calls on them went.
+    pub members: Vec<MemberEntry>
+    pub member_ids: Map<str, u32>
+    pub member_dispatch: Map<u64, (u32, u32)>
+    /// Linked `invokedynamic` and signature-polymorphic sites, and linked constants, by class and pool index.
+    pub linked_sites: Map<u64, LinkedCall>
+    pub linked_constants: Map<u64, JvmVal>
+    pub handle_slots: Option<HandleSlots>
     pub class_domain_of: Map<u32, u32>
     /// Per loader, the handle of each name it defined or was asked for (JVMS §5.3 initiating loaders).
     pub initiated: Map<u32, Map<str, str>>
@@ -282,6 +301,8 @@ pub struct VmState {
     /// The first operand and local slots above the running frame, where a resolution may call Java.
     pub frame_sp_top: u64
     pub frame_locals_top: u64
+    /// Loaded classes by handle.
+    pub class_map: Map<str, u32>
     pub call_stack: Vec<FrameRef>
     /// Ops already attributed to callees of the running frame, so `--profile-ops` reports self time.
     pub profile_child_ops: u64
@@ -295,7 +316,6 @@ pub struct VmState {
 
 pub struct Vm {
     pub classes: Vec<LoadedClass>
-    pub class_map: Map<str, u32>
     pub needs_link: bool
     pub classpath: ClassPathIndex
     pub state: VmState
@@ -312,7 +332,6 @@ pub fn Vm.new() -> Vm {
     }
     Vm {
         classes: [],
-        class_map: Map.new(),
         needs_link: false,
         classpath: ClassPathIndex.new(),
         state: VmState {
@@ -328,7 +347,6 @@ pub fn Vm.new() -> Vm {
             stack_walks: Map.new(),
             stack_walk_next: 0u64,
             indy_calls: 0u64,
-            lambda_calls: 0u64,
             world: WorldHost.new(),
             ops_executed: 0u64,
             native_calls: 0u64,
@@ -339,6 +357,7 @@ pub fn Vm.new() -> Vm {
             monitor_enters: 0u64,
             monitor_exits: 0u64,
             sys_props: Map.new(),
+            system_props_installed: false,
             pack_root: "",
             main_thread_ref: 0u32,
             app_class_loader_ref: 0u32,
@@ -354,6 +373,15 @@ pub fn Vm.new() -> Vm {
             boot_layer_ref: 0u32,
             booting_layer: false,
             class_loader_of: Map.new(),
+            mirror_fields: Map.new(),
+            class_data: Map.new(),
+            nest_hosts: Map.new(),
+            members: [],
+            member_ids: Map.new(),
+            member_dispatch: Map.new(),
+            linked_sites: Map.new(),
+            linked_constants: Map.new(),
+            handle_slots: .None,
             class_domain_of: Map.new(),
             initiated: Map.new(),
             handle_loader: Map.new(),
@@ -369,6 +397,7 @@ pub fn Vm.new() -> Vm {
             annotation_types: Map.new(),
             frame_sp_top: 0u64,
             frame_locals_top: 0u64,
+            class_map: Map.new(),
             call_stack: [],
             profile_child_ops: 0u64,
             unwound_stack: [],
@@ -385,6 +414,16 @@ pub fn Vm.set_classpath(mut vm: Vm, move cp: ClassPathIndex) {
     vm.classpath = move cp
 }
 
+/// The module a layer put `pkg` in, as the loader of `handle` sees it.
+/// @derived java/lang/Class.getModule
+pub fn package_module(state: VmState, classes: [LoadedClass], handle: str, pkg: str) -> Option<u32> {
+    if find_loaded_class_idx(state.class_map, handle) is .Some(cid) {
+        let loader = defining_loader(state, cid.to_u32())
+        if loader != 0u32 && state.defined_modules_by_pkg.lookup("$loader $pkg") is .Some(found) { return .Some(found) }
+    }
+    state.defined_modules_by_pkg.lookup(pkg)
+}
+
 /// `Module` for a package a module layer defined, or a class from a pack JAR; `None` for other JDK and generated
 /// classes.
 /// @derived java/lang/Class.getModule
@@ -393,7 +432,7 @@ pub fn Vm.pack_module_of(mut vm: Vm, cname: str) -> Option<u32> {
     for k in 0u64..cname.len() {
         if cname.byte(k) == 47u8 { slash = k }
     }
-    if slash > 0u64 && vm.state.defined_modules_by_pkg.lookup(cname[0u64..slash].clone()) is .Some(defined) {
+    if slash > 0u64 && package_module(vm.state, vm.classes.view_of(), cname, cname[0u64..slash].clone()) is .Some(defined) {
         return .Some(defined)
     }
     let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .None }

@@ -18,7 +18,16 @@ pub fn format_java_class_name(cname: str) -> str {
     if cname == "F" { return "float" }
     if cname == "D" { return "double" }
     if cname == "V" { return "void" }
-    plain_name(cname).replace("/", ".")
+    let (base, suffix) = split_hidden(plain_name(cname))
+    "${base.replace("/", ".")}$suffix"
+}
+
+/// A hidden class's name keeps its `/0x…` suffix: it is not part of the package path.
+/// @derived JEP 371 hidden class names
+pub fn split_hidden(handle: str) -> (str, str) {
+    if !is_hidden_handle(handle) { return (handle.clone(), "") }
+    let at = try { handle.find("/0x")? } catch { NotFound => handle.len() }
+    (handle[0u64..at].clone(), handle[at..handle.len()].clone())
 }
 
 pub fn format_simple_class_name(cname: str) -> str {
@@ -30,6 +39,12 @@ pub fn format_simple_class_name(cname: str) -> str {
         return "${format_simple_class_name(elem)}[]"
     }
     if is_shadow_handle(cname) { return format_simple_class_name(plain_name(cname)) }
+    if is_hidden_handle(cname) {
+        // No InnerClasses entry: the simple name is everything after the package.
+        let after: u64 = 0u64
+        for i in 0u64..split_hidden(cname).0.len() { if cname.byte(i) == 47u8 { after = i + 1u64 } }
+        return cname[after..cname.len()].clone()
+    }
     let last: u64 = 0u64
     let found = false
     for i in 0u64..cname.len() {
@@ -44,6 +59,13 @@ pub fn format_simple_class_name(cname: str) -> str {
     } else {
         cname.clone()
     }
+}
+
+/// An enum's constant with a body is a subclass that carries `ACC_ENUM` too, and is not an enum itself.
+/// @derived java/lang/Class.isEnum
+pub fn is_enum_type(classes: [LoadedClass], index: Map<str, u32>, cname: str) -> bool {
+    let .Some(cid) = find_loaded_class_idx(index, cname) else { return false }
+    (classes[cid].access_flags & 0x4000u16) != 0u16 && classes[cid].super_name == "java/lang/Enum"
 }
 
 /// `Class.getTypeName`: arrays read as `int[]`, not their descriptor.
@@ -102,11 +124,6 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
             "java/lang/reflect/Method"
         }
         .PathObj { .. } => "java/nio/file/Path"
-        .LookupObj { .. } => "java/lang/invoke/MethodHandles$$Lookup"
-        .MethodTypeObj { .. } => "java/lang/invoke/MethodType"
-        .MethodHandleObj { .. } => "java/lang/invoke/MethodHandle"
-        .VarHandleObj { .. } => "java/lang/invoke/VarHandle"
-        .CallSiteObj { .. } => "java/lang/invoke/ConstantCallSite"
         .MapEntryObj { .. } => "java/util/Map$$Entry"
         .BoxedInt { .. } => "java/lang/Integer"
         .BoxedLong { .. } => "java/lang/Long"
@@ -121,13 +138,25 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
     }
 }
 
-priv fn find_loaded_class_idx(classes: [LoadedClass], cname: str) -> Option<u64> {
-    for i in 0u64..classes.len() {
-        if classes[i].handle == cname {
-            return .Some(i)
-        }
+priv fn find_loaded_class_idx(index: Map<str, u32>, cname: str) -> Option<u64> {
+    let .Some(cid) = index.lookup(cname) else { return .None }
+    .Some(cid.to_u64())
+}
+
+/// `Class.getField`'s search: the class, then its superinterfaces, then its superclass. `(class, field)` indices.
+/// @derived java/lang/Class.getField
+priv fn public_field(classes: [LoadedClass], index: Map<str, u32>, cname: str, fname: str) -> Option<(u64, u64)> {
+    let .Some(cid) = find_loaded_class_idx(index, cname) else { return .None }
+    let count = classes[cid].fields_meta.len()
+    for i in 0u64..count {
+        let fm = classes[cid].fields_meta.view_of()[i]
+        if fm.name == fname && (fm.access_flags & ACC_PUBLIC) != 0u16 { return .Some((cid, i)) }
     }
-    .None
+    for iname in classes[cid].interface_names.view_of() {
+        if public_field(classes, index, iname, fname) is .Some(found) { return .Some(found) }
+    }
+    let .Some(up) = classes[cid].super_id else { return .None }
+    public_field(classes, index, classes[up.to_u64()].handle, fname)
 }
 
 /// @derived java/lang/reflect/Field.get
@@ -141,7 +170,7 @@ pub fn read_reflect_field_raw(
         if try_host_static_field(rf.owner, rf.name, mut state) is .Some(hv) {
             return hv
         }
-        if find_loaded_class_idx(classes, rf.owner) is .Some(cid) {
+        if find_loaded_class_idx(state.class_map, rf.owner) is .Some(cid) {
             if classes[cid].static_field_slots.lookup(rf.name) is .Some(slot) {
                 return state.statics.view_of()[cid].view_of()[slot]
             }
@@ -169,7 +198,7 @@ pub fn write_reflect_field_raw(
     mut state: VmState,
 ) fails { JvmError } {
     if rf.is_static {
-        let .Some(cid) = find_loaded_class_idx(classes, rf.owner) else {
+        let .Some(cid) = find_loaded_class_idx(state.class_map, rf.owner) else {
             fail .ClassNotFound { name: rf.owner.clone() }
         }
         let .Some(slot) = classes[cid].static_field_slots.lookup(rf.name) else {
@@ -492,7 +521,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             if name == "desiredAssertionStatus" && desc == "()Z" {
                 return .Some(.Some(jval_int(0i32)))
             }
-            if name == "getClassLoader" && desc == "()Ljava/lang/ClassLoader;" {
+            if (name == "getClassLoader" || name == "getClassLoader0") && desc == "()Ljava/lang/ClassLoader;" {
                 if try_jdk_reflect_class_ext(cname, name, desc, args, classes, mut state)? is .Some(res) {
                     return .Some(res)
                 }
@@ -505,37 +534,36 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 }
                 if last_slash is .Some(ls) {
                     let pkg = cname[0u64..ls].clone()
-                    if state.defined_modules_by_pkg.lookup(pkg) is .Some(mref) {
+                    if package_module(state, classes, cname, pkg) is .Some(mref) {
                         return .Some(.Some(.Ref { id: mref }))
                     }
                 }
                 return .Some(.Some(.Ref { id: state.heap.alloc_host_stub(HOST_STUB_GENERIC) }))
             }
             if name == "getPackageName" && desc == "()Ljava/lang/String;" {
+                let path = split_hidden(cname).0
                 let last_s: Option<u64> = .None
-                for i in 0u64..cname.len() {
-                    if cname.byte(i) == 47u8 { last_s = .Some(i) }
+                for i in 0u64..path.len() {
+                    if path.byte(i) == 47u8 { last_s = .Some(i) }
                 }
                 let pkg = match last_s {
-                    .Some(p) => cname[0u64..p].clone().replace("/", ".")
+                    .Some(p) => path[0u64..p].clone().replace("/", ".")
                     .None => ""
                 }
-                return .Some(.Some(.Ref { id: state.heap.alloc_string(move pkg) }))
+                // Cached per class in HotSpot; `VerifyAccess.isSamePackage` compares with `==`.
+                return .Some(.Some(.Ref { id: state.heap.intern_string(move pkg) }))
             }
             if name == "isInterface" && desc == "()Z" {
-                let is_if = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                let is_if = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     (classes[cid].access_flags & 0x0200u16) != 0u16
                 } else { false }
                 return .Some(.Some(jval_int(if is_if { 1i32 } else { 0i32 })))
             }
             if name == "isEnum" && desc == "()Z" {
-                let is_en = if find_loaded_class_idx(classes, cname) is .Some(cid) {
-                    (classes[cid].access_flags & 0x4000u16) != 0u16
-                } else { false }
-                return .Some(.Some(jval_int(if is_en { 1i32 } else { 0i32 })))
+                return .Some(.Some(jval_int(if is_enum_type(classes, state.class_map, cname) { 1i32 } else { 0i32 })))
             }
             if name == "getModifiers" && desc == "()I" {
-                let mods = if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                let mods = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     let own = classes[cid].reflect.member_flags ?? classes[cid].access_flags
                     (own & 0xffdfu16).to_i32()
                 } else { 1i32 }
@@ -547,7 +575,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             if name == "isArray" && desc == "()Z" {
                 return .Some(.Some(jval_int(if cname.starts_with("[") { 1i32 } else { 0i32 })))
             }
-            if name == "getComponentType" && desc == "()Ljava/lang/Class;" {
+            if (name == "getComponentType" || name == "componentType") && desc == "()Ljava/lang/Class;" {
                 if !cname.starts_with("[") {
                     return .Some(.Some(jval_null()))
                 }
@@ -558,7 +586,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 if cname == "java/lang/Object" || is_primitive_class_name(cname) {
                     return .Some(.Some(jval_null()))
                 }
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     let sup = classes[cid].super_name.clone()
                     if sup.is_empty() { return .Some(.Some(jval_null())) }
                     return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move sup) }))
@@ -567,29 +595,19 @@ priv fn try_phase3_stream_and_reflect_native_b(
             }
             if name == "isInstance" && desc == "(Ljava/lang/Object;)Z" {
                 let obj_r = jval_as_ref(args[1u64])?
-                let ok = heap_ref_instanceof(state.heap, classes, obj_r, cname)
+                let ok = heap_ref_instanceof(state.heap, classes, state.class_map, obj_r, cname)
                 return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
             }
             if name == "cast" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
                 let obj_r = jval_as_ref(args[1u64])?
-                if obj_r != 0u32 && !heap_ref_instanceof(state.heap, classes, obj_r, cname) {
+                if obj_r != 0u32 && !heap_ref_instanceof(state.heap, classes, state.class_map, obj_r, cname) {
                     fail .TypeMismatch { detail: "ClassCastException" }
                 }
                 return .Some(.Some(args[1u64]))
             }
             if name == "getDeclaredField" && desc == "(Ljava/lang/String;)Ljava/lang/reflect/Field;" {
                 let fname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
-                if cname == "java/lang/invoke/MethodHandles$$Lookup" && fname == "IMPL_LOOKUP" {
-                    let fid = state.heap.alloc_reflect_field(
-                        "java/lang/invoke/MethodHandles$$Lookup",
-                        "IMPL_LOOKUP",
-                        "Ljava/lang/invoke/MethodHandles$$Lookup;",
-                        true,
-                        24u16,
-                    )
-                    return .Some(.Some(.Ref { id: fid }))
-                }
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for fm in classes[cid].fields_meta.view_of() {
                         if fm.name == fname {
                             let is_st = (fm.access_flags & ACC_STATIC) != 0u16
@@ -609,31 +627,18 @@ priv fn try_phase3_stream_and_reflect_native_b(
             }
             if name == "getField" && desc == "(Ljava/lang/String;)Ljava/lang/reflect/Field;" {
                 let fname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
-                let cur_opt = find_loaded_class_idx(classes, cname)
-                while cur_opt is .Some(cid) {
-                    for fm in classes[cid].fields_meta.view_of() {
-                        if fm.name == fname && (fm.access_flags & ACC_PUBLIC) != 0u16 {
-                            let is_st = (fm.access_flags & ACC_STATIC) != 0u16
-                            let fid = state.heap.alloc_reflect_field(
-                                classes[cid].handle.clone(),
-                                fm.name.clone(),
-                                fm.descriptor.clone(),
-                                is_st,
-                                fm.access_flags,
-                            )
-                            return .Some(.Some(.Ref { id: fid }))
-                        }
-                    }
-                    cur_opt = match classes[cid].super_id {
-                        .Some(sid) => .Some(sid.to_u64())
-                        .None => .None
-                    }
+                if public_field(classes, state.class_map, cname, fname) is .Some(found) {
+                    let fm = classes[found.0].fields_meta.view_of()[found.1]
+                    let is_st = (fm.access_flags & ACC_STATIC) != 0u16
+                    let fid = state.heap.alloc_reflect_field(classes[found.0].handle.clone(), fm.name.clone(), fm.descriptor.clone(), is_st, fm.access_flags)
+                    return .Some(.Some(.Ref { id: fid }))
                 }
-                fail .FieldNotFound { class_name: cname.clone(), name: move fname }
+                let ex = state.heap.alloc_host_exception("java/lang/NoSuchFieldException", move fname)
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
             if name == "getDeclaredFields" && desc == "()[Ljava/lang/reflect/Field;" {
                 let refs: Vec<u32> = []
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for fm in classes[cid].fields_meta.view_of() {
                         let is_st = (fm.access_flags & ACC_STATIC) != 0u16
                         let fid = state.heap.alloc_reflect_field(
@@ -652,7 +657,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
                 let param_arr = jval_as_ref(args[2u64])?
                 let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
-                let .Some(cid) = find_loaded_class_idx(classes, cname) else {
+                let .Some(cid) = find_loaded_class_idx(state.class_map, cname) else {
                     let ex = state.heap.alloc_host_exception("java/lang/NoSuchMethodException", "${cname}.${mname}${param_prefix}")
                     fail .UncaughtException { ref_id: ex, pc: 0u64 }
                 }
@@ -676,7 +681,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
                 let param_arr = jval_as_ref(args[2u64])?
                 let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
-                for found in public_methods(classes, cname).view_of() {
+                for found in public_methods(classes, state.class_map, cname).view_of() {
                     let c = classes[found.0]
                     let m = c.methods.view_of()[found.1]
                     if m.name == mname && m.descriptor.starts_with(param_prefix) {
@@ -692,7 +697,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let param_arr = jval_as_ref(args[1u64])?
                 let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
                 let want_desc = "${param_prefix}V"
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for m in classes[cid].methods.view_of() {
                         if m.name == "<init>" && m.descriptor == want_desc {
                             let mid = state.heap.alloc_reflect_method(
@@ -714,7 +719,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             }
             if (name == "getDeclaredConstructors" || name == "getConstructors") && desc == "()[Ljava/lang/reflect/Constructor;" {
                 let refs: Vec<u32> = []
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for m in classes[cid].methods.view_of() {
                         if m.name == "<init>" {
                             let mid = state.heap.alloc_reflect_method(
@@ -732,7 +737,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             }
             if name == "getDeclaredMethods" && desc == "()[Ljava/lang/reflect/Method;" {
                 let refs: Vec<u32> = []
-                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for m in classes[cid].methods.view_of() {
                         if m.name == "<init>" || m.name == "<clinit>" { continue }
                         let is_st = (m.access_flags & ACC_STATIC) != 0u16

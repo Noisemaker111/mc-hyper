@@ -151,8 +151,6 @@ priv fn JvmHeap.release_payload(mut h: JvmHeap, kind: HeapKind) {
             h.free.ref_arrays.push(idx) }
         .StringObj { idx } => { h.strings[idx.to_u64()] = ""
             h.free.strings.push(idx) }
-        .LambdaObj { idx } => { h.lambdas[idx.to_u64()] = LambdaClosure { shape: 0u32, captures: [] }
-            h.free.lambdas.push(idx) }
         .StringBuilderObj { idx } => { h.string_builders[idx.to_u64()] = ""
             h.free.string_builders.push(idx) }
         .ArrayListObj { idx } => { h.array_lists[idx.to_u64()] = []
@@ -177,13 +175,9 @@ priv fn JvmHeap.release_payload(mut h: JvmHeap, kind: HeapKind) {
         .ReflectMethodObj { idx } => h.free.reflect_methods.push(idx)
         .PathObj { idx } => { h.paths[idx.to_u64()] = ""
             h.free.paths.push(idx) }
-        .LookupObj { idx } => h.free.lookups.push(idx)
-        .MethodTypeObj { idx } => h.free.method_types.push(idx)
-        .MethodHandleObj { idx } => h.free.method_handles.push(idx)
-        .VarHandleObj { idx } => h.free.var_handles.push(idx)
         .MapEntryObj { idx } => h.free.map_entries.push(idx)
         .HostExceptionObj { idx } => h.free.exceptions.push(idx)
-        .CallSiteObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .HostStub { .. } | .Free => {}
+        .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .HostStub { .. } | .Free => {}
     }
 }
 
@@ -225,7 +219,6 @@ priv fn trace_object(h: JvmHeap, id: u32, mut marks: Vec<bool>, mut work: Vec<u3
         .StringObj { idx } => {
             if h.string_value_refs.lookup(idx) is .Some(value) { mark_id(mut marks, mut work, value) }
         }
-        .LambdaObj { idx } => mark_vals(mut marks, mut work, h.lambdas.view_of()[idx.to_u64()].captures.view_of())
         .ArrayListObj { idx } => mark_vals(mut marks, mut work, h.array_lists.view_of()[idx.to_u64()].view_of())
         .HashSetObj { idx } => mark_vals(mut marks, mut work, h.hash_sets.view_of()[idx.to_u64()].view_of())
         .ArgsObj { idx } => mark_vals(mut marks, mut work, h.args_objs.view_of()[idx.to_u64()].view_of())
@@ -246,13 +239,6 @@ priv fn trace_object(h: JvmHeap, id: u32, mut marks: Vec<bool>, mut work: Vec<u3
         .OptionalObj { idx } => mark_val(mut marks, mut work, h.optionals.view_of()[idx.to_u64()])
         .ByteBufferObj { idx } => mark_id(mut marks, mut work, h.byte_buffers.view_of()[idx.to_u64()].backing_arr)
         .HostExceptionObj { idx } => mark_id(mut marks, mut work, h.exceptions.view_of()[idx.to_u64()].cause_ref)
-        .MethodHandleObj { idx } => {
-            mark_vals(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].bound_args.view_of())
-            mark_val(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].const_val)
-            mark_id(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].target_mh)
-            mark_id(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].aux_mh)
-        }
-        .CallSiteObj { target_mh } => mark_id(mut marks, mut work, target_mh)
         _ => {}
     }
 }
@@ -295,6 +281,12 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
     mark_id(mut marks, mut work, state.boot_layer_ref)
     for key in state.class_loader_of.keys_view() {
         mark_id(mut marks, mut work, state.class_loader_of.lookup(key) ?? 0u32)
+    }
+    for key in state.mirror_fields.keys_view() {
+        mark_val(mut marks, mut work, state.mirror_fields.lookup(key) ?? jval_null())
+    }
+    for key in state.class_data.keys_view() {
+        mark_id(mut marks, mut work, state.class_data.lookup(key) ?? 0u32)
     }
     for loader in state.initiated.keys_view() {
         mark_id(mut marks, mut work, loader)
@@ -400,12 +392,6 @@ pub fn gc_leave(mut h: JvmHeap, scope: GcScope) {
     h.gc.native = scope.native
 }
 
-/// Root what a lambda captured while its body is being reached.
-/// @derived JNI §5 global and local references
-pub fn gc_root_captures(mut h: JvmHeap, lambda: u32) {
-    push_refs(mut h.gc.roots, h.lambdas.view_of()[lambda.to_u64()].captures.view_of())
-}
-
 /// `HostStep.saved` words may be object ids: root every one that names a live object.
 /// @derived JNI §5 global and local references
 pub fn gc_root_words(mut h: JvmHeap, words: [u64]) {
@@ -414,17 +400,6 @@ pub fn gc_root_words(mut h: JvmHeap, words: [u64]) {
             h.gc.roots.push(w.to_u32())
         }
     }
-}
-
-/// Root what a method handle chain reaches: the handle object may be gone while its targets still run.
-/// @derived JNI §5 global and local references
-pub fn gc_root_handle(mut h: JvmHeap, handle: u32) {
-    let target = h.method_handles.view_of()[handle.to_u64()].target_mh
-    let aux = h.method_handles.view_of()[handle.to_u64()].aux_mh
-    if target != 0u32 { h.gc.roots.push(target) }
-    if aux != 0u32 { h.gc.roots.push(aux) }
-    if h.method_handles.view_of()[handle.to_u64()].const_val is .Ref { id } && id != 0u32 { h.gc.roots.push(id) }
-    push_refs(mut h.gc.roots, h.method_handles.view_of()[handle.to_u64()].bound_args.view_of())
 }
 
 /// Before host code runs Java, root what its containers hold now: the Java may remove an element the host
