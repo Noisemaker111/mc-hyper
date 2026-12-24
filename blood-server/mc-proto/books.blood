@@ -43,15 +43,18 @@ pub struct BookStore {
     pub ids: Map<str, i32> = Map.new()
 }
 
+/// @derived net/minecraft/world/item/component/WrittenBookContent.equals
 priv fn push_part(mut key: str, part: str) {
     key.push("${part.len()}:")
     key.push(part)
 }
 
+/// @derived net/minecraft/world/item/component/WrittenBookContent.equals
 priv fn push_maybe(mut key: str, part: Option<str>) {
     if part is .Some(text) { push_part(mut key, text) } else { key.push("-") }
 }
 
+/// @derived net/minecraft/world/item/component/WrittenBookContent.equals
 priv fn book_key(book: Book) -> str {
     let key = "${book.written} ${book.resolved} "
     push_part(mut key, book.title.clone())
@@ -66,6 +69,8 @@ priv fn book_key(book: Book) -> str {
 
 /// The id of `book`, the same for equal content. A book and quill with no pages is the item's
 /// default content, id 0.
+///
+/// @derived net/minecraft/world/item/ItemStack.isSameItemSameComponents
 pub fn BookStore.intern(mut store: BookStore, move book: Book) -> i32 {
     if !book.written && book.pages.is_empty() { return 0 }
     let key: str = book_key(book)
@@ -84,6 +89,7 @@ pub struct BookEdit {
     pub title: Option<str>
 }
 
+/// @derived net/minecraft/network/protocol/game/ServerboundEditBookPacket.STREAM_CODEC
 priv fn read_bounded(buf: [u8], pos: u64, max: u64) -> (str, u64) fails { WireError } {
     let (text, end) = read_string(buf, pos)?
     if text.len() > max { fail WireError.InvalidData }
@@ -112,6 +118,8 @@ pub fn decode_edit_book(payload: [u8]) -> BookEdit fails { WireError } {
 }
 
 /// The length Java counts: UTF-16 units.
+///
+/// @derived net/minecraft/network/Utf8String.read
 priv fn chars_in(text: str) -> u64 {
     let n: u64 = 0u64
     for c in text.chars() { n += if c >= 0x10000u32 { 2u64 } else { 1u64 } }
@@ -147,22 +155,29 @@ pub fn BookStore.edited(mut store: BookStore, stack: ItemStack, edit: BookEdit, 
 
 // ---- wire -------------------------------------------------------------------------
 
+/// @derived net/minecraft/server/network/Filterable.streamCodec
 priv fn write_maybe(mut out: std.bytes.Bytes, text: Option<str>) {
     write_bool(mut out, text.is_some())
     if text is .Some(value) { write_string(mut out, value) }
 }
 
 /// Whether a stack's book content differs from its item's default.
+///
+/// @derived net/minecraft/core/component/PatchedDataComponentMap.asPatch
 pub fn has_book(data: ItemData) -> bool { data.book > 0 || data.generation > 0 }
 
 /// A stack's content. Only a written book counts copies, so a copy of one with no content of its
 /// own is an empty written book.
+///
+/// @derived net/minecraft/world/item/component/WrittenBookContent.EMPTY
 priv fn content(books: BookStore, data: ItemData) -> Book {
     if books.all.get_view((data.book - 1).to_i64().to_u64()) is .Some(book) { return book.to_owned() }
     Book { written: true, resolved: true }
 }
 
 /// The component id and value a stack's book writes, when `has_book`.
+///
+/// @derived net/minecraft/world/item/component/WrittenBookContent.STREAM_CODEC
 pub fn write_book_component(mut out: std.bytes.Bytes, books: BookStore, data: ItemData) {
     let book = content(books, data)
     if !book.written {
@@ -188,6 +203,7 @@ pub fn write_book_component(mut out: std.bytes.Bytes, books: BookStore, data: It
     write_bool(mut out, book.resolved)
 }
 
+/// @derived net/minecraft/server/network/Filterable.streamCodec
 priv fn read_maybe(buf: [u8], pos: u64) -> (Option<str>, u64) fails { WireError } {
     let (present, at) = read_bool(buf, pos)?
     if !present { return (.None, at) }
@@ -197,6 +213,8 @@ priv fn read_maybe(buf: [u8], pos: u64) -> (Option<str>, u64) fails { WireError 
 
 /// Reads a book component's value at `pos` into the store and `data`; `.None` for another
 /// component.
+///
+/// @derived net/minecraft/world/item/component/WrittenBookContent.STREAM_CODEC
 pub fn read_book_component(buf: [u8], pos: u64, component: i32, mut books: BookStore, mut data: ItemData) -> Option<u64> fails { WireError } {
     if component != COMPONENT_WRITABLE_BOOK && component != COMPONENT_WRITTEN_BOOK { return .None }
     let book = Book { written: component == COMPONENT_WRITTEN_BOOK }
@@ -249,12 +267,15 @@ pub fn read_book_component(buf: [u8], pos: u64, component: i32, mut books: BookS
 // ---- text components --------------------------------------------------------------
 
 /// `text` as a JSON string, which is the component for plain text.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
 pub fn json_string(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
     std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
     out.to_str() catch { std.Malformed { .. } => "\"\"" }
 }
 
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
 priv fn json_to_nbt(c: std.json.Cursor, depth: u64) -> anvil.NbtTag fails { std.json.Bad, WireError } {
     if depth > COMPONENT_DEPTH { fail WireError.InvalidData }
     let kind = c.kind()?
@@ -289,6 +310,8 @@ priv fn json_to_nbt(c: std.json.Cursor, depth: u64) -> anvil.NbtTag fails { std.
 }
 
 /// An NBT list holds one type, so a mixed component array is written as compounds.
+///
+/// @derived net/minecraft/nbt/NbtOps.createList
 priv fn uniform_list(move items: Vec<anvil.NbtTag>) -> anvil.NbtList {
     if items.is_empty() { return anvil.NbtList.new(anvil.TAG_END, []) }
     let id: u8 = items[0].id()
@@ -312,6 +335,8 @@ priv fn uniform_list(move items: Vec<anvil.NbtTag>) -> anvil.NbtList {
 
 /// Writes a JSON text component as the anonymous NBT 1.21.1 sends. Text that is not JSON is sent
 /// as the plain words.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.STREAM_CODEC
 priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
     let raw = std.bytes.of_str(json)
     let tag: anvil.NbtTag = try {
@@ -331,6 +356,7 @@ priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
     out.push_bytes(all[6u64..all.len() - 1u64])
 }
 
+/// @derived net/minecraft/nbt/NbtOps.convertTo
 priv fn push_json(mut out: std.bytes.Bytes, tag: anvil.NbtTag) {
     match tag {
         .String { v } => out.push_str(json_string(v)),
@@ -378,6 +404,8 @@ priv fn push_json(mut out: std.bytes.Bytes, tag: anvil.NbtTag) {
 }
 
 /// Reads one anonymous NBT text component as JSON.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.STREAM_CODEC
 priv fn read_wire_component(buf: [u8], pos: u64) -> (str, u64) fails { WireError } {
     let (id, start) = read_u8(buf, pos)?
     if id == 0u8 { fail WireError.InvalidData }
@@ -410,6 +438,8 @@ priv fn filterable(text: str, filtered: Option<str>) -> anvil.NbtTag {
 }
 
 /// A saved filterable value: `{raw, filtered}`, or the bare string.
+///
+/// @derived net/minecraft/server/network/Filterable.codec
 priv fn read_filterable(tag: anvil.NbtTag) -> Option<BookPage> {
     match tag {
         .String { v } => .Some(BookPage { text: v.clone() }),
