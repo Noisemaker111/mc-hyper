@@ -1,0 +1,529 @@
+/// Decodes a packet by one version's schema into the value tree and encodes the tree by another's.
+/// Fields are matched by name, so a layout change between versions needs no code of its own.
+namespace refract
+
+priv fn signed(v: u64, bytes: u64) -> i64 {
+    if bytes == 8 { return v.to_i64() }
+    let bits = bytes * 8
+    if v < (1u64 << (bits - 1)) { return v.to_i64() }
+    v.to_i64() - (1u64 << bits).to_i64()
+}
+
+/// The text a switch or mapper compares against.
+priv fn key_of(d: Doc, id: u32) -> str {
+    let i = id.to_u64()
+    if d.n[i].kind == K_STR { return d.n[i].s.clone() }
+    "${d.n[i].i}"
+}
+
+/// Resolves a compare path (`field`, `../field`, `flags/has_x`) against the enclosing structs.
+priv fn resolve(d: Doc, scope: Vec<u32>, path: str) -> Option<u32> {
+    if scope.is_empty() { return .None }
+    let parts = path.split("/")
+    let level = scope.len() - 1
+    let p: u64 = 0
+    while p < parts.len() && parts[p] == ".." {
+        if level > 0 { level -= 1 }
+        p += 1
+    }
+    if p >= parts.len() { return .None }
+    let found: Option<u32> = .None
+    let l = level + 1
+    while l > 0 && found.is_none() {
+        l -= 1
+        found = d.find(scope[l], parts[p])
+    }
+    let .Some(cur) = found else { return .None }
+    let at = cur
+    for q in (p + 1)..parts.len() {
+        let .Some(next) = d.find(at, parts[q]) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+priv fn switch_branch(s: Schema, t: u64, d: Doc, scope: Vec<u32>) -> u32 {
+    let fallback = s.t[t].kids[s.t[t].kids.len() - 1]
+    let .Some(v) = resolve(d, scope, s.t[t].name) else { return fallback }
+    let key = key_of(d, v)
+    for i in 0..s.t[t].names.len() {
+        if s.t[t].names[i] == key { return s.t[t].kids[i] }
+    }
+    if d.n[v.to_u64()].kind == K_INT {
+        let b = if d.n[v.to_u64()].i == 0 { "false" } else { "true" }
+        for i in 0..s.t[t].names.len() {
+            if s.t[t].names[i] == b { return s.t[t].kids[i] }
+        }
+    }
+    fallback
+}
+
+priv fn decode_count(s: Schema, t: u64, buf: [u8], mut c: Cur, mut d: Doc, mut scope: Vec<u32>) -> u64 fails { Bad } {
+    let n = s.t[t].n
+    if n >= 0 { return n.to_u64() }
+    if n == -1 {
+        let k = decode(s, s.t[t].kids[0], buf, mut c, mut d, mut scope)?
+        let v = d.as_int(k)
+        if v < 0 || v.to_u64() > MAX_FRAME { fail Bad.Length }
+        return v.to_u64()
+    }
+    let .Some(k) = resolve(d, scope, s.t[t].name) else { fail Bad.Schema }
+    let v = d.as_int(k)
+    if v < 0 || v.to_u64() > MAX_FRAME { fail Bad.Length }
+    v.to_u64()
+}
+
+/// Decodes a type whose fields belong to the enclosing struct (anonymous containers and switches).
+priv fn decode_into(s: Schema, t: u32, parent: u32, buf: [u8], mut c: Cur, mut d: Doc, mut scope: Vec<u32>) fails { Bad } {
+    let ti = t.to_u64()
+    let op = s.t[ti].op
+    if op == O_CON {
+        for i in 0..s.t[ti].kids.len() {
+            decode_field(s, s.t[ti].kids[i], s.t[ti].names[i], parent, buf, mut c, mut d, mut scope)?
+        }
+    } else if op == O_SW {
+        let branch = switch_branch(s, ti, d, scope)
+        decode_into(s, branch, parent, buf, mut c, mut d, mut scope)?
+    } else if op == O_REF {
+        decode_into(s, s.named[s.t[ti].n.to_u64()], parent, buf, mut c, mut d, mut scope)?
+    } else if op == O_BF {
+        let k = decode(s, t, buf, mut c, mut d, mut scope)?
+        for i in 0..d.count(k) {
+            let f = d.at(k, i)
+            d.push(parent, f)
+        }
+    } else if op != O_VOID {
+        let k = decode(s, t, buf, mut c, mut d, mut scope)?
+        d.set(parent, "_", k)
+    }
+}
+
+priv fn decode_field(s: Schema, t: u32, name: str, parent: u32, buf: [u8], mut c: Cur, mut d: Doc, mut scope: Vec<u32>) fails { Bad } {
+    if name == "_" {
+        decode_into(s, t, parent, buf, mut c, mut d, mut scope)?
+    } else {
+        let k = decode(s, t, buf, mut c, mut d, mut scope)?
+        d.n[k.to_u64()].name = name.clone()
+        d.push(parent, k)
+    }
+}
+
+pub fn decode(s: Schema, t: u32, buf: [u8], mut c: Cur, mut d: Doc, mut scope: Vec<u32>) -> u32 fails { Bad } {
+    if scope.len() > 64 || d.n.len() > 3_000_000 { fail Bad.Length }
+    let ti = t.to_u64()
+    let op = s.t[ti].op
+    if op == O_VI { return d.int(get_var(buf, mut c)?.to_i64()) }
+    if op == O_VL { return d.int(get_varlong(buf, mut c)?) }
+    if op >= O_U8 && op <= O_I64 {
+        let size: u64 = if op <= O_I8 { 1 } else if op <= O_I16 { 2 } else if op <= O_I32 { 4 } else { 8 }
+        let raw = get_be(buf, mut c, size)?
+        let unsigned = op == O_U8 || op == O_U16 || op == O_U32 || op == O_U64
+        return d.int(if unsigned { raw.to_i64() } else { signed(raw, size) })
+    }
+    if op == O_F32 { return d.float(std.f32.from_bits(get_be(buf, mut c, 4)?.to_u32()).to_f64()) }
+    if op == O_F64 { return d.float(std.f64.from_bits(get_be(buf, mut c, 8)?)) }
+    if op == O_BOOL { return d.int(get_u8(buf, mut c)?.to_i64()) }
+    if op == O_UUID { return d.bytes(get_bytes(buf, mut c, 16)?) }
+    if op == O_VOID { return d.null() }
+    if op == O_REST { return d.bytes(get_bytes(buf, mut c, buf.len() - c.pos)?) }
+    if op == O_NBT || op == O_ONBT { return nbt_read(buf, mut c, mut d, true)? }
+    if op == O_ANBT || op == O_AONBT { return nbt_read(buf, mut c, mut d, false)? }
+    if op == O_STR { return d.text(get_str(buf, mut c)?) }
+    if op == O_REF {
+        let idx = s.t[ti].n.to_u64()
+        let k = decode(s, s.named[idx], buf, mut c, mut d, mut scope)?
+        if s.named_names[idx] == "Slot" || s.named_names[idx] == "slot" { d.n[k.to_u64()].slot = true }
+        return k
+    }
+    if op == O_CON {
+        let obj = d.object()
+        scope.push(obj)
+        for i in 0..s.t[ti].kids.len() {
+            decode_field(s, s.t[ti].kids[i], s.t[ti].names[i], obj, buf, mut c, mut d, mut scope)?
+        }
+        let _ = try scope.pop()
+        return obj
+    }
+    if op == O_SW {
+        let branch = switch_branch(s, ti, d, scope)
+        return decode(s, branch, buf, mut c, mut d, mut scope)?
+    }
+    if op == O_ARR {
+        let n = decode_count(s, ti, buf, mut c, mut d, mut scope)?
+        let list = d.list()
+        let item = s.t[ti].kids[s.t[ti].kids.len() - 1]
+        for i in 0..n {
+            let k = decode(s, item, buf, mut c, mut d, mut scope)?
+            d.push(list, k)
+        }
+        return list
+    }
+    if op == O_BUF {
+        let n = decode_count(s, ti, buf, mut c, mut d, mut scope)?
+        return d.bytes(get_bytes(buf, mut c, n)?)
+    }
+    if op == O_OPT {
+        if get_u8(buf, mut c)? == 0u8 { return d.null() }
+        return decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+    }
+    if op == O_BF {
+        let total: i64 = 0
+        for i in 0..s.t[ti].names.len() {
+            total += s.t[ti].nums[i * 2]
+        }
+        let raw = get_be(buf, mut c, total.to_u64() / 8)?
+        let obj = d.object()
+        let left = total
+        for i in 0..s.t[ti].names.len() {
+            let size = s.t[ti].nums[i * 2]
+            left -= size
+            let mask: u64 = if size >= 64 { std.u64.MAX } else { (1u64 << size.to_u64()) - 1 }
+            let v = (raw >> left.to_u64()) & mask
+            let sv = v.to_i64()
+            if s.t[ti].nums[i * 2 + 1] == 1 && size < 64 && v >= (1u64 << (size.to_u64() - 1)) {
+                sv = v.to_i64() - (1u64 << size.to_u64()).to_i64()
+            }
+            d.set_int(obj, s.t[ti].names[i], sv)
+        }
+        return obj
+    }
+    if op == O_FLG {
+        let base = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+        let raw = d.as_int(base).to_u64()
+        let obj = d.object()
+        d.set_int(obj, "_value", raw.to_i64())
+        for i in 0..s.t[ti].names.len() {
+            d.set_int(obj, s.t[ti].names[i], ((raw >> i) & 1u64).to_i64())
+        }
+        return obj
+    }
+    if op == O_MAP {
+        let base = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+        let v = d.as_int(base)
+        for i in 0..s.t[ti].nums.len() {
+            // The number is kept beside the name for enums whose numbering never changed.
+            if s.t[ti].nums[i] == v { return d.add(Node { kind: K_STR, s: s.t[ti].names[i].clone(), i: v }) }
+        }
+        return base
+    }
+    if op == O_EML {
+        let list = d.list()
+        loop {
+            need(buf, c, 1)?
+            if buf[c.pos].to_i64() == s.t[ti].n {
+                c.pos += 1
+                break
+            }
+            let k = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+            d.push(list, k)
+        }
+        return list
+    }
+    if op == O_TOP {
+        let list = d.list()
+        loop {
+            need(buf, c, 1)?
+            let more = (buf[c.pos] & 0x80u8) != 0u8
+            let k = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+            // The continuation bit lives in the element's first byte.
+            if d.find(k, "slot") is .Some(f) {
+                d.n[f.to_u64()].i = d.n[f.to_u64()].i & 0x7f
+            }
+            d.push(list, k)
+            if !more { break }
+        }
+        return list
+    }
+    if op == O_REH {
+        let n = get_var(buf, mut c)?
+        let obj = d.object()
+        if n == 0 {
+            let k = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+            d.set(obj, s.t[ti].other, k)
+        } else {
+            d.set_int(obj, s.t[ti].name, (n - 1).to_i64())
+        }
+        return obj
+    }
+    if op == O_REHS {
+        let n = get_var(buf, mut c)?
+        let obj = d.object()
+        if n == 0 {
+            let k = decode(s, s.t[ti].kids[0], buf, mut c, mut d, mut scope)?
+            d.set(obj, s.t[ti].name, k)
+        } else {
+            let list = d.list()
+            for i in 0..(n - 1) {
+                let k = decode(s, s.t[ti].kids[1], buf, mut c, mut d, mut scope)?
+                d.push(list, k)
+            }
+            d.set(obj, s.t[ti].other, list)
+        }
+        return obj
+    }
+    fail Bad.Schema
+}
+
+/// A number for a numeric field, whatever shape the source version had it in.
+priv fn int_of(d: Doc, val: Option<u32>) -> i64 {
+    let .Some(v) = val else { return 0 }
+    let i = v.to_u64()
+    if d.n[i].kind == K_STRUCT { return d.num(v, "_value") }
+    d.as_int(v)
+}
+
+priv fn encode_count(s: Schema, t: u64, n: u64, d: Doc, mut out: std.bytes.Bytes, mut scope: Vec<u32>) fails { Bad } {
+    if s.t[t].n != -1 { return }
+    let ct = s.t[t].kids[0].to_u64()
+    put_int(s.t[ct].op, n.to_i64(), mut out)?
+}
+
+priv fn put_int(op: u8, v: i64, mut out: std.bytes.Bytes) fails { Bad } {
+    if op == O_VI {
+        put_var(mut out, (v.to_u64() & 0xffffffffu64).to_u32().to_i32())
+    } else if op == O_VL {
+        put_varlong(mut out, v)
+    } else if op >= O_U8 && op <= O_I64 {
+        let size: u64 = if op <= O_I8 { 1 } else if op <= O_I16 { 2 } else if op <= O_I32 { 4 } else { 8 }
+        put_be(mut out, v.to_u64(), size)
+    } else if op == O_BOOL {
+        out.push_byte(if v == 0 { 0u8 } else { 1u8 })
+    } else {
+        fail Bad.Schema
+    }
+}
+
+priv fn encode_into(s: Schema, t: u32, obj: Option<u32>, d: Doc, mut out: std.bytes.Bytes, mut scope: Vec<u32>) fails { Bad } {
+    let ti = t.to_u64()
+    let op = s.t[ti].op
+    if op == O_CON {
+        for i in 0..s.t[ti].kids.len() {
+            encode_field(s, s.t[ti].kids[i], s.t[ti].names[i], obj, d, mut out, mut scope)?
+        }
+    } else if op == O_SW {
+        let branch = switch_branch(s, ti, d, scope)
+        encode_into(s, branch, obj, d, mut out, mut scope)?
+    } else if op == O_REF {
+        encode_into(s, s.named[s.t[ti].n.to_u64()], obj, d, mut out, mut scope)?
+    } else if op == O_BF {
+        encode(s, t, obj, d, mut out, mut scope)?
+    } else if op != O_VOID {
+        let v: Option<u32> = if obj is .Some(o) { d.find(o, "_") } else { .None }
+        encode(s, t, v, d, mut out, mut scope)?
+    }
+}
+
+priv fn encode_field(s: Schema, t: u32, name: str, obj: Option<u32>, d: Doc, mut out: std.bytes.Bytes, mut scope: Vec<u32>) fails { Bad } {
+    if name == "_" {
+        encode_into(s, t, obj, d, mut out, mut scope)?
+    } else {
+        let v: Option<u32> = if obj is .Some(o) { d.find(o, name) } else { .None }
+        encode(s, t, v, d, mut out, mut scope)?
+    }
+}
+
+/// Writes `val` as type `t`. A missing value writes the type's empty form.
+pub fn encode(s: Schema, t: u32, val: Option<u32>, d: Doc, mut out: std.bytes.Bytes, mut scope: Vec<u32>) fails { Bad } {
+    if scope.len() > 64 || out.len() > MAX_FRAME { fail Bad.Length }
+    let ti = t.to_u64()
+    let op = s.t[ti].op
+    if op <= O_BOOL && op != O_F32 && op != O_F64 {
+        put_int(op, int_of(d, val), mut out)?
+    } else if op == O_F32 || op == O_F64 {
+        let f: f64 = if val is .Some(v) { d.as_float(v) } else { 0.0 }
+        if op == O_F32 {
+            put_be(mut out, std.f32.to_bits(f.to_f32()).to_u64(), 4)
+        } else {
+            put_be(mut out, std.f64.to_bits(f), 8)
+        }
+    } else if op == O_UUID {
+        if val is .Some(v) && d.n[v.to_u64()].b.len() == 16 {
+            out.push_bytes(d.n[v.to_u64()].b.view_of())
+        } else {
+            put_be(mut out, 0, 8)
+            put_be(mut out, 0, 8)
+        }
+    } else if op == O_VOID {
+        return
+    } else if op == O_REST {
+        if val is .Some(v) { out.push_bytes(d.n[v.to_u64()].b.view_of()) }
+    } else if op == O_NBT || op == O_ONBT || op == O_ANBT || op == O_AONBT {
+        let named = op == O_NBT || op == O_ONBT
+        if val is .Some(v) {
+            nbt_write(d, v, named, mut out)
+        } else {
+            out.push_byte(0u8)
+        }
+    } else if op == O_STR {
+        let .Some(v) = val else {
+            put_var(mut out, 0)
+            return
+        }
+        let kind = d.n[v.to_u64()].kind
+        if d.n[v.to_u64()].tag != 0u8 {
+            put_str(mut out, json_component(d, v))
+        } else if kind == K_STR {
+            put_str(mut out, d.n[v.to_u64()].s)
+        } else if kind == K_INT {
+            put_str(mut out, "${d.n[v.to_u64()].i}")
+        } else {
+            put_var(mut out, 0)
+        }
+    } else if op == O_REF {
+        encode(s, s.named[s.t[ti].n.to_u64()], val, d, mut out, mut scope)?
+    } else if op == O_CON {
+        if val is .Some(v) { scope.push(v) }
+        for i in 0..s.t[ti].kids.len() {
+            encode_field(s, s.t[ti].kids[i], s.t[ti].names[i], val, d, mut out, mut scope)?
+        }
+        if val.is_some() { let _ = try scope.pop() }
+    } else if op == O_SW {
+        let branch = switch_branch(s, ti, d, scope)
+        encode(s, branch, val, d, mut out, mut scope)?
+    } else if op == O_ARR {
+        let n: u64 = if val is .Some(v) { d.count(v) } else { 0 }
+        let fixed = s.t[ti].n
+        let total: u64 = if fixed >= 0 { fixed.to_u64() } else { n }
+        encode_count(s, ti, total, d, mut out, mut scope)?
+        let item = s.t[ti].kids[s.t[ti].kids.len() - 1]
+        for i in 0..total {
+            let e: Option<u32> = if val is .Some(v) && i < n { .Some(d.at(v, i)) } else { .None }
+            encode(s, item, e, d, mut out, mut scope)?
+        }
+    } else if op == O_BUF {
+        let n: u64 = if val is .Some(v) { d.n[v.to_u64()].b.len() } else { 0 }
+        let fixed = s.t[ti].n
+        encode_count(s, ti, n, d, mut out, mut scope)?
+        if val is .Some(v) { out.push_bytes(d.n[v.to_u64()].b.view_of()) }
+        if fixed > 0 {
+            for i in n..fixed.to_u64() {
+                out.push_byte(0u8)
+            }
+        }
+    } else if op == O_OPT {
+        if val is .Some(v) && d.n[v.to_u64()].kind != K_NULL {
+            out.push_byte(1u8)
+            encode(s, s.t[ti].kids[0], val, d, mut out, mut scope)?
+        } else {
+            out.push_byte(0u8)
+        }
+    } else if op == O_BF {
+        let total: i64 = 0
+        let raw: u64 = 0
+        for i in 0..s.t[ti].names.len() {
+            let size = s.t[ti].nums[i * 2]
+            total += size
+            let mask: u64 = if size >= 64 { std.u64.MAX } else { (1u64 << size.to_u64()) - 1 }
+            let v: i64 = if val is .Some(o) { d.num(o, s.t[ti].names[i]) } else { 0 }
+            raw = if size >= 64 { v.to_u64() } else { (raw << size.to_u64()) | (v.to_u64() & mask) }
+        }
+        put_be(mut out, raw, total.to_u64() / 8)
+    } else if op == O_FLG {
+        let raw: i64 = 0
+        if val is .Some(v) {
+            if d.n[v.to_u64()].kind == K_STRUCT {
+                for i in 0..s.t[ti].names.len() {
+                    if d.num(v, s.t[ti].names[i]) != 0 { raw = raw | (1 << i.to_i64()) }
+                }
+            } else {
+                raw = d.as_int(v)
+            }
+        }
+        let base = s.t[ti].kids[0].to_u64()
+        put_int(s.t[base].op, raw, mut out)?
+    } else if op == O_MAP {
+        let base = s.t[ti].kids[0].to_u64()
+        let num: i64 = 0
+        if val is .Some(v) {
+            if d.n[v.to_u64()].kind == K_STR {
+                let found = false
+                for i in 0..s.t[ti].names.len() {
+                    if s.t[ti].names[i] == d.n[v.to_u64()].s {
+                        num = s.t[ti].nums[i]
+                        found = true
+                        break
+                    }
+                }
+                // The target version has no such entry: the caller drops the packet.
+                if !found { fail Bad.Schema }
+            } else {
+                num = d.as_int(v)
+            }
+        }
+        put_int(s.t[base].op, num, mut out)?
+    } else if op == O_EML {
+        if val is .Some(v) {
+            for i in 0..d.count(v) {
+                encode(s, s.t[ti].kids[0], .Some(d.at(v, i)), d, mut out, mut scope)?
+            }
+        }
+        out.push_byte((s.t[ti].n.to_u64() & 0xffu64).to_u8())
+    } else if op == O_TOP {
+        if val is .Some(v) {
+            let n = d.count(v)
+            for i in 0..n {
+                let at = out.len()
+                encode(s, s.t[ti].kids[0], .Some(d.at(v, i)), d, mut out, mut scope)?
+                if i + 1 < n && at < out.len() {
+                    let cell = out.slice_mut(at, at + 1)
+                    cell[0] = cell[0] | 0x80u8
+                }
+            }
+        }
+    } else if op == O_REH {
+        let .Some(v) = val else {
+            put_var(mut out, 1)
+            return
+        }
+        if d.find(v, s.t[ti].name) is .Some(id) {
+            put_var(mut out, d.as_int(id).to_i32() + 1)
+        } else {
+            put_var(mut out, 0)
+            encode(s, s.t[ti].kids[0], d.find(v, s.t[ti].other), d, mut out, mut scope)?
+        }
+    } else if op == O_REHS {
+        let .Some(v) = val else {
+            put_var(mut out, 1)
+            return
+        }
+        if d.find(v, s.t[ti].name) is .Some(base) {
+            put_var(mut out, 0)
+            encode(s, s.t[ti].kids[0], .Some(base), d, mut out, mut scope)?
+        } else {
+            let list = d.find(v, s.t[ti].other)
+            let n: u64 = if list is .Some(l) { d.count(l) } else { 0 }
+            put_var(mut out, n.to_i32() + 1)
+            if list is .Some(l) {
+                for i in 0..n {
+                    encode(s, s.t[ti].kids[1], .Some(d.at(l, i)), d, mut out, mut scope)?
+                }
+            }
+        }
+    } else {
+        fail Bad.Schema
+    }
+}
+
+pub struct Decoded {
+    pub doc: Doc
+    pub root: u32
+}
+
+/// Decodes one packet payload; the whole payload must be consumed.
+pub fn decode_packet(s: Schema, at: u64, payload: [u8]) -> Decoded fails { Bad } {
+    let d = Doc {}
+    let c = Cur {}
+    let scope: Vec<u32> = []
+    let root = decode(s, s.packets[at].root, payload, mut c, mut d, mut scope)?
+    if c.pos != payload.len() { fail Bad.Length }
+    Decoded { doc: d, root }
+}
+
+/// Encodes packet id followed by the payload for packet `at` of the target schema.
+pub fn encode_packet(s: Schema, at: u64, d: Doc, root: u32) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    put_var(mut out, s.packets[at].id)
+    let scope: Vec<u32> = []
+    encode(s, s.packets[at].root, .Some(root), d, mut out, mut scope)?
+    out
+}

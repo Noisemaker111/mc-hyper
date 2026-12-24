@@ -1,0 +1,228 @@
+/// Chunk section data: ids remapped in place for 1.14+ clients, repacked for 1.12.2.
+namespace refract
+
+pub struct Sections {
+    /// 4096 server block states per section, bottom first.
+    pub states: Vec<Vec<i32>> = []
+}
+
+priv fn bits_for(n: u64) -> u64 {
+    let b: u64 = 1
+    while (1u64 << b) < n {
+        b += 1
+    }
+    b
+}
+
+priv fn get_longs(buf: [u8], mut c: Cur) -> Vec<u64> fails { Bad } {
+    let n = get_len(buf, mut c)?
+    need(buf, c, n * 8)?
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        out.push(get_be(buf, mut c, 8)?)
+    }
+    out
+}
+
+priv fn put_longs(mut out: std.bytes.Bytes, longs: Vec<u64>) {
+    put_var(mut out, longs.len().to_i32())
+    for i in 0..longs.len() {
+        put_be(mut out, longs[i], 8)
+    }
+}
+
+priv fn mapped(table: Vec<i32>, v: i64) -> i64 {
+    if v < 0 || v.to_u64() >= table.len() { return 0 }
+    table[v.to_u64()].to_i64()
+}
+
+/// Copies one paletted container, translating its ids through `table`.
+priv fn remap_container(buf: [u8], mut c: Cur, mut out: std.bytes.Bytes, table: Vec<i32>, entries: u64, max_indirect: u64, direct_bits: u64) fails { Bad } {
+    let bits = get_u8(buf, mut c)?.to_u64()
+    if bits == 0 {
+        let v = mapped(table, get_var(buf, mut c)?.to_i64())
+        out.push_byte(0u8)
+        put_var(mut out, v.to_i32())
+        let longs = get_longs(buf, mut c)?
+        put_longs(mut out, longs)
+    } else if bits <= max_indirect {
+        out.push_byte(bits.to_u8())
+        let n = get_len(buf, mut c)?
+        put_var(mut out, n.to_i32())
+        for i in 0..n {
+            put_var(mut out, mapped(table, get_var(buf, mut c)?.to_i64()).to_i32())
+        }
+        let longs = get_longs(buf, mut c)?
+        put_longs(mut out, longs)
+    } else {
+        if bits > 32 { fail Bad.Length }
+        let longs = get_longs(buf, mut c)?
+        let per = 64 / bits
+        let per2 = 64 / direct_bits
+        let fresh: Vec<u64> = []
+        for i in 0..entries {
+            if i / per >= longs.len() { fail Bad.Truncated }
+            let v = (longs[i / per] >> ((i % per) * bits)) & ((1u64 << bits) - 1)
+            if i % per2 == 0 { fresh.push(0) }
+            let at = fresh.len() - 1
+            fresh[at] = fresh[at] | (mapped(table, v.to_i64()).to_u64() << ((i % per2) * direct_bits))
+        }
+        out.push_byte(direct_bits.to_u8())
+        put_longs(mut out, fresh)
+    }
+}
+
+pub fn remap_sections(t: Tables, data: [u8], biome_map: Vec<i32>, client_biomes: u64) -> Vec<u8> fails { Bad } {
+    let c = Cur {}
+    let out = std.bytes.Bytes.with_capacity(data.len() + 256)
+    while c.pos < data.len() {
+        let count = get_be(data, mut c, 2)?
+        put_be(mut out, count, 2)
+        remap_container(data, mut c, mut out, t.blocks, 4096, 8, 15)?
+        remap_container(data, mut c, mut out, biome_map, 64, 3, bits_for(client_biomes))?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads one paletted container into its values.
+priv fn read_container(buf: [u8], mut c: Cur, entries: u64, max_indirect: u64, mut out: Vec<i32>) fails { Bad } {
+    let bits = get_u8(buf, mut c)?.to_u64()
+    let palette: Vec<i32> = []
+    if bits == 0 {
+        let v = get_var(buf, mut c)?
+        let _ = get_longs(buf, mut c)?
+        for i in 0..entries {
+            out.push(v)
+        }
+        return
+    }
+    if bits <= max_indirect {
+        let n = get_len(buf, mut c)?
+        for i in 0..n {
+            palette.push(get_var(buf, mut c)?)
+        }
+    }
+    if bits > 32 { fail Bad.Length }
+    let longs = get_longs(buf, mut c)?
+    let per = 64 / bits
+    for i in 0..entries {
+        if i / per >= longs.len() { fail Bad.Truncated }
+        let v = (longs[i / per] >> ((i % per) * bits)) & ((1u64 << bits) - 1)
+        if palette.is_empty() {
+            out.push(v.to_u32().to_i32())
+        } else {
+            if v >= palette.len() { fail Bad.Length }
+            out.push(palette[v])
+        }
+    }
+}
+
+pub fn read_sections(data: [u8]) -> Sections fails { Bad } {
+    let c = Cur {}
+    let s = Sections {}
+    while c.pos < data.len() {
+        let _ = get_be(data, mut c, 2)?
+        let states: Vec<i32> = Vec.with_capacity<i32>(4096)
+        read_container(data, mut c, 4096, 8, mut states)?
+        let biomes: Vec<i32> = []
+        read_container(data, mut c, 64, 3, mut biomes)?
+        s.states.push(states)
+    }
+    s
+}
+
+/// The 2048-byte nibble array of light section `index` (0 is below the world), if the packet has it.
+priv fn light_of(d: Doc, root: u32, mask_name: str, data_name: str, index: u64) -> Option<u32> {
+    let .Some(mask) = d.find(root, mask_name) else { return .None }
+    let .Some(data) = d.find(root, data_name) else { return .None }
+    let nth: u64 = 0
+    for bit in 0..(index + 1) {
+        if bit / 64 >= d.count(mask) { return .None }
+        let word = d.as_int(d.at(mask, bit / 64)).to_u64()
+        let on = ((word >> (bit % 64)) & 1u64) != 0u64
+        if bit == index {
+            if !on || nth >= d.count(data) { return .None }
+            return .Some(d.at(data, nth))
+        }
+        if on { nth += 1 }
+    }
+    .None
+}
+
+priv fn put_light(d: Doc, light: Option<u32>, fill: u8, mut out: std.bytes.Bytes) {
+    for i in 0..2048 {
+        let v = if light is .Some(l) && i < d.count(l) { (d.as_int(d.at(l, i)) & 0xff).to_u64().to_u8() } else { fill }
+        out.push_byte(v)
+    }
+}
+
+/// The 1.12.2 chunk packet for the server's `map_chunk`: 16 sections from client section
+/// `min_section`'s server counterpart up; the rest is not visible.
+pub fn legacy_chunk(t: Tables, mut d: Doc, root: u32, min_section: i64, sky: bool) -> u32 fails { Bad } {
+    let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
+    let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let mask: i64 = 0
+    for k in 0..16 {
+        let at = k.to_i64() - min_section
+        if at < 0 || at.to_u64() >= sections.states.len() { continue }
+        let i = at.to_u64()
+        let old: Vec<u64> = Vec.with_capacity<u64>(4096)
+        let palette: Vec<u64> = []
+        let index: Map<u64, u64> = Map.new()
+        let any = false
+        for n in 0..4096 {
+            let v = t.block(sections.states[i][n].to_i64()).to_u64() & 0x1fffu64
+            if v != 0 { any = true }
+            old.push(v)
+            if !index.contains(v) {
+                index.insert(v, palette.len())
+                palette.push(v)
+            }
+        }
+        if !any { continue }
+        mask = mask | (1 << k.to_i64())
+        // As the game itself: a section palette up to 256 states, the 13-bit ids beyond.
+        let direct = palette.len() > 256
+        let width: u64 = if direct { 13 } else { bits_for(palette.len()) }
+        if width < 4 { width = 4 }
+        body.push_byte(width.to_u8())
+        if direct {
+            put_var(mut body, 0)
+        } else {
+            put_var(mut body, palette.len().to_i32())
+            for p in 0..palette.len() {
+                put_var(mut body, palette[p].to_u32().to_i32())
+            }
+        }
+        let total = (4096 * width + 63) / 64
+        let longs: Vec<u64> = Vec.with_capacity<u64>(total)
+        for w in 0..total {
+            longs.push(0)
+        }
+        for n in 0..4096 {
+            let v = if direct { old[n] } else { index.lookup(old[n]) ?? 0 }
+            let bit = n * width
+            let w = bit / 64
+            let o = bit % 64
+            longs[w] = longs[w] | (v << o)
+            if o + width > 64 { longs[w + 1] = longs[w + 1] | (v >> (64 - o)) }
+        }
+        put_longs(mut body, longs)
+        put_light(d, light_of(d, root, "blockLightMask", "blockLight", i + 1), 0u8, mut body)
+        if sky { put_light(d, light_of(d, root, "skyLightMask", "skyLight", i + 1), 0xffu8, mut body) }
+    }
+    for n in 0..256 {
+        body.push_byte(1u8)
+    }
+    let out = d.object()
+    d.set_int(out, "x", d.num(root, "x"))
+    d.set_int(out, "z", d.num(root, "z"))
+    d.set_int(out, "groundUp", 1)
+    d.set_int(out, "bitMap", mask)
+    let bytes = d.bytes(std.bytes.Bytes.into_vec(move body))
+    d.set(out, "chunkData", bytes)
+    let none = d.list()
+    d.set(out, "blockEntities", none)
+    out
+}

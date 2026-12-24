@@ -1,0 +1,391 @@
+/// The play phase: the steps each packet takes between the server's version and a client's.
+namespace refract
+
+/// Menu ids of the 1.21.1 server.
+pub const MENU_CRAFTER: i64 = 7
+/// The crafter's result slot, which no older window has.
+pub const CRAFTER_RESULT_SLOT: i64 = 45
+
+priv fn mode_number(name: str) -> i64 {
+    if name == "creative" { 1 } else if name == "adventure" { 2 } else if name == "spectator" { 3 } else { 0 }
+}
+
+/// Reads a mapper field back as its number, for enums whose numbering did not change.
+pub fn keep_number(mut d: Doc, parent: u32, name: str) {
+    if d.find(parent, name) is .Some(k) && d.n[k.to_u64()].kind == K_STR {
+        d.n[k.to_u64()].kind = K_INT
+    }
+}
+
+priv fn dimension_type(s: Session, index: i64) -> str {
+    if index >= 0 && index.to_u64() < s.server_dimensions.len() { return s.server_dimensions[index.to_u64()].clone() }
+    "minecraft:overworld"
+}
+
+priv fn index_of(names: Vec<str>, want: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == want { return i.to_i64() }
+    }
+    0
+}
+
+/// Sends the resource pack once the client is in the world.
+priv fn offer_pack(t: Tables, mut s: Session) {
+    if s.pack_offered || s.pack_url.is_empty() || t.custom.is_empty() { return }
+    s.pack_offered = true
+    let d = Doc {}
+    let root = d.object()
+    d.set_str(root, "url", s.pack_url)
+    d.set_str(root, "hash", s.pack_hash)
+    emit(t.client, mut s, true, "play", "resource_pack_send", d, root)
+}
+
+/// `login` and `respawn` for the 1.20.1 client, whose layout folds the spawn info into the packet.
+priv fn spawn_info_763(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(w) = d.find(root, "worldState") else { return }
+    let kind = dimension_type(s, d.num(w, "dimension"))
+    s.dimension = kind.clone()
+    for k in 0..d.count(w) {
+        let f = d.at(w, k)
+        let name = d.n[f.to_u64()].name.clone()
+        if name == "dimension" { continue }
+        if name == "name" {
+            d.set(root, "worldName", f)
+        } else if name == "gamemode" {
+            d.set_int(root, "gameMode", mode_number(d.n[f.to_u64()].s))
+            d.set_int(root, "gamemode", mode_number(d.n[f.to_u64()].s))
+        } else if name == "previousGamemode" {
+            d.set_int(root, "previousGameMode", d.as_int(f))
+            d.set_int(root, "previousGamemode", d.as_int(f))
+        } else {
+            d.set(root, name, f)
+        }
+    }
+    d.set_str(root, "worldType", kind)
+    d.set_str(root, "dimension", kind)
+}
+
+/// Remaps the sound a packet names; false when the client has no such sound.
+priv fn remap_sound(t: Tables, mut d: Doc, root: u32) -> bool {
+    let .Some(holder) = d.find(root, "sound") else { return false }
+    let .Some(id) = d.find(holder, "soundId") else { return true }
+    let to = t.sound(d.as_int(id))
+    if to < 0 { return false }
+    if t.proto == P_1_20_1 {
+        d.set_int(root, "soundId", to + 1)
+    } else {
+        d.set_int(holder, "soundId", to)
+    }
+    true
+}
+
+/// Keeps the metadata every version numbers alike: the shared entity fields and item stacks.
+priv fn filter_metadata(mut d: Doc, root: u32) -> u64 {
+    let .Some(list) = d.find(root, "metadata") else { return 0 }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let is_slot = d.find(e, "value") is .Some(v) && d.n[v.to_u64()].slot
+        if d.num(e, "key") <= 7 || is_slot { kept.push(e) }
+    }
+    let n = kept.len()
+    d.n[list.to_u64()].kids = kept
+    n
+}
+
+priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) -> bool {
+    if s.window_menu != MENU_CRAFTER || d.num(root, "windowId") != s.window_id { return false }
+    if name == "set_slot" && d.num(root, "slot") == CRAFTER_RESULT_SLOT { return true }
+    if name == "craft_progress_bar" { return true }
+    if name == "window_items" && d.find(root, "items") is .Some(list) && d.count(list) > 45 {
+        let kept: Vec<u32> = []
+        for i in 0..45 {
+            kept.push(d.at(list, i))
+        }
+        d.n[list.to_u64()].kids = kept
+    }
+    false
+}
+
+/// Edits shared by the 1.20.1 and 1.21.4 clients; returns false to skip the packet.
+priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
+    let old = t.proto == P_1_20_1
+    if name == "map_chunk" {
+        let .Some(raw) = d.find(root, "chunkData") else { return false }
+        let fresh = remap_sections(t, d.n[raw.to_u64()].b.view_of(), s.biome_map, s.client_biomes)?
+        d.n[raw.to_u64()].b = fresh
+        if old && d.find(root, "blockEntities") is .Some(list) {
+            let kept: Vec<u32> = []
+            for i in 0..d.count(list) {
+                // Block entity types past the sign family are numbered differently on 1.20.1.
+                if d.num(d.at(list, i), "type") < 30 { kept.push(d.at(list, i)) }
+            }
+            d.n[list.to_u64()].kids = kept
+        }
+    } else if name == "block_change" {
+        d.set_int(root, "type", t.block(d.num(root, "type")))
+    } else if name == "multi_block_change" {
+        if d.find(root, "records") is .Some(list) {
+            for i in 0..d.count(list) {
+                let k = d.at(list, i).to_u64()
+                let v = d.n[k].i
+                d.n[k].i = (t.block(v >> 12) << 12) | (v & 0xfff)
+            }
+        }
+    } else if name == "world_event" {
+        if d.num(root, "effectId") == 2001 { d.set_int(root, "data", t.block(d.num(root, "data"))) }
+    } else if name == "spawn_entity" {
+        let kind = d.num(root, "type")
+        s.entity_types.insert(d.num(root, "entityId"), kind)
+        d.set_int(root, "type", t.entity(kind))
+        if kind.to_u64() < t.entity_names.len() && t.entity_names[kind.to_u64()] == "falling_block" {
+            d.set_int(root, "objectData", t.block(d.num(root, "objectData")))
+        }
+    } else if name == "entity_metadata" {
+        if filter_metadata(mut d, root) == 0 { return false }
+    } else if name == "login" {
+        if old {
+            spawn_info_763(t, mut s, mut d, root)
+            let bytes = std.bytes.of_str(t.codec)
+            try {
+                let codec = nbt_from_typed_json(std.json.Cursor.new(bytes.view_of()), mut d)?
+                d.set(root, "dimensionCodec", codec)
+            } catch {
+                std.json.Bad { .. } => s.close("bad registry data"),
+                _ => ?,
+            }
+        } else if d.find(root, "worldState") is .Some(w) {
+            s.dimension = dimension_type(s, d.num(w, "dimension"))
+            d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
+            d.set_int(w, "seaLevel", 63)
+        }
+    } else if name == "respawn" {
+        if old {
+            spawn_info_763(t, mut s, mut d, root)
+        } else if d.find(root, "worldState") is .Some(w) {
+            s.dimension = dimension_type(s, d.num(w, "dimension"))
+            d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
+            d.set_int(w, "seaLevel", 63)
+        }
+    } else if name == "open_window" {
+        let menu = d.num(root, "inventoryType")
+        s.window_menu = menu
+        s.window_id = d.num(root, "windowId")
+        // 1.20.1 has no crafter menu: show the dropper's 3x3.
+        if old && menu >= MENU_CRAFTER { d.set_int(root, "inventoryType", menu - 1) }
+        if old && menu == MENU_CRAFTER {
+            // 1.20.1 has no words for the crafter's own title.
+            let title = d.add(Node { kind: K_STR, tag: 8u8, s: "Autocrafter" })
+            d.set(root, "windowTitle", title)
+        }
+    } else if name == "set_slot" || name == "window_items" || name == "craft_progress_bar" {
+        if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
+        if old && drop_crafter_result(mut s, mut d, name, root) { return false }
+    } else if name == "sound_effect" || name == "entity_sound_effect" {
+        if !remap_sound(t, mut d, root) { return false }
+    } else if name == "explosion" {
+        let interaction = d.num(root, "block_interaction_type")
+        if old {
+            // Wind bursts list blocks they only poke; 1.20.1 would delete them.
+            if interaction != 1 && interaction != 2 && d.find(root, "affectedBlockOffsets") is .Some(list) { d.clear(list) }
+        } else {
+            let push = d.object()
+            d.set_float(push, "x", d.real(root, "playerMotionX"))
+            d.set_float(push, "y", d.real(root, "playerMotionY"))
+            d.set_float(push, "z", d.real(root, "playerMotionZ"))
+            d.set(root, "playerKnockback", push)
+            if d.find(root, "large_explosion_particle") is .Some(p) { d.set(root, "explosionParticle", p) }
+            if !remap_sound(t, mut d, root) { return false }
+        }
+    } else if name == "update_time" {
+        d.set_int(root, "tickDayTime", 1)
+    } else if name == "entity_effect" && old {
+        d.set_int(root, "hideParticles", 0)
+    } else if name == "set_cooldown" {
+        let item = d.num(root, "itemID")
+        if old {
+            d.set_int(root, "itemID", if item >= 0 && item.to_u64() < t.items.len() { t.items[item.to_u64()].to_i64() } else { 0 })
+        } else {
+            d.set_str(root, "cooldownGroup", "minecraft:${t.item_name(item)}")
+        }
+    }
+    true
+}
+
+priv fn never_forwarded(name: str) -> bool {
+    let list = [
+        "declare_recipes", "unlock_recipes", "craft_recipe_response", "advancements", "statistics",
+        "world_particles", "tags", "entity_update_attributes", "damage_event", "chunk_biomes",
+        "trade_list", "scoreboard_score", "set_player_inventory",
+    ]
+    for i in 0..13 {
+        if list[i] == name { return true }
+    }
+    false
+}
+
+/// Answers the server for a client that has no such packet.
+priv fn answer_for_client(t: Tables, mut s: Session, name: str, d: Doc, root: u32) -> bool {
+    if name == "chunk_batch_start" || name == "chunk_batch_finished" {
+        if t.client.packet_by_name("play", "c", name).is_some() { return false }
+        if name == "chunk_batch_finished" {
+            let x = Doc {}
+            let out = x.object()
+            x.set_float(out, "chunksPerTick", 25.0)
+            emit(t.server, mut s, false, "play", "chunk_batch_received", x, out)
+        }
+        return true
+    }
+    if name == "ping" && t.client.packet_by_name("play", "c", "ping").is_none() {
+        emit(t.server, mut s, false, "play", "pong", d, root)
+        return true
+    }
+    false
+}
+
+/// One packet from the server, on its way to the client.
+pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
+    let .Some(r) = read_head(t.server, "play", "c", body)? else {
+        s.drop_packet("unknown")
+        return
+    }
+    let name = r.name.clone()
+    if t.same.contains("c/$name") {
+        let .Some(at) = t.client.packet_by_name("play", "c", name) else { return }
+        let out = std.bytes.Bytes.with_capacity(body.len() + 2)
+        put_var(mut out, t.client.packets[at].id)
+        out.push_bytes(body[r.id_len..body.len()])
+        s.send_down(out.view_of())
+        s.forwarded += 1
+        if name == "position" { offer_pack(t, mut s) }
+        return
+    }
+    if name == "bundle_delimiter" && t.proto == P_1_12_2 { return }
+    if never_forwarded(name) {
+        s.drop_packet(name)
+        return
+    }
+    let x = try {
+        decode_packet(t.server, r.at, body[r.id_len..body.len()])?
+    } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => {
+            s.drop_packet(name)
+            return
+        },
+    }
+    let d = x.doc
+    let root = x.root
+    if answer_for_client(t, mut s, name, d, root) { return }
+    s.translated += 1
+    if t.proto == P_1_12_2 {
+        legacy_down(t, mut s, name, mut d, root)?
+        // After the first position: 1.12.2 closes whatever screen is open when it gets it.
+        if name == "position" { offer_pack(t, mut s) }
+        return
+    }
+    if !modern_down(t, mut s, name, mut d, root)? { return }
+    convert_slots(t, mut d, root, false)
+    emit(t.client, mut s, true, "play", name, d, root)
+    if name == "position" { offer_pack(t, mut s) }
+}
+
+priv fn track_look(mut s: Session, d: Doc, root: u32) {
+    if d.find(root, "yaw") is .Some(y) { s.yaw = d.as_float(y) }
+    if d.find(root, "pitch") is .Some(p) { s.pitch = d.as_float(p) }
+}
+
+/// One packet from the client, on its way to the server.
+pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
+    let .Some(r) = read_head(t.client, "play", "s", body)? else {
+        s.drop_packet("unknown-serverbound")
+        return
+    }
+    let name = r.name.clone()
+    if t.same.contains("s/$name") && name != "look" && name != "position_look" && name != "chat_message" {
+        let .Some(at) = t.server.packet_by_name("play", "s", name) else { return }
+        let out = std.bytes.Bytes.with_capacity(body.len() + 2)
+        put_var(mut out, t.server.packets[at].id)
+        out.push_bytes(body[r.id_len..body.len()])
+        s.send_up(out.view_of())
+        s.forwarded += 1
+        return
+    }
+    // The server never offered these; answering would confuse it.
+    if name == "resource_pack_receive" { return }
+    let x = try {
+        decode_packet(t.client, r.at, body[r.id_len..body.len()])?
+    } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => {
+            s.drop_packet(name)
+            return
+        },
+    }
+    let d = x.doc
+    let root = x.root
+    s.translated += 1
+    let to = name.clone()
+    if name == "look" || name == "position_look" { track_look(mut s, d, root) }
+    if d.find(root, "flags") is .Some(flags) && (name == "position" || name == "position_look" || name == "look" || name == "flying") {
+        d.set_int(root, "onGround", d.num(flags, "onGround"))
+    }
+    if name == "use_item" {
+        let rot = d.object()
+        d.set_float(rot, "x", s.yaw)
+        d.set_float(rot, "y", s.pitch)
+        if d.find(root, "rotation").is_none() { d.set(root, "rotation", rot) }
+    } else if name == "client_command" {
+        keep_number(mut d, root, "actionId")
+    } else if name == "entity_action" {
+        keep_number(mut d, root, "actionId")
+    } else if t.proto == P_1_12_2 {
+        if name == "chat" {
+            let message = d.string(root, "message")
+            if message.starts_with("/") {
+                d.set_str(root, "command", message[1..message.len()].clone())
+                to = "chat_command"
+            } else {
+                to = "chat_message"
+                let none: Vec<u8> = [0u8, 0u8, 0u8]
+                let ack = d.bytes(move none)
+                d.set(root, "acknowledged", ack)
+            }
+        } else if name == "window_click" {
+            // 1.12.2 waits for each click to be confirmed. The server then corrects any slot.
+            let y = Doc {}
+            let ok = y.object()
+            y.set_int(ok, "windowId", d.num(root, "windowId"))
+            y.set_int(ok, "action", d.num(root, "action"))
+            y.set_int(ok, "accepted", 1)
+            emit(t.client, mut s, true, "play", "transaction", y, ok)
+            d.set_int(root, "stateId", s.state_id)
+            let none = d.list()
+            d.set(root, "changedSlots", none)
+            let empty = d.object()
+            d.set_int(empty, "itemCount", 0)
+            d.set(root, "cursorItem", empty)
+        } else if name == "transaction" || name == "custom_payload" || name == "crafting_book_data" {
+            return
+        }
+        if name == "held_item_slot" { s.held = d.num(root, "slotId").to_u64() % 9 }
+        if name == "block_place" || name == "block_dig" || name == "use_item" {
+            s.sequence += 1
+            d.set_int(root, "sequence", s.sequence)
+        }
+        if name == "block_place" && d.num(root, "hand") == 0 {
+            let held = s.hotbar[s.held]
+            if t.custom_by_server.lookup(held) is .Some(at) && !t.custom[at].block {
+                s.pending_use = s.sequence
+            }
+        }
+        // Heights go back down to the server's.
+        if name == "position" || name == "position_look" || name == "vehicle_move" { lift(mut d, root, -LEGACY_LIFT) }
+        if d.find(root, "location") is .Some(at) { lift(mut d, at, -LEGACY_LIFT) }
+    }
+    if name == "close_window" { s.window_menu = -1 }
+    convert_slots(t, mut d, root, true)
+    if t.proto == P_1_12_2 && name == "set_creative_slot" {
+        let slot = d.num(root, "slot")
+        if slot >= 36 && slot < 45 && d.find(root, "item") is .Some(item) { s.hotbar[(slot - 36).to_u64()] = stack_id(d, item) }
+    }
+    emit(t.server, mut s, false, "play", to, d, root)
+}

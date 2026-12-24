@@ -1,0 +1,254 @@
+/// Packet schemas of one protocol version, parsed from the generated token tables.
+namespace refract
+
+pub const O_VI: u8 = 0
+pub const O_VL: u8 = 1
+pub const O_U8: u8 = 2
+pub const O_I8: u8 = 3
+pub const O_U16: u8 = 4
+pub const O_I16: u8 = 5
+pub const O_U32: u8 = 6
+pub const O_I32: u8 = 7
+pub const O_U64: u8 = 8
+pub const O_I64: u8 = 9
+pub const O_F32: u8 = 10
+pub const O_F64: u8 = 11
+pub const O_BOOL: u8 = 12
+pub const O_UUID: u8 = 13
+pub const O_VOID: u8 = 14
+pub const O_REST: u8 = 15
+pub const O_NBT: u8 = 16
+pub const O_ONBT: u8 = 17
+pub const O_ANBT: u8 = 18
+pub const O_AONBT: u8 = 19
+pub const O_STR: u8 = 20
+pub const O_CON: u8 = 21
+pub const O_SW: u8 = 22
+pub const O_ARR: u8 = 23
+pub const O_BUF: u8 = 24
+pub const O_OPT: u8 = 25
+pub const O_BF: u8 = 26
+pub const O_FLG: u8 = 27
+pub const O_MAP: u8 = 28
+pub const O_EML: u8 = 29
+pub const O_TOP: u8 = 30
+pub const O_REH: u8 = 31
+pub const O_REHS: u8 = 32
+pub const O_REF: u8 = 33
+
+pub struct TNode {
+    pub op: u8 = O_VOID
+    /// switch compare path, count field, referenced type name, or registry holder base name.
+    pub name: str = ""
+    pub other: str = ""
+    pub kids: Vec<u32> = []
+    pub names: Vec<str> = []
+    pub nums: Vec<i64> = []
+    pub n: i64 = 0
+}
+
+pub struct Packet {
+    pub name: str
+    pub id: i32
+    pub root: u32
+}
+
+pub struct Schema {
+    pub proto: i32 = 0
+    pub t: Vec<TNode> = []
+    pub named: Vec<u32> = []
+    pub named_names: Vec<str> = []
+    pub packets: Vec<Packet> = []
+    /// "state/dir/id" and "state/dir/name" to an index into `packets`.
+    pub by_key: Map<str, u64> = Map.new()
+}
+
+struct Toks {
+    w: Vec<str>
+    pos: u64 = 0
+}
+
+priv fn Toks.next(mut k: Toks) -> str fails { Bad } {
+    if k.pos >= k.w.len() { fail Bad.Schema }
+    let s = k.w[k.pos].clone()
+    k.pos += 1
+    s
+}
+
+priv fn Toks.num(mut k: Toks) -> i64 fails { Bad } {
+    let s = k.next()?
+    try {
+        std.text.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fail Bad.Schema,
+        std.Overflow { .. } => fail Bad.Schema,
+    }
+}
+
+priv fn prim_op(w: str) -> Option<u8> {
+    let names = ["vi", "vl", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "b", "uuid", "v", "rest", "nbt", "onbt", "anbt", "aonbt", "str"]
+    for i in 0..21 {
+        if names[i] == w { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+priv fn Schema.add(mut s: Schema, move node: TNode) -> u32 {
+    let id = s.t.len().to_u32()
+    s.t.push(node)
+    id
+}
+
+/// Parses `c <node>`, `n <k>` or `f <field>` into the node's count.
+priv fn Schema.count_spec(mut s: Schema, mut k: Toks, mut node: TNode) fails { Bad } {
+    let mode = k.next()?
+    if mode == "c" {
+        node.n = -1
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if mode == "n" {
+        node.n = k.num()?
+    } else {
+        node.n = -2
+        node.name = k.next()?
+    }
+}
+
+priv fn Schema.parse(mut s: Schema, mut k: Toks) -> u32 fails { Bad } {
+    let w = k.next()?
+    if prim_op(w) is .Some(op) { return s.add(TNode { op }) }
+    let node = TNode {}
+    if w == "ref" {
+        node.op = O_REF
+        node.n = k.num()?
+    } else if w == "con" {
+        node.op = O_CON
+        let n = k.num()?
+        for i in 0..n {
+            let name = k.next()?
+            node.names.push(name)
+            let c = s.parse(mut k)?
+            node.kids.push(c)
+        }
+    } else if w == "sw" {
+        node.op = O_SW
+        node.name = k.next()?
+        let n = k.num()?
+        for i in 0..n {
+            let key = k.next()?
+            node.names.push(key)
+            let c = s.parse(mut k)?
+            node.kids.push(c)
+        }
+        let d = s.parse(mut k)?
+        node.kids.push(d)
+    } else if w == "arr" {
+        node.op = O_ARR
+        s.count_spec(mut k, mut node)?
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if w == "buf" {
+        node.op = O_BUF
+        s.count_spec(mut k, mut node)?
+    } else if w == "opt" {
+        node.op = O_OPT
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if w == "bf" {
+        node.op = O_BF
+        let n = k.num()?
+        for i in 0..n {
+            let name = k.next()?
+            node.names.push(name)
+            let size = k.num()?
+            let signed = k.num()?
+            node.nums.push(size)
+            node.nums.push(signed)
+        }
+    } else if w == "flg" {
+        node.op = O_FLG
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+        let n = k.num()?
+        for i in 0..n {
+            node.names.push(k.next()?)
+        }
+    } else if w == "map" {
+        node.op = O_MAP
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+        let n = k.num()?
+        for i in 0..n {
+            node.nums.push(k.num()?)
+            node.names.push(k.next()?)
+        }
+    } else if w == "eml" {
+        node.op = O_EML
+        node.n = k.num()?
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if w == "top" {
+        node.op = O_TOP
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if w == "reh" {
+        node.op = O_REH
+        node.name = k.next()?
+        node.other = k.next()?
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+    } else if w == "rehs" {
+        node.op = O_REHS
+        node.name = k.next()?
+        let c = s.parse(mut k)?
+        node.kids.push(c)
+        node.other = k.next()?
+        let o = s.parse(mut k)?
+        node.kids.push(o)
+    } else {
+        fail Bad.Schema
+    }
+    s.add(node)
+}
+
+/// Loads the schema text of one protocol version.
+pub fn Schema.load(proto: i32, text: str) -> Schema fails { Bad } {
+    let s = Schema { proto }
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        if line.is_empty() { continue }
+        let k = Toks { w: line.split(" ") }
+        let kind = k.next()?
+        if kind == "T" {
+            let idx = k.num()?.to_u64()
+            let name = k.next()?
+            let root = s.parse(mut k)?
+            while s.named.len() <= idx {
+                s.named.push(0)
+                s.named_names.push("")
+            }
+            s.named[idx] = root
+            s.named_names[idx] = name
+        } else if kind == "P" {
+            let state = k.next()?
+            let dir = k.next()?
+            let id = k.num()?.to_i32()
+            let name = k.next()?
+            let root = s.parse(mut k)?
+            let at = s.packets.len()
+            s.by_key.insert("$state/$dir/$id", at)
+            s.by_key.insert("$state/$dir/$name", at)
+            s.packets.push(Packet { name, id, root })
+        }
+    }
+    s
+}
+
+pub fn Schema.packet_by_id(s: Schema, state: str, dir: str, id: i32) -> Option<u64> {
+    s.by_key.lookup("$state/$dir/$id")
+}
+
+pub fn Schema.packet_by_name(s: Schema, state: str, dir: str, name: str) -> Option<u64> {
+    s.by_key.lookup("$state/$dir/$name")
+}

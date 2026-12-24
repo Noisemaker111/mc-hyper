@@ -1,0 +1,198 @@
+/// Minecraft wire primitives and packet framing shared by every protocol version.
+namespace refract
+
+pub const MAX_FRAME: u64 = 8_388_608
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Bad {
+    Truncated,
+    VarInt,
+    Length,
+    Utf8,
+    Inflate,
+    Schema,
+}
+
+pub struct Cur {
+    pub pos: u64 = 0
+}
+
+pub fn need(buf: [u8], c: Cur, n: u64) fails { Bad } {
+    if c.pos + n > buf.len() || c.pos + n < c.pos { fail Bad.Truncated }
+}
+
+pub fn get_u8(buf: [u8], mut c: Cur) -> u8 fails { Bad } {
+    need(buf, c, 1)?
+    let v = buf[c.pos]
+    c.pos += 1
+    v
+}
+
+pub fn get_be(buf: [u8], mut c: Cur, n: u64) -> u64 fails { Bad } {
+    need(buf, c, n)?
+    let v: u64 = 0
+    for i in 0..n {
+        v = (v << 8u64) | buf[c.pos + i].to_u64()
+    }
+    c.pos += n
+    v
+}
+
+pub fn get_var(buf: [u8], mut c: Cur) -> i32 fails { Bad } {
+    let v: u32 = 0
+    for i in 0..5 {
+        let b = get_u8(buf, mut c)?
+        v = v | ((b & 0x7fu8).to_u32() << (i * 7).to_u32())
+        if (b & 0x80u8) == 0u8 { return v.to_i32() }
+    }
+    fail Bad.VarInt
+}
+
+pub fn get_varlong(buf: [u8], mut c: Cur) -> i64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..10 {
+        let b = get_u8(buf, mut c)?
+        v = v | ((b & 0x7fu8).to_u64() << (i * 7).to_u32())
+        if (b & 0x80u8) == 0u8 { return v.to_i64() }
+    }
+    fail Bad.VarInt
+}
+
+pub fn get_len(buf: [u8], mut c: Cur) -> u64 fails { Bad } {
+    let n = get_var(buf, mut c)?
+    if n < 0 || n.to_u64() > MAX_FRAME { fail Bad.Length }
+    n.to_u64()
+}
+
+pub fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn get_bytes(buf: [u8], mut c: Cur, n: u64) -> Vec<u8> fails { Bad } {
+    need(buf, c, n)?
+    let out = copy_bytes(buf[c.pos..c.pos + n])
+    c.pos += n
+    out
+}
+
+pub fn utf8(b: [u8]) -> str fails { Bad } {
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => fail Bad.Utf8,
+    }
+}
+
+pub fn get_str(buf: [u8], mut c: Cur) -> str fails { Bad } {
+    let n = get_len(buf, mut c)?
+    need(buf, c, n)?
+    let s = utf8(buf[c.pos..c.pos + n])?
+    c.pos += n
+    s
+}
+
+pub fn put_var(mut out: std.bytes.Bytes, value: i32) {
+    let v: u32 = value.to_u32()
+    loop {
+        let low: u8 = (v & 0x7fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push_byte(low | 0x80u8)
+        } else {
+            out.push_byte(low)
+            break
+        }
+    }
+}
+
+pub fn put_varlong(mut out: std.bytes.Bytes, value: i64) {
+    let v: u64 = value.to_u64()
+    loop {
+        let low: u8 = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v != 0u64 {
+            out.push_byte(low | 0x80u8)
+        } else {
+            out.push_byte(low)
+            break
+        }
+    }
+}
+
+pub fn put_be(mut out: std.bytes.Bytes, v: u64, n: u64) {
+    for i in 0..n {
+        out.push_byte(((v >> (8 * (n - 1 - i))) & 0xffu64).to_u8())
+    }
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, s: str) {
+    put_var(mut out, s.len().to_i32())
+    out.push_str(s)
+}
+
+/// Appends one frame. `body` is packet id followed by payload; `threshold < 0` means uncompressed.
+pub fn put_frame(mut out: std.bytes.Bytes, body: [u8], threshold: i32) {
+    if threshold < 0 {
+        put_var(mut out, body.len().to_i32())
+        out.push_bytes(body)
+        return
+    }
+    let inner = std.bytes.Bytes.with_capacity(body.len() + 8)
+    if body.len() < threshold.to_u64() {
+        inner.push_byte(0u8)
+        inner.push_bytes(body)
+    } else {
+        put_var(mut inner, body.len().to_i32())
+        let z = std.compress.deflate.deflate_zlib_level(body, 4u8)
+        inner.push_bytes(z.view_of())
+    }
+    put_var(mut out, inner.len().to_i32())
+    out.push_bytes(inner.view_of())
+}
+
+pub struct Frame {
+    /// Packet id followed by payload, decompressed.
+    pub body: Vec<u8>
+    pub consumed: u64
+}
+
+/// The next complete frame at the front of `buf`, or `.None` until more bytes arrive.
+pub fn next_frame(buf: [u8], threshold: i32) -> Option<Frame> fails { Bad } {
+    let c = Cur {}
+    let n: u64 = 0
+    let shift: u32 = 0
+    loop {
+        if c.pos >= buf.len() { return .None }
+        let b = buf[c.pos]
+        c.pos += 1
+        n = n | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { break }
+        shift += 7u32
+        if shift > 28u32 { fail Bad.VarInt }
+    }
+    if n == 0 || n > MAX_FRAME { fail Bad.Length }
+    let end = c.pos + n
+    if buf.len() < end { return .None }
+    let frame = buf[c.pos..end]
+    if threshold < 0 {
+        return .Some(Frame { body: copy_bytes(frame), consumed: end })
+    }
+    let f = Cur {}
+    let data_len = get_len(frame, mut f)?
+    if data_len == 0 {
+        return .Some(Frame { body: copy_bytes(frame[f.pos..frame.len()]), consumed: end })
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_FRAME,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+    }
+    let .Ok(inflated) = try std.compress.deflate.inflate_zlib(frame[f.pos..frame.len()], opts) else {
+        fail Bad.Inflate
+    }
+    if inflated.len() != data_len { fail Bad.Length }
+    .Some(Frame { body: inflated, consumed: end })
+}

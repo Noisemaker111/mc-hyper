@@ -1,0 +1,115 @@
+/// A decoded packet as a tree of named values. Every protocol version's packet schema reads
+/// into this shape and writes out of it, so a step between versions only edits the tree.
+namespace refract
+
+pub const K_NULL: u8 = 0
+pub const K_INT: u8 = 1
+pub const K_FLOAT: u8 = 2
+pub const K_STR: u8 = 3
+pub const K_BYTES: u8 = 4
+pub const K_LIST: u8 = 5
+pub const K_STRUCT: u8 = 6
+
+pub struct Node {
+    pub kind: u8 = 0
+    /// NBT tag type (1..=12) when the value came from NBT, else 0.
+    pub tag: u8 = 0
+    /// Set on values decoded from an item slot.
+    pub slot: bool = false
+    pub name: str = ""
+    pub i: i64 = 0
+    pub f: f64 = 0.0
+    pub s: str = ""
+    pub b: Vec<u8> = []
+    pub kids: Vec<u32> = []
+}
+
+pub struct Doc {
+    pub n: Vec<Node> = []
+}
+
+pub fn Doc.add(mut d: Doc, move node: Node) -> u32 {
+    let id = d.n.len().to_u32()
+    d.n.push(node)
+    id
+}
+
+pub fn Doc.null(mut d: Doc) -> u32 { d.add(Node {}) }
+pub fn Doc.int(mut d: Doc, v: i64) -> u32 { d.add(Node { kind: K_INT, i: v }) }
+pub fn Doc.float(mut d: Doc, v: f64) -> u32 { d.add(Node { kind: K_FLOAT, f: v }) }
+pub fn Doc.text(mut d: Doc, v: str) -> u32 { d.add(Node { kind: K_STR, s: v.clone() }) }
+pub fn Doc.bytes(mut d: Doc, move v: Vec<u8>) -> u32 { d.add(Node { kind: K_BYTES, b: v }) }
+pub fn Doc.object(mut d: Doc) -> u32 { d.add(Node { kind: K_STRUCT }) }
+pub fn Doc.list(mut d: Doc) -> u32 { d.add(Node { kind: K_LIST }) }
+
+pub fn Doc.push(mut d: Doc, parent: u32, child: u32) {
+    d.n[parent.to_u64()].kids.push(child)
+}
+
+pub fn Doc.find(d: Doc, parent: u32, name: str) -> Option<u32> {
+    let p = parent.to_u64()
+    for i in 0..d.n[p].kids.len() {
+        let k = d.n[p].kids[i]
+        if d.n[k.to_u64()].name == name { return .Some(k) }
+    }
+    .None
+}
+
+/// Adds or replaces the field `name` of a struct.
+pub fn Doc.set(mut d: Doc, parent: u32, name: str, child: u32) {
+    d.n[child.to_u64()].name = name.clone()
+    let p = parent.to_u64()
+    for i in 0..d.n[p].kids.len() {
+        if d.n[d.n[p].kids[i].to_u64()].name == name {
+            d.n[p].kids[i] = child
+            return
+        }
+    }
+    d.n[p].kids.push(child)
+}
+
+pub fn Doc.set_int(mut d: Doc, parent: u32, name: str, v: i64) {
+    let c = d.int(v)
+    d.set(parent, name, c)
+}
+
+pub fn Doc.set_float(mut d: Doc, parent: u32, name: str, v: f64) {
+    let c = d.float(v)
+    d.set(parent, name, c)
+}
+
+pub fn Doc.set_str(mut d: Doc, parent: u32, name: str, v: str) {
+    let c = d.text(v)
+    d.set(parent, name, c)
+}
+
+/// A number field as an integer; 0 when missing.
+pub fn Doc.num(d: Doc, parent: u32, name: str) -> i64 {
+    let .Some(k) = d.find(parent, name) else { return 0 }
+    d.as_int(k)
+}
+
+pub fn Doc.real(d: Doc, parent: u32, name: str) -> f64 {
+    let .Some(k) = d.find(parent, name) else { return 0.0 }
+    d.as_float(k)
+}
+
+pub fn Doc.string(d: Doc, parent: u32, name: str) -> str {
+    let .Some(k) = d.find(parent, name) else { return "" }
+    d.n[k.to_u64()].s.clone()
+}
+
+pub fn Doc.as_int(d: Doc, id: u32) -> i64 {
+    let i = id.to_u64()
+    if d.n[i].kind == K_FLOAT { return d.n[i].f.to_i64() }
+    d.n[i].i
+}
+
+pub fn Doc.as_float(d: Doc, id: u32) -> f64 {
+    let i = id.to_u64()
+    if d.n[i].kind == K_INT { return d.n[i].i.to_f64() }
+    d.n[i].f
+}
+
+pub fn Doc.count(d: Doc, id: u32) -> u64 { d.n[id.to_u64()].kids.len() }
+pub fn Doc.at(d: Doc, id: u32, i: u64) -> u32 { d.n[id.to_u64()].kids[i] }

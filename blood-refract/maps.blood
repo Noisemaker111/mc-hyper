@@ -1,0 +1,254 @@
+/// Per-client-version tables: registry ids between the 1.21.1 server and one client, the
+/// stand-ins for what the client lacks, and both ends' packet schemas.
+namespace refract
+
+pub const SERVER_PROTO: i32 = 767
+pub const P_1_12_2: i32 = 340
+pub const P_1_20_1: i32 = 763
+pub const P_1_21_1: i32 = 767
+pub const P_1_21_4: i32 = 769
+
+/// A server item the client does not have. `damage` is the resource-pack key: the durability of a
+/// diamond hoe on 1.12.2, CustomModelData above it.
+pub struct Custom {
+    pub server_id: i32
+    pub name: str
+    pub display: str
+    pub base_id: i32
+    pub key: i32
+    pub block: bool
+}
+
+pub struct Tables {
+    pub proto: i32
+    pub server: Schema
+    pub client: Schema
+    /// Server block state to client state (`id << 4 | meta` on 1.12.2).
+    pub blocks: Vec<i32> = []
+    /// Server item to client item (`id << 16 | damage` on 1.12.2).
+    pub items: Vec<i32> = []
+    pub entities: Vec<i32> = []
+    /// Server block id to client block id.
+    pub block_ids: Vec<i32> = []
+    pub sounds: Vec<i32> = []
+    /// Client item back to server item.
+    pub items_back: Map<i64, i32> = Map.new()
+    pub custom: Vec<Custom> = []
+    pub custom_by_server: Map<i64, u64> = Map.new()
+    /// The client's vanilla registry codec (clients from 1.14 on).
+    pub codec: str = ""
+    pub item_names: Vec<str> = []
+    pub item_display: Vec<str> = []
+    pub entity_names: Vec<str> = []
+    /// Packet names whose layout and ids are the same on both ends: forwarded byte for byte.
+    pub same: Map<str, bool> = Map.new()
+}
+
+pub fn supported(proto: i32) -> bool {
+    proto == P_1_12_2 || proto == P_1_20_1 || proto == P_1_21_1 || proto == P_1_21_4
+}
+
+pub fn version_name(proto: i32) -> str {
+    if proto == P_1_12_2 { "1.12.2" } else if proto == P_1_20_1 { "1.20.1" } else if proto == P_1_21_1 { "1.21.1" } else if proto == P_1_21_4 { "1.21.4" } else { "protocol $proto" }
+}
+
+priv fn number(w: str) -> i64 fails { Bad } {
+    try {
+        std.text.parse_i64(w)?
+    } catch {
+        std.Malformed { .. } => fail Bad.Schema,
+        std.Overflow { .. } => fail Bad.Schema,
+    }
+}
+
+/// Expands `(count first step)` triples, appending to `out`.
+priv fn unrle(words: Vec<str>, mut out: Vec<i32>) fails { Bad } {
+    let i: u64 = 1
+    while i + 2 < words.len() {
+        let n = number(words[i])?
+        let first = number(words[i + 1])?
+        let step = number(words[i + 2])?
+        for k in 0..n {
+            out.push((first + k * step).to_i32())
+        }
+        i += 3
+    }
+}
+
+priv fn client_schema_text(proto: i32) -> str {
+    if proto == P_1_12_2 { schema_340() } else if proto == P_1_20_1 { schema_763() } else if proto == P_1_21_4 { schema_769() } else { schema_767() }
+}
+
+pub fn Tables.load(proto: i32) -> Tables fails { Bad } {
+    let server = Schema.load(SERVER_PROTO, schema_767())?
+    let client = Schema.load(proto, client_schema_text(proto))?
+    let t = Tables { proto, server, client }
+    let names = names_767().lines()
+    for li in 0..names.len() {
+        let w = names[li].split(" ")
+        if w.len() < 3 { continue }
+        let id = number(w[1])?.to_u64()
+        if w[0] == "I" {
+            while t.item_names.len() <= id {
+                t.item_names.push("")
+                t.item_display.push("")
+            }
+            t.item_names[id] = w[2].clone()
+            let shown = std.bytes.Bytes.new()
+            for i in 3..w.len() {
+                if i > 3 { shown.push_byte(' ') }
+                shown.push_str(w[i])
+            }
+            t.item_display[id] = try { shown.to_str()? } catch { std.Malformed { .. } => w[2].clone() }
+        } else if w[0] == "E" {
+            while t.entity_names.len() <= id {
+                t.entity_names.push("")
+            }
+            t.entity_names[id] = w[2].clone()
+        }
+    }
+    if proto == SERVER_PROTO { return t }
+
+    let text = if proto == P_1_12_2 { maps_340() } else if proto == P_1_20_1 { maps_763() } else { maps_769() }
+    let lines = text.lines()
+    let back: Vec<i32> = []
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        if line.starts_with("J ") {
+            t.codec = line[2..line.len()].clone()
+            continue
+        }
+        let w = line.split(" ")
+        if w.is_empty() { continue }
+        if w[0] == "B" { unrle(w, mut t.blocks)? }
+        else if w[0] == "I" { unrle(w, mut t.items)? }
+        else if w[0] == "K" { unrle(w, mut t.block_ids)? }
+        else if w[0] == "E" { unrle(w, mut t.entities)? }
+        else if w[0] == "Q" { unrle(w, mut t.sounds)? }
+        else if w[0] == "R" { unrle(w, mut back)? }
+        else if w[0] == "C" && w.len() >= 7 {
+            let shown = std.bytes.Bytes.new()
+            for i in 6..w.len() {
+                if i > 6 { shown.push_byte(' ') }
+                shown.push_str(w[i])
+            }
+            let c = Custom {
+                server_id: number(w[1])?.to_i32(),
+                name: w[2].clone(),
+                base_id: number(w[3])?.to_i32(),
+                key: number(w[4])?.to_i32(),
+                block: number(w[5])? == 1,
+                display: try { shown.to_str()? } catch { std.Malformed { .. } => w[2].clone() },
+            }
+            t.custom_by_server.insert(c.server_id.to_i64(), t.custom.len())
+            t.custom.push(c)
+        }
+    }
+    if proto == P_1_12_2 {
+        // The reverse of the forward map; the first (oldest) server item wins a shared old id.
+        for i in 0..t.items.len() {
+            let old = t.items[i].to_i64()
+            if old != 0 && !t.items_back.contains(old) { t.items_back.insert(old, i.to_i32()) }
+        }
+    } else {
+        for i in 0..back.len() {
+            t.items_back.insert(i.to_i64(), back[i])
+        }
+    }
+    mark_same(mut t)
+    t
+}
+
+/// A structural fingerprint of a packet's layout.
+priv fn shape(s: Schema, t: u32, mut out: std.bytes.Bytes, depth: u64) {
+    let i = t.to_u64()
+    out.push_u64(s.t[i].op.to_u64())
+    out.push_byte('(')
+    if depth > 24 {
+        out.push_byte(')')
+        return
+    }
+    if s.t[i].op == O_REF {
+        let idx = s.t[i].n.to_u64()
+        out.push_str(s.named_names[idx])
+        shape(s, s.named[idx], mut out, depth + 1)
+    } else {
+        out.push_str(s.t[i].name)
+        out.push_i64(s.t[i].n)
+        for k in 0..s.t[i].names.len() {
+            out.push_str(s.t[i].names[k])
+            out.push_byte(',')
+        }
+        for k in 0..s.t[i].nums.len() {
+            out.push_i64(s.t[i].nums[k])
+        }
+        for k in 0..s.t[i].kids.len() {
+            shape(s, s.t[i].kids[k], mut out, depth + 1)
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Packets carrying ids of blocks, items, entities, sounds or biomes, or owned by a step.
+priv fn carries_ids(name: str) -> bool {
+    let list = [
+        "login", "respawn", "map_chunk", "block_change", "multi_block_change", "world_event",
+        "spawn_entity", "entity_metadata", "set_slot", "window_items", "entity_equipment",
+        "sound_effect", "entity_sound_effect", "tags", "world_particles", "explosion", "open_window",
+        "craft_progress_bar", "trade_list", "advancements", "statistics", "declare_recipes",
+        "unlock_recipes", "craft_recipe_response", "block_action", "entity_effect",
+        "remove_entity_effect", "entity_update_attributes", "set_cooldown", "player_chat",
+        "profileless_chat", "damage_event", "chunk_biomes", "window_click", "set_creative_slot",
+        "set_player_inventory", "block_place", "block_dig", "chunk_batch_finished",
+        "resource_pack_receive", "tile_entity_data",
+    ]
+    for i in 0..41 {
+        if list[i] == name { return true }
+    }
+    false
+}
+
+/// Packets 1.12.2 needs rewritten though their layout matches: heights, and channel names.
+priv fn moved_or_renamed(name: str) -> bool {
+    name == "custom_payload" || name == "position" || name == "position_look" || name == "vehicle_move" || name == "entity_teleport" || name == "spawn_position"
+}
+
+priv fn mark_same(mut t: Tables) {
+    for i in 0..t.client.packets.len() {
+        let name = t.client.packets[i].name.clone()
+        if carries_ids(name) { continue }
+        if t.proto == P_1_12_2 && moved_or_renamed(name) { continue }
+        for dir in 0..2 {
+            let d = if dir == 0 { "c" } else { "s" }
+            let .Some(ci) = t.client.packet_by_name("play", d, name) else { continue }
+            let .Some(si) = t.server.packet_by_name("play", d, name) else { continue }
+            let a = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            shape(t.client, t.client.packets[ci].root, mut a, 0)
+            shape(t.server, t.server.packets[si].root, mut b, 0)
+            if a.view_of() == b.view_of() { t.same.insert("$d/$name", true) }
+        }
+    }
+}
+
+pub fn Tables.block(t: Tables, state: i64) -> i64 {
+    if state < 0 || state.to_u64() >= t.blocks.len() { return 0 }
+    t.blocks[state.to_u64()].to_i64()
+}
+
+pub fn Tables.entity(t: Tables, id: i64) -> i64 {
+    if t.entities.is_empty() { return id }
+    if id < 0 || id.to_u64() >= t.entities.len() { return 0 }
+    t.entities[id.to_u64()].to_i64()
+}
+
+pub fn Tables.sound(t: Tables, id: i64) -> i64 {
+    if t.sounds.is_empty() { return id }
+    if id < 0 || id.to_u64() >= t.sounds.len() { return -1 }
+    t.sounds[id.to_u64()].to_i64()
+}
+
+pub fn Tables.item_name(t: Tables, id: i64) -> str {
+    if id < 0 || id.to_u64() >= t.item_names.len() { return "" }
+    t.item_names[id.to_u64()].clone()
+}

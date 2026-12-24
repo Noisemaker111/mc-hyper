@@ -1,0 +1,401 @@
+/// One player's translation: client bytes and server bytes in, the other side's bytes out. No I/O,
+/// so the standalone proxy and an embedding server drive it the same way.
+namespace refract
+
+pub const M_HANDSHAKE: u8 = 0
+pub const M_STATUS: u8 = 1
+pub const M_LOGIN: u8 = 2
+pub const M_CONFIG: u8 = 3
+pub const M_PLAY: u8 = 4
+/// A client on the server's own version: bytes are forwarded untouched.
+pub const M_PASSTHROUGH: u8 = 5
+pub const M_CLOSED: u8 = 6
+
+/// Tables for every client version, loaded once and shared by all sessions.
+pub struct Library {
+    pub v340: Tables
+    pub v763: Tables
+    pub v767: Tables
+    pub v769: Tables
+}
+
+pub fn Library.load() -> Library fails { Bad } {
+    Library {
+        v340: Tables.load(P_1_12_2)?,
+        v763: Tables.load(P_1_20_1)?,
+        v767: Tables.load(P_1_21_1)?,
+        v769: Tables.load(P_1_21_4)?,
+    }
+}
+
+pub struct Session {
+    pub proto: i32 = 0
+    pub mode: u8 = M_HANDSHAKE
+    /// The same phases, as the server sees this connection.
+    pub up: u8 = M_HANDSHAKE
+    pub client_rx: std.bytes.Bytes
+    pub server_rx: std.bytes.Bytes
+    pub to_client: std.bytes.Bytes
+    pub to_server: std.bytes.Bytes
+    pub up_threshold: i32 = -1
+    /// Server play packets that arrived before the client finished its own configuration.
+    pub waiting: Vec<Vec<u8>> = []
+    pub name: str = ""
+    pub server_biomes: Vec<str> = []
+    pub server_dimensions: Vec<str> = []
+    /// Every registry the server listed, by name: tags refer to entries by number.
+    pub server_registries: Map<str, Vec<str>> = Map.new()
+    /// The server's tags packet, for a client that must be sent its own copy.
+    pub server_tags: Vec<u8> = []
+    pub client_waiting: bool = false
+    /// The client said it has its own vanilla registry data.
+    pub client_has_core: bool = false
+    pub biome_map: Vec<i32> = []
+    pub client_biomes: u64 = 64
+    pub client_dimensions: Vec<str> = []
+    pub dimension: str = "minecraft:overworld"
+    pub entity_types: Map<i64, i64> = Map.new()
+    pub window_menu: i64 = -1
+    pub window_id: i64 = 0
+    pub state_id: i64 = 0
+    /// Server item ids in the hotbar and the selected slot, for 1.12.2's item use.
+    pub hotbar: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pub held: u64 = 0
+    pub window_size: u64 = 46
+    /// Block-interaction counter, and the click that still waits for the server's answer before
+    /// the item itself is used (see `after_click`).
+    pub sequence: i64 = 0
+    pub pending_use: i64 = -1
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub pack_url: str = ""
+    pub pack_hash: str = ""
+    pub pack_offered: bool = false
+    /// Why the connection is being closed, for the host's log.
+    pub closed: str = ""
+    /// Server packets this client's version has no form for, by name.
+    pub dropped: Map<str, u64> = Map.new()
+    pub forwarded: u64 = 0
+    pub translated: u64 = 0
+    pub motd: str = "A Minecraft server"
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        client_rx: std.bytes.Bytes.new(),
+        server_rx: std.bytes.Bytes.new(),
+        to_client: std.bytes.Bytes.new(),
+        to_server: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Session.close(mut s: Session, why: str) {
+    s.mode = M_CLOSED
+    s.closed = why.clone()
+}
+
+pub fn Session.drop_packet(mut s: Session, name: str) {
+    let n = s.dropped.lookup(name) ?? 0
+    s.dropped.insert(name.clone(), n + 1)
+}
+
+pub fn Session.send_down(mut s: Session, body: [u8]) {
+    put_frame(mut s.to_client, body, -1)
+}
+
+pub fn Session.send_up(mut s: Session, body: [u8]) {
+    put_frame(mut s.to_server, body, s.up_threshold)
+}
+
+pub fn Library.tables_passthrough(proto: i32) -> bool { proto == SERVER_PROTO }
+
+/// Encodes `root` as the named packet of `schema`; an unencodable packet is counted and skipped.
+pub fn emit(schema: Schema, mut s: Session, down: bool, state: str, name: str, d: Doc, root: u32) {
+    let dir = if down { "c" } else { "s" }
+    let .Some(at) = schema.packet_by_name(state, dir, name) else {
+        s.drop_packet(name)
+        return
+    }
+    try {
+        let out = encode_packet(schema, at, d, root)?
+        if down { s.send_down(out.view_of()) } else { s.send_up(out.view_of()) }
+    } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => s.drop_packet(name),
+    }
+}
+
+/// Decodes a packet body (id and payload) of `schema`, returning its name.
+pub struct Read {
+    pub name: str
+    pub at: u64
+    pub id_len: u64
+}
+
+pub fn read_head(schema: Schema, state: str, dir: str, body: [u8]) -> Option<Read> fails { Bad } {
+    let c = Cur {}
+    let id = get_var(body, mut c)?
+    let .Some(at) = schema.packet_by_id(state, dir, id) else { return .None }
+    .Some(Read { name: schema.packets[at].name.clone(), at, id_len: c.pos })
+}
+
+priv fn status_json(t: Session, proto: i32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":{\"name\":\"Refract 1.12.2-1.21.4\",\"protocol\":")
+    let shown = if supported(proto) { proto } else { SERVER_PROTO }
+    out.push_i64(shown.to_i64())
+    out.push_str("},\"players\":{\"max\":20,\"online\":0},\"description\":{\"text\":")
+    json_quote(t.motd, mut out)
+    out.push_str("}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn refuse(lib: Library, mut s: Session, why: str) {
+    if s.mode == M_LOGIN {
+        let d = Doc {}
+        let root = d.object()
+        let json = std.bytes.Bytes.new()
+        json.push_str("{\"text\":")
+        json_quote(why, mut json)
+        json.push_byte('}')
+        d.set_str(root, "reason", try { json.to_str()? } catch { std.Malformed { .. } => "{}" })
+        emit(lib.v767.server, mut s, true, "login", "disconnect", d, root)
+    }
+    s.close(why)
+}
+
+priv fn handshake(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
+    let c = Cur {}
+    let id = get_var(body, mut c)?
+    if id != 0 { fail Bad.Schema }
+    s.proto = get_var(body, mut c)?
+    let _ = get_str(body, mut c)?
+    let _ = get_be(body, mut c, 2)?
+    let next = get_var(body, mut c)?
+    if s.proto == SERVER_PROTO {
+        s.mode = M_PASSTHROUGH
+        put_frame(mut s.to_server, body, -1)
+        return
+    }
+    if next == 1 {
+        s.mode = M_STATUS
+    } else {
+        s.mode = M_LOGIN
+        if !supported(s.proto) { refuse(lib, mut s, "Use Minecraft 1.12.2, 1.20.1, 1.21.1 or 1.21.4 on this server.") }
+    }
+}
+
+priv fn status(mut s: Session, body: [u8]) fails { Bad } {
+    let c = Cur {}
+    let id = get_var(body, mut c)?
+    if id == 0 {
+        let out = std.bytes.Bytes.new()
+        put_var(mut out, 0)
+        put_str(mut out, status_json(s, s.proto))
+        s.send_down(out.view_of())
+    } else {
+        s.send_down(body)
+    }
+}
+
+pub fn Library.client(lib: Library, proto: i32) -> view Tables {
+    if proto == P_1_12_2 { lib.v340 } else if proto == P_1_20_1 { lib.v763 } else if proto == P_1_21_4 { lib.v769 } else { lib.v767 }
+}
+
+/// Starts the server side of the login once the client has said who it is.
+priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
+    let t = lib.client(s.proto)
+    let .Some(r) = read_head(t.client, "login", "s", body)? else { return }
+    if r.name == "login_acknowledged" {
+        start_client_config(t, mut s)?
+        return
+    }
+    if r.name != "login_start" { return }
+    let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
+    s.name = x.doc.string(x.root, "username")
+    let d = Doc {}
+    let hs = d.object()
+    d.set_int(hs, "protocolVersion", SERVER_PROTO.to_i64())
+    d.set_str(hs, "serverHost", "localhost")
+    d.set_int(hs, "serverPort", 25565)
+    d.set_int(hs, "nextState", 2)
+    emit(lib.v767.server, mut s, false, "handshaking", "set_protocol", d, hs)
+    let start = d.object()
+    d.set_str(start, "username", s.name)
+    emit(lib.v767.server, mut s, false, "login", "login_start", d, start)
+    s.up = M_LOGIN
+}
+
+priv fn server_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
+    let t = lib.client(s.proto)
+    let server = lib.v767.server
+    let .Some(r) = read_head(server, "login", "c", body)? else { return }
+    let x = decode_packet(server, r.at, body[r.id_len..body.len()])?
+    let d = x.doc
+    let root = x.root
+    if r.name == "compress" {
+        s.up_threshold = d.num(root, "threshold").to_i32()
+    } else if r.name == "disconnect" {
+        refuse(lib, mut s, "Server refused the login: ${d.string(root, "reason")}")
+    } else if r.name == "encryption_begin" {
+        refuse(lib, mut s, "Refract needs the server in offline mode (online-mode=false).")
+    } else if r.name == "login_plugin_request" {
+        let out = d.object()
+        d.set_int(out, "messageId", d.num(root, "messageId"))
+        emit(server, mut s, false, "login", "login_plugin_response", d, out)
+    } else if r.name == "success" {
+        let ack = d.object()
+        emit(server, mut s, false, "login", "login_acknowledged", d, ack)
+        s.up = M_CONFIG
+        let cfg = d.object()
+        d.set_str(cfg, "locale", "en_us")
+        d.set_int(cfg, "viewDistance", 10)
+        d.set_int(cfg, "skinParts", 127)
+        d.set_int(cfg, "mainHand", 1)
+        d.set_int(cfg, "chatColors", 1)
+        d.set_int(cfg, "enableServerListing", 1)
+        emit(server, mut s, false, "configuration", "settings", d, cfg)
+        if s.proto == P_1_12_2 {
+            // 1.12.2 reads the id as a dashed string.
+            let uuid = d.find(root, "uuid")
+            let text = if uuid is .Some(u) { dashed(d.n[u.to_u64()].b.view_of()) } else { "" }
+            d.set_str(root, "uuid", text)
+            s.mode = M_PLAY
+        } else if s.proto == P_1_20_1 {
+            s.mode = M_PLAY
+        }
+        emit(t.client, mut s, true, "login", "success", d, root)
+    }
+}
+
+pub fn dashed(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    for i in 0..b.len() {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte(hex.byte((b[i] >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b[i] & 15u8).to_u64()))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn server_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
+    let server = lib.v767.server
+    let .Some(r) = read_head(server, "configuration", "c", body)? else { return }
+    let x = decode_packet(server, r.at, body[r.id_len..body.len()])?
+    let d = x.doc
+    let root = x.root
+    if r.name == "select_known_packs" {
+        // Claim no built-in data so the server sends every registry entry by name.
+        let out = d.object()
+        let none = d.list()
+        d.set(out, "packs", none)
+        emit(server, mut s, false, "configuration", "select_known_packs", d, out)
+    } else if r.name == "registry_data" {
+        let id = d.string(root, "id")
+        if d.find(root, "entries") is .Some(list) {
+            let keys: Vec<str> = []
+            for i in 0..d.count(list) {
+                keys.push(d.string(d.at(list, i), "key"))
+            }
+            s.server_registries.insert(id.clone(), keys)
+            for i in 0..d.count(list) {
+                let key = d.string(d.at(list, i), "key")
+                if id == "minecraft:worldgen/biome" { s.server_biomes.push(key.clone()) }
+                if id == "minecraft:dimension_type" { s.server_dimensions.push(key.clone()) }
+            }
+        }
+    } else if r.name == "tags" {
+        s.server_tags = copy_bytes(body)
+    } else if r.name == "keep_alive" {
+        emit(server, mut s, false, "configuration", "keep_alive", d, root)
+    } else if r.name == "ping" {
+        emit(server, mut s, false, "configuration", "pong", d, root)
+    } else if r.name == "disconnect" {
+        s.close("Server closed during configuration")
+    } else if r.name == "finish_configuration" {
+        let ack = d.object()
+        emit(server, mut s, false, "configuration", "finish_configuration", d, ack)
+        s.up = M_PLAY
+        build_biome_map(lib.client(s.proto), mut s)
+        if s.client_waiting {
+            s.client_waiting = false
+            finish_client_config(lib.client(s.proto), mut s)?
+        }
+        flush_waiting(lib, mut s)?
+    }
+}
+
+priv fn flush_waiting(lib: Library, mut s: Session) fails { Bad } {
+    if s.mode != M_PLAY || s.up != M_PLAY { return }
+    let queued = std.mem.take(mut s.waiting)
+    for i in 0..queued.len() {
+        server_play(lib.client(s.proto), mut s, queued[i].view_of())?
+    }
+}
+
+priv fn client_config(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
+    let t = lib.client(s.proto)
+    let .Some(r) = read_head(t.client, "configuration", "s", body)? else { return }
+    if r.name == "select_known_packs" {
+        let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
+        s.client_has_core = x.doc.find(x.root, "packs") is .Some(list) && x.doc.count(list) > 0
+        // The tags sent with the registries are the server's, so it must have sent them.
+        if s.up == M_PLAY { finish_client_config(t, mut s)? } else { s.client_waiting = true }
+    } else if r.name == "finish_configuration" {
+        s.mode = M_PLAY
+        flush_waiting(lib, mut s)?
+    }
+}
+
+priv fn consume(mut rx: std.bytes.Bytes, n: u64) {
+    let rest = std.bytes.Bytes.with_capacity(rx.len() - n)
+    let all = rx.view_of()
+    rest.push_bytes(all[n..all.len()])
+    rx = rest
+}
+
+/// Takes bytes from the player's game.
+pub fn feed_client(lib: Library, mut s: Session, data: [u8]) fails { Bad } {
+    if s.mode == M_PASSTHROUGH {
+        s.to_server.push_bytes(data)
+        return
+    }
+    s.client_rx.push_bytes(data)
+    while s.mode != M_CLOSED && s.mode != M_PASSTHROUGH {
+        let .Some(f) = next_frame(s.client_rx.view_of(), -1)? else { break }
+        consume(mut s.client_rx, f.consumed)
+        let body = f.body.view_of()
+        if s.mode == M_HANDSHAKE { handshake(lib, mut s, body)? }
+        else if s.mode == M_STATUS { status(mut s, body)? }
+        else if s.mode == M_LOGIN { client_login(lib, mut s, body)? }
+        else if s.mode == M_CONFIG { client_config(lib, mut s, body)? }
+        else { client_play(lib.client(s.proto), mut s, body)? }
+    }
+    if s.mode == M_PASSTHROUGH {
+        s.to_server.push_bytes(s.client_rx.view_of())
+        s.client_rx.clear()
+    }
+}
+
+/// Takes bytes from the server.
+pub fn feed_server(lib: Library, mut s: Session, data: [u8]) fails { Bad } {
+    if s.mode == M_PASSTHROUGH {
+        s.to_client.push_bytes(data)
+        return
+    }
+    s.server_rx.push_bytes(data)
+    while s.mode != M_CLOSED {
+        let .Some(f) = next_frame(s.server_rx.view_of(), s.up_threshold)? else { break }
+        consume(mut s.server_rx, f.consumed)
+        let body = f.body.view_of()
+        if s.up == M_LOGIN { server_login(lib, mut s, body)? }
+        else if s.up == M_CONFIG { server_config(lib, mut s, body)? }
+        else if s.up == M_PLAY {
+            if s.mode == M_PLAY {
+                server_play(lib.client(s.proto), mut s, body)?
+            } else {
+                s.waiting.push(copy_bytes(body))
+            }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+/// Translator behaviour, driven through the same byte-level calls the proxy makes.
+namespace refract
+
+priv fn packet(schema: Schema, state: str, dir: str, name: str, d: Doc, root: u32) -> std.bytes.Bytes fails { Bad } {
+    let .Some(at) = schema.packet_by_name(state, dir, name) else { fail Bad.Schema }
+    encode_packet(schema, at, d, root)?
+}
+
+priv fn framed(body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, body.view_of(), -1)
+    out
+}
+
+/// Takes the next frame off `out` and decodes it as a client would.
+priv fn read_as(schema: Schema, state: str, mut out: std.bytes.Bytes) -> (str, Decoded) fails { Bad } {
+    let .Some(f) = next_frame(out.view_of(), -1)? else { fail Bad.Truncated }
+    let body = f.body.view_of()
+    let .Some(r) = read_head(schema, state, "c", body)? else { fail Bad.Schema }
+    let x = decode_packet(schema, r.at, body[r.id_len..body.len()])?
+    let rest = std.bytes.Bytes.new()
+    let all = out.view_of()
+    rest.push_bytes(all[f.consumed..all.len()])
+    out = rest
+    (r.name.clone(), x)
+}
+
+priv fn item_id(t: Tables, name: str) -> i64 {
+    for i in 0..t.item_names.len() {
+        if t.item_names[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn server_stack(mut d: Doc, id: i64, count: i64) -> u32 {
+    let s = d.object()
+    d.set_int(s, "itemCount", count)
+    d.set_int(s, "itemId", id)
+    let a = d.list()
+    d.set(s, "components", a)
+    let b = d.list()
+    d.set(s, "removeComponents", b)
+    d.n[s.to_u64()].slot = true
+    s
+}
+
+test "a compressed frame comes back whole, and a partial one waits" {
+    let body: Vec<u8> = []
+    for i in 0..600 {
+        body.push((i % 7).to_u8())
+    }
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, body.view_of(), 256)
+    assert out.len() < 600
+    let all = out.view_of()
+    assert (next_frame(all[0..all.len() - 1], 256)?).is_none()
+    let .Some(f) = next_frame(all, 256)? else { fail Bad.Truncated }
+    assert f.body.view_of() == body.view_of() && f.consumed == all.len()
+}
+
+test "a truncated or oversized packet is refused, not read past its end" {
+    let t = Tables.load(P_1_20_1)?
+    let .Some(at) = t.server.packet_by_name("play", "c", "block_change") else { fail Bad.Schema }
+    let short: Vec<u8> = [0u8, 1u8]
+    let got = try decode_packet(t.server, at, short.view_of())
+    assert got.is_err()
+    let huge: Vec<u8> = [255u8, 255u8, 255u8, 127u8]
+    let got2 = try next_frame(huge.view_of(), -1)
+    assert got2.is_err()
+}
+
+test "newer blocks and items map to what each client has" {
+    let old = Tables.load(P_1_12_2)?
+    let wind = item_id(old, "wind_charge")
+    let .Some(at) = old.custom_by_server.lookup(wind) else { fail Bad.Schema }
+    // A numbered, unbreakable diamond hoe, which the resource pack draws as a Wind Charge.
+    assert old.custom[at].base_id == 293 && old.custom[at].display == "Wind Charge"
+    assert old.items[wind.to_u64()] == 293 * 65536 + old.custom[at].key
+    // Stone keeps its number; copper (block 24 of the newer game) shows as orange terracotta.
+    assert old.block(1) == 16
+    let found = false
+    for i in 0..old.blocks.len() {
+        if old.blocks[i] == 159 * 16 + 1 { found = true }
+    }
+    assert found
+    let v763 = Tables.load(P_1_20_1)?
+    assert v763.custom_by_server.contains(item_id(v763, "wind_charge"))
+    let v769 = Tables.load(P_1_21_4)?
+    assert v769.custom.is_empty()
+}
+
+test "a Wind Charge reaches 1.12.2 as a named stand-in and comes back as itself" {
+    let t = Tables.load(P_1_12_2)?
+    let wind = item_id(t, "wind_charge")
+    let d = Doc {}
+    let root = d.object()
+    d.set_int(root, "windowId", 0)
+    d.set_int(root, "slot", 36)
+    let stack = server_stack(mut d, wind, 16)
+    d.set(root, "item", stack)
+    convert_slots(t, mut d, root, false)
+    let out = packet(t.client, "play", "c", "set_slot", d, root)?
+    let .Some(at) = t.client.packet_by_name("play", "c", "set_slot") else { fail Bad.Schema }
+    let body = out.view_of()
+    let back = decode_packet(t.client, at, body[1..body.len()])?
+    let .Some(item) = back.doc.find(back.root, "item") else { fail Bad.Schema }
+    assert back.doc.num(item, "blockId") == 293 && back.doc.num(item, "itemCount") == 16
+    let doc = back.doc
+    convert_slots(t, mut doc, back.root, true)
+    assert doc.num(item, "itemId") == wind && doc.num(item, "itemCount") == 16
+}
+
+test "a 1.12.2 client logs in through a 1.21.1 server and reads chat in its own format" {
+    let lib = Library.load()?
+    let s = Session.new()
+    let old = lib.v340
+    let new = lib.v767
+    let d = Doc {}
+    let hs = d.object()
+    d.set_int(hs, "protocolVersion", 340)
+    d.set_str(hs, "serverHost", "localhost")
+    d.set_int(hs, "nextState", 2)
+    let a = framed(packet(old.client, "handshaking", "s", "set_protocol", d, hs)?)
+    feed_client(lib, mut s, a.view_of())?
+    let start = d.object()
+    d.set_str(start, "username", "tester")
+    let b = framed(packet(old.client, "login", "s", "login_start", d, start)?)
+    feed_client(lib, mut s, b.view_of())?
+    // The server is greeted in its own version.
+    assert !s.to_server.is_empty() && s.up == M_LOGIN
+    let ok = d.object()
+    d.set_str(ok, "username", "tester")
+    let c = framed(packet(new.server, "login", "c", "success", d, ok)?)
+    feed_server(lib, mut s, c.view_of())?
+    let (name, _success) = read_as(old.client, "login", mut s.to_client)?
+    assert name == "success" && s.mode == M_PLAY && s.up == M_CONFIG
+    let done = d.object()
+    let f = framed(packet(new.server, "configuration", "c", "finish_configuration", d, done)?)
+    feed_server(lib, mut s, f.view_of())?
+    assert s.up == M_PLAY
+    let said = d.object()
+    let text = d.add(Node { kind: K_STR, tag: 8u8, s: "hello" })
+    d.set(said, "content", text)
+    let g = framed(packet(new.server, "play", "c", "system_chat", d, said)?)
+    feed_server(lib, mut s, g.view_of())?
+    let (chat, x) = read_as(old.client, "play", mut s.to_client)?
+    assert chat == "chat" && x.doc.string(x.root, "message") == "{\"text\":\"hello\"}"
+}
+
+test "a client on the server's own version is forwarded byte for byte" {
+    let lib = Library.load()?
+    let s = Session.new()
+    let d = Doc {}
+    let hs = d.object()
+    d.set_int(hs, "protocolVersion", 767)
+    d.set_str(hs, "serverHost", "localhost")
+    d.set_int(hs, "nextState", 2)
+    let a = framed(packet(lib.v767.client, "handshaking", "s", "set_protocol", d, hs)?)
+    feed_client(lib, mut s, a.view_of())?
+    assert s.mode == M_PASSTHROUGH && s.to_server.view_of() == a.view_of()
+    let raw: Vec<u8> = [9u8, 8u8, 7u8]
+    feed_server(lib, mut s, raw.view_of())?
+    assert s.to_client.view_of() == raw.view_of()
+}
+
+test "every tag 1.21.4's registry data mentions is declared, even when the server sends none" {
+    let t = Tables.load(P_1_21_4)?
+    let names = referenced_tags(t)
+    assert names.contains("minecraft:enchantable/head_armor")
+    let d = Doc {}
+    let groups: Vec<u32> = []
+    declare_missing_tags(t, mut d, mut groups)
+    assert groups.len() == 5 && d.string(groups[0], "tagType") == "minecraft:item"
+    let .Some(tags) = d.find(groups[0], "tags") else { fail Bad.Schema }
+    assert d.count(tags) == names.len()
+}

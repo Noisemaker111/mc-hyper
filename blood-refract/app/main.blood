@@ -1,0 +1,407 @@
+/// Standalone Refract: a TCP proxy in front of any offline-mode 1.21.1 Minecraft server.
+///
+///     refract-proxy --listen 0.0.0.0:25565 --server 127.0.0.1:25566 \
+///         --client-jar client-1.21.1.jar --pack-listen 0.0.0.0:8163 --pack-url http://my.host:8163
+namespace refract_proxy
+
+priv const TOKEN_LISTENER: u64 = 0
+priv const TOKEN_PACK: u64 = 1
+priv const TOKEN_BASE: u64 = 16
+/// Bytes a side may have queued before the other side stops being read.
+priv const HIGH_WATER: u64 = 8_388_608
+
+struct Options {
+    listen: str = "127.0.0.1:25565"
+    server: str = "127.0.0.1:25566"
+    client_jar: str = ""
+    pack_listen: str = "127.0.0.1:8163"
+    pack_url: str = "http://127.0.0.1:8163"
+    motd: str = "A Minecraft server (Refract)"
+}
+
+struct Link {
+    active: bool = false
+    client: i32 = -1
+    server: i32 = -1
+    session: refract.Session
+}
+
+/// A resource-pack download in progress.
+struct Download {
+    fd: i32 = -1
+    request: std.bytes.Bytes
+    reply: std.bytes.Bytes
+}
+
+struct Packs {
+    p340: refract.Pack
+    p763: refract.Pack
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("refract: $line")
+}
+
+priv fn parse_options() -> Option<Options> needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if i + 1 >= args.len() {
+            say("usage: refract-proxy [--listen ip:port] [--server ip:port] [--client-jar path] [--pack-listen ip:port] [--pack-url url] [--motd text]")
+            return .None
+        }
+        let v = args[i + 1].clone()
+        if a == "--listen" { o.listen = v }
+        else if a == "--server" { o.server = v }
+        else if a == "--client-jar" { o.client_jar = v }
+        else if a == "--pack-listen" { o.pack_listen = v }
+        else if a == "--pack-url" { o.pack_url = v }
+        else if a == "--motd" { o.motd = v }
+        else {
+            say("unknown option $a")
+            return .None
+        }
+        i += 2
+    }
+    .Some(o)
+}
+
+priv fn nonblocking(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    set?
+}
+
+priv fn listen_on(spec: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse(spec)?
+    let opts = std.sys.ListenOptions { reuse_addr: true }
+    let fd = std.sys.Net.listen(addr, opts)?
+    let raw = std.os.into_raw(move fd)
+    nonblocking(raw)?
+    raw
+}
+
+priv fn accept_raw(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
+    let got: Option<i32> = try {
+        let fd = std.sys.Net.accept_nonblocking(l)?
+        Option.Some(std.os.into_raw(move fd))
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let _ = std.os.into_raw(move l)
+    got
+}
+
+priv fn dial(spec: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse(spec)?
+    let fd = std.sys.Net.connect(addr, .None)?
+    let raw = std.os.into_raw(move fd)
+    nonblocking(raw)?
+    raw
+}
+
+/// Reads what is there; false when the peer is gone.
+priv fn receive(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        let fd = std.os.from_raw(raw)
+        let r: i32 = try {
+            let n = std.sys.Net.recv_upto(fd, mut into, 65536)?
+            if n == 0u64 { 2 } else { 1 }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+            },
+        }
+        let _ = std.os.into_raw(move fd)
+        if r == 0 { return true }
+        if r == 2 { return false }
+        if into.len() > HIGH_WATER { return true }
+    }
+    true
+}
+
+/// Writes as much of `tx` as the socket takes; false when the peer is gone.
+priv fn send(raw: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.is_empty() { return true }
+    let fd = std.os.from_raw(raw)
+    let sent: u64 = 0
+    let alive = true
+    while sent < tx.len() {
+        let n: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { -1i64 } else { -2i64 }
+            },
+        }
+        if n == -2 { alive = false }
+        if n <= 0 { break }
+        sent += n.to_u64()
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent > 0 {
+        let rest = std.bytes.Bytes.with_capacity(tx.len() - sent)
+        let all = tx.view_of()
+        rest.push_bytes(all[sent..all.len()])
+        tx = rest
+    }
+    alive
+}
+
+priv fn watch(mut poller: std.sys.Poller, raw: i32, token: u64, writable: bool, fresh: bool) -> bool needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if writable { interest = std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable) }
+    try {
+        if fresh {
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token }, interest)?
+        } else {
+            std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: token }, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn hang_up(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Net, std.sys.Poll } {
+    if raw < 0 { return }
+    let _ok: bool = try {
+        std.sys.Poll.deregister(mut poller, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_link(mut poller: std.sys.Poller, mut links: Vec<Link>, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if !links[at].active { return }
+    links[at].active = false
+    let name = links[at].session.name.clone()
+    if !name.is_empty() {
+        let lost = std.bytes.Bytes.new()
+        for n in links[at].session.dropped.keys_view() {
+            lost.push_str(" $n=${links[at].session.dropped.lookup(n) ?? 0}")
+        }
+        let lost_text = try { lost.to_str()? } catch { std.Malformed { .. } => "" }
+        say("$name left (${refract.version_name(links[at].session.proto)}; ${links[at].session.forwarded} packets forwarded, ${links[at].session.translated} translated; not shown:$lost_text) ${links[at].session.closed}")
+    }
+    hang_up(mut poller, links[at].client)
+    hang_up(mut poller, links[at].server)
+    links[at].client = -1
+    links[at].server = -1
+    links[at].session = refract.Session.new()
+}
+
+/// Flushes both directions; returns false when the link is done.
+priv fn flush_link(mut poller: std.sys.Poller, mut links: Vec<Link>, at: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !send(links[at].client, mut links[at].session.to_client) { return false }
+    if !send(links[at].server, mut links[at].session.to_server) { return false }
+    if links[at].session.to_client.len() > HIGH_WATER * 4 || links[at].session.to_server.len() > HIGH_WATER * 4 { return false }
+    let a = watch(mut poller, links[at].client, TOKEN_BASE + at * 2, !links[at].session.to_client.is_empty(), false)
+    let b = watch(mut poller, links[at].server, TOKEN_BASE + at * 2 + 1, !links[at].session.to_server.is_empty(), false)
+    a && b
+}
+
+priv fn pack_reply(packs: Packs, request: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let body: Option<u64> = if request.starts_with("GET /refract-340.zip ") { .Some(340) } else if request.starts_with("GET /refract-763.zip ") { .Some(763) } else { .None }
+    if body is .Some(which) {
+        let n = if which == 340 { packs.p340.zip.len() } else { packs.p763.zip.len() }
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: $n\r\nConnection: close\r\n\r\n")
+        if which == 340 { out.push_bytes(packs.p340.zip.view_of()) } else { out.push_bytes(packs.p763.zip.view_of()) }
+    } else {
+        out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    out
+}
+
+priv fn build_packs(lib: refract.Library, jar_path: str) -> Packs needs { std.sys.Fs, std.sys.Stdio } {
+    let packs = Packs { p340: refract.Pack {}, p763: refract.Pack {} }
+    if jar_path.is_empty() {
+        say("no --client-jar: older players see stand-ins without the newer textures")
+        return packs
+    }
+    let read = try std.sys.Fs.read(jar_path)
+    let .Ok(jar) = read else {
+        say("cannot read $jar_path: no resource pack")
+        return packs
+    }
+    try {
+        packs.p340 = refract.build_pack(lib.v340, jar.view_of())?
+        packs.p763 = refract.build_pack(lib.v763, jar.view_of())?
+    } catch {
+        e => say("resource pack failed: ${e}"),
+    }
+    say("resource packs: 1.12.2 ${packs.p340.items} items (${packs.p340.untextured} without a texture), 1.20.1 ${packs.p763.items} items (${packs.p763.untextured} without)")
+    packs
+}
+
+priv fn serve(o: Options) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, refract.Bad } {
+    let lib = refract.Library.load()?
+    let packs = build_packs(lib, o.client_jar)
+    let listener = listen_on(o.listen)?
+    let pack_listener = listen_on(o.pack_listen)?
+    let poller = std.sys.Poll.open()?
+    let ok_a = watch(mut poller, listener, TOKEN_LISTENER, false, true)
+    let ok_b = watch(mut poller, pack_listener, TOKEN_PACK, false, true)
+    if !ok_a || !ok_b {
+        say("cannot watch the listeners")
+        return
+    }
+    say("listening on ${o.listen}, server ${o.server}, packs on ${o.pack_listen}")
+    let links: Vec<Link> = []
+    let downloads: Vec<Download> = []
+    let events = Vec.with_capacity<std.sys.PollEvent>(128)
+    let inbound = std.bytes.Bytes.with_capacity(65536)
+    while !links.is_empty() || listener >= 0 {
+        let _n: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .None)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            let token = ev.token.raw
+            if token == TOKEN_LISTENER {
+                while accept_raw(listener) is .Some(client) {
+                    let server: Option<i32> = try {
+                        Option.Some(dial(o.server)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                        std.Malformed { .. } => Option.None,
+                    }
+                    let .Some(up) = server else {
+                        say("the server at ${o.server} is not answering")
+                        let fd = std.os.from_raw(client)
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    let at = links.len()
+                    for i in 0..links.len() {
+                        if !links[i].active {
+                            at = i
+                            break
+                        }
+                    }
+                    let session = refract.Session.new()
+                    session.motd = o.motd.clone()
+                    let link = Link { active: true, client, server: up, session }
+                    if at == links.len() { links.push(link) } else { links[at] = link }
+                    let a = watch(mut poller, client, TOKEN_BASE + at * 2, false, true)
+                    let b = watch(mut poller, up, TOKEN_BASE + at * 2 + 1, false, true)
+                    if !a || !b { close_link(mut poller, mut links, at) }
+                }
+            } else if token == TOKEN_PACK {
+                while accept_raw(pack_listener) is .Some(fd) {
+                    let at = downloads.len()
+                    for i in 0..downloads.len() {
+                        if downloads[i].fd < 0 {
+                            at = i
+                            break
+                        }
+                    }
+                    let dl = Download { fd, request: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new() }
+                    if at == downloads.len() { downloads.push(dl) } else { downloads[at] = dl }
+                    // Downloads are tagged from the top of the token space.
+                    let ok = watch(mut poller, fd, std.u64.MAX - 1 - at, false, true)
+                    if !ok {
+                        hang_up(mut poller, fd)
+                        downloads[at].fd = -1
+                    }
+                }
+            } else if token > std.u64.MAX / 2 {
+                let at = std.u64.MAX - 1 - token
+                if at >= downloads.len() || downloads[at].fd < 0 { continue }
+                let fd = downloads[at].fd
+                let alive = true
+                if downloads[at].reply.is_empty() && (ev.readable || ev.hangup) {
+                    alive = receive(fd, mut downloads[at].request) && downloads[at].request.len() < 16384
+                    let text = try { refract.utf8(downloads[at].request.view_of())? } catch { refract.Bad.Utf8 => "", _ => ? }
+                    if text.contains("\r\n\r\n") {
+                        downloads[at].reply = pack_reply(packs, text)
+                    }
+                }
+                let done = false
+                if !downloads[at].reply.is_empty() {
+                    if !send(fd, mut downloads[at].reply) { alive = false }
+                    done = downloads[at].reply.is_empty()
+                    if !done && alive { alive = watch(mut poller, fd, token, true, false) }
+                }
+                if done || !alive {
+                    hang_up(mut poller, fd)
+                    downloads[at].fd = -1
+                }
+            } else if token >= TOKEN_BASE {
+                let at = (token - TOKEN_BASE) / 2
+                let from_server = (token - TOKEN_BASE) % 2 == 1
+                if at >= links.len() || !links[at].active { continue }
+                let alive = !ev.error
+                if alive && (ev.readable || ev.hangup) {
+                    inbound.clear()
+                    let fd = if from_server { links[at].server } else { links[at].client }
+                    alive = receive(fd, mut inbound)
+                    if !inbound.is_empty() {
+                        let fed: bool = try {
+                            if from_server {
+                                if links[at].session.pack_url.is_empty() && !links[at].session.pack_offered {
+                                    let proto = links[at].session.proto
+                                    if proto == 340 && packs.p340.items > 0 {
+                                        links[at].session.pack_url = "${o.pack_url}/refract-340.zip"
+                                        links[at].session.pack_hash = packs.p340.hash.clone()
+                                    } else if proto == 763 && packs.p763.items > 0 {
+                                        links[at].session.pack_url = "${o.pack_url}/refract-763.zip"
+                                        links[at].session.pack_hash = packs.p763.hash.clone()
+                                    }
+                                }
+                                refract.feed_server(lib, mut links[at].session, inbound.view_of())?
+                            } else {
+                                refract.feed_client(lib, mut links[at].session, inbound.view_of())?
+                            }
+                            true
+                        } catch {
+                            e => {
+                                say("${links[at].session.name}: bad data from the ${if from_server { "server" } else { "game" }}: ${e}")
+                                false
+                            },
+                        }
+                        if !fed { alive = false }
+                    }
+                }
+                // What is already translated (a kick reason, say) still goes out before closing.
+                let flushed = flush_link(mut poller, mut links, at)
+                if !alive || !flushed || links[at].session.mode == refract.M_CLOSED {
+                    close_link(mut poller, mut links, at)
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(o) = parse_options() else { return 2 }
+        try {
+            serve(o)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                say("I/O error: $path")
+                1
+            },
+            std.Malformed { .. } => {
+                say("addresses are written ip:port")
+                2
+            },
+            refract.Bad.Schema | refract.Bad.Truncated | refract.Bad.VarInt | refract.Bad.Length | refract.Bad.Utf8 | refract.Bad.Inflate => {
+                say("protocol tables failed to load")
+                1
+            },
+        }
+    }
+}

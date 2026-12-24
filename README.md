@@ -21,7 +21,7 @@
 
 ## Active pure-Blood layout
 
-All six core Blood components are landed on `hyper-v1` and listed in [`workspace.blood`](workspace.blood):
+The core Blood components are landed on `hyper-v1` and listed in [`workspace.blood`](workspace.blood):
 
 | Path | Role | Landed status & open gap |
 | --- | --- | --- |
@@ -31,6 +31,8 @@ All six core Blood components are landed on `hyper-v1` and listed in [`workspace
 | [`blood-mixin/`](blood-mixin/README.md) | Pure-Blood JVMS §4 classfile writer + SpongePowered `@Mixin` / MixinExtras / refmap / AW / AT weaver + tolerant JAR reader | **Landed.** Loads 468/468 ATM10 JARs, weaves Sodium+Nvidium (383/383 `javap -v`) and ATM10 (1,083/1,083 `javap -v`), and passes `java -Xverify:all` on Phase 2/3 MixinExtras suites. Remaining edge `@At`/redirect targets open |
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Content-addressed per-mod & composite-modpack-hash `weave-and-aot` compiler lowering unmodified Java bytecode into cached native Blood `.so` libraries | **Landed.** Lowers real unmodified Fabric/NeoForge/MC 26.3 JARs (including `try/catch` and `synchronized`) into cached native Blood code with zero manual mod rewrites. Live modpack server execution coverage still open |
 | [`blood-jvm/`](blood-jvm/README.md) | Pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar (`META-INF/jars/*.jar`), `<clinit>`, `invokedynamic`, bytecode interpreter, and live `dlopen`/`VmHostCtx` hybrid AOT runtime | **Landed.** Scans 468/468 ATM10 JARs and executes unmodified MC 26.3 + woven MixinExtras/stream/reflect bytecode bit-for-bit vs HotSpot JDK 25. Broad JDK/loader/plugin native boundary coverage and full modpack boot still open |
+
+| [`blood-refract/`](blood-refract/README.md) | Version translator: other-version clients on one 1.21.1 server, as a library and a standalone TCP proxy | **Early.** Real 1.12.2, 1.20.1 and 1.21.4 clients join a real 1.21.1 server and use newer items. Not embedded in `blood-server` yet |
 
 ### Stopped / reference-only directories
 

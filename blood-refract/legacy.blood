@@ -1,0 +1,371 @@
+/// Server packets as a 1.12.2 client reads them. This is one direct step from 1.21.1; only the
+/// packets named here are sent, so an unknown layout can never reach the old game.
+namespace refract
+
+priv fn legacy_mode(name: str) -> i64 {
+    if name == "creative" { 1 } else if name == "adventure" { 2 } else if name == "spectator" { 3 } else { 0 }
+}
+
+priv fn legacy_dimension(kind: str) -> i64 {
+    if kind == "minecraft:the_nether" { -1 } else if kind == "minecraft:the_end" { 1 } else { 0 }
+}
+
+/// 1.12.2 object ids of the things the server spawns.
+priv fn object_type(name: str) -> i64 {
+    let names = [
+        "item", "snowball", "wind_charge", "breeze_wind_charge", "arrow", "egg", "ender_pearl", "potion",
+        "experience_bottle", "boat", "minecart", "falling_block", "tnt", "armor_stand", "item_frame",
+        "fishing_bobber", "fireball", "small_fireball", "trident",
+    ]
+    let ids: [i64; 19] = [2, 61, 61, 61, 60, 62, 65, 73, 75, 1, 10, 70, 50, 78, 71, 90, 63, 64, 60]
+    for i in 0..19 {
+        if names[i] == name { return ids[i] }
+    }
+    0
+}
+
+priv fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
+    let d = Doc {}
+    let out = d.object()
+    d.set_str(out, "message", json)
+    d.set_int(out, "position", position)
+    emit(t.client, mut s, true, "play", "chat", d, out)
+}
+
+priv fn send_world(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) {
+    let kind = "minecraft:overworld"
+    let mode: i64 = 0
+    if d.find(root, "worldState") is .Some(w) {
+        let index = d.num(w, "dimension")
+        if index >= 0 && index.to_u64() < s.server_dimensions.len() { kind = s.server_dimensions[index.to_u64()].clone() }
+        if d.find(w, "gamemode") is .Some(g) { mode = legacy_mode(d.n[g.to_u64()].s) }
+    }
+    s.dimension = kind.clone()
+    d.set_int(root, "gameMode", mode)
+    d.set_int(root, "gamemode", mode)
+    d.set_int(root, "dimension", legacy_dimension(kind))
+    d.set_int(root, "difficulty", 2)
+    d.set_str(root, "levelType", "default")
+    let max = d.num(root, "maxPlayers")
+    d.set_int(root, "maxPlayers", if max > 60 { 60 } else { max })
+    emit(t.client, mut s, true, "play", name, d, root)
+}
+
+priv fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let kind = d.num(root, "type")
+    s.entity_types.insert(d.num(root, "entityId"), kind)
+    let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
+    let none = d.list()
+    d.set(root, "metadata", none)
+    if name == "player" {
+        if d.find(root, "objectUUID") is .Some(u) { d.set(root, "playerUUID", u) }
+        emit(t.client, mut s, true, "play", "named_entity_spawn", d, root)
+        return
+    }
+    let object = object_type(name)
+    if object != 0 {
+        d.set_int(root, "type", object)
+        if name == "item" { d.set_int(root, "objectData", 1) }
+        else if name == "falling_block" {
+            let old = t.block(d.num(root, "objectData"))
+            d.set_int(root, "objectData", (old >> 4) | ((old & 15) << 12))
+        }
+        emit(t.client, mut s, true, "play", "spawn_entity", d, root)
+        return
+    }
+    let mob = t.entity(kind)
+    if mob == 0 {
+        s.drop_packet("spawn_entity:$name")
+        return
+    }
+    d.set_int(root, "type", mob)
+    if d.find(root, "objectUUID") is .Some(u) { d.set(root, "entityUUID", u) }
+    emit(t.client, mut s, true, "play", "spawn_entity_living", d, root)
+}
+
+/// A 1.12.2 metadata list holding what carries over: the shared flags and a dropped item's stack.
+priv fn metadata(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "metadata") else { return }
+    let kind = s.entity_types.lookup(d.num(root, "entityId")) ?? -1
+    let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
+    let out: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let key = d.num(e, "key")
+        let .Some(v) = d.find(e, "value") else { continue }
+        if d.n[v.to_u64()].slot && name == "item" {
+            d.set_int(e, "key", 6)
+            d.set_int(e, "type", 5)
+            out.push(e)
+        } else if key == 0 {
+            d.set_int(e, "type", 0)
+            out.push(e)
+        }
+    }
+    if out.is_empty() { return }
+    d.n[list.to_u64()].kids = out
+    convert_slots(t, mut d, root, false)
+    emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+}
+
+priv fn equipment(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "equipments") else { return }
+    convert_slots(t, mut d, root, false)
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let out = d.object()
+        d.set_int(out, "entityId", d.num(root, "entityId"))
+        d.set_int(out, "slot", d.num(e, "slot"))
+        if d.find(e, "item") is .Some(item) { d.set(out, "item", item) }
+        emit(t.client, mut s, true, "play", "entity_equipment", d, out)
+    }
+}
+
+priv fn player_list(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) {
+    let out = d.object()
+    let data = d.list()
+    if name == "player_remove" {
+        d.set_str(out, "action", "remove_player")
+        if d.find(root, "players") is .Some(list) {
+            for i in 0..d.count(list) {
+                let e = d.object()
+                d.set(e, "uuid", d.at(list, i))
+                d.push(data, e)
+            }
+        }
+    } else {
+        let adding = d.find(root, "action") is .Some(a) && d.num(a, "add_player") == 1
+        if !adding { return }
+        d.set_str(out, "action", "add_player")
+        if d.find(root, "data") is .Some(list) {
+            for i in 0..d.count(list) {
+                let from = d.at(list, i)
+                let .Some(profile) = d.find(from, "player") else { continue }
+                let e = d.object()
+                if d.find(from, "uuid") is .Some(u) { d.set(e, "uuid", u) }
+                d.set_str(e, "name", d.string(profile, "name"))
+                let props = d.list()
+                d.set(e, "properties", props)
+                d.set_int(e, "gamemode", d.num(from, "gamemode"))
+                d.set_int(e, "ping", d.num(from, "latency"))
+                d.push(data, e)
+            }
+        }
+    }
+    d.set(out, "data", data)
+    emit(t.client, mut s, true, "play", "player_info", d, out)
+}
+
+priv fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let menu = d.num(root, "inventoryType")
+    s.window_menu = menu
+    s.window_id = d.num(root, "windowId")
+    let kind = ""
+    let slots: i64 = 0
+    if menu >= 0 && menu <= 5 {
+        kind = "minecraft:chest"
+        slots = (menu + 1) * 9
+    } else if menu == 6 || menu == MENU_CRAFTER {
+        kind = "minecraft:dropper"
+        slots = 9
+    } else if menu == 8 {
+        kind = "minecraft:anvil"
+    } else if menu == 12 {
+        kind = "minecraft:crafting_table"
+    } else if menu == 10 || menu == 14 || menu == 22 {
+        kind = "minecraft:furnace"
+        slots = 3
+    } else if menu == 16 {
+        kind = "minecraft:hopper"
+        slots = 5
+    } else if menu == 20 {
+        kind = "minecraft:shulker_box"
+        slots = 27
+    } else {
+        // No such window on 1.12.2: close it on the server so it is not left open.
+        let out = d.object()
+        d.set_int(out, "windowId", s.window_id)
+        emit(t.server, mut s, false, "play", "close_window", d, out)
+        return
+    }
+    let title = "{\"text\":\"Container\"}"
+    if menu == MENU_CRAFTER {
+        title = "{\"text\":\"Autocrafter\"}"
+    } else if d.find(root, "windowTitle") is .Some(w) {
+        title = json_component(d, w)
+    }
+    d.set_str(root, "inventoryType", kind)
+    d.set_str(root, "windowTitle", title)
+    d.set_int(root, "slotCount", slots)
+    emit(t.client, mut s, true, "play", "open_window", d, root)
+}
+
+priv fn plain(name: str) -> bool {
+    let list = [
+        "keep_alive", "position", "unload_chunk", "entity_destroy", "rel_entity_move", "entity_move_look",
+        "entity_look", "entity_teleport", "entity_head_rotation", "entity_velocity", "entity_status",
+        "collect", "close_window", "kick_disconnect", "update_health", "experience", "abilities",
+        "held_item_slot", "update_time", "spawn_position",
+    ]
+    for i in 0..20 {
+        if list[i] == name { return true }
+    }
+    false
+}
+
+/// 1.12.2 only holds heights 0 to 255, so its world is lifted by the depth below 0: it sees the
+/// server's -64 to 191.
+pub const LEGACY_LIFT: i64 = 64
+
+/// Moves the height of a position field (a packet's `y`, or a block position's) by `by`.
+pub fn lift(mut d: Doc, at: u32, by: i64) {
+    if d.find(at, "y") is .Some(y) {
+        let i = y.to_u64()
+        if d.n[i].kind == K_FLOAT { d.n[i].f += by.to_f64() } else { d.n[i].i += by }
+    }
+}
+
+priv fn lift_packet(mut d: Doc, name: str, root: u32) {
+    let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move" || name == "position_look" || name == "named_entity_spawn"
+    if direct { lift(mut d, root, LEGACY_LIFT) }
+    if d.find(root, "location") is .Some(l) { lift(mut d, l, LEGACY_LIFT) }
+}
+
+/// Remembers what the server put in the hotbar, before the stacks are rewritten.
+priv fn track_hotbar(mut s: Session, d: Doc, name: str, root: u32) {
+    let window = d.num(root, "windowId")
+    if name == "window_items" {
+        let .Some(list) = d.find(root, "items") else { return }
+        let n = d.count(list)
+        if window != 0 { s.window_size = n }
+        // The player's own window ends with the off hand; containers end with the hotbar.
+        let first = if window == 0 { 36 } else if n >= 9 { n - 9 } else { return }
+        for i in 0..9 {
+            if first + i < n { s.hotbar[i] = stack_id(d, d.at(list, first + i)) }
+        }
+    } else if d.find(root, "item") is .Some(item) {
+        let slot = d.num(root, "slot")
+        // Window 254 (-2) addresses the inventory directly: hotbar first.
+        let first: i64 = if window == 254 || window == -2 { 0 } else if window == 0 { 36 } else { s.window_size.to_i64() - 9 }
+        if slot >= first && slot < first + 9 { s.hotbar[(slot - first).to_u64()] = stack_id(d, item) }
+    }
+}
+
+/// A 1.12.2 client takes a stand-in item for a diamond hoe and only reports the click on a block.
+/// The game it stands for would use the item when the block ignores it; once the server has
+/// answered the click without opening anything, send that use.
+priv fn after_click(t: Tables, mut s: Session, d: Doc, root: u32) {
+    if s.pending_use < 0 || d.num(root, "sequenceId") < s.pending_use { return }
+    s.pending_use = -1
+    let y = Doc {}
+    let out = y.object()
+    y.set_int(out, "hand", 0)
+    s.sequence += 1
+    y.set_int(out, "sequence", s.sequence)
+    let rot = y.object()
+    y.set_float(rot, "x", s.yaw)
+    y.set_float(rot, "y", s.pitch)
+    y.set(out, "rotation", rot)
+    emit(t.server, mut s, false, "play", "use_item", y, out)
+}
+
+pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) fails { Bad } {
+    // A relative position keeps its offset: only absolute heights are lifted.
+    if name != "position" || d.find(root, "flags") is .Some(f) && d.num(f, "y") == 0 {
+        if name != "map_chunk" { lift_packet(mut d, name, root) }
+    }
+    if name == "set_slot" || name == "window_items" { track_hotbar(mut s, d, name, root) }
+    if name == "held_item_slot" { s.held = d.num(root, "slot").to_u64() % 9 }
+    if name == "open_window" { s.pending_use = -1 }
+    if name == "acknowledge_player_digging" {
+        after_click(t, mut s, d, root)
+        return
+    }
+    if plain(name) {
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "login" || name == "respawn" {
+        send_world(t, mut s, mut d, name, root)
+    } else if name == "map_chunk" {
+        let chunk = legacy_chunk(t, mut d, root, 0, s.dimension == "minecraft:overworld")?
+        emit(t.client, mut s, true, "play", "map_chunk", d, chunk)
+    } else if name == "explosion" {
+        // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
+        let interaction = d.num(root, "block_interaction_type")
+        if d.find(root, "affectedBlockOffsets") is .Some(list) && interaction != 1 && interaction != 2 { d.clear(list) }
+        lift(mut d, root, LEGACY_LIFT)
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "block_change" {
+        d.set_int(root, "type", t.block(d.num(root, "type")))
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "multi_block_change" {
+        let .Some(at) = d.find(root, "chunkCoordinates") else { return }
+        let .Some(list) = d.find(root, "records") else { return }
+        let base = d.num(at, "y") * 16 + LEGACY_LIFT
+        let records = d.list()
+        for i in 0..d.count(list) {
+            let v = d.as_int(d.at(list, i))
+            let y = base + (v & 15)
+            if y < 0 || y > 255 { continue }
+            let e = d.object()
+            d.set_int(e, "horizontalPos", (((v >> 8) & 15) << 4) | ((v >> 4) & 15))
+            d.set_int(e, "y", y)
+            d.set_int(e, "blockId", t.block(v >> 12))
+            d.push(records, e)
+        }
+        d.set_int(root, "chunkX", d.num(at, "x"))
+        d.set_int(root, "chunkZ", d.num(at, "z"))
+        d.set(root, "records", records)
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "game_state_change" {
+        if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
+            keep_number(mut d, root, "reason")
+            emit(t.client, mut s, true, "play", name, d, root)
+        }
+    } else if name == "spawn_entity" {
+        spawn(t, mut s, mut d, root)
+    } else if name == "entity_metadata" {
+        metadata(t, mut s, mut d, root)
+    } else if name == "entity_equipment" {
+        equipment(t, mut s, mut d, root)
+    } else if name == "player_info" || name == "player_remove" {
+        player_list(t, mut s, mut d, name, root)
+    } else if name == "set_slot" || name == "window_items" {
+        s.state_id = d.num(root, "stateId")
+        if s.window_menu == MENU_CRAFTER && d.num(root, "windowId") == s.window_id {
+            if name == "set_slot" && d.num(root, "slot") == CRAFTER_RESULT_SLOT { return }
+            if name == "window_items" && d.find(root, "items") is .Some(list) && d.count(list) > 45 {
+                let kept: Vec<u32> = []
+                for i in 0..45 {
+                    kept.push(d.at(list, i))
+                }
+                d.n[list.to_u64()].kids = kept
+            }
+        }
+        convert_slots(t, mut d, root, false)
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "open_window" {
+        window(t, mut s, mut d, root)
+    } else if name == "system_chat" {
+        if d.find(root, "content") is .Some(c) {
+            text_message(t, mut s, json_component(d, c), if d.num(root, "isActionBar") == 1 { 2 } else { 1 })
+        }
+    } else if name == "player_chat" || name == "profileless_chat" {
+        let who = if d.find(root, "networkName") is .Some(n) { json_component(d, n) } else if d.find(root, "name") is .Some(n) { json_component(d, n) } else { "{\"text\":\"?\"}" }
+        let said = std.bytes.Bytes.new()
+        said.push_str("{\"text\":\"\",\"extra\":[{\"text\":\"<\"},")
+        said.push_str(who)
+        said.push_str(",{\"text\":")
+        if d.find(root, "message") is .Some(m) && name == "profileless_chat" {
+            json_quote("> ", mut said)
+            said.push_str("},")
+            said.push_str(json_component(d, m))
+            said.push_str("]}")
+        } else {
+            json_quote("> ${d.string(root, "plainMessage")}", mut said)
+            said.push_str("}]}")
+        }
+        text_message(t, mut s, try { said.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"\"}" }, 0)
+    } else {
+        s.drop_packet(name)
+    }
+}
