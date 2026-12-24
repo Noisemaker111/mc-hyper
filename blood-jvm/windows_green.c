@@ -3,13 +3,16 @@
 // copied back, the running code moves its own stack pointer below them.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <intrin.h>
 #include <malloc.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Declared here: <intrin.h> brings inline assembly, which a Blood dependency's C may not contain.
+void *_AddressOfReturnAddress(void);
+#pragma intrinsic(_AddressOfReturnAddress)
 
 typedef struct {
     CONTEXT ctx;
