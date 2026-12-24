@@ -452,6 +452,11 @@ priv fn socket_io_native(
     args: [JvmVal],
     at: NetFrame,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // Windows' `SocketDispatcher` closes by the socket's number.
+    if name == "close0" {
+        let _rc = AotBridgeC.posix_close(jval_as_int(args[0u64])?)
+        return .Some(.None)
+    }
     let vector = name == "readv0" || name == "writev0"
     let writing = name == "write0" || name == "writev0"
     if name != "read0" && name != "write0" && name != "readv0" && name != "writev0" { return .None }
