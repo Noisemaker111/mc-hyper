@@ -127,13 +127,16 @@ pub fn step(pos: mc_world.BlockPos, dir: u64) -> mc_world.BlockPos {
 /// The state at `pos`; an unloaded cell reads as air, as stock's empty chunks do.
 ///
 /// @derived net/minecraft/world/level/BlockGetter.getBlockState
-priv fn peek(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
+fn peek(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
     let res = try host.get_block_in_dim(dim, pos)
     match res {
         .Ok(state) => state,
         .Err(_) => mc_world.AIR_STATE,
     }
 }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
+fn sturdy(state: u16, face: u64) -> bool { fact(state, face) }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
 priv fn fact(state: u16, bit: u64) -> bool { (shape_facts_1211(state) >> bit) & 1u64 == 1u64 }
@@ -273,9 +276,7 @@ priv fn wire_cross(state: u16) -> u16 {
 
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateShape
 priv fn wire_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
-    if from == DOWN {
-        return if fact(peek(host, dim, step(pos, DOWN)), FACT_WIRE_FLOOR) { state } else { mc_world.AIR_STATE }
-    }
+    if from == DOWN { return state }
     if from == NO_SIDE { return wire_connections(host, dim, pos, wire_cross(state)) }
     if from == UP { return wire_connections(host, dim, pos, state) }
     let open_above: bool = !fact(peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
@@ -350,8 +351,8 @@ priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64
     let door_right: bool = kind_of(low_right) == KIND_DOOR && shape_prop(low_right, "half") == "lower"
     if (door_left && !door_right) || weight > 0i32 { return "right" }
     if (door_right && !door_left) || weight < 0i32 { return "left" }
-    let right_of_middle: bool = (facing == EAST && hit_z < 0.5f32) || (facing == WEST && hit_z > 0.5f32)
-        || (facing == SOUTH && hit_x > 0.5f32) || (facing == NORTH && hit_x < 0.5f32)
+    let right_of_middle: bool = (facing == EAST && hit_z > 0.5f32) || (facing == WEST && hit_z < 0.5f32)
+        || (facing == SOUTH && hit_x < 0.5f32) || (facing == NORTH && hit_x > 0.5f32)
     if right_of_middle { "right" } else { "left" }
 }
 
@@ -380,9 +381,6 @@ priv fn halves_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u1
         }
         return if kind == KIND_DOOR { shape_with(other, "half", shape_prop(state, "half")) } else { state }
     }
-    if kind == KIND_DOOR && from == DOWN && lower && !fact(peek(host, dim, step(pos, DOWN)), FACT_STURDY_UP) {
-        return mc_world.AIR_STATE
-    }
     state
 }
 
@@ -404,6 +402,7 @@ priv fn bed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, 
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
 pub fn updated_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> u16 {
+    if from != NO_SIDE && fallen_state(host, dim, pos, state, from) is .Some(left) { return left }
     let kind: u64 = kind_of(state)
     if kind == 0u64 { return state }
     if kind == KIND_WALL { return wall_shape(host, dim, pos, state, from) }
@@ -431,17 +430,6 @@ pub fn placed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
     if kind == KIND_DOUBLE_PLANT || kind == KIND_BED { return state }
     if kind == KIND_WIRE { return wire_connections(host, dim, pos, wire_cross(state)) }
     updated_shape(host, dim, pos, state, NO_SIDE)
-}
-
-/// Whether a new block of `state` may stand at `pos`. Doors and wire say so themselves; what
-/// else a block needs under it is in its placement row.
-///
-/// @derived net/minecraft/world/level/block/DoorBlock.canSurvive
-pub fn placement_stands(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
-    let kind: u64 = kind_of(state)
-    if kind != KIND_DOOR && kind != KIND_WIRE { return true }
-    let below: u16 = peek(host, dim, step(pos, DOWN))
-    fact(below, if kind == KIND_DOOR { FACT_STURDY_UP } else { FACT_WIRE_FLOOR })
 }
 
 /// Right-clicking a door, trapdoor or fence gate that opens by hand swings it; a bed takes the
@@ -501,12 +489,12 @@ priv fn wake_around(host: WorldHost, dim: u8, pos: mc_world.BlockPos, mut queue:
 }
 
 /// Lets every block around the changed cells take its new shape, and theirs in turn. Returns the
-/// cells that changed, in order, for the caller to announce.
+/// cells that changed, in order with what they were, for the caller to announce.
 ///
 /// @derived net/minecraft/world/level/Level.updateNeighbourShapes
-pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) -> Vec<(mc_world.BlockPos, u16)> {
+pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) -> Vec<(mc_world.BlockPos, u16, u16)> {
     let queue: Vec<Pending> = []
-    let changed: Vec<(mc_world.BlockPos, u16)> = []
+    let changed: Vec<(mc_world.BlockPos, u16, u16)> = []
     for i in 0u64..origins.len() { wake_around(host, dim, origins[i], mut queue) }
     let next: u64 = 0u64
     while next < queue.len() {
@@ -518,7 +506,7 @@ pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos])
         if new == old { continue }
         let res = try host.set_block_in_dim(dim, at, new)
         if res is .Ok(_) {
-            changed.push((at, new))
+            changed.push((at, new, old))
             wake_around(host, dim, at, mut queue)
         }
     }
@@ -531,7 +519,14 @@ pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos])
 pub fn settle_and_announce(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) {
     let changed = settle_shapes(mut host, dim, origins)
     for i in 0u64..changed.len() {
-        let (at, state) = changed[i]
+        let (at, state, was) = changed[i]
+        // A block whose support went drops as if broken; the upper half of a pair drops nothing.
+        if (mc_world.is_air_state(state) || mc_world.is_fluid_state(state)) && needs_support(was) && !(worldgen.state_get_prop_1211(was, "half") is .Some(v) && v == "upper") {
+            if block_state_to_drop_item(was) is .Some(item) {
+                let drop = host.drops.spawn(item, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+            }
+        }
         let upd = encode_block_update(at, state.to_i32())
         broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
         if dim == DIM_OVERWORLD { schedule_updates_around(mut host, at, host.world_age) }

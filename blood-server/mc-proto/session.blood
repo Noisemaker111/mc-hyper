@@ -64,6 +64,7 @@ pub struct ConnState {
     pub yaw: f32
     pub pitch: f32
     pub on_ground: bool
+    pub sneaking: bool
     pub last_sent_x: f64
     pub last_sent_y: f64
     pub last_sent_z: f64
@@ -214,6 +215,7 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         yaw: 0.0f32,
         pitch: 0.0f32,
         on_ground: true,
+        sneaking: false,
         last_sent_x: spawn_x,
         last_sent_y: spawn_y,
         last_sent_z: spawn_z,
@@ -941,9 +943,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             cursor: (cursor_x, cursor_y, cursor_z),
             sequence,
         })
+    } else if packet_id == C2S_PLAYER_COMMAND {
+        let (_entity, p1) = read_varint(payload, 0u64)?
+        let (action, _p2) = read_varint(payload, p1)?
+        if action == 0 || action == 1 { conn.sneaking = action == 0 }
     }
     // Benign Play C2S packets (0x0A ClientInformation, 0x12 CustomPayload, 0x22 PlayerAbilities,
-    // 0x25 PlayerCommand, 0x36 SwingArm, etc.) are accepted cleanly without disconnecting.
+    // 0x36 SwingArm, etc.) are accepted cleanly without disconnecting.
 }
 
 /// Decodes all buffered frames on `conn.rx` and collects any cross-player `actions`.
@@ -1383,9 +1389,8 @@ pub fn dispatch_client_actions(
                     continue
                 }
 
-                // Right-clicking interactive blocks (crafting_table, chest, furnace/blast_furnace/smoker,
-                // lever, repeater, doors, gates, beds) before falling back to block placement.
-                if existing_res is .Ok(ex_st) {
+                // A click goes to the block first, unless the player sneaks with something in hand.
+                if existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
                     if ex_st == STATE_CRAFTING_TABLE {
                         let ack = encode_ack_block_change(sequence)
                         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
@@ -1400,22 +1405,6 @@ pub fn dispatch_client_actions(
                         let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
                         send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
                         sync_container_window(mut slots[actor_idx].conn, wid)
-                        continue
-                    }
-                    if mc_world.is_lever_state(ex_st) {
-                        let next_st: u16 = mc_world.toggle_lever_state(ex_st)
-                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
-                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
-                            schedule_updates_around(mut host, clicked, host.world_age)
-                        }
-                        continue
-                    }
-                    if mc_world.is_repeater_state(ex_st) {
-                        let next_st: u16 = mc_world.repeater_cycle_delay(ex_st)
-                        if (try host.set_block(clicked, next_st)) is .Ok(_) {
-                            broadcast_block_update(mut slots, actor_idx, clicked, next_st, sequence)
-                            schedule_updates_around(mut host, clicked, host.world_age)
-                        }
                         continue
                     }
                     if try_use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
@@ -1583,6 +1572,7 @@ pub fn dispatch_client_actions(
                         sync_brewing_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
                         continue
                     }
+                    if use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                 }
 
                 place_held_block(mut slots, actor_idx, clicked, face, cursor, sequence, existing_res, mut host)

@@ -1,0 +1,37 @@
+/// A bare right-click on a block, as a stock server answered it for every state of every block
+/// that reacts (`use_1211.blood`): levers, buttons, repeaters, note blocks, cake, candles and the
+/// menu blocks that must not have a block placed against them.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useWithoutItem
+namespace mc_proto
+
+/// Changes the clicked block as stock would; true when the click stops at it.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+    let (next, stops) = use_result_1211(state)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    if next != state {
+        if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
+            broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
+            if dim == DIM_OVERWORLD {
+                let lets_go: i64 = release_ticks_1211(next)
+                if lets_go > 0i64 { let _ = host.tick_sched.schedule(host.world_age + lets_go, 0i8, pos, TICK_KIND_RELEASE) }
+                schedule_updates_around(mut host, pos, host.world_age)
+            }
+            settle_and_announce(mut slots, mut host, dim, [pos])
+        }
+    } else if stops {
+        reject_block_change(mut slots, actor_idx, pos, sequence, host)
+    }
+    stops
+}
+
+/// A pressed button comes back up.
+///
+/// @derived net/minecraft/world/level/block/ButtonBlock.tick
+pub fn release_button(mut host: WorldHost, pos: mc_world.BlockPos, current_tick: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
+    let state: u16 = get_block_or_air(host, pos)
+    if release_ticks_1211(state) == 0i64 { return }
+    apply_scheduled_block_change(mut host, pos, worldgen.state_with_prop_1211(state, "powered", "false"), current_tick, mut changed)
+}

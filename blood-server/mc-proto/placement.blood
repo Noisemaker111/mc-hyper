@@ -204,7 +204,13 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     let row: str = placement_row(held_item)
     let yaw: f32 = slots[actor_idx].conn.yaw
     let pitch: f32 = slots[actor_idx].conn.pitch
-    let blocks: Vec<PlacedBlock> = if row.is_empty() { [] } else { placed_blocks(row, face, yaw, pitch, cursor_y) }
+    let blocks: Vec<PlacedBlock> = if row.is_empty() {
+        []
+    } else {
+        // Which form a torch, sign or button takes depends on the cell it goes into.
+        let beside: mc_world.BlockPos = if existing_res is .Ok(at_click) && !is_replaceable_state(at_click) { offset_by_face(clicked, face) } else { clicked }
+        standing_blocks(host, dim, beside, row, face, yaw, pitch, cursor_y)
+    }
     let clicked_state: u16 = match existing_res {
         .Ok(existing) => existing,
         .Err(_) => mc_world.AIR_STATE,
@@ -231,8 +237,10 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         gm,
     )
     // Player & mob AABB collision validation
+    // A block with no collision box (a plate, a torch) goes where a player or mob stands.
+    let solid: bool = blocks.is_empty() || !passable_1211(blocks[0u64].state)
     let collides = false
-    if reach_ok {
+    if reach_ok && solid {
         for pi in 0u64..slots.len() {
             if slots[pi].active && slots[pi].conn.phase == ConnPhase.Play {
                 if block_intersects_player(target_pos, slots[pi].conn.x, slots[pi].conn.y, slots[pi].conn.z) {
@@ -242,7 +250,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             }
         }
     }
-    if reach_ok && !collides && host.mobs.len() > 0u64 {
+    if reach_ok && solid && !collides && host.mobs.len() > 0u64 {
         let mv = host.mobs.mobs.view_of()
         for mi in 0u64..host.mobs.len() {
             if block_intersects_mob(target_pos, mv.x[mi], mv.y[mi], mv.z[mi]) {
@@ -277,7 +285,9 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             .Ok(existing) => existing,
             .Err(_) => mc_world.AIR_STATE,
         }
-        let clear = (face != 1i32 || placement_supported(row, under)) && placement_stands(host, dim, target_pos, blocks[0u64].state)
+        // The recorded supports only judge blocks whose own rule reads further than one cell.
+        let clear = (face != 1i32 || needs_support(blocks[0u64].state) || placement_supported(row, under))
+            && can_go(host, dim, target_pos, blocks[0u64].state)
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
             let spot_res = try host.get_block_in_dim(dim, at)
