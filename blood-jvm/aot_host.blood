@@ -514,7 +514,7 @@ priv fn aot_invoke(
         match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
             .LambdaObj { idx: lidx } => {
                 let sub_args = call_args.view_of()[1u64..argc]
-                let lres = invoke_lambda_closure(mut vm, lidx, mdesc, sub_args, sp, next_local_base)?
+                let lres = invoke_lambda_closure(mut vm, lidx, mname, mdesc, sub_args, sp, next_local_base)?
                 return match lres { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
             }
             .HostStub { tag } => {
@@ -606,6 +606,11 @@ priv fn aot_op_14(
         dyn_args.push(unpack_u64_by_desc(raw, pdesc) ?? jval_int(0i32))
     }
     vm.state.indy_calls += 1u64
+    // The high bit keeps compiled-code sites apart from interpreted ones.
+    let site_key = 0x8000000000000000u64 | (mi << 32u64) | a0.to_u64()
+    if vm.state.heap.lambda_sites.lookup(site_key) is .Some(linked) {
+        return vm.state.heap.alloc_lambda(LambdaClosure { shape: linked.0, captures: move dyn_args }).to_u64()
+    }
     if bsm_owner == "java/lang/invoke/LambdaMetafactory" && (bsm_name == "metafactory" || bsm_name == "altMetafactory") {
         let bsm = vm.classes.view_of()[ocid.to_u64()].bootstrap_methods.view_of()[bsm_idx.to_u64()]
         let sam_desc: str = match bsm.args.view_of()[0u64] {
@@ -622,7 +627,7 @@ priv fn aot_op_14(
         }
         let lambda_types = lambda_interface_of(indy_desc)
         if bsm_name == "altMetafactory" { push_alt_interfaces(bsm, mut lambda_types) }
-        let lid = vm.state.heap.alloc_lambda(LambdaClosure {
+        let shape = add_lambda_shape(mut vm, LambdaShape {
             sam_name: move indy_name,
             sam_desc: move sam_desc,
             instantiated_desc: move inst_desc,
@@ -630,10 +635,11 @@ priv fn aot_op_14(
             impl_owner: move impl_mh.1,
             impl_name: move impl_mh.2,
             impl_desc: move impl_mh.3,
-            captures: move dyn_args,
-        })
-        type_lambda(mut vm, lid, lambda_types)?
-        return lid.to_u64()
+            types: move lambda_types,
+            plans: [],
+        })?
+        vm.state.heap.lambda_sites.insert(site_key, (shape, argc.to_u32()))
+        return vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: move dyn_args }).to_u64()
     }
     if bsm_owner == "java/lang/invoke/StringConcatFactory" && (bsm_name == "makeConcatWithConstants" || bsm_name == "makeConcat") {
         let resolved_vals: Vec<JvmVal> = Vec.with_capacity(argc)

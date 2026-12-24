@@ -1258,16 +1258,7 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
         let v_hi = vm.state.heap.alloc_string("lithium-0.15.2")
         let opt_p = vm.state.heap.alloc_optional(.Ref { id: v_hi })
         let opt_e = vm.state.heap.alloc_optional(jval_null())
-        let npe_sup = vm.state.heap.alloc_lambda(LambdaClosure {
-            sam_name: "get",
-            sam_desc: "()Ljava/lang/Object;",
-            instantiated_desc: "()Ljava/lang/NullPointerException;",
-            impl_ref_kind: 8u8,
-            impl_owner: "java/lang/NullPointerException",
-            impl_name: "<init>",
-            impl_desc: "()V",
-            captures: [],
-        })
+        let npe_sup = test_lambda(mut vm, ["get", "()Ljava/lang/Object;", "()Ljava/lang/NullPointerException;"], 8u8, ["java/lang/NullPointerException", "<init>", "()V"])?
         let r_pres = try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_p }, .Ref { id: npe_sup }], mut vm, 0u64, 0u64, 0u64)?
         assert(r_pres == .Some(.Some(.Ref { id: v_hi })))
 
@@ -1279,56 +1270,20 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
         assert(threw_npe)
 
         // 2. Optional.orElseGet / map / filter / ifPresent / stream
-        let fb_sup = vm.state.heap.alloc_lambda(LambdaClosure {
-            sam_name: "get",
-            sam_desc: "()Ljava/lang/Object;",
-            instantiated_desc: "()Ljava/lang/String;",
-            impl_ref_kind: 6u8,
-            impl_owner: "test/OptHelper",
-            impl_name: "fallback",
-            impl_desc: "()Ljava/lang/String;",
-            captures: [],
-        })
+        let fb_sup = test_lambda(mut vm, ["get", "()Ljava/lang/Object;", "()Ljava/lang/String;"], 6u8, ["test/OptHelper", "fallback", "()Ljava/lang/String;"])?
         let .Some(.Some(.Ref { id: got_fb })) = try_optional_callback_native("orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: fb_sup }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, got_fb)? == "fb")
 
-        let up_fn = vm.state.heap.alloc_lambda(LambdaClosure {
-            sam_name: "apply",
-            sam_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
-            instantiated_desc: "(Ljava/lang/String;)Ljava/lang/String;",
-            impl_ref_kind: 6u8,
-            impl_owner: "test/OptHelper",
-            impl_name: "upper",
-            impl_desc: "(Ljava/lang/String;)Ljava/lang/String;",
-            captures: [],
-        })
+        let up_fn = test_lambda(mut vm, ["apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "(Ljava/lang/String;)Ljava/lang/String;"], 6u8, ["test/OptHelper", "upper", "(Ljava/lang/String;)Ljava/lang/String;"])?
         let .Some(.Some(.Ref { id: mapped_opt })) = try_optional_callback_native("map", "(Ljava/util/function/Function;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: up_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
         let .Some(.Some(.Ref { id: mapped_s })) = try_extended_host_native("java/util/Optional", "get", "()Ljava/lang/Object;", [.Ref { id: mapped_opt }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, mapped_s)? == "LITHIUM-0.15.2")
 
-        let pred_fn = vm.state.heap.alloc_lambda(LambdaClosure {
-            sam_name: "test",
-            sam_desc: "(Ljava/lang/Object;)Z",
-            instantiated_desc: "(Ljava/lang/String;)Z",
-            impl_ref_kind: 6u8,
-            impl_owner: "test/OptHelper",
-            impl_name: "isNonEmpty",
-            impl_desc: "(Ljava/lang/String;)Z",
-            captures: [],
-        })
+        let pred_fn = test_lambda(mut vm, ["test", "(Ljava/lang/Object;)Z", "(Ljava/lang/String;)Z"], 6u8, ["test/OptHelper", "isNonEmpty", "(Ljava/lang/String;)Z"])?
         let .Some(.Some(.Ref { id: filt_p })) = try_optional_callback_native("filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: pred_fn }], mut vm, 0u64, 0u64, 0u64)? else { assert(false); return }
         assert(filt_p == opt_p)
 
-        let rec_con = vm.state.heap.alloc_lambda(LambdaClosure {
-            sam_name: "accept",
-            sam_desc: "(Ljava/lang/Object;)V",
-            instantiated_desc: "(Ljava/lang/String;)V",
-            impl_ref_kind: 6u8,
-            impl_owner: "test/OptHelper",
-            impl_name: "record",
-            impl_desc: "(Ljava/lang/String;)V",
-            captures: [],
-        })
+        let rec_con = test_lambda(mut vm, ["accept", "(Ljava/lang/Object;)V", "(Ljava/lang/String;)V"], 6u8, ["test/OptHelper", "record", "(Ljava/lang/String;)V"])?
         let _ip = try_optional_callback_native("ifPresent", "(Ljava/util/function/Consumer;)V", [.Ref { id: opt_p }, .Ref { id: rec_con }], mut vm, 0u64, 0u64, 0u64)?
         assert(vm.state.world.event_log.len() == 1u64 && vm.state.world.event_log.view_of()[0u64] == "lithium-0.15.2")
 
@@ -1970,4 +1925,20 @@ test "intrinsic_mismatch_and_unaligned_reads" {
     // Out of bounds falls back to the bytecode, which throws.
     assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(10i32), state.heap) == .None)
     assert(load_le(ra, jval_long(16i64), 8u64, state.heap) == .Some(0xff07_0605_0403_0201u64))
+}
+
+/// A capture-free closure: `sam` is name, erased and instantiated descriptor; `target` is owner, name, descriptor.
+priv fn test_lambda(mut vm: Vm, sam: [str], kind: u8, target: [str]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let shape = add_lambda_shape(mut vm, LambdaShape {
+        sam_name: sam[0u64].clone(),
+        sam_desc: sam[1u64].clone(),
+        instantiated_desc: sam[2u64].clone(),
+        impl_ref_kind: kind,
+        impl_owner: target[0u64].clone(),
+        impl_name: target[1u64].clone(),
+        impl_desc: target[2u64].clone(),
+        types: [],
+        plans: [],
+    })?
+    vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: [] })
 }

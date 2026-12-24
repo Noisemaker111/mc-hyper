@@ -18,9 +18,17 @@ priv fn exec_invoke_op(
     gc_safepoint(mut vm.state, sp, next_local_base)
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
-    // Quickened site: an earlier execution went straight to bytecode for this receiver class.
     let site = site_get(vm.state, cidx, idx)
-    let site_hit = site.key != 0u32 && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+    if site.key == LAMBDA_SITE && vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] is .Ref { id: lr } && lr != 0u32
+        && vm.state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .LambdaObj { idx: li } {
+        sp -= site.argc.to_u64()
+        vm.state.ops_executed += local_ops
+        local_ops = 0u64
+        invoke_on_lambda(mut vm, cidx, method_idx, code, li.to_u64(), site.cid, site.argc.to_u64(), base_sp, next_local_base, mut pc, mut sp)?
+        return
+    }
+    // Quickened site: an earlier execution went straight to bytecode for this receiver class.
+    let site_hit = site.key != 0u32 && site.key != LAMBDA_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
         .Ref { id: rr } if rr != 0u32 => (op == 0xb7u8 && site.key == 1u32) || match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
             .Instance { idx: ri } => vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 2u32 == site.key
             _ => false
@@ -160,59 +168,9 @@ priv fn resolve_invoke(
                 .LambdaObj { idx: lidx } => {
                     vm.state.ops_executed += local_ops
                     local_ops = 0u64
-                    let call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
-                    for ai in 0u64..arg_count {
-                        call_args.push(vm.state.eval_stack.view_of()[sp + ai])
-                    }
-                    let lres = try {
-                        dispatch_lambda(mut vm, lidx, mname, mdesc, call_args.view_of(), sp, next_local_base)?
-                    } catch {
-                        JvmError.UncaughtException { ref_id, pc: _epc } => {
-                            let hpc_opt = find_exception_handler(
-                                vm.classes.view_of(),
-                                vm.classes.view_of()[cidx],
-                                vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                                pc,
-                                ref_id,
-                                vm.state.heap,
-                            )
-                            if hpc_opt is .Some(hpc) {
-                                vm.state.unwound_stack.clear()
-                                sp = base_sp
-                                vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                                sp += 1u64
-                                pc = hpc
-                                return .None
-                            }
-                            fail .UncaughtException { ref_id, pc }
-                        }
-                        JvmError.NullPointer { pc: _epc } => {
-                            let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                            let hpc_opt = find_exception_handler(
-                                vm.classes.view_of(),
-                                vm.classes.view_of()[cidx],
-                                vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                                pc,
-                                npe_ref,
-                                vm.state.heap,
-                            )
-                            if hpc_opt is .Some(hpc) {
-                                vm.state.unwound_stack.clear()
-                                sp = base_sp
-                                vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                                sp += 1u64
-                                pc = hpc
-                                return .None
-                            }
-                            fail .NullPointer { pc }
-                        }
-                        err => fail err
-                    }
-                    if lres is .Some(rv) {
-                        vm.state.eval_stack[sp] = rv
-                        sp += 1u64
-                    }
-                    pc += step_len
+                    let sig = lambda_sig(mut vm.state.heap, mname, mdesc)
+                    site_put(mut vm.state, cidx, idx, SiteCache { key: LAMBDA_SITE, cid: sig, slot: 0u32, argc: arg_count.to_u32() })
+                    invoke_on_lambda(mut vm, cidx, method_idx, code, lidx.to_u64(), sig, arg_count, base_sp, next_local_base, mut pc, mut sp)?
                     return .None
                 }
                 .HostStub { tag } => {

@@ -48,8 +48,15 @@ pub struct JvmHeap {
     pub string_value_refs: Map<u32, u32>
     /// `coder` as a running `String` constructor last assigned it.
     pub string_coders: Map<u32, i32>
-    /// Interfaces each lambda's class implements, by lambda arena index: the functional interface first.
-    pub lambda_types: Map<u32, Vec<str>>
+    /// What the closures of one call site share, with their cached call plans (`lambda_plans.blood`).
+    pub lambda_shapes: Vec<LambdaShape>
+    /// Ids of the methods called on lambdas, by name then descriptor; plans and quickened sites hold the id.
+    pub lambda_sigs: Map<str, Vec<(str, u32)>>
+    pub lambda_sig_count: u32
+    /// Shape and capture count of each `invokedynamic` or compiled-code site that has linked.
+    pub lambda_sites: Map<u64, (u32, u32)>
+    /// Shapes made through `MethodHandle` factories, by everything that defines them.
+    pub lambda_factory_shapes: Map<str, u32>
     /// Reclaimed object ids and arena slots, and the collector's own state (`gc.blood`).
     pub free: HeapFree
     pub gc: GcState
@@ -69,7 +76,11 @@ pub fn JvmHeap.new() -> JvmHeap {
         ref_arrays: [],
         strings: [],
         lambdas: [],
-        lambda_types: Map.new(),
+        lambda_shapes: [],
+        lambda_sigs: Map.new(),
+        lambda_sig_count: 0u32,
+        lambda_sites: Map.new(),
+        lambda_factory_shapes: Map.new(),
         string_builders: [],
         array_lists: [],
         hash_maps: [],
@@ -168,7 +179,6 @@ pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
 
 pub fn JvmHeap.alloc_lambda(mut h: JvmHeap, move closure: LambdaClosure) -> u32 {
     let idx = arena_put(mut h.lambdas, mut h.free.lambdas, move closure)
-    let _stale = h.lambda_types.remove(idx)
     h.new_object(.LambdaObj { idx })
 }
 

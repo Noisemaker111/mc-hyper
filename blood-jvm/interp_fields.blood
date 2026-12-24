@@ -35,6 +35,22 @@ priv fn exec_invokedynamic_op_body(
     mut local_ops: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
+    // A linked lambda site only captures: its shape holds everything the bootstrap said.
+    let site_key = (cidx << 32u64) | idx
+    if vm.state.heap.lambda_sites.lookup(site_key) is .Some(linked) {
+        let argc = linked.1.to_u64()
+        sp -= argc
+        vm.state.indy_calls += 1u64
+        let captures: Vec<JvmVal> = Vec.with_capacity(argc)
+        for ai in 0u64..argc {
+            captures.push(vm.state.eval_stack.view_of()[sp + ai])
+        }
+        let lid = vm.state.heap.alloc_lambda(LambdaClosure { shape: linked.0, captures: move captures })
+        vm.state.eval_stack[sp] = .Ref { id: lid }
+        sp += 1u64
+        pc += 5u64
+        return
+    }
     let .InvokeDynamic { bsm_idx, name: r_iname, descriptor: r_idesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
     }
@@ -73,7 +89,7 @@ priv fn exec_invokedynamic_op_body(
         }
         let lambda_types = lambda_interface_of(indy_desc)
         if bsm_name == "altMetafactory" { push_alt_interfaces(bsm, mut lambda_types) }
-        let lid = vm.state.heap.alloc_lambda(LambdaClosure {
+        let shape = add_lambda_shape(mut vm, LambdaShape {
             sam_name: move indy_name,
             sam_desc: move sam_desc,
             instantiated_desc: move inst_desc,
@@ -81,9 +97,11 @@ priv fn exec_invokedynamic_op_body(
             impl_owner: move impl_mh.1,
             impl_name: move impl_mh.2,
             impl_desc: move impl_mh.3,
-            captures: move captures,
-        })
-        type_lambda(mut vm, lid, lambda_types)?
+            types: move lambda_types,
+            plans: [],
+        })?
+        vm.state.heap.lambda_sites.insert(site_key, (shape, argc.to_u32()))
+        let lid = vm.state.heap.alloc_lambda(LambdaClosure { shape, captures: move captures })
         vm.state.eval_stack[sp] = .Ref { id: lid }
         sp += 1u64
         pc += 5u64

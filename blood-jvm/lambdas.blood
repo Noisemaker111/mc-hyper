@@ -29,13 +29,12 @@ priv fn runs_object_bytecode(
     vm.classes.view_of()[found.0.to_u64()].name != "java/lang/Object"
 }
 
-/// Record what a new lambda's class implements and load those interfaces, so type checks and default methods
+/// Register a call site's shape, loading the interfaces its class implements so type checks and default methods
 /// see the same hierarchy HotSpot's spun class would have.
 /// @derived java/lang/invoke/InnerClassLambdaMetafactory
-pub fn type_lambda(mut vm: Vm, lambda: u32, move types: Vec<str>) needs { AotBridgeC, HostLibs, std.sys.Fs } fails { JvmError } {
-    let .LambdaObj { idx } = vm.state.heap.kinds.view_of()[lambda.to_u64() - 1u64] else { return }
+pub fn add_lambda_shape(mut vm: Vm, move shape: LambdaShape) -> u32 needs { AotBridgeC, HostLibs, std.sys.Fs } fails { JvmError } {
     let queue: Vec<str> = []
-    for t in types.view_of() { queue.push(t.clone()) }
+    for t in shape.types.view_of() { queue.push(t.clone()) }
     let qi: u64 = 0u64
     while qi < queue.len() {
         let name = queue.view_of()[qi].clone()
@@ -46,7 +45,8 @@ pub fn type_lambda(mut vm: Vm, lambda: u32, move types: Vec<str>) needs { AotBri
             }
         }
     }
-    vm.state.heap.lambda_types.insert(idx, move types)
+    vm.state.heap.lambda_shapes.push(move shape)
+    (vm.state.heap.lambda_shapes.len() - 1u64).to_u32()
 }
 
 /// The class named by a `(captures)LIface;` call-site or method-type descriptor.
@@ -73,10 +73,9 @@ pub fn push_alt_interfaces(bsm: ResolvedBsm, mut types: Vec<str>) {
 /// The interface's own concrete method a lambda receiver inherits, if it declares one for `key`.
 /// @derived JVMS §5.4.6 method selection
 priv fn lambda_default_method(mut vm: Vm, lambda_idx: u32, key: str) -> Option<(u32, u64)> needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let shape = vm.state.heap.lambdas.view_of()[lambda_idx.to_u64()].shape.to_u64()
     let ifaces: Vec<str> = []
-    if vm.state.heap.lambda_types.get_view(lambda_idx) is .Some(types) {
-        for t in types.view_of() { ifaces.push(t.clone()) }
-    }
+    for t in vm.state.heap.lambda_shapes.view_of()[shape].types.view_of() { ifaces.push(t.clone()) }
     for name in ifaces.view_of() {
         let .Some(cid) = vm.try_ensure_class_loaded(name)? else { continue }
         if resolve_method_walk_vm(mut vm, cid, key)? is .Some(found) {
@@ -101,16 +100,25 @@ pub fn dispatch_lambda(
     sp: u64,
     next_local_base: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let lambda = vm.state.heap.lambdas.view_of()[lambda_idx.to_u64()]
-    let named_sam = mname == lambda.sam_name
-    let exact = named_sam && mdesc == lambda.sam_desc
+    let li = lambda_idx.to_u64()
+    let shape = vm.state.heap.lambdas.view_of()[li].shape.to_u64()
+    let sig = lambda_sig(mut vm.state.heap, mname, mdesc)
+    let first_arg = if call_args.len() > 1u64 { call_args[1u64] } else { jval_null() }
+    if find_lambda_plan(vm.state.heap, shape, li, sig, first_arg) is .Some(plan) {
+        return run_lambda_plan(mut vm, li, shape, plan, call_args, sp, next_local_base)?
+    }
+    let named_sam = mname == vm.state.heap.lambda_shapes.view_of()[shape].sam_name
+    let exact = named_sam && mdesc == vm.state.heap.lambda_shapes.view_of()[shape].sam_desc
     let key = "$mname$mdesc"
     let inherited: Option<(u32, u64)> = if exact { .None } else { lambda_default_method(mut vm, lambda_idx, key)? }
     if exact || (named_sam && inherited.is_none()) {
-        return invoke_lambda_closure(mut vm, lambda_idx, mdesc, call_args[1u64..call_args.len()], sp, next_local_base)?
+        return invoke_lambda_closure(mut vm, lambda_idx, mname, mdesc, call_args[1u64..call_args.len()], sp, next_local_base)?
     }
     let resolved: (u32, u64) = match inherited {
-        .Some(found) => found
+        .Some(found) => {
+            record_inherited_plan(mut vm.state.heap, shape, sig, found)
+            found
+        }
         .None => {
             if try_host_native("java/lang/Object", mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)? is .Some(ret) {
                 return ret
@@ -135,6 +143,7 @@ pub fn dispatch_lambda(
 priv fn invoke_lambda_closure(
     mut vm: Vm,
     lambda_idx: u32,
+    mname: str,
     caller_desc: str,
     invoke_args: [JvmVal],
     sp: u64,
@@ -142,7 +151,7 @@ priv fn invoke_lambda_closure(
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, invoke_args)
     gc_root_captures(mut vm.state.heap, lambda_idx)
-    let out = try invoke_lambda_closure_body(mut vm, lambda_idx, caller_desc, invoke_args, sp, next_local_base)
+    let out = try invoke_lambda_closure_body(mut vm, lambda_idx, mname, caller_desc, invoke_args, sp, next_local_base)
     gc_leave(mut vm.state.heap, scope)
     out?
 }
@@ -151,20 +160,22 @@ priv fn invoke_lambda_closure(
 priv fn invoke_lambda_closure_body(
     mut vm: Vm,
     lambda_idx: u32,
+    mname: str,
     caller_desc: str,
     invoke_args: [JvmVal],
     sp: u64,
     next_local_base: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.state.lambda_calls += 1u64
-    let lc_view = vm.state.heap.lambdas.view_of()[lambda_idx.to_u64()]
-    let impl_ref_kind = lc_view.impl_ref_kind
-    let impl_owner = lc_view.impl_owner.clone()
-    let impl_name = lc_view.impl_name.clone()
-    let impl_desc = lc_view.impl_desc.clone()
-    let cap_len = lc_view.captures.len()
+    let li = lambda_idx.to_u64()
+    let shape = vm.state.heap.lambdas.view_of()[li].shape.to_u64()
+    let impl_ref_kind = vm.state.heap.lambda_shapes.view_of()[shape].impl_ref_kind
+    let impl_owner = vm.state.heap.lambda_shapes.view_of()[shape].impl_owner.clone()
+    let impl_name = vm.state.heap.lambda_shapes.view_of()[shape].impl_name.clone()
+    let impl_desc = vm.state.heap.lambda_shapes.view_of()[shape].impl_desc.clone()
+    let cap_len = vm.state.heap.lambdas.view_of()[li].captures.len()
     let raw_args: Vec<JvmVal> = Vec.with_capacity(cap_len + invoke_args.len())
-    for c in lc_view.captures.view_of() {
+    for c in vm.state.heap.lambdas.view_of()[li].captures.view_of() {
         raw_args.push(c)
     }
     for a in invoke_args {
@@ -267,6 +278,14 @@ priv fn invoke_lambda_closure_body(
         } else { found }
         let .Some(resolved) = declared else {
             fail .MethodNotFound { class_name: impl_owner.clone(), name: impl_name.clone(), descriptor: impl_desc.clone() }
+        }
+        // Nothing but the bytecode answers this target: later calls skip everything above. A static target's
+        // class must be initialized first.
+        if (needs_recv || !virtual_first) && (impl_ref_kind != 6u8 || vm.state.class_init_state.view_of()[target_cid.to_u64()] == .Initialized) {
+            let sig = lambda_sig(mut vm.state.heap, mname, caller_desc)
+            let first_arg = if invoke_args.is_empty() { jval_null() } else { invoke_args[0u64] }
+            let recv_key = lambda_recv_key(vm.state.heap, shape, li, first_arg)
+            record_lambda_plan(mut vm.state.heap, shape, sig, caller_desc, recv_key, resolved, cap_len)
         }
         let lslot: u64 = next_local_base
         for av in full_args.view_of() {
