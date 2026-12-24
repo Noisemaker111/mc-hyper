@@ -48,6 +48,47 @@ public class Arrays {
         note(String.valueOf((Object) s) == s);
     }
 
+    static final class Cell { int i; long l; double d; Object o; }
+
+    // Loops long enough to be compiled: every element type, bad indexes and nulls mid-loop, more references than
+    // the compiled code's table holds, and collections while it runs.
+    static void hotLoops() {
+        boolean[] z = new boolean[64]; byte[] b = new byte[64]; char[] c = new char[64]; short[] h = new short[64];
+        int[] n = new int[64]; long[] j = new long[64]; float[] f = new float[64]; double[] d = new double[64];
+        String[] r = new String[64]; Object[] out = new Object[64];
+        long sum = 0;
+        for (int k = 0; k < 20000; k++) {
+            int x = k % 64, v = k * 40503 - 77777;
+            z[x] = (v & 4) != 0; b[x] = (byte) v; c[x] = (char) v; h[x] = (short) v; n[x] = v; j[x] = v * 100003L;
+            f[x] = v / 7f; d[x] = v / 9d; r[x] = (k & 1) == 0 ? "a" : null; out[x] = r[x];
+            sum += (z[x] ? 1 : 0) + b[x] + c[x] + h[x] + n[x] + j[x] + (long) f[x] + (long) d[x] + (out[x] == null ? 1 : 2)
+                + z.length + j.length + out.length;
+        }
+        note(sum);
+        note(thrown(() -> walk(n, 65)) + thrown(() -> walk(n, -1)) + thrown(() -> walk(null, 1)));
+        Cell[] cells = new Cell[6000];
+        for (int k = 0; k < cells.length; k++) cells[k] = new Cell();
+        long fields = 0;
+        for (int k = 0; k < 60000; k++) {
+            Cell e = cells[(k * 4099) % cells.length], g = cells[(k * 4099 + 4096) % cells.length];
+            e.i += k; e.l += e.i; e.d += 0.5; e.o = g;
+            g.i ^= e.i; fields += e.i + e.l + (long) e.d + ((Cell) e.o).i;
+            if ((k & 1023) == 0) { int[] fresh = new int[2048]; fresh[k % 2048] = k; fields += fresh[k % 2048] + fresh.length; }
+        }
+        note(fields);
+        note(thrown(() -> poke(null, 3)) + thrown(() -> poke(cells[0], 3)));
+    }
+
+    static int walk(int[] a, int end) {
+        int s = 0;
+        for (int k = end < 0 ? end : 0; k < Math.max(end, 1); k++) s += a[k];
+        return s;
+    }
+
+    static void poke(Cell e, int times) {
+        for (int k = 0; k < times; k++) { e.i++; }
+    }
+
     static void leaves() {
         String[] texts = {"", "abcabc", "ab", "\u00e9b\u00e9", "x\uD83D\uDE00b", "abc"};
         for (int round = 0; round < 2; round++) {
@@ -159,6 +200,8 @@ public class Arrays {
         leaves();
         queries();
         compares();
+        hotLoops();
+        hotLoops();
         kinds(new String[1]);
         kinds(new Integer[0]);
         kinds(new Object[0]);

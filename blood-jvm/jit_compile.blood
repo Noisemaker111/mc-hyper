@@ -43,6 +43,33 @@ priv fn jit_insn_len(code: [u8], pc: u64) -> u64 {
     }
 }
 
+/// `dup2` and `pop2` act on one long or double, else on two values; those two tags (1 and 3) are the odd ones.
+/// @derived JVMS §6.5.dup2; Intel SDM vol. 2
+priv fn jit_pair_op(mut out: Vec<u8>, dup: bool) {
+    mem(mut out, 0u8, false, false, 0xf6u8, 0u8, TOP, -16i32) // test byte [top tag], 1
+    out.push(1u8)
+    let narrow = jcc_fwd(mut out, CC_E)
+    if dup {
+        value_load(mut out, 0u8, TOP, -16i32)
+        value_store(mut out, 0u8, TOP, 0i32)
+        bump(mut out, 1i32)
+    } else {
+        bump(mut out, -1i32)
+    }
+    let done = jmp_fwd(mut out)
+    patch_rel(mut out, narrow, out.len())
+    if dup {
+        value_load(mut out, 0u8, TOP, -32i32)
+        value_load(mut out, 1u8, TOP, -16i32)
+        value_store(mut out, 0u8, TOP, 0i32)
+        value_store(mut out, 1u8, TOP, 16i32)
+        bump(mut out, 2i32)
+    } else {
+        bump(mut out, -2i32)
+    }
+    patch_rel(mut out, done, out.len())
+}
+
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_load(mut out: Vec<u8>, idx: u64) {
     value_load(mut out, 0u8, LOCALS, (idx * 16u64).to_i32())
@@ -250,6 +277,7 @@ priv fn jit_move_op(mut out: Vec<u8>, code: [u8], pc: u64) -> bool {
         0x15u8 | 0x16u8 | 0x17u8 | 0x18u8 | 0x19u8 => { jit_load(mut out, code[pc + 1u64].to_u64()) }
         0x36u8 | 0x37u8 | 0x38u8 | 0x39u8 | 0x3au8 => { jit_store(mut out, code[pc + 1u64].to_u64()) }
         0x57u8 => { bump(mut out, -1i32) }
+        0x58u8 | 0x5cu8 => { jit_pair_op(mut out, op == 0x5cu8) }
         0x59u8 => {
             value_load(mut out, 0u8, TOP, -16i32)
             value_store(mut out, 0u8, TOP, 0i32)
@@ -385,7 +413,7 @@ priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
 
 /// Compile a method and install it: its handle, or 0 when nothing in it can run natively.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile(code: [u8]) -> u32 needs { AotBridgeC } {
+fn jit_compile(code: [u8], sites: [SiteCache]) -> u32 needs { AotBridgeC } {
     let code_len = code.len()
     if code_len == 0u64 || code_len > 16000u64 { return 0u32 }
     let out: Vec<u8> = Vec.with_capacity(code_len * 24u64 + 64u64)
@@ -408,7 +436,7 @@ fn jit_compile(code: [u8]) -> u32 needs { AotBridgeC } {
         if len == 0u64 || pc + len > code_len { return 0u32 }
         let at = out.len()
         labels[pc] = at.to_u32()
-        let done = jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes)
+        let done = jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue, sites)
         starts.push(pc)
         if done {
             entries[pc] = at.to_u32()

@@ -53,19 +53,21 @@ Subtype checks are cached per class and target. Before, they were 45% of early b
 
 A cold boot still interprets from op 0. There is no VM checkpoint: Java frames live on the native stack, so a snapshot cannot be resumed by a rebuilt binary.
 
-Hot loops are compiled to x86-64 (2026-12-24, OVH, load 7-8, Java loops of 2M iterations, ns per iteration; the same build with compiling switched off, then on):
+Hot loops are compiled to x86-64 (2026-12-24, OVH, load 9-11, Java loops of 2M iterations, ns per iteration, two alternating runs each; "off" is the same build with compiling switched off):
 
-| Loop | Interpreter only | With compiled loops |
+| Loop | Off | Compiled |
 |---|---|---|
-| int/long arithmetic | 92 | 13 |
-| static call | 173 | 153 |
-| virtual call | 201 | 202 |
-| interface call | 308 | 243 |
-| instance field | 75 | 39 |
-| array | 92 | 73 |
-| `new` | 294 | 308 |
+| int/long arithmetic | 98 / 101 | 15 / 14 |
+| instance field `+=` | 67 / 79 | 13 / 12 |
+| array element `+=` | 99 / 96 | 48 / 48 |
+| static call | 220 / 203 | 179 / 214 |
+| virtual call | 237 / 235 | 153 / 235 |
+| interface call | 339 / 318 | 391 / 351 |
+| `new` | 309 / 295 | 433 / 282 |
 
-HotSpot `-Xint` took 9 ns for the arithmetic loop. An earlier alternating pair on the same host was 1.5-2x slower on every interpreted loop, so treat small differences as noise. The Vanilla boot is **not shown to be faster**: in two runs each the compiled build was level to somewhat ahead, within the host's run-to-run swing.
+Calls and `new` still run in the interpreter; their differences are host noise. HotSpot `-Xint` took 8-12 ns for the arithmetic, field and array loops.
+
+Vanilla 1.21.1 boot, one run each: compiled loops reached 4,509 loaded classes in 32 CPU seconds; with compiling off the same point is about 40 (interpolated from runs that stopped at 4,406 and 4,588 classes). The boot still does not reach `Done` in minutes.
 
 Compiling DataFixerUpper with `blood-mod-aot` during boot was tried and is not wired in: 3,739 methods loaded, the same 2,703 classes, and 21.8 CPU seconds against 15.6 without it (one run each). All but 49 of the compiled methods call back into the VM.
 
