@@ -104,44 +104,6 @@ priv fn materialize_host_exception_body(
     cid
 }
 
-/// Cooperative scheduling: a started thread runs, to completion, at the next point where the running
-/// thread would block or yield (`park`, `wait`, `sleep`, `yield`, or the end of `main`). `java.util.concurrent`
-/// permits spurious wakeups, so the blocked thread rechecks its condition afterwards.
-/// @derived java/lang/Thread.start
-pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.state.pending_threads.is_empty() { return false }
-    let thread = vm.state.pending_threads.view_of()[0u64]
-    let rest: Vec<u32> = []
-    for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
-    vm.state.pending_threads = move rest
-    let caller = vm.state.main_thread_ref
-    vm.state.main_thread_ref = thread
-    vm.state.thread_depth += 1u32
-    let scope = gc_enter(mut vm.state.heap, [.Ref { id: thread }, .Ref { id: caller }])
-    let outcome = try invoke_receiver_dispatch(mut vm, "run", "()V", [.Ref { id: thread }], sp, next_local_base)
-    gc_leave(mut vm.state.heap, scope)
-    vm.state.thread_depth -= 1u32
-    vm.state.main_thread_ref = caller
-    if outcome is .Err(.DaemonParked) {
-        vm.state.unwound_stack.clear()
-        return true
-    }
-    set_thread_status(mut vm, thread, false, 2i32)
-    match outcome {
-        .Ok(_) => {}
-        .Err(err) => {
-            // HotSpot reports an uncaught exception and ends only that thread.
-            if !(err is .UncaughtException { .. }) { fail err }
-            if err is .UncaughtException { ref_id, .. } {
-                let detail = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
-                vm.state.world.event_log.push("uncaught in thread: $detail")
-                vm.state.unwound_stack.clear()
-            }
-        }
-    }
-    true
-}
-
 /// @derived java/lang/Thread.holder
 priv fn instance_slot(vm: Vm, object: u32, name: str) -> Option<(u64, u64)> {
     if object == 0u32 { return .None }
@@ -425,30 +387,7 @@ priv fn try_callback_host_native_a(
     }
 
     if !vm.state.pack_root.is_empty() {
-        if has_recv && owner == "java/lang/Thread" && mname == "start0" {
-            vm.state.native_calls += 1u64
-            let thread = jval_as_ref(call_args[0u64])?
-            set_thread_status(mut vm, thread, true, 5i32)
-            vm.state.pending_threads.push(thread)
-            return .Some(.None)
-        }
-        let parks = owner == "jdk/internal/misc/Unsafe" && mname == "park"
-        let waits = has_recv && owner == "java/lang/Object" && mname == "wait0"
-        if parks || waits || (owner == "java/lang/Thread" && (mname == "sleepNanos0" || mname == "yield0")) {
-            vm.state.native_calls += 1u64
-            if run_pending_thread(mut vm, sp + call_args.len(), next_local_base)? {
-                vm.state.idle_blocks = 0u64
-            } else if (parks || waits) && vm.state.thread_depth > 0u32 && thread_is_daemon(vm, vm.state.main_thread_ref) {
-                fail .DaemonParked
-            } else if (waits && call_args[1u64] == jval_long(0i64)) || (parks && call_args[2u64] == jval_long(0i64)) {
-                // Untimed blocks with nobody to wake them; timed ones run out on the clock.
-                vm.state.idle_blocks += 1u64
-                if vm.state.idle_blocks > 100_000u64 {
-                    fail .TypeMismatch { detail: "deadlock: the running thread blocks and no other thread can run" }
-                }
-            }
-            return .Some(.None)
-        }
+        if try_green_native(mut vm, owner, mname, call_args, sp + call_args.len(), next_local_base)? is .Some(done) { return .Some(done) }
     }
     .None
 }

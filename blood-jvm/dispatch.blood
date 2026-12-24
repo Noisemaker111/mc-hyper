@@ -667,6 +667,11 @@ priv fn ensure_class_init(
     if cidx >= vm.state.class_init_state.len() {
         return
     }
+    // Another thread's initializer finishes first (JVMS §5.5 step 2).
+    while vm.state.class_init_state.view_of()[cidx] == .Initializing
+        && (vm.state.green.clinit_owner.lookup(cidx) ?? vm.state.green.current) != vm.state.green.current {
+        green_block(mut vm, .ClassInit { cidx }, sp, next_local_base)
+    }
     let st = vm.state.class_init_state.view_of()[cidx]
     if st == .Initialized || st == .Initializing {
         return
@@ -677,6 +682,7 @@ priv fn ensure_class_init(
         fail .UncaughtException { ref_id: ex, pc: 0u64 }
     }
     vm.state.class_init_state[cidx] = .Initializing
+    vm.state.green.clinit_owner.insert(cidx, vm.state.green.current)
     let res = try run_class_init(mut vm, cid, sp, next_local_base)
     match res {
         .Ok(_) => { vm.state.class_init_state[cidx] = .Initialized }

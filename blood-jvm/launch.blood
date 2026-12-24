@@ -85,16 +85,6 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let t_exec0 = std.perf.now_ns()
     let exec_err: Option<JvmError> = try {
         let _r = vm.invoke_static(entry_class, "main", "([Ljava/lang/String;)V", main_args.view_of())?
-        // Like HotSpot, stay up until the non-daemon threads `main` started have finished.
-        while vm.state.pending_threads.view_of().len() > 0u64 {
-            if thread_is_daemon(vm, vm.state.pending_threads.view_of()[0u64]) {
-                let rest: Vec<u32> = []
-                for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
-                vm.state.pending_threads = move rest
-            } else {
-                let _ran = run_pending_thread(mut vm, 0u64, 0u64)?
-            }
-        }
         .None
     } catch {
         err => .Some(move err)

@@ -278,13 +278,11 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
     for id in state.heap.gc.pins.keys_view() {
         mark_id(mut marks, mut work, id)
     }
-    for id in state.pending_threads.view_of() {
-        mark_id(mut marks, mut work, id)
-    }
+    mark_green(mut marks, mut work, state.green)
     for h in state.world.hooks.view_of() {
         mark_id(mut marks, mut work, h.callback_ref)
     }
-    for key in state.monitor_counts.keys_view() {
+    for key in state.green.monitors.keys_view() {
         mark_id(mut marks, mut work, (key & 0xffffffffu64).to_u32())
     }
     for key in state.std_streams.keys_view() {
@@ -478,4 +476,21 @@ pub fn Vm.unpin(mut vm: Vm, id: u32) {
     } else {
         vm.state.heap.gc.pins.insert(id, count - 1u32)
     }
+}
+
+/// What Java threads other than the running one hold.
+/// @derived JVMS §2.5.2 every thread's stack is a root
+priv fn mark_green(mut marks: Vec<bool>, mut work: Vec<u32>, green: Green) {
+    for thread in green.threads.view_of() { mark_thread(mut marks, mut work, thread) }
+    for thread in green.home.view_of() { mark_thread(mut marks, mut work, thread) }
+    for thread in green.permits.items_view() { mark_id(mut marks, mut work, thread) }
+    if green.result is .Some(value) { mark_val(mut marks, mut work, value) }
+}
+
+/// @derived JVMS §2.5.2 every thread's stack is a root
+priv fn mark_thread(mut marks: Vec<bool>, mut work: Vec<u32>, thread: GreenThread) {
+    mark_id(mut marks, mut work, thread.thread_ref)
+    mark_vals(mut marks, mut work, thread.eval_stack.view_of()[0u64..std.num.min(thread.sp_top, thread.eval_stack.len())])
+    mark_vals(mut marks, mut work, thread.locals_buf.view_of()[0u64..std.num.min(thread.locals_top, thread.locals_buf.len())])
+    for id in thread.roots.view_of() { mark_id(mut marks, mut work, id) }
 }

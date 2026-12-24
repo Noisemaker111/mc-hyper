@@ -68,6 +68,19 @@ priv fn exec_frame(
     out?
 }
 
+/// `--trace-exceptions` names which limit a `StackOverflowError` hit and the frames under it.
+/// @derived JVMS §2.5.2 StackOverflowError
+priv fn note_overflow(mut state: VmState, classes: [LoadedClass], limit: str) {
+    if !state.trace_exceptions || state.trace_exc_log.len() > 40u64 { return }
+    let n = state.call_stack.len()
+    let line = "SOE $limit depth=$n"
+    for i in 0u64..std.num.min(n, 40u64) {
+        line.push(" < ")
+        line.push(frame_name(classes, state.call_stack.view_of()[n - 1u64 - i]))
+    }
+    state.trace_exc_log.push(move line)
+}
+
 /// The classes of the Java frames, innermost first, starting with the caller of the native.
 /// @derived java/lang/SecurityManager.getClassContext
 priv fn class_context(mut vm: Vm) -> u32 {
@@ -83,6 +96,15 @@ priv fn class_context(mut vm: Vm) -> u32 {
     vm.state.heap.alloc_ref_array(move mirrors)
 }
 
+/// What a `synchronized` method locks: its receiver, or its class's mirror when static.
+/// @derived JVMS §2.11.10 synchronization
+priv fn method_monitor(mut vm: Vm, class_id: u32, flags: u16, base_local: u64) -> u64 fails { JvmError } {
+    if (flags & ACC_STATIC) != 0u16 {
+        return vm.state.heap.alloc_class_obj(vm.classes.view_of()[class_id.to_u64()].name.clone()).to_u64()
+    }
+    jval_as_ref(vm.state.locals_buf.view_of()[base_local])?.to_u64()
+}
+
 /// @derived JVMS §2.6 frames
 priv fn exec_method_frame(
     mut vm: Vm,
@@ -94,6 +116,7 @@ priv fn exec_method_frame(
     // A fiber stack is small, so frames running on one keep the old shallow bound.
     let room = AotBridgeC.posix_stack_room()
     if room == 1i32 || (room == 2i32 && vm.state.call_depth >= 256u32) {
+        note_overflow(mut vm.state, vm.classes.view_of(), "native stack")
         fail .StackOverflow { pc: 0u64 }
     }
     let cidx = class_id.to_u64()
@@ -116,6 +139,13 @@ priv fn exec_method_frame(
             if cname == "java/lang/SecurityManager" && mname == "getClassContext" {
                 return .Some(.Ref { id: class_context(mut vm) })
             }
+            if cname == "java/lang/Object" && (mname == "notify" || mname == "notifyAll") {
+                green_notify(mut vm.state, jval_as_ref(native_args.view_of()[0u64])?.to_u64(), mname == "notifyAll")
+                return .None
+            }
+            if try_green_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+                return ret
+            }
             if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {
                 return ret
             }
@@ -137,6 +167,7 @@ priv fn exec_method_frame(
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_stack.to_u64()
     if base_local + max_locals + 256u64 > vm.state.locals_buf.len() || base_sp + max_stack + 8u64 > vm.state.eval_stack.len() {
+        note_overflow(mut vm.state, vm.classes.view_of(), "operand arena")
         fail .StackOverflow { pc: 0u64 }
     }
 
@@ -152,6 +183,8 @@ priv fn exec_method_frame(
     let ops0 = if prof_on { vm.state.ops_executed } else { 0u64 }
     let outer_child = vm.state.profile_child_ops
     vm.state.profile_child_ops = 0u64
+    let monitor = if (m_flags & ACC_SYNCHRONIZED) != 0u16 { method_monitor(mut vm, class_id, m_flags, base_local)? } else { 0u64 }
+    if monitor != 0u64 { monitor_enter(mut vm, monitor, base_sp, base_local + max_locals) }
     // A handler in this frame catches what any of its instructions raises, VM errors included.
     let pc: u64 = 0u64
     let thrown: u32 = 0u32
@@ -163,6 +196,7 @@ priv fn exec_method_frame(
         thrown = handler.1
         vm.state.unwound_stack.clear()
     }
+    if monitor != 0u64 { monitor_exit(mut vm.state, monitor)? }
     if prof_on {
         let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
         let delta = vm.state.ops_executed - ops0

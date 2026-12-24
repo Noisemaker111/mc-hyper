@@ -1,0 +1,489 @@
+/// Java threads as green threads on one OS thread. Each has its own operand and local arenas; its native frames
+/// are copied aside while it is suspended (`green_bridge.c`). Threads switch only where Java blocks or yields
+/// (`park`, `wait`, `sleep`, `yield`, `onSpinWait`, a held monitor, a class another thread is initializing).
+namespace jvm
+
+/// Operand and local slots of a started thread; the primordial thread keeps the VM's larger arenas.
+const GREEN_ARENA: u64 = 65536u64
+
+/// Why a suspended thread is not running.
+@derive(Copy)
+pub enum Block {
+    Ready
+    Park { until: u64 }
+    Sleep { until: u64 }
+    Wait { monitor: u64, until: u64 }
+    Monitor { monitor: u64 }
+    ClassInit { cidx: u64 }
+}
+
+/// A monitor's owning thread slot and recursion count (JVMS §2.11.10).
+@derive(Copy)
+pub struct MonitorState {
+    pub owner: u32
+    pub count: u32
+}
+
+/// A thread that is not running, with the VM state it runs with.
+pub struct GreenThread {
+    pub slot: u32
+    pub started: bool
+    pub block: Block
+    pub notified: bool
+    pub eval_stack: Vec<JvmVal>
+    pub locals_buf: Vec<JvmVal>
+    pub call_stack: Vec<FrameRef>
+    pub call_depth: u32
+    pub roots: Vec<u32>
+    pub scanned: u64
+    pub native: bool
+    pub thread_ref: u32
+    pub thread_depth: u32
+    pub frame_sp_top: u64
+    pub frame_locals_top: u64
+    pub unwound_stack: Vec<str>
+    pub profile_child_ops: u64
+    /// Live extent of the arenas, for the collector.
+    pub sp_top: u64
+    pub locals_top: u64
+}
+
+pub struct Green {
+    /// Written by every switch, so the compiler reloads the VM after one.
+    pub epoch: [u64; 1]
+    /// Slot of the running thread; 0 while no thread runs.
+    pub current: u32
+    pub scheduling: bool
+    pub next_slot: u32
+    pub threads: Vec<GreenThread>
+    /// `Thread` objects holding an unpark permit.
+    pub permits: Set<u32>
+    pub monitors: Map<u64, MonitorState>
+    /// Which thread is running each class initializer.
+    pub clinit_owner: Map<u64, u32>
+    /// The primordial thread's arenas and outcome, once it has finished.
+    pub home: Vec<GreenThread>
+    pub result: Option<JvmVal>
+    pub primordial_error: Option<JvmError>
+    pub fatal: Option<JvmError>
+    pub switches: u64
+}
+
+/// @derived JVMS §2.5.1 one `pc` and stack per thread
+pub fn Green.new() -> Green {
+    Green {
+        epoch: [0u64; 1], current: 0u32, scheduling: false, next_slot: 2u32, threads: [], permits: Set.new(),
+        monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
+        switches: 0u64,
+    }
+}
+
+/// @derived java/lang/Thread.start
+priv fn new_green_thread(slot: u32, thread_ref: u32) -> GreenThread {
+    let eval_stack: Vec<JvmVal> = Vec.with_capacity(GREEN_ARENA)
+    let locals_buf: Vec<JvmVal> = Vec.with_capacity(GREEN_ARENA)
+    for _ in 0u64..GREEN_ARENA {
+        eval_stack.push(jval_int(0i32))
+        locals_buf.push(jval_int(0i32))
+    }
+    GreenThread {
+        slot, started: false, block: .Ready, notified: false, eval_stack: move eval_stack, locals_buf: move locals_buf,
+        call_stack: [], call_depth: 0u32, roots: [], scanned: 0u64, native: false, thread_ref, thread_depth: 1u32,
+        frame_sp_top: 0u64, frame_locals_top: 0u64, unwound_stack: [], profile_child_ops: 0u64, sp_top: 0u64,
+        locals_top: 0u64,
+    }
+}
+
+/// Move the running thread's state out of the VM.
+/// @derived JVMS §2.5.1 one `pc` and stack per thread
+priv fn save_thread(mut state: VmState, slot: u32, block: Block, sp_top: u64, locals_top: u64) -> GreenThread {
+    GreenThread {
+        slot, started: true, block, notified: false,
+        eval_stack: std.mem.replace(mut state.eval_stack, []),
+        locals_buf: std.mem.replace(mut state.locals_buf, []),
+        call_stack: std.mem.replace(mut state.call_stack, []),
+        call_depth: state.call_depth,
+        roots: std.mem.replace(mut state.heap.gc.roots, []),
+        scanned: state.heap.gc.scanned,
+        native: state.heap.gc.native,
+        thread_ref: state.main_thread_ref,
+        thread_depth: state.thread_depth,
+        frame_sp_top: state.frame_sp_top,
+        frame_locals_top: state.frame_locals_top,
+        unwound_stack: std.mem.replace(mut state.unwound_stack, []),
+        profile_child_ops: state.profile_child_ops,
+        sp_top, locals_top,
+    }
+}
+
+/// Make `thread` the running one.
+/// @derived JVMS §2.5.1 one `pc` and stack per thread
+priv fn install_thread(mut state: VmState, move thread: GreenThread) {
+    state.green.current = thread.slot
+    state.eval_stack = std.mem.replace(mut thread.eval_stack, [])
+    state.locals_buf = std.mem.replace(mut thread.locals_buf, [])
+    state.call_stack = std.mem.replace(mut thread.call_stack, [])
+    state.call_depth = thread.call_depth
+    state.heap.gc.roots = std.mem.replace(mut thread.roots, [])
+    state.heap.gc.scanned = thread.scanned
+    state.heap.gc.native = thread.native
+    state.main_thread_ref = thread.thread_ref
+    state.thread_depth = thread.thread_depth
+    state.frame_sp_top = thread.frame_sp_top
+    state.frame_locals_top = thread.frame_locals_top
+    state.unwound_stack = std.mem.replace(mut thread.unwound_stack, [])
+    state.profile_child_ops = thread.profile_child_ops
+}
+
+/// Suspend the running thread until the scheduler finds `block` satisfied. `sp` and `locals_top` bound its live
+/// arena slots. Without a scheduler there is no other thread to run, and this returns at once.
+/// @derived java/lang/Thread states
+pub fn green_block(mut vm: Vm, block: Block, sp: u64, locals_top: u64) needs { AotBridgeC } {
+    let slot = vm.state.green.current
+    if slot == 0u32 { return }
+    let record = save_thread(mut vm.state, slot, block, std.num.max(sp, vm.state.frame_sp_top), std.num.max(locals_top, vm.state.frame_locals_top))
+    vm.state.green.threads.push(move record)
+    vm.state.green.current = 0u32
+    vm.state.green.switches += 1u64
+    AotBridgeC.green_switch(mut vm.state.green.epoch, slot, 0u32)
+}
+
+/// `Thread.start`: the thread runs when the scheduler next reaches it.
+/// @derived java/lang/Thread.start
+pub fn green_spawn(mut vm: Vm, thread: u32) {
+    let slot = vm.state.green.next_slot
+    vm.state.green.next_slot += 1u32
+    vm.state.green.threads.push(new_green_thread(slot, thread))
+}
+
+/// @derived java/lang/Thread.interrupted
+priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
+    if instance_slot(vm, thread, "interrupted") is .Some(at) {
+        return vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] == jval_int(1i32)
+    }
+    false
+}
+
+/// @derived java/lang/Thread.interrupted
+priv fn clear_interrupted(mut vm: Vm, thread: u32) {
+    if instance_slot(vm, thread, "interrupted") is .Some(at) {
+        vm.state.heap.instances[at.0].fields[at.1] = jval_int(0i32)
+    }
+}
+
+/// @derived java/util/concurrent/locks/LockSupport
+priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool {
+    let thread_ref = vm.state.green.threads.view_of()[i].thread_ref
+    match vm.state.green.threads.view_of()[i].block {
+        .Ready => true
+        .Park { until } => vm.state.green.permits.contains(thread_ref) || green_interrupted(vm, thread_ref) || (until != 0u64 && now >= until)
+        .Sleep { until } => green_interrupted(vm, thread_ref) || now >= until
+        .Wait { until, .. } => vm.state.green.threads.view_of()[i].notified || green_interrupted(vm, thread_ref) || (until != 0u64 && now >= until)
+        .Monitor { monitor } => !vm.state.green.monitors.contains(monitor)
+        .ClassInit { cidx } => vm.state.class_init_state.view_of()[cidx] != .Initializing
+    }
+}
+
+/// Whether the VM exits only after the suspended thread `i` has finished.
+/// @derived java/lang/Thread.isDaemon
+priv fn green_holds_exit(vm: Vm, i: u64) -> bool {
+    let thread = vm.state.green.threads.view_of()[i]
+    thread.slot == 1u32 || !thread_is_daemon(vm, thread.thread_ref)
+}
+
+/// The next thread to run: the longest suspended runnable one. `.None` when the program is over.
+/// @derived java/lang/Runtime shutdown sequence
+priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmError } {
+    loop {
+        let now = std.perf.now_ns()
+        let holding = 0u64
+        for i in 0u64..vm.state.green.threads.len() {
+            if green_holds_exit(vm, i) { holding += 1u64 }
+        }
+        if holding == 0u64 { return .None }
+        let due = 0u64
+        for i in 0u64..vm.state.green.threads.len() {
+            if green_runnable(vm, i, now) { return .Some(i) }
+            let until = match vm.state.green.threads.view_of()[i].block {
+                .Park { until } => until
+                .Sleep { until } => until
+                .Wait { until, .. } => until
+                _ => 0u64
+            }
+            if until != 0u64 && (due == 0u64 || until < due) { due = until }
+        }
+        if due == 0u64 {
+            vm.state.unwound_stack.clear()
+            let blocked = vm.state.green.threads.len()
+            fail .TypeMismatch { detail: "deadlock: all $blocked Java threads are blocked with nothing to wake them" }
+        }
+        if due > now { AotBridgeC.green_idle_ns(due - now) }
+    }
+}
+
+/// Run one thread's Java code to its end, on the frames below the scheduler.
+/// @derived java/lang/Thread.run
+priv fn green_body(mut vm: Vm, class_id: u32, method_idx: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } {
+    let slot = vm.state.green.current
+    if slot == 1u32 {
+        let out = try exec_frame(mut vm, class_id, method_idx, 0u64, 0u64)
+        match out {
+            .Ok(v) => { vm.state.green.result = v }
+            .Err(e) => { vm.state.green.primordial_error = .Some(move e) }
+        }
+        return
+    }
+    let thread = vm.state.main_thread_ref
+    let args: Vec<JvmVal> = [.Ref { id: thread }]
+    let out = try invoke_receiver_dispatch(mut vm, "run", "()V", args.view_of(), 0u64, 0u64)
+    match out {
+        .Ok(_) => end_java_thread(mut vm, thread)
+        .Err(e) => {
+            // A blocking read that never returns leaves its daemon parked for good.
+            if e is .DaemonParked {
+                vm.state.unwound_stack.clear()
+            } else if e is .UncaughtException { ref_id, .. } {
+                // HotSpot reports an uncaught exception and ends only that thread.
+                let detail = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+                vm.state.world.event_log.push("uncaught in thread: $detail")
+                vm.state.unwound_stack.clear()
+                end_java_thread(mut vm, thread)
+            } else {
+                vm.state.green.fatal = .Some(move e)
+            }
+        }
+    }
+}
+
+/// `Thread.join` waits on the thread object until it is no longer alive.
+/// @derived java/lang/Thread.join
+priv fn end_java_thread(mut vm: Vm, thread: u32) {
+    set_thread_status(mut vm, thread, false, 2i32)
+    green_notify(mut vm.state, thread.to_u64(), true)
+}
+
+/// Drop the finished thread's arenas, keeping the primordial ones to give back to the VM.
+/// @derived java/lang/Runtime shutdown sequence
+priv fn green_retire(mut vm: Vm) {
+    let slot = vm.state.green.current
+    if slot == 1u32 || vm.state.green.fatal is .Some(_) {
+        let record = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
+        vm.state.green.home.push(move record)
+    } else {
+        let _done = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
+    }
+    vm.state.green.current = 0u32
+}
+
+/// Run `class_id.method_idx` as the primordial thread, then every thread until none but daemons remain.
+/// @derived JVMS §5.7 Java virtual machine exit
+pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let primordial = save_thread(mut vm.state, 1u32, .Ready, 0u64, 0u64)
+    primordial.started = false
+    primordial.thread_depth = 0u32
+    vm.state.green.threads.push(move primordial)
+    vm.state.green.scheduling = true
+    vm.state.green.result = .None
+    // The base is this frame: everything the scheduler and the threads push below it is per thread.
+    AotBridgeC.green_base(mut vm.state.green.epoch)
+    let out = try green_schedule(mut vm, class_id, method_idx)
+    // Daemons left suspended end with the VM.
+    while vm.state.green.threads.len() > 0u64 {
+        let left = vm.state.green.threads.pop() catch { NotFound => break }
+        AotBridgeC.green_drop(left.slot)
+        if left.slot == 1u32 { vm.state.green.home.push(move left) }
+    }
+    vm.state.green.scheduling = false
+    vm.state.green.monitors = Map.new()
+    vm.state.green.clinit_owner = Map.new()
+    if vm.state.green.home.len() > 0u64 {
+        let home = vm.state.green.home.pop() catch { NotFound => fail .TypeMismatch { detail: "no primordial thread to return to" } }
+        install_thread(mut vm.state, move home)
+        vm.state.green.current = 0u32
+        // A thread that stopped the VM was retired first: report its Java stack.
+        if vm.state.green.fatal is .Some(_) && vm.state.green.home.len() > 0u64 {
+            vm.state.unwound_stack = std.mem.replace(mut vm.state.green.home[0u64].unwound_stack, [])
+        }
+        vm.state.green.home.clear()
+    }
+    out?
+    // A VM failure in any thread outranks what the primordial thread threw.
+    let fatal = std.mem.replace(mut vm.state.green.fatal, .None)
+    let uncaught = std.mem.replace(mut vm.state.green.primordial_error, .None)
+    if fatal is .Some(e) { fail e }
+    if uncaught is .Some(e) { fail e }
+    vm.state.green.result
+}
+
+/// The scheduler. It must keep a native frame of its own, below `green_run`'s (checked when a thread starts).
+/// @derived java/lang/Thread scheduling
+priv fn green_schedule(mut vm: Vm, class_id: u32, method_idx: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    while vm.state.green.fatal is .None {
+        let .Some(at) = green_next(mut vm)? else { break }
+        let record = vm.state.green.threads.remove(at) catch { NotFound => break }
+        let slot = record.slot
+        let started = record.started
+        match record.block {
+            .Park { .. } => { let _used = vm.state.green.permits.remove(record.thread_ref) }
+            _ => {}
+        }
+        install_thread(mut vm.state, move record)
+        vm.state.green.switches += 1u64
+        if started {
+            AotBridgeC.green_switch(mut vm.state.green.epoch, 0u32, slot)
+        } else if AotBridgeC.green_start(mut vm.state.green.epoch, 0u32) == 1u32 {
+            green_body(mut vm, class_id, method_idx)
+            green_retire(mut vm)
+            AotBridgeC.green_exit(mut vm.state.green.epoch, 0u32)
+        }
+        // Back here the thread has either suspended itself or finished.
+        let suspended = vm.state.green.threads.view_of().len() > 0u64 && vm.state.green.threads.view_of()[vm.state.green.threads.len() - 1u64].slot == slot
+        if !suspended { AotBridgeC.green_drop(slot) }
+    }
+}
+
+// ── Monitors (JVMS §2.11.10) ────────────────────────────────────────────────
+
+/// @derived JVMS §6.5.monitorenter
+pub fn monitor_enter(mut vm: Vm, key: u64, sp: u64, locals_top: u64) needs { AotBridgeC } {
+    loop {
+        let me = vm.state.green.current
+        let held = vm.state.green.monitors.lookup(key) ?? MonitorState { owner: me, count: 0u32 }
+        if held.owner == me || me == 0u32 {
+            vm.state.green.monitors.insert(key, MonitorState { owner: me, count: held.count + 1u32 })
+            vm.state.monitor_enters += 1u64
+            return
+        }
+        green_block(mut vm, .Monitor { monitor: key }, sp, locals_top)
+    }
+}
+
+/// @derived JVMS §6.5.monitorexit
+pub fn monitor_exit(mut state: VmState, key: u64) fails { JvmError } {
+    let me = state.green.current
+    let .Some(held) = state.green.monitors.lookup(key) else { fail .TypeMismatch { detail: "monitorexit of a monitor nobody holds" } }
+    if held.owner != me { fail .TypeMismatch { detail: "monitorexit of another thread's monitor" } }
+    if held.count <= 1u32 {
+        let _freed = state.green.monitors.remove(key)
+    } else {
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
+    }
+    state.monitor_exits += 1u64
+}
+
+/// @derived java/lang/Thread.holdsLock
+pub fn monitor_held(state: VmState, key: u64) -> bool {
+    let .Some(held) = state.green.monitors.lookup(key) else { return false }
+    held.owner == state.green.current
+}
+
+/// @derived java/lang/Object.notify
+pub fn green_notify(mut state: VmState, key: u64, all: bool) {
+    for i in 0u64..state.green.threads.len() {
+        let waits = match state.green.threads.view_of()[i].block {
+            .Wait { monitor, .. } => monitor == key
+            _ => false
+        }
+        if waits && !state.green.threads.view_of()[i].notified {
+            state.green.threads[i].notified = true
+            if !all { return }
+        }
+    }
+}
+
+// ── Blocking natives ────────────────────────────────────────────────────────
+
+/// @derived java/lang/InterruptedException
+priv fn throw_interrupted(mut vm: Vm) fails { JvmError } {
+    clear_interrupted(mut vm, vm.state.main_thread_ref)
+    let ex = vm.state.heap.alloc_host_exception("java/lang/InterruptedException", "")
+    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// `Object.wait0`: release the monitor entirely, wait, and take it back at the same depth.
+/// @derived java/lang/Object.wait
+priv fn green_wait(mut vm: Vm, key: u64, millis: i64, sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
+    let me = vm.state.green.current
+    let .Some(held) = vm.state.green.monitors.lookup(key) else { fail .TypeMismatch { detail: "wait without the monitor" } }
+    if held.owner != me { fail .TypeMismatch { detail: "wait without the monitor" } }
+    if me == 0u32 { return }
+    if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
+    let _freed = vm.state.green.monitors.remove(key)
+    let until = if millis > 0i64 { std.perf.now_ns() + millis.to_u64() * 1000000u64 } else { 0u64 }
+    green_block(mut vm, .Wait { monitor: key, until }, sp, locals_top)
+    while vm.state.green.monitors.contains(key) {
+        green_block(mut vm, .Monitor { monitor: key }, sp, locals_top)
+    }
+    vm.state.green.monitors.insert(key, held)
+    if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
+}
+
+/// The natives at which Java blocks or yields, and `start0`. `.None`: not one of them.
+/// @derived java/lang/Thread, jdk/internal/misc/Unsafe.park
+pub fn try_green_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    locals_top: u64,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    let thread_class = owner == "java/lang/Thread"
+    // Wall time, on the same clock `parkUntil` deadlines are compared against.
+    if owner == "java/lang/System" && name == "currentTimeMillis" {
+        vm.state.native_calls += 1u64
+        return .Some(.Some(jval_long(AotBridgeC.green_wall_ms())))
+    }
+    if thread_class && name == "start0" {
+        vm.state.native_calls += 1u64
+        let thread = jval_as_ref(args[0u64])?
+        set_thread_status(mut vm, thread, true, 5i32)
+        green_spawn(mut vm, thread)
+        return .Some(.None)
+    }
+    if owner == "jdk/internal/misc/Unsafe" && name == "park" {
+        vm.state.native_calls += 1u64
+        let me = vm.state.main_thread_ref
+        if vm.state.green.permits.remove(me) || green_interrupted(vm, me) { return .Some(.None) }
+        let absolute = jval_as_int(args[1u64])? != 0i32
+        let time = jval_as_long(args[2u64])?
+        let until: u64 = if absolute {
+            let ahead = time - AotBridgeC.green_wall_ms()
+            if ahead <= 0i64 { return .Some(.None) }
+            std.perf.now_ns() + ahead.to_u64() * 1000000u64
+        } else if time > 0i64 {
+            std.perf.now_ns() + time.to_u64()
+        } else if time == 0i64 {
+            0u64
+        } else {
+            return .Some(.None)
+        }
+        green_block(mut vm, .Park { until }, sp, locals_top)
+        return .Some(.None)
+    }
+    if owner == "java/lang/Object" && name == "wait0" {
+        vm.state.native_calls += 1u64
+        green_wait(mut vm, jval_as_ref(args[0u64])?.to_u64(), jval_as_long(args[1u64])?, sp, locals_top)?
+        return .Some(.None)
+    }
+    if thread_class && (name == "sleep0" || name == "sleepNanos0") {
+        vm.state.native_calls += 1u64
+        if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
+        let nanos = jval_as_long(args[0u64])?
+        if nanos <= 0i64 {
+            green_block(mut vm, .Ready, sp, locals_top)
+        } else if vm.state.green.current == 0u32 {
+            AotBridgeC.green_idle_ns(nanos.to_u64())
+        } else {
+            green_block(mut vm, .Sleep { until: std.perf.now_ns() + nanos.to_u64() }, sp, locals_top)
+        }
+        if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
+        return .Some(.None)
+    }
+    if thread_class && (name == "yield0" || name == "onSpinWait") {
+        vm.state.native_calls += 1u64
+        green_block(mut vm, .Ready, sp, locals_top)
+        return .Some(.None)
+    }
+    .None
+}

@@ -225,7 +225,8 @@ pub struct VmState {
     pub call_depth: u32
     pub max_steps: u64
     pub aot: AotRuntime
-    pub monitor_counts: Map<u64, u32>
+    /// Java threads and monitors (`green.blood`).
+    pub green: Green
     pub monitor_enters: u64
     pub monitor_exits: u64
     pub sys_props: Map<str, str>
@@ -236,11 +237,8 @@ pub struct VmState {
     pub open_dirs: Vec<JvmOpenDir>
     /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
     pub protection_domains: Map<u32, u32>
-    /// Started threads that have not run yet, oldest first.
     pub std_streams: Map<str, JvmVal>
-    pub pending_threads: Vec<u32>
-    pub idle_blocks: u64
-    /// How many started threads are running on top of `main`.
+    /// 0 on the primordial thread, 1 on a started one.
     pub thread_depth: u32
     pub defined_modules_by_pkg: Map<str, u32>
     /// Stable `Module` objects for pack classes: one named module per module name, one unnamed module.
@@ -323,7 +321,7 @@ pub fn Vm.new() -> Vm {
             call_depth: 0u32,
             max_steps: 500_000_000u64,
             aot: AotRuntime.new(),
-            monitor_counts: Map.new(),
+            green: Green.new(),
             monitor_enters: 0u64,
             monitor_exits: 0u64,
             sys_props: Map.new(),
@@ -334,8 +332,6 @@ pub fn Vm.new() -> Vm {
             open_dirs: [],
             protection_domains: Map.new(),
             std_streams: Map.new(),
-            pending_threads: [],
-            idle_blocks: 0u64,
             thread_depth: 0u32,
             defined_modules_by_pkg: Map.new(),
             named_module_refs: Map.new(),
@@ -407,22 +403,6 @@ pub fn Vm.set_sys_prop(mut vm: Vm, key: str, val: str) {
 
 pub fn Vm.set_pack_root(mut vm: Vm, root: str) {
     vm.state.pack_root = root.clone()
-}
-
-priv fn monitor_enter_key(mut state: VmState, key: u64) {
-    let prev = state.monitor_counts.lookup(key) ?? 0u32
-    state.monitor_counts.insert(key, prev + 1u32)
-    state.monitor_enters += 1u64
-}
-
-priv fn monitor_exit_key(mut state: VmState, key: u64) {
-    let prev = state.monitor_counts.lookup(key) ?? 0u32
-    if prev <= 1u32 {
-        let _old = state.monitor_counts.remove(key)
-    } else {
-        state.monitor_counts.insert(key, prev - 1u32)
-    }
-    state.monitor_exits += 1u64
 }
 
 pub fn Vm.load_aot_cache_dir(mut vm: Vm, mod_cache_dir: str) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { AotLoadError } {

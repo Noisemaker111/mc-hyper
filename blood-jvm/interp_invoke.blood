@@ -28,10 +28,14 @@ priv fn exec_invoke_op(
         return
     }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
+    // `super.m()` and `x.m()` can name one constant, so a cached virtual target (`class id + 2`) must never
+    // answer `invokespecial` (1).
     let site_hit = site.key != 0u32 && site.key != LAMBDA_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
-        .Ref { id: rr } if rr != 0u32 => (op == 0xb7u8 && site.key == 1u32) || match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
-            .Instance { idx: ri } => vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 2u32 == site.key
-            _ => false
+        .Ref { id: rr } if rr != 0u32 => if op == 0xb7u8 {
+            site.key == 1u32
+        } else {
+            vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ri }
+                && vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 2u32 == site.key
         }
         _ => false
     })
