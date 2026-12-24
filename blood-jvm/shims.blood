@@ -2625,6 +2625,17 @@ pub fn try_array_list_ext(owner: str, name: str, desc: str, args: [JvmVal], mut 
         iterator_remove(itx.to_u64(), mut state)?
         return .Some(.None)
     }
+    if name == "stringPropertyNames" && desc == "()Ljava/util/Set;" && !args.is_empty() {
+        let pr = if args[0u64] is .Ref { id } { id } else { 0u32 }
+        if pr == 0u32 { return .None }
+        let .HashMapObj { idx: pidx } = state.heap.kinds.view_of()[pr.to_u64() - 1u64] else { return .None }
+        let keys: Vec<JvmVal> = []
+        for k in state.heap.hash_maps.view_of()[pidx.to_u64()].keys.view_of() { keys.push(k) }
+        let sid = state.heap.alloc_hash_set()
+        let .HashSetObj { idx: sidx } = state.heap.kinds.view_of()[sid.to_u64() - 1u64] else { return .None }
+        for k in keys.view_of() { state.heap.hash_sets[sidx.to_u64()].push(k) }
+        return .Some(.Some(.Ref { id: sid }))
+    }
     let sink_call = owner == "java/util/function/Consumer" && name == "accept"
     if (owner != "java/util/ArrayList" && owner != "java/util/List" && owner != "java/util/Collection" && !sink_call) || args.is_empty() { return .None }
     let lr = if args[0u64] is .Ref { id } { id } else { 0u32 }

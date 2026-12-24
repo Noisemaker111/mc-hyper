@@ -121,6 +121,7 @@ pub enum ClassInitState {
     Loaded
     Initializing
     Initialized
+    Erroneous
 }
 
 // ── Heap objects (typed SoA arenas for zero-copy in-place mutation) ─────────
@@ -2390,6 +2391,8 @@ priv fn host_value_field(mut state: VmState, obj_ref: u32, fname: str) -> Option
         .BoxedChar { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
         .BoxedByte { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
         .BoxedShort { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        // `Throwable.printStackTrace` locks `System.err` on its `lock` field, or on itself when null.
+        .HostStub { tag } => if tag == HOST_STUB_PRINTSTREAM && fname == "lock" { .Some(jval_null()) } else { .None }
         _ => .None
     }
 }
@@ -2594,8 +2597,10 @@ priv fn resolve_static_field_walk_vm(
 }
 
 /// JVMS §5.5 lazy class initialization:
-/// `Loaded -> Initializing -> Initialized`, initializing superclasses first (for non-interfaces),
-/// guarding re-entrant `<clinit>` calls, and running `<clinit>()V` automatically.
+/// `Loaded -> Initializing -> Initialized | Erroneous`, initializing superclasses first (for
+/// non-interfaces), guarding re-entrant `<clinit>` calls, and wrapping a thrown non-`Error` in
+/// `ExceptionInInitializerError`.
+/// @derived JVMS-5.5
 priv fn ensure_class_init(
     mut vm: Vm,
     cid: u32,
@@ -2610,7 +2615,39 @@ priv fn ensure_class_init(
     if st == .Initialized || st == .Initializing {
         return
     }
+    if st == .Erroneous {
+        let cname = vm.classes.view_of()[cidx].name.clone()
+        let ex = vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", "Could not initialize class $cname")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
     vm.state.class_init_state[cidx] = .Initializing
+    let res = try run_class_init(mut vm, cid, sp, next_local_base)
+    match res {
+        .Ok(_) => { vm.state.class_init_state[cidx] = .Initialized }
+        .Err(e) => {
+            vm.state.class_init_state[cidx] = .Erroneous
+            if e is .UncaughtException { ref_id, pc } {
+                if !exception_ref_matches(vm.classes.view_of(), vm.state.heap, ref_id, "java/lang/Error") {
+                    let wrap = vm.state.heap.alloc_host_exception("java/lang/ExceptionInInitializerError", "")
+                    if vm.state.heap.kinds.view_of()[wrap.to_u64() - 1u64] is .HostExceptionObj { idx: eidx } {
+                        vm.state.heap.exceptions[eidx.to_u64()].cause_ref = ref_id
+                    }
+                    fail .UncaughtException { ref_id: wrap, pc }
+                }
+            }
+            fail e
+        }
+    }
+}
+
+/// @derived JVMS-5.5
+priv fn run_class_init(
+    mut vm: Vm,
+    cid: u32,
+    sp: u64,
+    next_local_base: u64,
+) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let cidx = cid.to_u64()
     let acc = vm.classes.view_of()[cidx].access_flags
     let super_opt = vm.classes.view_of()[cidx].super_id
     let clinit_opt = vm.classes.view_of()[cidx].method_map.lookup("<clinit>()V")
@@ -2625,7 +2662,42 @@ priv fn ensure_class_init(
         vm.state.clinit_count += 1u64
         vm.state.clinit_order.push(move cname)
     }
-    vm.state.class_init_state[cidx] = .Initialized
+}
+
+/// Initialize `cid` for the instruction at `pc`, so its handlers see an initializer's exception.
+/// Returns the handler to resume at and the thrown reference.
+/// @derived JVMS-5.5
+priv fn init_for_site(
+    mut vm: Vm,
+    cid: u32,
+    sp: u64,
+    next_local_base: u64,
+    cidx: u64,
+    method_idx: u64,
+    pc: u64,
+) -> Option<(u64, u32)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let res = try ensure_class_init(mut vm, cid, sp, next_local_base)
+    match res {
+        .Ok(_) => .None
+        .Err(e) => {
+            if e is .UncaughtException { ref_id, .. } {
+                let handler = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if handler is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    return .Some((hpc, ref_id))
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            fail e
+        }
+    }
 }
 
 /// Allocate a class instance or native JDK collection/builder by JVM internal name.
@@ -2850,6 +2922,11 @@ priv fn invoke_lambda_closure(
 
     let raw_ret: Option<JvmVal> = if try_host_native(impl_owner, impl_name, impl_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(nret) {
         nret
+    } else if try_callback_host_native(impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(cret) {
+        // Method reference to a host-held receiver (`ServiceLoader.Provider::get`).
+        cret
+    } else if try_host_collection_ref(impl_name, impl_desc, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(cret) {
+        cret
     } else {
         let target_cid: u32 = if impl_ref_kind == 5u8 || impl_ref_kind == 9u8 {
             let recv_ref = jval_as_ref(full_args.view_of()[0u64])?
@@ -3107,6 +3184,41 @@ priv fn enum_values(mut vm: Vm, cid: u32, cname: str, sp: u64, next_local_base: 
     .None
 }
 
+/// Method references reach host collections (`list::forEach`) without the call-site paths.
+/// @derived java/lang/Iterable.forEach
+priv fn try_host_collection_ref(
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if call_args.is_empty() { return .None }
+    let rr = if call_args[0u64] is .Ref { id } { id } else { 0u32 }
+    if rr == 0u32 { return .None }
+    if vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .HashMapObj { idx: hidx } {
+        return try_hashmap_vm_method(mut vm, hidx.to_u64(), mname, mdesc, call_args, sp, next_local_base)?
+    }
+    if mname != "forEach" || mdesc != "(Ljava/util/function/Consumer;)V" { return .None }
+    let snap: Vec<JvmVal> = []
+    match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
+        .ArrayListObj { idx: lidx } => {
+            for it in vm.state.heap.array_lists.view_of()[lidx.to_u64()].view_of() { snap.push(it) }
+        }
+        .HashSetObj { idx: sidx } => {
+            for it in vm.state.heap.hash_sets.view_of()[sidx.to_u64()].view_of() { snap.push(it) }
+        }
+        _ => return .None
+    }
+    vm.state.native_calls += 1u64
+    for it in snap.view_of() {
+        let cb_args: Vec<JvmVal> = [call_args[1u64], it]
+        let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp + call_args.len(), next_local_base)?
+    }
+    .Some(.None)
+}
+
 /// Higher-order callback & reflective-execution host shims that may re-enter the JVM
 /// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
 /// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
@@ -3121,6 +3233,18 @@ priv fn try_callback_host_native(
     sp: u64,
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    // HotSpot backs a perf counter with an 8-byte buffer that jstat maps; no observer attaches here.
+    if owner == "jdk/internal/perf/Perf" && mname == "createLong" {
+        vm.state.native_calls += 1u64
+        let bcid = vm.ensure_class_loaded("java/nio/ByteBuffer")?
+        ensure_class_init(mut vm, bcid, sp + call_args.len(), next_local_base)?
+        let .Some(alloc) = resolve_method_walk_vm(mut vm, bcid, "allocate(I)Ljava/nio/ByteBuffer;")? else {
+            fail .MethodNotFound { class_name: "java/nio/ByteBuffer", name: "allocate", descriptor: "(I)Ljava/nio/ByteBuffer;" }
+        }
+        vm.state.locals_buf[next_local_base] = jval_int(8i32)
+        return .Some(exec_frame(mut vm, alloc.0, alloc.1, sp + call_args.len(), next_local_base)?)
+    }
+
     // ── java/util/stream/Stream higher-order operations ──
     if has_recv && (owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream") {
         let sr = jval_as_ref(call_args[0u64])?
@@ -6599,7 +6723,13 @@ priv fn exec_frame_body(
                     }
                     vm.state.ops_executed += local_ops
                     local_ops = 0u64
-                    ensure_class_init(mut vm, found.0, sp, next_local_base)?
+                    if init_for_site(mut vm, found.0, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+                        sp = base_sp
+                        vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+                        sp += 1u64
+                        pc = thrown.0
+                        continue
+                    }
                     if vm.state.class_init_state.view_of()[found.0.to_u64()] == .Initialized {
                         site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: found.0, slot: found.1.to_u32(), argc: 0u32 })
                     }
@@ -6636,7 +6766,13 @@ priv fn exec_frame_body(
                 }
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
-                ensure_class_init(mut vm, found.0, sp, next_local_base)?
+                if init_for_site(mut vm, found.0, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+                    sp += 1u64
+                    pc = thrown.0
+                    continue
+                }
                 if vm.state.class_init_state.view_of()[found.0.to_u64()] == .Initialized {
                     site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: found.0, slot: found.1.to_u32(), argc: 0u32 })
                 }
@@ -7007,7 +7143,7 @@ priv fn exec_frame_body(
                         continue
                     }
                 }
-                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || mname == "sort" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;") {
+                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;") {
                     let cb_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
                     for ai in 0u64..arg_count {
                         cb_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
@@ -7300,7 +7436,13 @@ priv fn exec_frame_body(
                         if op == 0xb8u8 {
                             vm.state.ops_executed += local_ops
                             local_ops = 0u64
-                            ensure_class_init(mut vm, cid, sp + arg_count, next_local_base)?
+                            if init_for_site(mut vm, cid, sp + arg_count, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+                                sp = base_sp
+                                vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+                                sp += 1u64
+                                pc = thrown.0
+                                continue
+                            }
                         }
                         cid
                     }
@@ -7505,6 +7647,16 @@ priv fn exec_frame_body(
                 let cname = r_cname.clone()
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
+                let known = if is_heap_native_class(cname) { vm.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
+                if known is .Some(ncid) {
+                    if init_for_site(mut vm, ncid, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+                        sp = base_sp
+                        vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+                        sp += 1u64
+                        pc = thrown.0
+                        continue
+                    }
+                }
                 let id = alloc_object_by_name(mut vm, cname, sp, next_local_base)?
                 vm.state.eval_stack[sp] = .Ref { id }
                 sp += 1u64

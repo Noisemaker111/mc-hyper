@@ -6,6 +6,8 @@ import java.security.MessageDigest;
 
 public class Conf {
   enum Color { RED, GREEN, BLUE }
+  static class Bad { static int v; static { if(true) throw new UnsupportedOperationException("layout"); } static void touch(){} }
+  static class Worse { static int v; static { if(true) throw new IllegalStateException("x"); } }
   static class Base { private String b="name"; int n=1; String name(){ return b; } }
   static class Sub extends Base { private boolean b=true; int n=2; String both(){ return name()+b+n+((Base)this).n; } }
   static String hex(byte[] b){ StringBuilder s=new StringBuilder(); for(byte x:b){ s.append(Character.forDigit((x>>4)&15,16)); s.append(Character.forDigit(x&15,16)); } return s.toString(); }
@@ -17,6 +19,11 @@ public class Conf {
   }
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
+    try { new Bad(); r.append("made"); } catch(Throwable t) { r.append(t.getClass().getSimpleName()).append(t.getCause().getClass().getSimpleName()); }
+    try { Bad.touch(); r.append("ran"); } catch(Throwable t) { r.append(t.getClass().getSimpleName()); }
+    try { r.append(Worse.v); } catch(ExceptionInInitializerError t) { r.append(t.getCause().getMessage()); }
+    r.append('|');
+    new Throwable("trace").printStackTrace(System.err);
     r.append(Pattern.compile("a+(\\d+)").matcher("xaaa42y").find()).append('|');
     Matcher m=Pattern.compile("(\\w+)=(\\w+)").matcher("k=v;x=y"); while(m.find()) r.append(m.group(2)); r.append('|');
     r.append("a,b,c".split(",").length).append('|');
@@ -45,6 +52,8 @@ public class Conf {
     r.append(sec.hashCode()).append(sec.startsWith("b",2)).append(sec.regionMatches(1,"\u00a7b",0,2)).append(sec.toUpperCase().length()).append(sec.replace('b','d')).append('|');
     List<Integer> nums=new ArrayList<>(List.of(1,2,3,4,5,6)); for(Iterator<Integer> it=nums.iterator(); it.hasNext();) if(it.next()%2==0) it.remove();
     for(Integer x:nums) r.append(x); r.append('|');
+    List<String> seen=new ArrayList<>(); Consumer<Consumer<String>> each=new ArrayList<>(List.of("p","q"))::forEach; each.accept(seen::add); r.append(seen).append('|');
+    System.setProperty("conf.key","v"); r.append(System.getProperties().stringPropertyNames().contains("conf.key")).append('|');
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
