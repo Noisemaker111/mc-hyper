@@ -32,7 +32,7 @@ Tried with 19 tiny published Paper plugins and 7 popular ones. **No published pl
 | Plugin | Result |
 |---|---|
 | CoinFlip, SimplePing, PingStats, AXPortableBlocks, JustHeal, HealPlugin, IHateWater | `onEnable` runs; commands or event behaviour need scheduler, player, world or event APIs that are missing |
-| EssentialsX 2.22.1 | `Logger.setParent` (the VM treats `java.util.logging.Logger` as SLF4J); EssentialsXSpawn depends on it |
+| EssentialsX 2.22.1 | stopped at `Logger.setParent` when the VM had a stand-in logger; `java.util.logging` is the JDK's own now and this has not been retried. EssentialsXSpawn depends on it |
 | LuckPerms 5.5.95 | its jar-in-jar loader |
 | Chunky 1.4.40 | `JavaPlugin.getConfig` |
 | FancyNpcs, FancyHolograms | `Iterator.remove` missing in the VM |

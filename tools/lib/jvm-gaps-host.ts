@@ -130,6 +130,34 @@ function walk(fn: Fn, handlers: Set<string>, predicates: Map<string, string[]>) 
     for (let i = from; i < to; i++) {
       const t = toks[i];
       if (t.str) continue;
+      // `match owner { "a/B" => .. }`: each string arm pins the variable it matches on.
+      if (t.t === "match" && VARS[toks[i + 1]?.t] && toks[i + 2]?.t === "{") {
+        const end = close(toks, i + 2);
+        const arms: { lits: string[]; from: number; arrow: number }[] = [];
+        let depth = 0;
+        for (let j = i + 3; j < end; j++) {
+          const s = toks[j].str ? "" : toks[j].t;
+          if (s === "(" || s === "[" || s === "{") depth++;
+          else if (s === ")" || s === "]" || s === "}") depth--;
+          else if (depth === 0 && s === "=>") {
+            let k = j - 1;
+            const lits: string[] = [];
+            while (toks[k].str) {
+              lits.push(toks[k].t);
+              if (toks[k - 1].t !== "|") break;
+              k -= 2;
+            }
+            arms.push({ lits, from: lits.length ? k : j - 1, arrow: j });
+          }
+        }
+        arms.forEach((arm, n) => {
+          const to = n + 1 < arms.length ? arms[n + 1].from : end;
+          const pinned = arm.lits.map((lit): Atom[] => [{ v: VARS[toks[i + 1].t], lit }]);
+          block(arm.arrow + 1, to, arm.lits.length ? and(ctx, pinned) : ctx);
+        });
+        i = end;
+        continue;
+      }
       if (t.t === "if") {
         let depth = 0, j = i + 1;
         for (; j < to; j++) {

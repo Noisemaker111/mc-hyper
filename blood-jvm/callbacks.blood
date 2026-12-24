@@ -13,32 +13,6 @@ priv fn try_callback_host_native_c(
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
 
-    // ── java/lang/String.replaceAll / replaceFirst / matches via real OpenJDK java/util/regex/Pattern ──
-    if has_recv && owner == "java/lang/String" && (
-        (mname == "replaceAll" && mdesc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
-        || (mname == "replaceFirst" && mdesc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
-        || (mname == "matches" && mdesc == "(Ljava/lang/String;)Z")
-    ) {
-        let pat_cid = vm.ensure_class_loaded("java/util/regex/Pattern")?
-        ensure_class_init(mut vm, pat_cid, sp, next_local_base)?
-        if resolve_method_walk_vm(mut vm, pat_cid, "compile(Ljava/lang/String;)Ljava/util/regex/Pattern;")? is .Some(comp_m) {
-            vm.state.native_calls += 1u64
-            vm.state.locals_buf[next_local_base] = call_args[1u64]
-            let pat_v = exec_frame(mut vm, comp_m.0, comp_m.1, sp, next_local_base)? ?? jval_null()
-            let m_args: Vec<JvmVal> = [pat_v, call_args[0u64]]
-            let mat_v = invoke_receiver_dispatch(mut vm, "matcher", "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;", m_args.view_of(), sp, next_local_base)? ?? jval_null()
-            if mname == "matches" {
-                let mm_args: Vec<JvmVal> = [mat_v]
-                let rv = invoke_receiver_dispatch(mut vm, "matches", "()Z", mm_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
-                return .Some(.Some(rv))
-            } else {
-                let rep_args: Vec<JvmVal> = [mat_v, call_args[2u64]]
-                let rv = invoke_receiver_dispatch(mut vm, mname, "(Ljava/lang/String;)Ljava/lang/String;", rep_args.view_of(), sp, next_local_base)? ?? call_args[0u64]
-                return .Some(.Some(rv))
-            }
-        }
-    }
-
     // ── java/lang/Thread.currentThread / currentCarrierThread (HotSpot primordial main thread & ThreadGroup) ──
     if !has_recv && owner == "java/lang/Thread" && (mname == "currentThread" || mname == "currentCarrierThread") && mdesc == "()Ljava/lang/Thread;" {
         vm.state.native_calls += 1u64
@@ -635,41 +609,6 @@ priv fn try_callback_host_native_d(
                 }
             }
             return .Some(.Some(.Ref { id: mid }))
-        }
-    }
-
-    // ── java/util/concurrent/atomic/Atomic{Long,Integer,Reference}.{updateAndGet,getAndUpdate,accumulateAndGet,getAndAccumulate} ──
-    if has_recv && (owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference") {
-        if (mname == "updateAndGet" || mname == "getAndUpdate" || mname == "accumulateAndGet" || mname == "getAndAccumulate") && call_args.len() >= 2u64 {
-            let ar = jval_as_ref(call_args[0u64])?
-            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .AtomicObj { idx: ai } {
-                vm.state.native_calls += 1u64
-                let cur = vm.state.heap.atomics.view_of()[ai.to_u64()]
-                let is_acc = mname == "accumulateAndGet" || mname == "getAndAccumulate"
-                let is_get_old = mname == "getAndUpdate" || mname == "getAndAccumulate"
-                let next_val: JvmVal = if mdesc.contains("LongUnaryOperator") {
-                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
-                    invoke_receiver_dispatch(mut vm, "applyAsLong", "(J)J", cb_args.view_of(), sp, next_local_base)? ?? cur
-                } else if mdesc.contains("LongBinaryOperator") && call_args.len() >= 3u64 {
-                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
-                    invoke_receiver_dispatch(mut vm, "applyAsLong", "(JJ)J", cb_args.view_of(), sp, next_local_base)? ?? cur
-                } else if mdesc.contains("IntUnaryOperator") {
-                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
-                    invoke_receiver_dispatch(mut vm, "applyAsInt", "(I)I", cb_args.view_of(), sp, next_local_base)? ?? cur
-                } else if mdesc.contains("IntBinaryOperator") && call_args.len() >= 3u64 {
-                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
-                    invoke_receiver_dispatch(mut vm, "applyAsInt", "(II)I", cb_args.view_of(), sp, next_local_base)? ?? cur
-                } else if is_acc && call_args.len() >= 3u64 {
-                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
-                    invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? cur
-                } else {
-                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
-                    invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? cur
-                }
-                vm.state.heap.atomics[ai.to_u64()] = next_val
-                return .Some(.Some(if is_get_old { cur } else { next_val }))
-            }
         }
     }
 

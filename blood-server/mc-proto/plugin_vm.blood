@@ -204,14 +204,15 @@ priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str)
     }
     rt.vm.set_classpath(move cp)
     let _jla = try rt.vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
+    let host_ids: Vec<u32> = []
     for class in bukkit_host_classes().view_of() {
         let data = bytes_of_hex(class.1)
         let loaded = try rt.vm.load_class_bytes(data.view_of())
-        if loaded is .Err(_) {
-            return "cannot load host class ${class.0}"
-        }
+        let .Ok(id) = loaded else { return "cannot load host class ${class.0}" }
+        host_ids.push(id)
     }
-    rt.vm.link_classes()
+    let linked = try rt.vm.link_with_superclasses(host_ids.view_of())
+    if linked is .Err(_) { return "cannot load the superclasses of the host classes" }
     ""
 }
 

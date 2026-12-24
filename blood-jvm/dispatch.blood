@@ -195,6 +195,12 @@ priv fn try_host_native(
         }
     }
 
+    // `java/util/concurrent/atomic/AtomicLong::VMSupportsCS8`: a long is one value here, so 8-byte CAS is native.
+    if owner == "java/util/concurrent/atomic/AtomicLong" && name == "VMSupportsCS8" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(1i32)))
+    }
+
     if owner == "java/lang/Float" {
         if name == "floatToRawIntBits" && desc == "(F)I" {
             state.native_calls += 1u64
@@ -802,21 +808,6 @@ priv fn alloc_object_by_name(
     }
     if cname == "java/util/HashSet" || cname == "java/util/LinkedHashSet" {
         return vm.state.heap.alloc_hash_set()
-    }
-    if cname == "java/util/BitSet" {
-        return vm.state.heap.alloc_bit_set()
-    }
-    if cname == "java/util/UUID" {
-        return vm.state.heap.alloc_uuid(0i64, 0i64)
-    }
-    if cname == "java/util/concurrent/atomic/AtomicInteger" || cname == "java/util/concurrent/atomic/AtomicBoolean" {
-        return vm.state.heap.alloc_atomic(jval_int(0i32))
-    }
-    if cname == "java/util/concurrent/atomic/AtomicLong" {
-        return vm.state.heap.alloc_atomic(jval_long(0i64))
-    }
-    if cname == "java/util/concurrent/atomic/AtomicReference" {
-        return vm.state.heap.alloc_atomic(jval_null())
     }
     if cname == "org/spongepowered/asm/mixin/injection/invoke/arg/Args" {
         return vm.state.heap.alloc_args([])

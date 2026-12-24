@@ -1,0 +1,163 @@
+/// `java.lang.StackWalker`: the natives under `StackStreamFactory`. The JDK's own classes walk, filter and hand out
+/// the frames; the VM fills each batch from the running thread's Java frames and calls `doStackWalk`.
+///
+/// Frames keep no `pc` at their call sites, so a filled frame's `bci` is -1 and its line number is unknown.
+namespace jvm
+
+priv const WALKER: str = "java/lang/StackStreamFactory$$AbstractStackWalker"
+
+/// `FILL_CLASS_REFS_ONLY`: the buffer is a `Class<?>[]` rather than `StackFrameInfo[]`.
+priv const FILL_CLASS_REFS_ONLY: i64 = 2i64
+
+/// `MemberName` flags: `MN_IS_METHOD`, `MN_IS_CONSTRUCTOR` and the reference kind above them.
+priv const MN_IS_METHOD: i32 = 65536i32
+priv const MN_IS_CONSTRUCTOR: i32 = 131072i32
+
+/// Frames of the walk machinery itself, which no walk reports.
+/// @derived java/lang/StackStreamFactory$AbstractStackWalker.callStackWalk
+priv fn is_walker_frame(classes: [LoadedClass], cid: u32) -> bool {
+    let name = classes[cid.to_u64()].name
+    if name == "java/lang/StackWalker" || name == WALKER { return true }
+    let parent = classes[cid.to_u64()].super_id
+    parent is .Some(up) && classes[up.to_u64()].name == WALKER
+}
+
+/// The next frame at or below `from` (an index past the innermost unvisited one) that is a Java method.
+/// @derived java/lang/StackWalker
+priv fn next_java_frame(stack: [FrameRef], from: u64) -> Option<(u64, u32, u32)> {
+    let i = from
+    while i > 0u64 {
+        i -= 1u64
+        if stack[i] is .Method { cid, midx } { return .Some((i, cid, midx)) }
+    }
+    .None
+}
+
+/// Fill `frames[start..start+batch]` from the stack below `from`. Returns the end index and where to go on.
+/// @derived java/lang/StackStreamFactory$AbstractStackWalker.fetchStackFrames
+priv fn fill_frames(mut vm: Vm, mode: i64, from: u64, start: u64, batch: u64, frames: u32) -> (u64, u64) fails { JvmError } {
+    let .RefArray { idx: array } = vm.state.heap.kinds.view_of()[frames.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "stack walk into a non-array buffer" }
+    }
+    let end = std.num.min(start + batch, vm.state.heap.ref_arrays.view_of()[array.to_u64()].len())
+    let at = start
+    let position = from
+    while at < end {
+        let .Some(frame) = next_java_frame(vm.state.call_stack.view_of(), position) else { break }
+        position = frame.0
+        let cid = frame.1
+        let mirror = vm.state.heap.alloc_class_obj(vm.classes.view_of()[cid.to_u64()].handle.clone())
+        if (mode & FILL_CLASS_REFS_ONLY) != 0i64 {
+            vm.state.heap.ref_arrays[array.to_u64()][at] = mirror
+        } else {
+            let info = vm.state.heap.ref_arrays.view_of()[array.to_u64()].view_of()[at]
+            fill_frame_info(mut vm, info, mirror, cid, frame.2.to_u64())?
+        }
+        at += 1u64
+    }
+    (at, position)
+}
+
+/// One `StackFrameInfo`: its `MemberName` names the method.
+/// @derived java/lang/StackFrameInfo
+priv fn fill_frame_info(mut vm: Vm, info: u32, mirror: u32, cid: u32, midx: u64) fails { JvmError } {
+    let member = jval_as_ref(object_field(vm, info, "memberName")?)?
+    let method_name = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].name.clone()
+    let descriptor = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].descriptor.clone()
+    let access = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].access_flags.to_i32()
+    let is_static = (access & ACC_STATIC.to_i32()) != 0i32
+    let constructor = method_name == "<init>"
+    // REF_invokeStatic 6, REF_invokeSpecial 7, REF_invokeVirtual 5.
+    let kind = if is_static { 6i32 } else if constructor || method_name == "<clinit>" { 7i32 } else { 5i32 }
+    let flags = access | (if constructor { MN_IS_CONSTRUCTOR } else { MN_IS_METHOD }) | (kind << 24i32)
+    let name = vm.state.heap.intern_string(method_name)
+    let signature = vm.state.heap.intern_string(descriptor)
+    put_field(mut vm, member, "clazz", .Ref { id: mirror })
+    put_field(mut vm, member, "name", .Ref { id: name })
+    put_field(mut vm, member, "type", .Ref { id: signature })
+    put_field(mut vm, member, "flags", jval_int(flags))
+    put_field(mut vm, info, "bci", jval_int(-1i32))
+}
+
+/// `callStackWalk`: fill the first batch below the walk machinery, then run `doStackWalk`, which fetches the rest.
+/// @derived java/lang/StackStreamFactory$AbstractStackWalker.callStackWalk
+priv fn call_stack_walk(mut vm: Vm, args: [JvmVal], sp: u64, top: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let n = args.len()
+    let walker = jval_as_ref(args[0u64])?
+    let mode = jval_as_long(args[1u64])?
+    let skip = jval_as_int(args[2u64])?
+    let batch = jval_as_int(args[n - 3u64])?.to_u64()
+    let start = jval_as_int(args[n - 2u64])?.to_u64()
+    let frames = jval_as_ref(args[n - 1u64])?
+    let from = vm.state.call_stack.len()
+    loop {
+        let .Some(frame) = next_java_frame(vm.state.call_stack.view_of(), from) else { break }
+        if !is_walker_frame(vm.classes.view_of(), frame.1) { break }
+        from = frame.0
+    }
+    for _ in 0..skip {
+        let .Some(frame) = next_java_frame(vm.state.call_stack.view_of(), from) else { break }
+        from = frame.0
+    }
+    let filled = fill_frames(mut vm, mode, from, start, batch, frames)?
+    vm.state.stack_walk_next += 1u64
+    let anchor = vm.state.stack_walk_next
+    vm.state.stack_walks.insert(anchor, filled.1)
+    let cid = vm.ensure_class_loaded(WALKER)?
+    let .Some(walk) = resolve_method_walk_vm(mut vm, cid, "doStackWalk(JIIII)Ljava/lang/Object;")? else {
+        fail .MethodNotFound { class_name: WALKER.clone(), name: "doStackWalk", descriptor: "(JIIII)Ljava/lang/Object;" }
+    }
+    vm.state.locals_buf[top] = .Ref { id: walker }
+    vm.state.locals_buf[top + 1u64] = jval_long(anchor.to_i64())
+    vm.state.locals_buf[top + 3u64] = jval_int(0i32)
+    vm.state.locals_buf[top + 4u64] = jval_int((filled.0 - start).to_i32())
+    vm.state.locals_buf[top + 5u64] = jval_int(start.to_i32())
+    vm.state.locals_buf[top + 6u64] = jval_int(filled.0.to_i32())
+    let out = try exec_frame(mut vm, walk.0, walk.1, sp, top)
+    let _done = vm.state.stack_walks.remove(anchor)
+    out?
+}
+
+/// The `StackStreamFactory` natives. `.None`: not one of them.
+/// @derived java/lang/StackStreamFactory
+pub fn try_stack_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    args: [JvmVal],
+    sp: u64,
+    top: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !owner.starts_with("java/lang/StackStreamFactory") { return .None }
+    if name == "checkStackWalkModes" {
+        vm.state.native_calls += 1u64
+        return .Some(.Some(jval_int(1i32)))
+    }
+    if name != "callStackWalk" && name != "fetchStackFrames" { return .None }
+    vm.state.native_calls += 1u64
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out: Result<Option<JvmVal>, JvmError> = if name == "callStackWalk" {
+        try call_stack_walk(mut vm, args, sp, top)
+    } else {
+        try fetch_frames(mut vm, args)
+    }
+    gc_leave(mut vm.state.heap, scope)
+    .Some(out?)
+}
+
+/// @derived java/lang/StackStreamFactory$AbstractStackWalker.fetchStackFrames
+priv fn fetch_frames(mut vm: Vm, args: [JvmVal]) -> Option<JvmVal> fails { JvmError } {
+    let n = args.len()
+    let mode = jval_as_long(args[1u64])?
+    let anchor = jval_as_long(args[2u64])?.to_u64()
+    let batch = jval_as_int(args[n - 3u64])?.to_u64()
+    let start = jval_as_int(args[n - 2u64])?.to_u64()
+    let frames = jval_as_ref(args[n - 1u64])?
+    let .Some(from) = vm.state.stack_walks.lookup(anchor) else {
+        fail .TypeMismatch { detail: "fetchStackFrames outside its stack walk" }
+    }
+    // The walk's own callbacks sit above `from`, which only counts frames below them.
+    let filled = fill_frames(mut vm, mode, from, start, batch, frames)?
+    vm.state.stack_walks.insert(anchor, filled.1)
+    .Some(jval_int(filled.0.to_i32()))
+}

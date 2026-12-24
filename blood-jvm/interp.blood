@@ -144,13 +144,9 @@ pub enum HeapKind {
     ArrayListObj { idx: u32 }
     HashMapObj { idx: u32 }
     HashSetObj { idx: u32 }
-    BitSetObj { idx: u32 }
-    UuidObj { idx: u32 }
     ByteBufferObj { idx: u32 }
-    AtomicObj { idx: u32 }
     OptionalObj { idx: u32 }
     ArgsObj { idx: u32 }
-    LoggerObj { idx: u32 }
     IteratorObj { idx: u32 }
     StreamObj { idx: u32 }
     CollectorObj { idx: u32 }
@@ -188,6 +184,8 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
         .NullPointer { .. } => vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
         .StackOverflow { .. } => vm.state.heap.alloc_host_exception("java/lang/StackOverflowError", "")
         .Arithmetic { detail } => vm.state.heap.alloc_host_exception("java/lang/ArithmeticException", detail.clone())
+        // A class a running instruction needs and nothing has (JVMS §5.3): code probing for it catches this.
+        .ClassNotFound { name } => vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", name.clone())
         .ArrayIndexOutOfBounds { index, len } => vm.state.heap.alloc_host_exception("java/lang/ArrayIndexOutOfBoundsException", "Index $index out of bounds for length $len")
         _ => return .None
     }

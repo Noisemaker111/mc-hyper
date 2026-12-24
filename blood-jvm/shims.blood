@@ -132,13 +132,9 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .ArrayListObj { .. } => target == "java/util/ArrayList" || target == "java/util/List" || target == "java/util/Collection" || target == "java/lang/Iterable" || target == "java/util/RandomAccess"
         .HashMapObj { .. } => target == "java/util/HashMap" || target == "java/util/LinkedHashMap" || target == "java/util/concurrent/ConcurrentHashMap" || target == "java/util/concurrent/ConcurrentMap" || target == "java/util/Map" || target == "java/util/Properties" || target == "java/util/Hashtable"
         .HashSetObj { .. } => target == "java/util/HashSet" || target == "java/util/LinkedHashSet" || target == "java/util/Set" || target == "java/util/Collection" || target == "java/lang/Iterable"
-        .BitSetObj { .. } => target == "java/util/BitSet" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
-        .UuidObj { .. } => target == "java/util/UUID" || target == "java/lang/Comparable" || target == "java/io/Serializable"
         .ByteBufferObj { .. } => target == "java/nio/ByteBuffer" || target == "java/nio/Buffer" || target == "java/lang/Comparable"
-        .AtomicObj { .. } => target == "java/util/concurrent/atomic/AtomicInteger" || target == "java/util/concurrent/atomic/AtomicLong" || target == "java/util/concurrent/atomic/AtomicReference" || target == "java/util/concurrent/atomic/AtomicBoolean" || target == "java/lang/Number"
         .OptionalObj { .. } => target == "java/util/Optional"
         .ArgsObj { .. } => target == "org/spongepowered/asm/mixin/injection/invoke/arg/Args"
-        .LoggerObj { .. } => target == "org/slf4j/Logger" || target == "org/apache/logging/log4j/Logger"
         .IteratorObj { .. } => target == "java/util/Iterator"
         .StreamObj { .. } => target == "java/util/stream/Stream" || target == "java/util/stream/BaseStream"
         .CollectorObj { .. } => target == "java/util/stream/Collector"
@@ -308,11 +304,6 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                 }
                 .BoxedByte { value } => "${value.to_i32()}"
                 .BoxedShort { value } => "${value.to_i32()}"
-                .UuidObj { idx: uidx } => {
-                    let pair = heap.uuids.view_of()[uidx.to_u64()]
-                    format_uuid_str(pair.msb, pair.lsb)
-                }
-                .BitSetObj { idx: bidx } => format_bitset_str(heap.bit_sets.view_of()[bidx.to_u64()].view_of())
                 .OptionalObj { idx: oidx } => {
                     let inner = heap.optionals.view_of()[oidx.to_u64()]
                     if inner is .Ref { id: iid } && iid == 0u32 {
@@ -321,7 +312,6 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                         "Optional[${format_jval_with_desc(inner, "Ljava/lang/Object;", heap, classes)}]"
                     }
                 }
-                .AtomicObj { idx: aidx } => format_jval_with_desc(heap.atomics.view_of()[aidx.to_u64()], "Ljava/lang/Object;", heap, classes)
                 .HashSetObj { idx: sidx } => {
                     let items = heap.hash_sets.view_of()[sidx.to_u64()].view_of()
                     let b = std.text.Builder.new()
@@ -337,7 +327,6 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     let bb = heap.byte_buffers.view_of()[bidx.to_u64()]
                     "java.nio.HeapByteBuffer[pos=${bb.pos} lim=${bb.limit} cap=${bb.capacity}]"
                 }
-                .LoggerObj { idx: lidx } => "Logger(${heap.loggers.view_of()[lidx.to_u64()]})"
                 .ClassObj { idx: cidx } => {
                     let cname = heap.class_objs.view_of()[cidx.to_u64()]
                     if is_primitive_class_name(cname) {
@@ -487,18 +476,6 @@ pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
         .BoxedShort { value: va } => {
             if kb is .BoxedShort { value: vb } { va == vb } else { false }
         }
-        .UuidObj { idx: ia } => {
-            if kb is .UuidObj { idx: ib } {
-                let pa = heap.uuids.view_of()[ia.to_u64()]
-                let pb = heap.uuids.view_of()[ib.to_u64()]
-                pa.msb == pb.msb && pa.lsb == pb.lsb
-            } else { false }
-        }
-        .BitSetObj { idx: ia } => {
-            if kb is .BitSetObj { idx: ib } {
-                bitset_words_equal(heap.bit_sets.view_of()[ia.to_u64()].view_of(), heap.bit_sets.view_of()[ib.to_u64()].view_of())
-            } else { false }
-        }
         .OptionalObj { idx: ia } => {
             if kb is .OptionalObj { idx: ib } {
                 jval_equals(heap.optionals.view_of()[ia.to_u64()], heap.optionals.view_of()[ib.to_u64()], heap)
@@ -565,12 +542,6 @@ pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
                 .BoxedChar { value } => value.to_i32()
                 .BoxedByte { value } => value.to_i32()
                 .BoxedShort { value } => value.to_i32()
-                .UuidObj { idx: uidx } => {
-                    let p = heap.uuids.view_of()[uidx.to_u64()]
-                    let hilo = (p.msb ^ p.lsb).to_u64()
-                    ((hilo >> 32u64) ^ hilo).to_u32().to_i32()
-                }
-                .BitSetObj { idx: bidx } => bitset_hash_code(heap.bit_sets.view_of()[bidx.to_u64()].view_of())
                 .OptionalObj { idx: oidx } => jval_hashcode(heap.optionals.view_of()[oidx.to_u64()], heap)
                 .ClassObj { idx: cidx } => java_string_hash(heap.class_objs.view_of()[cidx.to_u64()])
                 .PathObj { idx: pidx } => java_string_hash(nio_normalize_path(heap.paths.view_of()[pidx.to_u64()]))
@@ -979,22 +950,6 @@ priv fn push_hex_fixed(mut out: std.bytes.Bytes, v: u64, digits: u64) {
     }
 }
 
-priv fn format_uuid_str(msb: i64, lsb: i64) -> str {
-    let m = msb.to_u64()
-    let l = lsb.to_u64()
-    let out = std.bytes.Bytes.with_capacity(36u64)
-    push_hex_fixed(mut out, m >> 32u64, 8u64)
-    out.push_byte(45u8) // '-'
-    push_hex_fixed(mut out, (m >> 16u64) & 0xffffu64, 4u64)
-    out.push_byte(45u8)
-    push_hex_fixed(mut out, m & 0xffffu64, 4u64)
-    out.push_byte(45u8)
-    push_hex_fixed(mut out, l >> 48u64, 4u64)
-    out.push_byte(45u8)
-    push_hex_fixed(mut out, l & 0xffff_ffff_ffffu64, 12u64)
-    out.to_str() catch { std.Malformed { .. } => "00000000-0000-0000-0000-000000000000" }
-}
-
 priv fn parse_hex_u64_part(s: str) -> u64 fails { JvmError } {
     if s.is_empty() { fail .Arithmetic { detail: "IllegalArgumentException: invalid UUID" } }
     let acc: u64 = 0u64
@@ -1014,21 +969,6 @@ priv fn parse_hex_u64_part(s: str) -> u64 fails { JvmError } {
     acc
 }
 
-priv fn parse_uuid_str(s: str) -> (i64, i64) fails { JvmError } {
-    let parts = s.split("-")
-    if parts.len() != 5u64 {
-        fail .Arithmetic { detail: "IllegalArgumentException: invalid UUID string" }
-    }
-    let p0 = parse_hex_u64_part(parts[0u64])?
-    let p1 = parse_hex_u64_part(parts[1u64])?
-    let p2 = parse_hex_u64_part(parts[2u64])?
-    let p3 = parse_hex_u64_part(parts[3u64])?
-    let p4 = parse_hex_u64_part(parts[4u64])?
-    let msb = ((p0 & 0xffff_ffffu64) << 32u64) | ((p1 & 0xffffu64) << 16u64) | (p2 & 0xffffu64)
-    let lsb = ((p3 & 0xffffu64) << 48u64) | (p4 & 0xffff_ffff_ffffu64)
-    (msb.to_i64(), lsb.to_i64())
-}
-
 priv fn bitset_words_in_use(words: [u64]) -> u64 {
     let i = words.len()
     while i > 0u64 {
@@ -1046,59 +986,6 @@ priv fn bitset_words_equal(a: [u64], b: [u64]) -> bool {
         if a[i] != b[i] { return false }
     }
     true
-}
-
-priv fn bitset_hash_code(words: [u64]) -> i32 {
-    let n = bitset_words_in_use(words)
-    let h: i64 = 1234i64
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        h = h ^ std.i64.wrapping_mul(words[i].to_i64(), (i + 1u64).to_i64())
-    }
-    let hu = h.to_u64()
-    ((hu >> 32u64) ^ hu).to_u32().to_i32()
-}
-
-priv fn format_bitset_str(words: [u64]) -> str {
-    let b = std.text.Builder.new()
-    b.push_str("{")
-    let first = true
-    let n = bitset_words_in_use(words)
-    for wi in 0u64..n {
-        let w = words[wi]
-        if w == 0u64 { continue }
-        for bi in 0u64..64u64 {
-            if ((w >> bi) & 1u64) != 0u64 {
-                if !first { b.push_str(", ") }
-                first = false
-                b.push_u64(wi * 64u64 + bi)
-            }
-        }
-    }
-    b.push_str("}")
-    b.finish()
-}
-
-priv fn format_slf4j_message(fmt: str, fmt_args: [JvmVal], heap: JvmHeap, classes: [LoadedClass]) -> str {
-    if fmt_args.is_empty() || !fmt.contains("{}") {
-        return fmt.clone()
-    }
-    let out = std.text.Builder.new()
-    let ai: u64 = 0u64
-    let i: u64 = 0u64
-    let n = fmt.len()
-    while i < n {
-        if i + 1u64 < n && fmt.byte(i) == 123u8 && fmt.byte(i + 1u8.to_u64()) == 125u8 && ai < fmt_args.len() {
-            out.push_str(format_jval_with_desc(fmt_args[ai], "Ljava/lang/Object;", heap, classes))
-            ai += 1u64
-            i += 2u64
-        } else {
-            out.push_str_range(fmt, i, 1u64)
-            i += 1u64
-        }
-    }
-    out.finish()
 }
 
 // ── External static field bridge (JDK constants & MC framework singletons) ──

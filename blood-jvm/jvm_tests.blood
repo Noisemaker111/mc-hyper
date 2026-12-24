@@ -1100,26 +1100,6 @@ test "phase2_expanded_java_base_shims_and_mixin_args" {
         assert(try_extended_host_native("java/util/HashSet", "add", "(Ljava/lang/Object;)Z", ha1.view_of(), ec, mut vm.state)? == .Some(.Some(jval_int(0i32))))
         assert(try_extended_host_native("java/util/HashSet", "contains", "(Ljava/lang/Object;)Z", ha1.view_of(), ec, mut vm.state)? == .Some(.Some(jval_int(1i32))))
 
-        // 2. BitSet (64-bit word ops, cardinality, nextSetBit, length, xor)
-        let bs1 = vm.state.heap.alloc_bit_set()
-        let bs2 = vm.state.heap.alloc_bit_set()
-        let _s1 = try_extended_host_native("java/util/BitSet", "set", "(I)V", [.Ref { id: bs1 }, jval_int(3i32)], ec, mut vm.state)?
-        let _s2 = try_extended_host_native("java/util/BitSet", "set", "(I)V", [.Ref { id: bs1 }, jval_int(70i32)], ec, mut vm.state)?
-        let _s3 = try_extended_host_native("java/util/BitSet", "set", "(I)V", [.Ref { id: bs2 }, jval_int(70i32)], ec, mut vm.state)?
-        let _s4 = try_extended_host_native("java/util/BitSet", "set", "(I)V", [.Ref { id: bs2 }, jval_int(130i32)], ec, mut vm.state)?
-        let _xo = try_extended_host_native("java/util/BitSet", "xor", "(Ljava/util/BitSet;)V", [.Ref { id: bs1 }, .Ref { id: bs2 }], ec, mut vm.state)?
-        assert(try_extended_host_native("java/util/BitSet", "cardinality", "()I", [.Ref { id: bs1 }], ec, mut vm.state)? == .Some(.Some(jval_int(2i32))))
-        assert(try_extended_host_native("java/util/BitSet", "nextSetBit", "(I)I", [.Ref { id: bs1 }, jval_int(4i32)], ec, mut vm.state)? == .Some(.Some(jval_int(130i32))))
-        assert(try_extended_host_native("java/util/BitSet", "length", "()I", [.Ref { id: bs1 }], ec, mut vm.state)? == .Some(.Some(jval_int(131i32))))
-
-        // 3. UUID fromString -> msb/lsb -> toString -> hashCode (exact OpenJDK values)
-        let ustr_id = vm.state.heap.alloc_string("550e8400-e29b-41d4-a716-446655440000")
-        let .Some(.Some(.Ref { id: uid })) = try_extended_host_native("java/util/UUID", "fromString", "(Ljava/lang/String;)Ljava/util/UUID;", [.Ref { id: ustr_id }], ec, mut vm.state)? else { assert(false); return }
-        assert(try_extended_host_native("java/util/UUID", "version", "()I", [.Ref { id: uid }], ec, mut vm.state)? == .Some(.Some(jval_int(4i32))))
-        assert(try_extended_host_native("java/util/UUID", "variant", "()I", [.Ref { id: uid }], ec, mut vm.state)? == .Some(.Some(jval_int(2i32))))
-        let .Some(.Some(.Ref { id: uout })) = try_extended_host_native("java/util/UUID", "toString", "()Ljava/lang/String;", [.Ref { id: uid }], ec, mut vm.state)? else { assert(false); return }
-        assert(heap_read_string(vm.state.heap, uout)? == "550e8400-e29b-41d4-a716-446655440000")
-
         // 4. ByteBuffer (heap + BigEndian + LittleEndian round-trip)
         let .Some(.Some(.Ref { id: bbid })) = try_extended_host_native("java/nio/ByteBuffer", "allocate", "(I)Ljava/nio/ByteBuffer;", [jval_int(16i32)], ec, mut vm.state)? else { assert(false); return }
         let _p1 = try_extended_host_native("java/nio/ByteBuffer", "putInt", "(I)Ljava/nio/ByteBuffer;", [.Ref { id: bbid }, jval_int(0x11223344i32)], ec, mut vm.state)?
@@ -1132,21 +1112,10 @@ test "phase2_expanded_java_base_shims_and_mixin_args" {
         // Reading next 4 bytes (written LE) as LE yields exact 0x11223344!
         assert(try_extended_host_native("java/nio/ByteBuffer", "getInt", "()I", [.Ref { id: bbid }], ec, mut vm.state)? == .Some(.Some(jval_int(0x11223344i32))))
 
-        // 5. AtomicInteger / AtomicLong / Optional / Collections / SLF4J Logger / Args
-        let ai_id = vm.state.heap.alloc_atomic(jval_int(10i32))
-        assert(try_extended_host_native("java/util/concurrent/atomic/AtomicInteger", "addAndGet", "(I)I", [.Ref { id: ai_id }, jval_int(5i32)], ec, mut vm.state)? == .Some(.Some(jval_int(15i32))))
-        assert(try_extended_host_native("java/util/concurrent/atomic/AtomicInteger", "compareAndSet", "(II)Z", [.Ref { id: ai_id }, jval_int(15i32), jval_int(99i32)], ec, mut vm.state)? == .Some(.Some(jval_int(1i32))))
-        assert(try_extended_host_native("java/util/concurrent/atomic/AtomicInteger", "get", "()I", [.Ref { id: ai_id }], ec, mut vm.state)? == .Some(.Some(jval_int(99i32))))
-
+        // 5. Optional / Collections / Args
         let .Some(.Some(.Ref { id: opt_e })) = try_extended_host_native("java/util/Optional", "empty", "()Ljava/util/Optional;", [], ec, mut vm.state)? else { assert(false); return }
         assert(try_extended_host_native("java/util/Optional", "isEmpty", "()Z", [.Ref { id: opt_e }], ec, mut vm.state)? == .Some(.Some(jval_int(1i32))))
         assert(try_extended_host_native("java/util/Optional", "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: k1 }], ec, mut vm.state)? == .Some(.Some(.Ref { id: k1 })))
-
-        let .Some(.Some(.Ref { id: log_id })) = try_extended_host_native("org/slf4j/LoggerFactory", "getLogger", "(Ljava/lang/String;)Lorg/slf4j/Logger;", [.Ref { id: k1 }], ec, mut vm.state)? else { assert(false); return }
-        let fmt_id = vm.state.heap.alloc_string("loaded {} blocks")
-        let _lg = try_extended_host_native("org/slf4j/Logger", "info", "(Ljava/lang/String;Ljava/lang/Object;)V", [.Ref { id: log_id }, .Ref { id: fmt_id }, .Ref { id: v2 }], ec, mut vm.state)?
-        assert(vm.state.world.event_log.len() == 1u64)
-        assert(vm.state.world.event_log.view_of()[0u64] == "[info/alpha] loaded 200 blocks")
 
         // Mixin Args shim
         let raw_arr = vm.state.heap.alloc_ref_array([v1, v2])
@@ -1418,15 +1387,7 @@ test "pack_bootstrap_hotspot_boundaries" {
         let .Some(.Some(.Ref { id: pv_ref })) = try_host_native("java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", [.Ref { id: props_ref }, .Ref { id: k_ref }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, pv_ref)? == "ok")
 
-        // 3. String.split / indexOf(String, int) / isBlank
-        let csv_ref = vm.state.heap.alloc_string("a,b,c,,")
-        let comma_ref = vm.state.heap.alloc_string(",")
-        let .Some(.Some(.Ref { id: parts_ref })) = try_host_native("java/lang/String", "split", "(Ljava/lang/String;)[Ljava/lang/String;", [.Ref { id: csv_ref }, .Ref { id: comma_ref }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
-        if vm.state.heap.kinds.view_of()[parts_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
-            assert(vm.state.heap.ref_arrays.view_of()[ri.to_u64()].len() == 3u64)
-        } else {
-            assert(false)
-        }
+        // 3. String.indexOf(String, int) / isBlank
         let hay_ref = vm.state.heap.alloc_string("foo/bar/foo")
         let needle_ref = vm.state.heap.alloc_string("foo")
         assert(try_host_native("java/lang/String", "indexOf", "(Ljava/lang/String;I)I", [.Ref { id: hay_ref }, .Ref { id: needle_ref }, jval_int(1i32)], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(8i32))))
@@ -1719,13 +1680,7 @@ test "batch_a_jdk_nio_reflect_invoke" {
         let _ = try_unsafe_mem_native("putDouble", "(JD)V", [jval_null(), jval_long(a2 + 16i64), jval_double(2.25f64)], mut vm.state)?
         assert(try_unsafe_mem_native("getDouble", "(J)D", [jval_null(), jval_long(a2 + 16i64)], mut vm.state)? == .Some(.Some(jval_double(2.25f64))))
 
-        // 3. IOUtil / Net / InetAddress thin POSIX natives
-        assert(try_unix_nio_native("sun/nio/ch/IOUtil", "iovMax", "()I", [], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1024i32))))
-        assert(try_unix_nio_native("sun/nio/ch/Net", "pollinValue", "()S", [], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
-        assert(try_unix_nio_native("sun/nio/ch/Net", "polloutValue", "()S", [], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(4i32))))
-        assert(try_unix_nio_native("java/net/InetAddress", "isIPv4Available", "()Z", [], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(1i32))))
-
-        // 4. Class & reflect extensions (getInterfaces, isAssignableFrom, getFields, getMethods, Field.getShort/setShort/isSynthetic/toString)
+        // 3. Class & reflect extensions (getInterfaces, isAssignableFrom, getFields, getMethods, Field.getShort/setShort/isSynthetic/toString)
         let iface_b = ClassBuilder.new()
         let if_idx = iface_b.add_class("demo/Tag")
         let obj_idx = iface_b.add_class("java/lang/Object")

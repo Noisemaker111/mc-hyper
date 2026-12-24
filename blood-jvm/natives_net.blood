@@ -1,0 +1,774 @@
+/// Real sockets behind the JDK's own `java.net` and `sun.nio.ch` natives (`net_bridge.c`): NIO channels and
+/// selectors (which `java.net.Socket` also runs on), pipes, name lookup and network interfaces.
+/// Descriptors are non-blocking; the JDK waits in `Net.poll` or `EPoll.wait`, where other Java threads run.
+namespace jvm
+
+priv const EINTR: i64 = 4i64
+priv const EINPROGRESS: i64 = 115i64
+priv const POLL_IN: i32 = 1i32
+priv const POLL_OUT: i32 = 4i32
+
+/// `IOStatus`: end of file and "would block".
+priv const IOS_EOF: i64 = -1i64
+priv const IOS_UNAVAILABLE: i64 = -2i64
+priv const IOS_INTERRUPTED: i64 = -3i64
+
+/// Family, port, 16 address bytes and scope id, as `net_bridge.c` exchanges them.
+priv const ADDRESS_BYTES: u64 = 24u64
+
+/// Where a native runs Java: the first free operand and locals slots.
+@derive(Copy)
+struct NetFrame {
+    sp: u64
+    top: u64
+}
+
+/// The natives that reach the network. `.None`: not one of them.
+/// @derived sun/nio/ch/Net, sun/nio/ch/IOUtil, sun/nio/ch/EPoll, java/net/InetAddress, java/net/NetworkInterface
+pub fn try_net_native(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    sp: u64,
+    top: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let networking = owner.starts_with("sun/nio/ch/") || owner.starts_with("java/net/") || owner == "jdk/net/LinuxSocketOptions"
+    if !networking { return .None }
+    let at = NetFrame { sp, top }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try net_dispatch(mut vm, owner, name, desc, args, at)
+    gc_leave(mut vm.state.heap, scope)
+    let handled = out?
+    if handled is .Some(_) { vm.state.native_calls += 1u64 }
+    handled
+}
+
+/// One arm per JDK class whose natives these are.
+/// @derived sun/nio/ch/Net, sun/nio/ch/IOUtil, sun/nio/ch/EPoll, java/net/InetAddress, java/net/NetworkInterface
+priv fn net_dispatch(
+    mut vm: Vm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    match owner {
+        "sun/nio/ch/Net" => net_native(mut vm, name, args, at)?
+        "jdk/net/LinuxSocketOptions" => linux_option_native(mut vm, name, args, at)?
+        "sun/nio/ch/IOUtil" => io_util_native(mut vm, name, args, at)?
+        "sun/nio/ch/SocketDispatcher" => socket_io_native(mut vm, name, args, at)?
+        "sun/nio/ch/DatagramDispatcher" => socket_io_native(mut vm, name, args, at)?
+        "sun/nio/ch/UnixDispatcher" => dispatcher_close_native(mut vm, name, args, at)?
+        "sun/nio/ch/EPoll" => epoll_native(mut vm, name, args, at)?
+        "sun/nio/ch/EventFD" => event_fd_native(mut vm, name, args, at)?
+        "sun/nio/ch/NativeThread" => {
+            // No signals: a thread blocked on a descriptor wakes when `preClose0` replaces it.
+            if name == "init" { return .Some(.None) }
+            if name == "current0" { return .Some(.Some(jval_long(0i64))) }
+            if name == "supportPendingSignals0" { return .Some(.Some(jval_int(0i32))) }
+            .None
+        }
+        "java/net/InetAddress" => {
+            if name == "init" { return .Some(.None) }
+            if name == "isIPv4Available" { return .Some(.Some(jval_int(1i32))) }
+            if name == "isIPv6Supported" { return .Some(.Some(jval_int(AotBridgeC.net_ipv6_supported().to_i32()))) }
+            .None
+        }
+        "java/net/Inet4Address" => if name == "init" { .Some(.None) } else { .None }
+        "java/net/Inet6Address" => if name == "init" { .Some(.None) } else { .None }
+        "java/net/Inet4AddressImpl" => resolver_native(mut vm, name, args, true, at)?
+        "java/net/Inet6AddressImpl" => resolver_native(mut vm, name, args, false, at)?
+        "java/net/NetworkInterface" => interface_native(mut vm, name, desc, args, at)?
+        _ => .None
+    }
+}
+
+// ── Java values ─────────────────────────────────────────────────────────────
+
+/// @derived java/lang/Throwable
+priv fn java_throw(mut vm: Vm, class_name: str, message: str, at: NetFrame) -> JvmError needs { std.sys.Fs, AotBridgeC, HostLibs } {
+    let text = vm.state.heap.alloc_string(message.clone())
+    let made = try construct_real(mut vm, class_name, "(Ljava/lang/String;)V", [.Ref { id: text }], at.sp, at.top)
+    match made {
+        .Ok(ex) => .UncaughtException { ref_id: ex, pc: 0u64 }
+        .Err(e) => e
+    }
+}
+
+/// The exception the JDK's C natives raise for a socket `errno`.
+/// @derived java/net/SocketException
+priv fn socket_error(mut vm: Vm, rc: i64, at: NetFrame) -> JvmError needs { std.sys.Fs, AotBridgeC, HostLibs } {
+    let errno = -rc
+    let class_name = if errno == 111i64 || errno == 110i64 {
+        "java/net/ConnectException"
+    } else if errno == 113i64 {
+        "java/net/NoRouteToHostException"
+    } else if errno == 98i64 || errno == 99i64 || errno == 13i64 {
+        "java/net/BindException"
+    } else if errno == 71i64 {
+        "java/net/ProtocolException"
+    } else {
+        "java/net/SocketException"
+    }
+    let why = bytes_to_str(strerror_bytes(errno.to_i32()).view_of())
+    java_throw(mut vm, class_name, why, at)
+}
+
+/// `rc` unless it is a failed socket call.
+/// @derived java/net/SocketException
+priv fn checked(mut vm: Vm, rc: i64, at: NetFrame) -> i64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if rc < 0i64 { fail socket_error(mut vm, rc, at) }
+    rc
+}
+
+/// @derived java/io/FileDescriptor.fd
+priv fn descriptor_of(vm: Vm, fd_object: JvmVal) -> i32 fails { JvmError } {
+    read_fd_int(vm.classes.view_of(), vm.state, jval_as_ref(fd_object)?)
+}
+
+/// @derived java/lang/reflect/Field
+priv fn object_field(vm: Vm, object: u32, name: str) -> JvmVal fails { JvmError } {
+    let .Some(found) = instance_field(vm.state, vm.classes.view_of(), object, name) else {
+        fail .FieldNotFound { class_name: "object passed to a network native", name: name.clone() }
+    }
+    vm.state.heap.instances.view_of()[found.0].fields.view_of()[found.1]
+}
+
+/// @derived java/lang/reflect/Field
+priv fn put_field(mut vm: Vm, object: u32, name: str, value: JvmVal) {
+    set_field(mut vm.state, vm.classes.view_of(), object, name, value)
+}
+
+/// @derived java/lang/String
+priv fn new_string(mut vm: Vm, text: str) -> u32 {
+    vm.state.heap.alloc_string(text.clone())
+}
+
+/// @derived JVMS §2.4 reference arrays
+priv fn new_array(mut vm: Vm, move refs: Vec<u32>) -> JvmVal {
+    .Ref { id: vm.state.heap.alloc_ref_array(move refs) }
+}
+
+/// The contents of a Java `byte[]`.
+/// @derived JVMS §2.3.1
+priv fn java_byte_array(vm: Vm, array: JvmVal) -> Vec<u8> fails { JvmError } {
+    let r = jval_as_ref(array)?
+    if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "network native given a non-byte array" }
+    }
+    let out: Vec<u8> = []
+    for b in vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of() { out.push((b.to_i32() & 255i32).to_u8()) }
+    out
+}
+
+// ── Addresses ───────────────────────────────────────────────────────────────
+
+/// The bytes `net_bridge.c` takes for an `InetAddress` and a port.
+/// @derived java/net/InetAddress.holder, java/net/Inet6Address.holder6
+priv fn address_bytes(mut vm: Vm, address: JvmVal, port: i32) -> Vec<u8> fails { JvmError } {
+    let obj = jval_as_ref(address)?
+    if obj == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let out = zeroed(ADDRESS_BYTES)
+    out[1u64] = ((port >> 8i32) & 255i32).to_u8()
+    out[2u64] = (port & 255i32).to_u8()
+    if instance_field(vm.state, vm.classes.view_of(), obj, "holder6") is .Some(_) {
+        out[0u64] = 6u8
+        let holder = jval_as_ref(object_field(vm, obj, "holder6")?)?
+        let raw = java_byte_array(vm, object_field(vm, holder, "ipaddress")?)?
+        for i in 0u64..16u64 { out[3u64 + i] = raw.view_of()[i] }
+        let scope = jval_as_int(object_field(vm, holder, "scope_id")?)?
+        for i in 0u64..4u64 { out[19u64 + i] = ((scope >> (24i32 - 8i32 * i.to_i32())) & 255i32).to_u8() }
+    } else {
+        out[0u64] = 4u8
+        let holder = jval_as_ref(object_field(vm, obj, "holder")?)?
+        let v4 = jval_as_int(object_field(vm, holder, "address")?)?
+        for i in 0u64..4u64 { out[3u64 + i] = ((v4 >> (24i32 - 8i32 * i.to_i32())) & 255i32).to_u8() }
+    }
+    out
+}
+
+/// @derived java/net/InetSocketAddress
+priv fn address_port(raw: [u8]) -> i32 {
+    (raw[1u64].to_i32() << 8i32) | raw[2u64].to_i32()
+}
+
+/// A real `Inet4Address` or `Inet6Address` for those bytes, named `host` when that is not empty.
+/// @derived java/net/InetAddress.getByAddress
+priv fn inet_address(mut vm: Vm, raw: [u8], host: str, at: NetFrame) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let len = if raw[0u64] == 4u8 { 4u64 } else { 16u64 }
+    let part: Vec<u8> = []
+    for i in 0u64..len { part.push(raw[3u64 + i]) }
+    let bytes: JvmVal = .Ref { id: byte_array(mut vm.state, part.view_of()) }
+    let named: JvmVal = if host.is_empty() { jval_null() } else { .Ref { id: new_string(mut vm, host) } }
+    let scope = (raw[19u64].to_i32() << 24i32) | (raw[20u64].to_i32() << 16i32) | (raw[21u64].to_i32() << 8i32) | raw[22u64].to_i32()
+    let made = if scope != 0i32 {
+        call_java_static(mut vm, "java/net/Inet6Address", "getByAddress", "(Ljava/lang/String;[BI)Ljava/net/Inet6Address;", [named, bytes, jval_int(scope)], at.sp, at.top)?
+    } else {
+        call_java_static(mut vm, "java/net/InetAddress", "getByAddress", "(Ljava/lang/String;[B)Ljava/net/InetAddress;", [named, bytes], at.sp, at.top)?
+    }
+    jval_as_ref(made)?
+}
+
+/// @derived sun/nio/ch/Net.localInetAddress, sun/nio/ch/Net.remoteInetAddress
+priv fn endpoint(mut vm: Vm, fd: i32, peer: bool, at: NetFrame) -> Vec<u8> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let out = zeroed(ADDRESS_BYTES)
+    let rc = AotBridgeC.net_name(fd, if peer { 1i32 } else { 0i32 }, mut out.items.slice_mut(0u64, ADDRESS_BYTES))
+    let _ok = checked(mut vm, rc, at)?
+    out
+}
+
+// ── Waiting ─────────────────────────────────────────────────────────────────
+
+/// The events ready on `fd`, waiting up to `timeout_ms` (-1: no limit) while other Java threads run.
+/// @derived sun/nio/ch/Net.poll
+priv fn await_io(mut vm: Vm, fd: i32, events: i32, timeout_ms: i64, at: NetFrame) -> i64 needs { AotBridgeC } {
+    let ready = AotBridgeC.net_poll(fd, events, 0i32)
+    if ready != 0i64 || timeout_ms == 0i64 { return ready }
+    if vm.state.green.current == 0u32 {
+        return AotBridgeC.net_poll(fd, events, std.num.min(timeout_ms, 2147483647i64).to_i32())
+    }
+    let until: u64 = if timeout_ms < 0i64 { 0u64 } else { std.perf.now_ns() + timeout_ms.to_u64() * 1000000u64 }
+    green_block(mut vm, .Io { fd, events, until }, at.sp, at.top)
+    AotBridgeC.net_poll(fd, events, 0i32)
+}
+
+// ── sun/nio/ch/Net ──────────────────────────────────────────────────────────
+
+/// @derived sun/nio/ch/Net
+priv fn net_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // The constants of `Net.c` on Linux.
+    match name {
+        "initIDs" => return .Some(.None)
+        "isIPv6Available0" => return .Some(.Some(jval_int(AotBridgeC.net_ipv6_supported().to_i32())))
+        "isReusePortAvailable0" => return .Some(.Some(jval_int(1i32)))
+        "isExclusiveBindAvailable" => return .Some(.Some(jval_int(-1i32)))
+        "shouldShutdownWriteBeforeClose0" => return .Some(.Some(jval_int(0i32)))
+        "shouldSetBothIPv4AndIPv6Options0" => return .Some(.Some(jval_int(1i32)))
+        "canIPv6SocketJoinIPv4Group0" => return .Some(.Some(jval_int(1i32)))
+        "canJoin6WithIPv4Group0" => return .Some(.Some(jval_int(1i32)))
+        "canUseIPv6OptionsWithIPv4LocalAddress0" => return .Some(.Some(jval_int(1i32)))
+        "pollinValue" => return .Some(.Some(jval_int(POLL_IN)))
+        "polloutValue" => return .Some(.Some(jval_int(POLL_OUT)))
+        "pollconnValue" => return .Some(.Some(jval_int(POLL_OUT)))
+        "pollerrValue" => return .Some(.Some(jval_int(8i32)))
+        "pollhupValue" => return .Some(.Some(jval_int(16i32)))
+        "pollnvalValue" => return .Some(.Some(jval_int(32i32)))
+        _ => {}
+    }
+    if name == "socket0" {
+        let rc = AotBridgeC.net_socket(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?)
+        return .Some(.Some(jval_int(checked(mut vm, rc, at)?.to_i32())))
+    }
+    if name == "bind0" {
+        let raw = address_bytes(mut vm, args[3u64], jval_as_int(args[4u64])?)?
+        let rc = AotBridgeC.net_bind(descriptor_of(vm, args[0u64])?, raw.view_of())
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.None)
+    }
+    if name == "listen" {
+        let rc = AotBridgeC.net_listen(descriptor_of(vm, args[0u64])?, jval_as_int(args[1u64])?)
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.None)
+    }
+    if name == "connect0" {
+        let raw = address_bytes(mut vm, args[2u64], jval_as_int(args[3u64])?)?
+        let rc = AotBridgeC.net_connect(descriptor_of(vm, args[1u64])?, raw.view_of())
+        if rc == -EINPROGRESS { return .Some(.Some(jval_int(IOS_UNAVAILABLE.to_i32()))) }
+        if rc == -EINTR { return .Some(.Some(jval_int(IOS_INTERRUPTED.to_i32()))) }
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.Some(jval_int(1i32)))
+    }
+    if name == "accept" { return .Some(.Some(jval_int(accept_connection(mut vm, args, at)?))) }
+    if name == "shutdown" {
+        let rc = AotBridgeC.net_shutdown(descriptor_of(vm, args[0u64])?, jval_as_int(args[1u64])?)
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.None)
+    }
+    if name == "localPort" || name == "remotePort" {
+        let raw = endpoint(mut vm, descriptor_of(vm, args[0u64])?, name == "remotePort", at)?
+        return .Some(.Some(jval_int(address_port(raw.view_of()))))
+    }
+    if name == "localInetAddress" || name == "remoteInetAddress" {
+        let raw = endpoint(mut vm, descriptor_of(vm, args[0u64])?, name == "remoteInetAddress", at)?
+        return .Some(.Some(.Ref { id: inet_address(mut vm, raw.view_of(), "", at)? }))
+    }
+    if name == "getIntOption0" {
+        let out: Vec<i64> = [0i64]
+        let rc = AotBridgeC.net_get_option(descriptor_of(vm, args[0u64])?, jval_as_int(args[2u64])?, jval_as_int(args[3u64])?, mut out.items.slice_mut(0u64, 1u64))
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.Some(jval_int(out.view_of()[0u64].to_i32())))
+    }
+    if name == "setIntOption0" {
+        let rc = AotBridgeC.net_set_option(descriptor_of(vm, args[0u64])?, jval_as_int(args[2u64])?, jval_as_int(args[3u64])?, jval_as_int(args[4u64])?)
+        let _ok = checked(mut vm, rc, at)?
+        return .Some(.None)
+    }
+    if name == "poll" {
+        let fd = descriptor_of(vm, args[0u64])?
+        let ready = await_io(mut vm, fd, jval_as_int(args[1u64])?, jval_as_long(args[2u64])?, at)
+        return .Some(.Some(jval_int(checked(mut vm, ready, at)?.to_i32())))
+    }
+    if name == "pollConnect" {
+        let fd = descriptor_of(vm, args[0u64])?
+        let ready = await_io(mut vm, fd, POLL_OUT, jval_as_long(args[1u64])?, at)
+        if checked(mut vm, ready, at)? == 0i64 { return .Some(.Some(jval_int(0i32))) }
+        let out: Vec<i64> = [0i64]
+        // SOL_SOCKET, SO_ERROR: how the handshake ended.
+        let rc = AotBridgeC.net_get_option(fd, 1i32, 4i32, mut out.items.slice_mut(0u64, 1u64))
+        let _ok = checked(mut vm, rc, at)?
+        let _connected = checked(mut vm, -out.view_of()[0u64], at)?
+        return .Some(.Some(jval_int(1i32)))
+    }
+    if name == "available" {
+        let n = AotBridgeC.posix_available(descriptor_of(vm, args[0u64])?)
+        return .Some(.Some(jval_int(checked(mut vm, n, at)?.to_i32())))
+    }
+    .None
+}
+
+/// `Net.accept(fd, newfd, isaa)`: 1 with `newfd` and `isaa[0]` set, or `UNAVAILABLE`.
+/// @derived sun/nio/ch/Net.accept
+priv fn accept_connection(mut vm: Vm, args: [JvmVal], at: NetFrame) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let raw = zeroed(ADDRESS_BYTES)
+    let rc = AotBridgeC.net_accept(descriptor_of(vm, args[0u64])?, mut raw.items.slice_mut(0u64, ADDRESS_BYTES))
+    if rc == (-EAGAIN).to_i64() { return IOS_UNAVAILABLE.to_i32() }
+    if rc == -EINTR { return IOS_INTERRUPTED.to_i32() }
+    let accepted = checked(mut vm, rc, at)?
+    put_field(mut vm, jval_as_ref(args[1u64])?, "fd", jval_int(accepted.to_i32()))
+    let address = inet_address(mut vm, raw.view_of(), "", at)?
+    let remote = construct_real(mut vm, "java/net/InetSocketAddress", "(Ljava/net/InetAddress;I)V", [.Ref { id: address }, jval_int(address_port(raw.view_of()))], at.sp, at.top)?
+    let slot = jval_as_ref(args[2u64])?
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[slot.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Net.accept without an address array" }
+    }
+    vm.state.heap.ref_arrays[idx.to_u64()][0u64] = remote
+    1i32
+}
+
+/// `TCP_*` and `IP_MTU_DISCOVER` on a descriptor number, with Linux's constants.
+/// @derived jdk/net/LinuxSocketOptions
+priv fn linux_option_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "keepAliveOptionsSupported0" || name == "quickAckSupported0" || name == "incomingNapiIdSupported0" {
+        return .Some(.Some(jval_int(1i32)))
+    }
+    // `(level, option)`: IPPROTO_TCP 6, SOL_SOCKET 1.
+    let option: Option<(i32, i32)> = match name {
+        "setTcpKeepAliveProbes0" => .Some((6i32, 6i32))
+        "getTcpKeepAliveProbes0" => .Some((6i32, 6i32))
+        "setTcpKeepAliveTime0" => .Some((6i32, 4i32))
+        "getTcpKeepAliveTime0" => .Some((6i32, 4i32))
+        "setTcpKeepAliveIntvl0" => .Some((6i32, 5i32))
+        "getTcpKeepAliveIntvl0" => .Some((6i32, 5i32))
+        "setQuickAck0" => .Some((6i32, 12i32))
+        "getQuickAck0" => .Some((6i32, 12i32))
+        "getIncomingNapiId0" => .Some((1i32, 56i32))
+        _ => .None
+    }
+    // IPPROTO_IP 0 / IP_MTU_DISCOVER 10, IPPROTO_IPV6 41 / IPV6_MTU_DISCOVER 23; "do not fragment" is 2.
+    let fragment = name == "setIpDontFragment0" || name == "getIpDontFragment0"
+    if fragment {
+        let fd = jval_as_int(args[0u64])?
+        let get = name == "getIpDontFragment0"
+        let v6 = jval_as_int(args[if get { 1u64 } else { 2u64 }])? != 0i32
+        let level = if v6 { 41i32 } else { 0i32 }
+        let opt = if v6 { 23i32 } else { 10i32 }
+        if get {
+            let out: Vec<i64> = [0i64]
+            let _ok = checked(mut vm, AotBridgeC.net_get_option(fd, level, opt, mut out.items.slice_mut(0u64, 1u64)), at)?
+            return .Some(.Some(jval_int(if out.view_of()[0u64] == 2i64 { 1i32 } else { 0i32 })))
+        }
+        let value = if jval_as_int(args[1u64])? != 0i32 { 2i32 } else { 0i32 }
+        let _ok = checked(mut vm, AotBridgeC.net_set_option(fd, level, opt, value), at)?
+        return .Some(.None)
+    }
+    let .Some((level, opt)) = option else { return .None }
+    let fd = jval_as_int(args[0u64])?
+    if name.starts_with("set") {
+        let _ok = checked(mut vm, AotBridgeC.net_set_option(fd, level, opt, jval_as_int(args[1u64])?), at)?
+        return .Some(.None)
+    }
+    let out: Vec<i64> = [0i64]
+    let _ok = checked(mut vm, AotBridgeC.net_get_option(fd, level, opt, mut out.items.slice_mut(0u64, 1u64)), at)?
+    let value = out.view_of()[0u64].to_i32()
+    .Some(.Some(jval_int(if name == "getQuickAck0" { if value != 0i32 { 1i32 } else { 0i32 } } else { value })))
+}
+
+// ── Descriptors ─────────────────────────────────────────────────────────────
+
+/// @derived sun/nio/ch/IOUtil
+priv fn io_util_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "initIDs" { return .Some(.None) }
+    // Every descriptor stays non-blocking: a blocking channel waits in `Net.poll` on `UNAVAILABLE`.
+    if name == "configureBlocking" { return .Some(.None) }
+    if name == "iovMax" { return .Some(.Some(jval_int(1024i32))) }
+    if name == "writevMax" { return .Some(.Some(jval_long(2147479552i64))) }
+    if name == "fdLimit" { return .Some(.Some(jval_int(AotBridgeC.net_fd_limit().to_i32()))) }
+    if name == "fdVal" { return .Some(.Some(jval_int(descriptor_of(vm, args[0u64])?))) }
+    if name == "setfdVal" {
+        put_field(mut vm, jval_as_ref(args[0u64])?, "fd", jval_int(jval_as_int(args[1u64])?))
+        return .Some(.None)
+    }
+    if name == "makePipe" {
+        return .Some(.Some(jval_long(checked(mut vm, AotBridgeC.net_pipe(), at)?)))
+    }
+    if name == "write1" {
+        let n = checked(mut vm, AotBridgeC.net_signal(jval_as_int(args[0u64])?, 0i32), at)?
+        return .Some(.Some(jval_int(n.to_i32())))
+    }
+    if name == "drain" || name == "drain1" {
+        let n = checked(mut vm, AotBridgeC.net_drain(jval_as_int(args[0u64])?), at)?
+        let value = if name == "drain1" { n.to_i32() } else if n > 0i64 { 1i32 } else { 0i32 }
+        return .Some(.Some(jval_int(value)))
+    }
+    .None
+}
+
+/// @derived sun/nio/ch/SocketDispatcher, sun/nio/ch/DatagramDispatcher
+priv fn socket_io_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let vector = name == "readv0" || name == "writev0"
+    let writing = name == "write0" || name == "writev0"
+    if name != "read0" && name != "write0" && name != "readv0" && name != "writev0" { return .None }
+    let fd = descriptor_of(vm, args[0u64])?
+    let addr = jval_as_long(args[1u64])?
+    let len = jval_as_int(args[2u64])?.to_u64()
+    let n = if vector {
+        transfer_vector(vm.state, fd, addr, len, writing)?
+    } else {
+        transfer_memory(vm.state, fd, addr, len, -1i64, writing)?
+    }
+    if n == -104i64 { fail java_throw(mut vm, "sun/net/ConnectionResetException", "Connection reset", at) }
+    let value = if n == (-EAGAIN).to_i64() {
+        IOS_UNAVAILABLE
+    } else if n == -EINTR {
+        IOS_INTERRUPTED
+    } else if n == 0i64 && !writing && len > 0u64 {
+        IOS_EOF
+    } else {
+        checked(mut vm, n, at)?
+    }
+    .Some(.Some(if vector { jval_long(value) } else { jval_int(value.to_i32()) }))
+}
+
+/// @derived sun/nio/ch/UnixDispatcher
+priv fn dispatcher_close_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "init" { return .Some(.None) }
+    if name == "close0" {
+        close_descriptor(mut vm.state, vm.classes.view_of(), jval_as_ref(args[0u64])?)
+        return .Some(.None)
+    }
+    if name == "preClose0" {
+        let fd = descriptor_of(vm, args[0u64])?
+        if fd >= 0i32 {
+            let half = checked(mut vm, AotBridgeC.net_preclose_fd(), at)?
+            let rc = AotBridgeC.net_dup2(half.to_i32(), fd)
+            let _closed = AotBridgeC.posix_close(half.to_i32())
+            let _ok = checked(mut vm, rc, at)?
+        }
+        return .Some(.None)
+    }
+    .None
+}
+
+/// @derived sun/nio/ch/EPoll
+priv fn epoll_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "eventSize" || name == "eventsOffset" || name == "dataOffset" {
+        let which = if name == "eventSize" { 0i32 } else if name == "eventsOffset" { 1i32 } else { 2i32 }
+        return .Some(.Some(jval_int(checked(mut vm, AotBridgeC.net_epoll_layout(which), at)?.to_i32())))
+    }
+    if name == "create" {
+        return .Some(.Some(jval_int(checked(mut vm, AotBridgeC.net_epoll_create(), at)?.to_i32())))
+    }
+    if name == "ctl" {
+        // `EPoll.ctl` reports failures as the errno.
+        let rc = AotBridgeC.net_epoll_ctl(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, jval_as_int(args[3u64])?)
+        return .Some(.Some(jval_int((-rc).to_i32())))
+    }
+    if name == "wait" {
+        let epfd = jval_as_int(args[0u64])?
+        let address = jval_as_long(args[1u64])?.to_u64()
+        let max = jval_as_int(args[2u64])?
+        let timeout = jval_as_int(args[3u64])?.to_i64()
+        let n = AotBridgeC.net_epoll_poll(epfd, address, max)
+        if n != 0i64 || timeout == 0i64 { return .Some(.Some(jval_int(checked(mut vm, n, at)?.to_i32()))) }
+        // An epoll descriptor is readable while it has events.
+        let _ready = await_io(mut vm, epfd, POLL_IN, timeout, at)
+        let after = AotBridgeC.net_epoll_poll(epfd, address, max)
+        return .Some(.Some(jval_int(checked(mut vm, after, at)?.to_i32())))
+    }
+    .None
+}
+
+/// @derived sun/nio/ch/EventFD
+priv fn event_fd_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "eventfd0" {
+        return .Some(.Some(jval_int(checked(mut vm, AotBridgeC.net_eventfd(), at)?.to_i32())))
+    }
+    if name == "set0" {
+        let n = checked(mut vm, AotBridgeC.net_signal(jval_as_int(args[0u64])?, 1i32), at)?
+        return .Some(.Some(jval_int(n.to_i32())))
+    }
+    .None
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+/// @derived java/net/Inet4AddressImpl, java/net/Inet6AddressImpl
+priv fn resolver_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    v4_only: bool,
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let text = zeroed(1025u64)
+    if name == "getLocalHostName" {
+        let n = checked(mut vm, AotBridgeC.net_hostname(mut text.items.slice_mut(0u64, 1025u64)), at)?
+        return .Some(.Some(.Ref { id: new_string(mut vm, bytes_to_str(text.slice(0u64, n.to_u64()).view_of())) }))
+    }
+    if name == "getHostByAddr" {
+        let raw = java_byte_array(vm, args[1u64])?
+        let address = zeroed(ADDRESS_BYTES)
+        address[0u64] = if raw.len() == 4u64 { 4u8 } else { 6u8 }
+        for i in 0u64..std.num.min(raw.len(), 16u64) { address[3u64 + i] = raw.view_of()[i] }
+        let n = AotBridgeC.net_reverse(address.view_of(), mut text.items.slice_mut(0u64, 1025u64))
+        if n < 0i64 { fail java_throw(mut vm, "java/net/UnknownHostException", "no name for the address", at) }
+        return .Some(.Some(.Ref { id: new_string(mut vm, bytes_to_str(text.slice(0u64, n.to_u64()).view_of())) }))
+    }
+    if name == "lookupAllHostAddr" {
+        let host = heap_read_string(vm.state.heap, jval_as_ref(args[1u64])?)?
+        let cap = 64u64 * ADDRESS_BYTES
+        let found = zeroed(cap)
+        let count = AotBridgeC.net_resolve(std.bytes.of_str(host).view_of(), mut found.items.slice_mut(0u64, cap))
+        let out: Vec<u32> = []
+        let n: u64 = if count < 0i64 { 0u64 } else { count.to_u64() }
+        for i in 0u64..n {
+            let one = found.slice(i * ADDRESS_BYTES, (i + 1u64) * ADDRESS_BYTES)
+            if v4_only && one.view_of()[0u64] != 4u8 { continue }
+            out.push(inet_address(mut vm, one.view_of(), host, at)?)
+        }
+        if out.is_empty() { fail java_throw(mut vm, "java/net/UnknownHostException", "$host: Name or service not known", at) }
+        return .Some(.Some(new_array(mut vm, move out)))
+    }
+    .None
+}
+
+// ── java/net/NetworkInterface ───────────────────────────────────────────────
+
+/// One `A` line of `jvm_net_interfaces`.
+struct InterfaceEntry {
+    index: i32
+    address: Vec<u8>
+    prefix: i32
+    broadcast: Vec<u8>
+}
+
+struct InterfaceLine {
+    index: i32
+    name: str
+}
+
+struct Interfaces {
+    links: Vec<InterfaceLine>
+    addresses: Vec<InterfaceEntry>
+}
+
+/// @derived java/net/NetworkInterface.getAll
+priv fn hex_address(family: u8, hex: str, scope: i32) -> Vec<u8> {
+    let out = zeroed(ADDRESS_BYTES)
+    out[0u64] = family
+    for i in 0u64..32u64 {
+        let c = hex.byte(i)
+        let digit = if c >= 97u8 { c - 87u8 } else { c - 48u8 }
+        let at = 3u64 + i / 2u64
+        out[at] = out.view_of()[at] * 16u8 + digit
+    }
+    for i in 0u64..4u64 { out[19u64 + i] = ((scope >> (24i32 - 8i32 * i.to_i32())) & 255i32).to_u8() }
+    out
+}
+
+/// @derived java/net/NetworkInterface.getAll
+priv fn host_interfaces(mut vm: Vm, at: NetFrame) -> Interfaces needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cap = 262144u64
+    let buf = zeroed(cap)
+    let n = checked(mut vm, AotBridgeC.net_interfaces(mut buf.items.slice_mut(0u64, cap)), at)?
+    let text = bytes_to_str(buf.slice(0u64, n.to_u64()).view_of())
+    let found = Interfaces { links: [], addresses: [] }
+    let number = 0i32
+    for line in text.lines().view_of() {
+        let parts = line.split(" ")
+        let p = parts.view_of()
+        if p.len() < 3u64 { continue }
+        number = decimal(p[1u64])
+        if p[0u64] == "I" {
+            found.links.push(InterfaceLine { index: number, name: p[2u64].clone() })
+        } else {
+            let family: u8 = if p[2u64] == "4" { 4u8 } else { 6u8 }
+            let broadcast: Vec<u8> = if p[6u64] == "-" { [] } else { hex_address(family, p[6u64], 0i32) }
+            found.addresses.push(InterfaceEntry {
+                index: number, address: hex_address(family, p[4u64], decimal(p[5u64])),
+                prefix: decimal(p[3u64]), broadcast: move broadcast,
+            })
+        }
+    }
+    found
+}
+
+/// @derived java/net/NetworkInterface.getIndex
+priv fn decimal(text: str) -> i32 {
+    let value = 0i32
+    for i in 0u64..text.len() { value = value * 10i32 + (text.byte(i).to_i32() - 48i32) }
+    value
+}
+
+/// A `java.net.NetworkInterface` with its addresses, as the JDK's C fills one.
+/// @derived java/net/NetworkInterface
+priv fn interface_object(mut vm: Vm, found: Interfaces, link: u64, at: NetFrame) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let index = found.links.view_of()[link].index
+    let name = new_string(mut vm, found.links.view_of()[link].name)
+    let nic = construct_real(mut vm, "java/net/NetworkInterface", "()V", [], at.sp, at.top)?
+    let addresses: Vec<u32> = []
+    let bindings: Vec<u32> = []
+    for entry in found.addresses.view_of() {
+        if entry.index != index { continue }
+        let address = inet_address(mut vm, entry.address.view_of(), "", at)?
+        addresses.push(address)
+        // The JDK names an interface's IPv6 address by it (`::1%lo`).
+        if entry.address.view_of()[0u64] == 6u8 {
+            let holder = jval_as_ref(object_field(vm, address, "holder6")?)?
+            put_field(mut vm, holder, "scope_ifname", .Ref { id: nic })
+            put_field(mut vm, holder, "scope_ifname_set", jval_int(1i32))
+        }
+        let binding = construct_real(mut vm, "java/net/InterfaceAddress", "()V", [], at.sp, at.top)?
+        put_field(mut vm, binding, "address", .Ref { id: address })
+        put_field(mut vm, binding, "maskLength", jval_int(entry.prefix))
+        if !entry.broadcast.is_empty() {
+            let broadcast = inet_address(mut vm, entry.broadcast.view_of(), "", at)?
+            put_field(mut vm, binding, "broadcast", .Ref { id: broadcast })
+        }
+        bindings.push(binding)
+    }
+    put_field(mut vm, nic, "name", .Ref { id: name })
+    put_field(mut vm, nic, "displayName", .Ref { id: name })
+    put_field(mut vm, nic, "index", jval_int(index))
+    put_field(mut vm, nic, "addrs", new_array(mut vm, move addresses))
+    put_field(mut vm, nic, "bindings", new_array(mut vm, move bindings))
+    put_field(mut vm, nic, "childs", new_array(mut vm, []))
+    nic
+}
+
+/// The interface owning `address`, if any.
+/// @derived java/net/NetworkInterface.getByInetAddress
+priv fn owner_link(found: Interfaces, address: [u8]) -> Option<u64> {
+    for entry in found.addresses.view_of() {
+        let same = for i in 3u64..19u64 {
+            if entry.address.view_of()[i] != address[i] { break false }
+        } else { entry.address.view_of()[0u64] == address[0u64] }
+        if !same { continue }
+        for i in 0u64..found.links.len() {
+            if found.links.view_of()[i].index == entry.index { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// @derived java/net/NetworkInterface
+priv fn interface_native(
+    mut vm: Vm,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "init" { return .Some(.None) }
+    // `IFF_UP|IFF_RUNNING`, `IFF_LOOPBACK`, `IFF_POINTOPOINT`, `IFF_MULTICAST`.
+    let mask: i64 = match name {
+        "isUp0" => 65i64
+        "isLoopback0" => 8i64
+        "isP2P0" => 16i64
+        "supportsMulticast0" => 4096i64
+        _ => 0i64
+    }
+    if name == "isUp0" || name == "isLoopback0" || name == "isP2P0" || name == "supportsMulticast0" {
+        let nic = heap_read_string(vm.state.heap, jval_as_ref(args[0u64])?)?
+        let flags = checked(mut vm, AotBridgeC.net_interface_flags(std.bytes.of_str(nic).view_of()), at)?
+        let set = if name == "isUp0" { (flags & mask) == mask } else { (flags & mask) != 0i64 }
+        return .Some(.Some(jval_int(if set { 1i32 } else { 0i32 })))
+    }
+    if name == "getMTU0" {
+        let nic = heap_read_string(vm.state.heap, jval_as_ref(args[0u64])?)?
+        let mtu = checked(mut vm, AotBridgeC.net_interface_mtu(std.bytes.of_str(nic).view_of()), at)?
+        return .Some(.Some(jval_int(mtu.to_i32())))
+    }
+    if name == "getMacAddr0" {
+        let nic = heap_read_string(vm.state.heap, jval_as_ref(args[1u64])?)?
+        let mac = zeroed(6u64)
+        let n = checked(mut vm, AotBridgeC.net_interface_mac(std.bytes.of_str(nic).view_of(), mut mac.items.slice_mut(0u64, 6u64)), at)?
+        if n == 0i64 { return .Some(.Some(jval_null())) }
+        return .Some(.Some(.Ref { id: byte_array(mut vm.state, mac.view_of()) }))
+    }
+    if name != "getAll" && name != "getByName0" && name != "getByIndex0" && name != "getByInetAddress0" && name != "boundInetAddress0" {
+        return .None
+    }
+    let found = host_interfaces(mut vm, at)?
+    if name == "getAll" {
+        let all: Vec<u32> = []
+        for i in 0u64..found.links.len() { all.push(interface_object(mut vm, found, i, at)?) }
+        return .Some(.Some(new_array(mut vm, move all)))
+    }
+    let wanted: Option<u64> = if name == "getByName0" {
+        let nic = heap_read_string(vm.state.heap, jval_as_ref(args[0u64])?)?
+        for i in 0u64..found.links.len() {
+            if found.links.view_of()[i].name == nic { break .Some(i) }
+        } else { .None }
+    } else if name == "getByIndex0" {
+        let index = jval_as_int(args[0u64])?
+        for i in 0u64..found.links.len() {
+            if found.links.view_of()[i].index == index { break .Some(i) }
+        } else { .None }
+    } else {
+        let address = address_bytes(mut vm, args[0u64], 0i32)?
+        owner_link(found, address.view_of())
+    }
+    if name == "boundInetAddress0" { return .Some(.Some(jval_int(if wanted is .Some(_) { 1i32 } else { 0i32 }))) }
+    let .Some(link) = wanted else { return .Some(.Some(jval_null())) }
+    .Some(.Some(.Ref { id: interface_object(mut vm, found, link, at)? }))
+}

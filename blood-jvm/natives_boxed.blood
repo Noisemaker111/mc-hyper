@@ -491,47 +491,6 @@ priv fn try_extended_host_native_g(
             }
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
         }
-        if name == "split" && (desc == "(Ljava/lang/String;)[Ljava/lang/String;" || desc == "(Ljava/lang/String;I)[Ljava/lang/String;") {
-            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            let regex = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
-            let lim: i32 = if args.len() >= 3u64 { jval_as_int(args[2u64])? } else { 0i32 }
-            let delim = if regex.len() == 2u64 && regex.byte(0u64) == 92u8 {
-                regex[1u64..2u64].clone()
-            } else {
-                regex
-            }
-            let parts: Vec<str> = if delim.is_empty() {
-                let ps: Vec<str> = []
-                for k in 0u64..s.len() { ps.push(s[k..k + 1u64].clone()) }
-                ps
-            } else {
-                s.split(delim)
-            }
-            let final_parts: Vec<str> = if lim > 0i32 && parts.len() > lim.to_u64() {
-                let keep = lim.to_u64()
-                let fp: Vec<str> = Vec.with_capacity(keep)
-                for k in 0u64..(keep - 1u64) { fp.push(parts.view_of()[k].clone()) }
-                let tail: Vec<str> = []
-                for k in (keep - 1u64)..parts.len() { tail.push(parts.view_of()[k].clone()) }
-                fp.push(std.text.join(tail, delim))
-                fp
-            } else if lim == 0i32 {
-                let end = parts.len()
-                while end > 0u64 && parts.view_of()[end - 1u64].is_empty() {
-                    end -= 1u64
-                }
-                let fp: Vec<str> = Vec.with_capacity(end)
-                for k in 0u64..end { fp.push(parts.view_of()[k].clone()) }
-                fp
-            } else {
-                parts
-            }
-            let refs: Vec<u32> = Vec.with_capacity(final_parts.len())
-            for p in final_parts.view_of() {
-                refs.push(state.heap.alloc_string(p.clone()))
-            }
-            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
-        }
         if name == "toString" && desc == "()Ljava/lang/String;" {
             return .Some(.Some(args[0u64]))
         }

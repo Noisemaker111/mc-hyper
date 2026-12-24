@@ -25,6 +25,24 @@ public final class Host {
     /** Declared permission name to its plugin.yml default; an undeclared one is "op". */
     private static final HashMap<String, String> defaults = new HashMap<>();
 
+    /** The server's log, as Paper routes java.util.logging: one "[level/logger] message" line per record. */
+    static {
+        java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+        for (java.util.logging.Handler h : root.getHandlers()) root.removeHandler(h);
+        root.addHandler(new java.util.logging.Handler() {
+            private final java.util.logging.Formatter formatter = new java.util.logging.SimpleFormatter();
+
+            public void publish(java.util.logging.LogRecord record) {
+                String line = "[" + record.getLevel().getName().toLowerCase(java.util.Locale.ROOT) + "/" + record.getLoggerName() + "] " + formatter.formatMessage(record);
+                Throwable thrown = record.getThrown();
+                System.out.println(thrown == null ? line : line + " | " + thrown);
+            }
+
+            public void flush() {}
+            public void close() {}
+        });
+    }
+
     public static void op(String name) { ops.add(name); }
 
     public static void permission(String name, String value) { defaults.put(name, value); }

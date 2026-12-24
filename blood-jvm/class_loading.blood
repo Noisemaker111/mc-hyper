@@ -277,6 +277,20 @@ pub fn Vm.link_classes(mut vm: Vm) {
     vm.needs_link = false
 }
 
+/// Load the superclass of each of these classes, then link everything. A class defined from bytes does not
+/// load it (JVMS §5.3.5), and until a JDK superclass is there its subclass has none of its fields.
+/// @derived JVMS §5.3.5 deriving a class
+pub fn Vm.link_with_superclasses(mut vm: Vm, ids: [u32]) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    for id in ids {
+        let above = vm.classes.view_of()[id.to_u64()].super_name.clone()
+        if !above.is_empty() {
+            let _loaded = vm.ensure_class_loaded(above)?
+        }
+    }
+    vm.needs_link = true
+    vm.link_classes()
+}
+
 /// A pack boots with a JDK, so `StringBuilder` is the JDK's own class there; the single-jar commands run
 /// without one and keep the host object.
 /// @derived java/lang/AbstractStringBuilder
@@ -310,14 +324,8 @@ pub fn is_heap_native_class(cname: str) -> bool {
         || cname == "java/lang/reflect/Array"
         || cname == "java/util/ArrayList"
         || cname == "java/util/concurrent/ConcurrentHashMap"
-        || cname == "java/util/BitSet"
-        || cname == "java/util/UUID"
         || cname == "java/util/Optional"
         || cname == "java/util/stream/Stream"
-        || cname == "java/util/concurrent/atomic/AtomicInteger"
-        || cname == "java/util/concurrent/atomic/AtomicLong"
-        || cname == "java/util/concurrent/atomic/AtomicReference"
-        || cname == "java/util/concurrent/atomic/AtomicBoolean"
         || cname == "java/nio/file/Path"
         || cname == "java/nio/file/Paths"
         || cname == "java/nio/file/Files"

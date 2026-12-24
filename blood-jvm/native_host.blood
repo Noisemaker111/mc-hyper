@@ -28,7 +28,13 @@ pub service HostLibs default HostLibs.None {
 pub layer HostLibs.None: HostLibs {
     fn native(mut vm: Vm, class_name: str, name: str, descriptor: str, args: [JvmVal]) -> HostStep fails { JvmError } { .Unhandled }
     fn resume(mut vm: Vm, result: Option<JvmVal>, saved: [u64]) -> HostStep fails { JvmError } { .Unhandled }
-    fn load_library(java_home: str, name: str) -> Option<str> { .None }
+    fn load_library(java_home: str, name: str) -> Option<str> {
+        // The VM implements the JDK libraries' natives itself. It runs no other native code, so a library such
+        // as Netty's epoll transport fails to load, as on a platform it was not built for.
+        let jdk: Vec<str> = ["java", "net", "nio", "zip", "extnet", "management", "management_ext", "verify", "jimage", "prefs"]
+        if jdk.contains(name.clone()) || (!java_home.is_empty() && name.starts_with(java_home)) { return .None }
+        .Some("blood-jvm runs no native library code: $name")
+    }
 }
 
 /// @derived JNI §2 native method invocation and pending exceptions

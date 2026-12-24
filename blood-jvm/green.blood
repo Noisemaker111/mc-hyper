@@ -15,6 +15,8 @@ pub enum Block {
     Wait { monitor: u64, until: u64 }
     Monitor { monitor: u64 }
     ClassInit { cidx: u64 }
+    /// Waiting for `events` on a descriptor (`natives_net.blood`).
+    Io { fd: i32, events: i32, until: u64 }
 }
 
 /// A monitor's owning thread slot and recursion count (JVMS §2.11.10).
@@ -172,7 +174,7 @@ priv fn clear_interrupted(mut vm: Vm, thread: u32) {
 }
 
 /// @derived java/util/concurrent/locks/LockSupport
-priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool {
+priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool needs { AotBridgeC } {
     let thread_ref = vm.state.green.threads.view_of()[i].thread_ref
     match vm.state.green.threads.view_of()[i].block {
         .Ready => true
@@ -181,6 +183,7 @@ priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool {
         .Wait { until, .. } => vm.state.green.threads.view_of()[i].notified || green_interrupted(vm, thread_ref) || (until != 0u64 && now >= until)
         .Monitor { monitor } => !vm.state.green.monitors.contains(monitor)
         .ClassInit { cidx } => vm.state.class_init_state.view_of()[cidx] != .Initializing
+        .Io { fd, events, until } => AotBridgeC.net_poll(fd, events, 0i32) != 0i64 || (until != 0u64 && now >= until)
     }
 }
 
@@ -202,22 +205,31 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
         }
         if holding == 0u64 { return .None }
         let due = 0u64
+        let watched: Vec<i64> = []
         for i in 0u64..vm.state.green.threads.len() {
             if green_runnable(vm, i, now) { return .Some(i) }
             let until = match vm.state.green.threads.view_of()[i].block {
                 .Park { until } => until
                 .Sleep { until } => until
                 .Wait { until, .. } => until
+                .Io { fd, events, until } => {
+                    watched.push((fd.to_i64() << 16i64) | events.to_i64())
+                    until
+                }
                 _ => 0u64
             }
             if until != 0u64 && (due == 0u64 || until < due) { due = until }
         }
-        if due == 0u64 {
+        if !watched.is_empty() {
+            let wait: i64 = if due == 0u64 { -1i64 } else if due > now { (due - now).to_i64() } else { 0i64 }
+            let rc = AotBridgeC.net_wait(watched.view_of(), wait)
+            if rc < 0i64 { fail .TypeMismatch { detail: "poll of the descriptors Java threads wait on failed: errno ${-rc}" } }
+        } else if due == 0u64 {
             vm.state.unwound_stack.clear()
             let blocked = vm.state.green.threads.len()
             fail .TypeMismatch { detail: "deadlock: all $blocked Java threads are blocked with nothing to wake them" }
         }
-        if due > now { AotBridgeC.green_idle_ns(due - now) }
+        if watched.is_empty() && due > now { AotBridgeC.green_idle_ns(due - now) }
     }
 }
 
