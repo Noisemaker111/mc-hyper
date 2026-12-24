@@ -777,13 +777,12 @@ priv fn try_extended_host_native_h(
 
     // ── SpongePowered Mixin `Args` runtime shim (for `@ModifyArgs`) ──
     if owner == "org/spongepowered/asm/mixin/injection/invoke/arg/Args" {
-        state.native_calls += 1u64
-        if args.is_empty() { return .Some(.None) }
+        if args.is_empty() { return .None }
         let ar = jval_as_ref(args[0u64])?
         if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-        let .ArgsObj { idx: aidx } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
-            fail .TypeMismatch { detail: "expected Args instance" }
-        }
+        // Mixin's generated `Args` subclasses are real objects and run their own bytecode.
+        let .ArgsObj { idx: aidx } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { return .None }
+        state.native_calls += 1u64
         if name == "<init>" && desc == "([Ljava/lang/Object;)V" {
             let arr_ref = jval_as_ref(args[1u64])?
             state.heap.args_objs[aidx.to_u64()].clear()
