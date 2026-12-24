@@ -3223,6 +3223,7 @@ priv fn try_host_collection_ref(
 }
 
 /// `new cname(args)` through the class's own constructor bytecode.
+/// @derived JVMS §6.5 invokespecial instance initialization
 priv fn construct_real(
     mut vm: Vm,
     cname: str,
@@ -3249,6 +3250,7 @@ priv fn construct_real(
 
 /// The domain HotSpot's class loaders give a class: the code source is the archive that
 /// defined it (woven classes keep their original archive), and JDK modules have none.
+/// @derived java/security/SecureClassLoader.defineClass
 priv fn class_protection_domain(
     mut vm: Vm,
     cname: str,
@@ -3278,6 +3280,7 @@ priv fn class_protection_domain(
 
 /// VM-raised exceptions are host records until Java asks one for behavior no shim has: then it
 /// becomes, in place (same reference), a real instance that runs the JDK's `Throwable` bytecode.
+/// @derived java/lang/Throwable
 priv fn materialize_host_exception(
     mut vm: Vm,
     ref_id: u32,
@@ -3312,6 +3315,7 @@ priv fn materialize_host_exception(
 
 /// A real `java.util.stream` pipeline over elements a host object holds, so every
 /// operation (spliterator, close, execution mode, reductions) is the JDK's own bytecode.
+/// @derived java/util/Arrays.stream
 priv fn real_array_stream(
     move refs: Vec<u32>,
     mut vm: Vm,
@@ -3330,6 +3334,7 @@ priv fn real_array_stream(
 }
 
 /// Elements of a host collection or `Optional`, in iteration order.
+/// @derived java/util/Collection.spliterator
 priv fn host_element_refs(receiver: u32, heap: JvmHeap) -> Option<Vec<u32>> {
     let items: [JvmVal] = match heap.kinds.view_of()[receiver.to_u64() - 1u64] {
         .ArrayListObj { idx } => heap.array_lists.view_of()[idx.to_u64()].view_of()
@@ -5943,6 +5948,7 @@ priv fn exec_frame(
 }
 
 /// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
+/// @derived JVMS §2.10
 priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: JvmError) -> Option<(u64, u32)> {
     if vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.is_empty() { return .None }
     let ex: u32 = match fault {

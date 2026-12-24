@@ -1,6 +1,7 @@
 /// Memoize content identities for ordered, read-only archive inputs.
 namespace jvm
 
+/// @derived XDG Base Directory Specification, $XDG_CACHE_HOME
 pub fn jvm_cache_root() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
@@ -9,11 +10,13 @@ pub fn jvm_cache_root() -> str needs { std.sys.Env } {
     ""
 }
 
+/// @derived BLAKE3 length-prefixed input framing
 pub fn archive_key_string(mut bytes: std.bytes.Bytes, value: str) {
     bytes.push_u64_le(value.len())
     bytes.push_str(value)
 }
 
+/// @derived POSIX stat(2) dev/ino/size/mtime/ctime
 pub fn archive_stamps(paths: [str]) -> Option<str> needs { std.sys.Fs } {
     let stamp = std.bytes.Bytes.with_capacity(paths.len() * 48u64)
     for path in paths {
@@ -32,6 +35,7 @@ pub fn archive_stamps(paths: [str]) -> Option<str> needs { std.sys.Fs } {
 
 /// `layout` records the consumer's format version, ordered paths and source roles.
 /// The memo is merely a shortcut to full hashes; an unstable input is never published.
+/// @derived BLAKE3 content identity of the ordered archives
 pub fn archive_content_key(root: str, layout: [u8], paths: [str]) -> Option<str> needs { std.sys.Fs } {
     let layout_hex = bytes32_to_hex(std.hash.blake3(layout), 32u64)
     let stamp = archive_stamps(paths)

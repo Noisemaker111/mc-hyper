@@ -3,6 +3,7 @@ namespace jvm
 
 priv const INDEX_FORMAT: str = "mc-hyper-classpath-v1"
 
+/// @derived java/lang/ClassLoader class path search order
 pub fn ordered_pack_archives(spec: PackSpec) -> Vec<(str, PackSourceKind)> {
     let entries: Vec<(str, PackSourceKind)> = []
     for path in spec.server_patch_jars.view_of() { entries.push((path.clone(), .ServerJar)) }
@@ -15,6 +16,7 @@ pub fn ordered_pack_archives(spec: PackSpec) -> Vec<(str, PackSourceKind)> {
     entries
 }
 
+/// @derived java/lang/ClassLoader class path search order
 priv fn source_tag(kind: PackSourceKind) -> u8 {
     match kind {
         .WovenDir => 0u8
@@ -26,6 +28,7 @@ priv fn source_tag(kind: PackSourceKind) -> u8 {
     }
 }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 priv fn write_locations(mut out: std.bytes.Bytes, entries: Map<str, ClassLoc>) {
     out.push_u64_le(entries.len())
     for name in entries.keys_view() {
@@ -40,6 +43,7 @@ priv fn write_locations(mut out: std.bytes.Bytes, entries: Map<str, ClassLoc>) {
     }
 }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 pub fn encode_classpath_index(cp: ClassPathIndex, stats: ClassPathStats, key: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity((cp.class_entries.len() + cp.resource_entries.len()) * 60u64)
     out.push_str(INDEX_FORMAT)
@@ -74,18 +78,21 @@ pub fn encode_classpath_index(cp: ClassPathIndex, stats: ClassPathStats, key: st
 
 pub enum ClasspathIndexError { Invalid }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 priv fn index_count(mut r: std.bytes.Reader, min_bytes: u64) -> u64 fails { ClasspathIndexError } {
     let .Some(n) = r.u64_le() else { fail .Invalid }
     if n > r.remaining() / min_bytes { fail .Invalid }
     n
 }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 priv fn index_string(mut r: std.bytes.Reader) -> str fails { ClasspathIndexError } {
     let .Some(n) = r.u64_le() else { fail .Invalid }
     let .Some(raw) = r.take(n) else { fail .Invalid }
     std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .Invalid }
 }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 priv fn read_locations(mut r: std.bytes.Reader, archives: u64) -> Map<str, ClassLoc> fails { ClasspathIndexError } {
     let count = index_count(mut r, 42u64)?
     let out: Map<str, ClassLoc> = Map.with_capacity(count)
@@ -104,6 +111,7 @@ priv fn read_locations(mut r: std.bytes.Reader, archives: u64) -> Map<str, Class
     out
 }
 
+/// @derived PKWARE APPNOTE §4.3 central directory record fields
 pub fn decode_classpath_index(raw: [u8], key: str) -> (ClassPathIndex, ClassPathStats) fails { ClasspathIndexError } {
     if raw.len() < INDEX_FORMAT.len() + key.len() + 32u64 { fail .Invalid }
     let end = raw.len() - 32u64
@@ -158,6 +166,7 @@ pub fn decode_classpath_index(raw: [u8], key: str) -> (ClassPathIndex, ClassPath
 }
 
 /// Shared server/client entry point. Supply archives in the actual launch priority order.
+/// @derived jdk/internal/loader/URLClassPath
 pub fn build_cached_classpath(entries: [(str, PackSourceKind)], module_launch: bool, woven_dir: str, root: str) -> (ClassPathIndex, ClassPathStats, bool) needs { std.sys.Fs } {
     let t0 = std.perf.now_ns()
     let layout = std.bytes.Bytes.with_capacity(4096u64)
