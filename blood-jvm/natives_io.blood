@@ -299,13 +299,13 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
     if sr == 0u32 { return .None }
     let .StringObj { idx: sidx } = state.heap.kinds.view_of()[sr.to_u64() - 1u64] else { return .None }
     if desc == "()V" {
-        state.heap.strings[sidx.to_u64()] = ""
+        state.heap.set_string(sidx, "")
         return .Some(.None)
     }
     if desc == "(Ljava/lang/String;)V" || desc == "(Ljava/lang/StringBuilder;)V" || desc == "(Ljava/lang/StringBuffer;)V"
         || desc == "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V" {
         let src_r = jval_as_ref(args[1u64])?
-        state.heap.strings[sidx.to_u64()] = if src_r == 0u32 { "" } else { heap_read_string(state.heap, src_r)? }
+        state.heap.set_string(sidx, if src_r == 0u32 { "" } else { heap_read_string(state.heap, src_r)? })
         return .Some(.None)
     }
     // Package-private `String(byte[] value, byte coder)`: LATIN1 (0) or native little-endian UTF16 (1).
@@ -316,7 +316,7 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
         if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
             let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
             let units = if coder == 0i32 { src.len() } else { src.len() / 2u64 }
-            state.heap.strings[sidx.to_u64()] = decode_java_bytes(src, coder, units)
+            state.heap.set_string(sidx, decode_java_bytes(src, coder, units))
         }
         return .Some(.None)
     }
@@ -344,7 +344,7 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
                 let _n = tb.push_scalar(cp.to_u32())
                 k += 1u64
             }
-            state.heap.strings[sidx.to_u64()] = tb.finish()
+            state.heap.set_string(sidx, tb.finish())
         }
         return .Some(.None)
     }
@@ -362,7 +362,7 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
                 let _n = tb.push_scalar(chars[k].to_u32())
                 k += 1u64
             }
-            state.heap.strings[sidx.to_u64()] = tb.finish()
+            state.heap.set_string(sidx, tb.finish())
         }
         return .Some(.None)
     }
@@ -391,7 +391,7 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
                     fb.finish()
                 }
             }
-            state.heap.strings[sidx.to_u64()] = move txt
+            state.heap.set_string(sidx, move txt)
         }
         return .Some(.None)
     }

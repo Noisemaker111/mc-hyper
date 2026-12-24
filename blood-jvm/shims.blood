@@ -650,167 +650,41 @@ priv fn native_arraycopy(
     if n == 0u64 {
         return
     }
-    let sp = src_pos.to_u64()
-    let dp = dst_pos.to_u64()
-    let same = src_ref == dst_ref
-    let backward = same && dp > sp
-    let sk = heap.kinds.view_of()[src_ref.to_u64() - 1u64]
-    let dk = heap.kinds.view_of()[dst_ref.to_u64() - 1u64]
-    match sk {
-        .IntArray { idx: si } => {
-            let .IntArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.int_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.int_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.int_arrays[si.to_u64()][sp + k]
-                    heap.int_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.int_arrays[si.to_u64()][sp + k]
-                    heap.int_arrays[di.to_u64()][dp + k] = v
-                }
-            }
+    match (heap.kinds.view_of()[src_ref.to_u64() - 1u64], heap.kinds.view_of()[dst_ref.to_u64() - 1u64]) {
+        (.IntArray { idx: si }, .IntArray { idx: di }) => copy_elements(mut heap.int_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.LongArray { idx: si }, .LongArray { idx: di }) => copy_elements(mut heap.long_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.FloatArray { idx: si }, .FloatArray { idx: di }) => copy_elements(mut heap.float_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.DoubleArray { idx: si }, .DoubleArray { idx: di }) => copy_elements(mut heap.double_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.ByteArray { idx: si }, .ByteArray { idx: di }) => copy_elements(mut heap.byte_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.CharArray { idx: si }, .CharArray { idx: di }) => copy_elements(mut heap.char_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.ShortArray { idx: si }, .ShortArray { idx: di }) => copy_elements(mut heap.short_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        (.RefArray { idx: si }, .RefArray { idx: di }) => copy_elements(mut heap.ref_arrays, si.to_u64(), src_pos.to_u64(), di.to_u64(), dst_pos.to_u64(), n)?,
+        _ => {
+            let ex = heap.alloc_host_exception("java/lang/ArrayStoreException", "arraycopy: type mismatch")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
         }
-        .LongArray { idx: si } => {
-            let .LongArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.long_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.long_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.long_arrays[si.to_u64()][sp + k]
-                    heap.long_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.long_arrays[si.to_u64()][sp + k]
-                    heap.long_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .FloatArray { idx: si } => {
-            let .FloatArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.float_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.float_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.float_arrays[si.to_u64()][sp + k]
-                    heap.float_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.float_arrays[si.to_u64()][sp + k]
-                    heap.float_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .DoubleArray { idx: si } => {
-            let .DoubleArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.double_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.double_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.double_arrays[si.to_u64()][sp + k]
-                    heap.double_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.double_arrays[si.to_u64()][sp + k]
-                    heap.double_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .ByteArray { idx: si } => {
-            let .ByteArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.byte_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.byte_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.byte_arrays[si.to_u64()][sp + k]
-                    heap.byte_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.byte_arrays[si.to_u64()][sp + k]
-                    heap.byte_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .CharArray { idx: si } => {
-            let .CharArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.char_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.char_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.char_arrays[si.to_u64()][sp + k]
-                    heap.char_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.char_arrays[si.to_u64()][sp + k]
-                    heap.char_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .ShortArray { idx: si } => {
-            let .ShortArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.short_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.short_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.short_arrays[si.to_u64()][sp + k]
-                    heap.short_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.short_arrays[si.to_u64()][sp + k]
-                    heap.short_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        .RefArray { idx: si } => {
-            let .RefArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
-            let slen = heap.ref_arrays.view_of()[si.to_u64()].len()
-            let dlen = heap.ref_arrays.view_of()[di.to_u64()].len()
-            if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            if backward {
-                let k = n
-                while k > 0u64 {
-                    k -= 1u64
-                    let v = heap.ref_arrays[si.to_u64()][sp + k]
-                    heap.ref_arrays[di.to_u64()][dp + k] = v
-                }
-            } else {
-                for k in 0u64..n {
-                    let v = heap.ref_arrays[si.to_u64()][sp + k]
-                    heap.ref_arrays[di.to_u64()][dp + k] = v
-                }
-            }
-        }
-        _ => fail .TypeMismatch { detail: "arraycopy on non-array" }
     }
+}
+
+/// A new `StringIndexOutOfBoundsException` over `index` of a string of `len` units, ready to throw.
+/// @derived java/lang/String.checkIndex
+pub fn string_index_error(mut heap: JvmHeap, index: i32, len: u64) -> JvmError {
+    let ex = heap.alloc_host_exception("java/lang/StringIndexOutOfBoundsException", "Index $index out of bounds for length $len")
+    .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// `memmove` of `n` elements between two arrays of one arena, which may be the same array.
+/// @derived JLS §java.lang.System.arraycopy
+priv fn copy_elements<T: std.Copy + std.Storable>(mut arena: Vec<Vec<T>>, si: u64, sp: u64, di: u64, dp: u64, n: u64) fails { JvmError } {
+    let len = arena.view_of()[si].len()
+    if sp + n > len || dp + n > arena.view_of()[di].len() { fail .ArrayIndexOutOfBounds { index: n.to_u32().to_i32(), len } }
+    if si == di {
+        std.slice.copy_within(mut arena[si], dp, sp, n)
+        return
+    }
+    let src = std.mem.take(mut arena[si])
+    let _n = std.slice.copy_from(mut arena[di][dp..dp + n], src[sp..sp + n])
+    arena[si] = move src
 }
 
 priv fn u32_to_hex_str(v: u32) -> str {

@@ -16,7 +16,12 @@ pub struct JvmHeap {
     pub ref_array_classes: Vec<u32>
     pub array_class_names: Vec<str>
     pub array_class_ids: Map<str, u32>
+    /// Written only through `set_string`, which drops the cached `str_infos` entry.
     pub strings: Vec<str>
+    /// UTF-16 length, ASCII-ness and hash of `strings[i]`, computed on first use (`str_info`).
+    pub str_infos: Vec<StrInfo>
+    /// The UTF-16 units of a non-ASCII string, once one is indexed.
+    pub str_units: Map<u32, Vec<u16>>
     pub string_builders: Vec<str>
     pub array_lists: Vec<Vec<JvmVal>>
     pub hash_maps: Vec<HashMapData>
@@ -68,6 +73,8 @@ pub fn JvmHeap.new() -> JvmHeap {
         array_class_names: [],
         array_class_ids: Map.new(),
         strings: [],
+        str_infos: [],
+        str_units: Map.new(),
         string_builders: [],
         array_lists: [],
         hash_maps: [],
@@ -154,7 +161,80 @@ pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<Jv
 
 pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
     let idx = arena_put(mut h.strings, mut h.free.strings, move text)
+    h.forget_string(idx)
     h.new_object(.StringObj { idx })
+}
+
+/// Cached facts about one host string.
+/// @derived java/lang/String.value, java/lang/String.coder, java/lang/String.hash
+@derive(Copy)
+pub struct StrInfo {
+    pub known: bool
+    pub ascii: bool
+    pub hashed: bool
+    pub units: u32
+    pub hash: i32
+}
+
+/// @derived java/lang/String.value
+priv fn str_unknown() -> StrInfo { StrInfo { known: false, ascii: false, hashed: false, units: 0u32, hash: 0i32 } }
+
+/// @derived java/lang/String.value
+pub fn JvmHeap.forget_string(mut h: JvmHeap, idx: u32) {
+    let at = idx.to_u64()
+    if at >= h.str_infos.len() { return }
+    if h.str_infos.view_of()[at].known && !h.str_infos.view_of()[at].ascii { let _units = h.str_units.remove(idx) }
+    h.str_infos[at] = str_unknown()
+}
+
+/// @derived java/lang/String.value
+pub fn JvmHeap.set_string(mut h: JvmHeap, idx: u32, move text: str) {
+    h.forget_string(idx)
+    h.strings[idx.to_u64()] = move text
+}
+
+/// @derived java/lang/String.length
+pub fn JvmHeap.str_info(mut h: JvmHeap, idx: u32) -> StrInfo {
+    let at = idx.to_u64()
+    while h.str_infos.len() <= at { h.str_infos.push(str_unknown()) }
+    let cached = h.str_infos.view_of()[at]
+    if cached.known { return cached }
+    let text: [u8] = h.strings.view_of()[at]
+    let ascii = for b in text {
+        if b >= 128u8 { break false }
+    } else {
+        true
+    }
+    let units = if ascii { text.len() } else { str_utf16_len(h.strings.view_of()[at]) }
+    let info = StrInfo { known: true, ascii, hashed: false, units: units.to_u32(), hash: 0i32 }
+    h.str_infos[at] = info
+    info
+}
+
+/// UTF-16 unit `i` of host string `idx`; `None` when `i` is out of range.
+/// @derived java/lang/String.charAt
+pub fn JvmHeap.str_unit(mut h: JvmHeap, idx: u32, i: i32) -> Option<i32> {
+    let info = h.str_info(idx)
+    if i < 0i32 || i.to_u32() >= info.units { return .None }
+    let at = i.to_u64()
+    if info.ascii {
+        let text: [u8] = h.strings.view_of()[idx.to_u64()]
+        return .Some(text[at].to_i32())
+    }
+    if h.str_units.get_view(idx) is .Some(units) { return .Some(units.view_of()[at].to_i32()) }
+    let units = str_to_utf16_units(h.strings.view_of()[idx.to_u64()])
+    let unit = units.view_of()[at].to_i32()
+    h.str_units.insert(idx, move units)
+    .Some(unit)
+}
+
+/// @derived java/lang/String.hashCode
+pub fn JvmHeap.str_hash(mut h: JvmHeap, idx: u32) -> i32 {
+    let info = h.str_info(idx)
+    if info.hashed { return info.hash }
+    let hash = java_string_hash(h.strings.view_of()[idx.to_u64()])
+    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: info.ascii, hashed: true, units: info.units, hash }
+    hash
 }
 
 /// The one object for `text`, as string literals, `String.intern` and reflective names share it.

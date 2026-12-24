@@ -63,6 +63,17 @@ Known gap: a class in the default package named like a primitive descriptor (`B`
 
 Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the first 400M ops of the same boot took 16.5 / 15.3 CPU seconds against 17.6 / 17.3 before, two alternating runs each.
 
+## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
+
+| What | Exact input | Before | After |
+|---|---|---:|---:|
+| Vanilla 1.21.1 server boot, 1G bytecode budget, exec seconds | Mojang 1.21.1 server, Temurin 21 `.jmod`s | 14.7 s | 13.2 s and further into the boot |
+| ATM10 8.7 boot, 1G bytecode budget, exec seconds | 468 mods, cached weave | 16.2 s | 13.8 s and further into the boot |
+| Fixed work, same answers as HotSpot: codecs / names / maps / arrays / zips (ms) | DataFixerUpper 8.0.16, fastutil, gson, zipfs | 3829 / 1625 / 2081 / 164 / 507 | 3914 / 1454 / 1967 / 64 / 522 |
+| The same on HotSpot `-Xint` (ms) | | | 1141 / 1428 / 323 / 465 / 179 |
+
+A boot now needs fewer bytecodes for the same work, so the two boot rows understate the gain. Codecs, maps and zips did not move: they are frame entry, field access and dispatch, which is next.
+
 ## Headless JVM startup — 1.21.1 and 1.20.1
 
 Release Blood JVM, OpenJDK 21 `.jmod`s, disposable server directories. Wall time and peak RSS are for the whole process up to its blocker; the packs did not reach a common runnable endpoint.

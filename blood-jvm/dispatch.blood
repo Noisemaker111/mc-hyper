@@ -288,10 +288,7 @@ priv fn try_host_native(
             let rid = jval_as_ref(args[0u64])?
             if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
             match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
-                .StringObj { idx: sidx } => {
-                    let text = state.heap.strings.view_of()[sidx.to_u64()]
-                    return .Some(.Some(jval_int(str_utf16_len(text).to_i32())))
-                }
+                .StringObj { idx: sidx } => return .Some(.Some(jval_int(state.heap.str_info(sidx).units.to_i32())))
                 _ => fail .TypeMismatch { detail: "String.length" }
             }
         }
@@ -302,8 +299,11 @@ priv fn try_host_native(
             if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
             match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
                 .StringObj { idx: sidx } => {
-                    let text = state.heap.strings.view_of()[sidx.to_u64()]
-                    return .Some(.Some(jval_int(str_utf16_char_at(text, idx)?)))
+                    let .Some(unit) = state.heap.str_unit(sidx, idx) else {
+                        let n = state.heap.str_info(sidx).units.to_u64()
+                        fail string_index_error(mut state.heap, idx, n)
+                    }
+                    return .Some(.Some(jval_int(unit)))
                 }
                 _ => fail .TypeMismatch { detail: "String.charAt" }
             }

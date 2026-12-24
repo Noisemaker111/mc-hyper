@@ -121,6 +121,7 @@ priv fn exec_native_frame(
     let mname = vm.classes.view_of()[cidx].methods.view_of()[method_idx].name.clone()
     let mdesc = vm.classes.view_of()[cidx].methods.view_of()[method_idx].descriptor.clone()
     if (m_flags & ACC_NATIVE) != 0u16 {
+        if vm.state.profile_ops { count_host_call(mut vm.state, "native", cname, mname, mdesc) }
         // Virtual / interface dispatch lands here with the declaring class known only now.
         let slots = count_method_args(mdesc) + (if (m_flags & ACC_STATIC) != 0u16 { 0u64 } else { 1u64 })
         let native_args: Vec<JvmVal> = Vec.with_capacity(slots)
@@ -239,14 +240,14 @@ priv fn exec_method_frame(
     let cidx = class_id.to_u64()
     let has_code = vm.classes.view_of()[cidx].methods.view_of()[method_idx].has_code
     let m_flags = vm.classes.view_of()[cidx].methods.view_of()[method_idx].access_flags
-    if !has_code {
-        return exec_native_frame(mut vm, class_id, method_idx, base_sp, base_local)?
-    }
     let intrinsic = vm.classes.view_of()[cidx].methods.view_of()[method_idx].intrinsic
     if intrinsic != INTRINSIC_NONE {
         if run_intrinsic(intrinsic, vm.classes.view_of(), base_local, mut vm.state) is .Some(ret) {
             return ret
         }
+    }
+    if !has_code {
+        return exec_native_frame(mut vm, class_id, method_idx, base_sp, base_local)?
     }
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_stack.to_u64()

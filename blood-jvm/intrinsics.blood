@@ -20,6 +20,8 @@ pub const INTRINSIC_ZIP_CHECK_UTF8: u8 = 11u8
 pub const INTRINSIC_ZIP_PARENT_NAME: u8 = 12u8
 pub const INTRINSIC_ZIP_PARENT_OFF: u8 = 13u8
 pub const INTRINSIC_MUL_ADD: u8 = 14u8
+/// The native `Object.hashCode`, reached by virtual calls on classes that do not override it.
+pub const INTRINSIC_OBJECT_HASH: u8 = 15u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -32,6 +34,7 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     if name == "vectorizedMismatch" && class_name == "jdk/internal/util/ArraysSupport" {
         return INTRINSIC_MISMATCH
     }
+    if class_name == "java/lang/Object" && name == "hashCode" && desc == "()I" { return INTRINSIC_OBJECT_HASH }
     if class_name == "jdk/internal/misc/Unsafe" {
         if name == "getLongUnaligned" && desc == "(Ljava/lang/Object;J)J" { return INTRINSIC_GET_LONG_UNALIGNED }
         if name == "getIntUnaligned" && desc == "(Ljava/lang/Object;J)I" { return INTRINSIC_GET_INT_UNALIGNED }
@@ -58,6 +61,10 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
         return .None
     }
     let a0 = state.locals_buf.view_of()[base]
+    if id == INTRINSIC_OBJECT_HASH {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(jval_hashcode(a0, state.heap))))
+    }
     let a1 = state.locals_buf.view_of()[base + 1u64]
     if id >= INTRINSIC_ZIP_NORMALIZE {
         return run_loop_intrinsic(id, classes, base, mut state)

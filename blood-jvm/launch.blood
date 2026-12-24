@@ -137,6 +137,19 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
             write_line("  ops=${r.0} calls=${r.1} ${r.2}")?
         }
     }
+    if opts.profile_ops {
+        let hosts: Vec<(u64, str)> = []
+        for pk in vm.state.profile_method_calls.keys_view() {
+            if pk.starts_with("host-") { hosts.push((vm.state.profile_method_calls.lookup(pk) ?? 0u64, pk.clone())) }
+        }
+        hosts.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+        }
+        write_line("PACK_PROFILE_TOP_HOST (${hosts.len()} host bodies ran):")?
+        for ri in 0u64..std.num.min(hosts.len(), 60u64) {
+            write_line("  calls=${hosts.view_of()[ri].0} ${hosts.view_of()[ri].1}")?
+        }
+    }
     match exec_err {
         .None => {
             if server_boot {

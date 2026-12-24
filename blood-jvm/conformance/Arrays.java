@@ -4,7 +4,8 @@ import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A reference array keeps the class it was made with through casts, copies and reflection. */
+/** A reference array keeps the class it was made with through casts, copies and reflection; the JDK calls
+ *  the VM answers at the call site (strings, equality, hashes, arraycopy) keep HotSpot's results. */
 public class Arrays {
     static final StringBuilder OUT = new StringBuilder();
     static void note(Object o) { OUT.append(o).append(' '); }
@@ -16,7 +17,77 @@ public class Arrays {
             + (o instanceof Number[]) + (o instanceof Runnable[]) + (o instanceof Object[][]) + (o instanceof int[][]));
     }
 
+    static final class Same {
+        final int v;
+        Same(int v) { this.v = v; }
+        @Override public boolean equals(Object o) { return o instanceof Same s && s.v == v; }
+        @Override public int hashCode() { return 100 + v; }
+        int base() { return super.hashCode(); }
+        boolean same(Object o) { return super.equals(o); }
+    }
+
+    static String thrown(Runnable r) {
+        try { r.run(); return "ok"; } catch (RuntimeException e) { return e.getClass().getSimpleName(); }
+    }
+
+    // Each line is one call site, run for every operand pair, so a site meets receivers it was not bound for.
+    static void pair(Object a, Object b) {
+        note(java.util.Objects.equals(a, b) + "/" + (a != null && a.equals(b)));
+        if (a != null) note(a.hashCode() == System.identityHashCode(a) ? "identity" : String.valueOf(a.hashCode()));
+    }
+
+    static void text(CharSequence cs, String s, String t) {
+        note(cs.length() + ":" + s.length() + ":" + s.isEmpty() + ":" + s.hashCode() + ":" + s.equals(t));
+        if (!s.isEmpty()) note((int) cs.charAt(cs.length() - 1) + "," + (int) s.charAt(0));
+        note(s.indexOf('b') + "," + s.indexOf(0xe9) + "," + s.indexOf(0x1F600) + "," + s.indexOf('b', 2) + "," + s.indexOf('b', -3) + "," + s.indexOf('b', 99) + "," + s.lastIndexOf('b') + "," + s.indexOf(-1) + "," + s.indexOf(0xde00));
+        note(s.startsWith(t) + "," + s.endsWith(t) + "," + Integer.signum(s.compareTo(t)) + "," + s.compareTo(t));
+        if (s.length() > 2) note(s.substring(1, s.length() - 1) + "|" + (s.substring(0, s.length()) == s) + "|" + s.substring(2, 2).length());
+        note(thrown(() -> s.charAt(-1)) + thrown(() -> s.charAt(s.length())) + thrown(() -> s.substring(2, 1)));
+        note(new StringBuilder("<").append(s).append('>').toString());
+        note(java.util.Arrays.toString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        note(String.valueOf((Object) s) == s);
+    }
+
+    static void leaves() {
+        String[] texts = {"", "abcabc", "ab", "\u00e9b\u00e9", "x\uD83D\uDE00b", "abc"};
+        for (int round = 0; round < 2; round++) {
+            for (String s : texts) for (String t : new String[] {"abcabc", "c", "\u00e9", ""}) text(s, s, t);
+            text(new StringBuilder("abc"), "abc", "abc");
+        }
+        Object plain = new Object();
+        Object[] values = {plain, new Object(), new Same(1), new Same(1), new Same(2), "s", new String("s"), 5, 5L, 'c', null, new int[0]};
+        for (int round = 0; round < 2; round++) {
+            for (Object a : values) for (Object b : values) pair(a, b);
+        }
+        Same same = new Same(7);
+        note((same.base() == System.identityHashCode(same)) + "," + same.hashCode() + "," + same.same(new Same(7)) + "," + same.same(same));
+        note(java.util.Objects.requireNonNull(plain) == plain);
+        note(thrown(() -> java.util.Objects.requireNonNull(null)) + thrown(() -> ((Object) null).hashCode()) + thrown(() -> ((String) null).length()));
+        for (int round = 0; round < 2; round++) {
+            byte[] bytes = {1, -2, 3, -128, 127};
+            note(java.util.Arrays.hashCode(bytes) + "," + java.util.Arrays.hashCode((byte[]) null) + "," + java.util.Arrays.hashCode(new byte[0]));
+            byte[] up = bytes.clone(), down = bytes.clone(), out = new byte[5];
+            System.arraycopy(up, 0, up, 1, 4);
+            System.arraycopy(down, 1, down, 0, 4);
+            System.arraycopy(bytes, 1, out, 2, 3);
+            note(java.util.Arrays.toString(up) + java.util.Arrays.toString(down) + java.util.Arrays.toString(out));
+            int[] ints = {1, 2, 3}; char[] chars = {'a', 'b'}; long[] longs = {4, 5}; Object[] refs = {"a", "b", "c"};
+            System.arraycopy(ints, 0, ints, 1, 2);
+            System.arraycopy(chars, 0, chars, 1, 1);
+            System.arraycopy(longs, 1, longs, 0, 1);
+            System.arraycopy(refs, 0, refs, 1, 2);
+            note("" + ints[0] + ints[1] + ints[2] + chars[0] + chars[1] + longs[0] + longs[1] + refs[0] + refs[1] + refs[2]);
+            note(thrown(() -> System.arraycopy(ints, 2, ints, 0, 2)) + thrown(() -> System.arraycopy(ints, 0, chars, 0, 1)) + thrown(() -> System.arraycopy(null, 0, ints, 0, 0)) + thrown(() -> System.arraycopy(ints, -1, ints, 0, 0)));
+            note(Math.floorMod(-7, 3) + "," + Math.floorMod(7, -3) + "," + Math.floorMod(Integer.MIN_VALUE, -1) + "," + thrown(() -> Math.floorMod(1, 0)));
+            note(Math.min(-1, 1) + "," + Math.max(-1, 1) + "," + Byte.toUnsignedInt((byte) -1) + "," + Integer.rotateLeft(0x80000001, 33));
+            Integer small = Integer.valueOf(round + 100), big = Integer.valueOf(round + 1000);
+            note((small == Integer.valueOf(round + 100)) + "," + small.intValue() + "," + big.intValue());
+            note(Thread.currentThread() == Thread.currentThread());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        leaves();
         kinds(new String[1]);
         kinds(new Integer[0]);
         kinds(new Object[0]);

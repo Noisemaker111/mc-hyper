@@ -26,10 +26,26 @@ priv fn exec_invoke_op(
         pc += step_len
         return
     }
+    if site.key == LEAF_SITE {
+        let at = sp - site.argc.to_u64()
+        let done = run_leaf(site.cid, op, at, mut vm)?
+        if done == LEAF_CALL {
+            sp = at
+            let target = vm.state.leaf_target
+            call_from_stack(mut vm, cidx, method_idx, target.0, target.1, 2u64, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+            return
+        }
+        if done != LEAF_MISS {
+            vm.state.native_calls += 1u64
+            sp = if done == LEAF_VALUE { at + 1u64 } else { at }
+            pc += step_len
+            return
+        }
+    }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
     // `super.m()` and `x.m()` can name one constant, so a cached virtual target (`class id + 2`) must never
     // answer `invokespecial` (1).
-    let site_hit = site.key != 0u32 && site.key != POLY_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+    let site_hit = site.key != 0u32 && site.key != POLY_SITE && site.key != LEAF_SITE && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
         .Ref { id: rr } if rr != 0u32 => if op == 0xb7u8 {
             site.key == 1u32
         } else {
@@ -194,10 +210,35 @@ priv fn resolve_invoke(
     let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
-    let owner = r_owner.clone()
-    let mname = r_mname.clone()
-    let mdesc = r_mdesc.clone()
-    let mkey = r_mkey.clone()
+    let leaf = leaf_id(r_owner, r_mname, r_mdesc)
+    if leaf != LEAF_NONE {
+        let argc = count_method_args(r_mdesc) + (if op == 0xb8u8 { 0u64 } else { 1u64 })
+        let at = sp - argc
+        let done = run_leaf(leaf, op, at, mut vm)?
+        if done != LEAF_MISS {
+            site_put(mut vm.state, cidx, idx, SiteCache { key: LEAF_SITE, cid: leaf, slot: 0u32, argc: argc.to_u32() })
+            if vm.state.profile_ops {
+                let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { fail .TypeMismatch { detail: "invoke non-Methodref" } }
+                count_host_call(mut vm.state, "leaf", o, n, d)
+            }
+            if done == LEAF_CALL {
+                sp = at
+                arg_count = 2u64
+                return .Some(vm.state.leaf_target)
+            }
+            vm.state.native_calls += 1u64
+            sp = if done == LEAF_VALUE { at + 1u64 } else { at }
+            pc += step_len
+            return .None
+        }
+    }
+    let .MemberRef { owner: o_view, name: n_view, descriptor: d_view, key: k_view } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "invoke non-Methodref" }
+    }
+    let owner = o_view.clone()
+    let mname = n_view.clone()
+    let mdesc = d_view.clone()
+    let mkey = k_view.clone()
     // Every constructor chain ends here, so it must not be looked up by name each time.
     if op == 0xb7u8 && mname == "<init>" && owner == "java/lang/Object" {
         site_put(mut vm.state, cidx, idx, SiteCache { key: OBJECT_INIT_SITE, cid: 0u32, slot: 0u32, argc: 1u32 })
@@ -262,11 +303,17 @@ priv fn invoke_member(
     let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
     let heap_done = try intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, scope)
-    if heap_done? { return .None }
+    if heap_done? {
+        if vm.state.profile_ops { count_host_call(mut vm.state, "heap", owner, mname, mdesc) }
+        return .None
+    }
     let jdk_scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
     let jdk_done = try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, jdk_scope)
-    if jdk_done? { return .None }
+    if jdk_done? {
+        if vm.state.profile_ops { count_host_call(mut vm.state, "jdk", owner, mname, mdesc) }
+        return .None
+    }
         // Calls on host-held receivers.
         if op == 0xb6u8 || op == 0xb9u8 {
             let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
@@ -381,6 +428,15 @@ priv fn invoke_member(
         // Loading constraints come with resolving a constant-pool reference. A `MemberName` is already resolved.
         if symbolic { constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)? }
         .Some((resolved_slow.0, resolved_slow.1, target_cid))
+}
+
+/// `--profile-ops`: which host bodies run, and how often.
+/// @derived JNI host bodies of JDK methods
+@inline(never)
+priv fn count_host_call(mut state: VmState, how: str, owner: str, mname: str, mdesc: str) {
+    let key = "host-$how $owner.$mname$mdesc"
+    let prev = state.profile_method_calls.lookup(key) ?? 0u64
+    state.profile_method_calls.insert(move key, prev + 1u64)
 }
 
 /// `cid`'s handle and its linked superclasses.

@@ -1,0 +1,399 @@
+/// Leaf JDK methods answered at the invoking instruction: no frame, no name matching after the first
+/// execution of a site. Each body handles only the operands that return normally; everything else (a null
+/// receiver, a bad index, a subclass override) is a miss, and the ordinary invoke path answers it.
+namespace jvm
+
+/// `SiteCache.key` of a call site bound to a leaf body; `cid` then holds its `LEAF_*` id.
+pub const LEAF_SITE: u32 = 0xfffffffdu32
+
+pub const LEAF_NONE: u32 = 0u32
+pub const LEAF_LENGTH: u32 = 1u32
+pub const LEAF_CHAR_AT: u32 = 2u32
+pub const LEAF_STRING_IS_EMPTY: u32 = 3u32
+pub const LEAF_STRING_HASH: u32 = 4u32
+pub const LEAF_STRING_EQUALS: u32 = 5u32
+pub const LEAF_OBJECT_HASH: u32 = 6u32
+pub const LEAF_OBJECT_EQUALS: u32 = 7u32
+pub const LEAF_OBJECTS_EQUALS: u32 = 8u32
+pub const LEAF_REQUIRE_NON_NULL: u32 = 9u32
+pub const LEAF_IDENTITY_HASH: u32 = 10u32
+pub const LEAF_ARRAYCOPY: u32 = 11u32
+pub const LEAF_INT_VALUE: u32 = 12u32
+pub const LEAF_INT_VALUE_OF: u32 = 13u32
+pub const LEAF_ROTATE_LEFT: u32 = 14u32
+pub const LEAF_BYTE_UNSIGNED: u32 = 15u32
+pub const LEAF_MIN_INT: u32 = 16u32
+pub const LEAF_MAX_INT: u32 = 17u32
+pub const LEAF_FLOOR_MOD: u32 = 18u32
+pub const LEAF_CURRENT_THREAD: u32 = 19u32
+pub const LEAF_STRING_GET_BYTES: u32 = 20u32
+pub const LEAF_STRING_VALUE_OF: u32 = 21u32
+pub const LEAF_INDEX_OF: u32 = 22u32
+pub const LEAF_INDEX_OF_FROM: u32 = 23u32
+pub const LEAF_LAST_INDEX_OF: u32 = 24u32
+pub const LEAF_STARTS_WITH: u32 = 25u32
+pub const LEAF_ENDS_WITH: u32 = 26u32
+pub const LEAF_SUBSTRING: u32 = 27u32
+pub const LEAF_COMPARE_TO: u32 = 28u32
+pub const LEAF_BYTES_HASH: u32 = 29u32
+pub const LEAF_SUBSTRING_FROM: u32 = 30u32
+
+priv const LEAF_MISS: u32 = 0u32
+priv const LEAF_VALUE: u32 = 1u32
+priv const LEAF_VOID: u32 = 2u32
+/// The two operands go to the bytecode method in `VmState.leaf_target`.
+priv const LEAF_CALL: u32 = 3u32
+
+/// The leaf body for a resolved method reference, if it has one.
+/// @derived HotSpot vmIntrinsics.hpp
+pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
+    if owner == "java/lang/String" {
+        if name == "charAt" && desc == "(I)C" { return LEAF_CHAR_AT }
+        if name == "length" && desc == "()I" { return LEAF_LENGTH }
+        if name == "isEmpty" && desc == "()Z" { return LEAF_STRING_IS_EMPTY }
+        if name == "hashCode" && desc == "()I" { return LEAF_STRING_HASH }
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" { return LEAF_STRING_EQUALS }
+        if name == "indexOf" && desc == "(I)I" { return LEAF_INDEX_OF }
+        if name == "indexOf" && desc == "(II)I" { return LEAF_INDEX_OF_FROM }
+        if name == "lastIndexOf" && desc == "(I)I" { return LEAF_LAST_INDEX_OF }
+        if name == "startsWith" && desc == "(Ljava/lang/String;)Z" { return LEAF_STARTS_WITH }
+        if name == "endsWith" && desc == "(Ljava/lang/String;)Z" { return LEAF_ENDS_WITH }
+        if name == "substring" && desc == "(II)Ljava/lang/String;" { return LEAF_SUBSTRING }
+        if name == "substring" && desc == "(I)Ljava/lang/String;" { return LEAF_SUBSTRING_FROM }
+        if name == "compareTo" && desc == "(Ljava/lang/String;)I" { return LEAF_COMPARE_TO }
+        if name == "getBytes" && desc == "([BIB)V" { return LEAF_STRING_GET_BYTES }
+        if name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" { return LEAF_STRING_VALUE_OF }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/CharSequence" {
+        if name == "charAt" && desc == "(I)C" { return LEAF_CHAR_AT }
+        if name == "length" && desc == "()I" { return LEAF_LENGTH }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/Object" {
+        if name == "hashCode" && desc == "()I" { return LEAF_OBJECT_HASH }
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" { return LEAF_OBJECT_EQUALS }
+        return LEAF_NONE
+    }
+    if owner == "java/util/Objects" {
+        if name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" { return LEAF_OBJECTS_EQUALS }
+        if name == "requireNonNull" { return LEAF_REQUIRE_NON_NULL }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/System" {
+        if name == "identityHashCode" && desc == "(Ljava/lang/Object;)I" { return LEAF_IDENTITY_HASH }
+        if name == "arraycopy" && desc == "(Ljava/lang/Object;ILjava/lang/Object;II)V" { return LEAF_ARRAYCOPY }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/Integer" {
+        if name == "intValue" && desc == "()I" { return LEAF_INT_VALUE }
+        if name == "valueOf" && desc == "(I)Ljava/lang/Integer;" { return LEAF_INT_VALUE_OF }
+        if name == "rotateLeft" && desc == "(II)I" { return LEAF_ROTATE_LEFT }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/Byte" && name == "toUnsignedInt" && desc == "(B)I" { return LEAF_BYTE_UNSIGNED }
+    if owner == "java/lang/Math" {
+        if name == "min" && desc == "(II)I" { return LEAF_MIN_INT }
+        if name == "max" && desc == "(II)I" { return LEAF_MAX_INT }
+        if name == "floorMod" && desc == "(II)I" { return LEAF_FLOOR_MOD }
+    }
+    if owner == "java/lang/Thread" && (name == "currentThread" || name == "currentCarrierThread") { return LEAF_CURRENT_THREAD }
+    if owner == "java/util/Arrays" && name == "hashCode" && desc == "([B)I" { return LEAF_BYTES_HASH }
+    LEAF_NONE
+}
+
+/// The object id of a non-null reference operand, else 0.
+/// @derived JVMS §2.4 reference types
+priv fn leaf_ref(v: JvmVal) -> u32 {
+    if v is .Ref { id } { id } else { 0u32 }
+}
+
+/// Run leaf body `id` for the `op` instruction on the operands at `at`, leaving any result at `at`.
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if id == LEAF_CURRENT_THREAD {
+        // The first call builds the thread object.
+        if vm.state.main_thread_ref == 0u32 { return LEAF_MISS }
+        vm.state.eval_stack[at] = .Ref { id: vm.state.main_thread_ref }
+        return LEAF_VALUE
+    }
+    let a0 = vm.state.eval_stack.view_of()[at]
+    if (id >= LEAF_STRING_GET_BYTES && id <= LEAF_COMPARE_TO) || id == LEAF_SUBSTRING_FROM { return run_string_leaf(id, at, a0, mut vm.state) }
+    if id == LEAF_BYTES_HASH {
+        let r = leaf_ref(a0)
+        let hash: i32 = 0i32
+        if r != 0u32 {
+            let .ByteArray { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+            hash = 1i32
+            for b in vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of() {
+                hash = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, hash), b.to_i32())
+            }
+        }
+        vm.state.eval_stack[at] = jval_int(hash)
+        return LEAF_VALUE
+    }
+    if id == LEAF_LENGTH || id == LEAF_CHAR_AT || id == LEAF_STRING_IS_EMPTY || id == LEAF_STRING_HASH || id == LEAF_STRING_EQUALS {
+        let r = leaf_ref(a0)
+        if r == 0u32 { return LEAF_MISS }
+        let .StringObj { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        if id == LEAF_CHAR_AT {
+            let .Int { v: i } = vm.state.eval_stack.view_of()[at + 1u64] else { return LEAF_MISS }
+            let .Some(unit) = vm.state.heap.str_unit(idx, i) else { return LEAF_MISS }
+            vm.state.eval_stack[at] = jval_int(unit)
+        } else if id == LEAF_LENGTH {
+            vm.state.eval_stack[at] = jval_int(vm.state.heap.str_info(idx).units.to_i32())
+        } else if id == LEAF_STRING_IS_EMPTY {
+            vm.state.eval_stack[at] = jval_int(if vm.state.heap.str_info(idx).units == 0u32 { 1i32 } else { 0i32 })
+        } else if id == LEAF_STRING_HASH {
+            vm.state.eval_stack[at] = jval_int(vm.state.heap.str_hash(idx))
+        } else {
+            let eq = jval_equals(a0, vm.state.eval_stack.view_of()[at + 1u64], vm.state.heap)
+            vm.state.eval_stack[at] = jval_int(if eq { 1i32 } else { 0i32 })
+        }
+        return LEAF_VALUE
+    }
+    if id == LEAF_OBJECT_HASH {
+        let r = leaf_ref(a0)
+        if r == 0u32 { return LEAF_MISS }
+        // `super.hashCode()` (invokespecial) is identity whatever the receiver's class overrides.
+        if op != 0xb7u8 && overrides_object(mut vm, r, true)? { return LEAF_MISS }
+        vm.state.eval_stack[at] = jval_int(jval_hashcode(a0, vm.state.heap))
+        return LEAF_VALUE
+    }
+    if id == LEAF_OBJECT_EQUALS || id == LEAF_OBJECTS_EQUALS {
+        let b = vm.state.eval_stack.view_of()[at + 1u64]
+        let r = leaf_ref(a0)
+        if id == LEAF_OBJECT_EQUALS && r == 0u32 { return LEAF_MISS }
+        let eq = if a0 == b {
+            true
+        } else if r == 0u32 {
+            false
+        } else if op != 0xb7u8 && overrides_object(mut vm, r, false)? {
+            if id == LEAF_OBJECT_EQUALS { return LEAF_MISS }
+            // `Objects.equals` is `a.equals(b)` here: run the override in a frame of its own.
+            vm.state.leaf_target = equals_override(mut vm, r)?
+            return LEAF_CALL
+        } else {
+            jval_equals(a0, b, vm.state.heap)
+        }
+        vm.state.eval_stack[at] = jval_int(if eq { 1i32 } else { 0i32 })
+        return LEAF_VALUE
+    }
+    if id == LEAF_REQUIRE_NON_NULL { return if leaf_ref(a0) == 0u32 { LEAF_MISS } else { LEAF_VALUE } }
+    if id == LEAF_IDENTITY_HASH {
+        let .Ref { id: r } = a0 else { return LEAF_MISS }
+        vm.state.eval_stack[at] = jval_int(r.to_i32())
+        return LEAF_VALUE
+    }
+    if id == LEAF_ARRAYCOPY {
+        let .Int { v: from } = vm.state.eval_stack.view_of()[at + 1u64] else { return LEAF_MISS }
+        let .Int { v: to } = vm.state.eval_stack.view_of()[at + 3u64] else { return LEAF_MISS }
+        let .Int { v: count } = vm.state.eval_stack.view_of()[at + 4u64] else { return LEAF_MISS }
+        let src = leaf_ref(a0)
+        let dst = leaf_ref(vm.state.eval_stack.view_of()[at + 2u64])
+        if !arraycopy_fits(vm.state.heap, src, from, dst, to, count) { return LEAF_MISS }
+        native_arraycopy(src, from, dst, to, count, mut vm.state.heap)?
+        return LEAF_VOID
+    }
+    if id == LEAF_INT_VALUE {
+        let r = leaf_ref(a0)
+        if r == 0u32 { return LEAF_MISS }
+        let .BoxedInt { value } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        vm.state.eval_stack[at] = jval_int(value)
+        return LEAF_VALUE
+    }
+    let .Int { v: x } = a0 else { return LEAF_MISS }
+    if id == LEAF_INT_VALUE_OF {
+        vm.state.eval_stack[at] = .Ref { id: vm.state.heap.alloc_boxed_int(x) }
+        return LEAF_VALUE
+    }
+    if id == LEAF_BYTE_UNSIGNED {
+        vm.state.eval_stack[at] = jval_int(x & 0xffi32)
+        return LEAF_VALUE
+    }
+    let .Int { v: y } = vm.state.eval_stack.view_of()[at + 1u64] else { return LEAF_MISS }
+    let result = if id == LEAF_ROTATE_LEFT {
+        std.i32.rotate_left(x, y & 31i32)
+    } else if id == LEAF_MIN_INT {
+        if x < y { x } else { y }
+    } else if id == LEAF_MAX_INT {
+        if x > y { x } else { y }
+    } else if id == LEAF_FLOOR_MOD {
+        if y == 0i32 { return LEAF_MISS }
+        // `x % -1` is 0, and Blood traps on `MIN % -1`.
+        let rem = if y == -1i32 { 0i32 } else { x % y }
+        if rem != 0i32 && (rem < 0i32) != (y < 0i32) { rem + y } else { rem }
+    } else {
+        return LEAF_MISS
+    }
+    vm.state.eval_stack[at] = jval_int(result)
+    LEAF_VALUE
+}
+
+/// Whether `System.arraycopy` of these operands completes: same array type, both ranges inside.
+/// @derived JLS §java.lang.System.arraycopy
+priv fn arraycopy_fits(heap: JvmHeap, src: u32, from: i32, dst: u32, to: i32, count: i32) -> bool {
+    if src == 0u32 || dst == 0u32 || from < 0i32 || to < 0i32 || count < 0i32 { return false }
+    let a = heap.kinds.view_of()[src.to_u64() - 1u64]
+    let b = heap.kinds.view_of()[dst.to_u64() - 1u64]
+    let (a_len, b_len) = match (a, b) {
+        (.ByteArray { idx: i }, .ByteArray { idx: j }) => (heap.byte_arrays.view_of()[i.to_u64()].len(), heap.byte_arrays.view_of()[j.to_u64()].len())
+        (.CharArray { idx: i }, .CharArray { idx: j }) => (heap.char_arrays.view_of()[i.to_u64()].len(), heap.char_arrays.view_of()[j.to_u64()].len())
+        (.ShortArray { idx: i }, .ShortArray { idx: j }) => (heap.short_arrays.view_of()[i.to_u64()].len(), heap.short_arrays.view_of()[j.to_u64()].len())
+        (.IntArray { idx: i }, .IntArray { idx: j }) => (heap.int_arrays.view_of()[i.to_u64()].len(), heap.int_arrays.view_of()[j.to_u64()].len())
+        (.LongArray { idx: i }, .LongArray { idx: j }) => (heap.long_arrays.view_of()[i.to_u64()].len(), heap.long_arrays.view_of()[j.to_u64()].len())
+        (.FloatArray { idx: i }, .FloatArray { idx: j }) => (heap.float_arrays.view_of()[i.to_u64()].len(), heap.float_arrays.view_of()[j.to_u64()].len())
+        (.DoubleArray { idx: i }, .DoubleArray { idx: j }) => (heap.double_arrays.view_of()[i.to_u64()].len(), heap.double_arrays.view_of()[j.to_u64()].len())
+        (.RefArray { idx: i }, .RefArray { idx: j }) => (heap.ref_arrays.view_of()[i.to_u64()].len(), heap.ref_arrays.view_of()[j.to_u64()].len())
+        _ => return false
+    }
+    from.to_u64() + count.to_u64() <= a_len && to.to_u64() + count.to_u64() <= b_len
+}
+
+/// Whether `obj` is an instance whose class declares its own `hashCode` (or `equals`), looked up once per class.
+/// @derived JVMS §5.4.6 method selection
+priv fn overrides_object(mut vm: Vm, obj: u32, hash: bool) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return false }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let known = if hash { 1u8 } else { 4u8 }
+    while vm.state.object_overrides.len() <= cid { vm.state.object_overrides.push(0u8) }
+    let bits = vm.state.object_overrides.view_of()[cid]
+    if (bits & known) != 0u8 { return (bits & (known << 1u8)) != 0u8 }
+    let key: str = if hash { "hashCode()I" } else { "equals(Ljava/lang/Object;)Z" }
+    let own = if resolve_method_walk_vm(mut vm, cid.to_u32(), key)? is .Some(found) {
+        vm.classes.view_of()[found.0.to_u64()].name != "java/lang/Object"
+    } else {
+        false
+    }
+    vm.state.object_overrides[cid] = vm.state.object_overrides.view_of()[cid] | known | (if own { known << 1u8 } else { 0u8 })
+    own
+}
+
+/// The `equals` an instance's class selects, looked up once per class.
+/// @derived JVMS §5.4.6 method selection
+priv fn equals_override(mut vm: Vm, obj: u32) -> (u32, u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "equals on non-instance" }
+    }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+    if vm.state.equals_targets.lookup(cid) is .Some(known) { return (known.0, known.1) }
+    let .Some(found) = resolve_method_walk_vm(mut vm, cid, "equals(Ljava/lang/Object;)Z")? else {
+        fail .MethodNotFound { class_name: "java/lang/Object", name: "equals", descriptor: "(Ljava/lang/Object;)Z" }
+    }
+    vm.state.equals_targets.insert(cid, found)
+    found
+}
+
+/// `String` bodies over the host string, in UTF-16 units as Java counts them.
+/// @derived java/lang/String
+priv fn run_string_leaf(id: u32, at: u64, a0: JvmVal, mut state: VmState) -> u32 {
+    let r = leaf_ref(a0)
+    if id == LEAF_STRING_VALUE_OF {
+        // Static, one operand: a `String` is its own value.
+        if r == 0u32 || !(state.heap.kinds.view_of()[r.to_u64() - 1u64] is .StringObj { .. }) { return LEAF_MISS }
+        return LEAF_VALUE
+    }
+    if r == 0u32 { return LEAF_MISS }
+    let .StringObj { idx } = state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+    let a1 = state.eval_stack.view_of()[at + 1u64]
+    let info = state.heap.str_info(idx)
+    let n = info.units.to_i32()
+    if id == LEAF_STRING_GET_BYTES {
+        let .Int { v: begin } = state.eval_stack.view_of()[at + 2u64] else { return LEAF_MISS }
+        let .Int { v: coder } = state.eval_stack.view_of()[at + 3u64] else { return LEAF_MISS }
+        let dst = leaf_ref(a1)
+        if dst == 0u32 || begin < 0i32 { return LEAF_MISS }
+        let .ByteArray { idx: bi } = state.heap.kinds.view_of()[dst.to_u64() - 1u64] else { return LEAF_MISS }
+        let width: u64 = if coder == 0i32 { 1u64 } else { 2u64 }
+        let off = begin.to_u64() * width
+        if off + n.to_u64() * width > state.heap.byte_arrays.view_of()[bi.to_u64()].len() { return LEAF_MISS }
+        for k in 0i32..n {
+            let unit = state.heap.str_unit(idx, k) ?? 0i32
+            let p = off + k.to_u64() * width
+            state.heap.byte_arrays[bi.to_u64()][p] = byte_to_i8((unit & 0xffi32).to_u32().to_u16())
+            if coder != 0i32 { state.heap.byte_arrays[bi.to_u64()][p + 1u64] = byte_to_i8((unit >> 8i32).to_u32().to_u16()) }
+        }
+        return LEAF_VOID
+    }
+    if id == LEAF_INDEX_OF || id == LEAF_INDEX_OF_FROM || id == LEAF_LAST_INDEX_OF {
+        let .Int { v: ch } = a1 else { return LEAF_MISS }
+        // A supplementary code point is two units: the ordinary path answers it.
+        if ch > 0xffffi32 { return LEAF_MISS }
+        let from: i32 = if id == LEAF_INDEX_OF_FROM {
+            let .Int { v: f } = state.eval_stack.view_of()[at + 2u64] else { return LEAF_MISS }
+            std.num.max(f, 0i32)
+        } else {
+            0i32
+        }
+        let found: i32 = -1i32
+        if id == LEAF_LAST_INDEX_OF {
+            let k = n - 1i32
+            while k >= 0i32 {
+                if (state.heap.str_unit(idx, k) ?? -1i32) == ch {
+                    found = k
+                    break
+                }
+                k -= 1i32
+            }
+        } else {
+            for k in from..n {
+                if (state.heap.str_unit(idx, k) ?? -1i32) == ch {
+                    found = k
+                    break
+                }
+            }
+        }
+        state.eval_stack[at] = jval_int(found)
+        return LEAF_VALUE
+    }
+    if id == LEAF_SUBSTRING || id == LEAF_SUBSTRING_FROM {
+        let .Int { v: begin } = a1 else { return LEAF_MISS }
+        let end: i32 = if id == LEAF_SUBSTRING {
+            let .Int { v: e } = state.eval_stack.view_of()[at + 2u64] else { return LEAF_MISS }
+            e
+        } else {
+            n
+        }
+        if begin < 0i32 || end > n || begin > end { return LEAF_MISS }
+        // The whole string is itself (java/lang/String.substring).
+        if begin == 0i32 && end == n { return LEAF_VALUE }
+        let part: str = if info.ascii {
+            state.heap.strings.view_of()[idx.to_u64()][begin.to_u64()..end.to_u64()].clone()
+        } else {
+            let units: Vec<i8> = []
+            for k in begin..end {
+                let unit = state.heap.str_unit(idx, k) ?? 0i32
+                units.push(byte_to_i8((unit & 0xffi32).to_u32().to_u16()))
+                units.push(byte_to_i8((unit >> 8i32).to_u32().to_u16()))
+            }
+            decode_java_bytes(units.view_of(), 1i32, (end - begin).to_u64())
+        }
+        state.eval_stack[at] = .Ref { id: state.heap.alloc_string(move part) }
+        return LEAF_VALUE
+    }
+    let other = leaf_ref(a1)
+    if other == 0u32 { return LEAF_MISS }
+    let .StringObj { idx: oi } = state.heap.kinds.view_of()[other.to_u64() - 1u64] else { return LEAF_MISS }
+    if id == LEAF_COMPARE_TO {
+        let m = state.heap.str_info(oi).units.to_i32()
+        let diff = n - m
+        for k in 0i32..std.num.min(n, m) {
+            let x = state.heap.str_unit(idx, k) ?? 0i32
+            let y = state.heap.str_unit(oi, k) ?? 0i32
+            if x != y {
+                diff = x - y
+                break
+            }
+        }
+        state.eval_stack[at] = jval_int(diff)
+        return LEAF_VALUE
+    }
+    let text = state.heap.strings.view_of()[idx.to_u64()]
+    let hit = if id == LEAF_STARTS_WITH {
+        text.starts_with(state.heap.strings.view_of()[oi.to_u64()])
+    } else {
+        text.ends_with(state.heap.strings.view_of()[oi.to_u64()])
+    }
+    state.eval_stack[at] = jval_int(if hit { 1i32 } else { 0i32 })
+    LEAF_VALUE
+}
