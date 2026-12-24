@@ -8,7 +8,7 @@ Completed stages, prior measurements, and ruled-out experiments. Full benchmark 
 - **Active pure-Blood stack built on `hyper-v1`:**
   - `blood-spikes/` and `blood-mc-proto/` validated Blood `v0.0.19` SoA/SIMD `trackXZ`, `PoolTasks` meshing, `pkg/verify` DPOR chunk locking, and live 1.21.1 TCP + zlib compression (`1.50–1.69×` faster than `libdeflate` at level 1 on real `.mca` chunks).
   - `blood-anvil/` delivered zero-FFI `.mca` + full binary NBT (`NbtRoot`, flat `NbtArena`, zero-copy SIMD `NbtTape`) verified bit-for-bit on real Vanilla 1.21.1 and Modded ATM10 `r.0.0.mca` regions (`9.54 ms` ATM10 8T / `3.24 GB/s`).
-  - `blood-server/` unified `mc-world`, `mc-tick`, `mc-proto`, and `app` into `mchyper-blood`, booting real Vanilla 1.21.1 `r.0.0.mca` worlds with atomic `.mca` saves and live multiplayer with `mc-client-hyper/blood-client/`.
+  - `blood-server/` unified `mc-world`, `mc-tick`, `mc-proto`, and `app` into `mchyper-blood`, booting real Vanilla 1.21.1 `r.0.0.mca` worlds with atomic `.mca` saves and live multiplayer with `mc-client-hyper/blood-client/` (since frozen as a legacy prototype; active client work is `blood-client-runtime/`).
   - `blood-jvm/` delivered a pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar, `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`/`StringConcatFactory`), and bytecode interpreter executing unmodified MC 26.3 server classes bit-for-bit against HotSpot JDK 25.
   - `blood-mod-aot/` (in-flight) lowers unmodified Java mod `.jar` bytecode per mod hash into cached native Blood code on load (zero manual mod rewrites, contrasting with Marrow's manual Blood-port approach).
 

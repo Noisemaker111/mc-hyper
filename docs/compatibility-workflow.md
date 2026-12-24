@@ -2,7 +2,7 @@
 
 The deliverable is an unchanged Java Edition installation (real `.mca` world, real Mojang server/`client.jar`, real Fabric/NeoForge mod JARs) that opens, joins, and recovers its world. Use an actual player action to decide what to measure. Implement the shared behavior that explains the failure. A mod name belongs in evidence and test inputs, never in execution rules.
 
-> **Active stack note:** All active server, mod-execution, and client development is in **pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`, and `mc-client-hyper/blood-client/`). The evidence principles in this guide apply directly to the pure-Blood stack; the `cargo` / `mchyper-server` / Horizon commands in the lower sections document the **stopped legacy Rust reference tooling** (`crates/`) and MMT oracle checks. Do not add features to `crates/`.
+> **Active stack note:** All active server, mod-execution, and client development is in **pure Blood (`v0.0.19`)** (`blood-anvil/`, `blood-server/`, `blood-jvm/`, `blood-mod-aot/`, and `mc-client-hyper/blood-client-runtime/`; `blood-client/` is a frozen legacy prototype), with MMT (`modding-accelerator`) as the shared oracle hub. The evidence principles in this guide apply directly to the pure-Blood stack; the `cargo` / `mchyper-server` / Horizon commands in the lower sections document the **stopped legacy Rust reference tooling** (`crates/`) and MMT oracle checks. Do not add features to `crates/`.
 
 ## What counts as evidence
 

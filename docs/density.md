@@ -1,5 +1,7 @@
 # Faster terrain noise (Stage 4.2)
 
+> **Frozen reference (legacy stack).** Terrain-noise plan for the stopped Rust/Java stack. Current worldgen is [blood-worldgen](../blood-worldgen/README.md).
+
 Why: noise and density functions are 29% of ATM10's generation CPU (PERF.md "Terrain generation"), the largest piece of real game work, and ATM10's overworld router is vanilla 1.21.1's unchanged. Calcite spends 3.8× less CPU per chunk than vanilla on the same test; its worldgen compiles the router into a small program and uses value ranges to skip work (ideas only: Jon, 2026-12-13, no Calcite code).
 
 ## What the stock code does

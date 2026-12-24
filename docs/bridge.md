@@ -1,5 +1,7 @@
 # Native bridge contract (`libmchyper.so` ⇄ `mchyper.bridge.Native`)
 
+> **Frozen reference (legacy stack).** The JNI bridge (`native/`, `libmchyper.so`, Java `agent/`) is archived. The pure-Blood server runs no JVM and does not use it. Current status: [README](../README.md).
+
 Owner: Track 2 (`native/mchyper`). Track 1 owns the Java class; its `native` declarations must be exactly the block under "Java declarations" below. `cargo test -p mchyper` compiles that block verbatim, calls every method from real Java 8, 17, 21 and 25 JVMs, and fails if a declaration and an exported JNI symbol disagree, so this file cannot drift from the library.
 
 ## Loading and versioning

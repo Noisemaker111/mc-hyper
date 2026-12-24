@@ -1,5 +1,7 @@
 # What stands between ATM10 and 10x (2026-12-14)
 
+> **Frozen reference (legacy stack).** Analysis of speeding up a JVM server from outside, before the move to pure Blood. Its numbers and limits are not current targets. Current status: [README](../README.md).
+
 Jon asked for close to 10x less CPU or RAM, changing only the server, in a way that works for every mod, and for the limits that stop it. This page is the measured answer; numbers come from PERF.md and the rows it links.
 
 ## Where ATM10's time goes under players (stock, quiet GCP, Super-Heavy: 80 bots, ~5,600 entities)

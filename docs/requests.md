@@ -1,5 +1,7 @@
 # Requests between tracks
 
+> **Frozen reference (legacy stack).** Requests between tracks of the stopped Rust/Java stack. Do not pick up or add items here. Current status: [README](../README.md).
+
 Needs one track has from another. Add a line, the owner answers in the line or with a commit, the asker deletes it when done.
 
 ## From Track 2 (native)

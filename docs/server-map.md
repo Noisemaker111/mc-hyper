@@ -1,5 +1,7 @@
 # The server map
 
+> **Reference (design written for the legacy stack).** The fix-loading described here targets the stopped Java/Rust server. The finders in `tools/map/` are still used, now aimed at the pure-Blood AOT pipeline: follow the [server-map skill](../.agents/skills/server-map/SKILL.md). Loader and oracle tooling lives in MMT (`modding-accelerator`).
+
 Jon (2026-12-14), after the real-lag research showed ATM10's worst lag sitting in mod code whose fixes wait on upstream PRs for months (Functional Storage #566, Pipez #309): "we have a map for client and we should have a map for the server, and extensive commands to find the unoptimized parts and fix it so we are a mod loader that fixes it, not on compile, but because we have pre-optimized that." Any version, any loader, down to 1.7.10.
 
 The client side already works this way: mmt's Porting Map is JarPort's verdict over 9,581 mod × version hops, produced by one universal engine and kept as data. The server map is the same idea for speed. Universal finders and fix families run ahead of time over the mods people actually run. Each slow spot they find gets measured, fixed and proven, and it lands as a row of data. On a real server, MMT loads the fixes that are already proven for those exact jars and does no analysis at start-up.

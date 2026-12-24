@@ -1,5 +1,7 @@
 # What lags real ATM10 servers
 
+> **Frozen reference (research from the legacy stack).** The lag evidence and scenarios A-G are still used as input by the [server-map skill](../.agents/skills/server-map/SKILL.md); any stack-specific tooling or results here are not current. Current status: [README](../README.md).
+
 Our benchmark is a fresh world with bots and summoned mobs. Real servers lag from what players build. Jon (2026-12-14): "the more you would extend pipes, the laggier it would get", and right-clicking or placing a block could stall the whole server. This file collects the evidence from live servers (research on 2026-12-14; spark links expire after about 60 days, so most older ATM10 links were already dead). It drives the "lived-in base" scenario.
 
 ## Ranked sources

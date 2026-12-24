@@ -1,5 +1,7 @@
 # MC Hyper performance ledger
 
+> **Frozen reference (legacy stack).** This ledger measures the stopped Rust server and Java `agent/`, not the pure-Blood stack. Commands here are not the current workflow. Current status: [README](README.md) and [scoreboard](scoreboard.md).
+
 ## NeoForge constructor interpreter, 2026-12-20
 
 Workload: ATM10 server copy, `--serve --pack` with `MCHYPER_CONSTRUCT_ONLY=integrateddynamics,cataclysm,chipped,draconicevolution,justdirethings,ae2` (10 entrypoints with predecessors) and `MCHYPER_PROFILE_METHODS=15`, iterate build, Windows. Compare receipts with `bun tools/construction-diff.ts BEFORE AFTER`; it exits 3 on any outcome or failure-detail change.

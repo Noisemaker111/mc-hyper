@@ -20,7 +20,7 @@ Earlier whole-pack censuses over real unmodified archives established three perm
    - NeoForge 131 server libraries: `0` irreducible server natives (LWJGL is client-only; Netty epoll / LZ4 have pure-Java fallbacks).
    - OpenJDK `java.base`: `~750` invariant OS/JVM intrinsics across every version, loader, and modpack.
 3. **Honest physics on speed:** Interpreting or naively compiling unmodified Java bytecode alone does not yield `10×` over HotSpot C2. Real speedups come from:
-   - Native pure-Blood world, NBT, meshing, and networking cores (`blood-anvil/`, `blood-server/`, `mc-client-hyper/blood-client/`) with zero GC pauses, `@derive(std.SoA)`, SIMD (`u8x32`, `f64x4`), `PoolTasks`, and `@budget(max_heap_allocs: 0)` hot paths.
+   - Native pure-Blood world, NBT, meshing, and networking cores (`blood-anvil/`, `blood-server/`, `mc-client-hyper/blood-client-runtime/`) with zero GC pauses, `@derive(std.SoA)`, SIMD (`u8x32`, `f64x4`), `PoolTasks`, and `@budget(max_heap_allocs: 0)` hot paths.
    - **Per-mod-hash AOT compilation (`blood-mod-aot/`)** lowering unmodified `.jar` bytecode into cached native Blood code keyed by content hash (eliminating cold JIT warmup and repeated Mixin/loader work on restart, with cold vs warm boot always reported separately).
    - **Structural bytecode/IR optimizations** matching data-flow patterns (never mod or version names) for quadratic loops, unindexed worklists, and hot-loop allocations.
 
@@ -30,12 +30,12 @@ Earlier whole-pack censuses over real unmodified archives established three perm
 2. **`blood-server/`** — Unified `mchyper-blood` 1.21.1 TCP multiplayer server (`mc-world`, `mc-tick`, `mc-proto`, `app`) with DPOR-verified region locks, real `.mca` loading, and atomic saves.
 3. **`blood-jvm/`** — Pure-Blood JVMS §4 `.jar`/`.class` loader, recursive Jar-in-Jar (`META-INF/jars/*.jar`), automatic `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`, `StringConcatFactory`), and bytecode interpreter running real unmodified Mojang and mod JARs with zero JVM.
 4. **`blood-mod-aot/` (in-flight)** — Per-mod-hash AOT compiler built on `blood-jvm/` that lowers unmodified Java mod `.jar` bytecode into cached native Blood code on load.
-5. **`mc-client-hyper/blood-client/`** — Companion pure-Blood 3D Minecraft 1.21.1 client with thin `wgpu-native` C shim, loading real `1.21.1/client.jar` textures and connecting live to `mchyper-blood`.
+5. **`mc-client-hyper/blood-client-runtime/`** — Companion client that runs the unmodified `client.jar` and mod bytecode in Blood behind thin LWJGL/JDK native boundaries; still bootstrapping. The hand-written `blood-client/` voxel prototype is frozen legacy.
 
 ## Phased falsifiable gates (real 1:1 inputs only)
 
 No synthetic toy mob/island benchmarks or headless handshake probes count as playable parity.
 
-- **Gate 1 — Real Vanilla 1.21.1 round-trip:** Unmodified Vanilla 1.21.1 desktop client joins `mchyper-blood --world <real-1.21.1-world>`, breaks/places blocks, restarts, reconnects, and reopens the saved world in stock Vanilla 1.21.1 with zero corruption; `blood-client/` joins a real unmodified Vanilla 1.21.1 server.
+- **Gate 1 — Real Vanilla 1.21.1 round-trip:** Unmodified Vanilla 1.21.1 desktop client joins `mchyper-blood --world <real-1.21.1-world>`, breaks/places blocks, restarts, reconnects, and reopens the saved world in stock Vanilla 1.21.1 with zero corruption; `blood-client-runtime/` joins a real unmodified Vanilla 1.21.1 server.
 - **Gate 2 — Real unmodified mod AOT execution (`blood-jvm/` + `blood-mod-aot/`):** Compile and execute real unmodified 1.21.1 Fabric and NeoForge mod JARs by content hash into cached native Blood code, verified bit-for-bit against HotSpot JDK 21/25 and proven live through stock-client block placement and save recovery.
 - **Gate 3 — Real modpack scale (ATM10) & multi-version drop-in:** Boot unmodified ATM10 and a second version/loader pack from disposable real server folders, prove stock-client gameplay, and measure cold boot, warm cached boot, steady-state MSPT (p50/p95), and peak RSS head-to-head against stock HotSpot on the same hardware.

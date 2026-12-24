@@ -1,10 +1,10 @@
 # `blood-mod-aot` — Content-Addressed Per-Mod-Hash JVM-to-Blood AOT Compiler
 
-Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod + ordered active Mixin layers + refmap/loader version by content (composite BLAKE3 + compiler version key `blood-mod-aot-v3.0`), lifts real JVM bytecode (including `try/catch`/`exception_table` and `synchronized`/`monitorenter`/`monitorexit`) into sharded `@overflow(wrap)` Blood source modules, compiles them with `blood build` into a cached native executable or C-ABI `.so` shared library (`--emit cdylib`), and explicitly classifies every remaining unsupported method as `FALLBACK_INTERP` (for `blood-jvm`) with zero silent drops.
+Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod + ordered active Mixin layers + refmap/loader version by content (composite BLAKE3 + compiler version key `blood-mod-aot-v4.1`, `AOT_COMPILER_VERSION` in [`cache.blood`](cache.blood)), lifts real JVM bytecode (including `try/catch`/`exception_table` and `synchronized`/`monitorenter`/`monitorexit`) into sharded `@overflow(wrap)` Blood source modules, compiles them with `blood build` into a cached native executable or C-ABI `.so` shared library (`--emit cdylib`), and explicitly classifies every remaining unsupported method as `FALLBACK_INTERP` (for `blood-jvm`) with zero silent drops.
 
 ## Files
 
-- `package.blood` / `package.lock` — standalone Blood package (`mod_aot`) using `pkg/zip` and `pkg/toml`
+- `package.blood` / `package.lock` — standalone Blood package (`mod_aot`) using `pkg/zip`, `pkg/toml` and the sibling [`blood-mixin`](../blood-mixin/README.md) package
 - `classfile.blood` — JVMS §4 classfile parser (Java 1.1–25 / major 69, all 17 CP tags, MUTF-8, `ConstantValue`, `Code` + `exception_table`, `String`/`InvokeDynamic` CP helpers) and recursive Jar-in-Jar (`META-INF/jars/*.jar`) + Fabric/NeoForge/Forge metadata loader
 - `lower.blood` — 2-stage JVM bytecode lowering:
   - **Pass 1A/2A/3A (Pure Zero-Overhead Native):** primitive ops, shifts, bitwise, conversions, comparisons, branches, loops, `tableswitch`/`lookupswitch`, all 7 primitive array types with zero-copy borrow-safe ownership tracking, static fields + `<clinit>` / primitive-suffix `<clinit>` extraction, primitive-field instance structs, direct `invokestatic` call graph + JDK `Math`/`StrictMath`/`Integer`/`Long`/`Float`/`Double`/`Byte`/`Short`/`Boolean` intrinsics.
@@ -12,7 +12,7 @@ Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod + 
   - **Live-stack register reuse (`alloc_reg`) + resolver-depth guard:** reuses pre-declared typed registers (`r0_i`, `r0_r`, ...) instead of per-instruction `let` bindings so giant generated Java methods stay well under Blood `0.0.19`'s `MAX_RESOLVE_DEPTH = 192`.
 - `emit.blood` — structured control-flow recovery emitter (relooper recovering straight-line, `loop`, and `if`/`else` regions with dense `match` state-machine fallback), **sharded multi-file codegen (`EMIT_SHARD_SIZE = 48` methods/shard)** producing `mod_aot_common.blood`, `mod_aot_shard_NNN.blood`, sharded CLI dispatch (`mod_aot_cli_NNN.blood` + `mod_aot_main.blood`), and sharded `@export("aot_<fn>")` C-ABI trampolines (`reg6` for <=6 args, `slice` for 7+ args) + `aot_host_bridge.c`
 - `cache.blood` — content-addressed per-mod & **composite modpack BLAKE3 cache** (`target JAR + ordered active Mixin JARs + refmap_version + loader_version + compiler_version`, `<cache-dir>/<mod-hash>/`: `manifest.json` with `mixin_layers`/`refmap_version`/`loader_version`/`host_fields`/`host_calls`/`host_consts`/`host_types`/`host_indys` + per-method `c_sym`/`abi`/`argc`/`ret`/`uses_host_ctx`, `package.blood`, sharded `.blood` files, `aot_host_bridge.c`, `mod_native` / `libmod_native.so`) + global `<cache-dir>/index.json`
-- `main.blood` — CLI (`compile`, `inspect`, `run`, `bench`, `mc-proof`, `cache-list`)
+- `main.blood` — CLI (`compile`, `weave-and-aot`, `inspect`, `run`, `bench`, `mc-proof`, `cache-list`)
 - `aot_tests.blood` — self-contained unit & integration tests (passes under `BLOOD_RT_SCRUB=1 blood test --release`)
 
 ## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, OpenJDK `25.0.5.1`)
@@ -57,7 +57,9 @@ All 5 pure-kernel benchmarks verified **100% bit-for-bit identical** across all 
 | `BlockPos.asLong+getXYZ × 10M` | `5190145327829230150` | **33.864 ms** | 39.630 ms | **1.17× faster** | **37.126 ms** | 1,057.76 ms (28.5×) | 19,196.77 ms | **566.9× faster** |
 | `ChunkNoiseKernel` (40 MC 16³ sections) | `1924821163834676499` | **0.739 ms** | 2.138 ms | **2.89× faster** | **1.626 ms** | 1,045.71 ms (643.1×) | 322.52 ms | **436.4× faster** |
 
-### 4. Unified `weave-and-aot` Pipeline (`blood-mixin` In-Memory -> Sharded `libmod_native.so`, `blood-mod-aot-v4.0`)
+### 4. Unified `weave-and-aot` Pipeline (`blood-mixin` In-Memory -> Sharded `libmod_native.so`)
+
+The table below was measured on `blood-mod-aot-v4.0`. Newer `v4.1` Sodium+Nvidium coverage is recorded in [`scoreboard.md`](../scoreboard.md).
 
 | Real Woven Modpack Input | Woven / Refmap | AOT Coverage (Concrete) | Shards | Cold Weave+AOT | Warm Cache Hit | `.so` Size |
 |---|---:|---:|---:|---:|---:|---:|
@@ -69,8 +71,8 @@ All 5 pure-kernel benchmarks verified **100% bit-for-bit identical** across all 
 
 - `blood check --all-errors`: `ok: check`
 - `blood lint classfile.blood lower.blood emit.blood cache.blood main.blood aot_tests.blood`: `ok: 0 lint findings`
-- `BLOOD_RT_SCRUB=1 blood test --release`: `25/25 passed, 0 failed, 0 skipped, 0 refused`
-- `blood build --release -o blood-mod-aot`: **3.2 MiB**
+- `BLOOD_RT_SCRUB=1 blood test --release`: with `-k "mod_aot."`: `6/6 passed, 0 failed, 0 skipped, 0 refused` (checked 2026-12-24)
+- `blood build --release -o blood-mod-aot`: **3.4 MiB** (3,611,296 bytes)
 
 ## Commands
 
