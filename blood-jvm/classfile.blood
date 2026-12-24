@@ -137,6 +137,52 @@ pub struct MethodInfo {
     pub annotations: Vec<AnnotationInfo>
 }
 
+/// The attribute bytes reflection reads, as the class file has them. An empty vector is an absent attribute.
+/// @derived JVMS §4.7.16-22
+pub struct MemberAttrs {
+    pub annotations: Vec<u8>
+    pub parameter_annotations: Vec<u8>
+    pub type_annotations: Vec<u8>
+    pub annotation_default: Vec<u8>
+    /// The `Exceptions` attribute, as class names.
+    pub exceptions: Vec<str>
+}
+
+/// Keyed `""` for the class, `name:desc` for a field and `name(params)ret` for a method.
+/// @derived JVMS §4.7
+pub struct ReflectAttrs {
+    pub members: Map<str, MemberAttrs>
+    /// The constant pool's UTF-8 entries by index, kept only for classes with annotation attributes.
+    pub utf8: Vec<str>
+    /// A nested class's own flags from `InnerClasses`, which `Class.getModifiers` reports.
+    pub member_flags: Option<u16>
+}
+
+/// @derived JVMS §4.7
+priv fn empty_member_attrs() -> MemberAttrs {
+    MemberAttrs { annotations: [], parameter_annotations: [], type_annotations: [], annotation_default: [], exceptions: [] }
+}
+
+/// @derived JVMS §4.7.16-22
+priv fn keep_reflect_attr(data: [u8], at: u64, len: u64, name: str, mut into: MemberAttrs) -> bool fails { ClassError } {
+    if !(name == "RuntimeVisibleAnnotations" || name == "RuntimeVisibleParameterAnnotations"
+        || name == "RuntimeVisibleTypeAnnotations" || name == "AnnotationDefault") {
+        return false
+    }
+    let r = Reader { pos: at, len: at + len }
+    let bytes = read_vec(data, mut r, len)?
+    if name == "RuntimeVisibleAnnotations" {
+        into.annotations = move bytes
+    } else if name == "RuntimeVisibleParameterAnnotations" {
+        into.parameter_annotations = move bytes
+    } else if name == "RuntimeVisibleTypeAnnotations" {
+        into.type_annotations = move bytes
+    } else {
+        into.annotation_default = move bytes
+    }
+    true
+}
+
 pub struct ClassFile {
     pub minor_version: u16
     pub major_version: u16
@@ -155,6 +201,7 @@ pub struct ClassFile {
     pub bootstrap_methods: Vec<BootstrapMethod>
     pub annotations: Vec<AnnotationInfo>
     pub inner_class_count: u16
+    pub reflect: ReflectAttrs
 }
 
 /// Summary counts returned by fast scan without retaining every parsed class in memory.
@@ -724,7 +771,11 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     // Fields
     let field_count = read_u16(data, mut r)?.to_u64()
     let fields: Vec<FieldInfo> = Vec.with_capacity(field_count)
+    let members: Map<str, MemberAttrs> = Map.new()
+    let annotated = false
     for _ in 0u64..field_count {
+        let f_reflect = empty_member_attrs()
+        let f_keep = false
         let f_flags = read_u16(data, mut r)?
         let f_name_idx = read_u16(data, mut r)?
         let f_desc_idx = read_u16(data, mut r)?
@@ -742,6 +793,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 fail .Truncated { offset: r.pos, needed: alen, len: r.len }
             }
             let aname = cp_utf8(cp_view, aname_idx)?
+            if keep_reflect_attr(data, r.pos, alen, aname, mut f_reflect)? { f_keep = true }
             if aname == "ConstantValue" && alen == 2u64 {
                 f_const = .Some(read_u16(data, mut r)?)
             } else if aname == "Signature" && alen == 2u64 {
@@ -753,6 +805,10 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 parse_annotations_attr(data, mut r, cp_view, false, mut f_anns)?
             }
             r.pos = end_pos
+        }
+        if f_keep {
+            annotated = true
+            members.insert("${f_name}:${f_desc}", move f_reflect)
         }
         fields.push(FieldInfo {
             access_flags: f_flags,
@@ -770,6 +826,8 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let method_count = read_u16(data, mut r)?.to_u64()
     let methods: Vec<MethodInfo> = Vec.with_capacity(method_count)
     for _ in 0u64..method_count {
+        let m_reflect = empty_member_attrs()
+        let m_keep = false
         let m_flags = read_u16(data, mut r)?
         let m_name_idx = read_u16(data, mut r)?
         let m_desc_idx = read_u16(data, mut r)?
@@ -788,6 +846,10 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 fail .Truncated { offset: r.pos, needed: alen, len: r.len }
             }
             let aname = cp_utf8(cp_view, aname_idx)?
+            if keep_reflect_attr(data, r.pos, alen, aname, mut m_reflect)? {
+                m_keep = true
+                annotated = true
+            }
             if aname == "Code" {
                 m_code = .Some(parse_code_attr(data, mut r, end_pos)?)
             } else if aname == "Signature" && alen == 2u64 {
@@ -796,7 +858,10 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             } else if aname == "Exceptions" {
                 let ec = read_u16(data, mut r)?.to_u64()
                 for _ in 0u64..ec {
-                    m_ex.push(read_u16(data, mut r)?)
+                    let ex = read_u16(data, mut r)?
+                    m_ex.push(ex)
+                    m_reflect.exceptions.push(cp_class_name(cp_view, ex)?)
+                    m_keep = true
                 }
             } else if aname == "RuntimeVisibleAnnotations" {
                 parse_annotations_attr(data, mut r, cp_view, true, mut m_anns)?
@@ -804,6 +869,9 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 parse_annotations_attr(data, mut r, cp_view, false, mut m_anns)?
             }
             r.pos = end_pos
+        }
+        if m_keep {
+            members.insert("${m_name}${m_desc}", move m_reflect)
         }
         methods.push(MethodInfo {
             access_flags: m_flags,
@@ -825,6 +893,9 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let bootstrap_methods: Vec<BootstrapMethod> = []
     let class_anns: Vec<AnnotationInfo> = []
     let inner_class_count: u16 = 0u16
+    let member_flags: Option<u16> = .None
+    let c_reflect = empty_member_attrs()
+    let c_keep = false
     for _ in 0u64..class_attr_count {
         let aname_idx = read_u16(data, mut r)?
         let alen = read_u32(data, mut r)?.to_u64()
@@ -833,6 +904,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             fail .Truncated { offset: r.pos, needed: alen, len: r.len }
         }
         let aname = cp_utf8(cp_view, aname_idx)?
+        if keep_reflect_attr(data, r.pos, alen, aname, mut c_reflect)? { c_keep = true }
         if aname == "SourceFile" && alen == 2u64 {
             let sidx = read_u16(data, mut r)?
             source_file = cp_utf8(cp_view, sidx)?
@@ -852,12 +924,33 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             }
         } else if aname == "InnerClasses" && alen >= 2u64 {
             inner_class_count = read_u16(data, mut r)?
+            for _ in 0u64..inner_class_count.to_u64() {
+                let inner = read_u16(data, mut r)?
+                let _outer = read_u16(data, mut r)?
+                let _name = read_u16(data, mut r)?
+                let flags = read_u16(data, mut r)?
+                if cp_class_name(cp_view, inner)? == this_name { member_flags = .Some(flags) }
+            }
         } else if aname == "RuntimeVisibleAnnotations" {
             parse_annotations_attr(data, mut r, cp_view, true, mut class_anns)?
         } else if aname == "RuntimeInvisibleAnnotations" {
             parse_annotations_attr(data, mut r, cp_view, false, mut class_anns)?
         }
         r.pos = end_pos
+    }
+
+    if c_keep {
+        annotated = true
+        members.insert("", move c_reflect)
+    }
+    let utf8: Vec<str> = []
+    if annotated {
+        for e in cp_view {
+            match e {
+                .Utf8 { text } => utf8.push(text.clone())
+                _ => utf8.push("")
+            }
+        }
     }
 
     ClassFile {
@@ -878,6 +971,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         bootstrap_methods: move bootstrap_methods,
         annotations: move class_anns,
         inner_class_count,
+        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags },
     }
 }
 

@@ -185,7 +185,7 @@ priv fn host_element_refs(receiver: u32, heap: JvmHeap) -> Option<Vec<u32>> {
 /// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
 /// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
 /// @derived java/util/stream/ReferencePipeline
-priv fn try_callback_host_native(
+pub fn try_callback_host_native(
     owner: str,
     mname: str,
     mdesc: str,
@@ -195,6 +195,7 @@ priv fn try_callback_host_native(
     sp: u64,
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if try_annotation_native(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     if owner == "java/lang/Class" && (mname == "setSigners" || mname == "getSigners") && !call_args.is_empty() {
         let class_ref = jval_as_ref(call_args[0u64])?
         if vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx } {

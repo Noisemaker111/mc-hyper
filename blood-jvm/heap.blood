@@ -30,6 +30,8 @@ pub struct JvmHeap {
     pub collectors: Vec<CollectorData>
     pub class_objs: Vec<str>
     pub class_obj_cache: Map<str, u32>
+    /// JLS §3.10.5 interned strings, held weakly: the collector drops an entry with its string.
+    pub interned: Map<str, u32>
     pub reflect_fields: Vec<ReflectFieldData>
     pub reflect_methods: Vec<ReflectMethodData>
     pub paths: Vec<str>
@@ -97,6 +99,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         collectors: [],
         class_objs: [],
         class_obj_cache: Map.new(),
+        interned: Map.new(),
         reflect_fields: [],
         reflect_methods: [],
         paths: [],
@@ -175,6 +178,15 @@ pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<Jv
 pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
     let idx = arena_put(mut h.strings, mut h.free.strings, move text)
     h.new_object(.StringObj { idx })
+}
+
+/// The one object for `text`, as string literals, `String.intern` and reflective names share it.
+/// @derived JLS §3.10.5, java/lang/String.intern
+pub fn JvmHeap.intern_string(mut h: JvmHeap, move text: str) -> u32 {
+    if h.interned.lookup(text) is .Some(id) { return id }
+    let id = h.alloc_string(text.clone())
+    h.interned.insert(move text, id)
+    id
 }
 
 pub fn JvmHeap.alloc_lambda(mut h: JvmHeap, move closure: LambdaClosure) -> u32 {

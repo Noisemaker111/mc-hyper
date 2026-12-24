@@ -307,6 +307,9 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
     for loader in state.initiated.keys_view() {
         mark_id(mut marks, mut work, loader)
     }
+    for key in state.annotation_types.keys_view() {
+        mark_id(mut marks, mut work, state.annotation_types.lookup(key) ?? 0u32)
+    }
     for key in state.class_signers.keys_view() {
         mark_id(mut marks, mut work, state.class_signers.lookup(key) ?? 0u32)
     }
@@ -339,6 +342,10 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         let kind = state.heap.kinds.view_of()[slot]
         if kind is .Free { continue }
         if kind is .StringObj { idx } {
+            let text = state.heap.strings.view_of()[idx.to_u64()].clone()
+            if state.heap.interned.lookup(text) == .Some(slot.to_u32() + 1u32) {
+                let _dead = state.heap.interned.remove(text)
+            }
             let _value = state.heap.string_value_refs.remove(idx)
             let _coder = state.heap.string_coders.remove(idx)
         }

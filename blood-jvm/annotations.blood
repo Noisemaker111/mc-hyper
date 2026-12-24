@@ -1,0 +1,585 @@
+/// Runtime annotations (JVMS §4.7.16-22). The class file's attribute bytes are kept as they are and the
+/// JDK's own `sun.reflect.annotation` parsers read them, through a `jdk.internal.reflect.ConstantPool` whose
+/// natives answer from the class's constant pool. `Class`, `Field`, `Method` and `Constructor` are VM
+/// objects here, so their annotation methods are served by this file instead of their bytecode.
+namespace jvm
+
+/// @derived sun/reflect/annotation/AnnotationParser
+priv fn annotation_parser_class() -> str { "sun/reflect/annotation/AnnotationParser" }
+/// @derived sun/reflect/annotation/AnnotationSupport
+priv fn annotation_support_class() -> str { "sun/reflect/annotation/AnnotationSupport" }
+/// @derived sun/reflect/annotation/TypeAnnotationParser
+priv fn type_parser_class() -> str { "sun/reflect/annotation/TypeAnnotationParser" }
+
+/// What a reflective object stands for. `member` is empty for a class, `name:desc` for a field and
+/// `name(params)ret` for a method or constructor.
+/// @derived java/lang/reflect/AnnotatedElement
+priv struct Annotated {
+    owner: str
+    member: str
+    name: str
+    desc: str
+    is_method: bool
+    is_class: bool
+}
+
+/// @derived java/lang/reflect/AnnotatedElement
+priv fn annotated_of(heap: JvmHeap, rid: u32) -> Option<Annotated> {
+    if rid == 0u32 { return .None }
+    match heap.kinds.view_of()[rid.to_u64() - 1u64] {
+        .ClassObj { idx } => .Some(Annotated {
+            owner: heap.class_objs.view_of()[idx.to_u64()].clone(),
+            member: "", name: "", desc: "", is_method: false, is_class: true,
+        })
+        .ReflectFieldObj { idx } => {
+            let f = heap.reflect_fields.view_of()[idx.to_u64()]
+            .Some(Annotated {
+                owner: f.owner.clone(), member: "${f.name}:${f.desc}", name: f.name.clone(),
+                desc: f.desc.clone(), is_method: false, is_class: false,
+            })
+        }
+        .ReflectMethodObj { idx } => {
+            let m = heap.reflect_methods.view_of()[idx.to_u64()]
+            .Some(Annotated {
+                owner: m.owner.clone(), member: "${m.name}${m.desc}", name: m.name.clone(),
+                desc: m.desc.clone(), is_method: true, is_class: false,
+            })
+        }
+        _ => .None
+    }
+}
+
+/// The loaded class behind a mirror name; `.None` for primitives and arrays.
+/// @derived JVMS §5.3 class loading
+priv fn annotated_class(mut vm: Vm, handle: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if is_primitive_class_name(handle) || handle.starts_with("[") { return .None }
+    vm.try_ensure_class_loaded(handle)?
+}
+
+/// @derived JVMS §4.7.16-22
+priv enum AttrKind { Annotations, ParameterAnnotations, TypeAnnotations, AnnotationDefault }
+
+/// @derived JVMS §4.7.16-22
+priv fn attr_bytes(mut vm: Vm, handle: str, member: str, kind: AttrKind) -> Vec<u8> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let out: Vec<u8> = []
+    let .Some(cid) = annotated_class(mut vm, handle)? else { return out }
+    let .Some(attrs) = vm.classes.view_of()[cid.to_u64()].reflect.members.get_view(member) else { return out }
+    let src = match kind {
+        .Annotations => attrs.annotations.view_of()
+        .ParameterAnnotations => attrs.parameter_annotations.view_of()
+        .TypeAnnotations => attrs.type_annotations.view_of()
+        .AnnotationDefault => attrs.annotation_default.view_of()
+    }
+    for b in src { out.push(b) }
+    out
+}
+
+/// `byte[]` of an attribute, or null when the class file has none (what the `getRaw*` natives answer).
+/// @derived java/lang/Class.getRawAnnotations
+priv fn attr_array(mut vm: Vm, handle: str, member: str, kind: AttrKind) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let bytes = attr_bytes(mut vm, handle, member, kind)?
+    if bytes.is_empty() { return jval_null() }
+    let data: Vec<i8> = Vec.with_capacity(bytes.len())
+    for b in bytes.view_of() { data.push(u8_to_i8(b)) }
+    .Ref { id: vm.state.heap.alloc_byte_array(move data) }
+}
+
+/// @derived JVMS §2.3.1 byte
+priv fn u8_to_i8(b: u8) -> i8 {
+    if b < 128u8 { b.to_i32().to_i8() } else { (b.to_i32() - 256i32).to_i8() }
+}
+
+/// @derived JVMS §5.3 class mirrors
+priv fn class_mirror(mut vm: Vm, handle: str) -> JvmVal {
+    .Ref { id: vm.state.heap.alloc_class_obj(handle.clone()) }
+}
+
+/// `SharedSecrets.getJavaLangAccess().getConstantPool(c)`.
+/// @derived jdk/internal/access/JavaLangAccess.getConstantPool
+priv fn constant_pool(mut vm: Vm, handle: str, sp: u64, base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cid = vm.ensure_class_loaded("jdk/internal/reflect/ConstantPool")?
+    ensure_class_init(mut vm, cid, sp, base)?
+    vm.link_classes()
+    let fields: Vec<JvmVal> = []
+    for d in vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of() { fields.push(d) }
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup("constantPoolOop") else {
+        fail .TypeMismatch { detail: "jdk.internal.reflect.ConstantPool has no constantPoolOop" }
+    }
+    fields[slot] = class_mirror(mut vm, handle)
+    .Ref { id: vm.state.heap.alloc_instance(cid, move fields) }
+}
+
+/// @derived JNI CallStaticMethod
+priv fn static_call(
+    mut vm: Vm,
+    class_name: str,
+    method: str,
+    desc: str,
+    args: [JvmVal],
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    host_invoke(mut vm, true, class_name, method, desc, args, sp, base)? ?? jval_null()
+}
+
+/// @derived JNI CallVirtualMethod
+priv fn virtual_call(
+    mut vm: Vm,
+    method: str,
+    desc: str,
+    args: [JvmVal],
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    host_invoke(mut vm, false, "java/lang/Object", method, desc, args, sp, base)? ?? jval_null()
+}
+
+/// Keep a value alive until the annotation query that made it returns.
+/// @derived JNI §5 local references
+priv fn hold(mut vm: Vm, v: JvmVal) {
+    let _scope = gc_enter(mut vm.state.heap, [v])
+}
+
+/// @derived java/lang/Class.annotationData
+priv fn remember(mut vm: Vm, key: str, map: JvmVal) -> JvmVal fails { JvmError } {
+    let id = jval_as_ref(map)?
+    vm.pin(id)
+    vm.state.annotation_maps.insert(key.clone(), id)
+    map
+}
+
+/// The annotations written on one class or member: `Map<Class, Annotation>`, parsed once.
+/// @derived sun/reflect/annotation/AnnotationParser.parseAnnotations
+priv fn declared_annotations(
+    mut vm: Vm,
+    handle: str,
+    member: str,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let key = "${handle}#${member}"
+    if vm.state.annotation_maps.lookup(key) is .Some(id) { return .Ref { id } }
+    remember(mut vm, key, parse_declared(mut vm, handle, member, sp, base)?)?
+}
+
+/// @derived sun/reflect/annotation/AnnotationParser.parseAnnotations
+priv fn parse_declared(
+    mut vm: Vm,
+    handle: str,
+    member: str,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let args: Vec<JvmVal> = []
+    args.push(attr_array(mut vm, handle, member, .Annotations)?)
+    args.push(constant_pool(mut vm, handle, sp, base)?)
+    args.push(class_mirror(mut vm, handle))
+    static_call(mut vm, annotation_parser_class(), "parseAnnotations",
+        "([BLjdk/internal/reflect/ConstantPool;Ljava/lang/Class;)Ljava/util/Map;", args.view_of(), sp, base)?
+}
+
+/// A class's annotations with the `@Inherited` ones of its superclasses.
+/// @derived java/lang/Class.createAnnotationData
+priv fn class_annotations(
+    mut vm: Vm,
+    handle: str,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let key = "${handle}#inherited"
+    if vm.state.annotation_maps.lookup(key) is .Some(id) { return .Ref { id } }
+    let declared = declared_annotations(mut vm, handle, "", sp, base)?
+    let parent: str = ""
+    if annotated_class(mut vm, handle)? is .Some(cid) {
+        let c = vm.classes.view_of()[cid.to_u64()]
+        if (c.access_flags & ACC_INTERFACE) == 0u16 && c.super_name != "java/lang/Object" {
+            parent = c.super_name.clone()
+        }
+    }
+    if parent.is_empty() { return remember(mut vm, key, declared)? }
+    let above = class_annotations(mut vm, parent, sp, base)?
+    hold(mut vm, declared)
+    hold(mut vm, above)
+    remember(mut vm, key, merge_inherited(mut vm, declared, above, sp, base)?)?
+}
+
+/// @derived java/lang/Class.createAnnotationData
+priv fn merge_inherited(
+    mut vm: Vm,
+    declared: JvmVal,
+    above: JvmVal,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let keys_set = virtual_call(mut vm, "keySet", "()Ljava/util/Set;", [above], sp, base)?
+    let keys_ref = jval_as_ref(virtual_call(mut vm, "toArray", "()[Ljava/lang/Object;", [keys_set], sp, base)?)?
+    let keys: Vec<u32> = []
+    if vm.state.heap.kinds.view_of()[keys_ref.to_u64() - 1u64] is .RefArray { idx } {
+        for k in vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of() { keys.push(k) }
+    }
+    if keys.is_empty() { return declared }
+    let merged: JvmVal = .Ref { id: host_construct(mut vm, "java/util/LinkedHashMap", "()V", [], sp, base)? }
+    hold(mut vm, merged)
+    hold(mut vm, .Ref { id: keys_ref })
+    fill_merged(mut vm, merged, declared, above, keys.view_of(), sp, base)?
+    merged
+}
+
+/// @derived java/lang/Class.createAnnotationData
+priv fn fill_merged(
+    mut vm: Vm,
+    merged: JvmVal,
+    declared: JvmVal,
+    above: JvmVal,
+    keys: [u32],
+    sp: u64,
+    base: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let put = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+    for k in keys {
+        let kv: JvmVal = .Ref { id: k }
+        let kind = static_call(mut vm, "sun/reflect/annotation/AnnotationType", "getInstance",
+            "(Ljava/lang/Class;)Lsun/reflect/annotation/AnnotationType;", [kv], sp, base)?
+        if jval_as_int(virtual_call(mut vm, "isInherited", "()Z", [kind], sp, base)?)? != 0i32 {
+            let value = virtual_call(mut vm, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [above, kv], sp, base)?
+            let _old = virtual_call(mut vm, "put", put, [merged, kv, value], sp, base)?
+        }
+    }
+    let _v = virtual_call(mut vm, "putAll", "(Ljava/util/Map;)V", [merged, declared], sp, base)?
+}
+
+/// @derived java/lang/Class.getAnnotation
+priv fn lookup_in(
+    mut vm: Vm,
+    map: JvmVal,
+    key: JvmVal,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if jval_as_ref(key)? == 0u32 { fail .NullPointer { pc: 0u64 } }
+    virtual_call(mut vm, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [map, key], sp, base)?
+}
+
+/// @derived sun/reflect/annotation/AnnotationParser.toArray
+priv fn to_annotation_array(
+    mut vm: Vm,
+    map: JvmVal,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    static_call(mut vm, annotation_parser_class(), "toArray", "(Ljava/util/Map;)[Ljava/lang/annotation/Annotation;", [map], sp, base)?
+}
+
+/// The annotation methods of `AnnotatedElement` on a class, field, method or constructor mirror, and the
+/// `java.lang.Class` / `Executable` / `ConstantPool` natives the JDK's parsers call.
+/// @derived java/lang/reflect/AnnotatedElement
+pub fn try_annotation_native(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !has_recv || call_args.is_empty() { return .None }
+    if owner == "jdk/internal/reflect/ConstantPool" {
+        return constant_pool_native(mname, call_args, mut vm)?
+    }
+    if !is_annotation_method(mname) { return .None }
+    let this = jval_as_ref(call_args[0u64])?
+    let .Some(target) = annotated_of(vm.state.heap, this) else { return .None }
+    // The parsers run Java code below the caller's operands.
+    let top = sp + call_args.len()
+    let scope = gc_enter(mut vm.state.heap, call_args)
+    let out = try annotation_method(mname, mdesc, target, call_args, mut vm, top, base)
+    gc_leave(mut vm.state.heap, scope)
+    let value = out?
+    if value is .Some(v) {
+        vm.state.native_calls += 1u64
+        return .Some(v)
+    }
+    .None
+}
+
+/// @derived java/lang/reflect/AnnotatedElement
+priv fn is_annotation_method(mname: str) -> bool {
+    mname == "getAnnotation" || mname == "getDeclaredAnnotation" || mname == "isAnnotationPresent"
+        || mname == "getAnnotations" || mname == "getDeclaredAnnotations"
+        || mname == "getAnnotationsByType" || mname == "getDeclaredAnnotationsByType"
+        || mname == "getParameterAnnotations" || mname == "getDefaultValue"
+        || mname == "getRawAnnotations" || mname == "getRawTypeAnnotations" || mname == "getTypeAnnotationBytes0"
+        || mname == "getTypeAnnotationBytes" || mname == "getConstantPool" || mname == "getDeclaredAnnotationMap"
+        || mname == "getAnnotationType" || mname == "casAnnotationType"
+        || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
+        || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass"
+        || mname == "getAnnotatedInterfaces"
+}
+
+/// @derived java/lang/reflect/AnnotatedElement
+priv fn annotation_method(
+    mname: str,
+    mdesc: str,
+    target: Annotated,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let owner = target.owner.clone()
+    let member = target.member.clone()
+    if mname == "getAnnotation" || mname == "getDeclaredAnnotation" || mname == "isAnnotationPresent" {
+        if mname != "isAnnotationPresent" && mdesc != "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;" { return .None }
+        let map = if target.is_class && mname != "getDeclaredAnnotation" {
+            class_annotations(mut vm, owner, sp, base)?
+        } else {
+            declared_annotations(mut vm, owner, member, sp, base)?
+        }
+        let found = lookup_in(mut vm, map, call_args[1u64], sp, base)?
+        if mname == "isAnnotationPresent" {
+            return .Some(.Some(jval_int(if jval_as_ref(found)? != 0u32 { 1i32 } else { 0i32 })))
+        }
+        return .Some(.Some(found))
+    }
+    if mname == "getAnnotations" || mname == "getDeclaredAnnotations" {
+        let map = if target.is_class && mname == "getAnnotations" {
+            class_annotations(mut vm, owner, sp, base)?
+        } else {
+            declared_annotations(mut vm, owner, member, sp, base)?
+        }
+        return .Some(.Some(to_annotation_array(mut vm, map, sp, base)?))
+    }
+    if mname == "getDeclaredAnnotationMap" {
+        return .Some(.Some(declared_annotations(mut vm, owner, member, sp, base)?))
+    }
+    if mname == "getAnnotationsByType" || mname == "getDeclaredAnnotationsByType" {
+        let map = declared_annotations(mut vm, owner, member, sp, base)?
+        // Repeatable annotations are inherited by classes only, through the superclass walk.
+        if target.is_class && mname == "getAnnotationsByType" {
+            let args: Vec<JvmVal> = [map, call_args[0u64], call_args[1u64]]
+            return .Some(.Some(static_call(mut vm, annotation_support_class(), "getAssociatedAnnotations",
+                "(Ljava/util/Map;Ljava/lang/Class;Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", args.view_of(), sp, base)?))
+        }
+        let args: Vec<JvmVal> = [map, call_args[1u64]]
+        return .Some(.Some(static_call(mut vm, annotation_support_class(), "getDirectlyAndIndirectlyPresent",
+            "(Ljava/util/Map;Ljava/lang/Class;)[Ljava/lang/annotation/Annotation;", args.view_of(), sp, base)?))
+    }
+    if mname == "getParameterAnnotations" && target.is_method {
+        return .Some(.Some(parameter_annotations(mut vm, target, sp, base)?))
+    }
+    if mname == "getDefaultValue" && target.is_method {
+        return .Some(.Some(default_value(mut vm, target, sp, base)?))
+    }
+    if mname == "getRawAnnotations" && target.is_class {
+        return .Some(.Some(attr_array(mut vm, owner, "", .Annotations)?))
+    }
+    if mname == "getRawTypeAnnotations" && target.is_class {
+        return .Some(.Some(attr_array(mut vm, owner, "", .TypeAnnotations)?))
+    }
+    if (mname == "getTypeAnnotationBytes0" || mname == "getTypeAnnotationBytes") && !target.is_class {
+        return .Some(.Some(attr_array(mut vm, owner, member, .TypeAnnotations)?))
+    }
+    if mname == "getConstantPool" && target.is_class {
+        return .Some(.Some(constant_pool(mut vm, owner, sp, base)?))
+    }
+    if mname == "getAnnotationType" && target.is_class {
+        return .Some(.Some(.Ref { id: vm.state.annotation_types.lookup(owner) ?? 0u32 }))
+    }
+    if mname == "casAnnotationType" && target.is_class {
+        let expect = jval_as_ref(call_args[1u64])?
+        let now = vm.state.annotation_types.lookup(owner) ?? 0u32
+        if now == expect {
+            vm.state.annotation_types.insert(move owner, jval_as_ref(call_args[2u64])?)
+        }
+        return .Some(.Some(jval_int(if now == expect { 1i32 } else { 0i32 })))
+    }
+    if mname.starts_with("getAnnotated") {
+        return annotated_types(mname, target, call_args, mut vm, sp, base)?
+    }
+    .None
+}
+
+/// @derived java/lang/reflect/Executable.parseParameterAnnotations
+priv fn parameter_annotations(
+    mut vm: Vm,
+    target: Annotated,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let raw = attr_array(mut vm, target.owner, target.member, .ParameterAnnotations)?
+    if jval_as_ref(raw)? == 0u32 {
+        let count = parse_method_param_descs(target.desc).len()
+        let outer: Vec<u32> = Vec.with_capacity(count)
+        for _ in 0u64..count {
+            let none: Vec<u32> = []
+            outer.push(vm.state.heap.alloc_ref_array(move none))
+        }
+        return .Ref { id: vm.state.heap.alloc_ref_array(move outer) }
+    }
+    hold(mut vm, raw)
+    let args: Vec<JvmVal> = [raw, constant_pool(mut vm, target.owner, sp, base)?, class_mirror(mut vm, target.owner)]
+    static_call(mut vm, annotation_parser_class(), "parseParameterAnnotations",
+        "([BLjdk/internal/reflect/ConstantPool;Ljava/lang/Class;)[[Ljava/lang/annotation/Annotation;", args.view_of(), sp, base)?
+}
+
+/// @derived java/lang/reflect/Method.getDefaultValue
+priv fn default_value(
+    mut vm: Vm,
+    target: Annotated,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let raw = attr_array(mut vm, target.owner, target.member, .AnnotationDefault)?
+    if jval_as_ref(raw)? == 0u32 { return jval_null() }
+    let returns = member_type_handle(vm.state, target.owner, parse_method_return_desc(target.desc))
+    hold(mut vm, raw)
+    let member_type = static_call(mut vm, "sun/reflect/annotation/AnnotationType", "invocationHandlerReturnType",
+        "(Ljava/lang/Class;)Ljava/lang/Class;", [class_mirror(mut vm, returns)], sp, base)?
+    let buffer = static_call(mut vm, "java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;", [raw], sp, base)?
+    hold(mut vm, buffer)
+    let pool = constant_pool(mut vm, target.owner, sp, base)?
+    let args: Vec<JvmVal> = [member_type, buffer, pool, class_mirror(mut vm, target.owner)]
+    static_call(mut vm, annotation_parser_class(), "parseMemberValue",
+        "(Ljava/lang/Class;Ljava/nio/ByteBuffer;Ljdk/internal/reflect/ConstantPool;Ljava/lang/Class;)Ljava/lang/Object;",
+        args.view_of(), sp, base)?
+}
+
+/// @derived sun/reflect/annotation/TypeAnnotation$TypeAnnotationTarget
+priv fn type_target(
+    mut vm: Vm,
+    constant: str,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cid = vm.ensure_class_loaded("sun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget")?
+    ensure_class_init(mut vm, cid, sp, base)?
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup(constant) else {
+        fail .FieldNotFound { class_name: "sun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget", name: constant.clone() }
+    }
+    vm.state.statics.view_of()[cid.to_u64()].view_of()[slot]
+}
+
+/// The JSR 308 views: `TypeAnnotationParser` over the type annotation attribute and the generic types the
+/// mirror already answers.
+/// @derived java/lang/reflect/Executable.getAnnotatedReturnType
+priv fn annotated_types(
+    mname: str,
+    target: Annotated,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let member = if target.is_class { "" } else { target.member.clone() }
+    annotated_types_body(mname, target, member, call_args, mut vm, sp, base)?
+}
+
+/// @derived java/lang/reflect/Executable.getAnnotatedParameterTypes
+priv fn annotated_types_body(
+    mname: str,
+    target: Annotated,
+    member: str,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let raw = attr_array(mut vm, target.owner, member, .TypeAnnotations)?
+    hold(mut vm, raw)
+    let pool = constant_pool(mut vm, target.owner, sp, base)?
+    hold(mut vm, pool)
+    let mirror = class_mirror(mut vm, target.owner)
+    let head = "([BLjdk/internal/reflect/ConstantPool;"
+    if target.is_class {
+        if mname == "getAnnotatedSuperclass" {
+            return .Some(.Some(static_call(mut vm, type_parser_class(), "buildAnnotatedSuperclass",
+                "${head}Ljava/lang/Class;)Ljava/lang/reflect/AnnotatedType;", [raw, pool, mirror], sp, base)?))
+        }
+        if mname == "getAnnotatedInterfaces" {
+            return .Some(.Some(static_call(mut vm, type_parser_class(), "buildAnnotatedInterfaces",
+                "${head}Ljava/lang/Class;)[Ljava/lang/reflect/AnnotatedType;", [raw, pool, mirror], sp, base)?))
+        }
+        return .None
+    }
+    let generic = if mname == "getAnnotatedType" && !target.is_method {
+        ("getGenericType", "()Ljava/lang/reflect/Type;", "FIELD", false)
+    } else if mname == "getAnnotatedReturnType" && target.is_method {
+        ("getGenericReturnType", "()Ljava/lang/reflect/Type;", "METHOD_RETURN", false)
+    } else if mname == "getAnnotatedParameterTypes" && target.is_method {
+        ("getGenericParameterTypes", "()[Ljava/lang/reflect/Type;", "METHOD_FORMAL_PARAMETER", true)
+    } else if mname == "getAnnotatedExceptionTypes" && target.is_method {
+        ("getGenericExceptionTypes", "()[Ljava/lang/reflect/Type;", "THROWS", true)
+    } else {
+        return .None
+    }
+    let type_of = vm.invoke_member(generic.0, generic.1, call_args[0u64], sp, base)?
+    hold(mut vm, type_of)
+    let where_ = type_target(mut vm, generic.2, sp, base)?
+    let args: Vec<JvmVal> = [raw, pool, call_args[0u64], mirror, type_of, where_]
+    let method = if generic.3 { "buildAnnotatedTypes" } else { "buildAnnotatedType" }
+    let shape = if generic.3 {
+        "${head}Ljava/lang/reflect/AnnotatedElement;Ljava/lang/Class;[Ljava/lang/reflect/Type;Lsun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget;)[Ljava/lang/reflect/AnnotatedType;"
+    } else {
+        "${head}Ljava/lang/reflect/AnnotatedElement;Ljava/lang/Class;Ljava/lang/reflect/Type;Lsun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget;)Ljava/lang/reflect/AnnotatedType;"
+    }
+    .Some(.Some(static_call(mut vm, type_parser_class(), method, shape, args.view_of(), sp, base)?))
+}
+
+/// A generic-type query on a field or method mirror, answered as a bytecode call to it would be.
+/// @derived java/lang/reflect/Executable.getGenericReturnType
+priv fn Vm.invoke_member(
+    mut vm: Vm,
+    name: str,
+    desc: str,
+    mirror: JvmVal,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let owner = if vm.state.heap.kinds.view_of()[jval_as_ref(mirror)?.to_u64() - 1u64] is .ReflectFieldObj { .. } {
+        "java/lang/reflect/Field"
+    } else {
+        "java/lang/reflect/Method"
+    }
+    if try_callback_host_native(owner, name, desc, true, [mirror], mut vm, sp, base)? is .Some(found) {
+        return found ?? jval_null()
+    }
+    if try_host_native(owner, name, desc, [mirror], vm.classes.view_of(), mut vm.state)? is .Some(found) {
+        return found ?? jval_null()
+    }
+    fail .MethodNotFound { class_name: owner, name: name.clone(), descriptor: desc.clone() }
+}
+
+/// @derived jdk/internal/reflect/ConstantPool
+priv fn constant_pool_native(
+    mname: str,
+    call_args: [JvmVal],
+    mut vm: Vm,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if call_args.len() < 3u64 || !mname.ends_with("At0") { return .None }
+    let .Some(holder) = annotated_of(vm.state.heap, jval_as_ref(call_args[1u64])?) else { return .None }
+    let .Some(cid) = annotated_class(mut vm, holder.owner)? else { return .None }
+    let at = jval_as_int(call_args[2u64])?.to_u64()
+    let c = vm.classes.view_of()[cid.to_u64()]
+    if mname == "getUTF8At0" {
+        if at >= c.reflect.utf8.len() {
+            fail .TypeMismatch { detail: "ConstantPool.getUTF8At: index is not a UTF-8 entry" }
+        }
+        let text = c.reflect.utf8.view_of()[at].clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_string(move text) }))
+    }
+    if at >= c.cp_resolved.len() {
+        fail .TypeMismatch { detail: "ConstantPool index out of bounds" }
+    }
+    let value: Option<JvmVal> = match c.cp_resolved.view_of()[at] {
+        .Int { v } => if mname == "getIntAt0" { .Some(jval_int(v)) } else { .None }
+        .Long { v } => if mname == "getLongAt0" { .Some(.Long { v }) } else { .None }
+        .Float { bits } => if mname == "getFloatAt0" { .Some(.Float { bits }) } else { .None }
+        .Double { bits } => if mname == "getDoubleAt0" { .Some(.Double { bits }) } else { .None }
+        _ => .None
+    }
+    let .Some(found) = value else {
+        fail .TypeMismatch { detail: "ConstantPool entry has another type" }
+    }
+    .Some(.Some(found))
+}

@@ -8,23 +8,23 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 
 | target | JDK | jars | classes | JDK methods reachable | natives reachable | missing |
 |---|---|---:|---:|---:|---:|---:|
-| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 788 |
-| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 792 |
-| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 785 |
-| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1360 |
-| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3393 |
-| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4053 |
+| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 772 |
+| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 776 |
+| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 771 |
+| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1343 |
+| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3377 |
+| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4039 |
 
-## Missing natives (4789)
+## Missing natives (4772)
 
-### JDK (727)
+### JDK (711)
 
 - `sun/awt/X11/XlibWrapper` (119): copyIntArray, copyLongArray, DefaultScreen, DisplayHeight, DisplayWidth, DoesBackingStore, ExitSecondaryLoop, GetProperty, getScreenOfWindow, getStringBytes, InternAtom, IsKanaKeyboard, IsKeypadKey, IsSunKeyboard, IsXsunKPBehavior, memcpy, RootWindow, ScreenCount, ScreenOfDisplay, ServerVendor, SetProperty, SetRectangularShape, SetZOrder, XAllocColor, XAllocSizeHints, XAllocWMHints, XBell, XChangeActivePointerGrab, XChangePropertyImpl, XChangePropertyS, XChangeWindowAttributes, XClearWindow, XCloseDisplay, XConfigureWindow, XConvertCase, XConvertSelection, XCreateBitmapFromData, XCreateFontCursor, XCreateGC, XCreateImage, XCreatePixmap, XCreatePixmapCursor, XCreateWindow, XDeleteProperty, XDestroyWindow, XDisplayString, XEventsQueued, XFilterEvent, XFlush, XFree, XFreeGC, XFreeModifiermap, XFreePixmap, XGetAtomName, XGetDefault, XGetIconSizes, XGetInputFocus, XGetModifierMapping, XGetSelectionOwner, XGetWindowAttributes, XGetWindowProperty, XGetWMNormalHints, XGrabKeyboard, XGrabPointer, XGrabServer, XInternAtoms, XkbFreeKeyboard, XkbGetMap, XkbGetUpdatedMap, XkbLibraryVersion, XkbQueryExtension, XkbSelectEventDetails, XkbSelectEvents, XkbSetDetectableAutoRepeat, XkbTranslateKeyCode, XKeycodeToKeysym, XKeysymToKeycode, XMapRaised, XMapWindow, XMaxRequestSize, XMoveResizeWindow, XMoveWindow, XNextEvent, XNextSecondaryLoopEvent, XOpenDisplay, XPutImage, XQueryBestCursor, XQueryExtension, XQueryPointer, XQueryTree, XRaiseWindow, XRefreshKeyboardMapping, XReparentWindow, XResizeWindow, XScreenNumberOfScreen, XSelectInput, XSendEvent, XSetCloseDownMode, XSetInputFocus, XSetInputFocus2, XSetLocaleModifiers, XSetSelectionOwner, XSetTransientFor, XSetWindowBackground, XSetWindowBackgroundPixmap, XSetWMHints, XSetWMNormalHints, XShapeQueryExtension, XSupportsLocale, XSync, XTextPropertyToStringList, XTranslateCoordinates, XUngrabKeyboard, XUngrabPointer, XUngrabServer, XUnmapWindow, XWindowEvent, SetBitmapShape, XIconifyWindow
 - `jdk/jfr/internal/JVM` (65): abort, beginRecording, counterTime, createJFR, destroyJFR, emitDataLoss, emitEvent, emitOldObjectSamples, endRecording, exclude, flush, getAllEventClasses, getAllowedToDoEventRetransforms, getChunkStartNanos, getPid, getTimeConversionFactor, getTypeId, getUnloadedEventClassCount, include, isAvailable, isExcluded, isRecording, log, logEvent, markChunkFinal, retransformClasses, setEnabled, setFileNotification, setGlobalBufferCount, setGlobalBufferSize, setMemorySize, setMethodSamplingPeriod, setOutput, setRepositoryLocation, setStackDepth, setStackTraceEnabled, setThreadBufferSize, setThreshold, setThrottle, shouldRotateDisk, storeMetadataDescriptor, subscribeLogLevel, uncaughtException, getConfiguration, getDumpPath, hostTotalMemory, isContainerized, isInstrumented, setConfiguration, setCutoff, setDumpPath, drainStaleMethodTracerIds, getHandler, hostTotalSwapMemory, nanosNow, registerStackFilter, setCPUPeriod, setCPURate, setHandler, setMethodTraceFilters, setMiscellaneous, setSampleThreads, unregisterStackFilter
 - `jdk/vm/ci/hotspot/CompilerToVM` (26): arrayBaseOffset, arrayIndexScale, asString, attachCurrentThread, callSystemExit, detachCurrentThread, equals, flushDebugOutput, getFailedSpeculations, getFlagValue, getResolvedJavaType0, getThreadLocalObject, isAssignableFrom, isCurrentThreadAttached, isInstance, lookupClass, lookupJClass, lookupType, readConfiguration, registerNativeMethods, releaseClearedOopHandles, releaseFailedSpeculations, setThreadLocalObject, translate, unhand, writeDebugOutput
 - `jdk/internal/foreign/abi/fallback/LibFallback` (25): ffi_default_abi, ffi_get_struct_offsets, ffi_prep_cif, ffi_prep_cif_var, ffi_type_double, ffi_type_float, ffi_type_pointer, ffi_type_sint16, ffi_type_sint32, ffi_type_sint64, ffi_type_sint8, ffi_type_struct, ffi_type_uint16, ffi_type_uint8, ffi_type_void, init, sizeofCif, alignof_double, alignof_long_long, createClosure, ffi_sizeof_int, ffi_sizeof_long, ffi_sizeof_short, ffi_sizeof_wchar, freeClosure
 - `sun/java2d/xr/XRBackendNative` (24): copyArea, createGC, createPictureNative, createPixmap, freePicture, freePixmap, GCRectanglesNative, putMaskNative, renderComposite, renderRectangle, setFilter, setGCExposures, setGCForeground, setGCMode, setPictureRepeat, XRAddGlyphsNative, XRCreateLinearGradientPaintNative, XRCreateRadialGradientPaintNative, XRenderCompositeTextNative, XRenderCreateGlyphSetNative, XRenderRectanglesNative, XRFreeGlyphsNative, XRSetClipNative, XRSetTransformNative
-- `java/lang/Class` (22): desiredAssertionStatus0, forName0, getConstantPool, getDeclaredConstructors0, getDeclaredFields0, getDeclaredMethods0, getDeclaringClass0, getEnclosingMethod0, getGenericSignature0, getInterfaces0, getNestHost0, getPermittedSubclasses0, getRawAnnotations, getRawTypeAnnotations, getRecordComponents0, getSimpleBinaryName0, initClassName, isRecord0, getProtectionDomain0, setSigners, getDeclaredClasses0, getNestMembers0
+- `java/lang/Class` (18): desiredAssertionStatus0, forName0, getDeclaredConstructors0, getDeclaredFields0, getDeclaredMethods0, getDeclaringClass0, getEnclosingMethod0, getGenericSignature0, getInterfaces0, getNestHost0, getPermittedSubclasses0, getRecordComponents0, getSimpleBinaryName0, initClassName, isRecord0, getProtectionDomain0, getDeclaredClasses0, getNestMembers0
 - `java/net/PlainDatagramSocketImpl` (17): bind0, connect0, dataAvailable, datagramSocketClose, datagramSocketCreate, disconnect0, getTimeToLive, init, join, leave, peek, peekData, receive0, send0, setTimeToLive, socketGetOption, socketSetOption0
 - `sun/awt/X11GraphicsDevice` (15): configDisplayMode, enterFullScreenExclusive, enumDisplayModes, exitFullScreenExclusive, getConfigColormap, getConfigDepth, getConfigVisualId, getCurrentDisplayMode, getDisplay, getDoubleBufferVisuals, getNativeScaleFactor, getNumConfigs, initXrandrExtension, isDBESupported, pGetBounds
 - `sun/java2d/x11/X11Renderer` (14): devCopyArea, XDoPath, XDrawArc, XDrawLine, XDrawOval, XDrawPoly, XDrawRect, XFillOval, XFillPoly, XFillRect, XFillSpans, XDrawRoundRect, XFillArc, XFillRoundRect
@@ -46,22 +46,19 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `sun/awt/X11/XToolkit` (7): awt_toolkit_init, getDefaultXColormap, getEnv, getNumberOfButtonsImpl, nativeLoadSystemColors, waitForEvents, wakeup_poll
 - `java/lang/ProcessHandleImpl` (6): destroy0, getCurrentPid0, initNative, isAlive0, waitForProcessExit0, getProcessPids0
 - `java/lang/StackStreamFactory$AbstractStackWalker` (6): fetchStackFrames, setContinuation, callStackWalk
-- `java/lang/Thread` (6): dumpThreads, getThreads, getStackTrace0, sleep0, sleep, yield
 - `sun/font/NativeFont` (6): countGlyphs, getFontMetrics, getGlyphAdvance, getGlyphImage, getGlyphImageNoDefault, fontExists
 - `sun/font/StrikeCache` (6): freeIntMemory, freeIntPointer, freeLongMemory, freeLongPointer, getGlyphCacheDescription, getInvisibleGlyphPtr
 - `sun/java2d/x11/X11SurfaceData` (6): initIDs, initSurface, isShmPMAvailable, XSetCopyMode, XSetForeground, XSetXorMode
+- `java/lang/Thread` (5): dumpThreads, getThreads, getStackTrace0, sleep, yield
 - `jdk/internal/misc/VM` (5): latestUserDefinedLoader0, getegid, geteuid, getgid, getuid
-- `jdk/internal/reflect/ConstantPool` (5): getDoubleAt0, getFloatAt0, getIntAt0, getLongAt0, getUTF8At0
 - `sun/awt/X11InputMethodBase` (5): disposeXIC, isCompositionEnabledNative, resetXIC, setCompositionEnabledNative, turnoffStatusWindow
 - `sun/management/ThreadImpl` (5): dumpThreads0, getThreadInfo1, getThreadTotalCpuTime0, getThreadTotalCpuTime1, setThreadCpuTimeEnabled0
-- `java/lang/Object` (4): notify, notifyAll, wait0, wait
 - `java/util/zip/Inflater` (4): inflateBufferBytes, setDictionary, inflateBufferBuffer, inflateBytesBuffer
 - `jdk/internal/vm/Continuation` (4): doYield, enterSpecial, pin, unpin
 - `sun/awt/UNIXToolkit` (4): check_gtk, load_gtk, load_stock_icon, nativeSync
 - `sun/awt/X11/XInputMethod` (4): adjustStatusWindow, createXICNative, openXIMNative, setXICFocusNative
-- `java/lang/ClassLoader` (3): defineClass0, defineClass1, defineClass2
 - `java/lang/invoke/MethodHandle` (3): invoke, invokeBasic, invokeExact
-- `java/lang/ref/Reference` (3): getAndClearReferencePendingList, hasReferencePendingList, waitForReferencePendingList
+- `java/lang/Object` (3): notify, notifyAll, wait
 - `java/lang/StackTraceElement` (3): initStackTraceElement, initStackTraceElements
 - `java/net/Inet4AddressImpl` (3): getHostByAddr, getLocalHostName, lookupAllHostAddr
 - `java/net/Inet6AddressImpl` (3): getHostByAddr, getLocalHostName, lookupAllHostAddr
@@ -81,7 +78,6 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/lang/invoke/LambdaProxyClassArchive` (2): addToArchive, findFromArchive
 - `java/lang/ProcessImpl` (2): forkAndExec, init
 - `java/lang/ref/Finalizer` (2): isFinalizationEnabled, reportComplete
-- `java/lang/reflect/Executable` (2): getParameters0, getTypeAnnotationBytes0
 - `java/lang/Shutdown` (2): beforeHalt, halt0
 - `java/lang/StrictMath` (2): IEEEremainder, log1p
 - `java/net/SocketInputStream` (2): init, socketRead0
@@ -104,9 +100,12 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `sun/java2d/x11/X11PMBlitLoops` (2): nativeBlit, updateBitmask
 - `sun/net/PortConfig` (2): getLower0, getUpper0
 - `java/awt/AWTEvent` (1): nativeSetSource
+- `java/lang/ClassLoader` (1): defineClass0
 - `java/lang/NullPointerException` (1): getExtendedNPEMessage
 - `java/lang/ProcessEnvironment` (1): environ
 - `java/lang/ProcessHandleImpl$Info` (1): info0
+- `java/lang/ref/Reference` (1): hasReferencePendingList
+- `java/lang/reflect/Executable` (1): getParameters0
 - `java/lang/Runtime` (1): gc
 - `java/lang/SecurityManager` (1): getClassContext
 - `java/lang/StackStreamFactory` (1): checkStackWalkModes
@@ -168,7 +167,7 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `sun/net/sdp/SdpSupport` (1): convert0
 - `sun/net/spi/DefaultProxySelector` (1): init
 
-### Application JNI: LWJGL, Netty, JNA and friends (4062)
+### Application JNI: LWJGL, Netty, JNA and friends (4061)
 
 - `org/lwjgl/system/JNI`: 832
 - `org/lwjgl/system/linux/liburing/LibURing`: 219
@@ -295,7 +294,6 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `ai/onnxruntime/OrtLoraAdapter`: 4
 - `com/oracle/truffle/polyglot/isolate/ForeignOutputStreamGen$HSToNativeStartPoint`: 4
 - `io/netty/channel/unix/LimitsStaticallyReferencedJniMethods`: 4
-- `me/lucko/spark/lib/asyncprofiler/AsyncProfiler`: 4
 - `org/lwjgl/opengl/AMDDebugOutput`: 4
 - `org/lwjgl/opengl/APPLEVertexProgramEvaluators`: 4
 - `org/lwjgl/opengl/ARBBindlessTexture`: 4
@@ -318,6 +316,7 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `ai/onnxruntime/OnnxSequence`: 3
 - `com/oracle/truffle/runtime/hotspot/libgraal/LibGraalScope`: 3
 - `io/netty/channel/unix/Buffer`: 3
+- `me/lucko/spark/lib/asyncprofiler/AsyncProfiler`: 3
 - `net/caffeinemc/mods/lithium/mixin/block/hopper/HopperBlockEntityMixin`: 3
 - `org/lwjgl/opengl/APPLEElementArray`: 3
 - `org/lwjgl/opengl/NVFence`: 3
@@ -416,43 +415,44 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `org/lwjgl/system/SharedLibraryUtil`: 1
 - `org/lwjgl/util/vma/LibVma`: 1
 
-## Delete: host bodies for JDK methods that have real bytecode (1429)
+## Delete: host bodies for JDK methods that have real bytecode (1434)
 
-- `sun/misc/Unsafe` (77): addressSize, allocateInstance, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, copyMemory, freeMemory, fullFence, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetObject, getBoolean, getBooleanVolatile, getByte, getByteVolatile, getChar, getCharVolatile, getDouble, getDoubleVolatile, getFloat, getFloatVolatile, getInt, getIntVolatile, getLong, getLongVolatile, getObject, getObjectVolatile, getShort, getShortVolatile, loadFence, objectFieldOffset, pageSize, park, putBoolean, putBooleanVolatile, putByte, putByteVolatile, putChar, putCharVolatile, putDouble, putDoubleVolatile, putFloat, putFloatVolatile, putInt, putIntVolatile, putLong, putLongVolatile, putObject, putObjectVolatile, putOrderedInt, putOrderedLong, putOrderedObject, putShort, putShortVolatile, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, storeFence, unpark
-- `java/lang/String` (76): <init>, charAt, codePointAt, compareTo, concat, contains, endsWith, equals, equalsIgnoreCase, getBytes, getBytesUTF8NoRepl, getChars, hashCode, indexOf, isBlank, isEmpty, join, lastIndexOf, length, matches, newStringNoRepl, newStringNoRepl1, newStringUTF8NoRepl, regionMatches, repeat, replace, replaceAll, replaceFirst, split, startsWith, strip, subSequence, substring, toCharArray, toLowerCase, toString, toUpperCase, trim, valueOf
-- `java/lang/Class` (57): descriptorString, desiredAssertionStatus, enumConstantDirectory, forName, getAnnotation, getAnnotations, getAnnotationsByType, getCanonicalName, getClasses, getClassLoader, getConstructor, getConstructors, getDeclaredAnnotation, getDeclaredAnnotations, getDeclaredAnnotationsByType, getDeclaredClasses, getDeclaredConstructor, getDeclaredConstructors, getDeclaredField, getDeclaredFields, getDeclaredMethod, getDeclaredMethods, getDeclaringClass, getEnclosingClass, getEnumConstants, getEnumConstantsShared, getField, getFields, getGenericInterfaces, getGenericSuperclass, getInterfaces, getMethod, getMethods, getModule, getName, getNestHost, getNestMembers, getPackageName, getPermittedSubclasses, getProtectionDomain, getResourceAsStream, getSimpleName, getTypeName, getTypeParameters, isAnnotation, isAnnotationPresent, isAnonymousClass, isEnum, isLocalClass, isMemberClass, isNestmateOf, isRecord, isSealed, isSynthetic, newInstance
-- `java/util/logging/Logger` (47): config, entering, exiting, fine, finer, finest, getLogger, getName, info, isLoggable, log, logp, logrb, severe, throwing, warning
+- `sun/misc/Unsafe` (76): addressSize, allocateInstance, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, copyMemory, freeMemory, fullFence, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetObject, getBoolean, getBooleanVolatile, getByte, getByteVolatile, getChar, getCharVolatile, getDouble, getDoubleVolatile, getFloat, getFloatVolatile, getInt, getIntVolatile, getLong, getLongVolatile, getObject, getObjectVolatile, getShort, getShortVolatile, loadFence, objectFieldOffset, pageSize, putBoolean, putBooleanVolatile, putByte, putByteVolatile, putChar, putCharVolatile, putDouble, putDoubleVolatile, putFloat, putFloatVolatile, putInt, putIntVolatile, putLong, putLongVolatile, putObject, putObjectVolatile, putOrderedInt, putOrderedLong, putOrderedObject, putShort, putShortVolatile, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, storeFence, unpark
+- `java/lang/String` (73): <init>, charAt, codePointAt, compareTo, concat, contains, endsWith, equals, equalsIgnoreCase, getBytes, getBytesUTF8NoRepl, getChars, hashCode, indexOf, isBlank, isEmpty, join, lastIndexOf, length, matches, newStringNoRepl, newStringNoRepl1, newStringUTF8NoRepl, regionMatches, repeat, replace, replaceAll, replaceFirst, split, startsWith, strip, subSequence, substring, toCharArray, toLowerCase, toString, toUpperCase, trim, valueOf
+- `java/lang/Class` (50): descriptorString, desiredAssertionStatus, enumConstantDirectory, forName, getCanonicalName, getClasses, getClassLoader, getConstructor, getConstructors, getDeclaredClasses, getDeclaredConstructor, getDeclaredConstructors, getDeclaredField, getDeclaredFields, getDeclaredMethod, getDeclaredMethods, getDeclaredPublicMethods, getDeclaringClass, getEnclosingClass, getEnumConstants, getEnumConstantsShared, getField, getFields, getInterfaces, getMethod, getMethods, getModule, getName, getNestHost, getNestMembers, getPackageName, getPermittedSubclasses, getProtectionDomain, getResource, getResourceAsStream, getSimpleName, getTypeName, getTypeParameters, isAnnotation, isAnonymousClass, isEnum, isLocalClass, isMemberClass, isNestmateOf, isRecord, isSealed, isSynthetic, newInstance
 - `java/lang/StrictMath` (43): abs, acos, addExact, asin, atan, atan2, cbrt, ceil, clamp, cos, exp, floor, floorDiv, floorMod, fma, hypot, log, log10, max, min, multiplyExact, pow, round, signum, sin, subtractExact, tan, toDegrees, toIntExact, toRadians
 - `jdk/internal/misc/Unsafe` (39): addressSize, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndExchangeBoolean, compareAndExchangeChar, compareAndSetBoolean, compareAndSetChar, copyMemory, freeMemory, getAndSetObject, getByte, getChar, getObject, getObjectAcquire, getObjectOpaque, getObjectVolatile, getShort, isBigEndian, objectFieldOffset, pageSize, putByte, putChar, putDouble, putFloat, putInt, putLong, putObject, putObjectOpaque, putObjectRelease, putObjectVolatile, putShort, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, unalignedAccess
-- `java/lang/reflect/Field` (32): equals, get, getAnnotation, getBoolean, getByte, getChar, getDeclaredAnnotations, getDeclaringClass, getDouble, getFloat, getGenericType, getInt, getLong, getModifiers, getName, getShort, getType, hashCode, isEnumConstant, isSynthetic, set, setAccessible, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString, toString
+- `java/util/concurrent/atomic/AtomicInteger` (34): <init>, accumulateAndGet, addAndGet, compareAndExchange, compareAndExchangeAcquire, compareAndExchangeRelease, compareAndSet, decrementAndGet, get, getAcquire, getAndAccumulate, getAndAdd, getAndDecrement, getAndIncrement, getAndSet, getAndUpdate, getOpaque, getPlain, incrementAndGet, intValue, lazySet, longValue, set, setOpaque, setPlain, setRelease, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetAcquire, weakCompareAndSetPlain, weakCompareAndSetRelease, weakCompareAndSetVolatile
+- `java/util/concurrent/atomic/AtomicLong` (34): <init>, accumulateAndGet, addAndGet, compareAndExchange, compareAndExchangeAcquire, compareAndExchangeRelease, compareAndSet, decrementAndGet, get, getAcquire, getAndAccumulate, getAndAdd, getAndDecrement, getAndIncrement, getAndSet, getAndUpdate, getOpaque, getPlain, incrementAndGet, intValue, lazySet, longValue, set, setOpaque, setPlain, setRelease, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetAcquire, weakCompareAndSetPlain, weakCompareAndSetRelease, weakCompareAndSetVolatile
 - `java/util/Arrays` (32): asList, copyOf, copyOfRange, equals, fill, hashCode, sort, stream, toString
 - `java/util/BitSet` (32): <init>, and, andNot, cardinality, clear, clone, equals, flip, get, hashCode, intersects, isEmpty, length, nextClearBit, nextSetBit, or, set, size, toByteArray, toLongArray, toString, valueOf, xor
+- `java/lang/reflect/Field` (31): checkCanSetAccessible, equals, get, getBoolean, getByte, getChar, getDeclaringClass, getDouble, getFloat, getGenericType, getInt, getLong, getModifiers, getName, getShort, getType, hashCode, isEnumConstant, isSynthetic, set, setAccessible, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString, toString
 - `java/lang/StringBuffer` (31): <init>, append, charAt, getChars, length, setLength, subSequence, substring
 - `java/lang/StringBuilder` (30): <init>, append, charAt, getChars, length, reverse, setLength, subSequence, substring
 - `java/util/ArrayList` (29): <init>, add, addAll, addFirst, addLast, clear, contains, ensureCapacity, get, getFirst, getLast, indexOf, isEmpty, iterator, lastIndexOf, remove, removeFirst, removeLast, set, size, sort, subList, toArray, trimToSize
 - `java/nio/ByteBuffer` (28): allocate, allocateDirect, array, arrayOffset, clear, flip, get, hasArray, limit, mark, order, position, put, reset, rewind, wrap
 - `java/lang/AbstractStringBuilder` (27): <init>, append, charAt, getChars, length, setLength, subSequence, substring
 - `java/lang/invoke/MethodType` (27): appendParameterTypes, changeParameterType, changeReturnType, descriptorString, dropParameterTypes, fromMethodDescriptorString, generic, genericMethodType, hasPrimitives, insertParameterTypes, methodType, parameterArray, parameterCount, parameterList, parameterType, returnType, toMethodDescriptorString, toString, unwrap, wrap
+- `java/util/concurrent/atomic/AtomicReference` (26): <init>, accumulateAndGet, compareAndExchange, compareAndExchangeAcquire, compareAndExchangeRelease, compareAndSet, get, getAcquire, getAndAccumulate, getAndSet, getAndUpdate, getOpaque, getPlain, lazySet, set, setOpaque, setPlain, setRelease, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetAcquire, weakCompareAndSetPlain, weakCompareAndSetRelease, weakCompareAndSetVolatile
 - `java/util/concurrent/ConcurrentHashMap` (26): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, newKeySet, put, putAll, putIfAbsent, remove, replace, size, toString, values
 - `java/util/Properties` (25): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, getProperty, isEmpty, keySet, put, putAll, putIfAbsent, remove, replace, setProperty, size, toString, values
 - `java/lang/invoke/VarHandle` (24): <init>, accessModeType, accessModeTypeUncached, acquireFence, asDirect, checkAccessModeThenIsDirect, coordinateTypes, describeConstable, fullFence, getMethodHandle, getMethodHandleUncached, hasInvokeExactBehavior, isAccessModeSupported, loadLoadFence, releaseFence, storeStoreFence, throwWrongMethodTypeException, toMethodHandle, toString, unsupported, updateVarForm, varType
 - `java/util/HashMap` (24): <init>, clear, computeIfAbsent, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, newHashMap, put, putAll, putIfAbsent, remove, replace, size, tableSizeFor, values
 - `java/lang/invoke/MethodHandles$Lookup` (23): accessClass, dropLookupMode, findConstructor, findGetter, findSetter, findSpecial, findStatic, findStaticGetter, findStaticSetter, findStaticVarHandle, findVarHandle, findVirtual, hasFullPrivilegeAccess, hasPrivateAccess, in, lookupClass, lookupModes, unreflect, unreflectConstructor, unreflectGetter, unreflectSetter, unreflectSpecial, unreflectVarHandle
+- `java/lang/reflect/Method` (23): checkCanSetAccessible, equals, getDeclaringClass, getExceptionTypes, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getModifiers, getName, getParameterCount, getParameterTypes, getReturnType, getSharedExceptionTypes, getSharedParameterTypes, hashCode, isBridge, isDefault, isSynthetic, isVarArgs, setAccessible, toGenericString, toShortSignature, toString
 - `java/util/Hashtable` (23): <init>, clear, containsKey, containsValue, entrySet, get, getOrDefault, isEmpty, keySet, put, putAll, putIfAbsent, remove, replace, size, toString, values
 - `java/lang/Integer` (22): byteValue, compare, compareTo, doubleValue, equals, floatValue, hashCode, highestOneBit, longValue, lowestOneBit, max, min, parseInt, rotateLeft, rotateRight, shortValue, signum, sum, toHexString, toString, toUnsignedLong
-- `java/lang/reflect/Method` (22): equals, getAnnotation, getDeclaredAnnotations, getDeclaringClass, getExceptionTypes, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getModifiers, getName, getParameterAnnotations, getParameterCount, getParameterTypes, getReturnType, hashCode, isBridge, isDefault, isSynthetic, isVarArgs, setAccessible, toGenericString, toString
-- `java/util/concurrent/atomic/AtomicInteger` (22): <init>, accumulateAndGet, addAndGet, compareAndSet, decrementAndGet, get, getAndAccumulate, getAndAdd, getAndDecrement, getAndIncrement, getAndSet, getAndUpdate, incrementAndGet, intValue, lazySet, longValue, set, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetPlain
-- `java/util/concurrent/atomic/AtomicLong` (22): <init>, accumulateAndGet, addAndGet, compareAndSet, decrementAndGet, get, getAndAccumulate, getAndAdd, getAndDecrement, getAndIncrement, getAndSet, getAndUpdate, incrementAndGet, intValue, lazySet, longValue, set, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetPlain
+- `java/util/concurrent/atomic/AtomicBoolean` (22): <init>, compareAndExchange, compareAndExchangeAcquire, compareAndExchangeRelease, compareAndSet, get, getAcquire, getAndSet, getOpaque, getPlain, lazySet, set, setOpaque, setPlain, setRelease, toString, weakCompareAndSet, weakCompareAndSetAcquire, weakCompareAndSetPlain, weakCompareAndSetRelease, weakCompareAndSetVolatile
 - `java/lang/invoke/MethodHandles` (21): arrayConstructor, arrayLength, constant, dropArguments, empty, exactInvoker, explicitCastArguments, filterArguments, filterReturnValue, foldArguments, guardWithTest, identity, insertArguments, invoker, lookup, privateLookupIn, publicLookup, throwException, zero
 - `java/nio/file/Files` (21): createDirectories, createDirectory, createFile, delete, deleteIfExists, exists, isDirectory, isReadable, isRegularFile, isWritable, newInputStream, notExists, readAllBytes, readAllLines, readString, size, write, writeString
 - `java/lang/Long` (20): byteValue, compare, compareTo, doubleValue, floatValue, hashCode, highestOneBit, intValue, lowestOneBit, max, min, parseLong, rotateLeft, rotateRight, shortValue, signum, sum, toHexString, toString
 - `java/lang/Math` (20): acos, asin, atan, cbrt, clamp, floorDiv, floorMod, hypot, max, min, toDegrees, toIntExact, toRadians
 - `java/util/Collections` (20): addAll, emptyList, emptyMap, emptySet, nCopies, reverse, singleton, singletonList, singletonMap, sort, synchronizedList, synchronizedMap, synchronizedSet, unmodifiableCollection, unmodifiableList, unmodifiableMap, unmodifiableSet
-- `java/lang/reflect/Constructor` (19): equals, getAnnotation, getDeclaredAnnotations, getDeclaringClass, getExceptionTypes, getGenericExceptionTypes, getGenericParameterTypes, getModifiers, getName, getParameterAnnotations, getParameterCount, getParameterTypes, hashCode, isSynthetic, isVarArgs, newInstance, setAccessible, toGenericString, toString
+- `java/lang/reflect/Constructor` (19): checkCanSetAccessible, equals, getDeclaringClass, getExceptionTypes, getGenericExceptionTypes, getGenericParameterTypes, getModifiers, getName, getParameterCount, getParameterTypes, getSharedExceptionTypes, getSharedParameterTypes, hashCode, isSynthetic, isVarArgs, newInstance, setAccessible, toGenericString, toString
 - `java/util/List` (19): addFirst, addLast, getFirst, getLast, of, removeFirst, removeLast, sort
+- `jdk/internal/reflect/ConstantPool` (19): <init>, getClassAt, getClassAtIfLoaded, getClassRefIndexAt, getDoubleAt, getFieldAt, getFieldAtIfLoaded, getFloatAt, getIntAt, getLongAt, getMemberRefInfoAt, getMethodAt, getMethodAtIfLoaded, getNameAndTypeRefIndexAt, getNameAndTypeRefInfoAt, getSize, getStringAt, getTagAt, getUTF8At
 - `java/util/Map` (18): copyOf, entry, getOrDefault, of, putIfAbsent, remove, replace
 - `java/util/HashSet` (15): <init>, add, clear, contains, isEmpty, iterator, newHashSet, remove, size, toArray
-- `java/util/concurrent/atomic/AtomicReference` (14): <init>, accumulateAndGet, compareAndSet, get, getAndAccumulate, getAndSet, getAndUpdate, lazySet, set, toString, updateAndGet, weakCompareAndSet, weakCompareAndSetPlain
 - `java/util/Objects` (14): checkFromIndexSize, checkFromToIndex, checkIndex, equals, hash, hashCode, isNull, nonNull, requireNonNull, requireNonNullElse, toString
 - `java/util/LinkedHashMap` (13): <init>, clear, containsValue, entrySet, get, getOrDefault, keySet, newLinkedHashMap, values
 - `java/util/Set` (13): copyOf, of
@@ -468,20 +468,18 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/lang/Double` (10): byteValue, compareTo, floatValue, intValue, isNaN, longValue, max, min, shortValue
 - `java/lang/Float` (10): byteValue, compareTo, doubleValue, intValue, isNaN, longValue, max, min, shortValue
 - `java/lang/System` (10): clearProperty, getenv, getProperties, getProperty, lineSeparator, load, loadLibrary, setProperty
-- `java/util/concurrent/atomic/AtomicBoolean` (10): <init>, compareAndSet, get, getAndSet, lazySet, set, toString, weakCompareAndSet, weakCompareAndSetPlain
 - `java/lang/Byte` (9): compareTo, doubleValue, floatValue, intValue, longValue, shortValue, toUnsignedInt, toUnsignedLong
 - `java/lang/invoke/MethodHandle` (9): asFixedArity, asType, asVarargsCollector, bindTo, invokeWithArguments, isVarargsCollector, type, withVarargs
 - `java/lang/Short` (9): byteValue, compareTo, doubleValue, floatValue, intValue, longValue, toUnsignedInt, toUnsignedLong
-- `java/lang/reflect/AccessibleObject` (8): getAnnotation, getAnnotations, getDeclaredAnnotation, getDeclaredAnnotations, isAccessible, isAnnotationPresent, setAccessible, trySetAccessible
 - `java/nio/file/Path` (8): compareTo, endsWith, of, resolve, resolveSibling, startsWith, toFile
 - `java/util/stream/Collectors` (8): counting, joining, toList, toSet, toUnmodifiableList, toUnmodifiableSet
 - `jdk/internal/misc/VM` (8): getSavedProperty, initLevel, isBooted, isModuleSystemInited, isShutdown, isSupportedClassFileVersion, isSupportedModuleDescriptorVersion, maxDirectMemory
 - `java/util/stream/Stream` (7): concat, empty, mapMulti, of, ofNullable, toList
-- `java/lang/reflect/Executable` (6): getAnnotation, getDeclaredAnnotations, getGenericExceptionTypes, getGenericParameterTypes, isSynthetic, isVarArgs
 - `java/util/concurrent/ConcurrentHashMap$CollectionView` (6): clear, isEmpty, size, toArray, toString
 - `java/util/concurrent/ConcurrentHashMap$KeySetView` (6): <init>, add, addAll, contains, iterator, remove
 - `java/lang/Error` (5): <init>
 - `java/lang/Exception` (5): <init>
+- `java/lang/reflect/AccessibleObject` (5): checkCanSetAccessible, isAccessible, setAccessible, setAccessible0, trySetAccessible
 - `java/lang/reflect/InvocationTargetException` (5): <init>, getCause, getTargetException
 - `java/lang/RuntimeException` (5): <init>
 - `java/util/LinkedHashSet` (5): <init>, newLinkedHashSet
@@ -491,6 +489,7 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/lang/IndexOutOfBoundsException` (4): <init>
 - `java/lang/invoke/WrongMethodTypeException` (4): <init>
 - `java/lang/NullPointerException` (4): <init>, fillInStackTrace, getMessage
+- `java/lang/reflect/Executable` (4): getGenericExceptionTypes, getGenericParameterTypes, isSynthetic, isVarArgs
 - `java/lang/ReflectiveOperationException` (4): <init>
 - `java/lang/UnsupportedOperationException` (4): <init>
 - `java/util/AbstractMap$SimpleEntry` (4): getKey, getValue, setValue, toString
@@ -532,9 +531,10 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/util/ServiceLoader` (1): iterator
 - `java/util/zip/CRC32` (1): updateBytes
 - `jdk/internal/loader/BootLoader` (1): loadLibrary
+- `jdk/internal/loader/BuiltinClassLoader` (1): findClassOnClassPathOrNull
 - `jdk/internal/reflect/Reflection` (1): verifyMemberAccess
 
-## Host objects standing in behind interface/abstract methods (157)
+## Host objects standing in behind interface/abstract methods (158)
 Go when the class that implements them runs from the JDK.
 
 - `java/nio/ByteBuffer` (30): duplicate, get, getChar, getDouble, getFloat, getInt, getLong, getShort, put, putChar, putDouble, putFloat, putInt, putLong, putShort, slice
@@ -544,7 +544,7 @@ Go when the class that implements them runs from the JDK.
 - `java/util/Map` (12): clear, containsKey, containsValue, entrySet, get, isEmpty, keySet, put, putAll, remove, size, values
 - `java/util/Collection` (10): add, addAll, clear, contains, isEmpty, iterator, remove, size, toArray
 - `java/util/Set` (10): add, addAll, clear, contains, isEmpty, iterator, remove, size, toArray
-- `java/lang/reflect/Executable` (8): getDeclaringClass, getExceptionTypes, getModifiers, getName, getParameterAnnotations, getParameterCount, getParameterTypes, toGenericString
+- `java/lang/reflect/Executable` (9): getDeclaringClass, getExceptionTypes, getModifiers, getName, getParameterCount, getParameterTypes, getSharedExceptionTypes, getSharedParameterTypes, toGenericString
 - `java/util/stream/BaseStream` (5): close, iterator, parallel, sequential, unordered
 - `java/lang/Number` (4): doubleValue, floatValue, intValue, longValue
 - `java/util/concurrent/ConcurrentMap` (4): putIfAbsent, remove, replace
@@ -576,12 +576,12 @@ The real class is in the jars; all of these go.
 - `org/apache/logging/log4j/LogManager` (1): getLogger
 - `org/slf4j/LoggerFactory` (1): getLogger
 
-## Host bodies for methods JDK 21 does not have (520)
+## Host bodies for methods JDK 21 does not have (511)
 
 - `java/nio/MappedMemoryUtils` (83): access0, allocationGranularity0, available0, canonicalize0, canTransferToDirectly0, checkAccess0, close0, closedir, closeIntFD, createDirectory0, createFileExclusively0, delete0, directCopy0, dup, exists0, fchmodatNoFollowSupported0, fstat0, getAppend, getBooleanAttributes0, getcwd, getegid, geteuid, getFilePointer, getgid, getHandle, getLastModifiedTime0, getLength0, getNameMax0, getSpace0, getuid, init, init0, initIDs, isOther0, isRegularFile0, length0, list0, lock0, lstat0, map0, needsPositionLock0, open0, opendir0, position0, posix_fadvise, pread0, preClose0, pwrite0, read0, readBytes, readBytes0, readdir0, readlink0, readv0, realpath0, release0, rename0, seek0, setLastModifiedTime0, setLength, setLength0, setPermission0, setReadOnly0, size0, skip0, stat0, statvfs0, strerror, sync0, transferFrom0, transferTo0, truncate0, unmap0, write, write0, writeBytes, writeBytes0, writev0
 - `java/nio/Buffer` (68): allocate, allocateDirect, array, duplicate, get, getChar, getDouble, getFloat, getInt, getLong, getShort, limit, order, position, put, putChar, putDouble, putFloat, putInt, putLong, putShort, slice, wrap
 - `sun/misc/Unsafe` (59): arrayBaseOffset0, arrayIndexScale0, compareAndExchangeBoolean, compareAndExchangeByte, compareAndExchangeChar, compareAndExchangeInt, compareAndExchangeLong, compareAndExchangeReference, compareAndExchangeShort, compareAndSetBoolean, compareAndSetByte, compareAndSetChar, compareAndSetInt, compareAndSetLong, compareAndSetReference, compareAndSetShort, ensureClassInitialized0, getAndSetReference, getIntAcquire, getIntOpaque, getLongAcquire, getLongOpaque, getObjectAcquire, getObjectOpaque, getReference, getReferenceAcquire, getReferenceOpaque, getReferenceVolatile, isBigEndian, objectFieldOffset0, objectFieldOffset1, putIntOpaque, putIntRelease, putLongOpaque, putLongRelease, putObjectOpaque, putObjectRelease, putReference, putReferenceOpaque, putReferenceRelease, putReferenceVolatile, shouldBeInitialized0, staticFieldBase0, staticFieldOffset0, unalignedAccess, weakCompareAndSetInt, weakCompareAndSetIntAcquire, weakCompareAndSetIntPlain, weakCompareAndSetIntRelease, weakCompareAndSetLong, weakCompareAndSetLongAcquire, weakCompareAndSetLongPlain, weakCompareAndSetLongRelease, weakCompareAndSetReference, weakCompareAndSetReferenceAcquire, weakCompareAndSetReferencePlain, weakCompareAndSetReferenceRelease, writebackPostSync0, writebackPreSync0
-- `java/lang/reflect/AccessibleObject` (37): get, getBoolean, getByte, getChar, getDeclaringClass, getDouble, getExceptionTypes, getFloat, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getGenericType, getInt, getLong, getModifiers, getName, getParameterAnnotations, getParameterCount, getParameterTypes, getReturnType, getShort, getType, isBridge, isDefault, isEnumConstant, isSynthetic, isVarArgs, set, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString
+- `java/lang/reflect/AccessibleObject` (39): get, getBoolean, getByte, getChar, getDeclaringClass, getDouble, getExceptionTypes, getFloat, getGenericExceptionTypes, getGenericParameterTypes, getGenericReturnType, getGenericType, getInt, getLong, getModifiers, getName, getParameterCount, getParameterTypes, getReturnType, getSharedExceptionTypes, getSharedParameterTypes, getShort, getType, isBridge, isDefault, isEnumConstant, isSynthetic, isVarArgs, set, setBoolean, setByte, setChar, setDouble, setFloat, setInt, setLong, setShort, toGenericString, toShortSignature
 - `java/util/stream/BaseStream` (27): allMatch, anyMatch, collect, concat, count, distinct, empty, filter, findAny, findFirst, flatMap, forEach, forEachOrdered, limit, map, mapMulti, noneMatch, of, ofNullable, peek, reduce, skip, sorted, toArray, toList
 - `java/lang/CharSequence` (25): append, getChars, reverse, setLength, substring
 - `java/lang/Appendable` (24): append, charAt, getChars, length, reverse, setLength, subSequence, substring
@@ -591,13 +591,12 @@ The real class is in the jars; all of these go.
 - `java/lang/Iterable` (18): add, addAll, clear, contains, get, indexOf, isEmpty, newHashSet, newLinkedHashSet, remove, set, size, stream, subList, toArray
 - `java/util/Collection` (16): *, add, ensureCapacity, get, getFirst, getLast, indexOf, lastIndexOf, newHashSet, newLinkedHashSet, remove, removeFirst, removeLast, set, subList, trimToSize
 - `java/lang/StringBuffer` (10): append, reverse
-- `java/util/logging/Logger` (10): debug, error, fatal, isDebugEnabled, isErrorEnabled, isInfoEnabled, isTraceEnabled, isWarnEnabled, trace, warn
 - `java/lang/NoSuchElementException` (8): <init>, addSuppressed, fillInStackTrace, getCause, getMessage, initCause, printStackTrace, toString
 - `java/lang/StringBuilder` (8): append
 - `jdk/internal/misc/Unsafe` (6): compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, putOrderedInt, putOrderedLong, putOrderedObject
+- `java/lang/reflect/Constructor` (5): getGenericReturnType, getReturnType, isBridge, isDefault, toShortSignature
+- `java/lang/reflect/Executable` (5): getGenericReturnType, getReturnType, isBridge, isDefault, toShortSignature
 - `java/nio/file/Path` (5): get, of, toAbsolutePath, toRealPath
-- `java/lang/reflect/Constructor` (4): getGenericReturnType, getReturnType, isBridge, isDefault
-- `java/lang/reflect/Executable` (4): getGenericReturnType, getReturnType, isBridge, isDefault
 - `java/util/concurrent/ConcurrentMap` (4): getProperty, keySet, setProperty
 - `java/util/HashMap` (4): getProperty, keySet, setProperty
 - `java/util/Hashtable` (4): getProperty, keySet, setProperty
@@ -605,7 +604,6 @@ The real class is in the jars; all of these go.
 - `java/util/Map` (4): getProperty, keySet, setProperty
 - `java/util/concurrent/ConcurrentHashMap` (3): getProperty, setProperty
 - `sun/nio/fs/UnixNativeDispatcher` (3): endmntent, getmntent0, setmntent0
-- `java/lang/Class` (2): getGenericInterfaces, getInterfaces
 - `java/lang/String` (2): newStringUTF8NoRepl, valueOf
 - `java/util/concurrent/ConcurrentHashMap$KeySetView` (2): newHashSet, newLinkedHashSet
 - `java/util/List` (2): ensureCapacity, trimToSize
@@ -614,7 +612,6 @@ The real class is in the jars; all of these go.
 - `java/io/PrintStream$1` (1): lock
 - `java/lang/Math` (1): clamp
 - `java/lang/StrictMath` (1): clamp
-- `java/lang/Thread` (1): sleepNanos0
 - `java/util/HashSet` (1): newLinkedHashSet
 - `java/util/Properties` (1): keySet
 

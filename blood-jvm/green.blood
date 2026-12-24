@@ -466,10 +466,11 @@ pub fn try_green_native(
         green_wait(mut vm, jval_as_ref(args[0u64])?.to_u64(), jval_as_long(args[1u64])?, sp, locals_top)?
         return .Some(.None)
     }
-    if thread_class && (name == "sleep0" || name == "sleepNanos0") {
+    if thread_class && (name == "sleep0" || name == "sleepNanos0" || name == "sleepMillis") {
         vm.state.native_calls += 1u64
         if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
-        let nanos = jval_as_long(args[0u64])?
+        let given = jval_as_long(args[0u64])?
+        let nanos = if name == "sleepMillis" { given * 1000000i64 } else { given }
         if nanos <= 0i64 {
             green_block(mut vm, .Ready, sp, locals_top)
         } else if vm.state.green.current == 0u32 {
@@ -479,6 +480,16 @@ pub fn try_green_native(
         }
         if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
         return .Some(.None)
+    }
+    // The collector clears no references, so the list `ReferenceHandler` waits for never gets an entry.
+    if owner == "java/lang/ref/Reference" && name == "waitForReferencePendingList" {
+        vm.state.native_calls += 1u64
+        green_block(mut vm, .Park { until: 0u64 }, sp, locals_top)
+        return .Some(.None)
+    }
+    if owner == "java/lang/ref/Reference" && name == "getAndClearReferencePendingList" {
+        vm.state.native_calls += 1u64
+        return .Some(.Some(jval_null()))
     }
     if thread_class && (name == "yield0" || name == "onSpinWait") {
         vm.state.native_calls += 1u64

@@ -143,7 +143,17 @@ priv fn exec_method_frame(
                 green_notify(mut vm.state, jval_as_ref(native_args.view_of()[0u64])?.to_u64(), mname == "notifyAll")
                 return .None
             }
-            if try_green_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            // JDK 17 declares these blocking points natively under the names later releases wrap.
+            let blocking = if cname == "java/lang/Object" && mname == "wait" {
+                "wait0"
+            } else if cname == "java/lang/Thread" && mname == "sleep" {
+                "sleepMillis"
+            } else if cname == "java/lang/Thread" && mname == "yield" {
+                "yield0"
+            } else {
+                mname.clone()
+            }
+            if try_green_native(mut vm, cname, blocking, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
                 return ret
             }
             if try_host_native(cname, mname, mdesc, native_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(ret) {

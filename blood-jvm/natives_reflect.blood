@@ -48,9 +48,9 @@ pub fn format_simple_class_name(cname: str) -> str {
 
 /// `Class.getTypeName`: arrays read as `int[]`, not their descriptor.
 /// @derived java/lang/Class.getTypeName
-priv fn format_type_name(cname: str) -> str {
+pub fn format_java_type_name(cname: str) -> str {
     if !cname.starts_with("[") { return format_java_class_name(cname) }
-    "${format_type_name(field_desc_to_class_name(cname[1u64..cname.len()].clone()))}[]"
+    "${format_java_type_name(field_desc_to_class_name(cname[1u64..cname.len()].clone()))}[]"
 }
 
 pub fn class_name_to_field_desc(cname: str) -> str {
@@ -100,7 +100,11 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
         .CollectorObj { .. } => "java/util/stream/Collector"
         .ClassObj { .. } => "java/lang/Class"
         .ReflectFieldObj { .. } => "java/lang/reflect/Field"
-        .ReflectMethodObj { .. } => "java/lang/reflect/Method"
+        .ReflectMethodObj { idx: midx } => if heap.reflect_methods.view_of()[midx.to_u64()].name == "<init>" {
+            "java/lang/reflect/Constructor"
+        } else {
+            "java/lang/reflect/Method"
+        }
         .PathObj { .. } => "java/nio/file/Path"
         .LookupObj { .. } => "java/lang/invoke/MethodHandles$$Lookup"
         .MethodTypeObj { .. } => "java/lang/invoke/MethodType"
@@ -479,16 +483,16 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 _ => fail .TypeMismatch { detail: "Class method on non-Class" }
             }
             if name == "getName" && desc == "()Ljava/lang/String;" {
-                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_java_class_name(cname)) }))
+                return .Some(.Some(.Ref { id: state.heap.intern_string(format_java_class_name(cname)) }))
             }
             if name == "getSimpleName" && desc == "()Ljava/lang/String;" {
-                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_simple_class_name(cname)) }))
+                return .Some(.Some(.Ref { id: state.heap.intern_string(format_simple_class_name(cname)) }))
             }
             if name == "descriptorString" && desc == "()Ljava/lang/String;" {
                 return .Some(.Some(.Ref { id: state.heap.alloc_string(class_name_to_field_desc(cname)) }))
             }
             if (name == "getCanonicalName" || name == "getTypeName") && desc == "()Ljava/lang/String;" {
-                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_type_name(cname)) }))
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_java_type_name(cname)) }))
             }
             if name == "desiredAssertionStatus" && desc == "()Z" {
                 return .Some(.Some(jval_int(0i32)))
@@ -537,7 +541,8 @@ priv fn try_phase3_stream_and_reflect_native_b(
             }
             if name == "getModifiers" && desc == "()I" {
                 let mods = if find_loaded_class_idx(classes, cname) is .Some(cid) {
-                    classes[cid].access_flags.to_i32()
+                    let own = classes[cid].reflect.member_flags ?? classes[cid].access_flags
+                    (own & 0xffdfu16).to_i32()
                 } else { 1i32 }
                 return .Some(.Some(jval_int(mods)))
             }
@@ -676,24 +681,13 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
                 let param_arr = jval_as_ref(args[2u64])?
                 let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
-                let cur_opt = find_loaded_class_idx(classes, cname)
-                while cur_opt is .Some(cid) {
-                    for m in classes[cid].methods.view_of() {
-                        if m.name == mname && m.descriptor.starts_with(param_prefix) && (m.access_flags & ACC_PUBLIC) != 0u16 {
-                            let is_st = (m.access_flags & ACC_STATIC) != 0u16
-                            let mid = state.heap.alloc_reflect_method(
-                                classes[cid].handle.clone(),
-                                m.name.clone(),
-                                m.descriptor.clone(),
-                                is_st,
-                                m.access_flags,
-                            )
-                            return .Some(.Some(.Ref { id: mid }))
-                        }
-                    }
-                    cur_opt = match classes[cid].super_id {
-                        .Some(sid) => .Some(sid.to_u64())
-                        .None => .None
+                for found in public_methods(classes, cname).view_of() {
+                    let c = classes[found.0]
+                    let m = c.methods.view_of()[found.1]
+                    if m.name == mname && m.descriptor.starts_with(param_prefix) {
+                        let is_st = (m.access_flags & ACC_STATIC) != 0u16
+                        let mid = state.heap.alloc_reflect_method(c.handle.clone(), m.name.clone(), m.descriptor.clone(), is_st, m.access_flags)
+                        return .Some(.Some(.Ref { id: mid }))
                     }
                 }
                 let ex = state.heap.alloc_host_exception("java/lang/NoSuchMethodException", "${cname}.${mname}${param_prefix}")
@@ -788,6 +782,13 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         state.heap.reflect_fields[rfi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
                         return .Some(.None)
                     }
+                    if name == "setAccessible0" && desc == "(Z)Z" {
+                        state.heap.reflect_fields[rfi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
+                        return .Some(.Some(args[1u64]))
+                    }
+                    if name == "checkCanSetAccessible" && desc == "(Ljava/lang/Class;)V" {
+                        return .Some(.None)
+                    }
                     if name == "trySetAccessible" && desc == "()Z" {
                         state.heap.reflect_fields[rfi.to_u64()].accessible = true
                         return .Some(.Some(jval_int(1i32)))
@@ -805,7 +806,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         accessible: rf_view.accessible,
                     }
                     if name == "getName" && desc == "()Ljava/lang/String;" {
-                        return .Some(.Some(.Ref { id: state.heap.alloc_string(rf.name.clone()) }))
+                        return .Some(.Some(.Ref { id: state.heap.intern_string(rf.name.clone()) }))
                     }
                     if name == "getModifiers" && desc == "()I" {
                         return .Some(.Some(jval_int(rf.access_flags.to_i32())))
@@ -867,6 +868,14 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         state.heap.reflect_methods[rmi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
                         return .Some(.None)
                     }
+                    if name == "setAccessible0" && desc == "(Z)Z" {
+                        state.heap.reflect_methods[rmi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
+                        return .Some(.Some(args[1u64]))
+                    }
+                    // The VM opens every package to reflection, so the module check always passes.
+                    if name == "checkCanSetAccessible" && desc == "(Ljava/lang/Class;)V" {
+                        return .Some(.None)
+                    }
                     if name == "trySetAccessible" && desc == "()Z" {
                         state.heap.reflect_methods[rmi.to_u64()].accessible = true
                         return .Some(.Some(jval_int(1i32)))
@@ -879,7 +888,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                     let rm_desc = state.heap.reflect_methods.view_of()[rmi.to_u64()].desc.clone()
                     let rm_flags = state.heap.reflect_methods.view_of()[rmi.to_u64()].access_flags
                     if name == "getName" && desc == "()Ljava/lang/String;" {
-                        return .Some(.Some(.Ref { id: state.heap.alloc_string(move rm_name) }))
+                        return .Some(.Some(.Ref { id: state.heap.intern_string(move rm_name) }))
                     }
                     if name == "getModifiers" && desc == "()I" {
                         return .Some(.Some(jval_int(rm_flags.to_i32())))
@@ -895,7 +904,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         let pds = parse_method_param_descs(rm_desc)
                         return .Some(.Some(jval_int(pds.len().to_i32())))
                     }
-                    if name == "getParameterTypes" && desc == "()[Ljava/lang/Class;" {
+                    if (name == "getParameterTypes" || name == "getSharedParameterTypes") && desc == "()[Ljava/lang/Class;" {
                         let pds = parse_method_param_descs(rm_desc)
                         let refs: Vec<u32> = Vec.with_capacity(pds.len())
                         for pd in pds.view_of() {

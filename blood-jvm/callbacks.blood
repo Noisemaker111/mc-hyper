@@ -100,6 +100,19 @@ priv fn try_callback_host_native_c(
                 if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("interruptLock") is .Some(ls) {
                     t_fs[ls] = .Ref { id: vm.state.heap.alloc_instance(0u32, []) }
                 }
+                // JDK 17 keeps on the Thread what later releases moved into its FieldHolder.
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("group") is .Some(gs) {
+                    t_fs[gs] = .Ref { id: main_tg_ref }
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("priority") is .Some(ps) {
+                    t_fs[ps] = jval_int(5i32)
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("threadStatus") is .Some(ss) {
+                    t_fs[ss] = jval_int(5i32)
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("blockerLock") is .Some(ls) {
+                    t_fs[ls] = .Ref { id: vm.state.heap.alloc_instance(0u32, []) }
+                }
                 vm.state.main_thread_ref = vm.state.heap.alloc_instance(tcid, move t_fs)
             } else {
                 vm.state.main_thread_ref = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
@@ -328,6 +341,14 @@ priv fn try_callback_host_native_c(
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
             if vm.pack_module_of(cn) is .Some(mref) {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(.Ref { id: mref }))
+            }
+            // A JDK class belongs to a boot layer module, and code compares that module by identity
+            // (`Proxy` opens each proxy package to `Proxy.class.getModule()`).
+            let element = if is_primitive_class_name(cn) || cn.starts_with("[") { "java/lang/Object" } else { cn.clone() }
+            let _layer = ensure_boot_layer(mut vm, sp + call_args.len(), next_local_base)?
+            if vm.pack_module_of(element) is .Some(mref) {
                 vm.state.native_calls += 1u64
                 return .Some(.Some(.Ref { id: mref }))
             }
@@ -820,12 +841,15 @@ priv fn try_callback_host_native_e(
     }
 
     // ── Ensure class loaded before java/lang/Class reflection queries ──
-    if has_recv && owner == "java/lang/Class" && (mname == "getDeclaredField" || mname == "getField" || mname == "getDeclaredFields" || mname == "getFields" || mname == "getDeclaredMethod" || mname == "getMethod" || mname == "getDeclaredMethods" || mname == "getMethods" || mname == "getDeclaredConstructor" || mname == "getConstructor" || mname == "getDeclaredConstructors" || mname == "getConstructors") {
+    if has_recv && owner == "java/lang/Class" && (mname == "isEnum" || mname == "isInterface" || mname == "getModifiers"
+        || mname == "isAnnotation" || mname == "isSynthetic" || mname == "isRecord" || mname == "getDeclaredField" || mname == "getField" || mname == "getDeclaredFields" || mname == "getFields" || mname == "getDeclaredMethod" || mname == "getMethod" || mname == "getDeclaredMethods" || mname == "getMethods" || mname == "getDeclaredConstructor" || mname == "getConstructor" || mname == "getDeclaredConstructors" || mname == "getConstructors") {
         let cr = jval_as_ref(call_args[0u64])?
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
             if !is_primitive_class_name(cname) && !cname.starts_with("[") && !cname.starts_with("java/lang/invoke/") {
                 let _loaded = vm.try_ensure_class_loaded(cname)?
+                // Member methods come from every supertype, loaded or not yet.
+                if mname == "getMethod" || mname == "getMethods" { load_supertypes(mut vm, cname)? }
             }
         }
     }
@@ -847,4 +871,18 @@ priv fn try_callback_host_native_e(
         }
     }
     .None
+}
+
+/// @derived JVMS §5.3.5 loading of superclasses and superinterfaces
+priv fn load_supertypes(mut vm: Vm, cname: str) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let pending: Vec<str> = [cname.clone()]
+    let at = 0u64
+    while at < pending.len() {
+        let name = pending.view_of()[at].clone()
+        at += 1u64
+        let .Some(cid) = vm.try_ensure_class_loaded(name)? else { continue }
+        let c = vm.classes.view_of()[cid.to_u64()]
+        if !c.super_name.is_empty() && c.super_name != "java/lang/Object" { pending.push(c.super_name.clone()) }
+        for i in c.interface_names.view_of() { pending.push(i.clone()) }
+    }
 }

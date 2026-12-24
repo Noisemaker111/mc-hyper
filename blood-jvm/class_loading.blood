@@ -226,6 +226,7 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
         methods: move methods,
         method_map: move method_map,
         signature: cf.signature.clone(),
+        reflect: copy_reflect(cf.reflect),
     }
     vm.classes.push(move lc)
     vm.class_map.insert(move handle, class_id)
@@ -685,4 +686,20 @@ priv fn read_be_i32(code: [u8], pos: u64) -> i32 {
 
 priv fn branch_target(pc: u64, offset: i32) -> u64 {
     (pc.to_i64() + offset.to_i64()).to_u64()
+}
+
+/// @derived JVMS §4.7
+priv fn copy_reflect(from: ReflectAttrs) -> ReflectAttrs {
+    let members: Map<str, MemberAttrs> = Map.new()
+    for key in from.members.keys_view() {
+        let .Some(a) = from.members.get_view(key) else { continue }
+        members.insert(key.clone(), MemberAttrs {
+            annotations: a.annotations.clone(),
+            parameter_annotations: a.parameter_annotations.clone(),
+            type_annotations: a.type_annotations.clone(),
+            annotation_default: a.annotation_default.clone(),
+            exceptions: a.exceptions.clone(),
+        })
+    }
+    ReflectAttrs { members: move members, utf8: from.utf8.clone(), member_flags: from.member_flags }
 }
