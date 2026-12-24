@@ -1,0 +1,657 @@
+/// What a stack carries (wear, name, enchantments, potion, colours, banner, pot, trim, stew,
+/// fireworks) between the server's 1.21.1 components and each client's form, both ways: item NBT
+/// before 1.20.5, that release's own components from 1.20.5 and their bytes from 1.21.5.
+namespace refract
+
+// The server's registries in wire order (1.21.1), which is how its components number them.
+priv const SERVER_ENCHANTMENTS: str = "aqua_affinity bane_of_arthropods binding_curse blast_protection breach channeling density depth_strider efficiency feather_falling fire_aspect fire_protection flame fortune frost_walker impaling infinity knockback looting loyalty luck_of_the_sea lure mending multishot piercing power projectile_protection protection punch quick_charge respiration riptide sharpness silk_touch smite soul_speed sweeping_edge swift_sneak thorns unbreaking vanishing_curse wind_burst"
+priv const SERVER_EFFECTS: str = "speed slowness haste mining_fatigue strength instant_health instant_damage jump_boost nausea regeneration resistance fire_resistance water_breathing invisibility blindness night_vision hunger weakness poison wither health_boost absorption saturation glowing levitation luck unluck slow_falling conduit_power dolphins_grace bad_omen hero_of_the_village darkness trial_omen raid_omen wind_charged weaving oozing infested"
+priv const SERVER_PATTERNS: str = "base border bricks circle creeper cross curly_border diagonal_left diagonal_right diagonal_up_left diagonal_up_right flow flower globe gradient gradient_up guster half_horizontal half_horizontal_bottom half_vertical half_vertical_right mojang piglin rhombus skull small_stripes square_bottom_left square_bottom_right square_top_left square_top_right straight_cross stripe_bottom stripe_center stripe_downleft stripe_downright stripe_left stripe_middle stripe_right stripe_top triangle_bottom triangle_top triangles_bottom triangles_top"
+/// The banner pattern codes of item NBT before 1.20.5, in the order of `SERVER_PATTERNS`.
+priv const PATTERN_CODES: str = "b bo bri mc cre cr cbo ld rd lud rud flw flo glb gra gru gus hh hhb vh vhr moj pig mr sku ss bl br tl tr sc bs cs dls drs ls ms rs ts bt tt bts tts"
+priv const SERVER_TRIM_MATERIALS: str = "amethyst copper diamond emerald gold iron lapis netherite quartz redstone"
+priv const SERVER_TRIM_PATTERNS: str = "bolt coast dune eye flow host raiser rib sentry shaper silence snout spire tide vex ward wayfinder wild"
+priv const DYES: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
+priv const SHAPES: str = "small_ball large_ball star creeper burst"
+/// A pot's faces in the order the server lists its sherds; 26.4 names them.
+priv const POT_FACES: str = "back left right front"
+/// `DyeColor.getFireworkColor` in dye order; the server holds no other firework colour.
+priv const FIREWORK_RGB: [u32; 16] = [0xf0f0f0u32, 0xeb8844u32, 0xc354cdu32, 0x6689d3u32, 0xdecf2au32, 0x41cd34u32, 0xd88198u32, 0x434343u32, 0xabababu32, 0x287697u32, 0x7b2fbeu32, 0x253192u32, 0x51301au32, 0x3b511au32, 0xb3312cu32, 0x1e1b1bu32]
+/// Enchantment numbers before 1.13, and the names they stand for.
+priv const OLD_ENCHANTMENTS: str = "0:protection 1:fire_protection 2:feather_falling 3:blast_protection 4:projectile_protection 5:respiration 6:aqua_affinity 7:thorns 8:depth_strider 9:frost_walker 10:binding_curse 16:sharpness 17:smite 18:bane_of_arthropods 19:knockback 20:fire_aspect 21:looting 22:sweeping_edge 32:efficiency 33:silk_touch 34:unbreaking 35:fortune 48:power 49:punch 50:flame 51:infinity 61:luck_of_the_sea 62:lure 70:mending 71:vanishing_curse"
+
+priv fn word(list: str, i: i64) -> str {
+    let words = list.split(" ")
+    if i >= 0 && i.to_u64() < words.len() { words[i.to_u64()].clone() } else { "" }
+}
+
+priv fn bare(name: str) -> str {
+    if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+}
+
+/// The position of `name`, with or without its namespace, or -1.
+priv fn at_word(list: str, name: str) -> i64 {
+    let want = bare(name)
+    let words = list.split(" ")
+    for i in 0..words.len() {
+        if words[i] == want { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn at_name(names: Vec<str>, name: str) -> i64 {
+    let want = bare(name)
+    for i in 0..names.len() {
+        if bare(names[i]) == want { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn old_enchantment_id(name: str) -> i64 {
+    for pair in OLD_ENCHANTMENTS.split(" ") {
+        let kv = pair.split(":")
+        if kv[1] == name { return number_of(kv[0]) }
+    }
+    -1
+}
+
+priv fn old_enchantment_name(id: i64) -> str {
+    for pair in OLD_ENCHANTMENTS.split(" ") {
+        let kv = pair.split(":")
+        if number_of(kv[0]) == id { return kv[1].clone() }
+    }
+    ""
+}
+
+priv fn number_of(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 }
+}
+
+priv fn dye_of_rgb(rgb: i64) -> bool {
+    for i in 0u64..16u64 {
+        if FIREWORK_RGB[i].to_u64().to_i64() == rgb { return true }
+    }
+    false
+}
+
+/// The `data` of component `want` on a stack in either component form.
+priv fn data_of(d: Doc, stack: u32, want: str) -> Option<u32> {
+    let .Some(list) = d.find(stack, "components") else { return .None }
+    for i in 0..d.count(list) {
+        let c = d.at(list, i)
+        if d.string(c, "type") == want { return d.find(c, "data") }
+    }
+    .None
+}
+
+/// The words of a custom name: a bare string, or a compound's `text`.
+pub fn name_words(d: Doc, id: u32) -> str {
+    if d.n[id.to_u64()].kind == K_STR { d.n[id.to_u64()].s.clone() } else { d.string(id, "text") }
+}
+
+/// A registry holder's number, whatever this release's schema calls the field.
+priv fn holder_id(d: Doc, holder: u32) -> i64 {
+    if d.n[holder.to_u64()].kind != K_STRUCT { return d.as_int(holder) }
+    for i in 0..d.count(holder) {
+        let k = d.at(holder, i)
+        if d.n[k.to_u64()].kind == K_INT { return d.as_int(k) }
+    }
+    -1
+}
+
+priv fn int_array(mut d: Doc, parent: u32, name: str, values: Vec<i64>) {
+    let a = d.nbt(11u8)
+    d.n[a.to_u64()].kind = K_LIST
+    for i in 0..values.len() {
+        let v = d.int(values[i])
+        d.push(a, v)
+    }
+    d.set(parent, name, a)
+}
+
+// ---- server components to item NBT ----------------------------------------------------
+
+priv fn enchantment_tags(mut d: Doc, stack: u32, tag: u32, old: bool) {
+    let listed = false
+    for stored in [false, true] {
+        let .Some(data) = data_of(d, stack, if stored { "stored_enchantments" } else { "enchantments" }) else { continue }
+        let .Some(list) = d.find(data, "enchantments") else { continue }
+        let out = d.nbt(9u8)
+        for i in 0..d.count(list) {
+            let e = d.at(list, i)
+            let id = d.num(e, "id")
+            let name = word(SERVER_ENCHANTMENTS, id)
+            if name.is_empty() || old && old_enchantment_id(name) < 0 { continue }
+            let one = d.nbt(10u8)
+            if old { d.nbt_int(one, "id", 2u8, old_enchantment_id(name)) } else { d.nbt_str(one, "id", "minecraft:${name}") }
+            d.nbt_int(one, "lvl", 2u8, d.num(e, "level"))
+            d.push(out, one)
+        }
+        if d.count(out) == 0 { continue }
+        d.set(tag, if stored { "StoredEnchantments" } else if old { "ench" } else { "Enchantments" }, out)
+        listed = true
+    }
+    // The glint with nothing to list: one empty entry.
+    if !listed && data_of(d, stack, "enchantment_glint_override").is_some() {
+        let out = d.nbt(9u8)
+        let one = d.nbt(10u8)
+        d.push(out, one)
+        d.set(tag, if old { "ench" } else { "Enchantments" }, out)
+    }
+}
+
+priv fn block_tag(t: Tables, mut d: Doc, stack: u32, tag: u32, old: bool) {
+    let held = d.nbt(10u8)
+    if data_of(d, stack, "base_color") is .Some(c) {
+        let dye = d.as_int(c)
+        d.nbt_int(held, "Base", 3u8, if old { 15 - dye } else { dye })
+    }
+    if data_of(d, stack, "banner_patterns") is .Some(data) && d.find(data, "layers") is .Some(layers) && d.count(layers) > 0 {
+        let out = d.nbt(9u8)
+        for i in 0..d.count(layers) {
+            let layer = d.at(layers, i)
+            let .Some(holder) = d.find(layer, "pattern") else { continue }
+            let code = word(PATTERN_CODES, holder_id(d, holder))
+            if code.is_empty() { continue }
+            let one = d.nbt(10u8)
+            d.nbt_str(one, "Pattern", code)
+            let dye = d.num(layer, "colorId")
+            d.nbt_int(one, "Color", 3u8, if old { 15 - dye } else { dye })
+            d.push(out, one)
+        }
+        d.set(held, "Patterns", out)
+    }
+    if data_of(d, stack, "pot_decorations") is .Some(data) && d.find(data, "decorations") is .Some(sherds) && d.count(sherds) == 4 {
+        let out = d.nbt(9u8)
+        for i in 0..4u64 {
+            let id = d.as_int(d.at(sherds, i))
+            if id < 0 || id.to_u64() >= t.item_names.len() { return }
+            let one = d.add(Node { kind: K_STR, tag: 8u8, s: "minecraft:${bare(t.item_names[id.to_u64()])}" })
+            d.push(out, one)
+        }
+        d.set(held, "sherds", out)
+        d.nbt_str(held, "id", "minecraft:decorated_pot")
+    }
+    if d.count(held) > 0 { d.set(tag, "BlockEntityTag", held) }
+}
+
+priv fn explosion_tag(mut d: Doc, e: u32) -> u32 {
+    let one = d.nbt(10u8)
+    let shape: str = d.string(e, "shape")
+    let at = at_word(SHAPES, shape)
+    d.nbt_int(one, "Type", 1u8, if at >= 0 { at } else { d.num(e, "shape") })
+    for fade in [false, true] {
+        let .Some(list) = d.find(e, if fade { "fadeColors" } else { "colors" }) else { continue }
+        if d.count(list) == 0 { continue }
+        let values: Vec<i64> = []
+        for i in 0..d.count(list) { values.push(d.as_int(d.at(list, i))) }
+        int_array(mut d, one, if fade { "FadeColors" } else { "Colors" }, values)
+    }
+    if d.num(e, "hasTrail") != 0 { d.nbt_int(one, "Trail", 1u8, 1) }
+    if d.num(e, "hasTwinkle") != 0 { d.nbt_int(one, "Flicker", 1u8, 1) }
+    one
+}
+
+/// Adds everything a server stack carries, but its name and book, to the old item tag.
+pub fn item_tag(t: Tables, mut d: Doc, stack: u32, tag: u32) {
+    let old: bool = numeric(t.proto)
+    if data_of(d, stack, "repair_cost") is .Some(v) { d.nbt_int(tag, "RepairCost", 3u8, d.as_int(v)) }
+    enchantment_tags(mut d, stack, tag, old)
+    block_tag(t, mut d, stack, tag, old)
+    if data_of(d, stack, "trim") is .Some(data) && d.find(data, "material") is .Some(m) && d.find(data, "pattern") is .Some(p) {
+        let material = word(SERVER_TRIM_MATERIALS, holder_id(d, m))
+        let pattern = word(SERVER_TRIM_PATTERNS, holder_id(d, p))
+        if !material.is_empty() && !pattern.is_empty() {
+            let trim = d.nbt(10u8)
+            d.nbt_str(trim, "material", "minecraft:${material}")
+            d.nbt_str(trim, "pattern", "minecraft:${pattern}")
+            d.set(tag, "Trim", trim)
+        }
+    }
+    if data_of(d, stack, "suspicious_stew_effects") is .Some(data) && d.find(data, "effects") is .Some(list) && d.count(list) > 0 {
+        // 1.20.2 named the effect.
+        let named: bool = t.proto >= P_1_20_2
+        let out = d.nbt(9u8)
+        for i in 0..d.count(list) {
+            let e = d.at(list, i)
+            let id = d.num(e, "effect")
+            let one = d.nbt(10u8)
+            if named {
+                d.nbt_str(one, "id", "minecraft:${word(SERVER_EFFECTS, id)}")
+                d.nbt_int(one, "duration", 3u8, d.num(e, "duration"))
+            } else {
+                d.nbt_int(one, "EffectId", 1u8, id + 1)
+                d.nbt_int(one, "EffectDuration", 3u8, d.num(e, "duration"))
+            }
+            d.push(out, one)
+        }
+        d.set(tag, if named { "effects" } else { "Effects" }, out)
+    }
+    if data_of(d, stack, "fireworks") is .Some(data) {
+        let rocket = d.nbt(10u8)
+        d.nbt_int(rocket, "Flight", 1u8, d.num(data, "flightDuration"))
+        let stars = d.nbt(9u8)
+        if d.find(data, "explosions") is .Some(list) {
+            for i in 0..d.count(list) {
+                let one = explosion_tag(mut d, d.at(list, i))
+                d.push(stars, one)
+            }
+        }
+        d.set(rocket, "Explosions", stars)
+        d.set(tag, "Fireworks", rocket)
+    }
+    if data_of(d, stack, "firework_explosion") is .Some(e) {
+        let one = explosion_tag(mut d, e)
+        d.set(tag, "Explosion", one)
+    }
+    if data_of(d, stack, "dyed_color") is .Some(data) {
+        let rgb: i64 = if d.n[data.to_u64()].kind == K_STRUCT { d.num(data, "color") } else { d.as_int(data) }
+        let display = if d.find(tag, "display") is .Some(held) { held } else { d.nbt(10u8) }
+        d.nbt_int(display, "color", 3u8, rgb)
+        d.set(tag, "display", display)
+    }
+}
+
+// ---- building server components ------------------------------------------------------
+
+priv fn add(mut d: Doc, out: u32, kind: str, data: u32) {
+    let c = d.object()
+    d.set_str(c, "type", kind)
+    d.set(c, "data", data)
+    d.push(out, c)
+}
+
+priv fn add_int(mut d: Doc, out: u32, kind: str, v: i64) {
+    let data = d.int(v)
+    add(mut d, out, kind, data)
+}
+
+priv fn add_name(mut d: Doc, out: u32, name: u32, stand_in: str) {
+    let words = name_words(d, name)
+    if words.is_empty() || words == stand_in { return }
+    let data = d.add(Node { kind: K_STR, tag: 8u8, s: words })
+    add(mut d, out, "custom_name", data)
+}
+
+priv fn add_enchantment(mut d: Doc, list: u32, id: i64, level: i64) {
+    if id < 0 || level <= 0 || level > 255 || d.count(list) >= 64 { return }
+    let e = d.object()
+    d.set_int(e, "id", id)
+    d.set_int(e, "level", level)
+    d.push(list, e)
+}
+
+priv fn add_enchantments(mut d: Doc, out: u32, stored: bool, list: u32) {
+    if d.count(list) == 0 { return }
+    let data = d.object()
+    d.set(data, "enchantments", list)
+    d.set_int(data, "showTooltip", 1)
+    d.set_int(data, "showInTooltip", 1)
+    add(mut d, out, if stored { "stored_enchantments" } else { "enchantments" }, data)
+}
+
+priv fn add_potion(mut d: Doc, out: u32, id: i64) {
+    if id < 0 { return }
+    let data = d.object()
+    d.set_int(data, "potionId", id)
+    let none: Vec<u32> = []
+    let effects = d.add(Node { kind: K_LIST, kids: none })
+    d.set(data, "customEffects", effects)
+    add(mut d, out, "potion_contents", data)
+}
+
+priv fn add_dye(mut d: Doc, out: u32, rgb: i64) {
+    let data = d.object()
+    d.set_int(data, "color", rgb & 0xffffff)
+    d.set_int(data, "showTooltip", 1)
+    add(mut d, out, "dyed_color", data)
+}
+
+priv fn add_layer(mut d: Doc, layers: u32, pattern: i64, dye: i64) {
+    if pattern < 0 || dye < 0 || dye > 15 || d.count(layers) >= 6 { return }
+    let holder = d.object()
+    d.set_int(holder, "patternId", pattern)
+    let layer = d.object()
+    d.set(layer, "pattern", holder)
+    d.set_int(layer, "colorId", dye)
+    d.push(layers, layer)
+}
+
+priv fn add_layers(mut d: Doc, out: u32, layers: u32) {
+    if d.count(layers) == 0 { return }
+    let data = d.object()
+    d.set(data, "layers", layers)
+    add(mut d, out, "banner_patterns", data)
+}
+
+priv fn add_trim(mut d: Doc, out: u32, material: i64, pattern: i64) {
+    if material < 0 || pattern < 0 { return }
+    let m = d.object()
+    d.set_int(m, "materialId", material)
+    let p = d.object()
+    d.set_int(p, "patternId", pattern)
+    let data = d.object()
+    d.set(data, "material", m)
+    d.set(data, "pattern", p)
+    d.set_int(data, "showInTooltip", 1)
+    add(mut d, out, "trim", data)
+}
+
+priv fn add_stew(mut d: Doc, out: u32, effect: i64, duration: i64) {
+    if effect < 0 { return }
+    let e = d.object()
+    d.set_int(e, "effect", effect)
+    d.set_int(e, "duration", duration)
+    let list = d.list()
+    d.push(list, e)
+    let data = d.object()
+    d.set(data, "effects", list)
+    add(mut d, out, "suspicious_stew_effects", data)
+}
+
+priv fn add_pot(mut d: Doc, out: u32, sherds: Vec<i64>) {
+    if sherds.len() != 4 { return }
+    let list = d.list()
+    for i in 0..4u64 {
+        if sherds[i] < 0 { return }
+        let v = d.int(sherds[i])
+        d.push(list, v)
+    }
+    let data = d.object()
+    d.set(data, "decorations", list)
+    add(mut d, out, "pot_decorations", data)
+}
+
+/// The server's explosion for one with shape `shape` and the colour lists given; `.None` where it
+/// holds a shape or colour the server cannot.
+priv fn server_explosion(mut d: Doc, shape: i64, colors: Option<u32>, fade: Option<u32>, trail: bool, twinkle: bool) -> Option<u32> {
+    let name = word(SHAPES, shape)
+    if name.is_empty() { return .None }
+    let one = d.object()
+    d.set_str(one, "shape", name)
+    for second in [false, true] {
+        let kept = d.list()
+        let from: Option<u32> = if second { fade } else { colors }
+        if from is .Some(list) {
+            if d.count(list) > 8 { return .None }
+            for i in 0..d.count(list) {
+                let rgb = d.as_int(d.at(list, i))
+                if !dye_of_rgb(rgb) { return .None }
+                let v = d.int(rgb)
+                d.push(kept, v)
+            }
+        }
+        d.set(one, if second { "fadeColors" } else { "colors" }, kept)
+    }
+    d.set_int(one, "hasTrail", if trail { 1 } else { 0 })
+    d.set_int(one, "hasTwinkle", if twinkle { 1 } else { 0 })
+    .Some(one)
+}
+
+priv fn add_rocket(mut d: Doc, out: u32, flight: i64, stars: u32) {
+    if flight < 0 || flight > 255 || d.count(stars) > 7 { return }
+    let data = d.object()
+    d.set_int(data, "flightDuration", flight)
+    d.set(data, "explosions", stars)
+    add(mut d, out, "fireworks", data)
+}
+
+// ---- item NBT to server components ---------------------------------------------------
+
+priv fn tag_explosion(mut d: Doc, e: u32) -> Option<u32> {
+    let colors = d.find(e, "Colors")
+    let fade = d.find(e, "FadeColors")
+    server_explosion(mut d, d.num(e, "Type"), colors, fade, d.num(e, "Trail") != 0, d.num(e, "Flicker") != 0)
+}
+
+/// The server components an old client's item tag stands for, added to `out`. `stand_in` is the
+/// name Refract itself gave the stack, which is not the player's.
+pub fn components_from_tag(t: Tables, mut d: Doc, tag: u32, out: u32, stand_in: str) {
+    let old: bool = numeric(t.proto)
+    if d.find(tag, "Damage") is .Some(v) && d.as_int(v) > 0 { add_int(mut d, out, "damage", d.as_int(v)) }
+    if d.find(tag, "RepairCost") is .Some(v) && d.as_int(v) > 0 { add_int(mut d, out, "repair_cost", d.as_int(v)) }
+    if d.find(tag, "display") is .Some(display) {
+        if d.find(display, "Name") is .Some(n) {
+            // 1.13 on writes the name as a JSON component.
+            let held: u32 = if old { n } else { component_of(mut d, d.n[n.to_u64()].s.clone()) }
+            add_name(mut d, out, held, stand_in)
+        }
+        if d.find(display, "color") is .Some(c) { add_dye(mut d, out, d.as_int(c)) }
+    }
+    for stored in [false, true] {
+        let .Some(list) = d.find(tag, if stored { "StoredEnchantments" } else if old { "ench" } else { "Enchantments" }) else { continue }
+        let kept = d.list()
+        for i in 0..d.count(list) {
+            let e = d.at(list, i)
+            let .Some(id) = d.find(e, "id") else { continue }
+            let name = if d.n[id.to_u64()].kind == K_STR { d.n[id.to_u64()].s.clone() } else { old_enchantment_name(d.as_int(id)) }
+            add_enchantment(mut d, kept, at_word(SERVER_ENCHANTMENTS, name), d.num(e, "lvl"))
+        }
+        add_enchantments(mut d, out, stored, kept)
+    }
+    if d.find(tag, "Potion") is .Some(p) { add_potion(mut d, out, at_name(t.potion_names, d.n[p.to_u64()].s)) }
+    if d.find(tag, "BlockEntityTag") is .Some(held) {
+        if d.find(held, "Base") is .Some(c) {
+            let dye = d.as_int(c)
+            add_int(mut d, out, "base_color", if old { 15 - dye } else { dye })
+        }
+        if d.find(held, "Patterns") is .Some(list) {
+            let layers = d.list()
+            for i in 0..d.count(list) {
+                let layer = d.at(list, i)
+                let code: str = d.string(layer, "Pattern")
+                let dye = d.num(layer, "Color")
+                add_layer(mut d, layers, at_word(PATTERN_CODES, code), if old { 15 - dye } else { dye })
+            }
+            add_layers(mut d, out, layers)
+        }
+        if d.find(held, "sherds") is .Some(list) {
+            let sherds: Vec<i64> = []
+            for i in 0..d.count(list) { sherds.push(at_name(t.item_names, d.n[d.at(list, i).to_u64()].s)) }
+            add_pot(mut d, out, sherds)
+        }
+    }
+    if d.find(tag, "Trim") is .Some(trim) {
+        let material: str = d.string(trim, "material")
+        let pattern: str = d.string(trim, "pattern")
+        add_trim(mut d, out, at_word(SERVER_TRIM_MATERIALS, material), at_word(SERVER_TRIM_PATTERNS, pattern))
+    }
+    if d.find(tag, "Effects") is .Some(list) && d.count(list) > 0 {
+        let e = d.at(list, 0)
+        add_stew(mut d, out, d.num(e, "EffectId") - 1, d.num(e, "EffectDuration"))
+    }
+    if d.find(tag, "effects") is .Some(list) && d.count(list) > 0 {
+        let e = d.at(list, 0)
+        let id: str = d.string(e, "id")
+        add_stew(mut d, out, at_word(SERVER_EFFECTS, id), d.num(e, "duration"))
+    }
+    if d.find(tag, "Fireworks") is .Some(rocket) {
+        let stars = d.list()
+        if d.find(rocket, "Explosions") is .Some(list) {
+            for i in 0..d.count(list) {
+                if tag_explosion(mut d, d.at(list, i)) is .Some(one) { d.push(stars, one) }
+            }
+        }
+        add_rocket(mut d, out, d.num(rocket, "Flight"), stars)
+    }
+    if d.find(tag, "Explosion") is .Some(e) && tag_explosion(mut d, e) is .Some(one) { add(mut d, out, "firework_explosion", one) }
+}
+
+// ---- a 1.20.5+ client's components to the server's -----------------------------------
+
+/// The value of one component in the client's own layout; from 1.21.5 it arrives as bytes.
+priv fn client_value(t: Tables, mut d: Doc, component: u32) -> Option<u32> {
+    let .Some(data) = d.find(component, "data") else { return .None }
+    if d.n[data.to_u64()].kind != K_BYTES { return .Some(data) }
+    let .Some(kind) = d.find(component, "type") else { return .None }
+    let number: i64 = d.n[kind.to_u64()].i
+    let raw = std.bytes.Bytes.new()
+    put_var(mut raw, number.to_i32())
+    raw.push_bytes(d.n[data.to_u64()].b.view_of())
+    for i in 0..t.client.named_names.len() {
+        if t.client.named_names[i] != "SlotComponent" { continue }
+        let c = Cur {}
+        let scope: Vec<u32> = []
+        let bytes = raw.view_of()
+        return try {
+            let whole = decode(t.client, t.client.named[i], bytes, mut c, mut d, mut scope)?
+            d.find(whole, "data")
+        } catch {
+            Bad.Schema | Bad.Truncated | Bad.VarInt | Bad.Length | Bad.Utf8 | Bad.Inflate => .None,
+        }
+    }
+    .None
+}
+
+/// The server's number for a number of the client's `registry`, going by name.
+priv fn server_number(t: Tables, registry: str, server: str, id: i64) -> i64 {
+    let theirs = codec_keys(t, registry)
+    if id < 0 || theirs.is_empty() { return id }
+    if id.to_u64() >= theirs.len() { return -1 }
+    at_word(server, theirs[id.to_u64()])
+}
+
+priv fn server_trim(mine: Vec<i32>, id: i64) -> i64 {
+    if mine.is_empty() { return id }
+    for i in 0..mine.len() {
+        if mine[i].to_i64() == id { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn client_explosion(mut d: Doc, e: u32) -> Option<u32> {
+    let shape: str = d.string(e, "shape")
+    let at = at_word(SHAPES, shape)
+    let colors = d.find(e, "colors")
+    let fade = d.find(e, "fadeColors")
+    server_explosion(mut d, if at >= 0 { at } else { d.num(e, "shape") }, colors, fade, d.num(e, "hasTrail") != 0, d.num(e, "hasTwinkle") != 0)
+}
+
+priv fn client_component(t: Tables, mut d: Doc, kind: str, v: u32, out: u32, stand_in: str) {
+    if kind == "damage" || kind == "repair_cost" {
+        if d.as_int(v) > 0 { add_int(mut d, out, kind, d.as_int(v)) }
+    } else if kind == "base_color" {
+        add_int(mut d, out, kind, d.as_int(v))
+    } else if kind == "custom_name" {
+        add_name(mut d, out, v, stand_in)
+    } else if kind == "enchantments" || kind == "stored_enchantments" {
+        let .Some(list) = d.find(v, "enchantments") else { return }
+        let kept = d.list()
+        for i in 0..d.count(list) {
+            let e = d.at(list, i)
+            let id = d.num(e, "id")
+            // 1.20.6 numbers them its own way; later releases take the server's registry.
+            let mine: i64 = if t.enchantments.is_empty() { id }
+                else if id >= 0 && id.to_u64() < t.enchantments.len() { at_word(SERVER_ENCHANTMENTS, t.enchantments[id.to_u64()]) }
+                else { -1 }
+            add_enchantment(mut d, kept, mine, d.num(e, "level"))
+        }
+        add_enchantments(mut d, out, kind == "stored_enchantments", kept)
+    } else if kind == "potion_contents" {
+        if d.find(v, "potionId") is .Some(id) && d.n[id.to_u64()].kind != K_NULL { add_potion(mut d, out, d.as_int(id)) }
+    } else if kind == "dyed_color" {
+        add_dye(mut d, out, if d.n[v.to_u64()].kind == K_STRUCT { d.num(v, "color") } else { d.as_int(v) })
+    } else if kind == "banner_patterns" {
+        let .Some(list) = d.find(v, "layers") else { return }
+        let layers = d.list()
+        for i in 0..d.count(list) {
+            let layer = d.at(list, i)
+            let .Some(holder) = d.find(layer, "pattern") else { continue }
+            let id = server_number(t, "minecraft:banner_pattern", SERVER_PATTERNS, holder_id(d, holder))
+            add_layer(mut d, layers, id, d.num(layer, "colorId"))
+        }
+        add_layers(mut d, out, layers)
+    } else if kind == "trim" {
+        let .Some(m) = d.find(v, "material") else { return }
+        let .Some(p) = d.find(v, "pattern") else { return }
+        add_trim(mut d, out, server_trim(t.trim_materials, holder_id(d, m)), server_trim(t.trim_patterns, holder_id(d, p)))
+    } else if kind == "pot_decorations" {
+        let sherds: Vec<i64> = []
+        if d.find(v, "decorations") is .Some(list) {
+            for i in 0..d.count(list) { sherds.push((t.items_back.lookup(d.as_int(d.at(list, i))) ?? -1).to_i64()) }
+        } else {
+            for face in POT_FACES.split(" ") {
+                if d.find(v, face) is .Some(stack) && d.n[stack.to_u64()].kind == K_STRUCT {
+                    sherds.push((t.items_back.lookup(d.num(stack, "itemId")) ?? -1).to_i64())
+                } else {
+                    sherds.push(at_name(t.item_names, "brick"))
+                }
+            }
+        }
+        add_pot(mut d, out, sherds)
+    } else if kind == "suspicious_stew_effects" {
+        let .Some(list) = d.find(v, "effects") else { return }
+        if d.count(list) == 0 { return }
+        let e = d.at(list, 0)
+        add_stew(mut d, out, d.num(e, "effect"), d.num(e, "duration"))
+    } else if kind == "fireworks" {
+        let stars = d.list()
+        if d.find(v, "explosions") is .Some(list) {
+            for i in 0..d.count(list) {
+                if client_explosion(mut d, d.at(list, i)) is .Some(one) { d.push(stars, one) }
+            }
+        }
+        add_rocket(mut d, out, d.num(v, "flightDuration"), stars)
+    } else if kind == "firework_explosion" {
+        if client_explosion(mut d, v) is .Some(one) { add(mut d, out, "firework_explosion", one) }
+    }
+}
+
+/// The server components of a 1.20.5+ client's stack, added to `out`.
+pub fn components_from_client(t: Tables, mut d: Doc, stack: u32, out: u32, stand_in: str) {
+    let .Some(list) = d.find(stack, "components") else { return }
+    for i in 0..d.count(list) {
+        let c = d.at(list, i)
+        let kind: str = d.string(c, "type")
+        // Books have their own reader; names and keys Refract adds are not the player's.
+        if at_word("damage repair_cost base_color custom_name enchantments stored_enchantments potion_contents dyed_color banner_patterns trim pot_decorations suspicious_stew_effects fireworks firework_explosion", kind) < 0 { continue }
+        if client_value(t, mut d, c) is .Some(v) { client_component(t, mut d, kind, v, out, stand_in) }
+    }
+}
+
+// ---- server components a 1.20.5+ client numbers its own way ---------------------------
+
+/// The name of the server's enchantment number `id`, or "".
+pub fn server_enchantment_name(id: i64) -> str {
+    let name = word(SERVER_ENCHANTMENTS, id)
+    if name.is_empty() { "" } else { "minecraft:${name}" }
+}
+
+/// Renumbers banner patterns and pot sherds to the client's registries; false drops the component.
+pub fn client_numbers(t: Tables, mut d: Doc, kind: str, data: u32) -> bool {
+    if kind == "banner_patterns" {
+        let theirs = codec_keys(t, "minecraft:banner_pattern")
+        if theirs.is_empty() { return true }
+        let .Some(list) = d.find(data, "layers") else { return false }
+        for i in 0..d.count(list) {
+            let .Some(holder) = d.find(d.at(list, i), "pattern") else { return false }
+            let to = at_name(theirs, word(SERVER_PATTERNS, holder_id(d, holder)))
+            if to < 0 { return false }
+            d.set_int(holder, "patternId", to)
+        }
+    } else if kind == "pot_decorations" {
+        let .Some(list) = d.find(data, "decorations") else { return false }
+        if d.count(list) != 4 { return false }
+        let brick = at_name(t.item_names, "brick")
+        let faces = POT_FACES.split(" ")
+        for i in 0..4u64 {
+            let v = d.at(list, i).to_u64()
+            let id = d.n[v].i
+            if id < 0 || id.to_u64() >= t.items.len() || t.items[id.to_u64()] == 0 { return false }
+            d.n[v].i = t.items[id.to_u64()].to_i64()
+            // 26.4 holds a stack a face, and none for plain brick.
+            if t.proto >= P_26_4 && id != brick {
+                let stack = d.object()
+                d.set_int(stack, "itemId", d.n[v].i)
+                d.set_int(stack, "itemCount", 1)
+                d.set_int(stack, "addedComponentCount", 0)
+                d.set_int(stack, "removedComponentCount", 0)
+                d.set(data, faces[i], stack)
+            }
+        }
+    }
+    true
+}
+
+/// Whether two registry names are one, with or without their namespace.
+pub fn same_name(a: str, b: str) -> bool { bare(a) == bare(b) }

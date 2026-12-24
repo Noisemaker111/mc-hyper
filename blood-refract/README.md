@@ -75,12 +75,14 @@ under the recipe's name.
 uncounted chunk palettes, clock updates and fluid counts (26.1), and input packets for sneaking and
 attacking. Their clicks carry item hashes; the server keeps its own stacks and corrects any slot.
 
-Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew,
-armour trim renumbered to the client's own registries) keep those components on 1.21.1 to 26.4.1 clients. Not translated: clients before 1.20.5 see the plain
-item (no old-NBT form is written), pot sherds are dropped on every client but 1.21–1.21.1, and
-creative-mode copies from a translated client lose every component but a map id and book content. 1.20.5/1.20.6 decoration is
-untested: minecraft-data's 1.20.6 recipe list has one serializer a stock server does not, so the
-test client cannot finish reading the join.
+What an item carries (`components.blood`) reaches every version and comes back: wear, anvil repair
+cost, custom name, enchantments and stored enchantments, potion, dye colour, shield colour and banner
+layers, pot sherds, armour trim, stew effect, fireworks, map id and book. Before 1.20.5 it is item
+NBT, after that the release's own components (their bytes from 1.21.5), with registries renumbered by
+name. A creative-mode copy from any client keeps all of it. Where a release has nothing to draw it
+with (pot sherds, trims or potions on old clients) the data still survives the copy, and 1.8 draws
+every potion as its plain bottle. Lore, attribute modifiers, custom data and container contents are
+not held by the server, so no client gets them.
 
 ### What a client is shown
 
@@ -155,8 +157,7 @@ bun install --cwd e2e && bun install --cwd gen   # also adds the drafted 26.2+ l
 blood test refract_tests.blood
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
 node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
-node e2e/maps.cjs <mchyper-blood>     # a saved map held by each client version
-node e2e/books.cjs <mchyper-blood>    # each version writes, signs, opens and copies a book
+node e2e/items.cjs <mchyper-blood>    # decorated items, a saved map and books, one release per item format
 # REFRACT_VERSIONS=1.9.4,1.21.1 limits either run
 # Stock decoders over every packet of a run, 26.x only (their jars are not obfuscated):
 REFRACT_DUMP=/tmp/dump node e2e/mchyper.cjs ... && bun oracle/check.ts /tmp/dump 26.1 26.2 26.3 26.4 26.4.1

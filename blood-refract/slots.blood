@@ -65,7 +65,8 @@ priv fn old_tag(t: Tables, mut d: Doc, stack: u32, server_id: i64, legacy: bool)
     let name = ""
     let damage: i64 = if component(d, stack, "damage") is .Some(v) { d.as_int(v) } else { 0 }
     if component(d, stack, "custom_name") is .Some(v) {
-        name = json_component(d, v)
+        // Before 1.13 a name is its words; 1.13 on reads a JSON component.
+        name = if legacy { name_words(d, v) } else { json_component(d, v) }
     }
     if t.custom_by_server.lookup(server_id) is .Some(at) {
         let key = t.custom[at].key.to_i64()
@@ -92,21 +93,13 @@ priv fn old_tag(t: Tables, mut d: Doc, stack: u32, server_id: i64, legacy: bool)
     }
     // 1.13 to 1.20.4 name a map's id in its tag.
     if !legacy && component(d, stack, "map_id") is .Some(v) { d.nbt_int(tag, "map", 3u8, d.as_int(v)) }
-    // 1.9 to 1.20.4 name the potion; 1.8 numbers potions by item damage and gets none.
-    if t.proto != P_1_8 && component(d, stack, "potion_contents") is .Some(v) && d.find(v, "potionId") is .Some(id) {
+    // 1.9 to 1.20.4 name the potion. 1.8 draws potions by item damage and only carries the name.
+    if component(d, stack, "potion_contents") is .Some(v) && d.find(v, "potionId") is .Some(id) {
         let at = d.as_int(id)
         if at >= 0 && at.to_u64() < t.potion_names.len() { d.nbt_str(tag, "Potion", "minecraft:${t.potion_names[at.to_u64()]}") }
     }
     book_tag(mut d, stack, tag)
-    let stored: bool = component(d, stack, "stored_enchantments").is_some()
-    if stored || component(d, stack, "enchantment_glint_override").is_some() || component(d, stack, "enchantments") is .Some(_) {
-        if stored || component(d, stack, "enchantments") is .Some(e) && d.find(e, "enchantments") is .Some(list) && d.count(list) > 0 {
-            let ench = d.nbt(9u8)
-            let one = d.nbt(10u8)
-            d.push(ench, one)
-            d.set(tag, if legacy { "ench" } else { "Enchantments" }, ench)
-        }
-    }
+    item_tag(t, mut d, stack, tag)
     tag
 }
 
@@ -115,7 +108,7 @@ pub fn stack_id(d: Doc, stack: u32) -> i64 {
     if d.num(stack, "itemCount") <= 0 { 0 } else { d.num(stack, "itemId") }
 }
 
-priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32) {
+priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
     let count = d.num(stack, "itemCount")
     let server_id = d.num(stack, "itemId")
     if numeric(t.proto) {
@@ -162,7 +155,7 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
     d.set_int(stack, "itemId", mapped)
     let kept = d.list()
     if d.find(stack, "components") is .Some(list) {
-        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects", "trim", "writable_book_content", "written_book_content"]
+        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects", "trim", "pot_decorations", "writable_book_content", "written_book_content"]
         for i in 0..d.count(list) {
             let c = d.at(list, i)
             let kind = d.string(c, "type")
@@ -173,8 +166,9 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
                 if d.find(c, "data") is .Some(data) && d.find(data, "color") is .Some(rgb) { d.set(c, "data", rgb) }
             }
             if kind == "trim" && (d.find(c, "data") is .None || d.find(c, "data") is .Some(data) && !remap_trim(t, mut d, data)) { continue }
+            if (kind == "banner_patterns" || kind == "pot_decorations") && d.find(c, "data") is .Some(data) && !client_numbers(t, mut d, kind, data) { continue }
             if !t.enchantments.is_empty() && (kind == "enchantments" || kind == "stored_enchantments") {
-                if d.find(c, "data") is .Some(data) { remap_enchantments(t, enchantments, mut d, data) }
+                if d.find(c, "data") is .Some(data) { remap_enchantments(t, mut d, data) }
             }
             for k in 0..safe.len() {
                 if safe[k] == kind {
@@ -222,17 +216,17 @@ priv fn remap_trim(t: Tables, mut d: Doc, data: u32) -> bool {
     true
 }
 
-/// The client's own number for a server enchantment, or -1. `server` is the server's order.
-priv fn remap_enchantments(t: Tables, server: Vec<str>, mut d: Doc, data: u32) {
+/// Renumbers server enchantments to the client's built-in ids, dropping those it lacks.
+priv fn remap_enchantments(t: Tables, mut d: Doc, data: u32) {
     let .Some(list) = d.find(data, "enchantments") else { return }
     let kept: Vec<u32> = []
     for i in 0..d.count(list) {
         let e = d.at(list, i)
         let id = d.num(e, "id")
-        if id < 0 || id.to_u64() >= server.len() { continue }
-        let name = server[id.to_u64()].clone()
+        let name = server_enchantment_name(id)
+        if name.is_empty() { continue }
         for k in 0..t.enchantments.len() {
-            if "minecraft:${t.enchantments[k]}" == name {
+            if same_name(t.enchantments[k], name) {
                 d.set_int(e, "id", k.to_i64())
                 kept.push(e)
                 break
@@ -261,6 +255,11 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
     let server_id: i64 = 0
     let count: i64 = 0
     let map_id: i64 = -1
+    // Read before the stack is cleared.
+    let held: Option<u32> = d.find(stack, "components")
+    let tag: Option<u32> = if numeric(t.proto) || nbt_slots(t.proto) { d.find(stack, "nbtData") } else { .None }
+    // A numbered tool's wear is its item damage.
+    let wear: i64 = 0
     let book: Option<u32> = if !numeric(t.proto) && !nbt_slots(t.proto) { book_from_components(mut d, stack) }
         else if d.find(stack, "nbtData") is .Some(n) { book_from_tag(mut d, n) }
         else { .None }
@@ -295,6 +294,8 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
                     server_id = v.to_i64()
                 } else if t.items_back.lookup(id * 65536) is .Some(v) {
                     server_id = v.to_i64()
+                    // 1.8 numbers potions here.
+                    if id != FILLED_MAP && id != 373 && id != 438 && id != 441 { wear = meta }
                 }
             }
         }
@@ -349,6 +350,20 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
         d.push(a, c)
     }
     if book is .Some(c) { d.push(a, c) }
+    if wear > 0 {
+        let c = d.object()
+        d.set_str(c, "type", "damage")
+        d.set_int(c, "data", wear)
+        d.push(a, c)
+    }
+    let stand_in: str = if t.custom_by_server.lookup(server_id) is .Some(at) { t.custom[at].display.clone() } else { "" }
+    if tag is .Some(n) { components_from_tag(t, mut d, n, a, stand_in) }
+    if !numeric(t.proto) && !nbt_slots(t.proto) {
+        // `stack` was cleared above, so its components are read through a copy.
+        let copy = d.object()
+        if held is .Some(list) { d.set(copy, "components", list) }
+        components_from_client(t, mut d, copy, a, stand_in)
+    }
     d.set_int(stack, "addedComponentCount", d.count(a).to_i64())
     d.set(stack, "components", a)
     let b = d.list()
@@ -357,17 +372,11 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
 
 /// Rewrites every item stack in a packet for the other side.
 pub fn convert_slots(t: Tables, mut d: Doc, root: u32, to_server: bool) {
-    let server_order: Vec<str> = []
-    convert_slots_ordered(t, server_order, mut d, root, to_server)
-}
-
-/// The same, with the server's enchantment order for clients that number them themselves.
-pub fn convert_slots_ordered(t: Tables, enchantments: Vec<str>, mut d: Doc, root: u32, to_server: bool) {
     let todo: Vec<u32> = [root]
     while !todo.is_empty() {
         let id = try { todo.pop()? } catch { NotFound => break }
         if d.n[id.to_u64()].slot {
-            if to_server { slot_to_server(t, mut d, id) } else { slot_to_client(t, enchantments, mut d, id) }
+            if to_server { slot_to_server(t, mut d, id) } else { slot_to_client(t, mut d, id) }
             continue
         }
         for i in 0..d.count(id) {
