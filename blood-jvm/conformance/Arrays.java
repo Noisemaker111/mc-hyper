@@ -106,9 +106,38 @@ public class Arrays {
         }
     }
 
+    static final class Holder { static Class<?> getClass(int i) { return int.class; } }
+
+    static void queries() {
+        Object[] things = { "s", 1, 2L, new int[1], new String[1], Color.RED, new Same(1), int.class, new Object() };
+        Class<?>[] types = { int.class, void.class, int[].class, String[][].class, Runnable.class, java.util.Map.Entry.class, String.class, Color.class };
+        java.util.concurrent.ConcurrentHashMap<String, Integer> map = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicLong wide = new java.util.concurrent.atomic.AtomicLong(1L << 40);
+        java.util.concurrent.atomic.AtomicReference<Object> ref = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.ConcurrentLinkedQueue<String> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        for (int round = 0; round < 3; round++) {
+            for (Object o : things) note(o.getClass().getSimpleName());
+            for (Class<?> c : types) note("" + (c.isPrimitive() ? 'p' : '-') + (c.isArray() ? 'a' : '-') + (c.isInterface() ? 'i' : '-'));
+            for (int i = 0; i < 40; i++) { map.merge("k" + (i % 7), 1, Integer::sum); count.incrementAndGet(); }
+            note(map.get("k3") + "/" + map.size() + "/" + map.get("absent") + "/" + count.get());
+            note(count.compareAndSet(0, 5) + " " + count.compareAndSet(count.get(), 5) + " " + count.get());
+            note(wide.compareAndSet(1L, 2L) + " " + wide.compareAndSet(wide.get(), wide.get() + 1) + " " + wide.get());
+            Object first = new Object();
+            note(ref.compareAndSet(first, "no") + " " + ref.compareAndSet(ref.get(), first) + " " + (ref.get() == first));
+            queue.add("q" + round);
+            note(queue.size() + " " + queue.peek());
+            queue.poll();
+            java.lang.ref.WeakReference<Object> weak = new java.lang.ref.WeakReference<>(first);
+            note(weak.refersTo(first) + " " + weak.refersTo(null) + " " + weak.refersTo(ref));
+        }
+        note(Holder.getClass(1).getName());
+    }
+
     public static void main(String[] args) throws Exception {
         typeSites();
         leaves();
+        queries();
         kinds(new String[1]);
         kinds(new Integer[0]);
         kinds(new Object[0]);

@@ -90,6 +90,8 @@ Type-test and literal sites (same host, Java microbenchmark matching HotSpot, ms
 
 A warm ATM10 launch up to the first bytecode (468 mods, weave and index cached): 1.44 → 0.39-0.45 s. Every launch re-hashed all mod jars to find its cached weave; unchanged jars are now recognised by their file stamps.
 
+`Unsafe` reference access and `Class` queries moved to the same path (same host, microbenchmark matching HotSpot, before → after, HotSpot `-Xint` in brackets): 300k `isPrimitive` 140 → 19 ms (19); 300k `getClass` 71 → 14 ms (21); 60k `ConcurrentHashMap` put and get 226 → 92 ms (32). A 500M-bytecode Vanilla boot loads the same 4276 classes in 5.8 → 5.6 s, inside this host's noise.
+
 A boot now needs fewer bytecodes for the same work, so the two boot rows understate the gain. Codecs, maps and zips did not move: they are frame entry, field access and dispatch, which is next.
 
 ## Headless JVM startup — 1.21.1 and 1.20.1

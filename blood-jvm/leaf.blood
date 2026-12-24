@@ -47,6 +47,8 @@ priv const LEAF_CALL: u32 = 3u32
 /// The leaf body for a resolved method reference, if it has one.
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
+    let vm_boundary = unsafe_leaf_id(owner, name, desc)
+    if vm_boundary != LEAF_NONE { return vm_boundary }
     if owner == "java/lang/String" {
         if name == "charAt" && desc == "(I)C" { return LEAF_CHAR_AT }
         if name == "length" && desc == "()I" { return LEAF_LENGTH }
@@ -117,6 +119,7 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
         vm.state.eval_stack[at] = .Ref { id: vm.state.main_thread_ref }
         return LEAF_VALUE
     }
+    if id >= LEAF_CAS_INT { return run_unsafe_leaf(id, op, at, mut vm)? }
     let a0 = vm.state.eval_stack.view_of()[at]
     if (id >= LEAF_STRING_GET_BYTES && id <= LEAF_COMPARE_TO) || id == LEAF_SUBSTRING_FROM { return run_string_leaf(id, at, a0, mut vm.state) }
     if id == LEAF_BYTES_HASH {

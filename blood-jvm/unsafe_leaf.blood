@@ -1,0 +1,122 @@
+/// Leaf bodies (`leaf.blood`) for the `Unsafe` accessors the JDK's concurrent classes live on, and the `Class`,
+/// `Reference` and `VM` queries beside them. Each reuses the host native's own read, write and compare.
+namespace jvm
+
+pub const LEAF_CAS_INT: u32 = 40u32
+pub const LEAF_CAS_LONG: u32 = 41u32
+pub const LEAF_CAS_REF: u32 = 42u32
+/// `getReference` and `getReferenceVolatile`, which also see a host `String`'s `value`. Primitive gets and puts
+/// go to `native_mem.blood` first and stay there.
+pub const LEAF_GET_FIELD: u32 = 43u32
+pub const LEAF_GET_REF_ORDERED: u32 = 44u32
+pub const LEAF_PUT_ORDERED: u32 = 45u32
+pub const LEAF_IS_PRIMITIVE: u32 = 46u32
+pub const LEAF_IS_ARRAY: u32 = 47u32
+pub const LEAF_IS_INTERFACE: u32 = 48u32
+pub const LEAF_GET_CLASS: u32 = 49u32
+pub const LEAF_REFERS_TO: u32 = 50u32
+pub const LEAF_VM_READY: u32 = 51u32
+
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn unsafe_leaf_id(owner: str, name: str, desc: str) -> u32 {
+    // `getClass` is final in `Object`, so every owner names the same method.
+    if name == "getClass" && desc == "()Ljava/lang/Class;" { return LEAF_GET_CLASS }
+    if owner == "jdk/internal/misc/Unsafe" {
+        if name == "compareAndSetInt" && desc == "(Ljava/lang/Object;JII)Z" { return LEAF_CAS_INT }
+        if name == "compareAndSetLong" && desc == "(Ljava/lang/Object;JJJ)Z" { return LEAF_CAS_LONG }
+        if name == "compareAndSetReference" && desc == "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z" { return LEAF_CAS_REF }
+        if desc == "(Ljava/lang/Object;J)Ljava/lang/Object;" {
+            if name == "getReference" || name == "getReferenceVolatile" { return LEAF_GET_FIELD }
+            if name == "getReferenceAcquire" || name == "getReferenceOpaque" { return LEAF_GET_REF_ORDERED }
+        }
+        if name == "putReferenceRelease" || name == "putReferenceOpaque" || name == "putIntRelease" || name == "putIntOpaque" || name == "putLongRelease" || name == "putLongOpaque" { return LEAF_PUT_ORDERED }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/Class" && desc == "()Z" {
+        if name == "isPrimitive" { return LEAF_IS_PRIMITIVE }
+        if name == "isArray" { return LEAF_IS_ARRAY }
+        if name == "isInterface" { return LEAF_IS_INTERFACE }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/ref/Reference" && name == "refersTo0" && desc == "(Ljava/lang/Object;)Z" { return LEAF_REFERS_TO }
+    if owner == "jdk/internal/misc/VM" && desc == "()Z" && (name == "isBooted" || name == "isModuleSystemInited") { return LEAF_VM_READY }
+    LEAF_NONE
+}
+
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn run_unsafe_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 fails { JvmError } {
+    if id == LEAF_VM_READY {
+        vm.state.eval_stack[at] = jval_int(1i32)
+        return LEAF_VALUE
+    }
+    let r = leaf_ref(vm.state.eval_stack.view_of()[at])
+    if r == 0u32 { return LEAF_MISS }
+    if id == LEAF_GET_CLASS {
+        // A class file may declare a static `getClass()`, which has no receiver.
+        if op == 0xb8u8 { return LEAF_MISS }
+        match vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+            .Instance { .. } | .StringObj { .. } | .RefArray { .. } | .IntArray { .. } | .LongArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .BoxedInt { .. } | .BoxedLong { .. } => {}
+            _ => return LEAF_MISS
+        }
+        let cname = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), r)
+        vm.state.eval_stack[at] = .Ref { id: vm.state.heap.alloc_class_obj(move cname) }
+        return LEAF_VALUE
+    }
+    if id >= LEAF_IS_PRIMITIVE && id <= LEAF_IS_INTERFACE {
+        let .ClassObj { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        let cname = vm.state.heap.class_objs.view_of()[idx.to_u64()]
+        // The ordinary call loads the class before `isInterface` asks about it.
+        if id == LEAF_IS_INTERFACE && !is_primitive_class_name(cname) && !cname.starts_with("[") && find_loaded_class_idx(vm.state.class_map, cname) is .None { return LEAF_MISS }
+        let yes = if id == LEAF_IS_PRIMITIVE {
+            is_primitive_class_name(cname)
+        } else if id == LEAF_IS_ARRAY {
+            cname.starts_with("[")
+        } else if find_loaded_class_idx(vm.state.class_map, cname) is .Some(cid) {
+            (vm.classes.view_of()[cid].access_flags & 0x0200u16) != 0u16
+        } else {
+            false
+        }
+        vm.state.eval_stack[at] = jval_int(if yes { 1i32 } else { 0i32 })
+        return LEAF_VALUE
+    }
+    let a1 = vm.state.eval_stack.view_of()[at + 1u64]
+    if id == LEAF_REFERS_TO {
+        let .Instance { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+        if cid >= vm.classes.len() { return LEAF_MISS }
+        let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup("referent") else { return LEAF_MISS }
+        let cur = jval_as_ref(vm.state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot])?
+        vm.state.eval_stack[at] = jval_int(if cur == jval_as_ref(a1)? { 1i32 } else { 0i32 })
+        return LEAF_VALUE
+    }
+    // `Unsafe`: the operands after the receiver are the object, its offset and the values.
+    let obj = jval_as_ref(a1)?
+    let off = jval_as_long(vm.state.eval_stack.view_of()[at + 2u64])?
+    if id == LEAF_GET_FIELD || id == LEAF_GET_REF_ORDERED {
+        if id == LEAF_GET_FIELD && unsafe_string_field(obj, off, vm.classes.view_of(), vm.state.class_map, mut vm.state.heap) is .Some(text_field) {
+            vm.state.eval_stack[at] = text_field
+            return LEAF_VALUE
+        }
+        // A missing slot reads as the default of its type, which the host native picks by name.
+        let .Some(v) = unsafe_read(obj, off, vm.classes.view_of(), vm.state) else { return LEAF_MISS }
+        vm.state.eval_stack[at] = v
+        return LEAF_VALUE
+    }
+    let a3 = vm.state.eval_stack.view_of()[at + 3u64]
+    if id == LEAF_PUT_ORDERED {
+        let _stored = unsafe_write(obj, off, a3, vm.classes.view_of(), mut vm.state)?
+        return LEAF_VOID
+    }
+    let new_value = vm.state.eval_stack.view_of()[at + 4u64]
+    let cur = unsafe_read(obj, off, vm.classes.view_of(), vm.state)
+    let same = if id == LEAF_CAS_INT {
+        jval_as_int(cur ?? jval_int(0i32))? == jval_as_int(a3)?
+    } else if id == LEAF_CAS_LONG {
+        jval_as_long(cur ?? jval_long(0i64))? == jval_as_long(a3)?
+    } else {
+        jval_as_ref(cur ?? jval_null())? == jval_as_ref(a3)?
+    }
+    if same { let _stored = unsafe_write(obj, off, new_value, vm.classes.view_of(), mut vm.state)? }
+    vm.state.eval_stack[at] = jval_int(if same { 1i32 } else { 0i32 })
+    LEAF_VALUE
+}
