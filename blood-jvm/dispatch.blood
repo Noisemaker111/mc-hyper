@@ -1,0 +1,881 @@
+/// Static host natives, member resolution, class init and allocation.
+namespace jvm
+
+// ── Native Blood Host Bridge dispatch ───────────────────────────────────────
+
+/// Attempt to satisfy a method invocation via a pure-Blood host function.
+/// Returns `.Some(Option<JvmVal>)` if handled natively (inner `Option` is the Java return value),
+/// or `.None` if this call should resolve to loaded JVM bytecode.
+priv fn is_collection_factory(owner: str, name: str) -> bool {
+    ((owner == "java/util/List" || owner == "java/util/Set" || owner == "java/util/Map") && (name == "of" || name == "copyOf" || name == "ofEntries" || name == "entry"))
+        || (owner == "java/util/Collections" && (name.starts_with("empty") || name.starts_with("singleton") || name.starts_with("unmodifiable") || name.starts_with("synchronized") || name == "newSetFromMap"))
+        || (owner == "java/util/Arrays" && name == "asList")
+}
+
+priv fn try_host_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+    // Packs build collections with the JDK's own factories, never stand-ins.
+    if !state.pack_root.is_empty() && is_collection_factory(owner, name) {
+        return .None
+    }
+    if try_string_get_bytes_into(owner, name, desc, args, mut state)? is .Some(res) {
+        return .Some(res)
+    }
+    // ── Minecraft World Host Bridge (`mc/World` / `net/minecraft/world/World`) ──
+    if owner == "mc/World" || owner == "net/minecraft/world/World" {
+        state.native_calls += 1u64
+        if name == "getBlockState" && desc == "(III)I" {
+            let x = jval_as_int(args[0u64])?
+            let y = jval_as_int(args[1u64])?
+            let z = jval_as_int(args[2u64])?
+            let st = state.world.get_block(x, y, z)
+            return .Some(.Some(jval_int(st)))
+        }
+        if name == "setBlockState" && desc == "(IIII)V" {
+            let x = jval_as_int(args[0u64])?
+            let y = jval_as_int(args[1u64])?
+            let z = jval_as_int(args[2u64])?
+            let st = jval_as_int(args[3u64])?
+            state.world.set_block(x, y, z, st)
+            return .Some(.None)
+        }
+        if name == "fillBox" && desc == "(IIIIIII)I" {
+            let x0 = jval_as_int(args[0u64])?
+            let y0 = jval_as_int(args[1u64])?
+            let z0 = jval_as_int(args[2u64])?
+            let x1 = jval_as_int(args[3u64])?
+            let y1 = jval_as_int(args[4u64])?
+            let z1 = jval_as_int(args[5u64])?
+            let st = jval_as_int(args[6u64])?
+            let count: i32 = 0i32
+            let x = x0
+            while x <= x1 {
+                let y = y0
+                while y <= y1 {
+                    let z = z0
+                    while z <= z1 {
+                        state.world.set_block(x, y, z, st)
+                        count += 1i32
+                        z += 1i32
+                    }
+                    y += 1i32
+                }
+                x += 1i32
+            }
+            return .Some(.Some(jval_int(count)))
+        }
+        if name == "getBlockCount" && desc == "()I" {
+            return .Some(.Some(jval_int(state.world.non_air_count().to_i32())))
+        }
+        if name == "getSetCalls" && desc == "()J" {
+            return .Some(.Some(jval_long(state.world.set_calls.to_i64())))
+        }
+        if name == "getGetCalls" && desc == "()J" {
+            return .Some(.Some(jval_long(state.world.get_calls.to_i64())))
+        }
+    }
+
+    // ── Standard Java JDK core methods ──
+    if name == "<init>" && owner == "java/lang/Object" {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+
+    if owner == "java/lang/Math" || owner == "java/lang/StrictMath" {
+        if name == "abs" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            return .Some(.Some(jval_int(if a < 0i32 { std.i32.wrapping_sub(0i32, a) } else { a })))
+        }
+        if name == "abs" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            return .Some(.Some(jval_long(if a < 0i64 { std.i64.wrapping_sub(0i64, a) } else { a })))
+        }
+        if name == "abs" && desc == "(F)F" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Float { bits: b } => b & 0x7fff_ffffu32
+                _ => fail .TypeMismatch { detail: "Math.abs(F)" }
+            }
+            return .Some(.Some(.Float { bits }))
+        }
+        if name == "abs" && desc == "(D)D" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Double { bits: b } => b & 0x7fff_ffff_ffff_ffffu64
+                _ => fail .TypeMismatch { detail: "Math.abs(D)" }
+            }
+            return .Some(.Some(.Double { bits }))
+        }
+        if name == "min" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(FF)F" {
+            state.native_calls += 1u64
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            return .Some(.Some(jval_float(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(FF)F" {
+            state.native_calls += 1u64
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            return .Some(.Some(jval_float(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            return .Some(.Some(jval_double(if a < b { a } else { b })))
+        }
+        if name == "max" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            return .Some(.Some(jval_double(if a > b { a } else { b })))
+        }
+        if name == "sqrt" && desc == "(D)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.sqrt(a))))
+        }
+        if name == "floor" && desc == "(D)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.floor(a))))
+        }
+        if name == "ceil" && desc == "(D)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            return .Some(.Some(jval_double(std.f64.ceil(a))))
+        }
+        if name == "floorDiv" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let r = j_idiv(a, b)?
+            let adj = if (a ^ b) < 0i32 && (r * b != a) { r - 1i32 } else { r }
+            return .Some(.Some(jval_int(adj)))
+        }
+        if name == "floorMod" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let q = j_idiv(a, b)?
+            let fdiv = if (a ^ b) < 0i32 && (q * b != a) { q - 1i32 } else { q }
+            return .Some(.Some(jval_int(std.i32.wrapping_sub(a, std.i32.wrapping_mul(fdiv, b)))))
+        }
+    }
+
+    if owner == "java/lang/Float" {
+        if name == "floatToRawIntBits" && desc == "(F)I" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Float { bits: b } => b
+                _ => fail .TypeMismatch { detail: "Float.floatToRawIntBits" }
+            }
+            return .Some(.Some(jval_int(bits.to_i32())))
+        }
+        if name == "floatToIntBits" && desc == "(F)I" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Float { bits: b } => {
+                    if (b & 0x7f80_0000u32) == 0x7f80_0000u32 && (b & 0x007f_ffffu32) != 0u32 {
+                        0x7fc0_0000u32
+                    } else {
+                        b
+                    }
+                }
+                _ => fail .TypeMismatch { detail: "Float.floatToIntBits" }
+            }
+            return .Some(.Some(jval_int(bits.to_i32())))
+        }
+        if name == "intBitsToFloat" && desc == "(I)F" {
+            state.native_calls += 1u64
+            let bits = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(.Float { bits }))
+        }
+    }
+
+    if owner == "java/lang/Double" {
+        if name == "doubleToRawLongBits" && desc == "(D)J" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Double { bits: b } => b
+                _ => fail .TypeMismatch { detail: "Double.doubleToRawLongBits" }
+            }
+            return .Some(.Some(jval_long(bits.to_i64())))
+        }
+        if name == "doubleToLongBits" && desc == "(D)J" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Double { bits: b } => {
+                    if (b & 0x7ff0_0000_0000_0000u64) == 0x7ff0_0000_0000_0000u64 && (b & 0x000f_ffff_ffff_ffffu64) != 0u64 {
+                        0x7ff8_0000_0000_0000u64
+                    } else {
+                        b
+                    }
+                }
+                _ => fail .TypeMismatch { detail: "Double.doubleToLongBits" }
+            }
+            return .Some(.Some(jval_long(bits.to_i64())))
+        }
+        if name == "longBitsToDouble" && desc == "(J)D" {
+            state.native_calls += 1u64
+            let bits = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(.Double { bits }))
+        }
+    }
+
+    if owner == "java/lang/Integer" {
+        if name == "numberOfLeadingZeros" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(std.u32.leading_zeros(x).to_i32())))
+        }
+        if name == "bitCount" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(popcount_u32(x))))
+        }
+    }
+
+    if owner == "java/lang/String" {
+        if name == "length" && desc == "()I" {
+            state.native_calls += 1u64
+            let rid = jval_as_ref(args[0u64])?
+            if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => {
+                    let text = state.heap.strings.view_of()[sidx.to_u64()]
+                    return .Some(.Some(jval_int(str_utf16_len(text).to_i32())))
+                }
+                _ => fail .TypeMismatch { detail: "String.length" }
+            }
+        }
+        if name == "charAt" && desc == "(I)C" {
+            state.native_calls += 1u64
+            let rid = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
+            match state.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                .StringObj { idx: sidx } => {
+                    let text = state.heap.strings.view_of()[sidx.to_u64()]
+                    return .Some(.Some(jval_int(str_utf16_char_at(text, idx)?)))
+                }
+                _ => fail .TypeMismatch { detail: "String.charAt" }
+            }
+        }
+    }
+
+    if try_array_list_ext(owner, name, desc, args, mut state)? is .Some(res) {
+        return .Some(res)
+    }
+    try_extended_host_native(owner, name, desc, args, classes, mut state)?
+}
+
+/// @derived java/lang/String.length
+pub fn str_utf16_len(s: str) -> u64 {
+    let blen = s.len()
+    let ascii = for i in 0u64..blen {
+        if s.byte(i) >= 128u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii { return blen }
+    let n: u64 = 0u64
+    for c in s.chars() {
+        n += if c <= 0xffffu32 { 1u64 } else { 2u64 }
+    }
+    n
+}
+
+/// @derived java/lang/String.toCharArray
+pub fn str_to_utf16_units(s: str) -> Vec<u16> {
+    let blen = s.len()
+    let ascii = for i in 0u64..blen {
+        if s.byte(i) >= 128u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        let arr: Vec<u16> = Vec.with_capacity(blen)
+        for i in 0u64..blen { arr.push(s.byte(i).to_u16()) }
+        return arr
+    }
+    let arr: Vec<u16> = Vec.with_capacity(blen)
+    for c in s.chars() {
+        if c <= 0xffffu32 {
+            arr.push(c.to_u16())
+        } else {
+            let cp = c - 0x10000u32
+            arr.push((0xd800u32 + (cp >> 10u32)).to_u16())
+            arr.push((0xdc00u32 + (cp & 0x3ffu32)).to_u16())
+        }
+    }
+    arr
+}
+
+/// @derived java/lang/String.charAt
+pub fn str_utf16_char_at(s: str, idx: i32) -> i32 fails { JvmError } {
+    if idx < 0i32 { fail .ArrayIndexOutOfBounds { index: idx, len: str_utf16_len(s) } }
+    let blen = s.len()
+    let ascii = for i in 0u64..blen {
+        if s.byte(i) >= 128u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        if idx.to_u64() >= blen { fail .ArrayIndexOutOfBounds { index: idx, len: blen } }
+        return s.byte(idx.to_u64()).to_i32()
+    }
+    let units = str_to_utf16_units(s)
+    if idx.to_u64() >= units.len() { fail .ArrayIndexOutOfBounds { index: idx, len: units.len() } }
+    units.view_of()[idx.to_u64()].to_i32()
+}
+
+// ── Class / Method / Static-field resolution & JVMS §5.5 <clinit> chains ────
+
+/// Slot of the instance field named by the Fieldref at constant-pool `idx`. JVMS §5.4.3.2 resolves it
+/// from the referenced class, not the receiver's, so a subclass field with the same name (routine in
+/// obfuscated jars) never shadows it. Layouts are prefix-inherited: the slot holds for every subclass.
+/// @derived JVMS §5.4.3.2
+priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { std.sys.Fs } fails { JvmError } {
+    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "field access non-Fieldref" }
+    }
+    let owner = r_owner.clone()
+    let name = r_name.clone()
+    let ocid = vm.ensure_class_loaded(owner)?
+    let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(name) else {
+        fail .FieldNotFound { class_name: move owner, name: move name }
+    }
+    slot
+}
+
+/// @derived JVMS §2.3.1
+priv fn byte_to_i8(b: u16) -> i8 {
+    if b < 128u16 { b.to_i8() } else { (b.to_i32() - 256i32).to_i8() }
+}
+
+/// Instance fields of the immutable JDK values that live in host heap arenas (`String`, boxed primitives).
+/// @derived java/lang/String.value
+priv fn host_value_field(mut state: VmState, obj_ref: u32, fname: str) -> Option<JvmVal> {
+    match state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
+        .StringObj { idx } => {
+            if fname == "hash" || fname == "hashIsZero" { return .Some(jval_int(0i32)) }
+            if fname != "value" && fname != "coder" { return .None }
+            let units = str_to_utf16_units(state.heap.strings.view_of()[idx.to_u64()])
+            let latin1 = for u in units.view_of() {
+                if u > 255u16 { break false }
+            } else { true }
+            if fname == "coder" { return .Some(jval_int(if latin1 { 0i32 } else { 1i32 })) }
+            if state.string_value_refs.lookup(idx) is .Some(r) { return .Some(.Ref { id: r }) }
+            let bytes: Vec<i8> = Vec.with_capacity(if latin1 { units.len() } else { units.len() * 2u64 })
+            for u in units.view_of() {
+                bytes.push(byte_to_i8(u & 0xffu16))
+                if !latin1 { bytes.push(byte_to_i8(u >> 8u16)) }
+            }
+            let r = state.heap.alloc_byte_array(move bytes)
+            state.string_value_refs.insert(idx, r)
+            .Some(.Ref { id: r })
+        }
+        .BoxedInt { value } => if fname == "value" { .Some(jval_int(value)) } else { .None }
+        .BoxedLong { value } => if fname == "value" { .Some(jval_long(value)) } else { .None }
+        .BoxedFloat { bits } => if fname == "value" { .Some(.Float { bits }) } else { .None }
+        .BoxedDouble { bits } => if fname == "value" { .Some(.Double { bits }) } else { .None }
+        .BoxedBool { value } => if fname == "value" { .Some(jval_int(if value { 1i32 } else { 0i32 })) } else { .None }
+        .BoxedChar { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        .BoxedByte { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        .BoxedShort { value } => if fname == "value" { .Some(jval_int(value.to_i32())) } else { .None }
+        // `Throwable.printStackTrace` locks `System.err` on its `lock` field, or on itself when null.
+        .HostStub { tag } => if tag == HOST_STUB_PRINTSTREAM && fname == "lock" { .Some(jval_null()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn resolve_method_walk(
+    classes: [LoadedClass],
+    start_cid: u32,
+    key: str,
+) -> Option<(u32, u64)> {
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let cls = classes[cid.to_u64()]
+        if cls.method_map.lookup(key) is .Some(midx) {
+            return .Some((cid, midx))
+        }
+        cur = cls.super_id
+    }
+    .None
+}
+
+priv fn resolve_static_field_walk(
+    classes: [LoadedClass],
+    start_cid: u32,
+    fname: str,
+) -> Option<(u32, u64)> {
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let cls = classes[cid.to_u64()]
+        if cls.static_field_slots.lookup(fname) is .Some(slot) {
+            return .Some((cid, slot))
+        }
+        cur = cls.super_id
+    }
+    .None
+}
+
+priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -> bool {
+    if target_name == "java/lang/Object" {
+        return true
+    }
+    let iface_queue: Vec<str> = []
+    let seen_ifaces: Set<str> = Set.new()
+    let cur: Option<u32> = .Some(sub_cid)
+    while cur is .Some(cid) {
+        let cls = classes[cid.to_u64()]
+        if cls.name == target_name {
+            return true
+        }
+        for iname in cls.interface_names.view_of() {
+            if iname == target_name {
+                return true
+            }
+            if seen_ifaces.insert(iname.clone()) {
+                iface_queue.push(iname.clone())
+            }
+        }
+        cur = cls.super_id
+    }
+    // Walk transitive superinterfaces already loaded in `classes`
+    let qi: u64 = 0u64
+    while qi < iface_queue.len() {
+        let cur_iname = iface_queue.view_of()[qi].clone()
+        qi += 1u64
+        if find_loaded_class_idx(classes, cur_iname) is .Some(icid) {
+            for parent_in in classes[icid].interface_names.view_of() {
+                if parent_in == target_name {
+                    return true
+                }
+                if seen_ifaces.insert(parent_in.clone()) {
+                    iface_queue.push(parent_in.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// @derived JVMS §6.5.checkcast
+priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { std.sys.Fs } fails { JvmError } {
+    if is_subclass_of(vm.classes.view_of(), sub_cid, target_name) {
+        return true
+    }
+    let iface_queue: Vec<str> = []
+    let seen_ifaces: Set<str> = Set.new()
+    let cur: Option<u32> = .Some(sub_cid)
+    while cur is .Some(cid) {
+        let cls = vm.classes.view_of()[cid.to_u64()]
+        for iname in cls.interface_names.view_of() {
+            if iname == target_name {
+                return true
+            }
+            if seen_ifaces.insert(iname.clone()) {
+                iface_queue.push(iname.clone())
+            }
+        }
+        cur = cls.super_id
+    }
+    let qi: u64 = 0u64
+    while qi < iface_queue.len() {
+        let cur_iname = iface_queue.view_of()[qi].clone()
+        qi += 1u64
+        if vm.try_ensure_class_loaded(cur_iname)? is .Some(icid) {
+            let parents_src = vm.classes.view_of()[icid.to_u64()].interface_names.view_of()
+            let parents: Vec<str> = Vec.with_capacity(parents_src.len())
+            for p in parents_src { parents.push(p.clone()) }
+            for parent_in in parents.view_of() {
+                if parent_in == target_name {
+                    return true
+                }
+                if seen_ifaces.insert(parent_in.clone()) {
+                    iface_queue.push(parent_in.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve a method on `start_cid` walking superclasses first, then implemented interfaces
+/// (supporting Java 8+ interface default methods and lazy-loading interfaces from `vm.classpath`).
+priv fn resolve_method_walk_vm(
+    mut vm: Vm,
+    start_cid: u32,
+    key: str,
+) -> Option<(u32, u64)> needs { std.sys.Fs } fails { JvmError } {
+    if resolve_method_walk(vm.classes.view_of(), start_cid, key) is .Some(found) {
+        return .Some(found)
+    }
+    // BFS over implemented interfaces across the class hierarchy
+    let queue: Vec<str> = []
+    let visited: Set<str> = Set.new()
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let ifaces = vm.classes.view_of()[cid.to_u64()].interface_names.view_of()
+        for iname in ifaces {
+            if visited.insert(iname.clone()) {
+                queue.push(iname.clone())
+            }
+        }
+        cur = vm.classes.view_of()[cid.to_u64()].super_id
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let iname = queue.view_of()[qi].clone()
+        qi += 1u64
+        if vm.try_ensure_class_loaded(iname)? is .Some(icid) {
+            if vm.classes.view_of()[icid.to_u64()].method_map.lookup(key) is .Some(midx) {
+                let m = vm.classes.view_of()[icid.to_u64()].methods.view_of()[midx]
+                if m.has_code || (m.access_flags & ACC_NATIVE) != 0u16 {
+                    return .Some((icid, midx))
+                }
+            }
+            let sub_ifaces = vm.classes.view_of()[icid.to_u64()].interface_names.view_of()
+            for siname in sub_ifaces {
+                if visited.insert(siname.clone()) {
+                    queue.push(siname.clone())
+                }
+            }
+        }
+    }
+    // Every class chain ends at `java.lang.Object`; constructors are never inherited.
+    if !key.starts_with("<") && vm.try_ensure_class_loaded("java/lang/Object")? is .Some(root)
+        && vm.classes.view_of()[root.to_u64()].method_map.lookup(key) is .Some(midx) {
+        return .Some((root, midx))
+    }
+    .None
+}
+
+/// Resolve a static field walking superclasses and interfaces (JVMS §5.4.3.2).
+priv fn resolve_static_field_walk_vm(
+    mut vm: Vm,
+    start_cid: u32,
+    fname: str,
+) -> Option<(u32, u64)> needs { std.sys.Fs } fails { JvmError } {
+    if resolve_static_field_walk(vm.classes.view_of(), start_cid, fname) is .Some(found) {
+        return .Some(found)
+    }
+    let queue: Vec<str> = []
+    let visited: Set<str> = Set.new()
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let ifaces = vm.classes.view_of()[cid.to_u64()].interface_names.view_of()
+        for iname in ifaces {
+            if visited.insert(iname.clone()) {
+                queue.push(iname.clone())
+            }
+        }
+        cur = vm.classes.view_of()[cid.to_u64()].super_id
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let iname = queue.view_of()[qi].clone()
+        qi += 1u64
+        if vm.try_ensure_class_loaded(iname)? is .Some(icid) {
+            if vm.classes.view_of()[icid.to_u64()].static_field_slots.lookup(fname) is .Some(slot) {
+                return .Some((icid, slot))
+            }
+            let sub_ifaces = vm.classes.view_of()[icid.to_u64()].interface_names.view_of()
+            for siname in sub_ifaces {
+                if visited.insert(siname.clone()) {
+                    queue.push(siname.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// JVMS §5.5 lazy class initialization:
+/// `Loaded -> Initializing -> Initialized | Erroneous`, initializing superclasses first (for
+/// non-interfaces), guarding re-entrant `<clinit>` calls, and wrapping a thrown non-`Error` in
+/// `ExceptionInInitializerError`.
+/// @derived JVMS-5.5
+priv fn ensure_class_init(
+    mut vm: Vm,
+    cid: u32,
+    sp: u64,
+    next_local_base: u64,
+) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let cidx = cid.to_u64()
+    if cidx >= vm.state.class_init_state.len() {
+        return
+    }
+    let st = vm.state.class_init_state.view_of()[cidx]
+    if st == .Initialized || st == .Initializing {
+        return
+    }
+    if st == .Erroneous {
+        let cname = vm.classes.view_of()[cidx].name.clone()
+        let ex = vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", "Could not initialize class $cname")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    vm.state.class_init_state[cidx] = .Initializing
+    let res = try run_class_init(mut vm, cid, sp, next_local_base)
+    match res {
+        .Ok(_) => { vm.state.class_init_state[cidx] = .Initialized }
+        .Err(e) => {
+            vm.state.class_init_state[cidx] = .Erroneous
+            if e is .UncaughtException { ref_id, pc } {
+                if !exception_ref_matches(vm.classes.view_of(), vm.state.heap, ref_id, "java/lang/Error") {
+                    let wrap = vm.state.heap.alloc_host_exception("java/lang/ExceptionInInitializerError", "")
+                    if vm.state.heap.kinds.view_of()[wrap.to_u64() - 1u64] is .HostExceptionObj { idx: eidx } {
+                        vm.state.heap.exceptions[eidx.to_u64()].cause_ref = ref_id
+                    }
+                    fail .UncaughtException { ref_id: wrap, pc }
+                }
+            }
+            fail e
+        }
+    }
+}
+
+/// @derived JVMS-5.5
+priv fn run_class_init(
+    mut vm: Vm,
+    cid: u32,
+    sp: u64,
+    next_local_base: u64,
+) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let cidx = cid.to_u64()
+    let acc = vm.classes.view_of()[cidx].access_flags
+    let super_opt = vm.classes.view_of()[cidx].super_id
+    let clinit_opt = vm.classes.view_of()[cidx].method_map.lookup("<clinit>()V")
+    let cname = vm.classes.view_of()[cidx].name.clone()
+    if (acc & ACC_INTERFACE) == 0u16 {
+        if super_opt is .Some(sid) {
+            ensure_class_init(mut vm, sid, sp, next_local_base)?
+        }
+    }
+    if clinit_opt is .Some(midx) {
+        let _r = exec_frame(mut vm, cid, midx, sp, next_local_base)?
+        vm.state.clinit_count += 1u64
+        vm.state.clinit_order.push(move cname)
+    }
+}
+
+/// Initialize `cid` for the instruction at `pc`, so its handlers see an initializer's exception.
+/// Returns the handler to resume at and the thrown reference.
+/// @derived JVMS-5.5
+priv fn init_for_site(
+    mut vm: Vm,
+    cid: u32,
+    sp: u64,
+    next_local_base: u64,
+    cidx: u64,
+    method_idx: u64,
+    pc: u64,
+) -> Option<(u64, u32)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let res = try ensure_class_init(mut vm, cid, sp, next_local_base)
+    match res {
+        .Ok(_) => .None
+        .Err(e) => {
+            if e is .UncaughtException { ref_id, .. } {
+                let handler = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if handler is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    return .Some((hpc, ref_id))
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            fail e
+        }
+    }
+}
+
+/// Allocate a class instance or native JDK collection/builder by JVM internal name.
+priv fn alloc_object_by_name(
+    mut vm: Vm,
+    cname: str,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if cname == "java/lang/String" {
+        return vm.state.heap.alloc_string("")
+    }
+    if cname == "java/lang/StringBuilder" || cname == "java/lang/StringBuffer" {
+        return vm.state.heap.alloc_string_builder("")
+    }
+    if !is_heap_native_class(cname) {
+        if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
+            ensure_class_init(mut vm, cid, sp, next_local_base)?
+            let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
+            let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+            for d in defs {
+                fields.push(d)
+            }
+            return vm.state.heap.alloc_instance(cid, move fields)
+        }
+    } else if vm.class_map.lookup(cname) is .Some(cid) {
+        ensure_class_init(mut vm, cid, sp, next_local_base)?
+        let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
+        let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+        for d in defs {
+            fields.push(d)
+        }
+        return vm.state.heap.alloc_instance(cid, move fields)
+    }
+    if cname == "java/lang/StringBuilder" {
+        return vm.state.heap.alloc_string_builder("")
+    }
+    if cname == "java/util/ArrayList" {
+        return vm.state.heap.alloc_array_list()
+    }
+    if cname == "java/util/HashMap" || cname == "java/util/LinkedHashMap" || cname == "java/util/concurrent/ConcurrentHashMap" {
+        return vm.state.heap.alloc_hash_map()
+    }
+    if cname == "java/util/HashSet" || cname == "java/util/LinkedHashSet" {
+        return vm.state.heap.alloc_hash_set()
+    }
+    if cname == "java/util/BitSet" {
+        return vm.state.heap.alloc_bit_set()
+    }
+    if cname == "java/util/UUID" {
+        return vm.state.heap.alloc_uuid(0i64, 0i64)
+    }
+    if cname == "java/util/concurrent/atomic/AtomicInteger" || cname == "java/util/concurrent/atomic/AtomicBoolean" {
+        return vm.state.heap.alloc_atomic(jval_int(0i32))
+    }
+    if cname == "java/util/concurrent/atomic/AtomicLong" {
+        return vm.state.heap.alloc_atomic(jval_long(0i64))
+    }
+    if cname == "java/util/concurrent/atomic/AtomicReference" {
+        return vm.state.heap.alloc_atomic(jval_null())
+    }
+    if cname == "org/spongepowered/asm/mixin/injection/invoke/arg/Args" {
+        return vm.state.heap.alloc_args([])
+    }
+    if cname == "java/lang/String" {
+        return vm.state.heap.alloc_string("")
+    }
+    if cname == "java/lang/Object" {
+        return vm.state.heap.alloc_instance(0u32, [])
+    }
+    if cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+        || cname == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable"
+    {
+        // Fields: [0]=name_str_ref, [1]=cancellable(Z), [2]=cancelled(Z), [3]=return_value
+        return vm.state.heap.alloc_instance(0u32, [.Ref { id: 0u32 }, jval_int(0i32), jval_int(0i32), .Ref { id: 0u32 }])
+    }
+    if is_known_host_exception_class(cname) {
+        return vm.state.heap.alloc_host_exception(cname.clone(), "")
+    }
+    fail .ClassNotFound { name: cname.clone() }
+}
+
+/// Recursively allocate a multidimensional Java array (`multianewarray`, opcode `0xc5`).
+priv fn alloc_multi_array(
+    mut heap: JvmHeap,
+    desc: str,
+    dim_idx: u64,
+    counts: [i32],
+) -> u32 fails { JvmError } {
+    let count = counts[dim_idx]
+    if count < 0i32 {
+        fail .ArrayIndexOutOfBounds { index: count, len: 0u64 }
+    }
+    let n = count.to_u64()
+    if dim_idx + 1u64 == counts.len() {
+        let elem_pos = dim_idx + 1u64
+        if elem_pos < desc.len() {
+            let eb = desc.byte(elem_pos)
+            if eb == 73u8 { // 'I'
+                let v: Vec<i32> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i32) }
+                return heap.alloc_int_array(move v)
+            }
+            if eb == 74u8 { // 'J'
+                let v: Vec<i64> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i64) }
+                return heap.alloc_long_array(move v)
+            }
+            if eb == 70u8 { // 'F'
+                let v: Vec<f32> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0.0f32) }
+                return heap.alloc_float_array(move v)
+            }
+            if eb == 68u8 { // 'D'
+                let v: Vec<f64> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0.0f64) }
+                return heap.alloc_double_array(move v)
+            }
+            if eb == 66u8 || eb == 90u8 { // 'B' / 'Z'
+                let v: Vec<i8> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i8) }
+                return heap.alloc_byte_array(move v)
+            }
+            if eb == 67u8 { // 'C'
+                let v: Vec<u16> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0u16) }
+                return heap.alloc_char_array(move v)
+            }
+            if eb == 83u8 { // 'S'
+                let v: Vec<i16> = Vec.with_capacity(n)
+                for _ in 0u64..n { v.push(0i16) }
+                return heap.alloc_short_array(move v)
+            }
+        }
+        let refs: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0u64..n { refs.push(0u32) }
+        return heap.alloc_ref_array(move refs)
+    }
+    let refs: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let sub = alloc_multi_array(mut heap, desc, dim_idx + 1u64, counts)?
+        refs.push(sub)
+    }
+    heap.alloc_ref_array(move refs)
+}

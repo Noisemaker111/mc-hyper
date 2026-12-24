@@ -1,0 +1,417 @@
+/// VM state, the world host bridge and VM construction.
+namespace jvm
+
+// ── Native Blood Minecraft World Host Bridge ────────────────────────────────
+
+/// Mojang 1.14+ 26/12/26-bit BlockPos packing: `((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)`.
+pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
+    let xu = (x.to_i64().to_u64() & 0x3ff_ffffu64) << 38u64
+    let zu = (z.to_i64().to_u64() & 0x3ff_ffffu64) << 12u64
+    let yu = y.to_i64().to_u64() & 0xfffu64
+    (xu | zu | yu).to_i64()
+}
+
+pub struct EventHook {
+    pub event_name: str
+    pub callback_ref: u32
+}
+
+/// Pure-Blood host world state exposed to Java mod bytecode via `mc/World`.
+pub struct WorldHost {
+    pub blocks: Map<i64, i32>
+    pub get_calls: u64
+    pub set_calls: u64
+    pub hooks: Vec<EventHook>
+    pub event_log: Vec<str>
+}
+
+pub fn WorldHost.new() -> WorldHost {
+    WorldHost {
+        blocks: Map.new(),
+        get_calls: 0u64,
+        set_calls: 0u64,
+        hooks: [],
+        event_log: [],
+    }
+}
+
+pub fn WorldHost.register_hook(mut w: WorldHost, move event_name: str, callback_ref: u32) {
+    w.hooks.push(EventHook { event_name: move event_name, callback_ref })
+}
+
+pub fn WorldHost.get_block(mut w: WorldHost, x: i32, y: i32, z: i32) -> i32 {
+    w.get_calls += 1u64
+    let key = pack_block_pos(x, y, z)
+    w.blocks.lookup(key) ?? 0i32
+}
+
+pub fn WorldHost.set_block(mut w: WorldHost, x: i32, y: i32, z: i32, state: i32) {
+    w.set_calls += 1u64
+    let key = pack_block_pos(x, y, z)
+    if state == 0i32 {
+        let _old = w.blocks.remove(key)
+    } else {
+        w.blocks.insert(key, state)
+    }
+}
+
+pub fn WorldHost.peek_block(w: WorldHost, x: i32, y: i32, z: i32) -> i32 {
+    let key = pack_block_pos(x, y, z)
+    w.blocks.lookup(key) ?? 0i32
+}
+
+pub fn WorldHost.non_air_count(w: WorldHost) -> u64 {
+    w.blocks.len()
+}
+
+// ── Pre-indexed loaded class representation ─────────────────────────────────
+
+pub enum BsmArg {
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { bits: u32 }
+    Double { bits: u64 }
+    StringLit { text: str }
+    ClassRef { name: str }
+    MethodType { desc: str }
+    MethodHandle { ref_kind: u8, owner: str, name: str, desc: str }
+}
+
+pub struct ResolvedBsm {
+    pub ref_kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub args: Vec<BsmArg>
+}
+
+pub enum ResolvedCp {
+    None
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { bits: u32 }
+    Double { bits: u64 }
+    StringLit { text: str }
+    ClassRef { name: str }
+    MethodTypeLit { desc: str }
+    MethodHandleLit { ref_kind: u8, owner: str, name: str, desc: str }
+    MemberRef { owner: str, name: str, descriptor: str, key: str }
+    InvokeDynamic { bsm_idx: u16, name: str, descriptor: str }
+}
+
+pub struct OwnFieldSpec {
+    pub name: str
+    pub default_val: JvmVal
+}
+
+pub struct LoadedFieldMeta {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+}
+
+pub struct LoadedMethod {
+    pub name: str
+    pub descriptor: str
+    pub full_key: str
+    pub access_flags: u16
+    pub has_code: bool
+    pub max_stack: u16
+    pub max_locals: u16
+    pub bytecode: Vec<u8>
+    pub exception_table: Vec<ExceptionHandler>
+    /// `INTRINSIC_*` id assigned at class load; 0 runs the bytecode.
+    pub intrinsic: u8
+}
+
+pub struct LoadedClass {
+    pub class_id: u32
+    pub name: str
+    pub super_name: str
+    pub super_id: Option<u32>
+    pub interface_names: Vec<str>
+    pub access_flags: u16
+    pub cp_resolved: Vec<ResolvedCp>
+    pub bootstrap_methods: Vec<ResolvedBsm>
+    pub fields_meta: Vec<LoadedFieldMeta>
+    pub own_instance_fields: Vec<OwnFieldSpec>
+    pub instance_field_count: u64
+    pub instance_field_slots: Map<str, u64>
+    pub instance_field_defaults: Vec<JvmVal>
+    pub static_field_slots: Map<str, u64>
+    pub static_field_defaults: Vec<JvmVal>
+    pub methods: Vec<LoadedMethod>
+    pub method_map: Map<str, u64>
+}
+
+pub struct JvmInflaterState {
+    pub nowrap: bool
+    pub in_buf: Vec<u8>
+    pub out_buf: Vec<u8>
+    pub out_pos: u64
+    pub decoded: bool
+    pub finished: bool
+}
+
+pub struct JvmOpenFile {
+    pub path: str
+    pub data: Vec<u8>
+    pub pos: u64
+    pub writable: bool
+    pub closed: bool
+}
+
+// ── Mutable VM execution state ──────────────────────────────────────────────
+
+/// Quickened bytecode site. `key` 0 = unresolved; field, static-field, `invokestatic` and `invokespecial`
+/// sites use 1; virtual/interface sites use `receiver class id + 2`.
+@derive(Copy)
+pub struct SiteCache {
+    pub key: u32
+    pub cid: u32
+    pub slot: u32
+    pub argc: u32
+}
+
+/// One Java call-stack entry; `Named` covers frames that have no loaded method.
+pub enum FrameRef {
+    Method { cid: u32, midx: u32 }
+    Named { full_key: str }
+}
+
+/// `pkg/Class.method(desc)ret` of a frame.
+/// @derived java/lang/Throwable.getStackTrace
+pub fn frame_name(classes: [LoadedClass], frame: FrameRef) -> str {
+    match frame {
+        .Method { cid, midx } => classes[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key.clone()
+        .Named { full_key } => full_key.clone()
+    }
+}
+
+/// @derived JVMS §5.4.3
+priv fn site_get(state: VmState, cidx: u64, idx: u64) -> SiteCache {
+    if cidx < state.sites.len() && idx < state.sites.view_of()[cidx].len() {
+        state.sites.view_of()[cidx].view_of()[idx]
+    } else {
+        SiteCache { key: 0u32, cid: 0u32, slot: 0u32, argc: 0u32 }
+    }
+}
+
+/// @derived JVMS §5.4.3
+priv fn site_put(mut state: VmState, cidx: u64, idx: u64, site: SiteCache) {
+    while state.sites.len() <= cidx {
+        state.sites.push([])
+    }
+    while state.sites.view_of()[cidx].len() <= idx {
+        state.sites[cidx].push(SiteCache { key: 0u32, cid: 0u32, slot: 0u32, argc: 0u32 })
+    }
+    state.sites[cidx][idx] = site
+}
+
+pub struct VmState {
+    /// Per class, per constant-pool index: resolved field slot / method target of a bytecode site.
+    pub sites: Vec<Vec<SiteCache>>
+    pub eval_stack: Vec<JvmVal>
+    pub locals_buf: Vec<JvmVal>
+    pub heap: JvmHeap
+    pub statics: Vec<Vec<JvmVal>>
+    pub class_init_state: Vec<ClassInitState>
+    pub clinit_count: u64
+    pub clinit_order: Vec<str>
+    pub indy_calls: u64
+    pub lambda_calls: u64
+    pub world: WorldHost
+    pub ops_executed: u64
+    pub native_calls: u64
+    pub call_depth: u32
+    pub max_steps: u64
+    pub aot: AotRuntime
+    pub monitor_counts: Map<u64, u32>
+    pub monitor_enters: u64
+    pub monitor_exits: u64
+    pub sys_props: Map<str, str>
+    pub pack_root: str
+    pub main_thread_ref: u32
+    pub app_class_loader_ref: u32
+    pub inflaters: Vec<JvmInflaterState>
+    pub open_files: Vec<JvmOpenFile>
+    pub open_dirs: Vec<JvmOpenDir>
+    pub native_mem: Vec<u8>
+    /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
+    pub protection_domains: Map<u32, u32>
+    /// Started threads that have not run yet, oldest first.
+    pub pending_threads: Vec<u32>
+    pub idle_blocks: u64
+    /// How many started threads are running on top of `main`.
+    pub thread_depth: u32
+    pub defined_modules_by_pkg: Map<str, u32>
+    /// Stable `Module` objects for pack classes: one named module per module name, one unnamed module.
+    pub named_module_refs: Map<str, u32>
+    pub module_names: Map<u32, str>
+    pub unnamed_module_ref: u32
+    /// Lazily materialized `String.value` arrays (string arena index -> `byte[]` ref) for real `String` bytecode.
+    pub string_value_refs: Map<u32, u32>
+    pub call_stack: Vec<FrameRef>
+    /// Ops already attributed to callees of the running frame, so `--profile-ops` reports self time.
+    pub profile_child_ops: u64
+    pub unwound_stack: Vec<str>
+    pub trace_exceptions: bool
+    pub trace_exc_log: Vec<str>
+    pub profile_ops: bool
+    pub profile_method_calls: Map<str, u64>
+    pub profile_method_ops: Map<str, u64>
+}
+
+pub struct Vm {
+    pub classes: Vec<LoadedClass>
+    pub class_map: Map<str, u32>
+    pub needs_link: bool
+    pub classpath: ClassPathIndex
+    pub state: VmState
+}
+
+pub fn Vm.new() -> Vm {
+    let eval_stack: Vec<JvmVal> = Vec.with_capacity(65536u64)
+    for _ in 0u64..65536u64 {
+        eval_stack.push(jval_int(0i32))
+    }
+    let locals_buf: Vec<JvmVal> = Vec.with_capacity(65536u64)
+    for _ in 0u64..65536u64 {
+        locals_buf.push(jval_int(0i32))
+    }
+    Vm {
+        classes: [],
+        class_map: Map.new(),
+        needs_link: false,
+        classpath: ClassPathIndex.new(),
+        state: VmState {
+            sites: [],
+            eval_stack: move eval_stack,
+            locals_buf: move locals_buf,
+            heap: JvmHeap.new(),
+            statics: [],
+            class_init_state: [],
+            clinit_count: 0u64,
+            clinit_order: [],
+            indy_calls: 0u64,
+            lambda_calls: 0u64,
+            world: WorldHost.new(),
+            ops_executed: 0u64,
+            native_calls: 0u64,
+            call_depth: 0u32,
+            max_steps: 500_000_000u64,
+            aot: AotRuntime.new(),
+            monitor_counts: Map.new(),
+            monitor_enters: 0u64,
+            monitor_exits: 0u64,
+            sys_props: Map.new(),
+            pack_root: "",
+            main_thread_ref: 0u32,
+            app_class_loader_ref: 0u32,
+            inflaters: [],
+            open_files: [],
+            open_dirs: [],
+            native_mem: [],
+            protection_domains: Map.new(),
+            pending_threads: [],
+            idle_blocks: 0u64,
+            thread_depth: 0u32,
+            defined_modules_by_pkg: Map.new(),
+            named_module_refs: Map.new(),
+            module_names: Map.new(),
+            unnamed_module_ref: 0u32,
+            string_value_refs: Map.new(),
+            call_stack: [],
+            profile_child_ops: 0u64,
+            unwound_stack: [],
+            trace_exceptions: false,
+            trace_exc_log: [],
+            profile_ops: false,
+            profile_method_calls: Map.new(),
+            profile_method_ops: Map.new(),
+        },
+    }
+}
+
+pub fn Vm.set_classpath(mut vm: Vm, move cp: ClassPathIndex) {
+    vm.classpath = move cp
+}
+
+/// `Module` for a class that comes from a pack JAR; `None` for JDK, generated and already-defined packages.
+/// @derived java/lang/Class.getModule
+pub fn Vm.pack_module_of(mut vm: Vm, cname: str) -> Option<u32> {
+    let slash = 0u64
+    for k in 0u64..cname.len() {
+        if cname.byte(k) == 47u8 { slash = k }
+    }
+    if slash > 0u64 && vm.state.defined_modules_by_pkg.contains(cname[0u64..slash].clone()) {
+        return .None
+    }
+    let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .None }
+    let arc = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+    if arc.is_jmod { return .None }
+    if vm.classpath.module_launch && !arc.module_name.is_empty() {
+        let mname = arc.module_name.clone()
+        if vm.state.named_module_refs.lookup(mname) is .Some(r) { return .Some(r) }
+        let r = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+        vm.state.named_module_refs.insert(mname.clone(), r)
+        vm.state.module_names.insert(r, move mname)
+        return .Some(r)
+    }
+    if vm.state.unnamed_module_ref == 0u32 {
+        vm.state.unnamed_module_ref = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+    }
+    .Some(vm.state.unnamed_module_ref)
+}
+
+pub fn Vm.set_sys_prop(mut vm: Vm, key: str, val: str) {
+    vm.state.sys_props.insert(key.clone(), val.clone())
+}
+
+pub fn Vm.set_pack_root(mut vm: Vm, root: str) {
+    vm.state.pack_root = root.clone()
+}
+
+priv fn monitor_enter_key(mut state: VmState, key: u64) {
+    let prev = state.monitor_counts.lookup(key) ?? 0u32
+    state.monitor_counts.insert(key, prev + 1u32)
+    state.monitor_enters += 1u64
+}
+
+priv fn monitor_exit_key(mut state: VmState, key: u64) {
+    let prev = state.monitor_counts.lookup(key) ?? 0u32
+    if prev <= 1u32 {
+        let _old = state.monitor_counts.remove(key)
+    } else {
+        state.monitor_counts.insert(key, prev - 1u32)
+    }
+    state.monitor_exits += 1u64
+}
+
+pub fn Vm.load_aot_cache_dir(mut vm: Vm, mod_cache_dir: str) -> u64 needs { std.sys.Fs, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_from_cache_dir(mod_cache_dir)?
+}
+
+pub fn Vm.load_or_compile_jar_aot(
+    mut vm: Vm,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_or_compile_jar(jar_path, cache_root, aot_bin)?
+}
+
+pub fn Vm.load_or_compile_woven_aot(
+    mut vm: Vm,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+    mixin_jar_paths: [str],
+    opts: WovenLoadOptions,
+) -> WovenLoadResult needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    vm.state.aot.load_or_compile_woven_modpack(jar_path, cache_root, aot_bin, mixin_jar_paths, opts)?
+}
+
+pub fn Vm.close_aot(mut vm: Vm) needs { AotBridgeC } {
+    vm.state.aot.close_all()
+}

@@ -1,0 +1,655 @@
+/// Class loading, linking and embedding entry points.
+namespace jvm
+
+priv fn resolve_bsm_arg(cp_view: [CpEntry], idx: u16) -> BsmArg fails { ClassError } {
+    let i = idx.to_u64()
+    if i == 0u64 || i >= cp_view.len() {
+        return .Int { v: 0i32 }
+    }
+    match cp_view[i] {
+        .Integer { value } => .Int { v: value }
+        .Long { value } => .Long { v: value }
+        .Float { bits } => .Float { bits }
+        .Double { bits } => .Double { bits }
+        .StringRef { .. } => .StringLit { text: cp_string_val(cp_view, idx)? }
+        .Class { name_index } => .ClassRef { name: cp_utf8(cp_view, name_index)? }
+        .MethodType { descriptor_index } => .MethodType { desc: cp_utf8(cp_view, descriptor_index)? }
+        .MethodHandle { .. } => {
+            let mh = cp_method_handle(cp_view, idx)?
+            .MethodHandle { ref_kind: mh.0, owner: move mh.1, name: move mh.2, desc: move mh.3 }
+        }
+        _ => .Int { v: 0i32 }
+    }
+}
+
+/// Load a parsed `ClassFile` into the VM, pre-resolving constant pool refs,
+/// `BootstrapMethods`, instance/static fields, and O(1) method lookup table.
+/// Duplicate class names are skipped gracefully (keeping the first loaded copy).
+pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
+    if vm.class_map.lookup(cf.this_name) is .Some(existing) {
+        return existing
+    }
+    let class_id = vm.classes.len().to_u32()
+    let name = cf.this_name.clone()
+    let super_name = cf.super_name.clone()
+    let super_id = vm.class_map.lookup(super_name)
+
+    let interface_names: Vec<str> = Vec.with_capacity(cf.interface_names.len())
+    for iname in cf.interface_names.view_of() {
+        interface_names.push(iname.clone())
+    }
+
+    let fields_meta: Vec<LoadedFieldMeta> = Vec.with_capacity(cf.fields.len())
+    let own_instance_fields: Vec<OwnFieldSpec> = []
+    let static_slots: Map<str, u64> = Map.new()
+    let static_defaults: Vec<JvmVal> = []
+    let cp_view = cf.cp.view_of()
+    for f in cf.fields.view_of() {
+        fields_meta.push(LoadedFieldMeta {
+            name: f.name.clone(),
+            descriptor: f.descriptor.clone(),
+            access_flags: f.access_flags,
+        })
+        let def_v = if f.constant_value_index is .Some(cvi) {
+            let idx = cvi.to_u64()
+            if idx > 0u64 && idx < cp_view.len() {
+                match cp_view[idx] {
+                    .Integer { value } => jval_int(value)
+                    .Long { value } => jval_long(value)
+                    .Float { bits } => JvmVal.Float { bits }
+                    .Double { bits } => JvmVal.Double { bits }
+                    .StringRef { .. } => {
+                        let s = try { cp_string_val(cp_view, cvi)? } catch {
+                            err => fail .ClassFormat { err }
+                        }
+                        JvmVal.Ref { id: vm.state.heap.alloc_string(move s) }
+                    }
+                    _ => default_val_for_desc(f.descriptor)
+                }
+            } else {
+                default_val_for_desc(f.descriptor)
+            }
+        } else {
+            default_val_for_desc(f.descriptor)
+        }
+        if (f.access_flags & ACC_STATIC) != 0u16 {
+            let slot = static_defaults.len()
+            static_slots.insert(f.name.clone(), slot)
+            static_defaults.push(def_v)
+        } else {
+            own_instance_fields.push(OwnFieldSpec { name: f.name.clone(), default_val: def_v })
+        }
+    }
+
+    // Pre-resolve constant pool entries for zero-parse dispatch
+    let cp_resolved: Vec<ResolvedCp> = Vec.with_capacity(cp_view.len())
+    for i in 0u64..cp_view.len() {
+        let idx16 = i.to_u16()
+        let entry: ResolvedCp = try {
+            match cp_view[i] {
+                .Integer { value } => .Int { v: value }
+                .Long { value } => .Long { v: value }
+                .Float { bits } => .Float { bits }
+                .Double { bits } => .Double { bits }
+                .StringRef { .. } => {
+                    let s = cp_string_val(cp_view, idx16)?
+                    .StringLit { text: move s }
+                }
+                .Class { name_index } => {
+                    let cn = cp_utf8(cp_view, name_index)?
+                    .ClassRef { name: move cn }
+                }
+                .MethodType { descriptor_index } => {
+                    let d = cp_utf8(cp_view, descriptor_index)?
+                    .MethodTypeLit { desc: move d }
+                }
+                .MethodHandle { .. } => {
+                    let mh = cp_method_handle(cp_view, idx16)?
+                    .MethodHandleLit { ref_kind: mh.0, owner: move mh.1, name: move mh.2, desc: move mh.3 }
+                }
+                .Fieldref { .. } | .Methodref { .. } | .InterfaceMethodref { .. } => {
+                    let mr = cp_member_ref(cp_view, idx16)?
+                    let key = "${mr.1}${mr.2}"
+                    .MemberRef { owner: move mr.0, name: move mr.1, descriptor: move mr.2, key: move key }
+                }
+                .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                    let nt = cp_name_and_type(cp_view, name_and_type_index)?
+                    .InvokeDynamic { bsm_idx: bootstrap_method_attr_index, name: move nt.0, descriptor: move nt.1 }
+                }
+                _ => .None
+            }
+        } catch {
+            err => fail .ClassFormat { err }
+        }
+        cp_resolved.push(move entry)
+    }
+
+    // Pre-resolve BootstrapMethods attribute
+    let bootstrap_methods: Vec<ResolvedBsm> = Vec.with_capacity(cf.bootstrap_methods.len())
+    for bm in cf.bootstrap_methods.view_of() {
+        let mh = try { cp_method_handle(cp_view, bm.method_ref)? } catch {
+            err => fail .ClassFormat { err }
+        }
+        let rargs: Vec<BsmArg> = Vec.with_capacity(bm.arguments.len())
+        for aidx in bm.arguments.view_of() {
+            let ra = try { resolve_bsm_arg(cp_view, aidx)? } catch {
+                err => fail .ClassFormat { err }
+            }
+            rargs.push(move ra)
+        }
+        bootstrap_methods.push(ResolvedBsm {
+            ref_kind: mh.0,
+            owner: move mh.1,
+            name: move mh.2,
+            desc: move mh.3,
+            args: move rargs,
+        })
+    }
+
+    // Index methods
+    let methods: Vec<LoadedMethod> = Vec.with_capacity(cf.methods.len())
+    let method_map: Map<str, u64> = Map.new()
+    for m in cf.methods.view_of() {
+        let midx = methods.len()
+        let key = "${m.name}${m.descriptor}"
+        let full_key = "$name.${m.name}${m.descriptor}"
+        method_map.insert(move key, midx)
+        let intrinsic = intrinsic_id(name, m.name, m.descriptor)
+        let lm = match m.code {
+            .Some(ca) => {
+                let bc: Vec<u8> = Vec.with_capacity(ca.bytecode.len())
+                for b in ca.bytecode.view_of() { bc.push(b) }
+                let exs: Vec<ExceptionHandler> = Vec.with_capacity(ca.exception_table.len())
+                for eh in ca.exception_table.view_of() { exs.push(eh) }
+                LoadedMethod {
+                    name: m.name.clone(),
+                    descriptor: m.descriptor.clone(),
+                    full_key: move full_key,
+                    access_flags: m.access_flags,
+                    has_code: true,
+                    max_stack: ca.max_stack,
+                    max_locals: ca.max_locals,
+                    bytecode: move bc,
+                    exception_table: move exs,
+                    intrinsic,
+                }
+            }
+            .None => LoadedMethod {
+                name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                full_key: move full_key,
+                access_flags: m.access_flags,
+                has_code: false,
+                max_stack: 0u16,
+                max_locals: 0u16,
+                bytecode: [],
+                exception_table: [],
+                intrinsic,
+            }
+        }
+        methods.push(move lm)
+    }
+
+    let static_live: Vec<JvmVal> = Vec.with_capacity(static_defaults.len())
+    for sv in static_defaults.view_of() {
+        static_live.push(sv)
+    }
+    vm.state.statics.push(move static_live)
+    vm.state.class_init_state.push(.Loaded)
+
+    let lc = LoadedClass {
+        class_id,
+        name: name.clone(),
+        super_name: move super_name,
+        super_id,
+        interface_names: move interface_names,
+        access_flags: cf.access_flags,
+        cp_resolved: move cp_resolved,
+        bootstrap_methods: move bootstrap_methods,
+        fields_meta: move fields_meta,
+        own_instance_fields: move own_instance_fields,
+        instance_field_count: 0u64,
+        instance_field_slots: Map.new(),
+        instance_field_defaults: [],
+        static_field_slots: move static_slots,
+        static_field_defaults: move static_defaults,
+        methods: move methods,
+        method_map: move method_map,
+    }
+    vm.classes.push(move lc)
+    vm.class_map.insert(move name, class_id)
+    vm.needs_link = true
+    class_id
+}
+
+/// Resolve `super_id` links and build inherited instance field layouts in superclass-first
+/// order so classes can be loaded in any order (e.g. JAR alphabetical order where `BlockPos`
+/// precedes `Vec3i`).
+pub fn Vm.link_classes(mut vm: Vm) {
+    if !vm.needs_link {
+        return
+    }
+    let n = vm.classes.len()
+    // Pass 1: link all super_id references
+    for i in 0u64..n {
+        let sname = vm.classes.view_of()[i].super_name.clone()
+        vm.classes[i].super_id = vm.class_map.lookup(sname)
+    }
+    // Pass 2: build inherited field layouts (walk chain from root superclass to subclass)
+    for i in 0u64..n {
+        let chain: Vec<u32> = []
+        let cur: Option<u32> = .Some(i.to_u32())
+        let guard: u32 = 0u32
+        while cur is .Some(cid) && guard < 64u32 {
+            chain.push(cid)
+            cur = vm.classes.view_of()[cid.to_u64()].super_id
+            guard += 1u32
+        }
+        let slots: Map<str, u64> = Map.new()
+        let defaults: Vec<JvmVal> = []
+        let k = chain.len()
+        while k > 0u64 {
+            k -= 1u64
+            let cid = chain.view_of()[k].to_u64()
+            let own = vm.classes.view_of()[cid].own_instance_fields.view_of()
+            for f in own {
+                let slot = defaults.len()
+                slots.insert(f.name.clone(), slot)
+                defaults.push(f.default_val)
+            }
+        }
+        vm.classes[i].instance_field_count = defaults.len()
+        vm.classes[i].instance_field_slots = move slots
+        vm.classes[i].instance_field_defaults = move defaults
+    }
+    vm.needs_link = false
+}
+
+/// Core JDK classes backed directly by specialized `JvmHeap` arena variants.
+/// All other JDK/library/mod/server classes load their real bytecode on demand from `ClassPathIndex`.
+pub fn is_heap_native_class(cname: str) -> bool {
+    cname == "java/lang/Object"
+        || cname == "java/lang/String"
+        || cname == "java/lang/StringBuilder"
+        || cname == "java/lang/System"
+        || cname == "java/lang/Math"
+        || cname == "java/lang/StrictMath"
+        || cname == "java/lang/Integer"
+        || cname == "java/lang/Long"
+        || cname == "java/lang/Float"
+        || cname == "java/lang/Double"
+        || cname == "java/lang/Byte"
+        || cname == "java/lang/Short"
+        || cname == "java/lang/Boolean"
+        || cname == "java/lang/Character"
+        || cname == "java/lang/Void"
+        || cname == "java/lang/Class"
+        || cname == "java/lang/reflect/Field"
+        || cname == "java/lang/reflect/Method"
+        || cname == "java/lang/reflect/Constructor"
+        || cname == "java/lang/reflect/Array"
+        || cname == "java/util/ArrayList"
+        || cname == "java/util/concurrent/ConcurrentHashMap"
+        || cname == "java/util/BitSet"
+        || cname == "java/util/UUID"
+        || cname == "java/util/Optional"
+        || cname == "java/util/stream/Stream"
+        || cname == "java/util/concurrent/atomic/AtomicInteger"
+        || cname == "java/util/concurrent/atomic/AtomicLong"
+        || cname == "java/util/concurrent/atomic/AtomicReference"
+        || cname == "java/util/concurrent/atomic/AtomicBoolean"
+        || cname == "java/nio/file/Path"
+        || cname == "java/nio/file/Paths"
+        || cname == "java/nio/file/Files"
+        || cname == "java/lang/invoke/MethodHandles"
+        || cname == "java/lang/invoke/MethodHandles$$Lookup"
+        || cname == "java/lang/invoke/MethodHandle"
+        || cname == "java/lang/invoke/VarHandle"
+        || cname == "java/lang/invoke/MethodType"
+        || cname == "java/lang/invoke/LambdaMetafactory"
+        || cname == "java/lang/invoke/CallSite"
+        || cname == "java/lang/invoke/ConstantCallSite"
+        || cname == "java/lang/invoke/MutableCallSite"
+}
+
+/// Incrementally link one newly loaded class (`super_id` + inherited field layout) in O(depth).
+pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
+    let i = cid.to_u64()
+    let sname = vm.classes.view_of()[i].super_name.clone()
+    vm.classes[i].super_id = vm.class_map.lookup(sname)
+    let chain: Vec<u32> = []
+    let cur: Option<u32> = .Some(cid)
+    let guard: u32 = 0u32
+    while cur is .Some(c) && guard < 64u32 {
+        chain.push(c)
+        cur = vm.classes.view_of()[c.to_u64()].super_id
+        guard += 1u32
+    }
+    let slots: Map<str, u64> = Map.new()
+    let defaults: Vec<JvmVal> = []
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let c = chain.view_of()[k].to_u64()
+        let own = vm.classes.view_of()[c].own_instance_fields.view_of()
+        for f in own {
+            let slot = defaults.len()
+            slots.insert(f.name.clone(), slot)
+            defaults.push(f.default_val)
+        }
+    }
+    vm.classes[i].instance_field_count = defaults.len()
+    vm.classes[i].instance_field_slots = move slots
+    vm.classes[i].instance_field_defaults = move defaults
+}
+
+/// Lazily load a class (and its superclass chain) on demand from `vm.classpath` (woven > server > libs > mods > JDK `.jmod`s).
+/// Returns `.None` if the class is not present in `vm.classpath` (or is a primitive/array descriptor).
+pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs } fails { JvmError } {
+    if vm.class_map.lookup(name) is .Some(cid) {
+        return .Some(cid)
+    }
+    if name.is_empty() || name.starts_with("[") || vm.classpath.is_empty() {
+        return .None
+    }
+    let .Some(found) = vm.classpath.read_class_bytes(name) else {
+        return .None
+    }
+    let raw_bytes = found.0
+    let src_kind = found.1
+    let cf = try { parse_class(raw_bytes.view_of())? } catch {
+        err => fail .ClassFormat { err }
+    }
+    // Recursively load superclass BEFORE linking field slots (skip heap-native roots like java/lang/Object)
+    let sname = cf.super_name.clone()
+    if !sname.is_empty() && sname != name && !is_heap_native_class(sname) && vm.class_map.lookup(sname).is_none() {
+        let _scid = vm.try_ensure_class_loaded(sname)?
+    }
+    let cid = vm.load_class(cf)?
+    vm.link_single_class(cid)
+    vm.needs_link = false
+    match src_kind {
+        .WovenDir => { vm.classpath.loaded_woven += 1u64 }
+        .ServerJar => { vm.classpath.loaded_server += 1u64 }
+        .ModulePathJar | .LibraryJar => { vm.classpath.loaded_lib += 1u64 }
+        .ModJar => { vm.classpath.loaded_mod += 1u64 }
+        .JdkJmod => { vm.classpath.loaded_jmod += 1u64 }
+    }
+    vm.classpath.loaded_order.push(name.clone())
+    .Some(cid)
+}
+
+/// Ensure a class is loaded in `vm`, failing with `ClassNotFound` if absent from both `class_map` and `classpath`.
+pub fn Vm.ensure_class_loaded(mut vm: Vm, name: str) -> u32 needs { std.sys.Fs } fails { JvmError } {
+    let .Some(cid) = vm.try_ensure_class_loaded(name)? else {
+        fail .ClassNotFound { name: name.clone() }
+    }
+    cid
+}
+
+/// Parse raw `.class` bytes and load into `vm`.
+pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
+    let cf = try { parse_class(data)? } catch {
+        err => fail .ClassFormat { err }
+    }
+    vm.load_class(cf)?
+}
+
+/// Invoke a static method on a loaded (or classpath-discoverable) class by name & JVM descriptor,
+/// automatically triggering the JVMS §5.5 `<clinit>` chain first.
+pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    vm.state.call_stack.clear()
+    vm.state.unwound_stack.clear()
+    let cid = vm.ensure_class_loaded(class_name)?
+    ensure_class_init(mut vm, cid, 0u64, 0u64)?
+    let key = "$method_name$descriptor"
+    let .Some(resolved) = resolve_method_walk_vm(mut vm, cid, key)? else {
+        fail .MethodNotFound { class_name: class_name.clone(), name: method_name.clone(), descriptor: descriptor.clone() }
+    }
+    let slot: u64 = 0u64
+    for a in args {
+        vm.state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+    exec_frame(mut vm, resolved.0, resolved.1, 0u64, 0u64)?
+}
+
+/// Allocate and construct an instance of a loaded class, triggering `<clinit>` first.
+pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    vm.state.call_stack.clear()
+    vm.state.unwound_stack.clear()
+    let cid = vm.ensure_class_loaded(class_name)?
+    ensure_class_init(mut vm, cid, 0u64, 0u64)?
+    let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
+    let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+    for d in defs { fields.push(d) }
+    let obj_ref = vm.state.heap.alloc_instance(cid, move fields)
+    let key = "<init>$ctor_desc"
+    let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else {
+        fail .MethodNotFound { class_name: class_name.clone(), name: "<init>", descriptor: ctor_desc.clone() }
+    }
+    vm.state.locals_buf[0u64] = .Ref { id: obj_ref }
+    let slot: u64 = 1u64
+    for a in args {
+        vm.state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+    let _r = exec_frame(mut vm, cid, midx, 0u64, 0u64)?
+    obj_ref
+}
+
+/// Invoke a virtual/interface method on a live heap object reference (instance or lambda).
+pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    if obj_ref == 0u32 {
+        fail .NullPointer { pc: 0u64 }
+    }
+    let call_args: Vec<JvmVal> = Vec.with_capacity(args.len() + 1u64)
+    call_args.push(.Ref { id: obj_ref })
+    for a in args { call_args.push(a) }
+    invoke_receiver_dispatch(mut vm, method_name, descriptor, call_args.view_of(), 0u64, 0u64)?
+}
+
+/// Fire all Java lambda hooks registered via `mc/World.registerHook(eventName, consumer)` with `payload`.
+pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    let targets: Vec<u32> = []
+    for h in vm.state.world.hooks.view_of() {
+        if h.event_name == event_name {
+            targets.push(h.callback_ref)
+        }
+    }
+    let fired: u64 = 0u64
+    for cb_ref in targets.view_of() {
+        let cargs: Vec<JvmVal> = [.Ref { id: cb_ref }, payload]
+        let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cargs.view_of(), 0u64, 0u64)?
+        fired += 1u64
+    }
+    fired
+}
+
+/// Pipe an integer through all `IntUnaryOperator` lambda hooks registered for `event_name`.
+pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    let targets: Vec<u32> = []
+    for h in vm.state.world.hooks.view_of() {
+        if h.event_name == event_name {
+            targets.push(h.callback_ref)
+        }
+    }
+    let cur = input
+    for cb_ref in targets.view_of() {
+        let cargs: Vec<JvmVal> = [.Ref { id: cb_ref }, jval_int(cur)]
+        let r = invoke_receiver_dispatch(mut vm, "applyAsInt", "(I)I", cargs.view_of(), 0u64, 0u64)?
+        if r is .Some(v) {
+            cur = jval_as_int(v)?
+        }
+    }
+    cur
+}
+
+/// Explicitly trigger JVMS §5.5 class initialization (`<clinit>` chain) for `class_name`.
+pub fn Vm.init_class(mut vm: Vm, class_name: str) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    vm.link_classes()
+    let cid = vm.ensure_class_loaded(class_name)?
+    ensure_class_init(mut vm, cid, 0u64, 0u64)?
+}
+
+// ── Descriptor parsing helpers ──────────────────────────────────────────────
+
+/// Count argument values (number of `JvmVal` pops from operand stack) in a JVM method descriptor.
+priv fn count_method_args(desc: str) -> u64 {
+    let n = desc.len()
+    let i: u64 = 1u64
+    let count: u64 = 0u64
+    while i < n {
+        let b = desc.byte(i)
+        if b == 41u8 {
+            // ')'
+            break
+        }
+        if b == 76u8 {
+            // 'L...;'
+            i += 1u64
+            while i < n && desc.byte(i) != 59u8 {
+                i += 1u64
+            }
+            i += 1u64
+            count += 1u64
+        } else if b == 91u8 {
+            // '[' array prefix
+            i += 1u64
+        } else {
+            i += 1u64
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ── JVMS numeric conversion helpers ─────────────────────────────────────────
+
+priv fn f32_to_jint(x: f32) -> i32 {
+    if x != x {
+        return 0i32
+    }
+    if x >= 2147483648.0f32 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f32 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn f32_to_jlong(x: f32) -> i64 {
+    if x != x {
+        return 0i64
+    }
+    if x >= 9223372036854775808.0f32 {
+        return 9223372036854775807i64
+    }
+    if x <= -9223372036854775808.0f32 {
+        return -9223372036854775808i64
+    }
+    x.to_i64()
+}
+
+priv fn f64_to_jint(x: f64) -> i32 {
+    if x != x {
+        return 0i32
+    }
+    if x >= 2147483647.0f64 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f64 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn f64_to_jlong(x: f64) -> i64 {
+    if x != x {
+        return 0i64
+    }
+    if x >= 9223372036854775808.0f64 {
+        return 9223372036854775807i64
+    }
+    if x <= -9223372036854775808.0f64 {
+        return -9223372036854775808i64
+    }
+    x.to_i64()
+}
+
+priv fn j_idiv(a: i32, b: i32) -> i32 fails { JvmError } {
+    if b == 0i32 {
+        fail .Arithmetic { detail: "int division by zero" }
+    }
+    if a == -2147483648i32 && b == -1i32 {
+        return -2147483648i32
+    }
+    a / b
+}
+
+priv fn j_irem(a: i32, b: i32) -> i32 fails { JvmError } {
+    if b == 0i32 {
+        fail .Arithmetic { detail: "int remainder by zero" }
+    }
+    if a == -2147483648i32 && b == -1i32 {
+        return 0i32
+    }
+    a % b
+}
+
+priv fn j_ldiv(a: i64, b: i64) -> i64 fails { JvmError } {
+    if b == 0i64 {
+        fail .Arithmetic { detail: "long division by zero" }
+    }
+    if a == -9223372036854775808i64 && b == -1i64 {
+        return -9223372036854775808i64
+    }
+    a / b
+}
+
+priv fn j_lrem(a: i64, b: i64) -> i64 fails { JvmError } {
+    if b == 0i64 {
+        fail .Arithmetic { detail: "long remainder by zero" }
+    }
+    if a == -9223372036854775808i64 && b == -1i64 {
+        return 0i64
+    }
+    a % b
+}
+
+priv fn popcount_u32(v: u32) -> i32 {
+    let x = v
+    let c: i32 = 0i32
+    while x != 0u32 {
+        x = x & (x - 1u32)
+        c += 1i32
+    }
+    c
+}
+
+priv fn read_be_i16(code: [u8], pos: u64) -> i32 {
+    let u = (code[pos].to_u16() << 8u16) | code[pos + 1u64].to_u16()
+    u.to_i16().to_i32()
+}
+
+priv fn read_be_u16(code: [u8], pos: u64) -> u64 {
+    ((code[pos].to_u64() << 8u64) | code[pos + 1u64].to_u64())
+}
+
+priv fn read_be_i32(code: [u8], pos: u64) -> i32 {
+    let u = (code[pos].to_u32() << 24u32)
+        | (code[pos + 1u64].to_u32() << 16u32)
+        | (code[pos + 2u64].to_u32() << 8u32)
+        | code[pos + 3u64].to_u32()
+    u.to_i32()
+}
+
+priv fn branch_target(pc: u64, offset: i32) -> u64 {
+    (pc.to_i64() + offset.to_i64()).to_u64()
+}

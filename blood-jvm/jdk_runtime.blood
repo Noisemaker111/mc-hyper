@@ -1,0 +1,713 @@
+/// Real JDK objects, cooperative threads and streams over host values.
+namespace jvm
+
+/// `new cname(args)` through the class's own constructor bytecode.
+/// @derived JVMS §6.5 invokespecial instance initialization
+priv fn construct_real(
+    mut vm: Vm,
+    cname: str,
+    ctor_desc: str,
+    ctor_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let cid = vm.ensure_class_loaded(cname)?
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let .Some(ctor) = resolve_method_walk_vm(mut vm, cid, "<init>$ctor_desc")? else {
+        fail .MethodNotFound { class_name: cname.clone(), name: "<init>", descriptor: ctor_desc.clone() }
+    }
+    let new_ref = alloc_object_by_name(mut vm, cname, sp, next_local_base)?
+    vm.state.locals_buf[next_local_base] = .Ref { id: new_ref }
+    let slot = next_local_base + 1u64
+    for arg in ctor_args {
+        vm.state.locals_buf[slot] = arg
+        slot += if jval_is_cat2(arg) { 2u64 } else { 1u64 }
+    }
+    let _done = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+    new_ref
+}
+
+/// The domain HotSpot's class loaders give a class: the code source is the archive that
+/// defined it (woven classes keep their original archive), and JDK modules have none.
+/// @derived java/security/SecureClassLoader.defineClass
+priv fn class_protection_domain(
+    mut vm: Vm,
+    cname: str,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let archive: u32 = 0xffff_ffffu32
+    if vm.classpath.class_entries.lookup(cname) is .Some(loc) {
+        let found = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+        if !found.is_jmod {
+            archive = if found.parent_archive == 0xffff_ffffu32 { loc.archive_idx } else { found.parent_archive }
+        }
+    }
+    if vm.state.protection_domains.lookup(archive) is .Some(domain) { return domain }
+    let source: u32 = 0u32
+    if archive != 0xffff_ffffu32 {
+        let path = vm.state.heap.alloc_string(vm.classpath.archives.view_of()[archive.to_u64()].path.clone())
+        let file = construct_real(mut vm, "java/io/File", "(Ljava/lang/String;)V", [.Ref { id: path }], sp, next_local_base)?
+        let uri = invoke_receiver_dispatch(mut vm, "toURI", "()Ljava/net/URI;", [.Ref { id: file }], sp, next_local_base)? ?? jval_null()
+        let url = invoke_receiver_dispatch(mut vm, "toURL", "()Ljava/net/URL;", [uri], sp, next_local_base)? ?? jval_null()
+        source = construct_real(mut vm, "java/security/CodeSource", "(Ljava/net/URL;[Ljava/security/cert/Certificate;)V", [url, jval_null()], sp, next_local_base)?
+    }
+    let domain = construct_real(mut vm, "java/security/ProtectionDomain", "(Ljava/security/CodeSource;Ljava/security/PermissionCollection;)V", [.Ref { id: source }, jval_null()], sp, next_local_base)?
+    vm.state.protection_domains.insert(archive, domain)
+    domain
+}
+
+/// VM-raised exceptions are host records until Java asks one for behavior no shim has: then it
+/// becomes, in place (same reference), a real instance that runs the JDK's `Throwable` bytecode.
+/// @derived java/lang/Throwable
+priv fn materialize_host_exception(
+    mut vm: Vm,
+    ref_id: u32,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let slot = ref_id.to_u64() - 1u64
+    let .HostExceptionObj { idx } = vm.state.heap.kinds.view_of()[slot] else {
+        fail .TypeMismatch { detail: "materialize of a non-exception" }
+    }
+    let data = vm.state.heap.exceptions.view_of()[idx.to_u64()]
+    let cname = data.class_name.clone()
+    let message = data.message.clone()
+    let cause = data.cause_ref
+    let cid = vm.ensure_class_loaded(cname)?
+    ensure_class_init(mut vm, cid, sp, next_local_base)?
+    let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
+    let fields: Vec<JvmVal> = Vec.with_capacity(defs.len())
+    for d in defs { fields.push(d) }
+    if !message.is_empty() && vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(at) {
+        fields[at] = .Ref { id: vm.state.heap.alloc_string(move message) }
+    }
+    if vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup("cause") is .Some(at) {
+        fields[at] = .Ref { id: if cause != 0u32 { cause } else { ref_id } }
+    }
+    let real = vm.state.heap.alloc_instance(cid, move fields)
+    let kind = vm.state.heap.kinds.view_of()[real.to_u64() - 1u64]
+    let _placeholder = try vm.state.heap.kinds.pop()
+    vm.state.heap.kinds[slot] = kind
+    cid
+}
+
+/// Cooperative scheduling: a started thread runs, to completion, at the next point where the running
+/// thread would block or yield (`park`, `wait`, `sleep`, `yield`, or the end of `main`). `java.util.concurrent`
+/// permits spurious wakeups, so the blocked thread rechecks its condition afterwards.
+/// @derived java/lang/Thread.start
+pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if vm.state.pending_threads.is_empty() { return false }
+    let thread = vm.state.pending_threads.view_of()[0u64]
+    let rest: Vec<u32> = []
+    for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
+    vm.state.pending_threads = move rest
+    let caller = vm.state.main_thread_ref
+    vm.state.main_thread_ref = thread
+    vm.state.thread_depth += 1u32
+    let outcome = try invoke_receiver_dispatch(mut vm, "run", "()V", [.Ref { id: thread }], sp, next_local_base)
+    vm.state.thread_depth -= 1u32
+    vm.state.main_thread_ref = caller
+    if outcome is .Err(.DaemonParked) {
+        vm.state.unwound_stack.clear()
+        return true
+    }
+    set_thread_status(mut vm, thread, false, 2i32)
+    match outcome {
+        .Ok(_) => {}
+        .Err(err) => {
+            // HotSpot reports an uncaught exception and ends only that thread.
+            if !(err is .UncaughtException { .. }) { fail err }
+            if err is .UncaughtException { ref_id, .. } {
+                let detail = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+                vm.state.world.event_log.push("uncaught in thread: $detail")
+                vm.state.unwound_stack.clear()
+            }
+        }
+    }
+    true
+}
+
+/// @derived java/lang/Thread.holder
+priv fn instance_slot(vm: Vm, object: u32, name: str) -> Option<(u64, u64)> {
+    if object == 0u32 { return .None }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[object.to_u64() - 1u64] else { return .None }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let slot = vm.classes.view_of()[cid].instance_field_slots.lookup(name)?
+    .Some((idx.to_u64(), slot))
+}
+
+/// @derived java/lang/Thread.alive
+priv fn set_thread_status(mut vm: Vm, thread: u32, alive: bool, status: i32) {
+    if instance_slot(vm, thread, "eetop") is .Some(at) {
+        vm.state.heap.instances[at.0].fields[at.1] = jval_long(if alive { 1i64 } else { 0i64 })
+    }
+    if instance_slot(vm, thread, "holder") is .Some(at) {
+        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+            if instance_slot(vm, holder, "threadStatus") is .Some(inner) {
+                vm.state.heap.instances[inner.0].fields[inner.1] = jval_int(status)
+            }
+        }
+    }
+}
+
+/// Whether the JVM waits for this thread before exiting.
+/// @derived java/lang/Thread.isDaemon
+pub fn thread_is_daemon(vm: Vm, thread: u32) -> bool {
+    if instance_slot(vm, thread, "holder") is .Some(at) {
+        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+            if instance_slot(vm, holder, "daemon") is .Some(inner) {
+                return vm.state.heap.instances.view_of()[inner.0].fields.view_of()[inner.1] == jval_int(1i32)
+            }
+        }
+    }
+    false
+}
+
+/// A real `java.util.stream` pipeline over elements a host object holds, so every
+/// operation (spliterator, close, execution mode, reductions) is the JDK's own bytecode.
+/// @derived java/util/Arrays.stream
+priv fn real_array_stream(
+    move refs: Vec<u32>,
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let array = vm.state.heap.alloc_ref_array(move refs)
+    let arrays = vm.ensure_class_loaded("java/util/Arrays")?
+    ensure_class_init(mut vm, arrays, sp, next_local_base)?
+    let desc = "([Ljava/lang/Object;)Ljava/util/stream/Stream;"
+    let .Some(factory) = resolve_method_walk_vm(mut vm, arrays, "stream$desc")? else {
+        fail .MethodNotFound { class_name: "java/util/Arrays", name: "stream", descriptor: desc }
+    }
+    vm.state.locals_buf[next_local_base] = .Ref { id: array }
+    exec_frame(mut vm, factory.0, factory.1, sp, next_local_base)?
+}
+
+/// Elements of a host collection or `Optional`, in iteration order.
+/// @derived java/util/Collection.spliterator
+priv fn host_element_refs(receiver: u32, heap: JvmHeap) -> Option<Vec<u32>> {
+    let items: [JvmVal] = match heap.kinds.view_of()[receiver.to_u64() - 1u64] {
+        .ArrayListObj { idx } => heap.array_lists.view_of()[idx.to_u64()].view_of()
+        .HashSetObj { idx } => heap.hash_sets.view_of()[idx.to_u64()].view_of()
+        .OptionalObj { idx } => {
+            let value = heap.optionals.view_of()[idx.to_u64()]
+            let one: Vec<u32> = []
+            if value is .Ref { id } && id != 0u32 { one.push(id) }
+            return .Some(move one)
+        }
+        _ => return .None
+    }
+    let refs: Vec<u32> = Vec.with_capacity(items.len())
+    for item in items {
+        refs.push(match item { .Ref { id } => id, _ => 0u32 })
+    }
+    .Some(move refs)
+}
+
+/// Higher-order callback & reflective-execution host shims that may re-enter the JVM
+/// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
+/// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
+/// @derived java/util/stream/ReferencePipeline
+priv fn try_callback_host_native(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if try_callback_host_native_a(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    if try_callback_host_native_b(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    if try_callback_host_native_c(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    if try_callback_host_native_d(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    if try_callback_host_native_e(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    .None
+}
+
+/// @derived java/lang/ClassLoader, java/util/Objects, java/lang/String, java/lang/StringBuilder, java/lang/StringBuffer, java/lang/AbstractStringBuilder
+priv fn try_callback_host_native_a(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    // The eager pack classpath has one application defining loader. A lookup
+    // from a different loader is not a lookup in that global namespace.
+    if has_recv && owner == "java/lang/ClassLoader" && mname == "findLoadedClass0" && mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" {
+        let loader = jval_as_ref(call_args[0u64])?
+        if loader == vm.state.app_class_loader_ref && loader != 0u32 {
+            let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
+            if !binary.contains("/") && !binary.starts_with("[") {
+                let cname = binary.replace(".", "/")
+                if vm.class_map.contains(cname) && vm.classpath.class_entries.lookup(cname) is .Some(loc)
+                    && !vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod {
+                    return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+                }
+            }
+        }
+        return .Some(.Some(jval_null()))
+    }
+    if !has_recv && owner == "java/lang/ClassLoader" && mname == "findBootstrapClass" && mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" {
+        let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[0u64])?)?
+        let cname = binary.replace(".", "/")
+        let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .Some(.Some(jval_null())) }
+        let archive = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+        if !archive.is_jmod { return .Some(.Some(jval_null())) }
+        // The selected JDK defines which modules the bootstrap loader owns.
+        let module_name = archive.module_name.clone()
+        let map_class = vm.ensure_class_loaded("jdk/internal/module/ModuleLoaderMap")?
+        ensure_class_init(mut vm, map_class, sp, next_local_base)?
+        let .Some(getter) = resolve_method_walk_vm(mut vm, map_class, "bootModules()Ljava/util/Set;")? else {
+            fail .MethodNotFound { class_name: "jdk/internal/module/ModuleLoaderMap", name: "bootModules", descriptor: "()Ljava/util/Set;" }
+        }
+        let modules = exec_frame(mut vm, getter.0, getter.1, sp, next_local_base)? ?? jval_null()
+        let args: Vec<JvmVal> = [modules, .Ref { id: vm.state.heap.alloc_string(move module_name) }]
+        let found = invoke_receiver_dispatch(mut vm, "contains", "(Ljava/lang/Object;)Z", args.view_of(), sp, next_local_base)?
+        if found == .Some(jval_int(1i32)) && vm.try_ensure_class_loaded(cname)?.is_some() {
+            return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+        }
+        return .Some(.Some(jval_null()))
+    }
+    // These JDK helpers call virtual methods on their arguments. In particular,
+    // composite map keys must get the same hash and equality as direct calls.
+    if !has_recv && owner == "java/util/Objects" {
+        if mname == "equals" && mdesc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
+            let eq = jval_equals_vm(mut vm, call_args[0u64], call_args[1u64], sp, next_local_base)?
+            return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+        }
+        if mname == "hashCode" && mdesc == "(Ljava/lang/Object;)I" {
+            let h = jval_hashcode_vm(mut vm, call_args[0u64], sp, next_local_base)?
+            return .Some(.Some(jval_int(h)))
+        }
+        if mname == "hash" && mdesc == "([Ljava/lang/Object;)I" {
+            let ar = jval_as_ref(call_args[0u64])?
+            if ar == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx } {
+                let h: i32 = 1i32
+                let n = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len()
+                for i in 0u64..n {
+                    let id = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[i]
+                    let eh = jval_hashcode_vm(mut vm, .Ref { id }, sp, next_local_base)?
+                    h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), eh)
+                }
+                return .Some(.Some(jval_int(h)))
+            }
+        }
+    }
+    if !has_recv && ((owner == "java/lang/String" && mname == "valueOf") || (owner == "java/util/Objects" && mname == "toString"))
+        && (mdesc == "(Ljava/lang/Object;)Ljava/lang/String;" || mdesc == "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;") {
+        if call_args[0u64] is .Ref { id } && id != 0u32 {
+            match vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .Instance { .. } => {
+                    let recv: Vec<JvmVal> = [call_args[0u64]]
+                    return .Some(invoke_receiver_dispatch(mut vm, "toString", "()Ljava/lang/String;", recv.view_of(), sp, next_local_base)?)
+                }
+                .StringObj { .. } => return .Some(.Some(call_args[0u64]))
+                _ => {}
+            }
+        }
+    }
+    // AbstractStringBuilder.append(Object) is specified as append(String.valueOf(obj)).
+    if has_recv && mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)Ljava/lang/String")
+        && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder") {
+        let recv = jval_as_ref(call_args[0u64])?
+        let arg = jval_as_ref(call_args[1u64])?
+        if recv != 0u32 && arg != 0u32 && vm.state.heap.kinds.view_of()[recv.to_u64() - 1u64] is .StringBuilderObj { idx }
+            && vm.state.heap.kinds.view_of()[arg.to_u64() - 1u64] is .Instance { .. } {
+            let args: Vec<JvmVal> = [call_args[1u64]]
+            let text = invoke_receiver_dispatch(mut vm, "toString", "()Ljava/lang/String;", args.view_of(), sp, next_local_base)? ?? jval_null()
+            let id = jval_as_ref(text)?
+            let part = if id == 0u32 { "null" } else { heap_read_string(vm.state.heap, id)? }
+            vm.state.heap.string_builders[idx.to_u64()].push(part)
+            return .Some(.Some(.Ref { id: recv }))
+        }
+    }
+    // HotSpot backs a perf counter with an 8-byte buffer that jstat maps; no observer attaches here.
+    if owner == "jdk/internal/perf/Perf" && mname == "createLong" {
+        vm.state.native_calls += 1u64
+        let bcid = vm.ensure_class_loaded("java/nio/ByteBuffer")?
+        ensure_class_init(mut vm, bcid, sp + call_args.len(), next_local_base)?
+        let .Some(alloc) = resolve_method_walk_vm(mut vm, bcid, "allocate(I)Ljava/nio/ByteBuffer;")? else {
+            fail .MethodNotFound { class_name: "java/nio/ByteBuffer", name: "allocate", descriptor: "(I)Ljava/nio/ByteBuffer;" }
+        }
+        vm.state.locals_buf[next_local_base] = jval_int(8i32)
+        return .Some(exec_frame(mut vm, alloc.0, alloc.1, sp + call_args.len(), next_local_base)?)
+    }
+
+    if has_recv && mname == "stream" && mdesc == "()Ljava/util/stream/Stream;" && !vm.state.pack_root.is_empty() {
+        let receiver = jval_as_ref(call_args[0u64])?
+        if receiver != 0u32 && host_element_refs(receiver, vm.state.heap) is .Some(refs) {
+            vm.state.native_calls += 1u64
+            return .Some(real_array_stream(move refs, mut vm, sp, next_local_base)?)
+        }
+    }
+
+    if has_recv && owner == "java/lang/Class" && !vm.state.pack_root.is_empty()
+        && ((mname == "getProtectionDomain" && mdesc == "()Ljava/security/ProtectionDomain;") || (mname == "newInstance" && mdesc == "()Ljava/lang/Object;")) {
+        let class_ref = jval_as_ref(call_args[0u64])?
+        if class_ref != 0u32 && vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            vm.state.native_calls += 1u64
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            let above = sp + call_args.len()
+            if mname == "getProtectionDomain" {
+                return .Some(.Some(.Ref { id: class_protection_domain(mut vm, cname, above, next_local_base)? }))
+            }
+            return .Some(.Some(.Ref { id: construct_real(mut vm, cname, "()V", [], above, next_local_base)? }))
+        }
+    }
+
+    if !vm.state.pack_root.is_empty() {
+        if has_recv && owner == "java/lang/Thread" && mname == "start0" {
+            vm.state.native_calls += 1u64
+            let thread = jval_as_ref(call_args[0u64])?
+            set_thread_status(mut vm, thread, true, 5i32)
+            vm.state.pending_threads.push(thread)
+            return .Some(.None)
+        }
+        let parks = owner == "jdk/internal/misc/Unsafe" && mname == "park"
+        let waits = has_recv && owner == "java/lang/Object" && mname == "wait0"
+        if parks || waits || (owner == "java/lang/Thread" && (mname == "sleepNanos0" || mname == "yield0")) {
+            vm.state.native_calls += 1u64
+            if run_pending_thread(mut vm, sp + call_args.len(), next_local_base)? {
+                vm.state.idle_blocks = 0u64
+            } else if (parks || waits) && vm.state.thread_depth > 0u32 && thread_is_daemon(vm, vm.state.main_thread_ref) {
+                fail .DaemonParked
+            } else if (waits && call_args[1u64] == jval_long(0i64)) || (parks && call_args[2u64] == jval_long(0i64)) {
+                // Untimed blocks with nobody to wake them; timed ones run out on the clock.
+                vm.state.idle_blocks += 1u64
+                if vm.state.idle_blocks > 100_000u64 {
+                    fail .TypeMismatch { detail: "deadlock: the running thread blocks and no other thread can run" }
+                }
+            }
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+/// @derived java/util/stream/Stream, java/util/stream/BaseStream, java/util/ArrayList, java/util/List, java/util/HashSet, java/util/LinkedHashSet
+priv fn try_callback_host_native_b(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+
+    // ── java/util/stream/Stream higher-order operations ──
+    if has_recv && (owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream") {
+        let sr = jval_as_ref(call_args[0u64])?
+        if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if vm.state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StreamObj { idx: sidx } {
+            let src_view = vm.state.heap.streams.view_of()[sidx.to_u64()].view_of()
+            let snap: Vec<JvmVal> = Vec.with_capacity(src_view.len())
+            for it in src_view { snap.push(it) }
+
+            if mname == "filter" && mdesc == "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let pred = call_args[1u64]
+                let out: Vec<JvmVal> = []
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(mut vm, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        out.push(it)
+                    }
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
+            }
+            if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                let out: Vec<JvmVal> = Vec.with_capacity(snap.len())
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it]
+                    let r = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    out.push(r)
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
+            }
+            if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                let out: Vec<JvmVal> = []
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it]
+                    let r = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    let sub_r = jval_as_ref(r)?
+                    if sub_r != 0u32 {
+                        if vm.state.heap.kinds.view_of()[sub_r.to_u64() - 1u64] is .StreamObj { idx: sub_i } {
+                            for sub_it in vm.state.heap.streams.view_of()[sub_i.to_u64()].view_of() {
+                                out.push(sub_it)
+                            }
+                        } else {
+                            // A real `java.util.stream` pipeline: drain it through its own `toArray`.
+                            let ta_args: Vec<JvmVal> = [r]
+                            let arr = invoke_receiver_dispatch(mut vm, "toArray", "()[Ljava/lang/Object;", ta_args.view_of(), sp, next_local_base)? ?? jval_null()
+                            let ar = jval_as_ref(arr)?
+                            if ar != 0u32 {
+                                if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                                    for e in vm.state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                                        out.push(.Ref { id: e })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
+            }
+            if mname == "mapMulti" && mdesc == "(Ljava/util/function/BiConsumer;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                // The downstream `Consumer` is a host list; its `accept` appends.
+                let sink = vm.state.heap.alloc_array_list()
+                let .ArrayListObj { idx: sink_i } = vm.state.heap.kinds.view_of()[sink.to_u64() - 1u64] else {
+                    fail .TypeMismatch { detail: "mapMulti sink" }
+                }
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it, .Ref { id: sink }]
+                    let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                let out: Vec<JvmVal> = []
+                for r in vm.state.heap.array_lists.view_of()[sink_i.to_u64()].view_of() { out.push(r) }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move out) }))
+            }
+            if mname == "peek" && mdesc == "(Ljava/util/function/Consumer;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let cons = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [cons, it]
+                    let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move snap) }))
+            }
+            if (mname == "forEach" || mname == "forEachOrdered") && mdesc == "(Ljava/util/function/Consumer;)V" {
+                vm.state.native_calls += 1u64
+                let cons = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [cons, it]
+                    let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return .Some(.None)
+            }
+            if mname == "anyMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                vm.state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(mut vm, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        return .Some(.Some(jval_int(1i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(0i32)))
+            }
+            if mname == "allMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                vm.state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(mut vm, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? == 0i32 {
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if mname == "noneMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                vm.state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(mut vm, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if mname == "reduce" && mdesc == "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;" {
+                vm.state.native_calls += 1u64
+                let acc = call_args[1u64]
+                let op_fn = call_args[2u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [op_fn, acc, it]
+                    acc = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                }
+                return .Some(.Some(acc))
+            }
+            if mname == "collect" && mdesc == "(Ljava/util/stream/Collector;)Ljava/lang/Object;" {
+                let cr = jval_as_ref(call_args[1u64])?
+                if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .Instance { .. } {
+                    vm.state.native_calls += 1u64
+                    let coll_v = call_args[1u64]
+                    let sup_args: Vec<JvmVal> = [coll_v]
+                    let sup = invoke_receiver_dispatch(mut vm, "supplier", "()Ljava/util/function/Supplier;", sup_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    let get_args: Vec<JvmVal> = [sup]
+                    let acc = invoke_receiver_dispatch(mut vm, "get", "()Ljava/lang/Object;", get_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    let accum = invoke_receiver_dispatch(mut vm, "accumulator", "()Ljava/util/function/BiConsumer;", sup_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    for it in snap.view_of() {
+                        let ac_args: Vec<JvmVal> = [accum, acc, it]
+                        let _u = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", ac_args.view_of(), sp, next_local_base)?
+                    }
+                    let fin = invoke_receiver_dispatch(mut vm, "finisher", "()Ljava/util/function/Function;", sup_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    let fn_args: Vec<JvmVal> = [fin, acc]
+                    let out = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", fn_args.view_of(), sp, next_local_base)? ?? acc
+                    return .Some(.Some(out))
+                }
+            }
+            if mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;" {
+                vm.state.native_calls += 1u64
+                let gen_fn = call_args[1u64]
+                let n = snap.len()
+                let cb_args: Vec<JvmVal> = [gen_fn, jval_int(n.to_i32())]
+                let arr_v = invoke_receiver_dispatch(mut vm, "apply", "(I)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                if arr_v is .Ref { id: ar } && ar != 0u32 {
+                    if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                        let alen = vm.state.heap.ref_arrays.view_of()[ri.to_u64()].len()
+                        let lim = if n < alen { n } else { alen }
+                        for k in 0u64..lim {
+                            let r = match snap.view_of()[k] { .Ref { id } => id, _ => 0u32 }
+                            vm.state.heap.ref_arrays[ri.to_u64()][k] = r
+                        }
+                        return .Some(.Some(.Ref { id: ar }))
+                    }
+                }
+                let refs: Vec<u32> = Vec.with_capacity(n)
+                for it in snap.view_of() {
+                    refs.push(match it { .Ref { id } => id, _ => 0u32 })
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array(move refs) }))
+            }
+            if mname == "sorted" && mdesc == "(Ljava/util/Comparator;)Ljava/util/stream/Stream;" {
+                vm.state.native_calls += 1u64
+                let cmp_fn = call_args[1u64]
+                let n = snap.len()
+                // Insertion sort using real Java Comparator.compare(a, b)
+                for ii in 1u64..n {
+                    let key = snap[ii]
+                    let jj = ii
+                    while jj > 0u64 {
+                        let cb_args: Vec<JvmVal> = [cmp_fn, snap[jj - 1u64], key]
+                        let cr = invoke_receiver_dispatch(mut vm, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                        if jval_as_int(cr)? > 0i32 {
+                            snap[jj] = snap[jj - 1u64]
+                            jj -= 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    snap[jj] = key
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_stream(move snap) }))
+            }
+        }
+    }
+
+    // ── Collection / List / ArrayList / HashSet.toArray(IntFunction) -> Object[] ──
+    if has_recv && mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/Set" || owner == "java/util/Collection") {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 {
+            let snap_opt: Option<Vec<JvmVal>> = match vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
+                .ArrayListObj { idx: li } => {
+                    let src = vm.state.heap.array_lists.view_of()[li.to_u64()].view_of()
+                    let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { s.push(it) }
+                    .Some(move s)
+                }
+                .HashSetObj { idx: si } => {
+                    let src = vm.state.heap.hash_sets.view_of()[si.to_u64()].view_of()
+                    let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { s.push(it) }
+                    .Some(move s)
+                }
+                _ => .None
+            }
+            if snap_opt is .Some(snap) {
+                vm.state.native_calls += 1u64
+                let gen_fn = call_args[1u64]
+                let n = snap.len()
+                let cb_args: Vec<JvmVal> = [gen_fn, jval_int(n.to_i32())]
+                let arr_v = invoke_receiver_dispatch(mut vm, "apply", "(I)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                if arr_v is .Ref { id: ar } && ar != 0u32 {
+                    if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                        let alen = vm.state.heap.ref_arrays.view_of()[ri.to_u64()].len()
+                        let lim = if n < alen { n } else { alen }
+                        for k in 0u64..lim {
+                            let r = match snap.view_of()[k] { .Ref { id } => id, _ => 0u32 }
+                            vm.state.heap.ref_arrays[ri.to_u64()][k] = r
+                        }
+                        return .Some(.Some(.Ref { id: ar }))
+                    }
+                }
+                let refs: Vec<u32> = Vec.with_capacity(n)
+                for it in snap.view_of() {
+                    refs.push(match it { .Ref { id } => id, _ => 0u32 })
+                }
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array(move refs) }))
+            }
+        }
+    }
+
+    // ── List / ArrayList.sort(Comparator) & Collections.sort & Arrays.sort(Object[], Comparator) ──
+    if has_recv && mname == "sort" && mdesc == "(Ljava/util/Comparator;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List") {
+        let lr = jval_as_ref(call_args[0u64])?
+        if lr != 0u32 && vm.state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: li } {
+            vm.state.native_calls += 1u64
+            let comp_ref = jval_as_ref(call_args[1u64])?
+            let src = vm.state.heap.array_lists.view_of()[li.to_u64()].view_of()
+            let snap: Vec<JvmVal> = Vec.with_capacity(src.len())
+            for it in src { snap.push(it) }
+            sort_jvals_with_comparator(mut vm, mut snap, comp_ref, sp, next_local_base)?
+            let _old = vm.state.heap.array_lists.replace(li.to_u64(), move snap) catch { NotFound => [] }
+            return .Some(.None)
+        }
+    }
+    if !has_recv && owner == "java/util/Collections" && mname == "sort" && (mdesc == "(Ljava/util/List;)V" || mdesc == "(Ljava/util/List;Ljava/util/Comparator;)V") {
+        let lr = jval_as_ref(call_args[0u64])?
+        if lr != 0u32 && vm.state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: li } {
+            vm.state.native_calls += 1u64
+            let comp_ref = if call_args.len() >= 2u64 { jval_as_ref(call_args[1u64])? } else { 0u32 }
+            let src = vm.state.heap.array_lists.view_of()[li.to_u64()].view_of()
+            let snap: Vec<JvmVal> = Vec.with_capacity(src.len())
+            for it in src { snap.push(it) }
+            sort_jvals_with_comparator(mut vm, mut snap, comp_ref, sp, next_local_base)?
+            let _old = vm.state.heap.array_lists.replace(li.to_u64(), move snap) catch { NotFound => [] }
+            return .Some(.None)
+        }
+    }
+    if !has_recv && owner == "java/util/Arrays" && mname == "sort" && (mdesc == "([Ljava/lang/Object;Ljava/util/Comparator;)V" || mdesc == "([Ljava/lang/Object;IILjava/util/Comparator;)V") {
+        let ar = jval_as_ref(call_args[0u64])?
+        if ar != 0u32 && vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+            vm.state.native_calls += 1u64
+            let alen = vm.state.heap.ref_arrays.view_of()[ri.to_u64()].len()
+            let lo: u64 = if call_args.len() == 4u64 { jval_as_int(call_args[1u64])?.to_u64() } else { 0u64 }
+            let hi: u64 = if call_args.len() == 4u64 { jval_as_int(call_args[2u64])?.to_u64() } else { alen }
+            let comp_ref = jval_as_ref(call_args[call_args.len() - 1u64])?
+            if lo < hi && hi <= alen {
+                let snap: Vec<JvmVal> = Vec.with_capacity(hi - lo)
+                for k in lo..hi {
+                    snap.push(.Ref { id: vm.state.heap.ref_arrays.view_of()[ri.to_u64()][k] })
+                }
+                sort_jvals_with_comparator(mut vm, mut snap, comp_ref, sp, next_local_base)?
+                for k in 0u64..(hi - lo) {
+                    let r = match snap.view_of()[k] { .Ref { id } => id, _ => 0u32 }
+                    vm.state.heap.ref_arrays[ri.to_u64()][lo + k] = r
+                }
+            }
+            return .Some(.None)
+        }
+    }
+    .None
+}

@@ -1,0 +1,278 @@
+/// Heap object payloads and the host hash map.
+namespace jvm
+
+@derive(Copy, Eq, Show)
+pub struct UuidData {
+    pub msb: i64
+    pub lsb: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteBufferData {
+    pub backing_arr: u32
+    pub offset: u64
+    pub pos: u64
+    pub limit: u64
+    pub capacity: u64
+    pub mark: i64
+    pub big_endian: bool
+}
+
+pub struct HostExceptionData {
+    pub class_name: str
+    pub message: str
+    pub cause_ref: u32
+}
+
+pub struct HeapInstance {
+    pub class_id: u32
+    pub fields: Vec<JvmVal>
+}
+
+pub struct LambdaClosure {
+    pub sam_name: str
+    pub sam_desc: str
+    pub instantiated_desc: str
+    pub impl_ref_kind: u8
+    pub impl_owner: str
+    pub impl_name: str
+    pub impl_desc: str
+    pub captures: Vec<JvmVal>
+}
+
+pub struct HashMapData {
+    pub keys: Vec<JvmVal>
+    pub vals: Vec<JvmVal>
+    pub hashes: Vec<i32>
+    pub has_hash: Vec<bool>
+    pub table: Vec<u32>
+    pub bucket_mask: u32
+    pub unhashed_count: u32
+}
+
+/// @derived java/util/HashMap
+pub fn HashMapData.new() -> HashMapData {
+    HashMapData {
+        keys: [],
+        vals: [],
+        hashes: [],
+        has_hash: [],
+        table: [],
+        bucket_mask: 0u32,
+        unhashed_count: 0u32,
+    }
+}
+
+/// @derived java/util/HashMap.hash
+pub fn hashmap_mix(h: i32) -> u32 {
+    let u = h.to_u32()
+    u ^ (u >> 16u32)
+}
+
+/// @derived java/util/HashMap.resize
+pub fn hashmap_rehash(mut m: HashMapData, min_entries: u64) {
+    let target: u64 = 32u64
+    while target < min_entries * 2u64 {
+        target = target * 2u64
+    }
+    let tbl: Vec<u32> = Vec.with_capacity(target)
+    for _ in 0u64..target {
+        tbl.push(0u32)
+    }
+    let mask = (target - 1u64).to_u32()
+    let n = m.keys.len()
+    for i in 0u64..n {
+        if m.has_hash.view_of()[i] {
+            let slot = (hashmap_mix(m.hashes.view_of()[i]) & mask).to_u64()
+            let cur = slot
+            while tbl.view_of()[cur] != 0u32 {
+                cur = (cur + 1u64) & mask.to_u64()
+            }
+            tbl[cur] = (i + 1u64).to_u32()
+        }
+    }
+    m.table = move tbl
+    m.bucket_mask = mask
+}
+
+/// @derived java/util/HashMap.putVal
+pub fn hashmap_push_hashed(mut m: HashMapData, k: JvmVal, v: JvmVal, kh: i32, has_h: bool) {
+    m.keys.push(k)
+    m.vals.push(v)
+    m.hashes.push(kh)
+    m.has_hash.push(has_h)
+    if !has_h {
+        m.unhashed_count += 1u32
+    }
+    let n = m.keys.len()
+    if m.bucket_mask == 0u32 {
+        if n > 8u64 {
+            hashmap_rehash(mut m, n)
+        }
+        return
+    }
+    if n * 2u64 >= m.table.len() {
+        hashmap_rehash(mut m, n)
+        return
+    }
+    if has_h {
+        let mask = m.bucket_mask.to_u64()
+        let cur = (hashmap_mix(kh) & m.bucket_mask).to_u64()
+        while m.table.view_of()[cur] != 0u32 {
+            cur = (cur + 1u64) & mask
+        }
+        m.table[cur] = n.to_u32()
+    }
+}
+
+/// @derived java/util/HashMap.clear
+pub fn hashmap_clear_data(mut m: HashMapData) {
+    m.keys.clear()
+    m.vals.clear()
+    m.hashes.clear()
+    m.has_hash.clear()
+    m.table.clear()
+    m.bucket_mask = 0u32
+    m.unhashed_count = 0u32
+}
+
+/// @derived java/util/HashMap.removeNode
+pub fn hashmap_remove_at(mut m: HashMapData, fi: u64) -> JvmVal {
+    let prev = m.vals.view_of()[fi]
+    let ln = m.keys.len()
+    let nk: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+    let nv: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+    let nh: Vec<i32> = Vec.with_capacity(ln - 1u64)
+    let nhh: Vec<bool> = Vec.with_capacity(ln - 1u64)
+    let uh: u32 = 0u32
+    for i in 0u64..ln {
+        if i != fi {
+            nk.push(m.keys.view_of()[i])
+            nv.push(m.vals.view_of()[i])
+            nh.push(m.hashes.view_of()[i])
+            let hh = m.has_hash.view_of()[i]
+            nhh.push(hh)
+            if !hh { uh += 1u32 }
+        }
+    }
+    m.keys = move nk
+    m.vals = move nv
+    m.hashes = move nh
+    m.has_hash = move nhh
+    m.unhashed_count = uh
+    if m.keys.len() > 8u64 {
+        hashmap_rehash(mut m, m.keys.len())
+    } else {
+        m.table.clear()
+        m.bucket_mask = 0u32
+    }
+    prev
+}
+
+/// @derived java/util/HashMap
+pub fn hashmap_is_instance_ref(k: JvmVal, heap: JvmHeap) -> bool {
+    if k is .Ref { id } && id != 0u32 {
+        return heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { .. }
+    }
+    false
+}
+
+/// @derived java/util/HashMap.getNode
+pub fn hashmap_find_raw(m: HashMapData, k: JvmVal, kh: i32, has_h: bool, heap: JvmHeap) -> Option<u64> {
+    if has_h && m.bucket_mask != 0u32 && m.unhashed_count == 0u32 {
+        let mask = m.bucket_mask.to_u64()
+        let cur = (hashmap_mix(kh) & m.bucket_mask).to_u64()
+        let probes: u64 = 0u64
+        let tlen = m.table.len()
+        while probes < tlen {
+            let slot = m.table.view_of()[cur]
+            if slot == 0u32 {
+                return .None
+            }
+            let idx = (slot - 1u32).to_u64()
+            if m.hashes.view_of()[idx] == kh && jval_equals(m.keys.view_of()[idx], k, heap) {
+                return .Some(idx)
+            }
+            cur = (cur + 1u64) & mask
+            probes += 1u64
+        }
+        return .None
+    }
+    let keys = m.keys.view_of()
+    for i in 0u64..keys.len() {
+        if has_h && m.has_hash.view_of()[i] && m.hashes.view_of()[i] != kh {
+            continue
+        }
+        if jval_equals(keys[i], k, heap) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub struct IteratorData {
+    pub items: Vec<JvmVal>
+    pub pos: u64
+    /// Heap ref of the list or set `items` snapshots, so `Iterator.remove` can reach it; 0 = read-only.
+    pub source: u32
+    pub removed: u64
+}
+
+pub struct CollectorData {
+    /// 1 = toList, 2 = toSet, 3 = joining, 4 = counting
+    pub kind: u32
+    pub delim: str
+    pub prefix: str
+    pub suffix: str
+}
+
+pub struct ReflectFieldData {
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub is_static: bool
+    pub access_flags: u16
+    pub accessible: bool
+}
+
+pub struct ReflectMethodData {
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub is_static: bool
+    pub access_flags: u16
+    pub accessible: bool
+}
+
+pub struct LookupData {
+    pub lookup_class: str
+    pub allowed_modes: i32
+}
+
+pub struct MethodTypeData {
+    pub ret_desc: str
+    pub param_descs: Vec<str>
+}
+
+pub struct MethodHandleData {
+    pub kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub type_desc: str
+    pub bound_args: Vec<JvmVal>
+    pub const_val: JvmVal
+    pub has_const_val: bool
+    pub target_mh: u32
+    pub aux_mh: u32
+    pub arg_pos: u64
+    pub drop_count: u64
+}
+
+pub struct VarHandleData {
+    pub kind: u8
+    pub owner: str
+    pub field_name: str
+    pub field_desc: str
+    pub elem_desc: str
+}

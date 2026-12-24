@@ -1,0 +1,473 @@
+/// The JVM heap and its allocators.
+namespace jvm
+
+pub struct JvmHeap {
+    pub kinds: Vec<HeapKind>
+    pub instances: Vec<HeapInstance>
+    pub int_arrays: Vec<Vec<i32>>
+    pub long_arrays: Vec<Vec<i64>>
+    pub float_arrays: Vec<Vec<f32>>
+    pub double_arrays: Vec<Vec<f64>>
+    pub byte_arrays: Vec<Vec<i8>>
+    pub char_arrays: Vec<Vec<u16>>
+    pub short_arrays: Vec<Vec<i16>>
+    pub ref_arrays: Vec<Vec<u32>>
+    pub strings: Vec<str>
+    pub lambdas: Vec<LambdaClosure>
+    pub string_builders: Vec<str>
+    pub array_lists: Vec<Vec<JvmVal>>
+    pub hash_maps: Vec<HashMapData>
+    pub hash_sets: Vec<Vec<JvmVal>>
+    pub bit_sets: Vec<Vec<u64>>
+    pub uuids: Vec<UuidData>
+    pub byte_buffers: Vec<ByteBufferData>
+    pub atomics: Vec<JvmVal>
+    pub optionals: Vec<JvmVal>
+    pub args_objs: Vec<Vec<JvmVal>>
+    pub loggers: Vec<str>
+    pub iterators: Vec<IteratorData>
+    pub streams: Vec<Vec<JvmVal>>
+    pub collectors: Vec<CollectorData>
+    pub class_objs: Vec<str>
+    pub class_obj_cache: Map<str, u32>
+    pub reflect_fields: Vec<ReflectFieldData>
+    pub reflect_methods: Vec<ReflectMethodData>
+    pub paths: Vec<str>
+    pub lookups: Vec<LookupData>
+    pub method_types: Vec<MethodTypeData>
+    pub method_handles: Vec<MethodHandleData>
+    pub var_handles: Vec<VarHandleData>
+    pub map_entries: Vec<(JvmVal, JvmVal)>
+    pub service_providers: Vec<str>
+    pub vfs_dirs: Set<str>
+    pub vfs_files: Map<str, Vec<u8>>
+    pub exceptions: Vec<HostExceptionData>
+}
+
+pub fn JvmHeap.new() -> JvmHeap {
+    JvmHeap {
+        kinds: Vec.with_capacity(64u64),
+        instances: [],
+        int_arrays: [],
+        long_arrays: [],
+        float_arrays: [],
+        double_arrays: [],
+        byte_arrays: [],
+        char_arrays: [],
+        short_arrays: [],
+        ref_arrays: [],
+        strings: [],
+        lambdas: [],
+        string_builders: [],
+        array_lists: [],
+        hash_maps: [],
+        hash_sets: [],
+        bit_sets: [],
+        uuids: [],
+        byte_buffers: [],
+        atomics: [],
+        optionals: [],
+        args_objs: [],
+        loggers: [],
+        iterators: [],
+        streams: [],
+        collectors: [],
+        class_objs: [],
+        class_obj_cache: Map.new(),
+        reflect_fields: [],
+        reflect_methods: [],
+        paths: [],
+        lookups: [],
+        method_types: [],
+        method_handles: [],
+        var_handles: [],
+        map_entries: [],
+        service_providers: [],
+        vfs_dirs: Set.new(),
+        vfs_files: Map.new(),
+        exceptions: [],
+    }
+}
+
+pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<JvmVal>) -> u32 {
+    let idx = h.instances.len().to_u32()
+    h.instances.push(HeapInstance { class_id, fields: move fields })
+    h.kinds.push(.Instance { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
+    let idx = h.strings.len().to_u32()
+    h.strings.push(move text)
+    h.kinds.push(.StringObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_lambda(mut h: JvmHeap, move closure: LambdaClosure) -> u32 {
+    let idx = h.lambdas.len().to_u32()
+    h.lambdas.push(move closure)
+    h.kinds.push(.LambdaObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_string_builder(mut h: JvmHeap, move init: str) -> u32 {
+    let idx = h.string_builders.len().to_u32()
+    h.string_builders.push(move init)
+    h.kinds.push(.StringBuilderObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_array_list(mut h: JvmHeap) -> u32 {
+    let idx = h.array_lists.len().to_u32()
+    let empty: Vec<JvmVal> = []
+    h.array_lists.push(move empty)
+    h.kinds.push(.ArrayListObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_hash_map(mut h: JvmHeap) -> u32 {
+    let idx = h.hash_maps.len().to_u32()
+    h.hash_maps.push(HashMapData.new())
+    h.kinds.push(.HashMapObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_hash_set(mut h: JvmHeap) -> u32 {
+    let idx = h.hash_sets.len().to_u32()
+    let empty: Vec<JvmVal> = []
+    h.hash_sets.push(move empty)
+    h.kinds.push(.HashSetObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_bit_set(mut h: JvmHeap) -> u32 {
+    let idx = h.bit_sets.len().to_u32()
+    let empty: Vec<u64> = []
+    h.bit_sets.push(move empty)
+    h.kinds.push(.BitSetObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_uuid(mut h: JvmHeap, msb: i64, lsb: i64) -> u32 {
+    let idx = h.uuids.len().to_u32()
+    h.uuids.push(UuidData { msb, lsb })
+    h.kinds.push(.UuidObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_byte_buffer(
+    mut h: JvmHeap,
+    backing_arr: u32,
+    offset: u64,
+    pos: u64,
+    limit: u64,
+    capacity: u64,
+    big_endian: bool,
+) -> u32 {
+    let idx = h.byte_buffers.len().to_u32()
+    h.byte_buffers.push(ByteBufferData {
+        backing_arr,
+        offset,
+        pos,
+        limit,
+        capacity,
+        mark: -1i64,
+        big_endian,
+    })
+    h.kinds.push(.ByteBufferObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_atomic(mut h: JvmHeap, init: JvmVal) -> u32 {
+    let idx = h.atomics.len().to_u32()
+    h.atomics.push(init)
+    h.kinds.push(.AtomicObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_optional(mut h: JvmHeap, val: JvmVal) -> u32 {
+    let idx = h.optionals.len().to_u32()
+    h.optionals.push(val)
+    h.kinds.push(.OptionalObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_args(mut h: JvmHeap, move vals: Vec<JvmVal>) -> u32 {
+    let idx = h.args_objs.len().to_u32()
+    h.args_objs.push(move vals)
+    h.kinds.push(.ArgsObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_logger(mut h: JvmHeap, move name: str) -> u32 {
+    let idx = h.loggers.len().to_u32()
+    h.loggers.push(move name)
+    h.kinds.push(.LoggerObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_byte(mut h: JvmHeap, value: i8) -> u32 {
+    h.kinds.push(.BoxedByte { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_short(mut h: JvmHeap, value: i16) -> u32 {
+    h.kinds.push(.BoxedShort { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_iterator(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
+    let idx = h.iterators.len().to_u32()
+    h.iterators.push(IteratorData { items: move items, pos: 0u64, source: 0u32, removed: 0u64 })
+    h.kinds.push(.IteratorObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_stream(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
+    let idx = h.streams.len().to_u32()
+    h.streams.push(move items)
+    h.kinds.push(.StreamObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_collector(mut h: JvmHeap, kind: u32, move delim: str, move prefix: str, move suffix: str) -> u32 {
+    let idx = h.collectors.len().to_u32()
+    h.collectors.push(CollectorData { kind, delim: move delim, prefix: move prefix, suffix: move suffix })
+    h.kinds.push(.CollectorObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_class_obj(mut h: JvmHeap, move internal_name: str) -> u32 {
+    if h.class_obj_cache.lookup(internal_name) is .Some(existing) {
+        return existing
+    }
+    let idx = h.class_objs.len().to_u32()
+    h.class_objs.push(internal_name.clone())
+    h.kinds.push(.ClassObj { idx })
+    let ref_id = h.kinds.len().to_u32()
+    h.class_obj_cache.insert(move internal_name, ref_id)
+    ref_id
+}
+
+pub fn JvmHeap.alloc_reflect_field(
+    mut h: JvmHeap,
+    move owner: str,
+    move name: str,
+    move desc: str,
+    is_static: bool,
+    access_flags: u16,
+) -> u32 {
+    let idx = h.reflect_fields.len().to_u32()
+    h.reflect_fields.push(ReflectFieldData {
+        owner: move owner,
+        name: move name,
+        desc: move desc,
+        is_static,
+        access_flags,
+        accessible: false,
+    })
+    h.kinds.push(.ReflectFieldObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_reflect_method(
+    mut h: JvmHeap,
+    move owner: str,
+    move name: str,
+    move desc: str,
+    is_static: bool,
+    access_flags: u16,
+) -> u32 {
+    let idx = h.reflect_methods.len().to_u32()
+    h.reflect_methods.push(ReflectMethodData {
+        owner: move owner,
+        name: move name,
+        desc: move desc,
+        is_static,
+        access_flags,
+        accessible: false,
+    })
+    h.kinds.push(.ReflectMethodObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/lang/invoke/MethodHandles.lookup
+pub fn JvmHeap.alloc_lookup(mut h: JvmHeap, move lookup_class: str, allowed_modes: i32) -> u32 {
+    let idx = h.lookups.len().to_u32()
+    h.lookups.push(LookupData { lookup_class: move lookup_class, allowed_modes })
+    h.kinds.push(.LookupObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/lang/invoke/MethodType.methodType
+pub fn JvmHeap.alloc_method_type(mut h: JvmHeap, move ret_desc: str, move param_descs: Vec<str>) -> u32 {
+    let idx = h.method_types.len().to_u32()
+    h.method_types.push(MethodTypeData { ret_desc: move ret_desc, param_descs: move param_descs })
+    h.kinds.push(.MethodTypeObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/lang/invoke/MethodHandle.type
+pub fn JvmHeap.alloc_method_handle(mut h: JvmHeap, move data: MethodHandleData) -> u32 {
+    let idx = h.method_handles.len().to_u32()
+    h.method_handles.push(move data)
+    h.kinds.push(.MethodHandleObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/lang/invoke/VarHandle.varType
+pub fn JvmHeap.alloc_var_handle(mut h: JvmHeap, move data: VarHandleData) -> u32 {
+    let idx = h.var_handles.len().to_u32()
+    h.var_handles.push(move data)
+    h.kinds.push(.VarHandleObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/util/Map.entry
+pub fn JvmHeap.alloc_map_entry(mut h: JvmHeap, key: JvmVal, val: JvmVal) -> u32 {
+    let idx = h.map_entries.len().to_u32()
+    h.map_entries.push((key, val))
+    h.kinds.push(.MapEntryObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/lang/invoke/CallSite.getTarget
+pub fn JvmHeap.alloc_call_site(mut h: JvmHeap, target_mh: u32) -> u32 {
+    h.kinds.push(.CallSiteObj { target_mh })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_int(mut h: JvmHeap, value: i32) -> u32 {
+    h.kinds.push(.BoxedInt { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_long(mut h: JvmHeap, value: i64) -> u32 {
+    h.kinds.push(.BoxedLong { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_float(mut h: JvmHeap, bits: u32) -> u32 {
+    h.kinds.push(.BoxedFloat { bits })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_double(mut h: JvmHeap, bits: u64) -> u32 {
+    h.kinds.push(.BoxedDouble { bits })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_bool(mut h: JvmHeap, value: bool) -> u32 {
+    h.kinds.push(.BoxedBool { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_char(mut h: JvmHeap, value: u16) -> u32 {
+    h.kinds.push(.BoxedChar { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_host_stub(mut h: JvmHeap, tag: u32) -> u32 {
+    h.kinds.push(.HostStub { tag })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_host_exception(mut h: JvmHeap, move class_name: str, move message: str) -> u32 {
+    let idx = h.exceptions.len().to_u32()
+    h.exceptions.push(HostExceptionData { class_name: move class_name, message: move message, cause_ref: 0u32 })
+    h.kinds.push(.HostExceptionObj { idx })
+    h.kinds.len().to_u32()
+}
+
+/// @derived java/util/ServiceLoader$Provider
+pub fn JvmHeap.alloc_service_provider(mut h: JvmHeap, move class_name: str) -> u32 {
+    let idx = h.service_providers.len().to_u32()
+    h.service_providers.push(move class_name)
+    h.kinds.push(.ServiceProviderObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_path(mut h: JvmHeap, move raw_path: str) -> u32 {
+    let idx = h.paths.len().to_u32()
+    h.paths.push(move raw_path)
+    h.kinds.push(.PathObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.vfs_ensure_dir(mut h: JvmHeap, raw_path: str) {
+    let norm = nio_normalize_path(raw_path)
+    if norm.is_empty() { return }
+    let _ins = h.vfs_dirs.insert(norm.clone())
+    let n = norm.len()
+    for i in 1u64..n {
+        if norm.byte(i) == 47u8 {
+            let _p = h.vfs_dirs.insert(norm[0u64..i].clone())
+        }
+    }
+}
+
+pub fn JvmHeap.vfs_write_file(mut h: JvmHeap, raw_path: str, move data: Vec<u8>) {
+    let norm = nio_normalize_path(raw_path)
+    if norm.is_empty() { return }
+    let parent = nio_parent_path(norm)
+    if !parent.is_empty() {
+        h.vfs_ensure_dir(parent)
+    }
+    h.vfs_files.insert(move norm, move data)
+}
+
+pub fn JvmHeap.alloc_int_array(mut h: JvmHeap, move data: Vec<i32>) -> u32 {
+    let idx = h.int_arrays.len().to_u32()
+    h.int_arrays.push(move data)
+    h.kinds.push(.IntArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_long_array(mut h: JvmHeap, move data: Vec<i64>) -> u32 {
+    let idx = h.long_arrays.len().to_u32()
+    h.long_arrays.push(move data)
+    h.kinds.push(.LongArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_float_array(mut h: JvmHeap, move data: Vec<f32>) -> u32 {
+    let idx = h.float_arrays.len().to_u32()
+    h.float_arrays.push(move data)
+    h.kinds.push(.FloatArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_double_array(mut h: JvmHeap, move data: Vec<f64>) -> u32 {
+    let idx = h.double_arrays.len().to_u32()
+    h.double_arrays.push(move data)
+    h.kinds.push(.DoubleArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_byte_array(mut h: JvmHeap, move data: Vec<i8>) -> u32 {
+    let idx = h.byte_arrays.len().to_u32()
+    h.byte_arrays.push(move data)
+    h.kinds.push(.ByteArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_char_array(mut h: JvmHeap, move data: Vec<u16>) -> u32 {
+    let idx = h.char_arrays.len().to_u32()
+    h.char_arrays.push(move data)
+    h.kinds.push(.CharArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_short_array(mut h: JvmHeap, move data: Vec<i16>) -> u32 {
+    let idx = h.short_arrays.len().to_u32()
+    h.short_arrays.push(move data)
+    h.kinds.push(.ShortArray { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, move data: Vec<u32>) -> u32 {
+    let idx = h.ref_arrays.len().to_u32()
+    h.ref_arrays.push(move data)
+    h.kinds.push(.RefArray { idx })
+    h.kinds.len().to_u32()
+}

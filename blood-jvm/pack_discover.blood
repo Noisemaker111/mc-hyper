@@ -1,0 +1,558 @@
+/// Server pack discovery: loader, launch arguments, classpath and JDK modules.
+namespace jvm
+
+// ── Filesystem helpers ──────────────────────────────────────────────────────
+
+priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn collect_files_recursive(dir: str, suffix: str, max_depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    if max_depth == 0u32 {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries.view_of() {
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => {
+                collect_files_recursive(full, suffix, max_depth - 1u32, mut out)
+            }
+            .File | .Symlink => {
+                if e.name.ends_with(suffix) {
+                    out.push(move full)
+                } else if e.kind is .Symlink {
+                    // Symlinked directory (e.g. `libraries -> ...`)
+                    collect_files_recursive(full, suffix, max_depth - 1u32, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    xs.sort_by { a, b =>
+        let na = a.len()
+        let nb = b.len()
+        let lim = if na < nb { na } else { nb }
+        for i in 0u64..lim {
+            let ba = a.byte(i)
+            let bb = b.byte(i)
+            if ba < bb { return .Less }
+            if ba > bb { return .Greater }
+        }
+        if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    }
+}
+
+priv fn push_unique_path(mut list: Vec<str>, mut seen: Set<str>, p: str) {
+    if p.is_empty() { return }
+    if seen.insert(p.clone()) {
+        list.push(p.clone())
+    }
+}
+
+priv fn resolve_pack_rel(pack_dir: str, rel: str) -> str {
+    let cleaned = rel.trim()
+    if cleaned.is_empty() { return "" }
+    if cleaned.starts_with("/") {
+        cleaned
+    } else {
+        std.path.join(pack_dir, cleaned)
+    }
+}
+
+// ── Args-file tokenizer (handles `#` comments, quotes, whitespace, `@file`) ─
+
+priv fn tokenize_args_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for raw_line in lines.view_of() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let n = line.len()
+        let i: u64 = 0u64
+        while i < n {
+            while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) {
+                i += 1u64
+            }
+            if i >= n { break }
+            if line.byte(i) == 35u8 { break } // '#' comment
+            let tok = std.bytes.Bytes.new()
+            let in_quote: u8 = 0u8
+            while i < n {
+                let b = line.byte(i)
+                if in_quote != 0u8 {
+                    if b == in_quote {
+                        in_quote = 0u8
+                        i += 1u64
+                    } else if b == 92u8 && i + 1u64 < n {
+                        tok.push_byte(line.byte(i + 1u64))
+                        i += 2u64
+                    } else {
+                        tok.push_byte(b)
+                        i += 1u64
+                    }
+                } else if b == 34u8 || b == 39u8 {
+                    in_quote = b
+                    i += 1u64
+                } else if b == 32u8 || b == 9u8 || b == 13u8 {
+                    break
+                } else {
+                    tok.push_byte(b)
+                    i += 1u64
+                }
+            }
+            if (try tok.to_str()) is .Ok(s) && !s.is_empty() {
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn split_classpath_entries(raw: str) -> Vec<str> {
+    let sep = if raw.contains(";") && !raw.contains(":") { ";" } else { ":" }
+    let parts = raw.split(sep)
+    let out: Vec<str> = []
+    for p in parts.view_of() {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#main-attributes
+priv fn read_manifest_info_from_jar(jar_path: str) -> JarManifestInfo needs { std.sys.Fs } {
+    let empty_cp: Vec<str> = []
+    let raw = std.sys.Fs.read(jar_path) catch {
+        std.sys.IoError { .. } => {
+            return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false, automatic_module_name: "" }
+        }
+    }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else {
+        return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false, automatic_module_name: "" }
+    }
+    for e in scanned.1.view_of() {
+        if e.path == "META-INF/MANIFEST.MF" {
+            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else {
+                return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false, automatic_module_name: "" }
+            }
+            return parse_jar_manifest(mbytes.view_of())
+        }
+    }
+    JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false, automatic_module_name: "" }
+}
+
+/// @derived net/fabricmc/loader/impl/launch/server/FabricServerLauncher
+priv fn read_launcher_props_from_jar(jar_path: str, props_entry: str) -> LauncherProperties needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(jar_path) catch {
+        std.sys.IoError { .. } => return LauncherProperties { launch_main_class: "", server_jar: "" }
+    }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else {
+        return LauncherProperties { launch_main_class: "", server_jar: "" }
+    }
+    for e in scanned.1.view_of() {
+        if e.path == props_entry {
+            let .Ok(pbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else {
+                return LauncherProperties { launch_main_class: "", server_jar: "" }
+            }
+            return parse_launcher_properties(pbytes.view_of())
+        }
+    }
+    LauncherProperties { launch_main_class: "", server_jar: "" }
+}
+
+priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
+    read_manifest_info_from_jar(jar_path).main_class
+}
+
+/// Auto-discover JDK `jmods/` directory from explicit override, `$JAVA_HOME`, or standard Linux/macOS paths.
+pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !override_dir.is_empty() && fs_exists(override_dir) {
+        return override_dir.clone()
+    }
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        if !jh.is_empty() {
+            let cand = std.path.join(jh, "jmods")
+            if fs_exists(cand) { return cand }
+        }
+    }
+    let candidates: Vec<str> = [
+        "/usr/lib/jvm/java-21-openjdk-amd64/jmods",
+        "/usr/lib/jvm/java-21-openjdk/jmods",
+        "/usr/lib/jvm/java-1.21.0-openjdk-amd64/jmods",
+        "/usr/lib/jvm/java-21/jmods",
+        "/usr/lib/jvm/default-java/jmods",
+    ]
+    for c in candidates.view_of() {
+        if fs_exists(c) {
+            return c.clone()
+        }
+    }
+    ""
+}
+
+priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if jmods_dir.is_empty() || !fs_exists(jmods_dir) {
+        return out
+    }
+    let all: Vec<str> = []
+    collect_files_recursive(jmods_dir, ".jmod", 2u32, mut all)
+    sort_strings(mut all)
+    // Put `java.base.jmod` first for fastest core class lookup!
+    for p in all.view_of() {
+        if p.ends_with("/java.base.jmod") || p == "java.base.jmod" {
+            out.push(p.clone())
+        }
+    }
+    for p in all.view_of() {
+        if !p.ends_with("/java.base.jmod") && p != "java.base.jmod" {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Dynamically inspect ANY Minecraft server pack directory (NeoForge, Forge, Fabric, or Vanilla)
+/// without hardcoded versions or mod lists.
+pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std.sys.Fs, std.sys.Env } {
+    let loader: ModLoaderKind = .Unknown
+    let loader_detail: str = ""
+    let main_class: str = ""
+    let program_args: Vec<str> = []
+    let sys_props: Vec<(str, str)> = []
+    let module_path_jars: Vec<str> = []
+    let legacy_cp_jars: Vec<str> = []
+    let server_patch_jars: Vec<str> = []
+    let server_base_jars: Vec<str> = []
+    let extra_library_jars: Vec<str> = []
+    let seen_jars: Set<str> = Set.new()
+
+    // 1. Collect all JARs under `libraries/` and `mods/`
+    let lib_dir = std.path.join(pack_dir, "libraries")
+    let all_lib_jars: Vec<str> = []
+    if fs_exists(lib_dir) {
+        collect_files_recursive(lib_dir, ".jar", 10u32, mut all_lib_jars)
+        sort_strings(mut all_lib_jars)
+    }
+
+    let mods_dir = std.path.join(pack_dir, "mods")
+    let mod_jars: Vec<str> = []
+    if fs_exists(mods_dir) {
+        collect_files_recursive(mods_dir, ".jar", 4u32, mut mod_jars)
+        sort_strings(mut mod_jars)
+    }
+
+    // 2. Look for args-file launch script (`run.sh` or `libraries/**/*unix_args.txt`) -> NeoForge / Forge
+    let args_files: Vec<str> = []
+    let run_sh_path = std.path.join(pack_dir, "run.sh")
+    if fs_exists(run_sh_path) {
+        let sh_opt: Option<str> = try std.sys.Fs.read_text(run_sh_path)
+        if sh_opt is .Some(sh_text) {
+            let sh_toks = tokenize_args_text(sh_text)
+            for tok in sh_toks.view_of() {
+                if tok.starts_with("@") && tok.len() > 1u64 {
+                    let target = resolve_pack_rel(pack_dir, tok[1u64..tok.len()])
+                    if fs_exists(target) {
+                        args_files.push(move target)
+                    }
+                }
+            }
+        }
+    }
+    if args_files.is_empty() && fs_exists(lib_dir) {
+        let found_unix: Vec<str> = []
+        collect_files_recursive(lib_dir, "unix_args.txt", 8u32, mut found_unix)
+        sort_strings(mut found_unix)
+        if !found_unix.is_empty() {
+            let user_args = std.path.join(pack_dir, "user_jvm_args.txt")
+            if fs_exists(user_args) {
+                args_files.push(move user_args)
+            }
+            args_files.push(found_unix.view_of()[0u64].clone())
+        }
+    }
+
+    if !args_files.is_empty() {
+        let all_toks: Vec<str> = []
+        for af in args_files.view_of() {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(af)
+            if txt_opt is .Some(txt) {
+                let toks = tokenize_args_text(txt)
+                for t in toks.view_of() {
+                    all_toks.push(t.clone())
+                }
+            }
+            if af.contains("neoforge") {
+                loader = .NeoForge
+            } else if loader == .Unknown && af.contains("forge") {
+                loader = .Forge
+            }
+        }
+        let i: u64 = 0u64
+        let saw_main = false
+        while i < all_toks.len() {
+            let t = all_toks.view_of()[i]
+            if saw_main {
+                program_args.push(t.clone())
+                if t == "--fml.neoForgeVersion" && i + 1u64 < all_toks.len() {
+                    loader = .NeoForge
+                    loader_detail = "neoforge-${all_toks.view_of()[i + 1u64]}"
+                } else if t == "--fml.forgeVersion" && i + 1u64 < all_toks.len() {
+                    if loader == .Unknown { loader = .Forge }
+                    loader_detail = "forge-${all_toks.view_of()[i + 1u64]}"
+                }
+                i += 1u64
+                continue
+            }
+            if (t == "-p" || t == "--module-path") && i + 1u64 < all_toks.len() {
+                let raw_mp = all_toks.view_of()[i + 1u64]
+                for entry in split_classpath_entries(raw_mp).view_of() {
+                    let full = resolve_pack_rel(pack_dir, entry)
+                    if fs_exists(full) {
+                        push_unique_path(mut module_path_jars, mut seen_jars, full)
+                    }
+                }
+                sys_props.push(("jdk.module.path", raw_mp.clone()))
+                i += 2u64
+            } else if (t == "-cp" || t == "-classpath") && i + 1u64 < all_toks.len() {
+                let raw_cp = all_toks.view_of()[i + 1u64]
+                for entry in split_classpath_entries(raw_cp).view_of() {
+                    let full = resolve_pack_rel(pack_dir, entry)
+                    if fs_exists(full) {
+                        push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                    }
+                }
+                sys_props.push(("java.class.path", raw_cp.clone()))
+                i += 2u64
+            } else if (t == "--add-modules" || t == "--add-opens" || t == "--add-exports" || t == "--add-reads") && i + 1u64 < all_toks.len() {
+                i += 2u64
+            } else if t.starts_with("-D") && t.len() > 2u64 {
+                let rest = t[2u64..t.len()]
+                let eq_opt: Option<u64> = try { .Some(rest.find("=")?) } catch { NotFound => .None }
+                let key = match eq_opt {
+                    .Some(pos) => rest[0u64..pos].clone()
+                    .None => rest.clone()
+                }
+                let val = match eq_opt {
+                    .Some(pos) => rest[pos + 1u64..rest.len()].clone()
+                    .None => ""
+                }
+                if key == "legacyClassPath" {
+                    for entry in split_classpath_entries(val).view_of() {
+                        let full = resolve_pack_rel(pack_dir, entry)
+                        if fs_exists(full) {
+                            push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                        }
+                    }
+                }
+                sys_props.push((move key, move val))
+                i += 1u64
+            } else if t.starts_with("-") {
+                i += 1u64
+            } else {
+                main_class = t.replace(".", "/")
+                saw_main = true
+                i += 1u64
+            }
+        }
+    }
+
+    // 3. Dynamically classify discovered server patch & base JARs under `libraries/`
+    for j in all_lib_jars.view_of() {
+        let is_loader_server = (j.contains("/neoforged/neoforge/") || j.contains("/minecraftforge/forge/"))
+            && (j.ends_with("-server.jar") || j.ends_with("-universal.jar"))
+        if is_loader_server {
+            push_unique_path(mut server_patch_jars, mut seen_jars, j)
+        }
+    }
+    for j in all_lib_jars.view_of() {
+        if j.contains("/net/minecraft/server/") && (j.ends_with("-srg.jar") || j.ends_with("-slim.jar")) {
+            push_unique_path(mut server_base_jars, mut seen_jars, j)
+        }
+    }
+    if server_base_jars.is_empty() {
+        for j in all_lib_jars.view_of() {
+            if j.contains("/net/minecraft/server/") && j.ends_with("-unpacked.jar") {
+                push_unique_path(mut server_base_jars, mut seen_jars, j)
+            }
+        }
+    }
+
+    // 4. Discover Quilt (`quilt-server-launch.jar`), Fabric (`fabric-server-launch.jar`), or Vanilla (`server.jar`) server packs when no args file exists
+    if main_class.is_empty() {
+        let quilt_launch = std.path.join(pack_dir, "quilt-server-launch.jar")
+        let fabric_launch = std.path.join(pack_dir, "fabric-server-launch.jar")
+        if fs_exists(quilt_launch) {
+            loader = .Quilt
+            let mf = read_manifest_info_from_jar(quilt_launch)
+            let props = read_launcher_props_from_jar(quilt_launch, "quilt-server-launch.properties")
+            main_class = if !mf.main_class.is_empty() {
+                mf.main_class.clone()
+            } else if !props.launch_main_class.is_empty() {
+                props.launch_main_class.clone()
+            } else {
+                "org/quiltmc/loader/impl/launch/server/QuiltServerLauncher"
+            }
+            push_unique_path(mut module_path_jars, mut seen_jars, quilt_launch)
+            // What `java -jar` sets; the loader classifies its own classpath from it.
+            sys_props.push(("java.class.path", quilt_launch.clone()))
+            for rel_cp in mf.class_path.view_of() {
+                let full = resolve_pack_rel(pack_dir, rel_cp)
+                if fs_exists(full) {
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                }
+            }
+            if !props.server_jar.is_empty() {
+                let sfull = resolve_pack_rel(pack_dir, props.server_jar)
+                if fs_exists(sfull) {
+                    push_unique_path(mut server_base_jars, mut seen_jars, sfull)
+                }
+            }
+        } else if fs_exists(fabric_launch) {
+            loader = .Fabric
+            let mf = read_manifest_info_from_jar(fabric_launch)
+            let props = read_launcher_props_from_jar(fabric_launch, "fabric-server-launch.properties")
+            main_class = if !mf.main_class.is_empty() {
+                mf.main_class.clone()
+            } else if !props.launch_main_class.is_empty() {
+                props.launch_main_class.clone()
+            } else {
+                "net/fabricmc/loader/impl/launch/server/FabricServerLauncher"
+            }
+            push_unique_path(mut module_path_jars, mut seen_jars, fabric_launch)
+            // What `java -jar` sets; the loader classifies its own classpath from it.
+            sys_props.push(("java.class.path", fabric_launch.clone()))
+            for rel_cp in mf.class_path.view_of() {
+                let full = resolve_pack_rel(pack_dir, rel_cp)
+                if fs_exists(full) {
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                }
+            }
+            if !props.server_jar.is_empty() {
+                let sfull = resolve_pack_rel(pack_dir, props.server_jar)
+                if fs_exists(sfull) {
+                    push_unique_path(mut server_base_jars, mut seen_jars, sfull)
+                }
+            }
+        } else {
+            for j in all_lib_jars.view_of() {
+                if j.contains("quilt-loader") {
+                    loader = .Quilt
+                    let mc = read_manifest_main_from_jar(j)
+                    if !mc.is_empty() { main_class = mc }
+                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    break
+                } else if j.contains("fabric-loader") {
+                    loader = .Fabric
+                    let mc = read_manifest_main_from_jar(j)
+                    if !mc.is_empty() { main_class = mc }
+                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    break
+                }
+            }
+        }
+        // Check `versions/*/*.jar` and top-level `server.jar`
+        let versions_dir = std.path.join(pack_dir, "versions")
+        if fs_exists(versions_dir) {
+            let vjars: Vec<str> = []
+            collect_files_recursive(versions_dir, ".jar", 4u32, mut vjars)
+            sort_strings(mut vjars)
+            for vj in vjars.view_of() {
+                push_unique_path(mut server_base_jars, mut seen_jars, vj)
+            }
+        }
+        let top_server = std.path.join(pack_dir, "server.jar")
+        if fs_exists(top_server) {
+            push_unique_path(mut server_base_jars, mut seen_jars, top_server)
+        }
+        if main_class.is_empty() && !server_base_jars.is_empty() {
+            loader = .Vanilla
+            let mc = read_manifest_main_from_jar(server_base_jars.view_of()[0u64])
+            main_class = if mc.is_empty() { "net/minecraft/server/Main" } else { mc }
+        }
+    }
+
+    // 5. Remaining library JARs not already placed on module-path / legacy-cp / server jars
+    for j in all_lib_jars.view_of() {
+        push_unique_path(mut extra_library_jars, mut seen_jars, j)
+    }
+
+    let jmods_dir = find_jmods_dir(jmods_override)
+    let jmod_files = discover_jmod_files(jmods_dir)
+    let java_home = if !jmods_dir.is_empty() {
+        std.path.parent(jmods_dir) catch { NotFound { .. } => "/usr/lib/jvm/java-21" }
+    } else {
+        "/usr/lib/jvm/java-21"
+    }
+
+    // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
+    let base_props: Vec<(str, str)> = [
+        ("java.home", move java_home),
+        ("user.dir", pack_dir.clone()),
+        ("user.home", pack_dir.clone()),
+        ("user.name", "mchyper"),
+        ("java.io.tmpdir", "/tmp"),
+        ("java.version", "21.0.5"),
+        ("java.specification.version", "21"),
+        ("java.runtime.version", "21.0.5+blood"),
+        ("java.vm.name", "Blood JVM"),
+        ("java.vm.vendor", "MC Hyper"),
+        ("os.name", "Linux"),
+        ("os.arch", "amd64"),
+        ("os.version", "6.8.0"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+        ("line.separator", "\n"),
+        ("file.encoding", "UTF-8"),
+        ("native.encoding", "UTF-8"),
+        ("sun.jnu.encoding", "UTF-8"),
+        ("stdin.encoding", "UTF-8"),
+        ("stdout.encoding", "UTF-8"),
+        ("stderr.encoding", "UTF-8"),
+        ("user.language", "en"),
+        ("user.country", "US"),
+    ]
+    let merged_props: Vec<(str, str)> = []
+    for bp in base_props.view_of() {
+        merged_props.push((bp.0.clone(), bp.1.clone()))
+    }
+    for sp in sys_props.view_of() {
+        merged_props.push((sp.0.clone(), sp.1.clone()))
+    }
+    if loader_detail.is_empty() {
+        loader_detail = match loader {
+            .NeoForge => "neoforge"
+            .Forge => "forge"
+            .Fabric => "fabric"
+            .Quilt => "quilt"
+            .Vanilla => "vanilla"
+            .Paper => "paper"
+            .Unknown => "unknown"
+        }
+    }
+
+    PackSpec {
+        pack_dir: pack_dir.clone(),
+        loader,
+        loader_detail: move loader_detail,
+        main_class: move main_class,
+        program_args: move program_args,
+        sys_props: move merged_props,
+        module_path_jars: move module_path_jars,
+        legacy_cp_jars: move legacy_cp_jars,
+        server_patch_jars: move server_patch_jars,
+        server_base_jars: move server_base_jars,
+        extra_library_jars: move extra_library_jars,
+        mod_jars: move mod_jars,
+        jmod_files: move jmod_files,
+        jmods_dir: move jmods_dir,
+    }
+}

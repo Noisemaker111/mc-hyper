@@ -1,0 +1,339 @@
+/// Exception matching and virtual hashCode/equals for host maps.
+namespace jvm
+
+pub fn is_known_host_exception_class(cname: str) -> bool {
+    cname == "java/lang/Throwable"
+        || cname == "java/lang/Exception"
+        || cname == "java/lang/RuntimeException"
+        || cname == "java/lang/IllegalArgumentException"
+        || cname == "java/lang/NumberFormatException"
+        || cname == "java/lang/IllegalStateException"
+        || cname == "java/lang/UnsupportedOperationException"
+        || cname == "java/lang/IndexOutOfBoundsException"
+        || cname == "java/lang/ArrayIndexOutOfBoundsException"
+        || cname == "java/lang/StringIndexOutOfBoundsException"
+        || cname == "java/lang/NullPointerException"
+        || cname == "java/lang/ArithmeticException"
+        || cname == "java/lang/ClassCastException"
+        || cname == "java/lang/NoSuchElementException"
+        || cname == "java/lang/Error"
+        || cname == "java/lang/AssertionError"
+        || cname == "java/io/IOException"
+        || cname == "java/io/FileNotFoundException"
+        || cname == "java/nio/file/NoSuchFileException"
+        || cname == "java/nio/file/FileAlreadyExistsException"
+        || cname == "java/util/NoSuchElementException"
+        || cname == "java/lang/ReflectiveOperationException"
+        || cname == "java/lang/NoSuchFieldException"
+        || cname == "java/lang/NoSuchMethodException"
+        || cname == "java/lang/ClassNotFoundException"
+        || cname == "java/lang/IllegalAccessException"
+        || cname == "java/lang/reflect/InvocationTargetException"
+        || cname == "java/lang/invoke/WrongMethodTypeException"
+}
+
+pub fn is_host_exception_subclass(sub_name: str, target_name: str) -> bool {
+    if sub_name == target_name {
+        return true
+    }
+    if target_name == "java/lang/Object" || target_name == "java/lang/Throwable" {
+        return true
+    }
+    if target_name == "java/lang/Error" {
+        return sub_name == "java/lang/AssertionError"
+    }
+    if target_name == "java/lang/Exception" {
+        return sub_name != "java/lang/Throwable"
+            && sub_name != "java/lang/Error"
+            && sub_name != "java/lang/AssertionError"
+    }
+    if target_name == "java/lang/RuntimeException" {
+        return sub_name == "java/lang/IllegalArgumentException"
+            || sub_name == "java/lang/NumberFormatException"
+            || sub_name == "java/lang/IllegalStateException"
+            || sub_name == "java/lang/UnsupportedOperationException"
+            || sub_name == "java/lang/IndexOutOfBoundsException"
+            || sub_name == "java/lang/ArrayIndexOutOfBoundsException"
+            || sub_name == "java/lang/StringIndexOutOfBoundsException"
+            || sub_name == "java/lang/NullPointerException"
+            || sub_name == "java/lang/ArithmeticException"
+            || sub_name == "java/lang/ClassCastException"
+            || sub_name == "java/lang/NoSuchElementException"
+            || sub_name == "java/util/NoSuchElementException"
+            || sub_name == "java/lang/invoke/WrongMethodTypeException"
+    }
+    if target_name == "java/lang/ReflectiveOperationException" {
+        return sub_name == "java/lang/NoSuchFieldException"
+            || sub_name == "java/lang/NoSuchMethodException"
+            || sub_name == "java/lang/ClassNotFoundException"
+            || sub_name == "java/lang/IllegalAccessException"
+            || sub_name == "java/lang/reflect/InvocationTargetException"
+    }
+    if target_name == "java/io/IOException" {
+        return sub_name == "java/io/FileNotFoundException"
+            || sub_name == "java/nio/file/NoSuchFileException"
+            || sub_name == "java/nio/file/FileAlreadyExistsException"
+    }
+    if target_name == "java/lang/IllegalArgumentException" {
+        return sub_name == "java/lang/NumberFormatException"
+    }
+    if target_name == "java/lang/IndexOutOfBoundsException" {
+        return sub_name == "java/lang/ArrayIndexOutOfBoundsException"
+            || sub_name == "java/lang/StringIndexOutOfBoundsException"
+    }
+    false
+}
+
+priv fn exception_ref_matches(
+    classes: [LoadedClass],
+    heap: JvmHeap,
+    ex_ref: u32,
+    catch_name: str,
+) -> bool {
+    if ex_ref == 0u32 {
+        return catch_name == "java/lang/Throwable" || catch_name == "java/lang/Object"
+    }
+    match heap.kinds.view_of()[ex_ref.to_u64() - 1u64] {
+        .Instance { idx: iidx } => {
+            let ex_cid = heap.instances.view_of()[iidx.to_u64()].class_id
+            if ex_cid.to_u64() < classes.len() {
+                if is_subclass_of(classes, ex_cid, catch_name) {
+                    return true
+                }
+            }
+            catch_name == "java/lang/Throwable"
+                || catch_name == "java/lang/Exception"
+                || catch_name == "java/lang/RuntimeException"
+                || catch_name == "java/lang/Object"
+        }
+        .HostExceptionObj { idx: eidx } => {
+            let ex_cls = heap.exceptions.view_of()[eidx.to_u64()].class_name
+            is_host_exception_subclass(ex_cls, catch_name)
+        }
+        _ => catch_name == "java/lang/Throwable" || catch_name == "java/lang/Object"
+    }
+}
+
+priv fn find_exception_handler(
+    classes: [LoadedClass],
+    cls: LoadedClass,
+    table: [ExceptionHandler],
+    pc: u64,
+    ex_ref: u32,
+    heap: JvmHeap,
+) -> Option<u64> {
+    for h in table {
+        if pc >= h.start_pc.to_u64() && pc < h.end_pc.to_u64() {
+            if h.catch_type == 0u16 {
+                return .Some(h.handler_pc.to_u64())
+            }
+            let cidx = h.catch_type.to_u64()
+            if cidx < cls.cp_resolved.len() {
+                if cls.cp_resolved.view_of()[cidx] is .ClassRef { name: catch_name } {
+                    if exception_ref_matches(classes, heap, ex_ref, catch_name) {
+                        return .Some(h.handler_pc.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ── Live Hybrid AOT + VmHostCtx Execution Engine ────────────────────────────
+
+/// @derived java/util/HashMap
+priv fn is_java_hash_map_owner(owner: str) -> bool {
+    owner == "java/util/HashMap"
+        || owner == "java/util/LinkedHashMap"
+        || owner == "java/util/concurrent/ConcurrentHashMap"
+        || owner == "java/util/concurrent/ConcurrentMap"
+        || owner == "java/util/Map"
+        || owner == "java/util/Hashtable"
+        || owner == "java/util/Properties"
+}
+
+/// @derived java/lang/Object.hashCode virtual dispatch for HashMap/LinkedHashMap keys
+priv fn jval_hashcode_vm(mut vm: Vm, v: JvmVal, sp: u64, next_local_base: u64) -> i32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if v is .Ref { id } && id != 0u32 {
+        if vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx: iidx } {
+            let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+            if resolve_method_walk_vm(mut vm, ocid, "hashCode()I")? is .Some(hm) {
+                if vm.classes.view_of()[hm.0.to_u64()].name != "java/lang/Object" {
+                    vm.state.locals_buf[next_local_base] = v
+                    let res = exec_frame(mut vm, hm.0, hm.1, sp, next_local_base)?
+                    return match res { .Some(.Int { v: h }) => h, _ => id.to_i32() }
+                }
+            }
+            return id.to_i32()
+        }
+    }
+    jval_hashcode(v, vm.state.heap)
+}
+
+/// @derived java/lang/Object.equals virtual dispatch for HashMap/LinkedHashMap keys
+priv fn jval_equals_vm(mut vm: Vm, a: JvmVal, b: JvmVal, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if a == b {
+        return true
+    }
+    let .Ref { id: ra } = a else { return false }
+    let .Ref { id: rb } = b else { return false }
+    if ra == 0u32 { return false }
+    if vm.state.heap.kinds.view_of()[ra.to_u64() - 1u64] is .Instance { idx: iidx } {
+        let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+        if resolve_method_walk_vm(mut vm, ocid, "equals(Ljava/lang/Object;)Z")? is .Some(em) {
+            if vm.classes.view_of()[em.0.to_u64()].name != "java/lang/Object" {
+                vm.state.locals_buf[next_local_base] = a
+                vm.state.locals_buf[next_local_base + 1u64] = b
+                let res = exec_frame(mut vm, em.0, em.1, sp, next_local_base)?
+                return match res { .Some(.Int { v: z }) => z != 0i32, _ => false }
+            }
+        }
+        return false
+    }
+    jval_equals(a, b, vm.state.heap)
+}
+
+/// @derived java/util/HashMap.getNode
+priv fn hashmap_find_vm(mut vm: Vm, midx: u64, k: JvmVal, kh: i32, sp: u64, next_local_base: u64) -> Option<u64> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let fast_bucket = vm.state.heap.hash_maps.view_of()[midx].bucket_mask != 0u32
+        && vm.state.heap.hash_maps.view_of()[midx].unhashed_count == 0u32
+    if fast_bucket {
+        let mask = vm.state.heap.hash_maps.view_of()[midx].bucket_mask.to_u64()
+        let tlen = vm.state.heap.hash_maps.view_of()[midx].table.len()
+        let cur = (hashmap_mix(kh) & vm.state.heap.hash_maps.view_of()[midx].bucket_mask).to_u64()
+        let probes: u64 = 0u64
+        while probes < tlen {
+            let slot = vm.state.heap.hash_maps.view_of()[midx].table.view_of()[cur]
+            if slot == 0u32 {
+                return .None
+            }
+            let idx = (slot - 1u32).to_u64()
+            if vm.state.heap.hash_maps.view_of()[midx].hashes.view_of()[idx] == kh {
+                let ek = vm.state.heap.hash_maps.view_of()[midx].keys.view_of()[idx]
+                if jval_equals_vm(mut vm, k, ek, sp, next_local_base)? {
+                    return .Some(idx)
+                }
+            }
+            cur = (cur + 1u64) & mask
+            probes += 1u64
+        }
+        return .None
+    }
+    let n = vm.state.heap.hash_maps.view_of()[midx].keys.len()
+    for i in 0u64..n {
+        let hh = vm.state.heap.hash_maps.view_of()[midx].has_hash.view_of()[i]
+        if hh && vm.state.heap.hash_maps.view_of()[midx].hashes.view_of()[i] != kh {
+            continue
+        }
+        let ek = vm.state.heap.hash_maps.view_of()[midx].keys.view_of()[i]
+        if jval_equals_vm(mut vm, k, ek, sp, next_local_base)? {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// @derived java/util/HashMap
+priv fn try_hashmap_vm_method(
+    mut vm: Vm,
+    midx: u64,
+    mname: str,
+    mdesc: str,
+    args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if mname == "put" && mdesc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 3u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let v = args[2u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            let prev = vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]
+            vm.state.heap.hash_maps[midx].vals[ei] = v
+            return .Some(.Some(prev))
+        }
+        hashmap_push_hashed(mut vm.state.heap.hash_maps[midx], k, v, kh, true)
+        return .Some(.Some(jval_null()))
+    }
+    if mname == "get" && mdesc == "(Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 2u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            return .Some(.Some(vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]))
+        }
+        return .Some(.Some(jval_null()))
+    }
+    if mname == "getOrDefault" && mdesc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 3u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            return .Some(.Some(vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]))
+        }
+        return .Some(.Some(args[2u64]))
+    }
+    if mname == "containsKey" && mdesc == "(Ljava/lang/Object;)Z" && args.len() >= 2u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        let found = hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)?.is_some()
+        return .Some(.Some(jval_int(if found { 1i32 } else { 0i32 })))
+    }
+    if mname == "putIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 3u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let v = args[2u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            let existing = vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]
+            if existing is .Ref { id: eid } && eid == 0u32 {
+                vm.state.heap.hash_maps[midx].vals[ei] = v
+            }
+            return .Some(.Some(existing))
+        }
+        hashmap_push_hashed(mut vm.state.heap.hash_maps[midx], k, v, kh, true)
+        return .Some(.Some(jval_null()))
+    }
+    if mname == "remove" && mdesc == "(Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 2u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(fi) {
+            let prev = hashmap_remove_at(mut vm.state.heap.hash_maps[midx], fi)
+            return .Some(.Some(prev))
+        }
+        return .Some(.Some(jval_null()))
+    }
+    if mname == "replace" && mdesc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && args.len() >= 3u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let v = args[2u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            let prev = vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]
+            vm.state.heap.hash_maps[midx].vals[ei] = v
+            return .Some(.Some(prev))
+        }
+        return .Some(.Some(jval_null()))
+    }
+    if mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && args.len() >= 3u64 {
+        vm.state.native_calls += 1u64
+        let k = args[1u64]
+        let fn_val = args[2u64]
+        let kh = jval_hashcode_vm(mut vm, k, sp, next_local_base)?
+        if hashmap_find_vm(mut vm, midx, k, kh, sp, next_local_base)? is .Some(ei) {
+            return .Some(.Some(vm.state.heap.hash_maps.view_of()[midx].vals.view_of()[ei]))
+        }
+        let cb_args: Vec<JvmVal> = [fn_val, k]
+        let computed = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
+        if !is_null_res {
+            hashmap_push_hashed(mut vm.state.heap.hash_maps[midx], k, computed, kh, true)
+        }
+        return .Some(.Some(computed))
+    }
+    .None
+}

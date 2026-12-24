@@ -1,0 +1,833 @@
+/// Natives that call back into bytecode: reflection, class and loader queries.
+namespace jvm
+
+/// @derived java/lang/String, java/lang/Thread, java/nio/file/Files, java/nio/file/Path, java/util/ServiceLoader, java/lang/Class
+priv fn try_callback_host_native_c(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+
+    // ── java/lang/String.replaceAll / replaceFirst / matches via real OpenJDK java/util/regex/Pattern ──
+    if has_recv && owner == "java/lang/String" && (
+        (mname == "replaceAll" && mdesc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+        || (mname == "replaceFirst" && mdesc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+        || (mname == "matches" && mdesc == "(Ljava/lang/String;)Z")
+    ) {
+        let pat_cid = vm.ensure_class_loaded("java/util/regex/Pattern")?
+        ensure_class_init(mut vm, pat_cid, sp, next_local_base)?
+        if resolve_method_walk_vm(mut vm, pat_cid, "compile(Ljava/lang/String;)Ljava/util/regex/Pattern;")? is .Some(comp_m) {
+            vm.state.native_calls += 1u64
+            vm.state.locals_buf[next_local_base] = call_args[1u64]
+            let pat_v = exec_frame(mut vm, comp_m.0, comp_m.1, sp, next_local_base)? ?? jval_null()
+            let m_args: Vec<JvmVal> = [pat_v, call_args[0u64]]
+            let mat_v = invoke_receiver_dispatch(mut vm, "matcher", "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;", m_args.view_of(), sp, next_local_base)? ?? jval_null()
+            if mname == "matches" {
+                let mm_args: Vec<JvmVal> = [mat_v]
+                let rv = invoke_receiver_dispatch(mut vm, "matches", "()Z", mm_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                return .Some(.Some(rv))
+            } else {
+                let rep_args: Vec<JvmVal> = [mat_v, call_args[2u64]]
+                let rv = invoke_receiver_dispatch(mut vm, mname, "(Ljava/lang/String;)Ljava/lang/String;", rep_args.view_of(), sp, next_local_base)? ?? call_args[0u64]
+                return .Some(.Some(rv))
+            }
+        }
+    }
+
+    // ── java/lang/Thread.currentThread / currentCarrierThread (HotSpot primordial main thread & ThreadGroup) ──
+    if !has_recv && owner == "java/lang/Thread" && (mname == "currentThread" || mname == "currentCarrierThread") && mdesc == "()Ljava/lang/Thread;" {
+        vm.state.native_calls += 1u64
+        if vm.state.main_thread_ref == 0u32 {
+            if vm.try_ensure_class_loaded("java/lang/Thread")? is .Some(tcid) {
+                let main_tg_ref: u32 = if vm.try_ensure_class_loaded("java/lang/ThreadGroup")? is .Some(tgcid) {
+                    let tg_defs = vm.classes.view_of()[tgcid.to_u64()].instance_field_defaults.view_of()
+                    let sys_fs: Vec<JvmVal> = Vec.with_capacity(tg_defs.len())
+                    for d in tg_defs { sys_fs.push(d) }
+                    if vm.classes.view_of()[tgcid.to_u64()].instance_field_slots.lookup("name") is .Some(ns) {
+                        sys_fs[ns] = .Ref { id: vm.state.heap.alloc_string("system") }
+                    }
+                    if vm.classes.view_of()[tgcid.to_u64()].instance_field_slots.lookup("maxPriority") is .Some(ms) {
+                        sys_fs[ms] = jval_int(10i32)
+                    }
+                    let sys_tg = vm.state.heap.alloc_instance(tgcid, move sys_fs)
+                    let main_fs: Vec<JvmVal> = Vec.with_capacity(tg_defs.len())
+                    for d in tg_defs { main_fs.push(d) }
+                    if vm.classes.view_of()[tgcid.to_u64()].instance_field_slots.lookup("parent") is .Some(ps) {
+                        main_fs[ps] = .Ref { id: sys_tg }
+                    }
+                    if vm.classes.view_of()[tgcid.to_u64()].instance_field_slots.lookup("name") is .Some(ns) {
+                        main_fs[ns] = .Ref { id: vm.state.heap.alloc_string("main") }
+                    }
+                    if vm.classes.view_of()[tgcid.to_u64()].instance_field_slots.lookup("maxPriority") is .Some(ms) {
+                        main_fs[ms] = jval_int(10i32)
+                    }
+                    vm.state.heap.alloc_instance(tgcid, move main_fs)
+                } else { 0u32 }
+
+                let holder_ref: u32 = if vm.try_ensure_class_loaded("java/lang/Thread$$FieldHolder")? is .Some(fhcid) {
+                    let fh_defs = vm.classes.view_of()[fhcid.to_u64()].instance_field_defaults.view_of()
+                    let fh_fs: Vec<JvmVal> = Vec.with_capacity(fh_defs.len())
+                    for d in fh_defs { fh_fs.push(d) }
+                    if vm.classes.view_of()[fhcid.to_u64()].instance_field_slots.lookup("group") is .Some(gs) {
+                        fh_fs[gs] = .Ref { id: main_tg_ref }
+                    }
+                    if vm.classes.view_of()[fhcid.to_u64()].instance_field_slots.lookup("priority") is .Some(ps) {
+                        fh_fs[ps] = jval_int(5i32)
+                    }
+                    if vm.classes.view_of()[fhcid.to_u64()].instance_field_slots.lookup("threadStatus") is .Some(ss) {
+                        fh_fs[ss] = jval_int(5i32)
+                    }
+                    vm.state.heap.alloc_instance(fhcid, move fh_fs)
+                } else { 0u32 }
+
+                let t_defs = vm.classes.view_of()[tcid.to_u64()].instance_field_defaults.view_of()
+                let t_fs: Vec<JvmVal> = Vec.with_capacity(t_defs.len())
+                for d in t_defs { t_fs.push(d) }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("name") is .Some(ns) {
+                    t_fs[ns] = .Ref { id: vm.state.heap.alloc_string("main") }
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("tid") is .Some(ts) {
+                    t_fs[ts] = jval_long(1i64)
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("holder") is .Some(hs) {
+                    t_fs[hs] = .Ref { id: holder_ref }
+                }
+                if vm.classes.view_of()[tcid.to_u64()].instance_field_slots.lookup("interruptLock") is .Some(ls) {
+                    t_fs[ls] = .Ref { id: vm.state.heap.alloc_instance(0u32, []) }
+                }
+                vm.state.main_thread_ref = vm.state.heap.alloc_instance(tcid, move t_fs)
+            } else {
+                vm.state.main_thread_ref = vm.state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+            }
+        }
+        return .Some(.Some(.Ref { id: vm.state.main_thread_ref }))
+    }
+
+    // ── java/nio/file/Files.newInputStream on `.PathObj` (reads real host/VFS bytes into `ByteArrayInputStream`) ──
+    if !has_recv && owner == "java/nio/file/Files" && mname == "newInputStream" && mdesc == "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;" {
+        let pr = jval_as_ref(call_args[0u64])?
+        if pr != 0u32 && vm.state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .PathObj { idx: pi } {
+            vm.state.native_calls += 1u64
+            let raw_p = vm.state.heap.paths.view_of()[pi.to_u64()].clone()
+            let norm = nio_normalize_path(raw_p)
+            let host_path = if norm.starts_with("/") {
+                norm.clone()
+            } else if !vm.state.pack_root.is_empty() {
+                std.path.join(vm.state.pack_root, norm)
+            } else {
+                norm.clone()
+            }
+            let bytes_opt: Option<Vec<u8>> = if vm.state.heap.vfs_files.lookup(norm) is .Some(vf) {
+                .Some(move vf)
+            } else if !vm.state.pack_root.is_empty() {
+                (try std.sys.Fs.read(host_path)).ok()
+            } else {
+                .None
+            }
+            let .Some(raw_bytes) = bytes_opt else {
+                let ex = vm.state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", host_path)
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
+            let jbytes: Vec<i8> = Vec.with_capacity(raw_bytes.len())
+            for b in raw_bytes.view_of() { jbytes.push(b.to_i8()) }
+            let barr_ref = vm.state.heap.alloc_byte_array(move jbytes)
+            let bis_cid = vm.ensure_class_loaded("java/io/ByteArrayInputStream")?
+            ensure_class_init(mut vm, bis_cid, sp, next_local_base)?
+            let defs = vm.classes.view_of()[bis_cid.to_u64()].instance_field_defaults.view_of()
+            let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+            for d in defs { fs.push(d) }
+            let bis_ref = vm.state.heap.alloc_instance(bis_cid, move fs)
+            if resolve_method_walk_vm(mut vm, bis_cid, "<init>([B)V")? is .Some(ctor) {
+                vm.state.locals_buf[next_local_base] = .Ref { id: bis_ref }
+                vm.state.locals_buf[next_local_base + 1u64] = .Ref { id: barr_ref }
+                let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+            }
+            return .Some(.Some(.Ref { id: bis_ref }))
+        }
+    }
+
+    // ── java/nio/file/Path.toUri / toFile / getFileSystem on `.PathObj` (bridges to real JDK URI/File/FileSystem) ──
+    if has_recv && owner == "java/nio/file/Path" && (mname == "toUri" || mname == "toFile" || mname == "getFileSystem") {
+        let pr = jval_as_ref(call_args[0u64])?
+        if pr != 0u32 && vm.state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .PathObj { idx: pi } {
+            let raw_p = vm.state.heap.paths.view_of()[pi.to_u64()].clone()
+            let norm = nio_normalize_path(raw_p)
+            let abs = if norm.starts_with("/") {
+                norm
+            } else if !vm.state.pack_root.is_empty() {
+                nio_join_path(vm.state.pack_root, norm)
+            } else {
+                "/${norm}"
+            }
+            if mname == "toUri" && mdesc == "()Ljava/net/URI;" {
+                vm.state.native_calls += 1u64
+                let uri_cid = vm.ensure_class_loaded("java/net/URI")?
+                ensure_class_init(mut vm, uri_cid, sp, next_local_base)?
+                let defs = vm.classes.view_of()[uri_cid.to_u64()].instance_field_defaults.view_of()
+                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                for d in defs { fs.push(d) }
+                let uri_ref = vm.state.heap.alloc_instance(uri_cid, move fs)
+                let uri_str = "file://${abs.replace(" ", "%20")}"
+                let sref = vm.state.heap.alloc_string(move uri_str)
+                if resolve_method_walk_vm(mut vm, uri_cid, "<init>(Ljava/lang/String;)V")? is .Some(ctor) {
+                    vm.state.locals_buf[next_local_base] = .Ref { id: uri_ref }
+                    vm.state.locals_buf[next_local_base + 1u64] = .Ref { id: sref }
+                    let _r = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+                }
+                return .Some(.Some(.Ref { id: uri_ref }))
+            }
+            if mname == "toFile" && mdesc == "()Ljava/io/File;" {
+                vm.state.native_calls += 1u64
+                let f_cid = vm.ensure_class_loaded("java/io/File")?
+                ensure_class_init(mut vm, f_cid, sp, next_local_base)?
+                let defs = vm.classes.view_of()[f_cid.to_u64()].instance_field_defaults.view_of()
+                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                for d in defs { fs.push(d) }
+                let f_ref = vm.state.heap.alloc_instance(f_cid, move fs)
+                let sref = vm.state.heap.alloc_string(move abs)
+                if resolve_method_walk_vm(mut vm, f_cid, "<init>(Ljava/lang/String;)V")? is .Some(ctor) {
+                    vm.state.locals_buf[next_local_base] = .Ref { id: f_ref }
+                    vm.state.locals_buf[next_local_base + 1u64] = .Ref { id: sref }
+                    let _r = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+                }
+                return .Some(.Some(.Ref { id: f_ref }))
+            }
+            if mname == "getFileSystem" && mdesc == "()Ljava/nio/file/FileSystem;" {
+                vm.state.native_calls += 1u64
+                let fss_cid = vm.ensure_class_loaded("java/nio/file/FileSystems")?
+                ensure_class_init(mut vm, fss_cid, sp, next_local_base)?
+                if resolve_method_walk_vm(mut vm, fss_cid, "getDefault()Ljava/nio/file/FileSystem;")? is .Some(m) {
+                    let res = exec_frame(mut vm, m.0, m.1, sp, next_local_base)?
+                    return .Some(res)
+                }
+            }
+        }
+    }
+
+    // ── java/util/ServiceLoader.iterator() backed by real `META-INF/services/*` from `ClassPathIndex` ──
+    if has_recv && owner == "java/util/ServiceLoader" && mname == "iterator" && mdesc == "()Ljava/util/Iterator;" {
+        let sl_ref = jval_as_ref(call_args[0u64])?
+        if sl_ref != 0u32 && vm.state.heap.kinds.view_of()[sl_ref.to_u64() - 1u64] is .Instance { idx: sl_ii } {
+            let sl_cid = vm.state.heap.instances.view_of()[sl_ii.to_u64()].class_id.to_u64()
+            if vm.classes.view_of()[sl_cid].instance_field_slots.lookup("service") is .Some(sslot) {
+                let sv = vm.state.heap.instances.view_of()[sl_ii.to_u64()].fields.view_of()[sslot]
+                if sv is .Ref { id: scr } && scr != 0u32 {
+                    if vm.state.heap.kinds.view_of()[scr.to_u64() - 1u64] is .ClassObj { idx: sci } {
+                        vm.state.native_calls += 1u64
+                        let svc_internal = vm.state.heap.class_objs.view_of()[sci.to_u64()].clone()
+                        let svc_dotted = svc_internal.replace("/", ".")
+                        let prov_names: Vec<str> = vm.classpath.service_providers.lookup(svc_dotted) ?? []
+                        let instances: Vec<JvmVal> = []
+                        for pfqcn in prov_names.view_of() {
+                            let pinternal = pfqcn.replace(".", "/")
+                            if vm.try_ensure_class_loaded(pinternal)? is .Some(pcid) {
+                                ensure_class_init(mut vm, pcid, sp, next_local_base)?
+                                let defs = vm.classes.view_of()[pcid.to_u64()].instance_field_defaults.view_of()
+                                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                                for d in defs { fs.push(d) }
+                                let obj_ref = vm.state.heap.alloc_instance(pcid, move fs)
+                                if resolve_method_walk_vm(mut vm, pcid, "<init>()V")? is .Some(ctor) {
+                                    vm.state.locals_buf[next_local_base] = .Ref { id: obj_ref }
+                                    let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+                                }
+                                instances.push(.Ref { id: obj_ref })
+                            }
+                        }
+                        return .Some(.Some(.Ref { id: vm.state.heap.alloc_iterator(move instances) }))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/lang/Class.getClassLoader() -> null for bootstrap JDK classes, system AppClassLoader for app/lib/mod classes ──
+    if has_recv && owner == "java/lang/Class" && mname == "getClassLoader" && mdesc == "()Ljava/lang/ClassLoader;" {
+        if !vm.state.pack_root.is_empty() {
+            let cr = jval_as_ref(call_args[0u64])?
+            if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+                let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+                let is_boot = is_primitive_class_name(cn)
+                    || cn.starts_with("java/")
+                    || cn.starts_with("javax/")
+                    || cn.starts_with("jdk/")
+                    || cn.starts_with("sun/")
+                    || cn.starts_with("[")
+                if is_boot {
+                    vm.state.native_calls += 1u64
+                    return .Some(.Some(jval_null()))
+                }
+                if vm.state.app_class_loader_ref == 0u32 {
+                    if vm.try_ensure_class_loaded("java/lang/ClassLoader")? is .Some(clcid) {
+                        ensure_class_init(mut vm, clcid, sp + call_args.len(), next_local_base)?
+                        if resolve_method_walk_vm(mut vm, clcid, "getSystemClassLoader()Ljava/lang/ClassLoader;")? is .Some(gm) {
+                            let res = exec_frame(mut vm, gm.0, gm.1, sp + call_args.len(), next_local_base)?
+                            if res is .Some(.Ref { id: aclr }) {
+                                vm.state.app_class_loader_ref = aclr
+                            }
+                        }
+                    }
+                }
+                vm.state.native_calls += 1u64
+                return .Some(.Some(.Ref { id: vm.state.app_class_loader_ref }))
+            }
+        }
+    }
+
+    // ── java/lang/Class.getResourceAsStream & ClassLoader.getResourceAsStream (reads real JAR/jmod resource!) ──
+    if has_recv && (owner == "java/lang/Class" || owner == "java/lang/ClassLoader") && mname == "getResourceAsStream" && mdesc == "(Ljava/lang/String;)Ljava/io/InputStream;" {
+        let nr = jval_as_ref(call_args[1u64])?
+        if nr == 0u32 { fail .NullPointer { pc: 0u64 } }
+        let raw_name = heap_read_string(vm.state.heap, nr)?
+        let res_path: str = if raw_name.starts_with("/") {
+            raw_name[1u64..raw_name.len()].clone()
+        } else if owner == "java/lang/Class" {
+            let cr = jval_as_ref(call_args[0u64])?
+            if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+                let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()]
+                let last_slash: Option<u64> = .None
+                for k in 0u64..cn.len() {
+                    if cn.byte(k) == 47u8 { last_slash = .Some(k) }
+                }
+                match last_slash {
+                    .Some(ls) => "${cn[0u64..ls + 1u64]}$raw_name"
+                    .None => raw_name.clone()
+                }
+            } else {
+                raw_name.clone()
+            }
+        } else {
+            raw_name.clone()
+        }
+        vm.state.native_calls += 1u64
+        let .Some(raw_bytes) = vm.classpath.read_resource_bytes(res_path) else {
+            return .Some(.Some(jval_null()))
+        }
+        let jbytes: Vec<i8> = Vec.with_capacity(raw_bytes.len())
+        for b in raw_bytes.view_of() { jbytes.push(b.to_i8()) }
+        let barr_ref = vm.state.heap.alloc_byte_array(move jbytes)
+        let bis_cid = vm.ensure_class_loaded("java/io/ByteArrayInputStream")?
+        ensure_class_init(mut vm, bis_cid, sp, next_local_base)?
+        let defs = vm.classes.view_of()[bis_cid.to_u64()].instance_field_defaults.view_of()
+        let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+        for d in defs { fs.push(d) }
+        let bis_ref = vm.state.heap.alloc_instance(bis_cid, move fs)
+        if resolve_method_walk_vm(mut vm, bis_cid, "<init>([B)V")? is .Some(ctor) {
+            vm.state.locals_buf[next_local_base] = .Ref { id: bis_ref }
+            vm.state.locals_buf[next_local_base + 1u64] = .Ref { id: barr_ref }
+            let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
+        }
+        return .Some(.Some(.Ref { id: bis_ref }))
+    }
+
+    // ── java/lang/Class.getModule() for pack JAR classes: named on a module path, else the unnamed module ──
+    if has_recv && owner == "java/lang/Class" && mname == "getModule" && mdesc == "()Ljava/lang/Module;" {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if vm.pack_module_of(cn) is .Some(mref) {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(.Ref { id: mref }))
+            }
+        }
+    }
+    .None
+}
+
+/// @derived java/lang/Module, java/util/ServiceLoader, java/util/ServiceLoader$Provider, java/lang/Class, java/util/concurrent/atomic/AtomicLong, java/util/concurrent/atomic/AtomicInteger
+priv fn try_callback_host_native_d(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+
+    // ── java/lang/Module.getLayer() -> boot layer (or EMPTY_LAYER) for HostStub modules in a pack, null for unnamed ──
+    if has_recv && owner == "java/lang/Module" && mname == "getLayer" && mdesc == "()Ljava/lang/ModuleLayer;" {
+        if !vm.state.pack_root.is_empty() {
+            let mr = jval_as_ref(call_args[0u64])?
+            if mr != 0u32 && mr == vm.state.unnamed_module_ref {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(jval_null()))
+            }
+            if mr != 0u32 && vm.state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HostStub { .. } {
+                vm.state.native_calls += 1u64
+                if vm.try_ensure_class_loaded("java/lang/ModuleLayer")? is .Some(mlcid) {
+                    ensure_class_init(mut vm, mlcid, sp + call_args.len(), next_local_base)?
+                    if resolve_method_walk_vm(mut vm, mlcid, "boot()Ljava/lang/ModuleLayer;")? is .Some(bm) {
+                        let br = exec_frame(mut vm, bm.0, bm.1, sp + call_args.len(), next_local_base)?
+                        if br is .Some(.Ref { id: bid }) && bid != 0u32 {
+                            return .Some(.Some(.Ref { id: bid }))
+                        }
+                    }
+                    if vm.classes.view_of()[mlcid.to_u64()].static_field_slots.lookup("EMPTY_LAYER") is .Some(eslot) {
+                        let ev = vm.state.statics.view_of()[mlcid.to_u64()].view_of()[eslot]
+                        if ev is .Ref { id: eid } && eid != 0u32 {
+                            return .Some(.Some(ev))
+                        }
+                    }
+                }
+                return .Some(.Some(jval_null()))
+            }
+        }
+    }
+
+    // ── java/util/ServiceLoader.stream() & ServiceLoader$Provider.{type,get} ──
+    if has_recv && owner == "java/util/ServiceLoader" && mname == "stream" && mdesc == "()Ljava/util/stream/Stream;" {
+        let sl_ref = jval_as_ref(call_args[0u64])?
+        if sl_ref != 0u32 && vm.state.heap.kinds.view_of()[sl_ref.to_u64() - 1u64] is .Instance { idx: sl_ii } {
+            let sl_cid = vm.state.heap.instances.view_of()[sl_ii.to_u64()].class_id.to_u64()
+            if vm.classes.view_of()[sl_cid].instance_field_slots.lookup("service") is .Some(sslot) {
+                let sv = vm.state.heap.instances.view_of()[sl_ii.to_u64()].fields.view_of()[sslot]
+                if sv is .Ref { id: scr } && scr != 0u32 {
+                    if vm.state.heap.kinds.view_of()[scr.to_u64() - 1u64] is .ClassObj { idx: sci } {
+                        vm.state.native_calls += 1u64
+                        let svc_internal = vm.state.heap.class_objs.view_of()[sci.to_u64()].clone()
+                        let svc_dotted = svc_internal.replace("/", ".")
+                        let prov_names: Vec<str> = vm.classpath.service_providers.lookup(svc_dotted) ?? []
+                        let prov_objs: Vec<u32> = Vec.with_capacity(prov_names.len())
+                        for pfqcn in prov_names.view_of() {
+                            let pinternal = pfqcn.replace(".", "/")
+                            prov_objs.push(vm.state.heap.alloc_service_provider(move pinternal))
+                        }
+                        return .Some(real_array_stream(move prov_objs, mut vm, sp, next_local_base)?)
+                    }
+                }
+            }
+        }
+    }
+    if has_recv && owner == "java/util/ServiceLoader$$Provider" {
+        let pr = jval_as_ref(call_args[0u64])?
+        if pr != 0u32 && vm.state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .ServiceProviderObj { idx: spi } {
+            let pcls = vm.state.heap.service_providers.view_of()[spi.to_u64()].clone()
+            if mname == "type" && mdesc == "()Ljava/lang/Class;" {
+                vm.state.native_calls += 1u64
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move pcls) }))
+            }
+            if mname == "get" && mdesc == "()Ljava/lang/Object;" {
+                vm.state.native_calls += 1u64
+                let pcid = vm.ensure_class_loaded(pcls)?
+                ensure_class_init(mut vm, pcid, sp + call_args.len(), next_local_base)?
+                let defs = vm.classes.view_of()[pcid.to_u64()].instance_field_defaults.view_of()
+                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                for d in defs { fs.push(d) }
+                let obj_ref = vm.state.heap.alloc_instance(pcid, move fs)
+                if resolve_method_walk_vm(mut vm, pcid, "<init>()V")? is .Some(ctor) {
+                    vm.state.locals_buf[next_local_base] = .Ref { id: obj_ref }
+                    let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp + call_args.len(), next_local_base)?
+                }
+                return .Some(.Some(.Ref { id: obj_ref }))
+            }
+        }
+    }
+
+    // ── java/lang/Class.forName(Module, String) -> Class or null (never throws ClassNotFoundException) ──
+    if !has_recv && owner == "java/lang/Class" && mname == "forName" && mdesc == "(Ljava/lang/Module;Ljava/lang/String;)Ljava/lang/Class;" {
+        vm.state.native_calls += 1u64
+        let sr = jval_as_ref(call_args[1u64])?
+        if sr == 0u32 { return .Some(.Some(jval_null())) }
+        let s = heap_read_string(vm.state.heap, sr)?
+        let internal = s.replace(".", "/")
+        if is_heap_native_class(internal) || vm.try_ensure_class_loaded(internal)?.is_some() {
+            return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
+        }
+        return .Some(.Some(jval_null()))
+    }
+
+    // ── java/lang/Class.forName (actually loads & initializes target class when initialize=true) ──
+    if !has_recv && owner == "java/lang/Class" && mname == "forName" && (mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" || mdesc == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;") {
+        vm.state.native_calls += 1u64
+        let s = heap_read_string(vm.state.heap, jval_as_ref(call_args[0u64])?)?
+        let internal = s.replace(".", "/")
+        let do_init = if call_args.len() >= 2u64 { jval_as_int(call_args[1u64])? != 0i32 } else { true }
+        if !is_heap_native_class(internal) && !internal.starts_with("[") {
+            if vm.try_ensure_class_loaded(internal)? is .Some(cid) {
+                if do_init {
+                    ensure_class_init(mut vm, cid, sp, next_local_base)?
+                }
+            } else if !vm.classpath.is_empty() {
+                let ex = vm.state.heap.alloc_host_exception("java/lang/ClassNotFoundException", s)
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
+        }
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
+    }
+
+    // ── java/lang/Class.isAssignableFrom(Class) -> boolean (lazy-loads target class if needed) ──
+    if has_recv && owner == "java/lang/Class" && mname == "isAssignableFrom" && mdesc == "(Ljava/lang/Class;)Z" {
+        let cr0 = jval_as_ref(call_args[0u64])?
+        let cr1 = jval_as_ref(call_args[1u64])?
+        if cr0 == 0u32 || cr1 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if vm.state.heap.kinds.view_of()[cr0.to_u64() - 1u64] is .ClassObj { idx: ci0 } {
+            if vm.state.heap.kinds.view_of()[cr1.to_u64() - 1u64] is .ClassObj { idx: ci1 } {
+                vm.state.native_calls += 1u64
+                let super_cn = vm.state.heap.class_objs.view_of()[ci0.to_u64()].clone()
+                let sub_cn = vm.state.heap.class_objs.view_of()[ci1.to_u64()].clone()
+                if super_cn == sub_cn {
+                    return .Some(.Some(jval_int(1i32)))
+                }
+                if super_cn == "java/lang/Object" && !is_primitive_class_name(sub_cn) {
+                    return .Some(.Some(jval_int(1i32)))
+                }
+                if !is_primitive_class_name(sub_cn) && !sub_cn.starts_with("[") {
+                    if vm.try_ensure_class_loaded(sub_cn)? is .Some(sub_cid) {
+                        let ok = is_subclass_of_vm(mut vm, sub_cid, super_cn)?
+                        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+                    }
+                }
+                return .Some(.Some(jval_int(0i32)))
+            }
+        }
+    }
+
+    // ── java/lang/Class.asSubclass(Class) -> Class ──
+    if has_recv && owner == "java/lang/Class" && mname == "asSubclass" && mdesc == "(Ljava/lang/Class;)Ljava/lang/Class;" {
+        let cr0 = jval_as_ref(call_args[0u64])?
+        let cr1 = jval_as_ref(call_args[1u64])?
+        if cr0 == 0u32 || cr1 == 0u32 { fail .NullPointer { pc: 0u64 } }
+        vm.state.native_calls += 1u64
+        if vm.state.heap.kinds.view_of()[cr0.to_u64() - 1u64] is .ClassObj { idx: ci0 } {
+            if vm.state.heap.kinds.view_of()[cr1.to_u64() - 1u64] is .ClassObj { idx: ci1 } {
+                let sub_cn = vm.state.heap.class_objs.view_of()[ci0.to_u64()].clone()
+                let super_cn = vm.state.heap.class_objs.view_of()[ci1.to_u64()].clone()
+                let ok = if super_cn == sub_cn || super_cn == "java/lang/Object" {
+                    true
+                } else if !is_primitive_class_name(sub_cn) && !sub_cn.starts_with("[") {
+                    if vm.try_ensure_class_loaded(sub_cn)? is .Some(sub_cid) {
+                        is_subclass_of(vm.classes.view_of(), sub_cid, super_cn)
+                    } else { false }
+                } else { false }
+                if !ok {
+                    let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${super_cn}")
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                return .Some(.Some(call_args[0u64]))
+            }
+        }
+    }
+
+    // ── java/lang/Class.getPackage()Ljava/lang/Package; (real Package + VersionInfo from owning JAR manifest) ──
+    if has_recv && owner == "java/lang/Class" && mname == "getPackage" && mdesc == "()Ljava/lang/Package;" {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            vm.state.native_calls += 1u64
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if cname.starts_with("[") || is_primitive_class_name(cname) {
+                return .Some(.Some(jval_null()))
+            }
+            let last_s: Option<u64> = .None
+            for k in 0u64..cname.len() {
+                if cname.byte(k) == 47u8 { last_s = .Some(k) }
+            }
+            let pkg_slash = match last_s { .Some(p) => cname[0u64..p].clone(), .None => "" }
+            let pkg_dot = pkg_slash.replace("/", ".")
+            let mf = vm.classpath.read_class_manifest_attrs(cname)
+            let pkg_cid = vm.ensure_class_loaded("java/lang/Package")?
+            let vi_cid = vm.ensure_class_loaded("java/lang/Package$$VersionInfo")?
+            ensure_class_init(mut vm, pkg_cid, sp, next_local_base)?
+            ensure_class_init(mut vm, vi_cid, sp, next_local_base)?
+            let vi_defs = vm.classes.view_of()[vi_cid.to_u64()].instance_field_defaults.view_of()
+            let vi_fs: Vec<JvmVal> = Vec.with_capacity(vi_defs.len())
+            for d in vi_defs { vi_fs.push(d) }
+            let vi_ref = vm.state.heap.alloc_instance(vi_cid, move vi_fs)
+            let vi_idx = match vm.state.heap.kinds.view_of()[vi_ref.to_u64() - 1u64] {
+                .Instance { idx } => idx.to_u64()
+                _ => 0u64
+            }
+            let pairs: Vec<(str, str)> = [
+                ("specTitle", "Specification-Title"),
+                ("specVersion", "Specification-Version"),
+                ("specVendor", "Specification-Vendor"),
+                ("implTitle", "Implementation-Title"),
+                ("implVersion", "Implementation-Version"),
+                ("implVendor", "Implementation-Vendor"),
+            ]
+            for pr in pairs.view_of() {
+                if mf.lookup(pr.1) is .Some(val) {
+                    if vm.classes.view_of()[vi_cid.to_u64()].instance_field_slots.lookup(pr.0) is .Some(slot) {
+                        let sref = vm.state.heap.alloc_string(move val)
+                        vm.state.heap.instances[vi_idx].fields[slot] = .Ref { id: sref }
+                    }
+                }
+            }
+            let p_defs = vm.classes.view_of()[pkg_cid.to_u64()].instance_field_defaults.view_of()
+            let p_fs: Vec<JvmVal> = Vec.with_capacity(p_defs.len())
+            for d in p_defs { p_fs.push(d) }
+            let pkg_ref = vm.state.heap.alloc_instance(pkg_cid, move p_fs)
+            let p_idx = match vm.state.heap.kinds.view_of()[pkg_ref.to_u64() - 1u64] {
+                .Instance { idx } => idx.to_u64()
+                _ => 0u64
+            }
+            if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("name") is .Some(nslot) {
+                let nref = vm.state.heap.alloc_string(move pkg_dot)
+                vm.state.heap.instances[p_idx].fields[nslot] = .Ref { id: nref }
+            }
+            if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("versionInfo") is .Some(vslot) {
+                vm.state.heap.instances[p_idx].fields[vslot] = .Ref { id: vi_ref }
+            }
+            return .Some(.Some(.Ref { id: pkg_ref }))
+        }
+    }
+
+    // ── java/lang/Class.enumConstantDirectory()Ljava/util/Map; (maps enum name -> enum instance) ──
+    if has_recv && owner == "java/lang/Class" && mname == "enumConstantDirectory" && mdesc == "()Ljava/util/Map;" {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            vm.state.native_calls += 1u64
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            let mid = vm.state.heap.alloc_hash_map()
+            let .HashMapObj { idx: midx } = vm.state.heap.kinds.view_of()[mid.to_u64() - 1u64] else {
+                fail .TypeMismatch { detail: "enumConstantDirectory" }
+            }
+            if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
+                ensure_class_init(mut vm, cid, sp, next_local_base)?
+                if enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
+                    if vv is .Ref { id: ar } && ar != 0u32 {
+                        if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: rai } {
+                            let elems_len = vm.state.heap.ref_arrays.view_of()[rai.to_u64()].len()
+                            let elems: Vec<u32> = Vec.with_capacity(elems_len)
+                            for er in vm.state.heap.ref_arrays.view_of()[rai.to_u64()].view_of() {
+                                elems.push(er)
+                            }
+                            for er in elems.view_of() {
+                                if er != 0u32 && vm.state.heap.kinds.view_of()[er.to_u64() - 1u64] is .Instance { idx: eii } {
+                                    let ecid = vm.state.heap.instances.view_of()[eii.to_u64()].class_id.to_u64()
+                                    if vm.classes.view_of()[ecid].instance_field_slots.lookup("name") is .Some(nslot) {
+                                        let nv = vm.state.heap.instances.view_of()[eii.to_u64()].fields.view_of()[nslot]
+                                        let kh = jval_hashcode(nv, vm.state.heap)
+                                        hashmap_push_hashed(mut vm.state.heap.hash_maps[midx.to_u64()], nv, .Ref { id: er }, kh, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return .Some(.Some(.Ref { id: mid }))
+        }
+    }
+
+    // ── java/util/concurrent/atomic/Atomic{Long,Integer,Reference}.{updateAndGet,getAndUpdate,accumulateAndGet,getAndAccumulate} ──
+    if has_recv && (owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference") {
+        if (mname == "updateAndGet" || mname == "getAndUpdate" || mname == "accumulateAndGet" || mname == "getAndAccumulate") && call_args.len() >= 2u64 {
+            let ar = jval_as_ref(call_args[0u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if vm.state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .AtomicObj { idx: ai } {
+                vm.state.native_calls += 1u64
+                let cur = vm.state.heap.atomics.view_of()[ai.to_u64()]
+                let is_acc = mname == "accumulateAndGet" || mname == "getAndAccumulate"
+                let is_get_old = mname == "getAndUpdate" || mname == "getAndAccumulate"
+                let next_val: JvmVal = if mdesc.contains("LongUnaryOperator") {
+                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
+                    invoke_receiver_dispatch(mut vm, "applyAsLong", "(J)J", cb_args.view_of(), sp, next_local_base)? ?? cur
+                } else if mdesc.contains("LongBinaryOperator") && call_args.len() >= 3u64 {
+                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
+                    invoke_receiver_dispatch(mut vm, "applyAsLong", "(JJ)J", cb_args.view_of(), sp, next_local_base)? ?? cur
+                } else if mdesc.contains("IntUnaryOperator") {
+                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
+                    invoke_receiver_dispatch(mut vm, "applyAsInt", "(I)I", cb_args.view_of(), sp, next_local_base)? ?? cur
+                } else if mdesc.contains("IntBinaryOperator") && call_args.len() >= 3u64 {
+                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
+                    invoke_receiver_dispatch(mut vm, "applyAsInt", "(II)I", cb_args.view_of(), sp, next_local_base)? ?? cur
+                } else if is_acc && call_args.len() >= 3u64 {
+                    let cb_args: Vec<JvmVal> = [call_args[2u64], cur, call_args[1u64]]
+                    invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? cur
+                } else {
+                    let cb_args: Vec<JvmVal> = [call_args[1u64], cur]
+                    invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? cur
+                }
+                vm.state.heap.atomics[ai.to_u64()] = next_val
+                return .Some(.Some(if is_get_old { cur } else { next_val }))
+            }
+        }
+    }
+
+    // ── java/lang/Class.getEnumConstantsShared / getEnumConstants (reads real `$VALUES` static field) ──
+    if has_recv && owner == "java/lang/Class" && (mname == "getEnumConstantsShared" || mname == "getEnumConstants") && mdesc == "()[Ljava/lang/Object;" {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            vm.state.native_calls += 1u64
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if vm.try_ensure_class_loaded(cname)? is .Some(cid) {
+                ensure_class_init(mut vm, cid, sp, next_local_base)?
+                if enum_values(mut vm, cid, cname, sp, next_local_base)? is .Some(vv) {
+                    return .Some(.Some(vv))
+                }
+            }
+            return .Some(.Some(jval_null()))
+        }
+    }
+    .None
+}
+
+/// @derived java/lang/reflect/Constructor, java/lang/reflect/Method, java/lang/Class, java/lang/reflect/Field
+priv fn try_callback_host_native_e(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+
+    // ── java/lang/reflect/Constructor.newInstance(Object[]) -> Object ──
+    if has_recv && owner == "java/lang/reflect/Constructor" && mname == "newInstance" && mdesc == "([Ljava/lang/Object;)Ljava/lang/Object;" {
+        let cref = jval_as_ref(call_args[0u64])?
+        if cref == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if vm.state.heap.kinds.view_of()[cref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
+            vm.state.native_calls += 1u64
+            let rm_view = vm.state.heap.reflect_methods.view_of()[rmi.to_u64()]
+            let rm_owner = rm_view.owner.clone()
+            let rm_desc = rm_view.desc.clone()
+            let arr_ref = jval_as_ref(call_args[1u64])?
+            let pdescs = parse_method_param_descs(rm_desc)
+            let passed: Vec<JvmVal> = []
+            if arr_ref != 0u32 {
+                if vm.state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+                    for r in vm.state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                        passed.push(.Ref { id: r })
+                    }
+                }
+            }
+            if passed.len() != pdescs.len() {
+                let ex = vm.state.heap.alloc_host_exception("java/lang/IllegalArgumentException", "wrong number of constructor arguments")
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
+            let new_ref = alloc_object_by_name(mut vm, rm_owner, sp + call_args.len(), next_local_base)?
+            let full_args: Vec<JvmVal> = Vec.with_capacity(pdescs.len() + 1u64)
+            full_args.push(.Ref { id: new_ref })
+            for i in 0u64..pdescs.len() {
+                full_args.push(adapt_jval_for_desc(passed.view_of()[i], "Ljava/lang/Object;", pdescs.view_of()[i], mut vm.state.heap))
+            }
+            let native_res = try_host_native(rm_owner, "<init>", rm_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)?
+            if native_res is .None {
+                let cid = vm.ensure_class_loaded(rm_owner)?
+                let key = "<init>${rm_desc}"
+                let .Some(resolved) = resolve_method_walk_vm(mut vm, cid, key)? else {
+                    fail .MethodNotFound { class_name: rm_owner.clone(), name: "<init>", descriptor: rm_desc.clone() }
+                }
+                let lslot: u64 = next_local_base
+                for av in full_args.view_of() {
+                    vm.state.locals_buf[lslot] = av
+                    lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+                }
+                let _cr = exec_frame(mut vm, resolved.0, resolved.1, sp + call_args.len(), next_local_base)?
+            }
+            return .Some(.Some(.Ref { id: new_ref }))
+        }
+    }
+
+    // ── java/lang/reflect/Method.invoke(Object, Object[]) -> Object ──
+    if has_recv && owner == "java/lang/reflect/Method" && mname == "invoke" && mdesc == "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;" {
+        let mref = jval_as_ref(call_args[0u64])?
+        if mref == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if vm.state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
+            vm.state.native_calls += 1u64
+            let rm_view = vm.state.heap.reflect_methods.view_of()[rmi.to_u64()]
+            let rm_owner = rm_view.owner.clone()
+            let rm_name = rm_view.name.clone()
+            let rm_desc = rm_view.desc.clone()
+            let rm_static = rm_view.is_static
+            let target_val = call_args[1u64]
+            let arr_ref = jval_as_ref(call_args[2u64])?
+
+            let pdescs = parse_method_param_descs(rm_desc)
+            let rdesc = parse_method_return_desc(rm_desc)
+            let passed: Vec<JvmVal> = []
+            if arr_ref != 0u32 {
+                if vm.state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+                    for r in vm.state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                        passed.push(.Ref { id: r })
+                    }
+                }
+            }
+            if passed.len() != pdescs.len() {
+                fail .TypeMismatch { detail: "IllegalArgumentException: wrong number of arguments" }
+            }
+
+            let full_args: Vec<JvmVal> = Vec.with_capacity(pdescs.len() + 1u64)
+            if !rm_static {
+                let target_r = jval_as_ref(target_val)?
+                if target_r == 0u32 { fail .NullPointer { pc: 0u64 } }
+                full_args.push(target_val)
+            }
+            for i in 0u64..pdescs.len() {
+                full_args.push(adapt_jval_for_desc(passed.view_of()[i], "Ljava/lang/Object;", pdescs.view_of()[i], mut vm.state.heap))
+            }
+
+            let raw_ret: Option<JvmVal> = if try_host_native(rm_owner, rm_name, rm_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(nret) {
+                nret
+            } else {
+                let target_cid: u32 = if rm_static {
+                    let cid = vm.ensure_class_loaded(rm_owner)?
+                    ensure_class_init(mut vm, cid, sp, next_local_base)?
+                    cid
+                } else {
+                    let tr = jval_as_ref(target_val)?
+                    let .Instance { idx: iidx } = vm.state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
+                        fail .TypeMismatch { detail: "Method.invoke target is not an instance" }
+                    }
+                    vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+                }
+                let key = "$rm_name$rm_desc"
+                let .Some(resolved) = resolve_method_walk_vm(mut vm, target_cid, key)? else {
+                    fail .MethodNotFound { class_name: rm_owner.clone(), name: rm_name.clone(), descriptor: rm_desc.clone() }
+                }
+                let lslot: u64 = next_local_base
+                for av in full_args.view_of() {
+                    vm.state.locals_buf[lslot] = av
+                    lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+                }
+                exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
+            }
+
+            if rdesc == "V" {
+                return .Some(.Some(jval_null()))
+            }
+            let boxed = match raw_ret {
+                .Some(rv) => adapt_jval_for_desc(rv, rdesc, "Ljava/lang/Object;", mut vm.state.heap)
+                .None => jval_null()
+            }
+            return .Some(.Some(boxed))
+        }
+    }
+
+    // ── Ensure class loaded before java/lang/Class reflection queries ──
+    if has_recv && owner == "java/lang/Class" && (mname == "getDeclaredField" || mname == "getField" || mname == "getDeclaredFields" || mname == "getFields" || mname == "getDeclaredMethod" || mname == "getMethod" || mname == "getDeclaredMethods" || mname == "getMethods" || mname == "getDeclaredConstructor" || mname == "getConstructor" || mname == "getDeclaredConstructors" || mname == "getConstructors") {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if !is_primitive_class_name(cname) && !cname.starts_with("[") && !cname.starts_with("java/lang/invoke/") {
+                let _loaded = vm.try_ensure_class_loaded(cname)?
+            }
+        }
+    }
+
+    // ── Ensure `<clinit>` before static `java/lang/reflect/Field.get*`/`set*` ──
+    if has_recv && owner == "java/lang/reflect/Field" && (mname.starts_with("get") || mname.starts_with("set")) && mname != "getName" && mname != "getType" && mname != "getModifiers" && mname != "getDeclaringClass" && mname != "setAccessible" {
+        let fref = jval_as_ref(call_args[0u64])?
+        if fref != 0u32 {
+            if vm.state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
+                if vm.state.heap.reflect_fields.view_of()[rfi.to_u64()].is_static {
+                    let fowner = vm.state.heap.reflect_fields.view_of()[rfi.to_u64()].owner.clone()
+                    if !is_heap_native_class(fowner) {
+                        if vm.try_ensure_class_loaded(fowner)? is .Some(cid) {
+                            ensure_class_init(mut vm, cid, sp + call_args.len(), next_local_base)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}

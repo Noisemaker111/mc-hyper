@@ -1,0 +1,779 @@
+/// Invoke opcodes.
+namespace jvm
+
+/// @derived JVMS §6.5 invokevirtual / invokeinterface / invokespecial / invokestatic
+priv fn exec_invoke_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+    base_local: u64,
+) -> () needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
+    // Quickened site: an earlier execution went straight to bytecode for this receiver class.
+    let site = site_get(vm.state, cidx, idx)
+    let site_hit = site.key != 0u32 && (op == 0xb8u8 || match vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] {
+        .Ref { id: rr } if rr != 0u32 => (op == 0xb7u8 && site.key == 1u32) || match vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] {
+            .Instance { idx: ri } => vm.state.heap.instances.view_of()[ri.to_u64()].class_id + 2u32 == site.key
+            _ => false
+        }
+        _ => false
+    })
+    let arg_count: u64 = if site_hit { site.argc.to_u64() } else { 0u64 }
+    let resolved = if site_hit {
+        sp -= arg_count
+        (site.cid, site.slot.to_u64())
+    } else {
+        let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, base_local, mut arg_count)? else { return }
+        found
+    }
+
+        // Copy arguments from eval_stack into callee's locals_buf slice (respecting 2-slot J/D locals)
+        let lslot: u64 = next_local_base
+        for ai in 0u64..arg_count {
+            let av = vm.state.eval_stack.view_of()[sp + ai]
+            vm.state.locals_buf[lslot] = av
+            lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+        }
+
+        vm.state.ops_executed += local_ops
+        local_ops = 0u64
+        let res = try {
+            exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
+        } catch {
+            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                    sp += 1u64
+                    pc = hpc
+                    return
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            JvmError.NullPointer { pc: _epc } => {
+                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    npe_ref,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                    sp += 1u64
+                    pc = hpc
+                    return
+                }
+                fail .NullPointer { pc }
+            }
+            err => fail err
+        }
+        if res is .Some(rv) {
+            vm.state.eval_stack[sp] = rv
+            sp += 1u64
+        }
+        pc += step_len
+}
+
+/// @derived JVMS §5.4.3.3 method resolution at an unquickened site
+priv fn resolve_invoke(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+    base_local: u64,
+    mut arg_count: u64,
+) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
+    let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "invoke non-Methodref" }
+    }
+    let owner = r_owner.clone()
+    let mname = r_mname.clone()
+    let mdesc = r_mdesc.clone()
+    let mkey = r_mkey.clone()
+    let has_receiver = op != 0xb8u8
+    arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
+    sp -= arg_count
+    if intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)? { return .None }
+    if intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)? { return .None }
+        // Check if receiver is a synthesized LambdaObj or native JDK object (e.g. Object.equals/toString)
+        if op == 0xb6u8 || op == 0xb9u8 {
+            let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+            if recv_ref == 0u32 { fail .NullPointer { pc } }
+            match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
+                .LambdaObj { idx: lidx } => {
+                    vm.state.ops_executed += local_ops
+                    local_ops = 0u64
+                    let sam_name = vm.state.heap.lambdas.view_of()[lidx.to_u64()].sam_name.clone()
+                    if mname == sam_name {
+                        let sub_args: Vec<JvmVal> = Vec.with_capacity(arg_count - 1u64)
+                        for ai in 1u64..arg_count {
+                            sub_args.push(vm.state.eval_stack.view_of()[sp + ai])
+                        }
+                        let lres = try {
+                            invoke_lambda_closure(mut vm, lidx, mdesc, sub_args.view_of(), sp, next_local_base)?
+                        } catch {
+                            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                                let hpc_opt = find_exception_handler(
+                                    vm.classes.view_of(),
+                                    vm.classes.view_of()[cidx],
+                                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                                    pc,
+                                    ref_id,
+                                    vm.state.heap,
+                                )
+                                if hpc_opt is .Some(hpc) {
+                                    vm.state.unwound_stack.clear()
+                                    sp = base_sp
+                                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                                    sp += 1u64
+                                    pc = hpc
+                                    return .None
+                                }
+                                fail .UncaughtException { ref_id, pc }
+                            }
+                            JvmError.NullPointer { pc: _epc } => {
+                                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                                let hpc_opt = find_exception_handler(
+                                    vm.classes.view_of(),
+                                    vm.classes.view_of()[cidx],
+                                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                                    pc,
+                                    npe_ref,
+                                    vm.state.heap,
+                                )
+                                if hpc_opt is .Some(hpc) {
+                                    vm.state.unwound_stack.clear()
+                                    sp = base_sp
+                                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                                    sp += 1u64
+                                    pc = hpc
+                                    return .None
+                                }
+                                fail .NullPointer { pc }
+                            }
+                            err => fail err
+                        }
+                        if lres is .Some(rv) {
+                            vm.state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        return .None
+                    }
+                    // Non-SAM method on a LambdaObj: dispatch default interface method on `owner` or Object native
+                    if try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)? is .Some(ret_opt) {
+                        if ret_opt is .Some(rv) {
+                            vm.state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        return .None
+                    }
+                    let owner_cid = vm.ensure_class_loaded(owner)?
+                    let .Some(resolved_def) = resolve_method_walk_vm(mut vm, owner_cid, mkey)? else {
+                        fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
+                    }
+                    let lslot: u64 = next_local_base
+                    for ai in 0u64..arg_count {
+                        let av = vm.state.eval_stack.view_of()[sp + ai]
+                        vm.state.locals_buf[lslot] = av
+                        lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+                    }
+                    let def_res = exec_frame(mut vm, resolved_def.0, resolved_def.1, sp, next_local_base)?
+                    if def_res is .Some(rv) {
+                        vm.state.eval_stack[sp] = rv
+                        sp += 1u64
+                    }
+                    pc += step_len
+                    return .None
+                }
+                .HostStub { tag } => {
+                    vm.state.native_calls += 1u64
+                    let ret_desc = parse_method_return_desc(mdesc)
+                    if ret_desc != "V" {
+                        if ret_desc.starts_with("L") || ret_desc.starts_with("[") {
+                            vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.alloc_host_stub(tag) }
+                        } else {
+                            vm.state.eval_stack[sp] = default_val_for_desc(ret_desc)
+                        }
+                        sp += 1u64
+                    }
+                    pc += step_len
+                    return .None
+                }
+                .StringObj { .. } => {
+                    let fallback = try_host_native("java/lang/String", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)?
+                    if fallback is .Some(ret_opt) {
+                        if ret_opt is .Some(rv) {
+                            vm.state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        return .None
+                    }
+                }
+                .HostExceptionObj { .. } => {
+                    let fallback = try_host_native("java/lang/Throwable", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)?
+                    if fallback is .Some(ret_opt) {
+                        if ret_opt is .Some(rv) {
+                            vm.state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        return .None
+                    }
+                }
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .LookupObj { .. } | .MethodTypeObj { .. } | .MethodHandleObj { .. } | .VarHandleObj { .. } | .CallSiteObj { .. } | .MapEntryObj { .. } | .ServiceProviderObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
+                    let fallback = try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)?
+                    if fallback is .Some(ret_opt) {
+                        if ret_opt is .Some(rv) {
+                            vm.state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        return .None
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Resolve target class + method (lazy-loading from classpath if needed!)
+        let target_cid: u32 = if op == 0xb6u8 || op == 0xb9u8 {
+            let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+            if recv_ref == 0u32 { fail .NullPointer { pc } }
+            match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
+                .Instance { idx: iidx } => vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
+                // Immutable host values run the real JDK bytecode for anything without a shim.
+                 .HostExceptionObj { .. } => materialize_host_exception(mut vm, recv_ref, sp + arg_count, next_local_base)?
+                 .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
+                    let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                    vm.ensure_class_loaded(recv_cls)?
+                }
+                _ => {
+                    let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
+                    fail .MethodNotFound { class_name: move recv_cls, name: move mname, descriptor: move mdesc }
+                }
+            }
+        } else {
+            let cid = vm.ensure_class_loaded(owner)?
+            if op == 0xb8u8 {
+                vm.state.ops_executed += local_ops
+                local_ops = 0u64
+                if init_for_site(mut vm, cid, sp + arg_count, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+                    sp += 1u64
+                    pc = thrown.0
+                    return .None
+                }
+            }
+            cid
+        }
+
+        let .Some(resolved_slow) = resolve_method_walk_vm(mut vm, target_cid, mkey)? else {
+            // Fall back to java/lang/Object methods (equals/hashCode/toString/clone) if not overridden
+            if op == 0xb6u8 || op == 0xb9u8 {
+                if try_host_native("java/lang/Object", mname, mdesc, vm.state.eval_stack.view_of()[sp..sp + arg_count], vm.classes.view_of(), mut vm.state)? is .Some(ret_opt) {
+                    if ret_opt is .Some(rv) {
+                        vm.state.eval_stack[sp] = rv
+                        sp += 1u64
+                    }
+                    pc += step_len
+                    return .None
+                }
+            }
+            fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
+        }
+        let site_key: u32 = match op {
+            0xb8u8 => if vm.state.class_init_state.view_of()[target_cid.to_u64()] == .Initialized { 1u32 } else { 0u32 }
+            0xb7u8 => 1u32
+            _ => target_cid + 2u32
+        }
+        if site_key != 0u32 {
+            site_put(mut vm.state, cidx, idx, SiteCache { key: site_key, cid: resolved_slow.0, slot: resolved_slow.1.to_u32(), argc: arg_count.to_u32() })
+        }
+        .Some(resolved_slow)
+}
+
+/// @derived java/util/Collection host receivers
+priv fn intercept_heap_invoke(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    owner: str,
+    mname: str,
+    mdesc: str,
+    mkey: str,
+    has_receiver: bool,
+    arg_count: u64,
+    step_len: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+
+    // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
+    if op == 0xb8u8 && owner == "java/lang/MmtTrace" {
+        let value = if arg_count > 1u64 { mmt_trace_value(vm.state.heap, vm.classes.view_of(), vm.state.eval_stack.view_of()[sp]) } else { "" }
+        let site = mmt_trace_value(vm.state.heap, vm.classes.view_of(), vm.state.eval_stack.view_of()[sp + arg_count - 1u64])
+        let kind = if mname == "e" || mname == "x" || mname == "v" || mname == "c" { mname.clone() } else { "r" }
+        let line = "mmt $kind $site $value"
+        AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
+        pc += step_len
+        return true
+    }
+
+    // A null receiver throws at the invoking instruction, before any host
+    // adapter can dispatch or use argument slots as an object.
+    if has_receiver && vm.state.eval_stack.view_of()[sp] == jval_null() {
+        let ex = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+        if find_exception_handler(vm.classes.view_of(), vm.classes.view_of()[cidx],
+            vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(), pc, ex, vm.state.heap) is .Some(hpc) {
+            vm.state.eval_stack[base_sp] = .Ref { id: ex }
+            sp = base_sp + 1u64
+            pc = hpc
+            return true
+        }
+        vm.state.ops_executed += local_ops
+        fail .UncaughtException { ref_id: ex, pc }
+    }
+    if op == 0xb8u8 && owner == "net/minecraft/util/Util" && mname == "make" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;" {
+        vm.state.native_calls += 1u64
+        vm.state.ops_executed += local_ops
+        local_ops = 0u64
+        let target_obj = vm.state.eval_stack.view_of()[sp]
+        let consumer_val = vm.state.eval_stack.view_of()[sp + 1u64]
+        let cb_args: Vec<JvmVal> = [consumer_val, target_obj]
+        let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+        vm.state.eval_stack[sp] = target_obj
+        sp += 1u64
+        pc += step_len
+        return true
+    }
+    if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/Set" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
+        let lr = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+        if lr == 0u32 { fail .NullPointer { pc } }
+        let snap_opt: Option<Vec<JvmVal>> = match vm.state.heap.kinds.view_of()[lr.to_u64() - 1u64] {
+            .ArrayListObj { idx: lidx } => {
+                let src = vm.state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                for it in src { s.push(it) }
+                .Some(move s)
+            }
+            .HashSetObj { idx: sidx } => {
+                let src = vm.state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
+                let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                for it in src { s.push(it) }
+                .Some(move s)
+            }
+            _ => .None
+        }
+        if snap_opt is .Some(snap) {
+            vm.state.native_calls += 1u64
+            vm.state.ops_executed += local_ops
+            local_ops = 0u64
+            let consumer_val = vm.state.eval_stack.view_of()[sp + 1u64]
+            for it in snap.view_of() {
+                let cb_args: Vec<JvmVal> = [consumer_val, it]
+                let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+            }
+            pc += step_len
+            return true
+        }
+    }
+    if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map") {
+        let mr = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+        if mr == 0u32 { fail .NullPointer { pc } }
+        if vm.state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+            vm.state.native_calls += 1u64
+            vm.state.ops_executed += local_ops
+            local_ops = 0u64
+            let bic_val = vm.state.eval_stack.view_of()[sp + 1u64]
+            let ks_src = vm.state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+            let vs_src = vm.state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()
+            let ks: Vec<JvmVal> = Vec.with_capacity(ks_src.len())
+            let vs: Vec<JvmVal> = Vec.with_capacity(vs_src.len())
+            for k in ks_src { ks.push(k) }
+            for v in vs_src { vs.push(v) }
+            for i in 0u64..ks.len() {
+                let cb_args: Vec<JvmVal> = [bic_val, ks.view_of()[i], vs.view_of()[i]]
+                let _r = invoke_receiver_dispatch(mut vm, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+            }
+            pc += step_len
+            return true
+        }
+    }
+    if has_receiver && is_java_hash_map_owner(owner) && (mname == "put" || mname == "get" || mname == "getOrDefault" || mname == "containsKey" || mname == "putIfAbsent" || mname == "remove" || mname == "replace" || mname == "computeIfAbsent") {
+        let mr = jval_as_ref(vm.state.eval_stack.view_of()[sp])?
+        if mr == 0u32 { fail .NullPointer { pc } }
+        if vm.state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
+            let hm_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+            for ai in 0u64..arg_count {
+                hm_args.push(vm.state.eval_stack.view_of()[sp + ai])
+            }
+            let hm_res = try {
+                try_hashmap_vm_method(mut vm, midx.to_u64(), mname, mdesc, hm_args.view_of(), sp + arg_count, next_local_base)?
+            } catch {
+                JvmError.UncaughtException { ref_id, pc: _epc } => {
+                    let hpc_opt = find_exception_handler(
+                        vm.classes.view_of(),
+                        vm.classes.view_of()[cidx],
+                        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                        pc,
+                        ref_id,
+                        vm.state.heap,
+                    )
+                    if hpc_opt is .Some(hpc) {
+                        vm.state.unwound_stack.clear()
+                        sp = base_sp
+                        vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                        sp += 1u64
+                        pc = hpc
+                        return true
+                    }
+                    fail .UncaughtException { ref_id, pc }
+                }
+                JvmError.NullPointer { pc: _epc } => {
+                    let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                    let hpc_opt = find_exception_handler(
+                        vm.classes.view_of(),
+                        vm.classes.view_of()[cidx],
+                        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                        pc,
+                        npe_ref,
+                        vm.state.heap,
+                    )
+                    if hpc_opt is .Some(hpc) {
+                        vm.state.unwound_stack.clear()
+                        sp = base_sp
+                        vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                        sp += 1u64
+                        pc = hpc
+                        return true
+                    }
+                    fail .NullPointer { pc }
+                }
+                err => fail err
+            }
+            if hm_res is .Some(ret_opt) {
+                vm.state.ops_executed += local_ops
+                local_ops = 0u64
+                if ret_opt is .Some(rv) {
+                    vm.state.eval_stack[sp] = rv
+                    sp += 1u64
+                }
+                pc += step_len
+                return true
+            }
+        }
+    }
+    if has_receiver && owner == "java/util/Optional" {
+        let opt_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+        for ai in 0u64..arg_count {
+            opt_args.push(vm.state.eval_stack.view_of()[sp + ai])
+        }
+        let opt_res = try {
+            try_optional_callback_native(mname, mdesc, opt_args.view_of(), mut vm, sp, next_local_base, pc)?
+        } catch {
+            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            JvmError.NullPointer { pc: _epc } => {
+                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    npe_ref,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .NullPointer { pc }
+            }
+            err => fail err
+        }
+        if opt_res is .Some(ret_opt) {
+            vm.state.ops_executed += local_ops
+            local_ops = 0u64
+            if ret_opt is .Some(rv) {
+                vm.state.eval_stack[sp] = rv
+                sp += 1u64
+            }
+            pc += step_len
+            return true
+        }
+    }
+    false
+}
+
+/// @derived java/lang/invoke/MethodHandleNatives VM boundary
+priv fn intercept_jdk_invoke(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    owner: str,
+    mname: str,
+    mdesc: str,
+    mkey: str,
+    has_receiver: bool,
+    arg_count: u64,
+    step_len: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    if owner == "java/lang/invoke/MethodHandles" || owner == "java/lang/invoke/MethodHandles$$Lookup" || owner == "java/lang/invoke/MethodHandle" || owner == "java/lang/invoke/VarHandle" || owner == "java/lang/invoke/MethodType" || owner == "java/lang/invoke/LambdaMetafactory" || owner == "java/lang/invoke/CallSite" || owner == "java/lang/invoke/ConstantCallSite" || owner == "java/lang/invoke/MutableCallSite" {
+        let inv_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+        for ai in 0u64..arg_count {
+            inv_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
+        }
+        let inv_res = try {
+            try_invoke_package_native(owner, mname, mdesc, has_receiver, inv_call_args.view_of(), mut vm, sp, next_local_base)?
+        } catch {
+            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            JvmError.NullPointer { pc: _epc } => {
+                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    npe_ref,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .NullPointer { pc }
+            }
+            err => fail err
+        }
+        if inv_res is .Some(ret_opt) {
+            vm.state.ops_executed += local_ops
+            local_ops = 0u64
+            if ret_opt is .Some(rv) {
+                vm.state.eval_stack[sp] = rv
+                sp += 1u64
+            }
+            pc += step_len
+            return true
+        }
+    }
+    if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/ClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/ServiceLoader" || owner == "java/util/ServiceLoader$$Provider" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+        || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
+        || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
+            && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder")) {
+        let cb_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+        for ai in 0u64..arg_count {
+            cb_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
+        }
+        let cb_res = try {
+            try_callback_host_native(owner, mname, mdesc, has_receiver, cb_call_args.view_of(), mut vm, sp, next_local_base)?
+        } catch {
+            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            JvmError.NullPointer { pc: _epc } => {
+                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    npe_ref,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .NullPointer { pc }
+            }
+            err => fail err
+        }
+        if cb_res is .Some(ret_opt) {
+            vm.state.ops_executed += local_ops
+            local_ops = 0u64
+            if ret_opt is .Some(rv) {
+                vm.state.eval_stack[sp] = rv
+                sp += 1u64
+            }
+            pc += step_len
+            return true
+        }
+    }
+
+    // Fast check for native Blood host bridge
+    // Do NOT intercept virtual/interface Object.{equals,hashCode,toString,clone} on real Instances:
+    // those MUST dispatch virtually to subclass overrides first (falling back to Object native if absent).
+    let skip_obj_virtual_shim = (op == 0xb6u8 || op == 0xb9u8)
+        && owner == "java/lang/Object"
+        && (mname == "equals" || mname == "hashCode" || mname == "toString" || mname == "clone")
+        && arg_count >= 1u64
+        && match vm.state.eval_stack.view_of()[sp] {
+            .Ref { id: rr } if rr != 0u32 => vm.state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { .. }
+            _ => false
+        }
+    let call_args: [JvmVal] = vm.state.eval_stack.view_of()[sp..sp + arg_count]
+    let native_res: Option<Option<JvmVal>> = if skip_obj_virtual_shim {
+        .None
+    } else {
+        try {
+            try_host_native(owner, mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)?
+        } catch {
+            JvmError.UncaughtException { ref_id, pc: _epc } => {
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    ref_id,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .UncaughtException { ref_id, pc }
+            }
+            JvmError.NullPointer { pc: _epc } => {
+                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+                let hpc_opt = find_exception_handler(
+                    vm.classes.view_of(),
+                    vm.classes.view_of()[cidx],
+                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                    pc,
+                    npe_ref,
+                    vm.state.heap,
+                )
+                if hpc_opt is .Some(hpc) {
+                    vm.state.unwound_stack.clear()
+                    sp = base_sp
+                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
+                    sp += 1u64
+                    pc = hpc
+                    return true
+                }
+                fail .NullPointer { pc }
+            }
+            err => fail err
+        }
+    }
+    if native_res is .Some(ret_opt) {
+        if ret_opt is .Some(rv) {
+            vm.state.eval_stack[sp] = rv
+            sp += 1u64
+        }
+        pc += step_len
+        return true
+    }
+    false
+}

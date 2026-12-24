@@ -1,0 +1,730 @@
+/// java.nio.file, UnixFileSystem and VM natives.
+namespace jvm
+
+/// @derived java/nio/file/Files, java/io/UnixFileSystem, java/lang/Module, sun/management/VMManagementImpl, java/lang/StringUTF16
+priv fn try_phase3_stream_and_reflect_native_e(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+
+    if owner == "java/nio/file/Files" {
+        if !args.is_empty() {
+            let pr = if args[0u64] is .Ref { id } { id } else { 0u32 }
+            if pr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .PathObj { .. } {
+            let raw_p = heap_read_path_str(state.heap, pr)?
+            let norm = nio_normalize_path(raw_p)
+            let host_path = if norm.starts_with("/") {
+                norm.clone()
+            } else if !state.pack_root.is_empty() {
+                std.path.join(state.pack_root, norm)
+            } else {
+                norm.clone()
+            }
+            state.native_calls += 1u64
+            if name == "exists" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_files.contains(norm)
+                    || state.heap.vfs_dirs.contains(norm)
+                    || (!state.pack_root.is_empty() && (std.sys.Fs.exists(host_path) catch { std.sys.IoError { .. } => false }))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "notExists" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = !(state.heap.vfs_files.contains(norm)
+                    || state.heap.vfs_dirs.contains(norm)
+                    || (!state.pack_root.is_empty() && (std.sys.Fs.exists(host_path) catch { std.sys.IoError { .. } => false })))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "isDirectory" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_dirs.contains(norm)
+                    || (!state.pack_root.is_empty() && (try std.sys.Fs.list(host_path)).is_ok())
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "isRegularFile" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_files.contains(norm)
+                    || (!state.pack_root.is_empty()
+                        && (std.sys.Fs.exists(host_path) catch { std.sys.IoError { .. } => false })
+                        && !(try std.sys.Fs.list(host_path)).is_ok())
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if (name == "isReadable" || name == "isWritable") && desc == "(Ljava/nio/file/Path;)Z" {
+                let ok = state.heap.vfs_files.contains(norm)
+                    || state.heap.vfs_dirs.contains(norm)
+                    || (!state.pack_root.is_empty() && (std.sys.Fs.exists(host_path) catch { std.sys.IoError { .. } => false }))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if (name == "createDirectories" || name == "createDirectory") && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;" {
+                state.heap.vfs_ensure_dir(norm)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "createFile" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;" {
+                if !state.heap.vfs_files.contains(norm) {
+                    let empty_bytes: Vec<u8> = []
+                    state.heap.vfs_write_file(norm, move empty_bytes)
+                }
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "writeString" && (desc == "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;" || desc == "(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;") {
+                let sr = jval_as_ref(args[1u64])?
+                let text = if sr == 0u32 { "" } else { heap_read_string(state.heap, sr)? }
+                let raw = std.bytes.of_str(text)
+                state.heap.vfs_write_file(norm, move raw)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "readString" && (desc == "(Ljava/nio/file/Path;)Ljava/lang/String;" || desc == "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;") {
+                let raw_bytes: Vec<u8> = if state.heap.vfs_files.get_view(norm) is .Some(bv) {
+                    bv.slice(0u64, bv.len())
+                } else if !state.pack_root.is_empty() && (try std.sys.Fs.read(host_path)) is .Ok(hb) {
+                    hb
+                } else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let text = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+                    std.Malformed { .. } => {
+                        let ex = state.heap.alloc_host_exception("java/io/IOException", "Malformed UTF-8 in ${norm}")
+                        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(move text) }))
+            }
+            if name == "write" && desc == "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;" {
+                let br = jval_as_ref(args[1u64])?
+                let out: Vec<u8> = []
+                if br != 0u32 {
+                    if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
+                        let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+                        for k in 0u64..src.len() { out.push(src[k].to_u8()) }
+                    }
+                }
+                state.heap.vfs_write_file(norm, move out)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "readAllBytes" && desc == "(Ljava/nio/file/Path;)[B" {
+                let raw_bytes: Vec<u8> = if state.heap.vfs_files.get_view(norm) is .Some(bv) {
+                    bv.slice(0u64, bv.len())
+                } else if !state.pack_root.is_empty() && (try std.sys.Fs.read(host_path)) is .Ok(hb) {
+                    hb
+                } else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let arr: Vec<i8> = Vec.with_capacity(raw_bytes.len())
+                for b in raw_bytes.view_of() { arr.push(b.to_i8()) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+            }
+            if name == "readAllLines" && (desc == "(Ljava/nio/file/Path;)Ljava/util/List;" || desc == "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/List;") {
+                let raw_bytes: Vec<u8> = if state.heap.vfs_files.get_view(norm) is .Some(bv) {
+                    bv.slice(0u64, bv.len())
+                } else if !state.pack_root.is_empty() && (try std.sys.Fs.read(host_path)) is .Ok(hb) {
+                    hb
+                } else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let text = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+                    std.Malformed { .. } => {
+                        let ex = state.heap.alloc_host_exception("java/io/IOException", "Malformed UTF-8 in ${norm}")
+                        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                    }
+                }
+                let lid = state.heap.alloc_array_list()
+                let .ArrayListObj { idx: li } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else { fail .TypeMismatch { detail: "readAllLines" } }
+                let lines = text.lines()
+                for ln in lines.view_of() {
+                    let sref = state.heap.alloc_string(ln.clone())
+                    state.heap.array_lists[li.to_u64()].push(.Ref { id: sref })
+                }
+                return .Some(.Some(.Ref { id: lid }))
+            }
+            if name == "size" && desc == "(Ljava/nio/file/Path;)J" {
+                if state.heap.vfs_files.get_view(norm) is .Some(bv) {
+                    return .Some(.Some(jval_long(bv.len().to_i64())))
+                }
+                if !state.pack_root.is_empty() && (try std.sys.Fs.read(host_path)) is .Ok(hb) {
+                    return .Some(.Some(jval_long(hb.len().to_i64())))
+                }
+                let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
+            if name == "delete" && desc == "(Ljava/nio/file/Path;)V" {
+                let removed = state.heap.vfs_files.remove(norm).is_some() || state.heap.vfs_dirs.remove(norm)
+                if !removed {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                return .Some(.None)
+            }
+            if name == "deleteIfExists" && desc == "(Ljava/nio/file/Path;)Z" {
+                let removed = state.heap.vfs_files.remove(norm).is_some() || state.heap.vfs_dirs.remove(norm)
+                return .Some(.Some(jval_int(if removed { 1i32 } else { 0i32 })))
+            }
+            }
+        }
+    }
+
+    // ── java/io/UnixFileSystem (genuine POSIX JNI native boundary, read-only on pack) ──
+    if owner == "java/io/UnixFileSystem" {
+        if name == "canonicalize0" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let raw = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let norm = nio_normalize_path(raw)
+            let resolved = if norm.starts_with("/") {
+                norm
+            } else if !state.pack_root.is_empty() {
+                nio_join_path(state.pack_root, norm)
+            } else {
+                norm
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move resolved) }))
+        }
+        if name == "getBooleanAttributes0" && desc == "(Ljava/io/File;)I" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let host_p = resolve_host_pack_path(p, state.pack_root)
+            let norm = nio_normalize_path(p)
+            let attrs: i32 = 0i32
+            if state.heap.vfs_files.contains(norm) {
+                attrs = 0x01i32 | 0x02i32
+            } else if state.heap.vfs_dirs.contains(norm) {
+                attrs = 0x01i32 | 0x04i32
+            } else if !host_p.is_empty() && (std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false }) {
+                if (try std.sys.Fs.list(host_p)).is_ok() {
+                    attrs = 0x01i32 | 0x04i32
+                } else {
+                    attrs = 0x01i32 | 0x02i32
+                }
+            }
+            return .Some(.Some(jval_int(attrs)))
+        }
+        if name == "checkAccess0" && desc == "(Ljava/io/File;I)Z" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let host_p = resolve_host_pack_path(p, state.pack_root)
+            let norm = nio_normalize_path(p)
+            let ok = state.heap.vfs_files.contains(norm)
+                || state.heap.vfs_dirs.contains(norm)
+                || (!host_p.is_empty() && (std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false }))
+            return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+        }
+        if name == "getLength0" && desc == "(Ljava/io/File;)J" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let norm = nio_normalize_path(p)
+            if state.heap.vfs_files.get_view(norm) is .Some(bv) {
+                return .Some(.Some(jval_long(bv.len().to_i64())))
+            }
+            let host_p = resolve_host_pack_path(p, state.pack_root)
+            if !host_p.is_empty() && (try std.sys.Fs.read(host_p)) is .Ok(hb) {
+                return .Some(.Some(jval_long(hb.len().to_i64())))
+            }
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "getLastModifiedTime0" && desc == "(Ljava/io/File;)J" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let host_p = resolve_host_pack_path(p, state.pack_root)
+            let norm = nio_normalize_path(p)
+            let ok = state.heap.vfs_files.contains(norm)
+                || state.heap.vfs_dirs.contains(norm)
+                || (!host_p.is_empty() && (std.sys.Fs.exists(host_p) catch { std.sys.IoError { .. } => false }))
+            return .Some(.Some(jval_long(if ok { 1_700_000_000_000i64 } else { 0i64 })))
+        }
+        if name == "list0" && desc == "(Ljava/io/File;)[Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let host_p = resolve_host_pack_path(p, state.pack_root)
+            if !host_p.is_empty() && (try std.sys.Fs.list(host_p)) is .Ok(entries) {
+                let refs: Vec<u32> = Vec.with_capacity(entries.len())
+                for ent in entries.view_of() {
+                    refs.push(state.heap.alloc_string(ent.name.clone()))
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if name == "createDirectory0" && desc == "(Ljava/io/File;)Z" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            state.heap.vfs_ensure_dir(nio_normalize_path(p))
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "createFileExclusively0" && desc == "(Ljava/lang/String;)Z" {
+            state.native_calls += 1u64
+            let raw = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let norm = nio_normalize_path(raw)
+            if state.heap.vfs_files.contains(norm) {
+                return .Some(.Some(jval_int(0i32)))
+            }
+            let empty_b: Vec<u8> = []
+            state.heap.vfs_write_file(norm, move empty_b)
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "delete0" && desc == "(Ljava/io/File;)Z" {
+            state.native_calls += 1u64
+            let p = read_java_io_file_path(args[1u64], state.heap, classes)?
+            let norm = nio_normalize_path(p)
+            let ok = state.heap.vfs_files.remove(norm).is_some() || state.heap.vfs_dirs.remove(norm)
+            return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+        }
+        if name == "getNameMax0" && desc == "(Ljava/lang/String;)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(255i64)))
+        }
+        if (name == "setReadOnly0" || name == "setPermission0" || name == "setLastModifiedTime0") && desc.ends_with(")Z") {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "rename0" && desc == "(Ljava/io/File;Ljava/io/File;)Z" {
+            state.native_calls += 1u64
+            let from_p = nio_normalize_path(read_java_io_file_path(args[1u64], state.heap, classes)?)
+            let to_p = nio_normalize_path(read_java_io_file_path(args[2u64], state.heap, classes)?)
+            if state.heap.vfs_files.remove(from_p) is .Some(vf) {
+                state.heap.vfs_write_file(to_p, move vf)
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if state.heap.vfs_dirs.remove(from_p) {
+                state.heap.vfs_ensure_dir(to_p)
+                return .Some(.Some(jval_int(1i32)))
+            }
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "getSpace0" && desc == "(Ljava/io/File;I)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(53_687_091_200i64)))
+        }
+    }
+
+    // ── java/lang/Module (unnamed classpath module VM boundary) ──
+    if owner == "java/lang/Module" && !args.is_empty() {
+        let mr = jval_as_ref(args[0u64])?
+        if mr != 0u32 && state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HostStub { .. } {
+            state.native_calls += 1u64
+            if name == "isNamed" && desc == "()Z" {
+                return .Some(.Some(jval_int(if state.module_names.contains(mr) { 1i32 } else { 0i32 })))
+            }
+            if name == "getName" && desc == "()Ljava/lang/String;" {
+                if state.module_names.lookup(mr) is .Some(mn) {
+                    return .Some(.Some(.Ref { id: state.heap.alloc_string(move mn) }))
+                }
+                return .Some(.Some(jval_null()))
+            }
+            if (name == "canUse" || name == "isExported" || name == "isOpen" || name == "canRead") && desc.ends_with(")Z") {
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if (name == "getLayer" || name == "getClassLoader" || name == "getDescriptor") {
+                return .Some(.Some(jval_null()))
+            }
+            if name == "toString" && desc == "()Ljava/lang/String;" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string("unnamed module") }))
+            }
+        }
+    }
+
+    // ── sun/management/VMManagementImpl (read-only JVM management VM boundary) ──
+    if owner == "sun/management/VMManagementImpl" {
+        if try_vm_management_native(name, desc, classes, mut state) is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // ── java/lang/StringUTF16 (HotSpot endianness VM native) ──
+    if owner == "java/lang/StringUTF16" && name == "isBigEndian" && desc == "()Z" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(0i32)))
+    }
+    .None
+}
+
+/// @derived java/security/AccessController, java/util/zip/Inflater, java/util/zip/CRC32, java/util/zip/Adler32, java/io/FileInputStream, java/io/FileOutputStream
+priv fn try_phase3_stream_and_reflect_native_f(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+
+    // ── java/security/AccessController (HotSpot VM stack-context boundary) ──
+    if owner == "java/security/AccessController" {
+        if (name == "getStackAccessControlContext" || name == "getInheritedAccessControlContext") && desc == "()Ljava/security/AccessControlContext;" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_null()))
+        }
+        if name == "getProtectionDomain" && desc == "(Ljava/lang/Class;)Ljava/security/ProtectionDomain;" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_null()))
+        }
+        if name == "ensureMaterializedForStackWalk" && desc == "(Ljava/lang/Object;)V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+    }
+
+    // ── java/util/zip/Inflater, CRC32, Adler32 (pure-Blood zlib JNI boundary) ──
+    if owner == "java/util/zip/Inflater" || owner == "java/util/zip/CRC32" || owner == "java/util/zip/Adler32" {
+        if try_zip_jni_native(owner, name, desc, args, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // ── java/io/FileInputStream & FileOutputStream (POSIX fd JNI boundary, read-only on pack) ──
+    if owner == "java/io/FileInputStream" || owner == "java/io/FileOutputStream" || owner == "java/io/RandomAccessFile" {
+        if try_file_stream_jni_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // ── java/io/FileDescriptor & sun/nio/ch/* (POSIX file descriptor / NIO channel JNI boundary) ──
+    if owner == "java/io/FileDescriptor" {
+        if (name == "initIDs" || name == "sync0" || name == "close0") && desc == "()V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "getHandle" && desc == "(I)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(-1i64)))
+        }
+        if name == "getAppend" && desc == "(I)Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+    }
+    if owner == "sun/nio/ch/IOUtil" {
+        if name == "initIDs" && desc == "()V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "iovMax" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1024i32)))
+        }
+        if name == "writevMax" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(2_147_483_647i64)))
+        }
+        if name == "fdLimit" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(65536i32)))
+        }
+        if name == "configureBlocking" && desc == "(Ljava/io/FileDescriptor;Z)V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "fdVal" && desc == "(Ljava/io/FileDescriptor;)I" {
+            state.native_calls += 1u64
+            let fdr = jval_as_ref(args[0u64])?
+            if fdr != 0u32 && state.heap.kinds.view_of()[fdr.to_u64() - 1u64] is .Instance { idx: ii } {
+                let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+                if cid < classes.len() {
+                    if classes[cid].instance_field_slots.lookup("fd") is .Some(slot) {
+                        return .Some(.Some(state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[slot]))
+                    }
+                }
+            }
+            return .Some(.Some(jval_int(-1i32)))
+        }
+        if name == "setfdVal" && desc == "(Ljava/io/FileDescriptor;I)V" {
+            state.native_calls += 1u64
+            let fdr = jval_as_ref(args[0u64])?
+            if fdr != 0u32 && state.heap.kinds.view_of()[fdr.to_u64() - 1u64] is .Instance { idx: ii } {
+                let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+                if cid < classes.len() {
+                    if classes[cid].instance_field_slots.lookup("fd") is .Some(slot) {
+                        state.heap.instances[ii.to_u64()].fields[slot] = args[1u64]
+                    }
+                }
+            }
+            return .Some(.None)
+        }
+    }
+    if owner == "sun/nio/ch/NativeThread" {
+        if (name == "init" && desc == "()V") || (name == "signal0" && desc == "(J)V") {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "current0" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(1i64)))
+        }
+        if name == "supportPendingSignals0" && desc == "()Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+    }
+    // ── POSIX NIO/IO/Net JNI boundary (UnixNativeDispatcher, LinuxNativeDispatcher, UnixFileDispatcherImpl, FileDispatcherImpl, IOUtil, Net, InetAddress, NetworkInterface, TimeZone, System.mapLibraryName, NativeImageBuffer, Module) ──
+    if owner == "sun/nio/fs/UnixNativeDispatcher" || owner == "sun/nio/fs/LinuxNativeDispatcher" || owner == "sun/nio/ch/FileDispatcherImpl" || owner == "sun/nio/ch/UnixFileDispatcherImpl" || owner == "sun/nio/ch/IOUtil" || owner == "sun/nio/ch/Net" || owner == "java/net/InetAddress" || owner == "java/net/Inet4Address" || owner == "java/net/Inet6Address" || owner == "java/net/NetworkInterface" || owner == "java/util/TimeZone" || owner == "jdk/internal/jimage/NativeImageBuffer" || owner == "java/lang/Module" || (owner == "java/lang/System" && name == "mapLibraryName") {
+        if try_unix_nio_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+        if (owner == "sun/nio/ch/FileDispatcherImpl" || owner == "sun/nio/ch/UnixFileDispatcherImpl") && (name == "transferTo0" || name == "transferFrom0") && desc.ends_with(")J") {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(-4i64)))
+        }
+    }
+
+    // ── jdk/internal/loader/BootLoader & NativeLibraries (HotSpot VM native boundary) ──
+    if owner == "jdk/internal/loader/BootLoader" {
+        if name == "loadLibrary" && desc == "(Ljava/lang/String;)V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "setBootLoaderUnnamedModule0" && desc == "(Ljava/lang/Module;)V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "getSystemPackageNames" && desc == "()[Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let empty_refs: Vec<u32> = []
+            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty_refs) }))
+        }
+        if name == "getSystemPackageLocation" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_null()))
+        }
+    }
+    if owner == "jdk/internal/loader/NativeLibraries" {
+        if name == "load" && desc.ends_with(")Z") {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "findBuiltinLib" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            return .Some(.Some(args[0u64]))
+        }
+        if name == "unload" && desc.ends_with(")V") {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+    }
+
+    // ── java/lang/Thread (HotSpot VM thread boundary — real Thread HeapInstance) ──
+    if owner == "java/lang/Thread" {
+        if (name == "currentThread" || name == "currentCarrierThread") && desc == "()Ljava/lang/Thread;" {
+            state.native_calls += 1u64
+            if state.main_thread_ref == 0u32 {
+                if find_loaded_class_idx(classes, "java/lang/Thread") is .Some(tcid) {
+                    let defs = classes[tcid].instance_field_defaults.view_of()
+                    let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
+                    for d in defs { fs.push(d) }
+                    let name_ref = state.heap.alloc_string("main")
+                    if classes[tcid].instance_field_slots.lookup("name") is .Some(nslot) {
+                        fs[nslot] = .Ref { id: name_ref }
+                    }
+                    if classes[tcid].instance_field_slots.lookup("tid") is .Some(tslot) {
+                        fs[tslot] = jval_long(1i64)
+                    }
+                    state.main_thread_ref = state.heap.alloc_instance(tcid.to_u32(), move fs)
+                } else {
+                    state.main_thread_ref = state.heap.alloc_host_stub(HOST_STUB_GENERIC)
+                }
+            }
+            return .Some(.Some(.Ref { id: state.main_thread_ref }))
+        }
+        if name == "holdsLock" && desc == "(Ljava/lang/Object;)Z" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            let held = (state.monitor_counts.lookup(r.to_u64()) ?? 0u32) > 0u32
+            return .Some(.Some(jval_int(if held { 1i32 } else { 0i32 })))
+        }
+        if name == "getNextThreadIdOffset" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(2i64)))
+        }
+        if name == "findScopedValueBindings" && desc == "()Ljava/lang/Object;" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_null()))
+        }
+        if name == "scopedValueCache" && desc == "()[Ljava/lang/Object;" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_null()))
+        }
+        if name == "yield0" || name == "sleepNanos0" || name == "setPriority0" || name == "interrupt0" || name == "clearInterruptEvent" || name == "setNativeName" || name == "setCurrentThread" || name == "ensureMaterializedForStackWalk" || name == "setScopedValueCache" || name == "start0" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+    }
+
+    // ── java/lang/ref/Reference & PhantomReference (HotSpot GC reference VM boundary) ──
+    if owner == "java/lang/ref/Reference" || owner == "java/lang/ref/PhantomReference" || owner == "java/lang/ref/WeakReference" || owner == "java/lang/ref/SoftReference" {
+        if name == "refersTo0" && desc == "(Ljava/lang/Object;)Z" {
+            state.native_calls += 1u64
+            let rr = jval_as_ref(args[0u64])?
+            let target = jval_as_ref(args[1u64])?
+            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
+                let inst = state.heap.instances.view_of()[ii.to_u64()]
+                let cid = inst.class_id.to_u64()
+                if cid < classes.len() {
+                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
+                        let cur = jval_as_ref(inst.fields.view_of()[slot])?
+                        return .Some(.Some(jval_int(if cur == target { 1i32 } else { 0i32 })))
+                    }
+                }
+            }
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "get0" && desc == "()Ljava/lang/Object;" {
+            state.native_calls += 1u64
+            let rr = jval_as_ref(args[0u64])?
+            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
+                let inst = state.heap.instances.view_of()[ii.to_u64()]
+                let cid = inst.class_id.to_u64()
+                if cid < classes.len() {
+                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
+                        return .Some(.Some(inst.fields.view_of()[slot]))
+                    }
+                }
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if name == "clear0" && desc == "()V" {
+            state.native_calls += 1u64
+            let rr = jval_as_ref(args[0u64])?
+            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
+                let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
+                if cid < classes.len() {
+                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
+                        state.heap.instances[ii.to_u64()].fields[slot] = jval_null()
+                    }
+                }
+            }
+            return .Some(.None)
+        }
+    }
+
+    // ── jdk/internal/misc/CDS (HotSpot AppCDS native boundary — disabled) ──
+    if owner == "jdk/internal/misc/CDS" {
+        if (name == "isDumpingClassList0" || name == "isDumpingArchive0" || name == "isSharingEnabled0" || name == "needsClassInitBarrier0") && desc.ends_with(")Z") {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "getCDSConfigStatus" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "getRandomSeedForDumping" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "initializeFromArchive" || name == "defineArchivedModules" || name == "logLambdaFormInvoker" || name == "dumpClassList" || name == "dumpDynamicArchive" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+    }
+
+    // ── jdk/internal/misc/VM (HotSpot boot level & saved properties VM boundary) ──
+    if owner == "jdk/internal/misc/VM" {
+        if name == "initialize" && desc == "()V" {
+            state.native_calls += 1u64
+            return .Some(.None)
+        }
+        if name == "initLevel" && desc == "()I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(2i32)))
+        }
+        if (name == "isBooted" || name == "isModuleSystemInited") && desc == "()Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "isShutdown" && desc == "()Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(0i32)))
+        }
+        if name == "getSavedProperty" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let key = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            if state.sys_props.lookup(key) is .Some(v) {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(move v) }))
+            }
+            if key == "java.class.version" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string("65.0") }))
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if (name == "isSupportedClassFileVersion" || name == "isSupportedModuleDescriptorVersion") && desc == "(II)Z" {
+            state.native_calls += 1u64
+            let major = jval_as_int(args[0u64])?
+            return .Some(.Some(jval_int(if major >= 45i32 && major <= 69i32 { 1i32 } else { 0i32 })))
+        }
+        if name == "maxDirectMemory" && desc == "()J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(8_589_934_592i64)))
+        }
+        if name == "getNanoTimeAdjustment" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let offset_s = jval_as_long(args[0u64])?
+            let now_ns = std.perf.now_ns()
+            let secs = 1_700_000_000i64 + (now_ns / 1_000_000_000u64).to_i64()
+            let sub_ns = (now_ns % 1_000_000_000u64).to_i64()
+            let diff_s = secs - offset_s
+            if diff_s >= 4_294_967_295i64 || diff_s <= -4_294_967_295i64 {
+                return .Some(.Some(jval_long(-1i64)))
+            }
+            return .Some(.Some(jval_long(diff_s * 1_000_000_000i64 + sub_ns)))
+        }
+    }
+    .None
+}
+
+/// @derived jdk/internal/reflect/Reflection, jdk/internal/misc/Unsafe, sun/misc/Unsafe
+priv fn try_phase3_stream_and_reflect_native_g(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+
+    // ── jdk/internal/reflect/Reflection (HotSpot @CallerSensitive VM boundary) ──
+    if owner == "jdk/internal/reflect/Reflection" {
+        if name == "getCallerClass" && desc == "()Ljava/lang/Class;" {
+            state.native_calls += 1u64
+            let n = state.call_stack.len()
+            let frame_s: str = if n >= 2u64 {
+                frame_name(classes, state.call_stack.view_of()[n - 2u64])
+            } else if n == 1u64 {
+                frame_name(classes, state.call_stack.view_of()[0u64])
+            } else {
+                "java/lang/Object.main"
+            }
+            let dot = frame_s.find(".") catch { NotFound { .. } => frame_s.len() }
+            let caller_cls = frame_s[0u64..dot].clone()
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move caller_cls) }))
+        }
+        if name == "getClassAccessFlags" && desc == "(Ljava/lang/Class;)I" {
+            state.native_calls += 1u64
+            let cr = jval_as_ref(args[0u64])?
+            let mods: i32 = if cr != 0u32 && state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+                let cname = state.heap.class_objs.view_of()[ci.to_u64()].clone()
+                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                    classes[cid].access_flags.to_i32()
+                } else { 1i32 }
+            } else { 1i32 }
+            return .Some(.Some(jval_int(mods)))
+        }
+        if name == "areNestMates" && desc == "(Ljava/lang/Class;Ljava/lang/Class;)Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "verifyMemberAccess" && desc == "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;I)Z" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(1i32)))
+        }
+    }
+
+    // ── jdk/internal/misc/Unsafe & sun/misc/Unsafe (genuine HotSpot VM native boundary) ──
+    if owner == "jdk/internal/misc/Unsafe" || owner == "sun/misc/Unsafe" {
+        if try_unsafe_mem_native(name, desc, args, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+        if try_unsafe_native(name, desc, args, classes, mut state)? is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
