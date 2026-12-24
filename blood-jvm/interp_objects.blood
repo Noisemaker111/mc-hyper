@@ -26,11 +26,13 @@ priv fn exec_ldc(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64)
     let v: JvmVal = match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
         .StringLit { text } => {
             let id = vm.state.heap.intern_string(text.clone())
+            remember_literal(mut vm.state, cidx, idx, id)
             .Ref { id }
         }
         .ClassRef { name } => {
             let cname = handle_for(mut vm, name.clone())?
             let id = vm.state.heap.alloc_class_obj(move cname)
+            remember_literal(mut vm.state, cidx, idx, id)
             .Ref { id }
         }
         .MethodTypeLit { .. } | .MethodHandleLit { .. } | .Dynamic { .. } => link_constant(mut vm, cidx, idx, sp, next_local_base)?
@@ -160,6 +162,7 @@ priv fn exec_checkcast_op(
                 }
                 fail .UncaughtException { ref_id: ex, pc }
             }
+            remember_type_answer(mut vm.state, cidx, idx, obj_ref, true)
         }
     }
     pc += 3u64
@@ -185,6 +188,7 @@ priv fn exec_instanceof_op(
     } else if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
         let target = handle_for(mut vm, r_target.clone())?
         let ok = instance_of(mut vm, obj_ref, target)?
+        remember_type_answer(mut vm.state, cidx, idx, obj_ref, ok)
         if ok { 1i32 } else { 0i32 }
     } else {
         0i32

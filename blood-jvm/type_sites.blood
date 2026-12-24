@@ -1,0 +1,100 @@
+/// What a `checkcast`, `instanceof` or `ldc` site answered last time, so it is not resolved by name again.
+/// A constant-pool entry resolves once (JVMS §5.4.3) and a loaded class never changes its supertypes.
+namespace jvm
+
+/// One site's last two receiver kinds, each `key << 1 | answer`; 0 is empty.
+@derive(Copy)
+pub struct TypeSite {
+    pub first: u64
+    pub second: u64
+}
+
+priv const KEY_STRING: u64 = 0x1_0000_0001u64
+priv const KEY_INT: u64 = 0x1_0000_0002u64
+priv const KEY_LONG: u64 = 0x1_0000_0003u64
+
+/// What decides a type test of object `id`: its class, or its array class. 0 when nothing short does.
+/// @derived JVMS §6.5.checkcast
+@inline(always)
+priv fn type_key(heap: JvmHeap, id: u32) -> u64 {
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .Instance { idx } => heap.instances.view_of()[idx.to_u64()].class_id.to_u64() + 1u64
+        .RefArray { idx } => 0x2_0000_0000u64 + heap.ref_arrays_class(idx)
+        .StringObj { .. } => KEY_STRING
+        .BoxedInt { .. } => KEY_INT
+        .BoxedLong { .. } => KEY_LONG
+        _ => 0u64
+    }
+}
+
+/// @derived JVMS §6.5.anewarray
+@inline(always)
+priv fn JvmHeap.ref_arrays_class(h: JvmHeap, idx: u32) -> u64 {
+    h.ref_array_classes.view_of()[idx.to_u64()].to_u64()
+}
+
+/// The remembered answer for `obj_ref` at this site.
+/// @derived JVMS §6.5.instanceof
+@inline(always)
+priv fn known_type_answer(state: VmState, cidx: u64, idx: u64, obj_ref: u32) -> Option<bool> {
+    if cidx >= state.type_sites.len() || idx >= state.type_sites.view_of()[cidx].len() { return .None }
+    let key = type_key(state.heap, obj_ref)
+    if key == 0u64 { return .None }
+    let site = state.type_sites.view_of()[cidx].view_of()[idx]
+    if (site.first >> 1u64) == key { return .Some((site.first & 1u64) != 0u64) }
+    if (site.second >> 1u64) == key { return .Some((site.second & 1u64) != 0u64) }
+    .None
+}
+
+/// @derived JVMS §6.5.instanceof
+priv fn remember_type_answer(mut state: VmState, cidx: u64, idx: u64, obj_ref: u32, answer: bool) {
+    let key = type_key(state.heap, obj_ref)
+    if key == 0u64 { return }
+    while state.type_sites.len() <= cidx { state.type_sites.push([]) }
+    while state.type_sites.view_of()[cidx].len() <= idx { state.type_sites[cidx].push(TypeSite { first: 0u64, second: 0u64 }) }
+    let old = state.type_sites.view_of()[cidx].view_of()[idx]
+    state.type_sites[cidx][idx] = TypeSite { first: (key << 1u64) | (if answer { 1u64 } else { 0u64 }), second: old.first }
+}
+
+/// Finish a `checkcast` that is already known to pass.
+/// @derived JVMS §6.5.checkcast
+@inline(always)
+priv fn quick_checkcast(state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let .Ref { id } = state.eval_stack.view_of()[sp - 1u64] else { return false }
+    if id == 0u32 { return true }
+    known_type_answer(state, cidx, idx, id) == .Some(true)
+}
+
+/// Finish an `instanceof` whose answer this site has seen.
+/// @derived JVMS §6.5.instanceof
+@inline(always)
+priv fn quick_instanceof(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    let .Ref { id } = state.eval_stack.view_of()[sp - 1u64] else { return false }
+    let answer = if id == 0u32 {
+        false
+    } else {
+        let .Some(known) = known_type_answer(state, cidx, idx, id) else { return false }
+        known
+    }
+    state.eval_stack[sp - 1u64] = jval_int(if answer { 1i32 } else { 0i32 })
+    true
+}
+
+/// Push the string or class literal this site resolved before. The object is a root for the life of the VM, as
+/// the resolved constant of its class.
+/// @derived JVMS §5.1 resolved string and class literals
+@inline(always)
+priv fn quick_literal(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool {
+    if cidx >= state.literals.len() || idx >= state.literals.view_of()[cidx].len() { return false }
+    let id = state.literals.view_of()[cidx].view_of()[idx]
+    if id == 0u32 { return false }
+    state.eval_stack[sp] = .Ref { id }
+    true
+}
+
+/// @derived JVMS §5.1 resolved string and class literals
+priv fn remember_literal(mut state: VmState, cidx: u64, idx: u64, id: u32) {
+    while state.literals.len() <= cidx { state.literals.push([]) }
+    while state.literals.view_of()[cidx].len() <= idx { state.literals[cidx].push(0u32) }
+    state.literals[cidx][idx] = id
+}

@@ -536,7 +536,35 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
             }
             if fits { .None } else { .Some(move source) }
         }
+        .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
+            let name = value_class(vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64])
+            let cid = vm.ensure_class_loaded(name)?
+            if is_subclass_of_vm(mut vm, cid, target)? { .None } else { .Some(name.replace("/", ".")) }
+        }
+        .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } => {
+            if target == "java/lang/Object" || heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, obj_ref, target) {
+                .None
+            } else {
+                .Some(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), obj_ref))
+            }
+        }
         _ => .None
+    }
+}
+
+/// The JDK class of a value the VM holds itself; its class file says what it is a subtype of.
+/// @derived JVMS §6.5.checkcast
+priv fn value_class(kind: HeapKind) -> str {
+    match kind {
+        .StringObj { .. } => "java/lang/String"
+        .BoxedInt { .. } => "java/lang/Integer"
+        .BoxedLong { .. } => "java/lang/Long"
+        .BoxedFloat { .. } => "java/lang/Float"
+        .BoxedDouble { .. } => "java/lang/Double"
+        .BoxedBool { .. } => "java/lang/Boolean"
+        .BoxedChar { .. } => "java/lang/Character"
+        .BoxedByte { .. } => "java/lang/Byte"
+        _ => "java/lang/Short"
     }
 }
 
@@ -545,7 +573,7 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
 pub fn instance_of(mut vm: Vm, obj_ref: u32, target: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
     match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
         .Instance { idx } => is_subclass_of_vm(mut vm, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, target)?
-        .RefArray { .. } => checkcast_failure(mut vm, obj_ref, target)?.is_none()
+        .RefArray { .. } | .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => checkcast_failure(mut vm, obj_ref, target)?.is_none()
         _ => heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, obj_ref, target)
     }
 }

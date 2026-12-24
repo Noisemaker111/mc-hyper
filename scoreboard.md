@@ -72,6 +72,8 @@ Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the firs
 | Fixed work, same answers as HotSpot: codecs / names / maps / arrays / zips (ms) | DataFixerUpper 8.0.16, fastutil, gson, zipfs | 3829 / 1625 / 2081 / 164 / 507 | 3914 / 1454 / 1967 / 64 / 522 |
 | The same on HotSpot `-Xint` (ms) | | | 1141 / 1428 / 323 / 465 / 179 |
 
+Type-test and literal sites (same host, Java microbenchmark matching HotSpot, ms): 1M `instanceof` + `checkcast` pairs 130-183 → 51-72; 1M small-object pairs in an array 367-453 → 296-330; Vanilla boot to 2G bytecodes 25.8 → 23.1 s. Calls (2M static / virtual / interface) are unchanged at 160-230 against HotSpot `-Xint`'s 23-46.
+
 A boot now needs fewer bytecodes for the same work, so the two boot rows understate the gain. Codecs, maps and zips did not move: they are frame entry, field access and dispatch, which is next.
 
 ## Headless JVM startup — 1.21.1 and 1.20.1

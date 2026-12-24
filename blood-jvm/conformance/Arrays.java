@@ -86,7 +86,28 @@ public class Arrays {
         }
     }
 
+    // Every test below is one instruction that sees all these receivers, twice: what it remembers for one
+    // must not answer another.
+    static void tests(Object o) {
+        note((o instanceof String) + "," + (o instanceof Integer) + "," + (o instanceof Long) + "," + (o instanceof Number)
+            + "," + (o instanceof Same) + "," + (o instanceof CharSequence) + "," + (o instanceof Object[]) + "," + (o instanceof String[])
+            + "," + (o instanceof int[]) + "," + (o instanceof Comparable<?>));
+        note(thrown(() -> { String x = (String) o; }) + thrown(() -> { Number x = (Number) o; }) + thrown(() -> { Same x = (Same) o; })
+            + thrown(() -> { Object[] x = (Object[]) o; }) + thrown(() -> { String[] x = (String[]) o; }));
+        note("lit" == "lit");
+        note(Same.class == Same.class);
+    }
+
+    static void typeSites() {
+        Object[] values = {null, "s", 5, 5L, 2.5, 'c', new Same(1), new Object(), new String[1], new Integer[1], new Object[1], new int[1], new StringBuilder("b")};
+        for (int round = 0; round < 2; round++) {
+            for (Object o : values) tests(o);
+            for (int i = values.length - 1; i >= 0; i--) tests(values[i]);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        typeSites();
         leaves();
         kinds(new String[1]);
         kinds(new Integer[0]);
