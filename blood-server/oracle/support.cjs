@@ -1,4 +1,4 @@
-// Block-support oracle: torches, buttons, levers, signs, plants, carpets, rails and every other block
+// Block-support oracle (REACH=1: cane, chorus, dripstone and scaffolding): torches, buttons, levers, signs, plants, carpets, rails and every other block
 // that needs something beside it, placed on any face of full and partial blocks and then robbed of
 // their support, on stock Mojang and on MC Hyper with real protocol clients; every cell compared.
 //   node support.cjs <server-1.21.1.jar> <mchyper-blood binary> [scenarios] [seed]
@@ -65,11 +65,46 @@ function scenario (index) {
   return actions
 }
 
+// REACH=1 plays the rules that read further than one cell: sugar cane beside water, chorus,
+// pointed dripstone and scaffolding, on floors and ceilings they can and cannot use.
+const FAMILIES = [
+  { items: ['sugar_cane'], floor: ['sand', 'dirt', 'grass_block', 'water', 'water', 'stone'] },
+  { items: ['chorus_plant', 'chorus_flower'], floor: ['end_stone', 'end_stone', 'stone'] },
+  { items: ['pointed_dripstone'], floor: ['stone', 'glass', 'dirt'], ceiling: true },
+  { items: ['scaffolding'], floor: ['stone', 'glass', 'air', 'air'] }
+]
+function reachScenario (index) {
+  const roll = random(Number(seed) * 100003 + index)
+  const family = FAMILIES[index % FAMILIES.length]
+  const actions = []
+  const cells = []
+  for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) {
+    actions.push({ set: [x, -1, z], block: family.floor[roll(family.floor.length)] })
+    if (family.ceiling && roll(2)) actions.push({ set: [x, 2, z], block: 'stone' })
+    cells.push([x, -1, z])
+  }
+  for (let n = 0; n < 9; n++) {
+    const name = family.items[roll(family.items.length)]
+    const on = cells[roll(cells.length)]
+    const hung = family.ceiling && roll(3) === 0
+    const at = hung ? [roll(3), 2, roll(3)] : on
+    const face = hung ? 0 : on[1] < 0 ? 1 : roll(6)
+    actions.push({ item: data.itemsByName[name].id, name, on: at, face, yaw: YAWS[roll(4)], pitch: PITCHES[roll(3)], half: roll(2) })
+    const next = [at[0], at[1], at[2]]
+    next[[1, 1, 2, 2, 0, 0][face]] += [-1, 1, -1, 1, -1, 1][face]
+    if (next[1] >= 0 && next[1] < 3) cells.push(next)
+  }
+  for (let n = 0; n < roll(3); n++) actions.push({ dig: cells[roll(cells.length)] })
+  return actions
+}
+
 async function play (b, actions) {
   const origin = [b.home[0] + 1, b.home[1], b.home[2] - 1]
   const at = ([x, y, z]) => ({ x: origin[0] + x, y: origin[1] + y, z: origin[2] + z })
   b.command(`fill ${origin[0] - 2} ${origin[1] - 2} ${origin[2] - 2} ${origin[0] + 4} ${origin[1] + 3} ${origin[2] + 4} air`)
   b.command(`fill ${origin[0] - 2} ${origin[1] - 1} ${origin[2] - 2} ${origin[0] + 4} ${origin[1] - 1} ${origin[2] + 4} stone`)
+  // Sand in the floor would fall without something under it.
+  if (process.env.REACH) b.command(`fill ${origin[0] - 1} ${origin[1] - 2} ${origin[2] - 1} ${origin[0] + 3} ${origin[1] - 2} ${origin[2] + 3} stone`)
   await b.sync()
   b.world.clear()
   const marker = [origin[0] - 2, origin[1] - 2, origin[2] - 2]
@@ -82,6 +117,7 @@ async function play (b, actions) {
   }
   let last = 0
   for (const a of actions) {
+    if (a.set) { b.command(`setblock ${Object.values(at(a.set)).join(' ')} ${a.block}`); await tick(); continue }
     if (a.dig) { last = await b.dig(at(a.dig)); await tick(); continue }
     b.hold(a.item)
     b.look(a.yaw, a.pitch)
@@ -141,7 +177,7 @@ async function run (artifact, scenarios) {
 async function main () {
   // ONLY=3,39 replays chosen scenarios.
   const picked = process.env.ONLY?.split(',').map(Number) ?? [...Array(Number(wanted)).keys()]
-  const scenarios = picked.map(scenario)
+  const scenarios = picked.map(process.env.REACH ? reachScenario : scenario)
   const ours = await run(binary, scenarios)
   const stock = await run(jar, scenarios)
   let cells = 0; let filled = 0; let wrong = 0
@@ -156,8 +192,8 @@ async function main () {
     wrong += diffs.length
     if (diffs.length) bad.push({ i, diffs, actions: scenarios[i] })
   }
-  console.log(`${attached.length} attached blocks on ${supports.length} supports; ${scenarios.length} scenarios, ${cells} cells (${filled} filled): ${cells - wrong} match stock, ${wrong} differ (${bad.length} scenarios)`)
-  for (const b of bad.slice(0, Number(process.env.SHOW ?? 12))) console.log(picked[b.i], JSON.stringify(b.diffs.slice(0, 3)), JSON.stringify(b.actions.map(a => a.dig ? ['dig', ...a.dig] : [a.name, ...a.on, a.face, a.yaw, a.pitch])))
+  console.log(`${process.env.REACH ? `${FAMILIES.length} far-reading rule families` : `${attached.length} attached blocks on ${supports.length} supports`}; ${scenarios.length} scenarios, ${cells} cells (${filled} filled): ${cells - wrong} match stock, ${wrong} differ (${bad.length} scenarios)`)
+  for (const b of bad.slice(0, Number(process.env.SHOW ?? 12))) console.log(picked[b.i], JSON.stringify(b.diffs.slice(0, 3)), JSON.stringify(b.actions.map(a => a.set ? [a.block, ...a.set] : a.dig ? ['dig', ...a.dig] : [a.name, ...a.on, a.face, a.yaw, a.pitch])))
   process.exitCode = wrong ? 1 : 0
 }
 

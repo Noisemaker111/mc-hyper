@@ -52,7 +52,7 @@ public class Support {
         return s.canSurvive(LEVEL, AT);
     }
 
-    /** Rules that read further than the six cells beside them; MC Hyper has none for these yet. */
+    /** Rules that read further than the six cells beside them; `support_reach.blood` holds those. */
     static boolean beyondOneCell(Block b) {
         return b instanceof SugarCaneBlock || b instanceof ChorusPlantBlock || b instanceof ChorusFlowerBlock
             || b instanceof PointedDripstoneBlock || b instanceof ScaffoldingBlock;

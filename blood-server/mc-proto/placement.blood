@@ -204,11 +204,23 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     let row: str = placement_row(held_item)
     let yaw: f32 = slots[actor_idx].conn.yaw
     let pitch: f32 = slots[actor_idx].conn.pitch
-    let blocks: Vec<PlacedBlock> = if row.is_empty() {
+    // Which form a torch, sign or button takes depends on the cell it goes into.
+    let beside: mc_world.BlockPos = if existing_res is .Ok(at_click) && !is_replaceable_state(at_click) { offset_by_face(clicked, face) } else { clicked }
+    // Scaffolding aimed at a cell that holds scaffolding is carried to the end of it.
+    let origin: mc_world.BlockPos = if existing_res is .Ok(under_click) && reach_kind(under_click) == 5u8 { clicked } else { beside }
+    let aimed = try host.get_block_in_dim(dim, origin)
+    let extends: bool = aimed is .Ok(there) && reach_kind(there) == 5u8 && is_scaffolding_item(held_item)
+    let sneaking: bool = slots[actor_idx].conn.sneaking
+    let end: Option<mc_world.BlockPos> = if extends { scaffold_end(host, dim, origin, face, yaw, sneaking) } else { .None }
+    if extends && end.is_none() {
+        reject_block_change(mut slots, actor_idx, origin, sequence, host)
+        return
+    }
+    let blocks: Vec<PlacedBlock> = if reach_blocks(host, dim, end ?? beside, held_item, pitch) is .Some(grown) {
+        grown
+    } else if row.is_empty() {
         []
     } else {
-        // Which form a torch, sign or button takes depends on the cell it goes into.
-        let beside: mc_world.BlockPos = if existing_res is .Ok(at_click) && !is_replaceable_state(at_click) { offset_by_face(clicked, face) } else { clicked }
         standing_blocks(host, dim, beside, row, face, yaw, pitch, cursor_y)
     }
     let clicked_state: u16 = match existing_res {
@@ -217,7 +229,9 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     }
     let stacked: Option<u16> = if blocks.is_empty() { .None } else { stacked_state(clicked_state, blocks[0u64].state, face, cursor_y) }
     let into_clicked: bool = stacked is .Some(_) || (!mc_world.is_air_state(clicked_state) && is_replaceable_state(clicked_state))
-    let target_pos: mc_world.BlockPos = if into_clicked || mc_world.is_air_state(clicked_state) || mc_world.is_fluid_state(clicked_state) {
+    let target_pos: mc_world.BlockPos = if end is .Some(far) {
+        far
+    } else if into_clicked || mc_world.is_air_state(clicked_state) || mc_world.is_fluid_state(clicked_state) {
         clicked
     } else {
         offset_by_face(clicked, face)
