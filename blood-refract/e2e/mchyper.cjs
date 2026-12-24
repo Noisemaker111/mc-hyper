@@ -14,6 +14,7 @@ const { Vec3 } = require('vec3')
 const { addRegistryColumn } = require('./registry-column.cjs')
 const correctProtocol = require('./correct-protocol.cjs')
 const useWindows = require('./windows.cjs')
+const dumpPackets = require('./dump.cjs')
 const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
@@ -24,7 +25,7 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1']
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1', '26.2', '26.3', '26.4', '26.4.1']
 // Pre-flattening clients address items and blocks by number; clients before 1.17 hold heights 0 to 255.
 const numeric = v => mcData(v).version.version <= 340
 const lifted = v => mcData(v).version.version < 755
@@ -153,6 +154,7 @@ function chatText (value) {
 async function verify (version, port, admin, fixture, lane) {
   const name = 'hyper' + version.replaceAll('.', '')
   const client = createClient({ host, port, version, username: name, auth: 'offline' })
+  dumpPackets(client, version)
   const data = mcData(version)
   const registries = {}
   const packets = new Set()

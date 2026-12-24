@@ -136,7 +136,7 @@ async function capture(version: string, jar: string, dir: string, recipes: boole
   const port = await freePort();
   writeFileSync(join(work, "eula.txt"), "eula=true\n");
   writeFileSync(join(work, "server.properties"),
-    `online-mode=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=${require("minecraft-data")(version).version.version < 759 ? "flat" : "minecraft\\:flat"}\ngenerate-structures=false\nspawn-protection=0\nnetwork-compression-threshold=-1\n`);
+    `online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=${require("minecraft-data")(version).version.version < 759 ? "flat" : "minecraft\\:flat"}\ngenerate-structures=false\nspawn-protection=0\nnetwork-compression-threshold=-1\n`);
   const server = Bun.spawn(["java", "-Xmx2G", "-jar", jar, "nogui"], { cwd: work, stdout: "pipe", stderr: "inherit" });
   try {
     let text = "";
@@ -165,15 +165,13 @@ export const SERVER_VERSION = "1.21.1";
 export async function stock(version: string): Promise<Stock> {
   const dir = join(cacheRoot, version);
   mkdirSync(dir, { recursive: true });
-  const mcData = require("minecraft-data");
-  const proto = mcData(version).version.version as number;
   const out: Stock = { dir, reports: join(dir, "generated/reports"), data: join(dir, "vanilla") };
   const captureFile = join(dir, "capture.json");
   const done = join(dir, "done");
   if (!existsSync(done)) {
     const jar = await serverJar(version, dir);
     // 1.18 moved the game into a bundled inner jar with its own launcher property.
-    const bundled = proto >= 757;
+    const bundled = Bun.spawnSync(["unzip", "-l", jar, "META-INF/versions/*"], { stdout: "pipe" }).exitCode === 0;
     const main = bundled ? ["-DbundlerMainClass=net.minecraft.data.Main", "-jar", jar] : ["-cp", jar, "net.minecraft.data.Main"];
     run(["java", ...main, "--reports"], dir, `${version} data generator`);
     const inner = bundled ? join(dir, `versions/${version}/server-${version}.jar`) : jar;
@@ -207,6 +205,25 @@ export function reportNames(s: Stock, registry: string): string[] {
   const out: string[] = [];
   for (const [name, v] of Object.entries<any>(entries)) out[v.protocol_id] = name.replace(/^minecraft:/, "");
   return out;
+}
+
+export type ReportBlock = { properties?: Record<string, string[]>; states: { id: number; default?: boolean }[] };
+export const reportBlocks = (s: Stock): Record<string, ReportBlock> => JSON.parse(readFileSync(join(s.reports, "blocks.json"), "utf8"));
+
+/** Mojang's block report in minecraft-data's shape: state ids count through the properties in the
+ *  order listed, the last one fastest. */
+export function reportedBlocks(report: Record<string, ReportBlock>, names: string[]) {
+  const blocksArray = names.map((name, id) => {
+    const block = report[`minecraft:${name}`];
+    if (!block) throw new Error(`block report lacks ${name}`);
+    const ids = block.states.map((s) => s.id);
+    return {
+      id, name, minStateId: Math.min(...ids), maxStateId: Math.max(...ids),
+      defaultState: block.states.find((s) => s.default)!.id,
+      states: Object.entries(block.properties ?? {}).map(([name, values]) => ({ name, values, num_values: values.length })),
+    };
+  });
+  return { blocksArray, blocksByName: Object.fromEntries(blocksArray.map((b) => [b.name, b])) };
 }
 
 /** Sound event name to the audio files it plays, from the version's own `sounds.json` asset. Two

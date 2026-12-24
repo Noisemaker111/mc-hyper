@@ -1,21 +1,25 @@
 # Refract: cross-version Minecraft on MC Hyper
 
-Connect any Java Edition release from **1.8 to 26.1.2** to the normal
+Connect any Java Edition release from **1.8 to 26.4.1** to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
 required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
 ## Who can join
 
-Tested with a headless client (46): 1.8.9, 1.9, 1.9.2, 1.9.4, 1.10.2, 1.11, 1.11.2, 1.12–1.12.2,
+Tested with a headless client (50): 1.8.9, 1.9, 1.9.2, 1.9.4, 1.10.2, 1.11, 1.11.2, 1.12–1.12.2,
 1.13–1.13.2, 1.14, 1.14.1, 1.14.3, 1.14.4, 1.15–1.15.2, 1.16, 1.16.1, 1.16.2, 1.16.3, 1.16.5, 1.17,
 1.17.1, 1.18.1, 1.18.2, 1.19, 1.19.2, 1.19.3, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3,
-1.21.4, 1.21.5, 1.21.6, 1.21.8, 1.21.9, 1.21.11 and 26.1.
+1.21.4, 1.21.5, 1.21.6, 1.21.8, 1.21.9, 1.21.11, 26.1, 26.2, 26.3, 26.4 and 26.4.1.
 
 These share the wire format of a tested release, but no client of theirs was run: 1.8–1.8.8, 1.9.1,
 1.14.2, 1.16.4, 1.18, 1.19.1, 1.20, 1.20.3, 1.20.5, 1.21, 1.21.2, 1.21.7, 1.21.10, 26.1.1 and 26.1.2.
 
-Cannot join: 26.2 and newer. Their packet layouts and registries are not in a published
-minecraft-data release (only unmerged drafts).
+minecraft-data's releases stop at 26.1. For 26.2 to 26.4.1 the packet layouts come from pinned
+commits of its unmerged branches (`gen/drafts.ts`, with the corrections stock demands), block states
+and every id from Mojang's own reports. 26.4.1 reads 26.4's layouts and has its own registries.
+`oracle/Decode.java` reads each packet a headless run sent or received with that version's stock
+server jar, so a wrong layout is a failure, not a self-consistent pass. From 26.3 a chunk section
+takes 16 bits per block.
 
 ## Registries and assets
 
@@ -63,7 +67,7 @@ uncounted chunk palettes, clock updates and fluid counts (26.1), and input packe
 attacking. Their clicks carry item hashes; the server keeps its own stacks and corrects any slot.
 
 Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew)
-keep those components on 1.21.1 to 26.1 clients. Not translated: clients before 1.20.5 see the plain
+keep those components on 1.21.1 to 26.4.1 clients. Not translated: clients before 1.20.5 see the plain
 item (no old-NBT form is written), pot sherds are dropped on every client but 1.21–1.21.1, and
 creative-mode copies from a translated client lose all components. 1.20.5/1.20.6 decoration is
 untested: minecraft-data's 1.20.6 recipe list has one serializer a stock server does not, so the
@@ -99,7 +103,8 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 | 1.21.1 | 130 / 0 / 0 | 1,611 / 0 / 0 | 1,290 |
 | 1.21.3, 1.21.4 | 128 / 2 / 0 | 1,609 / 0 / 2 | 1,276 |
 | 1.21.5 | 127 / 3 / 0 | 1,608 / 0 / 3 | 1,276 |
-| 1.21.6 to 26.1.2 | 127 / 3 / 0 | 1,605 / 0 / 6 | 1,276 |
+| 1.21.6 to 26.3 | 127 / 3 / 0 | 1,605 / 0 / 6 | 1,276 |
+| 26.4, 26.4.1 | 127 / 3 / 0 | 1,604 / 0 / 7 | 1,276 |
 
 A silent sound is one whose audio the client does not ship. The table comes from the standalone
 adapter in front of a stand-in server that sends every id. MC Hyper itself sends its 1.21.1 recipe
@@ -136,12 +141,14 @@ wire tests separately cover sound IDs, scoreboard updates, particles, and the 1.
 From `blood-refract/` (Java, Bun and Node needed):
 
 ```sh
-bun install --cwd e2e && bun install --cwd gen
+bun install --cwd e2e && bun install --cwd gen   # also adds the drafted 26.2+ layouts
 (cd gen && bun generate.ts)   # regenerates tables/
 blood test refract_tests.blood
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
 node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
 # REFRACT_VERSIONS=1.9.4,1.21.1 limits either run
+# Stock decoders over every packet of a run, 26.x only (their jars are not obfuscated):
+REFRACT_DUMP=/tmp/dump node e2e/mchyper.cjs ... && bun oracle/check.ts /tmp/dump 26.1 26.2 26.3 26.4 26.4.1
 ```
 
 The first run of `generate.ts` downloads nothing it already has: for each version `gen/stock.ts`

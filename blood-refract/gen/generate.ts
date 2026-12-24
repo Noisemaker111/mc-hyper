@@ -2,7 +2,7 @@
 // Output is data only: packet schemas, registry id maps, registry codecs, legacy (1.12.2) maps.
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { reportHas, reportNames, reportRegistries, soundFiles, stock, type Stock } from "./stock";
+import { reportBlocks, reportedBlocks, reportHas, reportNames, reportRegistries, soundFiles, stock, type Stock } from "./stock";
 import { playTags, writeConfig } from "./vanilla-tags";
 const require = createRequire(import.meta.url);
 const mcData = require("minecraft-data");
@@ -60,13 +60,19 @@ const VERSIONS: { name: string; pack: number; as?: string; proto?: number; also?
   { name: "1.21.9", pack: 69, also: { "1.21.10": 773 } },
   { name: "1.21.11", pack: 75 },
   { name: "26.1", pack: 84, also: { "26.1.1": 775, "26.1.2": 775 } },
+  { name: "26.2", pack: 88 },
+  { name: "26.3", pack: 97 },
+  { name: "26.4", pack: 104 },
+  { name: "26.4.1", pack: 104, as: "26.4" },
 ];
 const CLIENTS = VERSIONS.map((v) => v.name);
 // Versions from before the flattening address blocks and items by numeric id and metadata.
 const NUMERIC = ["1.8.9", "1.9", "1.9.2", "1.9.4", "1.10.2", "1.11", "1.11.2", "1.12", "1.12.1", "1.12.2"];
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.8.9", "1.9.4", "1.11.2", "1.12.2", "1.13.1", "1.13.2", "1.14.4", "1.15.2", "1.16.1", "1.16.5", "1.18.2", "1.19.2", "1.19.3", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.8", "1.21.9", "1.21.11", "26.1"];
+const CHECKPOINTS = ["1.8.9", "1.9.4", "1.11.2", "1.12.2", "1.13.1", "1.13.2", "1.14.4", "1.15.2", "1.16.1", "1.16.5", "1.18.2", "1.19.2", "1.19.3", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.8", "1.21.9", "1.21.11", "26.1", "26.2", "26.3", "26.4"];
+// minecraft-data has not released these (drafts.ts); their blocks are read from Mojang's report.
+const DRAFTED = ["26.2", "26.3", "26.4", "26.4.1"];
 const data: Record<string, any> = Object.fromEntries([...new Set([...CHECKPOINTS, ...CLIENTS])].map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -357,6 +363,7 @@ function numericBlockEdge(from: string, to: string): number[] {
 const reported = (v: string) => proto(v) >= 477;
 const stocks: Record<string, Stock> = {};
 for (const v of CLIENTS) if (!NUMERIC.includes(v)) stocks[v] = await stock(v);
+for (const v of DRAFTED) data[v] = { ...data[v], ...reportedBlocks(reportBlocks(stocks[v]), reportNames(stocks[v], "block")) };
 // What a stock server of a release without a registry report says, sent as it is.
 const unreported = (v: string) => !NUMERIC.includes(v) && !reported(v);
 const REPORT: Record<string, string> = { item: "item", entity: "entity_type", sound: "sound_event", particle: "particle_type", block_entity: "block_entity_type", menu: "menu" };
@@ -510,7 +517,7 @@ function customItems(to: string) {
     if (path[e.id] >= 0) continue;
     // A single ordinary stackable carrier. Its model overrides distinguish every missing item.
     const base = "paper";
-    if (theirs[dst.itemsByName[base].id] !== base) throw new Error(`${to}: carrier item ids disagree`);
+    if (theirs.indexOf(base) !== dst.itemsByName[base].id) throw new Error(`${to}: carrier item ids disagree`);
     out.push({ id: e.id, name: e.name, display: e.displayName, base, cmd: 7300 + out.length, block: !!src.blocksByName[e.name] });
   }
   return out;
@@ -587,6 +594,9 @@ for (const v of CLIENTS) {
     table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
     table("B", compose(route(SERVER, VERSIONS.find((x) => x.name === v)!.as ?? v), blockEdge));
+    // From 26.3 there are more than 2^15 block states, so a section entry takes a 16th bit.
+    const states = Math.max(...dst.blocksArray.map((b: any) => b.maxStateId)) + 1;
+    if (proto(v) >= 775) lines.push(`W ${Math.ceil(Math.log2(states))}`);
     const custom = customItems(v);
     const items = nameMap(SERVER, v, "item");
     for (const c of custom) items[c.id] = dst.itemsByName[c.base].id;
