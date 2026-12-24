@@ -3,7 +3,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { reportHas, reportNames, reportRegistries, soundFiles, stock, type Stock } from "./stock";
-import { writeConfig } from "./vanilla-tags";
+import { playTags, writeConfig } from "./vanilla-tags";
 const require = createRequire(import.meta.url);
 const mcData = require("minecraft-data");
 const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json");
@@ -12,7 +12,9 @@ const SERVER = "1.21.1";
 // Every connectable version, oldest first: adding one here generates its tables. `pack` is its
 // resource-pack format, for the items it lacks.
 const VERSIONS = [
+  { name: "1.8.9", pack: 1 },
   { name: "1.12.2", pack: 3 },
+  { name: "1.16.5", pack: 6 },
   { name: "1.18.2", pack: 8 },
   { name: "1.19.4", pack: 13 },
   { name: "1.20.1", pack: 15 },
@@ -24,9 +26,11 @@ const VERSIONS = [
   { name: "1.21.4", pack: 46 },
 ];
 const CLIENTS = VERSIONS.map((v) => v.name);
+// Versions from before the flattening address blocks and items by numeric id and metadata.
+const NUMERIC = ["1.8.9", "1.12.2"];
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
+const CHECKPOINTS = ["1.8.9", "1.12.2", "1.13.2", "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
 const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -272,9 +276,11 @@ function legacyBlocks(): Map<string, { key: number; props: Record<string, string
   }
   return byName;
 }
-function blockEdge112(from: string): number[] {
+function numericBlockEdge(from: string, to: string): number[] {
   const src = data[from];
-  const table = legacyBlocks();
+  const known = new Set<number>(data[to].blocksArray.map((b: any) => b.id));
+  const table = new Map([...legacyBlocks()].map(([name, entries]) =>
+    [name, entries.filter((e) => known.has(e.key >> 4))] as const).filter(([, entries]) => entries.length));
   const candidates = src.blocksArray.filter((b: any) => table.has(b.name));
   const out: number[] = [];
   for (const b of src.blocksArray) {
@@ -295,7 +301,7 @@ function blockEdge112(from: string): number[] {
 // ---- name-matched id maps ------------------------------------------------------
 // Id registries are read from each version's own Mojang report; 1.12.2 predates reports.
 const stocks: Record<string, Stock> = {};
-for (const v of CLIENTS) if (v !== "1.12.2") stocks[v] = await stock(v);
+for (const v of CLIENTS) if (!NUMERIC.includes(v)) stocks[v] = await stock(v);
 const REPORT: Record<string, string> = { item: "item", entity: "entity_type", sound: "sound_event", particle: "particle_type", block_entity: "block_entity_type", menu: "menu" };
 const registry = (v: string, kind: keyof typeof REPORT): string[] => {
   if (stocks[v]) return reportNames(stocks[v], REPORT[kind]);
@@ -316,11 +322,14 @@ function nameMap(from: string, to: string, kind: keyof typeof REPORT, key = (n: 
   });
 }
 
+// 1.8 names sounds only in its assets, and plays them by that name.
+const oldSounds: string[] = [];
 // A sound the client calls something else is the event that plays the most of the same files.
 async function soundMap(to: string): Promise<number[]> {
-  const path = nameMap(SERVER, to, "sound");
   const [here, there] = [await soundFiles(SERVER), await soundFiles(to)];
-  const names = registry(to, "sound");
+  if (to === "1.8.9") oldSounds.push(...[...there.keys()].sort());
+  const names = to === "1.8.9" ? oldSounds : registry(to, "sound");
+  const path = to === "1.8.9" ? registry(SERVER, "sound").map((n) => names.indexOf(n)) : nameMap(SERVER, to, "sound");
   const server = registry(SERVER, "sound");
   return path.map((id, from) => {
     if (id >= 0) return id;
@@ -363,30 +372,43 @@ function entityMap(to: string): number[] {
   });
 }
 
-// 1.12.2 items: (id << 16 | damage). Items the game lacks become a numbered unbreakable diamond hoe
-// that the generated resource pack retextures; `custom` lists them.
+// Numeric items: (id << 16 | damage). Items 1.12.2 lacks become a numbered unbreakable diamond hoe
+// that the generated resource pack retextures. 1.8 cannot retexture by durability, so there an item
+// it lacks looks like the nearest one it has and is told apart by a tag; `custom` lists both.
 const DIAMOND_HOE = 293;
-function items112() {
-  const src = data[SERVER];
+function numericItems(to: string, blocks: number[]) {
+  const src = data[SERVER], old = data[to];
+  const known = new Set<number>([...old.itemsArray, ...old.blocksArray].map((e: any) => e.id));
   const byFlat = new Map<string, number>();
   for (const [k, v] of Object.entries(legacy.items as Record<string, string>)) {
     const [id, meta] = k.split(":").map(Number);
     const st = parseState(v);
-    if (!byFlat.has(st.name)) byFlat.set(st.name, id * 65536 + meta);
+    if (known.has(id) && !byFlat.has(st.name)) byFlat.set(st.name, id * 65536 + meta);
   }
-  const old = data["1.12.2"];
   // A 1.12 name only stands for a server item when the flattening didn't give that id to another
   // one: 1.12's `stone_stairs` is today's `cobblestone_stairs`, its `pumpkin` today's `carved_pumpkin`.
   const claimed = new Set(byFlat.values());
   for (const e of old.itemsArray) if (!byFlat.has(e.name) && !claimed.has(e.id * 65536)) byFlat.set(e.name, e.id * 65536);
   const out: number[] = [];
-  const custom: { id: number; name: string; display: string; damage: number; block: boolean }[] = [];
+  const custom: { id: number; name: string; display: string; base: number; key: number; block: boolean }[] = [];
+  const have = src.itemsArray.filter((e: any) => e.id && byFlat.has(e.name));
+  for (const e of have) out[e.id] = byFlat.get(e.name)!;
+  const likeness = (a: string, b: string) => 4 * shared(tokens(a), tokens(b)) - Math.abs(tokens(a).size - tokens(b).size);
   for (const e of src.itemsArray) {
-    const hit = byFlat.get(e.name);
-    if (hit !== undefined) { out[e.id] = hit; continue; }
-    const damage = custom.length + 1;
-    custom.push({ id: e.id, name: e.name, display: e.displayName, damage, block: !!src.blocksByName[e.name] });
-    out[e.id] = DIAMOND_HOE * 65536 + damage;
+    if (byFlat.has(e.name)) continue;
+    const key = custom.length + 1;
+    const block = src.blocksByName[e.name];
+    let base = DIAMOND_HOE * 65536, damage = key;
+    if (to === "1.8.9") {
+      damage = 0;
+      const stand = block ? (blocks[block.defaultState] >> 4) * 65536 + (blocks[block.defaultState] & 15) : 0;
+      const alike = have.reduce((best: any, c: any) => likeness(e.name, c.name) > likeness(e.name, best.name) ? c : best);
+      // With no shared word to go by, a diamond hoe it is.
+      base = stand >= 65536 && known.has(Math.floor(stand / 65536)) ? stand
+        : shared(tokens(e.name), tokens(alike.name)) ? out[alike.id] : DIAMOND_HOE * 65536;
+    }
+    custom.push({ id: e.id, name: e.name, display: e.displayName, base: Math.floor(base / 65536), key, block: !!block });
+    out[e.id] = base + damage;
   }
   for (let i = 0; i < out.length; i++) out[i] ??= 0;
   if (custom.length > 1500) throw new Error("diamond hoe damage range exhausted");
@@ -394,13 +416,14 @@ function items112() {
 }
 
 // Living entities only: 1.12 spawns everything else as a numbered object, and minecraft-data
-// labels those "mob" too. Mobs keep their 1.12 numeric ids; names that changed since are bridged,
-// and a mob the old game lacks is shown as the closest one it has.
-function legacyMobs(): number[] {
+// labels those "mob" too. Mobs keep their 1.12 numeric ids (1.8 shares them); names that changed
+// since are bridged, and a mob the old game lacks is shown as the closest one it has.
+function legacyMobs(to: string): number[] {
   const living = (e: any) => e.category === "Hostile mobs" || e.category === "Passive mobs";
   const alias: Record<string, string> = { evoker: "evocation_illager", vindicator: "vindication_illager", illusioner: "illusion_illager", iron_golem: "villager_golem", snow_golem: "snowman", zombified_piglin: "zombie_pigman" };
-  const old = data["1.12.2"].entitiesArray.filter((e: any) => e.type === "mob" && living(e) && e.name !== "ender_dragon" && e.name !== "wither");
-  const all = data["1.12.2"].entitiesArray.filter((e: any) => e.type === "mob" && living(e));
+  const known = new Set<number>(data[to].entitiesArray.map((e: any) => e.internalId ?? e.id));
+  const all = data["1.12.2"].entitiesArray.filter((e: any) => e.type === "mob" && living(e) && known.has(e.internalId ?? e.id));
+  const old = all.filter((e: any) => e.name !== "ender_dragon" && e.name !== "wither");
   const byName = new Map<string, any>(all.map((e: any) => [e.name, e]));
   const out: number[] = [];
   for (const e of data[SERVER].entitiesArray) {
@@ -473,12 +496,13 @@ for (const v of CLIENTS) {
   const p = proto(v), dst = data[v];
   const lines: string[] = [];
   const table = (tag: string, values: number[]) => lines.push(...wrapWords(tag, rle(values)));
-  if (v === "1.12.2") {
-    table("B", compose(route(SERVER, v), (a, b) => b === v ? blockEdge112(a) : blockEdge(a, b)));
-    const { out, custom } = items112();
+  if (NUMERIC.includes(v)) {
+    const blocks = compose([...route(SERVER, "1.13.2"), v], (a, b) => b === v ? numericBlockEdge(a, b) : blockEdge(a, b));
+    table("B", blocks);
+    const { out, custom } = numericItems(v, blocks);
     table("I", out);
-    for (const c of custom) lines.push(`C ${c.id} ${c.name} ${DIAMOND_HOE} ${c.damage} ${c.block ? 1 : 0} ${c.display}`);
-    table("E", legacyMobs());
+    for (const c of custom) lines.push(`C ${c.id} ${c.name} ${c.base} ${c.key} ${c.block ? 1 : 0} ${c.display}`);
+    table("E", legacyMobs(v));
     // Particle names lost their underscores' places at the flattening.
     table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
@@ -511,9 +535,13 @@ for (const v of CLIENTS) {
     if (reportHas(stocks[v], "data_component_type") && reportHas(stocks[v], "enchantment")) {
       lines.push(`N ${reportNames(stocks[v], "enchantment").join(" ")}`);
     }
-    if (!dst.protocol.configuration) lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
+    if (!dst.protocol.configuration) {
+      lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
+      lines.push("G " + playTags(v, stocks[v].reports, stocks[v].data, dst.loginPacket.dimensionCodec, stocks[v].capture!.tags));
+    }
   }
   table("Q", await soundMap(v));
+  if (v === "1.8.9") lines.push(...wrapWords("V", oldSounds.join(" ")));
   emitFile(`maps_${p}`, `maps_${p}`, lines.join("\n"));
   if (dst.protocol.configuration) writeConfig(v, stocks[v].reports, stocks[v].data, stocks[v].capture!);
 }
@@ -522,6 +550,7 @@ for (const v of CLIENTS) {
 emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
+   ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
 
 // The version list itself, so no Blood code names a version's tables.

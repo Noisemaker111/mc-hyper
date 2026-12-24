@@ -1,0 +1,256 @@
+/// Where the 1.8 protocol words things differently from 1.12.2: 32-bit keep-alives, fixed-point
+/// entity positions, its own metadata numbering and chunk bytes, sounds by name, no off hand.
+namespace refract
+
+/// Where a 1.8 client last heard an entity is, in blocks of its own world.
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// The 1.8 object types among the ones newer versions spawn.
+pub fn in_1_8(kind: i64) -> bool { kind != 3 && kind != 67 && kind != 68 && kind != 79 }
+
+/// Arrows and fireballs stand in for the projectiles added later.
+pub fn as_1_8(kind: i64) -> i64 { if kind == 91 { 60 } else if kind == 93 { 63 } else { kind } }
+
+priv fn fixed(v: f64) -> i64 { std.f64.floor(v * 32.0).to_i64() }
+
+priv fn set_fixed(mut d: Doc, root: u32) {
+    for field in ["x", "y", "z"] {
+        if d.find(root, field) is .Some(v) {
+            let at = fixed(d.as_float(v))
+            d.set_int(root, field, at)
+        }
+    }
+}
+
+priv fn remember(mut s: Session, d: Doc, root: u32) {
+    s.places.insert(d.num(root, "entityId"), Place { x: d.real(root, "x"), y: d.real(root, "y"), z: d.real(root, "z") })
+}
+
+/// A relative move arrives in 4096ths of a block; 1.8 takes a signed byte of 32nds. Deltas are
+/// taken between rounded absolute positions, so nothing drifts, and a long one is a teleport.
+priv fn step_entity(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
+    let id = d.num(root, "entityId")
+    let .Some(was) = s.places.lookup(id) else {
+        s.drop_packet(name)
+        return
+    }
+    let next = Place {
+        x: was.x + d.num(root, "dX").to_f64() / 4096.0,
+        y: was.y + d.num(root, "dY").to_f64() / 4096.0,
+        z: was.z + d.num(root, "dZ").to_f64() / 4096.0,
+    }
+    let dx = fixed(next.x) - fixed(was.x)
+    let dy = fixed(next.y) - fixed(was.y)
+    let dz = fixed(next.z) - fixed(was.z)
+    s.places.insert(id, Place { x: next.x, y: next.y, z: next.z })
+    if dx >= -128 && dx < 128 && dy >= -128 && dy < 128 && dz >= -128 && dz < 128 {
+        d.set_int(root, "dX", dx)
+        d.set_int(root, "dY", dy)
+        d.set_int(root, "dZ", dz)
+        emit(t.client, mut s, true, "play", name, d, root)
+        return
+    }
+    d.set_int(root, "x", fixed(next.x))
+    d.set_int(root, "y", fixed(next.y))
+    d.set_int(root, "z", fixed(next.z))
+    // A plain move carries no angles; a teleport must, so it keeps looking south.
+    emit(t.client, mut s, true, "play", "entity_teleport", d, root)
+}
+
+/// The entity fields 1.8 numbers: the shared flags, the custom name and a dropped item's stack.
+priv fn metadata_18(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "metadata") else { return }
+    let kind = s.entity_types.lookup(d.num(root, "entityId")) ?? -1
+    let entity = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
+    let out: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let key = d.num(e, "key")
+        let .Some(v) = d.find(e, "value") else { continue }
+        if key == 0 {
+            d.set_int(e, "type", 0)
+        } else if key == 2 && d.n[v.to_u64()].kind != K_NULL {
+            let shown = std.bytes.Bytes.new()
+            plain_text(d, v, mut shown)
+            d.set_str(e, "value", try { shown.to_str()? } catch { std.Malformed { .. } => "" })
+            d.set_int(e, "type", 4)
+        } else if key == 3 {
+            d.set_int(e, "type", 0)
+        } else if d.n[v.to_u64()].slot && entity == "item" {
+            d.set_int(e, "key", 10)
+            d.set_int(e, "type", 5)
+        } else {
+            continue
+        }
+        out.push(e)
+    }
+    if out.is_empty() { return }
+    d.n[list.to_u64()].kids = out
+    convert_slots(t, mut d, root, false)
+    emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+}
+
+/// The 1.8 column: every section's block ids, then their block light, sky light and the biomes.
+priv fn column_18(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
+    let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
+    let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
+    let body = std.bytes.Bytes.with_capacity(196864)
+    let mask: i64 = 0
+    let kept: Vec<u64> = []
+    for k in 0..16u64 {
+        if k >= sections.states.len() || sections.counts[k] == 0 { continue }
+        mask = mask | (1 << k.to_i64())
+        kept.push(k)
+        for n in 0..4096 {
+            let v = t.block(sections.states[k][n].to_i64()).to_u64()
+            body.push_byte((v & 0xff).to_u8())
+            body.push_byte(((v >> 8) & 0xff).to_u8())
+        }
+    }
+    let sky = s.dimension == "minecraft:overworld"
+    for pass in 0..2 {
+        if pass == 1 && !sky { continue }
+        let mask_name = if pass == 0 { "blockLightMask" } else { "skyLightMask" }
+        let data_name = if pass == 0 { "blockLight" } else { "skyLight" }
+        for i in 0..kept.len() {
+            let light = light_of(d, root, mask_name, data_name, kept[i] + 1)
+            for n in 0..2048u64 {
+                let v = if light is .Some(l) && n < d.count(l) { (d.as_int(d.at(l, n)) & 0xff).to_u64().to_u8() } else if pass == 1 { 0xffu8 } else { 0u8 }
+                body.push_byte(v)
+            }
+        }
+    }
+    for n in 0..256 { body.push_byte(1u8) }
+    send_column(t, mut s, mut d, d.num(root, "x"), d.num(root, "z"), mask, std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn send_column(t: Tables, mut s: Session, mut d: Doc, x: i64, z: i64, mask: i64, move data: Vec<u8>) {
+    let out = d.object()
+    d.set_int(out, "x", x)
+    d.set_int(out, "z", z)
+    d.set_int(out, "groundUp", 1)
+    d.set_int(out, "bitMap", mask)
+    let bytes = d.bytes(move data)
+    d.set(out, "chunkData", bytes)
+    emit(t.client, mut s, true, "play", "map_chunk", d, out)
+}
+
+/// The packets 1.8 words its own way; false leaves a packet to the steps it shares with 1.12.2.
+pub fn protocol_18_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
+    if name == "keep_alive" {
+        s.keep_alive = d.num(root, "keepAliveId")
+        d.set_int(root, "keepAliveId", s.keep_alive & 0x7fffffff)
+    } else if name == "position" {
+        // 1.8 confirms a teleport by moving there; the server wants the number back.
+        let y = Doc {}
+        let out = y.object()
+        y.set_int(out, "teleportId", d.num(root, "teleportId"))
+        emit(t.server, mut s, false, "play", "teleport_confirm", y, out)
+    } else if name == "entity_teleport" || name == "spawn_entity" || name == "spawn_entity_experience_orb" {
+        remember(mut s, d, root)
+        set_fixed(mut d, root)
+        if name == "spawn_entity" {
+            let kind = d.num(root, "type")
+            if kind >= 0 && kind.to_u64() < t.entity_names.len() && t.entity_names[kind.to_u64()] == "player" {
+                d.set_int(root, "currentItem", 0)
+                let none = d.list()
+                d.set(root, "metadata", none)
+            }
+            return false
+        }
+    } else if name == "rel_entity_move" || name == "entity_move_look" {
+        step_entity(t, mut s, name, mut d, root)
+        return true
+    } else if name == "entity_destroy" {
+        if d.find(root, "entityIds") is .Some(list) {
+            for i in 0..d.count(list) { s.places.remove(d.as_int(d.at(list, i))) }
+        }
+    } else if name == "map_chunk" {
+        column_18(t, mut s, mut d, root)?
+        return true
+    } else if name == "unload_chunk" {
+        // An empty ground-up column unloads it.
+        let none: Vec<u8> = []
+        for i in 0..256 { none.push(0u8) }
+        send_column(t, mut s, mut d, d.num(root, "chunkX"), d.num(root, "chunkZ"), 0, move none)
+        return true
+    } else if name == "sound_effect" {
+        let .Some(holder) = d.find(root, "sound") else { return true }
+        if d.find(holder, "soundId") is .Some(id) {
+            let at = t.sound(d.as_int(id))
+            if at < 0 || at.to_u64() >= t.sound_names.len() {
+                s.drop_packet(name)
+                return true
+            }
+            d.set_str(root, "soundName", t.sound_names[at.to_u64()])
+        } else if d.find(holder, "data") is .Some(event) {
+            d.set_str(root, "soundName", d.string(event, "resource"))
+        } else {
+            return true
+        }
+        d.set_int(root, "pitch", (d.real(root, "pitch") * 63.0).to_i64())
+        emit(t.client, mut s, true, "play", "named_sound_effect", d, root)
+        return true
+    } else if name == "entity_equipment" {
+        if d.find(root, "equipments") is .Some(list) {
+            convert_slots(t, mut d, root, false)
+            for i in 0..d.count(list) {
+                let e = d.at(list, i)
+                let slot = d.num(e, "slot")
+                // 1.8 numbers the held item 0 and the armour 1 to 4; it has no off hand.
+                if slot == 1 || slot > 5 { continue }
+                let out = d.object()
+                d.set_int(out, "entityId", d.num(root, "entityId"))
+                d.set_int(out, "slot", if slot == 0 { 0 } else { slot - 1 })
+                if d.find(e, "item") is .Some(item) { d.set(out, "item", item) }
+                emit(t.client, mut s, true, "play", "entity_equipment", d, out)
+            }
+        }
+        return true
+    } else if name == "entity_metadata" {
+        metadata_18(t, mut s, mut d, root)
+        return true
+    } else if name == "set_slot" {
+        // Slot 45 of the player's window is the off hand.
+        return d.num(root, "windowId") == 0 && d.num(root, "slot") == 45
+    } else if name == "window_items" {
+        if d.num(root, "windowId") == 0 && d.find(root, "items") is .Some(list) && d.count(list) > 45 {
+            let kept: Vec<u32> = []
+            for i in 0..45 { kept.push(d.at(list, i)) }
+            d.n[list.to_u64()].kids = kept
+        }
+        return false
+    } else {
+        return false
+    }
+    emit(t.client, mut s, true, "play", name, d, root)
+    true
+}
+
+/// A 1.8 client's packet in the server's terms; returns the name the server knows it by.
+pub fn protocol_18_up(s: Session, mut d: Doc, name: str, root: u32) -> str {
+    if name == "keep_alive" {
+        d.set_int(root, "keepAliveId", s.keep_alive)
+    } else if name == "block_place" {
+        // Direction -1 is the item used on nothing.
+        if d.num(root, "direction") == -1 { return "use_item" }
+        d.set_int(root, "hand", 0)
+        for field in ["cursorX", "cursorY", "cursorZ"] { d.set_float(root, field, d.num(root, field).to_f64() / 16.0) }
+    } else if name == "arm_animation" || name == "use_entity" {
+        d.set_int(root, "hand", 0)
+        if name == "use_entity" { d.set_int(root, "sneaking", 0) }
+    } else if name == "client_command" {
+        if d.find(root, "payload") is .Some(p) {
+            d.set(root, "actionId", p)
+            keep_number(mut d, root, "actionId")
+        }
+    } else if name == "entity_action" {
+        // 1.8's last action is opening the inventory, 7 since 1.9.
+        if d.num(root, "actionId") == 6 { d.set_int(root, "actionId", 7) }
+    }
+    name.clone()
+}

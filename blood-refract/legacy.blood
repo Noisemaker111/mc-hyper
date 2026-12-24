@@ -1,5 +1,6 @@
-/// Server packets as a 1.12.2 client reads them. This is one direct step from 1.21.1; only the
-/// packets named here are sent, so an unknown layout can never reach the old game.
+/// Server packets as the pre-flattening clients (1.12.2 and 1.8) read them. This is one direct step
+/// from 1.21.1; only the packets named here are sent, so an unknown layout can never reach the old
+/// game. Heights were already moved by `lower_world`.
 namespace refract
 
 priv fn legacy_mode(name: str) -> i64 {
@@ -11,13 +12,13 @@ priv fn legacy_dimension(kind: str) -> i64 {
 }
 
 /// A 1.12.2 object: its type number and the data that tells variants of one type apart.
-struct Object {
-    kind: i64
-    data: i64 = 0
+pub struct Object {
+    pub kind: i64
+    pub data: i64 = 0
 }
 
 /// 1.12.2 object ids of the things the server spawns.
-priv fn object_type(name: str) -> Option<Object> {
+pub fn object_type(name: str) -> Option<Object> {
     let names = [
         "item", "snowball", "wind_charge", "breeze_wind_charge", "arrow", "egg", "ender_pearl", "potion",
         "experience_bottle", "boat", "minecart", "falling_block", "tnt", "armor_stand", "item_frame",
@@ -38,7 +39,7 @@ priv fn object_type(name: str) -> Option<Object> {
     .None
 }
 
-priv fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
+pub fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
     let d = Doc {}
     let out = d.object()
     d.set_str(out, "message", json)
@@ -65,7 +66,7 @@ priv fn send_world(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) 
     emit(t.client, mut s, true, "play", name, d, root)
 }
 
-priv fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+pub fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let kind = d.num(root, "type")
     s.entity_types.insert(d.num(root, "entityId"), kind)
     let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
@@ -81,12 +82,17 @@ priv fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
         emit(t.client, mut s, true, "play", "spawn_entity_weather", d, root)
         return
     }
-    if object_type(name) is .Some(object) {
-        d.set_int(root, "type", object.kind)
+    let found = object_type(name)
+    if t.proto == P_1_8 && found is .Some(o) && !in_1_8(o.kind) {
+        s.drop_packet("spawn_entity:$name")
+        return
+    }
+    if found is .Some(object) {
+        d.set_int(root, "type", if t.proto == P_1_8 { as_1_8(object.kind) } else { object.kind })
         if object.data != 0 { d.set_int(root, "objectData", object.data) }
         if name == "falling_block" {
             let old = t.block(d.num(root, "objectData"))
-            d.set_int(root, "objectData", (old >> 4) | ((old & 15) << 12))
+            d.set_int(root, "objectData", block_data(old))
         }
         emit(t.client, mut s, true, "play", "spawn_entity", d, root)
         return
@@ -136,7 +142,7 @@ priv fn metadata(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     emit(t.client, mut s, true, "play", "entity_metadata", d, root)
 }
 
-priv fn equipment(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+pub fn equipment(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let .Some(list) = d.find(root, "equipments") else { return }
     convert_slots(t, mut d, root, false)
     for i in 0..d.count(list) {
@@ -184,7 +190,7 @@ pub fn player_list(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) 
     emit(t.client, mut s, true, "play", "player_info", d, out)
 }
 
-priv fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+pub fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let menu = d.num(root, "inventoryType")
     s.window_menu = menu
     s.window_id = d.num(root, "windowId")
@@ -233,7 +239,7 @@ priv fn plain(name: str) -> bool {
         "keep_alive", "position", "unload_chunk", "entity_destroy", "rel_entity_move", "entity_move_look",
         "entity_look", "entity_teleport", "entity_head_rotation", "entity_velocity", "entity_status",
         "collect", "close_window", "kick_disconnect", "update_health", "experience", "abilities",
-        "held_item_slot", "update_time", "spawn_position", "spawn_entity_experience_orb",
+        "held_item_slot", "update_time", "spawn_position", "spawn_entity_experience_orb", "playerlist_header",
     ]
     for i in 0..list.len() {
         if list[i] == name { return true }
@@ -258,24 +264,6 @@ pub fn spoken_line(d: Doc, name: str, root: u32) -> str {
         said.push_str("}]}")
     }
     try { said.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"\"}" }
-}
-
-/// 1.12.2 only holds heights 0 to 255, so its world is lifted by the depth below 0: it sees the
-/// server's -64 to 191.
-pub const LEGACY_LIFT: i64 = 64
-
-/// Moves the height of a position field (a packet's `y`, or a block position's) by `by`.
-pub fn lift(mut d: Doc, at: u32, by: i64) {
-    if d.find(at, "y") is .Some(y) {
-        let i = y.to_u64()
-        if d.n[i].kind == K_FLOAT { d.n[i].f += by.to_f64() } else { d.n[i].i += by }
-    }
-}
-
-priv fn lift_packet(mut d: Doc, name: str, root: u32) {
-    let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move" || name == "position_look" || name == "named_entity_spawn" || name == "spawn_entity_experience_orb"
-    if direct { lift(mut d, root, LEGACY_LIFT) }
-    if d.find(root, "location") is .Some(l) { lift(mut d, l, LEGACY_LIFT) }
 }
 
 /// Remembers what the server put in the hotbar, before the stacks are rewritten.
@@ -316,11 +304,11 @@ priv fn after_click(t: Tables, mut s: Session, d: Doc, root: u32) {
     emit(t.server, mut s, false, "play", "use_item", y, out)
 }
 
+/// A block state as the numeric id and metadata that block effects and falling blocks carry.
+pub fn block_data(old: i64) -> i64 { (old >> 4) | ((old & 15) << 12) }
+
 pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) fails { Bad } {
-    // A relative position keeps its offset: only absolute heights are lifted.
-    if name != "position" || d.find(root, "flags") is .Some(f) && d.num(f, "y") == 0 {
-        if name != "map_chunk" { lift_packet(mut d, name, root) }
-    }
+    if t.proto == P_1_8 && protocol_18_down(t, mut s, name, mut d, root)? { return }
     if name == "set_slot" || name == "window_items" { track_hotbar(mut s, d, name, root) }
     if name == "held_item_slot" { s.held = d.num(root, "slot").to_u64() % 9 }
     if name == "open_window" { s.pending_use = -1 }
@@ -339,7 +327,6 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
         let interaction = d.num(root, "block_interaction_type")
         if d.find(root, "affectedBlockOffsets") is .Some(list) && interaction != 1 && interaction != 2 { d.clear(list) }
-        lift(mut d, root, LEGACY_LIFT)
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "block_change" {
         d.set_int(root, "type", t.block(d.num(root, "type")))
@@ -347,7 +334,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "multi_block_change" {
         let .Some(at) = d.find(root, "chunkCoordinates") else { return }
         let .Some(list) = d.find(root, "records") else { return }
-        let base = d.num(at, "y") * 16 + LEGACY_LIFT
+        let base = d.num(at, "y") * 16 + LOW_LIFT
         let records = d.list()
         for i in 0..d.count(list) {
             let v = d.as_int(d.at(list, i))
@@ -363,6 +350,11 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "chunkZ", d.num(at, "z"))
         d.set(root, "records", records)
         emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "world_event" {
+        if d.num(root, "effectId") == 2001 { d.set_int(root, "data", block_data(t.block(d.num(root, "data")))) }
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "block_action" || name == "tile_entity_data" {
+        s.drop_packet(name)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
             keep_number(mut d, root, "reason")
@@ -379,7 +371,6 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
             wire = "named_sound_effect"
             d.set_str(root, "soundName", d.string(event, "resource"))
         } else { return }
-        d.set_int(root, "y", d.num(root, "y") + (LEGACY_LIFT * 8))
         emit(t.client, mut s, true, "play", wire, d, root)
     } else if name == "spawn_entity" {
         spawn(t, mut s, mut d, root)

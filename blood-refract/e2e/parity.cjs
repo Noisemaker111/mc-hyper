@@ -14,10 +14,12 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = ['1.12.2', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = ['1.8.9', '1.12.2', '1.16.5', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
+// Before the flattening there are no registry reports, and mobs keep their numbers from 1.8 to 1.12.
+const numeric = v => v === '1.8.9' || v === '1.12.2'
 const bare = name => name.replace(/^minecraft:/, '')
 const host = '127.0.0.1'
 
@@ -30,7 +32,8 @@ function report (version, registry) {
 }
 // 1.12.2 has no reports; minecraft-data records its ids.
 function names (version, kind) {
-  if (version !== '1.12.2') return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
+  if (version === '1.8.9' && kind === 'sound') return Object.keys(JSON.parse(readFileSync(join(cache, version, 'sounds.json'), 'utf8'))).sort()
+  if (!numeric(version)) return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
   const data = mcData(version)
   const out = []
   for (const e of { entity: data.entitiesArray, sound: data.soundsArray, item: data.itemsArray }[kind]) out[e.id] = e.name
@@ -64,7 +67,7 @@ function soundFiles (version) {
 // The parsing library takes its numbering from minecraft-data, which is wrong for some registries:
 // give it Mojang's before it compiles a protocol.
 function correctProtocol (version) {
-  if (version === '1.12.2') return
+  if (numeric(version)) return
   const protocol = mcData(version).protocol
   const fix = (node) => {
     if (!node || typeof node !== 'object') return
@@ -154,6 +157,8 @@ async function collect (version, port) {
         const custom = p.metadata.find(m => m.key === 2)
         if (custom) got.named.set(p.entityId - 1000, text(custom.value))
       }
+      if (n === 'named_sound_effect' && version === '1.8.9') got.sounds.set(p.x / 8, names(version, 'sound').indexOf(p.soundName))
+      if (n === 'spawn_entity_experience_orb') got.spawned.set(p.entityId - 1000, { packet: n })
       if (n === 'sound_effect') got.sounds.set(p.x / 8, p.soundId ?? p.sound?.soundId)
       // 1.19.x numbers this packet's sound from 1; before 1.19 it is the plain id.
       {
@@ -177,7 +182,7 @@ function checkEntities (version, got) {
   let exact = 0
   server.forEach((name, id) => {
     const spawned = got.spawned.get(id)
-    if (version === '1.12.2') {
+    if (numeric(version)) {
       if (!spawned) { dropped.push(name); return }
       const category = mcData(SERVER).entitiesByName[name].category
       // The data files call evoker fangs a mob; every version spawns them as an object.
@@ -185,11 +190,15 @@ function checkEntities (version, got) {
       assert.equal(spawned.packet === 'spawn_entity_living', living, `${version}: ${name} spawned by ${spawned.packet}`)
       // Objects have their own numbering on 1.12.2; only mobs are judged by id.
       if (!living) { exact++; return }
-      const mob = mcData(version).entitiesArray.find(e => e.type === 'mob' && (e.internalId ?? e.id) === spawned.type)
+      const catalog = mcData('1.12.2').entitiesArray
+      const mob = version === '1.8.9'
+        ? mcData(version).entitiesArray.some(e => (e.internalId ?? e.id) === spawned.type) && catalog.find(e => e.type === 'mob' && (e.internalId ?? e.id) === spawned.type)
+        : mcData(version).entitiesArray.find(e => e.type === 'mob' && (e.internalId ?? e.id) === spawned.type)
       assert.ok(mob, `${version} ${name}: unknown mob ${spawned.type}`)
       assert.equal(got.named.get(id), `n${id}`, `${version}: custom name of ${name}`)
       const known = legacyNames[name] ?? name
-      if (mcData(version).entitiesArray.some(e => e.name === known)) {
+      const has = catalog.find(e => e.name === known)
+      if (version === '1.8.9' ? has && mcData(version).entitiesArray.some(e => (e.internalId ?? e.id) === (has.internalId ?? has.id)) : mcData(version).entitiesArray.some(e => e.name === known)) {
         assert.equal(mob.name, known, `${version}: ${name} arrived as ${mob.name}`)
         exact++
       } else standIns.push(`${name}->${mob.name}`)
@@ -217,7 +226,7 @@ function checkSounds (version, got, sounds) {
   const here = sounds(SERVER); const there = sounds(version)
   const shares = (a, b) => [...here(a)].some(f => there(b).has(f))
   // 1.12.2 hears positional sounds only: the server's entity form has no packet there.
-  const forms = version === '1.12.2' ? [got.sounds] : [got.sounds, got.entitySounds]
+  const forms = numeric(version) ? [got.sounds] : [got.sounds, got.entitySounds]
   let exact = 0; let renamed = 0; const silent = []
   server.forEach((name, id) => {
     const same = lookup(theirs, name)

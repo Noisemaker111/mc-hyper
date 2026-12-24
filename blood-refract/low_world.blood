@@ -1,0 +1,246 @@
+/// Clients before 1.17 hold heights 0 to 255, so their world is the server's lifted by the depth
+/// below 0: they see -64 to 191. This moves every packet's heights and writes the packets whose
+/// shape depends on the lower, shorter world.
+namespace refract
+
+pub const LOW_LIFT: i64 = 64
+
+/// Moves the height of a position field (a packet's `y`, or a block position's) by `by`.
+pub fn lift(mut d: Doc, at: u32, by: i64) {
+    if d.find(at, "y") is .Some(y) {
+        let i = y.to_u64()
+        if d.n[i].kind == K_FLOAT { d.n[i].f += by.to_f64() } else { d.n[i].i += by }
+    }
+}
+
+priv fn lift_packet(mut d: Doc, name: str, root: u32) {
+    // A relative position keeps its offset: only absolute heights are lifted.
+    if name == "position" && !(d.find(root, "flags") is .Some(f) && d.num(f, "y") == 0) { return }
+    let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move"
+        || name == "spawn_entity_experience_orb" || name == "explosion" || name == "world_particles" || name == "face_player"
+    if direct { lift(mut d, root, LOW_LIFT) }
+    // A positional sound counts in eighths of a block.
+    if name == "sound_effect" { lift(mut d, root, LOW_LIFT * 8) }
+    if d.find(root, "location") is .Some(l) { lift(mut d, l, LOW_LIFT) }
+}
+
+/// The title packets as one packet with an action number, as before 1.17.
+priv fn title(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
+    let old = t.proto == P_1_8
+    let out = d.object()
+    if name == "set_title_time" {
+        d.set_int(out, "action", if old { 2 } else { 3 })
+        for field in ["fadeIn", "stay", "fadeOut"] { d.set_int(out, field, d.num(root, field)) }
+    } else if name == "clear_titles" {
+        let reset = d.num(root, "reset") != 0
+        d.set_int(out, "action", if old { if reset { 4 } else { 3 } } else { if reset { 5 } else { 4 } })
+    } else {
+        let .Some(text) = d.find(root, "text") else { return }
+        if old && name == "action_bar" {
+            text_message(t, mut s, json_component(d, text), 2)
+            return
+        }
+        d.set_int(out, "action", if name == "set_title_text" { 0 } else if name == "set_title_subtitle" { 1 } else { 2 })
+        d.set_str(out, "text", json_component(d, text))
+    }
+    emit(t.client, mut s, true, "play", "title", d, out)
+}
+
+/// 1.21 light arrays cover one section below and above -64 to 320; these clients take the lowest 18.
+priv fn light_packet(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let out = d.object()
+    for pair in [("skyLightMask", "skyLight", "emptySkyLightMask"), ("blockLightMask", "blockLight", "emptyBlockLightMask")] {
+        let (mask_name, data_name, empty_name) = pair
+        let mask: i64 = 0
+        for i in 0..18u64 {
+            if light_of(d, root, mask_name, data_name, i) is .Some(l) {
+                mask = mask | (1 << i.to_i64())
+                put_var(mut body, 2048)
+                for k in 0..2048u64 {
+                    body.push_byte(if k < d.count(l) { (d.as_int(d.at(l, k)) & 0xff).to_u64().to_u8() } else { 0u8 })
+                }
+            }
+        }
+        let empty: i64 = if d.find(root, empty_name) is .Some(e) && d.count(e) > 0 { d.as_int(d.at(e, 0)) & 0x3ffff } else { 0 }
+        d.set_int(out, mask_name, mask)
+        d.set_int(out, empty_name, empty)
+    }
+    d.set_int(out, "chunkX", d.num(root, "x"))
+    d.set_int(out, "chunkZ", d.num(root, "z"))
+    if d.find(root, "chunkX") is .Some(x) { d.set(out, "chunkX", x) }
+    if d.find(root, "chunkZ") is .Some(z) { d.set(out, "chunkZ", z) }
+    d.set_int(out, "trustEdges", 1)
+    let bytes = d.bytes(std.bytes.Bytes.into_vec(move body))
+    d.set(out, "data", bytes)
+    emit(t.client, mut s, true, "play", "update_light", d, out)
+}
+
+/// One 1.16 section: a palette of at most 256 states or the 15-bit ids, values never split
+/// across two longs.
+priv fn put_section(mut body: std.bytes.Bytes, values: Vec<u64>, count: u64) {
+    let palette: Vec<u64> = []
+    let index: Map<u64, u64> = Map.new()
+    for n in 0..4096 {
+        if !index.contains(values[n]) {
+            index.insert(values[n], palette.len())
+            palette.push(values[n])
+        }
+    }
+    let direct = palette.len() > 256
+    let width: u64 = if direct { 15 } else { bits_for(palette.len()) }
+    if width < 4 { width = 4 }
+    put_be(mut body, count, 2)
+    body.push_byte(width.to_u8())
+    if !direct {
+        put_var(mut body, palette.len().to_u32().to_i32())
+        for p in 0..palette.len() { put_var(mut body, palette[p].to_u32().to_i32()) }
+    }
+    let per = 64 / width
+    let longs: Vec<u64> = []
+    for n in 0..4096u64 {
+        if n % per == 0 { longs.push(0) }
+        let v = if direct { values[n] } else { index.lookup(values[n]) ?? 0 }
+        let at = longs.len() - 1
+        longs[at] = longs[at] | (v << ((n % per) * width))
+    }
+    put_longs(mut body, longs)
+}
+
+/// A server block entity as the named NBT compound of the old clients, or nothing when this one
+/// has no such kind or cannot reach that height.
+priv fn entity_nbt(t: Tables, mut d: Doc, kind: i64, x: i64, y: i64, z: i64, data: Option<u32>) -> Option<u32> {
+    if y < 0 || y > 255 || kind < 0 || kind.to_u64() >= t.block_entity_names.len() || t.block_entity(kind) < 0 { return .None }
+    let out = d.nbt(10u8)
+    if data is .Some(n) {
+        for i in 0..d.count(n) {
+            let child = d.at(n, i)
+            d.push(out, child)
+        }
+    }
+    sign_lines(mut d, out)
+    d.nbt_str(out, "id", "minecraft:${t.block_entity_names[kind.to_u64()]}")
+    d.nbt_int(out, "x", 3u8, x)
+    d.nbt_int(out, "y", 3u8, y)
+    d.nbt_int(out, "z", 3u8, z)
+    .Some(out)
+}
+
+/// The number `tile_entity_data` gave each kind before 1.18.
+priv fn update_action(name: str) -> i64 {
+    let names = ["mob_spawner", "command_block", "beacon", "skull", "conduit", "banner", "structure_block", "end_gateway", "sign", "", "bed", "jigsaw", "campfire", "beehive"]
+    for i in 0..14 {
+        if names[i] == name { return (i + 1).to_i64() }
+    }
+    0
+}
+
+priv fn block_entity_update(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let kind = d.num(root, "action")
+    let .Some(at) = d.find(root, "location") else { return }
+    let action = if kind >= 0 && kind.to_u64() < t.block_entity_names.len() { update_action(t.block_entity_names[kind.to_u64()]) } else { 0 }
+    let data = d.find(root, "nbtData")
+    let nbt = entity_nbt(t, mut d, kind, d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
+    if action == 0 { return }
+    if nbt is .Some(n) {
+        d.set_int(root, "action", action)
+        d.set(root, "nbtData", n)
+        emit(t.client, mut s, true, "play", "tile_entity_data", d, root)
+    }
+}
+
+/// The 1.16.5 chunk: light on its own, then sections 0 to 15 with one biome array for the column.
+priv fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
+    let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
+    let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
+    light_packet(t, mut s, mut d, root)
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let mask: i64 = 0
+    let biomes = d.list()
+    for k in 0..16u64 {
+        for c in 0..64u64 {
+            let server: i64 = if k < sections.biomes.len() { sections.biomes[k][c].to_i64() } else { 0 }
+            let id: i64 = if server >= 0 && server.to_u64() < s.biome_map.len() { s.biome_map[server.to_u64()].to_i64() } else { 1 }
+            let cell = d.int(id)
+            d.push(biomes, cell)
+        }
+        if k >= sections.states.len() || sections.counts[k] == 0 { continue }
+        mask = mask | (1 << k.to_i64())
+        let values: Vec<u64> = Vec.with_capacity<u64>(4096)
+        for n in 0..4096 { values.push(t.block(sections.states[k][n].to_i64()).to_u64()) }
+        put_section(mut body, values, sections.counts[k])
+    }
+    let kept = d.list()
+    if d.find(root, "blockEntities") is .Some(list) {
+        let x = d.num(root, "x") * 16
+        let z = d.num(root, "z") * 16
+        for i in 0..d.count(list) {
+            let e = d.at(list, i)
+            let packed = d.find(e, "_") ?? e
+            let dx = if d.find(packed, "x") is .Some(v) { d.as_int(v) } else { 0 }
+            let dz = if d.find(packed, "z") is .Some(v) { d.as_int(v) } else { 0 }
+            let data = d.find(e, "nbtData")
+            if entity_nbt(t, mut d, d.num(e, "type"), x + dx, d.num(e, "y") + LOW_LIFT, z + dz, data) is .Some(n) { d.push(kept, n) }
+        }
+    }
+    d.set_int(root, "groundUp", 1)
+    d.set_int(root, "bitMap", mask)
+    d.set(root, "biomes", biomes)
+    let bytes = d.bytes(std.bytes.Bytes.into_vec(move body))
+    d.set(root, "chunkData", bytes)
+    d.set(root, "blockEntities", kept)
+    emit(t.client, mut s, true, "play", "map_chunk", d, root)
+}
+
+/// Moves a packet's heights, and handles the ones shaped by the old world; true when done with it.
+pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
+    lift_packet(mut d, name, root)
+    if name == "set_title_text" || name == "set_title_subtitle" || name == "action_bar" || name == "set_title_time" || name == "clear_titles" {
+        title(t, mut s, name, mut d, root)
+        return true
+    }
+    if numeric(t.proto) { return false }
+    if name == "map_chunk" {
+        column(t, mut s, mut d, root)?
+    } else if name == "update_light" {
+        light_packet(t, mut s, mut d, root)
+    } else if name == "tile_entity_data" {
+        block_entity_update(t, mut s, mut d, root)
+    } else if name == "multi_block_change" {
+        let .Some(at) = d.find(root, "chunkCoordinates") else { return true }
+        let y = d.num(at, "y") + LOW_LIFT / 16
+        if y < 0 || y > 15 { return true }
+        d.set_int(at, "y", y)
+        return false
+    } else {
+        if name == "entity_metadata" { old_metadata(t, s, mut d, root) }
+        return false
+    }
+    true
+}
+
+/// 1.17 added a frozen-ticks field at index 7, which moved every later one up.
+priv fn old_metadata(t: Tables, s: Session, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "metadata") else { return }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let key = d.num(e, "key")
+        let slot = d.find(e, "value") is .Some(v) && d.n[v.to_u64()].slot
+        if key == 7 && !slot { continue }
+        if key == 8 && slot { d.set_int(e, "key", 7) }
+        kept.push(e)
+    }
+    d.n[list.to_u64()].kids = kept
+}
+
+/// Signs gained two sides in 1.20; older clients read the front as four numbered lines.
+pub fn sign_lines(mut d: Doc, nbt: u32) {
+    let .Some(front) = d.find(nbt, "front_text") else { return }
+    let .Some(messages) = d.find(front, "messages") else { return }
+    let names = ["Text1", "Text2", "Text3", "Text4"]
+    for i in 0..d.count(messages) {
+        if i > 3 { break }
+        d.set(nbt, names[i], d.at(messages, i))
+    }
+}

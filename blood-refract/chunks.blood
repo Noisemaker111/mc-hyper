@@ -1,12 +1,15 @@
-/// Chunk section data: ids remapped in place for 1.14+ clients, repacked for 1.12.2.
+/// Chunk section data: ids remapped in place for 1.14+ clients, repacked for clients before 1.17.
 namespace refract
 
 pub struct Sections {
     /// 4096 server block states per section, bottom first.
     pub states: Vec<Vec<i32>> = []
+    /// Non-air blocks of each section, and its 64 biome cells.
+    pub counts: Vec<u64> = []
+    pub biomes: Vec<Vec<i32>> = []
 }
 
-priv fn bits_for(n: u64) -> u64 {
+pub fn bits_for(n: u64) -> u64 {
     let b: u64 = 1
     while (1u64 << b) < n {
         b += 1
@@ -24,7 +27,7 @@ priv fn get_longs(buf: [u8], mut c: Cur) -> Vec<u64> fails { Bad } {
     out
 }
 
-priv fn put_longs(mut out: std.bytes.Bytes, longs: Vec<u64>) {
+pub fn put_longs(mut out: std.bytes.Bytes, longs: Vec<u64>) {
     put_var(mut out, longs.len().to_i32())
     for i in 0..longs.len() {
         put_be(mut out, longs[i], 8)
@@ -121,18 +124,19 @@ pub fn read_sections(data: [u8]) -> Sections fails { Bad } {
     let c = Cur {}
     let s = Sections {}
     while c.pos < data.len() {
-        let _ = get_be(data, mut c, 2)?
+        s.counts.push(get_be(data, mut c, 2)?)
         let states: Vec<i32> = Vec.with_capacity<i32>(4096)
         read_container(data, mut c, 4096, 8, mut states)?
         let biomes: Vec<i32> = []
         read_container(data, mut c, 64, 3, mut biomes)?
         s.states.push(states)
+        s.biomes.push(biomes)
     }
     s
 }
 
 /// The 2048-byte nibble array of light section `index` (0 is below the world), if the packet has it.
-priv fn light_of(d: Doc, root: u32, mask_name: str, data_name: str, index: u64) -> Option<u32> {
+pub fn light_of(d: Doc, root: u32, mask_name: str, data_name: str, index: u64) -> Option<u32> {
     let .Some(mask) = d.find(root, mask_name) else { return .None }
     let .Some(data) = d.find(root, data_name) else { return .None }
     let nth: u64 = 0

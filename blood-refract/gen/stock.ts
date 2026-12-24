@@ -11,10 +11,13 @@ import { join } from "node:path";
 const require = createRequire(new URL("../e2e/package.json", import.meta.url));
 
 export const cacheRoot = process.env.REFRACT_CACHE ?? join(homedir(), ".cache/mchyper-refract");
+export type TagGroups = { tagType: string; tags: { tagName: string; entries: number[] }[] }[];
+/** Before 1.17 one Play packet lists four registries by position instead of by name. */
+const PLAY_TAG_FIELDS: Record<string, string> = { blockTags: "minecraft:block", itemTags: "minecraft:item", fluidTags: "minecraft:fluid", entityTags: "minecraft:entity_type" };
 export type Capture = {
   version: string;
   registries: Record<string, { entries: { key: string }[]; wire: string }>;
-  tags: { tagType: string; tags: { tagName: string; entries: number[] }[] }[];
+  tags: TagGroups;
   /** The server's own version only: its recipe book as sent in Play. */
   recipes?: string;
 };
@@ -94,6 +97,11 @@ function configuration(version: string, port: number, recipes: boolean): Promise
       resolve({ version, registries, tags: tags!, recipes: wire });
     };
     client.on("packet", (data: any, meta: any, buffer: Buffer) => {
+      // Before 1.20.2 there is no Configuration: the tags arrive in Play.
+      if (meta.state === "play" && meta.name === "tags" && !done && require("minecraft-data")(version).version.version < 764) {
+        tags = data.tags ?? Object.entries(PLAY_TAG_FIELDS).map(([field, tagType]) => ({ tagType, tags: data[field] }));
+        finish();
+      }
       if (meta.state !== "configuration") return;
       if (meta.name === "registry_data") {
         const wire = buffer.toString("hex");
@@ -128,7 +136,7 @@ async function capture(version: string, jar: string, dir: string, recipes: boole
   const port = await freePort();
   writeFileSync(join(work, "eula.txt"), "eula=true\n");
   writeFileSync(join(work, "server.properties"),
-    `online-mode=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nspawn-protection=0\nnetwork-compression-threshold=-1\n`);
+    `online-mode=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=${require("minecraft-data")(version).version.version < 759 ? "flat" : "minecraft\\:flat"}\ngenerate-structures=false\nspawn-protection=0\nnetwork-compression-threshold=-1\n`);
   const server = Bun.spawn(["java", "-Xmx2G", "-jar", jar, "nogui"], { cwd: work, stdout: "pipe", stderr: "inherit" });
   try {
     let text = "";
@@ -172,13 +180,14 @@ export async function stock(version: string): Promise<Stock> {
     rmSync(out.data, { recursive: true, force: true });
     mkdirSync(out.data, { recursive: true });
     run(["unzip", "-qo", inner, "data/*", "-d", out.data], dir, `${version} data extraction`);
-    if (proto >= 764) {
-      writeFileSync(`${captureFile}.tmp`, JSON.stringify(await capture(version, jar, dir, version === SERVER_VERSION)));
-      renameSync(`${captureFile}.tmp`, captureFile);
-    }
     writeFileSync(done, "");
   }
-  if (proto >= 764) out.capture = JSON.parse(readFileSync(captureFile, "utf8"));
+  if (!existsSync(captureFile)) {
+    const jar = await serverJar(version, dir);
+      writeFileSync(`${captureFile}.tmp`, JSON.stringify(await capture(version, jar, dir, version === SERVER_VERSION)));
+      renameSync(`${captureFile}.tmp`, captureFile);
+  }
+  out.capture = JSON.parse(readFileSync(captureFile, "utf8"));
   return out;
 }
 

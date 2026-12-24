@@ -29,7 +29,8 @@ pub fn Library.load() -> Library fails { Bad } {
 /// Builds the resource pack of every client version that lacks some server item.
 pub fn Library.add_packs(mut lib: Library, client_jar: [u8]) fails { Bad } {
     for i in 0..lib.tables.len() {
-        if lib.tables[i].custom.is_empty() { continue }
+        // 1.8 cannot retexture an item by a tag, so it has no pack.
+        if lib.tables[i].custom.is_empty() || lib.tables[i].proto == P_1_8 { continue }
         let pack = build_pack(lib.tables[i], client_jar)?
         lib.packs.insert(lib.tables[i].proto, pack)
     }
@@ -74,6 +75,9 @@ pub struct Session {
     pub hotbar: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
     pub held: u64 = 0
     pub window_size: u64 = 46
+    /// 1.8 echoes a 32-bit keep-alive and moves entities in small fixed-point steps.
+    pub keep_alive: i64 = 0
+    pub places: Map<i64, Place> = Map.new()
     /// Block-interaction counter, and the click that still waits for the server's answer before
     /// the item itself is used (see `after_click`).
     pub sequence: i64 = 0
@@ -155,7 +159,7 @@ pub fn read_head(schema: Schema, state: str, dir: str, body: [u8]) -> Option<Rea
 
 priv fn status_json(t: Session, proto: i32) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"version\":{\"name\":\"Refract 1.12.2-1.21.4\",\"protocol\":")
+    out.push_str("{\"version\":{\"name\":\"Refract 1.8.9-1.21.4\",\"protocol\":")
     let shown = if supported(proto) { proto } else { SERVER_PROTO }
     out.push_i64(shown.to_i64())
     out.push_str("},\"players\":{\"max\":${t.max_players},\"online\":${t.online}},\"description\":{\"text\":")
@@ -276,8 +280,8 @@ priv fn server_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
         d.set_int(cfg, "chatColors", 1)
         d.set_int(cfg, "enableServerListing", 1)
         emit(server, mut s, false, "configuration", "settings", d, cfg)
-        if s.proto == P_1_12_2 {
-            // 1.12.2 reads the id as a dashed string.
+        if numeric(s.proto) {
+            // These read the id as a dashed string.
             let uuid = d.find(root, "uuid")
             let text = if uuid is .Some(u) { dashed(d.n[u.to_u64()].b.view_of()) } else { "" }
             d.set_str(root, "uuid", text)

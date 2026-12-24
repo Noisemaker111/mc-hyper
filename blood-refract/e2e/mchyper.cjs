@@ -10,6 +10,7 @@ const { join, resolve } = require('node:path')
 const { createClient } = require('minecraft-protocol')
 const mcData = require('minecraft-data')
 const Chunk = require('prismarine-chunk')
+const { Vec3 } = require('vec3')
 const { addRegistryColumn } = require('./registry-column.cjs')
 const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
 const source = mcData('1.21.1')
@@ -21,8 +22,11 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = ['1.12.2', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
-const nbtSlots = v => mcData(v).version.version < 766 && v !== '1.12.2'
+const versions = ['1.8.9', '1.12.2', '1.16.5', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+// Pre-flattening clients address items and blocks by number; clients before 1.17 hold heights 0 to 255.
+const numeric = v => v === '1.8.9' || v === '1.12.2'
+const lifted = v => numeric(v) || v === '1.16.5'
+const nbtSlots = v => mcData(v).version.version < 766 && !numeric(v)
 const password = 'local-refract-test'
 const host = '127.0.0.1'
 const deadline = AbortSignal.timeout(600000)
@@ -80,7 +84,7 @@ function translation (data, version) {
 
 // Every block item, placed by this client with its own packets, seen back in its own block ids.
 async function placeAll (client, version, data, admin, at, held, seen, wait, flush) {
-  const lift = version === '1.12.2' ? 64 : 0
+  const lift = lifted(version) ? 64 : 0
   const translate = translation(data, version)
   const [x, y, z] = at
   await admin.run(`tp ${client.username} ${x + 0.5} ${y} ${z - 2.5}`)
@@ -93,7 +97,10 @@ async function placeAll (client, version, data, admin, at, held, seen, wait, flu
     client.write('held_item_slot', { slotId: 0 })
     await flush()
     seen.clear()
-    client.write('block_place', { hand: 0, location: { x, y: y - 1 + lift, z }, direction: 1, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
+    const location = { x, y: y - 1 + lift, z }
+    client.write('block_place', version === '1.8.9'
+      ? { location, direction: 1, heldItem: held.get(p.id), cursorX: 8, cursorY: 16, cursorZ: 8 }
+      : { hand: 0, location, direction: 1, cursorX: 0.5, cursorY: 1, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
     await flush()
     for (const [dx, dy, dz, state] of [[0, 0, 0, p.state], ...p.extras]) {
       const got = seen.get(`${x + dx},${y + dy + lift},${z + dz}`)
@@ -159,12 +166,16 @@ async function verify (version, port, admin, fixture, lane) {
     if (meta.state === 'configuration' && meta.name === 'tags') tags = p.tags
     if (meta.state === 'play' && meta.name === 'position') {
       position = p
-      client.write('teleport_confirm', { teleportId: p.teleportId })
+      // 1.8 has no confirmation packet: Refract answers the server for it.
+      if (version !== '1.8.9') client.write('teleport_confirm', { teleportId: p.teleportId })
     }
     if (meta.name === 'map_chunk' && p.x === fixture.x && p.z === fixture.z && !chunk) chunk = p
     if (meta.name === 'block_change') seen.set(`${p.location.x},${p.location.y},${p.location.z}`, p.type)
     if (meta.name === 'resource_pack_send' || meta.name === 'add_resource_pack') pack = p
     if (meta.name === 'boss_bar' && p.action === 0) boss = p
+    // 1.8 draws the boss bar from the dragon entity itself.
+    if (version === '1.8.9' && meta.name === 'spawn_entity_living' && p.type === 63) boss = { title: 'Ender Dragon', health: 1 }
+    if (meta.state === 'play' && meta.name === 'tags') tags = p.tags ?? Object.entries({ blockTags: 'minecraft:block', itemTags: 'minecraft:item', fluidTags: 'minecraft:fluid', entityTags: 'minecraft:entity_type' }).map(([field, tagType]) => ({ tagType, tags: p[field] }))
     if (meta.name === 'system_chat' || meta.name === 'chat') {
       reply = chatText(p.content ?? p.message)
       if (reply.startsWith('Seed:')) replies++
@@ -187,7 +198,7 @@ async function verify (version, port, admin, fixture, lane) {
   try {
     await wait(() => position && chunk, 'play position and a real chunk')
     let packBytes = 0, models
-    if (clientJar && data.version.version < source.version.version) {
+    if (clientJar && data.version.version < source.version.version && version !== '1.8.9') {
       const offer = await wait(() => pack, 'generated resource pack offer')
       const url = new URL(offer.url)
       assert.equal(url.host, `${host}:${port}`)
@@ -208,6 +219,11 @@ async function verify (version, port, admin, fixture, lane) {
         : { codec: Object.values(stock.registries).find(r => r.wire).wire }
       assert.deepEqual(registries, wires, `${version}: registry packets differ from stock`)
       assert.deepEqual(normalize(tags), normalize(stock.tags), `${version}: tags differ from stock`)
+    } else if (!numeric(version) && version !== '1.21.1') {
+      // Without Configuration the tags follow the join; dynamic registries number as Refract's codec does.
+      const sent = normalize(await wait(() => tags, 'tags after the join'))
+      const stock = normalize(stockConfig(version).tags)
+      for (const group of ['minecraft:block', 'minecraft:item', 'minecraft:fluid', 'minecraft:entity_type']) assert.deepEqual(sent[group], stock[group], `${version}: ${group} tags differ from stock`)
     }
     let items = 0, custom = 0
     const customNames = new Set()
@@ -218,16 +234,22 @@ async function verify (version, port, admin, fixture, lane) {
       const match = /^Gave 1x .* slot (\d+)\)?$/.exec(reply) ?? /^Gave 1x .*\(slot (\d+)\)$/.exec(reply)
       assert.ok(match, `${version} ${item.name}: ${reply}`)
       const actual = await wait(() => slots.get(36 + Number(match[1])), item.name)
-      assert.equal(actual.itemCount, 1, item.name)
+      assert.equal(actual.itemCount, 1, `${version}: ${item.name} ${JSON.stringify(actual)}`)
       itemsOnWire.set(item.id, actual)
-      if (version === '1.12.2') {
+      if (numeric(version)) {
         // A 1.12 name counts only when the flattening didn't give its id to another item.
+        const known = id => data.items[id] !== undefined || data.blocks[id] !== undefined
         const namesake = data.itemsByName[item.name]?.id
-        const old = oldNames.get(item.name) ?? (namesake !== undefined && !legacy[`${namesake}:0`] ? [namesake, 0] : undefined)
-        if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, item.name)
+        const listed = oldNames.get(item.name)
+        const old = listed && known(listed[0]) ? listed : (namesake !== undefined && !legacy[`${namesake}:0`] ? [namesake, 0] : undefined)
+        if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, `${version}: ${item.name}`)
         else {
-          assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
-          assert.ok(actual.itemDamage > 0 && actual.nbtData?.value?.Unbreakable, item.name)
+          if (version === '1.12.2') {
+            assert.equal(actual.blockId, data.itemsByName.diamond_hoe.id, item.name)
+            assert.ok(actual.itemDamage > 0 && actual.nbtData?.value?.Unbreakable, item.name)
+          } else {
+            assert.ok(known(actual.blockId) && actual.nbtData?.value?.RefractId, `${version}: ${item.name} ${JSON.stringify(actual)}`)
+          }
           assert.equal(actual.nbtData.value.display.value.Name.value, item.displayName)
           customNames.add(item.name)
           custom++
@@ -256,7 +278,7 @@ async function verify (version, port, admin, fixture, lane) {
     client.chat('/craft __refract_registry_probe__')
     const usage = await wait(() => reply.includes('Try: ') && reply, 'server craft catalog')
     const recipes = usage.split('Try: ')[1].split(', ')
-    const empty = version === '1.12.2' ? { blockId: -1 } : nbtSlots(version) ? { present: false } : { itemCount: 0 }
+    const empty = numeric(version) ? { blockId: -1 } : nbtSlots(version) ? { present: false } : { itemCount: 0 }
     const recipeGaps = []
     for (const recipe of recipes) {
       const id = source.itemsByName[recipe]?.id
@@ -300,11 +322,13 @@ async function verify (version, port, admin, fixture, lane) {
 function checkChunk (native, translated, fixture) {
   const { version, chunk } = translated
   const data = mcData(version)
-  const old = version === '1.12.2'
-  const column = new (Chunk(version))({ minY: old ? 0 : -64, worldHeight: old ? 256 : 384 })
+  const old = numeric(version)
+  const low = lifted(version)
+  const column = new (Chunk(version))({ minY: low ? 0 : -64, worldHeight: low ? 256 : 384 })
   // The old direct palette uses 13 wire bits, not the bit width of minecraft-data's highest
   // registered ID (12). See ViaVersion ChunkSectionType1_9.GLOBAL_PALETTE.
-  if (old) column.maxBitsPerBlock = 13
+  if (version === '1.12.2') column.maxBitsPerBlock = 13
+  if (version === '1.16.5') column.maxBitsPerBlock = 15
   const oracle = new (Chunk('1.21.1'))({ minY: -64, worldHeight: 384 })
   oracle.load(native.chunkData)
   assert.deepEqual([chunk.x, chunk.z], [native.x, native.z], 'compared chunk coordinates')
@@ -325,17 +349,18 @@ function checkChunk (native, translated, fixture) {
     }
     assert.equal(map.length, source.blocksArray.at(-1).maxStateId + 1, `${version}: full block-state table`)
     for (const id of map) {
-      assert.ok(old ? oldStates[`${id >> 4}:${id & 15}`] : data.blocksByStateId[id], `${version}: invalid target state ${id}`)
+      assert.ok(old ? oldStates[`${id >> 4}:${id & 15}`] && data.blocks[id >> 4] : data.blocksByStateId?.[id] ?? data.blocksArray.some(b => id >= b.minStateId && id <= b.maxStateId), `${version}: invalid target state ${id}`)
     }
   }
   const states = new Set()
   const blocks = new Set()
   let cells = 0
-  for (let y = -64; y < (old ? 192 : 320); y++) {
+  for (let y = -64; y < (low ? 192 : 320); y++) {
     for (let z = 0; z < 16; z++) for (let x = 0; x < 16; x++) {
       const state = oracle.getBlockStateId({ x, y, z })
       const expected = map.length ? map[state] : state
-      const got = column.getBlockStateId({ x, y: old ? y + 64 : y, z })
+      const at = { x, y: low ? y + 64 : y, z }
+      const got = version === '1.8.9' ? column.getBlockType(new Vec3(at.x, at.y, at.z)) << 4 | column.getBlockData(new Vec3(at.x, at.y, at.z)) : column.getBlockStateId(at)
       assert.equal(got, expected, `${version} block at ${x},${y},${z}`)
       states.add(state)
       blocks.add(source.blocksByStateId[state].id)

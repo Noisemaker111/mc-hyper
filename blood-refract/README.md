@@ -1,6 +1,6 @@
 # Refract: cross-version Minecraft on MC Hyper
 
-Connect a **1.12.2, 1.18.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3, or 1.21.4** Java Edition client to the normal
+Connect a **1.8.9, 1.12.2, 1.16.5, 1.18.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3, or 1.21.4** Java Edition client to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
 required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
@@ -16,11 +16,17 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   which are **not** additional connectable versions; unknown blocks are ranked by collision shape,
   state properties, material and name, with the real pre-flattening ID/metadata table at the legacy
   boundary. Packet adapters run directly between the endpoint protocols.
-- All missing older items receive distinct keys: a durability override in 1.12.2 or
+- All missing older items receive distinct keys: a durability override in 1.12.2, a tag on a
+  look-alike item in 1.8.9 (which cannot retexture by tag, so it has no pack), or
   CustomModelData from 1.18.2 through 1.20.6 (as item components on 1.20.6). The optional resource pack builds item models/textures from an
   operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
   Placed blocks use fallback states. Blocks and items Mojang only renamed (`grass`/`short_grass`,
   `scute`/`turtle_scute`) map to each other, and a 1.12.2 id stands for one server item only.
+- Clients before 1.17 hold heights 0–255 and see the server's −64 to 191. 1.8.9 and 1.12.2 use
+  numeric block and item ids (`legacy.blood`, `protocol_18.blood`); 1.16.5 gets its own chunk and
+  light packets (`low_world.blood`).
+- Clients from 1.14 to 1.20.1 are sent their version's vanilla tags after the join packet,
+  compared with what a stock server of that version sends.
 - Clients from 1.20.2 get their own version's vanilla registries and tags in Configuration. The
   generator resolves nested tags from Mojang's data files and fails unless they equal what a stock
   server of that version sends. Custom datapack registries/tags aren't translated.
@@ -36,7 +42,9 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 
 | Client | Entities: same / stand-in / not shown | Sounds: same / same audio / silent | Recipe book |
 | --- | --- | --- | --- |
+| 1.8.9 | 67 / 50 / 13 | 2 / 395 / 1,214 | not translated |
 | 1.12.2 | 88 / 33 / 9 | 409 / 177 / 1,025 | not translated |
+| 1.16.5 | 108 / 22 / 0 | 991 / 49 / 571 | 1,271 (it lacks 19 recipes' serializers) |
 | 1.18.2 | 113 / 17 / 0 | 1,203 / 55 / 353 | 1,271 (it lacks 19 recipes' serializers) |
 | 1.19.4 | 124 / 6 / 0 | 1,451 / 21 / 139 | 1,290 |
 | 1.20.1 | 124 / 6 / 0 | 1,474 / 12 / 125 | 1,290 |
@@ -95,7 +103,8 @@ to record it again.
 
 ## Remaining gaps
 
-Registry/slot coverage is not gameplay parity. 1.12.2 displays a 256-block vertical window
-starting at server Y −64 and cannot represent all newer particles, sounds, or command metadata.
-The 1.12.2 numeric recipe book and the recipe-display protocol of 1.21.3 and later remain open, and MC Hyper
+Registry/slot coverage is not gameplay parity. Clients before 1.17 display a 256-block vertical
+window starting at server Y −64; 1.8.9 and 1.12.2 cannot represent all newer particles, sounds, or
+command metadata, and 1.8.9 has no boss bar packet (it draws one from the dragon) and no resource
+pack. The 1.8.9 and 1.12.2 numeric recipe book and the recipe-display protocol of 1.21.3 and later remain open, and MC Hyper
 does not yet expose its full recipe/advancement registry in Play. Versions not listed above are not supported yet.

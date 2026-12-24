@@ -79,35 +79,64 @@ export function vanillaTags(version: string, reports: string, vanilla: string, c
   });
 }
 
-/** Writes `tables/config_<proto>.blood`: the vanilla registry and tag packets of one version. */
-export function writeConfig(version: string, reports: string, vanilla: string, capture: { registries: Codec; tags: Group[] }) {
-  const data = mcData(version);
-  const proto = data.version.version;
-  const rows = vanillaTags(version, reports, vanilla, capture.registries);
-  const normalize = (groups: Group[]) => Object.fromEntries(groups.map(({ tagType, tags }) =>
-    [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [tagName, [...entries].sort((a, b) => a - b)]))]));
-  deepStrictEqual(normalize(rows), normalize(capture.tags), `${version}: generated tags must match the full vanilla wire inventory`);
-  const types = data.protocol.configuration.toClient.types;
-  const mappings = types.packet[1][0].type[1].mappings;
+const normalize = (groups: Group[]) => Object.fromEntries(groups.map(({ tagType, tags }) =>
+  [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [qualified(tagName), [...entries].sort((a, b) => a - b)]))]));
+
+function tagPacketId(version: string, state: string): number {
+  const mappings = mcData(version).protocol[state].toClient.types.packet[1][0].type[1].mappings;
   const id = Object.keys(mappings).find((id) => mappings[id] === "tags");
-  if (id === undefined) throw new Error(`No Configuration tags packet for ${version}`);
+  if (id === undefined) throw new Error(`No ${state} tags packet for ${version}`);
+  return Number(id);
+}
+
+/** Encodes the tags packet: by registry name from 1.17, before that four lists by position. */
+function tagPacket(version: string, state: string, rows: Group[]): number[] {
   const bytes: number[] = [];
   const varint = (n: number) => {
     while (n >= 128) { bytes.push((n & 127) | 128); n >>>= 7; }
     bytes.push(n);
   };
   const string = (s: string) => { const b = Buffer.from(s); varint(b.length); bytes.push(...b); };
-  varint(Number(id));
-  varint(rows.length);
-  for (const { tagType, tags } of rows) {
-    string(tagType);
+  const list = (tags: Group["tags"]) => {
     varint(tags.length);
     for (const { tagName, entries } of tags) {
       string(tagName);
       varint(entries.length);
       entries.forEach(varint);
     }
+  };
+  varint(tagPacketId(version, state));
+  if (mcData(version).version.version < 755) {
+    for (const reg of ["minecraft:block", "minecraft:item", "minecraft:fluid", "minecraft:entity_type"]) {
+      list(rows.find((r) => r.tagType === reg)!.tags);
+    }
+  } else {
+    varint(rows.length);
+    for (const { tagType, tags } of rows) { string(tagType); list(tags); }
   }
+  return bytes;
+}
+
+/** The Play tags packet of a version without Configuration, checked against its stock server. */
+export function playTags(version: string, reports: string, vanilla: string, codec: any, stockTags: Group[]): string {
+  const synced: Codec = Object.fromEntries(Object.entries<any>(codec.value).map(([id, reg]) =>
+    [id, { entries: reg.value.value.value.value.map((e: any) => ({ key: e.name.value })), wire: "" }]));
+  const stock = normalize(stockTags);
+  // Only what that server sends; its own world may number synced entries differently from the
+  // codec Refract hands the client, so those groups are resolved, not compared.
+  const rows = vanillaTags(version, reports, vanilla, synced).filter((r) => r.tagType in stock);
+  const fixed = (groups: Record<string, unknown>) => Object.fromEntries(Object.entries(groups).filter(([id]) => !(id in synced)));
+  deepStrictEqual(fixed(normalize(rows)), fixed(stock), `${version}: generated tags must match the stock server's`);
+  return Buffer.from(tagPacket(version, "play", rows)).toString("hex");
+}
+
+/** Writes `tables/config_<proto>.blood`: the vanilla registry and tag packets of one version. */
+export function writeConfig(version: string, reports: string, vanilla: string, capture: { registries: Codec; tags: Group[] }) {
+  const data = mcData(version);
+  const proto = data.version.version;
+  const rows = vanillaTags(version, reports, vanilla, capture.registries);
+  deepStrictEqual(normalize(rows), normalize(capture.tags), `${version}: generated tags must match the full vanilla wire inventory`);
+  const bytes = tagPacket(version, "configuration", rows);
   const raw = (s: string) => `r#"${s}"#`;
   const hex = (s: string) => s.match(/.{1,16000}/g)!.map(raw).join(",\n        ");
   // Before 1.20.5 one packet carries every registry, so only the first entry has its bytes.
