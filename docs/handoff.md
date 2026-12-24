@@ -1,6 +1,7 @@
 # Handoff, 2026-12-24 (OVH, headless only)
 
-Landed on `hyper-v1`: `7c1d5714b` (process natives) and the commit that carries this file (thread dumps, probe fix).
+Landed on `hyper-v1`: `7c1d5714b` (process natives), `09b22fad7` (thread dumps, probe fix), `74bd073bc` (`new` and
+`Object.<init>` cached per site, Rust landing gates removed).
 
 ## Vanilla boot
 
@@ -14,19 +15,26 @@ matches HotSpot), and the world no longer crashes on `jdk.jfr` (the module is le
 
 A new world (no `world/` directory) was not run to the end this time.
 
+## Blocker
+
+A boot cannot be run from an agent session any more: the shell kills every command at 2 minutes (it was 30 and
+then 5 earlier the same day), and a boot takes over 10. Nothing past `Preparing level` can be checked until a
+long run is allowed for it, or the VM is fast enough.
+
 ## Next
 
-1. Run a boot with `kill -3 <pid>` once it logs `Preparing level`: the dump names what the server thread is doing and
-   what every other thread waits for. Green threads have no preemption, so a long computation also starves the
-   network thread; if the dump shows one, that explains the unanswered ping.
-2. Then `bun tools/client-probe.ts --mode status|play --port <p> --timeout-ms 90000`. It joins a stock 1.21.1
-   server (checked 2026-12-24).
-3. A full boot is over the agent command limit of 5 minutes. Faster boot, or a sanctioned way to keep a server
-   running, is needed before an agent can run it again.
+1. Compiled code in `blood-jvm`. Interpreting cannot meet the target: stock HotSpot `-Xint` was still at
+   `Preparing level` after 280 s on this world and host, and `blood-jvm` is several times slower per operation than
+   `-Xint` (per-loop times: static call 305 ns against 37, field 126 against 19, `new` 357 against 43).
+2. With a long run: `kill -3 <pid>` at `Preparing level`, then
+   `bun tools/client-probe.ts --mode status|play --port <p> --timeout-ms 90000` (joins a stock 1.21.1 server,
+   checked 2026-12-24).
 
 ## Speed
 
-Method bytecode is no longer copied per call: 9% less CPU over the first 400M ops. Still on top of the profile:
+Over the first 400M ops of the boot: 9% less CPU from reusing method code copies, then 8% from the `new` sites.
+Another thread is working on the same interpreter (`ff7c56c`, client build with link-time and profile-guided
+optimisation); coordinate before changing call dispatch. Still on top of the profile:
 the interpreter loop (32%), frame setup (7%), `getfield` (5%), invoke (5%).
 
 ## Open
