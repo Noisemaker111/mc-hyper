@@ -97,19 +97,11 @@ priv fn exec_invokedynamic_op(
         sp += 1u64
         pc += 5u64
     } else if bsm_owner == "java/lang/runtime/ObjectMethods" && bsm_name == "bootstrap" {
-        // Java 16+ record synthetic methods (toString / hashCode / equals)
-        if indy_name == "toString" {
-            let s = format_jval_with_desc(vm.state.eval_stack.view_of()[sp], "Ljava/lang/Object;", vm.state.heap, vm.classes.view_of())
-            vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.alloc_string(move s) }
-        } else if indy_name == "hashCode" {
-            let h = jval_hashcode(vm.state.eval_stack.view_of()[sp], vm.state.heap)
-            vm.state.eval_stack[sp] = jval_int(h)
-        } else if indy_name == "equals" {
-            let eq = jval_equals(vm.state.eval_stack.view_of()[sp], vm.state.eval_stack.view_of()[sp + 1u64], vm.state.heap)
-            vm.state.eval_stack[sp] = jval_int(if eq { 1i32 } else { 0i32 })
-        } else {
-            fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move indy_name }
-        }
+        // Java 16+ record synthetic methods (toString / hashCode / equals).
+        let this = vm.state.eval_stack.view_of()[sp]
+        let other: JvmVal = if argc > 1u64 { vm.state.eval_stack.view_of()[sp + 1u64] } else { jval_null() }
+        let out = record_object_method(mut vm, cidx, bi, indy_name, this, other, sp + argc, next_local_base)?
+        vm.state.eval_stack[sp] = out
         sp += 1u64
         pc += 5u64
     } else {

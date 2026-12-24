@@ -105,8 +105,26 @@ public class Conf {
     java.io.PrintStream original = System.err; java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream(); System.setErr(new java.io.PrintStream(captured)); System.err.print("redirected"); System.setErr(original); r.append(captured).append('|');
     java.nio.file.Path locked = java.nio.file.Files.createTempFile("conf", "lock"); try (var channel = java.nio.channels.FileChannel.open(locked, java.nio.file.StandardOpenOption.WRITE); var lock = channel.lock()) { r.append(lock.isValid()).append('|'); }
     files(r);
+    records(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
+  }
+
+  record Rec(String name, int n, boolean flag, long big, double d, Object any) {}
+  static final class Id { final String path; Id(String p){path=p;}
+    @Override public boolean equals(Object o){ return o instanceof Id i && path.equals(i.path); }
+    @Override public int hashCode(){ return path.hashCode(); }
+    @Override public String toString(){ return "id:"+path; } }
+
+  // Record methods, and collections that compare by the element's own equals and hashCode.
+  static void records(StringBuilder r) {
+    Rec a = new Rec("x", -3, true, 1L << 40, -0.0, new Id("q"));
+    Rec b = new Rec("x", -3, true, 1L << 40, -0.0, new Id("q"));
+    Rec c = new Rec("x", -3, true, 1L << 40, 0.0, null);
+    r.append(a).append(c).append(a.equals(b)).append(a.equals(c)).append(a.equals(null)).append(a.hashCode()).append(c.hashCode()).append('|');
+    var keyed = new HashMap<Rec,Integer>(); keyed.put(a, 7); r.append(keyed.get(b));
+    r.append(Arrays.asList(new Id("a")).contains(new Id("a"))).append(Set.of(new Id("a")).contains(new Id("a"))).append(List.of(new Id("a")).indexOf(new Id("a"))).append(Map.of(new Id("a"), 2).get(new Id("a"))).append(Map.copyOf(Map.of(new Id("b"), 3)).get(new Id("b")));
+    var keys = java.util.concurrent.ConcurrentHashMap.<Id>newKeySet(); keys.add(new Id("k")); r.append(keys.contains(new Id("k"))).append('|');
   }
 
   // The same calls on a real disk: java.io, java.nio.file, channels, zip and directory streams.

@@ -19,16 +19,16 @@ priv fn try_extended_host_native_i(
             state.native_calls += 1u64
             return .Some(.Some(.Ref { id: state.heap.alloc_hash_map() }))
         }
-        if owner == "java/util/concurrent/ConcurrentHashMap" && name == "newKeySet" {
+        if state.pack_root.is_empty() && owner == "java/util/concurrent/ConcurrentHashMap" && name == "newKeySet" {
             state.native_calls += 1u64
             return .Some(.Some(.Ref { id: state.heap.alloc_hash_set() }))
         }
-        if owner == "java/util/Map" && name == "entry" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$$Entry;" {
+        if state.pack_root.is_empty() && owner == "java/util/Map" && name == "entry" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$$Entry;" {
             state.native_calls += 1u64
             let id = state.heap.alloc_map_entry(args[0u64], args[1u64])
             return .Some(.Some(.Ref { id }))
         }
-        if owner == "java/util/Map" && name == "of" {
+        if state.pack_root.is_empty() && owner == "java/util/Map" && name == "of" {
             state.native_calls += 1u64
             let mid = state.heap.alloc_hash_map()
             let .HashMapObj { idx: midx } = state.heap.kinds.view_of()[mid.to_u64() - 1u64] else {
@@ -43,7 +43,7 @@ priv fn try_extended_host_native_i(
             }
             return .Some(.Some(.Ref { id: mid }))
         }
-        if owner == "java/util/Map" && name == "copyOf" && desc == "(Ljava/util/Map;)Ljava/util/Map;" {
+        if state.pack_root.is_empty() && owner == "java/util/Map" && name == "copyOf" && desc == "(Ljava/util/Map;)Ljava/util/Map;" {
             state.native_calls += 1u64
             let sr = jval_as_ref(args[0u64])?
             if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -387,7 +387,7 @@ priv fn try_extended_host_native_k(
     // ── java/util/Arrays ──
     if owner == "java/util/Arrays" {
         state.native_calls += 1u64
-        if name == "asList" && desc == "([Ljava/lang/Object;)Ljava/util/List;" {
+        if name == "asList" && desc == "([Ljava/lang/Object;)Ljava/util/List;" && state.pack_root.is_empty() {
             let ar = jval_as_ref(args[0u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
             let snap: Vec<JvmVal> = []

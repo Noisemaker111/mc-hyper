@@ -659,15 +659,12 @@ priv fn aot_op_14(
         return vm.state.heap.alloc_string(move text).to_u64()
     }
     if bsm_owner == "java/lang/runtime/ObjectMethods" && bsm_name == "bootstrap" {
-        if indy_name == "toString" {
-            let s = format_jval_with_desc(dyn_args[0u64], "Ljava/lang/Object;", vm.state.heap, vm.classes.view_of())
-            return vm.state.heap.alloc_string(move s).to_u64()
-        }
-        if indy_name == "hashCode" {
-            return jval_hashcode(dyn_args[0u64], vm.state.heap).to_u32().to_u64()
-        }
-        if indy_name == "equals" {
-            return if jval_equals(dyn_args[0u64], dyn_args[1u64], vm.state.heap) { 1u64 } else { 0u64 }
+        let other: JvmVal = if argc > 1u64 { dyn_args[1u64] } else { jval_null() }
+        let out = record_object_method(mut vm, ocid.to_u64(), bsm_idx.to_u64(), indy_name, dyn_args[0u64], other, sp, next_local_base)?
+        return match out {
+            .Ref { id } => id.to_u64()
+            .Int { v } => v.to_u32().to_u64()
+            _ => fail .TypeMismatch { detail: "ObjectMethods: unexpected result" }
         }
     }
     fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move indy_name }

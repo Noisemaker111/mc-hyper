@@ -1,0 +1,156 @@
+/// `equals`, `hashCode` and `toString` of records (the `ObjectMethods` bootstrap).
+namespace jvm
+
+/// One record component: the field its getter handle reads and that field's type.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv struct RecordComponent {
+    priv name: str
+    priv field: str
+    priv desc: str
+}
+
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn record_components(classes: [LoadedClass], cidx: u64, bi: u64) -> Vec<RecordComponent> fails { JvmError } {
+    let bsm = classes[cidx].bootstrap_methods.view_of()[bi]
+    if bsm.args.len() < 2u64 { fail .TypeMismatch { detail: "ObjectMethods: missing bootstrap arguments" } }
+    let names: str = match bsm.args.view_of()[1u64] {
+        .StringLit { text } => text.clone()
+        _ => fail .TypeMismatch { detail: "ObjectMethods: component names are not a string" }
+    }
+    let parts = names.split(";")
+    let out: Vec<RecordComponent> = []
+    for i in 2u64..bsm.args.len() {
+        let .MethodHandle { ref_kind, owner, name, desc } = bsm.args.view_of()[i] else {
+            fail .TypeMismatch { detail: "ObjectMethods: getter is not a method handle" }
+        }
+        // REF_getField, the only getter kind javac emits for a record component.
+        if ref_kind != 1u8 { fail .TypeMismatch { detail: "ObjectMethods: getter is not a field read" } }
+        let label: str = if i - 2u64 < parts.len() { parts.view_of()[i - 2u64].clone() } else { name.clone() }
+        out.push(RecordComponent { name: move label, field: name.clone(), desc: desc.clone() })
+    }
+    out
+}
+
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn record_field(state: VmState, classes: [LoadedClass], obj: JvmVal, field: str) -> JvmVal fails { JvmError } {
+    let id = jval_as_ref(obj)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "ObjectMethods: receiver is not an object" }
+    }
+    let cid = state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+    let .Some(slot) = classes[cid].instance_field_slots.lookup(field) else {
+        fail .TypeMismatch { detail: "ObjectMethods: record field not found" }
+    }
+    state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot]
+}
+
+/// `Class.getSimpleName` for a record: record classes are static, and javac prefixes local ones with digits.
+/// @derived java/lang/Class.getSimpleName
+priv fn record_simple_name(binary: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..binary.len() {
+        let c = binary.byte(i)
+        if c == '/' || c == '$' { start = i + 1u64 }
+    }
+    while start < binary.len() && binary.byte(start) >= '0' && binary.byte(start) <= '9' {
+        start += 1u64
+    }
+    binary[start..binary.len()].clone()
+}
+
+/// `floatToIntBits` / `doubleToLongBits`: every NaN is the canonical one.
+/// @derived java/lang/Float.floatToIntBits, java/lang/Double.doubleToLongBits
+priv fn canonical_float_bits(v: JvmVal) -> u64 {
+    match v {
+        .Float { bits } => if (bits & 0x7fffffffu32) > 0x7f800000u32 { 0x7fc00000u64 } else { bits.to_u64() }
+        .Double { bits } => if (bits & 0x7fffffffffffffffu64) > 0x7ff0000000000000u64 { 0x7ff8000000000000u64 } else { bits }
+        _ => 0u64
+    }
+}
+
+/// The `hashCode` of one component, as its wrapper class computes it.
+/// @derived java/lang/runtime/ObjectMethods.makeHashCode
+priv fn component_hash(mut vm: Vm, v: JvmVal, desc: str, sp: u64, next_local_base: u64) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if desc == "Z" { return if jval_as_int(v)? != 0i32 { 1231i32 } else { 1237i32 } }
+    if desc == "F" { return canonical_float_bits(v).to_u32().to_i32() }
+    if desc == "D" {
+        let canon = canonical_float_bits(v)
+        return ((canon ^ (canon >> 32u64)).to_u32()).to_i32()
+    }
+    jval_hashcode_vm(mut vm, v, sp, next_local_base)?
+}
+
+/// @derived java/lang/runtime/ObjectMethods.makeToString
+priv fn component_string(mut vm: Vm, v: JvmVal, desc: str, sp: u64, next_local_base: u64) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if v is .Ref { id } && id != 0u32 {
+        if vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx } {
+            let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+            if resolve_method_walk_vm(mut vm, cid, "toString()Ljava/lang/String;")? is .Some(found) {
+                vm.state.locals_buf[next_local_base] = v
+                let res = exec_frame(mut vm, found.0, found.1, sp, next_local_base)? ?? jval_null()
+                let sid = jval_as_ref(res)?
+                if sid == 0u32 { return "null" }
+                return heap_read_string(vm.state.heap, sid)?
+            }
+        }
+    }
+    format_jval_with_desc(v, desc, vm.state.heap, vm.classes.view_of())
+}
+
+/// Run the record method `method` on `this` (`other` is the `equals` argument).
+/// Component calls run above `sp`.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn record_object_method(
+    mut vm: Vm,
+    cidx: u64,
+    bi: u64,
+    method: str,
+    this: JvmVal,
+    other: JvmVal,
+    sp: u64,
+    next_local_base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let parts = record_components(vm.classes.view_of(), cidx, bi)?
+    if method == "hashCode" {
+        let h: i32 = 0i32
+        for i in 0u64..parts.len() {
+            let v = record_field(vm.state, vm.classes.view_of(), this, parts.view_of()[i].field)?
+            let ch = component_hash(mut vm, v, parts.view_of()[i].desc, sp, next_local_base)?
+            h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), ch)
+        }
+        return jval_int(h)
+    }
+    if method == "equals" {
+        if this == other { return jval_int(1i32) }
+        let oid = jval_as_ref(other)?
+        if oid == 0u32 { return jval_int(0i32) }
+        let .Instance { idx: oi } = vm.state.heap.kinds.view_of()[oid.to_u64() - 1u64] else { return jval_int(0i32) }
+        if vm.state.heap.instances.view_of()[oi.to_u64()].class_id.to_u64() != cidx { return jval_int(0i32) }
+        for i in 0u64..parts.len() {
+            let a = record_field(vm.state, vm.classes.view_of(), this, parts.view_of()[i].field)?
+            let b = record_field(vm.state, vm.classes.view_of(), other, parts.view_of()[i].field)?
+            let desc = parts.view_of()[i].desc.clone()
+            let same: bool = if desc == "F" || desc == "D" {
+                canonical_float_bits(a) == canonical_float_bits(b)
+            } else {
+                jval_equals_vm(mut vm, a, b, sp, next_local_base)?
+            }
+            if !same { return jval_int(0i32) }
+        }
+        return jval_int(1i32)
+    }
+    if method != "toString" { fail .TypeMismatch { detail: "ObjectMethods: unknown record method" } }
+    let text = record_simple_name(vm.classes.view_of()[cidx].name)
+    text.push("[")
+    for i in 0u64..parts.len() {
+        if i > 0u64 { text.push(", ") }
+        text.push(parts.view_of()[i].name)
+        text.push("=")
+        let v = record_field(vm.state, vm.classes.view_of(), this, parts.view_of()[i].field)?
+        let part = component_string(mut vm, v, parts.view_of()[i].desc, sp, next_local_base)?
+        text.push(part)
+    }
+    text.push("]")
+    .Ref { id: vm.state.heap.alloc_string(move text) }
+}
