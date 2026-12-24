@@ -814,40 +814,37 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     launch_pack(spec, opts)?
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        provide { AotBridgeC, HostLibs.None } {
-            let args = std.os.args()
-            try {
-                if args.is_empty() {
-                    write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + hybrid AOT/bytecode runtime")?
-                    write_line("commands: run-pack --pack <DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] | scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] <class> <method> <desc> [args...] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
-                    return 0u8
-                }
-                let cmd = args[0u64]
-                if cmd == "run-pack" || cmd == "--pack" {
-                    cmd_run_pack(args.view_of())?
-                } else if cmd == "scan" {
-                    cmd_scan(args.view_of())?
-                } else if cmd == "run" {
-                    cmd_run(args.view_of(), false)?
-                } else if cmd == "run-jar" {
-                    cmd_run(args.view_of(), true)?
-                } else if cmd == "run-woven" {
-                    cmd_run_woven(args.view_of())?
-                } else if cmd == "bench" {
-                    cmd_bench(args.view_of())?
-                } else if cmd == "mc-proof" {
-                    cmd_mc_proof(args.view_of())?
-                } else if cmd == "mod-run" {
-                    cmd_mod_run(args.view_of())?
-                } else {
-                    write_line("unknown command: $cmd")?
-                    1u8
-                }
-            } catch {
-                std.sys.IoError { .. } => 2u8
-            }
+/// @derived the `blood-jvm` command line. The program itself is `blood-jvm-cli`: a library cannot provide its own
+/// FFI services, and the client depends on this package.
+pub fn cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, AotBridgeC, HostLibs } {
+    try {
+        if args.is_empty() {
+            write_line("blood-jvm: pure-Blood JVMS §4 classfile/JAR loader + hybrid AOT/bytecode runtime")?
+            write_line("commands: run-pack --pack <DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] | scan <jar...> | run <class|jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-jar <jar> <class> <method> <desc> [args...] [--aot-cache DIR] | run-woven --target-jar <mc.jar> --mixin-jar <mod.jar>... [--aot-cache DIR] <class> <method> <desc> [args...] | bench <bench.jar> [--aot-cache DIR] | mc-proof <extracted.jar> <bundler.jar> | mod-run <mod.jar> [--aot-cache DIR]")?
+            return 0u8
         }
+        let cmd = args[0u64]
+        if cmd == "run-pack" || cmd == "--pack" {
+            cmd_run_pack(args)?
+        } else if cmd == "scan" {
+            cmd_scan(args)?
+        } else if cmd == "run" {
+            cmd_run(args, false)?
+        } else if cmd == "run-jar" {
+            cmd_run(args, true)?
+        } else if cmd == "run-woven" {
+            cmd_run_woven(args)?
+        } else if cmd == "bench" {
+            cmd_bench(args)?
+        } else if cmd == "mc-proof" {
+            cmd_mc_proof(args)?
+        } else if cmd == "mod-run" {
+            cmd_mod_run(args)?
+        } else {
+            write_line("unknown command: $cmd")?
+            1u8
+        }
+    } catch {
+        std.sys.IoError { .. } => 2u8
     }
 }

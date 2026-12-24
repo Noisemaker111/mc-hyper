@@ -16,7 +16,7 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 - `java/lang/MmtTrace` calls (in `interp_invoke.blood`) — observations for `mmt diff-trace --runtime server --call Class.method --jar x.jar` (modding-accelerator), which names the first call where `blood-jvm` differs from HotSpot; one stderr line each
 - `intrinsics.blood` — bodies HotSpot replaces with hand-written kernels: MD5/SHA-1/SHA-256/SHA-512 `implCompress0`, `ArraysSupport.vectorizedMismatch`, `Unsafe.getLongUnaligned`/`getIntUnaligned`
 - `conformance/` — Java program run both by `blood-jvm` and a real JDK 21; `conformance/run.sh <blood-jvm> <JDK home>` prints `conformance: match` or the differing lines
-- `main.blood` — CLI (`run-pack`, `scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
+- `main.blood` — CLI, run by the `../blood-jvm-cli` program (`blood build jvm_cli.main`) (`run-pack`, `scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
 - `jvm_tests.blood` — 11 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool` + `phase3_composite_cache_key_and_extended_jdk_shims`)
 
 ## Booting real server packs (`run-pack`)
@@ -43,7 +43,7 @@ How it executes:
 - `ClassLoader.findLoadedClass` queries classes already defined in the indexed application classpath for that loader; it does not start a load or expose those classes as already loaded by arbitrary custom loaders.
 - Bootstrap class lookup honors the selected JDK's `ModuleLoaderMap` instead of treating every indexed class as visible to the bootstrap loader. Indexed service providers enter the actual JDK stream factory. DataFixerUpper `Codec` calls and constants resolve from the pack's own JAR.
 
-No server pack boots yet, and there is no garbage collector, so memory only grows. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
+This package is a library: the client (`mc-client-hyper`) depends on it too. No server pack boots yet, and there is no garbage collector, so memory only grows. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
 
 Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 
@@ -105,7 +105,7 @@ Loaded straight from `minecraft-extracted_server.jar` + nested `joml-1.10.9.jar`
 ### 5. Build, Check & Gate Numbers
 
 - `blood check --all-errors`: `ok: check`
-- `blood build --release -o blood-jvm`: **1.9 MiB**
+- `blood build jvm_cli.main --release -o blood-jvm`: **1.9 MiB**
 - `blood lint classfile.blood jar.blood aot.blood interp.blood shims.blood main.blood jvm_tests.blood`: **0 findings**
 - `BLOOD_RT_SCRUB=1 blood test --release`: **25/25 passed, 0 failed, 0 skipped, 0 refused**
 
@@ -115,7 +115,7 @@ Loaded straight from `minecraft-extracted_server.jar` + nested `joml-1.10.9.jar`
 blood check --all-errors
 blood lint classfile.blood jar.blood aot.blood interp.blood shims.blood main.blood jvm_tests.blood
 BLOOD_RT_SCRUB=1 blood test --release
-blood build --release -o blood-jvm
+blood build jvm_cli.main --release -o blood-jvm
 ./blood-jvm scan path/to/mod.jar
 ./blood-jvm run-jar path/to/app.jar pkg/Class method "(I)Ljava/lang/String;" 7 [--aot-cache .aot-cache]
 ./blood-jvm run-woven --target-jar path/to/mc.jar --mixin-jar mod1.jar [--mixin-jar mod2.jar]... --aot-cache .aot-cache pkg/Class method "(I)I" 7
