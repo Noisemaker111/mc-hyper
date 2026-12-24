@@ -15,7 +15,7 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 - `pack_discover.blood` / `pack.blood` — server pack discovery and the lazy classpath index; `classpath_cache.blood` + `archive_identity.blood` persist it
 - `java/lang/MmtTrace` calls (in `interp_invoke.blood`) — observations for `mmt diff-trace --runtime server --call Class.method --jar x.jar` (modding-accelerator), which names the first call where `blood-jvm` differs from HotSpot; one stderr line each
 - `intrinsics.blood` — bodies HotSpot replaces with hand-written kernels: MD5/SHA-1/SHA-256/SHA-512 `implCompress0`, `ArraysSupport.vectorizedMismatch`, `Unsafe.getLongUnaligned`/`getIntUnaligned`
-- `conformance/` — Java programs run both by `blood-jvm` and a real JDK 21; `conformance/run.sh <blood-jvm> <JDK home>` prints `conformance <name>: match` or the differing lines. `Handles.java` covers method and var handles and hidden classes. The programs run side by side; `Gc.java` also runs with the collector forced every 500 safepoints (`--gc-stress 500`; every safepoint over a JDK boot takes hours). Run it after any change to the heap, natives or frame entry
+- `conformance/` — Java programs run both by `blood-jvm` and a real JDK 21; `sh conformance/run.sh <blood-jvm> <JDK home>` prints `conformance <name>: match` or the differing lines. `Handles.java` covers method and var handles and hidden classes. The programs run side by side; `Gc.java` also runs with the collector forced every 500 safepoints (`--gc-stress 500`; every safepoint over a JDK boot takes hours). Run it after any change to the heap, natives or frame entry
 - `main.blood` — CLI, run by the `../blood-jvm-cli` program (`blood build jvm_cli.main`) (`run-pack`, `scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
 - `jvm_tests.blood` — 11 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool` + `phase3_composite_cache_key_and_extended_jdk_shims`)
 
@@ -149,3 +149,12 @@ blood build jvm_cli.main --release -o blood-jvm
 ./blood-jvm mod-run path/to/fabric-mod.jar [--aot-cache .aot-cache]
 ./blood-jvm bench path/to/jvm-bench.jar [--aot-cache .aot-cache]
 ```
+
+## Windows
+
+The VM builds natively on Windows x86-64 (`windows_files.c`, `windows_net.c`, `windows_green.c`; `aot_bridge.c` and `zlib_bridge.c` carry their own Windows branches). The bridges speak the Linux ABI the VM expects. `java.util.zip` needs `zlib1.dll` on `PATH`; interface listing returns an error.
+
+No Java program runs on it yet. With a Windows JDK 21 the boot stops in `sun.nio.fs.WindowsFileSystem`, "Default directory is not an absolute path": the VM still sets Unix system properties and implements only the Unix JDK's file natives. JDK 25 has no `.jmod` files, which `run-pack` needs.
+
+No file in a Blood package may carry the Unix executable bit: Windows cannot keep it, so the package's hash never matches there.
+

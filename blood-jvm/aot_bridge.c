@@ -2,17 +2,28 @@
 // + reentrant 64-slot stackful fiber pool for `VmHostCtx` callbacks in `blood-jvm`.
 #define _GNU_SOURCE
 #include <stdio.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define aot_dlopen(path) ((void *)LoadLibraryA(path))
+#define aot_dlsym(handle, name) ((void *)GetProcAddress((HMODULE)(handle), name))
+#define aot_dlclose(handle) (FreeLibrary((HMODULE)(handle)) ? 0 : -1)
+#else
 #include <dlfcn.h>
+#define aot_dlopen(path) dlopen(path, RTLD_NOW | RTLD_LOCAL)
+#define aot_dlsym(handle, name) dlsym(handle, name)
+#define aot_dlclose(handle) dlclose(handle)
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* Blood builds a dependency's C (the client's copy of this file) without inline assembly: that build switches
- * fibers with ucontext. */
+ * fibers with ucontext, or with Windows fibers. */
 #if defined(__x86_64__) && defined(__linux__) && __has_extension(gnu_asm)
 #define AOT_ASM_SWITCH 1
-#else
+#elif !defined(_WIN32)
 #include <ucontext.h>
 #endif
 
@@ -62,6 +73,9 @@ typedef struct AotFiber {
 #ifdef AOT_ASM_SWITCH
     void *host_sp;
     void *aot_sp;
+#elif defined(_WIN32)
+    void *host_fiber;
+    void *aot_fiber;
 #else
     ucontext_t host_uc;
     ucontext_t aot_uc;
@@ -104,6 +118,11 @@ static void aot_fiber_trampoline(void) {
         ::: "memory"
     );
 }
+#elif defined(_WIN32)
+static void aot_fiber_entry(int32_t fid);
+static void CALLBACK aot_win_trampoline(void *fid) {
+    aot_fiber_entry((int32_t)(intptr_t)fid);
+}
 #else
 static int32_t g_active_start_fid = 0;
 static void aot_fiber_entry(int32_t fid);
@@ -133,6 +152,8 @@ static uint64_t aot_fiber_dispatch(
     }
 #ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->aot_sp, f->host_sp);
+#elif defined(_WIN32)
+    SwitchToFiber(f->host_fiber);
 #else
     swapcontext(&f->aot_uc, &f->host_uc);
 #endif
@@ -152,6 +173,8 @@ static void aot_fiber_entry(int32_t fid) {
     f->done = 1;
 #ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->aot_sp, f->host_sp);
+#elif defined(_WIN32)
+    SwitchToFiber(f->host_fiber);
 #else
     swapcontext(&f->aot_uc, &f->host_uc);
 #endif
@@ -170,14 +193,14 @@ uint64_t jvm_aot_dlopen(const uint8_t *path, size_t len) {
     if (!buf) return 0ULL;
     memcpy(buf, path, len);
     buf[len] = '\0';
-    void *h = dlopen(buf, RTLD_NOW | RTLD_LOCAL);
+    void *h = aot_dlopen(buf);
     free(buf);
     if (!h) return 0ULL;
 
     // Initialize Blood cdylib runtime on this thread and run lowered <clinit> statics once
-    void (*enter_fn)(void) = (void (*)(void))dlsym(h, "blood_thread_enter");
+    void (*enter_fn)(void) = (void (*)(void))aot_dlsym(h, "blood_thread_enter");
     if (enter_fn) enter_fn();
-    uint32_t (*init_statics_fn)(void) = (uint32_t (*)(void))dlsym(h, "aot_init_statics");
+    uint32_t (*init_statics_fn)(void) = (uint32_t (*)(void))aot_dlsym(h, "aot_init_statics");
     if (init_statics_fn) (void)init_statics_fn();
 
     return (uint64_t)(uintptr_t)h;
@@ -189,7 +212,7 @@ uint64_t jvm_aot_dlsym(uint64_t handle, const uint8_t *sym, size_t len) {
     if (!buf) return 0ULL;
     memcpy(buf, sym, len);
     buf[len] = '\0';
-    void *p = dlsym((void *)(uintptr_t)handle, buf);
+    void *p = aot_dlsym((void *)(uintptr_t)handle, buf);
     free(buf);
     return (uint64_t)(uintptr_t)p;
 }
@@ -197,9 +220,9 @@ uint64_t jvm_aot_dlsym(uint64_t handle, const uint8_t *sym, size_t len) {
 int32_t jvm_aot_dlclose(uint64_t handle) {
     if (!handle) return 0;
     void *h = (void *)(uintptr_t)handle;
-    void (*leave_fn)(void) = (void (*)(void))dlsym(h, "blood_thread_leave");
+    void (*leave_fn)(void) = (void (*)(void))aot_dlsym(h, "blood_thread_leave");
     if (leave_fn) leave_fn();
-    return dlclose(h);
+    return aot_dlclose(h);
 }
 
 // ── Zero-Overhead Direct Native Call Paths (Pure AOT Methods) ───────────────
@@ -228,6 +251,7 @@ int32_t jvm_aot_fiber_alloc(void) {
     for (int32_t i = 0; i < AOT_MAX_FIBERS; i++) {
         if (!g_fibers[i].in_use) {
             g_fibers[i].in_use = 1;
+#ifndef _WIN32
             if (!g_fibers[i].stack) {
                 void *mem = NULL;
                 if (posix_memalign(&mem, 16, AOT_FIBER_STACK_SIZE) != 0) {
@@ -236,6 +260,7 @@ int32_t jvm_aot_fiber_alloc(void) {
                 }
                 g_fibers[i].stack = (uint8_t *)mem;
             }
+#endif
             return i;
         }
     }
@@ -270,6 +295,16 @@ static int32_t aot_fiber_launch(int32_t fid) {
     top[-7] = 0ULL;                                      // r15
     f->aot_sp = (void *)&top[-7];
     aot_ctx_switch(&f->host_sp, f->aot_sp);
+#elif defined(_WIN32)
+    f->host_fiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(NULL);
+    // A finished fiber never returns from its entry, so the slot's last one is deleted here.
+    if (f->aot_fiber) DeleteFiber(f->aot_fiber);
+    f->aot_fiber = CreateFiber(AOT_FIBER_STACK_SIZE, aot_win_trampoline, (void *)(intptr_t)fid);
+    if (!f->host_fiber || !f->aot_fiber) {
+        fprintf(stderr, "blood-jvm: could not create an AOT fiber (%lu)\n", GetLastError());
+        abort();
+    }
+    SwitchToFiber(f->aot_fiber);
 #else
     g_active_start_fid = fid;
     getcontext(&f->aot_uc);
@@ -330,6 +365,9 @@ int32_t jvm_aot_fiber_resume(int32_t fid, uint64_t resp, uint32_t set_exc) {
     }
 #ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->host_sp, f->aot_sp);
+#elif defined(_WIN32)
+    f->host_fiber = GetCurrentFiber();
+    SwitchToFiber(f->aot_fiber);
 #else
     swapcontext(&f->host_uc, &f->aot_uc);
 #endif
