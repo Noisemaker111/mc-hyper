@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every few hundred safepoints.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
@@ -41,5 +41,7 @@ check Stacks Stacks
 check Stacks "Stacks --gc-stress" --gc-stress 50
 check Services Services
 check Services "Services --gc-stress" --gc-stress 50
+check Arrays Arrays
+check Arrays "Arrays --gc-stress" --gc-stress 50
 check Gc Gc
 check Gc "Gc --gc-stress" --gc-stress 1

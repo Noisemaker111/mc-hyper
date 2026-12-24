@@ -1295,13 +1295,17 @@ priv fn exec_frame_body(
                 pc += 2u64
             }
             0xbdu8 => { // anewarray
-                let _idx = read_be_u16(code, pc + 1u64)
+                let idx = read_be_u16(code, pc + 1u64)
+                let .ClassRef { name: r_elem } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+                    fail .TypeMismatch { detail: "anewarray non-Class" }
+                }
+                let array_class = array_of(handle_for(mut vm, r_elem.clone())?)
                 let count = jval_as_int(vm.state.eval_stack.view_of()[sp - 1u64])?
                 if count < 0i32 { fail .ArrayIndexOutOfBounds { index: count, len: 0u64 } }
                 let n = count.to_u64()
                 let data: Vec<u32> = Vec.with_capacity(n)
                 for _ in 0u64..n { data.push(0u32) }
-                let id = vm.state.heap.alloc_ref_array(move data)
+                let id = vm.state.heap.alloc_ref_array(array_class, move data)
                 vm.state.eval_stack[sp - 1u64] = .Ref { id }
                 pc += 3u64
             }
@@ -1383,6 +1387,8 @@ priv fn exec_frame_body(
                     let ok = if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
                         let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                         is_subclass_of_vm(mut vm, ocid, target)?
+                    } else if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .RefArray { .. } {
+                        checkcast_failure(mut vm, obj_ref, target)?.is_none()
                     } else {
                         heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target)
                     }

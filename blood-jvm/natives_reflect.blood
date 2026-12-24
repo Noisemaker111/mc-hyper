@@ -82,7 +82,7 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
         .ByteArray { .. } => "[B"
         .CharArray { .. } => "[C"
         .ShortArray { .. } => "[S"
-        .RefArray { .. } => "[Ljava/lang/Object;"
+        .RefArray { idx } => heap.array_class_names.view_of()[heap.ref_array_classes.view_of()[idx.to_u64()].to_u64()].clone()
         .StringObj { .. } => "java/lang/String"
         .StringBuilderObj { .. } => "java/lang/StringBuilder"
         .ArrayListObj { .. } => "java/util/ArrayList"
@@ -335,7 +335,7 @@ priv fn try_phase3_stream_and_reflect_native_a(
                         let r = match it { .Ref { id } => id, _ => 0u32 }
                         refs.push(r)
                     }
-                    return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                    return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Object;", move refs) }))
                 }
                 if (name == "findFirst" || name == "findAny") && desc == "()Ljava/util/Optional;" {
                     let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
@@ -646,7 +646,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                         refs.push(fid)
                     }
                 }
-                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Field;", move refs) }))
             }
             if name == "getDeclaredMethod" && desc == "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;" {
                 let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
@@ -728,7 +728,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                         }
                     }
                 }
-                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Constructor;", move refs) }))
             }
             if name == "getDeclaredMethods" && desc == "()[Ljava/lang/reflect/Method;" {
                 let refs: Vec<u32> = []
@@ -746,7 +746,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                         refs.push(mid)
                     }
                 }
-                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Method;", move refs) }))
             }
             if try_jdk_reflect_class_ext(cname, name, desc, args, classes, mut state)? is .Some(res) {
                 return .Some(res)
@@ -905,7 +905,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         for pd in pds.view_of() {
                             refs.push(state.heap.alloc_class_obj(member_type_handle(state, rm_owner, pd)))
                         }
-                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }))
                     }
                 }
             }
@@ -979,7 +979,7 @@ priv fn try_phase3_stream_and_reflect_native_d(
             }
             let d: Vec<u32> = Vec.with_capacity(n)
             for _ in 0u64..n { d.push(0u32) }
-            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move d) }))
+            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_of(comp), move d) }))
         }
         if name == "getLength" && desc == "(Ljava/lang/Object;)I" {
             let ar = jval_as_ref(args[0u64])?

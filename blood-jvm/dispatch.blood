@@ -523,6 +523,17 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
             if heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target) { return .None }
             .Some("lambda")
         }
+        .RefArray { .. } => {
+            let source = vm.state.heap.array_class_of(obj_ref)
+            let fits = match array_cast(source, target) {
+                .Yes => true
+                .No => false
+                .Elements { from, to } => {
+                    if vm.try_ensure_class_loaded(from)? is .Some(cid) { is_subclass_of_vm(mut vm, cid, to)? } else { loaded_array_cast(vm.classes.view_of(), source, target) }
+                }
+            }
+            if fits { .None } else { .Some(move source) }
+        }
         _ => .None
     }
 }
@@ -897,12 +908,12 @@ priv fn alloc_multi_array(
         }
         let refs: Vec<u32> = Vec.with_capacity(n)
         for _ in 0u64..n { refs.push(0u32) }
-        return heap.alloc_ref_array(move refs)
+        return heap.alloc_ref_array(desc[dim_idx..desc.len()].clone(), move refs)
     }
     let refs: Vec<u32> = Vec.with_capacity(n)
     for _ in 0u64..n {
         let sub = alloc_multi_array(mut heap, desc, dim_idx + 1u64, counts)?
         refs.push(sub)
     }
-    heap.alloc_ref_array(move refs)
+    heap.alloc_ref_array(desc[dim_idx..desc.len()].clone(), move refs)
 }

@@ -12,6 +12,10 @@ pub struct JvmHeap {
     pub char_arrays: Vec<Vec<u16>>
     pub short_arrays: Vec<Vec<i16>>
     pub ref_arrays: Vec<Vec<u32>>
+    /// The class of `ref_arrays[i]`, as an index into `array_class_names`.
+    pub ref_array_classes: Vec<u32>
+    pub array_class_names: Vec<str>
+    pub array_class_ids: Map<str, u32>
     pub strings: Vec<str>
     pub lambdas: Vec<LambdaClosure>
     pub string_builders: Vec<str>
@@ -71,6 +75,9 @@ pub fn JvmHeap.new() -> JvmHeap {
         char_arrays: [],
         short_arrays: [],
         ref_arrays: [],
+        ref_array_classes: [],
+        array_class_names: [],
+        array_class_ids: Map.new(),
         strings: [],
         lambdas: [],
         lambda_shapes: [],
@@ -438,8 +445,19 @@ pub fn JvmHeap.alloc_short_array(mut h: JvmHeap, move data: Vec<i16>) -> u32 {
     h.new_object(.ShortArray { idx })
 }
 
-pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, move data: Vec<u32>) -> u32 {
+/// A reference array of class `array_class` (`[Ljava/lang/String;`, `[[I`).
+/// @derived JVMS §2.4 array types
+pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, array_class: str, move data: Vec<u32>) -> u32 {
+    let class_id: u32 = if h.array_class_ids.lookup(array_class) is .Some(known) {
+        known
+    } else {
+        let fresh = h.array_class_names.len().to_u32()
+        h.array_class_names.push(array_class.clone())
+        h.array_class_ids.insert(array_class.clone(), fresh)
+        fresh
+    }
     let idx = arena_put(mut h.ref_arrays, mut h.free.ref_arrays, move data)
+    if idx.to_u64() == h.ref_array_classes.len() { h.ref_array_classes.push(class_id) } else { h.ref_array_classes[idx.to_u64()] = class_id }
     h.new_object(.RefArray { idx })
 }
 

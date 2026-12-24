@@ -194,7 +194,7 @@ pub fn try_jdk_reflect_class_ext(
                 refs.push(state.heap.alloc_class_obj(iname.clone()))
             }
         }
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }))
     }
     if name == "isAssignableFrom" && desc == "(Ljava/lang/Class;)Z" && args.len() >= 2u64 {
         let other_r = jval_as_ref(args[1u64])?
@@ -234,7 +234,7 @@ pub fn try_jdk_reflect_class_ext(
             }
             depth += 1u32
         }
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Field;", move refs) }))
     }
     if name == "getMethods" && desc == "()[Ljava/lang/reflect/Method;" {
         let refs: Vec<u32> = []
@@ -244,7 +244,7 @@ pub fn try_jdk_reflect_class_ext(
             let is_st = (m.access_flags & ACC_STATIC) != 0u16
             refs.push(state.heap.alloc_reflect_method(c.handle.clone(), m.name.clone(), m.descriptor.clone(), is_st, m.access_flags))
         }
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Method;", move refs) }))
     }
     if name == "getClassLoader" && desc == "()Ljava/lang/ClassLoader;" {
         let is_boot = is_primitive_class_name(cname)
@@ -320,11 +320,11 @@ pub fn try_jdk_reflect_class_ext(
     }
     if (name == "getClasses" || name == "getDeclaredClasses" || name == "getPermittedSubclasses" || name == "getTypeParameters" || name == "getSigners") && desc.starts_with("()[") {
         let empty: Vec<u32> = []
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move empty) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_return(desc), move empty) }))
     }
     if name == "getNestMembers" && desc == "()[Ljava/lang/Class;" {
         let self_ref: Vec<u32> = [jval_as_ref(args[0u64])?]
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move self_ref) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Class;", move self_ref) }))
     }
     if name == "getProtectionDomain" && desc == "()Ljava/security/ProtectionDomain;" {
         return .Some(.Some(jval_null()))
@@ -352,7 +352,7 @@ pub fn try_jdk_reflect_class_ext(
                 }
             }
         }
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_of(cname), move refs) }))
     }
     if name == "toString" && desc == "()Ljava/lang/String;" {
         let prefix = if is_primitive_class_name(cname) {
@@ -528,7 +528,7 @@ pub fn try_jdk_reflect_member_ext(
                         for pd in pds.view_of() {
                             refs.push(state.heap.alloc_class_obj(member_type_handle(state, rm_owner, pd)))
                         }
-                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_return(desc), move refs) }))
                     }
                     if (name == "getExceptionTypes" || name == "getSharedExceptionTypes" || name == "getGenericExceptionTypes") && desc.starts_with("()[") {
                         state.native_calls += 1u64
@@ -541,7 +541,7 @@ pub fn try_jdk_reflect_member_ext(
                                 }
                             }
                         }
-                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move thrown) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_return(desc), move thrown) }))
                     }
                     if (name == "toString" || name == "toGenericString") && desc == "()Ljava/lang/String;" {
                         state.native_calls += 1u64

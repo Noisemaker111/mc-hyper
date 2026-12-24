@@ -148,8 +148,8 @@ priv fn new_string(mut vm: Vm, text: str) -> u32 {
 }
 
 /// @derived JVMS §2.4 reference arrays
-priv fn new_array(mut vm: Vm, move refs: Vec<u32>) -> JvmVal {
-    .Ref { id: vm.state.heap.alloc_ref_array(move refs) }
+priv fn new_array(mut vm: Vm, array_class: str, move refs: Vec<u32>) -> JvmVal {
+    .Ref { id: vm.state.heap.alloc_ref_array(array_class, move refs) }
 }
 
 /// The contents of a Java `byte[]`.
@@ -586,7 +586,7 @@ priv fn resolver_native(
             out.push(inet_address(mut vm, one.view_of(), host, at)?)
         }
         if out.is_empty() { fail java_throw(mut vm, "java/net/UnknownHostException", "$host: Name or service not known", at) }
-        return .Some(.Some(new_array(mut vm, move out)))
+        return .Some(.Some(new_array(mut vm, "[Ljava/net/InetAddress;", move out)))
     }
     .None
 }
@@ -689,9 +689,9 @@ priv fn interface_object(mut vm: Vm, found: Interfaces, link: u64, at: NetFrame)
     put_field(mut vm, nic, "name", .Ref { id: name })
     put_field(mut vm, nic, "displayName", .Ref { id: name })
     put_field(mut vm, nic, "index", jval_int(index))
-    put_field(mut vm, nic, "addrs", new_array(mut vm, move addresses))
-    put_field(mut vm, nic, "bindings", new_array(mut vm, move bindings))
-    put_field(mut vm, nic, "childs", new_array(mut vm, []))
+    put_field(mut vm, nic, "addrs", new_array(mut vm, "[Ljava/net/InetAddress;", move addresses))
+    put_field(mut vm, nic, "bindings", new_array(mut vm, "[Ljava/net/InterfaceAddress;", move bindings))
+    put_field(mut vm, nic, "childs", new_array(mut vm, "[Ljava/net/NetworkInterface;", []))
     nic
 }
 
@@ -752,7 +752,7 @@ priv fn interface_native(
     if name == "getAll" {
         let all: Vec<u32> = []
         for i in 0u64..found.links.len() { all.push(interface_object(mut vm, found, i, at)?) }
-        return .Some(.Some(new_array(mut vm, move all)))
+        return .Some(.Some(new_array(mut vm, "[Ljava/net/NetworkInterface;", move all)))
     }
     let wanted: Option<u64> = if name == "getByName0" {
         let nic = heap_read_string(vm.state.heap, jval_as_ref(args[0u64])?)?

@@ -1,0 +1,78 @@
+/// Reference array types: the class an array was made with, and what it can be cast to.
+namespace jvm
+
+/// The class of an array of `component`, which is a class name or itself an array class.
+/// @derived JVMS §4.4.1 array class names
+pub fn array_of(component: str) -> str {
+    if component.starts_with("[") { return "[$component" }
+    if component.len() == 1u64 { return "[$component" }
+    "[L$component;"
+}
+
+/// The array class a method descriptor returns.
+/// @derived JVMS §4.3.3 method descriptors
+pub fn array_return(desc: str) -> str {
+    let start = desc.find(")") catch { NotFound => 0u64 }
+    desc[start + 1u64..desc.len()].clone()
+}
+
+/// The class of the reference array `id`.
+/// @derived java/lang/Object.getClass
+pub fn JvmHeap.array_class_of(h: JvmHeap, id: u32) -> str {
+    let .RefArray { idx } = h.kinds.view_of()[id.to_u64() - 1u64] else { return "[Ljava/lang/Object;" }
+    h.array_class_names.view_of()[h.ref_array_classes.view_of()[idx.to_u64()].to_u64()].clone()
+}
+
+/// Whether an array of class `source` is a `target`, or which two element classes decide it.
+/// @derived JVMS §6.5.instanceof
+pub enum ArrayCast {
+    Yes
+    No
+    Elements { from: str, to: str }
+}
+
+/// @derived JVMS §6.5.instanceof
+pub fn array_cast(source: str, target: str) -> ArrayCast {
+    if target == "java/lang/Object" || target == "java/lang/Cloneable" || target == "java/io/Serializable" { return .Yes }
+    if source == target { return .Yes }
+    if !source.starts_with("[") || !target.starts_with("[") { return .No }
+    let from = source[1u64..source.len()].clone()
+    let to = target[1u64..target.len()].clone()
+    if from.starts_with("L") && to.starts_with("L") {
+        let to_class = to[1u64..to.len() - 1u64].clone()
+        if to_class == "java/lang/Object" { return .Yes }
+        return .Elements { from: from[1u64..from.len() - 1u64].clone(), to: move to_class }
+    }
+    if from.starts_with("[") {
+        if to == "Ljava/lang/Object;" || to == "Ljava/lang/Cloneable;" || to == "Ljava/io/Serializable;" { return .Yes }
+        if to.starts_with("[") { return array_cast(from, to) }
+    }
+    if from == to { .Yes } else { .No }
+}
+
+/// `array_cast` for callers that cannot load a class: only what is already loaded answers.
+/// @derived JVMS §6.5.instanceof
+pub fn loaded_array_cast(classes: [LoadedClass], source: str, target: str) -> bool {
+    match array_cast(source, target) {
+        .Yes => true
+        .No => false
+        .Elements { from, to } => {
+            let queue: Vec<str> = [move from]
+            let next: u64 = 0u64
+            while next < queue.len() {
+                let name = queue.view_of()[next].clone()
+                next += 1u64
+                if name == to { return true }
+                let .Some(cid) = find_loaded_class_idx(classes, name) else { continue }
+                if classes[cid].super_id is .Some(parent) {
+                    let above = classes[parent.to_u64()].handle.clone()
+                    if !queue.contains(above) { queue.push(move above) }
+                }
+                for iface in classes[cid].interface_names.view_of() {
+                    if !queue.contains(iface.clone()) { queue.push(iface.clone()) }
+                }
+            }
+            false
+        }
+    }
+}

@@ -1118,7 +1118,7 @@ test "phase2_expanded_java_base_shims_and_mixin_args" {
         assert(try_extended_host_native("java/util/Optional", "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: k1 }], ec, mut vm.state)? == .Some(.Some(.Ref { id: k1 })))
 
         // Mixin Args shim
-        let raw_arr = vm.state.heap.alloc_ref_array([v1, v2])
+        let raw_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [v1, v2])
         let args_id = vm.state.heap.alloc_args([])
         let _ai = try_extended_host_native("org/spongepowered/asm/mixin/injection/invoke/arg/Args", "<init>", "([Ljava/lang/Object;)V", [.Ref { id: args_id }, .Ref { id: raw_arr }], ec, mut vm.state)?
         assert(try_extended_host_native("org/spongepowered/asm/mixin/injection/invoke/arg/Args", "size", "()I", [.Ref { id: args_id }], ec, mut vm.state)? == .Some(.Some(jval_int(2i32))))
@@ -1147,7 +1147,7 @@ test "phase3_stream_collectors_and_reflect_shims" {
         let s1 = vm.state.heap.alloc_string("alpha")
         let s2 = vm.state.heap.alloc_string("beta")
         let s3 = vm.state.heap.alloc_string("gamma")
-        let arr_id = vm.state.heap.alloc_ref_array([s1, s2, s3])
+        let arr_id = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [s1, s2, s3])
         let .Some(.Some(.Ref { id: st_id })) = try_extended_host_native("java/util/stream/Stream", "of", "([Ljava/lang/Object;)Ljava/util/stream/Stream;", [.Ref { id: arr_id }], cls_v, mut vm.state)? else { assert(false); return }
         assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_id }], cls_v, mut vm.state)? == .Some(.Some(jval_long(3i64))))
         let .Some(.Some(.Ref { id: list_id })) = try_extended_host_native("java/util/stream/Stream", "toList", "()Ljava/util/List;", [.Ref { id: st_id }], cls_v, mut vm.state)? else { assert(false); return }
@@ -1181,11 +1181,11 @@ test "phase3_stream_collectors_and_reflect_shims" {
 
         // 4. Class.getDeclaredMethod("add", int.class, int.class) + Method.invoke
         let mname_id = vm.state.heap.alloc_string("add")
-        let ptypes_arr = vm.state.heap.alloc_ref_array([int_cls, int_cls])
+        let ptypes_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [int_cls, int_cls])
         let .Some(.Some(.Ref { id: m_obj })) = try_extended_host_native("java/lang/Class", "getDeclaredMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;", [.Ref { id: cls_obj }, .Ref { id: mname_id }, .Ref { id: ptypes_arr }], cls_v, mut vm.state)? else { assert(false); return }
         let b17 = vm.state.heap.alloc_boxed_int(17i32)
         let b25 = vm.state.heap.alloc_boxed_int(25i32)
-        let iargs_arr = vm.state.heap.alloc_ref_array([b17, b25])
+        let iargs_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [b17, b25])
         let inv_args: Vec<JvmVal> = [.Ref { id: m_obj }, jval_null(), .Ref { id: iargs_arr }]
         let inv_res = try_callback_host_native("java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", true, inv_args.view_of(), mut vm, 0u64, 0u64)?
         let .Some(.Some(.Ref { id: sum_ref })) = inv_res else { assert(false); return }
@@ -1260,7 +1260,7 @@ test "phase12_optional_lambdas_and_nio_path_files_shims" {
         assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_opt }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_long(1i64))))
 
         // 3. java/nio/file/Path + Paths + Files config-path VFS shims
-        let empty_arr = vm.state.heap.alloc_ref_array([])
+        let empty_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [])
         let cfg_s = vm.state.heap.alloc_string("/srv/server/config")
         let .Some(.Some(.Ref { id: cfg_p })) = try_extended_host_native("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_s }, .Ref { id: empty_arr }], vm.classes.view_of(), mut vm.state)? else { assert(false); return }
         let prop_s = vm.state.heap.alloc_string("lithium.properties")
@@ -1487,7 +1487,7 @@ test "slice2_invoke_varhandle_posix_utf16" {
         let .Some(.Some(.Ref { id: mh_bound })) = try_invoke_package_native("java/lang/invoke/MethodHandle", "bindTo", "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: mh_add }, .Ref { id: box_inst }], mut vm, 0u64, 0u64)? else { assert(false); return }
         assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_bound }, jval_int(17i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(42i32))))
 
-        let p2_arr = vm.state.heap.alloc_ref_array([int_cls, int_cls])
+        let p2_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [int_cls, int_cls])
         let .Some(.Some(.Ref { id: mt_ii_to_i })) = try_invoke_package_native("java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;", false, [.Ref { id: int_cls }, .Ref { id: p2_arr }], mut vm, 0u64, 0u64)? else { assert(false); return }
         let .Some(.Some(.Ref { id: mh_mul })) = try_invoke_package_native("java/lang/invoke/MethodHandles$$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", true, [.Ref { id: box_lkp }, .Ref { id: box_cls }, .Ref { id: mul_name }, .Ref { id: mt_ii_to_i }], mut vm, 0u64, 0u64)? else { assert(false); return }
         assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(II)I", true, [.Ref { id: mh_mul }, jval_int(6i32), jval_int(7i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(42i32))))
@@ -1763,7 +1763,7 @@ test "batch_a_jdk_nio_reflect_invoke" {
         assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_guard }, jval_int(5i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(10i32))))
         assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_guard }, jval_int(0i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(1i32))))
 
-        let filt_arr = vm.state.heap.alloc_ref_array([mh_inc])
+        let filt_arr = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [mh_inc])
         let .Some(.Some(.Ref { id: mh_filt })) = try_invoke_package_native("java/lang/invoke/MethodHandles", "filterArguments", "(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;", false, [.Ref { id: mh_twice }, jval_int(0i32), .Ref { id: filt_arr }], mut vm, 0u64, 0u64)? else { assert(false); return }
         assert(try_invoke_package_native("java/lang/invoke/MethodHandle", "invokeExact", "(I)I", true, [.Ref { id: mh_filt }, jval_int(5i32)], mut vm, 0u64, 0u64)? == .Some(.Some(jval_int(12i32))))
 
