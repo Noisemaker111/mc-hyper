@@ -613,6 +613,27 @@ pub fn try_unsafe_mem_native(
     .None
 }
 
+/// Fills a FileKey with the device and inode of the open descriptor.
+/// @derived sun/nio/ch/FileKey.init
+pub fn unix_file_key_init(
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+    state.native_calls += 1u64
+    let key = jval_as_ref(args[0u64])?
+    let fd = read_fd_int(classes, state, jval_as_ref(args[1u64])?)
+    if fd < 100i32 || (fd - 100i32).to_u64() >= state.open_files.len() { fail throw_unix_exception(classes, mut state, 9i32) }
+    let path = state.open_files.view_of()[(fd - 100i32).to_u64()].path.clone()
+    if key != 0u32 && state.heap.kinds.view_of()[key.to_u64() - 1u64] is .Instance { idx } {
+        let cid = state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+        let slots = classes[cid].instance_field_slots
+        if slots.lookup("st_dev") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(1i64) }
+        if slots.lookup("st_ino") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(inode_of_path(path)) }
+    }
+    return .Some(.None)
+}
+
 /// @derived sun/nio/fs/UnixNativeDispatcher
 pub fn try_unix_nio_native(
     owner: str,
@@ -966,21 +987,6 @@ pub fn try_unix_nio_native(
             }
             return .Some(.None)
         }
-    }
-
-    if owner == "sun/nio/ch/FileKey" && name == "init" && desc == "(Ljava/io/FileDescriptor;)V" {
-        state.native_calls += 1u64
-        let key = jval_as_ref(args[0u64])?
-        let fd = read_fd_int(classes, state, jval_as_ref(args[1u64])?)
-        if fd < 100i32 || (fd - 100i32).to_u64() >= state.open_files.len() { fail throw_unix_exception(classes, mut state, 9i32) }
-        let path = state.open_files.view_of()[(fd - 100i32).to_u64()].path.clone()
-        if key != 0u32 && state.heap.kinds.view_of()[key.to_u64() - 1u64] is .Instance { idx } {
-            let cid = state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
-            let slots = classes[cid].instance_field_slots
-            if slots.lookup("st_dev") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(1i64) }
-            if slots.lookup("st_ino") is .Some(s) { state.heap.instances[idx.to_u64()].fields[s] = jval_long(inode_of_path(path)) }
-        }
-        return .Some(.None)
     }
 
     // ── sun/nio/ch/UnixFileDispatcherImpl & FileDispatcherImpl (POSIX fd pread/read/size/seek JNI) ──
