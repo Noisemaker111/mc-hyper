@@ -157,4 +157,3 @@ The VM builds natively on Windows x86-64 (`windows_files.c`, `windows_net.c`, `w
 No Java program runs on it yet. With a Windows JDK 21 the boot stops in `sun.nio.fs.WindowsFileSystem`, "Default directory is not an absolute path": the VM still sets Unix system properties and implements only the Unix JDK's file natives. JDK 25 has no `.jmod` files, which `run-pack` needs.
 
 No file in a Blood package may carry the Unix executable bit: Windows cannot keep it, so the package's hash never matches there.
-
