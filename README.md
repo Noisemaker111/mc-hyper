@@ -61,7 +61,7 @@ The [scoreboard](scoreboard.md) tracks real progress against these gates.
 
 ## Building and testing on `dev-box`
 
-`door` invokes `blood test` directly on changed Blood paths. Refract has its own fast wire and registry suite; the server entry and session paths also run targeted native integration tests after landing, because compiling those callers can exceed the pre-landing budget.
+`door` invokes `blood test` directly on changed Blood paths. Refract has its own fast wire and registry suite. The Blood JVM gate checks types and ownership and runs its classfile and archive tests; the full JVM and server protocol suites run after landing because cold native compilation can exceed the pre-landing budget. The server entry and session paths also run targeted native integration tests after landing.
 
 Heavy Blood (`v0.0.19`) builds and scrubbed tests run on Linux (`dev-box`, `ssh t3`). Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
