@@ -10,18 +10,32 @@ priv fn legacy_dimension(kind: str) -> i64 {
     if kind == "minecraft:the_nether" { -1 } else if kind == "minecraft:the_end" { 1 } else { 0 }
 }
 
+/// A 1.12.2 object: its type number and the data that tells variants of one type apart.
+struct Object {
+    kind: i64
+    data: i64 = 0
+}
+
 /// 1.12.2 object ids of the things the server spawns.
-priv fn object_type(name: str) -> i64 {
+priv fn object_type(name: str) -> Option<Object> {
     let names = [
         "item", "snowball", "wind_charge", "breeze_wind_charge", "arrow", "egg", "ender_pearl", "potion",
         "experience_bottle", "boat", "minecart", "falling_block", "tnt", "armor_stand", "item_frame",
-        "fishing_bobber", "fireball", "small_fireball", "trident",
+        "fishing_bobber", "fireball", "small_fireball", "trident", "chest_boat", "glow_item_frame",
+        "chest_minecart", "furnace_minecart", "tnt_minecart", "spawner_minecart", "hopper_minecart",
+        "command_block_minecart", "end_crystal", "evoker_fangs", "eye_of_ender", "firework_rocket",
+        "spectral_arrow", "dragon_fireball", "shulker_bullet", "wither_skull", "llama_spit",
+        "leash_knot", "area_effect_cloud",
     ]
-    let ids: [i64; 19] = [2, 61, 61, 61, 60, 62, 65, 73, 75, 1, 10, 70, 50, 78, 71, 90, 63, 64, 60]
-    for i in 0..19 {
-        if names[i] == name { return ids[i] }
+    let ids: [i64; 38] = [2, 61, 61, 61, 60, 62, 65, 73, 75, 1, 10, 70, 50, 78, 71, 90, 63, 64, 60, 1, 71,
+        10, 10, 10, 10, 10, 10, 51, 79, 72, 76, 91, 93, 67, 66, 68, 77, 3]
+    for i in 0..38 {
+        if names[i] != name { continue }
+        // A dropped item's data is 1; the minecarts number their cargo.
+        let data: i64 = if i == 0 { 1 } else if i >= 21 && i <= 26 { (i - 20).to_i64() } else { 0 }
+        return .Some(Object { kind: ids[i], data })
     }
-    0
+    .None
 }
 
 priv fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
@@ -62,11 +76,15 @@ priv fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
         emit(t.client, mut s, true, "play", "named_entity_spawn", d, root)
         return
     }
-    let object = object_type(name)
-    if object != 0 {
-        d.set_int(root, "type", object)
-        if name == "item" { d.set_int(root, "objectData", 1) }
-        else if name == "falling_block" {
+    if name == "lightning_bolt" {
+        d.set_int(root, "type", 1)
+        emit(t.client, mut s, true, "play", "spawn_entity_weather", d, root)
+        return
+    }
+    if object_type(name) is .Some(object) {
+        d.set_int(root, "type", object.kind)
+        if object.data != 0 { d.set_int(root, "objectData", object.data) }
+        if name == "falling_block" {
             let old = t.block(d.num(root, "objectData"))
             d.set_int(root, "objectData", (old >> 4) | ((old & 15) << 12))
         }
@@ -93,7 +111,17 @@ priv fn metadata(t: Tables, mut s: Session, mut d: Doc, root: u32) {
         let e = d.at(list, i)
         let key = d.num(e, "key")
         let .Some(v) = d.find(e, "value") else { continue }
-        if d.n[v.to_u64()].slot && name == "item" {
+        if key == 2 && d.n[v.to_u64()].kind != K_NULL {
+            // The custom name, which 1.12.2 holds as a plain string.
+            let shown = std.bytes.Bytes.new()
+            plain_text(d, v, mut shown)
+            d.set_str(e, "value", try { shown.to_str()? } catch { std.Malformed { .. } => "" })
+            d.set_int(e, "type", 3)
+            out.push(e)
+        } else if key == 3 {
+            d.set_int(e, "type", 6)
+            out.push(e)
+        } else if d.n[v.to_u64()].slot && name == "item" {
             d.set_int(e, "key", 6)
             d.set_int(e, "type", 5)
             out.push(e)
@@ -205,9 +233,9 @@ priv fn plain(name: str) -> bool {
         "keep_alive", "position", "unload_chunk", "entity_destroy", "rel_entity_move", "entity_move_look",
         "entity_look", "entity_teleport", "entity_head_rotation", "entity_velocity", "entity_status",
         "collect", "close_window", "kick_disconnect", "update_health", "experience", "abilities",
-        "held_item_slot", "update_time", "spawn_position",
+        "held_item_slot", "update_time", "spawn_position", "spawn_entity_experience_orb",
     ]
-    for i in 0..20 {
+    for i in 0..list.len() {
         if list[i] == name { return true }
     }
     false
@@ -226,7 +254,7 @@ pub fn lift(mut d: Doc, at: u32, by: i64) {
 }
 
 priv fn lift_packet(mut d: Doc, name: str, root: u32) {
-    let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move" || name == "position_look" || name == "named_entity_spawn"
+    let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move" || name == "position_look" || name == "named_entity_spawn" || name == "spawn_entity_experience_orb"
     if direct { lift(mut d, root, LEGACY_LIFT) }
     if d.find(root, "location") is .Some(l) { lift(mut d, l, LEGACY_LIFT) }
 }

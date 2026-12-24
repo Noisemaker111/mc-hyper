@@ -67,16 +67,33 @@ function configuration(version: string, port: number, recipes: boolean): Promise
     const registries: Capture["registries"] = {};
     let tags: Capture["tags"] | undefined;
     const deadline = setTimeout(() => reject(new Error(`${version}: no vanilla Configuration within 30s`)), 30_000);
-    client.on("error", reject);
+    // The client library cannot parse the whole stock recipe packet, so it is taken off the
+    // socket as bytes (the server is told not to compress for this capture).
+    if (recipes) {
+      const mappings = require("minecraft-data")(version).protocol.play.toClient.types.packet[1][0].type[1].mappings;
+      const id = Number(Object.keys(mappings).find((k) => mappings[k] === "declare_recipes"));
+      let playing = false;
+      client.on("state", (state: string) => {
+        if (state !== "play" || playing) return;
+        playing = true;
+        client.splitter.on("data", (frame: Buffer) => {
+          let at = 0, got = 0;
+          do { got |= (frame[at] & 127) << (7 * at); } while (frame[at++] & 128);
+          if (got === id && !done) finish(frame.toString("hex"));
+        });
+      });
+    }
+    client.on("error", (e: Error) => { if (!done && !(recipes && client.state === "play")) reject(e); });
     client.on("end", (why: string) => reject(new Error(`${version}: stock server closed the capture: ${why}`)));
+    let done = false;
     const finish = (wire?: string) => {
+      done = true;
       clearTimeout(deadline);
       client.removeAllListeners("end");
       client.end();
       resolve({ version, registries, tags: tags!, recipes: wire });
     };
     client.on("packet", (data: any, meta: any, buffer: Buffer) => {
-      if (recipes && meta.state === "play" && meta.name === "declare_recipes") return finish(buffer.toString("hex"));
       if (meta.state !== "configuration") return;
       if (meta.name === "registry_data") {
         const wire = buffer.toString("hex");
@@ -111,7 +128,7 @@ async function capture(version: string, jar: string, dir: string, recipes: boole
   const port = await freePort();
   writeFileSync(join(work, "eula.txt"), "eula=true\n");
   writeFileSync(join(work, "server.properties"),
-    `online-mode=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nspawn-protection=0\n`);
+    `online-mode=false\nserver-ip=127.0.0.1\nserver-port=${port}\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nspawn-protection=0\nnetwork-compression-threshold=-1\n`);
   const server = Bun.spawn(["java", "-Xmx2G", "-jar", jar, "nogui"], { cwd: work, stdout: "pipe", stderr: "inherit" });
   try {
     let text = "";
@@ -163,6 +180,10 @@ export async function stock(version: string): Promise<Stock> {
   }
   if (proto >= 764) out.capture = JSON.parse(readFileSync(captureFile, "utf8"));
   return out;
+}
+
+export function reportRegistries(s: Stock): string[] {
+  return Object.keys(JSON.parse(readFileSync(join(s.reports, "registries.json"), "utf8"))).map((k) => k.replace(/^minecraft:/, ""));
 }
 
 export function reportHas(s: Stock, registry: string): boolean {

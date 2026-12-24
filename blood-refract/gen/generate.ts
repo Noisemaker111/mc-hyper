@@ -2,7 +2,7 @@
 // Output is data only: packet schemas, registry id maps, registry codecs, legacy (1.12.2) maps.
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { reportHas, reportNames, soundFiles, stock, type Stock } from "./stock";
+import { reportHas, reportNames, reportRegistries, soundFiles, stock, type Stock } from "./stock";
 import { writeConfig } from "./vanilla-tags";
 const require = createRequire(import.meta.url);
 const mcData = require("minecraft-data");
@@ -61,6 +61,22 @@ const tok = (s: unknown) => {
   return t;
 };
 
+// minecraft-data numbers some registries wrongly (13 of 23 recipe serializers in 1.21.1, every
+// particle in 1.20.4's particle type), so a table that lists a registry takes Mojang's numbers.
+function mojangNumbers(v: string, mappings: Record<string, string>): Record<string, string> {
+  const names = Object.values(mappings);
+  if (!stocks[v] || names.length < 8) return mappings;
+  const bare = (n: string) => n.replace(/^minecraft:/, "");
+  for (const registry of reportRegistries(stocks[v])) {
+    const real = reportNames(stocks[v], registry);
+    const known = new Set(real);
+    if (names.filter((n) => known.has(bare(n))).length < 0.7 * Math.max(names.length, real.length)) continue;
+    const prefix = names.some((n) => n.startsWith("minecraft:")) ? "minecraft:" : "";
+    return Object.fromEntries(real.map((n, id) => [id, n.includes(":") ? n : prefix + n]));
+  }
+  return mappings;
+}
+
 function emitSchema(v: string) {
   const p = data[v].protocol;
   const named: string[] = [];
@@ -109,7 +125,7 @@ function emitSchema(v: string) {
         return `flg ${rec(o.type)} ${flags.length} ${flags.map((f: string) => tok(f || "_")).join(" ")}`;
       }
       case "mapper": {
-        const m = Object.entries(o.mappings);
+        const m = Object.entries(mojangNumbers(v, o.mappings));
         return `map ${rec(o.type)} ${m.length} ${m.map(([key, val]) => `${Number(key)} ${tok(val)}`).join(" ")}`;
       }
       case "entityMetadataLoop": return `eml ${o.endVal} ${rec(o.type)}`;
@@ -357,6 +373,31 @@ function items112() {
   return { out, custom };
 }
 
+// Living entities only: 1.12 spawns everything else as a numbered object, and minecraft-data
+// labels those "mob" too. Mobs keep their 1.12 numeric ids; names that changed since are bridged,
+// and a mob the old game lacks is shown as the closest one it has.
+function legacyMobs(): number[] {
+  const living = (e: any) => e.category === "Hostile mobs" || e.category === "Passive mobs";
+  const alias: Record<string, string> = { evoker: "evocation_illager", vindicator: "vindication_illager", illusioner: "illusion_illager", iron_golem: "villager_golem", snow_golem: "snowman", zombified_piglin: "zombie_pigman" };
+  const old = data["1.12.2"].entitiesArray.filter((e: any) => e.type === "mob" && living(e) && e.name !== "ender_dragon" && e.name !== "wither");
+  const all = data["1.12.2"].entitiesArray.filter((e: any) => e.type === "mob" && living(e));
+  const byName = new Map<string, any>(all.map((e: any) => [e.name, e]));
+  const out: number[] = [];
+  for (const e of data[SERVER].entitiesArray) {
+    const same = byName.get(alias[e.name] ?? e.name);
+    if (same) { out[e.id] = same.internalId ?? same.id; continue; }
+    if (!living(e)) continue;
+    let best: any, score = -Infinity;
+    for (const c of old) {
+      const match = (e.type === "hostile" ? c.category === "Hostile mobs" : c.category === "Passive mobs") ? 16 : 0;
+      const total = match - 12 * (Math.abs(e.width - c.width) + Math.abs(e.height - c.height)) + 6 * shared(tokens(e.name), tokens(c.name));
+      if (total > score) { best = c; score = total; }
+    }
+    out[e.id] = best.internalId ?? best.id;
+  }
+  return Array.from(out, (id) => id ?? 0);
+}
+
 // Items newer than `to`: CustomModelData on a stand-in base item.
 function customItems(to: string) {
   const src = data[SERVER], dst = data[to];
@@ -417,13 +458,7 @@ for (const v of CLIENTS) {
     const { out, custom } = items112();
     table("I", out);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${DIAMOND_HOE} ${c.damage} ${c.block ? 1 : 0} ${c.display}`);
-    // Mobs keep their 1.12 numeric ids; names that changed since are bridged.
-    const alias: Record<string, string> = { evoker: "evocation_illager", vindicator: "vindication_illager", iron_golem: "villager_golem", snow_golem: "snowman", zombified_piglin: "zombie_pigman", end_crystal: "ender_crystal" };
-    const mobs = new Map(dst.entitiesArray.filter((e: any) => e.type === "mob").map((e: any) => [e.name, e.internalId ?? e.id]));
-    const ent: number[] = [];
-    for (const e of server.entitiesArray) ent[e.id] = (mobs.get(alias[e.name] ?? e.name) as number) ?? 0;
-    for (let i = 0; i < ent.length; i++) ent[i] ??= 0;
-    table("E", ent);
+    table("E", legacyMobs());
     // Particle names lost their underscores' places at the flattening.
     table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
@@ -443,7 +478,7 @@ for (const v of CLIENTS) {
     const dropper = registry(v, "menu").indexOf("generic_3x3");
     table("M", menus.map((id) => id < 0 ? dropper : id));
     // Where the client keeps enchantments built in, their ids are its own, not the server's order.
-    if (reportNames(stocks[v], "data_component_type").includes("item_name") && reportHas(stocks[v], "enchantment")) {
+    if (reportHas(stocks[v], "data_component_type") && reportHas(stocks[v], "enchantment")) {
       lines.push(`N ${reportNames(stocks[v], "enchantment").join(" ")}`);
     }
     if (!dst.protocol.configuration) lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));

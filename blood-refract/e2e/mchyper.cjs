@@ -369,6 +369,8 @@ async function main () {
     })
     admin = rcon(rconPort)
     await admin.login()
+    // The fixture column holds every block's default state; a random tick would age a sapling.
+    assert.match(await admin.run('gamerule randomTickSpeed 0'), /now set to: 0/)
     const results = await Promise.all(versions.map((v, lane) => verify(v, port, admin, fixture, lane)))
     const native = results.find(r => r.version === '1.21.1')
     assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')

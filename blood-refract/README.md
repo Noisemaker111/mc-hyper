@@ -29,6 +29,25 @@ The Play adapters translate scoreboard updates, boss bars, advancements, positio
 particles where the target protocol can represent them. The 1.19.4–1.20.6 adapters also project 1.21.1
 recipe declarations by serializer and converts ingredient/result stacks through the item tables.
 
+### What a client is shown
+
+`e2e/parity.cjs` sends all 130 entity types, 1,611 sound ids and (where translated) the 1,290
+recipes of a stock 1.21.1 server to each version, and judges what arrives against Mojang's data.
+
+| Client | Entities: same / stand-in / not shown | Sounds: same / same audio / silent | Recipe book |
+| --- | --- | --- | --- |
+| 1.12.2 | 88 / 33 / 9 | 409 / 177 / 1,025 | not translated |
+| 1.19.4 | 124 / 6 / 0 | 1,451 / 21 / 139 | 1,290 |
+| 1.20.1 | 124 / 6 / 0 | 1,474 / 12 / 125 | 1,290 |
+| 1.20.2 | 124 / 6 / 0 | 1,485 / 12 / 114 | 1,290 |
+| 1.20.4 | 126 / 4 / 0 | 1,538 / 6 / 67 | 1,290 |
+| 1.20.6 | 130 / 0 / 0 | 1,605 / 0 / 6 | 1,290 |
+| 1.21.1 | 130 / 0 / 0 | 1,611 / 0 / 0 | 1,290 |
+| 1.21.3, 1.21.4 | 128 / 2 / 0 | 1,609 / 0 / 2 | not translated |
+
+A silent sound is one whose audio the client does not ship. MC Hyper itself sends no recipe
+packets; the recipe column applies to the standalone adapter in front of a stock server.
+
 Start MC Hyper with `--refract-client-jar /path/to/1.21.1/client.jar` to build and serve the
 packs on the normal server port. If players need a different advertised HTTP(S) origin, supply
 `--refract-pack-url https://your-minecraft-host`; that origin must forward pack GETs to the
@@ -64,12 +83,14 @@ bun install --cwd e2e && bun install --cwd gen
 (cd gen && bun generate.ts)   # regenerates tables/
 blood test refract_tests.blood
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
+node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
 ```
 
 The first run of `generate.ts` downloads nothing it already has: for each version `gen/stock.ts`
 takes the official server JAR (from `~/.mmt/mappings` when present), runs Mojang's data generator
 and, from 1.20.2, records a stock server's Configuration phase. The results stay in
-`~/.cache/mchyper-refract` (`REFRACT_CACHE` overrides), outside Git.
+`~/.cache/mchyper-refract` (`REFRACT_CACHE` overrides), outside Git. Delete a version's folder there
+to record it again.
 
 ## Remaining gaps
 
