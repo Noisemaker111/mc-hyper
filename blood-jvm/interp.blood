@@ -5214,6 +5214,32 @@ priv fn snapshot_call_stack_if_empty(mut state: VmState, extra: str) {
     }
 }
 
+/// `mmt diff-trace` value encoding (modding-accelerator bench/oracle/difftrace/MmtTrace.java `describe`).
+priv fn mmt_trace_value(heap: JvmHeap, classes: [LoadedClass], v: JvmVal) -> str {
+    match v {
+        .Int { v: x } => "I$x"
+        .Long { v: x } => "J$x"
+        .Float { bits } => "F$bits"
+        .Double { bits } => "D$bits"
+        .Ref { id } => {
+            if id == 0u32 {
+                return "n"
+            }
+            match heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .StringObj { idx } => {
+                    let text = heap.strings.view_of()[idx.to_u64()].replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                    "s$text"
+                }
+                .Instance { .. } => {
+                    let name = heap_ref_internal_class_name(heap, classes, id)
+                    "o$name"
+                }
+                _ => "o"
+            }
+        }
+    }
+}
+
 priv fn exec_frame(
     mut vm: Vm,
     class_id: u32,
@@ -6411,6 +6437,17 @@ priv fn exec_frame_body(
                 let has_receiver = op != 0xb8u8
                 let arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
                 sp -= arg_count
+
+                // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
+                if op == 0xb8u8 && owner == "java/lang/MmtTrace" {
+                    let value = if arg_count > 1u64 { mmt_trace_value(vm.state.heap, vm.classes.view_of(), vm.state.eval_stack.view_of()[sp]) } else { "" }
+                    let site = mmt_trace_value(vm.state.heap, vm.classes.view_of(), vm.state.eval_stack.view_of()[sp + arg_count - 1u64])
+                    let kind = if mname == "e" || mname == "x" || mname == "v" || mname == "c" { mname.clone() } else { "r" }
+                    let line = "mmt $kind $site $value"
+                    AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
+                    pc += step_len
+                    continue
+                }
 
                 // Higher-order callback shims that re-enter the bytecode interpreter
                 if op == 0xb8u8 && owner == "java/lang/String" && mname == "valueOf" && mdesc == "(Ljava/lang/Object;)Ljava/lang/String;" {

@@ -1,6 +1,7 @@
 // Dynamic AOT shared-library loader (`dlopen`/`dlsym`) + zero-overhead direct call
 // + reentrant 64-slot stackful fiber pool for `VmHostCtx` callbacks in `blood-jvm`.
 #define _GNU_SOURCE
+#include <stdio.h>
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -153,6 +154,12 @@ static void aot_fiber_entry(int32_t fid) {
 }
 
 // ── Dynamic Library Loader (`dlopen` / `dlsym` / `dlclose`) ─────────────────
+
+/* One observation line of `mmt dev oracle diff-trace`, on stderr. */
+void jvm_aot_trace_line(const uint8_t *line, size_t len) {
+    fwrite(line, 1, len, stderr);
+    fputc('\n', stderr);
+}
 
 uint64_t jvm_aot_dlopen(const uint8_t *path, size_t len) {
     char *buf = (char *)malloc(len + 1);
