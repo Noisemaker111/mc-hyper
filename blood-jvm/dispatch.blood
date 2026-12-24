@@ -538,6 +538,25 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
     }
 }
 
+/// `instanceof` for a non-null object.
+/// @derived JVMS §6.5.instanceof
+pub fn instance_of(mut vm: Vm, obj_ref: u32, target: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
+    match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
+        .Instance { idx } => is_subclass_of_vm(mut vm, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, target)?
+        .RefArray { .. } => checkcast_failure(mut vm, obj_ref, target)?.is_none()
+        _ => heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target)
+    }
+}
+
+/// The class `anewarray` makes: an array of the constant pool's class as this frame's loader knows it.
+/// @derived JVMS §6.5.anewarray
+pub fn anewarray_class(mut vm: Vm, cidx: u64, idx: u64) -> str needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let .ClassRef { name } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "anewarray non-Class" }
+    }
+    array_of(handle_for(mut vm, name.clone())?)
+}
+
 /// @derived JVMS §6.5.checkcast
 priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
     let row = sub_cid.to_u64()
