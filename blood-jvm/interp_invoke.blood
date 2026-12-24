@@ -372,11 +372,26 @@ priv fn invoke_member(
                     return .None
                 }
             }
-            fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
+            // Say which class was searched and what it links to, so a broken hierarchy shows.
+            let searched = class_chain(vm, target_cid)
+            fail .MethodNotFound { class_name: "$owner (searched$searched)", name: move mname, descriptor: move mdesc }
         }
         // Loading constraints come with resolving a constant-pool reference. A `MemberName` is already resolved.
         if symbolic { constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)? }
         .Some((resolved_slow.0, resolved_slow.1, target_cid))
+}
+
+/// `cid`'s handle and its linked superclasses.
+/// @derived JVMS §5.4.3.3 method resolution
+priv fn class_chain(vm: Vm, cid: u32) -> str {
+    let out: str = ""
+    let cur: Option<u32> = .Some(cid)
+    while cur is .Some(at) {
+        let linked = vm.classes.view_of()[at.to_u64()]
+        out = "$out ${linked.handle} extends ${linked.super_name};"
+        cur = linked.super_id
+    }
+    out
 }
 
 /// The private method `owner` declares under `key`, if it declares one.

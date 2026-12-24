@@ -11,7 +11,7 @@ The single place for live progress and gaps. Update the affected row after each 
 | Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
 | Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |
 | Plugins | A small test plugin's command works | No published plugin command completes; `a_real_plugin_enables_and_runs_its_command_on_the_blood_vm` failed at the last Refract run |
-| Modpacks on `blood-jvm` | ATM10 runs past its script coremods into NeoForge mod discovery (module descriptors for the mod jars); no stop found in 16 billion bytecode steps. Forge 47.4.28 gets through module setup to ModLauncher's first log lines again (a module limit had stopped it in 2 s) | No woven code has run and no pack reaches a server tick; a boot does not yet finish inside a 5-minute probe |
+| Modpacks on `blood-jvm` | ATM10's server cut to one to four of its mods runs NeoForge to Minecraft's own `main`, registers blocks and runs mod mixin code; the full 468 mods reach the JDK module resolver with no failure in 60 billion bytecode steps. Forge 47.4.28 gets through module setup to ModLauncher's first log lines again (a module limit had stopped it in 2 s) | No pack reaches a server tick; the full ATM10 boot is far too slow (28 minutes and still resolving modules) |
 | Speed | Component benchmarks only | Gameplay A/B against stock once stock-client play passes |
 
 Missing natives and JDK stand-ins, by pack: [docs/jvm-gaps.md](docs/jvm-gaps.md). The dated sections below are measurement history; where they disagree with this table, the table is newer.
@@ -228,3 +228,16 @@ ATM10 8.7 (468 mods), release build, cached weave and class index, 12-core build
 | `7e72cbd` plus the loader fix, 16 billion steps | 5,514 (3,345) | 288 s | step budget, in mod discovery (`JarContentsImpl.getPackagesExcluding`) |
 
 No woven class is loaded and there is no server tick. The application class loader is now created before `main`: without it Nashorn's message bundle was missing. The `jdk.zipfs` name loops and `BigInteger.implMulAdd` run as intrinsics, because listing jar directories was about 60% of the first 4 billion steps.
+
+### ATM10 into Minecraft (2026-12-24, later)
+
+Same host and pack. The "cut" rows run the ATM10 server directory with only some of its mods in `mods/`, so they are not ATM10 results. One run each.
+
+| Build and input | Classes (defined by Java loaders) | Wall | Ends at |
+|---|---:|---:|---|
+| Full 468 mods, 4 billion steps, before the `Inflater` fix | 4,168 (2,101) | 179 s | step budget |
+| Full 468 mods, 4 billion steps, after it | 4,171 (2,101) | 124 s | step budget |
+| Full 468 mods, 60 billion steps | 5,616 (3,345) | 1,688 s | step budget, in `java.lang.module.Resolver.checkExportSuppliers` |
+| Cut to 4 mods (FerriteCore, AppleSkin, Architectury, Clumps) | 9,379 (7,142), 15 mixin classes, 62,320 mixin handler calls | 135 s | `MethodNotFound CallbackInjector$Callback.add` while Mixin weaves |
+
+`Inflater` had been a stand-in that decompressed the whole stream again on every refill; it is now zlib, fed as `Inflater.c` feeds it. Fixed on the way into Minecraft: `invokevirtual` of a private method selected a subclass's method of the same name; method-handle calls added loading constraints of their own; and a reflected field's type was loaded by the application loader when its owner's loader had not loaded it yet.
