@@ -18,7 +18,7 @@ pub fn format_java_class_name(cname: str) -> str {
     if cname == "F" { return "float" }
     if cname == "D" { return "double" }
     if cname == "V" { return "void" }
-    cname.replace("/", ".")
+    plain_name(cname).replace("/", ".")
 }
 
 pub fn format_simple_class_name(cname: str) -> str {
@@ -29,6 +29,7 @@ pub fn format_simple_class_name(cname: str) -> str {
         let elem = field_desc_to_class_name(cname[1u64..cname.len()].clone())
         return "${format_simple_class_name(elem)}[]"
     }
+    if is_shadow_handle(cname) { return format_simple_class_name(plain_name(cname)) }
     let last: u64 = 0u64
     let found = false
     for i in 0u64..cname.len() {
@@ -56,7 +57,7 @@ pub fn class_name_to_field_desc(cname: str) -> str {
     if is_primitive_class_name(cname) || cname.starts_with("[") {
         cname.clone()
     } else {
-        "L$cname;"
+        "L${plain_name(cname)};"
     }
 }
 
@@ -72,7 +73,7 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
     match heap.kinds.view_of()[rid.to_u64() - 1u64] {
         .Instance { idx: iidx } => {
             let cid = heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
-            if cid < classes.len() { classes[cid].name.clone() } else { "java/lang/Object" }
+            if cid < classes.len() { classes[cid].handle.clone() } else { "java/lang/Object" }
         }
         .IntArray { .. } => "[I"
         .LongArray { .. } => "[J"
@@ -123,7 +124,7 @@ pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: 
 
 priv fn find_loaded_class_idx(classes: [LoadedClass], cname: str) -> Option<u64> {
     for i in 0u64..classes.len() {
-        if classes[i].name == cname {
+        if classes[i].handle == cname {
             return .Some(i)
         }
     }
@@ -614,7 +615,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                         if fm.name == fname && (fm.access_flags & ACC_PUBLIC) != 0u16 {
                             let is_st = (fm.access_flags & ACC_STATIC) != 0u16
                             let fid = state.heap.alloc_reflect_field(
-                                classes[cid].name.clone(),
+                                classes[cid].handle.clone(),
                                 fm.name.clone(),
                                 fm.descriptor.clone(),
                                 is_st,
@@ -681,7 +682,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
                         if m.name == mname && m.descriptor.starts_with(param_prefix) && (m.access_flags & ACC_PUBLIC) != 0u16 {
                             let is_st = (m.access_flags & ACC_STATIC) != 0u16
                             let mid = state.heap.alloc_reflect_method(
-                                classes[cid].name.clone(),
+                                classes[cid].handle.clone(),
                                 m.name.clone(),
                                 m.descriptor.clone(),
                                 is_st,
@@ -810,7 +811,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         return .Some(.Some(jval_int(rf.access_flags.to_i32())))
                     }
                     if name == "getType" && desc == "()Ljava/lang/Class;" {
-                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rf.desc)) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(member_type_handle(state, rf.owner, rf.desc)) }))
                     }
                     if name == "getDeclaringClass" && desc == "()Ljava/lang/Class;" {
                         return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(rf.owner.clone()) }))
@@ -888,7 +889,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                     }
                     if name == "getReturnType" && desc == "()Ljava/lang/Class;" {
                         let rdesc = parse_method_return_desc(rm_desc)
-                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rdesc)) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(member_type_handle(state, rm_owner, rdesc)) }))
                     }
                     if name == "getParameterCount" && desc == "()I" {
                         let pds = parse_method_param_descs(rm_desc)
@@ -898,7 +899,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         let pds = parse_method_param_descs(rm_desc)
                         let refs: Vec<u32> = Vec.with_capacity(pds.len())
                         for pd in pds.view_of() {
-                            refs.push(state.heap.alloc_class_obj(field_desc_to_class_name(pd)))
+                            refs.push(state.heap.alloc_class_obj(member_type_handle(state, rm_owner, pd)))
                         }
                         return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
                     }

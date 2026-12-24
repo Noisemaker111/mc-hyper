@@ -197,7 +197,7 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
         vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
         pc,
         ex,
-        vm.state.heap,
+        vm.state,
     )?
     .Some((handler, ex))
 }
@@ -360,7 +360,7 @@ priv fn exec_frame_body(
                         .Ref { id }
                     }
                     .ClassRef { name } => {
-                        let cname = name.clone()
+                        let cname = handle_for(mut vm, name.clone())?
                         let id = vm.state.heap.alloc_class_obj(move cname)
                         .Ref { id }
                     }
@@ -1226,7 +1226,7 @@ priv fn exec_frame_body(
                 let .ClassRef { name: r_cname } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
                     fail .TypeMismatch { detail: "new non-Class" }
                 }
-                let cname = r_cname.clone()
+                let cname = handle_for(mut vm, r_cname.clone())?
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
                 let known = if is_host_class(vm.state, cname) { vm.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
@@ -1328,7 +1328,7 @@ priv fn exec_frame_body(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ex_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     sp = base_sp
@@ -1345,16 +1345,16 @@ priv fn exec_frame_body(
                 let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
                 if obj_ref != 0u32 {
                     if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
-                        let target = r_target.clone()
+                        let target = handle_for(mut vm, r_target.clone())?
                         if checkcast_failure(mut vm, obj_ref, target)? is .Some(sub_cn) {
-                            let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${target}")
+                            let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${plain_name(target)}")
                             let hpc_opt = find_exception_handler(
                                 vm.classes.view_of(),
                                 vm.classes.view_of()[cidx],
                                 vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                                 pc,
                                 ex,
-                                vm.state.heap,
+                                vm.state,
                             )
                             if hpc_opt is .Some(hpc) {
                                 sp = base_sp
@@ -1375,7 +1375,7 @@ priv fn exec_frame_body(
                 let matched: i32 = if obj_ref == 0u32 {
                     0i32
                 } else if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
-                    let target = r_target.clone()
+                    let target = handle_for(mut vm, r_target.clone())?
                     let ok = if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
                         let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                         is_subclass_of_vm(mut vm, ocid, target)?

@@ -378,12 +378,14 @@ priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { HostLibs, std
     let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "field access non-Fieldref" }
     }
-    let owner = r_owner.clone()
+    let symbolic = r_owner.clone()
     let name = r_name.clone()
+    let owner = handle_for(mut vm, symbolic)?
     let ocid = vm.ensure_class_loaded(owner)?
     let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_slots.lookup(name) else {
         fail .FieldNotFound { class_name: move owner, name: move name }
     }
+    constrain_field(mut vm, cidx.to_u32(), ocid, name)?
     slot
 }
 
@@ -469,7 +471,7 @@ priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -
     let cur: Option<u32> = .Some(sub_cid)
     while cur is .Some(cid) {
         let cls = classes[cid.to_u64()]
-        if cls.name == target_name {
+        if cls.handle == target_name {
             return true
         }
         for iname in cls.interface_names.view_of() {
@@ -741,7 +743,7 @@ priv fn init_for_site(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if handler is .Some(hpc) {
                     vm.state.unwound_stack.clear()

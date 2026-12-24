@@ -50,7 +50,7 @@ priv fn reflect_is_assignable_from(
         if cid >= classes.len() {
             continue
         }
-        if classes[cid].name == target_cname {
+        if classes[cid].handle == target_cname {
             return true
         }
         if classes[cid].super_id is .Some(sid) {
@@ -170,7 +170,7 @@ pub fn try_jdk_reflect_class_ext(
                     let _s = seen.insert(fm.name.clone())
                     let is_st = (fm.access_flags & ACC_STATIC) != 0u16
                     refs.push(state.heap.alloc_reflect_field(
-                        classes[cid].name.clone(),
+                        classes[cid].handle.clone(),
                         fm.name.clone(),
                         fm.descriptor.clone(),
                         is_st,
@@ -200,7 +200,7 @@ pub fn try_jdk_reflect_class_ext(
                     let _s = seen.insert(m.full_key.clone())
                     let is_st = (m.access_flags & ACC_STATIC) != 0u16
                     refs.push(state.heap.alloc_reflect_method(
-                        classes[cid].name.clone(),
+                        classes[cid].handle.clone(),
                         m.name.clone(),
                         m.descriptor.clone(),
                         is_st,
@@ -230,7 +230,7 @@ pub fn try_jdk_reflect_class_ext(
     }
     if (name == "getDeclaringClass" || name == "getEnclosingClass") && desc == "()Ljava/lang/Class;" {
         if reflect_enclosing_binary_name(cname) is .Some(enc) {
-            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move enc) }))
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, enc)) }))
         }
         return .Some(.Some(jval_null()))
     }
@@ -271,7 +271,7 @@ pub fn try_jdk_reflect_class_ext(
     }
     if name == "getNestHost" && desc == "()Ljava/lang/Class;" {
         if reflect_enclosing_binary_name(cname) is .Some(enc) {
-            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move enc) }))
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, enc)) }))
         }
         return .Some(.Some(args[0u64]))
     }
@@ -425,7 +425,7 @@ pub fn try_jdk_reflect_member_ext(
                     }
                     if name == "getGenericType" && desc == "()Ljava/lang/reflect/Type;" {
                         state.native_calls += 1u64
-                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rf.desc)) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(member_type_handle(state, rf.owner, rf.desc)) }))
                     }
                     if (name == "getAnnotations" || name == "getDeclaredAnnotations") && desc == "()[Ljava/lang/annotation/Annotation;" {
                         state.native_calls += 1u64
@@ -507,14 +507,14 @@ pub fn try_jdk_reflect_member_ext(
                     if name == "getGenericReturnType" && desc == "()Ljava/lang/reflect/Type;" {
                         state.native_calls += 1u64
                         let rd = parse_method_return_desc(rm_desc)
-                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rd)) }))
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(member_type_handle(state, rm_owner, rd)) }))
                     }
                     if name == "getGenericParameterTypes" && desc == "()[Ljava/lang/reflect/Type;" {
                         state.native_calls += 1u64
                         let pds = parse_method_param_descs(rm_desc)
                         let refs: Vec<u32> = Vec.with_capacity(pds.len())
                         for pd in pds.view_of() {
-                            refs.push(state.heap.alloc_class_obj(field_desc_to_class_name(pd)))
+                            refs.push(state.heap.alloc_class_obj(member_type_handle(state, rm_owner, pd)))
                         }
                         return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
                     }

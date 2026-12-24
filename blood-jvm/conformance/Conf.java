@@ -113,6 +113,7 @@ public class Conf {
     lambdaTypes(r);
     generics(r);
     loaders(r);
+    twins(r);
     services(r);
     signers(r);
     System.out.println(r);
@@ -215,6 +216,68 @@ public class Conf {
     @SuppressWarnings("unchecked") Supplier<String> plugin = (Supplier<String>) type.newInstance();
     r.append(plugin.get()).append(type.getClassLoader() == loader).append(Conf.class.getClassLoader() == loader)
       .append(loader.asked.toString().contains("Conf$PluginHelper")).append(type.getName()).append('|');
+  }
+
+  // One name, two loaders: two classes (JVMS 5.3), and a signature that ties them is a LinkageError (5.3.4).
+  public static class Seen { public static String mine = "seen"; public Seen() {} public static String hi() { return "hi"; } }
+  // Reflection on another loader's class must not ask this class's loader for the name.
+  public static class Looker {
+    public static String look(Class<?> c) throws Exception {
+      return c.getDeclaredMethod("hi").invoke(null) + "" + c.getDeclaredField("mine").get(null) + c.getDeclaredConstructor().newInstance().getClass().getName() + c.getSuperclass().getSimpleName();
+    }
+  }
+  static final class Sees extends ClassLoader {
+    final String own;
+    Sees(String own) { super(Conf.class.getClassLoader()); this.own = own; }
+    @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+      if (name.equals("Conf$Seen") && !own.equals(name)) throw new ClassNotFoundException(name);
+      if (!name.equals(own)) return super.loadClass(name, resolve);
+      Class<?> loaded = findLoadedClass(name);
+      if (loaded != null) return loaded;
+      try (var in = Conf.class.getResourceAsStream("/" + name + ".class")) {
+        byte[] bytes = in.readAllBytes();
+        return defineClass(name, bytes, 0, bytes.length);
+      } catch (java.io.IOException ex) { throw new ClassNotFoundException(name, ex); }
+    }
+  }
+  public static class Twin {
+    public static int count;
+    public static Object self() { return new Twin(); }
+    public static boolean isTwin(Object o) { return o instanceof Twin; }
+    public static void cast(Object o) { Twin unused = (Twin) o; }
+  }
+  public static class TieToken {}
+  public static class TieCallee { public static String take(TieToken t) { return "taken"; } }
+  public static class TieCaller { public static String call() { return TieCallee.take(new TieToken()); } }
+  static final class Own extends ClassLoader {
+    Own() { super(Conf.class.getClassLoader()); }
+    @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+      if (!(name.equals("Conf$Twin") || name.equals("Conf$TieToken") || name.equals("Conf$TieCaller"))) return super.loadClass(name, resolve);
+      Class<?> loaded = findLoadedClass(name);
+      if (loaded != null) return loaded;
+      try (var in = Conf.class.getResourceAsStream("/" + name + ".class")) {
+        byte[] bytes = in.readAllBytes();
+        return defineClass(name, bytes, 0, bytes.length);
+      } catch (java.io.IOException ex) { throw new ClassNotFoundException(name, ex); }
+    }
+  }
+  static void twins(StringBuilder r) throws Exception {
+    Class<?> a = new Own().loadClass("Conf$Twin"), b = new Own().loadClass("Conf$Twin");
+    r.append(a != b).append(a != Twin.class).append(a.getName()).append(b.getName()).append(a.getName().equals(b.getName()));
+    a.getField("count").setInt(null, 5);
+    r.append(a.getField("count").getInt(null)).append(b.getField("count").getInt(null)).append(Twin.count);
+    Object x = a.getMethod("self").invoke(null);
+    r.append(x.getClass() == a).append(a.isInstance(x)).append(b.isInstance(x)).append(x instanceof Twin)
+      .append(a.getMethod("isTwin", Object.class).invoke(null, x)).append(b.getMethod("isTwin", Object.class).invoke(null, x));
+    try { b.getMethod("cast", Object.class).invoke(null, x); r.append("cast"); }
+    catch (java.lang.reflect.InvocationTargetException e) { r.append(e.getCause().getClass().getSimpleName()); }
+    r.append(new Twin().getClass() == Twin.class).append(new TieToken().getClass() == TieToken.class);
+    Class<?> seen = new Sees("Conf$Seen").loadClass("Conf$Seen"), looker = new Sees("Conf$Looker").loadClass("Conf$Looker");
+    r.append(looker.getMethod("look", Class.class).invoke(null, seen));
+    Class<?> caller = new Own().loadClass("Conf$TieCaller");
+    try { r.append(caller.getMethod("call").invoke(null)); }
+    catch (java.lang.reflect.InvocationTargetException e) { r.append(e.getCause().getClass().getSimpleName()); }
+    r.append(TieCaller.call()).append('|');
   }
 
   // A loader's setSigners is what getSigners reports.

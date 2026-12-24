@@ -89,15 +89,17 @@ priv fn exec_invokedynamic_op_body(
         }
         let lambda_types = lambda_interface_of(indy_desc)
         if bsm_name == "altMetafactory" { push_alt_interfaces(bsm, mut lambda_types) }
+        let handles: Vec<str> = []
+        for t in lambda_types.view_of() { handles.push(handle_for(mut vm, t)?) }
         let shape = add_lambda_shape(mut vm, LambdaShape {
             sam_name: move indy_name,
             sam_desc: move sam_desc,
             instantiated_desc: move inst_desc,
             impl_ref_kind: impl_mh.0,
-            impl_owner: move impl_mh.1,
+            impl_owner: handle_for(mut vm, impl_mh.1)?,
             impl_name: move impl_mh.2,
             impl_desc: move impl_mh.3,
-            types: move lambda_types,
+            types: move handles,
             plans: [],
         })?
         vm.state.heap.lambda_sites.insert(site_key, (shape, argc.to_u32()))
@@ -174,8 +176,9 @@ priv fn exec_getstatic_op(
     let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "getstatic non-Fieldref" }
     }
-    let owner = r_owner.clone()
+    let symbolic = r_owner.clone()
     let fname = r_fname.clone()
+    let owner = handle_for(mut vm, symbolic)?
     if is_host_class(vm.state, owner) || owner == "jdk/internal/misc/UnsafeConstants" {
         if owner == "java/lang/System" && fname == "bootLayer" {
             vm.state.eval_stack[sp] = .Ref { id: ensure_boot_layer(mut vm, sp, next_local_base)? }
@@ -194,6 +197,7 @@ priv fn exec_getstatic_op(
         let .Some(found) = resolve_static_field_walk_vm(mut vm, target_cid, fname)? else {
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
+        constrain_field(mut vm, cidx.to_u32(), found.0, fname)?
         vm.state.ops_executed += local_ops
         local_ops = 0u64
         if init_for_site(mut vm, found.0, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
@@ -244,12 +248,14 @@ priv fn exec_putstatic_op(
     let .MemberRef { owner: r_owner, name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "putstatic non-Fieldref" }
     }
-    let owner = r_owner.clone()
+    let symbolic = r_owner.clone()
     let fname = r_fname.clone()
+    let owner = handle_for(mut vm, symbolic)?
     let target_cid = vm.ensure_class_loaded(owner)?
     let .Some(found) = resolve_static_field_walk_vm(mut vm, target_cid, fname)? else {
         fail .FieldNotFound { class_name: move owner, name: move fname }
     }
+    constrain_field(mut vm, cidx.to_u32(), found.0, fname)?
     vm.state.ops_executed += local_ops
     local_ops = 0u64
     if init_for_site(mut vm, found.0, sp + 1u64, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {

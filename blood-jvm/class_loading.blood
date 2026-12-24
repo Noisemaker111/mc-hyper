@@ -24,20 +24,26 @@ priv fn resolve_bsm_arg(cp_view: [CpEntry], idx: u16) -> BsmArg fails { ClassErr
 
 /// Load a parsed `ClassFile` into the VM, pre-resolving constant pool refs,
 /// `BootstrapMethods`, instance/static fields, and O(1) method lookup table.
-/// Duplicate class names are skipped gracefully (keeping the first loaded copy).
+/// This is the application loader: a name it already has keeps the first loaded copy.
 pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
-    if vm.class_map.lookup(cf.this_name) is .Some(existing) {
+    if boot_class(vm, cf.this_name) is .Some(existing) {
         return existing
     }
+    let handle = new_handle(vm, cf.this_name)
+    let super_handle = loaded_handle(vm.state, 0u32, cf.super_name)
+    let interface_handles: Vec<str> = Vec.with_capacity(cf.interface_names.len())
+    for iname in cf.interface_names.view_of() {
+        interface_handles.push(loaded_handle(vm.state, 0u32, iname))
+    }
+    vm.load_class_as(cf, move handle, move super_handle, move interface_handles)?
+}
+
+/// Add a class under `handle`, linked to the supertype handles its loader resolved.
+/// @derived JVMS §5.3.5 deriving a class from a class file representation
+pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_name: str, move interface_names: Vec<str>) -> u32 fails { JvmError } {
     let class_id = vm.classes.len().to_u32()
     let name = cf.this_name.clone()
-    let super_name = cf.super_name.clone()
     let super_id = vm.class_map.lookup(super_name)
-
-    let interface_names: Vec<str> = Vec.with_capacity(cf.interface_names.len())
-    for iname in cf.interface_names.view_of() {
-        interface_names.push(iname.clone())
-    }
 
     let fields_meta: Vec<LoadedFieldMeta> = Vec.with_capacity(cf.fields.len())
     let own_instance_fields: Vec<OwnFieldSpec> = []
@@ -203,6 +209,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
     let lc = LoadedClass {
         class_id,
         name: name.clone(),
+        handle: handle.clone(),
         super_name: move super_name,
         super_id,
         interface_names: move interface_names,
@@ -221,7 +228,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
         signature: cf.signature.clone(),
     }
     vm.classes.push(move lc)
-    vm.class_map.insert(move name, class_id)
+    vm.class_map.insert(move handle, class_id)
     vm.needs_link = true
     class_id
 }
@@ -365,41 +372,15 @@ pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
 /// Lazily load a class (and its superclass chain) on demand from `vm.classpath` (woven > server > libs > mods > JDK `.jmod`s).
 /// Returns `.None` if the class is not present in `vm.classpath` (or is a primitive/array descriptor).
 pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.class_map.lookup(name) is .Some(cid) {
-        return .Some(cid)
-    }
-    if name.is_empty() || name.starts_with("[") || vm.classpath.is_empty() {
-        return .None
-    }
+    // A name the VM holds is a handle (a mirror, a supertype link, a member owner): exactly that class.
+    // Constant-pool names go through `handle_for` first, which asks the referring class's loader.
+    if vm.class_map.lookup(name) is .Some(cid) { return .Some(cid) }
+    if is_shadow_handle(name) { return .None }
     let loader = requesting_loader(vm.state, name)
-    if loader != 0u32 {
+    if loader != 0u32 && !name.is_empty() && !name.starts_with("[") && !is_heap_native_class(name) {
         return load_through(mut vm, loader, name)?
     }
-    let .Some(found) = vm.classpath.read_class_bytes(name) else {
-        return .None
-    }
-    let raw_bytes = found.0
-    let src_kind = found.1
-    let cf = try { parse_class(raw_bytes.view_of())? } catch {
-        err => fail .ClassFormat { err }
-    }
-    // Recursively load superclass BEFORE linking field slots (skip heap-native roots like java/lang/Object)
-    let sname = cf.super_name.clone()
-    if !sname.is_empty() && sname != name && !is_heap_native_class(sname) && vm.class_map.lookup(sname).is_none() {
-        let _scid = vm.try_ensure_class_loaded(sname)?
-    }
-    let cid = vm.load_class(cf)?
-    vm.link_single_class(cid)
-    vm.needs_link = false
-    match src_kind {
-        .WovenDir => { vm.classpath.loaded_woven += 1u64 }
-        .ServerJar => { vm.classpath.loaded_server += 1u64 }
-        .ModulePathJar | .LibraryJar => { vm.classpath.loaded_lib += 1u64 }
-        .ModJar => { vm.classpath.loaded_mod += 1u64 }
-        .JdkJmod => { vm.classpath.loaded_jmod += 1u64 }
-    }
-    vm.classpath.loaded_order.push(name.clone())
-    .Some(cid)
+    vm.try_ensure_app_class(name)?
 }
 
 /// Ensure a class is loaded in `vm`, failing with `ClassNotFound` if absent from both `class_map` and `classpath`.

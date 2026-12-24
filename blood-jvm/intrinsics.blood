@@ -11,6 +11,8 @@ pub const INTRINSIC_SHA512: u8 = 4u8
 pub const INTRINSIC_MISMATCH: u8 = 5u8
 pub const INTRINSIC_GET_LONG_UNALIGNED: u8 = 6u8
 pub const INTRINSIC_GET_INT_UNALIGNED: u8 = 7u8
+/// Not a substitution: a method Mixin merged into its class, counted so a run can report that woven code ran.
+pub const INTRINSIC_WOVEN_HANDLER: u8 = 8u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -34,6 +36,10 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
 /// (operand shape the fast path does not cover, including every argument that must throw).
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    if id == INTRINSIC_WOVEN_HANDLER {
+        state.woven_handlers_run += 1u64
+        return .None
+    }
     let a0 = state.locals_buf.view_of()[base]
     let a1 = state.locals_buf.view_of()[base + 1u64]
     if id == INTRINSIC_SHA1 || id == INTRINSIC_SHA256 || id == INTRINSIC_MD5 || id == INTRINSIC_SHA512 {

@@ -64,7 +64,7 @@ priv fn exec_invoke_op(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -84,7 +84,7 @@ priv fn exec_invoke_op(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     npe_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -242,7 +242,8 @@ priv fn resolve_invoke(
                 }
             }
         } else {
-            let cid = vm.ensure_class_loaded(owner)?
+            let owner_handle = handle_for(mut vm, owner.clone())?
+            let cid = vm.ensure_class_loaded(owner_handle)?
             if op == 0xb8u8 {
                 vm.state.ops_executed += local_ops
                 local_ops = 0u64
@@ -271,6 +272,7 @@ priv fn resolve_invoke(
             }
             fail .MethodNotFound { class_name: move owner, name: move mname, descriptor: move mdesc }
         }
+        constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)?
         let site_key: u32 = match op {
             0xb8u8 => if vm.state.class_init_state.view_of()[target_cid.to_u64()] == .Initialized { 1u32 } else { 0u32 }
             0xb7u8 => 1u32
@@ -318,7 +320,7 @@ priv fn intercept_heap_invoke(
     if has_receiver && vm.state.eval_stack.view_of()[sp] == jval_null() {
         let ex = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
         if find_exception_handler(vm.classes.view_of(), vm.classes.view_of()[cidx],
-            vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(), pc, ex, vm.state.heap) is .Some(hpc) {
+            vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(), pc, ex, vm.state) is .Some(hpc) {
             vm.state.eval_stack[base_sp] = .Ref { id: ex }
             sp = base_sp + 1u64
             pc = hpc
@@ -411,7 +413,7 @@ priv fn intercept_heap_invoke(
                         vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                         pc,
                         ref_id,
-                        vm.state.heap,
+                        vm.state,
                     )
                     if hpc_opt is .Some(hpc) {
                         vm.state.unwound_stack.clear()
@@ -431,7 +433,7 @@ priv fn intercept_heap_invoke(
                         vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                         pc,
                         npe_ref,
-                        vm.state.heap,
+                        vm.state,
                     )
                     if hpc_opt is .Some(hpc) {
                         vm.state.unwound_stack.clear()
@@ -472,7 +474,7 @@ priv fn intercept_heap_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -492,7 +494,7 @@ priv fn intercept_heap_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     npe_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -554,7 +556,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -574,7 +576,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     npe_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -617,7 +619,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -637,7 +639,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     npe_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -688,7 +690,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     ref_id,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()
@@ -708,7 +710,7 @@ priv fn intercept_jdk_invoke(
                     vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
                     pc,
                     npe_ref,
-                    vm.state.heap,
+                    vm.state,
                 )
                 if hpc_opt is .Some(hpc) {
                     vm.state.unwound_stack.clear()

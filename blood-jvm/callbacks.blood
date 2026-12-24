@@ -434,10 +434,12 @@ priv fn try_callback_host_native_d(
         if sr == 0u32 { return .Some(.Some(jval_null())) }
         let s = heap_read_string(vm.state.heap, sr)?
         let internal = s.replace(".", "/")
-        if is_host_class(vm.state, internal) || vm.try_ensure_class_loaded(internal)?.is_some() {
+        if is_host_class(vm.state, internal) {
             return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
         }
-        return .Some(.Some(jval_null()))
+        let .Some(cid) = vm.try_ensure_class_loaded(internal)? else { return .Some(.Some(jval_null())) }
+        let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
     }
 
     // ── java/lang/Class.forName (actually loads & initializes target class when initialize=true) ──
@@ -446,8 +448,10 @@ priv fn try_callback_host_native_d(
         let s = heap_read_string(vm.state.heap, jval_as_ref(call_args[0u64])?)?
         let internal = s.replace(".", "/")
         let do_init = if call_args.len() >= 2u64 { jval_as_int(call_args[1u64])? != 0i32 } else { true }
+        let handle = internal.clone()
         if !is_host_class(vm.state, internal) && !internal.starts_with("[") {
             if vm.try_ensure_class_loaded(internal)? is .Some(cid) {
+                handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
                 if do_init {
                     ensure_class_init(mut vm, cid, sp, next_local_base)?
                 }
@@ -456,7 +460,7 @@ priv fn try_callback_host_native_d(
                 fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
         }
-        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
     }
 
     // ── java/lang/Class.isAssignableFrom(Class) -> boolean (lazy-loads target class if needed) ──
@@ -666,6 +670,16 @@ priv fn try_callback_host_native_d(
     .None
 }
 
+/// What a reflective call throws when the method it ran threw `cause`.
+/// @derived java/lang/reflect/Method.invoke
+priv fn invocation_target(mut vm: Vm, cause: u32, pc: u64) -> JvmError {
+    let wrap = vm.state.heap.alloc_host_exception("java/lang/reflect/InvocationTargetException", "")
+    if vm.state.heap.kinds.view_of()[wrap.to_u64() - 1u64] is .HostExceptionObj { idx } {
+        vm.state.heap.exceptions[idx.to_u64()].cause_ref = cause
+    }
+    .UncaughtException { ref_id: wrap, pc }
+}
+
 /// @derived java/lang/reflect/Constructor, java/lang/reflect/Method, java/lang/Class, java/lang/reflect/Field
 priv fn try_callback_host_native_e(
     owner: str,
@@ -786,7 +800,12 @@ priv fn try_callback_host_native_e(
                     vm.state.locals_buf[lslot] = av
                     lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
                 }
-                exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
+                let called = try exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)
+                match called {
+                    .Ok(value) => value
+                    .Err(.UncaughtException { ref_id, pc }) => fail invocation_target(mut vm, ref_id, pc)
+                    .Err(e) => fail e
+                }
             }
 
             if rdesc == "V" {

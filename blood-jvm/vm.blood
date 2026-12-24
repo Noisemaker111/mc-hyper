@@ -126,7 +126,11 @@ pub struct LoadedMethod {
 
 pub struct LoadedClass {
     pub class_id: u32
+    /// Binary name in internal form.
     pub name: str
+    /// Unique per class (`class_identity.blood`): the name, or `name;<id>` for a later class of the same name.
+    pub handle: str
+    /// Supertype handles.
     pub super_name: str
     pub super_id: Option<u32>
     pub interface_names: Vec<str>
@@ -249,8 +253,21 @@ pub struct VmState {
     /// Defining loader and `ProtectionDomain` of classes Java loaders defined (`classloaders.blood`).
     pub class_loader_of: Map<u32, u32>
     pub class_domain_of: Map<u32, u32>
-    /// `loader << 32 | class id` for each class a loader has already been asked for (JVMS §5.3.2 initiating loaders).
-    pub initiated: Set<u64>
+    /// Per loader, the handle of each name it defined or was asked for (JVMS §5.3 initiating loaders).
+    pub initiated: Map<u32, Map<str, str>>
+    /// Defining loader of each custom loader's class, by handle.
+    pub handle_loader: Map<str, u32>
+    /// Loading constraints by name: `loader << 32 | loader` pairs that must see one class (JVMS §5.3.4).
+    pub constraints: Map<str, Vec<u64>>
+    /// Classes Java loaders defined from bytes that differ from the pack's copy, and the ones with no copy.
+    pub transformed_classes: u64
+    /// Loader-defined classes whose name another class already had.
+    pub shadowed_classes: u64
+    pub generated_classes: u64
+    /// Classes carrying Mixin-merged members, and the merged handler methods that have run.
+    pub mixin_classes: u64
+    pub woven_handlers_run: u64
+    pub woven_handlers_seen: Set<u64>
     /// `Class.setSigners` arrays, by class name.
     pub class_signers: Map<str, u32>
     /// The first operand and local slots above the running frame, where a resolution may call Java.
@@ -328,7 +345,15 @@ pub fn Vm.new() -> Vm {
             booting_layer: false,
             class_loader_of: Map.new(),
             class_domain_of: Map.new(),
-            initiated: Set.new(),
+            initiated: Map.new(),
+            handle_loader: Map.new(),
+            constraints: Map.new(),
+            transformed_classes: 0u64,
+            shadowed_classes: 0u64,
+            generated_classes: 0u64,
+            mixin_classes: 0u64,
+            woven_handlers_run: 0u64,
+            woven_handlers_seen: Set.new(),
             class_signers: Map.new(),
             frame_sp_top: 0u64,
             frame_locals_top: 0u64,

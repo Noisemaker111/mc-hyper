@@ -1,6 +1,5 @@
 /// Classes that Java class loaders define (`ClassLoader.defineClass`), and symbolic references made from them,
-/// which resolve through the defining loader (JVMS §5.3). The VM keeps one class per name: a second loader
-/// defining a name stops loudly instead of being handed the first class.
+/// which resolve through the defining loader (JVMS §5.3; identity is in `class_identity.blood`).
 namespace jvm
 
 /// The loader that defined `cid`; 0 when the VM loaded it from the pack's classpath or the JDK.
@@ -22,68 +21,151 @@ pub fn requesting_loader(state: VmState, name: str) -> u32 {
 /// Ask `loader.loadClass(name)` for the class. `.None` when the loader throws.
 /// @derived java/lang/ClassLoader.loadClass
 pub fn load_through(mut vm: Vm, loader: u32, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.class_map.lookup(name) is .Some(cid) && vm.state.initiated.contains((loader.to_u64() << 32u64) | cid.to_u64()) {
-        return .Some(cid)
-    }
+    if initiated_class(vm, loader, name) is .Some(cid) { return .Some(cid) }
     let sp = vm.state.frame_sp_top
     let locals = vm.state.frame_locals_top
     let binary: JvmVal = .Ref { id: vm.state.heap.alloc_string(name.replace("/", ".")) }
-    let _mirror = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: loader }, binary], sp, locals)?
-    let found = vm.class_map.lookup(name)
-    if found is .Some(cid) { let _new = vm.state.initiated.insert((loader.to_u64() << 32u64) | cid.to_u64()) }
+    let mirror = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: loader }, binary], sp, locals)?
+    let found: Option<u32> = if mirror is .Some(.Ref { id }) && id != 0u32 && vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .ClassObj { idx } {
+        let handle = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+        vm.class_map.lookup(handle)
+    } else {
+        .None
+    }
+    if found is .Some(cid) { record_initiated(mut vm, loader, name, cid)? }
     found
 }
 
-/// `ClassLoader.defineClass1` / `defineClass0`-free definition of real class bytes for `loader`.
+/// Mixin marks every member it merges into a target with this annotation.
+/// @derived org/spongepowered/asm/mixin/transformer/meta/MixinMerged
+priv fn has_mixin_members(cf: ClassFile) -> bool {
+    for entry in cf.cp.view_of() {
+        if entry is .Utf8 { text } && text == "Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;" { return true }
+    }
+    false
+}
+
+/// The injector and merged-method names Mixin and MixinExtras generate (`handler$abc000$modid$name`).
+/// @derived org/spongepowered/asm/mixin/injection/struct/InjectionInfo
+priv fn is_mixin_handler_name(name: str) -> bool {
+    for prefix in ["handler$", "redirect$", "modify$", "localvar$", "constant$", "args$", "wrapOperation$", "wrapWithCondition$", "modifyExpressionValue$", "modifyReturnValue$", "modifyReceiver$", "wrapMethod$"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Compare the bytes a loader defines with the pack's own copy, so the run report measures what the pack's
+/// transformers changed rather than assuming it.
+/// @derived cpw/mods/modlauncher/ClassTransformer
+priv fn count_transformed(mut vm: Vm, name: str, bytes: [u8], cf: ClassFile, cid: u32) needs { std.sys.Fs } {
+    if vm.classpath.read_class_bytes(name) is .Some(found) {
+        if found.0.view_of().len() != bytes.len() {
+            vm.state.transformed_classes += 1u64
+        } else {
+            for i in 0u64..bytes.len() {
+                if found.0.view_of()[i] != bytes[i] {
+                    vm.state.transformed_classes += 1u64
+                    break
+                }
+            }
+        }
+    } else {
+        vm.state.generated_classes += 1u64
+    }
+    if !has_mixin_members(cf) { return }
+    vm.state.mixin_classes += 1u64
+    for i in 0u64..vm.classes.view_of()[cid.to_u64()].methods.len() {
+        if is_mixin_handler_name(vm.classes.view_of()[cid.to_u64()].methods.view_of()[i].name) {
+            vm.classes[cid.to_u64()].methods[i].intrinsic = INTRINSIC_WOVEN_HANDLER
+        }
+    }
+}
+
+/// The class bytes `defineClass1` takes from a `byte[]`, or `defineClass2` from a direct `ByteBuffer`.
+/// @derived java/lang/ClassLoader.defineClass2
+priv fn class_bytes(mut vm: Vm, source: u32, from: u64, len: u64, direct: bool) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
+    if source == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    if direct {
+        let .Instance { idx } = vm.state.heap.kinds.view_of()[source.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "defineClass2 without a ByteBuffer" }
+        }
+        let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
+        let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup("address") else {
+            fail .TypeMismatch { detail: "defineClass2 buffer without an address" }
+        }
+        let address = jval_as_long(vm.state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot])?.to_u64()
+        if address == 0u64 { fail .TypeMismatch { detail: "defineClass2 on a buffer that is not direct" } }
+        for i in from..from + len { bytes.push((AotBridgeC.mem_peek(address + i, 1u32) & 0xffu64).to_u8()) }
+    } else {
+        let .ByteArray { idx } = vm.state.heap.kinds.view_of()[source.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "defineClass1 without a byte[]" }
+        }
+        for i in from..from + len { bytes.push(vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[i].to_u8()) }
+    }
+    bytes
+}
+
+/// Definition of real class bytes for `loader`. Hidden classes (`defineClass0`) are not handled here.
 /// @derived java/lang/ClassLoader.defineClass1
 pub fn try_define_class(mname: str, call_args: [JvmVal], mut vm: Vm) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if mname != "defineClass1" || call_args.len() < 6u64 { return .None }
+    if (mname != "defineClass1" && mname != "defineClass2") || call_args.len() < 6u64 { return .None }
     vm.state.native_calls += 1u64
-    let loader = jval_as_ref(call_args[0u64])?
-    let array = jval_as_ref(call_args[2u64])?
-    if array == 0u32 { fail .NullPointer { pc: 0u64 } }
-    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] else {
-        fail .TypeMismatch { detail: "defineClass1 without a byte[]" }
-    }
+    let requested = jval_as_ref(call_args[0u64])?
+    // The JDK's built-in loaders are the VM's own class path.
+    let loader = if is_custom_loader(vm, requested) { requested } else { 0u32 }
+    let source = jval_as_ref(call_args[2u64])?
     let from = jval_as_int(call_args[3u64])?.to_u64()
     let len = jval_as_int(call_args[4u64])?.to_u64()
-    let bytes: Vec<u8> = Vec.with_capacity(len)
-    for i in from..from + len { bytes.push(vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[i].to_u8()) }
+    let bytes = class_bytes(mut vm, source, from, len, mname == "defineClass2")?
     let cf = try { parse_class(bytes.view_of())? } catch {
         err => fail .ClassFormat { err }
     }
     let name = cf.this_name.clone()
-    if vm.class_map.lookup(name) is .Some(existing) {
-        if defining_loader(vm.state, existing) == loader {
-            let ex = vm.state.heap.alloc_host_exception("java/lang/LinkageError", "duplicate class definition: $name")
-            fail .UncaughtException { ref_id: ex, pc: 0u64 }
-        }
-        fail .TypeMismatch { detail: "second loader defines $name: one class per name is all the VM has" }
+    // The VM may have loaded a built-in loader's class before its Java code asks to define it.
+    if loader == 0u32 && boot_class(vm, name) is .Some(cid) {
+        let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
+    }
+    if initiated_class(vm, loader, name) is .Some(_) && loader != 0u32 {
+        let ex = vm.state.heap.alloc_host_exception("java/lang/LinkageError", "duplicate class definition: $name")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
     }
     // Supertypes are loaded by the defining loader before the class exists (JVMS §5.3.5).
-    let supers: Vec<str> = []
-    if !cf.super_name.is_empty() { supers.push(cf.super_name.clone()) }
-    for i in cf.interface_names.view_of() { supers.push(i.clone()) }
-    for parent in supers.view_of() {
-        if is_heap_native_class(parent) || vm.class_map.contains(parent) { continue }
-        let jdk = parent.starts_with("java/") || parent.starts_with("sun/") || parent.starts_with("jdk/internal/")
-        let loaded: Option<u32> = if loader == 0u32 || jdk { vm.try_ensure_class_loaded(parent)? } else { load_through(mut vm, loader, parent)? }
-        if loaded.is_none() {
-            let ex = vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", parent.clone())
-            fail .UncaughtException { ref_id: ex, pc: 0u64 }
-        }
-    }
-    let cid = vm.load_class(cf)?
+    let super_handle = supertype_handle(mut vm, loader, cf.super_name)?
+    let interface_handles: Vec<str> = []
+    for i in cf.interface_names.view_of() { interface_handles.push(supertype_handle(mut vm, loader, i)?) }
+    let handle = new_handle(vm, name)
+    if handle != name { vm.state.shadowed_classes += 1u64 }
+    let cid = vm.load_class_as(cf, handle.clone(), move super_handle, move interface_handles)?
     vm.link_single_class(cid)
     vm.needs_link = false
     if loader != 0u32 {
         vm.state.class_loader_of.insert(cid, loader)
+        vm.state.handle_loader.insert(handle.clone(), loader)
         let domain = jval_as_ref(call_args[5u64])?
         if domain != 0u32 { vm.state.class_domain_of.insert(cid, domain) }
     }
+    record_initiated(mut vm, loader, name, cid)?
+    constrain_overrides(mut vm, cid)?
+    count_transformed(mut vm, name, bytes.view_of(), cf, cid)
     vm.classpath.defined += 1u64
     vm.classpath.loaded_order.push(name.clone())
-    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move name) }))
+    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
+}
+
+/// The handle of supertype `name` as `loader` resolves it. Object, String and the other host-held roots stay
+/// plain names.
+/// @derived JVMS §5.3.5
+priv fn supertype_handle(mut vm: Vm, loader: u32, name: str) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name.is_empty() || is_heap_native_class(name) { return name.clone() }
+    let jdk = name.starts_with("java/") || name.starts_with("sun/") || name.starts_with("jdk/internal/")
+    let loaded: Option<u32> = if loader == 0u32 || jdk { vm.try_ensure_app_class(name)? } else { load_through(mut vm, loader, name)? }
+    let .Some(cid) = loaded else {
+        let ex = vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", name.clone())
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    vm.classes.view_of()[cid.to_u64()].handle.clone()
 }
 
 /// Whether `loader` is one Java code made, not a JDK built-in the VM's classpath stands for.
@@ -139,5 +221,6 @@ pub fn try_for_name_through(mdesc: str, call_args: [JvmVal], mut vm: Vm, sp: u64
     }
     let .Some(cid) = found else { return .Some(.Some(jval_null())) }
     if by_loader && jval_as_int(call_args[1u64])? != 0i32 { ensure_class_init(mut vm, cid, sp, next_local_base)? }
-    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move internal) }))
+    let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
 }

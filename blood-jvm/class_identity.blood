@@ -1,0 +1,257 @@
+/// Class identity is the binary name plus the defining loader (JVMS §5.3).
+///
+/// Every class has a `handle`: its binary name for the first class of that name, else `name;<class id>` (no
+/// binary name contains `;`). Class mirrors, supertype links and member owners carry handles, so two classes of
+/// one name never meet. A constant-pool name is symbolic: it resolves through the loader of the class that
+/// holds it, which records the answer for that loader (§5.3.4 loading constraints are checked there).
+namespace jvm
+
+/// @derived JVMS §4.2.1 binary class and interface names
+pub fn is_shadow_handle(name: str) -> bool {
+    !name.starts_with("[") && name.contains(";")
+}
+
+/// The binary (internal form) name of a handle.
+/// @derived JVMS §4.2.1
+pub fn plain_name(handle: str) -> str {
+    if !is_shadow_handle(handle) { return handle.clone() }
+    let end = try { handle.find(";")? } catch { NotFound => handle.len() }
+    handle[0u64..end].clone()
+}
+
+/// The handle `loader` already resolves `name` to, else `name` itself. For callers that cannot run Java.
+/// @derived JVMS §5.3 initiating loaders
+pub fn loaded_handle(state: VmState, loader: u32, name: str) -> str {
+    if state.initiated.get_view(loader) is .Some(names) && names.lookup(name) is .Some(handle) { return handle }
+    name.clone()
+}
+
+/// The mirror name of a type in a descriptor of a member of `owner`.
+/// @derived java/lang/reflect/Method.getParameterTypes
+pub fn member_type_handle(state: VmState, owner: str, desc: str) -> str {
+    let name = field_desc_to_class_name(desc)
+    loaded_handle(state, state.handle_loader.lookup(owner) ?? 0u32, name)
+}
+
+/// The class `loader` is the initiating loader of under `name`.
+/// @derived java/lang/ClassLoader.findLoadedClass
+pub fn initiated_class(vm: Vm, loader: u32, name: str) -> Option<u32> {
+    let .Some(names) = vm.state.initiated.get_view(loader) else { return .None }
+    let .Some(handle) = names.lookup(name) else { return .None }
+    vm.class_map.lookup(handle)
+}
+
+/// The application or bootstrap class named `name`, when the VM has loaded one.
+/// @derived JVMS §5.3.1 loading using the bootstrap class loader
+pub fn boot_class(vm: Vm, name: str) -> Option<u32> {
+    if initiated_class(vm, 0u32, name) is .Some(cid) { return .Some(cid) }
+    let .Some(cid) = vm.class_map.lookup(name) else { return .None }
+    if defining_loader(vm.state, cid) == 0u32 { .Some(cid) } else { .None }
+}
+
+/// The handle a new class named `name` gets.
+/// @derived JVMS §5.3 creation and loading
+pub fn new_handle(vm: Vm, name: str) -> str {
+    if vm.class_map.contains(name) { "$name;${vm.classes.len()}" } else { name.clone() }
+}
+
+/// @derived JVMS §5.3.4 loading constraints
+priv fn linkage_error(mut vm: Vm, detail: str) -> () fails { JvmError } {
+    let ex = vm.state.heap.alloc_host_exception("java/lang/LinkageError", detail.clone())
+    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+}
+
+/// Every loader a chain of constraints ties to the first of `pairs` must resolve `name` to one class.
+/// @derived JVMS §5.3.4
+priv fn check_constraints_for(mut vm: Vm, name: str) fails { JvmError } {
+    let pairs: Vec<u64> = vm.state.constraints.get_cloned(name) ?? []
+    let done: Set<u32> = Set.new()
+    for pair in pairs.view_of() {
+        let first = (pair >> 32u64).to_u32()
+        if done.contains(first) { continue }
+        let group: Vec<u32> = [first]
+        let _seen = done.insert(first)
+        let seen_class: Option<u32> = .None
+        let at: u64 = 0u64
+        while at < group.len() {
+            let loader = group.view_of()[at]
+            at += 1u64
+            let known = if loader == 0u32 { boot_class(vm, name) } else { initiated_class(vm, loader, name) }
+            if known is .Some(cid) {
+                if seen_class is .Some(other) && other != cid {
+                    linkage_error(mut vm, "loading constraint violation: two loaders tied by a signature see different classes named ${name.replace("/", ".")}")?
+                }
+                seen_class = .Some(cid)
+            }
+            for link in pairs.view_of() {
+                let a = (link >> 32u64).to_u32()
+                let b = (link & 0xffffffffu64).to_u32()
+                let next = if a == loader { b } else if b == loader { a } else { loader }
+                if next != loader && done.insert(next) { group.push(next) }
+            }
+        }
+    }
+}
+
+/// Remember that `loader` resolves `name` to `cid` (it defined it, or was asked for it).
+/// @derived JVMS §5.3.2 loading using a user-defined class loader
+pub fn record_initiated(mut vm: Vm, loader: u32, name: str, cid: u32) fails { JvmError } {
+    let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+    if !vm.state.initiated.contains(loader) {
+        vm.state.initiated.insert(loader, Map.new())
+        if loader != 0u32 { vm.pin(loader) }
+    }
+    let names = vm.state.initiated.remove(loader) ?? Map.new()
+    let previous = names.lookup(name)
+    if previous.is_none() { names.insert(name.clone(), handle.clone()) }
+    vm.state.initiated.insert(loader, move names)
+    if previous is .Some(other) && other != handle {
+        linkage_error(mut vm, "loader already resolved ${name.replace("/", ".")} to another class")?
+    }
+    if vm.state.constraints.contains(name) { check_constraints_for(mut vm, name)? }
+}
+
+/// A member of `to`'s signature used by `from`: each class type named in `desc` must mean the same class to both
+/// defining loaders.
+/// @derived JVMS §5.4.3.2 field resolution, §5.4.3.3 method resolution, §5.4.5 overriding
+pub fn constrain_signature(mut vm: Vm, from: u32, to: u32, desc: str) fails { JvmError } {
+    let a = defining_loader(vm.state, from)
+    let b = defining_loader(vm.state, to)
+    if a == b { return }
+    let i: u64 = 0u64
+    while i < desc.len() {
+        if desc.byte(i) != 76u8 {
+            i += 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < desc.len() && desc.byte(end) != 59u8 { end += 1u64 }
+        let name = desc[i + 1u64..end].clone()
+        i = end + 1u64
+        if name.starts_with("java/") { continue }
+        let pair = (a.to_u64() << 32u64) | b.to_u64()
+        let pairs: Vec<u64> = vm.state.constraints.remove(name) ?? []
+        let fresh = !pairs.contains(pair)
+        if fresh { pairs.push(pair) }
+        vm.state.constraints.insert(name.clone(), move pairs)
+        if fresh { check_constraints_for(mut vm, name)? }
+    }
+}
+
+/// The type of field `name`, used by `from` through `owner` or a superclass of it.
+/// @derived JVMS §5.4.3.2
+pub fn constrain_field(mut vm: Vm, from: u32, owner: u32, name: str) fails { JvmError } {
+    let cur: Option<u32> = .Some(owner)
+    while cur is .Some(cid) {
+        if defining_loader(vm.state, cid) != defining_loader(vm.state, from) {
+            let desc: str = ""
+            for f in vm.classes.view_of()[cid.to_u64()].fields_meta.view_of() {
+                if f.name == name { desc = f.descriptor.clone() }
+            }
+            if !desc.is_empty() { return constrain_signature(mut vm, from, cid, desc)? }
+        }
+        cur = vm.classes.view_of()[cid.to_u64()].super_id
+    }
+}
+
+/// Constraints a new class adds by overriding methods of supertypes another loader defined.
+/// @derived JVMS §5.3.4
+pub fn constrain_overrides(mut vm: Vm, cid: u32) fails { JvmError } {
+    let loader = defining_loader(vm.state, cid)
+    let supers: Vec<u32> = []
+    let cur = vm.classes.view_of()[cid.to_u64()].super_id
+    while cur is .Some(s) {
+        if defining_loader(vm.state, s) != loader { supers.push(s) }
+        cur = vm.classes.view_of()[s.to_u64()].super_id
+    }
+    for iname in vm.classes.view_of()[cid.to_u64()].interface_names.view_of() {
+        if vm.class_map.lookup(iname) is .Some(i) && defining_loader(vm.state, i) != loader { supers.push(i) }
+    }
+    for s in supers.view_of() {
+        if vm.classes.view_of()[s.to_u64()].name.starts_with("java/") { continue }
+        let descs: Vec<str> = []
+        for m in vm.classes.view_of()[cid.to_u64()].methods.view_of() {
+            if m.name.starts_with("<") || (m.access_flags & (ACC_STATIC | ACC_PRIVATE)) != 0u16 { continue }
+            let key = "${m.name}${m.descriptor}"
+            if vm.classes.view_of()[s.to_u64()].method_map.lookup(key) is .Some(midx) {
+                let access = vm.classes.view_of()[s.to_u64()].methods.view_of()[midx].access_flags
+                if (access & (ACC_STATIC | ACC_PRIVATE)) == 0u16 { descs.push(m.descriptor.clone()) }
+            }
+        }
+        for desc in descs.view_of() { constrain_signature(mut vm, cid, s, desc)? }
+    }
+}
+
+/// The handle a symbolic reference `name` from the running class means, loading the class when another class
+/// of that name, or none, is what the VM holds.
+/// @derived JVMS §5.4.3.1 class and interface resolution
+pub fn handle_for(mut vm: Vm, name: str) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.handle_loader.len() == 0u64 || name.is_empty() || name.starts_with("[") || is_shadow_handle(name) || is_heap_native_class(name) {
+        return name.clone()
+    }
+    let loader = requesting_loader(vm.state, name)
+    let found: Option<u32> = if loader != 0u32 {
+        if vm.class_map.lookup(name) is .Some(cid) && defining_loader(vm.state, cid) == loader { return name.clone() }
+        load_through(mut vm, loader, name)?
+    } else {
+        let .Some(cid) = vm.class_map.lookup(name) else { return name.clone() }
+        if defining_loader(vm.state, cid) == 0u32 || !running_in_app_class(vm) { return name.clone() }
+        vm.try_ensure_app_class(name)?
+    }
+    let .Some(cid) = found else { return name.clone() }
+    vm.classes.view_of()[cid.to_u64()].handle.clone()
+}
+
+/// Whether the running frame is a class from the application class path, which never sees a custom loader's
+/// classes by name.
+/// @derived jdk/internal/loader/ClassLoaders$AppClassLoader
+pub fn running_in_app_class(vm: Vm) -> bool {
+    let depth = vm.state.call_stack.len()
+    if depth == 0u64 { return false }
+    let .Method { cid, .. } = vm.state.call_stack.view_of()[depth - 1u64] else { return false }
+    if defining_loader(vm.state, cid) != 0u32 { return false }
+    let name = vm.classes.view_of()[cid.to_u64()].name
+    !(name.starts_with("java/") || name.starts_with("javax/") || name.starts_with("jdk/") || name.starts_with("sun/"))
+}
+
+/// The application loader's class `name`: the loaded one, else a new one from the class path, even when a custom
+/// loader already holds a class of that name.
+/// @derived jdk/internal/loader/BuiltinClassLoader.loadClassOrNull
+pub fn Vm.try_ensure_app_class(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if boot_class(vm, name) is .Some(cid) { return .Some(cid) }
+    if name.is_empty() || name.starts_with("[") || vm.classpath.is_empty() { return .None }
+    let .Some(found) = vm.classpath.read_class_bytes(name) else { return .None }
+    let raw_bytes = found.0
+    let src_kind = found.1
+    let cf = try { parse_class(raw_bytes.view_of())? } catch {
+        err => fail .ClassFormat { err }
+    }
+    // Supertypes first: the superclass for the field layout, and any supertype whose name a custom loader
+    // holds, so this class links to the application's own.
+    let sname = cf.super_name.clone()
+    if !sname.is_empty() && sname != name && !is_heap_native_class(sname) && boot_class(vm, sname).is_none() {
+        let _scid = vm.try_ensure_app_class(sname)?
+    }
+    for iname in cf.interface_names.view_of() {
+        if vm.class_map.contains(iname) && boot_class(vm, iname).is_none() {
+            let _icid = vm.try_ensure_app_class(iname)?
+        }
+    }
+    let shadowed = vm.class_map.contains(name)
+    let cid = vm.load_class(cf)?
+    vm.link_single_class(cid)
+    vm.needs_link = false
+    if shadowed {
+        record_initiated(mut vm, 0u32, name, cid)?
+        constrain_overrides(mut vm, cid)?
+    }
+    match src_kind {
+        .WovenDir => { vm.classpath.loaded_woven += 1u64 }
+        .ServerJar => { vm.classpath.loaded_server += 1u64 }
+        .ModulePathJar | .LibraryJar => { vm.classpath.loaded_lib += 1u64 }
+        .ModJar => { vm.classpath.loaded_mod += 1u64 }
+        .JdkJmod => { vm.classpath.loaded_jmod += 1u64 }
+    }
+    vm.classpath.loaded_order.push(name.clone())
+    .Some(cid)
+}

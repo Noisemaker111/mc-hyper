@@ -254,11 +254,13 @@ priv fn try_callback_host_native(
         let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
         let cname = binary.replace(".", "/")
         let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return .Some(.Some(jval_null())) }
-        if vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod || vm.try_ensure_class_loaded(cname)?.is_none() {
+        if vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod {
             return .Some(.Some(jval_null()))
         }
+        let .Some(cid) = vm.try_ensure_app_class(cname)? else { return .Some(.Some(jval_null())) }
         vm.state.native_calls += 1u64
-        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+        let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
     }
     if owner == "java/lang/Class" && !has_recv && mname == "forName" {
         if try_for_name_through(mdesc, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
@@ -295,17 +297,19 @@ priv fn try_callback_host_native_a(
         if loader != vm.state.app_class_loader_ref && loader != 0u32 {
             let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
             let cname = binary.replace(".", "/")
-            if vm.class_map.lookup(cname) is .Some(cid) && defining_loader(vm.state, cid) == loader {
-                return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+            if initiated_class(vm, loader, cname) is .Some(cid) {
+                let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
             }
         }
         if loader == vm.state.app_class_loader_ref && loader != 0u32 {
             let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
             if !binary.contains("/") && !binary.starts_with("[") {
                 let cname = binary.replace(".", "/")
-                if vm.class_map.contains(cname) && vm.classpath.class_entries.lookup(cname) is .Some(loc)
+                if boot_class(vm, cname) is .Some(cid) && vm.classpath.class_entries.lookup(cname) is .Some(loc)
                     && !vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod {
-                    return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+                    let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
+                    return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
                 }
             }
         }
