@@ -8,6 +8,15 @@ priv const EINPROGRESS: i64 = 115i64
 priv const POLL_IN: i32 = 1i32
 priv const POLL_OUT: i32 = 4i32
 
+/// A background thread reading standard input waits its turn while the others run, as the console thread of a
+/// server does; the read itself then finds data.
+/// @derived java/io/FileInputStream.read0
+pub fn await_stdin(mut vm: Vm, stream: JvmVal, sp: u64, top: u64) needs { AotBridgeC } fails { JvmError } {
+    if vm.state.green.current == 0u32 { return }
+    let descriptor = object_field(vm, jval_as_ref(stream)?, "fd")?
+    if descriptor_of(vm, descriptor)? == 0i32 { let _ready = await_io(mut vm, 0i32, POLL_IN, -1i64, NetFrame { sp, top }) }
+}
+
 /// `IOStatus`: end of file and "would block".
 priv const IOS_EOF: i64 = -1i64
 priv const IOS_UNAVAILABLE: i64 = -2i64

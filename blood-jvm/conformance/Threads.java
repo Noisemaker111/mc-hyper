@@ -1,3 +1,4 @@
+import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -101,7 +102,14 @@ public class Threads {
         bad.start(); bad.join();
         Thread daemon = new Thread(LockSupport::park);
         daemon.setDaemon(true); daemon.start();
-        out.append(bad.isAlive()).append(' ').append(daemon.isAlive());
+        out.append(bad.isAlive()).append(' ').append(daemon.isAlive()).append(' ');
+        // a console thread waits for standard input while the others run (run.sh types a line after a while)
+        BufferedReader console = new BufferedReader(new InputStreamReader(System.in));
+        String[] typed = new String[1];
+        Thread reader = new Thread(() -> { try { typed[0] = console.readLine(); } catch (IOException e) { throw new UncheckedIOException(e); } });
+        reader.setDaemon(true); reader.start();
+        for (int i = 0; i < 2000 && reader.isAlive(); i++) Thread.sleep(10);
+        out.append(typed[0]);
         throw new RuntimeException(out.toString());
     }
 }

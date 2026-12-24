@@ -6,19 +6,20 @@
 set -eu
 bin=$(realpath "$1") jdk=$2 here=$(dirname "$(realpath "$0")") work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+typed() { sleep 4; echo typed; } # the line Threads.java's console thread waits for
 check() { # <class> <label> [run-pack flags]
     class=$1 label=$2 work=$work/$3; shift 3
     mkdir -p "$work/classes" "$work/pack"
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
-    (cd "$work" && "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null) | head -n 1 > "$work/expected" || true
+    (cd "$work" && typed | "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null) | head -n 1 > "$work/expected" || true
     # Each program ends by throwing its result line, which HotSpot prints and run-pack reports as the blocker.
     if [ ! -s "$work/expected" ]; then
-        "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
+        typed | "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
             | sed -n 's/^Exception in thread "main" java.lang.RuntimeException: \(R:.*\)$/\1/p' > "$work/expected" || true
     fi
-    "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
+    typed | "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
     sed -n 's/^PACK_BLOCKER .*RuntimeException: \(R:.*\) at pc=[0-9]*)$/\1/p' "$work/out" > "$work/got"
     if [ -s "$work/expected" ] && cmp -s "$work/expected" "$work/got"; then
         echo "conformance $label: match"

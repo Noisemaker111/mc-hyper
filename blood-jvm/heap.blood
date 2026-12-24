@@ -240,7 +240,11 @@ pub fn JvmHeap.str_hash(mut h: JvmHeap, idx: u32) -> i32 {
 /// The one object for `text`, as string literals, `String.intern` and reflective names share it.
 /// @derived JLS §3.10.5, java/lang/String.intern
 pub fn JvmHeap.intern_string(mut h: JvmHeap, move text: str) -> u32 {
-    if h.interned.lookup(text) is .Some(id) { return id }
+    if h.interned.lookup(text) is .Some(id) {
+        // The table holds it weakly: host code that gets it must root it as it does what it allocates.
+        if h.gc.native { h.gc.roots.push(id) }
+        return id
+    }
     let id = h.alloc_string(text.clone())
     h.interned.insert(move text, id)
     id
