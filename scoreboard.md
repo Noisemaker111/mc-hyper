@@ -150,3 +150,17 @@ Same pack copies, one run each on a shared 8-thread host, both on JDK 21 jmods, 
 | ATM10 8.7 | 2,413 (1,019) / 595 s / 2,021,984 KiB | 2,561 (1,070) / 540 s / 2,022,888 KiB | `MethodHandle.rebind` in Nashorn start-up |
 
 Both report `transformed=0 generated=2 mixin_handler_calls=0`: no woven class or coremod has run yet. On JDK 17 jmods Forge stops much earlier, at `UnixNativeDispatcher.stat1`.
+
+### blood-jvm lambda plans and green threads (2026-12-24)
+
+One run each on a shared 8-thread dev-box at load 9-17, server packs copied, `--no-weave` for Vanilla and the client, so wall times are not a controlled speed comparison. "Before" is `f7a7898`.
+
+| Real input | Before: classes / wall / peak RSS | After: classes / wall / peak RSS | Stops at now |
+|---|---:|---:|---|
+| Vanilla 1.21.1 server | 4,329 / 1,681 s to a 6.5 G step limit / not recorded | 4,763 / 420 s / 1,049,576 KiB (`caf2d22` + `1d4857c`) | `sun/nio/ch/UnixDispatcher.init()V` (the NIO socket layer is missing) |
+| Fabric 1.21.1 server | 822 / 95 s / 571,296 KiB (deadlock) | 1,350 / 281 s / 753,996 KiB (`980d898`) | the VM's stand-in logger has no `Logger.isEnabled(Level)` |
+| 1.21.1 client | 4,029 / 829 s / 1.8 GB (`Thread.sleep0`) | 4,029 / 402 s / 890,176 KiB (`980d898`) | `kg.a(String)`: `TypeMismatch(UUID method on non-UUID)` |
+
+A comparator-chain sort over 700 records went from 37 s to 1.0 s: `Arrays.sort` was a host insertion sort, and each lambda call parsed descriptors. In the Vanilla boot, comparator lambda calls fell from 105 M to 4 M.
+
+Removing the stand-in logger was tried and not landed: Fabric then reaches 1,588 classes (stops reading `fabric-biome-api-v1`'s classTweaker file), but Mojang's `LogUtils` needs `StackWalker` natives and Vanilla falls to 355 classes.
