@@ -36,6 +36,7 @@ priv fn class_protection_domain(
     sp: u64,
     next_local_base: u64,
 ) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.class_map.lookup(cname) is .Some(cid) && vm.state.class_domain_of.lookup(cid) is .Some(domain) { return domain }
     let archive: u32 = 0xffff_ffffu32
     if vm.classpath.class_entries.lookup(cname) is .Some(loc) {
         let found = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
@@ -232,6 +233,9 @@ priv fn try_callback_host_native(
     sp: u64,
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner == "java/lang/ClassLoader" && !has_recv {
+        if try_define_class(mname, call_args, mut vm)? is .Some(done) { return .Some(done) }
+    }
     if owner == "java/lang/Class" && has_recv && !call_args.is_empty() && call_args[0u64] is .Ref { id: class_ref } && class_ref != 0u32 {
         if try_generic_reflection(mname, mdesc, class_ref, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     }
@@ -258,6 +262,13 @@ priv fn try_callback_host_native_a(
     // from a different loader is not a lookup in that global namespace.
     if has_recv && owner == "java/lang/ClassLoader" && mname == "findLoadedClass0" && mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" {
         let loader = jval_as_ref(call_args[0u64])?
+        if loader != vm.state.app_class_loader_ref && loader != 0u32 {
+            let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
+            let cname = binary.replace(".", "/")
+            if vm.class_map.lookup(cname) is .Some(cid) && defining_loader(vm.state, cid) == loader {
+                return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move cname) }))
+            }
+        }
         if loader == vm.state.app_class_loader_ref && loader != 0u32 {
             let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
             if !binary.contains("/") && !binary.starts_with("[") {

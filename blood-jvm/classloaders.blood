@@ -1,0 +1,82 @@
+/// Classes that Java class loaders define (`ClassLoader.defineClass`), and symbolic references made from them,
+/// which resolve through the defining loader (JVMS §5.3). The VM keeps one class per name: a second loader
+/// defining a name stops loudly instead of being handed the first class.
+namespace jvm
+
+/// The loader that defined `cid`; 0 when the VM loaded it from the pack's classpath or the JDK.
+/// @derived java/lang/Class.getClassLoader
+pub fn defining_loader(state: VmState, cid: u32) -> u32 {
+    state.class_loader_of.lookup(cid) ?? 0u32
+}
+
+/// The loader a symbolic reference to `name` must go through: the one that defined the running method's class.
+/// @derived JVMS §5.3 creation and loading
+pub fn requesting_loader(state: VmState, name: str) -> u32 {
+    if state.class_loader_of.len() == 0u64 || name.starts_with("java/") || name.starts_with("sun/") || name.starts_with("jdk/internal/") { return 0u32 }
+    let depth = state.call_stack.len()
+    if depth == 0u64 { return 0u32 }
+    let .Method { cid, .. } = state.call_stack.view_of()[depth - 1u64] else { return 0u32 }
+    defining_loader(state, cid)
+}
+
+/// Ask `loader.loadClass(name)` for the class. `.None` when the loader throws.
+/// @derived java/lang/ClassLoader.loadClass
+pub fn load_through(mut vm: Vm, loader: u32, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let sp = vm.state.frame_sp_top
+    let locals = vm.state.frame_locals_top
+    let binary: JvmVal = .Ref { id: vm.state.heap.alloc_string(name.replace("/", ".")) }
+    let _mirror = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: loader }, binary], sp, locals)?
+    vm.class_map.lookup(name)
+}
+
+/// `ClassLoader.defineClass1` / `defineClass0`-free definition of real class bytes for `loader`.
+/// @derived java/lang/ClassLoader.defineClass1
+pub fn try_define_class(mname: str, call_args: [JvmVal], mut vm: Vm) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if mname != "defineClass1" || call_args.len() < 6u64 { return .None }
+    vm.state.native_calls += 1u64
+    let loader = jval_as_ref(call_args[0u64])?
+    let array = jval_as_ref(call_args[2u64])?
+    if array == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "defineClass1 without a byte[]" }
+    }
+    let from = jval_as_int(call_args[3u64])?.to_u64()
+    let len = jval_as_int(call_args[4u64])?.to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    for i in from..from + len { bytes.push(vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[i].to_u8()) }
+    let cf = try { parse_class(bytes.view_of())? } catch {
+        err => fail .ClassFormat { err }
+    }
+    let name = cf.this_name.clone()
+    if vm.class_map.lookup(name) is .Some(existing) {
+        if defining_loader(vm.state, existing) == loader {
+            let ex = vm.state.heap.alloc_host_exception("java/lang/LinkageError", "duplicate class definition: $name")
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+        fail .TypeMismatch { detail: "second loader defines $name: one class per name is all the VM has" }
+    }
+    // Supertypes are loaded by the defining loader before the class exists (JVMS §5.3.5).
+    let supers: Vec<str> = []
+    if !cf.super_name.is_empty() { supers.push(cf.super_name.clone()) }
+    for i in cf.interface_names.view_of() { supers.push(i.clone()) }
+    for parent in supers.view_of() {
+        if is_heap_native_class(parent) || vm.class_map.contains(parent) { continue }
+        let jdk = parent.starts_with("java/") || parent.starts_with("sun/") || parent.starts_with("jdk/internal/")
+        let loaded: Option<u32> = if loader == 0u32 || jdk { vm.try_ensure_class_loaded(parent)? } else { load_through(mut vm, loader, parent)? }
+        if loaded.is_none() {
+            let ex = vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", parent.clone())
+            fail .UncaughtException { ref_id: ex, pc: 0u64 }
+        }
+    }
+    let cid = vm.load_class(cf)?
+    vm.link_single_class(cid)
+    vm.needs_link = false
+    if loader != 0u32 {
+        vm.state.class_loader_of.insert(cid, loader)
+        let domain = jval_as_ref(call_args[5u64])?
+        if domain != 0u32 { vm.state.class_domain_of.insert(cid, domain) }
+    }
+    vm.classpath.defined += 1u64
+    vm.classpath.loaded_order.push(name.clone())
+    .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move name) }))
+}

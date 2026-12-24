@@ -364,12 +364,16 @@ pub fn Vm.link_single_class(mut vm: Vm, cid: u32) {
 
 /// Lazily load a class (and its superclass chain) on demand from `vm.classpath` (woven > server > libs > mods > JDK `.jmod`s).
 /// Returns `.None` if the class is not present in `vm.classpath` (or is a primitive/array descriptor).
-pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs } fails { JvmError } {
+pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if vm.class_map.lookup(name) is .Some(cid) {
         return .Some(cid)
     }
     if name.is_empty() || name.starts_with("[") || vm.classpath.is_empty() {
         return .None
+    }
+    let loader = requesting_loader(vm.state, name)
+    if loader != 0u32 {
+        return load_through(mut vm, loader, name)?
     }
     let .Some(found) = vm.classpath.read_class_bytes(name) else {
         return .None
@@ -399,7 +403,7 @@ pub fn Vm.try_ensure_class_loaded(mut vm: Vm, name: str) -> Option<u32> needs { 
 }
 
 /// Ensure a class is loaded in `vm`, failing with `ClassNotFound` if absent from both `class_map` and `classpath`.
-pub fn Vm.ensure_class_loaded(mut vm: Vm, name: str) -> u32 needs { std.sys.Fs } fails { JvmError } {
+pub fn Vm.ensure_class_loaded(mut vm: Vm, name: str) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let .Some(cid) = vm.try_ensure_class_loaded(name)? else {
         fail .ClassNotFound { name: name.clone() }
     }

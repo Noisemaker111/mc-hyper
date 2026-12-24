@@ -126,6 +126,10 @@ priv fn exec_method_frame(
 
     vm.state.call_depth += 1u32
     vm.state.call_stack.push(.Method { cid: class_id, midx: method_idx.to_u32() })
+    let outer_sp_top = vm.state.frame_sp_top
+    let outer_locals_top = vm.state.frame_locals_top
+    vm.state.frame_sp_top = base_sp + max_stack + 8u64
+    vm.state.frame_locals_top = base_local + max_locals
     let prof_on = vm.state.profile_ops
     let ops0 = if prof_on { vm.state.ops_executed } else { 0u64 }
     let outer_child = vm.state.profile_child_ops
@@ -155,6 +159,8 @@ priv fn exec_method_frame(
         .Ok(v) => {
             let _popped = try vm.state.call_stack.pop()
             vm.state.call_depth -= 1u32
+            vm.state.frame_sp_top = outer_sp_top
+            vm.state.frame_locals_top = outer_locals_top
             v
         }
         .Err(e) => {
@@ -184,6 +190,8 @@ priv fn exec_method_frame(
             }
             let _popped = try vm.state.call_stack.pop()
             vm.state.call_depth -= 1u32
+            vm.state.frame_sp_top = outer_sp_top
+            vm.state.frame_locals_top = outer_locals_top
             fail e
         }
     }

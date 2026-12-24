@@ -112,6 +112,7 @@ public class Conf {
     lambdaReceivers(r);
     lambdaTypes(r);
     generics(r);
+    loaders(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -189,6 +190,36 @@ public class Conf {
     r.append(down(3000)); depth = 0;
     try { forever(); } catch (StackOverflowError e) { r.append(e.getClass().getSimpleName()).append(depth > 3000); }
     r.append(down(2000)).append('|');
+  }
+
+  // A child-first loader defines its own classes; what they reference resolves through it (JVMS 5.3).
+  static final class ChildFirst extends ClassLoader {
+    final StringBuilder asked = new StringBuilder();
+    ChildFirst() { super(Conf.class.getClassLoader()); }
+    @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+      if (!name.startsWith("Conf$Plugin")) return super.loadClass(name, resolve);
+      asked.append(name).append(',');
+      Class<?> loaded = findLoadedClass(name);
+      if (loaded != null) return loaded;
+      try (var in = Conf.class.getResourceAsStream("/" + name + ".class")) {
+        byte[] bytes = in.readAllBytes();
+        return defineClass(name, bytes, 0, bytes.length);
+      } catch (java.io.IOException ex) { throw new ClassNotFoundException(name, ex); }
+    }
+  }
+  static void loaders(StringBuilder r) throws Exception {
+    ChildFirst loader = new ChildFirst();
+    Class<?> type = loader.loadClass("Conf$Plugin");
+    @SuppressWarnings("unchecked") Supplier<String> plugin = (Supplier<String>) type.newInstance();
+    r.append(plugin.get()).append(type.getClassLoader() == loader).append(Conf.class.getClassLoader() == loader)
+      .append(loader.asked.toString().contains("Conf$PluginHelper")).append(type.getName()).append('|');
+  }
+
+  public static class PluginBase { public String base() { return "base-"; } }
+  public static class PluginHelper { static int count = 41; public PluginHelper() {} public String name() { return "helper" + (++count) + getClass().getClassLoader().getClass().getSimpleName(); } }
+  public static class Plugin extends PluginBase implements Supplier<String> {
+    public Plugin() {}
+    public String get() { return base() + new PluginHelper().name(); }
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}
