@@ -83,6 +83,10 @@ pub struct ConnState {
     pub held_slot: i16
     pub hotbar: Vec<ItemStack>
     pub item_custom_names: Vec<str>
+    /// What `playerdata` held per inventory slot at join; empty for a player not loaded from disk.
+    pub loaded_slots: Vec<str>
+    /// Non-empty: this player is written back to `<dir>/<uuid>.dat`.
+    pub playerdata_dir: str
     pub item_enchants: Vec<Vec<ItemEnchantment>>
     pub craft_grid: Vec<ItemStack>
     pub station_slots: Vec<ItemStack>
@@ -228,6 +232,8 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         held_slot: 0i16,
         hotbar: default_player_inventory(),
         item_custom_names: empty_string_vec(PLAYER_INV_SLOTS),
+        loaded_slots: [],
+        playerdata_dir: "",
         item_enchants: empty_enchants_vec(PLAYER_INV_SLOTS),
         craft_grid: empty_craft_grid(),
         station_slots: empty_station_slots(),
@@ -466,8 +472,12 @@ priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: Se
         }
         conn.username = name.clone()
         conn.uuid.clear()
-        for i in 0u64..16u64 {
-            conn.uuid.push(payload[p1 + i])
+        if cfg.offline_uuids {
+            conn.uuid = offline_player_uuid(name)
+        } else {
+            for i in 0u64..16u64 {
+                conn.uuid.push(payload[p1 + i])
+            }
         }
 
         // Optional SetCompression (0x03) before enabling threshold for LoginSuccess onward
@@ -593,8 +603,19 @@ priv fn flush_next_chunk_batch(
 /// 9-slot hotbar, health/food, world time, and weather state.
 priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
     let view_dist: i32 = if cfg.chunk_radius + 2 > 8 { cfg.chunk_radius + 2 } else { 8 }
-    let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_x))
-    let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_z))
+    // A drop-in folder restores the saved player; one with no file starts empty at spawn.
+    conn.x = host.spawn_x
+    conn.y = host.spawn_y
+    conn.z = host.spawn_z
+    conn.game_mode = cfg.game_mode
+    if !host.playerdata_dir.is_empty() {
+        let _had_file = load_playerdata(mut conn, host.playerdata_dir)
+        if !host.world_read_only {
+            conn.playerdata_dir = host.playerdata_dir.clone()
+        }
+    }
+    let join_cx: i32 = mc_world.floor_div_16(floor_f64_i32(conn.x))
+    let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
     let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8())
@@ -624,19 +645,15 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     write_f32_be(mut spawn, 0.0f32)
     send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
 
-    // A real server folder starts players empty; saved `playerdata` is not loaded yet.
-    // @derived net/minecraft/world/entity/player/Inventory.<init>
-    if host.empty_start_inventory {
-        for i in 0u64..conn.hotbar.len() {
-            conn.hotbar[i] = ItemStack.empty()
-        }
-    }
-
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)
     held.push_byte(conn.held_slot.to_u8())
     send_packet(mut conn, S2C_SET_HELD_ITEM, held.view_of())
-    sync_all_hotbar_slots(mut conn)
+    if host.playerdata_dir.is_empty() {
+        sync_all_hotbar_slots(mut conn)
+    } else {
+        sync_container_window(mut conn, 0u8)
+    }
     let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
 
@@ -659,14 +676,14 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_GAME_EVENT, ge.view_of())
 
     // 6. SetCenterChunk (0x54)
-    conn.current_chunk_x = spawn_cx
-    conn.current_chunk_z = spawn_cz
-    let center = encode_set_center_chunk(spawn_cx, spawn_cz)
+    conn.current_chunk_x = join_cx
+    conn.current_chunk_z = join_cz
+    let center = encode_set_center_chunk(join_cx, join_cz)
     send_packet(mut conn, S2C_SET_CENTER_CHUNK, center.view_of())
 
-    // 7-9. Queue chunk window centered at (spawn_cx, spawn_cz) and flush first batch (<=25 chunks).
+    // 7-9. Queue chunk window centered at (join_cx, join_cz) and flush first batch (<=25 chunks).
     //      For radii > 2 (e.g. 49 chunks at radius=3), remaining chunks pace via ChunkBatchReceivedC2S (0x08).
-    let coords = collect_sorted_chunk_coords_around(spawn_cx, spawn_cz, host.chunk_radius)
+    let coords = collect_sorted_chunk_coords_around(join_cx, join_cz, host.chunk_radius)
     conn.sent_chunks.clear()
     conn.pending_chunk_queue.clear()
     for i in 0u64..coords.len() {
@@ -679,18 +696,15 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_PLAYER_INFO_UPDATE, self_info.view_of())
 
     // 11. SynchronizePlayerPosition (0x40)
-    conn.x = host.spawn_x
-    conn.y = host.spawn_y
-    conn.z = host.spawn_z
-    conn.last_sent_x = host.spawn_x
-    conn.last_sent_y = host.spawn_y
-    conn.last_sent_z = host.spawn_z
+    conn.last_sent_x = conn.x
+    conn.last_sent_y = conn.y
+    conn.last_sent_z = conn.z
     let pos = std.bytes.Bytes.with_capacity(40u64)
     write_f64_be(mut pos, conn.x)
     write_f64_be(mut pos, conn.y)
     write_f64_be(mut pos, conn.z)
-    write_f32_be(mut pos, 0.0f32)
-    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, conn.yaw)
+    write_f32_be(mut pos, conn.pitch)
     pos.push_byte(0u8) // flags
     write_varint(mut pos, conn.teleport_id)
     send_packet(mut conn, S2C_SYNC_PLAYER_POS, pos.view_of())

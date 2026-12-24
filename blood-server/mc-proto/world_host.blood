@@ -27,6 +27,10 @@ pub struct ServerConfig {
     pub autosave_ticks: u64
     pub initial_mobs: u64
     pub mob_spread: f64
+    /// Offline-mode drop-in: derive player UUIDs from names, as vanilla does.
+    pub offline_uuids: bool
+    /// Game mode of a player with no saved data.
+    pub game_mode: i32
 }
 
 pub fn ServerConfig.default() -> ServerConfig {
@@ -48,6 +52,8 @@ pub fn ServerConfig.default() -> ServerConfig {
         autosave_ticks: DEFAULT_AUTOSAVE_TICKS,
         initial_mobs: 0u64,
         mob_spread: 96.0,
+        offline_uuids: false,
+        game_mode: 1,
     }
 }
 
@@ -243,7 +249,13 @@ pub linear struct WorldHost {
     /// Drop-in safety: keep edits in memory and never write the world folder.
     pub world_read_only: bool
     /// Drop-in safety: joining a real server must not mint the standalone starter blocks.
-    pub empty_start_inventory: bool
+    /// Drop-in mode: `<world>/playerdata`, else `""` (standalone starter inventory).
+    pub playerdata_dir: str
+    /// Set by `/save-all`; the server loop then writes every joined player's file.
+    pub save_players_requested: bool
+    pub plugin_vm: PluginRuntime
+    /// Plugin log lines waiting for the server console.
+    pub plugin_log: Vec<str>
     pub loot_chests_resolved: u64
     pub rcon_commands_executed: u64
     pub max_players: i32
@@ -332,7 +344,7 @@ priv fn hydrate_disk_entities_into(
                 preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
             }
         } else if e.entity_id_str == "minecraft:item" {
-            let item_id: i32 = parse_item_name(e.item_id_str) ?? ITEM_COBBLESTONE
+            let item_id: i32 = parse_item_name_1211(e.item_id_str) ?? ITEM_COBBLESTONE
             let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
             let d = drops.spawn(item_id, cnt, e.x, e.y, e.z)
             if e.raw_compound_nbt.len() > 0u64 {
@@ -362,6 +374,50 @@ pub fn collect_sorted_chunk_coords_around(center_x: i32, center_z: i32, chunk_ra
         }
     }
     coords
+}
+
+/// Loads the entities `<world_dir>/entities/r.x.z.mca` holds for `cp`, once per chunk.
+priv fn hydrate_entity_chunk(mut host: WorldHost, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
+    let rp = cp.region_pos()
+    if !host.entities_loaded_chunks.contains(cp) {
+        let _ = host.entities_loaded_chunks.insert(cp)
+        let epath: str = entities_file_path(host.world_dir, rp)
+        let e_exists: bool = std.sys.Fs.exists(epath) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if e_exists {
+            let eread = try std.sys.Fs.read(epath)
+            if eread is .Ok(ebytes) {
+                let ehdr = try anvil.parse_region_header(ebytes.view_of())
+                if ehdr is .Ok(eheader) {
+                    let eslot: u64 = anvil.chunk_slot(cp.x, cp.z)
+                    let eloc = eheader.locations[eslot]
+                    if !eloc.is_empty() {
+                        let escratch = std.compress.deflate.InflateScratch.new()
+                        let eraw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
+                        let edec = try anvil.decompress_chunk_loc_into(
+                            ebytes.view_of(),
+                            eslot,
+                            eloc,
+                            mut escratch,
+                            mut eraw,
+                        )
+                        if edec is .Ok(_) {
+                            let ents_res = try mc_world.decode_entities_chunk_nbt(eraw.view_of())
+                            if ents_res is .Ok(ents) {
+                                host.disk_items_loaded += hydrate_disk_entities_into(
+                                    ents.view_of(),
+                                    mut host.mobs,
+                                    mut host.drops,
+                                    mut host.preserved_entity_nbt,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv struct LoadedMcaRegion {
@@ -465,7 +521,10 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         mods: ModRuntimeHost.empty(),
         plugins: PluginHost.empty(),
         world_read_only: false,
-        empty_start_inventory: false,
+        playerdata_dir: "",
+        save_players_requested: false,
+        plugin_vm: PluginRuntime.empty(),
+        plugin_log: [],
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -784,7 +843,10 @@ pub fn WorldHost.load_or_generate(
         mods: ModRuntimeHost.empty(),
         plugins: PluginHost.empty(),
         world_read_only: false,
-        empty_start_inventory: false,
+        playerdata_dir: "",
+        save_players_requested: false,
+        plugin_vm: PluginRuntime.empty(),
+        plugin_log: [],
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -859,46 +921,7 @@ pub fn WorldHost.ensure_chunk_loaded(
             }
         }
 
-        // Hydrate real entities from `<world_dir>/entities/r.x.z.mca` once per chunk.
-        if !host.entities_loaded_chunks.contains(cp) {
-            let _ = host.entities_loaded_chunks.insert(cp)
-            let epath: str = entities_file_path(host.world_dir, rp)
-            let e_exists: bool = std.sys.Fs.exists(epath) catch {
-                std.sys.IoError { .. } => false,
-            }
-            if e_exists {
-                let eread = try std.sys.Fs.read(epath)
-                if eread is .Ok(ebytes) {
-                    let ehdr = try anvil.parse_region_header(ebytes.view_of())
-                    if ehdr is .Ok(eheader) {
-                        let eslot: u64 = anvil.chunk_slot(cp.x, cp.z)
-                        let eloc = eheader.locations[eslot]
-                        if !eloc.is_empty() {
-                            let escratch = std.compress.deflate.InflateScratch.new()
-                            let eraw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
-                            let edec = try anvil.decompress_chunk_loc_into(
-                                ebytes.view_of(),
-                                eslot,
-                                eloc,
-                                mut escratch,
-                                mut eraw,
-                            )
-                            if edec is .Ok(_) {
-                                let ents_res = try mc_world.decode_entities_chunk_nbt(eraw.view_of())
-                                if ents_res is .Ok(ents) {
-                                    host.disk_items_loaded += hydrate_disk_entities_into(
-                                        ents.view_of(),
-                                        mut host.mobs,
-                                        mut host.drops,
-                                        mut host.preserved_entity_nbt,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        hydrate_entity_chunk(mut host, cp)
     }
 
     let from_disk: bool = disk_chunk.is_some()
@@ -1255,13 +1278,12 @@ pub fn WorldHost.save_entities_mca(
         }
     }
 
-    let n_mobs: u64 = host.mobs.len()
-    let mv = host.mobs.mobs.view_of()
-    for i in 0u64..n_mobs {
-        if mv.alive[i] == 0u8 { continue }
+    for i in 0u64..host.mobs.len() {
+        let live = host.mobs.mobs.view_of()
+        if live.alive[i] == 0u8 { continue }
         let cp = mc_world.ChunkPos {
-            x: mc_world.floor_div_16(floor_f64_i32_wh(mv.x[i])),
-            z: mc_world.floor_div_16(floor_f64_i32_wh(mv.z[i])),
+            x: mc_world.floor_div_16(floor_f64_i32_wh(live.x[i])),
+            z: mc_world.floor_div_16(floor_f64_i32_wh(live.z[i])),
         }
         if seen_chunks.insert(cp) {
             touched_chunks.push(cp)
@@ -1282,6 +1304,14 @@ pub fn WorldHost.save_entities_mca(
         host.entities_dirty = false
         return 0u64
     }
+
+    // A mob can walk or teleport into a chunk whose own entities were never loaded. That chunk's
+    // record is about to be rewritten from the live set, so load what it holds first.
+    for i in 0u64..touched_chunks.len() {
+        hydrate_entity_chunk(mut host, touched_chunks[i])
+    }
+    let n_mobs: u64 = host.mobs.len()
+    let mv = host.mobs.mobs.view_of()
 
     let ent_dir: str = entities_dir_path(host.world_dir)
     std.sys.Fs.make_dir_all(ent_dir) catch {
@@ -1371,7 +1401,7 @@ pub fn WorldHost.save_entities_mca(
                 if host.preserved_entity_nbt.get_view(d.entity_id) is .Some(pb) {
                     pres.push_bytes(pb.view_of())
                 }
-                let iname: str = item_id_name(d.item_id)
+                let iname: str = item_name_1211(d.item_id)
                 chunk_recs.push(mc_world.SaveEntityRecord {
                     entity_id_str: "minecraft:item",
                     entity_num: d.entity_id,
@@ -1516,7 +1546,7 @@ pub fn WorldHost.save_dirty_chunks(
                 let .Some(bucket) = host.regions.share_bucket(rp) else {
                     continue
                 }
-                let chunk_bes = host.block_entities.collect_for_chunk(cp)
+                let chunk_bes = host.block_entities.collect_for_chunk(cp, host.chunk_cache[ci].base_nbt_bytes.len() > 0u64)
                 let new_raw_nbt: Vec<u8> = if host.chunk_cache[ci].base_nbt_bytes.len() > 0u64 {
                     let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
                         r.compute_chunk_heightmap(cp)

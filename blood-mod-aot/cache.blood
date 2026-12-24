@@ -198,8 +198,23 @@ pub fn compute_composite_mod_hash(
         return compute_mod_hash(jar_bytes, kind, prefix, exact_classes)
     }
 
-    let raw_digest = std.hash.blake3(jar_bytes)
-    let jar_hex = bytes32_to_hex(raw_digest, 32u64)
+    let jar_hex = bytes32_to_hex(std.hash.blake3(jar_bytes), 32u64)
+    let key_hex = composite_mod_key(jar_hex, kind, prefix, exact_classes, mixin_layers, refmap_version, loader_version)
+    (move jar_hex, move key_hex)
+}
+
+/// The layered cache key from a jar digest already in hand, without the jar bytes.
+///
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn composite_mod_key(
+    jar_hex: str,
+    kind: EmitKind,
+    prefix: str,
+    exact_classes: [str],
+    mixin_layers: [MixinLayerDigest],
+    refmap_version: str,
+    loader_version: str,
+) -> str {
     let filter_tag: str = if exact_classes.len() > 0u64 {
         let parts: Vec<str> = Vec.with_capacity(exact_classes.len())
         for c in exact_classes { parts.push(c.clone()) }
@@ -223,8 +238,7 @@ pub fn compute_composite_mod_hash(
     }
     let ctx = "mc-hyper-modpack:$AOT_COMPILER_VERSION:${emit_kind_name(kind)}:$filter_tag"
     let key_digest = std.hash.blake3_derive_key(ctx, payload.view_of())
-    let key_hex = bytes32_to_hex(key_digest, 16u64)
-    (move jar_hex, move key_hex)
+    bytes32_to_hex(key_digest, 16u64)
 }
 
 /// Compute `(full_64hex_jar_blake3, 32hex_cache_key)` for a standalone JAR (no mixin layers).
@@ -272,6 +286,40 @@ pub fn hash_mixin_jar_paths(paths: [str]) -> Vec<MixinLayerDigest> needs { std.s
 
 priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+priv fn summarize_unit(m: ModCacheManifest, module: LoweredModule) -> UnitSummary {
+    let has_array_statics = for sf in module.static_fields.view_of() {
+        if val_type_is_array(sf.val_type) { break true }
+    } else { false }
+    let syms: u64 = 0u64
+    let hook_methods: Vec<str> = []
+    for i in 0u64..module.methods.len() {
+        if !module.methods[i].active || !is_cdylib_exportable(module.methods[i], has_array_statics) {
+            continue
+        }
+        syms += 1u64
+    }
+    for r in module.reports.view_of() {
+        if r.is_aot && is_lifecycle_hook_name(r.method_name) {
+            hook_methods.push("${r.class_name}.${r.method_name}${r.descriptor}")
+        }
+    }
+    let woven: Vec<str> = []
+    for w in m.woven_classes.view_of() {
+        woven.push(w.clone())
+    }
+    UnitSummary {
+        syms,
+        methods_total: m.methods_total,
+        methods_aot: m.methods_aot,
+        mixins_applied: m.weave.mixins_applied,
+        access_rules: m.weave.access_rules,
+        refmap_remaps: m.weave.refmap_remaps,
+        woven_classes: move woven,
+        hook_methods: move hook_methods,
+    }
 }
 
 priv fn serialize_manifest_json(
@@ -850,7 +898,7 @@ pub fn compile_jar_cached(
                 prefix,
                 exact_classes,
                 opts.refmap_env,
-                true,
+                opts.include_mod_classes,
             )?
         } catch {
             mixin.MetaError.Zip { .. } => fail .Weave { detail: "zip error during in-memory mixin weave" }
@@ -894,15 +942,25 @@ pub fn compile_jar_cached(
             stackmaps_synthesized: ws.stackmaps_synthesized,
         }
         t_load0 = std.perf.now_ns()
-        try {
-            load_woven_jar_bundle(
-                wres.classes.view_of(),
-                wres.mixin_class_names.view_of(),
-                mixin_raws.view_of(),
-                opts.include_mod_classes,
-            )?
-        } catch {
-            err => fail .Jar { err }
+        if opts.include_mod_classes {
+            try {
+                load_woven_jar_bundle(
+                    wres.classes.view_of(),
+                    wres.mixin_class_names.view_of(),
+                    mixin_raws.view_of(),
+                    true,
+                )?
+            } catch {
+                err => fail .Jar { err }
+            }
+        } else {
+            // A pack unit keeps its own jar (nested jars and metadata included) and only
+            // swaps in the classes the mixins changed.
+            try {
+                load_overlaid_jar_bundle(raw_jar.view_of(), prefix, exact_classes, wres.classes.view_of())?
+            } catch {
+                err => fail .Jar { err }
+            }
         }
     } else {
         try { load_jar_bundle(raw_jar.view_of(), prefix, exact_classes)? } catch {
@@ -954,6 +1012,9 @@ pub fn compile_jar_cached(
         let cmd = std.sys.command(blood_bin)
         std.sys.arg(mut cmd, "build")
         std.sys.arg(mut cmd, "--release")
+        // Full LTO needs several times the memory: 5.3 GB against 1.2 GB for Create 6.0.10.
+        std.sys.arg(mut cmd, "--lto")
+        std.sys.arg(mut cmd, "thin")
         match kind {
             .Exe => {
                 std.sys.arg(mut cmd, "--emit")
@@ -1011,6 +1072,10 @@ pub fn compile_jar_cached(
         err => fail .Io { err }
     }
     upsert_cache_index(cache_root, manifest)?
+    let summary_json = serialize_unit_summary(summarize_unit(manifest, module))
+    try { std.sys.write_text(std.path.join(manifest.cache_dir, "unit.json"), summary_json)? } catch {
+        err => fail .Io { err }
+    }
 
     let rcounts: Vec<u64> = Vec.with_capacity(module.reason_counts.len())
     for c in module.reason_counts.view_of() { rcounts.push(c) }

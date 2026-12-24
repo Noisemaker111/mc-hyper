@@ -692,33 +692,66 @@ priv fn parse_toml_meta_into(raw: [u8], path: str, loader: ModLoaderKind, mut ou
     }
 }
 
+/// Nested jars: Fabric keeps them in `META-INF/jars/`, NeoForge and Forge in `META-INF/jarjar/`.
 priv fn is_jij_path(path: str) -> bool {
-    path.starts_with("META-INF/jars/") && path.ends_with(".jar")
+    (path.starts_with("META-INF/jars/") || path.starts_with("META-INF/jarjar/")) && path.ends_with(".jar")
 }
 
-priv fn matches_class_filter(path: str, prefix: str, exact_classes: [str]) -> bool {
+/// `load_jar_bundle` with the woven versions of the classes the mixins changed.
+///
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+pub fn load_overlaid_jar_bundle(
+    data: [u8],
+    prefix: str,
+    exact_classes: [str],
+    woven: [mixin.WovenClassBytes],
+) -> LoadedJarBundle fails { JarError } {
+    let bundle = load_jar_bundle(data, prefix, exact_classes)?
+    let at: Map<str, u64> = Map.new()
+    for i in 0u64..bundle.classes.len() {
+        at.insert(bundle.classes[i].this_name.clone(), i)
+    }
+    for wc in woven {
+        if !wc.modified {
+            continue
+        }
+        let cf = try { parse_class(wc.bytes.view_of())? } catch {
+            err => fail .Class { path: "${wc.internal_name}.class", err }
+        }
+        if at.lookup(cf.this_name) is .Some(i) {
+            bundle.classes[i] = move cf
+        }
+    }
+    bundle
+}
+
+/// @derived java/util/jar/JarFile.getInputStream
+priv fn matches_class_filter(path: str, prefix: str, wanted: Set<str>) -> bool {
     if !path.ends_with(".class") {
         return false
     }
     if path == "module-info.class" || path.ends_with("/module-info.class") {
         return false
     }
-    if exact_classes.len() > 0u64 {
-        let cname = path[0u64..path.len() - 6u64]
-        for target in exact_classes {
-            if cname == target {
-                return true
-            }
-        }
-        return false
+    if wanted.len() > 0u64 {
+        return wanted.contains(path[0u64..path.len() - 6u64].clone())
     }
     prefix.is_empty() || path.starts_with(prefix)
+}
+
+/// @derived java/util/jar/JarFile.getInputStream
+priv fn wanted_set(exact_classes: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for c in exact_classes {
+        let _ins = out.insert(c.clone())
+    }
+    out
 }
 
 priv fn load_jar_depth(
     data: [u8],
     prefix: str,
-    exact_classes: [str],
+    wanted: Set<str>,
     depth: u32,
     max_depth: u32,
     mut classes: Vec<ClassFile>,
@@ -737,7 +770,7 @@ priv fn load_jar_depth(
 
     for i in 0u64..n_entries {
         let path = archive.entry_path(i)
-        if matches_class_filter(path, prefix, exact_classes) {
+        if matches_class_filter(path, prefix, wanted) {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
                 err => fail .Zip { err }
@@ -780,7 +813,7 @@ priv fn load_jar_depth(
             let sub = load_jar_depth(
                 buf.view_of(),
                 prefix,
-                exact_classes,
+                wanted,
                 depth + 1u32,
                 max_depth,
                 mut classes,
@@ -800,7 +833,7 @@ pub fn load_jar_bundle(data: [u8], prefix: str, exact_classes: [str]) -> LoadedJ
     let classes: Vec<ClassFile> = []
     let mods: Vec<ModMetadata> = []
     let max_major: u16 = 0u16
-    let counts = load_jar_depth(data, prefix, exact_classes, 0u32, 8u32, mut classes, mut mods, mut max_major)?
+    let counts = load_jar_depth(data, prefix, wanted_set(exact_classes), 0u32, 8u32, mut classes, mut mods, mut max_major)?
     LoadedJarBundle {
         classes: move classes,
         mods: move mods,
@@ -843,13 +876,13 @@ pub fn load_woven_jar_bundle(
     }
 
     // 2. Load mod metadata (and optionally non-mixin mod helper classes) from each mixin JAR
-    let empty_exact: Vec<str> = []
+    let every: Set<str> = Set.new()
     for mj in mixin_jar_bytes_list {
         let mod_classes: Vec<ClassFile> = []
         let sub = load_jar_depth(
             mj.view_of(),
             "",
-            empty_exact.view_of(),
+            every,
             0u32,
             8u32,
             mut mod_classes,

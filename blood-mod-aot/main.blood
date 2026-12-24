@@ -74,6 +74,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_out("  blood-mod-aot run <jar> <class> <method> <desc> [args...] [--cache DIR]\n")
     write_out("  blood-mod-aot bench <jar> <class> <method> <desc> <iters> [args...] [--cache DIR]\n")
     write_out("  blood-mod-aot mc-proof <minecraft-extracted_server.jar> [--cache DIR] [--force]\n")
+    write_out("  blood-mod-aot compile-pack <mods-dir> [--cache DIR]\n")
     write_out("  blood-mod-aot cache-list [--cache DIR]\n")
 }
 
@@ -556,6 +557,55 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     0u8
 }
 
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+priv fn cmd_compile_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let mods_dir: str = ""
+    let cache_root = default_cache_dir()
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--cache" && i + 1u64 < args.len() {
+            cache_root = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            mods_dir = args[i].clone()
+            i += 1u64
+        }
+    }
+    let entries = std.sys.Fs.list(mods_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot list $mods_dir")
+            return 1u8
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries.view_of() {
+        if e.kind != .Dir && !e.name.starts_with(".") && e.name.ends_with(".jar") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let plan = PackPlan.new()
+    for name in names.view_of() {
+        let raw = std.sys.Fs.read(std.path.join(mods_dir, name)) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: cannot read $name")
+                continue
+            }
+        }
+        let added = try plan.add_jar(raw.view_of(), std.path.join(mods_dir, name), AOT_UNIT_CLASS_BYTES)
+        if added is .Err(_) {
+            std.sys.Stdio.eprintln("warning: not a readable jar: $name")
+        }
+    }
+    plan.link_mixins()
+    write_out("PACK jars=${plan.jars.len()} units=${plan.units.len()} cache=$cache_root\n")
+    let mk = try std.sys.Fs.make_dir_all(cache_root)
+    let _made = mk
+    let r = plan.build_missing(cache_root)
+    write_out("PACK_DONE units=${r.units} cached=${r.cached} built=${r.built} failed=${r.failed}\n")
+    if r.failed > 0u64 { 1u8 } else { 0u8 }
+}
+
 priv fn cmd_cache_list(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cache_root = default_cache_dir()
     if args.len() >= 3u64 && args[1u64] == "--cache" {
@@ -596,6 +646,9 @@ pub fn main() -> u8 {
         }
         if sub == "mc-proof" {
             return cmd_mc_proof(args)
+        }
+        if sub == "compile-pack" {
+            return cmd_compile_pack(args)
         }
         if sub == "cache-list" {
             return cmd_cache_list(args)

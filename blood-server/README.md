@@ -4,19 +4,49 @@ Pure-Blood (`v0.0.19`) playable Minecraft 1.21.1 (protocol 767) multiplayer serv
 
 ## Drop into an existing server folder
 
-Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood --pack /path/to/server`. It reads `server.properties` (port, motd, view distance, seed, `level-name`, RCON) and `eula.txt`, serves the existing world, loads `mods/`, and lists `plugins/`. Command-line flags override the folder's values.
+Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood --pack /path/to/server`. It reads `server.properties` (port, motd, view distance, seed, `level-name`, game mode, RCON) and `eula.txt`, serves the existing world, loads `mods/`, and runs `plugins/`. Command-line flags override the folder's values. Try it on a copy of the folder first.
 
 | Folder contents | What happens |
 |---|---|
-| Any drop-in folder | Players join with an **empty inventory**; saved inventories (`playerdata`) are not loaded. (Without `--pack`, the standalone server still hands out a starter set of blocks.) |
-| Vanilla 1.21.1 | The world is served **and saved**. Try it on a copy first: saves have not been re-checked in stock Minecraft. |
+| Vanilla 1.21.1 | The world and players' `playerdata/<uuid>.dat` are served **and saved**. Stock 1.21.1 was checked to read the result back (see below). |
 | World from another version (e.g. Forge 1.20.1), no `eula=true`, unreadable `level.dat` | Refused with exit code 2; nothing is written. |
-| `mods/` has JARs | World is **read-only** (modded blocks are not understood). Mod metadata loads through the AOT path; `.mchyper/aot-cache` is created in the folder. `--write-world` overrides. |
+| `mods/` has JARs | World and playerdata are **read-only** (modded blocks and items are not understood). Mods are compiled as described below. `--write-world` overrides. |
 | Paper/Spigot with `world_nether` / `world_the_end` folders | World is **read-only** (split dimensions are not read yet). |
-| `plugins/` has JARs | Real `plugin.yml` / `paper-plugin.yml` are read, ordered by dependencies and checked (api-version, main class, missing dependencies). `/plugins` lists them and their commands tab-complete, but **no plugin code runs**: each command answers "plugin is disabled". |
+| `plugins/` has JARs | Each plugin's bytecode is run: see **Plugins** below. |
 | `online-mode=true` (the default) or `white-list=true` | Neither is enforced, so the server listens on `127.0.0.1` only. `--host` overrides. |
 
-On the real ATM10 8.7 folder (468 JARs) the mod AOT build runs out of memory: 4 minutes and 27 GB peak RSS on `dev-box`, after which the server starts with no native mod code. A protocol bot can then join and walk the existing world, which stays unchanged. Modpack gameplay does not work.
+### Players
+
+On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, game mode and position (`online-mode=false` folders use vanilla's offline UUID). Saving keeps every tag the server does not model: armour, off-hand, ender chest, XP, and item components on stacks that did not change. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gaps: items moved in creative lose enchantments and custom names, players saved in the Nether or End arrive at world spawn, and there is no Mojang authentication.
+
+Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
+
+### Plugins
+
+Real `plugin.yml` / `paper-plugin.yml` are read and ordered by dependencies, and each plugin's `onEnable` runs on the pure-Blood JVM (`blood-jvm`), with JDK classes from the installed JDK's `jmods/` and the folder's `libraries/`. Commands call the plugin's `onCommand` from chat and RCON. `/plugins` shows what happened to each.
+
+The Bukkit API it offers is small (`bukkit-host/java`): `JavaPlugin`, logger, data folder, commands with permissions and `ops.json`, `sendMessage`, online players. There are no config files, scheduler, `ChatColor`, worlds, inventories or delivered events, and the VM does not call an object's own `toString()` when joining strings, so most plugins do not work yet. It needs an installed JDK.
+
+Tried with 19 tiny published Paper plugins and 7 popular ones. **No published plugin's command completes yet.**
+
+| Plugin | Result |
+|---|---|
+| CoinFlip, SimplePing, PingStats, AXPortableBlocks, JustHeal, HealPlugin, IHateWater | `onEnable` runs; commands or event behaviour need scheduler, player, world or event APIs that are missing |
+| EssentialsX 2.22.1 | `Logger.setParent` (the VM treats `java.util.logging.Logger` as SLF4J); EssentialsXSpawn depends on it |
+| LuckPerms 5.5.95 | its jar-in-jar loader |
+| Chunky 1.4.40 | `JavaPlugin.getConfig` |
+| FancyNpcs, FancyHolograms | `Iterator.remove` missing in the VM |
+| ViaVersion | `putfield on non-instance` in the VM |
+
+The other tiny ones stop at `saveDefaultConfig`/`getConfig`, Adventure or Paper classes, or a missing Kotlin runtime.
+
+A plugin compiled against the host API enables and answers its command (`drop_in_tests.blood`). Regenerate `mc-proto/bukkit_host_classes.blood` after editing the Java with `bun blood-server/bukkit-host/generate.ts`.
+
+### Mod compilation
+
+Each jar (nested jars included) is split into native units of at most 4 MB of classfiles. Units are built one at a time and cached in `<cache>/<key>/`, so memory follows the unit size, not the pack size, and an interrupted run resumes. Up to 16 MB of pending classes builds during boot; more than that starts a low-priority background `mchyper-blood --compile-mods` (log in `<cache>/compile.log`) and the server starts with the units it has. Units with hooks or entrypoints load at boot (every unit if there are at most 8), others on first use. A unit whose compiler was killed is recorded as failed and not retried until its directory is deleted. To compile a pack ahead of time: `blood-mod-aot compile-pack <mods-dir> --cache <dir>`.
+
+ATM10 8.7 (468 JARs, 539 units) used to run out of memory at 27 GB. On `dev-box`, capped at 2 GB, the server is now ready in about 20 seconds, peaks near 430 MB with its background compiler just started, and a protocol bot joins and walks the existing world, which stays unchanged. The largest unit measured so far peaked near 1.9 GB while compiling. **The whole pack has not finished compiling, no ATM10 native code has been run in a world, and modpack gameplay does not work.**
 
 ## Workspace Layout
 
@@ -55,7 +85,7 @@ On the real ATM10 8.7 folder (468 JARs) the mod AOT build runs out of memory: 4 
   - `dimensions.blood` — multi-dimension storage (`DimWorld` for Nether `DIM-1/region/*.mca` and The End `DIM1/region/*.mca`), Obsidian Nether Portal frame detection & `flint_and_steel` ignition, `1:8` Overworld↔Nether coordinate scaling & safe arrival portal generation, 12-frame End Portal `ender_eye` activation & iconic `5x5` obsidian arrival platform at `(100, 48, 0)`, `/dim <overworld|nether|end>`, and clean zero-disconnect Protocol 767 `Respawn (0x47)` + `GameEvent (13)` + `ChunkBatch` transitions.
   - `world_host.blood` — owns DPOR-verified `mc_world.WorldRegions` buckets, O(1) `ChunkPos` index, real `level.dat`, `entities/r.*.mca`, and `block_entities` hydration on boot and dynamic chunk loads (`ensure_chunk_loaded`), `BlockTickScheduler`, `BlockEntityStore`, clean unviewed chunk unloading (`unload_unviewed_clean_chunks`), real 3D chunk block collision probing (`probe_mob_terrain`), lazy-invalidated cached zlib-framed `ChunkData` packets, `@derive(std.SoA)` `mc_tick.MobPool` + zero-alloc SIMD AOI scratch, `ItemDropPool`, world time/weather state, and 20-tick rolling MSPT/TPS telemetry.
   - `session.blood` — per-connection 1.21.1 state machine with `KnownPacks` negotiation, `ChunkBatchStart`/`ChunkBatchFinished` + `ChunkBatchReceived` (`0x08`) pacing, `ConfirmTeleport` (`0x00`), `KeepAlive` (`0x18`), `ClientTickEnd` (`0x09`), `ContainerClick` (`0x0E`) & `ContainerClose` (`0x0F`) 2×2/3×3 crafting, right-click `crafting_table` `OpenScreen` (`0x33`), timed survival digging (`PlayerAction 0x24`), player/mob AABB placement checks, dynamic chunk streaming, chat & slash commands, smooth `SetTime` progression, and real block-colliding SoA mob AI + O(1) bitset-diffed SIMD AOI broadcasting.
-  - `drop_in.blood` & `plugins.blood` — existing-server-folder discovery and safety checks (`--pack`), and Bukkit/Spigot/Paper plugin discovery, load ordering and the disabled-command boundary (`drop_in_tests.blood`).
+  - `drop_in.blood`, `plugins.blood`, `plugin_vm.blood` & `playerdata.blood` — existing-server-folder discovery and safety checks (`--pack`), Bukkit/Spigot/Paper plugin discovery, ordering and execution, and vanilla `playerdata` load/save (`drop_in_tests.blood`). `item_ids_1211.blood` is the real 1.21.1 item registry.
   - `server.blood` — non-blocking 20 TPS TCP event loop on `std.sys.Poll` + `std.sys.Signals` with `EINTR` retry and graceful linear handle cleanup.
   - `proto_tests.blood` — pure-Blood unit & multiplayer integration tests covering streaming across regions, gameplay loop, hotbar/craft/drops, persistence, and SoA mob AOI.
 - `app/` (`package mchyper_blood`, binary entry `mchyper_blood.main`) — unified `mchyper-blood` server binary (`--host`, `--port`, `--rcon-port`, `--rcon-password`, `--radius`, `--compress`, `--max-players`, `--seed`, `--motd`, `--pack <server dir>`, `--write-world`, `--world <dir>`, `--mods-dir <dir>`, `--aot-cache <dir>`, `--target-jar <jar>`, `--autosave-ticks <n>`, `--mobs <n>`, `--mob-spread <r>`). Supports real `.mca` world loading via `blood-anvil`, live Zero-JVM modpack weaving/AOT execution (`blood-mixin` + `blood-mod-aot` + `blood-jvm`), dynamic exploration streaming, `/save-all`, periodic autosave, live RCON `/stop`, and atomic `SIGTERM` flush.

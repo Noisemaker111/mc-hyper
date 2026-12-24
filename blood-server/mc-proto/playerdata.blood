@@ -1,0 +1,466 @@
+/// `<world>/playerdata/<uuid>.dat` for drop-in server folders: load a returning player's real
+/// inventory and state, and write back only what changed.
+///
+/// An unchanged slot keeps its original NBT, so item components the server does not model
+/// survive. Armor, the offhand and every other tag are never touched.
+///
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.load, PlayerDataStorage.save
+/// @derived net/minecraft/world/entity/player/Inventory.load
+/// @derived net/minecraft/core/UUIDUtil.createOfflinePlayerUUID
+namespace mc_proto
+
+/// Hotbar (0..9) and main inventory (9..36), the slots the server models.
+const PLAYERDATA_SLOTS: u64 = 36u64
+
+/// The UUID vanilla gives a player on an offline-mode server: a version 3 UUID of
+/// `"OfflinePlayer:<name>"`.
+///
+/// @derived net/minecraft/core/UUIDUtil.createOfflinePlayerUUID
+pub fn offline_player_uuid(name: str) -> Vec<u8> {
+    let seed = "OfflinePlayer:${name}"
+    let digest = std.crypto.md5(std.bytes.of_str(seed).view_of())
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let b = digest[i]
+        out.push(if i == 6u64 { (b & 0x0fu8) | 0x30u8 } else if i == 8u64 { (b & 0x3fu8) | 0x80u8 } else { b })
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.load
+pub fn playerdata_path(dir: str, uuid: [u8]) -> str {
+    let hex = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..uuid.len() {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            hex.push_byte(45u8)
+        }
+        let b = uuid[i].to_u64()
+        hex.push_byte(std.enc.hex_digit_lower(b >> 4u64))
+        hex.push_byte(std.enc.hex_digit_lower(b & 0xfu64))
+    }
+    let name = hex.to_str() catch { std.Malformed { .. } => "" }
+    std.path.join(dir, "${name}.dat")
+}
+
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.load
+priv fn read_player_nbt(path: str) -> Option<anvil.NbtRoot> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(packed) = read else { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(packed.len() * 4u64)
+    if (try std.compress.gzip.decompress_into(packed.view_of(), 16_777_216u64, mut raw)) is .Err(_) {
+        return .None
+    }
+    let decoded = try anvil.decode_nbt(raw.view_of())
+    let .Ok(root) = decoded else { return .None }
+    .Some(move root)
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getInt
+priv fn pd_int(c: anvil.NbtCompound, key: str) -> Option<i64> {
+    let .Some(i) = c.find_index(key) else { return .None }
+    match c.entries[i].tag {
+        .Byte { v } => .Some(v.to_i64()),
+        .Short { v } => .Some(v.to_i64()),
+        .Int { v } => .Some(v.to_i64()),
+        .Long { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getFloat
+priv fn pd_float(c: anvil.NbtCompound, key: str) -> Option<f64> {
+    let .Some(i) = c.find_index(key) else { return .None }
+    match c.entries[i].tag {
+        .Float { v } => .Some(v.to_f64()),
+        .Double { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getString
+priv fn pd_str(c: anvil.NbtCompound, key: str) -> str {
+    let .Some(i) = c.find_index(key) else { return "" }
+    match c.entries[i].tag {
+        .String { v } => v.clone(),
+        _ => "",
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getList
+priv fn pd_numbers(c: anvil.NbtCompound, key: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(i) = c.find_index(key) else { return out }
+    if c.entries[i].tag is .List { list } {
+        for t in list.items.view_of() {
+            match t {
+                .Float { v } => out.push(v.to_f64()),
+                .Double { v } => out.push(v),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// A `custom_name` component is a JSON text component: `"Name"` or `{"text":"Name"}`.
+///
+/// @derived net/minecraft/network/chat/Component$Serializer.fromJson
+priv fn custom_name_text(json: str) -> str {
+    let raw = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(raw.view_of())
+    let plain: str = root.as_str() catch { std.json.Bad { .. } => "" }
+    if !plain.is_empty() {
+        return plain
+    }
+    root.str_or("text", "") catch { std.json.Bad { .. } => "" }
+}
+
+priv struct SlotState {
+    priv item: ItemStack
+    priv name: str
+    priv enchants: Vec<ItemEnchantment>
+}
+
+/// @derived net/minecraft/world/item/ItemStack.matches
+priv fn slot_print(item: ItemStack, name: str, enchants: [ItemEnchantment]) -> str {
+    if item.is_empty() {
+        return ""
+    }
+    let out = "${item.item_id} ${item.count} ${name}"
+    for e in enchants {
+        out.push(" ${e.id}=${e.level}")
+    }
+    out
+}
+
+/// The slot number of one `Inventory` entry, or `.None` for armor and offhand.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.load
+priv fn inventory_slot(tag: anvil.NbtTag) -> Option<u64> {
+    let .Compound { compound: c } = tag else { return .None }
+    let slot: i64 = pd_int(c, "Slot") ?? -1i64
+    if slot < 0i64 || slot >= PLAYERDATA_SLOTS.to_i64() {
+        return .None
+    }
+    .Some(slot.to_u64())
+}
+
+/// @derived net/minecraft/world/item/ItemStack.parse
+priv fn read_slot(c: anvil.NbtCompound) -> SlotState {
+    let out = SlotState { item: ItemStack.empty(), name: "", enchants: [] }
+    let count: i64 = pd_int(c, "count") ?? 1i64
+    let .Some(item_id) = parse_item_name_1211(pd_str(c, "id")) else { return out }
+    out.item = ItemStack { item_id, count: count.to_i32() }
+    let .Some(ci) = c.find_index("components") else { return out }
+    let .Compound { compound: comps } = c.entries[ci].tag else { return out }
+    let json: str = pd_str(comps, "minecraft:custom_name")
+    if !json.is_empty() {
+        out.name = custom_name_text(json)
+    }
+    let .Some(ei) = comps.find_index("minecraft:enchantments") else { return out }
+    let .Compound { compound: ench } = comps.entries[ei].tag else { return out }
+    let .Some(li) = ench.find_index("levels") else { return out }
+    let .Compound { compound: levels } = ench.entries[li].tag else { return out }
+    for e in levels.entries.view_of() {
+        if enchantment_name_to_id(e.name) is .Some(id) {
+            let level: i64 = pd_int(levels, e.name) ?? 0i64
+            out.enchants.push(ItemEnchantment { id, level: level.to_i32() })
+        }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+priv fn slot_tag(slot: u64, item: ItemStack, name: str, enchants: [ItemEnchantment]) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(4u64)
+    c.push("Slot", anvil.NbtTag.Byte { v: slot.to_i8() })
+    c.push("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(item.item_id)}" })
+    c.push("count", anvil.NbtTag.Int { v: item.count })
+    if !name.is_empty() || !enchants.is_empty() {
+        let comps = anvil.NbtCompound.with_capacity(2u64)
+        if !name.is_empty() {
+            let json = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+            std.json.push_str_with(mut json, name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+            let text = json.to_str() catch { std.Malformed { .. } => "\"\"" }
+            comps.push("minecraft:custom_name", anvil.NbtTag.String { v: move text })
+        }
+        if !enchants.is_empty() {
+            let levels = anvil.NbtCompound.with_capacity(enchants.len())
+            for e in enchants {
+                levels.push(enchantment_id_to_name(e.id), anvil.NbtTag.Int { v: e.level })
+            }
+            let ench = anvil.NbtCompound.with_capacity(1u64)
+            ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
+            comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ench })
+        }
+        c.push("components", anvil.NbtTag.Compound { compound: move comps })
+    }
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// @derived net/minecraft/world/entity/player/Inventory.load
+priv fn inventory_list(c: anvil.NbtCompound) -> Vec<anvil.NbtTag> {
+    let out: Vec<anvil.NbtTag> = []
+    let .Some(i) = c.find_index("Inventory") else { return out }
+    if c.entries[i].tag is .List { list } {
+        for t in list.items.view_of() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Puts the saved player into `conn`. Returns `false` when there is no readable file, in which
+/// case the player starts with an empty inventory at the world spawn.
+///
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.load
+pub fn load_playerdata(mut conn: ConnState, dir: str) -> bool needs { std.sys.Fs } {
+    for i in 0u64..conn.hotbar.len() {
+        conn.hotbar[i] = ItemStack.empty()
+    }
+    conn.loaded_slots.clear()
+    for _ in 0u64..PLAYERDATA_SLOTS {
+        conn.loaded_slots.push("")
+    }
+    let .Some(root) = read_player_nbt(playerdata_path(dir, conn.uuid.view_of())) else { return false }
+    let data = root.value
+    for t in inventory_list(data).view_of() {
+        let .Some(slot) = inventory_slot(t) else { continue }
+        let .Compound { compound: c } = t else { continue }
+        if slot >= conn.hotbar.len() {
+            continue
+        }
+        let state = read_slot(c)
+        conn.loaded_slots[slot] = slot_print(state.item, state.name, state.enchants.view_of())
+        conn.hotbar[slot] = state.item
+        if slot < conn.item_custom_names.len() {
+            conn.item_custom_names[slot] = state.name.clone()
+        }
+        if slot < conn.item_enchants.len() {
+            conn.item_enchants[slot] = state.enchants.clone()
+        }
+    }
+    let held: i64 = pd_int(data, "SelectedItemSlot") ?? 0i64
+    if held >= 0i64 && held <= 8i64 {
+        conn.held_slot = held.to_i16()
+    }
+    let health: f64 = pd_float(data, "Health") ?? 20.0
+    if health > 0.0 {
+        conn.health = health.to_f32()
+    }
+    let food: i64 = pd_int(data, "foodLevel") ?? 20i64
+    conn.food = food.to_i32()
+    let saturation: f64 = pd_float(data, "foodSaturationLevel") ?? 5.0
+    conn.saturation = saturation.to_f32()
+    let mode: i64 = pd_int(data, "playerGameType") ?? conn.game_mode.to_i64()
+    if mode >= 0i64 && mode <= 3i64 {
+        conn.game_mode = mode.to_i32()
+    }
+    // The Nether and End are not joinable directly yet; those players arrive at world spawn.
+    let dim: str = pd_str(data, "Dimension")
+    let pos = pd_numbers(data, "Pos")
+    if pos.len() == 3u64 && (dim.is_empty() || dim == "minecraft:overworld") {
+        conn.x = pos[0]
+        conn.y = pos[1]
+        conn.z = pos[2]
+        let rot = pd_numbers(data, "Rotation")
+        if rot.len() == 2u64 {
+            conn.yaw = rot[0].to_f32()
+            conn.pitch = rot[1].to_f32()
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+priv fn double_list(values: [f64]) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = []
+    for v in values {
+        items.push(anvil.NbtTag.Double { v })
+    }
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move items) }
+}
+
+/// @derived net/minecraft/world/entity/player/Inventory.getItem
+priv fn current_slot(conn: ConnState, i: u64) -> SlotState {
+    SlotState {
+        item: if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() },
+        name: if i < conn.item_custom_names.len() { conn.item_custom_names[i].clone() } else { "" },
+        enchants: if i < conn.item_enchants.len() { conn.item_enchants[i].clone() } else { [] },
+    }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.matches
+priv fn state_print(s: SlotState) -> str {
+    slot_print(s.item, s.name, s.enchants.view_of())
+}
+
+/// `entry` with its `Slot` and `count` replaced; every component stays.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.save
+priv fn retag(entry: anvil.NbtTag, slot: u64, count: i32) -> anvil.NbtTag {
+    let copy = entry.clone()
+    let .Compound { compound: c } = copy else { return entry.clone() }
+    let out = c.clone()
+    out.set("Slot", anvil.NbtTag.Byte { v: slot.to_i8() })
+    out.set("count", anvil.NbtTag.Int { v: count })
+    anvil.NbtTag.Compound { compound: move out }
+}
+
+/// @derived net/minecraft/world/entity/player/Inventory.save
+priv fn is_vacated(originals: [Option<anvil.NbtTag>], used: [bool], j: u64) -> bool {
+    !used[j] && originals[j].is_some()
+}
+
+/// The new `Inventory` list. An untouched slot keeps its NBT byte for byte. A stack that only
+/// changed count, or moved to another slot, takes its original components with it. An item the
+/// server cannot read is never dropped or overwritten.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.save
+priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag]) -> Vec<anvil.NbtTag> {
+    let originals: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(PLAYERDATA_SLOTS)
+    let out: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(PLAYERDATA_SLOTS)
+    let used: Vec<bool> = Vec.filled<bool>(PLAYERDATA_SLOTS, false)
+    for _ in 0u64..PLAYERDATA_SLOTS {
+        originals.push(.None)
+        out.push(.None)
+    }
+    let others: Vec<anvil.NbtTag> = []
+    for t in saved {
+        if inventory_slot(t) is .Some(slot) {
+            originals[slot] = .Some(t.clone())
+        } else {
+            others.push(t.clone())
+        }
+    }
+
+    let changed: Vec<u64> = []
+    for i in 0u64..PLAYERDATA_SLOTS {
+        let unchanged = state_print(current_slot(conn, i)) == conn.loaded_slots[i]
+        let unreadable: bool = match originals[i] {
+            .Some(.Compound { compound: c }) => read_slot(c).item.is_empty(),
+            _ => false,
+        }
+        if unchanged || unreadable {
+            if originals[i] is .Some(t) {
+                out[i] = .Some(t.clone())
+                used[i] = true
+            }
+        }
+        if !unchanged && !current_slot(conn, i).item.is_empty() {
+            changed.push(i)
+        }
+    }
+
+    for i in changed.view_of() {
+        let now = current_slot(conn, i)
+        let tag: Option<anvil.NbtTag> = .None
+        // Same stack, different count.
+        if is_vacated(originals.view_of(), used.view_of(), i) {
+            if originals[i] is .Some(.Compound { compound: c }) {
+                let was = read_slot(c)
+                if slot_print(ItemStack { item_id: was.item.item_id, count: now.item.count }, was.name, was.enchants.view_of()) == state_print(now) {
+                    tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.item.count))
+                    used[i] = true
+                }
+            }
+        }
+        // Moved from another slot.
+        if tag.is_none() {
+            for j in 0u64..PLAYERDATA_SLOTS {
+                if !is_vacated(originals.view_of(), used.view_of(), j) { continue }
+                if originals[j] is .Some(.Compound { compound: c }) {
+                    if state_print(read_slot(c)) == state_print(now) {
+                        tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.item.count))
+                        used[j] = true
+                        break
+                    }
+                }
+            }
+        }
+        let dest: u64 = if out[i].is_none() {
+            i
+        } else {
+            for k in 0u64..PLAYERDATA_SLOTS {
+                if out[k].is_none() && current_slot(conn, k).item.is_empty() { break k }
+            } else { PLAYERDATA_SLOTS }
+        }
+        if dest >= PLAYERDATA_SLOTS { continue }
+        out[dest] = .Some(if tag is .Some(t) { retag(t, dest, now.item.count) } else { slot_tag(dest, now.item, now.name, now.enchants.view_of()) })
+    }
+
+    let items: Vec<anvil.NbtTag> = []
+    for i in 0u64..PLAYERDATA_SLOTS {
+        if out[i] is .Some(t) {
+            items.push(t.clone())
+        }
+    }
+    for t in others.view_of() {
+        items.push(t.clone())
+    }
+    items
+}
+
+/// Writes `conn` back into its playerdata file, keeping the previous one as `.dat_old`.
+/// Does nothing unless the player was loaded from a writable drop-in folder.
+///
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.save
+pub fn save_playerdata(conn: ConnState, dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || conn.loaded_slots.len() != PLAYERDATA_SLOTS {
+        return false
+    }
+    let path = playerdata_path(dir, conn.uuid.view_of())
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    let root: anvil.NbtRoot = if exists {
+        // An unreadable file is left exactly as it is.
+        let .Some(r) = read_player_nbt(path) else { return false }
+        move r
+    } else {
+        let fresh = anvil.NbtCompound.with_capacity(12u64)
+        fresh.push("DataVersion", anvil.NbtTag.Int { v: DROP_IN_DATA_VERSION })
+        anvil.NbtRoot { name: "", value: move fresh }
+    }
+
+    let items = merge_inventory(conn, inventory_list(root.value).view_of())
+
+    root.value.set("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
+    root.value.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
+    root.value.set("Health", anvil.NbtTag.Float { v: conn.health })
+    root.value.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
+    root.value.set("foodSaturationLevel", anvil.NbtTag.Float { v: conn.saturation })
+    root.value.set("playerGameType", anvil.NbtTag.Int { v: conn.game_mode })
+    let dim: str = if conn.dimension == DIM_NETHER {
+        "minecraft:the_nether"
+    } else if conn.dimension == DIM_END {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+    root.value.set("Dimension", anvil.NbtTag.String { v: move dim })
+    root.value.set("Pos", double_list([conn.x, conn.y, conn.z]))
+    let rot: Vec<anvil.NbtTag> = []
+    rot.push(anvil.NbtTag.Float { v: conn.yaw })
+    rot.push(anvil.NbtTag.Float { v: conn.pitch })
+    root.value.set("Rotation", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move rot) })
+
+    let raw = anvil.encode_nbt(root)
+    let packed = std.compress.gzip.compress(raw.view_of())
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    let _made = mk.is_ok()
+    if exists {
+        if (try std.sys.Fs.read(path)) is .Ok(previous) {
+            let old = try std.sys.Fs.write(std.path.join(dir, "${path_stem(path)}.dat_old"), previous)
+            let _backed = old.is_ok()
+        }
+    }
+    let wrote = try std.sys.Fs.write_atomic(path, packed.view_of())
+    wrote.is_ok()
+}
+
+/// `<dir>/<uuid>.dat` -> `<uuid>`.
+///
+/// @derived net/minecraft/world/level/storage/PlayerDataStorage.save
+priv fn path_stem(path: str) -> str {
+    let base = mod_aot.path_basename(path)
+    base[0u64..base.len() - 4u64].clone()
+}

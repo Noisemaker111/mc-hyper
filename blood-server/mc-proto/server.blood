@@ -101,10 +101,13 @@ priv fn find_free_slot(mut slots: Vec<SessionSlot>) -> u64 {
     idx
 }
 
-priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+/// @derived net/minecraft/server/players/PlayerList.remove
+priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     if !slots[idx].active {
         return
     }
+    let _saved = save_playerdata(slots[idx].conn, slots[idx].conn.playerdata_dir)
+    slots[idx].conn.loaded_slots.clear()
     announce_player_disconnect(mut slots, idx)
     if slots[idx].raw_fd >= 0 {
         let _dereg_ok: bool = try {
@@ -182,7 +185,9 @@ priv fn poll_flush_tx(mut slot: SessionSlot) -> bool needs { std.sys.Net } {
 }
 
 /// Flushes all active sockets that have pending outgoing bytes, closing any broken peers.
-priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>) needs { std.sys.Net, std.sys.Poll } {
+///
+/// @derived net/minecraft/server/players/PlayerList.saveAll
+priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let i: u64 = 0u64
     while i < slots.len() {
         if slots[i].active {
@@ -548,8 +553,21 @@ pub fn serve_live_20tps_with_rcon(
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
             flush_all_pending(mut poller, mut slots)
-            if cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64 {
+            let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64
+            if autosave {
                 flush_dirty_world_logged(mut host, "autosave")
+            }
+            for line in host.plugin_log.view_of() {
+                std.sys.Stdio.eprintln("mchyper-blood: ${line}")
+            }
+            host.plugin_log.clear()
+            if autosave || host.save_players_requested {
+                host.save_players_requested = false
+                for s in 0u64..slots.len() {
+                    if slots[s].active {
+                        let _saved = save_playerdata(slots[s].conn, slots[s].conn.playerdata_dir)
+                    }
+                }
             }
             last_tick_ns = tick_now
             next_tick_num += 1u64
@@ -614,11 +632,25 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
         if pack.online_mode || pack.white_list {
             std.sys.Stdio.eprintln("mchyper-blood: online-mode/white-list are not enforced yet, so listening on 127.0.0.1 only (--host overrides)")
         }
-        if !pack.plugins.plugins.is_empty() {
-            std.sys.Stdio.eprintln("mchyper-blood: ${pack.plugins.format_list()}")
-        }
         read_only_reason = pack.read_only_reason.clone()
         plugins = std.mem.replace(mut pack.plugins, PluginHost.empty())
+    }
+
+    for k in 0u64..args.len() {
+        if args[k] == "--compile-mods" && k + 1u64 < args.len() {
+            let mods = args[k + 1u64].clone()
+            let cache: str = ""
+            let target: str = ""
+            for j in 0u64..args.len() {
+                if args[j] == "--aot-cache" && j + 1u64 < args.len() {
+                    cache = args[j + 1u64].clone()
+                } else if args[j] == "--target-jar" && j + 1u64 < args.len() {
+                    target = args[j + 1u64].clone()
+                }
+            }
+            let cache_root: str = if cache.is_empty() { std.path.join(mods, ".aot-cache") } else { cache }
+            return run_compile_mods(mods, cache_root, target)
+        }
     }
 
     let i: u64 = 0u64
@@ -756,7 +788,14 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     host.max_players = cfg.max_players
     host.plugins = move plugins
-    host.empty_start_inventory = !pack_dir.is_empty()
+    if !pack_dir.is_empty() {
+        for line in host.plugin_vm.start(mut host.plugins, pack_dir).view_of() {
+            std.sys.Stdio.eprintln("mchyper-blood: ${line}")
+        }
+    }
+    if !pack_dir.is_empty() {
+        host.playerdata_dir = std.path.join(cfg.world_dir, "playerdata")
+    }
     host.world_read_only = !read_only_reason.is_empty() && !write_world
     if host.world_read_only {
         std.sys.Stdio.eprintln("mchyper-blood: world is READ-ONLY, changes are not saved: ${read_only_reason} (--write-world overrides)")
@@ -779,7 +818,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let mod_dlopen_us: u64 = host.mods.aot_dlopen_ns / 1000u64
     let mod_status: str = mod_aot_status_name(host.mods.aot_status)
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} plugins=${host.plugins.plugins.len()} world_read_only=${host.world_read_only} aot_mode=${mod_status} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} plugins=${host.plugins.plugins.len()} world_read_only=${host.world_read_only} aot_mode=${mod_status} aot_units=${host.mods.units_built}/${host.mods.units_total} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

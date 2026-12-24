@@ -1,0 +1,421 @@
+/// Bounded-memory modpack compilation: every jar is split into native units of at most
+/// `AOT_UNIT_CLASS_BYTES` of classfiles, and each unit is loaded, lowered, emitted, built and
+/// cached on its own. Only one unit (plus the mixin jars that target it) is in memory at a time,
+/// so peak memory follows the unit size and not the size of the pack.
+namespace mod_aot
+
+/// Classfile bytes per native unit. `blood build --lto thin` memory follows the generated
+/// source, not only the classfiles: an 8 MB CrashAssistant unit (38 MB of source) went past
+/// 2 GB, so units are 4 MB.
+pub const AOT_UNIT_CLASS_BYTES: u64 = 4194304u64
+
+/// Cache-key component for unit builds; bump it when what goes into a unit changes.
+pub const AOT_UNIT_LAYOUT: str = "mchyper-blood-units1"
+
+pub struct AotUnit {
+    /// Index into `PackPlan.jars`.
+    pub jar_idx: u64
+    /// Internal names of every class in this unit, sorted.
+    pub classes: Vec<str>
+    /// The unit is the whole jar, so no class filter is applied.
+    pub whole_jar: bool
+    pub class_bytes: u64
+    /// Indices of the jars whose mixins or access rules target a class in this unit.
+    pub mixin_jars: Vec<u64>
+}
+
+pub struct PackJar {
+    pub path: str
+    pub blake3_hex: str
+    priv targets: Vec<str>
+}
+
+pub struct PackPlan {
+    pub jars: Vec<PackJar>
+    pub units: Vec<AotUnit>
+}
+
+priv struct ClassEntry {
+    priv name: str
+    priv bytes: u64
+}
+
+/// Uses the tolerant reader: real mod jars carry duplicate entries that a strict zip refuses.
+/// Sizes come from inflating each class, so the reader never has to trust a header.
+///
+/// @derived java/util/jar/JarFile.getInputStream
+priv fn collect_class_entries(data: [u8], depth: u32, every: Set<str>, mut out: Vec<ClassEntry>) fails { JarError } {
+    let opts = mixin.jar_zip_options()
+    let archive = try { mixin.JarArchive.open(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let scratch = mixin.JarDecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
+    for i in 0u64..archive.len() {
+        let path = archive.entry_path(i)
+        let is_class = matches_class_filter(path, "", every)
+        let is_jar = is_jij_path(path) && depth < 8u32
+        if !is_class && !is_jar {
+            continue
+        }
+        buf.clear()
+        let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+            err => fail .Zip { err }
+        }
+        if is_class {
+            out.push(ClassEntry { name: path[0u64..path.len() - 6u64].clone(), bytes: buf.len() })
+        } else {
+            collect_class_entries(buf.view_of(), depth + 1u32, every, mut out)?
+        }
+    }
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+priv fn mixin_targets(data: [u8], label: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let loaded = try mixin.load_mod_jar_bundle(data, label, .All)
+    let .Ok(bundle) = loaded else { return out }
+    let _hits = mixin.resolve_bundle_refmaps(mut bundle, "")
+    let seen: Set<str> = Set.new()
+    for m in bundle.mixins.view_of() {
+        for t in m.spec.target_classes.view_of() {
+            if seen.insert(t.clone()) {
+                out.push(t.clone())
+            }
+        }
+    }
+    for r in bundle.access_rules.view_of() {
+        if seen.insert(r.class_name.clone()) {
+            out.push(r.class_name.clone())
+        }
+    }
+    out
+}
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn PackPlan.new() -> PackPlan {
+    PackPlan { jars: [], units: [] }
+}
+
+/// Splits one jar (nested jars included) into units of at most `budget` classfile bytes.
+/// Classes are sorted by name first, so a package lands in as few units as possible.
+/// The caller reads one jar at a time; nothing of `data` is kept.
+///
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn PackPlan.add_jar(mut plan: PackPlan, data: [u8], path: str, budget: u64) fails { JarError } {
+    let found: Vec<ClassEntry> = []
+    let every: Set<str> = Set.new()
+    collect_class_entries(data, 0u32, every, mut found)?
+    found.sort_by { a, b => a.name.cmp(b.name) }
+
+    let jar_idx = plan.jars.len()
+    let total: u64 = 0u64
+    for e in found.view_of() {
+        total += e.bytes
+    }
+    let whole = total <= budget
+    let classes: Vec<str> = []
+    let used: u64 = 0u64
+    let prev: str = ""
+    for e in found.view_of() {
+        if e.name == prev {
+            continue
+        }
+        prev = e.name.clone()
+        if !whole && used > 0u64 && used + e.bytes > budget {
+            plan.units.push(AotUnit {
+                jar_idx,
+                classes: std.mem.replace(mut classes, []),
+                whole_jar: false,
+                class_bytes: used,
+                mixin_jars: [],
+            })
+            used = 0u64
+        }
+        classes.push(e.name.clone())
+        used += e.bytes
+    }
+    if !classes.is_empty() {
+        plan.units.push(AotUnit { jar_idx, classes: move classes, whole_jar: whole, class_bytes: used, mixin_jars: [] })
+    }
+    plan.jars.push(PackJar {
+        path: path.clone(),
+        blake3_hex: bytes32_to_hex(std.hash.blake3(data), 32u64),
+        targets: mixin_targets(data, path_basename(path)),
+    })
+}
+
+/// Records, for every unit, which jars weave into it. Call after the last `add_jar`.
+///
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+pub fn PackPlan.link_mixins(mut plan: PackPlan) {
+    let owners: Map<str, Vec<u64>> = Map.new()
+    for u in 0u64..plan.units.len() {
+        for c in plan.units[u].classes.view_of() {
+            if owners.lookup(c) is .Some(v) {
+                v.push(u)
+                owners.insert(c.clone(), move v)
+            } else {
+                let v: Vec<u64> = [u]
+                owners.insert(c.clone(), move v)
+            }
+        }
+    }
+    for j in 0u64..plan.jars.len() {
+        for t in 0u64..plan.jars[j].targets.len() {
+            let target = plan.jars[j].targets[t].clone()
+            let .Some(units) = owners.lookup(target) else { continue }
+            for u in units.view_of() {
+                if !plan.units[u].mixin_jars.contains(j) {
+                    plan.units[u].mixin_jars.push(j)
+                }
+            }
+        }
+    }
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+pub fn PackPlan.unit_options(plan: PackPlan, unit: u64) -> CompileOptions {
+    let exact: Vec<str> = []
+    if !plan.units[unit].whole_jar {
+        for c in plan.units[unit].classes.view_of() {
+            exact.push(c.clone())
+        }
+    }
+    let mixin_jars: Vec<str> = []
+    for j in plan.units[unit].mixin_jars.view_of() {
+        mixin_jars.push(plan.jars[j].path.clone())
+    }
+    let weave = !mixin_jars.is_empty()
+    CompileOptions {
+        kind: .Cdylib,
+        prefix: "",
+        exact_classes: move exact,
+        mixin_jars: move mixin_jars,
+        refmap_version: "1.21.1",
+        refmap_env: "",
+        loader_version: AOT_UNIT_LAYOUT,
+        weave_mixins: weave,
+        include_mod_classes: false,
+        force_rebuild: false,
+        skip_native_build: false,
+    }
+}
+
+/// The cache key `compile_jar_cached` will use for this unit.
+///
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn PackPlan.unit_key(plan: PackPlan, unit: u64) -> str {
+    let opts = plan.unit_options(unit)
+    let layers: Vec<MixinLayerDigest> = []
+    for j in plan.units[unit].mixin_jars.view_of() {
+        layers.push(MixinLayerDigest {
+            layer_id: path_basename(plan.jars[j].path),
+            blake3_hex: plan.jars[j].blake3_hex.clone(),
+        })
+    }
+    composite_mod_key(
+        plan.jars[plan.units[unit].jar_idx].blake3_hex,
+        opts.kind,
+        opts.prefix,
+        opts.exact_classes.view_of(),
+        layers.view_of(),
+        opts.refmap_version,
+        opts.loader_version,
+    )
+}
+
+/// What the server needs from a built unit without parsing its multi-megabyte manifest.
+pub struct UnitSummary {
+    pub syms: u64
+    pub methods_total: u64
+    pub methods_aot: u64
+    pub mixins_applied: u64
+    pub access_rules: u64
+    pub refmap_remaps: u64
+    pub woven_classes: Vec<str>
+    /// `class.method(desc)` of exported methods named like a server lifecycle hook.
+    pub hook_methods: Vec<str>
+}
+
+pub enum UnitState {
+    Pending
+    Built { summary: UnitSummary }
+    Failed { detail: str }
+}
+
+/// @derived net/fabricmc/api/ModInitializer.onInitialize
+pub fn is_lifecycle_hook_name(name: str) -> bool {
+    name == "onServerInit" || name == "onWorldTick" || name == "onPlayerJoin" || name == "onBlockBreak" || name == "onChat"
+}
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+priv fn serialize_unit_summary(s: UnitSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"syms\": ${s.syms}, \"methods_total\": ${s.methods_total}, \"methods_aot\": ${s.methods_aot}, \"mixins_applied\": ${s.mixins_applied}, \"access_rules\": ${s.access_rules}, \"refmap_remaps\": ${s.refmap_remaps}, \"woven_classes\": [")
+    for i in 0u64..s.woven_classes.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_str(mut out, s.woven_classes[i])
+    }
+    out.push_str("], \"hook_methods\": [")
+    for i in 0u64..s.hook_methods.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_str(mut out, s.hook_methods[i])
+    }
+    out.push_str("]}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+priv fn summary_strings(root: std.json.Cursor, field: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr = root.field(field)?
+    loop {
+        let .Some(elem) = arr.next_elem()? else { break }
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+priv fn parse_unit_summary(raw: [u8]) -> UnitSummary fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    UnitSummary {
+        syms: root.field("syms")?.as_u64()?,
+        methods_total: root.field("methods_total")?.as_u64()?,
+        methods_aot: root.field("methods_aot")?.as_u64()?,
+        mixins_applied: root.field("mixins_applied")?.as_u64()?,
+        access_rules: root.field("access_rules")?.as_u64()?,
+        refmap_remaps: root.field("refmap_remaps")?.as_u64()?,
+        woven_classes: summary_strings(root, "woven_classes")?,
+        hook_methods: summary_strings(root, "hook_methods")?,
+    }
+}
+
+/// State of one unit directory in the cache, read without touching the jar or the manifest.
+///
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn probe_unit(cache_root: str, cache_key: str) -> UnitState needs { std.sys.Fs } {
+    let dir = std.path.join(cache_root, cache_key)
+    let has_lib = std.sys.Fs.exists(std.path.join(dir, "libmod_native.so")) catch { std.sys.IoError { .. } => false }
+    if has_lib {
+        let read = try std.sys.Fs.read(std.path.join(dir, "unit.json"))
+        if read is .Ok(raw) {
+            let parsed = try parse_unit_summary(raw.view_of())
+            if parsed is .Ok(summary) {
+                return .Built { summary: move summary }
+            }
+        }
+    }
+    let failed: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "error.txt"))
+    if failed is .Some(detail) {
+        return .Failed { detail: move detail }
+    }
+    .Pending
+}
+
+/// Builds one unit into `<cache_root>/<key>/`. A native build error is remembered there, so it
+/// is reported once instead of being retried on every boot.
+///
+/// @derived JVMS §2.11
+pub fn PackPlan.build_unit(
+    plan: PackPlan,
+    unit: u64,
+    cache_root: str,
+    cache_key: str,
+) -> CompileOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CacheError } {
+    let jar_path = plan.jars[plan.units[unit].jar_idx].path.clone()
+    let dir = std.path.join(cache_root, cache_key)
+    // A marker left by a dead process means the build took its process down with it; record
+    // that instead of building it again on every boot.
+    let marker = std.path.join(dir, "building")
+    let previous: Option<str> = try std.sys.Fs.read_text(marker)
+    if previous is .Some(text) {
+        let pid: u64 = std.num.parse_u64(text.trim()) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let alive = try std.sys.Process.kill(pid, 0)
+        if pid != 0u64 && alive.is_err() {
+            let detail = "the compiler was killed while building this unit (out of memory?); delete ${dir} to retry"
+            try { std.sys.write_text(std.path.join(dir, "error.txt"), detail)? } catch { err => fail .Io { err } }
+            let _cleared = try std.sys.Fs.remove(marker)
+            fail .BuildFailed { detail: move detail }
+        }
+    }
+    let me: u32 = std.sys.Process.pid()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { err => fail .Io { err } }
+    try { std.sys.write_text(marker, "${me}\n")? } catch { err => fail .Io { err } }
+    defer {
+        let _removed = try std.sys.Fs.remove(marker)
+    }
+    try { compile_jar_cached(jar_path, cache_root, plan.unit_options(unit))? } catch {
+        CacheError.BuildFailed { detail } => {
+            try { std.sys.write_text(std.path.join(dir, "error.txt"), detail)? } catch { err => fail .Io { err } }
+            fail .BuildFailed { detail: move detail }
+        }
+        CacheError.Io { err } => fail .Io { err }
+        CacheError.Jar { err } => fail .Jar { err }
+        CacheError.Weave { detail } => fail .Weave { detail: move detail }
+        CacheError.CorruptManifest { path, detail } => fail .CorruptManifest { path: move path, detail: move detail }
+    }
+}
+
+pub struct PackBuildReport {
+    pub units: u64
+    pub cached: u64
+    pub built: u64
+    pub failed: u64
+}
+
+/// Builds every unit of `plan` that is not in the cache yet, one at a time, and prints one line
+/// per unit. Safe to stop and rerun: finished units are cache hits.
+///
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn PackPlan.build_missing(plan: PackPlan, cache_root: str) -> PackBuildReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let report = PackBuildReport { units: plan.units.len(), cached: 0u64, built: 0u64, failed: 0u64 }
+    for u in 0u64..plan.units.len() {
+        let key = plan.unit_key(u)
+        let state = probe_unit(cache_root, key)
+        if state is .Built { .. } {
+            report.cached += 1u64
+            continue
+        }
+        if state is .Failed { .. } {
+            report.failed += 1u64
+            continue
+        }
+        let name = path_basename(plan.jars[plan.units[u].jar_idx].path)
+        let mb = plan.units[u].class_bytes / 1048576u64
+        let t0 = std.perf.now_ns()
+        let res = try plan.build_unit(u, cache_root, key)
+        let secs = (std.perf.now_ns() - t0) / 1_000_000_000u64
+        let line: str = match res {
+            .Ok(out) => {
+                report.built += 1u64
+                "built ${out.manifest.methods_aot}/${out.manifest.methods_total} methods"
+            }
+            .Err(e) => {
+                report.failed += 1u64
+                "FAILED: ${cache_error_brief(e)}"
+            }
+        }
+        let wr = try std.sys.Stdio.write_out(std.bytes.of_str("AOT unit ${u + 1u64}/${plan.units.len()} $name (${plan.units[u].classes.len()} classes, $mb MB) ${secs}s $line\n"))
+        let _printed = wr
+    }
+    report
+}
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModDiscoverer.discoverMods
+pub fn cache_error_brief(e: CacheError) -> str {
+    match e {
+        .Io { .. } => "I/O error (is `blood` on PATH or BLOOD_BIN set?)"
+        .Jar { .. } => "unreadable jar or classfile"
+        .Weave { detail } => "mixin weave: $detail"
+        .BuildFailed { detail } => {
+            let cut = if detail.len() > 400u64 { detail.floor_char_boundary(400u64) } else { detail.len() }
+            "native build: ${detail[0u64..cut]}"
+        }
+        .CorruptManifest { detail, .. } => "corrupt manifest: $detail"
+    }
+}

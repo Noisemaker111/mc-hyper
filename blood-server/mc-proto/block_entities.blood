@@ -188,6 +188,10 @@ pub struct LiveBlockEntity {
     pub front_lines: Vec<str>
     pub dirty_save: bool
     pub removed: bool
+    /// What the server read from disk, as it would write it back; `""` for one it created.
+    /// While this still matches, a save leaves the chunk's original NBT alone, so item
+    /// components and tags the server does not model survive.
+    pub loaded_as: str
 }
 
 priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBlockEntity {
@@ -227,6 +231,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         front_lines: lines,
         dirty_save: false,
         removed: false,
+        loaded_as: "",
     }
 }
 
@@ -316,7 +321,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             let it = dbe.items[j]
             let sidx: u64 = it.slot.to_u64()
             if sidx < be.slots.len() {
-                if parse_item_name(it.item_id_str) is .Some(item_id) {
+                if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
                     be.slots[sidx] = ItemStack { item_id, count: it.count }
                     if sidx < be.slot_enchants.len() {
                         be.slot_enchants[sidx].clear()
@@ -345,6 +350,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             }
         }
         be.dirty_save = false
+        be.loaded_as = disk_print(disk_record(be))
         let idx: u64 = store.entries.len()
         store.entries.push(move be)
         store.pos_index.insert(pos, idx)
@@ -354,11 +360,76 @@ pub fn BlockEntityStore.hydrate_from_disk(
     loaded
 }
 
-/// Exports all block entities belonging to chunk `cp` as `mc_world.DiskBlockEntity` records
-/// for lossless `.mca` persistence.
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+priv fn disk_record(be: LiveBlockEntity) -> mc_world.DiskBlockEntity {
+    let items: Vec<mc_world.DiskSlotItem> = []
+    for s in 0u64..be.slots.len() {
+        let st = be.slots[s]
+        if !st.is_empty() {
+            let nm: str = item_name_1211(st.item_id)
+            if nm != "air" {
+                let disk_ench: Vec<mc_world.DiskItemEnchant> = []
+                if s < be.slot_enchants.len() {
+                    for ei in 0u64..be.slot_enchants[s].len() {
+                        let e = be.slot_enchants[s][ei]
+                        disk_ench.push(mc_world.DiskItemEnchant {
+                            id_str: enchantment_id_to_name(e.id),
+                            level: e.level,
+                        })
+                    }
+                }
+                items.push(mc_world.DiskSlotItem {
+                    slot: s.to_u8(),
+                    item_id_str: "minecraft:${nm}",
+                    count: st.count,
+                    enchants: move disk_ench,
+                })
+            }
+        }
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(4u64)
+    for li in 0u64..4u64 {
+        lines.push(if li < be.front_lines.len() { be.front_lines[li].clone() } else { "" })
+    }
+    mc_world.DiskBlockEntity {
+        id: block_entity_kind_id_str(be.kind),
+        x: be.pos.x,
+        y: be.pos.y,
+        z: be.pos.z,
+        items: move items,
+        burn_time: be.burn_time,
+        cook_time: be.cook_time,
+        cook_time_total: be.cook_time_total,
+        transfer_cooldown: be.transfer_cooldown,
+        loot_table: be.loot_table.clone(),
+        loot_table_seed: be.loot_table_seed,
+        front_lines: move lines,
+        removed: be.removed,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
+    let out = "${r.id} ${r.burn_time} ${r.cook_time} ${r.cook_time_total} ${r.transfer_cooldown} ${r.loot_table} ${r.loot_table_seed} ${r.removed}"
+    for line in r.front_lines.view_of() {
+        out.push("\n")
+        out.push(line)
+    }
+    for it in r.items.view_of() {
+        out.push("\n${it.slot} ${it.item_id_str} ${it.count}")
+        for e in it.enchants.view_of() {
+            out.push(" ${e.id_str}=${e.level}")
+        }
+    }
+    out
+}
+
+/// Exports the block entities of chunk `cp` for `.mca` persistence. With `only_changed` (the
+/// chunk still has its original NBT) ones the server never altered are left to that NBT.
 pub fn BlockEntityStore.collect_for_chunk(
     store: BlockEntityStore,
     cp: mc_world.ChunkPos,
+    only_changed: bool,
 ) -> Vec<mc_world.DiskBlockEntity> {
     let out: Vec<mc_world.DiskBlockEntity> = []
     for i in 0u64..store.entries.len() {
@@ -369,50 +440,11 @@ pub fn BlockEntityStore.collect_for_chunk(
         if !be.dirty_save && be.removed {
             continue
         }
-        let items: Vec<mc_world.DiskSlotItem> = []
-        for s in 0u64..be.slots.len() {
-            let st = be.slots[s]
-            if !st.is_empty() {
-                let nm: str = item_id_name(st.item_id)
-                if nm != "air" {
-                    let disk_ench: Vec<mc_world.DiskItemEnchant> = []
-                    if s < be.slot_enchants.len() {
-                        for ei in 0u64..be.slot_enchants[s].len() {
-                            let e = be.slot_enchants[s][ei]
-                            disk_ench.push(mc_world.DiskItemEnchant {
-                                id_str: enchantment_id_to_name(e.id),
-                                level: e.level,
-                            })
-                        }
-                    }
-                    items.push(mc_world.DiskSlotItem {
-                        slot: s.to_u8(),
-                        item_id_str: "minecraft:${nm}",
-                        count: st.count,
-                        enchants: move disk_ench,
-                    })
-                }
-            }
+        let record = disk_record(be)
+        if only_changed && !be.loaded_as.is_empty() && disk_print(record) == be.loaded_as {
+            continue
         }
-        let lines: Vec<str> = Vec.with_capacity<str>(4u64)
-        for li in 0u64..4u64 {
-            lines.push(if li < be.front_lines.len() { be.front_lines[li].clone() } else { "" })
-        }
-        out.push(mc_world.DiskBlockEntity {
-            id: block_entity_kind_id_str(be.kind),
-            x: be.pos.x,
-            y: be.pos.y,
-            z: be.pos.z,
-            items: move items,
-            burn_time: be.burn_time,
-            cook_time: be.cook_time,
-            cook_time_total: be.cook_time_total,
-            transfer_cooldown: be.transfer_cooldown,
-            loot_table: be.loot_table.clone(),
-            loot_table_seed: be.loot_table_seed,
-            front_lines: move lines,
-            removed: be.removed,
-        })
+        out.push(move record)
     }
     out
 }
@@ -421,6 +453,10 @@ pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_wor
     for i in 0u64..store.entries.len() {
         if store.entries[i].pos.chunk_pos() == cp {
             store.entries[i].dirty_save = false
+            // The saved NBT now holds this state; a later change back must be written again.
+            if !store.entries[i].loaded_as.is_empty() {
+                store.entries[i].loaded_as = disk_print(disk_record(store.entries[i]))
+            }
         }
     }
 }

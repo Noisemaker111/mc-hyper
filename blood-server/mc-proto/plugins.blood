@@ -1,8 +1,7 @@
-/// Bukkit / Spigot / Paper plugin discovery, load ordering and command boundary.
+/// Bukkit / Spigot / Paper plugin discovery, load ordering and command lookup.
 ///
 /// Reads the real `plugin.yml` / `paper-plugin.yml` inside each unmodified `plugins/*.jar`.
-/// Plugin bytecode is NOT executed yet, so every plugin stays disabled and its commands
-/// answer the way CraftBukkit answers for a disabled plugin.
+/// `plugin_vm.blood` runs their bytecode.
 ///
 /// @derived org/bukkit/plugin/PluginDescriptionFile.loadMap, org/bukkit/command/PluginCommand.execute
 /// @derived org/bukkit/command/SimpleCommandMap.register, org/bukkit/command/PluginCommandYamlParser.parse
@@ -30,6 +29,10 @@ pub struct PluginInfo {
     pub loadbefore: Vec<str>
     pub provides: Vec<str>
     pub commands: Vec<PluginCommandSpec>
+    /// Declared permissions and their `default` (`true`, `false`, `op`, `not op`).
+    pub permission_defaults: Vec<(str, str)>
+    /// What happened when the server tried to enable it: `enabled...` or why it did not.
+    pub state: str
     /// Non-empty when a real Bukkit/Paper server would refuse to load this plugin too.
     pub problem: str
 }
@@ -58,6 +61,8 @@ pub fn PluginInfo.rejected(jar_file: str, problem: str) -> PluginInfo {
         loadbefore: [],
         provides: [],
         commands: [],
+        permission_defaults: [],
+        state: "",
         problem: problem.clone(),
     }
 }
@@ -255,6 +260,15 @@ pub fn parse_plugin_descriptor(raw: [u8], descriptor: str, jar_file: str) -> Plu
                     usage: yml_str(doc, entry.1, "usage"),
                     permission: yml_str(doc, entry.1, "permission"),
                 })
+            }
+        }
+    }
+
+    if yml_get(doc, root, "permissions") is .Some(perms) {
+        for entry in yml_keys(doc, perms).view_of() {
+            let value = ascii_lower(yml_str(doc, entry.1, "default"))
+            if !value.is_empty() {
+                info.permission_defaults.push((entry.0.clone(), move value))
             }
         }
     }
@@ -486,13 +500,21 @@ pub fn PluginHost.command_labels(host: PluginHost) -> Vec<str> {
     out
 }
 
-/// CraftBukkit reply for a command owned by a disabled plugin, or `.None` if no plugin owns `label`.
-/// A command name beats another plugin's alias, as in `SimpleCommandMap`.
-/// @derived org/bukkit/command/PluginCommand.execute
-pub fn PluginHost.dispatch_command(host: PluginHost, label: str) -> Option<str> {
+pub struct PluginCommandRef {
+    /// Index into `PluginHost.plugins`.
+    pub plugin: u64
+    /// The command's name in `plugin.yml`, whichever label was typed.
+    pub command: str
+}
+
+/// The plugin command a typed label runs. A command name beats another plugin's alias, as in
+/// `SimpleCommandMap`.
+/// @derived org/bukkit/command/SimpleCommandMap.register
+pub fn PluginHost.find_command(host: PluginHost, label: str) -> Option<PluginCommandRef> {
     let want = ascii_lower(label)
     for by_alias in 0u64..2u64 {
-        for p in host.plugins.view_of() {
+        for i in 0u64..host.plugins.len() {
+            let p = host.plugins[i]
             if !p.problem.is_empty() {
                 continue
             }
@@ -504,7 +526,7 @@ pub fn PluginHost.dispatch_command(host: PluginHost, label: str) -> Option<str> 
                     c.aliases.contains(want) || (want.starts_with(prefix) && c.aliases.contains(want[prefix.len()..want.len()].clone()))
                 }
                 if hit {
-                    return .Some("Cannot execute command '${want}' in plugin ${p.name} v${p.version} - plugin is disabled. (MC Hyper does not run plugin bytecode yet)")
+                    return .Some(PluginCommandRef { plugin: i, command: c.name.clone() })
                 }
             }
         }
@@ -516,10 +538,12 @@ pub fn PluginHost.dispatch_command(host: PluginHost, label: str) -> Option<str> 
 pub fn PluginHost.format_list(host: PluginHost) -> str {
     let parts: Vec<str> = []
     for p in host.plugins.view_of() {
-        if p.problem.is_empty() {
-            parts.push("${p.name} v${p.version} (disabled: bytecode not run yet)")
-        } else {
+        if !p.problem.is_empty() {
             parts.push("${p.name} (rejected: ${p.problem})")
+        } else if p.state.is_empty() {
+            parts.push("${p.name} v${p.version}")
+        } else {
+            parts.push("${p.name} v${p.version} (${p.state})")
         }
     }
     "Plugins (${host.plugins.len()}): ${std.text.join(parts, ", ")}"

@@ -396,13 +396,13 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id:
     }
     if placed_slot >= 0i16 {
         sync_all_hotbar_slots(mut slots[target_idx].conn)
-        "Gave ${count}x ${item_id_name(item_id)} to ${slots[target_idx].conn.username} (slot ${placed_slot})"
+        "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username} (slot ${placed_slot})"
     } else {
         slots[target_idx].conn.hotbar[hs] = ItemStack { item_id, count }
         slots[target_idx].conn.item_custom_names[hs] = ""
         slots[target_idx].conn.item_enchants[hs].clear()
         sync_hotbar_slot(mut slots[target_idx].conn, hs)
-        "Gave ${count}x ${item_id_name(item_id)} into held slot ${hs}"
+        "Gave ${count}x ${item_name_1211(item_id)} into held slot ${hs}"
     }
 }
 
@@ -485,6 +485,7 @@ pub fn execute_admin_command(
         host.stop_requested = true
         reply = "Stopping the server"
     } else if head == "save-all" {
+        host.save_players_requested = true
         if host.world_read_only {
             reply = "Nothing saved: the drop-in world is read-only (restart with --write-world to persist)"
         } else if host.world_dir == "" {
@@ -779,7 +780,7 @@ pub fn execute_admin_command(
             let target_opt: Option<u64> = actor_idx_opt
             let item_tok: str = tokens[1]
             let count_idx: u64 = 2u64
-            let parsed_item: Option<i32> = parse_item_name(item_tok)
+            let parsed_item: Option<i32> = parse_item_name_1211(item_tok)
             let mod_item_opt: Option<ModRegisteredItem> = if parsed_item.is_none() {
                 host.mods.api.lookup_item(item_tok)
             } else {
@@ -789,7 +790,7 @@ pub fn execute_admin_command(
                 target_opt = find_player_slot_by_name(slots.view_of(), tokens[1])
                 item_tok = tokens[2]
                 count_idx = 3u64
-                parsed_item = parse_item_name(item_tok)
+                parsed_item = parse_item_name_1211(item_tok)
                 if parsed_item.is_none() {
                     mod_item_opt = host.mods.api.lookup_item(item_tok)
                 }
@@ -910,8 +911,8 @@ pub fn execute_admin_command(
         } else {
             reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|creeper|enderman|villager|mixed> [count]"
         }
-    } else if host.plugins.dispatch_command(head) is .Some(plugin_reply) {
-        reply = plugin_reply
+    } else if host.plugins.find_command(head) is .Some(found) {
+        reply = run_plugin_command(found, clean, actor_idx_opt, mut slots, mut host)
     } else if host.mods.api.has_command(head) {
         let rest_args: str = if clean.len() > head.len() + 1u64 {
             clean[head.len() + 1u64..clean.len()].clone()
@@ -933,4 +934,60 @@ pub fn execute_admin_command(
     }
 
     (move reply, need_vis)
+}
+
+/// Runs a plugin command and delivers what it said; returns the lines for the sender.
+///
+/// @derived org/bukkit/command/SimpleCommandMap.dispatch
+priv fn run_plugin_command(
+    found: PluginCommandRef,
+    line: str,
+    actor_idx: Option<u64>,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> str needs { std.sys.Fs, jvm.AotBridgeC } {
+    let name = host.plugins.plugins[found.plugin].name.clone()
+    let version = host.plugins.plugins[found.plugin].version.clone()
+    let words = line.split(" ")
+    let label: str = ascii_lower(words[0u64])
+    if !host.plugin_vm.is_enabled(name) {
+        return "Cannot execute command '${label}' in plugin ${name} v${version} - plugin is disabled."
+    }
+    let args: Vec<str> = []
+    for i in 1u64..words.len() {
+        if !words[i].is_empty() {
+            args.push(words[i].clone())
+        }
+    }
+    let sender: str = match actor_idx {
+        .Some(i) => slots[i].conn.username.clone(),
+        .None => "",
+    }
+    let online: Vec<(str, Vec<u8>)> = []
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+            online.push((slots[i].conn.username.clone(), slots[i].conn.uuid.clone()))
+        }
+    }
+    let said = host.plugin_vm.dispatch(name, found.command, sender, label, args.view_of(), online.view_of())
+    for log in said.1.view_of() {
+        host.plugin_log.push(log.clone())
+    }
+    let reply: Vec<str> = []
+    for m in said.0.view_of() {
+        if m.target == sender && m.target != "*" {
+            reply.push(m.text.clone())
+            continue
+        }
+        let pkt = encode_system_chat(m.text)
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.phase == ConnPhase.Play && (m.target == "*" || m.target == slots[i].conn.username) {
+                send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+            }
+        }
+        if m.target == "*" && actor_idx.is_none() {
+            reply.push(m.text.clone())
+        }
+    }
+    std.text.join(reply, "\n")
 }
