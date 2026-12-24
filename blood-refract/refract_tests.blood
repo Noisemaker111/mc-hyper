@@ -297,3 +297,20 @@ test "1.20.1 recipe declarations keep named recipes, counts, and stack identitie
     let choices = x.doc.at(ingredients, 0)
     assert x.doc.num(x.doc.at(choices, 0), "itemId") == t.items[132].to_i64()
 }
+
+test "NBT text keeps NUL and characters past U+FFFF as Java writes them" {
+    let d = Doc {}
+    let text = d.add(Node { kind: K_STR, tag: 8u8, s: "a🜁b" })
+    let out = std.bytes.Bytes.new()
+    nbt_write(d, text, false, mut out)
+    assert out.len() == 11
+    let read = Doc {}
+    let c = Cur {}
+    let back = try { nbt_read(out.view_of(), mut c, mut read, false)? } catch {
+        Bad.Schema | Bad.Truncated | Bad.VarInt | Bad.Length | Bad.Utf8 | Bad.Inflate => {
+            assert false
+            return
+        },
+    }
+    assert read.n[back.to_u64()].s == "a🜁b"
+}

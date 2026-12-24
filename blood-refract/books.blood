@@ -1,0 +1,251 @@
+/// Books between the server's `writable_book_content` and `written_book_content` components and
+/// each client's form: item NBT before 1.20.5, the edit packets and plugin channels that write
+/// them, and the packet or channel that opens one.
+namespace refract
+
+/// Deepest text component read from a client.
+priv const BOOK_DEPTH: u64 = 64
+
+/// A written page as the JSON games before 1.20.5 hold. Plain words stay a bare JSON string, so
+/// they read back as the same component.
+priv fn page_json(d: Doc, id: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    text_json(d, id, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn json_doc(mut d: Doc, c: std.json.Cursor, depth: u64) -> u32 fails { std.json.Bad, Bad } {
+    if depth > BOOK_DEPTH { fail Bad.Length }
+    let kind = c.kind()?
+    if kind == std.json.Kind.Str {
+        return d.add(Node { kind: K_STR, tag: 8u8, s: c.as_str()? })
+    }
+    if kind == std.json.Kind.Bool {
+        let on: bool = c.as_bool()?
+        return d.add(Node { kind: K_INT, tag: 1u8, i: if on { 1 } else { 0 } })
+    }
+    if kind == std.json.Kind.Number { return d.add(Node { kind: K_INT, tag: 3u8, i: c.as_i64()? }) }
+    let object: bool = kind == std.json.Kind.Object
+    if !object && kind != std.json.Kind.Array { fail Bad.Schema }
+    let out = d.add(Node { kind: if object { K_STRUCT } else { K_LIST }, tag: if object { 10u8 } else { 9u8 } })
+    let walk = c
+    loop {
+        if object {
+            let .Some(field) = walk.next_field()? else { break }
+            let name: str = field.key_str()?
+            let child = json_doc(mut d, field.value, depth + 1)?
+            d.set(out, name, child)
+        } else {
+            let .Some(elem) = walk.next_elem()? else { break }
+            let child = json_doc(mut d, elem, depth + 1)?
+            d.push(out, child)
+        }
+    }
+    out
+}
+
+/// The NBT component a page's JSON says; text that is not JSON is the words themselves.
+priv fn component_of(mut d: Doc, json: str) -> u32 {
+    let raw = std.bytes.of_str(json)
+    try { json_doc(mut d, std.json.Cursor.new(raw.view_of()), 0)? } catch {
+        std.json.Bad { .. } | Bad.Schema | Bad.Truncated | Bad.VarInt | Bad.Length | Bad.Utf8 | Bad.Inflate =>
+            d.add(Node { kind: K_STR, tag: 8u8, s: json.clone() }),
+    }
+}
+
+priv fn book_component(d: Doc, stack: u32, want: str) -> Option<u32> {
+    let .Some(list) = d.find(stack, "components") else { return .None }
+    for i in 0..d.count(list) {
+        let c = d.at(list, i)
+        if d.string(c, "type") == want { return d.find(c, "data") }
+    }
+    .None
+}
+
+/// Adds a server stack's book content to the old item tag: `pages`, and for a written book
+/// `title`, `author`, `generation` and `resolved`.
+pub fn book_tag(mut d: Doc, stack: u32, tag: u32) {
+    let written: Option<u32> = book_component(d, stack, "written_book_content")
+    let content: Option<u32> = if written.is_some() { written } else { book_component(d, stack, "writable_book_content") }
+    let .Some(data) = content else { return }
+    let signed: bool = written.is_some()
+    let pages = d.nbt(9u8)
+    if d.find(data, "pages") is .Some(list) {
+        for i in 0..d.count(list) {
+            let .Some(text) = d.find(d.at(list, i), "content") else { continue }
+            let value: str = if signed { page_json(d, text) } else { d.n[text.to_u64()].s.clone() }
+            let page = d.add(Node { kind: K_STR, tag: 8u8, s: value })
+            d.push(pages, page)
+        }
+    }
+    d.set(tag, "pages", pages)
+    if !signed { return }
+    d.nbt_str(tag, "title", d.string(data, "rawTitle"))
+    d.nbt_str(tag, "author", d.string(data, "author"))
+    d.nbt_int(tag, "generation", 3u8, d.num(data, "generation"))
+    d.nbt_int(tag, "resolved", 1u8, d.num(data, "resolved"))
+}
+
+priv fn typed(mut d: Doc, kind: str, data: u32) -> u32 {
+    let c = d.object()
+    d.set_str(c, "type", kind)
+    d.set(c, "data", data)
+    c
+}
+
+/// The server component an old client's item tag stands for; `.None` for a tag with no book.
+pub fn book_from_tag(mut d: Doc, tag: u32) -> Option<u32> {
+    let signed: bool = d.find(tag, "title").is_some()
+    let held: Option<u32> = d.find(tag, "pages")
+    if !signed && held.is_none() { return .None }
+    let pages = d.list()
+    if held is .Some(list) {
+        for i in 0..d.count(list) {
+            let text: str = d.n[d.at(list, i).to_u64()].s.clone()
+            let page = d.object()
+            let content = if signed { component_of(mut d, text) } else { d.add(Node { kind: K_STR, tag: 8u8, s: text }) }
+            d.set(page, "content", content)
+            d.push(pages, page)
+        }
+    }
+    let data = d.object()
+    if signed {
+        d.set_str(data, "rawTitle", d.string(tag, "title"))
+        d.set_str(data, "author", d.string(tag, "author"))
+        d.set_int(data, "generation", d.num(tag, "generation"))
+    }
+    d.set(data, "pages", pages)
+    if signed { d.set_int(data, "resolved", d.num(tag, "resolved")) }
+    .Some(typed(mut d, if signed { "written_book_content" } else { "writable_book_content" }, data))
+}
+
+priv fn maybe_string(buf: [u8], mut c: Cur, mut d: Doc, parent: u32, name: str) fails { Bad } {
+    if get_u8(buf, mut c)? != 0u8 { d.set_str(parent, name, get_str(buf, mut c)?) }
+}
+
+priv fn book_bytes(mut d: Doc, buf: [u8], signed: bool) -> u32 fails { Bad } {
+    let c = Cur {}
+    let data = d.object()
+    if signed {
+        d.set_str(data, "rawTitle", get_str(buf, mut c)?)
+        maybe_string(buf, mut c, mut d, data, "filteredTitle")?
+        d.set_str(data, "author", get_str(buf, mut c)?)
+        d.set_int(data, "generation", get_var(buf, mut c)?.to_i64())
+    }
+    let pages = d.list()
+    let count = get_var(buf, mut c)?
+    if count < 0 || count.to_i64().to_u64() > buf.len() { fail Bad.Length }
+    for _ in 0i32..count {
+        let page = d.object()
+        if signed {
+            let content = nbt_read(buf, mut c, mut d, false)?
+            d.set(page, "content", content)
+            if get_u8(buf, mut c)? != 0u8 {
+                let other = nbt_read(buf, mut c, mut d, false)?
+                d.set(page, "filteredContent", other)
+            }
+        } else {
+            d.set_str(page, "content", get_str(buf, mut c)?)
+            maybe_string(buf, mut c, mut d, page, "filteredContent")?
+        }
+        d.push(pages, page)
+    }
+    d.set(data, "pages", pages)
+    if signed { d.set_int(data, "resolved", get_u8(buf, mut c)?.to_i64()) }
+    data
+}
+
+/// The book component on a 1.20.5+ client's stack, in the server's shape. From 1.21.5 its value
+/// arrives as the bytes of that version, which for books are the server's layout.
+pub fn book_from_components(mut d: Doc, stack: u32) -> Option<u32> {
+    for signed in [false, true] {
+        let kind: str = if signed { "written_book_content" } else { "writable_book_content" }
+        let .Some(data) = book_component(d, stack, kind) else { continue }
+        if d.n[data.to_u64()].kind != K_BYTES { return .Some(typed(mut d, kind, data)) }
+        let raw = d.n[data.to_u64()].b.clone()
+        let read: Option<u32> = try { .Some(book_bytes(mut d, raw.view_of(), signed)?) } catch {
+            Bad.Schema | Bad.Truncated | Bad.VarInt | Bad.Length | Bad.Utf8 | Bad.Inflate => .None,
+        }
+        if read is .Some(value) { return .Some(typed(mut d, kind, value)) }
+    }
+    .None
+}
+
+// ---- edits and opening ---------------------------------------------------------------
+
+/// The server's `edit_book` for hotbar slot `slot` (40 is the off hand).
+priv fn send_edit(t: Tables, mut s: Session, mut d: Doc, slot: i64, pages: u32, title: str, signing: bool) {
+    let root = d.object()
+    d.set_int(root, "hand", slot)
+    d.set(root, "pages", pages)
+    if signing { d.set_str(root, "title", title) }
+    emit(t.server, mut s, false, "play", "edit_book", d, root)
+}
+
+/// The pages and title of an old client's book tag, as `edit_book` takes them. A client sends the
+/// words even when signing; the old servers made the text components themselves.
+priv fn edit_from_tag(t: Tables, mut s: Session, mut d: Doc, slot: i64, tag: Option<u32>, signing: bool) {
+    let pages = d.list()
+    let title = ""
+    if tag is .Some(n) {
+        title = d.string(n, "title")
+        if d.find(n, "pages") is .Some(list) {
+            for i in 0..d.count(list) {
+                let text: str = d.n[d.at(list, i).to_u64()].s.clone()
+                let page = d.text(text)
+                d.push(pages, page)
+            }
+        }
+    }
+    send_edit(t, mut s, mut d, slot, pages, title, signing)
+}
+
+/// The item tag in the bytes of a slot as clients before 1.13 write it.
+priv fn slot_bytes_tag(buf: [u8], mut d: Doc) -> Option<u32> fails { Bad } {
+    let c = Cur {}
+    if (get_be(buf, mut c, 2)? & 0x8000u64) != 0u64 { return .None }
+    let _count = get_u8(buf, mut c)?
+    let _damage = get_be(buf, mut c, 2)?
+    if c.pos >= buf.len() || buf[c.pos] == 0u8 { return .None }
+    .Some(nbt_read(buf, mut c, mut d, true)?)
+}
+
+/// A client's book edit on its way to the server; true when the packet is finished with.
+/// 1.8 to 1.12.2 send the edited item on `MC|BEdit` and `MC|BSign`, 1.13 to 1.17 the item in
+/// `edit_book` with a hand; 1.17.1 on sends the server's own shape.
+pub fn book_up(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if name == "edit_book" && d.find(root, "new_book") is .Some(book) {
+        let slot: i64 = if d.num(root, "hand") == 0 { s.held.to_i64() } else { 40 }
+        let tag: Option<u32> = d.find(book, "nbtData")
+        edit_from_tag(t, mut s, mut d, slot, tag, d.num(root, "signing") != 0)
+        return true
+    }
+    if name != "custom_payload" || !numeric(t.proto) { return false }
+    let channel: str = d.string(root, "channel")
+    if channel != "MC|BEdit" && channel != "MC|BSign" { return false }
+    let .Some(data) = d.find(root, "data") else { return true }
+    let raw = d.n[data.to_u64()].b.clone()
+    let tag: Option<u32> = try { slot_bytes_tag(raw.view_of(), mut d)? } catch {
+        Bad.Schema | Bad.Truncated | Bad.VarInt | Bad.Length | Bad.Utf8 | Bad.Inflate => {
+            s.drop_packet(channel)
+            return true
+        },
+    }
+    edit_from_tag(t, mut s, mut d, s.held.to_i64(), tag, channel == "MC|BSign")
+    true
+}
+
+/// Opens a written book on a client with no `open_book` packet (before 1.14), through its plugin
+/// channel; true when the packet is finished with.
+pub fn book_down(t: Tables, mut s: Session, name: str) -> bool {
+    if name != "open_book" || t.client.packet_by_name("play", "c", "open_book").is_some() { return false }
+    let d = Doc {}
+    let root = d.object()
+    d.set_str(root, "channel", if numeric(t.proto) { "MC|BOpen" } else { "minecraft:book_open" })
+    // The main hand; 1.8 has one hand and reads nothing.
+    let hand: Vec<u8> = if t.proto == P_1_8 { [] } else { [0u8] }
+    let data = d.bytes(move hand)
+    d.set(root, "data", data)
+    emit(t.client, mut s, true, "play", "custom_payload", d, root)
+    true
+}

@@ -4,10 +4,65 @@ namespace refract
 pub fn nbt_read_name(buf: [u8], mut c: Cur) -> str fails { Bad } {
     let n = get_be(buf, mut c, 2)?
     need(buf, c, n)?
-    // NBT uses modified UTF-8; plain UTF-8 covers everything the game writes outside supplementary planes.
-    let s = try { utf8(buf[c.pos..c.pos + n])? } catch { Bad.Utf8 => "?", _ => ? }
+    let s = try { utf8(buf[c.pos..c.pos + n])? } catch { Bad.Utf8 => from_mutf8(buf[c.pos..c.pos + n]), _ => ? }
     c.pos += n
     s
+}
+
+/// NBT strings are modified UTF-8: NUL takes two bytes, and a character past U+FFFF is its two
+/// UTF-16 surrogates of three bytes each. Bytes that are neither read as "?".
+priv fn from_mutf8(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 5 < b.len() && b[i] == 0xedu8 && (b[i + 1] & 0xf0u8) == 0xa0u8 && b[i + 3] == 0xedu8 && (b[i + 4] & 0xf0u8) == 0xb0u8 {
+            let high: u32 = (b[i + 1] & 15u8).to_u32() << 6u32 | (b[i + 2] & 63u8).to_u32()
+            let low: u32 = (b[i + 4] & 15u8).to_u32() << 6u32 | (b[i + 5] & 63u8).to_u32()
+            let point: u32 = 0x10000u32 + (high << 10u32) + low
+            out.push_byte((0xf0u32 | point >> 18u32).to_u8())
+            out.push_byte((0x80u32 | (point >> 12u32 & 63u32)).to_u8())
+            out.push_byte((0x80u32 | (point >> 6u32 & 63u32)).to_u8())
+            out.push_byte((0x80u32 | (point & 63u32)).to_u8())
+            i += 6
+        } else if i + 1 < b.len() && b[i] == 0xc0u8 && b[i + 1] == 0x80u8 {
+            out.push_byte(0u8)
+            i += 2
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+priv fn push_surrogate(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_byte(0xedu8)
+    out.push_byte((0x80u32 | (unit >> 6u32 & 63u32)).to_u8())
+    out.push_byte((0x80u32 | (unit & 63u32)).to_u8())
+}
+
+priv fn to_mutf8(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for point in s.chars() {
+        if point == 0u32 {
+            out.push_byte(0xc0u8)
+            out.push_byte(0x80u8)
+        } else if point >= 0x10000u32 {
+            let rest: u32 = point - 0x10000u32
+            push_surrogate(mut out, 0xd800u32 + (rest >> 10u32))
+            push_surrogate(mut out, 0xdc00u32 + (rest & 0x3ffu32))
+        } else if point < 0x80u32 {
+            out.push_byte(point.to_u8())
+        } else if point < 0x800u32 {
+            out.push_byte((0xc0u32 | point >> 6u32).to_u8())
+            out.push_byte((0x80u32 | (point & 63u32)).to_u8())
+        } else {
+            out.push_byte((0xe0u32 | point >> 12u32).to_u8())
+            out.push_byte((0x80u32 | (point >> 6u32 & 63u32)).to_u8())
+            out.push_byte((0x80u32 | (point & 63u32)).to_u8())
+        }
+    }
+    out
 }
 
 priv fn sign_extend(v: u64, bytes: u64) -> i64 {
@@ -81,8 +136,18 @@ pub fn nbt_read(buf: [u8], mut c: Cur, mut d: Doc, named: bool) -> u32 fails { B
 }
 
 priv fn put_name(mut out: std.bytes.Bytes, s: str) {
-    put_be(mut out, s.len(), 2)
-    out.push_str(s)
+    let plain: bool = true
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 || s.byte(i) >= 0xf0u8 { plain = false }
+    }
+    if plain {
+        put_be(mut out, s.len(), 2)
+        out.push_str(s)
+        return
+    }
+    let encoded = to_mutf8(s)
+    put_be(mut out, encoded.len(), 2)
+    out.push_bytes(encoded.view_of())
 }
 
 /// The tag a value is written as: its own when it came from NBT, else one inferred from its shape.

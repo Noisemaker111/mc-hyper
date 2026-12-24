@@ -206,7 +206,8 @@ async function verify (version, port, admin, fixture, lane) {
   try {
     await wait(() => position && chunk, 'play position and a real chunk')
     let packBytes = 0, models
-    if (clientJar && data.version.version < source.version.version && version !== '1.8.9') {
+    // 1.8 cannot retexture by tag and 1.13.x has neither way to key a model, so neither has a pack.
+    if (clientJar && data.version.version < source.version.version && version !== '1.8.9' && !version.startsWith('1.13')) {
       const offer = await wait(() => pack, 'generated resource pack offer')
       const url = new URL(offer.url)
       assert.equal(url.host, `${host}:${port}`)

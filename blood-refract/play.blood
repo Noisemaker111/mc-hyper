@@ -348,6 +348,8 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         return
     }
     let name = r.name.clone()
+    // 1.13 to 1.17 name the hand, not the slot, when they edit a book.
+    if name == "held_item_slot" && body.len() > r.id_len { s.held = body[r.id_len].to_u64() % 9 }
     if t.same.contains("c/$name") {
         let .Some(at) = t.client.packet_by_name("play", "c", name) else { return }
         let out = std.bytes.Bytes.with_capacity(body.len() + 2)
@@ -374,6 +376,10 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     let d = x.doc
     let root = x.root
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
+    if book_down(t, mut s, name) {
+        s.translated += 1
+        return
+    }
     if translate_play_recipes(t, mut s, name, mut d, root) { return }
     if name == "world_particles" {
         if translate_particle(t, mut d, root, "particle") {
@@ -461,6 +467,7 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     } else if name == "entity_action" && t.proto < P_1_21_6 {
         keep_number(mut d, root, "actionId")
     }
+    if book_up(t, mut s, name, mut d, root) { return }
     if newer_up(t, mut s, name, mut d, root) { return }
     if low_world(t.proto) {
         if name == "window_click" {

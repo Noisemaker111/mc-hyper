@@ -97,6 +97,7 @@ priv fn old_tag(t: Tables, mut d: Doc, stack: u32, server_id: i64, legacy: bool)
         let at = d.as_int(id)
         if at >= 0 && at.to_u64() < t.potion_names.len() { d.nbt_str(tag, "Potion", "minecraft:${t.potion_names[at.to_u64()]}") }
     }
+    book_tag(mut d, stack, tag)
     let stored: bool = component(d, stack, "stored_enchantments").is_some()
     if stored || component(d, stack, "enchantment_glint_override").is_some() || component(d, stack, "enchantments") is .Some(_) {
         if stored || component(d, stack, "enchantments") is .Some(e) && d.find(e, "enchantments") is .Some(list) && d.count(list) > 0 {
@@ -161,7 +162,7 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
     d.set_int(stack, "itemId", mapped)
     let kept = d.list()
     if d.find(stack, "components") is .Some(list) {
-        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects", "trim"]
+        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects", "trim", "writable_book_content", "written_book_content"]
         for i in 0..d.count(list) {
             let c = d.at(list, i)
             let kind = d.string(c, "type")
@@ -260,6 +261,9 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
     let server_id: i64 = 0
     let count: i64 = 0
     let map_id: i64 = -1
+    let book: Option<u32> = if !numeric(t.proto) && !nbt_slots(t.proto) { book_from_components(mut d, stack) }
+        else if d.find(stack, "nbtData") is .Some(n) { book_from_tag(mut d, n) }
+        else { .None }
     if numeric(t.proto) {
         let id = d.num(stack, "blockId")
         if d.find(stack, "blockId").is_some() && id >= 0 {
@@ -344,6 +348,7 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
         d.set_int(c, "data", map_id)
         d.push(a, c)
     }
+    if book is .Some(c) { d.push(a, c) }
     d.set_int(stack, "addedComponentCount", d.count(a).to_i64())
     d.set(stack, "components", a)
     let b = d.list()

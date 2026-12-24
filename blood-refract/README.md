@@ -49,7 +49,13 @@ takes 16 bits per block.
 - Block windows open by each version's own menu id (`windows.blood`). A window the client lacks is
   shown as a 3×3 dispenser grid with the same slots; stonecutter, loom and cartography table have no
   screen before 1.14, where the grindstone is that grid too.
-- A held saved map reaches every version with its pixels, and its item names it in that version's
+- Books (`books.blood`) work on every version: 1.8 to 1.12.2 write and sign them over the `MC|BEdit`
+and `MC|BSign` plugin channels, 1.13 to 1.17 send the edited item, and newer ones send the server's
+own `edit_book`; a written book opens through `open_book`, or its plugin channel before 1.14. Title,
+author, generation and pages arrive as item NBT before 1.20.5 and as components after, and a
+creative-mode copy from any client keeps them. NBT text is Java's modified UTF-8 both ways.
+
+A held saved map reaches every version with its pixels, and its item names it in that version's
   form (item damage to 1.12.2, a `map` tag to 1.20.4, `map_id` after) both ways. Clients before
   1.17 get colours their palette lacks repainted as stone.
 - Clients from 1.13 to 1.20.1 are sent their version's vanilla tags after the join packet,
@@ -72,7 +78,7 @@ attacking. Their clicks carry item hashes; the server keeps its own stacks and c
 Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew,
 armour trim renumbered to the client's own registries) keep those components on 1.21.1 to 26.4.1 clients. Not translated: clients before 1.20.5 see the plain
 item (no old-NBT form is written), pot sherds are dropped on every client but 1.21–1.21.1, and
-creative-mode copies from a translated client lose all components. 1.20.5/1.20.6 decoration is
+creative-mode copies from a translated client lose every component but a map id and book content. 1.20.5/1.20.6 decoration is
 untested: minecraft-data's 1.20.6 recipe list has one serializer a stock server does not, so the
 test client cannot finish reading the join.
 
@@ -150,6 +156,7 @@ blood test refract_tests.blood
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
 node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
 node e2e/maps.cjs <mchyper-blood>     # a saved map held by each client version
+node e2e/books.cjs <mchyper-blood>    # each version writes, signs, opens and copies a book
 # REFRACT_VERSIONS=1.9.4,1.21.1 limits either run
 # Stock decoders over every packet of a run, 26.x only (their jars are not obfuscated):
 REFRACT_DUMP=/tmp/dump node e2e/mchyper.cjs ... && bun oracle/check.ts /tmp/dump 26.1 26.2 26.3 26.4 26.4.1
