@@ -91,27 +91,53 @@ priv fn reflect_enclosing_binary_name(cname: str) -> Option<str> {
     .Some(cname[0u64..dpos].clone())
 }
 
-/// @derived java/lang/Class.isAnonymousClass
-priv fn reflect_is_anonymous_class_name(cname: str) -> bool {
-    let last_dollar: Option<u64> = .None
-    for i in 0u64..cname.len() {
-        if cname.byte(i) == 36u8 {
-            last_dollar = .Some(i)
+/// What `InnerClasses` and `EnclosingMethod` say about a loaded class (JVMS §4.7.6-7).
+/// @derived java/lang/Class.getSimpleName, getDeclaringClass, getEnclosingClass, getCanonicalName
+pub struct ClassNesting {
+    /// The `InnerClasses` source name, empty when anonymous; `.None` for a top-level class.
+    pub simple: Option<str>
+    pub declaring: str
+    pub enclosing: str
+}
+
+/// @derived JVMS §4.7.6-7
+pub fn class_nesting(classes: [LoadedClass], index: Map<str, u32>, cname: str) -> ClassNesting {
+    let none = ClassNesting { simple: .None, declaring: "", enclosing: "" }
+    let .Some(cid) = find_loaded_class_idx(index, cname) else { return none }
+    let enclosing: str = classes[cid].reflect.enclosing.clone()
+    match classes[cid].reflect.inner {
+        .Some(own) => ClassNesting {
+            simple: .Some(own.name.clone()),
+            declaring: own.outer.clone(),
+            enclosing: if enclosing.len() != 0u64 { enclosing } else { own.outer.clone() },
         }
+        .None => ClassNesting { simple: .None, declaring: "", enclosing: move enclosing }
     }
-    let .Some(dpos) = last_dollar else {
-        return false
+}
+
+/// @derived java/lang/Class.getSimpleName
+pub fn class_simple_name(classes: [LoadedClass], index: Map<str, u32>, cname: str) -> str {
+    if cname.starts_with("[") {
+        return "${class_simple_name(classes, index, field_desc_to_class_name(cname[1u64..cname.len()].clone()))}[]"
     }
-    if dpos + 1u64 >= cname.len() {
-        return false
+    if is_shadow_handle(cname) { return class_simple_name(classes, index, plain_name(cname)) }
+    if class_nesting(classes, index, cname).simple is .Some(name) { return name }
+    format_simple_class_name(cname)
+}
+
+/// `.None` for local and anonymous classes, their members and arrays of them.
+/// @derived java/lang/Class.getCanonicalName
+pub fn class_canonical_name(classes: [LoadedClass], index: Map<str, u32>, cname: str) -> Option<str> {
+    if cname.starts_with("[") {
+        let elem = class_canonical_name(classes, index, field_desc_to_class_name(cname[1u64..cname.len()].clone()))?
+        return .Some("$elem[]")
     }
-    for i in (dpos + 1u64)..cname.len() {
-        let b = cname.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return false
-        }
-    }
-    true
+    if is_shadow_handle(cname) { return class_canonical_name(classes, index, plain_name(cname)) }
+    let nest = class_nesting(classes, index, cname)
+    let .Some(simple) = nest.simple else { return .Some(format_java_class_name(cname)) }
+    if nest.declaring.len() == 0u64 || simple.len() == 0u64 { return .None }
+    let outer = class_canonical_name(classes, index, nest.declaring)?
+    .Some("$outer.$simple")
 }
 
 /// @derived java/lang/reflect/Modifier.toString
@@ -259,10 +285,10 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(.Ref { id: state.app_class_loader_ref }))
     }
     if (name == "getDeclaringClass" || name == "getEnclosingClass") && desc == "()Ljava/lang/Class;" {
-        if reflect_enclosing_binary_name(cname) is .Some(enc) {
-            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, enc)) }))
-        }
-        return .Some(.Some(jval_null()))
+        let nest = class_nesting(classes, state.class_map, cname)
+        let found: str = if name == "getDeclaringClass" { nest.declaring.clone() } else { nest.enclosing.clone() }
+        if found.len() == 0u64 { return .Some(.Some(jval_null())) }
+        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, found)) }))
     }
     if name == "isAnnotation" && desc == "()Z" {
         let ok = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
@@ -288,8 +314,17 @@ pub fn try_jdk_reflect_class_ext(
         }
         return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
-    if (name == "isSealed" || name == "isLocalClass") && desc == "()Z" {
+    if name == "isSealed" && desc == "()Z" {
         return .Some(.Some(jval_int(0i32)))
+    }
+    if (name == "isLocalClass" || name == "isAnonymousClass" || name == "isMemberClass") && desc == "()Z" {
+        let nest = class_nesting(classes, state.class_map, cname)
+        let anonymous = if nest.simple is .Some(simple) { simple.len() == 0u64 } else { false }
+        // javac gives a local or anonymous class no declaring class, a member class one.
+        let ok = if name == "isAnonymousClass" { anonymous }
+            else if name == "isMemberClass" { nest.declaring.len() != 0u64 }
+            else { nest.simple.is_some() && !anonymous && nest.declaring.len() == 0u64 }
+        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "isHidden" && desc == "()Z" {
         return .Some(.Some(jval_int(if is_hidden_handle(cname) { 1i32 } else { 0i32 })))
@@ -297,14 +332,6 @@ pub fn try_jdk_reflect_class_ext(
     if name == "getClassData" && desc == "()Ljava/lang/Object;" {
         let data: u32 = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) { state.class_data.lookup(cid.to_u32()) ?? 0u32 } else { 0u32 }
         return .Some(.Some(.Ref { id: data }))
-    }
-    if name == "isAnonymousClass" && desc == "()Z" {
-        let ok = reflect_is_anonymous_class_name(cname)
-        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
-    }
-    if name == "isMemberClass" && desc == "()Z" {
-        let ok = reflect_enclosing_binary_name(cname).is_some() && !reflect_is_anonymous_class_name(cname)
-        return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
     }
     if name == "getNestHost" && desc == "()Ljava/lang/Class;" {
         if hidden_nest_host(cname, classes, state.class_map, state) is .Some(host) {

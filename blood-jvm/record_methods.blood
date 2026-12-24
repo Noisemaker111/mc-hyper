@@ -45,20 +45,6 @@ priv fn record_field(state: VmState, classes: [LoadedClass], obj: JvmVal, field:
     state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot]
 }
 
-/// `Class.getSimpleName` for a record: record classes are static, and javac prefixes local ones with digits.
-/// @derived java/lang/Class.getSimpleName
-priv fn record_simple_name(binary: str) -> str {
-    let start: u64 = 0u64
-    for i in 0u64..binary.len() {
-        let c = binary.byte(i)
-        if c == '/' || c == '$' { start = i + 1u64 }
-    }
-    while start < binary.len() && binary.byte(start) >= '0' && binary.byte(start) <= '9' {
-        start += 1u64
-    }
-    binary[start..binary.len()].clone()
-}
-
 /// `floatToIntBits` / `doubleToLongBits`: every NaN is the canonical one.
 /// @derived java/lang/Float.floatToIntBits, java/lang/Double.doubleToLongBits
 priv fn canonical_float_bits(v: JvmVal) -> u64 {
@@ -141,7 +127,7 @@ priv fn record_object_method(
         return jval_int(1i32)
     }
     if method != "toString" { fail .TypeMismatch { detail: "ObjectMethods: unknown record method" } }
-    let text = record_simple_name(vm.classes.view_of()[cidx].name)
+    let text = class_simple_name(vm.classes.view_of(), vm.state.class_map, vm.classes.view_of()[cidx].name)
     text.push("[")
     for i in 0u64..parts.len() {
         if i > 0u64 { text.push(", ") }

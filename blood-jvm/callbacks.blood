@@ -723,6 +723,17 @@ priv fn try_callback_host_native_e(
         }
     }
 
+    // Nesting and source names come from the class file (JVMS §4.7.6-7); an array answers from its element's.
+    if has_recv && owner == "java/lang/Class" && (mname == "getSimpleName" || mname == "getCanonicalName" || mname == "getDeclaringClass"
+        || mname == "getEnclosingClass" || mname == "isLocalClass" || mname == "isAnonymousClass" || mname == "isMemberClass") {
+        let cr = jval_as_ref(call_args[0u64])?
+        if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
+            let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            while cname.starts_with("[") { cname = field_desc_to_class_name(cname[1u64..cname.len()].clone()) }
+            if !is_primitive_class_name(cname) { let _loaded = vm.try_ensure_class_loaded(cname)? }
+        }
+    }
+
     // ── Ensure `<clinit>` before static `java/lang/reflect/Field.get*`/`set*` ──
     if has_recv && owner == "java/lang/reflect/Field" && (mname.starts_with("get") || mname.starts_with("set")) && mname != "getName" && mname != "getType" && mname != "getModifiers" && mname != "getDeclaringClass" && mname != "setAccessible" {
         let fref = jval_as_ref(call_args[0u64])?
