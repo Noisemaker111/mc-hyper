@@ -4,7 +4,6 @@ const { mkdtempSync, cpSync, rmSync, readFileSync } = require('node:fs')
 const { spawn } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { once } = require('node:events')
-const net = require('node:net')
 const { tmpdir, homedir } = require('node:os')
 const { join, resolve } = require('node:path')
 const { createClient } = require('minecraft-protocol')
@@ -15,6 +14,7 @@ const { addRegistryColumn } = require('./registry-column.cjs')
 const correctProtocol = require('./correct-protocol.cjs')
 const useWindows = require('./windows.cjs')
 const dumpPackets = require('./dump.cjs')
+const rcon = require('./rcon.cjs')
 const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
@@ -25,7 +25,7 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1', '26.2', '26.3', '26.4', '26.4.1']
+const versions = require('./versions.cjs')
 // Pre-flattening clients address items and blocks by number; clients before 1.17 hold heights 0 to 255.
 const numeric = v => mcData(v).version.version <= 340
 const lifted = v => mcData(v).version.version < 755
@@ -35,36 +35,6 @@ const shortSlots = v => mcData(v).version.version < 402
 const password = 'local-refract-test'
 const host = '127.0.0.1'
 const deadline = AbortSignal.timeout(Number(process.env.REFRACT_DEADLINE ?? 600000))
-
-function rcon (port) {
-  const socket = net.connect(port, host).setNoDelay(true)
-  let buf = Buffer.alloc(0)
-  const pending = new Map()
-  let seq = 0
-  socket.on('data', bytes => {
-    buf = Buffer.concat([buf, bytes])
-    while (buf.length >= 4 && buf.length >= 4 + buf.readInt32LE()) {
-      const size = 4 + buf.readInt32LE()
-      const id = buf.readInt32LE(4)
-      pending.get(id)?.resolve(buf.toString('utf8', 12, size - 2))
-      pending.delete(id)
-      buf = buf.subarray(size)
-    }
-  })
-  socket.on('error', error => { for (const p of pending.values()) p.reject(error) })
-  deadline.addEventListener('abort', () => { for (const p of pending.values()) p.reject(new Error('RCON timed out')) })
-  const send = (type, text) => new Promise((resolve, reject) => {
-    const b = Buffer.from(text)
-    const p = Buffer.alloc(b.length + 14)
-    p.writeInt32LE(b.length + 10)
-    p.writeInt32LE(++seq, 4)
-    p.writeInt32LE(type, 8)
-    b.copy(p, 12)
-    pending.set(seq, { resolve, reject })
-    socket.write(p)
-  })
-  return { socket, login: () => send(3, password), run: text => send(2, text) }
-}
 
 // What stock places when each block item is used on the top of its support, facing south
 // (context 13 of blood-server/oracle/placement.cjs).
@@ -425,7 +395,7 @@ async function main () {
       })
       deadline.addEventListener('abort', () => reject(new Error(`No READY: ${text}`)), { once: true })
     })
-    admin = rcon(rconPort)
+    admin = rcon(rconPort, host, password, deadline)
     await admin.login()
     // The fixture column holds every block's default state; a random tick would age a sapling.
     assert.match(await admin.run('gamerule randomTickSpeed 0'), /now set to: 0/)

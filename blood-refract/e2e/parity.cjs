@@ -14,7 +14,7 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1', '26.2', '26.3', '26.4', '26.4.1']
+const versions = require('./versions.cjs')
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute', chain: 'iron_chain', iron_chain: 'chain' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
@@ -22,6 +22,8 @@ const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illa
 const numeric = v => mcData(v).version.version <= 340
 // 1.13 flattened its ids but has no registry report yet, and still numbers objects apart from mobs.
 const unreported = v => !numeric(v) && mcData(v).version.version < 477
+// The names 1.13's object numbering gives what the server calls otherwise.
+const objectNames = { item: 'item_stack', area_effect_cloud: 'area_effect cloud', tnt: 'activated_tnt', end_crystal: 'endercrystal', arrow: 'tipped_arrow', fireball: 'fireball', small_fireball: 'firecharge', ender_pearl: 'thrown_enderpearl', falling_block: 'falling_objects', item_frame: 'item_frames', eye_of_ender: 'eye_of ender', potion: 'thrown_potion', experience_bottle: 'thrown_exp bottle', armor_stand: 'armorstand', evoker_fangs: 'evocation_fangs', fishing_bobber: 'fishing_hook' }
 const bare = name => name.replace(/^minecraft:/, '')
 const host = '127.0.0.1'
 const correctProtocol = require('./correct-protocol.cjs')
@@ -40,7 +42,8 @@ function names (version, kind) {
   if (!numeric(version) && !unreported(version)) return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
   const data = mcData(version)
   const out = []
-  for (const e of { entity: data.entitiesArray, sound: data.soundsArray ?? [], item: data.itemsArray }[kind]) out[e.id] = e.name
+  // 1.13 numbers objects apart from mobs, under colliding ids.
+  for (const e of { entity: data.entitiesArray.filter(e => e.type !== 'object'), sound: data.soundsArray ?? [], item: data.itemsArray }[kind]) out[e.id] = e.name
   // minecraft-data lists one sound registry per family.
   const family = { 1.9: '1.9.4', '1.9.2': '1.9.4', 1.11: '1.11.2', 1.12: '1.12.2', '1.12.1': '1.12.2', 1.13: '1.13.2', '1.13.1': '1.13.2' }[version]
   if (kind === 'sound' && family && !out.length) return names(family, kind)
@@ -217,8 +220,18 @@ function checkEntities (version, got) {
       return
     }
     assert.ok(spawned, `${version}: ${name} never spawned`)
-    // 1.13 numbers objects apart from mobs; only mobs and players are judged by id.
-    if (unreported(version) && spawned.packet === 'spawn_entity') { assert.equal(got.named.get(id), `n${id}`, `${version}: custom name of ${name}`); exact++; return }
+    // 1.13 numbers objects apart from mobs.
+    if (unreported(version) && spawned.packet === 'spawn_entity') {
+      const object = mcData(version).entitiesArray.find(e => e.type === 'object' && e.name === (objectNames[name] ?? name))
+      if (object) {
+        assert.equal(spawned.type, object.id, `${version}: object ${name}`)
+        exact++
+      } else {
+        standIns.push(`${name}->object ${spawned.type}`)
+      }
+      assert.equal(got.named.get(id), `n${id}`, `${version}: custom name of ${name}`)
+      return
+    }
     // Before 1.20.2 players have their own spawn packet, which names no type.
     if (spawned.packet === 'named_entity_spawn') spawned.type = theirs.indexOf('player')
     const same = lookup(theirs, name)

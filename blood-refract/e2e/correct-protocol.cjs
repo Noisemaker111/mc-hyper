@@ -32,6 +32,9 @@ module.exports = function correctProtocol (version) {
     Object.values(node).forEach(fix)
   }
   fix(mcData(version).protocol)
+  // 1.21.3's data reads a banner layer's pattern as a sound.
+  const layer = mcData(version).protocol.types.BannerPatternLayer?.[1].find(f => f.name === 'pattern')
+  if (layer?.type === 'ItemSoundHolder') layer.type = ['registryEntryHolder', { baseName: 'patternId', otherwise: { name: 'data', type: 'BannerPattern' } }]
   // PotionContents has no custom name before 1.21.2.
   if (mcData(version).version.version < 768) {
     const fields = mcData(version).protocol.types.SlotComponent?.[1].find(f => f.name === 'data')?.type[1].fields

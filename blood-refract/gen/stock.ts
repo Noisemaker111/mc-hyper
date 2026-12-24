@@ -170,8 +170,9 @@ export async function stock(version: string): Promise<Stock> {
   const done = join(dir, "done");
   if (!existsSync(done)) {
     const jar = await serverJar(version, dir);
-    // 1.18 moved the game into a bundled inner jar with its own launcher property.
-    const bundled = Bun.spawnSync(["unzip", "-l", jar, "META-INF/versions/*"], { stdout: "pipe" }).exitCode === 0;
+    // 1.18 moved the game into a bundled inner jar with its own launcher property; its index names it. (1.17's
+    // jar has a `META-INF/versions/` too: Java's multi-release classes.)
+    const bundled = Bun.spawnSync(["unzip", "-l", jar, "META-INF/versions.list"], { stdout: "pipe" }).exitCode === 0;
     const main = bundled ? ["-DbundlerMainClass=net.minecraft.data.Main", "-jar", jar] : ["-cp", jar, "net.minecraft.data.Main"];
     run(["java", ...main, "--reports"], dir, `${version} data generator`);
     const inner = bundled ? join(dir, `versions/${version}/server-${version}.jar`) : jar;

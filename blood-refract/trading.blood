@@ -1,0 +1,113 @@
+/// Villager trading on every release, and the anvil and trade packets of clients before 1.14, which carry them
+/// on plugin channels.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundMerchantOffersPacket
+namespace refract
+
+/// The server's offers on their way to a client: each stack in the client's ids and shape, as its
+/// `trade_list` packet, or as the plugin channel clients before 1.14 read.
+/// @derived net/minecraft/network/protocol/game/ClientboundMerchantOffersPacket.handle
+pub fn trade_down(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(trades) = d.find(root, "trades") else {
+        s.drop_packet("trade_list")
+        return
+    }
+    let costs: Vec<u32> = []
+    for i in 0..d.count(trades) {
+        let offer = d.at(trades, i)
+        for side in 0..2 {
+            let key = if side == 0 { "inputItem1" } else { "inputItem2" }
+            // A trade without a second cost has no stack there.
+            let .Some(cost) = d.find(offer, key) else { continue }
+            if d.find(cost, "itemCount").is_none() { continue }
+            d.n[cost.to_u64()].slot = true
+            costs.push(cost)
+        }
+    }
+    convert_slots(t, mut d, root, false)
+    // A cost matches by item: 1.21.5 on has no room there for what a stand-in carries.
+    if !numeric(t.proto) && !nbt_slots(t.proto) {
+        for cost in costs {
+            let none = d.list()
+            d.set(cost, "components", none)
+            d.set_int(cost, "addedComponentCount", 0)
+        }
+    }
+    if t.client.packet_by_name("play", "c", "trade_list").is_some() {
+        emit(t.client, mut s, true, "play", "trade_list", d, root)
+        return
+    }
+    let bytes = try { offer_bytes(t, d, trades, d.num(root, "windowId"))? } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => {
+            s.drop_packet("trade_list")
+            return
+        },
+    }
+    let y = Doc {}
+    let out = y.object()
+    y.set_str(out, "channel", if numeric(t.proto) { "MC|TrList" } else { "minecraft:trader_list" })
+    let data = y.bytes(move bytes)
+    y.set(out, "data", data)
+    emit(t.client, mut s, true, "play", "custom_payload", y, out)
+}
+
+/// @derived net/minecraft/network/FriendlyByteBuf.writeItemStack
+priv fn put_stack(t: Tables, d: Doc, stack: Option<u32>, mut out: std.bytes.Bytes) fails { Bad } {
+    for i in 0..t.client.named_names.len() {
+        if t.client.named_names[i] != "slot" && t.client.named_names[i] != "Slot" { continue }
+        let scope: Vec<u32> = []
+        encode(t.client, t.client.named[i], stack, d, mut out, mut scope)?
+        return
+    }
+    fail Bad.Schema
+}
+
+/// `MerchantRecipeList.writeToBuf`: window, offer count, then each offer's stacks and use counts.
+/// @derived net/minecraft/village/MerchantRecipeList.writeToBuf
+priv fn offer_bytes(t: Tables, d: Doc, trades: u32, window: i64) -> Vec<u8> fails { Bad } {
+    let count = d.count(trades)
+    if count > 127 { fail Bad.Length }
+    let out = std.bytes.Bytes.with_capacity(64)
+    put_be(mut out, window.to_u64(), 4)
+    out.push_byte(count.to_u8())
+    for i in 0..count {
+        let offer = d.at(trades, i)
+        put_stack(t, d, d.find(offer, "inputItem1"), mut out)?
+        put_stack(t, d, d.find(offer, "outputItem"), mut out)?
+        let second = d.find(offer, "inputItem2")
+        let has_second = second is .Some(n) && d.count(n) > 0
+        out.push_byte(if has_second { 1u8 } else { 0u8 })
+        if has_second { put_stack(t, d, second, mut out)? }
+        out.push_byte(if d.num(offer, "tradeDisabled") != 0 { 1u8 } else { 0u8 })
+        put_be(mut out, d.num(offer, "nbTradeUses").to_u64(), 4)
+        put_be(mut out, d.num(offer, "maximumNbTradeUses").to_u64(), 4)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A pre-flattening client's trade choice or anvil name on its way to the server; true when the packet is
+/// finished with.
+/// @derived net/minecraft/network/NetHandlerPlayServer.processCustomPayload (`MC|TrSel`, `MC|ItemName`)
+pub fn station_up(t: Tables, mut s: Session, name: str, d: Doc, root: u32) -> bool {
+    if name != "custom_payload" || !numeric(t.proto) { return false }
+    let channel: str = d.string(root, "channel")
+    if channel != "MC|TrSel" && channel != "MC|ItemName" { return false }
+    let raw: Vec<u8> = if d.find(root, "data") is .Some(data) { d.n[data.to_u64()].b.clone() } else { [] }
+    let y = Doc {}
+    let out = y.object()
+    try {
+        let c = Cur {}
+        if channel == "MC|TrSel" {
+            y.set_int(out, "slot", get_be(raw.view_of(), mut c, 4)?.to_i64())
+            emit(t.server, mut s, false, "play", "select_trade", y, out)
+        } else {
+            // An empty payload clears the name.
+            let text: str = if raw.is_empty() { "" } else { get_str(raw.view_of(), mut c)? }
+            y.set_str(out, "name", text)
+            emit(t.server, mut s, false, "play", "name_item", y, out)
+        }
+    } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => s.drop_packet(channel),
+    }
+    true
+}

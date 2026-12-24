@@ -33,7 +33,8 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 | What | Exact real input | Result | First remaining gap |
 | --- | --- | --- | --- |
-| Client releases on one port | 1.8.9–26.4.1 protocol bots | 50 releases join and pass the wire test | no graphical client run |
+| Client releases on one port | 1.8.9–26.4.1 protocol bots (2026-12-24, Contabo) | 50 / 50 releases pass `mchyper.cjs` (join, blocks, 897+ placements, windows, crafting), `parity.cjs` (entity, sound, recipe ids) and `items.cjs` | no graphical client run |
+| Item data, books, villager trading, anvil naming | MC Hyper server, `items.cjs` on all 50 releases | 50 / 50; before this, trading failed for every client but 1.21.1's format, a patterned shield was lost on 1.21.3 and pot sherds on 26.3 | trades carrying item data are not exercised |
 | Block windows and crafting | stock 1.21.1 server, same clicks | 3,265 / 3,265 window cases | written books |
 | Cartography on saved maps | stock 1.21.1 server, same world maps | 27 / 27 uses, 17 / 17 saved files | exploring paints no map |
 | Enchanting table | stock 1.21.1 server, same seeds (2026-12-24, not rerun since item components) | 2,504 / 2,504 offers and results | — |

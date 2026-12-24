@@ -55,6 +55,10 @@ own `edit_book`; a written book opens through `open_book`, or its plugin channel
 author, generation and pages arrive as item NBT before 1.20.5 and as components after, and a
 creative-mode copy from any client keeps them. NBT text is Java's modified UTF-8 both ways.
 
+Villagers trade and anvils name items on every version (`trading.blood`): the offers arrive with the
+client's own item ids, before 1.14 on the `MC|TrList` / `minecraft:trader_list` plugin channel, and 1.8 to
+1.12.2 send their trade choice and anvil name back on `MC|TrSel` and `MC|ItemName`.
+
 A held saved map reaches every version with its pixels, and its item names it in that version's
   form (item damage to 1.12.2, a `map` tag to 1.20.4, `map_id` after) both ways. Clients before
   1.17 get colours their palette lacks repainted as stone.
@@ -96,7 +100,7 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 | 1.10.2 | 39 / 82 / 9 | 356 / 161 / 1,094 | not translated |
 | 1.11, 1.11.2 | 86 / 35 / 9 | 376 / 178 / 1,057 | not translated |
 | 1.12, 1.12.1, 1.12.2 | 88 / 33 / 9 | 409 / 177 / 1,025 | not translated |
-| 1.13, 1.13.1, 1.13.2 | 86 / 44 / 0 | 653 / 54 / 904 | 969 |
+| 1.13, 1.13.1, 1.13.2 | 84 / 46 / 0 | 653 / 54 / 904 | 969 |
 | 1.14, 1.14.1 | 101 / 29 / 0 | 784 / 55 / 772 | 1,261 |
 | 1.14.3, 1.14.4 | 101 / 29 / 0 | 784 / 55 / 772 | 1,262 |
 | 1.15, 1.15.1, 1.15.2 | 102 / 28 / 0 | 804 / 55 / 752 | 1,262 |
@@ -155,15 +159,17 @@ From `blood-refract/` (Java, Bun and Node needed):
 bun install --cwd e2e && bun install --cwd gen   # also adds the drafted 26.2+ layouts
 (cd gen && bun generate.ts)   # regenerates tables/
 blood test refract_tests.blood
+# Each check runs all 50 releases; side by side they take about 90 s.
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
 node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
-node e2e/items.cjs <mchyper-blood>    # decorated items, a saved map and books, one release per item format
-# REFRACT_VERSIONS=1.9.4,1.21.1 limits either run
+node e2e/items.cjs <mchyper-blood>    # decorated items, a saved map, books, villager trading and anvil naming
+# REFRACT_VERSIONS=1.9.4,1.21.1 limits any of them
 # Stock decoders over every packet of a run, 26.x only (their jars are not obfuscated):
 REFRACT_DUMP=/tmp/dump node e2e/mchyper.cjs ... && bun oracle/check.ts /tmp/dump 26.1 26.2 26.3 26.4 26.4.1
 ```
 
-The first run of `generate.ts` downloads nothing it already has: for each version `gen/stock.ts`
+`generate.ts` makes six versions at a time; from an empty cache that takes several minutes, later runs
+about 80 s. It downloads nothing it already has: for each version `gen/stock.ts`
 takes the official server JAR (from `~/.mmt/mappings` when present), runs Mojang's data generator
 and, from 1.20.2, records a stock server's Configuration phase. The results stay in
 `~/.cache/mchyper-refract` (`REFRACT_CACHE` overrides), outside Git. Delete a version's folder there
@@ -175,5 +181,5 @@ Registry/slot coverage is not gameplay parity, and no graphical client has been 
 1.17 display a 256-block vertical window starting at server Y −64; old clients cannot represent all
 newer particles, sounds or command metadata, and 1.8.9 has no boss bar packet (it draws one from the
 dragon) and no resource pack. Clients before 1.13 get no recipe packets (1.8 builds its book itself;
-1.9–1.12.2 number recipes themselves). The villager trading screen is not translated for numeric
-clients.
+1.9–1.12.2 number recipes themselves). The villager check covers the server's own four trades,
+which carry no enchantments or other item data.

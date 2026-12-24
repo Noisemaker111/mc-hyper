@@ -2,6 +2,8 @@
 // Output is data only: packet schemas, registry id maps, registry codecs, legacy (1.12.2) maps.
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
 import { reportBlocks, reportedBlocks, reportHas, reportNames, reportRegistries, soundFiles, stock, type Stock } from "./stock";
 import { playTags, writeConfig } from "./vanilla-tags";
 const require = createRequire(import.meta.url);
@@ -151,8 +153,11 @@ function nameMetadataTypes(v: string, protocol: any) {
   protocol.types.entityMetadataItem[1].fields = Object.fromEntries(Object.entries(cases).map(([i, shape]) => [names[Number(i)], shape]));
 }
 
-// PotionContents has no custom name before 1.21.2, whatever minecraft-data says.
-function dropEarlyPotionName(v: string, protocol: any) {
+// Where minecraft-data's item components differ from the stock codecs: 1.21.3's reads a banner layer's pattern
+// as a sound, and PotionContents has no custom name before 1.21.2.
+function correctComponents(v: string, protocol: any) {
+  const layer = protocol.types.BannerPatternLayer?.[1].find((f: any) => f.name === "pattern");
+  if (layer?.type === "ItemSoundHolder") layer.type = ["registryEntryHolder", { baseName: "patternId", otherwise: { name: "data", type: "BannerPattern" } }];
   if (data[v].version.version >= 768) return;
   const potion = protocol.types.SlotComponent?.[1].find((f: any) => f.name === "data")?.type[1].fields.potion_contents;
   if (potion) potion[1] = potion[1].filter((f: any) => f.name !== "customName");
@@ -160,7 +165,7 @@ function dropEarlyPotionName(v: string, protocol: any) {
 
 function emitSchema(v: string) {
   const p = structuredClone(data[v].protocol);
-  dropEarlyPotionName(v, p);
+  correctComponents(v, p);
   nameMetadataTypes(v, p);
   const named: string[] = [];
   const index = new Map<string, number>();
@@ -362,6 +367,16 @@ function numericBlockEdge(from: string, to: string): number[] {
 // Id registries are read from each version's own Mojang report, which starts with 1.14.
 const reported = (v: string) => proto(v) >= 477;
 const stocks: Record<string, Stock> = {};
+// A version seen for the first time runs Mojang's data generator and a stock server, so each is made by its own
+// process, several at once; `stock` then only reads the cache.
+const missing = CLIENTS.filter((v) => !NUMERIC.includes(v));
+await Promise.all(Array.from({ length: Math.min(6, availableParallelism()) }, async () => {
+  for (let v = missing.shift(); v !== undefined; v = missing.shift()) {
+    const child = Bun.spawn(["bun", join(import.meta.dirname, "stock.ts"), v], { stdout: "ignore", stderr: "pipe" });
+    const [code, errors] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (code !== 0) throw new Error(`stock ${v} failed:\n${errors.slice(-3000)}`);
+  }
+}));
 for (const v of CLIENTS) if (!NUMERIC.includes(v)) stocks[v] = await stock(v);
 for (const v of DRAFTED) data[v] = { ...data[v], ...reportedBlocks(reportBlocks(stocks[v]), reportNames(stocks[v], "block")) };
 // What a stock server of a release without a registry report says, sent as it is.
@@ -371,7 +386,9 @@ const SOUNDS_OF: Record<string, string> = { "1.9": "1.9.4", "1.9.2": "1.9.4", "1
 const registry = (v: string, kind: keyof typeof REPORT): string[] => {
   if (stocks[v] && reported(v)) return reportNames(stocks[v], REPORT[kind]);
   const d = data[v];
-  const list: any[] = kind === "item" ? d.itemsArray : kind === "entity" ? d.entitiesArray
+  // 1.13 numbers objects apart from mobs under colliding ids; this table is the mobs'. Objects are numbered by
+  // name at run time (`object_type`).
+  const list: any[] = kind === "item" ? d.itemsArray : kind === "entity" ? d.entitiesArray.filter((e: any) => e.type !== "object")
     // minecraft-data lists one sound registry per family; SOUNDS_OF names whose a release shares.
     : kind === "particle" ? d.particlesArray : data[SOUNDS_OF[v] ?? v].soundsArray;
   const out: string[] = [];

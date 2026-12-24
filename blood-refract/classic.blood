@@ -30,6 +30,8 @@ priv fn chat_line(t: Tables, mut s: Session, mut d: Doc, json: str, position: i6
     emit(t.client, mut s, true, "play", "chat", d, out)
 }
 
+priv const OBJECT_TRIDENT: i64 = 94
+
 /// Mobs and players have spawn packets of their own; objects keep `spawn_entity`.
 priv fn classic_spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let kind = d.num(root, "type")
@@ -38,6 +40,15 @@ priv fn classic_spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     if name == "player" {
         if d.find(root, "objectUUID") is .Some(u) { d.set(root, "playerUUID", u) }
         emit(t.client, mut s, true, "play", "named_entity_spawn", d, root)
+        return
+    }
+    // 1.13 spawns everything that is not a mob by an object number of its own, as 1.12 did.
+    if named_windows(t.proto) && object_type(name) is .Some(object) {
+        // 1.12 had no trident and draws it as an arrow.
+        d.set_int(root, "type", if name == "trident" { OBJECT_TRIDENT } else { object.kind })
+        if object.data != 0 { d.set_int(root, "objectData", object.data) }
+        if name == "falling_block" { d.set_int(root, "objectData", t.block(d.num(root, "objectData"))) }
+        emit(t.client, mut s, true, "play", "spawn_entity", d, root)
         return
     }
     d.set_int(root, "type", t.entity(kind))
