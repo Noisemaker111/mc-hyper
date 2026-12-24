@@ -1,6 +1,6 @@
 # Refract: cross-version Minecraft on MC Hyper
 
-Connect a **1.12.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3, or 1.21.4** Java Edition client to the normal
+Connect a **1.12.2, 1.18.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3, or 1.21.4** Java Edition client to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
 required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
@@ -17,7 +17,7 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   state properties, material and name, with the real pre-flattening ID/metadata table at the legacy
   boundary. Packet adapters run directly between the endpoint protocols.
 - All missing older items receive distinct keys: a durability override in 1.12.2 or
-  CustomModelData from 1.19.4 through 1.20.6 (as item components on 1.20.6). The optional resource pack builds item models/textures from an
+  CustomModelData from 1.18.2 through 1.20.6 (as item components on 1.20.6). The optional resource pack builds item models/textures from an
   operator-supplied 1.21.1 client JAR; anything the builder cannot draw retains its base look.
   Placed blocks use fallback states. Blocks and items Mojang only renamed (`grass`/`short_grass`,
   `scute`/`turtle_scute`) map to each other, and a 1.12.2 id stands for one server item only.
@@ -26,7 +26,7 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   server of that version sends. Custom datapack registries/tags aren't translated.
 
 The Play adapters translate scoreboard updates, boss bars, advancements, positional sounds and
-particles where the target protocol can represent them. The 1.19.4–1.20.6 adapters also project 1.21.1
+particles where the target protocol can represent them. The 1.18.2–1.20.6 adapters also project 1.21.1
 recipe declarations by serializer and converts ingredient/result stacks through the item tables.
 
 ### What a client is shown
@@ -37,6 +37,7 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 | Client | Entities: same / stand-in / not shown | Sounds: same / same audio / silent | Recipe book |
 | --- | --- | --- | --- |
 | 1.12.2 | 88 / 33 / 9 | 409 / 177 / 1,025 | not translated |
+| 1.18.2 | 113 / 17 / 0 | 1,203 / 55 / 353 | 1,271 (it lacks 19 recipes' serializers) |
 | 1.19.4 | 124 / 6 / 0 | 1,451 / 21 / 139 | 1,290 |
 | 1.20.1 | 124 / 6 / 0 | 1,474 / 12 / 125 | 1,290 |
 | 1.20.2 | 124 / 6 / 0 | 1,485 / 12 / 114 | 1,290 |

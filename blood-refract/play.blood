@@ -124,6 +124,13 @@ priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) ->
 priv fn modern_join(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) fails { Bad } {
     if flat_spawn_info(t.proto) {
         flatten_spawn_info(mut s, mut d, root)
+        if classic_play(t.proto) {
+            if dimension_element(t, mut d, s.dimension) is .Some(element) {
+                d.set(root, "dimension", element)
+            } else {
+                s.close("no data for dimension ${s.dimension}")
+            }
+        }
     } else if d.find(root, "worldState") is .Some(w) {
         s.dimension = dimension_type(s, d.num(w, "dimension"))
         d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
@@ -369,8 +376,9 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         if name == "position" { offer_pack(t, mut s) }
         return
     }
+    if classic_play(t.proto) && classic_down(t, mut s, name, mut d, root) { return }
     if !modern_down(t, mut s, name, mut d, root)? { return }
-    if t.proto == P_1_19_4 { play_763_to_762(name, mut d, root) }
+    if t.proto <= P_1_19_4 { play_763_to_762(name, mut d, root) }
     convert_slots_ordered(t, s.server_enchantments, mut d, root, false)
     emit(t.client, mut s, true, "play", name, d, root)
     if name == "position" { offer_pack(t, mut s) }
@@ -425,18 +433,8 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     } else if name == "entity_action" {
         keep_number(mut d, root, "actionId")
     } else if t.proto == P_1_12_2 {
-        if name == "chat" {
-            let message = d.string(root, "message")
-            if message.starts_with("/") {
-                d.set_str(root, "command", message[1..message.len()].clone())
-                to = "chat_command"
-            } else {
-                to = "chat_message"
-                let none: Vec<u8> = [0u8, 0u8, 0u8]
-                let ack = d.bytes(move none)
-                d.set(root, "acknowledged", ack)
-            }
-        } else if name == "window_click" {
+        to = classic_up(mut s, mut d, name, root)
+        if name == "window_click" {
             // 1.12.2 waits for each click to be confirmed. The server then corrects any slot.
             let y = Doc {}
             let ok = y.object()
@@ -454,10 +452,6 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
             return
         }
         if name == "held_item_slot" { s.held = d.num(root, "slotId").to_u64() % 9 }
-        if name == "block_place" || name == "block_dig" || name == "use_item" {
-            s.sequence += 1
-            d.set_int(root, "sequence", s.sequence)
-        }
         if name == "block_place" && d.num(root, "hand") == 0 {
             let held = s.hotbar[s.held]
             if t.custom_by_server.lookup(held) is .Some(at) && !t.custom[at].block {
@@ -468,6 +462,7 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         if name == "position" || name == "position_look" || name == "vehicle_move" { lift(mut d, root, -LEGACY_LIFT) }
         if d.find(root, "location") is .Some(at) { lift(mut d, at, -LEGACY_LIFT) }
     }
+    if classic_play(t.proto) && t.proto != P_1_12_2 { to = classic_up(mut s, mut d, name, root) }
     if name == "close_window" { s.window_menu = -1 }
     if t.proto == P_1_19_4 && name == "update_sign" { d.set_int(root, "isFrontText", 1) }
     convert_slots(t, mut d, root, true)

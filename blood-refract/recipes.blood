@@ -9,6 +9,7 @@ pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, 
         s.drop_packet(name)
         return true
     }
+    if name == "declare_recipes" && !t.serializers.is_empty() { keep_known_recipes(t, mut d, root) }
     if name == "declare_recipes" && nbt_slots(t.proto) && d.find(root, "recipes") is .Some(recipes) {
         for i in 0..d.count(recipes) {
             let recipe = d.at(recipes, i)
@@ -23,4 +24,27 @@ pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, 
     emit(t.client, mut s, true, "play", name, d, root)
     s.translated += 1
     true
+}
+
+/// A client disconnects on a serializer it has never heard of: those recipes are left out. Before
+/// 1.19.4 a smithing upgrade was `smithing`, without the template.
+priv fn keep_known_recipes(t: Tables, mut d: Doc, root: u32) {
+    let .Some(recipes) = d.find(root, "recipes") else { return }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(recipes) {
+        let recipe = d.at(recipes, i)
+        let kind = d.string(recipe, "type")
+        let known = false
+        let old_smithing = false
+        for k in 0..t.serializers.len() {
+            if "minecraft:${t.serializers[k]}" == kind { known = true }
+            if t.serializers[k] == "smithing" { old_smithing = true }
+        }
+        if !known && old_smithing && kind == "minecraft:smithing_transform" {
+            d.set_str(recipe, "type", "minecraft:smithing")
+            known = true
+        }
+        if known { kept.push(recipe) }
+    }
+    d.n[recipes.to_u64()].kids = kept
 }

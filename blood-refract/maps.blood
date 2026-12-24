@@ -4,6 +4,8 @@ namespace refract
 
 pub const SERVER_PROTO: i32 = 767
 pub const P_1_12_2: i32 = 340
+pub const P_1_18_2: i32 = 758
+pub const P_1_19: i32 = 759
 pub const P_1_19_4: i32 = 762
 pub const P_1_20_1: i32 = 763
 pub const P_1_20_2: i32 = 764
@@ -38,6 +40,10 @@ pub struct Tables {
     /// Server block-entity type and window menu to the client's.
     pub block_entities: Vec<i32> = []
     pub menus: Vec<i32> = []
+    /// 1 for server entity types this era spawns as mobs.
+    pub living: Vec<i32> = []
+    /// The recipe serializers the client knows; empty where it has the server's.
+    pub serializers: Vec<str> = []
     /// The client's built-in enchantment ids by name, where they are not the server's (1.20.6).
     pub enchantments: Vec<str> = []
     /// Client item back to server item.
@@ -63,6 +69,8 @@ pub fn supported(proto: i32) -> bool {
 
 // Where the protocol changed shape. Registry differences live in the generated tables.
 
+/// Unsigned chat, no block sequences and separate mob spawns (before 1.19).
+pub fn classic_play(proto: i32) -> bool { proto < P_1_19 }
 /// Flattened item ids with the pre-component Slot encoding (1.19.4 to 1.20.4).
 pub fn nbt_slots(proto: i32) -> bool { proto != P_1_12_2 && proto < P_1_20_6 }
 /// Text components travel as JSON strings (before 1.20.3).
@@ -156,6 +164,8 @@ pub fn Tables.load(proto: i32) -> Tables fails { Bad } {
         else if w[0] == "I" { unrle(w, mut t.items)? }
         else if w[0] == "T" { unrle(w, mut t.block_entities)? }
         else if w[0] == "M" { unrle(w, mut t.menus)? }
+        else if w[0] == "L" { unrle(w, mut t.living)? }
+        else if w[0] == "S" { for i in 1..w.len() { t.serializers.push(w[i].clone()) } }
         else if w[0] == "N" { for i in 1..w.len() { t.enchantments.push(w[i].clone()) } }
         else if w[0] == "E" { unrle(w, mut t.entities)? }
         else if w[0] == "Q" { unrle(w, mut t.sounds)? }

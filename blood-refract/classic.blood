@@ -1,0 +1,114 @@
+/// The play phase before 1.19: unsigned chat, no block sequence numbers, mobs and players spawned
+/// by their own packets, and the dimension sent as data instead of by name.
+namespace refract
+
+/// The dimension's own NBT, taken from the codec the client was given.
+pub fn dimension_element(t: Tables, mut d: Doc, kind: str) -> Option<u32> {
+    let bytes = std.bytes.of_str(t.codec)
+    try {
+        let top = std.json.Cursor.new(bytes.view_of())
+        let list = top.field("value")?.field("minecraft:dimension_type")?.field("value")?.field("value")?.field("value")?.field("value")?
+        while list.next_elem()? is .Some(e) {
+            if e.field("name")?.field("value")?.as_str()? == kind {
+                return .Some(nbt_from_typed_json(e.field("element")?, mut d)?)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+        _ => return .None,
+    }
+    .None
+}
+
+priv fn chat_line(t: Tables, mut s: Session, mut d: Doc, json: str, position: i64) {
+    let out = d.object()
+    d.set_str(out, "message", json)
+    d.set_int(out, "position", position)
+    let zero: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sender = d.bytes(move zero)
+    d.set(out, "sender", sender)
+    emit(t.client, mut s, true, "play", "chat", d, out)
+}
+
+/// Mobs and players have spawn packets of their own; objects keep `spawn_entity`.
+priv fn classic_spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let kind = d.num(root, "type")
+    s.entity_types.insert(d.num(root, "entityId"), kind)
+    let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
+    if name == "player" {
+        if d.find(root, "objectUUID") is .Some(u) { d.set(root, "playerUUID", u) }
+        emit(t.client, mut s, true, "play", "named_entity_spawn", d, root)
+        return
+    }
+    d.set_int(root, "type", t.entity(kind))
+    if kind >= 0 && kind.to_u64() < t.living.len() && t.living[kind.to_u64()] == 1 {
+        if d.find(root, "objectUUID") is .Some(u) { d.set(root, "entityUUID", u) }
+        emit(t.client, mut s, true, "play", "spawn_entity_living", d, root)
+        return
+    }
+    if name == "falling_block" { d.set_int(root, "objectData", t.block(d.num(root, "objectData"))) }
+    emit(t.client, mut s, true, "play", "spawn_entity", d, root)
+}
+
+priv fn classic_sound(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) {
+    let .Some(holder) = d.find(root, "sound") else { return }
+    if d.find(holder, "soundId") is .Some(id) {
+        let to = t.sound(d.as_int(id))
+        if to < 0 {
+            s.drop_packet(name)
+            return
+        }
+        d.set_int(root, "soundId", to)
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "sound_effect" && d.find(holder, "data") is .Some(event) {
+        d.set_str(root, "soundName", d.string(event, "resource"))
+        emit(t.client, mut s, true, "play", "named_sound_effect", d, root)
+    } else {
+        // These clients cannot attach a sound they have no number for to an entity.
+        s.drop_packet(name)
+    }
+}
+
+/// Handles the server packets this era words differently; false leaves them to the shared steps.
+pub fn classic_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if name == "spawn_entity" {
+        classic_spawn(t, mut s, mut d, root)
+    } else if name == "sound_effect" || name == "entity_sound_effect" {
+        classic_sound(t, mut s, mut d, name, root)
+    } else if name == "system_chat" {
+        if d.find(root, "content") is .Some(c) {
+            chat_line(t, mut s, mut d, json_component(d, c), if d.num(root, "isActionBar") == 1 { 2 } else { 1 })
+        }
+    } else if name == "player_chat" || name == "profileless_chat" {
+        chat_line(t, mut s, mut d, spoken_line(d, name, root), 0)
+    } else if name == "player_info" || name == "player_remove" {
+        player_list(t, mut s, mut d, name, root)
+    } else if name == "acknowledge_player_digging" {
+        // The server's sequence number means nothing here; block updates carry the truth.
+        return true
+    } else {
+        return false
+    }
+    true
+}
+
+/// Chat as this era types it, and the block sequence numbers the server expects.
+/// Returns the name the server knows the packet by.
+pub fn classic_up(mut s: Session, mut d: Doc, name: str, root: u32) -> str {
+    if name == "chat" {
+        let message = d.string(root, "message")
+        if message.starts_with("/") {
+            d.set_str(root, "command", message[1..message.len()].clone())
+            return "chat_command"
+        }
+        let none: Vec<u8> = [0u8, 0u8, 0u8]
+        let ack = d.bytes(move none)
+        d.set(root, "acknowledged", ack)
+        return "chat_message"
+    }
+    if name == "block_place" || name == "block_dig" || name == "use_item" {
+        s.sequence += 1
+        d.set_int(root, "sequence", s.sequence)
+    }
+    name.clone()
+}

@@ -21,7 +21,7 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = ['1.12.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = ['1.12.2', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 const nbtSlots = v => mcData(v).version.version < 766 && v !== '1.12.2'
 const password = 'local-refract-test'
 const host = '127.0.0.1'

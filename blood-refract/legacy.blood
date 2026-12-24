@@ -149,7 +149,7 @@ priv fn equipment(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     }
 }
 
-priv fn player_list(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) {
+pub fn player_list(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) {
     let out = d.object()
     let data = d.list()
     if name == "player_remove" {
@@ -239,6 +239,25 @@ priv fn plain(name: str) -> bool {
         if list[i] == name { return true }
     }
     false
+}
+
+/// What a player said, as one chat component: the old clients have no chat types.
+pub fn spoken_line(d: Doc, name: str, root: u32) -> str {
+    let who = if d.find(root, "networkName") is .Some(n) { json_component(d, n) } else if d.find(root, "name") is .Some(n) { json_component(d, n) } else { "{\"text\":\"?\"}" }
+    let said = std.bytes.Bytes.new()
+    said.push_str("{\"text\":\"\",\"extra\":[{\"text\":\"<\"},")
+    said.push_str(who)
+    said.push_str(",{\"text\":")
+    if d.find(root, "message") is .Some(m) && name == "profileless_chat" {
+        json_quote("> ", mut said)
+        said.push_str("},")
+        said.push_str(json_component(d, m))
+        said.push_str("]}")
+    } else {
+        json_quote("> ${d.string(root, "plainMessage")}", mut said)
+        said.push_str("}]}")
+    }
+    try { said.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"\"}" }
 }
 
 /// 1.12.2 only holds heights 0 to 255, so its world is lifted by the depth below 0: it sees the
@@ -391,21 +410,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
             text_message(t, mut s, json_component(d, c), if d.num(root, "isActionBar") == 1 { 2 } else { 1 })
         }
     } else if name == "player_chat" || name == "profileless_chat" {
-        let who = if d.find(root, "networkName") is .Some(n) { json_component(d, n) } else if d.find(root, "name") is .Some(n) { json_component(d, n) } else { "{\"text\":\"?\"}" }
-        let said = std.bytes.Bytes.new()
-        said.push_str("{\"text\":\"\",\"extra\":[{\"text\":\"<\"},")
-        said.push_str(who)
-        said.push_str(",{\"text\":")
-        if d.find(root, "message") is .Some(m) && name == "profileless_chat" {
-            json_quote("> ", mut said)
-            said.push_str("},")
-            said.push_str(json_component(d, m))
-            said.push_str("]}")
-        } else {
-            json_quote("> ${d.string(root, "plainMessage")}", mut said)
-            said.push_str("}]}")
-        }
-        text_message(t, mut s, try { said.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"\"}" }, 0)
+        text_message(t, mut s, spoken_line(d, name, root), 0)
     } else {
         s.drop_packet(name)
     }

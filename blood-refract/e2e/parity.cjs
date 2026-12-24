@@ -14,7 +14,7 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = ['1.12.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = ['1.12.2', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
@@ -155,7 +155,11 @@ async function collect (version, port) {
         if (custom) got.named.set(p.entityId - 1000, text(custom.value))
       }
       if (n === 'sound_effect') got.sounds.set(p.x / 8, p.soundId ?? p.sound?.soundId)
-      if (n === 'entity_sound_effect') got.entitySounds.set(p.entityId - 1000, p.sound?.soundId ?? p.soundId - 1)
+      // 1.19.x numbers this packet's sound from 1; before 1.19 it is the plain id.
+      {
+        const protocol = mcData(version).version.version
+        if (n === 'entity_sound_effect') got.entitySounds.set(p.entityId - 1000, p.sound?.soundId ?? (protocol < 759 ? p.soundId : p.soundId - 1))
+      }
       if (n === 'declare_recipes') got.recipes = p.recipes
       if ((n === 'system_chat' || n === 'chat') && text(p.content ?? p.message) === 'end-of-registries') { clearTimeout(timer); resolve() }
     })
@@ -192,6 +196,8 @@ function checkEntities (version, got) {
       return
     }
     assert.ok(spawned, `${version}: ${name} never spawned`)
+    // Before 1.20.2 players have their own spawn packet, which names no type.
+    if (spawned.packet === 'named_entity_spawn') spawned.type = theirs.indexOf('player')
     const same = lookup(theirs, name)
     if (same >= 0) {
       assert.equal(spawned.type, same, `${version}: ${name} arrived as ${theirs[spawned.type]}`)
@@ -200,7 +206,7 @@ function checkEntities (version, got) {
       assert.ok(theirs[spawned.type], `${version} ${name}: invalid type ${spawned.type}`)
       standIns.push(`${name}->${theirs[spawned.type]}`)
     }
-    assert.equal(got.named.get(id), version === SERVER || mcData(version).version.version >= 762 ? `n${id}` : undefined, `${version}: custom name of ${name}`)
+    assert.equal(got.named.get(id), `n${id}`, `${version}: custom name of ${name}`)
   })
   return { total: server.length, exact, standIns, dropped }
 }
@@ -253,21 +259,25 @@ function checkRecipes (version, got, recipes) {
     keys.set(key, expected)
     return expected
   }
-  assert.deepEqual(got.recipes.map(r => r.recipeId ?? r.name).sort(), [...recipes.keys()].sort(), `${version}: recipe ids`)
+  // A client is sent the recipes whose serializer it has; before 1.19.4 upgrades were `smithing`.
+  const known = report(version, 'recipe_serializer')
+  const serializer = type => !known.includes(type) && type === 'smithing_transform' && known.includes('smithing') ? 'smithing' : type
+  const expected = [...recipes].filter(([, r]) => known.includes(serializer(bare(r.type)))).map(([id]) => id)
+  assert.deepEqual(got.recipes.map(r => r.recipeId ?? r.name).sort(), expected.sort(), `${version}: recipe ids`)
   let results = 0; let inputs = 0
   // Learn every stand-in from what makes it before judging what takes it.
   for (const sent of got.recipes) {
     const want = recipes.get(sent.recipeId ?? sent.name)
-    if (want.result && sent.data.result) slotName(sent.data.result, want.result.name)
+    if (want.result && sent.data?.result) slotName(sent.data?.result, want.result.name)
   }
   for (const sent of got.recipes) {
     const id = sent.recipeId ?? sent.name
     const want = recipes.get(id)
-    assert.equal(bare(sent.type), bare(want.type), `${version} ${id}: serializer`)
-    if (want.result && sent.data.result) {
-      const name = slotName(sent.data.result, want.result.name)
+    assert.equal(bare(sent.type), serializer(bare(want.type)), `${version} ${id}: serializer`)
+    if (want.result && sent.data?.result) {
+      const name = slotName(sent.data?.result, want.result.name)
       assert.ok(name === want.result.name || name === renames[want.result.name], `${version} ${id}: makes ${name}, not ${want.result.name}`)
-      assert.equal(sent.data.result.itemCount, want.result.count, `${version} ${id}: result count`)
+      assert.equal(sent.data?.result.itemCount, want.result.count, `${version} ${id}: result count`)
       results++
     }
     const slots = []
@@ -275,7 +285,7 @@ function checkRecipes (version, got, recipes) {
       if (Array.isArray(node)) node.forEach(walk)
       else if (node && ('itemCount' in node || 'present' in node)) slots.push(node)
     }
-    walk([sent.data.ingredients, sent.data.ingredient, sent.data.template, sent.data.base, sent.data.addition])
+    walk([sent.data?.ingredients, sent.data?.ingredient, sent.data?.template, sent.data?.base, sent.data?.addition])
     const taken = slots.map(slot => slotName(slot, undefined, want.inputs)).filter(Boolean)
     for (const name of taken) assert.ok(want.inputs.has(name) || want.inputs.has(renames[name]), `${version} ${id}: takes ${name}`)
     if (want.inputs.size) assert.ok(taken.length, `${version} ${id}: no ingredients`)

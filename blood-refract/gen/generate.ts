@@ -13,6 +13,7 @@ const SERVER = "1.21.1";
 // resource-pack format, for the items it lacks.
 const VERSIONS = [
   { name: "1.12.2", pack: 3 },
+  { name: "1.18.2", pack: 8 },
   { name: "1.19.4", pack: 13 },
   { name: "1.20.1", pack: 15 },
   { name: "1.20.2", pack: 18 },
@@ -25,7 +26,7 @@ const VERSIONS = [
 const CLIENTS = VERSIONS.map((v) => v.name);
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
+const CHECKPOINTS = ["1.12.2", "1.13.2", "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
 const data: Record<string, any> = Object.fromEntries(CHECKPOINTS.map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -77,8 +78,27 @@ function mojangNumbers(v: string, mappings: Record<string, string>): Record<stri
   return mappings;
 }
 
+// Before 1.19.3 minecraft-data leaves entity metadata types as numbers. A number means something
+// else on the server, so name them (the game's serializer order) and translate by name.
+const METADATA_TYPES = ["byte", "int", "float", "string", "component", "optional_component", "item_stack", "boolean",
+  "rotations", "block_pos", "optional_block_pos", "direction", "optional_uuid", "optional_block_state", "compound_tag",
+  "particle", "villager_data", "optional_unsigned_int", "pose"];
+function nameMetadataTypes(v: string, protocol: any) {
+  const entry = protocol.types.entityMetadata?.[1]?.type?.[1];
+  // Newer data names the entry type outright.
+  if (!Array.isArray(entry)) return;
+  const type = entry.flatMap((f: any) => (f.anon ? f.type[1] : [f])).find((f: any) => f.name === "type");
+  // 1.12.2 is written by hand in its own numbers.
+  if (v === "1.12.2" || type?.type !== "varint") return;
+  const cases = protocol.types.entityMetadataItem[1].fields;
+  if (Object.keys(cases).length !== METADATA_TYPES.length) throw new Error(`${v}: unknown entity metadata types`);
+  type.type = ["mapper", { type: "varint", mappings: Object.fromEntries(METADATA_TYPES.map((n, i) => [i, n])) }];
+  protocol.types.entityMetadataItem[1].fields = Object.fromEntries(Object.entries(cases).map(([i, shape]) => [METADATA_TYPES[Number(i)], shape]));
+}
+
 function emitSchema(v: string) {
-  const p = data[v].protocol;
+  const p = structuredClone(data[v].protocol);
+  nameMetadataTypes(v, p);
   const named: string[] = [];
   const index = new Map<string, number>();
   // A named type is resolved in the scope of its direction, falling back to the global types.
@@ -473,6 +493,16 @@ for (const v of CLIENTS) {
     table("R", nameMap(v, SERVER, "item").map((id) => Math.max(id, 0)));
     table("P", nameMap(SERVER, v, "particle"));
     table("T", nameMap(SERVER, v, "block_entity"));
+    // Before 1.19 mobs (armour stands included) have their own spawn packet.
+    if (proto(v) < 759) {
+      const living = (e: any) => e.name === "armor_stand" || e.name !== "evoker_fangs" && (e.category === "Hostile mobs" || e.category === "Passive mobs");
+      const out: number[] = [];
+      for (const e of server.entitiesArray) out[e.id] = living(e) ? 1 : 0;
+      table("L", Array.from(out, (x) => x ?? 0));
+    }
+    // Serializers the client lacks must never reach it.
+    const serializers = reportNames(stocks[v], "recipe_serializer");
+    if (reportNames(stocks[SERVER], "recipe_serializer").some((n) => !serializers.includes(n))) lines.push(`S ${serializers.join(" ")}`);
     // A client without the crafter shows its 3x3 grid as a dropper.
     const menus = nameMap(SERVER, v, "menu");
     const dropper = registry(v, "menu").indexOf("generic_3x3");
