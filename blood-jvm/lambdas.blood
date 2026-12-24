@@ -1,17 +1,6 @@
 /// Lambda closures and receiver dispatch.
 namespace jvm
 
-/// Whether the receiver in `args` is a lambda whose single abstract method is `name`.
-/// @derived java/lang/invoke/LambdaMetafactory.metafactory
-priv fn lambda_implements(heap: JvmHeap, args: [JvmVal], name: str, desc: str) -> bool {
-    if args.is_empty() { return false }
-    let .Ref { id } = args[0u64] else { return false }
-    if id == 0u32 { return false }
-    let .LambdaObj { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
-    heap.lambdas.view_of()[idx.to_u64()].sam_name == name
-        && count_method_args(heap.lambdas.view_of()[idx.to_u64()].sam_desc) == count_method_args(desc)
-}
-
 /// Whether a method reference must reach the object's own `toString`, `hashCode`
 /// or `equals`, so no host shim may answer for it (`Object::toString`, `String::valueOf`).
 /// @derived JVMS §6.5 invokevirtual
@@ -38,6 +27,107 @@ priv fn runs_object_bytecode(
     let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
     let .Some(found) = resolve_method_walk_vm(mut vm, cid, "$name$desc")? else { return false }
     vm.classes.view_of()[found.0.to_u64()].name != "java/lang/Object"
+}
+
+/// Record what a new lambda's class implements and load those interfaces, so type checks and default methods
+/// see the same hierarchy HotSpot's spun class would have.
+/// @derived java/lang/invoke/InnerClassLambdaMetafactory
+pub fn type_lambda(mut vm: Vm, lambda: u32, move types: Vec<str>) needs { std.sys.Fs } fails { JvmError } {
+    let .LambdaObj { idx } = vm.state.heap.kinds.view_of()[lambda.to_u64() - 1u64] else { return }
+    let queue: Vec<str> = []
+    for t in types.view_of() { queue.push(t.clone()) }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let name = queue.view_of()[qi].clone()
+        qi += 1u64
+        if vm.try_ensure_class_loaded(name)? is .Some(cid) {
+            for parent in vm.classes.view_of()[cid.to_u64()].interface_names.view_of() {
+                if !queue.contains(parent.clone()) { queue.push(parent.clone()) }
+            }
+        }
+    }
+    vm.state.heap.lambda_types.insert(idx, move types)
+}
+
+/// The class named by a `(captures)LIface;` call-site or method-type descriptor.
+/// @derived java/lang/invoke/LambdaMetafactory.metafactory
+pub fn lambda_interface_of(desc: str) -> Vec<str> {
+    let ret = parse_method_return_desc(desc)
+    if ret.len() > 2u64 && ret.starts_with("L") { return [ret[1u64..ret.len() - 1u64].clone()] }
+    []
+}
+
+/// `altMetafactory`'s flags argument adds `Serializable` (1) and the listed marker interfaces (2).
+/// @derived java/lang/invoke/LambdaMetafactory.altMetafactory
+pub fn push_alt_interfaces(bsm: ResolvedBsm, mut types: Vec<str>) {
+    if bsm.args.len() < 4u64 { return }
+    let flags: i32 = if bsm.args.view_of()[3u64] is .Int { v } { v } else { 0i32 }
+    if (flags & 1i32) != 0i32 { types.push("java/io/Serializable") }
+    if (flags & 2i32) == 0i32 || bsm.args.len() < 5u64 { return }
+    let count: i32 = if bsm.args.view_of()[4u64] is .Int { v } { v } else { 0i32 }
+    for i in 0u64..count.to_u64() {
+        if 5u64 + i < bsm.args.len() && bsm.args.view_of()[5u64 + i] is .ClassRef { name } { types.push(name.clone()) }
+    }
+}
+
+/// The interface's own concrete method a lambda receiver inherits, if it declares one for `key`.
+/// @derived JVMS §5.4.6 method selection
+priv fn lambda_default_method(mut vm: Vm, lambda_idx: u32, key: str) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let ifaces: Vec<str> = []
+    if vm.state.heap.lambda_types.get_view(lambda_idx) is .Some(types) {
+        for t in types.view_of() { ifaces.push(t.clone()) }
+    }
+    for name in ifaces.view_of() {
+        let .Some(cid) = vm.try_ensure_class_loaded(name)? else { continue }
+        if resolve_method_walk_vm(mut vm, cid, key)? is .Some(found) {
+            let owner = vm.classes.view_of()[found.0.to_u64()].name.clone()
+            if owner != "java/lang/Object" && vm.classes.view_of()[found.0.to_u64()].methods.view_of()[found.1].has_code {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+/// A virtual or interface call on a lambda, selected as on HotSpot's spun class: the functional method, else an
+/// inherited default, else a bridge of the functional method, else `Object`'s. `call_args[0]` is the lambda.
+/// @derived JVMS §5.4.6 method selection
+pub fn dispatch_lambda(
+    mut vm: Vm,
+    lambda_idx: u32,
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let lambda = vm.state.heap.lambdas.view_of()[lambda_idx.to_u64()]
+    let named_sam = mname == lambda.sam_name
+    let exact = named_sam && mdesc == lambda.sam_desc
+    let key = "$mname$mdesc"
+    let inherited: Option<(u32, u64)> = if exact { .None } else { lambda_default_method(mut vm, lambda_idx, key)? }
+    if exact || (named_sam && inherited.is_none()) {
+        return invoke_lambda_closure(mut vm, lambda_idx, mdesc, call_args[1u64..call_args.len()], sp, next_local_base)?
+    }
+    let resolved: (u32, u64) = match inherited {
+        .Some(found) => found
+        .None => {
+            if try_host_native("java/lang/Object", mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)? is .Some(ret) {
+                return ret
+            }
+            let object = vm.ensure_class_loaded("java/lang/Object")?
+            let .Some(found) = resolve_method_walk_vm(mut vm, object, key)? else {
+                fail .MethodNotFound { class_name: "java/lang/Object", name: mname.clone(), descriptor: mdesc.clone() }
+            }
+            found
+        }
+    }
+    let lslot: u64 = next_local_base
+    for av in call_args {
+        vm.state.locals_buf[lslot] = av
+        lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+    }
+    exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
 }
 
 /// Invoke a synthesized `LambdaMetafactory` closure (supports static, virtual, special,
@@ -132,16 +222,17 @@ priv fn invoke_lambda_closure_body(
         full_args.push(adapt_jval_for_desc(raw_args.view_of()[i], src, exp, mut vm.state.heap))
     }
 
-    // `Type::codec` applied to a lambda that implements `Type` runs that lambda's body.
-    let lambda_recv = needs_recv && lambda_implements(vm.state.heap, full_args.view_of(), impl_name, impl_desc)
-    let virtual_first = lambda_recv || runs_object_bytecode(mut vm, impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of())?
+    // `Type::codec` applied to a lambda that implements `Type` is a call on that lambda.
+    let bound_lambda: Option<u32> = if needs_recv && !full_args.is_empty() && full_args.view_of()[0u64] is .Ref { id } && id != 0u32
+        && vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .LambdaObj { idx } { .Some(idx) } else { .None }
+    let virtual_first = bound_lambda.is_some() || runs_object_bytecode(mut vm, impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of())?
     let host_ret: Option<Option<JvmVal>> = if virtual_first {
         .None
     } else {
         try_host_native(impl_owner, impl_name, impl_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)?
     }
-    let raw_ret: Option<JvmVal> = if lambda_recv {
-        invoke_receiver_dispatch(mut vm, impl_name, impl_desc, full_args.view_of(), sp, next_local_base)?
+    let raw_ret: Option<JvmVal> = if bound_lambda is .Some(inner) {
+        dispatch_lambda(mut vm, inner, impl_name, impl_desc, full_args.view_of(), sp, next_local_base)?
     } else if host_ret is .Some(nret) {
         nret
     } else if try_callback_host_native(impl_owner, impl_name, impl_desc, needs_recv, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(cret) {
@@ -262,17 +353,7 @@ priv fn invoke_receiver_dispatch_body(
         fail .NullPointer { pc: 0u64 }
     }
     match vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] {
-        .LambdaObj { idx: lidx } => {
-            let sam = vm.state.heap.lambdas.view_of()[lidx.to_u64()].sam_name.clone()
-            if mname == sam {
-                let sub_args = call_args[1u64..call_args.len()]
-                invoke_lambda_closure(mut vm, lidx, mdesc, sub_args, sp, next_local_base)?
-            } else if try_host_native("java/lang/Object", mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)? is .Some(oret) {
-                oret
-            } else {
-                fail .MethodNotFound { class_name: "java/lang/Object", name: mname.clone(), descriptor: mdesc.clone() }
-            }
-        }
+        .LambdaObj { idx: lidx } => dispatch_lambda(mut vm, lidx, mname, mdesc, call_args, sp, next_local_base)?
         .Instance { idx: iidx } => {
             let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
             let key = "$mname$mdesc"

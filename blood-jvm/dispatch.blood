@@ -501,6 +501,24 @@ priv fn is_subclass_of(classes: [LoadedClass], sub_cid: u32, target_name: str) -
     false
 }
 
+/// The receiver's class name when `checkcast` to `target` must throw. Class instances and lambdas are checked;
+/// the VM's other host objects are not yet.
+/// @derived JVMS §6.5.checkcast
+pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
+        .Instance { idx } => {
+            let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+            if is_subclass_of_vm(mut vm, cid, target)? { return .None }
+            .Some(vm.classes.view_of()[cid.to_u64()].name.clone())
+        }
+        .LambdaObj { .. } => {
+            if heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), obj_ref, target) { return .None }
+            .Some("lambda")
+        }
+        _ => .None
+    }
+}
+
 /// @derived JVMS §6.5.checkcast
 priv fn is_subclass_of_vm(mut vm: Vm, sub_cid: u32, target_name: str) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if is_subclass_of(vm.classes.view_of(), sub_cid, target_name) {

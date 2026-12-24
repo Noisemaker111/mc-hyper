@@ -1345,28 +1345,24 @@ priv fn exec_frame_body(
                 if obj_ref != 0u32 {
                     if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
                         let target = r_target.clone()
-                        if vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
-                            let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
-                            if !is_subclass_of_vm(mut vm, ocid, target)? {
-                                let sub_cn = vm.classes.view_of()[ocid.to_u64()].name.clone()
-                                let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${target}")
-                                let hpc_opt = find_exception_handler(
-                                    vm.classes.view_of(),
-                                    vm.classes.view_of()[cidx],
-                                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                                    pc,
-                                    ex,
-                                    vm.state.heap,
-                                )
-                                if hpc_opt is .Some(hpc) {
-                                    sp = base_sp
-                                    vm.state.eval_stack[sp] = .Ref { id: ex }
-                                    sp += 1u64
-                                    pc = hpc
-                                    continue
-                                }
-                                fail .UncaughtException { ref_id: ex, pc }
+                        if checkcast_failure(mut vm, obj_ref, target)? is .Some(sub_cn) {
+                            let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${target}")
+                            let hpc_opt = find_exception_handler(
+                                vm.classes.view_of(),
+                                vm.classes.view_of()[cidx],
+                                vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
+                                pc,
+                                ex,
+                                vm.state.heap,
+                            )
+                            if hpc_opt is .Some(hpc) {
+                                sp = base_sp
+                                vm.state.eval_stack[sp] = .Ref { id: ex }
+                                sp += 1u64
+                                pc = hpc
+                                continue
                             }
+                            fail .UncaughtException { ref_id: ex, pc }
                         }
                     }
                 }

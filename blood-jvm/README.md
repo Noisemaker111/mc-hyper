@@ -28,6 +28,7 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 How it executes:
 
 - `ModuleLayer.boot()` is the JDK's own: the first read of `System.bootLayer` runs `ModuleBootstrap.boot()` with the pack's `-p` module path and `--add-modules/opens/exports/reads` (`module_boot.blood`).
+- A lambda is an instance of its functional interface and `altMetafactory` markers only. Calls on it run the functional method, an inherited default, or `Object`'s (`dispatch_lambda`), including when it is the bound receiver of another method reference; `checkcast` fails on it as HotSpot does. Other host-held objects are not checked by `checkcast` yet.
 - `Class.getResource` returns a `jar:file:` or `jrt:/` URL that the JDK's own handlers read.
 - Files are real. A pack reads and writes its directory as `java -jar` started there would, so run a throwaway copy of any pack you want to keep unchanged.
 - Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.

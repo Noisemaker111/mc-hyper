@@ -606,6 +606,7 @@ priv fn exec_method_handle(
             impl_desc: impl_mh.desc.clone(),
             captures: move caps,
         })
+        type_lambda(mut vm, lid, lambda_interface_of(caller_desc))?
         if caller_ret == "V" { return .None }
         return .Some(.Ref { id: lid })
     }
@@ -770,8 +771,7 @@ priv fn exec_method_handle(
             let recv_ref = jval_as_ref(full_args.view_of()[0u64])?
             if recv_ref == 0u32 { fail .NullPointer { pc: 0u64 } }
             if (mh.kind == MH_REF_INVOKE_VIRTUAL || mh.kind == MH_REF_INVOKE_INTERFACE) && vm.state.heap.kinds.view_of()[recv_ref.to_u64() - 1u64] is .LambdaObj { idx: lidx } {
-                let sub_args = full_args.view_of()[1u64..full_args.len()]
-                let lres = invoke_lambda_closure(mut vm, lidx, mh.desc, sub_args, sp, next_local_base)?
+                let lres = dispatch_lambda(mut vm, lidx, mh.name, mh.desc, full_args.view_of(), sp, next_local_base)?
                 if caller_ret == "V" { return .None }
                 return match lres {
                     .Some(rv) => .Some(adapt_jval_for_desc(rv, impl_ret, caller_ret, mut vm.state.heap))

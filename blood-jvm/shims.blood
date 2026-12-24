@@ -93,6 +93,28 @@ pub const HOST_STUB_PRINTSTREAM: u32 = 4u32
 pub const HOST_STUB_BYTEORDER_BE: u32 = 5u32
 pub const HOST_STUB_BYTEORDER_LE: u32 = 6u32
 
+/// Whether the lambda's class implements `target`: one of its interfaces or a superinterface of one. Lambdas the
+/// VM makes without naming an interface (host tests) are only `Object`s.
+/// @derived java/lang/invoke/LambdaMetafactory
+priv fn lambda_implements(heap: JvmHeap, classes: [LoadedClass], idx: u32, target: str) -> bool {
+    let queue: Vec<str> = []
+    if heap.lambda_types.get_view(idx) is .Some(types) {
+        for t in types.view_of() { queue.push(t.clone()) }
+    }
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let name = queue.view_of()[qi].clone()
+        qi += 1u64
+        if name == target { return true }
+        if find_loaded_class_idx(classes, name) is .Some(cid) {
+            for parent in classes[cid].interface_names.view_of() {
+                if !queue.contains(parent.clone()) { queue.push(parent.clone()) }
+            }
+        }
+    }
+    false
+}
+
 /// Type check for `instanceof` / `checkcast` across both loaded Java classes and native JDK heap objects.
 pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, target: str) -> bool {
     if rid == 0u32 { return false }
@@ -149,15 +171,7 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .BoxedBool { .. } => target == "java/lang/Boolean" || target == "java/lang/Comparable"
         .BoxedChar { .. } => target == "java/lang/Character" || target == "java/lang/Comparable"
         .HostStub { tag } => (tag == HOST_STUB_BYTEORDER_BE || tag == HOST_STUB_BYTEORDER_LE) && target == "java/nio/ByteOrder"
-        .LambdaObj { .. } => {
-            if target.starts_with("java/util/function/") || target == "java/lang/Runnable" || target == "java/util/Comparator" || target == "java/util/concurrent/Callable" || target == "java/lang/AutoCloseable" {
-                true
-            } else if find_loaded_class_idx(classes, target) is .Some(tcid) {
-                (classes[tcid].access_flags & ACC_INTERFACE) != 0u16
-            } else {
-                false
-            }
-        }
+        .LambdaObj { idx } => lambda_implements(heap, classes, idx, target)
         .Free => false
     }
 }

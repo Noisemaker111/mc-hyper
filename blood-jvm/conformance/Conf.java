@@ -109,6 +109,7 @@ public class Conf {
     methodRefs(r);
     modules(r);
     lambdaReceivers(r);
+    lambdaTypes(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -140,6 +141,27 @@ public class Conf {
     Keyed k = () -> "lam", none = () -> null; SubKeyed sub = () -> "sub";
     Function<Keyed,String> ref = Keyed::key; BiFunction<Keyed,String,String> or = Keyed::keyOr; Supplier<String> bound = k::key;
     r.append(ref.apply(k)).append(Function.<Keyed>identity().andThen(ref).apply(sub)).append(or.apply(none, "nop")).append(bound.get()).append('|');
+  }
+
+  interface Filter { boolean test(String a, String b); default Filter not() { return (a, b) -> !test(a, b); } default String test(String a) { return "one-" + a; } }
+  interface Named { default String name() { return "named"; } }
+  interface Loud extends Named { void shout(StringBuilder r); @Override default String name() { return "loud"; } }
+  interface Marker {}
+  static boolean use(Filter f) { return f.test("a", "a"); }
+
+  // A lambda's class implements its own interfaces and nothing else, inherits their defaults, and can be the
+  // bound receiver of another method reference.
+  static void lambdaTypes(StringBuilder r) {
+    Filter same = String::equals;
+    Filter rebound = same::test;
+    Object o = same;
+    r.append(use(same)).append(use(rebound)).append(use(same.not())).append(use(same.not()::test)).append(same.test("x"));
+    r.append(o instanceof Filter).append(o instanceof Runnable).append(o instanceof Named).append(o instanceof java.io.Serializable).append(o instanceof Object);
+    try { ((Runnable) o).run(); } catch (ClassCastException ex) { r.append("cce"); }
+    Loud loud = sb -> sb.append("!");
+    Object l = loud; Supplier<String> named = loud::name; loud.shout(r); r.append(loud.name()).append(((Named) l).name()).append(named.get()).append(l instanceof Named);
+    Object marked = (Runnable & Marker & java.io.Serializable) () -> {};
+    r.append(marked instanceof Marker).append(marked instanceof java.io.Serializable).append(marked instanceof Runnable).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}
