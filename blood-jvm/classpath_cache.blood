@@ -1,0 +1,201 @@
+/// Derived class/resource locations and service declarations, never guest state.
+namespace jvm
+
+priv const INDEX_FORMAT: str = "mc-hyper-classpath-v1"
+
+pub fn ordered_pack_archives(spec: PackSpec) -> Vec<(str, PackSourceKind)> {
+    let entries: Vec<(str, PackSourceKind)> = []
+    for path in spec.server_patch_jars.view_of() { entries.push((path.clone(), .ServerJar)) }
+    for path in spec.server_base_jars.view_of() { entries.push((path.clone(), .ServerJar)) }
+    for path in spec.module_path_jars.view_of() { entries.push((path.clone(), .ModulePathJar)) }
+    for path in spec.legacy_cp_jars.view_of() { entries.push((path.clone(), .LibraryJar)) }
+    for path in spec.extra_library_jars.view_of() { entries.push((path.clone(), .LibraryJar)) }
+    for path in spec.mod_jars.view_of() { entries.push((path.clone(), .ModJar)) }
+    for path in spec.jmod_files.view_of() { entries.push((path.clone(), .JdkJmod)) }
+    entries
+}
+
+priv fn source_tag(kind: PackSourceKind) -> u8 {
+    match kind {
+        .WovenDir => 0u8
+        .ServerJar => 1u8
+        .ModulePathJar => 2u8
+        .LibraryJar => 3u8
+        .ModJar => 4u8
+        .JdkJmod => 5u8
+    }
+}
+
+priv fn write_locations(mut out: std.bytes.Bytes, entries: Map<str, ClassLoc>) {
+    out.push_u64_le(entries.len())
+    for name in entries.keys_view() {
+        let .Some(loc) = entries.lookup(name) else { continue }
+        archive_key_string(mut out, name)
+        out.push_u32_le(loc.archive_idx)
+        out.push_u16_le(loc.method)
+        out.push_u32_le(loc.crc32)
+        out.push_u64_le(loc.comp_size)
+        out.push_u64_le(loc.plain_size)
+        out.push_u64_le(loc.lfh_off)
+    }
+}
+
+pub fn encode_classpath_index(cp: ClassPathIndex, stats: ClassPathStats, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((cp.class_entries.len() + cp.resource_entries.len()) * 60u64)
+    out.push_str(INDEX_FORMAT)
+    out.push_str(key)
+    out.push_u64_le(stats.server_indexed)
+    out.push_u64_le(stats.lib_indexed)
+    out.push_u64_le(stats.mod_indexed)
+    out.push_u64_le(stats.jmod_indexed)
+    out.push_u64_le(stats.services_indexed)
+    out.push_u64_le(cp.archives.len())
+    for arch in cp.archives.view_of() {
+        archive_key_string(mut out, arch.path)
+        out.push_byte(source_tag(arch.kind))
+        out.push_byte(if arch.is_jmod { 1u8 } else { 0u8 })
+        archive_key_string(mut out, arch.nested_entry)
+        out.push_u32_le(arch.parent_archive)
+        archive_key_string(mut out, arch.module_name)
+    }
+    write_locations(mut out, cp.class_entries)
+    write_locations(mut out, cp.resource_entries)
+    out.push_u64_le(cp.service_providers.len())
+    for service in cp.service_providers.keys_view() {
+        let .Some(providers) = cp.service_providers.lookup(service) else { continue }
+        archive_key_string(mut out, service)
+        out.push_u64_le(providers.len())
+        for provider in providers.view_of() { archive_key_string(mut out, provider) }
+    }
+    let digest = std.hash.blake3(out.view_of())
+    out.push_bytes(digest[0u64..32u64])
+    out
+}
+
+pub enum ClasspathIndexError { Invalid }
+
+priv fn index_count(mut r: std.bytes.Reader, min_bytes: u64) -> u64 fails { ClasspathIndexError } {
+    let .Some(n) = r.u64_le() else { fail .Invalid }
+    if n > r.remaining() / min_bytes { fail .Invalid }
+    n
+}
+
+priv fn index_string(mut r: std.bytes.Reader) -> str fails { ClasspathIndexError } {
+    let .Some(n) = r.u64_le() else { fail .Invalid }
+    let .Some(raw) = r.take(n) else { fail .Invalid }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .Invalid }
+}
+
+priv fn read_locations(mut r: std.bytes.Reader, archives: u64) -> Map<str, ClassLoc> fails { ClasspathIndexError } {
+    let count = index_count(mut r, 42u64)?
+    let out: Map<str, ClassLoc> = Map.with_capacity(count)
+    for _ in 0u64..count {
+        let name = index_string(mut r)?
+        let .Some(archive_idx) = r.u32_le() else { fail .Invalid }
+        let .Some(method) = r.u16_le() else { fail .Invalid }
+        let .Some(crc32) = r.u32_le() else { fail .Invalid }
+        let .Some(comp_size) = r.u64_le() else { fail .Invalid }
+        let .Some(plain_size) = r.u64_le() else { fail .Invalid }
+        let .Some(lfh_off) = r.u64_le() else { fail .Invalid }
+        if archive_idx.to_u64() >= archives { fail .Invalid }
+        out.insert(move name, ClassLoc { archive_idx, method, crc32, comp_size, plain_size, lfh_off })
+    }
+    if out.len() != count { fail .Invalid }
+    out
+}
+
+pub fn decode_classpath_index(raw: [u8], key: str) -> (ClassPathIndex, ClassPathStats) fails { ClasspathIndexError } {
+    if raw.len() < INDEX_FORMAT.len() + key.len() + 32u64 { fail .Invalid }
+    let end = raw.len() - 32u64
+    let digest = std.hash.blake3(raw[0u64..end])
+    for i in 0u64..32u64 {
+        if raw[end + i] != digest[i] { fail .Invalid }
+    }
+    let r = std.bytes.Reader.new(raw[0u64..end])
+    let .Some(header) = r.take(INDEX_FORMAT.len() + key.len()) else { fail .Invalid }
+    let header_str = std.text.from_utf8_slice(header) catch { std.Malformed { .. } => fail .Invalid }
+    if header_str != "$INDEX_FORMAT$key" { fail .Invalid }
+    let .Some(server_indexed) = r.u64_le() else { fail .Invalid }
+    let .Some(lib_indexed) = r.u64_le() else { fail .Invalid }
+    let .Some(mod_indexed) = r.u64_le() else { fail .Invalid }
+    let .Some(jmod_indexed) = r.u64_le() else { fail .Invalid }
+    let .Some(services_indexed) = r.u64_le() else { fail .Invalid }
+    let archives_indexed = index_count(mut r, 30u64)?
+    let cp = ClassPathIndex.new()
+    for i in 0u64..archives_indexed {
+        let path = index_string(mut r)?
+        let .Some(tag) = r.u8() else { fail .Invalid }
+        let kind = match tag {
+            1u8 => PackSourceKind.ServerJar
+            2u8 => PackSourceKind.ModulePathJar
+            3u8 => PackSourceKind.LibraryJar
+            4u8 => PackSourceKind.ModJar
+            5u8 => PackSourceKind.JdkJmod
+            _ => fail .Invalid
+        }
+        let .Some(is_jmod) = r.bool() else { fail .Invalid }
+        let nested_entry = index_string(mut r)?
+        let .Some(parent_archive) = r.u32_le() else { fail .Invalid }
+        if nested_entry.is_empty() {
+            if parent_archive != 0xffff_ffffu32 { fail .Invalid }
+        } else if parent_archive.to_u64() >= i { fail .Invalid }
+        let module_name = index_string(mut r)?
+        cp.archives.push(IndexedArchive { path: move path, kind, is_jmod, nested_entry: move nested_entry, parent_archive, module_name: move module_name })
+    }
+    cp.class_entries = read_locations(mut r, archives_indexed)?
+    cp.resource_entries = read_locations(mut r, archives_indexed)?
+    let services = index_count(mut r, 16u64)?
+    for _ in 0u64..services {
+        let name = index_string(mut r)?
+        let providers = index_count(mut r, 8u64)?
+        let names: Vec<str> = Vec.with_capacity(providers)
+        for _ in 0u64..providers { names.push(index_string(mut r)?) }
+        cp.service_providers.insert(move name, move names)
+    }
+    if !r.is_empty() || cp.service_providers.len() != services { fail .Invalid }
+    let classes_indexed = cp.class_entries.len()
+    (move cp, ClassPathStats { archives_indexed, classes_indexed, woven_indexed: 0u64, server_indexed, lib_indexed, mod_indexed, jmod_indexed, services_indexed, elapsed_ns: 0u64 })
+}
+
+/// Shared server/client entry point. Supply archives in the actual launch priority order.
+pub fn build_cached_classpath(entries: [(str, PackSourceKind)], module_launch: bool, woven_dir: str, root: str) -> (ClassPathIndex, ClassPathStats, bool) needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let layout = std.bytes.Bytes.with_capacity(4096u64)
+    layout.push_str(INDEX_FORMAT)
+    layout.push_u32_le(BLOOD_JVM_JAVA_RELEASE)
+    let paths: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        layout.push_byte(source_tag(entry.1))
+        archive_key_string(mut layout, entry.0)
+        paths.push(entry.0.clone())
+    }
+    let dir = "$root/jar-index"
+    let cache_hit = false
+    let key = if root.is_empty() { .None } else { archive_content_key(root, layout.view_of(), paths.view_of()) }
+    let built = if key is .Some(k) {
+        let filename = "$dir/$k.idx"
+        let cached = if (try std.sys.Fs.read(filename)) is .Ok(bytes) { try decode_classpath_index(bytes.view_of(), k) } else { .Err(.Invalid) }
+        if cached is .Ok(index) {
+            cache_hit = true
+            move index
+        } else {
+            let before = archive_stamps(paths.view_of())
+            let index = build_archive_classpath(entries)
+            // Publish only when the source identity still matches the one used for the key.
+            if before is .Some(stamp) && archive_stamps(paths.view_of()) == .Some(stamp)
+                && archive_content_key(root, layout.view_of(), paths.view_of()) == .Some(k)
+                && (try std.sys.Fs.make_dir_all(dir)).is_ok() {
+                let encoded = encode_classpath_index(index.0, index.1, k)
+                let _saved = try std.sys.Fs.write_atomic(filename, encoded.view_of())
+            }
+            move index
+        }
+    } else {
+        build_archive_classpath(entries)
+    }
+    let (cp, stats) = move built
+    cp.module_launch = module_launch
+    cp.set_woven_dir(woven_dir, mut stats)
+    stats.elapsed_ns = std.perf.now_ns() - t0
+    (move cp, stats, cache_hit)
+}

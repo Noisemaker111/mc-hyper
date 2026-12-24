@@ -1116,6 +1116,15 @@ pub fn ClassPathIndex.set_woven_dir(mut cp: ClassPathIndex, woven_dir: str, mut 
 /// Build the full priority-ordered lazy `ClassPathIndex` for a discovered `PackSpec`.
 pub fn build_pack_classpath(spec: PackSpec, woven_dir: str) -> (ClassPathIndex, ClassPathStats) needs { std.sys.Fs } {
     let t0 = std.perf.now_ns()
+    let entries = ordered_pack_archives(spec)
+    let (cp, stats) = build_archive_classpath(entries.view_of())
+    cp.module_launch = !spec.module_path_jars.is_empty()
+    cp.set_woven_dir(woven_dir, mut stats)
+    stats.elapsed_ns = std.perf.now_ns() - t0
+    (move cp, stats)
+}
+
+pub fn build_archive_classpath(entries: [(str, PackSourceKind)]) -> (ClassPathIndex, ClassPathStats) needs { std.sys.Fs } {
     let cp = ClassPathIndex.new()
     let stats = ClassPathStats {
         archives_indexed: 0u64,
@@ -1128,40 +1137,9 @@ pub fn build_pack_classpath(spec: PackSpec, woven_dir: str) -> (ClassPathIndex, 
         services_indexed: 0u64,
         elapsed_ns: 0u64,
     }
-    cp.module_launch = !spec.module_path_jars.is_empty()
-    // 1. Woven class overrides win over everything
-    if !woven_dir.is_empty() {
-        cp.set_woven_dir(woven_dir, mut stats)
+    for entry in entries {
+        cp.add_archive(entry.0, entry.1, mut stats)
     }
-    // 2. Server patch JARs (e.g. NeoForge patched server + universal)
-    for j in spec.server_patch_jars.view_of() {
-        cp.add_archive(j, .ServerJar, mut stats)
-    }
-    // 3. Server base JARs (e.g. Minecraft server SRG/slim/vanilla)
-    for j in spec.server_base_jars.view_of() {
-        cp.add_archive(j, .ServerJar, mut stats)
-    }
-    // 4. Module path JARs (`-p`)
-    for j in spec.module_path_jars.view_of() {
-        cp.add_archive(j, .ModulePathJar, mut stats)
-    }
-    // 5. Legacy classpath JARs (`-DlegacyClassPath`)
-    for j in spec.legacy_cp_jars.view_of() {
-        cp.add_archive(j, .LibraryJar, mut stats)
-    }
-    // 6. Remaining library JARs
-    for j in spec.extra_library_jars.view_of() {
-        cp.add_archive(j, .LibraryJar, mut stats)
-    }
-    // 7. All mod JARs (`mods/**/*.jar`)
-    for j in spec.mod_jars.view_of() {
-        cp.add_archive(j, .ModJar, mut stats)
-    }
-    // 8. Real JDK 21 `.jmod` class library (java.base.jmod first)
-    for jm in spec.jmod_files.view_of() {
-        cp.add_archive(jm, .JdkJmod, mut stats)
-    }
-    stats.elapsed_ns = std.perf.now_ns() - t0
     (move cp, stats)
 }
 

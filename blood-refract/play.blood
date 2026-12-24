@@ -40,8 +40,8 @@ priv fn offer_pack(t: Tables, mut s: Session) {
     emit(t.client, mut s, true, "play", "resource_pack_send", d, root)
 }
 
-/// `login` and `respawn` for the 1.20.1 client, whose layout folds the spawn info into the packet.
-priv fn spawn_info_763(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+/// The pre-Configuration layouts fold spawn info into the Play packet.
+priv fn flatten_spawn_info(mut s: Session, mut d: Doc, root: u32) {
     let .Some(w) = d.find(root, "worldState") else { return }
     let kind = dimension_type(s, d.num(w, "dimension"))
     s.dimension = kind.clone()
@@ -71,11 +71,11 @@ priv fn remap_sound(t: Tables, mut d: Doc, root: u32, name: str) -> bool {
     if d.find(holder, "soundId") is .Some(id) {
         let to = t.sound(d.as_int(id))
         if to < 0 { return false }
-        if t.proto == P_1_20_1 && name == "entity_sound_effect" {
+        if nbt_slots(t.proto) && name == "entity_sound_effect" {
             d.set_int(root, "soundId", to + 1)
         }
         d.set_int(holder, "soundId", to)
-    } else if t.proto == P_1_20_1 && name == "entity_sound_effect" {
+    } else if nbt_slots(t.proto) && name == "entity_sound_effect" {
         d.set_int(root, "soundId", 0)
         let .Some(inline) = d.find(holder, "data") else { return false }
         d.set(root, "soundEvent", inline)
@@ -113,7 +113,7 @@ priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) ->
 
 /// Edits shared by the 1.20.1 and 1.21.4 clients; returns false to skip the packet.
 priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
-    let old = t.proto == P_1_20_1
+    let old = nbt_slots(t.proto)
     if name == "map_chunk" {
         let .Some(raw) = d.find(root, "chunkData") else { return false }
         let fresh = remap_sections(t, d.n[raw.to_u64()].b.view_of(), s.biome_map, s.client_biomes)?
@@ -149,7 +149,7 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         if filter_metadata(mut d, root) == 0 { return false }
     } else if name == "login" {
         if old {
-            spawn_info_763(t, mut s, mut d, root)
+            flatten_spawn_info(mut s, mut d, root)
             let bytes = std.bytes.of_str(t.codec)
             try {
                 let codec = nbt_from_typed_json(std.json.Cursor.new(bytes.view_of()), mut d)?
@@ -165,7 +165,7 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         }
     } else if name == "respawn" {
         if old {
-            spawn_info_763(t, mut s, mut d, root)
+            flatten_spawn_info(mut s, mut d, root)
         } else if d.find(root, "worldState") is .Some(w) {
             s.dimension = dimension_type(s, d.num(w, "dimension"))
             d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
@@ -217,6 +217,19 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         }
     }
     true
+}
+
+/// 1.20.1 -> 1.19.4 Play layout edge. Registry IDs and slot payloads are composed
+/// separately; the packet document need not be encoded at intermediate versions.
+priv fn play_763_to_762(name: str, mut d: Doc, root: u32) {
+    if name == "map_chunk" || name == "update_light" {
+        d.set_int(root, "trustEdges", 1)
+    } else if name == "multi_block_change" {
+        d.set_int(root, "suppressLightUpdates", 0)
+    } else if name == "end_combat_event" || name == "death_combat_event" {
+        // The newer packet no longer names the killer entity.
+        d.set_int(root, "entityId", -1)
+    }
 }
 
 priv fn never_forwarded(name: str) -> bool {
@@ -306,6 +319,7 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         return
     }
     if !modern_down(t, mut s, name, mut d, root)? { return }
+    if t.proto == P_1_19_4 { play_763_to_762(name, mut d, root) }
     convert_slots(t, mut d, root, false)
     emit(t.client, mut s, true, "play", name, d, root)
     if name == "position" { offer_pack(t, mut s) }
@@ -404,6 +418,7 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         if d.find(root, "location") is .Some(at) { lift(mut d, at, -LEGACY_LIFT) }
     }
     if name == "close_window" { s.window_menu = -1 }
+    if t.proto == P_1_19_4 && name == "update_sign" { d.set_int(root, "isFrontText", 1) }
     convert_slots(t, mut d, root, true)
     if t.proto == P_1_12_2 && name == "set_creative_slot" {
         let slot = d.num(root, "slot")

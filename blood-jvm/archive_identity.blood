@@ -1,0 +1,69 @@
+/// Memoize content identities for ordered, read-only archive inputs.
+namespace jvm
+
+pub fn jvm_cache_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if xdg.starts_with("/") { return "$xdg/mc-hyper" }
+    if home.starts_with("/") { return "$home/.cache/mc-hyper" }
+    ""
+}
+
+pub fn archive_key_string(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u64_le(value.len())
+    bytes.push_str(value)
+}
+
+pub fn archive_stamps(paths: [str]) -> Option<str> needs { std.sys.Fs } {
+    let stamp = std.bytes.Bytes.with_capacity(paths.len() * 48u64)
+    for path in paths {
+        let .Ok(stat) = try std.sys.Fs.stat(path) else { return .None }
+        // mtime and size alone miss in-place replacements with restored mtime.
+        if !(stat.kind is .File) || stat.inode == 0u64 || stat.changed.ns == 0i64 { return .None }
+        stamp.push_u64_le(stat.dev)
+        stamp.push_u64_le(stat.inode)
+        stamp.push_u64_le(stat.inode_hi)
+        stamp.push_u64_le(stat.len)
+        stamp.push_u64_le(stat.modified.ns.to_u64())
+        stamp.push_u64_le(stat.changed.ns.to_u64())
+    }
+    .Some(bytes32_to_hex(std.hash.blake3(stamp.view_of()), 32u64))
+}
+
+/// `layout` records the consumer's format version, ordered paths and source roles.
+/// The memo is merely a shortcut to full hashes; an unstable input is never published.
+pub fn archive_content_key(root: str, layout: [u8], paths: [str]) -> Option<str> needs { std.sys.Fs } {
+    let layout_hex = bytes32_to_hex(std.hash.blake3(layout), 32u64)
+    let stamp = archive_stamps(paths)
+    let memo_dir = if root.is_empty() { "" } else { "$root/archive-identities" }
+    let memo = "$memo_dir/$layout_hex.key"
+    if !memo_dir.is_empty() {
+        if stamp is .Some(before) && (try std.sys.Fs.read_text(memo)) is .Ok(saved) {
+            if saved.len() == 129u64 && saved[64u64..65u64] == ":" && saved[0u64..64u64] == before {
+                let key = saved[65u64..129u64]
+                let valid = true
+                for byte in key.bytes() {
+                    if !(byte >= 48u8 && byte <= 57u8) && !(byte >= 97u8 && byte <= 102u8) { valid = false }
+                }
+                if valid { return .Some(key) }
+            }
+        }
+    }
+    let contents = std.hash.Blake3.new()
+    contents.update(layout)
+    for path in paths {
+        let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+        let digest = std.hash.blake3(bytes.view_of())
+        contents.update(digest[0u64..32u64])
+    }
+    let key = bytes32_to_hex(contents.finish(), 32u64)
+    if stamp is .Some(before) {
+        let .Some(after) = archive_stamps(paths) else { return .None }
+        if before != after { return .None }
+        if !memo_dir.is_empty() && (try std.sys.Fs.make_dir_all(memo_dir)).is_ok() {
+            let record = std.bytes.of_str("$before:$key")
+            let _saved = try std.sys.Fs.write_atomic(memo, record.view_of())
+        }
+    }
+    .Some(key)
+}

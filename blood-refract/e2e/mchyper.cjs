@@ -128,7 +128,7 @@ async function verify (version, port, admin, fixture) {
   try {
     await wait(() => position && chunk, 'play position and a real chunk')
     let packBytes = 0, models
-    if (clientJar && (version === '1.12.2' || version === '1.20.1')) {
+    if (clientJar && data.version.version < source.version.version) {
       const offer = await wait(() => pack, 'generated resource pack offer')
       const url = new URL(offer.url)
       assert.equal(url.host, `${host}:${port}`)
@@ -184,7 +184,7 @@ async function verify (version, port, admin, fixture) {
     client.chat('/craft __refract_registry_probe__')
     const usage = await wait(() => reply.includes('Try: ') && reply, 'server craft catalog')
     const recipes = usage.split('Try: ')[1].split(', ')
-    const empty = version === '1.12.2' ? { blockId: -1 } : version === '1.20.1' ? { present: false } : { itemCount: 0 }
+    const empty = version === '1.12.2' ? { blockId: -1 } : data.version.version < source.version.version ? { present: false } : { itemCount: 0 }
     const recipeGaps = []
     for (const recipe of recipes) {
       const id = source.itemsByName[recipe]?.id
@@ -290,7 +290,7 @@ async function main () {
     })
     admin = rcon(rconPort)
     await admin.login()
-    const results = await Promise.all(['1.12.2', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin, fixture)))
+    const results = await Promise.all(['1.12.2', '1.19.4', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin, fixture)))
     const native = results.find(r => r.version === '1.21.1')
     assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')
     for (const r of results) {
