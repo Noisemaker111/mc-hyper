@@ -69,6 +69,8 @@ pub struct Green {
     pub primordial_error: Option<JvmError>
     pub fatal: Option<JvmError>
     pub switches: u64
+    /// When a running thread was last made to give way.
+    pub sliced_at: u64
 }
 
 /// @derived JVMS §2.5.1 one `pc` and stack per thread
@@ -77,6 +79,7 @@ pub fn Green.new() -> Green {
         epoch: [0u64; 1], current: 0u32, scheduling: false, next_slot: 2u32, threads: [], permits: Set.new(),
         monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
         switches: 0u64,
+        sliced_at: 0u64,
     }
 }
 
@@ -148,6 +151,20 @@ pub fn green_block(mut vm: Vm, block: Block, sp: u64, locals_top: u64) needs { A
     vm.state.green.current = 0u32
     vm.state.green.switches += 1u64
     AotBridgeC.green_switch(mut vm.state.green.epoch, slot, 0u32)
+}
+
+/// How long a thread that never blocks runs before the others get a turn.
+priv const GREEN_SLICE_NS: u64 = 10000000u64
+
+/// At a loop checkpoint: give way if this thread's slice is over. Without it a thread spinning on another's write
+/// never sees it.
+/// @derived java/lang/Thread.yield
+pub fn green_preempt(mut vm: Vm, sp: u64, locals_top: u64) needs { AotBridgeC } {
+    if vm.state.green.threads.is_empty() || vm.state.heap.gc.aot_depth != 0u32 { return }
+    let now = std.perf.now_ns()
+    if now - vm.state.green.sliced_at < GREEN_SLICE_NS { return }
+    vm.state.green.sliced_at = now
+    green_block(mut vm, .Ready, sp, locals_top)
 }
 
 /// `Thread.start`: the thread runs when the scheduler next reaches it.

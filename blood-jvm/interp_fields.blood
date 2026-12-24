@@ -78,8 +78,6 @@ priv fn exec_host_indy(
                     if vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx: iidx } {
                         let ocid = vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                         if resolve_method_walk_vm(mut vm, ocid, "toString()Ljava/lang/String;")? is .Some(rm) {
-                            vm.state.ops_executed += local_ops
-                            local_ops = 0u64
                             vm.state.locals_buf[next_local_base] = av
                             let ts = exec_frame(mut vm, rm.0, rm.1, sp + argc, next_local_base)?
                             ts ?? av
@@ -157,8 +155,6 @@ priv fn exec_getstatic_op(
             fail .FieldNotFound { class_name: move owner, name: move fname }
         }
         constrain_field(mut vm, cidx.to_u32(), found.0, fname)?
-        vm.state.ops_executed += local_ops
-        local_ops = 0u64
         if init_for_site(mut vm, found.0, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
             sp = base_sp
             vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
@@ -215,8 +211,6 @@ priv fn exec_putstatic_op(
         fail .FieldNotFound { class_name: move owner, name: move fname }
     }
     constrain_field(mut vm, cidx.to_u32(), found.0, fname)?
-    vm.state.ops_executed += local_ops
-    local_ops = 0u64
     if init_for_site(mut vm, found.0, sp + 1u64, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
         sp = base_sp
         vm.state.eval_stack[sp] = .Ref { id: thrown.1 }

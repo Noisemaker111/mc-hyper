@@ -5,7 +5,7 @@ namespace jvm
 pub const JIT_AFTER_CALLS: u32 = 64u32
 
 /// Back-edges compiled code takes before it returns for a safepoint.
-priv const JIT_BUDGET: u64 = 65536u64
+const JIT_BUDGET: u64 = 65536u64
 
 /// A frame's way into its compiled code: the handle (0 when interpreted) and where its values are. A frame stays on
 /// one green thread, so the addresses hold for as long as it runs.
@@ -60,7 +60,7 @@ priv fn jit_may_run(op: u8) -> bool {
 /// @derived JVMS §2.6 frames
 priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
     // The budget left, the id a lookup missed, and the table's address for compiled code.
-    let state: [u64; 3] = [JIT_BUDGET, 0u64, 0u64]
+    let state: [u64; 3] = [vm.state.jit_budget, 0u64, 0u64]
     let missed_at: u64 = 0xffffffffffffffffu64
     loop {
         state[1u64] = 0u64
@@ -73,6 +73,7 @@ priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top
         if miss == missed_at || !jit_register(mut vm, jit.table, state[1u64].to_u32()) { break }
         missed_at = miss
     }
+    vm.state.jit_budget = if state[0u64] == 0u64 { JIT_BUDGET } else { state[0u64] }
     if state[0u64] == 0u64 {
         vm.state.ops_executed += JIT_BUDGET
         loop_safepoint(mut vm, sp, locals_top)

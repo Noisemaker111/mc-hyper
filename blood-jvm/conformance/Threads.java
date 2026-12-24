@@ -27,8 +27,28 @@ public class Threads {
         return deep(n - 1, q) * 3 + kept.length();
     }
 
+    static final class Spin {
+        volatile boolean done;
+        boolean isDone() { return done; }
+        static String run() {
+            Spin field = new Spin();
+            new Thread(() -> field.done = true).start();
+            while (!field.done) {}
+            Spin call = new Spin();
+            new Thread(() -> call.done = true).start();
+            while (!call.isDone()) {}
+            Spin local = new Spin();
+            new Thread(() -> local.done = true).start();
+            long turns = 0;
+            while (!local.done) { for (int k = 0; k < 1000; k++) turns += k & 1; }
+            return turns >= 0 ? "spun" : "";
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         StringBuilder out = new StringBuilder("R:");
+        // a thread that only spins still lets the thread it waits for run
+        out.append(Spin.run()).append(' ');
         // a monitor held across a sleep excludes the other threads
         Thread[] bumpers = new Thread[4];
         for (int i = 0; i < bumpers.length; i++) { bumpers[i] = new Thread(() -> { for (int j = 0; j < 5; j++) bumpSlowly(); }); bumpers[i].start(); }
