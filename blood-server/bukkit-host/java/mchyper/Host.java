@@ -12,8 +12,8 @@ import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
- * The calls MC Hyper makes into the plugin VM. Messages go back as lines on stdout:
- * U+0001, target name ("*" for everyone, "" for console), U+0001, text.
+ * The calls MC Hyper makes into the plugin VM. Messages and log lines go back through the server's
+ * {@code log} native; a message is U+0001, target name ("*" for everyone, "" for console), U+0001, text.
  */
 public final class Host {
     private static final HashMap<String, JavaPlugin> plugins = new HashMap<>();
@@ -35,13 +35,15 @@ public final class Host {
             public void publish(java.util.logging.LogRecord record) {
                 String line = "[" + record.getLevel().getName().toLowerCase(java.util.Locale.ROOT) + "/" + record.getLoggerName() + "] " + formatter.formatMessage(record);
                 Throwable thrown = record.getThrown();
-                System.out.println(thrown == null ? line : line + " | " + thrown);
+                log(thrown == null ? line : line + " | " + thrown);
             }
 
             public void flush() {}
             public void close() {}
         });
     }
+
+    private static native void log(String line);
 
     public static void op(String name) { ops.add(name); }
 
@@ -59,7 +61,7 @@ public final class Host {
     public static Server server() { return server; }
 
     static void send(String target, String message) {
-        System.out.println("\u0001" + target + "\u0001" + message);
+        log("\u0001" + target + "\u0001" + message);
     }
 
     /** Creates the plugin's own command object before onEnable asks for it. */

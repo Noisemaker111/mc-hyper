@@ -69,13 +69,6 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
         if loader is .Ok(.Some(.Ref { id })) { vm.state.app_class_loader_ref = id }
     }
 
-    // Before `main`'s arguments exist: it allocates, and nothing roots them until the call.
-    let stdin = try open_standard_input(mut vm)
-    if stdin is .Err(_) {
-        write_line("PACK_BLOCKER System.in could not be opened")?
-        return 1u8
-    }
-
     // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
     let main_argv = if opts.program_args.is_empty() { spec.program_args.view_of() } else { opts.program_args.view_of() }
     let arg_refs: Vec<u32> = Vec.with_capacity(main_argv.len())
@@ -224,6 +217,7 @@ pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { J
     // `Reference.<clinit>` installs `JavaLangRefAccess`, which `MethodType`'s intern table asks for.
     vm.init_class("java/lang/ref/Reference")?
     install_system_properties(mut vm)?
+    open_standard_streams(mut vm)?
     // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list or map a
     // program got depended on load order, and `ModuleBootstrap`'s `new ArrayList<>(parents)` came out empty
     // under `--limit-modules`. Link them first: Java only sees the real ones.
@@ -397,12 +391,32 @@ pub fn fmt_jvm_err(e: JvmError) -> str {
     }
 }
 
-/// `System.in` over file descriptor 0, as `System.initPhase1` builds it.
-/// @derived java/lang/System.initPhase1
-priv fn open_standard_input(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+/// `System.in`, `out` and `err` over file descriptors 0, 1 and 2, as `System.initPhase1` builds them.
+/// @derived java/lang/System.initPhase1, newPrintStream
+priv fn open_standard_streams(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.classpath.class_entries.contains("java/io/FileInputStream") { return }
-    let descriptor = vm.new_instance("java/io/FileDescriptor", "(I)V", [jval_int(0i32)])?
-    let file = vm.new_instance("java/io/FileInputStream", "(Ljava/io/FileDescriptor;)V", [.Ref { id: descriptor }])?
-    let buffered = vm.new_instance("java/io/BufferedInputStream", "(Ljava/io/InputStream;)V", [.Ref { id: file }])?
+    let input = vm.new_instance("java/io/FileInputStream", "(Ljava/io/FileDescriptor;)V", [standard_descriptor(mut vm, 0i32)?])?
+    let buffered = vm.new_instance("java/io/BufferedInputStream", "(Ljava/io/InputStream;)V", [.Ref { id: input }])?
     vm.state.std_streams.insert("in", .Ref { id: buffered })
+    let targets = [("out", 1i32, "stdout.encoding"), ("err", 2i32, "stderr.encoding")]
+    for target in targets {
+        let file = vm.new_instance("java/io/FileOutputStream", "(Ljava/io/FileDescriptor;)V", [standard_descriptor(mut vm, target.1)?])?
+        let bytes = vm.new_instance("java/io/BufferedOutputStream", "(Ljava/io/OutputStream;I)V", [.Ref { id: file }, jval_int(128i32)])?
+        let charset = match vm.state.sys_props.lookup(target.2) {
+            .Some(encoding) => {
+                let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move encoding) }
+                vm.invoke_static("java/nio/charset/Charset", "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;", [text])?
+            }
+            .None => vm.invoke_static("java/nio/charset/Charset", "defaultCharset", "()Ljava/nio/charset/Charset;", [])?
+        }
+        let .Some(charset) = charset else { fail .TypeMismatch { detail: "Charset returned no value" } }
+        let stream = vm.new_instance("java/io/PrintStream", "(Ljava/io/OutputStream;ZLjava/nio/charset/Charset;)V", [.Ref { id: bytes }, jval_int(1i32), charset])?
+        vm.state.std_streams.insert(target.0.clone(), .Ref { id: stream })
+    }
+}
+
+/// @derived java/io/FileDescriptor
+priv fn standard_descriptor(mut vm: Vm, fd: i32) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let descriptor = vm.new_instance("java/io/FileDescriptor", "(I)V", [jval_int(fd)])?
+    .Ref { id: descriptor }
 }
