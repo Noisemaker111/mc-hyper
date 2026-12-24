@@ -21,8 +21,9 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 | What | Exact real input | Result | First remaining gap |
 | --- | --- | --- | --- |
-| Client releases on one port | 1.8.9–26.1 protocol bots | 46 releases join and pass the wire test | 26.2+ cannot join |
-| Block windows and crafting | stock 1.21.1 server, same clicks | 3,235 / 3,235 window cases | map lock/scale, armour trims |
+| Client releases on one port | 1.8.9–26.4.1 protocol bots | 50 releases join and pass the wire test | no graphical client run |
+| Block windows and crafting | stock 1.21.1 server, same clicks | 3,265 / 3,265 window cases | written books |
+| Cartography on saved maps | stock 1.21.1 server, same world maps | 27 / 27 uses, 17 / 17 saved files | exploring paints no map |
 | Enchanting table | stock 1.21.1 server, same seeds (2026-12-24, not rerun since item components) | 2,504 / 2,504 offers and results | — |
 
 ## Headless JVM startup — 1.21.1 and 1.20.1

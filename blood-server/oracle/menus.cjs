@@ -385,6 +385,13 @@ async function run (b, admin, state, c) {
     while (state.slots[3]?.itemCount !== 1 && Date.now() < late) await b.sync()
   }
   else if (c.until !== undefined) await b.until(() => state.slots[c.until]?.itemCount > 0)
+  // A stand with no fuel takes one blaze powder on its next tick, which may not have run yet.
+  const fuel = c.block === 'brewing_stand' && !c.brewed && c.hotbar?.find(([item]) => item === id('blaze_powder'))
+  if (fuel) {
+    await b.sync()
+    const late = Date.now() + 3000
+    while (state.slots[4]?.itemId === id('blaze_powder') && state.slots[4].itemCount === fuel[1] && Date.now() < late) await b.sync()
+  }
   await b.sync()
   await b.sync()
   // A grid's ingredients are what was put there; the result is what the server made of them.
