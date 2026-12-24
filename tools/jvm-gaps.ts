@@ -410,7 +410,7 @@ async function main() {
   const root = resolve(import.meta.dirname, "..");
   const jvm = join(root, "blood-jvm");
   const sources = readdirSync(jvm, { recursive: true, encoding: "utf8" })
-    .filter((f) => f.endsWith(".blood") && !f.includes(".blood/") && !f.endsWith("_tests.blood"))
+    .filter((f) => /[^/]\.blood$/.test(f) && !f.startsWith(".blood/") && !f.endsWith("_tests.blood"))
     .sort()
     .map((f) => ({ file: f, text: readFileSync(join(jvm, f), "utf8") }));
   const host = hostBodies(sources);

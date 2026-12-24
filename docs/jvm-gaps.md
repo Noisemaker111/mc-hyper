@@ -8,16 +8,16 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 
 | target | JDK | jars | classes | JDK methods reachable | natives reachable | missing |
 |---|---|---:|---:|---:|---:|---:|
-| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 896 |
-| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 900 |
-| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 922 |
-| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1480 |
-| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3511 |
-| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4168 |
+| vanilla-1.21.1 | 21 | 31 | 27966 | 62995 | 1236 | 892 |
+| fabric-1.21.1 | 21 | 13 | 32570 | 63855 | 1240 | 896 |
+| forge-1.20.1 | 17 | 127 | 95931 | 67721 | 1242 | 918 |
+| atm10-8.7 | 21 | 562 | 242566 | 90212 | 1836 | 1476 |
+| client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3507 |
+| client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4165 |
 
-## Missing natives (4950)
+## Missing natives (4946)
 
-### JDK (888)
+### JDK (884)
 
 - `sun/awt/X11/XlibWrapper` (119): copyIntArray, copyLongArray, DefaultScreen, DisplayHeight, DisplayWidth, DoesBackingStore, ExitSecondaryLoop, GetProperty, getScreenOfWindow, getStringBytes, InternAtom, IsKanaKeyboard, IsKeypadKey, IsSunKeyboard, IsXsunKPBehavior, memcpy, RootWindow, ScreenCount, ScreenOfDisplay, ServerVendor, SetProperty, SetRectangularShape, SetZOrder, XAllocColor, XAllocSizeHints, XAllocWMHints, XBell, XChangeActivePointerGrab, XChangePropertyImpl, XChangePropertyS, XChangeWindowAttributes, XClearWindow, XCloseDisplay, XConfigureWindow, XConvertCase, XConvertSelection, XCreateBitmapFromData, XCreateFontCursor, XCreateGC, XCreateImage, XCreatePixmap, XCreatePixmapCursor, XCreateWindow, XDeleteProperty, XDestroyWindow, XDisplayString, XEventsQueued, XFilterEvent, XFlush, XFree, XFreeGC, XFreeModifiermap, XFreePixmap, XGetAtomName, XGetDefault, XGetIconSizes, XGetInputFocus, XGetModifierMapping, XGetSelectionOwner, XGetWindowAttributes, XGetWindowProperty, XGetWMNormalHints, XGrabKeyboard, XGrabPointer, XGrabServer, XInternAtoms, XkbFreeKeyboard, XkbGetMap, XkbGetUpdatedMap, XkbLibraryVersion, XkbQueryExtension, XkbSelectEventDetails, XkbSelectEvents, XkbSetDetectableAutoRepeat, XkbTranslateKeyCode, XKeycodeToKeysym, XKeysymToKeycode, XMapRaised, XMapWindow, XMaxRequestSize, XMoveResizeWindow, XMoveWindow, XNextEvent, XNextSecondaryLoopEvent, XOpenDisplay, XPutImage, XQueryBestCursor, XQueryExtension, XQueryPointer, XQueryTree, XRaiseWindow, XRefreshKeyboardMapping, XReparentWindow, XResizeWindow, XScreenNumberOfScreen, XSelectInput, XSendEvent, XSetCloseDownMode, XSetInputFocus, XSetInputFocus2, XSetLocaleModifiers, XSetSelectionOwner, XSetTransientFor, XSetWindowBackground, XSetWindowBackgroundPixmap, XSetWMHints, XSetWMNormalHints, XShapeQueryExtension, XSupportsLocale, XSync, XTextPropertyToStringList, XTranslateCoordinates, XUngrabKeyboard, XUngrabPointer, XUngrabServer, XUnmapWindow, XWindowEvent, SetBitmapShape, XIconifyWindow
 - `jdk/jfr/internal/JVM` (65): abort, beginRecording, counterTime, createJFR, destroyJFR, emitDataLoss, emitEvent, emitOldObjectSamples, endRecording, exclude, flush, getAllEventClasses, getAllowedToDoEventRetransforms, getChunkStartNanos, getPid, getTimeConversionFactor, getTypeId, getUnloadedEventClassCount, include, isAvailable, isExcluded, isRecording, log, logEvent, markChunkFinal, retransformClasses, setEnabled, setFileNotification, setGlobalBufferCount, setGlobalBufferSize, setMemorySize, setMethodSamplingPeriod, setOutput, setRepositoryLocation, setStackDepth, setStackTraceEnabled, setThreadBufferSize, setThreshold, setThrottle, shouldRotateDisk, storeMetadataDescriptor, subscribeLogLevel, uncaughtException, getConfiguration, getDumpPath, hostTotalMemory, isContainerized, isInstrumented, setConfiguration, setCutoff, setDumpPath, drainStaleMethodTracerIds, getHandler, hostTotalSwapMemory, nanosNow, registerStackFilter, setCPUPeriod, setCPURate, setHandler, setMethodTraceFilters, setMiscellaneous, setSampleThreads, unregisterStackFilter
@@ -76,7 +76,6 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/lang/invoke/MethodHandle` (3): invoke, invokeBasic, invokeExact
 - `java/lang/ref/Reference` (3): getAndClearReferencePendingList, hasReferencePendingList, waitForReferencePendingList
 - `java/lang/StackTraceElement` (3): initStackTraceElement, initStackTraceElements
-- `java/lang/System` (3): setErr0, setIn0, setOut0
 - `java/net/Inet4AddressImpl` (3): getHostByAddr, getLocalHostName, lookupAllHostAddr
 - `java/net/Inet6AddressImpl` (3): getHostByAddr, getLocalHostName, lookupAllHostAddr
 - `java/nio/MappedMemoryUtils` (3): force0, load0, isLoaded0
@@ -123,7 +122,6 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `sun/java2d/x11/X11PMBlitLoops` (2): nativeBlit, updateBitmask
 - `sun/net/PortConfig` (2): getLower0, getUpper0
 - `sun/nio/ch/EventFD` (2): eventfd0, set0
-- `sun/nio/ch/FileKey` (2): init
 - `sun/nio/ch/NativeThread` (2): current, signal
 - `sun/nio/ch/UnixFileDispatcherImpl` (2): setDirect0, writev0
 - `sun/nio/fs/LinuxNativeDispatcher` (2): directCopy0, posix_fadvise
@@ -192,6 +190,7 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `sun/java2d/x11/X11PMBlitBgLoops` (1): nativeBlitBg
 - `sun/net/sdp/SdpSupport` (1): convert0
 - `sun/net/spi/DefaultProxySelector` (1): init
+- `sun/nio/ch/FileKey` (1): init
 - `sun/nio/ch/IOUtil` (1): drain
 - `sun/nio/fs/UnixCopyFile` (1): transfer
 - `sun/nio/fs/UnixFileSystem` (1): bufferedCopy0
@@ -678,7 +677,7 @@ Each must match the bytecode bit for bit.
 - `sun/security/provider/SHA2` (1): implCompress0
 - `sun/security/provider/SHA5` (1): implCompress0
 
-## Static field stand-ins (53)
+## Static field stand-ins (54)
 
 - `java/io/File pathSeparator`
 - `java/io/File pathSeparatorChar`
@@ -711,6 +710,7 @@ Each must match the bytecode bit for bit.
 - `java/lang/Short MAX_VALUE`
 - `java/lang/Short MIN_VALUE`
 - `java/lang/Short TYPE`
+- `java/lang/System`
 - `java/lang/System err`
 - `java/lang/System out`
 - `java/lang/Void TYPE`
