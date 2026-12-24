@@ -14,8 +14,8 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
-const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute' }
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1']
+const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute', chain: 'iron_chain', iron_chain: 'chain' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
 // Before the flattening there are no registry reports, and mobs keep their numbers from 1.8 to 1.12.

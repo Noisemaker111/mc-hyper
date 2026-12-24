@@ -21,7 +21,7 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 | What | Exact real input | Result | First remaining gap |
 | --- | --- | --- | --- |
-| Client releases on one port | 1.8.9–1.21.4 protocol bots | 40 releases join and pass the wire test | 1.21.5+ cannot join |
+| Client releases on one port | 1.8.9–26.1 protocol bots | 46 releases join and pass the wire test | 26.2+ cannot join |
 | Block windows | stock 1.21.1 server, same clicks | 3,030 / 3,030 window cases | no item components: brewing, loom, cartography |
 | Enchanting table | stock 1.21.1 server, same seeds | 2,504 / 2,504 offers and results | — |
 

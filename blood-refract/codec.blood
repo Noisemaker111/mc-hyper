@@ -124,6 +124,7 @@ pub fn decode(s: Schema, t: u32, buf: [u8], mut c: Cur, mut d: Doc, mut scope: V
     if op == O_F64 { return d.float(std.f64.from_bits(get_be(buf, mut c, 8)?)) }
     if op == O_BOOL { return d.int(get_u8(buf, mut c)?.to_i64()) }
     if op == O_UUID { return d.bytes(get_bytes(buf, mut c, 16)?) }
+    if op == O_LPV { return get_lp_vec(buf, mut c, mut d)? }
     if op == O_VOID { return d.null() }
     if op == O_REST { return d.bytes(get_bytes(buf, mut c, buf.len() - c.pos)?) }
     if op == O_NBT || op == O_ONBT { return nbt_read(buf, mut c, mut d, true)? }
@@ -132,7 +133,7 @@ pub fn decode(s: Schema, t: u32, buf: [u8], mut c: Cur, mut d: Doc, mut scope: V
     if op == O_REF {
         let idx = s.t[ti].n.to_u64()
         let k = decode(s, s.named[idx], buf, mut c, mut d, mut scope)?
-        if s.named_names[idx] == "Slot" || s.named_names[idx] == "slot" { d.n[k.to_u64()].slot = true }
+        if s.named_names[idx] == "Slot" || s.named_names[idx] == "slot" || s.named_names[idx] == "UntrustedSlot" { d.n[k.to_u64()].slot = true }
         return k
     }
     if op == O_CON {
@@ -343,6 +344,8 @@ pub fn encode(s: Schema, t: u32, val: Option<u32>, d: Doc, mut out: std.bytes.By
             put_be(mut out, 0, 8)
             put_be(mut out, 0, 8)
         }
+    } else if op == O_LPV {
+        put_lp_vec(d, val, mut out)
     } else if op == O_VOID {
         return
     } else if op == O_REST {

@@ -1,0 +1,140 @@
+/// The play steps 1.21.5 and newer need on top of the display protocol: packed velocities, typed
+/// heightmaps, clock time, hashed click stacks and the input packets that replaced older ones.
+namespace refract
+
+/// Velocity was in 8000ths of a block per tick.
+priv fn pack_velocity(t: Tables, mut d: Doc, root: u32) {
+    if t.proto < P_1_21_9 { return }
+    let .Some(old) = d.find(root, "velocity") else { return }
+    for axis in ["x", "y", "z"] {
+        d.set_float(old, axis, d.num(old, axis).to_f64() / 8000.0)
+    }
+}
+
+/// The NBT compound of heightmaps became a list of (type number, longs).
+priv fn typed_heightmaps(mut d: Doc, root: u32) {
+    let .Some(old) = d.find(root, "heightmaps") else { return }
+    let kinds = ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"]
+    let list = d.list()
+    for i in 0..6 {
+        let .Some(data) = d.find(old, kinds[i]) else { continue }
+        let one = d.object()
+        d.set_int(one, "type", i.to_i64())
+        d.set(one, "data", data)
+        d.push(list, one)
+    }
+    d.set(root, "heightmaps", list)
+}
+
+priv fn clock_time(t: Tables, mut d: Doc, root: u32) {
+    let time = d.num(root, "time")
+    let dimension_clock = codec_keys(t, "minecraft:world_clock")
+    let list = d.list()
+    for i in 0..dimension_clock.len() {
+        if dimension_clock[i] != "minecraft:overworld" { continue }
+        let clock = d.object()
+        d.set_int(clock, "id", i.to_i64())
+        // A negative time of day is one that stands still.
+        d.set_int(clock, "totalTicks", if time < 0 { -time } else { time })
+        d.set_float(clock, "partialTick", 0.0)
+        d.set_float(clock, "rate", if time < 0 { 0.0 } else { 1.0 })
+        d.push(list, clock)
+    }
+    d.set(root, "clockUpdates", list)
+}
+
+priv fn snake_rule(name: str) -> str {
+    if name == "hideForOtherTeams" { "hide_for_other_teams" }
+    else if name == "hideForOwnTeam" { "hide_for_own_team" }
+    else if name == "pushOtherTeams" { "push_other_teams" }
+    else if name == "pushOwnTeam" { "push_own_team" }
+    else { name.clone() }
+}
+
+priv fn named_team(mut d: Doc, root: u32) {
+    let mode = d.num(root, "mode")
+    let modes = ["add", "remove", "change", "join", "leave"]
+    if mode >= 0 && mode < 5 { d.set_str(root, "mode", modes[mode.to_u64()]) }
+    d.set_int(root, "flags", d.num(root, "friendlyFire"))
+    for rule in ["nameTagVisibility", "collisionRule"] {
+        if d.find(root, rule).is_some() { d.set_str(root, rule, snake_rule(d.string(root, rule))) }
+    }
+}
+
+/// Experience orbs lost their own spawn packet.
+priv fn orb_as_entity(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    for id in 0..t.entity_names.len() {
+        if t.entity_names[id] != "experience_orb" { continue }
+        d.set_int(root, "type", t.entity(id.to_i64()))
+        s.entity_types.insert(d.num(root, "entityId"), id.to_i64())
+        emit(t.client, mut s, true, "play", "spawn_entity", d, root)
+    }
+}
+
+/// Rewrites a server packet in place; true when it has been sent already.
+pub fn newer_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if t.proto < P_1_21_5 { return false }
+    if name == "map_chunk" {
+        typed_heightmaps(mut d, root)
+    } else if name == "spawn_entity_experience_orb" {
+        orb_as_entity(t, mut s, mut d, root)
+        return true
+    } else if name == "spawn_entity" || name == "entity_velocity" {
+        pack_velocity(t, mut d, root)
+    } else if name == "teams" {
+        named_team(mut d, root)
+    } else if name == "spawn_position" && t.proto >= P_1_21_9 {
+        let at = d.object()
+        d.set_str(at, "dimensionName", s.dimension)
+        if d.find(root, "location") is .Some(location) { d.set(at, "location", location) }
+        d.set(root, "globalPos", at)
+        d.set_float(root, "yaw", d.real(root, "angle"))
+    } else if name == "explosion" && t.proto >= P_1_21_9 {
+        let center = d.object()
+        for axis in ["x", "y", "z"] { d.set_float(center, axis, d.real(root, axis)) }
+        d.set(root, "center", center)
+        let none = d.list()
+        d.set(root, "blockParticles", none)
+    } else if name == "update_time" && t.proto >= P_26_1 {
+        clock_time(t, mut d, root)
+    }
+    false
+}
+
+priv fn sneak(t: Tables, mut s: Session, down: bool) {
+    if s.sneaking == down { return }
+    s.sneaking = down
+    let d = Doc {}
+    let root = d.object()
+    d.set_str(root, "actionId", if down { "start_sneaking" } else { "stop_sneaking" })
+    emit(t.server, mut s, false, "play", "entity_action", d, root)
+}
+
+/// Rewrites a client packet in place; true when the server is not to get it as it is.
+pub fn newer_up(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if t.proto < P_1_21_5 { return false }
+    if name == "window_click" {
+        // The stacks arrive as hashes; the server keeps its own and corrects any slot.
+        let none = d.list()
+        d.set(root, "changedSlots", none)
+        let empty = d.object()
+        d.set_int(empty, "itemCount", 0)
+        d.set(root, "cursorItem", empty)
+    } else if name == "player_input" && t.proto >= P_1_21_6 {
+        // The sneak key is only reported as an input from here on.
+        if d.find(root, "inputs") is .Some(inputs) { sneak(t, mut s, d.num(inputs, "shift") != 0) }
+        return true
+    } else if name == "arm_animation" || name == "block_place" || name == "use_item" {
+        keep_number(mut d, root, "hand")
+    } else if name == "attack" {
+        d.set_int(root, "target", d.num(root, "entityId"))
+        d.set_int(root, "mouse", 1)
+        d.set_int(root, "sneaking", if s.sneaking { 1 } else { 0 })
+        emit(t.server, mut s, false, "play", "use_entity", d, root)
+        return true
+    } else if name == "use_entity" && t.proto >= P_26_1 {
+        keep_number(mut d, root, "hand")
+        d.set_int(root, "mouse", 0)
+    }
+    false
+}

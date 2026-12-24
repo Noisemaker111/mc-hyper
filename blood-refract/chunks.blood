@@ -34,20 +34,28 @@ pub fn put_longs(mut out: std.bytes.Bytes, longs: Vec<u64>) {
     }
 }
 
+/// 1.21.5 stopped counting a container's longs: the bits and the entry count say how many follow.
+priv fn put_packed(mut out: std.bytes.Bytes, longs: Vec<u64>, counted: bool) {
+    if counted { put_var(mut out, longs.len().to_i32()) }
+    for i in 0..longs.len() {
+        put_be(mut out, longs[i], 8)
+    }
+}
+
 priv fn mapped(table: Vec<i32>, v: i64) -> i64 {
     if v < 0 || v.to_u64() >= table.len() { return 0 }
     table[v.to_u64()].to_i64()
 }
 
 /// Copies one paletted container, translating its ids through `table`.
-priv fn remap_container(buf: [u8], mut c: Cur, mut out: std.bytes.Bytes, table: Vec<i32>, entries: u64, max_indirect: u64, direct_bits: u64) fails { Bad } {
+priv fn remap_container(buf: [u8], mut c: Cur, mut out: std.bytes.Bytes, table: Vec<i32>, entries: u64, max_indirect: u64, direct_bits: u64, counted: bool) fails { Bad } {
     let bits = get_u8(buf, mut c)?.to_u64()
     if bits == 0 {
         let v = mapped(table, get_var(buf, mut c)?.to_i64())
         out.push_byte(0u8)
         put_var(mut out, v.to_i32())
         let longs = get_longs(buf, mut c)?
-        put_longs(mut out, longs)
+        put_packed(mut out, longs, counted)
     } else if bits <= max_indirect {
         out.push_byte(bits.to_u8())
         let n = get_len(buf, mut c)?
@@ -56,7 +64,7 @@ priv fn remap_container(buf: [u8], mut c: Cur, mut out: std.bytes.Bytes, table: 
             put_var(mut out, mapped(table, get_var(buf, mut c)?.to_i64()).to_i32())
         }
         let longs = get_longs(buf, mut c)?
-        put_longs(mut out, longs)
+        put_packed(mut out, longs, counted)
     } else {
         if bits > 32 { fail Bad.Length }
         let longs = get_longs(buf, mut c)?
@@ -71,8 +79,20 @@ priv fn remap_container(buf: [u8], mut c: Cur, mut out: std.bytes.Bytes, table: 
             fresh[at] = fresh[at] | (mapped(table, v.to_i64()).to_u64() << ((i % per2) * direct_bits))
         }
         out.push_byte(direct_bits.to_u8())
-        put_longs(mut out, fresh)
+        put_packed(mut out, fresh, counted)
     }
+}
+
+/// The fluid cells of the section whose states start at `c`, which is left where it is.
+priv fn fluid_cells(t: Tables, buf: [u8], c: Cur) -> u64 fails { Bad } {
+    let peek = Cur { pos: c.pos }
+    let states: Vec<i32> = Vec.with_capacity<i32>(4096)
+    read_container(buf, mut peek, 4096, 8, mut states)?
+    let wet: u64 = 0
+    for i in 0..states.len() {
+        if mapped(t.fluids, states[i].to_i64()) != 0 { wet += 1 }
+    }
+    wet
 }
 
 pub fn remap_sections(t: Tables, data: [u8], biome_map: Vec<i32>, client_biomes: u64) -> Vec<u8> fails { Bad } {
@@ -81,8 +101,9 @@ pub fn remap_sections(t: Tables, data: [u8], biome_map: Vec<i32>, client_biomes:
     while c.pos < data.len() {
         let count = get_be(data, mut c, 2)?
         put_be(mut out, count, 2)
-        remap_container(data, mut c, mut out, t.blocks, 4096, 8, 15)?
-        remap_container(data, mut c, mut out, biome_map, 64, 3, bits_for(client_biomes))?
+        if t.proto >= P_26_1 { put_be(mut out, fluid_cells(t, data, c)?, 2) }
+        remap_container(data, mut c, mut out, t.blocks, 4096, 8, 15, t.proto < P_1_21_5)?
+        remap_container(data, mut c, mut out, biome_map, 64, 3, bits_for(client_biomes), t.proto < P_1_21_5)?
     }
     std.bytes.Bytes.into_vec(move out)
 }

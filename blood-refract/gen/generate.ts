@@ -54,13 +54,19 @@ const VERSIONS: { name: string; pack: number; as?: string; proto?: number; also?
   { name: "1.21.1", pack: 34 },
   { name: "1.21.3", pack: 42 },
   { name: "1.21.4", pack: 46 },
+  { name: "1.21.5", pack: 55 },
+  { name: "1.21.6", pack: 63 },
+  { name: "1.21.8", pack: 64, also: { "1.21.7": 772 } },
+  { name: "1.21.9", pack: 69, also: { "1.21.10": 773 } },
+  { name: "1.21.11", pack: 75 },
+  { name: "26.1", pack: 84, also: { "26.1.1": 775, "26.1.2": 775 } },
 ];
 const CLIENTS = VERSIONS.map((v) => v.name);
 // Versions from before the flattening address blocks and items by numeric id and metadata.
 const NUMERIC = ["1.8.9", "1.9", "1.9.2", "1.9.4", "1.10.2", "1.11", "1.11.2", "1.12", "1.12.1", "1.12.2"];
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.8.9", "1.9.4", "1.11.2", "1.12.2", "1.13.1", "1.13.2", "1.14.4", "1.15.2", "1.16.1", "1.16.5", "1.18.2", "1.19.2", "1.19.3", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
+const CHECKPOINTS = ["1.8.9", "1.9.4", "1.11.2", "1.12.2", "1.13.1", "1.13.2", "1.14.4", "1.15.2", "1.16.1", "1.16.5", "1.18.2", "1.19.2", "1.19.3", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.8", "1.21.9", "1.21.11", "26.1"];
 const data: Record<string, any> = Object.fromEntries([...new Set([...CHECKPOINTS, ...CLIENTS])].map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -79,7 +85,7 @@ const compose = (path: string[], edge: (from: string, to: string) => number[]) =
   return out;
 };
 // Mojang's own renames (DataFixers), so a renamed block or item is the same thing on both ends.
-const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"], ["cartography", "cartography_table"]];
+const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"], ["cartography", "cartography_table"], ["chain", "iron_chain"]];
 const renamed = <T>(name: string, find: (n: string) => T | undefined): T | undefined =>
   find(name) ?? RENAMES.flatMap(([a, b]) => (name === a ? [b] : name === b ? [a] : [])).map(find).find((hit) => hit !== undefined);
 const proto = (v: string) => VERSIONS.find((x) => x.name === v)?.proto ?? data[v].version.version as number;
@@ -88,7 +94,7 @@ const proto = (v: string) => VERSIONS.find((x) => x.name === v)?.proto ?? data[v
 const PRIM: Record<string, string> = {
   varint: "vi", varlong: "vl", u8: "u8", i8: "i8", u16: "u16", i16: "i16", u32: "u32", i32: "i32",
   u64: "u64", i64: "i64", f32: "f32", f64: "f64", bool: "b", UUID: "uuid", void: "v",
-  restBuffer: "rest", nbt: "nbt", optionalNbt: "onbt", anonymousNbt: "anbt", anonOptionalNbt: "aonbt",
+  restBuffer: "rest", nbt: "nbt", optionalNbt: "onbt", anonymousNbt: "anbt", anonOptionalNbt: "aonbt", lpVec3: "lpv",
 };
 const tok = (s: unknown) => {
   const t = String(s);
@@ -511,6 +517,17 @@ function tallDimensions(codec: any) {
   }
 }
 
+const ALWAYS_WET = new Set(["water", "lava", "kelp", "kelp_plant", "seagrass", "tall_seagrass", "bubble_column"]);
+function fluidStates(): number[] {
+  const out: number[] = [];
+  for (const b of data[SERVER].blocksArray) {
+    for (let s = b.minStateId; s <= b.maxStateId; s++) {
+      out[s] = ALWAYS_WET.has(b.name) || stateProps(b, s - b.minStateId).waterlogged === "true" ? 1 : 0;
+    }
+  }
+  return out;
+}
+
 // ---- emit ---------------------------------------------------------------------
 const chunks = (s: string) => {
   // Keep individual string literals small for the compiler.
@@ -607,6 +624,8 @@ for (const v of CLIENTS) {
       lines.push("G " + playTags(v, stocks[v].reports, stocks[v].data, codec, stocks[v].capture!.tags));
     }
   }
+  // 26.1 counts the fluid cells of each section it is sent: which server states hold one.
+  if (proto(v) >= 775) table("F", fluidStates());
   table("Q", await soundMap(v));
   if (v === "1.8.9") lines.push(...wrapWords("V", oldSounds.join(" ")));
   emitFile(`maps_${p}`, `maps_${p}`, lines.join("\n"));

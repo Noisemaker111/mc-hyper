@@ -63,7 +63,7 @@ module.exports = async function windows ({ client, version, data, source, admin,
   let sequence = 100000
   const click = (slot, mouseButton, mode) => client.write('window_click', version === '1.8.9' || data.version.version < 755
     ? { windowId: open.windowId, slot, mouseButton, action: ++action, mode, item: empty }
-    : { windowId: open.windowId, stateId: 0, slot, mouseButton, mode, changedSlots: [], cursorItem: empty })
+    : { windowId: open.windowId, stateId: 0, slot, mouseButton, mode, changedSlots: [], cursorItem: data.version.version < 770 ? empty : undefined })
   const id = name => source.itemsByName[name].id
   const results = []
   await admin.run(`tp ${client.username} ${x + 0.5} ${y} ${z - 2.5}`)

@@ -1,20 +1,21 @@
 # Refract: cross-version Minecraft on MC Hyper
 
-Connect any Java Edition release from **1.8 to 1.21.4** to the normal
+Connect any Java Edition release from **1.8 to 26.1.2** to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
 required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
 
 ## Who can join
 
-Tested with a headless client (40): 1.8.9, 1.9, 1.9.2, 1.9.4, 1.10.2, 1.11, 1.11.2, 1.12–1.12.2,
+Tested with a headless client (46): 1.8.9, 1.9, 1.9.2, 1.9.4, 1.10.2, 1.11, 1.11.2, 1.12–1.12.2,
 1.13–1.13.2, 1.14, 1.14.1, 1.14.3, 1.14.4, 1.15–1.15.2, 1.16, 1.16.1, 1.16.2, 1.16.3, 1.16.5, 1.17,
-1.17.1, 1.18.1, 1.18.2, 1.19, 1.19.2, 1.19.3, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3
-and 1.21.4.
+1.17.1, 1.18.1, 1.18.2, 1.19, 1.19.2, 1.19.3, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21.1, 1.21.3,
+1.21.4, 1.21.5, 1.21.6, 1.21.8, 1.21.9, 1.21.11 and 26.1.
 
 These share the wire format of a tested release, but no client of theirs was run: 1.8–1.8.8, 1.9.1,
-1.14.2, 1.16.4, 1.18, 1.19.1, 1.20, 1.20.3, 1.20.5, 1.21 and 1.21.2.
+1.14.2, 1.16.4, 1.18, 1.19.1, 1.20, 1.20.3, 1.20.5, 1.21, 1.21.2, 1.21.7, 1.21.10, 26.1.1 and 26.1.2.
 
-Cannot join: 1.21.5 and newer.
+Cannot join: 26.2 and newer. Their packet layouts and registries are not in a published
+minecraft-data release (only unmerged drafts).
 
 ## Registries and assets
 
@@ -57,6 +58,10 @@ recipe declarations by serializer, with ingredient and result stacks converted t
 recipe, the workstation item sets and the stonecutter's offers, and their book clicks reach the server
 under the recipe's name.
 
+1.21.5 and newer add a few steps of their own (`newer.blood`): packed velocities, typed heightmaps,
+uncounted chunk palettes, clock updates and fluid counts (26.1), and input packets for sneaking and
+attacking. Their clicks carry item hashes; the server keeps its own stacks and corrects any slot.
+
 ### What a client is shown
 
 `e2e/parity.cjs` sends all 130 entity types, 1,611 sound ids and (where translated) the 1,290
@@ -86,6 +91,8 @@ recipes of a stock 1.21.1 server to each version, and judges what arrives agains
 | 1.20.6 | 130 / 0 / 0 | 1,605 / 0 / 6 | 1,290 |
 | 1.21.1 | 130 / 0 / 0 | 1,611 / 0 / 0 | 1,290 |
 | 1.21.3, 1.21.4 | 128 / 2 / 0 | 1,609 / 0 / 2 | 1,276 |
+| 1.21.5 | 127 / 3 / 0 | 1,608 / 0 / 3 | 1,276 |
+| 1.21.6 to 26.1.2 | 127 / 3 / 0 | 1,605 / 0 / 6 | 1,276 |
 
 A silent sound is one whose audio the client does not ship. The table comes from the standalone
 adapter in front of a stand-in server that sends every id. MC Hyper itself sends its 1.21.1 recipe
@@ -143,4 +150,4 @@ Registry/slot coverage is not gameplay parity, and no graphical client has been 
 newer particles, sounds or command metadata, and 1.8.9 has no boss bar packet (it draws one from the
 dragon) and no resource pack. Clients before 1.13 get no recipe packets (1.8 builds its book itself;
 1.9–1.12.2 number recipes themselves). The villager trading screen is not translated for numeric
-clients. 1.21.5 and newer need adapter work.
+clients.

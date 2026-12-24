@@ -1,0 +1,77 @@
+/// Vectors as 1.21.9 and newer pack them: three 15-bit fractions of one shared whole scale, in six
+/// bytes, one for zero.
+///
+/// @derived net/minecraft/network/LpVec3.read
+namespace refract
+
+priv const LP_MAX: f64 = 32766.0
+priv const LP_ABS_MIN: f64 = 3.051944088384301e-5
+priv const LP_ABS_MAX: f64 = 17179869183.0
+
+priv fn lp_unpack(packed: u64, shift: u64) -> f64 {
+    let q = (packed >> shift) & 0x7fffu64
+    let top: u64 = if q > 32766 { 32766 } else { q }
+    top.to_i64().to_f64() * 2.0 / LP_MAX - 1.0
+}
+
+pub fn get_lp_vec(buf: [u8], mut c: Cur, mut d: Doc) -> u32 fails { Bad } {
+    let out = d.object()
+    let a = get_u8(buf, mut c)?.to_u64()
+    if a == 0 {
+        d.set_float(out, "x", 0.0)
+        d.set_float(out, "y", 0.0)
+        d.set_float(out, "z", 0.0)
+        return out
+    }
+    let b = get_u8(buf, mut c)?.to_u64()
+    let high = get_be(buf, mut c, 4)?
+    let packed: u64 = (high << 16u64) | (b << 8u64) | a
+    let scale = (a & 3u64).to_i64()
+    if (a & 4u64) != 0 {
+        let more = get_var(buf, mut c)?
+        scale += (more.to_i64() & 0xffffffff) * 4
+    }
+    d.set_float(out, "x", lp_unpack(packed, 3) * scale.to_f64())
+    d.set_float(out, "y", lp_unpack(packed, 18) * scale.to_f64())
+    d.set_float(out, "z", lp_unpack(packed, 33) * scale.to_f64())
+    out
+}
+
+priv fn lp_clean(v: f64) -> f64 {
+    if v != v { return 0.0 }
+    if v > LP_ABS_MAX { LP_ABS_MAX } else if v < -LP_ABS_MAX { -LP_ABS_MAX } else { v }
+}
+
+priv fn lp_pack(v: f64) -> u64 {
+    ((v * 0.5 + 0.5) * LP_MAX + 0.5).to_i64().to_u64()
+}
+
+pub fn put_lp_vec(d: Doc, val: Option<u32>, mut out: std.bytes.Bytes) {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    if val is .Some(v) {
+        x = lp_clean(d.real(v, "x"))
+        y = lp_clean(d.real(v, "y"))
+        z = lp_clean(d.real(v, "z"))
+    }
+    let max = if x < 0.0 { -x } else { x }
+    if y > max { max = y }
+    if -y > max { max = -y }
+    if z > max { max = z }
+    if -z > max { max = -z }
+    if max < LP_ABS_MIN {
+        out.push_byte(0u8)
+        return
+    }
+    let scale = max.to_i64()
+    if scale.to_f64() < max { scale += 1 }
+    let more = scale > 3
+    let marks: u64 = if more { (scale.to_u64() % 4) | 4u64 } else { scale.to_u64() }
+    let s = scale.to_f64()
+    let packed: u64 = marks | (lp_pack(x / s) << 3u64) | (lp_pack(y / s) << 18u64) | (lp_pack(z / s) << 33u64)
+    out.push_byte((packed & 0xffu64).to_u8())
+    out.push_byte(((packed >> 8u64) & 0xffu64).to_u8())
+    put_be(mut out, (packed >> 16u64) & 0xffffffffu64, 4)
+    if more { put_var(mut out, (scale / 4).to_u64().to_u32().to_i32()) }
+}
