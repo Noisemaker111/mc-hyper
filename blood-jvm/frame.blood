@@ -51,6 +51,31 @@ priv fn exec_frame(
     base_sp: u64,
     base_local: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let from_host = vm.state.heap.gc.native
+    if from_host {
+        gc_pin_contents(mut vm.state.heap)
+        vm.state.heap.gc.native = false
+    }
+    let out = try exec_method_frame(mut vm, class_id, method_idx, base_sp, base_local)
+    if from_host {
+        vm.state.heap.gc.native = true
+        match out {
+            .Ok(.Some(.Ref { id })) => if id != 0u32 { vm.state.heap.gc.roots.push(id) }
+            .Err(.UncaughtException { ref_id, .. }) => if ref_id != 0u32 { vm.state.heap.gc.roots.push(ref_id) }
+            _ => {}
+        }
+    }
+    out?
+}
+
+/// @derived JVMS §2.6 frames
+priv fn exec_method_frame(
+    mut vm: Vm,
+    class_id: u32,
+    method_idx: u64,
+    base_sp: u64,
+    base_local: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if vm.state.call_depth >= 256u32 {
         fail .StackOverflow { pc: 0u64 }
     }
@@ -94,6 +119,8 @@ priv fn exec_frame(
     if base_local + max_locals > vm.state.locals_buf.len() || base_sp + max_stack + 8u64 > vm.state.eval_stack.len() {
         fail .StackOverflow { pc: 0u64 }
     }
+
+    gc_safepoint(mut vm.state, base_sp, base_local + max_locals)
 
     vm.state.call_depth += 1u32
     vm.state.call_stack.push(.Method { cid: class_id, midx: method_idx.to_u32() })

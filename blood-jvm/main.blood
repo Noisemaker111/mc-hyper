@@ -724,6 +724,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let trace_loads = false
     let trace_exceptions = false
     let profile_ops = false
+    let gc_stress: u64 = 0u64
     let program_args: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
@@ -770,6 +771,12 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         } else if args[i] == "--profile-ops" {
             profile_ops = true
             i += 1u64
+        } else if args[i] == "--gc-stress" && i + 1u64 < args.len() {
+            gc_stress = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 1u64
+                std.Overflow { .. } => 1u64
+            }
+            i += 2u64
         } else if pack_dir.is_empty() && args[i] != "run-pack" && !args[i].starts_with("--") {
             pack_dir = args[i].clone()
             i += 1u64
@@ -779,7 +786,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     if pack_dir.is_empty() {
-        write_line("usage: blood-jvm run-pack --pack <MODPACK_DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] [--entry CLASS] [--max-steps N] [-- PROGRAM_ARGS...]")?
+        write_line("usage: blood-jvm run-pack --pack <MODPACK_DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] [--entry CLASS] [--max-steps N] [--gc-stress N] [-- PROGRAM_ARGS...]")?
         return 1u8
     }
 
@@ -810,6 +817,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         trace_loads,
         trace_exceptions,
         profile_ops,
+        gc_stress,
     }
     launch_pack(spec, opts)?
 }

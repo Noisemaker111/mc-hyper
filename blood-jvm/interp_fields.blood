@@ -14,6 +14,26 @@ priv fn exec_invokedynamic_op(
     mut sp: u64,
     mut local_ops: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    gc_safepoint(mut vm.state, sp, next_local_base)
+    let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[base_sp..sp])
+    let out = try exec_invokedynamic_op_body(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn exec_invokedynamic_op_body(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    op: u8,
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
     let .InvokeDynamic { bsm_idx, name: r_iname, descriptor: r_idesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
@@ -218,7 +238,7 @@ priv fn exec_putstatic_op(
     }
     vm.state.ops_executed += local_ops
     local_ops = 0u64
-    if init_for_site(mut vm, found.0, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+    if init_for_site(mut vm, found.0, sp + 1u64, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
         sp = base_sp
         vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
         sp += 1u64
@@ -318,16 +338,16 @@ priv fn store_string_field(mut state: VmState, obj_ref: u32, fname: str, v: JvmV
     if fname == "hash" || fname == "hashIsZero" { return true }
     if fname == "value" {
         let .Ref { id } = v else { return false }
-        state.string_value_refs.insert(idx, id)
+        state.heap.string_value_refs.insert(idx, id)
     } else if fname == "coder" {
         let .Int { v: coder } = v else { return false }
-        state.string_coders.insert(idx, coder)
+        state.heap.string_coders.insert(idx, coder)
     } else {
         return false
     }
-    let .Some(bytes) = state.string_value_refs.lookup(idx) else { return true }
+    let .Some(bytes) = state.heap.string_value_refs.lookup(idx) else { return true }
     let .ByteArray { idx: bi } = state.heap.kinds.view_of()[bytes.to_u64() - 1u64] else { return false }
-    let coder = state.string_coders.lookup(idx) ?? 0i32
+    let coder = state.heap.string_coders.lookup(idx) ?? 0i32
     let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
     let count = if coder == 0i32 { src.len() } else { src.len() / 2u64 }
     state.heap.strings[idx.to_u64()] = decode_java_bytes(src, coder, count)

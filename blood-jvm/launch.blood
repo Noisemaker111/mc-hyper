@@ -13,6 +13,8 @@ pub struct LaunchOptions {
     pub trace_loads: bool
     pub trace_exceptions: bool
     pub profile_ops: bool
+    /// Non-zero: collect every `gc_stress`th safepoint (`gc.blood`).
+    pub gc_stress: u64 = 0u64
 }
 
 /// @derived JVMS §5.2 virtual machine startup: the class path, then `<entry>.main(String[])`
@@ -46,6 +48,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     vm.state.max_steps = opts.max_steps
     vm.state.trace_exceptions = opts.trace_exceptions
     vm.state.profile_ops = opts.profile_ops
+    vm.state.heap.gc.stress = opts.gc_stress
     vm.set_pack_root(pack_dir)
     for sp in spec.sys_props.view_of() {
         vm.set_sys_prop(sp.0, sp.1)
@@ -100,6 +103,8 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
 
     write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
+    let gc = vm.state.heap.gc
+    write_line("PACK_GC collections=${gc.collections} freed=${gc.freed_objects} live=${gc.live_objects} pause_total=${gc.pause_ns / 1000000u64} ms pause_max=${gc.max_pause_ns / 1000000u64} ms")?
     if !vm.state.clinit_order.is_empty() {
         let cl_chain = std.text.join(vm.state.clinit_order, " -> ")
         write_line("PACK_CLINITS: $cl_chain")?

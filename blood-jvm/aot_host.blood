@@ -748,6 +748,21 @@ priv fn try_match_aot_catch(
     }
 }
 
+/// AOT frames keep references on the machine stack, so nothing is collected while one is live.
+/// @derived JVMS §2.5.6 native method stacks
+priv fn run_aot_entry(
+    mut vm: Vm,
+    entry: AotMethodEntry,
+    base_sp: u64,
+    base_local: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    vm.state.heap.gc.aot_depth += 1u32
+    let lowered = try exec_aot_entry(mut vm, entry, base_sp, base_local, next_local_base)
+    vm.state.heap.gc.aot_depth -= 1u32
+    lowered?
+}
+
 /// Execute a resolved native AOT method from `libmod_native.so`:
 /// - Pure methods (`!uses_host_ctx`): zero-overhead direct native `call` (no fiber switch)
 /// - Object-graph methods (`uses_host_ctx`): reentrant stackful fiber with `VmHostCtx` bridge

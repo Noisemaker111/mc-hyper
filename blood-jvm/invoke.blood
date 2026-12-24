@@ -382,7 +382,23 @@ priv fn mh_array_len(heap: JvmHeap, arr_ref: u32) -> i32 fails { JvmError } {
 // ── MethodHandle execution engine ───────────────────────────────────────────
 
 /// @derived java/lang/invoke/MethodHandle.invoke
-pub fn exec_method_handle(
+priv fn invoke_method_handle(
+    mut vm: Vm,
+    mh_idx: u32,
+    caller_desc: str,
+    invoke_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, invoke_args)
+    gc_root_handle(mut vm.state.heap, mh_idx)
+    let out = try exec_method_handle(mut vm, mh_idx, caller_desc, invoke_args, sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn exec_method_handle(
     mut vm: Vm,
     mh_idx: u32,
     caller_desc: str,
@@ -409,7 +425,7 @@ pub fn exec_method_handle(
         let .MethodHandleObj { idx: tidx } = vm.state.heap.kinds.view_of()[mh.target_mh.to_u64() - 1u64] else {
             fail .TypeMismatch { detail: "dropArguments target not a MethodHandle" }
         }
-        return exec_method_handle(mut vm, tidx, sub_desc, kept.view_of(), sp, next_local_base)?
+        return invoke_method_handle(mut vm, tidx, sub_desc, kept.view_of(), sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_INSERT_ARGS {
@@ -432,7 +448,7 @@ pub fn exec_method_handle(
         let .MethodHandleObj { idx: tidx } = vm.state.heap.kinds.view_of()[mh.target_mh.to_u64() - 1u64] else {
             fail .TypeMismatch { detail: "insertArguments target not a MethodHandle" }
         }
-        return exec_method_handle(mut vm, tidx, sub_desc, merged.view_of(), sp, next_local_base)?
+        return invoke_method_handle(mut vm, tidx, sub_desc, merged.view_of(), sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_FILTER_RETURN {
@@ -444,7 +460,7 @@ pub fn exec_method_handle(
         }
         let target_ret = parse_method_return_desc(vm.state.heap.method_handles.view_of()[tidx.to_u64()].type_desc)
         let target_call_desc = format_method_type_desc(target_ret, caller_params.view_of())
-        let mid_res = exec_method_handle(mut vm, tidx, target_call_desc, invoke_args, sp, next_local_base)?
+        let mid_res = invoke_method_handle(mut vm, tidx, target_call_desc, invoke_args, sp, next_local_base)?
         let f_args: Vec<JvmVal> = []
         let f_pdescs: Vec<str> = []
         if target_ret != "V" {
@@ -452,7 +468,7 @@ pub fn exec_method_handle(
             f_pdescs.push(target_ret.clone())
         }
         let f_desc = format_method_type_desc(caller_ret, f_pdescs.view_of())
-        return exec_method_handle(mut vm, fidx, f_desc, f_args.view_of(), sp, next_local_base)?
+        return invoke_method_handle(mut vm, fidx, f_desc, f_args.view_of(), sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_GUARD_WITH_TEST {
@@ -472,13 +488,13 @@ pub fn exec_method_handle(
         let test_args = invoke_args[0u64..test_n]
         let test_ps = caller_params.view_of()[0u64..test_n]
         let test_call_desc = format_method_type_desc("Z", test_ps)
-        let cond_v = exec_method_handle(mut vm, test_idx, test_call_desc, test_args, sp, next_local_base)?
+        let cond_v = invoke_method_handle(mut vm, test_idx, test_call_desc, test_args, sp, next_local_base)?
         let cond_ok = match cond_v {
             .Some(v) => jval_as_int(adapt_jval_for_desc(v, "Z", "I", mut vm.state.heap))? != 0i32
             .None => false
         }
         let chosen = if cond_ok { then_idx } else { else_idx }
-        return exec_method_handle(mut vm, chosen, caller_desc, invoke_args, sp, next_local_base)?
+        return invoke_method_handle(mut vm, chosen, caller_desc, invoke_args, sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_FILTER_ARGS {
@@ -497,7 +513,7 @@ pub fn exec_method_handle(
                     let one_p: Vec<str> = [if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" }]
                     let one_a: Vec<JvmVal> = [invoke_args[i]]
                     let f_desc = format_method_type_desc(f_ret, one_p.view_of())
-                    let fres = exec_method_handle(mut vm, fidx, f_desc, one_a.view_of(), sp, next_local_base)?
+                    let fres = invoke_method_handle(mut vm, fidx, f_desc, one_a.view_of(), sp, next_local_base)?
                     filtered_args.push(fres ?? default_val_for_desc(f_ret))
                     filtered_descs.push(if i < target_ps.len() { target_ps.view_of()[i].clone() } else { f_ret })
                 } else {
@@ -510,7 +526,7 @@ pub fn exec_method_handle(
             }
         }
         let sub_desc = format_method_type_desc(caller_ret, filtered_descs.view_of())
-        return exec_method_handle(mut vm, tidx, sub_desc, filtered_args.view_of(), sp, next_local_base)?
+        return invoke_method_handle(mut vm, tidx, sub_desc, filtered_args.view_of(), sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_FOLD_ARGS {
@@ -526,7 +542,7 @@ pub fn exec_method_handle(
         let start = if mh.arg_pos <= invoke_args.len() { mh.arg_pos } else { invoke_args.len() }
         let end_c = if start + c_pcount <= invoke_args.len() { start + c_pcount } else { invoke_args.len() }
         let c_call_desc = format_method_type_desc(c_ret, caller_params.view_of()[start..end_c])
-        let c_res = exec_method_handle(mut vm, cidx, c_call_desc, invoke_args[start..end_c], sp, next_local_base)?
+        let c_res = invoke_method_handle(mut vm, cidx, c_call_desc, invoke_args[start..end_c], sp, next_local_base)?
         let merged_args: Vec<JvmVal> = []
         let merged_descs: Vec<str> = []
         for i in 0u64..start {
@@ -542,7 +558,7 @@ pub fn exec_method_handle(
             merged_descs.push(if i < caller_params.len() { caller_params.view_of()[i].clone() } else { "Ljava/lang/Object;" })
         }
         let sub_desc = format_method_type_desc(caller_ret, merged_descs.view_of())
-        return exec_method_handle(mut vm, tidx, sub_desc, merged_args.view_of(), sp, next_local_base)?
+        return invoke_method_handle(mut vm, tidx, sub_desc, merged_args.view_of(), sp, next_local_base)?
     }
 
     if mh.kind == MH_COMBINATOR_EXACT_INVOKER {
@@ -557,7 +573,7 @@ pub fn exec_method_handle(
         let sub_args = invoke_args[1u64..invoke_args.len()]
         let sub_ps = if caller_params.len() > 1u64 { caller_params.view_of()[1u64..caller_params.len()] } else { caller_params.view_of()[0u64..0u64] }
         let sub_desc = format_method_type_desc(caller_ret, sub_ps)
-        return exec_method_handle(mut vm, tidx, sub_desc, sub_args, sp, next_local_base)?
+        return invoke_method_handle(mut vm, tidx, sub_desc, sub_args, sp, next_local_base)?
     }
 
     // Prepend any `bindTo` bound arguments

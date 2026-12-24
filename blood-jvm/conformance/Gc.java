@@ -1,0 +1,121 @@
+import java.lang.invoke.*;
+import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+
+/** Keeps objects alive through every kind of root while allocating garbage; run with --gc-stress. */
+public class Gc {
+  static final class Node {
+    final int id; Node next; final String label; final int[] data;
+    Node(int id, Node next) { this.id = id; this.next = next; this.label = "n" + id; this.data = new int[] {id, id * 7}; }
+  }
+  static final List<String> STATICS = new ArrayList<>();
+  static final Object[] SLOTS = new Object[16];
+  static class Lazy {
+    static final String VALUE;
+    static { for (int i = 0; i < 200; i++) garbage(i); VALUE = "lazy" + 1; }
+    static String held;
+  }
+  static class Constant { final String name = "constant-field"; }
+  static boolean small(String s) { for (int i = 0; i < 20; i++) garbage(i); return s.length() < 3; }
+  static String left(String prefix, String s) { garbage(2); return prefix + "<" + s; }
+  static String right(String s) { garbage(3); return s + ">"; }
+  static class Boom extends RuntimeException { Boom(String m, Throwable c) { super(m, c); } }
+
+  static void garbage(int seed) {
+    Object[] junk = new Object[4];
+    junk[0] = new int[seed % 37 + 1];
+    junk[1] = "junk" + seed;
+    junk[2] = new Node(seed, null);
+    List<Integer> l = new ArrayList<>(); l.add(seed); junk[3] = l;
+  }
+
+  static int chain(Node n) {
+    int sum = 0;
+    for (; n != null; n = n.next) sum = sum * 31 + n.id + n.data[1] + n.label.length();
+    return sum;
+  }
+
+  static String deep(int depth, String keep) {
+    if (depth == 0) { garbage(depth); return keep; }
+    StringBuilder mine = new StringBuilder("d").append(depth);
+    String r = deep(depth - 1, keep + ".");
+    return r.length() > 40 ? r : mine + r;
+  }
+
+  public static void main(String[] args) throws Throwable {
+    StringBuilder r = new StringBuilder("R:");
+    Node head = null;
+    for (int i = 0; i < 300; i++) { head = new Node(i, head); garbage(i); }
+    r.append(chain(head)).append('|');
+
+    for (int i = 0; i < 50; i++) { STATICS.add("s" + i); SLOTS[i % 16] = new Node(i, null); garbage(i); }
+    Lazy.held = new String("held").concat("!");
+    for (int i = 40; i < 50; i++) r.append(STATICS.get(i)).append(',');
+    r.append(((Node) SLOTS[3]).label).append(Lazy.VALUE).append(Lazy.held).append('|');
+
+    Map<String, List<Integer>> map = new HashMap<>();
+    for (int i = 0; i < 120; i++) map.computeIfAbsent("k" + (i % 9), k -> new ArrayList<>()).add(i);
+    TreeMap<String, Integer> sizes = new TreeMap<>();
+    map.forEach((k, v) -> { garbage(v.size()); sizes.put(k, v.stream().mapToInt(Integer::intValue).sum()); });
+    r.append(sizes).append('|');
+
+    String prefix = "p" + args.length;
+    Function<Integer, String> label = n -> { garbage(n); return prefix + ":" + n; };
+    Supplier<List<String>> made = () -> IntStream.range(0, 40).boxed().map(label).filter(s -> { garbage(s.length()); return !s.endsWith("3"); }).collect(Collectors.toList());
+    List<String> names = made.get();
+    names.sort((a, b) -> { garbage(a.length()); return b.length() - a.length(); });
+    int digits = 0;
+    for (String n : names) digits = digits * 31 + n.length() + n.charAt(n.length() - 1);
+    r.append(names.get(0)).append(names.size()).append(digits).append('|');
+
+    List<Node> drain = new ArrayList<>();
+    for (int i = 0; i < 60; i++) drain.add(new Node(i, null));
+    drain.removeIf(n -> { garbage(n.id); return n.id % 2 == 0; });
+    int total = 0;
+    for (Iterator<Node> it = drain.iterator(); it.hasNext(); ) { Node n = it.next(); it.remove(); garbage(n.id); total += n.data[1]; }
+    r.append(total).append(drain.size()).append('|');
+
+    r.append(deep(30, "x")).append('|');
+
+    try {
+      try { throw new IllegalStateException("inner" + 5); }
+      catch (IllegalStateException e) { for (int i = 0; i < 50; i++) garbage(i); throw new Boom("outer" + 6, e); }
+    } catch (Boom b) {
+      for (int i = 0; i < 50; i++) garbage(i);
+      r.append(b.getMessage()).append(b.getCause().getMessage()).append('|');
+    }
+    try { Object o = null; o.hashCode(); } catch (NullPointerException e) { garbage(1); r.append(e.getClass().getSimpleName()).append('|'); }
+
+    Object lock = new Object[] {"lock"};
+    synchronized (lock) { for (int i = 0; i < 40; i++) garbage(i); r.append(((Object[]) lock)[0]).append('|'); }
+
+    List<String> fromThread = Collections.synchronizedList(new ArrayList<>());
+    List<Thread> threads = new ArrayList<>();
+    for (int t = 0; t < 4; t++) {
+      String tag = "t" + t;
+      Thread th = new Thread(() -> { for (int i = 0; i < 30; i++) garbage(i); fromThread.add(tag); });
+      threads.add(th); th.start();
+    }
+    for (Thread th : threads) th.join();
+    Collections.sort(fromThread);
+    r.append(fromThread).append('|');
+
+    Object[] boxes = {Integer.valueOf(1000), Long.valueOf(1L << 40), Double.valueOf(1.5), new BitSet(), Optional.of("o" + 1)};
+    for (int i = 0; i < 100; i++) garbage(i);
+    ((BitSet) boxes[3]).set(5);
+    r.append(Arrays.toString(boxes)).append('|');
+    r.append(Stream.of("a", "b", "c").reduce("", (a, b) -> { garbage(a.length()); return a + b; })).append('|');
+    MethodHandles.Lookup lookup = MethodHandles.lookup();
+    MethodType unary = MethodType.methodType(String.class, String.class);
+    MethodHandle guard = MethodHandles.guardWithTest(
+        lookup.findStatic(Gc.class, "small", MethodType.methodType(boolean.class, String.class)),
+        MethodHandles.insertArguments(lookup.findStatic(Gc.class, "left", MethodType.methodType(String.class, String.class, String.class)), 0, "p" + 7),
+        lookup.findStatic(Gc.class, "right", unary));
+    r.append((String) guard.invokeExact("ab")).append((String) guard.invokeExact("abcd")).append('|');
+    for (int i = 0; i < 30; i++) garbage(i);
+    r.append(new Constant().name).append('|');
+    r.append(chain(head));
+    throw new RuntimeException(r.toString());
+  }
+}

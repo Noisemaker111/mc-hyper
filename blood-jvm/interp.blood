@@ -175,6 +175,8 @@ pub enum HeapKind {
     BoxedShort { value: i16 }
     HostStub { tag: u32 }
     HostExceptionObj { idx: u32 }
+    /// A reclaimed id waiting to be reused.
+    Free
 }
 
 /// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
@@ -216,11 +218,10 @@ priv fn exec_frame_body(
     let code_len = code.len()
     let next_local_base = base_local + max_locals
 
-    // Live Hybrid AOT Dispatch: route `AOT_LOWERED` methods straight to `libmod_native.so`!
     if !vm.state.aot.method_index.is_empty() {
         let m_full_key = vm.classes.view_of()[cidx].methods.view_of()[method_idx].full_key.clone()
         if vm.state.aot.method_index.lookup(m_full_key) is .Some(aot_entry) {
-            return exec_aot_entry(mut vm, aot_entry, base_sp, base_local, next_local_base)?
+            return run_aot_entry(mut vm, aot_entry, base_sp, base_local, next_local_base)?
         }
         vm.state.aot.interp_calls += 1u64
     }
@@ -242,6 +243,7 @@ priv fn exec_frame_body(
         if (local_ops & 0xffffu64) == 0u64 {
             vm.state.ops_executed += 0x10000u64
             local_ops = 0u64
+            gc_safepoint(mut vm.state, sp, next_local_base)
             if vm.state.ops_executed > limit {
                 fail .StepLimitExceeded { steps: vm.state.ops_executed }
             }

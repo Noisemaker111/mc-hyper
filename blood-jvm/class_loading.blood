@@ -62,7 +62,10 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
                         let s = try { cp_string_val(cp_view, cvi)? } catch {
                             err => fail .ClassFormat { err }
                         }
-                        JvmVal.Ref { id: vm.state.heap.alloc_string(move s) }
+                        // Lives in the class's field defaults, which the collector does not scan.
+                        let constant = vm.state.heap.alloc_string(move s)
+                        vm.pin(constant)
+                        JvmVal.Ref { id: constant }
                     }
                     _ => default_val_for_desc(f.descriptor)
                 }
@@ -413,6 +416,14 @@ pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
 /// Invoke a static method on a loaded (or classpath-discoverable) class by name & JVM descriptor,
 /// automatically triggering the JVMS §5.5 `<clinit>` chain first.
 pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try invoke_static_body(mut vm, class_name, method_name, descriptor, args)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JVMS §2.6
+priv fn invoke_static_body(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     vm.state.call_stack.clear()
     vm.state.unwound_stack.clear()
@@ -432,6 +443,15 @@ pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descripto
 
 /// Allocate and construct an instance of a loaded class, triggering `<clinit>` first.
 pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try new_instance_body(mut vm, class_name, ctor_desc, args)
+    if out is .Ok(made) { vm.pin(made) }
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JVMS §2.6
+priv fn new_instance_body(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     vm.state.call_stack.clear()
     vm.state.unwound_stack.clear()
@@ -457,6 +477,15 @@ pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVa
 
 /// Invoke a virtual/interface method on a live heap object reference (instance or lambda).
 pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    if obj_ref != 0u32 { vm.state.heap.gc.roots.push(obj_ref) }
+    let out = try invoke_instance_body(mut vm, obj_ref, method_name, descriptor, args)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JVMS §2.6
+priv fn invoke_instance_body(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     if obj_ref == 0u32 {
         fail .NullPointer { pc: 0u64 }

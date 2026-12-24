@@ -1,0 +1,468 @@
+/// Non-moving mark-sweep collector over the object table: ids never change, freed ids and payload slots are
+/// reused. Roots are the live part of the operand and locals arenas, statics, VM-held objects, host pins and
+/// the objects host code (natives, shims) is working on while it runs Java.
+namespace jvm
+
+/// Allocation between collections never drops below this; above it, the budget is the live heap (so the heap
+/// is collected about each time it doubles).
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub const GC_MIN_BUDGET: u64 = 134217728u64
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub struct GcState {
+    /// Bytes allocated since the last collection, and the amount that triggers the next one.
+    pub since: u64
+    pub budget: u64
+    /// Non-zero: collect every `stress`th safepoint (`--gc-stress N`).
+    pub stress: u64
+    pub tick: u64
+    /// Host code is running: what it allocates or receives from Java stays rooted until it returns.
+    pub native: bool
+    /// Objects only host code can see. `scanned` marks how far their container children have been rooted.
+    pub roots: Vec<u32>
+    pub scanned: u64
+    /// JNI-style global references: object id -> pin count.
+    pub pins: Map<u32, u32>
+    /// AOT frames hold references on the machine stack, which is not scanned: no collection inside them.
+    pub aot_depth: u32
+    pub collections: u64
+    pub freed_objects: u64
+    pub live_objects: u64
+    pub pause_ns: u64
+    pub max_pause_ns: u64
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn GcState.new() -> GcState {
+    GcState {
+        since: 0u64,
+        budget: GC_MIN_BUDGET,
+        stress: 0u64,
+        tick: 0u64,
+        native: false,
+        roots: [],
+        scanned: 0u64,
+        pins: Map.new(),
+        aot_depth: 0u32,
+        collections: 0u64,
+        freed_objects: 0u64,
+        live_objects: 0u64,
+        pause_ns: 0u64,
+        max_pause_ns: 0u64,
+    }
+}
+
+/// Store `value` in a freed payload slot if there is one, else append it.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn arena_put<T>(mut arena: Vec<T>, mut free: Vec<u32>, move value: T) -> u32 {
+    let reused = try free.pop()
+    match reused {
+        .Ok(slot) => {
+            arena[slot.to_u64()] = move value
+            slot
+        }
+        .Err(_) => {
+            let slot = arena.len().to_u32()
+            arena.push(move value)
+            slot
+        }
+    }
+}
+
+/// Every object id is handed out here.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn JvmHeap.new_object(mut h: JvmHeap, kind: HeapKind) -> u32 {
+    h.gc.since += payload_bytes(h, kind)
+    let reused = try h.free.slots.pop()
+    let id: u32 = match reused {
+        .Ok(slot) => {
+            h.kinds[slot.to_u64()] = kind
+            slot + 1u32
+        }
+        .Err(_) => {
+            h.kinds.push(kind)
+            h.kinds.len().to_u32()
+        }
+    }
+    if h.gc.native {
+        h.gc.roots.push(id)
+    }
+    id
+}
+
+/// Approximate footprint of a new object, for pacing only.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn payload_bytes(h: JvmHeap, kind: HeapKind) -> u64 {
+    let base = 48u64
+    match kind {
+        .Instance { idx } => base + h.instances.view_of()[idx.to_u64()].fields.len() * 16u64
+        .StringObj { idx } => base + h.strings.view_of()[idx.to_u64()].len()
+        .ByteArray { idx } => base + h.byte_arrays.view_of()[idx.to_u64()].len()
+        .CharArray { idx } => base + h.char_arrays.view_of()[idx.to_u64()].len() * 2u64
+        .ShortArray { idx } => base + h.short_arrays.view_of()[idx.to_u64()].len() * 2u64
+        .IntArray { idx } => base + h.int_arrays.view_of()[idx.to_u64()].len() * 4u64
+        .FloatArray { idx } => base + h.float_arrays.view_of()[idx.to_u64()].len() * 4u64
+        .RefArray { idx } => base + h.ref_arrays.view_of()[idx.to_u64()].len() * 4u64
+        .LongArray { idx } => base + h.long_arrays.view_of()[idx.to_u64()].len() * 8u64
+        .DoubleArray { idx } => base + h.double_arrays.view_of()[idx.to_u64()].len() * 8u64
+        _ => base
+    }
+}
+
+/// Let `Iterator.remove` on `iterator` reach the collection it snapshots.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn JvmHeap.set_iterator_source(mut h: JvmHeap, iterator: u32, source: u32) {
+    if h.kinds.view_of()[iterator.to_u64() - 1u64] is .IteratorObj { idx } {
+        h.iterators[idx.to_u64()].source = source
+    }
+}
+
+/// Make `slot`'s id name the object `real` names, and release `real`'s id and `slot`'s old payload.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn JvmHeap.replace_object(mut h: JvmHeap, slot: u64, real: u32) {
+    let kind = h.kinds.view_of()[real.to_u64() - 1u64]
+    h.release_payload(h.kinds.view_of()[slot])
+    h.kinds[slot] = kind
+    h.kinds[real.to_u64() - 1u64] = .Free
+    h.free.slots.push(real - 1u32)
+}
+
+/// Drop the payload of a dead object and hand its arena slot back.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn JvmHeap.release_payload(mut h: JvmHeap, kind: HeapKind) {
+    match kind {
+        .Instance { idx } => { h.instances[idx.to_u64()] = HeapInstance { class_id: 0u32, fields: [] }
+            h.free.instances.push(idx) }
+        .IntArray { idx } => { h.int_arrays[idx.to_u64()] = []
+            h.free.int_arrays.push(idx) }
+        .LongArray { idx } => { h.long_arrays[idx.to_u64()] = []
+            h.free.long_arrays.push(idx) }
+        .FloatArray { idx } => { h.float_arrays[idx.to_u64()] = []
+            h.free.float_arrays.push(idx) }
+        .DoubleArray { idx } => { h.double_arrays[idx.to_u64()] = []
+            h.free.double_arrays.push(idx) }
+        .ByteArray { idx } => { h.byte_arrays[idx.to_u64()] = []
+            h.free.byte_arrays.push(idx) }
+        .CharArray { idx } => { h.char_arrays[idx.to_u64()] = []
+            h.free.char_arrays.push(idx) }
+        .ShortArray { idx } => { h.short_arrays[idx.to_u64()] = []
+            h.free.short_arrays.push(idx) }
+        .RefArray { idx } => { h.ref_arrays[idx.to_u64()] = []
+            h.free.ref_arrays.push(idx) }
+        .StringObj { idx } => { h.strings[idx.to_u64()] = ""
+            h.free.strings.push(idx) }
+        .LambdaObj { idx } => { h.lambdas[idx.to_u64()] = LambdaClosure { sam_name: "", sam_desc: "", instantiated_desc: "", impl_ref_kind: 0u8, impl_owner: "", impl_name: "", impl_desc: "", captures: [] }
+            h.free.lambdas.push(idx) }
+        .StringBuilderObj { idx } => { h.string_builders[idx.to_u64()] = ""
+            h.free.string_builders.push(idx) }
+        .ArrayListObj { idx } => { h.array_lists[idx.to_u64()] = []
+            h.free.array_lists.push(idx) }
+        .HashMapObj { idx } => { h.hash_maps[idx.to_u64()] = HashMapData.new()
+            h.free.hash_maps.push(idx) }
+        .HashSetObj { idx } => { h.hash_sets[idx.to_u64()] = []
+            h.free.hash_sets.push(idx) }
+        .BitSetObj { idx } => { h.bit_sets[idx.to_u64()] = []
+            h.free.bit_sets.push(idx) }
+        .UuidObj { idx } => h.free.uuids.push(idx)
+        .ByteBufferObj { idx } => h.free.byte_buffers.push(idx)
+        .AtomicObj { idx } => h.free.atomics.push(idx)
+        .OptionalObj { idx } => h.free.optionals.push(idx)
+        .ArgsObj { idx } => { h.args_objs[idx.to_u64()] = []
+            h.free.args_objs.push(idx) }
+        .LoggerObj { idx } => { h.loggers[idx.to_u64()] = ""
+            h.free.loggers.push(idx) }
+        .IteratorObj { idx } => { h.iterators[idx.to_u64()] = IteratorData { items: [], pos: 0u64, source: 0u32, removed: 0u64 }
+            h.free.iterators.push(idx) }
+        .StreamObj { idx } => { h.streams[idx.to_u64()] = []
+            h.free.streams.push(idx) }
+        .CollectorObj { idx } => { h.collectors[idx.to_u64()] = CollectorData { kind: 0u32, delim: "", prefix: "", suffix: "" }
+            h.free.collectors.push(idx) }
+        // Class mirrors are interned for the life of the VM and are always roots.
+        .ClassObj { .. } => {}
+        .ReflectFieldObj { idx } => h.free.reflect_fields.push(idx)
+        .ReflectMethodObj { idx } => h.free.reflect_methods.push(idx)
+        .PathObj { idx } => { h.paths[idx.to_u64()] = ""
+            h.free.paths.push(idx) }
+        .LookupObj { idx } => h.free.lookups.push(idx)
+        .MethodTypeObj { idx } => h.free.method_types.push(idx)
+        .MethodHandleObj { idx } => h.free.method_handles.push(idx)
+        .VarHandleObj { idx } => h.free.var_handles.push(idx)
+        .MapEntryObj { idx } => h.free.map_entries.push(idx)
+        .ServiceProviderObj { idx } => h.free.service_providers.push(idx)
+        .HostExceptionObj { idx } => h.free.exceptions.push(idx)
+        .CallSiteObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .HostStub { .. } | .Free => {}
+    }
+}
+
+// ── Marking ─────────────────────────────────────────────────────────────────
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn mark_id(mut marks: Vec<bool>, mut work: Vec<u32>, id: u32) {
+    if id == 0u32 || id.to_u64() > marks.len() { return }
+    let slot = id.to_u64() - 1u64
+    if marks.view_of()[slot] { return }
+    marks[slot] = true
+    work.push(id)
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn mark_val(mut marks: Vec<bool>, mut work: Vec<u32>, v: JvmVal) {
+    if v is .Ref { id } {
+        mark_id(mut marks, mut work, id)
+    }
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn mark_vals(mut marks: Vec<bool>, mut work: Vec<u32>, vals: [JvmVal]) {
+    for v in vals {
+        mark_val(mut marks, mut work, v)
+    }
+}
+
+/// Every object the payload of `id` refers to.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn trace_object(h: JvmHeap, id: u32, mut marks: Vec<bool>, mut work: Vec<u32>) {
+    match h.kinds.view_of()[id.to_u64() - 1u64] {
+        .Instance { idx } => mark_vals(mut marks, mut work, h.instances.view_of()[idx.to_u64()].fields.view_of())
+        .RefArray { idx } => {
+            for r in h.ref_arrays.view_of()[idx.to_u64()].view_of() {
+                mark_id(mut marks, mut work, r)
+            }
+        }
+        .StringObj { idx } => {
+            if h.string_value_refs.lookup(idx) is .Some(value) { mark_id(mut marks, mut work, value) }
+        }
+        .LambdaObj { idx } => mark_vals(mut marks, mut work, h.lambdas.view_of()[idx.to_u64()].captures.view_of())
+        .ArrayListObj { idx } => mark_vals(mut marks, mut work, h.array_lists.view_of()[idx.to_u64()].view_of())
+        .HashSetObj { idx } => mark_vals(mut marks, mut work, h.hash_sets.view_of()[idx.to_u64()].view_of())
+        .ArgsObj { idx } => mark_vals(mut marks, mut work, h.args_objs.view_of()[idx.to_u64()].view_of())
+        .StreamObj { idx } => mark_vals(mut marks, mut work, h.streams.view_of()[idx.to_u64()].view_of())
+        .IteratorObj { idx } => {
+            mark_vals(mut marks, mut work, h.iterators.view_of()[idx.to_u64()].items.view_of())
+            mark_id(mut marks, mut work, h.iterators.view_of()[idx.to_u64()].source)
+        }
+        .HashMapObj { idx } => {
+            mark_vals(mut marks, mut work, h.hash_maps.view_of()[idx.to_u64()].keys.view_of())
+            mark_vals(mut marks, mut work, h.hash_maps.view_of()[idx.to_u64()].vals.view_of())
+        }
+        .MapEntryObj { idx } => {
+            let entry = h.map_entries.view_of()[idx.to_u64()]
+            mark_val(mut marks, mut work, entry.0)
+            mark_val(mut marks, mut work, entry.1)
+        }
+        .AtomicObj { idx } => mark_val(mut marks, mut work, h.atomics.view_of()[idx.to_u64()])
+        .OptionalObj { idx } => mark_val(mut marks, mut work, h.optionals.view_of()[idx.to_u64()])
+        .ByteBufferObj { idx } => mark_id(mut marks, mut work, h.byte_buffers.view_of()[idx.to_u64()].backing_arr)
+        .HostExceptionObj { idx } => mark_id(mut marks, mut work, h.exceptions.view_of()[idx.to_u64()].cause_ref)
+        .MethodHandleObj { idx } => {
+            mark_vals(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].bound_args.view_of())
+            mark_val(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].const_val)
+            mark_id(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].target_mh)
+            mark_id(mut marks, mut work, h.method_handles.view_of()[idx.to_u64()].aux_mh)
+        }
+        .CallSiteObj { target_mh } => mark_id(mut marks, mut work, target_mh)
+        _ => {}
+    }
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks: Vec<bool>, mut work: Vec<u32>) {
+    mark_vals(mut marks, mut work, state.eval_stack.view_of()[0u64..std.num.min(stack_top, state.eval_stack.len())])
+    mark_vals(mut marks, mut work, state.locals_buf.view_of()[0u64..std.num.min(locals_top, state.locals_buf.len())])
+    for class_statics in state.statics.view_of() {
+        mark_vals(mut marks, mut work, class_statics.view_of())
+    }
+    for r in state.heap.gc.roots.view_of() {
+        mark_id(mut marks, mut work, r)
+    }
+    for id in state.heap.gc.pins.keys_view() {
+        mark_id(mut marks, mut work, id)
+    }
+    for id in state.pending_threads.view_of() {
+        mark_id(mut marks, mut work, id)
+    }
+    for h in state.world.hooks.view_of() {
+        mark_id(mut marks, mut work, h.callback_ref)
+    }
+    for key in state.monitor_counts.keys_view() {
+        mark_id(mut marks, mut work, (key & 0xffffffffu64).to_u32())
+    }
+    for key in state.std_streams.keys_view() {
+        mark_val(mut marks, mut work, state.std_streams.lookup(key) ?? jval_null())
+    }
+    for key in state.protection_domains.keys_view() {
+        mark_id(mut marks, mut work, state.protection_domains.lookup(key) ?? 0u32)
+    }
+    for key in state.named_module_refs.keys_view() {
+        mark_id(mut marks, mut work, state.named_module_refs.lookup(key) ?? 0u32)
+    }
+    for key in state.heap.class_obj_cache.keys_view() {
+        mark_id(mut marks, mut work, state.heap.class_obj_cache.lookup(key) ?? 0u32)
+    }
+    mark_id(mut marks, mut work, state.main_thread_ref)
+    mark_id(mut marks, mut work, state.app_class_loader_ref)
+    mark_id(mut marks, mut work, state.unnamed_module_ref)
+    mark_id(mut marks, mut work, state.aot.pending_exc_ref)
+}
+
+/// Collect everything unreachable. `stack_top` / `locals_top` bound the live part of the two arenas.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
+    if state.heap.gc.aot_depth != 0u32 { return }
+    let started = std.perf.now_ns()
+    let count = state.heap.kinds.len()
+    let marks: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0u64..count { marks.push(false) }
+    let work: Vec<u32> = []
+    mark_vm_roots(state, stack_top, locals_top, mut marks, mut work)
+    let live: u64 = 0u64
+    let live_bytes: u64 = 0u64
+    loop {
+        let .Ok(id) = try work.pop() else { break }
+        live += 1u64
+        live_bytes += payload_bytes(state.heap, state.heap.kinds.view_of()[id.to_u64() - 1u64])
+        trace_object(state.heap, id, mut marks, mut work)
+    }
+    for slot in 0u64..count {
+        if marks.view_of()[slot] { continue }
+        let kind = state.heap.kinds.view_of()[slot]
+        if kind is .Free { continue }
+        if kind is .StringObj { idx } {
+            let _value = state.heap.string_value_refs.remove(idx)
+            let _coder = state.heap.string_coders.remove(idx)
+        }
+        state.heap.release_payload(kind)
+        state.heap.kinds[slot] = .Free
+        state.heap.free.slots.push(slot.to_u32())
+        state.heap.gc.freed_objects += 1u64
+    }
+    state.heap.gc.live_objects = live
+    state.heap.gc.since = 0u64
+    state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, live_bytes)
+    state.heap.gc.collections += 1u64
+    let pause = std.perf.now_ns() - started
+    state.heap.gc.pause_ns += pause
+    state.heap.gc.max_pause_ns = std.num.max(state.heap.gc.max_pause_ns, pause)
+}
+
+/// A point where every live reference is in the arenas, the VM or a host root: collect if it is time.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+@inline
+pub fn gc_safepoint(mut state: VmState, stack_top: u64, locals_top: u64) {
+    if state.heap.gc.stress != 0u64 {
+        state.heap.gc.tick += 1u64
+        if state.heap.gc.tick >= state.heap.gc.stress {
+            state.heap.gc.tick = 0u64
+            gc_collect(mut state, stack_top, locals_top)
+        }
+    } else if state.heap.gc.since >= state.heap.gc.budget {
+        gc_collect(mut state, stack_top, locals_top)
+    }
+}
+
+// ── Host code ───────────────────────────────────────────────────────────────
+
+/// @derived JNI §5 global and local references
+@derive(Copy)
+pub struct GcScope {
+    pub mark: u64
+    pub native: bool
+}
+
+/// Host code starts working on `args`: they, and what it allocates or gets back from Java, stay alive until
+/// `gc_leave`.
+/// @derived JNI §5 global and local references
+pub fn gc_enter(mut h: JvmHeap, args: [JvmVal]) -> GcScope {
+    let scope = GcScope { mark: h.gc.roots.len(), native: h.gc.native }
+    for a in args {
+        if a is .Ref { id } && id != 0u32 { h.gc.roots.push(id) }
+    }
+    h.gc.native = true
+    scope
+}
+
+/// @derived JNI §5 global and local references
+pub fn gc_leave(mut h: JvmHeap, scope: GcScope) {
+    while h.gc.roots.len() > scope.mark {
+        let _dropped = try h.gc.roots.pop()
+    }
+    h.gc.scanned = std.num.min(h.gc.scanned, scope.mark)
+    h.gc.native = scope.native
+}
+
+/// Root what a lambda captured while its body is being reached.
+/// @derived JNI §5 global and local references
+pub fn gc_root_captures(mut h: JvmHeap, lambda: u32) {
+    push_refs(mut h.gc.roots, h.lambdas.view_of()[lambda.to_u64()].captures.view_of())
+}
+
+/// `HostStep.saved` words may be object ids: root every one that names a live object.
+/// @derived JNI §5 global and local references
+pub fn gc_root_words(mut h: JvmHeap, words: [u64]) {
+    for w in words {
+        if w != 0u64 && w <= h.kinds.len() && !(h.kinds.view_of()[w - 1u64] is .Free) {
+            h.gc.roots.push(w.to_u32())
+        }
+    }
+}
+
+/// Root what a method handle chain reaches: the handle object may be gone while its targets still run.
+/// @derived JNI §5 global and local references
+pub fn gc_root_handle(mut h: JvmHeap, handle: u32) {
+    let target = h.method_handles.view_of()[handle.to_u64()].target_mh
+    let aux = h.method_handles.view_of()[handle.to_u64()].aux_mh
+    if target != 0u32 { h.gc.roots.push(target) }
+    if aux != 0u32 { h.gc.roots.push(aux) }
+    if h.method_handles.view_of()[handle.to_u64()].const_val is .Ref { id } && id != 0u32 { h.gc.roots.push(id) }
+    push_refs(mut h.gc.roots, h.method_handles.view_of()[handle.to_u64()].bound_args.view_of())
+}
+
+/// Before host code runs Java, root what its containers hold now: the Java may remove an element the host
+/// code still means to visit.
+/// @derived JNI §5 global and local references
+pub fn gc_pin_contents(mut h: JvmHeap) {
+    let end = h.gc.roots.len()
+    for i in h.gc.scanned..end {
+        let id = h.gc.roots.view_of()[i]
+        match h.kinds.view_of()[id.to_u64() - 1u64] {
+            .ArrayListObj { idx } => push_refs(mut h.gc.roots, h.array_lists.view_of()[idx.to_u64()].view_of())
+            .HashSetObj { idx } => push_refs(mut h.gc.roots, h.hash_sets.view_of()[idx.to_u64()].view_of())
+            .StreamObj { idx } => push_refs(mut h.gc.roots, h.streams.view_of()[idx.to_u64()].view_of())
+            .IteratorObj { idx } => push_refs(mut h.gc.roots, h.iterators.view_of()[idx.to_u64()].items.view_of())
+            .ArgsObj { idx } => push_refs(mut h.gc.roots, h.args_objs.view_of()[idx.to_u64()].view_of())
+            .HashMapObj { idx } => {
+                push_refs(mut h.gc.roots, h.hash_maps.view_of()[idx.to_u64()].keys.view_of())
+                push_refs(mut h.gc.roots, h.hash_maps.view_of()[idx.to_u64()].vals.view_of())
+            }
+            _ => {}
+        }
+    }
+    h.gc.scanned = h.gc.roots.len()
+}
+
+/// @derived JNI §5 global and local references
+priv fn push_refs(mut roots: Vec<u32>, vals: [JvmVal]) {
+    for v in vals {
+        if v is .Ref { id } && id != 0u32 { roots.push(id) }
+    }
+}
+
+// ── Host API ────────────────────────────────────────────────────────────────
+
+/// Keep `id` alive until a matching `unpin` (JNI `NewGlobalRef`, or an embedder holding an id across calls).
+/// @derived JNI §5 global and local references
+pub fn Vm.pin(mut vm: Vm, id: u32) {
+    if id == 0u32 { return }
+    let count = vm.state.heap.gc.pins.lookup(id) ?? 0u32
+    vm.state.heap.gc.pins.insert(id, count + 1u32)
+}
+
+/// @derived JNI DeleteGlobalRef
+pub fn Vm.unpin(mut vm: Vm, id: u32) {
+    let count = vm.state.heap.gc.pins.lookup(id) ?? 0u32
+    if count <= 1u32 {
+        let _old = vm.state.heap.gc.pins.remove(id)
+    } else {
+        vm.state.heap.gc.pins.insert(id, count - 1u32)
+    }
+}

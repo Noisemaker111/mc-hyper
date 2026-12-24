@@ -15,6 +15,7 @@ priv fn exec_invoke_op(
     mut local_ops: u64,
     base_local: u64,
 ) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    gc_safepoint(mut vm.state, sp, next_local_base)
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
@@ -123,8 +124,14 @@ priv fn resolve_invoke(
     let has_receiver = op != 0xb8u8
     arg_count = count_method_args(mdesc) + (if has_receiver { 1u64 } else { 0u64 })
     sp -= arg_count
-    if intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)? { return .None }
-    if intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)? { return .None }
+    let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
+    let heap_done = try intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
+    gc_leave(mut vm.state.heap, scope)
+    if heap_done? { return .None }
+    let jdk_scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
+    let jdk_done = try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
+    gc_leave(mut vm.state.heap, jdk_scope)
+    if jdk_done? { return .None }
         // Check if receiver is a synthesized LambdaObj or native JDK object (e.g. Object.equals/toString)
         if op == 0xb6u8 || op == 0xb9u8 {
             let recv_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp])?

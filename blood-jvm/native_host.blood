@@ -43,6 +43,22 @@ pub fn run_host_native(
     sp: u64,
     local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try run_host_native_body(mut vm, class_name, name, descriptor, args, sp, local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn run_host_native_body(
+    mut vm: Vm,
+    class_name: str,
+    name: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let step = HostLibs.native(mut vm, class_name, name, descriptor, args)?
     let thrown: Option<JvmError> = .None
     let out: Option<Option<JvmVal>> = .None
@@ -57,6 +73,7 @@ pub fn run_host_native(
             }
             .Invoke { is_static, class_name: cls, method, descriptor: desc, args: call, saved: keep } => {
                 for v in keep.view_of() { saved.push(v) }
+                gc_root_words(mut vm.state.heap, keep.view_of())
                 try {
                     result = host_invoke(mut vm, is_static, cls, method, desc, call.view_of(), sp, local_base)?
                 } catch {
@@ -65,6 +82,7 @@ pub fn run_host_native(
             }
             .Construct { class_name: cls, descriptor: desc, args: call, saved: keep } => {
                 for v in keep.view_of() { saved.push(v) }
+                gc_root_words(mut vm.state.heap, keep.view_of())
                 try {
                     result = .Some(.Ref { id: host_construct(mut vm, cls, desc, call.view_of(), sp, local_base)? })
                 } catch {
@@ -102,6 +120,23 @@ priv fn host_invoke(
     sp: u64,
     local_base: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try host_invoke_body(mut vm, is_static, class_name, method, descriptor, args, sp, local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn host_invoke_body(
+    mut vm: Vm,
+    is_static: bool,
+    class_name: str,
+    method: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !is_static {
         return invoke_receiver_dispatch(mut vm, method, descriptor, args, sp, local_base)?
     }
@@ -117,6 +152,21 @@ priv fn host_invoke(
 
 /// @derived JNI NewObject
 priv fn host_construct(
+    mut vm: Vm,
+    class_name: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, args)
+    let out = try host_construct_body(mut vm, class_name, descriptor, args, sp, local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn host_construct_body(
     mut vm: Vm,
     class_name: str,
     descriptor: str,

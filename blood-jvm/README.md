@@ -10,18 +10,18 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 - `aot_bridge.c` / `aot.blood` — **live hybrid AOT dynamic loader & `VmHostCtx` bridge**:
   - Hashes each loaded `.jar` (or composite modpack `target JAR + ordered Mixin JARs + refmap/loader version`) with BLAKE3 (`blood-mod-aot-v3.0` cache key), looks up `<cache-dir>/<mod-hash>/libmod_native.so` (or compiles it on demand via `blood-mod-aot --emit cdylib`), `dlopen`s the library (entering the Blood runtime thread cleanly), parses `manifest.json`, and binds every `AOT_LOWERED` method's `@export` symbol via `dlsym`.
   - Routes pure native methods through zero-overhead direct C-ABI dispatch (`jvm_aot_call_direct_reg6` / `slice`) and `VmHostCtx`-bridged methods through a 64-slot reentrant stackful fiber pool (zero-syscall x86-64 SysV asm context switch with `ucontext` fallback) supporting live `try/catch` (`CATCH_EXC` op 18), balanced monitors (`MONITOR_ENTER`/`MONITOR_EXIT` ops 19–20), and `HostExceptionObj` subclass hierarchy matching.
-- Interpreter, one job per file: `interp.blood` (value types and the opcode loop), `interp_invoke.blood`, `interp_fields.blood` (`invokedynamic` and fields), `frame.blood`, `dispatch.blood`, `lambdas.blood`, `callbacks.blood` (natives that re-enter bytecode), `exceptions.blood`, `class_loading.blood`, `vm.blood`, `heap.blood` / `heap_data.blood`, `jdk_runtime.blood` (real JDK objects, cooperative threads), `aot_host.blood` (O(1) AOT interception, `try/catch` + `synchronized` from `libmod_native.so`)
+- Interpreter, one job per file: `interp.blood` (value types and the opcode loop), `interp_invoke.blood`, `interp_fields.blood` (`invokedynamic` and fields), `frame.blood`, `dispatch.blood`, `lambdas.blood`, `callbacks.blood` (natives that re-enter bytecode), `exceptions.blood`, `class_loading.blood`, `vm.blood`, `heap.blood` / `heap_data.blood`, `gc.blood` (the collector), `jdk_runtime.blood` (real JDK objects, cooperative threads), `aot_host.blood` (O(1) AOT interception, `try/catch` + `synchronized` from `libmod_native.so`)
 - JDK natives: `natives_{lang,boxed,util,collections,buffers,reflect,nio,io,unsafe}.blood`, `invoke.blood` / `invoke_natives.blood` (`java.lang.invoke`), `posix_files.blood` (every `java.io` / `sun.nio` file native, on `posix_bridge.c`), `posix_nio.blood` (off-heap memory, sockets, mounts), `zlib_natives.blood` (`Deflater` on the system zlib, `zlib_bridge.c`), `jdk_reflect.blood`; `shims.blood` holds the shared heap helpers; `record_methods.blood` (record `equals`/`hashCode`/`toString`). In a pack, `List.of`, `Set.of`, `Map.of`/`copyOf`/`entry`, `Arrays.asList` and `ConcurrentHashMap.newKeySet` run the JDK's own classes
 - `pack_discover.blood` / `pack.blood` — server pack discovery and the lazy classpath index; `classpath_cache.blood` + `archive_identity.blood` persist it
 - `java/lang/MmtTrace` calls (in `interp_invoke.blood`) — observations for `mmt diff-trace --runtime server --call Class.method --jar x.jar` (modding-accelerator), which names the first call where `blood-jvm` differs from HotSpot; one stderr line each
 - `intrinsics.blood` — bodies HotSpot replaces with hand-written kernels: MD5/SHA-1/SHA-256/SHA-512 `implCompress0`, `ArraysSupport.vectorizedMismatch`, `Unsafe.getLongUnaligned`/`getIntUnaligned`
-- `conformance/` — Java program run both by `blood-jvm` and a real JDK 21; `conformance/run.sh <blood-jvm> <JDK home>` prints `conformance: match` or the differing lines
+- `conformance/` — Java programs run both by `blood-jvm` and a real JDK 21; `conformance/run.sh <blood-jvm> <JDK home>` prints `conformance <name>: match` or the differing lines. `Gc.java` also runs with the collector forced (`--gc-stress`); run it after any change to the heap, natives or frame entry
 - `main.blood` — CLI, run by the `../blood-jvm-cli` program (`blood build jvm_cli.main`) (`run-pack`, `scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
 - `jvm_tests.blood` — 11 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool` + `phase3_composite_cache_key_and_extended_jdk_shims`)
 
 ## Booting real server packs (`run-pack`)
 
-`blood-jvm run-pack --pack <server dir> --jmods <JDK jmods> [--entry pkg/Main] [--no-weave] [--trace-exceptions] [--profile-ops]` executes the pack's real classpath and stops at the first thing it cannot run (`PACK_BLOCKER`, with the Java stack). The default step ceiling is 100 billion (`--max-steps`).
+`blood-jvm run-pack --pack <server dir> --jmods <JDK jmods> [--entry pkg/Main] [--no-weave] [--trace-exceptions] [--profile-ops] [--gc-stress N]` executes the pack's real classpath and stops at the first thing it cannot run (`PACK_BLOCKER`, with the Java stack). The default step ceiling is 100 billion (`--max-steps`).
 
 `--jmods` also takes a JDK home that only ships `lib/modules` (JDK 25), and arguments after `--` go to the entry class's `main`. The `java.version` properties come from that JDK's `release` file.
 
@@ -45,7 +45,19 @@ How it executes:
 - `ClassLoader.findLoadedClass` queries classes already defined in the indexed application classpath for that loader; it does not start a load or expose those classes as already loaded by arbitrary custom loaders.
 - Bootstrap class lookup honors the selected JDK's `ModuleLoaderMap` instead of treating every indexed class as visible to the bootstrap loader. Indexed service providers enter the actual JDK stream factory. DataFixerUpper `Codec` calls and constants resolve from the pack's own JAR.
 
-This package is a library: the client (`mc-client-hyper`) depends on it too. No server pack boots yet, and there is no garbage collector, so memory only grows. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
+This package is a library: the client (`mc-client-hyper`) depends on it too. No server pack boots yet. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
+
+## Garbage collection
+
+`gc.blood` is a non-moving mark-sweep collector: object ids never change, and freed ids and payload slots are reused. It collects at a safepoint (method entry, invoke, `invokedynamic`, long loops) once the bytes allocated since the last collection reach the size of the live heap, never less than 128 MiB. `run-pack` prints `PACK_GC` with collections, objects freed and live, and total and worst pause. `--gc-stress N` collects every `N`th safepoint.
+
+Roots are the live part of the operand and locals arenas (values are tagged, so this is exact apart from stale slots), statics, class mirrors, pending threads, monitors, VM-held objects and host roots:
+
+- While host code (a shim, a lambda or method-handle adapter, a `HostLibs` native) runs, its arguments, everything it allocates and everything Java returns to it stay rooted until it returns. Before it calls Java, the elements of the collections it holds are rooted too.
+- `HostStep` `args` and `saved` words are roots for the duration of the native.
+- A host that keeps an id past one native (JNI `NewGlobalRef`) must call `vm.pin(id)`, and `vm.unpin(id)` to release it. `vm.new_instance` returns a pinned object.
+
+Not collected yet: classes are never unloaded, `WeakReference`/`SoftReference`/`PhantomReference` referents are held strongly and nothing is enqueued, no finalizers or cleaners run, and no collection happens while AOT code is on the stack.
 
 Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 

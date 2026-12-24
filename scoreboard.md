@@ -98,3 +98,14 @@ Component probes (region decoding, wire handshakes, static JAR scans, or protoco
 - **1.21.1 NeoForge (ATM10 partial startup):** Discovery matched `580/580` stock files; isolated constructor runs reached `267/456` clean in ATM10 (`52/99` in second pack, `308/539` distinct archives clean, `231` failing) and `194/288` in session order before stopping short of listen (`wave-gsvJBR`, `neoforge-lifecycle/atm10-2`).
 - **Shared Java oracle:** `327/327` calls matched JDK 21 across the Rust interpreter, native-first path, and Horizon (`compiled-tZW17l`).
 - **Why stopped:** Hand-maintained Rust shims (`2,130` methods + `5,433` static fields) and split-brain Rust server/client codebases could not reach clean drop-in modpack parity or our performance ceiling; active work moved to the unified pure-Blood (`v0.0.19`) server, client, JVM loader, and per-mod-hash AOT compiler above.
+
+### blood-jvm garbage collector (2026-12-24)
+
+Each pair is the same commit with and without `gc.blood`, same inputs, one run each on dev-box (8 threads) at load 10-22, so wall times are not a speed comparison. Vanilla is at 46f60fe; ATM10 is at fa56945, the last commit where it reached mod discovery (at 46f60fe it stops at 677 classes on `FindException: Module org.objectweb.asm not found`, with or without the collector).
+
+| Real input | Without: classes / wall / peak RSS | With: classes / wall / peak RSS | Collections, pause total / worst | Blocker (both) |
+|---|---:|---:|---:|---|
+| Vanilla 1.21.1 | 3,750 / 655 s / 3,778,728 KiB | 3,750 / 635 s / 944,988 KiB | 16, 7.4 s / 0.91 s | data load fails with `JsonParseException` |
+| ATM10 8.7, cached weave | 1,619 / 194 s / 1,455,036 KiB | 1,619 / 249 s / 546,060 KiB | 7, 1.4 s / 0.30 s | `NoCode(UnionPathFilter.test)` |
+
+Before the collector, a Vanilla boot held tens of millions of dead objects: the object table and instance array alone were 1.5 GB of 3.1 GB live allocations.

@@ -11,6 +11,22 @@ priv fn invoke_lambda_closure(
     sp: u64,
     next_local_base: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, invoke_args)
+    gc_root_captures(mut vm.state.heap, lambda_idx)
+    let out = try invoke_lambda_closure_body(mut vm, lambda_idx, caller_desc, invoke_args, sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn invoke_lambda_closure_body(
+    mut vm: Vm,
+    lambda_idx: u32,
+    caller_desc: str,
+    invoke_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.state.lambda_calls += 1u64
     let lc_view = vm.state.heap.lambdas.view_of()[lambda_idx.to_u64()]
     let impl_ref_kind = lc_view.impl_ref_kind
@@ -170,6 +186,21 @@ priv fn sort_jvals_with_comparator(
 /// Dispatch a virtual/interface call given `call_args` where `call_args[0]` is the receiver ref.
 /// Handles both `LambdaObj` closures and regular `Instance` objects.
 priv fn invoke_receiver_dispatch(
+    mut vm: Vm,
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    sp: u64,
+    next_local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, call_args)
+    let out = try invoke_receiver_dispatch_body(mut vm, mname, mdesc, call_args, sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn invoke_receiver_dispatch_body(
     mut vm: Vm,
     mname: str,
     mdesc: str,

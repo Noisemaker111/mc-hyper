@@ -66,6 +66,19 @@ priv fn materialize_host_exception(
     sp: u64,
     next_local_base: u64,
 ) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let scope = gc_enter(mut vm.state.heap, [JvmVal.Ref { id: ref_id }])
+    let out = try materialize_host_exception_body(mut vm, ref_id, sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// @derived JNI local references
+priv fn materialize_host_exception_body(
+    mut vm: Vm,
+    ref_id: u32,
+    sp: u64,
+    next_local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let slot = ref_id.to_u64() - 1u64
     let .HostExceptionObj { idx } = vm.state.heap.kinds.view_of()[slot] else {
         fail .TypeMismatch { detail: "materialize of a non-exception" }
@@ -86,9 +99,7 @@ priv fn materialize_host_exception(
         fields[at] = .Ref { id: if cause != 0u32 { cause } else { ref_id } }
     }
     let real = vm.state.heap.alloc_instance(cid, move fields)
-    let kind = vm.state.heap.kinds.view_of()[real.to_u64() - 1u64]
-    let _placeholder = try vm.state.heap.kinds.pop()
-    vm.state.heap.kinds[slot] = kind
+    vm.state.heap.replace_object(slot, real)
     cid
 }
 
@@ -105,7 +116,9 @@ pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool nee
     let caller = vm.state.main_thread_ref
     vm.state.main_thread_ref = thread
     vm.state.thread_depth += 1u32
+    let scope = gc_enter(mut vm.state.heap, [.Ref { id: thread }, .Ref { id: caller }])
     let outcome = try invoke_receiver_dispatch(mut vm, "run", "()V", [.Ref { id: thread }], sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
     vm.state.thread_depth -= 1u32
     vm.state.main_thread_ref = caller
     if outcome is .Err(.DaemonParked) {

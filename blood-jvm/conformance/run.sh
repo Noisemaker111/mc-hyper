@@ -1,18 +1,31 @@
 #!/bin/sh
-# Run Conf.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must match.
+# Run Conf.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# match. Gc.java also runs with the collector forced every few hundred safepoints.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
 bin=$(realpath "$1") jdk=$2 here=$(dirname "$(realpath "$0")") work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/classes" "$work/pack"
-"$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/Conf.java"
-"$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
-"$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" Conf 2>/dev/null | head -n 1 > "$work/expected" || true
-# Conf ends by throwing its result line, which run-pack prints as the blocker.
-"$bin" run-pack --pack "$work/pack" --entry Conf --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave > "$work/out" || true
-sed -n 's/^PACK_BLOCKER .*RuntimeException: \(R:.*\) at pc=[0-9]*)$/\1/p' "$work/out" > "$work/got"
-if cmp -s "$work/expected" "$work/got"; then
-    echo "conformance: match"
-else
-    echo "conformance: MISMATCH"; cat "$work/expected"; cat "$work/out"; exit 1
-fi
+check() { # <class> <label> [run-pack flags]
+    class=$1 label=$2; shift 2
+    rm -rf "$work/classes" "$work/pack"
+    mkdir "$work/classes" "$work/pack"
+    "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
+    "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
+    "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null | head -n 1 > "$work/expected" || true
+    # Each program ends by throwing its result line, which HotSpot prints and run-pack reports as the blocker.
+    if [ ! -s "$work/expected" ]; then
+        "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
+            | sed -n 's/^Exception in thread "main" java.lang.RuntimeException: \(R:.*\)$/\1/p' > "$work/expected" || true
+    fi
+    "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
+    sed -n 's/^PACK_BLOCKER .*RuntimeException: \(R:.*\) at pc=[0-9]*)$/\1/p' "$work/out" > "$work/got"
+    if [ -s "$work/expected" ] && cmp -s "$work/expected" "$work/got"; then
+        echo "conformance $label: match"
+        grep '^PACK_GC' "$work/out" || true
+    else
+        echo "conformance $label: MISMATCH"; cat "$work/expected"; cat "$work/out"; exit 1
+    fi
+}
+check Conf Conf
+check Gc Gc
+check Gc "Gc --gc-stress" --gc-stress 1
