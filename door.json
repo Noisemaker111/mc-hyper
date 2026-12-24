@@ -26,34 +26,43 @@
       "run": "bun tools/edit-check.ts --lint-only {files}"
     }
   ],
-  "typecheck": [
-    {
-      "name": "cargo check --workspace (rebuilds only what the change reaches)",
-      "when": [
-        "**/*.rs",
-        "**/Cargo.toml",
-        "Cargo.lock"
-      ],
-      "env": {
-        "CARGO_TARGET_DIR": "{cache}/target",
-        "CARGO_PROFILE_DEV_DEBUG": "0"
-      },
-      "run": "cargo check --locked --workspace"
-    }
-  ],
+  "typecheck": [],
   "tests": [
     {
       "name": "blood test (changed packages)",
-      "files": ["**/*.blood", "blood-*/**/*.c", "blood-*/**/*.h", "**/package.lock"],
-      "skip": ["blood-jvm/**", "blood-jvm-cli/**", "blood-refract/**", "blood-server/mc-proto/package.blood", "blood-server/mc-proto/refract_transport.blood", "blood-server/mc-proto/server.blood", "blood-server/mc-proto/session.blood"],
+      "files": [
+        "**/*.blood",
+        "blood-*/**/*.c",
+        "blood-*/**/*.h",
+        "**/package.lock"
+      ],
+      "skip": [
+        "blood-jvm/**",
+        "blood-jvm-cli/**",
+        "blood-refract/**",
+        "blood-server/mc-proto/package.blood",
+        "blood-server/mc-proto/refract_transport.blood",
+        "blood-server/mc-proto/server.blood",
+        "blood-server/mc-proto/session.blood"
+      ],
       "run": "node \"$HOME/door/.bin/door.mjs\" blood-test {files}"
     },
     {
       "name": "Refract wire, full item registry and Configuration",
-      "files": ["blood-refract/**", "blood-server/mc-proto/refract_transport.blood"],
+      "files": [
+        "blood-refract/**",
+        "blood-server/mc-proto/refract_transport.blood"
+      ],
       "run": "cd blood-refract && PATH=\"$HOME/.blood/bin:$PATH\" blood test refract_tests.blood"
     },
-    { "name": "Blood JVM classfile and JAR/JMOD readers", "files": ["blood-jvm/**", "blood-jvm-cli/**"], "run": "cd blood-jvm && PATH=\"$HOME/.blood/bin:$PATH\" blood test jvm_tests.blood -k classfile_all_cp_tags_and_annotations -k jmod_and_jar_central_dir_scan_and_extract" },
+    {
+      "name": "Blood JVM classfile and JAR/JMOD readers",
+      "files": [
+        "blood-jvm/**",
+        "blood-jvm-cli/**"
+      ],
+      "run": "cd blood-jvm && PATH=\"$HOME/.blood/bin:$PATH\" blood test jvm_tests.blood -k classfile_all_cp_tags_and_annotations -k jmod_and_jar_central_dir_scan_and_extract"
+    },
     {
       "name": "bun tool tests the change reaches",
       "tests": [
@@ -78,19 +87,6 @@
         "tools/lib/steps.test.ts"
       ],
       "run": "bun test --timeout 30000 $(for t in {tests}; do printf './%s ' \"$t\"; done)"
-    },
-    {
-      "name": "cargo test --lib (crates owning the change; mchyper-aot's after landing)",
-      "crates": "owners",
-      "env": {
-        "CARGO_TARGET_DIR": "{cache}/target",
-        "CARGO_PROFILE_DEV_DEBUG": "0"
-      },
-      "run": "cargo test --locked {crates} --lib --no-fail-fast",
-      "skipCrates": [
-        "mchyper-aot",
-        "ristretto-spike"
-      ]
     }
   ],
   "leak": {
@@ -98,18 +94,27 @@
   },
   "after": [
     {
-      "when": ["blood-server/mc-proto/package.blood", "blood-server/mc-proto/refract_transport.blood", "blood-server/mc-proto/server.blood", "blood-server/mc-proto/session.blood"],
+      "when": [
+        "blood-server/mc-proto/package.blood",
+        "blood-server/mc-proto/refract_transport.blood",
+        "blood-server/mc-proto/server.blood",
+        "blood-server/mc-proto/session.blood"
+      ],
       "run": "cd blood-server/mc-proto && PATH=\"$HOME/.blood/bin:$PATH\" blood test proto_tests.blood -k 'KnownPacks' -k 'multiplayer join' -k 'RCON auth'",
-      "okExit": [0],
+      "okExit": [
+        0
+      ],
       "maxMinutes": 5
     },
     {
-      "when": ["blood-jvm/**"],
+      "when": [
+        "blood-jvm/**"
+      ],
       "run": "export PATH=\"$HOME/.blood/bin:$PATH\"; (cd blood-jvm && blood check jvm_tests.blood && blood test jvm_tests.blood) && (cd blood-server/mc-proto && blood test)",
       "okExit": [
         0
       ],
-      "maxMinutes": 20
+      "maxMinutes": 2
     },
     {
       "when": [
@@ -125,36 +130,7 @@
       "okExit": [
         0
       ],
-      "maxMinutes": 30
-    },
-    {
-      "when": [
-        "crates/**/*.rs",
-        "native/**/*.rs",
-        "**/Cargo.toml",
-        "Cargo.lock"
-      ],
-      "run": "cargo test --locked --workspace --lib --no-fail-fast",
-      "okExit": [
-        0
-      ],
-      "maxMinutes": 30
-    },
-    {
-      "when": [
-        "crates/**/*.rs",
-        "native/**/*.rs",
-        "**/Cargo.toml",
-        "Cargo.lock",
-        "tools/land-slice.ts",
-        "tools/lib/land-slice*.ts"
-      ],
-      "run": "bun tools/land-slice.ts --after",
-      "on": "pc",
-      "okExit": [
-        0
-      ],
-      "maxMinutes": 60
+      "maxMinutes": 2
     }
   ],
   "live": "~/Projects/mc-hyper"

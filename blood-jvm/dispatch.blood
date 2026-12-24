@@ -943,3 +943,53 @@ priv fn alloc_multi_array(
     }
     heap.alloc_ref_array(desc[dim_idx..desc.len()].clone(), move refs)
 }
+
+/// `new`. A site that once made a plain instance of an initialized class makes the next one from the class
+/// alone, without looking the name up again.
+/// @derived JVMS §6.5 new, §5.4.3 resolution is permanent
+priv fn exec_new_op(
+    mut vm: Vm,
+    cidx: u64,
+    method_idx: u64,
+    code: [u8],
+    base_sp: u64,
+    next_local_base: u64,
+    mut pc: u64,
+    mut sp: u64,
+    mut local_ops: u64,
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let idx = read_be_u16(code, pc + 1u64)
+    let site = site_get(vm.state, cidx, idx)
+    if site.key != 0u32 {
+        let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
+        vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.alloc_instance(site.cid, move fields) }
+        sp += 1u64
+        pc += 3u64
+        return
+    }
+    let .ClassRef { name: r_cname } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+        fail .TypeMismatch { detail: "new non-Class" }
+    }
+    let cname = handle_for(mut vm, r_cname.clone())?
+    vm.state.ops_executed += local_ops
+    local_ops = 0u64
+    let known = if is_host_class(vm.state, cname) { vm.state.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
+    if known is .Some(ncid) {
+        if init_for_site(mut vm, ncid, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
+            sp = base_sp
+            vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
+            sp += 1u64
+            pc = thrown.0
+            return
+        }
+    }
+    let id = alloc_object_by_name(mut vm, cname, sp, next_local_base)?
+    if known is .Some(ncid) && vm.state.class_init_state.view_of()[ncid.to_u64()] == .Initialized {
+        if vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx: made } && vm.state.heap.instances.view_of()[made.to_u64()].class_id == ncid {
+            site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: ncid, slot: 0u32, argc: 0u32 })
+        }
+    }
+    vm.state.eval_stack[sp] = .Ref { id }
+    sp += 1u64
+    pc += 3u64
+}

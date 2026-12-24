@@ -19,6 +19,11 @@ priv fn exec_invoke_op(
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     let site = site_get(vm.state, cidx, idx)
+    if site.key == OBJECT_INIT_SITE {
+        sp -= 1u64
+        pc += step_len
+        return
+    }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
     // `super.m()` and `x.m()` can name one constant, so a cached virtual target (`class id + 2`) must never
     // answer `invokespecial` (1).
@@ -191,6 +196,13 @@ priv fn resolve_invoke(
     let mname = r_mname.clone()
     let mdesc = r_mdesc.clone()
     let mkey = r_mkey.clone()
+    // Every constructor chain ends here, so it must not be looked up by name each time.
+    if op == 0xb7u8 && mname == "<init>" && owner == "java/lang/Object" {
+        site_put(mut vm.state, cidx, idx, SiteCache { key: OBJECT_INIT_SITE, cid: 0u32, slot: 0u32, argc: 1u32 })
+        sp -= 1u64
+        pc += step_len
+        return .None
+    }
     let poly = polymorphic_kind(owner, mname)
     if poly != POLY_NONE {
         arg_count = count_method_args(mdesc) + (if op == 0xb8u8 { 0u64 } else { 1u64 })

@@ -20,7 +20,7 @@ Live progress and every open gap are in **[scoreboard.md](scoreboard.md)**, the 
 | For a player | State |
 | --- | --- |
 | **Works with a stock client** | Nothing yet. No graphical client has been run against this server |
-| **Works in headless tests only** | Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots, trading with villagers ([blood-refract](blood-refract/README.md)); a small test plugin answering its command |
+| **Works in headless tests only** | Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots, trading with villagers ([blood-refract](blood-refract/README.md)); a small test plugin answering its command. The unmodified 1.21.1 `server.jar` on `blood-jvm` opens its port and starts loading its world, but has never printed `Done` or answered a ping |
 | **Not working or not built** | Modpacks (no Fabric, NeoForge or Forge pack reaches a server tick), published plugin commands, structures from Mojang templates on the live server, stock-client parity, any gameplay speed comparison |
 
 ## Layout

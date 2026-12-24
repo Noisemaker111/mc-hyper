@@ -9,4 +9,4 @@ Drop-in pure-Blood Minecraft server (`hyper-v1` trunk: `blood-jvm/`, `blood-mixi
 - `blood-jvm/` is the one VM for server and client ([docs/shared-jvm.md](docs/shared-jvm.md)). Keep it, `blood-mixin/`, and `blood-mod-aot/` shareable with `../mc-client-hyper`, and update `scoreboard.md` after each measured step.
 - Verify against real read-only Mojang/modpack JARs and real `.nbt`/`.mca` data (using real Mojang `.nbt` and Jigsaw templates in `blood-worldgen/`) with bit-exact HotSpot parity; keep Mojang and mod JARs out of Git.
 - The Blood edit loop is one test run on the Linux build host: `blood-t3 <pkg> -- test`. Use `blood-t3 <pkg> -- verify` (check, lint, scrubbed release tests) only for memory, FFI, or unsafe changes and releases. Keep `package.lock` at the workspace root and leave live ARK servers untouched.
-- Land on `hyper-v1` with `door` (private repo, no push CI), checkpointing every 20-30 minutes instead of long unlanded loops.
+- Land on `hyper-v1` with `door` (public repo, no push CI), checkpointing every 20-30 minutes instead of long unlanded loops.

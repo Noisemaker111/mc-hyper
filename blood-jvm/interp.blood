@@ -1201,27 +1201,7 @@ priv fn exec_frame_body(
 
             // ── Object & Array allocation / inspection ──────────────────────
             0xbbu8 => { // new
-                let idx = read_be_u16(code, pc + 1u64)
-                let .ClassRef { name: r_cname } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
-                    fail .TypeMismatch { detail: "new non-Class" }
-                }
-                let cname = handle_for(mut vm, r_cname.clone())?
-                vm.state.ops_executed += local_ops
-                local_ops = 0u64
-                let known = if is_host_class(vm.state, cname) { vm.state.class_map.lookup(cname) } else { vm.try_ensure_class_loaded(cname)? }
-                if known is .Some(ncid) {
-                    if init_for_site(mut vm, ncid, sp, next_local_base, cidx, method_idx, pc)? is .Some(thrown) {
-                        sp = base_sp
-                        vm.state.eval_stack[sp] = .Ref { id: thrown.1 }
-                        sp += 1u64
-                        pc = thrown.0
-                        continue
-                    }
-                }
-                let id = alloc_object_by_name(mut vm, cname, sp, next_local_base)?
-                vm.state.eval_stack[sp] = .Ref { id }
-                sp += 1u64
-                pc += 3u64
+                exec_new_op(mut vm, cidx, method_idx, code, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
             }
             0xbcu8 => { // newarray (primitive array)
                 let atype = code[pc + 1u64]
