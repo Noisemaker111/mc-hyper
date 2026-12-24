@@ -1,12 +1,14 @@
 /// `java.util.zip.Deflater` natives, as JDK 17 and 21 declare them.
 namespace jvm
 
+/// @derived java/util/zip/Deflater
 priv fn zlib_failure(mut state: VmState, class_name: str, code: i32) -> JvmError {
     let ex = state.heap.alloc_host_exception(class_name.clone(), "zlib error $code")
     .UncaughtException { ref_id: ex, pc: 0u64 }
 }
 
 /// Where a `Deflater` buffer argument lives: a `byte[]` region or off-heap memory.
+/// @derived java/util/zip/Deflater.deflate
 priv struct ZlibSpan {
     array: Option<u64>
     /// Start index in the array, or the off-heap address.
@@ -14,6 +16,7 @@ priv struct ZlibSpan {
     len: u64
 }
 
+/// @derived java/util/zip/Deflater.deflateBytesBytes
 priv fn array_span(state: VmState, arr: JvmVal, off: JvmVal, len: JvmVal) -> ZlibSpan fails { JvmError } {
     let r = jval_as_ref(arr)?
     if r == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -23,10 +26,12 @@ priv fn array_span(state: VmState, arr: JvmVal, off: JvmVal, len: JvmVal) -> Zli
     ZlibSpan { array: .Some(idx.to_u64()), at: jval_as_int(off)?.to_u64(), len: jval_as_int(len)?.to_u64() }
 }
 
+/// @derived java/util/zip/Deflater.deflateBufferBuffer
 priv fn memory_span(addr: JvmVal, len: JvmVal) -> ZlibSpan fails { JvmError } {
     ZlibSpan { array: .None, at: jval_as_long(addr)?.to_u64(), len: jval_as_int(len)?.to_u64() }
 }
 
+/// @derived java/util/zip/Deflater.setInput
 priv fn read_span(state: VmState, span: ZlibSpan) -> Vec<u8> needs { AotBridgeC } {
     let out: Vec<u8> = Vec.with_capacity(span.len)
     if span.array is .Some(bi) {
@@ -39,6 +44,7 @@ priv fn read_span(state: VmState, span: ZlibSpan) -> Vec<u8> needs { AotBridgeC 
     out
 }
 
+/// @derived java/util/zip/Deflater.deflate
 priv fn write_span(mut state: VmState, span: ZlibSpan, move data: Vec<u8>, n: u64) needs { AotBridgeC } {
     if span.array is .Some(bi) {
         for k in 0u64..n { state.heap.byte_arrays[bi][span.at + k] = byte_to_i8(data.view_of()[k].to_u16()) }
@@ -48,6 +54,7 @@ priv fn write_span(mut state: VmState, span: ZlibSpan, move data: Vec<u8>, n: u6
 }
 
 /// Packs the result the way `Deflater.deflate` unpacks it: read, written, finished, params pending.
+/// @derived java/util/zip/Deflater.deflate
 priv fn run_deflate(mut state: VmState, id: i64, input: ZlibSpan, output: ZlibSpan, flush: JvmVal, params: JvmVal) -> JvmVal needs { AotBridgeC } fails { JvmError } {
     let source = read_span(state, input)
     let dest: Vec<u8> = Vec.with_capacity(output.len)

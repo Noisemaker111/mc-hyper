@@ -8,6 +8,7 @@ priv const EEXIST: i32 = 17i32
 priv const EISDIR: i32 = 21i32
 priv const EACCES: i32 = 13i32
 
+/// @derived sun/nio/ch/UnixFileDispatcherImpl.read0
 priv fn zeroed(n: u64) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity(n)
     for _ in 0u64..n { v.push(0u8) }
@@ -15,6 +16,7 @@ priv fn zeroed(n: u64) -> Vec<u8> {
 }
 
 /// The path a relative name means: the server directory is the working directory.
+/// @derived sun/nio/fs/UnixNativeDispatcher.getcwd
 priv fn host_path(state: VmState, raw: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     if !raw.is_empty() && raw[0u64] != 47u8 && !state.pack_root.is_empty() {
@@ -26,11 +28,13 @@ priv fn host_path(state: VmState, raw: [u8]) -> Vec<u8> {
 }
 
 /// NUL-terminated `UnixPath` bytes at an off-heap address.
+/// @derived sun/nio/fs/NativeBuffers.copyCStringToNativeBuffer
 priv fn address_path(state: VmState, addr: i64) -> Vec<u8> needs { AotBridgeC } {
     let raw = std.bytes.of_str(native_mem_read_cstr(addr))
     host_path(state, raw.view_of())
 }
 
+/// @derived java/io/FileInputStream.open0
 priv fn string_path(state: VmState, v: JvmVal) -> Vec<u8> fails { JvmError } {
     let r = jval_as_ref(v)?
     if r == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -39,11 +43,13 @@ priv fn string_path(state: VmState, v: JvmVal) -> Vec<u8> fails { JvmError } {
 }
 
 /// The `path` of a `java.io.File`.
+/// @derived java/io/UnixFileSystem.getBooleanAttributes0
 priv fn file_path(state: VmState, classes: [LoadedClass], v: JvmVal) -> Vec<u8> fails { JvmError } {
     let raw = std.bytes.of_str(read_java_io_file_path(v, state.heap, classes)?)
     host_path(state, raw.view_of())
 }
 
+/// @derived sun/nio/fs/Util.toString
 priv fn bytes_to_str(raw: [u8]) -> str {
     let b = std.bytes.Bytes.new()
     b.push_bytes(raw)
@@ -56,18 +62,21 @@ priv fn bytes_to_str(raw: [u8]) -> str {
     }
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.readdir0
 priv fn byte_array(mut state: VmState, raw: [u8]) -> u32 {
     let arr: Vec<i8> = Vec.with_capacity(raw.len())
     for b in raw { arr.push(byte_to_i8(b.to_u16())) }
     state.heap.alloc_byte_array(move arr)
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.strerror
 priv fn strerror_bytes(errno: i32) -> Vec<u8> needs { AotBridgeC } {
     let buf = zeroed(256u64)
     let n = AotBridgeC.posix_strerror(errno, mut buf.items.slice_mut(0u64, 256u64))
     buf.slice(0u64, n.to_u64())
 }
 
+/// @derived java/io/FileNotFoundException
 priv fn java_io_error(mut state: VmState, class_name: str, path: [u8], errno: i32) -> JvmError needs { AotBridgeC } {
     let why = bytes_to_str(strerror_bytes(errno).view_of())
     let msg = if path.is_empty() { why } else { "${bytes_to_str(path)} ($why)" }
@@ -75,10 +84,12 @@ priv fn java_io_error(mut state: VmState, class_name: str, path: [u8], errno: i3
     .UncaughtException { ref_id: ex, pc: 0u64 }
 }
 
+/// @derived java/io/IOException
 priv fn io_error(mut state: VmState, rc: i64) -> JvmError needs { AotBridgeC } {
     java_io_error(mut state, "java/io/IOException", [], (-rc).to_i32())
 }
 
+/// @derived java/io/FileDescriptor
 priv fn instance_field(state: VmState, classes: [LoadedClass], obj: u32, field: str) -> Option<(u64, u64)> {
     if obj == 0u32 { return .None }
     let .Instance { idx } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
@@ -88,6 +99,7 @@ priv fn instance_field(state: VmState, classes: [LoadedClass], obj: u32, field: 
     .Some((idx.to_u64(), slot))
 }
 
+/// @derived sun/nio/fs/UnixFileAttributes
 priv fn set_field(mut state: VmState, classes: [LoadedClass], obj: u32, field: str, v: JvmVal) {
     if instance_field(state, classes, obj, field) is .Some(at) {
         state.heap.instances[at.0].fields[at.1] = v
@@ -95,11 +107,13 @@ priv fn set_field(mut state: VmState, classes: [LoadedClass], obj: u32, field: s
 }
 
 /// The `FileDescriptor` object held by a `FileInputStream`, `FileOutputStream` or `RandomAccessFile`.
+/// @derived java/io/FileInputStream.getFD
 priv fn stream_descriptor(state: VmState, classes: [LoadedClass], stream: JvmVal) -> u32 fails { JvmError } {
     let .Some(at) = instance_field(state, classes, jval_as_ref(stream)?, "fd") else { return 0u32 }
     jval_as_ref(state.heap.instances.view_of()[at.0].fields.view_of()[at.1])?
 }
 
+/// @derived java/io/FileDescriptor.valid
 priv fn stream_fd(mut state: VmState, classes: [LoadedClass], stream: JvmVal) -> i32 needs { AotBridgeC } fails { JvmError } {
     let fd = read_fd_int(classes, state, stream_descriptor(state, classes, stream)?)
     if fd < 0i32 { fail java_io_error(mut state, "java/io/IOException", [], 9i32) }
@@ -107,6 +121,7 @@ priv fn stream_fd(mut state: VmState, classes: [LoadedClass], stream: JvmVal) ->
 }
 
 /// Reads at most `want` bytes into a Java `byte[]`; -1 at end of file.
+/// @derived java/io/FileInputStream.readBytes
 priv fn read_into_array(mut state: VmState, fd: i32, arr: JvmVal, off: u64, want: u64) -> JvmVal needs { AotBridgeC } fails { JvmError } {
     let ar = jval_as_ref(arr)?
     if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -125,6 +140,7 @@ priv fn read_into_array(mut state: VmState, fd: i32, arr: JvmVal, off: u64, want
 }
 
 /// Standard input with no data parks a background thread; the main thread waits for it.
+/// @derived java/io/FileInputStream.read0
 priv fn posix_read_waiting(mut state: VmState, fd: i32, mut buf: [u8], offset: i64) -> i64 needs { AotBridgeC } fails { JvmError } {
     let n = AotBridgeC.posix_read(fd, mut buf, offset)
     if fd == 0i32 && n == (-EAGAIN).to_i64() {
@@ -135,6 +151,7 @@ priv fn posix_read_waiting(mut state: VmState, fd: i32, mut buf: [u8], offset: i
     n
 }
 
+/// @derived java/io/FileOutputStream.writeBytes
 priv fn array_bytes(state: VmState, arr: JvmVal, off: u64, len: u64) -> Vec<u8> fails { JvmError } {
     let ar = jval_as_ref(arr)?
     if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -148,18 +165,21 @@ priv fn array_bytes(state: VmState, arr: JvmVal, off: u64, len: u64) -> Vec<u8> 
     out
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.stat0
 priv fn stat_buffer() -> Vec<i64> {
     let v: Vec<i64> = Vec.with_capacity(14u64)
     for _ in 0u64..14u64 { v.push(0i64) }
     v
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.stat0
 priv fn stat_of(path: [u8], follow: bool) -> (i64, Vec<i64>) needs { AotBridgeC } {
     let st = stat_buffer()
     let rc = AotBridgeC.posix_stat(path, if follow { 1i32 } else { 0i32 }, mut st.items.slice_mut(0u64, 14u64))
     (rc, st)
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.fstat0
 priv fn fstat_of(fd: i32) -> (i64, Vec<i64>) needs { AotBridgeC } {
     let st = stat_buffer()
     let rc = AotBridgeC.posix_fstat(fd, mut st.items.slice_mut(0u64, 14u64))
@@ -167,6 +187,7 @@ priv fn fstat_of(fd: i32) -> (i64, Vec<i64>) needs { AotBridgeC } {
 }
 
 /// `mode, ino, dev, rdev, nlink, uid, gid, size, atime, mtime, ctime` into a `UnixFileAttributes`.
+/// @derived sun/nio/fs/UnixFileAttributes
 priv fn fill_attributes(mut state: VmState, classes: [LoadedClass], attrs: u32, st: [i64]) {
     set_field(mut state, classes, attrs, "st_mode", jval_int(st[0u64].to_i32()))
     set_field(mut state, classes, attrs, "st_ino", jval_long(st[1u64]))
@@ -184,13 +205,16 @@ priv fn fill_attributes(mut state: VmState, classes: [LoadedClass], attrs: u32, 
     set_field(mut state, classes, attrs, "st_ctime_nsec", jval_long(st[13u64]))
 }
 
+/// @derived sun/nio/fs/UnixFileModeAttribute, sun/nio/fs/UnixConstants.S_IFDIR
 priv fn is_dir_mode(mode: i64) -> bool { (mode & 61440i64) == 16384i64 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher
 priv fn done(mut state: VmState, v: JvmVal) -> Option<Option<JvmVal>> {
     state.native_calls += 1u64
     .Some(.Some(v))
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher
 priv fn done_void(mut state: VmState) -> Option<Option<JvmVal>> {
     state.native_calls += 1u64
     .Some(.None)
@@ -250,6 +274,7 @@ pub fn try_posix_file_native(
 }
 
 /// The file-descriptor natives shared by the three stream classes, spelled as JDK 17 and 21 declare them.
+/// @derived java/io/FileInputStream, java/io/RandomAccessFile
 priv fn is_stream_native(name: str, desc: str) -> bool {
     match name {
         "read0" => desc == "()I"
@@ -322,6 +347,7 @@ priv fn file_stream_native(
 }
 
 /// Opens `path` into the stream's `FileDescriptor`; directories are refused like the JDK's `handleOpen`.
+/// @derived java/io/RandomAccessFile.open0
 priv fn open_stream(mut state: VmState, classes: [LoadedClass], stream: JvmVal, path: [u8], flags: i32) -> () needs { AotBridgeC } fails { JvmError } {
     let descriptor = stream_descriptor(state, classes, stream)?
     let fd = AotBridgeC.posix_open(path, flags, 438i32)
@@ -334,12 +360,14 @@ priv fn open_stream(mut state: VmState, classes: [LoadedClass], stream: JvmVal, 
     set_field(mut state, classes, descriptor, "fd", jval_int(fd.to_i32()))
 }
 
+/// @derived java/io/FileOutputStream.writeBytes
 priv fn write_array(mut state: VmState, fd: i32, arr: JvmVal, off: JvmVal, len: JvmVal) -> () needs { AotBridgeC } fails { JvmError } {
     let data = array_bytes(state, arr, jval_as_int(off)?.to_u64(), jval_as_int(len)?.to_u64())?
     let n = AotBridgeC.posix_write(fd, data.view_of(), -1i64)
     if n < 0i64 { fail io_error(mut state, n) }
 }
 
+/// @derived java/io/FileOutputStream.write
 priv fn write_byte(mut state: VmState, fd: i32, v: JvmVal) -> () needs { AotBridgeC } fails { JvmError } {
     let one: Vec<u8> = [(jval_as_int(v)? & 255i32).to_u8()]
     let n = AotBridgeC.posix_write(fd, one.view_of(), -1i64)
@@ -431,6 +459,7 @@ priv fn random_access_native(
     file_stream_native(name, desc, args, classes, mut state)?
 }
 
+/// @derived java/io/FileDescriptor.close0
 priv fn close_descriptor(mut state: VmState, classes: [LoadedClass], descriptor: u32) needs { AotBridgeC } {
     let fd = read_fd_int(classes, state, descriptor)
     if fd < 0i32 { return }
@@ -460,6 +489,7 @@ priv fn descriptor_native(
     .None
 }
 
+/// @derived java/io/UnixFileSystem.createDirectory0
 priv fn bool_val(v: bool) -> JvmVal { jval_int(if v { 1i32 } else { 0i32 }) }
 
 /// @derived java/io/UnixFileSystem
@@ -564,6 +594,7 @@ priv fn unix_file_system_native(
 }
 
 /// Resolves the longest existing prefix, as the JDK's `canonicalize` does for files not created yet.
+/// @derived java/io/UnixFileSystem.canonicalize0
 priv fn canonical_path(path: [u8]) -> str needs { AotBridgeC } {
     let norm = nio_normalize_path(bytes_to_str(path))
     let buf = zeroed(4096u64)
@@ -581,8 +612,10 @@ priv fn canonical_path(path: [u8]) -> str needs { AotBridgeC } {
     norm
 }
 
+/// @derived sun/nio/fs/UnixNativeDispatcher.opendir0
 priv struct DirError { errno: i32 }
 
+/// @derived java/io/UnixFileSystem.list0
 priv fn read_directory(path: [u8]) -> Vec<str> needs { AotBridgeC } fails { DirError } {
     let err: Vec<i32> = [0i32]
     let dir = AotBridgeC.posix_opendir(path, mut err.items.slice_mut(0u64, 1u64))
@@ -722,6 +755,7 @@ priv fn dispatcher_native(
 }
 
 /// The `UnixNativeDispatcher` calls that change the file tree or a file's metadata.
+/// @derived sun/nio/fs/UnixNativeDispatcher.rename0
 priv fn dispatcher_change(
     name: str,
     desc: str,
@@ -782,6 +816,7 @@ priv fn dispatcher_change(
 }
 
 /// Moves `len` bytes between a descriptor and off-heap memory; `offset` < 0 uses the file position.
+/// @derived sun/nio/ch/UnixFileDispatcherImpl.read0, sun/nio/ch/UnixFileDispatcherImpl.write0
 priv fn transfer_memory(state: VmState, fd: i32, addr: i64, len: u64, offset: i64, writing: bool) -> i64 needs { AotBridgeC } fails { JvmError } {
     if len == 0u64 { return 0i64 }
     if writing { return AotBridgeC.posix_write_at(fd, addr.to_u64(), len, offset) }
@@ -795,6 +830,7 @@ priv fn transfer_memory(state: VmState, fd: i32, addr: i64, len: u64, offset: i6
 }
 
 /// `struct iovec[count]` at `addr`, as `readv`/`writev` use it.
+/// @derived sun/nio/ch/UnixFileDispatcherImpl.readv0, sun/nio/ch/IOVecWrapper
 priv fn transfer_vector(state: VmState, fd: i32, addr: i64, count: u64, writing: bool) -> i64 needs { AotBridgeC } fails { JvmError } {
     let total: i64 = 0i64
     for i in 0u64..count {
