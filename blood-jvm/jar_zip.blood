@@ -466,6 +466,16 @@ pub fn scan_zip_central_dir(raw_data: [u8]) -> (bool, Vec<ZipEntryRef>) fails { 
 
 /// Extract a single entry by `ZipEntryRef` from raw archive bytes (supports `.jar`, `.zip`, `.jmod`).
 pub fn extract_zip_entry(raw_data: [u8], entry: ZipEntryRef, is_jmod: bool) -> Vec<u8> fails { zip.Error } {
+    if entry.method == JIMAGE_METHOD {
+        if entry.lfh_off + entry.plain_size > raw_data.len() {
+            fail zip.Error.Truncated
+        }
+        let out: Vec<u8> = Vec.with_capacity(entry.plain_size)
+        for b in raw_data[entry.lfh_off..entry.lfh_off + entry.plain_size] {
+            out.push(b)
+        }
+        return out
+    }
     let data = if is_jmod && raw_data.len() >= 4u64 {
         raw_data[4u64..raw_data.len()]
     } else {

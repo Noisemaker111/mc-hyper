@@ -198,6 +198,22 @@ pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env 
     ""
 }
 
+/// `JAVA_VERSION="..."` of the JDK home; a home without one cannot say what it is.
+/// @derived JDK `release` file
+priv fn release_java_version(java_home: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(java_home, "release")) catch {
+        std.sys.IoError { .. } => { assert(false); return "" }
+        std.Malformed { .. } => { assert(false); return "" }
+    }
+    for line in text.lines().view_of() {
+        if line.starts_with("JAVA_VERSION=\"") && line.len() > 15u64 {
+            return line[14u64..line.len() - 1u64].clone()
+        }
+    }
+    assert(false)
+    ""
+}
+
 priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if jmods_dir.is_empty() || !fs_exists(jmods_dir) {
@@ -205,6 +221,11 @@ priv fn discover_jmod_files(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } {
     }
     let all: Vec<str> = []
     collect_files_recursive(jmods_dir, ".jmod", 2u32, mut all)
+    // `--jmods` may also name a JDK home that only ships the runtime image.
+    if all.is_empty() && fs_exists(std.path.join(jmods_dir, "lib/modules")) {
+        out.push(std.path.join(jmods_dir, "lib/modules"))
+        return out
+    }
     sort_strings(mut all)
     // Put `java.base.jmod` first for fastest core class lookup!
     for p in all.view_of() {
@@ -487,11 +508,17 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
 
     let jmods_dir = find_jmods_dir(jmods_override)
     let jmod_files = discover_jmod_files(jmods_dir)
-    let java_home = if !jmods_dir.is_empty() {
+    let java_home = if jmod_files.len() == 1u64 && jmod_files.view_of()[0u64].ends_with("/lib/modules") {
+        jmods_dir.clone()
+    } else if !jmods_dir.is_empty() {
         std.path.parent(jmods_dir) catch { NotFound { .. } => "/usr/lib/jvm/java-21" }
     } else {
         "/usr/lib/jvm/java-21"
     }
+
+    // The properties describe the class library actually loaded, read from its `release` file.
+    let java_version = release_java_version(java_home)
+    let java_feature = java_version.split(".").view_of()[0u64].clone()
 
     // 6. Standard JVM system properties (pack `-D` props take precedence if duplicated later)
     let base_props: Vec<(str, str)> = [
@@ -500,9 +527,9 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         ("user.home", pack_dir.clone()),
         ("user.name", "mchyper"),
         ("java.io.tmpdir", "/tmp"),
-        ("java.version", "21.0.5"),
-        ("java.specification.version", "21"),
-        ("java.runtime.version", "21.0.5+blood"),
+        ("java.version", java_version.clone()),
+        ("java.specification.version", move java_feature),
+        ("java.runtime.version", "$java_version+blood"),
         ("java.vm.name", "Blood JVM"),
         ("java.vm.vendor", "MC Hyper"),
         ("os.name", "Linux"),

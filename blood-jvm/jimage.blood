@@ -1,0 +1,81 @@
+/// Index of a JDK runtime image (`<java-home>/lib/modules`, jimage 1.0). JDK 25 ships no `.jmod` files.
+namespace jvm
+
+/// Stands in the zip compression-method field for a resource stored raw inside an image.
+pub const JIMAGE_METHOD: u16 = 0xfffeu16
+
+/// @derived OpenJDK libjimage `ImageLocation`: one module resource and where its bytes sit
+pub struct ImageResource {
+    pub module: str
+    pub path: str
+    pub offset: u64
+    pub size: u64
+}
+
+pub enum ImageError {
+    Bad { why: str }
+}
+
+/// @derived OpenJDK libjimage little-endian u32
+priv fn ji_u32(d: [u8], p: u64) -> u64 fails { ImageError } {
+    if p + 4u64 > d.len() { fail ImageError.Bad { why: "truncated" } }
+    d[p].to_u64() | (d[p + 1u64].to_u64() << 8u64) | (d[p + 2u64].to_u64() << 16u64) | (d[p + 3u64].to_u64() << 24u64)
+}
+
+/// @derived OpenJDK libjimage `ImageStrings` NUL-terminated names
+priv fn ji_string(d: [u8], base: u64, off: u64) -> str fails { ImageError } {
+    let start = base + off
+    let end = start
+    while end < d.len() && d[end] != 0u8 { end += 1u64 }
+    if end >= d.len() { fail ImageError.Bad { why: "unterminated string" } }
+    std.text.from_utf8_slice(d[start..end]) catch {
+        std.Malformed { .. } => fail ImageError.Bad { why: "non UTF-8 name" }
+    }
+}
+
+/// @derived OpenJDK libjimage `ImageFileReader` header, offsets table and compressed location attributes
+pub fn read_jdk_image(d: [u8]) -> Vec<ImageResource> fails { ImageError } {
+    if ji_u32(d, 0u64)? != 0xcafedadau64 { fail ImageError.Bad { why: "not a little-endian jimage file" } }
+    if ji_u32(d, 4u64)? != 0x00010000u64 { fail ImageError.Bad { why: "unsupported jimage version" } }
+    let table_len = ji_u32(d, 16u64)?
+    let offsets_base = 28u64 + table_len * 4u64
+    let locations_base = offsets_base + table_len * 4u64
+    let strings_base = locations_base + ji_u32(d, 20u64)?
+    let data_base = strings_base + ji_u32(d, 24u64)?
+    let out: Vec<ImageResource> = []
+    for i in 0u64..table_len {
+        let p = locations_base + ji_u32(d, offsets_base + i * 4u64)?
+        // Attributes 1..7: module, parent, base, extension, offset, compressed size, uncompressed size.
+        let attrs: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        while p < strings_base && d[p] != 0u8 {
+            let kind = (d[p] >> 3u8).to_u64()
+            let len = (d[p] & 7u8).to_u64() + 1u64
+            if kind > 7u64 || p + 1u64 + len > strings_base { fail ImageError.Bad { why: "bad location attribute" } }
+            let v = 0u64
+            for k in 0u64..len { v = (v << 8u64) | d[p + 1u64 + k].to_u64() }
+            attrs[kind] = v
+            p += 1u64 + len
+        }
+        let module = ji_string(d, strings_base, attrs.view_of()[1u64])?
+        // `/packages/*` and `/modules/*` are the image's directory records, not resources.
+        if module.is_empty() || module == "modules" || module == "packages" { continue }
+        if attrs.view_of()[6u64] != 0u64 { fail ImageError.Bad { why: "compressed resources are not supported" } }
+        let path = ""
+        let parent = ji_string(d, strings_base, attrs.view_of()[2u64])?
+        if !parent.is_empty() {
+            path.push(parent)
+            path.push("/")
+        }
+        path.push(ji_string(d, strings_base, attrs.view_of()[3u64])?)
+        let ext = ji_string(d, strings_base, attrs.view_of()[4u64])?
+        if !ext.is_empty() {
+            path.push(".")
+            path.push(ext)
+        }
+        let offset = data_base + attrs.view_of()[5u64]
+        let size = attrs.view_of()[7u64]
+        if offset + size > d.len() { fail ImageError.Bad { why: "resource outside the file" } }
+        out.push(ImageResource { module: move module, path: move path, offset, size })
+    }
+    move out
+}

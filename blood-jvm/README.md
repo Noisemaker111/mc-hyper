@@ -23,6 +23,8 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 
 `blood-jvm run-pack --pack <server dir> --jmods <JDK jmods> [--entry pkg/Main] [--no-weave] [--trace-exceptions] [--profile-ops]` executes the pack's real classpath and stops at the first thing it cannot run (`PACK_BLOCKER`, with the Java stack). The default step ceiling is 100 billion (`--max-steps`).
 
+`--jmods` also takes a JDK home that only ships `lib/modules` (JDK 25), and arguments after `--` go to the entry class's `main`. The `java.version` properties come from that JDK's `release` file.
+
 How it executes:
 
 - Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.

@@ -804,9 +804,16 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let trace_loads = false
     let trace_exceptions = false
     let profile_ops = false
+    let program_args: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
-        if (args[i] == "--pack" || args[i] == "run-pack") && i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+        if args[i] == "--" {
+            // Everything after `--` goes to the program's `main`, replacing the pack's own arguments.
+            for a in args[i + 1u64..args.len()] {
+                program_args.push(a.clone())
+            }
+            break
+        } else if (args[i] == "--pack" || args[i] == "run-pack") && i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
             if args[i] == "--pack" {
                 pack_dir = args[i + 1u64].clone()
                 i += 2u64
@@ -852,7 +859,7 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     if pack_dir.is_empty() {
-        write_line("usage: blood-jvm run-pack --pack <MODPACK_DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] [--entry CLASS] [--max-steps N]")?
+        write_line("usage: blood-jvm run-pack --pack <MODPACK_DIR> [--jmods DIR] [--aot-cache DIR] [--weave|--no-weave] [--entry CLASS] [--max-steps N] [-- PROGRAM_ARGS...]")?
         return 1u8
     }
 
@@ -926,8 +933,9 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
-    let arg_refs: Vec<u32> = Vec.with_capacity(spec.program_args.len())
-    for pa in spec.program_args.view_of() {
+    let main_argv = if program_args.is_empty() { spec.program_args.view_of() } else { program_args.view_of() }
+    let arg_refs: Vec<u32> = Vec.with_capacity(main_argv.len())
+    for pa in main_argv {
         arg_refs.push(vm.state.heap.alloc_string(pa.clone()))
     }
     let args_arr_ref = vm.state.heap.alloc_ref_array(move arg_refs)

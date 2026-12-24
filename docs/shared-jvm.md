@@ -30,8 +30,8 @@ System.out.println("BENCH " + (long) (sum * 1000000)); // 319992101
 
 1. `blood-jvm` gets one native hook: a host registers handlers for `(owner, name, descriptor)` and
    `System.load`, and can read fields, strings and arrays, call Java and throw.
-2. `blood-jvm` takes `jimage.blood` and `jdk_home.blood` (JDK 25 has no `.jmod`; 26.3 needs this),
-   then `vfs.blood` and `vfs_boundary.blood` (jar paths and resources).
+2. Done: `blood-jvm` reads a JDK's `lib/modules` (`jimage.blood`), so `--jmods <JDK 25 home>` works.
+   Next: `vfs.blood` and `vfs_boundary.blood` (jar paths and resources).
 3. `blood-client-runtime/package.blood` depends on `jvm` by path and keeps only the LWJGL, off-heap
    memory and `c/` files. Its `jdk_boundary*.blood`, `runtime_vm.blood`, `classfile.blood` and
    `jar_zip.blood` are deleted.
@@ -39,4 +39,18 @@ System.out.println("BENCH " + (long) (sum * 1000000)); // 319992101
 Open: the path dependency crosses two repos, so worktrees and the `door` runner need the sibling
 checkout at the same relative place. Settle that before step 3.
 
-`run-pack` with a relative `--pack` fails in `Mth.<clinit>` with `default directory must be absolute`.
+## Clients on blood-jvm today
+
+A directory holding the client as `server.jar` plus `libraries/`:
+
+```sh
+blood-jvm run-pack --pack <dir> --entry net/minecraft/client/main/Main --jmods <JDK jmods or home> --no-weave \
+  -- --version x --accessToken 0 --assetsDir . --gameDir . --username x
+```
+
+| client | JDK | classes | bytecode ops | stops at |
+|---|---|---:|---:|---|
+| 1.21.1 | 21 | 3747 | 4.08 G (471 s, 3.7 GB RSS, host at load ~20) | `AtomicReference.setPlain`, in DataFixerUpper's type rewrite |
+| 26.3 | 25 | 134 | 32.9 k | `Class.getResource` (log4j start-up) |
+
+No frame is drawn: LWJGL natives are not wired into blood-jvm yet (step 1).

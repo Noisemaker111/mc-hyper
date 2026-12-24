@@ -388,7 +388,55 @@ pub fn ClassPathIndex.add_archive(
     mut stats: ClassPathStats,
 ) needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    if path.ends_with("/lib/modules") {
+        index_jdk_image(mut cp, raw.view_of(), path, mut stats)
+        return
+    }
     index_archive_bytes(mut cp, raw.view_of(), path, "", 0xffff_ffffu32, kind, 0u32, mut stats)
+}
+
+/// One classpath archive per module of the image, all reading the same file.
+/// An unreadable image stops the run: without it there is no class library.
+/// @derived OpenJDK libjimage module resource set
+priv fn index_jdk_image(mut cp: ClassPathIndex, raw: [u8], path: str, mut stats: ClassPathStats) {
+    let .Ok(found) = try read_jdk_image(raw) else {
+        // Nothing is indexed, so the run stops on the first JDK class with this line above it.
+        assert(false)
+        return
+    }
+    let modules: Map<str, u32> = Map.new()
+    for r in found.view_of() {
+        let aidx = if modules.lookup(r.module) is .Some(a) { a } else {
+            let a = cp.archives.len().to_u32()
+            cp.archives.push(IndexedArchive {
+                path: path.clone(),
+                kind: .JdkJmod,
+                is_jmod: true,
+                nested_entry: "",
+                parent_archive: 0xffff_ffffu32,
+                module_name: r.module.clone(),
+            })
+            stats.archives_indexed += 1u64
+            modules.insert(r.module.clone(), a)
+            a
+        }
+        let loc = ClassLoc { archive_idx: aidx, method: JIMAGE_METHOD, crc32: 0u32, comp_size: r.size, plain_size: r.size, lfh_off: r.offset }
+        if r.path == "module-info.class" {
+            for mp in parse_module_info_provides(raw[r.offset..r.offset + r.size]).view_of() {
+                register_service_providers(mut cp, mp.0, mp.1.view_of())
+                stats.services_indexed += mp.1.len()
+            }
+        } else if r.path.ends_with(".class") {
+            let cname = r.path[0u64..r.path.len() - 6u64].clone()
+            if !cp.class_entries.contains(cname) {
+                cp.class_entries.insert(move cname, loc)
+                stats.classes_indexed += 1u64
+                stats.jmod_indexed += 1u64
+            }
+        } else if !cp.resource_entries.contains(r.path) {
+            cp.resource_entries.insert(r.path.clone(), loc)
+        }
+    }
 }
 
 /// @derived JVMS §4.7.25
@@ -592,6 +640,15 @@ pub fn build_archive_classpath(entries: [(str, PackSourceKind)]) -> (ClassPathIn
 }
 
 priv fn get_cached_archive_bytes(mut cp: ClassPathIndex, aidx: u32) -> Option<u64> needs { std.sys.Fs } {
+    // Every module of a JDK image is the same file: cache it once, under its first module.
+    let image = cp.archives.view_of()[aidx.to_u64()].path.clone()
+    if image.ends_with("/lib/modules") {
+        for i in 0u64..cp.cache_keys.len() {
+            if cp.archives.view_of()[cp.cache_keys.view_of()[i].to_u64()].path == image {
+                return .Some(i)
+            }
+        }
+    }
     for i in 0u64..cp.cache_keys.len() {
         if cp.cache_keys.view_of()[i] == aidx {
             return .Some(i)
@@ -625,7 +682,7 @@ priv fn get_cached_archive_bytes(mut cp: ClassPathIndex, aidx: u32) -> Option<u6
         let evict_idx: u64 = 0u64
         for i in 0u64..cp.cache_keys.len() {
             let ki = cp.cache_keys.view_of()[i].to_u64()
-            if !cp.archives.view_of()[ki].path.ends_with("java.base.jmod") {
+            if !cp.archives.view_of()[ki].path.ends_with("java.base.jmod") && !cp.archives.view_of()[ki].path.ends_with("/lib/modules") {
                 evict_idx = i
                 break
             }
