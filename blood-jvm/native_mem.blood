@@ -16,15 +16,61 @@ priv fn array_start(offset: i64) -> u64 {
     if offset >= 16i64 { (offset - 16i64).to_u64() } else { 0u64 }
 }
 
+/// Element width in bytes and length of a primitive array, `.None` for anything else.
+/// @derived jdk/internal/misc/Unsafe.arrayIndexScale
+priv fn primitive_layout(heap: JvmHeap, base: u32) -> Option<(u64, u64)> {
+    match heap.kinds.view_of()[base.to_u64() - 1u64] {
+        .ByteArray { idx } => .Some((1u64, heap.byte_arrays.view_of()[idx.to_u64()].len()))
+        .CharArray { idx } => .Some((2u64, heap.char_arrays.view_of()[idx.to_u64()].len()))
+        .ShortArray { idx } => .Some((2u64, heap.short_arrays.view_of()[idx.to_u64()].len()))
+        .IntArray { idx } => .Some((4u64, heap.int_arrays.view_of()[idx.to_u64()].len()))
+        .FloatArray { idx } => .Some((4u64, heap.float_arrays.view_of()[idx.to_u64()].len()))
+        .LongArray { idx } => .Some((8u64, heap.long_arrays.view_of()[idx.to_u64()].len()))
+        .DoubleArray { idx } => .Some((8u64, heap.double_arrays.view_of()[idx.to_u64()].len()))
+        _ => .None
+    }
+}
+
+/// @derived JVMS §2.3 the bits of one primitive array element
+priv fn element_bits(heap: JvmHeap, base: u32, at: u64) -> u64 {
+    match heap.kinds.view_of()[base.to_u64() - 1u64] {
+        .ByteArray { idx } => heap.byte_arrays.view_of()[idx.to_u64()].view_of()[at].to_u8().to_u64()
+        .CharArray { idx } => heap.char_arrays.view_of()[idx.to_u64()].view_of()[at].to_u64()
+        .ShortArray { idx } => heap.short_arrays.view_of()[idx.to_u64()].view_of()[at].to_u16().to_u64()
+        .IntArray { idx } => heap.int_arrays.view_of()[idx.to_u64()].view_of()[at].to_u32().to_u64()
+        .FloatArray { idx } => std.f32.to_bits(heap.float_arrays.view_of()[idx.to_u64()].view_of()[at]).to_u64()
+        .LongArray { idx } => heap.long_arrays.view_of()[idx.to_u64()].view_of()[at].to_u64()
+        .DoubleArray { idx } => std.f64.to_bits(heap.double_arrays.view_of()[idx.to_u64()].view_of()[at])
+        _ => 0u64
+    }
+}
+
+/// @derived JVMS §2.3 the bits of one primitive array element
+priv fn set_element_bits(mut heap: JvmHeap, base: u32, at: u64, bits: u64) {
+    match heap.kinds.view_of()[base.to_u64() - 1u64] {
+        .ByteArray { idx } => { heap.byte_arrays[idx.to_u64()][at] = (bits & 0xffu64).to_u8().to_i8() }
+        .CharArray { idx } => { heap.char_arrays[idx.to_u64()][at] = (bits & 0xffffu64).to_u16() }
+        .ShortArray { idx } => { heap.short_arrays[idx.to_u64()][at] = (bits & 0xffffu64).to_u16().to_i16() }
+        .IntArray { idx } => { heap.int_arrays[idx.to_u64()][at] = (bits & 0xffff_ffffu64).to_u32().to_i32() }
+        .FloatArray { idx } => { heap.float_arrays[idx.to_u64()][at] = std.f32.from_bits((bits & 0xffff_ffffu64).to_u32()) }
+        .LongArray { idx } => { heap.long_arrays[idx.to_u64()][at] = bits.to_i64() }
+        .DoubleArray { idx } => { heap.double_arrays[idx.to_u64()][at] = std.f64.from_bits(bits) }
+        _ => {}
+    }
+}
+
 /// @derived jdk/internal/misc/Unsafe.getX: `width` little-endian bytes, `.None` when the base is not handled here
 priv fn load_bits(state: VmState, base: u32, offset: i64, width: u64) -> Option<u64> needs { AotBridgeC } {
     if base == 0u32 { return .Some(AotBridgeC.mem_peek(offset.to_u64(), width.to_u32())) }
-    let .ByteArray { idx } = state.heap.kinds.view_of()[base.to_u64() - 1u64] else { return .None }
-    let arr = state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    let .Some(layout) = primitive_layout(state.heap, base) else { return .None }
     let start = array_start(offset)
     let bits: u64 = 0u64
     for k in 0u64..width {
-        if start + k < arr.len() { bits = bits | (arr[start + k].to_u8().to_u64() << (k * 8u64)) }
+        let at = start + k
+        if at / layout.0 < layout.1 {
+            let byte = (element_bits(state.heap, base, at / layout.0) >> ((at % layout.0) * 8u64)) & 0xffu64
+            bits = bits | (byte << (k * 8u64))
+        }
     }
     .Some(bits)
 }
@@ -35,12 +81,14 @@ priv fn store_bits(mut state: VmState, base: u32, offset: i64, width: u64, bits:
         AotBridgeC.mem_poke(offset.to_u64(), width.to_u32(), bits)
         return true
     }
-    let .ByteArray { idx } = state.heap.kinds.view_of()[base.to_u64() - 1u64] else { return false }
+    let .Some(layout) = primitive_layout(state.heap, base) else { return false }
     let start = array_start(offset)
-    let len = state.heap.byte_arrays.view_of()[idx.to_u64()].len()
     for k in 0u64..width {
-        if start + k < len {
-            state.heap.byte_arrays[idx.to_u64()][start + k] = ((bits >> (k * 8u64)) & 0xffu64).to_u8().to_i8()
+        let at = start + k
+        if at / layout.0 < layout.1 {
+            let shift = (at % layout.0) * 8u64
+            let kept = element_bits(state.heap, base, at / layout.0) & (0xffff_ffff_ffff_ffffu64 ^ (0xffu64 << shift))
+            set_element_bits(mut state.heap, base, at / layout.0, kept | (((bits >> (k * 8u64)) & 0xffu64) << shift))
         }
     }
     true
