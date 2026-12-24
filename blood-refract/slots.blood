@@ -135,7 +135,7 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
     d.set_int(stack, "itemId", mapped)
     let kept = d.list()
     if d.find(stack, "components") is .Some(list) {
-        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects"]
+        let safe = ["custom_data", "max_stack_size", "max_damage", "damage", "unbreakable", "custom_name", "item_name", "lore", "enchantments", "repair_cost", "stored_enchantments", "enchantment_glint_override", "potion_contents", "dyed_color", "map_id", "base_color", "banner_patterns", "fireworks", "firework_explosion", "suspicious_stew_effects", "trim"]
         for i in 0..d.count(list) {
             let c = d.at(list, i)
             let kind = d.string(c, "type")
@@ -145,6 +145,7 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
             if t.proto >= P_1_21_5 && kind == "dyed_color" {
                 if d.find(c, "data") is .Some(data) && d.find(data, "color") is .Some(rgb) { d.set(c, "data", rgb) }
             }
+            if kind == "trim" && (d.find(c, "data") is .None || d.find(c, "data") is .Some(data) && !remap_trim(t, mut d, data)) { continue }
             if !t.enchantments.is_empty() && (kind == "enchantments" || kind == "stored_enchantments") {
                 if d.find(c, "data") is .Some(data) { remap_enchantments(t, enchantments, mut d, data) }
             }
@@ -163,6 +164,22 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
     d.set_int(stack, "removedComponentCount", 0)
     let none = d.list()
     d.set(stack, "removeComponents", none)
+}
+
+/// Numbers a trim's material and pattern as the client does; false when it has no such one.
+priv fn remap_trim(t: Tables, mut d: Doc, data: u32) -> bool {
+    for part in 0..2 {
+        let .Some(holder) = d.find(data, if part == 0 { "material" } else { "pattern" }) else { return false }
+        let name = if part == 0 { "materialId" } else { "patternId" }
+        if d.find(holder, name).is_none() { return false }
+        let id = d.num(holder, name)
+        let count = if part == 0 { t.trim_materials.len() } else { t.trim_patterns.len() }
+        if id < 0 || id.to_u64() >= count { return false }
+        let to = if part == 0 { t.trim_materials[id.to_u64()] } else { t.trim_patterns[id.to_u64()] }
+        if to < 0 { return false }
+        d.set_int(holder, name, to.to_i64())
+    }
+    true
 }
 
 /// The client's own number for a server enchantment, or -1. `server` is the server's order.

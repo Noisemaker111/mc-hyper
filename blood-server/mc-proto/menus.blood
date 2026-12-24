@@ -511,8 +511,7 @@ priv fn grind(a: Cell, b: Cell) -> Cell {
     from
 }
 
-/// What the station's inputs (`cells[0..out]`) make. A smithing trim is a component the server
-/// does not hold, so it offers nothing.
+/// What the station's inputs (`cells[0..out]`) make.
 ///
 /// @derived net/minecraft/world/inventory/ItemCombinerMenu.createResult
 priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
@@ -526,8 +525,13 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
     }
     if block == BLOCK_MENU_SMITHING_TABLE {
         if cells[0].stack.is_empty() || cells[1].stack.is_empty() || cells[2].stack.is_empty() { return empty_cell() }
-        let .Some(out) = smithing_result(cells[0].stack.item_id, cells[1].stack.item_id, cells[2].stack.item_id) else { return empty_cell() }
-        return Cell { stack: ItemStack { item_id: out, count: 1, data: cells[1].stack.data }, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
+        let made: ItemStack = if smithing_result(cells[0].stack.item_id, cells[1].stack.item_id, cells[2].stack.item_id) is .Some(out) {
+            ItemStack { item_id: out, count: 1, data: cells[1].stack.data }
+        } else {
+            trimmed(cells[0].stack, cells[1].stack, cells[2].stack)
+        }
+        if made.is_empty() { return empty_cell() }
+        return Cell { stack: made, name: cells[1].name.clone(), enchants: cells[1].enchants.clone() }
     }
     if block == BLOCK_MENU_GRINDSTONE { return grind(cells[0], cells[1]) }
     if block == BLOCK_MENU_LOOM {

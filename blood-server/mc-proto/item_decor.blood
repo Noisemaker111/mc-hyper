@@ -1,5 +1,5 @@
 /// The components the loom, the cartography table and the coded crafting recipes put on a stack:
-/// dye colour, banner patterns, map, stew effect, fireworks and pot sherds, in their 1.21.1 wire
+/// dye colour, banner patterns, map, stew effect, fireworks, pot sherds and armour trim, in their 1.21.1 wire
 /// and NBT forms.
 ///
 /// @derived net/minecraft/core/component/DataComponents.register
@@ -135,6 +135,7 @@ pub fn decor_count(data: ItemData) -> i32 {
     if data.base_color > 0 { n += 1 }
     if data.banner != 0u64 { n += 1 }
     if data.pot != 0u64 { n += 1 }
+    if data.trim > 0 { n += 1 }
     if data.stew > 0 { n += 1 }
     if data.fire_meta != 0u32 { n += 1 }
     if data.fire_meta == 0u32 && star_at(data, 0u64).present() { n += 1 }
@@ -180,6 +181,13 @@ pub fn write_decor(mut out: std.bytes.Bytes, data: ItemData) {
             write_varint(mut out, (layer & 63u64).to_u32().to_i32())
             write_varint(mut out, ((layer >> 6u64) & 15u64).to_u32().to_i32())
         }
+    }
+    if data.trim > 0 {
+        write_varint(mut out, COMPONENT_TRIM)
+        // Both are registry holders: the id plus one.
+        write_varint(mut out, data.trim & 255)
+        write_varint(mut out, data.trim >> 8)
+        write_bool(mut out, true) // show_in_tooltip
     }
     if data.pot != 0u64 {
         write_varint(mut out, COMPONENT_POT_DECORATIONS)
@@ -263,6 +271,17 @@ pub fn read_decor(buf: [u8], pos: u64, component: i32, mut data: ItemData) -> Op
         }
         return .Some(at)
     }
+    if component == COMPONENT_TRIM {
+        let (material, p) = read_varint(buf, pos)?
+        let (pattern, after) = read_varint(buf, p)?
+        let (show, end) = read_bool(buf, after)?
+        // Only the registered trims are held, not ones defined inline.
+        if !show || material <= 0 || material.to_i64().to_u64() > TRIM_MATERIAL_ITEM.len() || pattern <= 0 || pattern.to_i64().to_u64() > TRIM_PATTERN_ITEM.len() {
+            fail WireError.InvalidData
+        }
+        data.trim = material | pattern << 8
+        return .Some(end)
+    }
     if component == COMPONENT_POT_DECORATIONS {
         let (n, p) = read_varint(buf, pos)?
         if n != 4 { fail WireError.InvalidData }
@@ -343,6 +362,12 @@ pub fn push_decor(mut comps: anvil.NbtCompound, data: ItemData) {
             layers.push(anvil.NbtTag.Compound { compound: move one })
         }
         comps.push("minecraft:banner_patterns", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move layers) })
+    }
+    if data.trim > 0 {
+        let one = anvil.NbtCompound.with_capacity(2u64)
+        one.push("material", anvil.NbtTag.String { v: "minecraft:${nth_word(TRIM_MATERIAL_NAMES, ((data.trim & 255) - 1).to_i64().to_u64())}" })
+        one.push("pattern", anvil.NbtTag.String { v: "minecraft:${nth_word(TRIM_PATTERN_NAMES, ((data.trim >> 8) - 1).to_i64().to_u64())}" })
+        comps.push("minecraft:trim", anvil.NbtTag.Compound { compound: move one })
     }
     if data.pot != 0u64 {
         let sherds: Vec<anvil.NbtTag> = []
@@ -451,6 +476,11 @@ pub fn read_decor_nbt(comps: anvil.NbtCompound, mut data: ItemData) {
             }
         }
         if whole { data.banner = banner }
+    }
+    if comps.find_index("minecraft:trim") is .Some(at) && comps.entries[at].tag is .Compound { compound: one }
+        && word_at(TRIM_MATERIAL_NAMES, field_str(one, "material")) is .Some(m) && word_at(TRIM_PATTERN_NAMES, field_str(one, "pattern")) is .Some(p)
+    {
+        data.trim = (m.to_u32().to_i32() + 1) | (p.to_u32().to_i32() + 1) << 8
     }
     let sherds = list_of(comps, "minecraft:pot_decorations")
     if sherds.len() == 4u64 {

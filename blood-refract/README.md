@@ -66,8 +66,8 @@ under the recipe's name.
 uncounted chunk palettes, clock updates and fluid counts (26.1), and input packets for sneaking and
 attacking. Their clicks carry item hashes; the server keeps its own stacks and corrects any slot.
 
-Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew)
-keep those components on 1.21.1 to 26.4.1 clients. Not translated: clients before 1.20.5 see the plain
+Decorated items (dye colour, banner patterns, shield colour, map id, fireworks, suspicious stew,
+armour trim renumbered to the client's own registries) keep those components on 1.21.1 to 26.4.1 clients. Not translated: clients before 1.20.5 see the plain
 item (no old-NBT form is written), pot sherds are dropped on every client but 1.21–1.21.1, and
 creative-mode copies from a translated client lose all components. 1.20.5/1.20.6 decoration is
 untested: minecraft-data's 1.20.6 recipe list has one serializer a stock server does not, so the

@@ -39,6 +39,7 @@ const WINDOWS = [
   { block: 'beacon', menu: 'beacon', size: 1, give: [['diamond', 1]], expect: { 0: 'diamond' }, old: 'minecraft:beacon' },
   { block: 'grindstone', menu: 'grindstone', size: 3, give: [['iron_pickaxe', 1], ['iron_pickaxe', 1]], expect: { 0: 'iron_pickaxe', 1: 'iron_pickaxe', 2: 'iron_pickaxe' }, old: 'grid' },
   { block: 'smithing_table', menu: 'smithing', size: 4, give: [['netherite_upgrade_smithing_template', 1], ['diamond_sword', 1], ['netherite_ingot', 1]], expect: { 0: 'netherite_upgrade_smithing_template', 1: 'diamond_sword', 2: 'netherite_ingot', 3: 'netherite_sword' }, old: 'grid' },
+  { block: 'smithing_table', menu: 'smithing', size: 4, give: [['coast_armor_trim_smithing_template', 1], ['iron_chestplate', 1], ['gold_ingot', 1]], expect: { 3: 'iron_chestplate' }, trim: ['gold', 'coast'], old: 'grid' },
   { block: 'stonecutter', menu: 'stonecutter', size: 2, give: [['sandstone', 1]], button: 0, expect: { 0: 'sandstone' }, made: 1, old: null },
   { block: 'loom', menu: 'loom', size: 4, give: [['white_banner', 1]], expect: { 0: 'white_banner' }, old: null },
   { block: 'cartography_table', menu: 'cartography_table', size: 3, give: [['filled_map', 1]], expect: { 0: 'filled_map' }, old: null }
@@ -117,6 +118,13 @@ module.exports = async function windows ({ client, version, data, source, admin,
     for (const [slot, name] of Object.entries(w.expect ?? {})) {
       assert.ok(present(items[slot]), `${what}: slot ${slot} is empty, wanted ${name}`)
       assert.equal(stackKey(items[slot]), stackKey(held.get(id(name))), `${what}: slot ${slot}, wanted ${name}`)
+    }
+    // Clients that read components are told the trim by their own registry numbers.
+    if (w.trim && data.version.version >= 766) {
+      const registries = JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8')).registries
+      const [material, pattern] = w.trim.map((name, i) => registries[`minecraft:trim_${i ? 'pattern' : 'material'}`].entries.findIndex(e => e.key === `minecraft:${name}`))
+      const sent = items[3].components.find(c => c.type === 'trim')?.data
+      assert.deepEqual([sent?.material.materialId, sent?.pattern.patternId], [material, pattern], `${what}: trim`)
     }
     if (w.made !== undefined) assert.ok(present(items[w.made]), `${what}: no result`)
     results.push(w.block)

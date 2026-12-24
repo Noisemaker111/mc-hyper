@@ -15,6 +15,7 @@ const stockData = join(process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchy
 const BOTS = Number(process.env.BOTS ?? 8)
 const EMPTY = { itemCount: 0 }
 const json = path => JSON.parse(readFileSync(path, 'utf8'))
+const stockCapture = json(join(process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract'), '1.21.1/capture.json'))
 const id = name => data.itemsByName[name.replace('minecraft:', '')].id
 const tags = new Map()
 const tag = name => {
@@ -75,6 +76,7 @@ function cases () {
   out.push({ name: 'grind two pickaxes', block: 'grindstone', hotbar: [[id('iron_pickaxe'), 1], [id('iron_pickaxe'), 1]], clicks: [['shift', 0], ['shift', 1]] })
   out.push({ name: 'shulker refuses shulker', block: 'white_shulker_box', hotbar: [[id('red_shulker_box'), 1]], clicks: [['left', 'hotbar', 0], ['left', 'menu', 0]] })
   out.push({ name: 'split and gather', block: 'chest', hotbar: [[id('stone'), 33]], clicks: [['right', 'hotbar', 0], ['left', 'menu', 3], ['right', 'hotbar', 0], ['right', 'menu', 4], ['left', 'menu', 5], ['left', 'menu', 4], ['double', 'menu', 4]] })
+  trimCases(out)
   anvilCases(out)
   dragCases(out)
   wearCases(out)
@@ -218,6 +220,28 @@ function decorCases (out) {
   loom('unpicked', [[id('white_banner'), 1], [dye('red'), 1]], undefined)
 }
 
+// Every pattern and material on real armour: stacked on what a piece already wears, and refused.
+function trimCases (out) {
+  const synced = kind => stockCapture.registries[`minecraft:trim_${kind}`].entries.map(e => e.key.slice(10))
+  const patterns = synced('pattern')
+  const materials = synced('material')
+  const part = (kind, name, field) => id(json(join(stockData, `trim_${kind}`, `${name}.json`))[field])
+  const armour = tag('minecraft:trimmable_armor')
+  const smith = (name, hotbar) => out.push({ name: `trim ${name}`, block: 'smithing_table', hotbar, clicks: [['shift', 0], ['shift', 1], ['shift', 2], ['shift', 3]] })
+  for (let i = 0; i < Math.max(patterns.length, armour.length); i++) {
+    const pattern = patterns[i % patterns.length]
+    const material = materials[i % materials.length]
+    smith(`${pattern} ${material} on ${data.items[armour[i % armour.length]].name}`, [[part('pattern', pattern, 'template_item'), 1], [armour[i % armour.length], 1], [part('material', material, 'ingredient'), 1]])
+  }
+  const worn = (trim, extra = {}) => [id('netherite_chestplate'), 1, [], 'Kept', { trim, damage: 12, ...extra }]
+  const again = (name, pattern, material) => smith(name, [[part('pattern', pattern, 'template_item'), 1], worn([materials.indexOf('gold'), patterns.indexOf('coast')]), [part('material', material, 'ingredient'), 1]])
+  again('same trim refused', 'coast', 'gold')
+  again('new material', 'coast', 'iron')
+  again('new pattern', 'wild', 'gold')
+  smith('upgrade keeps trim', [[id('netherite_upgrade_smithing_template'), 1], [id('diamond_chestplate'), 1, [], undefined, { trim: [0, 1] }], [id('netherite_ingot'), 1]])
+  smith('not armour', [[part('pattern', 'coast', 'template_item'), 1], [id('diamond_sword'), 1], [part('material', 'gold', 'ingredient'), 1]])
+}
+
 function dragCases (out) {
   const drag = (name, block, kind, slots, count = 33, before = []) => out.push({ name: `drag ${name}`, block, hotbar: [[id('stone'), count], [id('stone'), 60], [id('coal'), 9]], clicks: [...before, ['left', 'hotbar', 0], ['drag', kind, slots]] })
   drag('split five', 'chest', 0, [0, 1, 2, 3, 4])
@@ -252,12 +276,13 @@ const stack = ([item, count, enchants, name, parts = {}]) => {
   if (name) components.push({ type: 'custom_name', data: { type: 'string', value: name } })
   if (parts.dye !== undefined) components.push({ type: 'dyed_color', data: { color: parts.dye, showTooltip: true } })
   if (parts.map !== undefined) components.push({ type: 'map_id', data: parts.map })
+  if (parts.trim) components.push({ type: 'trim', data: { material: { materialId: parts.trim[0] }, pattern: { patternId: parts.trim[1] }, showInTooltip: true } })
   if (parts.layers) components.push({ type: 'banner_patterns', data: { layers: parts.layers.map(([patternId, colorId]) => ({ pattern: { patternId }, colorId })) } })
   if (parts.explosion) components.push({ type: 'firework_explosion', data: parts.explosion })
   return { itemCount: count, itemId: item, addedComponentCount: components.length, removedComponentCount: 0, components, removeComponents: [] }
 }
 // The components MC Hyper holds.
-const DECOR = ['dyed_color', 'map_id', 'banner_patterns', 'base_color', 'suspicious_stew_effects', 'fireworks', 'firework_explosion', 'pot_decorations']
+const DECOR = ['trim', 'dyed_color', 'map_id', 'banner_patterns', 'base_color', 'suspicious_stew_effects', 'fireworks', 'firework_explosion', 'pot_decorations']
 const extras = item => (item.components ?? []).flatMap(c => {
   if (DECOR.includes(c.type)) return [`${c.type}=${JSON.stringify(c.data)}`]
   if (c.type === 'damage' || c.type === 'repair_cost') return c.data ? [`${c.type}=${c.data}`] : []

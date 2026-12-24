@@ -630,6 +630,14 @@ for (const v of CLIENTS) {
       const dropper = registry(v, "menu").indexOf("generic_3x3");
       table("M", menus.map((id) => id < 0 ? dropper : id));
     }
+    // Clients that read components number the armour trims by their own registries.
+    if (proto(v) >= 766) {
+      for (const [tag, kind] of [["X", "trim_material"], ["Y", "trim_pattern"]]) {
+        const keys = (of: string) => stocks[of].capture!.registries[`minecraft:${kind}`].entries.map((e) => e.key);
+        const theirs = keys(v);
+        table(tag, keys(SERVER).map((name) => theirs.indexOf(name)));
+      }
+    }
     // Where the client keeps enchantments built in, their ids are its own, not the server's order.
     if (reported(v) && reportHas(stocks[v], "data_component_type") && reportHas(stocks[v], "enchantment")) {
       lines.push(`N ${reportNames(stocks[v], "enchantment").join(" ")}`);

@@ -192,6 +192,30 @@ pub fn smithing_result(template: i32, base: i32, addition: i32) -> Option<i32> {
     .None
 }
 
+/// @derived net/minecraft/world/item/armortrim/TrimPatterns.getFromTemplate
+priv fn registry_index(table: [u16], item_id: i32) -> Option<u64> {
+    for i in 0u64..table.len() {
+        if table[i].to_i32() == item_id { return .Some(i) }
+    }
+    .None
+}
+
+/// `base` trimmed with what the other two smithing slots name; empty when it already wears that trim.
+///
+/// @derived net/minecraft/world/item/crafting/SmithingTrimRecipe.assemble
+pub fn trimmed(template: ItemStack, base: ItemStack, addition: ItemStack) -> ItemStack {
+    if !item_in(TRIMMABLE_ITEMS, base.item_id) { return ItemStack.empty() }
+    // Both tables are in registry order, so they are read through.
+    let .Some(pattern) = registry_index(TRIM_PATTERN_ITEM, template.item_id) else { return ItemStack.empty() }
+    let .Some(material) = registry_index(TRIM_MATERIAL_ITEM, addition.item_id) else { return ItemStack.empty() }
+    let trim: i32 = (material.to_u32().to_i32() + 1) | (pattern.to_u32().to_i32() + 1) << 8
+    if base.data.trim == trim { return ItemStack.empty() }
+    let out: ItemStack = base
+    out.count = 1
+    out.data.trim = trim
+    out
+}
+
 /// Crafts one `name` from what `inv` holds, through any stock recipe it can supply.
 ///
 /// @derived net/minecraft/recipebook/ServerPlaceRecipe.recipeClicked
