@@ -298,7 +298,7 @@ pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> n
     vm.state.green.result = .None
     // The base is this frame: everything the scheduler and the threads push below it is per thread.
     AotBridgeC.green_base(mut vm.state.green.epoch)
-    let out = try green_schedule(mut vm, class_id, method_idx)
+    let out = try green_schedule(mut vm, class_id, method_idx, 0u64)
     // Daemons left suspended end with the VM.
     while vm.state.green.threads.len() > 0u64 {
         let left = vm.state.green.threads.pop() catch { NotFound => break }
@@ -328,8 +328,10 @@ pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> n
 }
 
 /// The scheduler. It must keep a native frame of its own, below `green_run`'s (checked when a thread starts).
+/// `rounds` is always 0: the self-call the optimizer cannot rule out stops it folding the scheduler into
+/// `green_run`, which it did in the client's build.
 /// @derived java/lang/Thread scheduling
-priv fn green_schedule(mut vm: Vm, class_id: u32, method_idx: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn green_schedule(mut vm: Vm, class_id: u32, method_idx: u64, rounds: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     while vm.state.green.fatal is .None {
         let .Some(at) = green_next(mut vm)? else { break }
         let record = vm.state.green.threads.remove(at) catch { NotFound => break }
@@ -352,6 +354,7 @@ priv fn green_schedule(mut vm: Vm, class_id: u32, method_idx: u64) needs { std.s
         let suspended = vm.state.green.threads.view_of().len() > 0u64 && vm.state.green.threads.view_of()[vm.state.green.threads.len() - 1u64].slot == slot
         if !suspended { AotBridgeC.green_drop(slot) }
     }
+    if std.u64.black_box(rounds) != 0u64 { green_schedule(mut vm, class_id, method_idx, rounds - 1u64)? }
 }
 
 // ── Monitors (JVMS §2.11.10) ────────────────────────────────────────────────
