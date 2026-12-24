@@ -20,6 +20,8 @@ pub struct MenuState {
     pub rename: str = ""
     /// Slots the cursor has been dragged over, in a drag that has not ended.
     pub drag: Vec<u64> = []
+    /// Maps whose pixels this player has been sent.
+    pub maps_sent: Vec<i32> = []
     /// The stonecutter button last pressed.
     pub pick: i32 = -1
     /// The player's ender chest, and its print as loaded from `playerdata`.
@@ -344,7 +346,7 @@ priv fn window_cells(conn: ConnState, host: WorldHost, parts: [mc_world.BlockPos
             cells.push(cell_at(conn.menu.inputs.view_of(), conn.menu.input_names.view_of(), conn.menu.input_enchants.view_of(), i))
         }
         if result_slot(block) is .Some(_) {
-            let made = station_result(conn, cells.view_of())
+            let made = station_result(conn, cells.view_of(), host.block_entities.maps)
             cells.push(move made)
         }
     } else if conn.dimension == DIM_NETHER {
@@ -514,7 +516,7 @@ priv fn grind(a: Cell, b: Cell) -> Cell {
 /// What the station's inputs (`cells[0..out]`) make.
 ///
 /// @derived net/minecraft/world/inventory/ItemCombinerMenu.createResult
-priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
+priv fn station_result(conn: ConnState, cells: [Cell], maps: MapStore) -> Cell {
     let block: u8 = conn.menu.block
     if block == BLOCK_MENU_STONECUTTER {
         if cells[0].stack.is_empty() || conn.menu.pick < 0 { return empty_cell() }
@@ -538,7 +540,7 @@ priv fn station_result(conn: ConnState, cells: [Cell]) -> Cell {
         return Cell { stack: loom_result(cells[0].stack, cells[1].stack, cells[2].stack, conn.menu.pick), name: cells[0].name.clone(), enchants: cells[0].enchants.clone() }
     }
     if block == BLOCK_MENU_CARTOGRAPHY_TABLE {
-        return Cell { stack: cartography_result(cells[0].stack, cells[1].stack), name: cells[0].name.clone(), enchants: cells[0].enchants.clone() }
+        return Cell { stack: cartography_result(cells[0].stack, cells[1].stack, maps), name: cells[0].name.clone(), enchants: cells[0].enchants.clone() }
     }
     if block == BLOCK_MENU_ANVIL { return anvil_offer(cells[0], cells[1], conn.menu.rename, conn.game_mode == 1).out }
     empty_cell()
@@ -793,7 +795,7 @@ priv fn spend_levels(mut conn: ConnState, levels: i32) {
 /// A click on a station's result slot: takes one result, or with shift as many as fit.
 ///
 /// @derived net/minecraft/world/inventory/ResultSlot.onTake
-priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Cell>, mut cursor: Cell, mode: i32) {
+priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Cell>, mut cursor: Cell, mode: i32, mut maps: MapStore) {
     let out: u64 = size - 1u64
     if cells[out].stack.is_empty() || !can_pay(conn, block, cells.view_of()) { return }
     if mode == 0 {
@@ -804,9 +806,10 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
         } else {
             return
         }
+        maps.finish(mut cursor.stack)
         pay(mut conn, block, cells.view_of())
         station_consume(conn, block, mut cells)
-        cells[out] = station_result(conn, cells.view_of())
+        cells[out] = station_result(conn, cells.view_of(), maps)
     } else if mode == 1 {
         let made: i32 = cells[out].stack.item_id
         let targets = player_slots(size, true)
@@ -821,10 +824,11 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<Ce
                 }
             }
             if room < cells[out].stack.count { break }
+            maps.finish(mut cells[out].stack)
             pay(mut conn, block, cells.view_of())
             let _ = move_into(block, size, mut cells, out, targets.view_of())
             station_consume(conn, block, mut cells)
-            cells[out] = station_result(conn, cells.view_of())
+            cells[out] = station_result(conn, cells.view_of(), maps)
         }
     }
 }
@@ -1068,7 +1072,7 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     let input: i32 = if cells.is_empty() || cells[0].stack.is_empty() { 0 } else { cells[0].stack.item_id }
     let pattern: i32 = if block != BLOCK_MENU_LOOM || cells[2].stack.is_empty() { 0 } else { cells[2].stack.item_id }
     if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out {
-        take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode)
+        take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode, mut host.block_entities.maps)
     } else if pkt.mode == 5 {
         let creative: bool = slots[actor_idx].conn.game_mode == 1
         drag_click(block, size, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt.slot, pkt.button, creative)

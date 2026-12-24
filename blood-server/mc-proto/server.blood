@@ -187,8 +187,14 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
     }
 }
 
+/// @derived net/minecraft/server/MinecraftServer.saveAllChunks
+priv fn save_maps(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !host.world_read_only && !host.block_entities.maps.save() { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save maps") }
+}
+
 /// Flushes all dirty chunks & entities to disk via `blood-anvil`, reporting errors cleanly to stderr.
 priv fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    save_maps(mut host, reason)
     if host.world_dir == "" || (host.dirty_chunk_count() == 0u64 && !host.entities_dirty) {
         return
     }
@@ -537,6 +543,7 @@ pub fn serve_live_20tps_with_rcon(
             let interval_ns: u64 = tick_now - last_tick_ns
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
+            send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64
             if autosave {
@@ -786,6 +793,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     let shared = build_shared_payloads()
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     host.max_players = cfg.max_players
+    host.block_entities.maps.load(cfg.world_dir)
     host.plugins = move plugins
     if !pack_dir.is_empty() {
         for line in host.plugin_vm.start(mut host.plugins, pack_dir).view_of() {

@@ -1,0 +1,263 @@
+/// Saved maps (`data/map_<id>.dat`): what the cartography table locks and scales, and the pixels a
+/// client is sent for the maps it carries. Exploring does not paint them yet.
+///
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData
+namespace mc_proto
+
+/// What a cartography result still asks of the map when it is taken.
+pub const MAP_POST_NONE: i32 = 0
+pub const MAP_POST_LOCK: i32 = 1
+pub const MAP_POST_SCALE: i32 = 2
+
+priv const MAP_PIXELS: u64 = 16384u64
+priv const MAP_MAX_SCALE: i32 = 4
+/// `ClientboundMapItemDataPacket`.
+priv const S2C_MAP_ITEM_DATA: i32 = 0x2C
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.load
+pub struct MapData {
+    pub dimension: str = "minecraft:overworld"
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub scale: i32 = 0
+    pub locked: bool = false
+    pub tracking: bool = true
+    pub unlimited: bool = false
+    pub colors: Vec<u8> = []
+    pub banners: Vec<anvil.NbtTag> = []
+    pub frames: Vec<anvil.NbtTag> = []
+}
+
+/// @derived net/minecraft/server/level/ServerLevel.getMapData
+pub struct MapStore {
+    /// `<world>/data`, or "" for maps that live only as long as the server.
+    pub dir: str = ""
+    pub maps: Map<i32, MapData> = Map.new()
+    pub last_id: i32 = -1
+    /// Ids made since the last save.
+    pub unsaved: Vec<i32> = []
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getInt
+priv fn map_int(c: anvil.NbtCompound, key: str) -> i32 {
+    let .Some(at) = c.find_index(key) else { return 0 }
+    match c.entries[at].tag {
+        .Byte { v } => v.to_i32(),
+        .Short { v } => v.to_i32(),
+        .Int { v } => v,
+        _ => 0,
+    }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getList
+priv fn map_list(c: anvil.NbtCompound, key: str) -> Vec<anvil.NbtTag> {
+    let .Some(at) = c.find_index(key) else { return [] }
+    let .List { list } = c.entries[at].tag else { return [] }
+    list.items.clone()
+}
+
+/// The `data` compound of one gzipped saved-data file.
+///
+/// @derived net/minecraft/world/level/storage/DimensionDataStorage.readTagFromDisk
+priv fn saved_data(path: str) -> Option<anvil.NbtCompound> needs { std.sys.Fs } {
+    let .Ok(packed) = try std.sys.Fs.read(path) else { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(packed.len() * 4u64)
+    if (try std.compress.gzip.decompress_into(packed.view_of(), 1_048_576u64, mut raw)) is .Err(_) { return .None }
+    let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return .None }
+    let .Some(at) = root.value.find_index("data") else { return .None }
+    let .Compound { compound: data } = root.value.entries[at].tag else { return .None }
+    .Some(data.clone())
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.load
+priv fn map_of(c: anvil.NbtCompound) -> Option<MapData> {
+    let .Some(at) = c.find_index("colors") else { return .None }
+    let .ByteArray { items } = c.entries[at].tag else { return .None }
+    if items.len() != MAP_PIXELS { return .None }
+    let colors = Vec.with_capacity<u8>(MAP_PIXELS)
+    for v in items.view_of() {
+        colors.push(v.to_i32().to_u32().to_u8())
+    }
+    let out = MapData {
+        x: map_int(c, "xCenter"),
+        z: map_int(c, "zCenter"),
+        scale: map_int(c, "scale"),
+        locked: map_int(c, "locked") != 0,
+        tracking: map_int(c, "trackingPosition") != 0,
+        unlimited: map_int(c, "unlimitedTracking") != 0,
+        colors: move colors,
+        banners: map_list(c, "banners"),
+        frames: map_list(c, "frames"),
+    }
+    if c.find_index("dimension") is .Some(d) && c.entries[d].tag is .String { v } { out.dimension = v.clone() }
+    .Some(move out)
+}
+
+/// Reads every saved map of the world at `world_dir`. A file that cannot be read is left alone and
+/// its id is never given out again.
+///
+/// @derived net/minecraft/world/level/storage/DimensionDataStorage.get
+pub fn MapStore.load(mut store: MapStore, world_dir: str) needs { std.sys.Fs } {
+    if world_dir == "" { return }
+    store.dir = std.path.join(world_dir, "data")
+    let entries = std.sys.Fs.list(store.dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries.view_of() {
+        let name: str = entry.name.clone()
+        if !name.starts_with("map_") || !name.ends_with(".dat") { continue }
+        let number: i64 = std.num.parse_i64(name[4u64..name.len() - 4u64]) catch {
+            std.Malformed { .. } => -1i64,
+            std.Overflow { .. } => -1i64,
+        }
+        if number < 0i64 || number > 0x7fff_ffffi64 { continue }
+        let id: i32 = number.to_i32()
+        store.last_id = std.num.max(store.last_id, id)
+        if saved_data(std.path.join(store.dir, name)) is .Some(data) && map_of(data) is .Some(map) { store.maps.insert(id, move map) }
+    }
+    if saved_data(std.path.join(store.dir, "idcounts.dat")) is .Some(counts) && counts.find_index("map").is_some() {
+        store.last_id = std.num.max(store.last_id, map_int(counts, "map"))
+    }
+}
+
+/// @derived net/minecraft/world/level/saveddata/SavedData.save
+priv fn write_saved(path: str, move data: anvil.NbtCompound) -> bool needs { std.sys.Fs } {
+    let root = anvil.NbtCompound.with_capacity(2u64)
+    root.push("data", anvil.NbtTag.Compound { compound: move data })
+    root.push("DataVersion", anvil.NbtTag.Int { v: DROP_IN_DATA_VERSION })
+    let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: move root })
+    let packed = std.compress.gzip.compress(raw.view_of())
+    (try std.sys.Fs.write_atomic(path, packed.view_of())).is_ok()
+}
+
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.save
+priv fn map_nbt(map: MapData) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.with_capacity(10u64)
+    out.push("dimension", anvil.NbtTag.String { v: map.dimension.clone() })
+    out.push("xCenter", anvil.NbtTag.Int { v: map.x })
+    out.push("zCenter", anvil.NbtTag.Int { v: map.z })
+    out.push("scale", anvil.NbtTag.Byte { v: map.scale.to_i8() })
+    let colors = Vec.with_capacity<i8>(map.colors.len())
+    for v in map.colors.view_of() {
+        colors.push((if v > 127u8 { v.to_i32() - 256 } else { v.to_i32() }).to_i8())
+    }
+    out.push("colors", anvil.NbtTag.ByteArray { items: move colors })
+    out.push("trackingPosition", anvil.NbtTag.Byte { v: if map.tracking { 1i8 } else { 0i8 } })
+    out.push("unlimitedTracking", anvil.NbtTag.Byte { v: if map.unlimited { 1i8 } else { 0i8 } })
+    out.push("locked", anvil.NbtTag.Byte { v: if map.locked { 1i8 } else { 0i8 } })
+    out.push("banners", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, map.banners.clone()) })
+    out.push("frames", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, map.frames.clone()) })
+    out
+}
+
+/// Writes the maps made since the last call, and the id counter; false when a write failed, which
+/// leaves them to the next call.
+///
+/// @derived net/minecraft/world/level/storage/DimensionDataStorage.save
+pub fn MapStore.save(mut store: MapStore) -> bool needs { std.sys.Fs } {
+    if store.dir == "" || store.unsaved.is_empty() { return true }
+    if (try std.sys.Fs.make_dir_all(store.dir)) is .Err(_) { return false }
+    // The counter goes first: an id on disk is never handed out twice.
+    let counts = anvil.NbtCompound.with_capacity(1u64)
+    counts.push("map", anvil.NbtTag.Int { v: store.last_id })
+    if !write_saved(std.path.join(store.dir, "idcounts.dat"), move counts) { return false }
+    for id in store.unsaved.view_of() {
+        let .Some(map) = store.maps.get_view(id) else { continue }
+        if !write_saved(std.path.join(store.dir, "map_${id}.dat"), map_nbt(map)) { return false }
+    }
+    store.unsaved.clear()
+    true
+}
+
+/// What a cartography table asks of `map_id` with `with` in its second slot, or `.None` when the two
+/// make nothing: a map already locked is neither locked again nor scaled, and none scales past 4.
+///
+/// @derived net/minecraft/world/inventory/CartographyTableMenu.setupResultSlot
+pub fn MapStore.cartography(store: MapStore, map_id: i32, with: str) -> Option<i32> {
+    let .Some(map) = store.maps.get_view(map_id) else { return .None }
+    if with == "map" { return .Some(MAP_POST_NONE) }
+    if map.locked { return .None }
+    if with == "glass_pane" { return .Some(MAP_POST_LOCK) }
+    if with == "paper" && map.scale < MAP_MAX_SCALE { return .Some(MAP_POST_SCALE) }
+    .None
+}
+
+/// The first block of the map square of side `size` that holds `v`.
+///
+/// @derived net/minecraft/world/level/saveddata/maps/MapItemSavedData.createFresh
+priv fn map_center(v: i32, size: i32) -> i32 {
+    let shifted: i32 = v + 64
+    let cell: i32 = if shifted >= 0 { shifted / size } else { (shifted - size + 1) / size }
+    cell * size + size / 2 - 64
+}
+
+/// Makes the new map a locked or scaled result stands for and gives `stack` its id.
+///
+/// @derived net/minecraft/world/item/MapItem.onCraftedPostProcess
+pub fn MapStore.finish(mut store: MapStore, mut stack: ItemStack) {
+    let post: i32 = stack.data.map_post
+    if post == MAP_POST_NONE { return }
+    stack.data.map_post = MAP_POST_NONE
+    let .Some(old) = store.maps.get_view(stack.data.map_id - 1) else { return }
+    let made = if post == MAP_POST_LOCK {
+        MapData {
+            dimension: old.dimension.clone(),
+            x: old.x,
+            z: old.z,
+            scale: old.scale,
+            locked: true,
+            tracking: old.tracking,
+            unlimited: old.unlimited,
+            colors: old.colors.clone(),
+            banners: old.banners.clone(),
+            frames: old.frames.clone(),
+        }
+    } else {
+        // A scaled map is a blank one, centred on the wider grid.
+        let scale: i32 = std.num.min(old.scale + 1, MAP_MAX_SCALE)
+        let size: i32 = 128 << scale
+        let blank = Vec.with_capacity<u8>(MAP_PIXELS)
+        for _ in 0u64..MAP_PIXELS {
+            blank.push(0u8)
+        }
+        MapData {
+            dimension: old.dimension.clone(),
+            x: map_center(old.x, size),
+            z: map_center(old.z, size),
+            scale,
+            tracking: old.tracking,
+            unlimited: old.unlimited,
+            colors: move blank,
+        }
+    }
+    store.last_id += 1
+    let id: i32 = store.last_id
+    store.maps.insert(id, move made)
+    store.unsaved.push(id)
+    stack.data.map_id = id + 1
+}
+
+/// Sends each player the pixels of every map in their inventory, once per connection.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
+pub fn send_held_maps(mut slots: Vec<SessionSlot>, store: MapStore) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        for at in 0u64..slots[i].conn.hotbar.len() {
+            let id: i32 = slots[i].conn.hotbar[at].data.map_id - 1
+            if id < 0 || slots[i].conn.hotbar[at].is_empty() || slots[i].conn.menu.maps_sent.contains(id) { continue }
+            let .Some(map) = store.maps.get_view(id) else { continue }
+            let out = std.bytes.Bytes.with_capacity(MAP_PIXELS + 16u64)
+            write_varint(mut out, id)
+            out.push_byte(map.scale.to_u32().to_u8())
+            write_bool(mut out, map.locked)
+            write_bool(mut out, false) // no markers
+            out.push_byte(128u8)
+            out.push_byte(128u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            write_varint(mut out, MAP_PIXELS.to_u32().to_i32())
+            out.push_bytes(map.colors.view_of())
+            send_packet(mut slots[i].conn, S2C_MAP_ITEM_DATA, out.view_of())
+            slots[i].conn.menu.maps_sent.push(id)
+        }
+    }
+}

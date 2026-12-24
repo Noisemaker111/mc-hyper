@@ -209,7 +209,7 @@ function decorCases (out) {
   craft('map copy', [s('filled_map', { map: 0 }), id('map')])
   craft('map copy eight', [s('filled_map', { map: 3 }), ...Array(8).fill(id('map'))])
   const window = (name, block, hotbar, clicks) => out.push({ name: `decor ${name}`, block, hotbar, clicks })
-  // The table offers nothing for a map with no saved data, and these worlds have none.
+  // Locking and scaling need saved maps: maps.cjs seeds them and does those clicks.
   const loom = (name, hotbar, button, take = true) => window(`loom ${name}`, 'loom', hotbar, [...hotbar.map((_, i) => ['shift', i]), ...(button === undefined ? [] : [['button', button]]), ...(take ? [['take', 3]] : [])])
   for (let button = 0; button <= 34; button++) loom(`button ${button}`, [[id('white_banner'), 2], [dye(dyes[button % 16]), 2]], button)
   for (const item of ['flower', 'creeper', 'skull', 'mojang', 'globe', 'piglin', 'flow', 'guster']) loom(`with ${item}`, [[id('white_banner'), 2], [dye('red'), 2], [id(`${item}_banner_pattern`), 1]], undefined)

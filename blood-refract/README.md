@@ -49,6 +49,9 @@ takes 16 bits per block.
 - Block windows open by each version's own menu id (`windows.blood`). A window the client lacks is
   shown as a 3×3 dispenser grid with the same slots; stonecutter, loom and cartography table have no
   screen before 1.14, where the grindstone is that grid too.
+- A held saved map reaches every version with its pixels, and its item names it in that version's
+  form (item damage to 1.12.2, a `map` tag to 1.20.4, `map_id` after) both ways. Clients before
+  1.17 get colours their palette lacks repainted as stone.
 - Clients from 1.13 to 1.20.1 are sent their version's vanilla tags after the join packet,
   compared with what a stock server of that version sends.
 - Clients from 1.20.2 get their own version's vanilla registries and tags in Configuration. The
@@ -146,6 +149,7 @@ bun install --cwd e2e && bun install --cwd gen   # also adds the drafted 26.2+ l
 blood test refract_tests.blood
 node e2e/mchyper.cjs <mchyper-blood> <real-1.21.1-world> [client-1.21.1.jar]
 node e2e/parity.cjs <refract-proxy>   # every entity, sound and recipe id
+node e2e/maps.cjs <mchyper-blood>     # a saved map held by each client version
 # REFRACT_VERSIONS=1.9.4,1.21.1 limits either run
 # Stock decoders over every packet of a run, 26.x only (their jars are not obfuscated):
 REFRACT_DUMP=/tmp/dump node e2e/mchyper.cjs ... && bun oracle/check.ts /tmp/dump 26.1 26.2 26.3 26.4 26.4.1

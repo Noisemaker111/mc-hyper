@@ -447,6 +447,9 @@ const trims = (kind: "material" | "pattern", part: string) => {
 trims("material", "ingredient");
 trims("pattern", "template_item");
 made += itemLists("TRIMMABLE_ITEMS", tag("minecraft:trimmable_armor"), trim);
+for (const name of ["map_post_processing"]) {
+  made += `/// @derived net/minecraft/core/component/DataComponents.register\npub const COMPONENT_${name.toUpperCase()}: i32 = ${components.get(`minecraft:${name}`)}\n`;
+}
 made += `/// @derived net/minecraft/core/component/DataComponents.register\npub const COMPONENT_TRIM: i32 = ${components.get("minecraft:trim")}\n`;
 writeFileSync(join(import.meta.dir, "../mc-proto/items_1211.blood"), made);
 console.log(`items_1211.blood: ${wearRows.length} items that wear, ${potionMixes.length} potion and ${containerMixes.length} container mixes`);
