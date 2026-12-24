@@ -31,8 +31,12 @@ How it executes:
 - A `<clinit>` that throws is caught by the instruction that triggered it (`ExceptionInInitializerError`, then `NoClassDefFoundError`). `Unsafe` field offsets are not HotSpot's byte layout, so layout probes such as JOML's fall back to their safe path.
 - Field and method sites cache their resolution per receiver class after first use.
 - Classes from pack JARs report a stable `Module` (named per JAR on module-path launches).
+- `Objects` equality, hashing and string conversion call the Java overrides on real objects. `StringBuilder.append(Object)` and `StringBuffer.append(Object)` use the object's `toString()`, including when the JDK constructs a JAR URL. Invoking an instance method on null throws into the invoking method's Java exception table.
+- `ClassLoader.findLoadedClass` queries classes already defined in the indexed application classpath for that loader; it does not start a load or expose those classes as already loaded by arbitrary custom loaders.
 
 No server pack boots yet, and there is no garbage collector, so memory only grows. `run-pack` prints where each pack currently stops; a `RESULT OK` from vanilla's `main` can hide a startup failure the server caught itself, so read `PACK_LOG`.
+
+Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 
 ## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
 

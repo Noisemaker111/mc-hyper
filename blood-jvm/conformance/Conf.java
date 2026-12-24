@@ -10,6 +10,19 @@ public class Conf {
   static class Worse { static int v; static { if(true) throw new IllegalStateException("x"); } }
   static class Base { private String b="name"; int n=1; String name(){ return b; } }
   static class Sub extends Base { private boolean b=true; int n=2; String both(){ return name()+b+n+((Base)this).n; } }
+  static class Key {
+    final String value;
+    Key(String value) { this.value = value; }
+    public boolean equals(Object o) { return o instanceof Key k && value.equals(k.value); }
+    public int hashCode() { return 19; }
+    public String toString() { return value; }
+  }
+  static class Composite {
+    final Key key;
+    Composite(Key key) { this.key = key; }
+    public boolean equals(Object o) { return o instanceof Composite c && Objects.equals(key, c.key); }
+    public int hashCode() { return Objects.hash(key); }
+  }
   static String hex(byte[] b){ StringBuilder s=new StringBuilder(); for(byte x:b){ s.append(Character.forDigit((x>>4)&15,16)); s.append(Character.forDigit(x&15,16)); } return s.toString(); }
   static String digest(String alg) throws Exception {
     MessageDigest md=MessageDigest.getInstance(alg);
@@ -54,6 +67,12 @@ public class Conf {
     for(Integer x:nums) r.append(x); r.append('|');
     List<String> seen=new ArrayList<>(); Consumer<Consumer<String>> each=new ArrayList<>(List.of("p","q"))::forEach; each.accept(seen::add); r.append(seen).append('|');
     System.setProperty("conf.key","v"); r.append(System.getProperties().stringPropertyNames().contains("conf.key")).append('|');
+    Map<Composite,Integer> composite = new HashMap<>();
+    Key key = new Key("key");
+    composite.put(new Composite(key), 42);
+    r.append(composite.get(new Composite(new Key("key")))).append(Objects.hashCode(key)).append(Objects.toString(key)).append((Object)key).append('|');
+    Object missing = args.length == 0 ? null : args[0];
+    try { missing.toString(); } catch (NullPointerException ex) { r.append("caught-null|"); }
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
