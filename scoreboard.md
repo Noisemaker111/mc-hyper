@@ -242,4 +242,6 @@ Same host and pack. The "cut" rows run the ATM10 server directory with only some
 | Full 468 mods, 60 billion steps | 5,616 (3,345) | 1,688 s | step budget, in `java.lang.module.Resolver.checkExportSuppliers` |
 | Cut to 4 mods (FerriteCore, AppleSkin, Architectury, Clumps) | 9,379 (7,142), 15 mixin classes, 62,320 mixin handler calls | 135 s | `MethodNotFound CallbackInjector$Callback.add` while Mixin weaves |
 
+With one mod (FerriteCore) on `372c271`, which runs the real Mixin callback classes, the same boot passed that stop: 14,785 classes, 207 transformed, 100,894 mixin handler calls, 169 s, into NeoForge loading mod configs, and stopped at `LinuxWatchService.inotifyInit`. File watching now runs on inotify (`conformance/Files.java`).
+
 `Inflater` had been a stand-in that decompressed the whole stream again on every refill; it is now zlib, fed as `Inflater.c` feeds it. Fixed on the way into Minecraft: `invokevirtual` of a private method selected a subclass's method of the same name; method-handle calls added loading constraints of their own; and a reflected field's type was loaded by the application loader when its owner's loader had not loaded it yet.

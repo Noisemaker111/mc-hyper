@@ -642,3 +642,11 @@ int64_t jvm_posix_system(int32_t what) {
 }
 int64_t jvm_posix_dump_wanted(void) { return 0; }
 int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { (void)text; (void)len; return -L_ENOSYS; }
+
+// File watching is Linux's (`posix_bridge.c`); the Windows JDK has its own service.
+int64_t jvm_posix_inotify_init(void) { return -ENOSYS; }
+int64_t jvm_posix_inotify_add(int32_t fd, uint64_t path, int32_t mask) { return -ENOSYS; }
+int64_t jvm_posix_inotify_rm(int32_t fd, int32_t wd) { return -ENOSYS; }
+int64_t jvm_posix_either(int32_t a, int32_t b) { return -ENOSYS; }
+int64_t jvm_posix_blocking(int32_t fd, int32_t blocking) { return -ENOSYS; }
+int64_t jvm_posix_socketpair(void) { return -ENOSYS; }

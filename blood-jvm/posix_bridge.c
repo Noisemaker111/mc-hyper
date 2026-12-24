@@ -1,11 +1,16 @@
 // Real POSIX files for the JDK's own file natives (`java.io`, `sun.nio.fs`, `sun.nio.ch`).
 // Paths arrive as bytes; every call returns a result >= 0 or `-errno`.
 #define _GNU_SOURCE
+#ifdef __linux__
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -307,6 +312,47 @@ int64_t jvm_posix_copy(int32_t dst, int32_t src) {
         int64_t w = jvm_posix_write(dst, (const uint8_t *)buf, (size_t)n, -1);
         if (w < 0) return w;
     }
+}
+
+// ── File watching (sun/nio/fs/LinuxWatchService) ────────────────────────────
+
+#ifdef __linux__
+static int64_t value_or_errno(int rc) { return rc < 0 ? -(int64_t)errno : rc; }
+int64_t jvm_posix_inotify_init(void) { return value_or_errno(inotify_init()); }
+int64_t jvm_posix_inotify_add(int32_t fd, uint64_t path, int32_t mask) {
+    return value_or_errno(inotify_add_watch(fd, (const char *)(uintptr_t)path, (uint32_t)mask));
+}
+int64_t jvm_posix_inotify_rm(int32_t fd, int32_t wd) { return RC(inotify_rm_watch(fd, wd)); }
+// An epoll descriptor that is readable when either of two descriptors is, so one wait covers both.
+int64_t jvm_posix_either(int32_t a, int32_t b) {
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return -errno;
+    struct epoll_event e = {.events = EPOLLIN};
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, a, &e) < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, b, &e) < 0) {
+        int64_t failed = -errno;
+        close(ep);
+        return failed;
+    }
+    return ep;
+}
+#else
+int64_t jvm_posix_inotify_init(void) { return -ENOSYS; }
+int64_t jvm_posix_inotify_add(int32_t fd, uint64_t path, int32_t mask) { return -ENOSYS; }
+int64_t jvm_posix_inotify_rm(int32_t fd, int32_t wd) { return -ENOSYS; }
+int64_t jvm_posix_either(int32_t a, int32_t b) { return -ENOSYS; }
+#endif
+
+int64_t jvm_posix_blocking(int32_t fd, int32_t blocking) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -errno;
+    return RC(fcntl(fd, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK));
+}
+
+// `first fd << 32 | second fd`.
+int64_t jvm_posix_socketpair(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return -errno;
+    return ((int64_t)sv[0] << 32) | (uint32_t)sv[1];
 }
 
 int64_t jvm_posix_fadvise(int32_t fd, int64_t offset, int64_t len, int32_t advice) {

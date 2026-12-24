@@ -44,6 +44,27 @@ public class Files {
         say(plain.length + "," + Arrays.hashCode(plain));
     }
 
+    // A watcher thread blocks on the directory while this one changes it, as config reloading does.
+    static void watch() throws Exception {
+        Path dir = java.nio.file.Files.createTempDirectory("watch");
+        try (var watcher = java.nio.file.FileSystems.getDefault().newWatchService()) {
+            dir.register(watcher, java.nio.file.StandardWatchEventKinds.ENTRY_CREATE);
+            var seen = new StringBuilder();
+            var thread = new Thread(() -> {
+                try {
+                    var key = watcher.take();
+                    for (var event : key.pollEvents()) seen.append(event.kind().name()).append(':').append(event.context());
+                } catch (InterruptedException e) { seen.append("interrupted"); }
+            });
+            thread.start();
+            java.nio.file.Files.createFile(dir.resolve("a.toml"));
+            thread.join(20000);
+            say(seen);
+        }
+        java.nio.file.Files.delete(dir.resolve("a.toml"));
+        java.nio.file.Files.delete(dir);
+    }
+
     public static void main(String[] args) throws Exception {
         File dir = new File("files-case/nested");
         say(dir.mkdirs() || dir.isDirectory());
@@ -108,6 +129,8 @@ public class Files {
         }
         java.nio.file.Files.delete(moved);
         java.nio.file.Files.delete(p);
+
+        watch();
 
         byte[] text = "blood blood blood blood blood".repeat(40).getBytes();
         Deflater deflater = new Deflater(6);

@@ -35,6 +35,7 @@ pub fn try_net_native(
     top: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let networking = owner.starts_with("sun/nio/ch/") || owner.starts_with("java/net/") || owner == "jdk/net/LinuxSocketOptions" || owner == "jdk/net/WindowsSocketOptions"
+        || owner == "sun/nio/fs/LinuxWatchService"
     if !networking { return .None }
     let at = NetFrame { sp, top }
     let scope = gc_enter(mut vm.state.heap, args)
@@ -66,6 +67,7 @@ priv fn net_dispatch(
         "sun/nio/ch/UnixDispatcher" => dispatcher_close_native(mut vm, name, args, at)?
         "sun/nio/ch/EPoll" => epoll_native(mut vm, name, args, at)?
         "sun/nio/ch/EventFD" => event_fd_native(mut vm, name, args, at)?
+        "sun/nio/fs/LinuxWatchService" => watch_native(mut vm, name, args, at)?
         "sun/nio/ch/NativeThread" => {
             // No signals: a thread blocked on a descriptor wakes when `preClose0` replaces it.
             if name == "init" { return .Some(.None) }
@@ -236,6 +238,71 @@ priv fn await_io(mut vm: Vm, fd: i32, events: i32, timeout_ms: i64, at: NetFrame
     let until: u64 = if timeout_ms < 0i64 { 0u64 } else { std.perf.now_ns() + timeout_ms.to_u64() * 1000000u64 }
     green_block(mut vm, .Io { fd, events, until }, at.sp, at.top)
     AotBridgeC.net_poll(fd, events, 0i32)
+}
+
+// ── sun/nio/fs/LinuxWatchService ────────────────────────────────────────────
+
+/// inotify, as `LinuxWatchService.c` calls it. `poll` parks the Java thread until either descriptor is readable.
+/// @derived sun/nio/fs/LinuxWatchService
+priv fn watch_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    // `struct inotify_event`: wd, mask, cookie, len, then the name.
+    if name == "eventSize" { return .Some(.Some(jval_int(16i32))) }
+    if name == "eventOffsets" {
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_int_array([0i32, 4i32, 8i32, 12i32, 16i32]) }))
+    }
+    if name == "poll" {
+        let a = jval_as_int(args[0u64])?
+        let b = jval_as_int(args[1u64])?
+        let either = AotBridgeC.posix_either(a, b)
+        let ep = watched(mut vm, either)?.to_i32()
+        await_io(mut vm, ep, POLL_IN, -1i64, at)
+        let _closed = AotBridgeC.posix_close(ep)
+        let ready: i32 = (if AotBridgeC.net_poll(a, POLL_IN, 0i32) != 0i64 { 1i32 } else { 0i32 })
+            + (if AotBridgeC.net_poll(b, POLL_IN, 0i32) != 0i64 { 1i32 } else { 0i32 })
+        return .Some(.Some(jval_int(ready)))
+    }
+    if name == "inotifyInit" {
+        let rc = AotBridgeC.posix_inotify_init()
+        return .Some(.Some(jval_int(watched(mut vm, rc)?.to_i32())))
+    }
+    if name == "inotifyAddWatch" {
+        let rc = AotBridgeC.posix_inotify_add(jval_as_int(args[0u64])?, jval_as_long(args[1u64])?.to_u64(), jval_as_int(args[2u64])?)
+        return .Some(.Some(jval_int(watched(mut vm, rc)?.to_i32())))
+    }
+    if name == "inotifyRmWatch" {
+        let rc = AotBridgeC.posix_inotify_rm(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?)
+        let _ok = watched(mut vm, rc)?
+        return .Some(.None)
+    }
+    if name == "configureBlocking" {
+        let rc = AotBridgeC.posix_blocking(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?)
+        let _ok = watched(mut vm, rc)?
+        return .Some(.None)
+    }
+    if name == "socketpair" {
+        let rc = AotBridgeC.posix_socketpair()
+        let pair = watched(mut vm, rc)?
+        let out = jval_as_ref(args[0u64])?
+        let .IntArray { idx } = vm.state.heap.kinds.view_of()[out.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "LinuxWatchService.socketpair needs an int[]" }
+        }
+        vm.state.heap.int_arrays[idx.to_u64()][0u64] = (pair >> 32i64).to_i32()
+        vm.state.heap.int_arrays[idx.to_u64()][1u64] = (pair & 4294967295i64).to_i32()
+        return .Some(.None)
+    }
+    .None
+}
+
+/// A negative result is `-errno`, raised as the JDK's `UnixException`.
+/// @derived sun/nio/fs/UnixException
+priv fn watched(mut vm: Vm, rc: i64) -> i64 fails { JvmError } {
+    if rc < 0i64 { fail throw_unix_exception(vm.classes.view_of(), mut vm.state, (-rc).to_i32()) }
+    rc
 }
 
 // ── sun/nio/ch/Net ──────────────────────────────────────────────────────────
