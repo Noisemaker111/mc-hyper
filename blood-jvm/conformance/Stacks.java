@@ -62,6 +62,8 @@ public class Stacks {
         walkers();
         values();
         regex();
+        long apart = java.time.Instant.now().toEpochMilli() - System.currentTimeMillis();
+        note("clocks agree " + (Math.abs(apart) < 5000));
         Thread t = new Thread(() -> note(frames(1)));
         t.start();
         t.join();

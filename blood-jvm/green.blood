@@ -446,6 +446,15 @@ pub fn try_green_native(
         vm.state.native_calls += 1u64
         return .Some(.Some(jval_long(AotBridgeC.green_wall_ms())))
     }
+    // `java/time/Clock::currentInstant` reads this: nanoseconds past `offset` seconds, -1 when too far to fit.
+    if owner == "jdk/internal/misc/VM" && name == "getNanoTimeAdjustment" {
+        vm.state.native_calls += 1u64
+        let offset = jval_as_long(args[0u64])?
+        let now = AotBridgeC.green_wall_ns()
+        let apart = now / 1000000000i64 - offset
+        let fits = apart < 4294967295i64 && apart > -4294967295i64
+        return .Some(.Some(jval_long(if fits { now - offset * 1000000000i64 } else { -1i64 })))
+    }
     if thread_class && name == "start0" {
         vm.state.native_calls += 1u64
         let thread = jval_as_ref(args[0u64])?

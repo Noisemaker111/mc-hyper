@@ -429,7 +429,7 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `org/lwjgl/system/SharedLibraryUtil`: 1
 - `org/lwjgl/util/vma/LibVma`: 1
 
-## Delete: host bodies for JDK methods that have real bytecode (1330)
+## Delete: host bodies for JDK methods that have real bytecode (1329)
 
 - `sun/misc/Unsafe` (76): addressSize, allocateInstance, allocateMemory, arrayBaseOffset, arrayIndexScale, compareAndSwapInt, compareAndSwapLong, compareAndSwapObject, copyMemory, freeMemory, fullFence, getAndAddInt, getAndAddLong, getAndSetInt, getAndSetLong, getAndSetObject, getBoolean, getBooleanVolatile, getByte, getByteVolatile, getChar, getCharVolatile, getDouble, getDoubleVolatile, getFloat, getFloatVolatile, getInt, getIntVolatile, getLong, getLongVolatile, getObject, getObjectVolatile, getShort, getShortVolatile, loadFence, objectFieldOffset, pageSize, putBoolean, putBooleanVolatile, putByte, putByteVolatile, putChar, putCharVolatile, putDouble, putDoubleVolatile, putFloat, putFloatVolatile, putInt, putIntVolatile, putLong, putLongVolatile, putObject, putObjectVolatile, putOrderedInt, putOrderedLong, putOrderedObject, putShort, putShortVolatile, reallocateMemory, setMemory, staticFieldBase, staticFieldOffset, storeFence, unpark
 - `java/lang/String` (68): <init>, charAt, codePointAt, compareTo, concat, contains, endsWith, equals, equalsIgnoreCase, getBytes, getBytesUTF8NoRepl, getChars, hashCode, indexOf, isBlank, isEmpty, join, lastIndexOf, length, newStringNoRepl, newStringNoRepl1, newStringUTF8NoRepl, regionMatches, repeat, replace, startsWith, strip, subSequence, substring, toCharArray, toLowerCase, toString, toUpperCase, trim, valueOf
@@ -540,13 +540,12 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 - `java/util/AbstractMap` (1): toString
 - `java/util/concurrent/ConcurrentMap` (1): getOrDefault
 - `java/util/Iterator` (1): remove
-- `java/util/ServiceLoader` (1): iterator
 - `java/util/zip/CRC32` (1): updateBytes
 - `jdk/internal/loader/BootLoader` (1): loadLibrary
 - `jdk/internal/loader/BuiltinClassLoader` (1): findClassOnClassPathOrNull
 - `jdk/internal/reflect/Reflection` (1): verifyMemberAccess
 
-## Host objects standing in behind interface/abstract methods (158)
+## Host objects standing in behind interface/abstract methods (156)
 Go when the class that implements them runs from the JDK.
 
 - `java/nio/ByteBuffer` (30): duplicate, get, getChar, getDouble, getFloat, getInt, getLong, getShort, put, putChar, putDouble, putFloat, putInt, putLong, putShort, slice
@@ -567,7 +566,6 @@ Go when the class that implements them runs from the JDK.
 - `java/util/Map$Entry` (3): getKey, getValue, setValue
 - `java/nio/Buffer` (2): arrayOffset, hasArray
 - `java/util/Iterator` (2): hasNext, next
-- `java/util/ServiceLoader$Provider` (2): get, type
 - `java/lang/Comparable` (1): compareTo
 - `java/lang/Iterable` (1): iterator
 

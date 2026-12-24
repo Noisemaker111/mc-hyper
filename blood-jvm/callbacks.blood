@@ -1,7 +1,7 @@
 /// Natives that call back into bytecode: reflection, class and loader queries.
 namespace jvm
 
-/// @derived java/lang/String, java/lang/Thread, java/nio/file/Files, java/nio/file/Path, java/util/ServiceLoader, java/lang/Class
+/// @derived java/lang/String, java/lang/Thread, java/nio/file/Files, java/nio/file/Path, java/lang/Class
 priv fn try_callback_host_native_c(
     owner: str,
     mname: str,
@@ -196,42 +196,6 @@ priv fn try_callback_host_native_c(
         }
     }
 
-    // ── java/util/ServiceLoader.iterator() backed by real `META-INF/services/*` from `ClassPathIndex` ──
-    if has_recv && owner == "java/util/ServiceLoader" && mname == "iterator" && mdesc == "()Ljava/util/Iterator;" {
-        let sl_ref = jval_as_ref(call_args[0u64])?
-        if sl_ref != 0u32 && !service_loader_needs_jdk(vm, sl_ref) && vm.state.heap.kinds.view_of()[sl_ref.to_u64() - 1u64] is .Instance { idx: sl_ii } {
-            let sl_cid = vm.state.heap.instances.view_of()[sl_ii.to_u64()].class_id.to_u64()
-            if vm.classes.view_of()[sl_cid].instance_field_slots.lookup("service") is .Some(sslot) {
-                let sv = vm.state.heap.instances.view_of()[sl_ii.to_u64()].fields.view_of()[sslot]
-                if sv is .Ref { id: scr } && scr != 0u32 {
-                    if vm.state.heap.kinds.view_of()[scr.to_u64() - 1u64] is .ClassObj { idx: sci } {
-                        vm.state.native_calls += 1u64
-                        let svc_internal = vm.state.heap.class_objs.view_of()[sci.to_u64()].clone()
-                        let svc_dotted = svc_internal.replace("/", ".")
-                        let prov_names: Vec<str> = vm.classpath.service_providers.lookup(svc_dotted) ?? []
-                        let instances: Vec<JvmVal> = []
-                        for pfqcn in prov_names.view_of() {
-                            let pinternal = pfqcn.replace(".", "/")
-                            if vm.try_ensure_class_loaded(pinternal)? is .Some(pcid) {
-                                ensure_class_init(mut vm, pcid, sp, next_local_base)?
-                                let defs = vm.classes.view_of()[pcid.to_u64()].instance_field_defaults.view_of()
-                                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
-                                for d in defs { fs.push(d) }
-                                let obj_ref = vm.state.heap.alloc_instance(pcid, move fs)
-                                if resolve_method_walk_vm(mut vm, pcid, "<init>()V")? is .Some(ctor) {
-                                    vm.state.locals_buf[next_local_base] = .Ref { id: obj_ref }
-                                    let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp, next_local_base)?
-                                }
-                                instances.push(.Ref { id: obj_ref })
-                            }
-                        }
-                        return .Some(.Some(.Ref { id: vm.state.heap.alloc_iterator(move instances) }))
-                    }
-                }
-            }
-        }
-    }
-
     // ── java/lang/Class.getClassLoader() -> null for bootstrap JDK classes, system AppClassLoader for app/lib/mod classes ──
     if has_recv && owner == "java/lang/Class" && mname == "getClassLoader" && mdesc == "()Ljava/lang/ClassLoader;" {
         if !vm.state.pack_root.is_empty() {
@@ -331,7 +295,7 @@ priv fn try_callback_host_native_c(
     .None
 }
 
-/// @derived java/lang/Module, java/util/ServiceLoader, java/util/ServiceLoader$Provider, java/lang/Class, java/util/concurrent/atomic/AtomicLong, java/util/concurrent/atomic/AtomicInteger
+/// @derived java/lang/Module, java/lang/Class, java/util/concurrent/atomic/AtomicLong, java/util/concurrent/atomic/AtomicInteger
 priv fn try_callback_host_native_d(
     owner: str,
     mname: str,
@@ -369,55 +333,6 @@ priv fn try_callback_host_native_d(
                     }
                 }
                 return .Some(.Some(jval_null()))
-            }
-        }
-    }
-
-    // ── java/util/ServiceLoader.stream() & ServiceLoader$Provider.{type,get} ──
-    if has_recv && owner == "java/util/ServiceLoader" && mname == "stream" && mdesc == "()Ljava/util/stream/Stream;" {
-        let sl_ref = jval_as_ref(call_args[0u64])?
-        if sl_ref != 0u32 && !service_loader_needs_jdk(vm, sl_ref) && vm.state.heap.kinds.view_of()[sl_ref.to_u64() - 1u64] is .Instance { idx: sl_ii } {
-            let sl_cid = vm.state.heap.instances.view_of()[sl_ii.to_u64()].class_id.to_u64()
-            if vm.classes.view_of()[sl_cid].instance_field_slots.lookup("service") is .Some(sslot) {
-                let sv = vm.state.heap.instances.view_of()[sl_ii.to_u64()].fields.view_of()[sslot]
-                if sv is .Ref { id: scr } && scr != 0u32 {
-                    if vm.state.heap.kinds.view_of()[scr.to_u64() - 1u64] is .ClassObj { idx: sci } {
-                        vm.state.native_calls += 1u64
-                        let svc_internal = vm.state.heap.class_objs.view_of()[sci.to_u64()].clone()
-                        let svc_dotted = svc_internal.replace("/", ".")
-                        let prov_names: Vec<str> = vm.classpath.service_providers.lookup(svc_dotted) ?? []
-                        let prov_objs: Vec<u32> = Vec.with_capacity(prov_names.len())
-                        for pfqcn in prov_names.view_of() {
-                            let pinternal = pfqcn.replace(".", "/")
-                            prov_objs.push(vm.state.heap.alloc_service_provider(move pinternal))
-                        }
-                        return .Some(real_array_stream(move prov_objs, mut vm, sp, next_local_base)?)
-                    }
-                }
-            }
-        }
-    }
-    if has_recv && owner == "java/util/ServiceLoader$$Provider" {
-        let pr = jval_as_ref(call_args[0u64])?
-        if pr != 0u32 && vm.state.heap.kinds.view_of()[pr.to_u64() - 1u64] is .ServiceProviderObj { idx: spi } {
-            let pcls = vm.state.heap.service_providers.view_of()[spi.to_u64()].clone()
-            if mname == "type" && mdesc == "()Ljava/lang/Class;" {
-                vm.state.native_calls += 1u64
-                return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move pcls) }))
-            }
-            if mname == "get" && mdesc == "()Ljava/lang/Object;" {
-                vm.state.native_calls += 1u64
-                let pcid = vm.ensure_class_loaded(pcls)?
-                ensure_class_init(mut vm, pcid, sp + call_args.len(), next_local_base)?
-                let defs = vm.classes.view_of()[pcid.to_u64()].instance_field_defaults.view_of()
-                let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())
-                for d in defs { fs.push(d) }
-                let obj_ref = vm.state.heap.alloc_instance(pcid, move fs)
-                if resolve_method_walk_vm(mut vm, pcid, "<init>()V")? is .Some(ctor) {
-                    vm.state.locals_buf[next_local_base] = .Ref { id: obj_ref }
-                    let _cr = exec_frame(mut vm, ctor.0, ctor.1, sp + call_args.len(), next_local_base)?
-                }
-                return .Some(.Some(.Ref { id: obj_ref }))
             }
         }
     }

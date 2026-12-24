@@ -440,7 +440,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
             } else {
                 "org/quiltmc/loader/impl/launch/server/QuiltServerLauncher"
             }
-            push_unique_path(mut module_path_jars, mut seen_jars, quilt_launch)
+            push_unique_path(mut legacy_cp_jars, mut seen_jars, quilt_launch)
             // What `java -jar` sets; the loader classifies its own classpath from it.
             sys_props.push(("java.class.path", quilt_launch.clone()))
             for rel_cp in mf.class_path.view_of() {
@@ -466,7 +466,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
             } else {
                 "net/fabricmc/loader/impl/launch/server/FabricServerLauncher"
             }
-            push_unique_path(mut module_path_jars, mut seen_jars, fabric_launch)
+            push_unique_path(mut legacy_cp_jars, mut seen_jars, fabric_launch)
             // What `java -jar` sets; the loader classifies its own classpath from it.
             sys_props.push(("java.class.path", fabric_launch.clone()))
             for rel_cp in mf.class_path.view_of() {
@@ -487,13 +487,13 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
                     loader = .Quilt
                     let mc = read_manifest_main_from_jar(j)
                     if !mc.is_empty() { main_class = mc }
-                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, j)
                     break
                 } else if j.contains("fabric-loader") {
                     loader = .Fabric
                     let mc = read_manifest_main_from_jar(j)
                     if !mc.is_empty() { main_class = mc }
-                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, j)
                     break
                 }
             }
@@ -516,14 +516,20 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
             loader = .Vanilla
             let mc = read_manifest_main_from_jar(server_base_jars.view_of()[0u64])
             main_class = if mc.is_empty() { "net/minecraft/server/Main" } else { mc }
-            // What `java -jar` sets; the JDK's application loader finds resources through it.
-            if fs_exists(top_server) { sys_props.push(("java.class.path", top_server.clone())) }
         }
     }
 
     // 5. Remaining library JARs not already placed on module-path / legacy-cp / server jars
     for j in all_lib_jars.view_of() {
         push_unique_path(mut extra_library_jars, mut seen_jars, j)
+    }
+
+    // With no launcher to say otherwise, the class path is the server jar and every library. The application
+    // loader finds resources, so `ServiceLoader` providers, only along `java.class.path`.
+    if loader == .Vanilla && fs_exists(std.path.join(pack_dir, "server.jar")) {
+        let class_path: Vec<str> = [std.path.join(pack_dir, "server.jar")]
+        for j in extra_library_jars.view_of() { class_path.push(j.clone()) }
+        sys_props.push(("java.class.path", std.text.join(class_path, ":")))
     }
 
     let jmods_dir = find_jmods_dir(jmods_override)

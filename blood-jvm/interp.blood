@@ -160,7 +160,6 @@ pub enum HeapKind {
     VarHandleObj { idx: u32 }
     CallSiteObj { target_mh: u32 }
     MapEntryObj { idx: u32 }
-    ServiceProviderObj { idx: u32 }
     BoxedInt { value: i32 }
     BoxedLong { value: i64 }
     BoxedFloat { bits: u32 }
@@ -187,6 +186,13 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
         // A class a running instruction needs and nothing has (JVMS §5.3): code probing for it catches this.
         .ClassNotFound { name } => vm.state.heap.alloc_host_exception("java/lang/NoClassDefFoundError", name.clone())
         .ArrayIndexOutOfBounds { index, len } => vm.state.heap.alloc_host_exception("java/lang/ArrayIndexOutOfBoundsException", "Index $index out of bounds for length $len")
+        // JNI §"Resolving Native Method Names": an application's unbound native throws this, and libraries call one
+        // to probe whether their `.so` is loaded (`io/netty/channel/epoll/Native.<clinit>`). The JDK's own are the
+        // VM's to implement, so a missing one of those stays fatal.
+        .NativeMethodNotImplemented { class_name, name, .. } => {
+            if class_name.starts_with("java/") || class_name.starts_with("jdk/") || class_name.starts_with("sun/") || class_name.starts_with("com/sun/") { return .None }
+            vm.state.heap.alloc_host_exception("java/lang/UnsatisfiedLinkError", "${class_name.replace("/", ".")}.$name")
+        }
         _ => return .None
     }
     let handler = find_exception_handler(

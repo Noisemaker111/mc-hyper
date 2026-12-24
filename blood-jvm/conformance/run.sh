@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every few hundred safepoints.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
@@ -10,6 +10,7 @@ check() { # <class> <label> [run-pack flags]
     rm -rf "$work/classes" "$work/pack"
     mkdir "$work/classes" "$work/pack"
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
+    [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
     "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null | head -n 1 > "$work/expected" || true
     # Each program ends by throwing its result line, which HotSpot prints and run-pack reports as the blocker.
@@ -38,5 +39,7 @@ check Net Net
 check Net "Net --gc-stress" --gc-stress 50
 check Stacks Stacks
 check Stacks "Stacks --gc-stress" --gc-stress 50
+check Services Services
+check Services "Services --gc-stress" --gc-stress 50
 check Gc Gc
 check Gc "Gc --gc-stress" --gc-stress 1

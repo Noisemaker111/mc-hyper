@@ -141,6 +141,12 @@ int64_t jvm_green_wall_ms(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+int64_t jvm_green_wall_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
 // Every Java thread waits on the clock: sleep until the first of them is due.
 void jvm_green_idle_ns(uint64_t ns) {
     struct timespec wait = {(time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL)};
