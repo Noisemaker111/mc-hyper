@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -328,3 +330,46 @@ int64_t jvm_posix_mmap(int32_t fd, int32_t mode, int64_t pos, uint64_t len) {
 int64_t jvm_posix_munmap(uint64_t address, uint64_t len) { return RC(munmap((void *)(uintptr_t)address, (size_t)len)); }
 
 int64_t jvm_posix_msync(uint64_t address, uint64_t len) { return RC(msync((void *)(uintptr_t)address, (size_t)len, MS_SYNC)); }
+
+// ── Native stack room ───────────────────────────────────────────────────────
+// The interpreter recurses once per Java frame, so Java depth is bounded by this thread's native stack.
+
+#define JVM_STACK_WANTED ((size_t)112 << 20) // Fits under Linux's minimum 128 MiB stack gap.
+#define JVM_STACK_MARGIN ((size_t)1 << 20)
+
+static __thread uintptr_t jvm_stack_floor, jvm_stack_top;
+
+static void jvm_find_stack(void) {
+    char *low = NULL;
+    size_t size = 0;
+#ifdef __APPLE__
+    size = pthread_get_stacksize_np(pthread_self());
+    low = (char *)pthread_get_stackaddr_np(pthread_self()) - size;
+#else
+    // The main thread's stack grows on demand up to the soft limit, which may be raised while running.
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < JVM_STACK_WANTED) {
+        limit.rlim_cur = limit.rlim_max == RLIM_INFINITY || limit.rlim_max > JVM_STACK_WANTED ? JVM_STACK_WANTED : limit.rlim_max;
+        setrlimit(RLIMIT_STACK, &limit);
+    }
+    pthread_attr_t attr;
+    void *base = NULL;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+    pthread_attr_getstack(&attr, &base, &size);
+    pthread_attr_destroy(&attr);
+    low = base;
+#endif
+    jvm_stack_top = (uintptr_t)low + size;
+    if (size > JVM_STACK_WANTED) low += size - JVM_STACK_WANTED;
+    jvm_stack_floor = (uintptr_t)low + JVM_STACK_MARGIN;
+}
+
+// 0: room for another Java frame; 1: the thread's stack is nearly used up;
+// 2: running on a stack that is not the thread's own (an AOT fiber).
+int32_t jvm_posix_stack_room(void) {
+    char here;
+    uintptr_t at = (uintptr_t)&here;
+    if (jvm_stack_top == 0) jvm_find_stack();
+    if (at >= jvm_stack_top || at + JVM_STACK_WANTED + JVM_STACK_MARGIN < jvm_stack_top) return 2;
+    return at < jvm_stack_floor ? 1 : 0;
+}

@@ -76,7 +76,9 @@ priv fn exec_method_frame(
     base_sp: u64,
     base_local: u64,
 ) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.state.call_depth >= 256u32 {
+    // A fiber stack is small, so frames running on one keep the old shallow bound.
+    let room = AotBridgeC.posix_stack_room()
+    if room == 1i32 || (room == 2i32 && vm.state.call_depth >= 256u32) {
         fail .StackOverflow { pc: 0u64 }
     }
     let cidx = class_id.to_u64()
@@ -116,7 +118,7 @@ priv fn exec_method_frame(
     }
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[method_idx].max_stack.to_u64()
-    if base_local + max_locals > vm.state.locals_buf.len() || base_sp + max_stack + 8u64 > vm.state.eval_stack.len() {
+    if base_local + max_locals + 256u64 > vm.state.locals_buf.len() || base_sp + max_stack + 8u64 > vm.state.eval_stack.len() {
         fail .StackOverflow { pc: 0u64 }
     }
 

@@ -107,6 +107,7 @@ public class Conf {
     files(r);
     records(r);
     methodRefs(r);
+    deep(r);
     modules(r);
     lambdaReceivers(r);
     lambdaTypes(r);
@@ -177,6 +178,17 @@ public class Conf {
     r.append(parent.getRawType() == AbstractList.class).append(parent.getActualTypeArguments()[0]).append(Bound.class.getTypeParameters()[0].getBounds()[0] == Number.class)
       .append(Bound.class.getGenericInterfaces()[0].getTypeName()).append(Map.class.getTypeParameters().length).append(Sub.class.getGenericSuperclass() == Base.class)
       .append(Sub.class.getGenericInterfaces().length).append(Object.class.getGenericSuperclass()).append('|');
+  }
+
+  static int depth;
+  static int down(int n){ return n == 0 ? 0 : 1 + down(n-1); }
+  static void forever(){ depth++; forever(); }
+
+  // Recursion as deep as real codecs go, and an overflow Java code can catch and carry on from.
+  static void deep(StringBuilder r) {
+    r.append(down(3000)); depth = 0;
+    try { forever(); } catch (StackOverflowError e) { r.append(e.getClass().getSimpleName()).append(depth > 3000); }
+    r.append(down(2000)).append('|');
   }
 
   record Rec(String name, int n, boolean flag, long big, double d, Object any) {}
