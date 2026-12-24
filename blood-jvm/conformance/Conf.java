@@ -133,6 +133,7 @@ public class Conf {
     for (var e : traced()) r.append(e.getClassName()).append('.').append(e.getMethodName()).append(';');
     var here = Thread.currentThread().getStackTrace(); r.append(here[0].getMethodName()).append(here[1].getMethodName()).append(new IllegalStateException().getStackTrace()[0].getMethodName()).append('|');
     r.append(Typed.class.getMethod("items").getGenericReturnType()).append(Typed.class.getDeclaredMethod("put", Map.class).getGenericParameterTypes()[0]).append(Typed.class.getDeclaredField("names").getGenericType()).append('|');
+    zipNames(r);
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
@@ -388,5 +389,22 @@ public class Conf {
     r.append(new java.io.File(dir.toFile(), "sub").delete()).append(java.nio.file.Files.deleteIfExists(lines)).append(new java.io.File(dir.toFile(), "sub").list().length).append('|');
     try (var walk = java.nio.file.Files.walk(dir)) { walk.sorted(Comparator.reverseOrder()).forEach(x -> x.toFile().delete()); }
     r.append(java.nio.file.Files.exists(dir)).append('|');
+  }
+  // The `jdk.zipfs` name loops and `BigInteger.implMulAdd`, which the VM runs as intrinsics.
+  static void zipNames(StringBuilder r) throws Exception {
+    var jar = java.nio.file.Files.createTempFile("conf", ".zip");
+    try (var out = new java.util.zip.ZipOutputStream(java.nio.file.Files.newOutputStream(jar))) {
+      for (String name : new String[] {"a/b.txt", "d/", "i/.j", "k/..l", "m/\u00e9/n", "o./p"}) {
+        out.putNextEntry(new java.util.zip.ZipEntry(name));
+        out.closeEntry();
+      }
+    }
+    try (var fs = java.nio.file.FileSystems.newFileSystem(jar)) {
+      java.nio.file.Files.walk(fs.getPath("/")).map(String::valueOf).sorted().forEach(p -> r.append(p).append(','));
+      r.append(java.nio.file.Files.exists(fs.getPath("/a/b.txt"))).append(java.nio.file.Files.exists(fs.getPath("/m/\u00e9/n")));
+    }
+    java.nio.file.Files.delete(jar);
+    var big = new java.math.BigInteger("123456789012345678901234567890123456789012345678901234567890").pow(9);
+    r.append(big.multiply(big).mod(java.math.BigInteger.valueOf(1000000007))).append(big.modPow(java.math.BigInteger.valueOf(65537), big.add(java.math.BigInteger.ONE)).bitLength());
   }
 }

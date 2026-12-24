@@ -41,6 +41,8 @@ How it executes:
 - Host-held `String`s and boxed values run the real JDK bytecode for any method without a host body, including their `value`/`coder` fields. Index and case `String` host bodies apply only to ASCII.
 - In a pack, `StringBuilder` and `StringBuffer` are the JDK's own classes; natives read their `value`/`coder`/`count`.
 - Field references resolve from the class named in the constant pool (JVMS §5.4.3.2), so obfuscated subclasses that reuse a field name read the right slot.
+- `intrinsics.blood` runs a few JDK methods natively with the bytecode's results: the digest block functions, `ArraysSupport.vectorizedMismatch`, unaligned `Unsafe` reads, `BigInteger.implMulAdd` and the `jdk.zipfs` loops over jar entry names.
+- The application class loader is created before `main`, so modules and classes never answer the bootstrap loader for application code.
 - A `<clinit>` that throws is caught by the instruction that triggered it (`ExceptionInInitializerError`, then `NoClassDefFoundError`). `System.load` and `loadLibrary` of anything but the JDK's own libraries throw `UnsatisfiedLinkError` (there is no JNI). `Unsafe` field offsets are not HotSpot's byte layout, so layout probes such as JOML's fall back to their safe path.
 - Field and method sites cache their resolution per receiver class after first use. An `invokedynamic` site links once; a signature-polymorphic call caches its target per call site.
 - Reference arrays keep their class (`arrays.blood`): `getClass`, `instanceof` and `checkcast` answer as HotSpot does. `aastore` does not yet raise `ArrayStoreException`.

@@ -13,6 +13,13 @@ pub const INTRINSIC_GET_LONG_UNALIGNED: u8 = 6u8
 pub const INTRINSIC_GET_INT_UNALIGNED: u8 = 7u8
 /// Not a substitution: a method Mixin merged into its class, counted so a run can report that woven code ran.
 pub const INTRINSIC_WOVEN_HANDLER: u8 = 8u8
+/// The `jdk.zipfs` loops over every central directory name, run once per jar entry on each open.
+pub const INTRINSIC_ZIP_NORMALIZE: u8 = 9u8
+pub const INTRINSIC_ZIP_DOT_PATH: u8 = 10u8
+pub const INTRINSIC_ZIP_CHECK_UTF8: u8 = 11u8
+pub const INTRINSIC_ZIP_PARENT_NAME: u8 = 12u8
+pub const INTRINSIC_ZIP_PARENT_OFF: u8 = 13u8
+pub const INTRINSIC_MUL_ADD: u8 = 14u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -29,6 +36,16 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
         if name == "getLongUnaligned" && desc == "(Ljava/lang/Object;J)J" { return INTRINSIC_GET_LONG_UNALIGNED }
         if name == "getIntUnaligned" && desc == "(Ljava/lang/Object;J)I" { return INTRINSIC_GET_INT_UNALIGNED }
     }
+    if class_name == "jdk/nio/zipfs/ZipFileSystem$$IndexNode" {
+        if name == "normalize" && desc == "([B)[B" { return INTRINSIC_ZIP_NORMALIZE }
+        if name == "pathHasDotOrDotDot" && desc == "()Z" { return INTRINSIC_ZIP_DOT_PATH }
+    }
+    if class_name == "jdk/nio/zipfs/ZipFileSystem" {
+        if name == "checkUTF8" && desc == "([B)V" { return INTRINSIC_ZIP_CHECK_UTF8 }
+        if name == "getParentOff" && desc == "([B)I" { return INTRINSIC_ZIP_PARENT_OFF }
+    }
+    if class_name == "jdk/nio/zipfs/ZipFileSystem$$ParentLookup" && name == "name" && desc == "([BI)V" { return INTRINSIC_ZIP_PARENT_NAME }
+    if class_name == "java/math/BigInteger" && name == "implMulAdd" && desc == "([I[IIII)I" { return INTRINSIC_MUL_ADD }
     INTRINSIC_NONE
 }
 
@@ -42,6 +59,9 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
     }
     let a0 = state.locals_buf.view_of()[base]
     let a1 = state.locals_buf.view_of()[base + 1u64]
+    if id >= INTRINSIC_ZIP_NORMALIZE {
+        return run_loop_intrinsic(id, classes, base, mut state)
+    }
     if id == INTRINSIC_SHA1 || id == INTRINSIC_SHA256 || id == INTRINSIC_MD5 || id == INTRINSIC_SHA512 {
         return digest_compress(id, classes, a0, a1, state.locals_buf.view_of()[base + 2u64], mut state)
     }
@@ -365,4 +385,131 @@ priv fn sha512_block(block: [u8], mut h: Vec<i64>) {
     for i in 0u64..8u64 {
         h[i] = std.u64.wrapping_add(h[i].to_u64(), out[i]).to_i64()
     }
+}
+
+/// @derived HotSpot C2 compilation of these loops; anything that would throw is left to the bytecode.
+priv fn run_loop_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let a0 = state.locals_buf.view_of()[base]
+    let a1 = state.locals_buf.view_of()[base + 1u64]
+    if id == INTRINSIC_ZIP_NORMALIZE {
+        // Only a path already in normal form, which the bytecode returns as it is.
+        let .Some(path) = byte_array_index(a1, state.heap) else { return .None }
+        let bytes = state.heap.byte_arrays.view_of()[path].view_of()
+        let n = bytes.len()
+        for i in 1u64..n {
+            if bytes[i] == 47i8 && bytes[i - 1u64] == 47i8 { return .None }
+        }
+        if n > 1u64 && bytes[n - 1u64] == 47i8 { return .None }
+        return .Some(.Some(a1))
+    }
+    if id == INTRINSIC_ZIP_DOT_PATH { return zip_dot_path(classes, a0, state.heap) }
+    if id == INTRINSIC_ZIP_CHECK_UTF8 {
+        // ASCII needs no decoding check.
+        let .Some(path) = byte_array_index(a1, state.heap) else { return .None }
+        for b in state.heap.byte_arrays.view_of()[path].view_of() {
+            if b < 0i8 { return .None }
+        }
+        return .Some(.None)
+    }
+    if id == INTRINSIC_ZIP_PARENT_NAME {
+        return zip_parent_name(classes, a0, a1, state.locals_buf.view_of()[base + 2u64], mut state)
+    }
+    if id == INTRINSIC_ZIP_PARENT_OFF {
+        let .Some(path) = byte_array_index(a0, state.heap) else { return .None }
+        let bytes = state.heap.byte_arrays.view_of()[path].view_of()
+        let off = bytes.len().to_i64() - 1i64
+        if off > 0i64 && bytes[off.to_u64()] == 47i8 { off -= 1i64 }
+        while off > 0i64 && bytes[off.to_u64()] != 47i8 { off -= 1i64 }
+        return .Some(.Some(jval_int(off.to_i32())))
+    }
+    // `implMulAdd(int[] out, int[] in, int offset, int len, int k)`.
+    mul_add(a0, a1, state.locals_buf.view_of()[base + 2u64], state.locals_buf.view_of()[base + 3u64], state.locals_buf.view_of()[base + 4u64], mut state)
+}
+
+/// @derived JVMS §2.4 reference types
+priv fn byte_array_index(v: JvmVal, heap: JvmHeap) -> Option<u64> {
+    let r = arg_ref(v)
+    if r == 0u32 { return .None }
+    let .ByteArray { idx } = heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
+    .Some(idx.to_u64())
+}
+
+/// @derived JVMS §2.4 reference types
+priv fn instance_index(v: JvmVal, heap: JvmHeap) -> Option<u64> {
+    let r = arg_ref(v)
+    if r == 0u32 { return .None }
+    let .Instance { idx } = heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
+    .Some(idx.to_u64())
+}
+
+/// Whether a path has a `.` or `..` segment.
+/// @derived jdk/nio/zipfs/ZipFileSystem$IndexNode.pathHasDotOrDotDot
+priv fn zip_dot_path(classes: [LoadedClass], node: JvmVal, heap: JvmHeap) -> Option<Option<JvmVal>> {
+    let .Some(instance) = instance_index(node, heap) else { return .None }
+    let cid = heap.instances.view_of()[instance].class_id.to_u64()
+    let .Some(slot) = classes[cid].instance_field_slots.lookup("name") else { return .None }
+    let .Some(path) = byte_array_index(heap.instances.view_of()[instance].fields.view_of()[slot], heap) else { return .None }
+    let bytes = heap.byte_arrays.view_of()[path].view_of()
+    let n = bytes.len()
+    // The bytecode asserts a leading slash.
+    if n == 0u64 || bytes[0u64] != 47i8 { return .None }
+    let i = 1u64
+    while i < n {
+        let start = i
+        while i < n && bytes[i] != 47i8 { i += 1u64 }
+        let length = i - start
+        if length > 0u64 && bytes[start] == 46i8 && (length == 1u64 || (length == 2u64 && bytes[start + 1u64] == 46i8)) {
+            return .Some(.Some(jval_int(1i32)))
+        }
+        i += 1u64
+    }
+    .Some(.Some(jval_int(0i32)))
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem$ParentLookup.name
+priv fn zip_parent_name(classes: [LoadedClass], node: JvmVal, name: JvmVal, length: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+    let .Some(instance) = instance_index(node, state.heap) else { return .None }
+    let .Some(path) = byte_array_index(name, state.heap) else { return .None }
+    let n = arg_int(length)
+    if n < 0i32 || n.to_u64() > state.heap.byte_arrays.view_of()[path].len() { return .None }
+    let cid = state.heap.instances.view_of()[instance].class_id.to_u64()
+    let .Some(name_slot) = classes[cid].instance_field_slots.lookup("name") else { return .None }
+    let .Some(len_slot) = classes[cid].instance_field_slots.lookup("len") else { return .None }
+    let .Some(hash_slot) = classes[cid].instance_field_slots.lookup("hashcode") else { return .None }
+    let hash = 1i32
+    for i in 0u64..n.to_u64() {
+        hash = hash.wrapping_mul(31i32).wrapping_add(state.heap.byte_arrays.view_of()[path].view_of()[i].to_i32())
+    }
+    state.heap.instances[instance].fields[name_slot] = name
+    state.heap.instances[instance].fields[len_slot] = jval_int(n)
+    state.heap.instances[instance].fields[hash_slot] = jval_int(hash)
+    .Some(.None)
+}
+
+/// `out += in * k` over `len` words from the low end, returning the carry.
+/// @derived java/math/BigInteger.implMulAdd
+priv fn mul_add(out: JvmVal, factor: JvmVal, offset: JvmVal, len: JvmVal, k: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+    let ro = arg_ref(out)
+    let ri = arg_ref(factor)
+    if ro == 0u32 || ri == 0u32 { return .None }
+    let .IntArray { idx: oi } = state.heap.kinds.view_of()[ro.to_u64() - 1u64] else { return .None }
+    let .IntArray { idx: ii } = state.heap.kinds.view_of()[ri.to_u64() - 1u64] else { return .None }
+    let out_len = state.heap.int_arrays.view_of()[oi.to_u64()].len().to_i64()
+    let in_len = state.heap.int_arrays.view_of()[ii.to_u64()].len().to_i64()
+    let count = arg_int(len).to_i64()
+    let at = out_len - arg_int(offset).to_i64() - 1i64
+    if count < 0i64 || count > in_len || at >= out_len || at - count + 1i64 < 0i64 { return .None }
+    let multiplier = arg_int(k).to_u32().to_u64()
+    let carry = 0u64
+    let target = at
+    let j = count - 1i64
+    while j >= 0i64 {
+        let word = state.heap.int_arrays.view_of()[ii.to_u64()].view_of()[j.to_u64()].to_u32().to_u64()
+        let product = word * multiplier + state.heap.int_arrays.view_of()[oi.to_u64()].view_of()[target.to_u64()].to_u32().to_u64() + carry
+        state.heap.int_arrays[oi.to_u64()][target.to_u64()] = (product & 0xffff_ffffu64).to_u32().to_i32()
+        carry = product >> 32u64
+        target -= 1i64
+        j -= 1i64
+    }
+    .Some(.Some(jval_int((carry & 0xffff_ffffu64).to_u32().to_i32())))
 }

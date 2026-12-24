@@ -11,7 +11,7 @@ The single place for live progress and gaps. Update the affected row after each 
 | Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
 | Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |
 | Plugins | A small test plugin's command works | No published plugin command completes; `a_real_plugin_enables_and_runs_its_command_on_the_blood_vm` failed at the last Refract run |
-| Modpacks on `blood-jvm` | Forge 1.20.1 and ATM10 stop in Nashorn start-up; Fabric stops in its logger or classTweaker read | No woven code has run and no pack reaches a server tick |
+| Modpacks on `blood-jvm` | ATM10 runs past its script coremods into NeoForge mod discovery (module descriptors for the mod jars); no stop found in 16 billion bytecode steps | No woven code has run and no pack reaches a server tick; a boot does not yet finish inside a 5-minute probe |
 | Speed | Component benchmarks only | Gameplay A/B against stock once stock-client play passes |
 
 Missing natives and JDK stand-ins, by pack: [docs/jvm-gaps.md](docs/jvm-gaps.md). The dated sections below are measurement history; where they disagree with this table, the table is newer.
@@ -207,3 +207,16 @@ Same Mojang 1.21.1 server copy, OpenJDK 21 `.jmod`s, both release builds run sid
 Before the class lookup used the handle map, the same change took 927 s against trunk's 622 s of processor time: hidden classes doubled a list every type check scanned.
 
 Forge 47.4.28 / 1.20.1 now passes Mixin config creation and applies mixins: 6,657 classes, 3 transformed, 1 mixin class, 997,232 KiB, then `TypeMismatch(expected ref, got JvmVal.Long)` in Mixin's `CallbackInjector.injectCancellationCode`.
+
+### ATM10 past coremods (2026-12-24)
+
+ATM10 8.7 (468 mods), release build, cached weave and class index, 12-core build host, one run each. Probes are capped at 5 minutes, so the later rows end on a step budget, not on a failure.
+
+| Build | Classes (defined by Java loaders) | Wall | Ends at |
+|---|---:|---:|---|
+| Trunk at the start of the day's push | 1,867 (573) | 31 s | log4j start-up: `HashMap.enumerateStringProperties` |
+| `7e72cbd`, 8 billion steps | 3,937 (1,902) | 129 s | step budget, in the coremod script engine |
+| With the zip intrinsics, 2 billion steps | 3,933 (1,898) | 55 s | step budget, same point |
+| `7e72cbd` plus the loader fix, 16 billion steps | 5,514 (3,345) | 288 s | step budget, in mod discovery (`JarContentsImpl.getPackagesExcluding`) |
+
+No woven class is loaded and there is no server tick. The application class loader is now created before `main`: without it Nashorn's message bundle was missing. The `jdk.zipfs` name loops and `BigInteger.implMulAdd` run as intrinsics, because listing jar directories was about 60% of the first 4 billion steps.

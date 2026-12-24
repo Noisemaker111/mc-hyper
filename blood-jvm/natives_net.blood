@@ -581,10 +581,16 @@ priv fn resolver_native(
         let count = AotBridgeC.net_resolve(std.bytes.of_str(host).view_of(), mut found.items.slice_mut(0u64, cap))
         let out: Vec<u32> = []
         let n: u64 = if count < 0i64 { 0u64 } else { count.to_u64() }
-        for i in 0u64..n {
-            let one = found.slice(i * ADDRESS_BYTES, (i + 1u64) * ADDRESS_BYTES)
-            if v4_only && one.view_of()[0u64] != 4u8 { continue }
-            out.push(inet_address(mut vm, one.view_of(), host, at)?)
+        // `InetAddressResolver.LookupPolicy`: IPV4_FIRST is 4, IPV6_FIRST 8, neither keeps the system's order.
+        let order = if v4_only || args.len() < 3u64 { 0i32 } else { jval_as_int(args[2u64])? }
+        let families: Vec<u8> = if (order & 4i32) != 0i32 { [4u8, 6u8] } else if (order & 8i32) != 0i32 { [6u8, 4u8] } else { [0u8] }
+        for family in families.view_of() {
+            for i in 0u64..n {
+                let one = found.slice(i * ADDRESS_BYTES, (i + 1u64) * ADDRESS_BYTES)
+                if v4_only && one.view_of()[0u64] != 4u8 { continue }
+                if family != 0u8 && one.view_of()[0u64] != family { continue }
+                out.push(inet_address(mut vm, one.view_of(), host, at)?)
+            }
         }
         if out.is_empty() { fail java_throw(mut vm, "java/net/UnknownHostException", "$host: Name or service not known", at) }
         return .Some(.Some(new_array(mut vm, "[Ljava/net/InetAddress;", move out)))
