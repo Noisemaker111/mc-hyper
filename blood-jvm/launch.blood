@@ -1,0 +1,245 @@
+/// Boot a discovered program on the VM and report how far it got. The server CLI and the client host both
+/// start programs here.
+namespace jvm
+
+/// @derived JVMS §5.2 virtual machine startup options
+pub struct LaunchOptions {
+    pub aot_cache: str
+    pub entry_class: str
+    /// Replaces the pack's own `main` arguments when not empty.
+    pub program_args: Vec<str>
+    pub do_weave: bool
+    pub max_steps: u64
+    pub trace_loads: bool
+    pub trace_exceptions: bool
+    pub profile_ops: bool
+}
+
+/// @derived JVMS §5.2 virtual machine startup: the class path, then `<entry>.main(String[])`
+pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC, HostLibs } fails { std.sys.IoError } {
+    let t_total0 = std.perf.now_ns()
+    let entry_class = opts.entry_class.clone()
+    let pack_dir = spec.pack_dir.clone()
+    // 1. Optional composite-hash Mixin/AW/AT weaving onto pack's real server JAR(s)
+    let woven_dir: str = ""
+    if opts.do_weave && !spec.mod_jars.is_empty() && (!spec.server_base_jars.is_empty() || !spec.server_patch_jars.is_empty()) {
+        let wres = weave_pack_cached(spec, opts.aot_cache)
+        let wms = wres.elapsed_ns.to_f64() / 1_000_000.0f64
+        let whit = if wres.cache_hit { "CACHE_HIT" } else { "WOVEN" }
+        woven_dir = wres.woven_dir.clone()
+        write_line("PACK_WEAVE status=$whit hash=${wres.pack_hash} mods=${wres.mods_scanned} targets=${wres.targets_woven} emitted_classes=${wres.classes_emitted} mixins=${wres.mixins_applied} access_rules=${wres.access_rules} refmaps=${wres.refmap_remaps} stackmaps=${wres.stackmaps_synthesized} | ${wms} ms")?
+    }
+
+    // 2. Build zero-decompression priority-ordered lazy ClassPathIndex
+    let archives = ordered_pack_archives(spec)
+    let built = build_cached_classpath(archives.view_of(), !spec.module_path_jars.is_empty(), woven_dir, jvm_cache_root())
+    let cp = built.0
+    cp.trace_loads = opts.trace_loads
+    let cp_stats = built.1
+    let idx_ms = cp_stats.elapsed_ns.to_f64() / 1_000_000.0f64
+    let index_status = if built.2 { "CACHE_HIT" } else { "SCANNED" }
+    write_line("PACK_INDEX archives=${cp_stats.archives_indexed} classes=${cp_stats.classes_indexed}(woven=${cp_stats.woven_indexed},server=${cp_stats.server_indexed},lib=${cp_stats.lib_indexed},mod=${cp_stats.mod_indexed},jmod=${cp_stats.jmod_indexed}) services=${cp_stats.services_indexed} | ${idx_ms} ms status=$index_status")?
+
+    // 3. Configure VM with lazy classpath, real pack `-D` system properties, and read-only pack_root
+    let vm = Vm.new()
+    defer { vm.close_aot() }
+    vm.state.max_steps = opts.max_steps
+    vm.state.trace_exceptions = opts.trace_exceptions
+    vm.state.profile_ops = opts.profile_ops
+    vm.set_pack_root(pack_dir)
+    for sp in spec.sys_props.view_of() {
+        vm.set_sys_prop(sp.0, sp.1)
+    }
+    vm.set_classpath(move cp)
+
+    // 4. HotSpot Phase-1 bootstrap: install OpenJDK's real `JavaLangAccess` (`System$1`) into `SharedSecrets`
+    if vm.classpath.class_entries.contains("java/lang/System") {
+        let _jla = try vm.invoke_static("java/lang/System", "setJavaLangAccess", "()V", [])
+    }
+
+    // `new` yields a host stand-in for these until the JDK class is linked, so which kind of list
+    // or map a pack got depended on load order. Link them first: a pack only sees the real ones.
+    for jdk_class in ["java/util/ArrayList", "java/util/concurrent/ConcurrentHashMap"] {
+        if vm.classpath.class_entries.contains(jdk_class) {
+            let _linked = try vm.ensure_class_loaded(jdk_class)
+        }
+    }
+
+    // NIO natives report errno by throwing this class, so it must exist before the first syscall.
+    if vm.classpath.class_entries.contains("sun/nio/fs/UnixException") {
+        let _unix = try vm.ensure_class_loaded("sun/nio/fs/UnixException")
+    }
+
+    // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
+    let main_argv = if opts.program_args.is_empty() { spec.program_args.view_of() } else { opts.program_args.view_of() }
+    let arg_refs: Vec<u32> = Vec.with_capacity(main_argv.len())
+    for pa in main_argv {
+        arg_refs.push(vm.state.heap.alloc_string(pa.clone()))
+    }
+    let args_arr_ref = vm.state.heap.alloc_ref_array(move arg_refs)
+    let main_args: Vec<JvmVal> = [.Ref { id: args_arr_ref }]
+
+    let t_exec0 = std.perf.now_ns()
+    let exec_err: Option<JvmError> = try {
+        let _r = vm.invoke_static(entry_class, "main", "([Ljava/lang/String;)V", main_args.view_of())?
+        // Like HotSpot, stay up until the non-daemon threads `main` started have finished.
+        while vm.state.pending_threads.view_of().len() > 0u64 {
+            if thread_is_daemon(vm, vm.state.pending_threads.view_of()[0u64]) {
+                let rest: Vec<u32> = []
+                for i in 1u64..vm.state.pending_threads.len() { rest.push(vm.state.pending_threads.view_of()[i]) }
+                vm.state.pending_threads = move rest
+            } else {
+                let _ran = run_pending_thread(mut vm, 0u64, 0u64)?
+            }
+        }
+        .None
+    } catch {
+        err => .Some(move err)
+    }
+    let exec_ms = (std.perf.now_ns() - t_exec0).to_f64() / 1_000_000.0f64
+    let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
+
+    write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} lambdas=${vm.state.lambda_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
+    if !vm.state.clinit_order.is_empty() {
+        let cl_chain = std.text.join(vm.state.clinit_order, " -> ")
+        write_line("PACK_CLINITS: $cl_chain")?
+    }
+    if opts.trace_loads && !vm.classpath.loaded_order.is_empty() {
+        let lo = std.text.join(vm.classpath.loaded_order, ", ")
+        write_line("PACK_LOADED_ORDER: $lo")?
+    }
+    if !vm.state.world.event_log.is_empty() {
+        let nlog = vm.state.world.event_log.len()
+        let start = if nlog > 20u64 { nlog - 20u64 } else { 0u64 }
+        for li in start..nlog {
+            write_line("PACK_LOG: ${vm.state.world.event_log.view_of()[li]}")?
+        }
+    }
+    if opts.trace_exceptions && !vm.state.trace_exc_log.is_empty() {
+        write_line("PACK_TRACE_EXC (${vm.state.trace_exc_log.len()}):")?
+        for te in vm.state.trace_exc_log.view_of() {
+            write_line("  $te")?
+        }
+    }
+    if opts.profile_ops && !vm.state.profile_method_ops.is_empty() {
+        let pkeys = vm.state.profile_method_ops.keys_view()
+        let rows: Vec<(u64, u64, str)> = []
+        for pk in pkeys {
+            let po = vm.state.profile_method_ops.lookup(pk) ?? 0u64
+            let pc_cnt = vm.state.profile_method_calls.lookup(pk) ?? 0u64
+            rows.push((po, pc_cnt, pk.clone()))
+        }
+        rows.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+        }
+        let top_n = if rows.len() > 25u64 { 25u64 } else { rows.len() }
+        write_line("PACK_PROFILE_TOP_OPS ($top_n of ${rows.len()} methods):")?
+        for ri in 0u64..top_n {
+            let r = rows.view_of()[ri]
+            write_line("  ops=${r.0} calls=${r.1} ${r.2}")?
+        }
+    }
+    match exec_err {
+        .None => {
+            write_line("PACK_RESULT OK entry=$entry_class.main([Ljava/lang/String;)V")?
+            0u8
+        }
+        .Some(err) => {
+            let emsg = match err {
+                .UncaughtException { ref_id, pc } => "UncaughtException(${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)} at pc=$pc)"
+                other => fmt_jvm_err(other)
+            }
+            write_line("PACK_BLOCKER $emsg")?
+            if !vm.state.unwound_stack.is_empty() {
+                write_line("PACK_STACK_TRACE (${vm.state.unwound_stack.len()} frames):")?
+                let fi = vm.state.unwound_stack.len()
+                while fi > 0u64 {
+                    fi -= 1u64
+                    write_line("  at ${vm.state.unwound_stack.view_of()[fi]}")?
+                }
+            }
+            1u8
+        }
+    }
+}
+
+/// @derived java/lang/Throwable.toString
+fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> str {
+    let out = ""
+    let cur = ref_id
+    let depth: u64 = 0u64
+    while cur != 0u32 && depth < 5u64 {
+        let part: str = match heap.kinds.view_of()[cur.to_u64() - 1u64] {
+            .HostExceptionObj { idx: ei } => {
+                let ex = heap.exceptions.view_of()[ei.to_u64()]
+                if ex.message.is_empty() { ex.class_name.clone() } else { "${ex.class_name}: ${ex.message}" }
+            }
+            .Instance { idx: ii } => {
+                let inst = heap.instances.view_of()[ii.to_u64()]
+                let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
+                let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
+                    match inst.fields.view_of()[slot] {
+                        .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
+                        _ => ""
+                    }
+                } else { "" }
+                if msg.is_empty() { cname } else { "$cname: $msg" }
+            }
+            _ => "ref(#$cur)"
+        }
+        if depth == 0u64 {
+            out.push(part)
+        } else {
+            out.push(" [caused by: ")
+            out.push(part)
+            out.push("]")
+        }
+        let next_cause: u32 = match heap.kinds.view_of()[cur.to_u64() - 1u64] {
+            .HostExceptionObj { idx: ei } => {
+                let cr = heap.exceptions.view_of()[ei.to_u64()].cause_ref
+                if cr != 0u32 && cr != cur { cr } else { 0u32 }
+            }
+            .Instance { idx: ii } => {
+                let inst = heap.instances.view_of()[ii.to_u64()]
+                if inst.class_id.to_u64() < classes.len() {
+                    if classes[inst.class_id.to_u64()].instance_field_slots.lookup("cause") is .Some(cslot) {
+                        match inst.fields.view_of()[cslot] {
+                            .Ref { id: cr } if cr != 0u32 && cr != cur => cr
+                            _ => 0u32
+                        }
+                    } else { 0u32 }
+                } else { 0u32 }
+            }
+            _ => 0u32
+        }
+        cur = next_cause
+        depth += 1u64
+    }
+    if out.is_empty() { "null" } else { out }
+}
+
+/// @derived JVMS §2.10 and §5.4: how each VM failure is reported
+pub fn fmt_jvm_err(e: JvmError) -> str {
+    match e {
+        .ClassNotFound { name } => "ClassNotFound($name)"
+        .MethodNotFound { class_name, name, descriptor } => "MethodNotFound($class_name.$name$descriptor)"
+        .NativeMethodNotImplemented { class_name, name, descriptor } => "NativeMethodNotImplemented($class_name.$name$descriptor)"
+        .FieldNotFound { class_name, name } => "FieldNotFound($class_name.$name)"
+        .NoCode { class_name, name } => "NoCode($class_name.$name)"
+        .NullPointer { pc } => "NullPointer(pc=$pc)"
+        .ArrayIndexOutOfBounds { index, len } => "ArrayIndexOutOfBounds(idx=$index len=$len)"
+        .Arithmetic { detail } => "Arithmetic($detail)"
+        .StackUnderflow { pc } => "StackUnderflow(pc=$pc)"
+        .StackOverflow { pc } => "StackOverflow(pc=$pc)"
+        .TypeMismatch { detail } => "TypeMismatch($detail)"
+        .UnsupportedOpcode { opcode, pc } => "UnsupportedOpcode(op=$opcode pc=$pc)"
+        .UnsupportedInvokeDynamic { owner, name } => "UnsupportedInvokeDynamic($owner.$name)"
+        .ClassFormat { err } => {
+            let ce = fmt_class_err(err)
+            "ClassFormat($ce)"
+        }
+        .UncaughtException { ref_id, pc } => "UncaughtException(ref=$ref_id pc=$pc)"
+        .StepLimitExceeded { steps } => "StepLimitExceeded($steps)"
+        .DaemonParked => "DaemonParked"
+    }
+}
