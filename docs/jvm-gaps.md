@@ -15,6 +15,111 @@ blood-client-runtime's own LWJGL and file boundary is not counted until it moves
 | client-1.21.1 | 21 | 57 | 34591 | 63773 | 3852 | 3405 |
 | client-26.3 | 25 | 67 | 43197 | 71205 | 4496 | 4067 |
 
+## Do these first: vanilla-1.21.1 really calls them (98 of 370 called)
+
+Recorded from a real HotSpot 21.0.13.1+2-LTS boot by `bun tools/jvm-record.ts vanilla-1.21.1`, in first-call order, with the first call's
+arguments and result (object arguments show only whether there was one). More samples: `jvm-trace/`.
+The static scan never reached 10 of the calls: `java/lang/Class.getClassAccessFlagsRaw0`, `jdk/internal/loader/NativeLibrary.findEntry0`, `com/sun/management/internal/OperatingSystemImpl.initialize0`, `com/sun/management/internal/DiagnosticCommandImpl.getDiagnosticCommands`, `com/sun/management/internal/DiagnosticCommandImpl.getDiagnosticCommandInfo`, `com/sun/management/internal/DiagnosticCommandImpl.executeDiagnosticCommand`, `jdk/internal/misc/Unsafe.compareAndExchangeReference`, `jdk/net/LinuxSocketOptions.quickAckSupported0`, `jdk/net/LinuxSocketOptions.keepAliveOptionsSupported0`, `jdk/net/LinuxSocketOptions.incomingNapiIdSupported0`.
+
+1. `java/lang/Class desiredAssertionStatus0 (Ljava/lang/Class;)Z` ×313 libjvm.so `("object") -> 0`
+2. `java/lang/ref/Finalizer isFinalizationEnabled ()Z` ×1 libjava.so `() -> 1`
+3. `jdk/internal/util/SystemProps$Raw platformProperties ()[Ljava/lang/String;` ×1 libjava.so `() -> "object"`
+4. `jdk/internal/util/SystemProps$Raw vmProperties ()[Ljava/lang/String;` ×1 libjava.so `() -> "object"`
+5. `jdk/internal/misc/Signal findSignal0 (Ljava/lang/String;)I` ×3 libjava.so `("object") -> 1`
+6. `jdk/internal/misc/Signal handle0 (IJ)J` ×3 libjava.so `(1, 2) -> 0`
+7. `java/lang/Object notifyAll ()V` ×9003 libjvm.so `()`
+8. `java/lang/Class initClassName ()Ljava/lang/String;` ×14749 libjvm.so `() -> "object"`
+9. `java/lang/Class getClassAccessFlagsRaw0 ()I` ×8245 libjvm.so `() -> 33`
+10. `jdk/internal/loader/NativeLibrary findEntry0 (JLjava/lang/String;)J` ×543 libjava.so `(136131209078704, "object") -> 136130736650688`
+11. `jdk/internal/misc/Unsafe allocateMemory0 (J)J` ×116 libjvm.so `(2048) -> 136131209095296`
+12. `jdk/internal/misc/Unsafe copyMemory0 (Ljava/lang/Object;JLjava/lang/Object;JJ)V` ×15589 libjvm.so `("object", 16, null, 136131209095296, 10)`
+13. `jdk/internal/perf/Perf createLong (Ljava/lang/String;IIJ)Ljava/nio/ByteBuffer;` ×6 libjvm.so `("object", 3, 1, 0) -> "object"`
+14. `java/lang/reflect/Array newArray (Ljava/lang/Class;I)Ljava/lang/Object;` ×81530 libjava.so `("object", 27) -> "object"`
+15. `java/lang/Class forName0 (Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;` ×1748 libjava.so `("object", 0, "object", null) -> "object"`
+16. `jdk/internal/misc/PreviewFeatures isPreviewEnabled ()Z` ×1 libjava.so `() -> 0`
+17. `java/lang/Class getDeclaredMethods0 (Z)[Ljava/lang/reflect/Method;` ×297 libjvm.so `(1) -> "object"`
+18. `java/lang/invoke/MethodHandleNatives resolve (Ljava/lang/invoke/MemberName;Ljava/lang/Class;IZ)Ljava/lang/invoke/MemberName;` ×17505 libjvm.so `("object", "object", 95, 0) -> "object"`
+19. `java/lang/Class getProtectionDomain0 ()Ljava/security/ProtectionDomain;` ×7656 libjvm.so `() -> "object"`
+20. `java/lang/ClassLoader defineClass0 (Ljava/lang/ClassLoader;Ljava/lang/Class;Ljava/lang/String;[BIILjava/security/ProtectionDomain;ZILjava/lang/Object;)Ljava/lang/Class;` ×8320 libjava.so `("object", "object", "object", "object", 0, 356, "object", 1, 7, null) -> "object"`
+21. `java/lang/invoke/MethodHandleNatives staticFieldBase (Ljava/lang/invoke/MemberName;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> "object"`
+22. `java/lang/invoke/MethodHandleNatives staticFieldOffset (Ljava/lang/invoke/MemberName;)J` ×26 libjvm.so `("object") -> 112`
+23. `java/lang/invoke/MethodHandleNatives objectFieldOffset (Ljava/lang/invoke/MemberName;)J` ×322 libjvm.so `("object") -> 32`
+24. `java/lang/Class getDeclaredConstructors0 (Z)[Ljava/lang/reflect/Constructor;` ×212 libjvm.so `(1) -> "object"`
+25. `java/lang/invoke/MethodHandleNatives init (Ljava/lang/invoke/MemberName;Ljava/lang/Object;)V` ×294 libjvm.so `("object", "object")`
+26. `jdk/internal/misc/Unsafe setMemory0 (Ljava/lang/Object;JJB)V` ×87 libjvm.so `(null, 136131209596624, 16384, 0)`
+27. `jdk/internal/misc/Unsafe freeMemory0 (J)V` ×83 libjvm.so `(136131209095296)`
+28. `java/lang/Class getDeclaredFields0 (Z)[Ljava/lang/reflect/Field;` ×77 libjvm.so `(0) -> "object"`
+29. `java/lang/Class getEnclosingMethod0 ()[Ljava/lang/Object;` ×169 libjvm.so `() -> null`
+30. `java/lang/ProcessEnvironment environ ()[[B` ×1 libjava.so `() -> "object"`
+31. `java/lang/ProcessImpl init ()V` ×1 libjava.so `()`
+32. `java/lang/StackStreamFactory$AbstractStackWalker callStackWalk (JILjdk/internal/vm/ContinuationScope;Ljdk/internal/vm/Continuation;II[Ljava/lang/Object;)Ljava/lang/Object;` ×376 libjava.so `(6, 0, null, null, 6, 2, "object") -> "object"`
+33. `java/lang/StackStreamFactory$AbstractStackWalker fetchStackFrames (JJII[Ljava/lang/Object;)I` ×213 libjava.so `(0, 136130182593264, 12, 2, "object") -> 10`
+34. `java/lang/Class getDeclaringClass0 ()Ljava/lang/Class;` ×94 libjvm.so `() -> null`
+35. `java/lang/Class getInterfaces0 ()[Ljava/lang/Class;` ×129 libjvm.so `() -> "object"`
+36. `java/lang/Class getPermittedSubclasses0 ()[Ljava/lang/Class;` ×40 libjvm.so `() -> null`
+37. `java/lang/Class getSimpleBinaryName0 ()Ljava/lang/String;` ×3 libjvm.so `() -> "object"`
+38. `java/lang/Class getGenericSignature0 ()Ljava/lang/String;` ×37 libjvm.so `() -> "object"`
+39. `com/sun/management/internal/OperatingSystemImpl initialize0 ()V` ×1 libmanagement_ext.so `()`
+40. `jdk/internal/platform/CgroupMetrics isUseContainerSupport ()Z` ×1 libjava.so `() -> 1`
+41. `sun/management/MemoryImpl getMemoryManagers0 ()[Ljava/lang/management/MemoryManagerMXBean;` ×1 libmanagement.so `() -> "object"`
+42. `sun/management/MemoryImpl getMemoryPools0 ()[Ljava/lang/management/MemoryPoolMXBean;` ×1 libmanagement.so `() -> "object"`
+43. `com/sun/management/internal/DiagnosticCommandImpl getDiagnosticCommands ()[Ljava/lang/String;` ×1 libmanagement_ext.so `() -> "object"`
+44. `com/sun/management/internal/DiagnosticCommandImpl getDiagnosticCommandInfo ([Ljava/lang/String;)[Lcom/sun/management/internal/DiagnosticCommandInfo;` ×1 libmanagement_ext.so `("object") -> "object"`
+45. `com/sun/management/internal/DiagnosticCommandImpl executeDiagnosticCommand (Ljava/lang/String;)Ljava/lang/String;` ×49 libmanagement_ext.so `("object") -> "object"`
+46. `com/sun/jna/Native getNativeVersion ()Ljava/lang/String;` ×1 jna `() -> "object"`
+47. `com/sun/jna/Native sizeof (I)I` ×6 jna `(0) -> 8`
+48. `java/lang/ProcessImpl forkAndExec (I[B[B[BI[BI[B[IZ)I` ×7 libjava.so `(2, "object", "object", "object", 1, null, 0, null, "object", 0) -> 4059358`
+49. `java/lang/ProcessHandleImpl initNative ()V` ×1 libjava.so `()`
+50. `java/lang/ProcessHandleImpl getCurrentPid0 ()J` ×1 libjava.so `() -> 4058320`
+51. `java/lang/ProcessHandleImpl isAlive0 (J)J` ×7 libjava.so `(4058320) -> 1798139379720`
+52. `java/lang/ProcessHandleImpl waitForProcessExit0 (JZ)I` ×6 libjava.so `(4059358, 1) -> 0`
+53. `com/sun/jna/Native open (Ljava/lang/String;I)J` ×4 jna `("object", -1) -> 0`
+54. `com/sun/jna/Native findSymbol (JLjava/lang/String;)J` ×13 jna `(136131368211168, "object") -> 136131361550880`
+55. `com/sun/jna/Native invokeInt (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)I` ×3 jna `("object", 136131361550880, 0, "object") -> 4058845`
+56. `com/sun/jna/Native invokePointer (Lcom/sun/jna/Function;JI[Ljava/lang/Object;)J` ×45 jna `("object", 136130178689696, 0, "object") -> 136129330691808`
+57. `com/sun/jna/Native malloc (J)J` ×17 jna `(4) -> 136129330704768`
+58. `com/sun/jna/Native write (Lcom/sun/jna/Pointer;JJ[BII)V` ×17 jna `("object", 136129330704768, 0, "object", 0, 3)`
+59. `com/sun/jna/Native setByte (Lcom/sun/jna/Pointer;JJB)V` ×17 jna `("object", 136129330704768, 3, 0)`
+60. `com/sun/jna/Native getStringBytes (Lcom/sun/jna/Pointer;JJ)[B` ×16 jna `("object", 136129330736640, 0) -> "object"`
+61. `com/sun/jna/Native free (J)V` ×17 jna `(136129330748480)`
+62. `java/lang/StackTraceElement initStackTraceElements ([Ljava/lang/StackTraceElement;Ljava/lang/Object;I)V` ×1 libjava.so `("object", "object", 4)`
+63. `java/lang/Class isRecord0 ()Z` ×6 libjvm.so `() -> 1`
+64. `java/lang/Class getRecordComponents0 ()[Ljava/lang/reflect/RecordComponent;` ×4 libjvm.so `() -> "object"`
+65. `jdk/jfr/internal/JVM subscribeLogLevel (Ljdk/jfr/internal/LogTag;I)V` ×16 libjvm.so `("object", 0)`
+66. `jdk/jfr/internal/JVM setFileNotification (J)V` ×1 libjvm.so `(12582912)`
+67. `jdk/jfr/internal/JVM setMemorySize (J)V` ×1 libjvm.so `(10485760)`
+68. `jdk/jfr/internal/JVM setGlobalBufferSize (J)V` ×1 libjvm.so `(524288)`
+69. `jdk/jfr/internal/JVM setGlobalBufferCount (J)V` ×1 libjvm.so `(20)`
+70. `jdk/jfr/internal/JVM setDumpPath (Ljava/lang/String;)V` ×1 libjvm.so `(null)`
+71. `jdk/jfr/internal/JVM setStackDepth (I)V` ×1 libjvm.so `(64)`
+72. `jdk/jfr/internal/JVM setThreadBufferSize (J)V` ×1 libjvm.so `(8192)`
+73. `jdk/jfr/internal/JVM isAvailable ()Z` ×2 libjvm.so `() -> 1`
+74. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/String;)J` ×12 libjvm.so `("object") -> 225`
+75. `jdk/jfr/internal/JVM getTypeId (Ljava/lang/Class;)J` ×2644 libjvm.so `("object") -> 17245`
+76. `jdk/jfr/internal/JVM setEnabled (JZ)V` ×5 libjvm.so `(2, 1)`
+77. `jdk/jfr/internal/JVM isExcluded (Ljava/lang/Class;)Z` ×16 libjvm.so `("object") -> 0`
+78. `jdk/jfr/internal/JVM getConfiguration (Ljava/lang/Class;)Ljava/lang/Object;` ×26 libjvm.so `("object") -> null`
+79. `jdk/jfr/internal/JVM isInstrumented (Ljava/lang/Class;)Z` ×8 libjvm.so `("object") -> 0`
+80. `jdk/jfr/internal/JVM setConfiguration (Ljava/lang/Class;Ljdk/jfr/internal/event/EventConfiguration;)Z` ×8 libjvm.so `("object", "object") -> 1`
+81. `jdk/jfr/internal/JVM isRecording ()Z` ×16 libjvm.so `() -> 0`
+82. `io/netty/channel/epoll/Native registerUnix ()I` ×1 libnetty_transport_native_epoll `() -> 65542`
+83. `io/netty/channel/unix/Socket isIPv6Preferred0 (Z)Z` ×1 libnetty_transport_native_epoll `(0) -> 1`
+84. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollin ()I` ×1 libnetty_transport_native_epoll `() -> 1`
+85. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollout ()I` ×1 libnetty_transport_native_epoll `() -> 4`
+86. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollrdhup ()I` ×1 libnetty_transport_native_epoll `() -> 8192`
+87. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollet ()I` ×1 libnetty_transport_native_epoll `() -> -2147483648`
+88. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods epollerr ()I` ×1 libnetty_transport_native_epoll `() -> 8`
+89. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingSendmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+90. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods isSupportingRecvmmsg ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+91. `io/netty/channel/epoll/Native isSupportingUdpSegment ()Z` ×1 libnetty_transport_native_epoll `() -> 1`
+92. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpFastopenMode ()I` ×1 libnetty_transport_native_epoll `() -> 1`
+93. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods tcpMd5SigMaxKeyLen ()I` ×1 libnetty_transport_native_epoll `() -> 80`
+94. `io/netty/channel/epoll/NativeStaticallyReferencedJniMethods kernelVersion ()Ljava/lang/String;` ×1 libnetty_transport_native_epoll `() -> "object"`
+95. `io/netty/channel/epoll/Native epollCreate ()I` ×1 libnetty_transport_native_epoll `() -> 5`
+96. `io/netty/channel/epoll/Native eventFd ()I` ×1 libnetty_transport_native_epoll `() -> 48`
+97. `io/netty/channel/unix/FileDescriptor close (I)I` ×2 libnetty_transport_native_epoll `(5) -> 0`
+98. `java/lang/reflect/Array multiNewArray (Ljava/lang/Class;[I)Ljava/lang/Object;` ×1 libjava.so `("object", "object") -> "object"`
+
 ## Missing natives (4828)
 
 ### JDK (767)

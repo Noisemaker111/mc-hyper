@@ -17,6 +17,7 @@ import { join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { ACC_ABSTRACT, ACC_NATIVE, type Klass, type Method, parseClass, walkCode, zipEntries } from "./lib/jvm-gaps-class";
 import { hostBodies, matcher, type Rule } from "./lib/jvm-gaps-host";
+import type { Trace } from "./jvm-record";
 
 interface Jar {
   refs: string; // "owner name desc" lines: every field and method the jar's constant pools name
@@ -393,6 +394,38 @@ function analyze(t: Target, parts: Jar[]): Analysis {
 
 // ── report ─────────────────────────────────────────────────────────────────
 
+/** What `tools/jvm-record.ts` saw a real HotSpot boot of this target call, against this checkout's host. */
+interface Observed {
+  target: string;
+  java: string;
+  called: number;
+  /** called, with no host body here, in the order HotSpot first called them */
+  missing: { method: string; library: string; calls: number; reachedStatically: boolean; sample: string }[];
+  /** called at run time though the static scan never reached them */
+  unseenByScan: string[];
+}
+
+function observed(root: string, implemented: (o: string, n: string, d: string) => unknown, targets: { id: string; reached: Set<string> }[]): Observed[] {
+  const dir = join(root, "docs/jvm-trace");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((f) => f.endsWith(".json")).sort().map((f) => {
+    const trace: Trace = JSON.parse(readFileSync(join(dir, f), "utf8"));
+    const target = targets.find((t) => t.id === trace.target);
+    if (!target) throw new Error(`jvm-gaps: docs/jvm-trace/${f} is for ${trace.target}, which is not a target`);
+    const out: Observed = { target: trace.target, java: trace.java, called: trace.called.length, missing: [], unseenByScan: [] };
+    for (const c of trace.called) {
+      const [o, n, d] = c.method.split(" ");
+      const seen = target.reached.has(c.method);
+      if (!seen) out.unseenByScan.push(c.method);
+      if (implemented(o, n, d)) continue;
+      const s = c.samples[0];
+      const sample = s ? `(${s.in.map((v) => JSON.stringify(v)).join(", ")})${s.out === undefined ? "" : ` -> ${JSON.stringify(s.out)}`}` : "";
+      out.missing.push({ method: c.method, library: c.library, calls: c.calls, reachedStatically: seen, sample });
+    }
+    return out;
+  });
+}
+
 interface Native { method: string; jdk: boolean; targets: string[]; via: string }
 interface StandIn { method: string; kind: "delete" | "intrinsic" | "interface" | "game" | "missing-in-jdk"; reachedBy: string[]; at: string }
 
@@ -424,7 +457,10 @@ async function main() {
   const reached = new Map<string, Set<string>>();
   const summary: { id: string; jdk: number; jars: number; classes: number; jdkMethods: number; natives: number; missing: number }[] = [];
 
+  const scanned: { id: string; reached: Set<string> }[] = [];
   for (const t of await analyses(targets())) {
+    // What the scan can say a target calls: every native it reached, and the JDK methods around them.
+    scanned.push({ id: t.id, reached: new Set([...t.reached, ...t.natives.map(([key]) => key)]) });
     for (const key of t.reached) (reached.get(key) ?? reached.set(key, new Set()).get(key)!).add(t.id);
     let missing = 0;
     for (const [key, via, declaredByJdk] of t.natives) {
@@ -466,7 +502,7 @@ async function main() {
   const stand = [...standIns.values()].sort((a, b) => a.method.localeCompare(b.method));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
   const fields = host.fields.map((r) => r.atoms.map((a) => a.lit).join(" "));
-  const report = { targets: summary, missingNatives: missing, boundNatives: [...bound].sort(), standIns: stand, standInFields: [...new Set(fields)].sort() };
+  const report = { observed: observed(root, implemented, scanned), targets: summary, missingNatives: missing, boundNatives: [...bound].sort(), standIns: stand, standInFields: [...new Set(fields)].sort() };
   mkdirSync(join(root, "docs"), { recursive: true });
   writeFileSync(join(root, "docs/jvm-gaps.json"), JSON.stringify(report, null, 1) + "\n");
   writeFileSync(join(root, "docs/jvm-gaps.md"), markdown(report));
@@ -474,7 +510,7 @@ async function main() {
   console.log(`total: ${missing.length} missing natives, ${stand.filter((s) => s.kind === "delete").length} JDK stand-ins to delete | ${seconds}s -> docs/jvm-gaps.md`);
 }
 
-function markdown(r: { targets: any[]; missingNatives: Native[]; boundNatives: string[]; standIns: StandIn[]; standInFields: string[] }): string {
+function markdown(r: { observed: Observed[]; targets: any[]; missingNatives: Native[]; boundNatives: string[]; standIns: StandIn[]; standInFields: string[] }): string {
   const byClass = <T>(items: T[], method: (t: T) => string) => {
     const groups = new Map<string, T[]>();
     for (const item of items) {
@@ -498,6 +534,16 @@ function markdown(r: { targets: any[]; missingNatives: Native[]; boundNatives: s
     "|---|---|---:|---:|---:|---:|---:|",
     ...r.targets.map((t) => `| ${t.id} | ${t.jdk} | ${t.jars} | ${t.classes} | ${t.jdkMethods} | ${t.natives} | ${t.missing} |`),
     "",
+    ...r.observed.flatMap((o) => [
+      `## Do these first: ${o.target} really calls them (${o.missing.length} of ${o.called} called)`,
+      "",
+      `Recorded from a real HotSpot ${o.java} boot by \`bun tools/jvm-record.ts ${o.target}\`, in first-call order, with the first call's`,
+      "arguments and result (object arguments show only whether there was one). More samples: `jvm-trace/`.",
+      ...(o.unseenByScan.length ? [`The static scan never reached ${o.unseenByScan.length} of the calls: ${o.unseenByScan.map((m) => `\`${m.split(" ").slice(0, 2).join(".")}\``).join(", ")}.`] : []),
+      "",
+      ...o.missing.map((m, i) => `${i + 1}. \`${m.method}\` ×${m.calls} ${m.library.replace(/_?x86_64\d+\.so.*|\d+\.tmp.*/, "")} \`${m.sample}\``),
+      "",
+    ]),
     `## Missing natives (${r.missingNatives.length})`,
     "",
   ];
