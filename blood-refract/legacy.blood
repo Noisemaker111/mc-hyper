@@ -321,6 +321,19 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
             keep_number(mut d, root, "reason")
             emit(t.client, mut s, true, "play", name, d, root)
         }
+    } else if name == "sound_effect" {
+        let .Some(holder) = d.find(root, "sound") else { return }
+        let wire = name.clone()
+        if d.find(holder, "soundId") is .Some(id) {
+            let sound = t.sound(d.as_int(id))
+            if sound < 0 { s.drop_packet(name); return }
+            d.set_int(root, "soundId", sound)
+        } else if d.find(holder, "data") is .Some(event) {
+            wire = "named_sound_effect"
+            d.set_str(root, "soundName", d.string(event, "resource"))
+        } else { return }
+        d.set_int(root, "y", d.num(root, "y") + (LEGACY_LIFT * 8))
+        emit(t.client, mut s, true, "play", wire, d, root)
     } else if name == "spawn_entity" {
         spawn(t, mut s, mut d, root)
     } else if name == "entity_metadata" {

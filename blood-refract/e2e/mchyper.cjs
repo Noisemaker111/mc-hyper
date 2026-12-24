@@ -81,7 +81,7 @@ async function verify (version, port, admin) {
   const registries = {}
   const packets = new Set()
   const slots = new Map()
-  let position, chunk, tags, pack, failure
+  let position, chunk, tags, pack, boss, failure
   let wake = () => {}
   client.on('error', e => { failure = e; wake() })
   client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
@@ -93,8 +93,9 @@ async function verify (version, port, admin) {
       position = p
       client.write('teleport_confirm', { teleportId: p.teleportId })
     }
-    if (meta.name === 'map_chunk') chunk = p
+    if (meta.name === 'map_chunk' && !chunk) chunk = p
     if (meta.name === 'resource_pack_send') pack = p
+    if (meta.name === 'boss_bar' && p.action === 0) boss = p
     if (meta.name === 'chunk_batch_finished') client.write('chunk_batch_received', { chunksPerTick: 25 })
     if (meta.name === 'set_slot' && p.windowId === 0) slots.set(p.slot, p.item)
     wake()
@@ -162,6 +163,10 @@ async function verify (version, port, admin) {
       items++
     }
     if (models) assert.deepEqual(models, customNames, `${version}: model for every missing item`)
+    client.chat('/dim end')
+    const dragon = await wait(() => boss, 'real Ender Dragon boss bar after the dimension command')
+    assert.match(JSON.stringify(dragon.title), /dragon/i)
+    assert.ok(dragon.health > 0 && dragon.health <= 1)
     return { version, chunk, items, custom, packBytes, packets: packets.size, registries: Object.keys(registries).length,
       tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
   } finally {

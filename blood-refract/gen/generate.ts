@@ -258,8 +258,14 @@ const registry = (v: string, kind: string): any[] => {
   if (kind === "sound") return d.soundsArray ?? Object.values(d.sounds ?? {});
   return [];
 };
-const registryPath = (from: string, to: string, kind: string) => compose(route(from, to), (a, b) =>
-  nameMap(registry(a, kind), registry(b, kind), same, -1));
+const registryPath = (from: string, to: string, kind: string) => compose(route(from, to), (a, b) => {
+  const from = registry(a, kind), to = registry(b, kind);
+  if (kind === "particle" && b === "1.12.2") {
+    const key = (name: string) => name.replaceAll("_", "").toLowerCase();
+    return nameMap(from.map((p) => ({ ...p, name: key(p.name) })), to.map((p) => ({ ...p, name: key(p.name) })), same, -1);
+  }
+  return nameMap(from, to, same, -1);
+});
 
 // 1.12.2 items: (id << 16 | damage). Items the game lacks become a numbered unbreakable diamond hoe
 // that the generated resource pack retextures; `custom` lists them.
@@ -366,6 +372,7 @@ for (const v of CLIENTS) {
     if (v === "1.20.1") lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
   }
   lines.push(...wrapWords("Q", rle(registryPath(SERVER, v, "sound"))));
+  lines.push(...wrapWords("P", rle(registryPath(SERVER, v, "particle"))));
   emitFile(`maps_${p}`, `maps_${p}`, lines.join("\n"));
 }
 

@@ -22,6 +22,10 @@ required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the na
   and exact client IDs, and requires the result to match a clean Mojang server's configuration.
   This is the target client's vanilla configuration; custom datapack registries/tags aren't translated.
 
+The Play adapters translate scoreboard updates, boss bars, advancements, positional sounds and
+particles where the target protocol can represent them. The 1.20.1 adapter also projects 1.21.1
+recipe declarations by serializer and converts ingredient/result stacks through the item tables.
+
 Start MC Hyper with `--refract-client-jar /path/to/1.21.1/client.jar` to build and serve the
 packs on the normal server port. If players need a different advertised HTTP(S) origin, supply
 `--refract-pack-url https://your-minecraft-host`; that origin must forward pack GETs to the
@@ -43,7 +47,9 @@ the same chunk with the native wire stream, and verify all 1,332 giveable items 
 Hyper's real inventory path. The 1.21.4 client checks every registry packet byte against stock,
 and every tag membership against stock (set order is irrelevant). Pass the optional client JAR
 to also download both packs from the game port, verify their hashes, and check a model is present
-for every missing item.
+for every missing item. Each bot sends the actual dimension command and verifies the Ender Dragon
+boss bar from MC Hyper; the wire tests separately cover sound IDs, scoreboard updates, particles,
+and the 1.20.1 recipe adapter.
 
 From `blood-refract/`, with a clean offline Mojang 1.21.4 server running locally:
 
@@ -64,6 +70,7 @@ from `gen/`. The capture and JARs stay outside Git.
 ## Remaining gaps
 
 Registry/slot coverage is not gameplay parity. 1.12.2 displays a 256-block vertical window
-starting at server Y −64. Recipe books, advancements, particles and multiple other packet
-families still have translation gaps; cross-version scoreboard, boss bar and command coverage
-is incomplete. Versions other than the four listed above are not supported yet.
+starting at server Y −64 and cannot represent all newer particles, sounds, or command metadata.
+The 1.12.2 numeric recipe book and the 1.21.4 recipe-display protocol remain open, and MC Hyper
+does not yet expose its full recipe/advancement registry in Play. Versions other than the four
+listed above are not supported yet.

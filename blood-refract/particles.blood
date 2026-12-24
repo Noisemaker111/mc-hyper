@@ -1,0 +1,82 @@
+/// Particle IDs are generated registry edges; fields below are wire-format conversions.
+namespace refract
+
+priv fn rgb_channel(component: f64) -> i64 {
+    if component <= 0.0 { return 0 }
+    if component >= 1.0 { return 255 }
+    (component * 255.0).to_i64()
+}
+
+priv fn rgb(d: Doc, value: u32, r: str, g: str, b: str) -> i64 {
+    (rgb_channel(d.real(value, r)) << 16) | (rgb_channel(d.real(value, g)) << 8) | rgb_channel(d.real(value, b))
+}
+
+pub fn translate_particle(t: Tables, mut d: Doc, root: u32, field: str) -> bool {
+    let .Some(particle) = d.find(root, field) else { return false }
+    let .Some(kind) = d.find(particle, "type") else { return false }
+    let from = d.as_int(kind)
+    if from < 0 || from.to_u64() >= t.particles.len() { return false }
+    let target = t.particles[from.to_u64()]
+    if target < 0 { return false }
+    let name = d.n[kind.to_u64()].s.clone()
+    let payload = d.find(particle, "data")
+    let block = name == "block" || name == "block_marker" || name == "falling_dust" || name == "dust_pillar"
+
+    if t.proto == P_1_21_4 {
+        if payload is .Some(value) {
+            if block {
+                d.set_int(particle, "data", t.block(d.as_int(value)))
+            } else if name == "dust" {
+                d.set_int(value, "color", rgb(d, value, "red", "green", "blue"))
+            } else if name == "dust_color_transition" {
+                d.set_int(value, "fromColor", rgb(d, value, "fromRed", "fromGreen", "fromBlue"))
+                d.set_int(value, "toColor", rgb(d, value, "toRed", "toGreen", "toBlue"))
+            }
+        }
+        // The target's schema maps the preserved name to its own wire number.
+        return true
+    }
+
+    if t.proto == P_1_12_2 {
+        // Here the generated edge only pairs names that survived the flattening. Ignore
+        // payload-bearing particles whose pre-flattening wire records aren't equivalent.
+        if payload is .Some(value) && d.n[value.to_u64()].kind != K_NULL { return false }
+        d.set_float(root, "y", d.real(root, "y") + LEGACY_LIFT.to_f64())
+    } else if payload is .Some(value) {
+        let data = d.object()
+        if block {
+            d.set_int(data, "blockState", t.block(d.as_int(value)))
+        } else if name == "item" {
+            d.set(data, "item", value)
+        } else if name == "sculk_charge" {
+            d.set_float(data, "rotation", d.as_float(value))
+        } else if name == "shriek" {
+            d.set_int(data, "delayInTicksBeforeShown", d.as_int(value))
+        } else if name == "vibration" {
+            let source = d.string(value, "positionType")
+            let .Some(destination) = d.find(value, "position") else { return false }
+            if source == "block" {
+                d.set_str(data, "positionType", "minecraft:block")
+                d.set(data, "destination", destination)
+            } else if source == "entity" {
+                let id = d.num(destination, "entityId")
+                d.set_str(data, "positionType", "minecraft:entity")
+                d.set_int(data, "entityId", id)
+                d.set_float(data, "entityEyeHeight", d.real(destination, "entityEyeHeight"))
+                d.set_int(data, "destination", id)
+            } else { return false }
+            d.set_int(data, "ticks", d.num(value, "ticks"))
+        } else {
+            // The floating-point dust payloads already match 1.20.1.
+            d.set(root, "data", value)
+        }
+        if d.count(data) > 0 { d.set(root, "data", data) }
+    }
+    // The nested modern particle is gone in the older packet. Traversal must only see the
+    // target tree, otherwise a shared item node would be converted twice.
+    d.clear(particle)
+    d.set_int(root, "particleId", target.to_i64())
+    d.set_float(root, "particleData", d.real(root, "velocityOffset"))
+    d.set_int(root, "particles", d.num(root, "amount"))
+    true
+}

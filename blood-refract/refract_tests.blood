@@ -178,3 +178,122 @@ test "1.21.4 configuration includes the complete vanilla registry and tag packet
     let (finish, _) = read_as(t.client, "configuration", mut s.to_client)?
     assert finish == "finish_configuration" && s.to_client.is_empty()
 }
+
+test "scoreboard set and reset preserve objective and player on both older formats" {
+    let protocols = [P_1_12_2, P_1_20_1]
+    for i in 0..protocols.len() {
+        let t = Tables.load(protocols[i])?
+        let s = Session.new()
+        let d = Doc {}
+        let score = d.object()
+        d.set_str(score, "itemName", "player")
+        d.set_str(score, "scoreName", "objective")
+        d.set_int(score, "value", 42)
+        let set = packet(t.server, "play", "c", "scoreboard_score", d, score)?
+        server_play(t, mut s, set.view_of())?
+        let (name, x) = read_as(t.client, "play", mut s.to_client)?
+        assert name == "scoreboard_score" && x.doc.num(x.root, "action") == 0
+        assert x.doc.num(x.root, "value") == 42 && x.doc.string(x.root, "itemName") == "player"
+        let reset = d.object()
+        d.set_str(reset, "entity_name", "player")
+        d.set_str(reset, "objective_name", "objective")
+        let remove = packet(t.server, "play", "c", "reset_score", d, reset)?
+        server_play(t, mut s, remove.view_of())?
+        let (name, x) = read_as(t.client, "play", mut s.to_client)?
+        assert name == "scoreboard_score" && x.doc.num(x.root, "action") == 1
+        assert x.doc.string(x.root, "itemName") == "player" && x.doc.string(x.root, "scoreName") == "objective"
+    }
+}
+
+test "a real particle registry ID and world position are remapped in every wire layout" {
+    let protocols = [P_1_12_2, P_1_20_1, P_1_21_4]
+    for i in 0..protocols.len() {
+        let t = Tables.load(protocols[i])?
+        let s = Session.new()
+        let d = Doc {}
+        let world = d.object()
+        let particle = d.object()
+        d.set_str(particle, "type", "happy_villager")
+        d.set(world, "particle", particle)
+        d.set_int(world, "amount", 7)
+        d.set_float(world, "y", 48.0)
+        let source = packet(t.server, "play", "c", "world_particles", d, world)?
+        server_play(t, mut s, source.view_of())?
+        let (name, x) = read_as(t.client, "play", mut s.to_client)?
+        assert name == "world_particles"
+        if protocols[i] == P_1_21_4 {
+            let .Some(p) = x.doc.find(x.root, "particle") else { fail Bad.Schema }
+            assert x.doc.string(p, "type") == "happy_villager" && x.doc.num(x.root, "amount") == 7
+        } else {
+            assert x.doc.num(x.root, "particles") == 7
+            assert x.doc.num(x.root, "particleId") == (if i == 0 { 21 } else { 36 })
+        }
+        assert x.doc.real(x.root, "y") == (if i == 0 { 112.0 } else { 48.0 })
+    }
+}
+
+test "positional sound uses the generated target ID for every shared entry" {
+    let protocols = [P_1_12_2, P_1_20_1, P_1_21_4]
+    for i in 0..protocols.len() {
+        let t = Tables.load(protocols[i])?
+        let s = Session.new()
+        for id in 0..t.sounds.len() {
+            let to = t.sounds[id].to_i64()
+            if to < 0 { continue }
+            let d = Doc {}
+            let sound = d.object()
+            let holder = d.object()
+            d.set_int(holder, "soundId", id.to_i64())
+            d.set(sound, "sound", holder)
+            d.set_int(sound, "soundCategory", 4)
+            d.set_int(sound, "y", 320)
+            let wire = packet(t.server, "play", "c", "sound_effect", d, sound)?
+            server_play(t, mut s, wire.view_of())?
+            let (name, x) = read_as(t.client, "play", mut s.to_client)?
+            assert name == "sound_effect"
+            if i == 0 {
+                assert x.doc.num(x.root, "soundId") == to && x.doc.num(x.root, "y") == 832
+            } else {
+                let .Some(h) = x.doc.find(x.root, "sound") else { fail Bad.Schema }
+                assert x.doc.num(h, "soundId") == to && x.doc.num(x.root, "y") == 320
+            }
+        }
+    }
+}
+
+test "1.20.1 recipe declarations keep named recipes, counts, and stack identities" {
+    let t = Tables.load(P_1_20_1)?
+    let s = Session.new()
+    let d = Doc {}
+    let root = d.object()
+    let recipes = d.list()
+    let recipe = d.object()
+    d.set_str(recipe, "name", "minecraft:oak_planks")
+    d.set_str(recipe, "type", "minecraft:crafting_shapeless")
+    let data = d.object()
+    let result = server_stack(mut d, 36, 4)
+    d.set(data, "result", result)
+    let choices = d.list()
+    let ingredient = server_stack(mut d, 132, 1)
+    d.push(choices, ingredient)
+    let ingredients = d.list()
+    d.push(ingredients, choices)
+    d.set(data, "ingredients", ingredients)
+    d.set(recipe, "data", data)
+    d.push(recipes, recipe)
+    d.set(root, "recipes", recipes)
+    let wire = packet(t.server, "play", "c", "declare_recipes", d, root)?
+    server_play(t, mut s, wire.view_of())?
+    let (name, x) = read_as(t.client, "play", mut s.to_client)?
+    assert name == "declare_recipes"
+    let .Some(list) = x.doc.find(x.root, "recipes") else { fail Bad.Schema }
+    assert x.doc.count(list) == 1
+    let first = x.doc.at(list, 0)
+    assert x.doc.string(first, "recipeId") == "minecraft:oak_planks"
+    let .Some(fields) = x.doc.find(first, "data") else { fail Bad.Schema }
+    let .Some(stack) = x.doc.find(fields, "result") else { fail Bad.Schema }
+    assert x.doc.num(stack, "itemCount") == 4 && x.doc.num(stack, "itemId") == t.items[36].to_i64()
+    let .Some(ingredients) = x.doc.find(fields, "ingredients") else { fail Bad.Schema }
+    let choices = x.doc.at(ingredients, 0)
+    assert x.doc.num(x.doc.at(choices, 0), "itemId") == t.items[132].to_i64()
+}

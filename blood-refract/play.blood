@@ -66,15 +66,19 @@ priv fn spawn_info_763(t: Tables, mut s: Session, mut d: Doc, root: u32) {
 }
 
 /// Remaps the sound a packet names; false when the client has no such sound.
-priv fn remap_sound(t: Tables, mut d: Doc, root: u32) -> bool {
+priv fn remap_sound(t: Tables, mut d: Doc, root: u32, name: str) -> bool {
     let .Some(holder) = d.find(root, "sound") else { return false }
-    let .Some(id) = d.find(holder, "soundId") else { return true }
-    let to = t.sound(d.as_int(id))
-    if to < 0 { return false }
-    if t.proto == P_1_20_1 {
-        d.set_int(root, "soundId", to + 1)
-    } else {
+    if d.find(holder, "soundId") is .Some(id) {
+        let to = t.sound(d.as_int(id))
+        if to < 0 { return false }
+        if t.proto == P_1_20_1 && name == "entity_sound_effect" {
+            d.set_int(root, "soundId", to + 1)
+        }
         d.set_int(holder, "soundId", to)
+    } else if t.proto == P_1_20_1 && name == "entity_sound_effect" {
+        d.set_int(root, "soundId", 0)
+        let .Some(inline) = d.find(holder, "data") else { return false }
+        d.set(root, "soundEvent", inline)
     }
     true
 }
@@ -182,7 +186,7 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
         if old && drop_crafter_result(mut s, mut d, name, root) { return false }
     } else if name == "sound_effect" || name == "entity_sound_effect" {
-        if !remap_sound(t, mut d, root) { return false }
+        if !remap_sound(t, mut d, root, name) { return false }
     } else if name == "explosion" {
         let interaction = d.num(root, "block_interaction_type")
         if old {
@@ -194,8 +198,11 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
             d.set_float(push, "y", d.real(root, "playerMotionY"))
             d.set_float(push, "z", d.real(root, "playerMotionZ"))
             d.set(root, "playerKnockback", push)
-            if d.find(root, "large_explosion_particle") is .Some(p) { d.set(root, "explosionParticle", p) }
-            if !remap_sound(t, mut d, root) { return false }
+            if d.find(root, "large_explosion_particle") is .Some(p) {
+                d.n[p.to_u64()].name = "explosionParticle"
+                if !translate_particle(t, mut d, root, "explosionParticle") { return false }
+            }
+            if !remap_sound(t, mut d, root, name) { return false }
         }
     } else if name == "update_time" {
         d.set_int(root, "tickDayTime", 1)
@@ -214,11 +221,11 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
 
 priv fn never_forwarded(name: str) -> bool {
     let list = [
-        "declare_recipes", "unlock_recipes", "craft_recipe_response", "advancements", "statistics",
-        "world_particles", "tags", "entity_update_attributes", "damage_event", "chunk_biomes",
-        "trade_list", "scoreboard_score", "set_player_inventory",
+        "statistics",
+        "tags", "entity_update_attributes", "damage_event", "chunk_biomes",
+        "trade_list", "set_player_inventory",
     ]
-    for i in 0..13 {
+    for i in 0..list.len() {
         if list[i] == name { return true }
     }
     false
@@ -275,6 +282,21 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     let d = x.doc
     let root = x.root
+    if translate_play_recipes(t, mut s, name, mut d, root) { return }
+    if name == "world_particles" {
+        if translate_particle(t, mut d, root, "particle") {
+            convert_slots(t, mut d, root, false)
+            emit(t.client, mut s, true, "play", name, d, root)
+            s.translated += 1
+        } else {
+            s.drop_packet(name)
+        }
+        return
+    }
+    if translate_play_ui(t, mut s, name, mut d, root) {
+        s.translated += 1
+        return
+    }
     if answer_for_client(t, mut s, name, d, root) { return }
     s.translated += 1
     if t.proto == P_1_12_2 {
