@@ -24,11 +24,13 @@ if (!binary || !world) throw new Error('Usage: node mchyper.cjs <mchyper-blood> 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const stockConfig = version => JSON.parse(readFileSync(join(cache, version, 'capture.json'), 'utf8'))
 // Every version the generator builds tables for, plus the server's own.
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.16.2', '1.16.3', '1.16.5', '1.18.1', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 // Pre-flattening clients address items and blocks by number; clients before 1.17 hold heights 0 to 255.
-const numeric = v => ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2'].includes(v)
-const lifted = v => numeric(v) || v.startsWith('1.16.')
+const numeric = v => mcData(v).version.version <= 340
+const lifted = v => mcData(v).version.version < 755
 const nbtSlots = v => mcData(v).version.version < 766 && !numeric(v)
+// Up to 1.13.1 a slot is a short id, -1 for empty.
+const shortSlots = v => mcData(v).version.version < 402
 const password = 'local-refract-test'
 const host = '127.0.0.1'
 const deadline = AbortSignal.timeout(Number(process.env.REFRACT_DEADLINE ?? 600000))
@@ -114,7 +116,7 @@ async function placeAll (client, version, data, admin, at, held, seen, wait, flu
   return { placed: placements.length, wrong }
 }
 
-const normalize = groups => Object.fromEntries(groups.map(({ tagType, tags }) =>
+const normalize = groups => Object.fromEntries(groups.filter(g => g.tags).map(({ tagType, tags }) =>
   [tagType, Object.fromEntries(tags.map(({ tagName, entries }) => [tagName, [...entries].sort((a, b) => a - b)]))]))
 function packModels (zip) {
   const eocd = zip.length - 22 // generated archives have no ZIP comment
@@ -162,7 +164,7 @@ async function verify (version, port, admin, fixture, lane) {
   let position, chunk, tags, pack, boss, failure
   let wake = () => {}
   client.on('error', e => { failure = new Error(`${version}: ${e.message.slice(0, 300)}`); wake() })
-  client.on('end', why => { failure = new Error(`${version} disconnected: ${why}`); wake() })
+  client.on('end', why => { failure = new Error(`${version} disconnected: ${why} in ${client.state} after ${[...packets].slice(-6).join(' ')}`); wake() })
   client.on('packet', (p, meta, buf) => {
     packets.add(`${meta.state}/${meta.name}`)
     // Before 1.20.5 one packet carries every registry.
@@ -227,7 +229,7 @@ async function verify (version, port, admin, fixture, lane) {
       // Without Configuration the tags follow the join; dynamic registries number as Refract's codec does.
       const sent = normalize(await wait(() => tags, 'tags after the join'))
       const stock = normalize(stockConfig(version).tags)
-      for (const group of ['minecraft:block', 'minecraft:item', 'minecraft:fluid', 'minecraft:entity_type']) assert.deepEqual(sent[group], stock[group], `${version}: ${group} tags differ from stock`)
+      for (const group of ['minecraft:block', 'minecraft:item', 'minecraft:fluid', 'minecraft:entity_type'].filter(g => stock[g])) assert.deepEqual(sent[group], stock[group], `${version}: ${group} tags differ from stock`)
     }
     let items = 0, custom = 0
     const customNames = new Set()
@@ -282,7 +284,7 @@ async function verify (version, port, admin, fixture, lane) {
     client.chat('/craft __refract_registry_probe__')
     const usage = await wait(() => reply.includes('Try: ') && reply, 'server craft catalog')
     const recipes = usage.split('Try: ')[1].split(', ')
-    const empty = numeric(version) ? { blockId: -1 } : nbtSlots(version) ? { present: false } : { itemCount: 0 }
+    const empty = shortSlots(version) ? { itemId: -1 } : nbtSlots(version) ? { present: false } : { itemCount: 0 }
     const recipeGaps = []
     for (const recipe of recipes) {
       const id = source.itemsByName[recipe]?.id
@@ -315,9 +317,11 @@ async function verify (version, port, admin, fixture, lane) {
     const dragon = await wait(() => boss, 'real Ender Dragon boss bar after the dimension command')
     assert.match(JSON.stringify(dragon.title), /dragon/i)
     assert.ok(dragon.health > 0 && dragon.health <= 1)
+    // A packet this client cannot read is a failure even when every later step passes.
+    if (failure) throw failure
     return { version, chunk, items, custom, packBytes, recipes: recipes.length - recipeGaps.length, recipeGaps,
       placing, windows, packets: packets.size, registries: Object.keys(registries).length,
-      tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
+      tags: tags?.reduce((n, r) => n + (r.tags?.length ?? 0), 0) ?? 0 }
   } finally {
     deadline.removeEventListener('abort', abort)
     client.end()
@@ -343,7 +347,8 @@ function checkChunk (native, translated, fixture) {
   // The old direct palette uses 13 wire bits, not the bit width of minecraft-data's highest
   // registered ID (12). See ViaVersion ChunkSectionType1_9.GLOBAL_PALETTE.
   if (old && version !== '1.8.9') column.maxBitsPerBlock = 13
-  if (version.startsWith('1.16.')) column.maxBitsPerBlock = 15
+  const protocol = data.version.version
+  if (protocol >= 393 && protocol < 757) column.maxBitsPerBlock = protocol >= 735 ? 15 : 14
   const oracle = new (Chunk('1.21.1'))({ minY: -64, worldHeight: 384 })
   oracle.load(native.chunkData)
   assert.deepEqual([chunk.x, chunk.z], [native.x, native.z], 'compared chunk coordinates')

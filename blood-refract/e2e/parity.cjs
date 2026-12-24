@@ -14,12 +14,14 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.16.2', '1.16.3', '1.16.5', '1.18.1', '1.18.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
+const versions = process.env.REFRACT_VERSIONS?.split(',') ?? ['1.8.9', '1.9', '1.9.2', '1.9.4', '1.10.2', '1.11', '1.11.2', '1.12', '1.12.1', '1.12.2', '1.13', '1.13.1', '1.13.2', '1.14', '1.14.1', '1.14.3', '1.14.4', '1.15', '1.15.1', '1.15.2', '1.16', '1.16.1', '1.16.2', '1.16.3', '1.16.5', '1.17', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4']
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
 // Before the flattening there are no registry reports, and mobs keep their numbers from 1.8 to 1.12.
-const numeric = v => ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2'].includes(v)
+const numeric = v => mcData(v).version.version <= 340
+// 1.13 flattened its ids but has no registry report yet, and still numbers objects apart from mobs.
+const unreported = v => !numeric(v) && mcData(v).version.version < 477
 const bare = name => name.replace(/^minecraft:/, '')
 const host = '127.0.0.1'
 const correctProtocol = require('./correct-protocol.cjs')
@@ -34,12 +36,13 @@ function report (version, registry) {
 // 1.12.2 has no reports; minecraft-data records its ids.
 function names (version, kind) {
   if (version === '1.8.9' && kind === 'sound') return Object.keys(JSON.parse(readFileSync(join(cache, version, 'sounds.json'), 'utf8'))).sort()
-  if (!numeric(version)) return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
+  if (!numeric(version) && !unreported(version)) return report(version, { entity: 'entity_type', sound: 'sound_event', item: 'item' }[kind])
   const data = mcData(version)
   const out = []
   for (const e of { entity: data.entitiesArray, sound: data.soundsArray ?? [], item: data.itemsArray }[kind]) out[e.id] = e.name
-  // The 1.12 releases share one sound registry, which only 1.12.2's data lists.
-  if (kind === 'sound' && version.startsWith('1.12') && !out.length) return names('1.12.2', kind)
+  // minecraft-data lists one sound registry per family.
+  const family = { 1.9: '1.9.4', '1.9.2': '1.9.4', 1.11: '1.11.2', 1.12: '1.12.2', '1.12.1': '1.12.2', 1.13: '1.13.2', '1.13.1': '1.13.2' }[version]
+  if (kind === 'sound' && family && !out.length) return names(family, kind)
   return out
 }
 const lookup = (list, name) => {
@@ -165,7 +168,7 @@ async function collect (version, port, sent) {
       // 1.19.x numbers this packet's sound from 1; before 1.19 it is the plain id.
       {
         const protocol = mcData(version).version.version
-        if (n === 'entity_sound_effect') got.entitySounds.set(p.entityId - 1000, p.sound?.soundId ?? (protocol < 759 ? p.soundId : p.soundId - 1))
+        if (n === 'entity_sound_effect') got.entitySounds.set(p.entityId - 1000, p.sound?.soundId ?? (protocol < 761 ? p.soundId : p.soundId - 1))
       }
       if (n === 'declare_recipes') {
         if (p.stoneCutterRecipes) got.workstations = p
@@ -212,6 +215,8 @@ function checkEntities (version, got) {
       return
     }
     assert.ok(spawned, `${version}: ${name} never spawned`)
+    // 1.13 numbers objects apart from mobs; only mobs and players are judged by id.
+    if (unreported(version) && spawned.packet === 'spawn_entity') { assert.equal(got.named.get(id), `n${id}`, `${version}: custom name of ${name}`); exact++; return }
     // Before 1.20.2 players have their own spawn packet, which names no type.
     if (spawned.packet === 'named_entity_spawn') spawned.type = theirs.indexOf('player')
     const same = lookup(theirs, name)
@@ -233,7 +238,8 @@ function checkSounds (version, got, sounds) {
   const here = sounds(SERVER); const there = sounds(version)
   const shares = (a, b) => [...here(a)].some(f => there(b).has(f))
   // 1.12.2 hears positional sounds only: the server's entity form has no packet there.
-  const forms = numeric(version) ? [got.sounds] : [got.sounds, got.entitySounds]
+  // Nor has 1.13, which gained it in 1.14.
+  const forms = numeric(version) || unreported(version) ? [got.sounds] : [got.sounds, got.entitySounds]
   let exact = 0; let renamed = 0; const silent = []
   server.forEach((name, id) => {
     const same = lookup(theirs, name)
@@ -318,7 +324,10 @@ function checkRecipes (version, got, recipes) {
     return expected
   }
   // A client is sent the recipes whose serializer it has; before 1.19.4 upgrades were `smithing`.
-  const known = report(version, 'recipe_serializer')
+  // 1.13 has no report; its packet layout lists its serializers.
+  const known = unreported(version)
+    ? Object.keys(mcData(version).protocol.play.toClient.types.packet_declare_recipes[1][0].type[1].type[1].find(f => f.name === 'data').type[1].fields)
+    : report(version, 'recipe_serializer')
   const serializer = type => !known.includes(type) && type === 'smithing_transform' && known.includes('smithing') ? 'smithing' : type
   const expected = [...recipes].filter(([, r]) => known.includes(serializer(bare(r.type)))).map(([id]) => id)
   assert.deepEqual(got.recipes.map(r => r.recipeId ?? r.name).sort(), expected.sort(), `${version}: recipe ids`)
@@ -360,7 +369,7 @@ function sentOrder (packet) {
 }
 
 async function main () {
-  versions.forEach(correctProtocol)
+  new Set([SERVER, ...versions]).forEach(correctProtocol)
   const capture = JSON.parse(readFileSync(join(cache, SERVER, 'capture.json'), 'utf8'))
   const recipePacket = Buffer.from(capture.recipes, 'hex')
   const sent = sentOrder(recipePacket)

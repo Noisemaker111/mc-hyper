@@ -7,11 +7,16 @@ const { homedir } = require('node:os')
 const { join } = require('node:path')
 
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
-const numeric = v => ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12', '1.12.1', '1.12.2'].includes(v)
+const mcData = require('minecraft-data')
+const numeric = v => mcData(v).version.version <= 340
+// Before 1.14 a window is named, not numbered, and there is no registry report.
+const named = v => mcData(v).version.version < 477
 const reports = {}
 function menuId (version, menu) {
   reports[version] ??= JSON.parse(readFileSync(join(cache, version, 'generated/reports/registries.json'), 'utf8'))
-  return reports[version]['minecraft:menu'].entries[`minecraft:${menu}`]?.protocol_id
+  const entries = reports[version]['minecraft:menu'].entries
+  // 1.14 calls the cartography table's window `cartography`.
+  return (entries[`minecraft:${menu}`] ?? (menu === 'cartography_table' ? entries['minecraft:cartography'] : undefined))?.protocol_id
 }
 
 // block, window, its own slots, [item, count] shift-clicked from the hotbar in turn, then what
@@ -40,12 +45,12 @@ const WINDOWS = [
 ]
 
 const stackKey = item => item.blockId !== undefined ? `${item.blockId}:${item.itemDamage}` : `${item.itemId}:${item.nbtData?.value?.CustomModelData?.value ?? item.components?.find(c => c.type === 'custom_model_data')?.data ?? ''}`
-const present = item => item && (item.blockId !== undefined ? item.blockId !== -1 : item.present !== undefined ? item.present : item.itemCount > 0)
+const present = item => item && (item.blockId !== undefined ? item.blockId !== -1 : item.present !== undefined ? item.present : item.itemId !== -1 && item.itemCount > 0)
 
 module.exports = async function windows ({ client, version, data, source, admin, at, held, wait, flush }) {
   const [x, y, z] = at
-  const lift = numeric(version) || version.startsWith('1.16.') ? 64 : 0
-  const empty = numeric(version) ? { blockId: -1 } : data.version.version < 766 ? { present: false } : { itemCount: 0 }
+  const lift = data.version.version < 755 ? 64 : 0
+  const empty = data.version.version < 402 ? { itemId: -1 } : data.version.version < 766 ? { present: false } : { itemCount: 0 }
   let open, items, closed
   const listen = (p, meta) => {
     if (meta.name === 'open_window') { open = p; items = undefined }
@@ -79,23 +84,23 @@ module.exports = async function windows ({ client, version, data, source, admin,
       ? { location, direction: 4, heldItem: empty, cursorX: 0, cursorY: 8, cursorZ: 8 }
       : { hand: 0, location, direction: 4, cursorX: 0, cursorY: 0.5, cursorZ: 0.5, insideBlock: false, worldBorderHit: false, sequence: ++sequence })
     await flush()
-    if (numeric(version) && w.old === null) {
+    if (named(version) && w.old === null) {
       assert.equal(open, undefined, `${what}: this client has no such screen`)
       continue
     }
     await wait(() => open && items, `${what} window`)
     // How many window slots sit above the player's 36 on this client.
-    const grid = w.old === 'grid' && (numeric(version) || (w.block === 'smithing_table' && data.version.version < 762))
-    const dropper = w.menu === 'crafter_3x3' && !numeric(version) && menuId(version, 'crafter_3x3') === undefined
+    const grid = w.old === 'grid' && (named(version) || (w.block === 'smithing_table' && data.version.version < 762))
+    const dropper = w.menu === 'crafter_3x3' && !named(version) && menuId(version, 'crafter_3x3') === undefined
     const fuelless = version === '1.8.9' && w.block === 'brewing_stand'
     const size = grid || fuelless ? 9 : w.size
-    if (numeric(version)) {
+    if (named(version)) {
       assert.equal(open.inventoryType, grid || fuelless ? 'minecraft:dropper' : w.old, `${what}: window type`)
     } else {
       assert.equal(open.inventoryType, menuId(version, grid ? 'generic_3x3' : dropper ? 'generic_3x3' : w.menu), `${what}: window type`)
     }
     // A crafter's own screen has its result after the player's slots; a crafting table's counts it first.
-    const own = size + (w.menu === 'crafter_3x3' && !numeric(version) && !dropper ? 1 : 0)
+    const own = size + (w.menu === 'crafter_3x3' && !named(version) && !dropper ? 1 : 0)
     assert.equal(items.length, own + 36, `${what}: slot count`)
     const hot = i => size + 27 + i
     if (w.craft) {

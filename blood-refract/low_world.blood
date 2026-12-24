@@ -76,9 +76,9 @@ priv fn light_packet(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     emit(t.client, mut s, true, "play", "update_light", d, out)
 }
 
-/// One 1.16 section: a palette of at most 256 states or the 15-bit ids, values never split
-/// across two longs.
-priv fn put_section(mut body: std.bytes.Bytes, values: Vec<u64>, count: u64) {
+/// One section before 1.18: a palette of at most 256 states or direct ids. Before 1.16 values run
+/// across longs and direct ids take 14 bits; 1.13 sends no block count.
+priv fn put_section(mut body: std.bytes.Bytes, values: Vec<u64>, count: u64, proto: i32) {
     let palette: Vec<u64> = []
     let index: Map<u64, u64> = Map.new()
     for n in 0..4096 {
@@ -88,23 +88,47 @@ priv fn put_section(mut body: std.bytes.Bytes, values: Vec<u64>, count: u64) {
         }
     }
     let direct = palette.len() > 256
-    let width: u64 = if direct { 15 } else { bits_for(palette.len()) }
+    let width: u64 = if direct { if proto >= P_1_16 { 15 } else { 14 } } else { bits_for(palette.len()) }
     if width < 4 { width = 4 }
-    put_be(mut body, count, 2)
+    if proto >= P_1_14 { put_be(mut body, count, 2) }
     body.push_byte(width.to_u8())
     if !direct {
         put_var(mut body, palette.len().to_u32().to_i32())
         for p in 0..palette.len() { put_var(mut body, palette[p].to_u32().to_i32()) }
     }
     let per = 64 / width
-    let longs: Vec<u64> = []
+    let spans = proto < P_1_16
+    let total: u64 = if spans { (4096u64 * width + 63u64) / 64u64 } else { (4096u64 + per - 1u64) / per }
+    let longs: Vec<u64> = Vec.with_capacity<u64>(total)
+    for _ in 0..total { longs.push(0) }
     for n in 0..4096u64 {
-        if n % per == 0 { longs.push(0) }
         let v = if direct { values[n] } else { index.lookup(values[n]) ?? 0 }
-        let at = longs.len() - 1
-        longs[at] = longs[at] | (v << ((n % per) * width))
+        if !spans {
+            let at = n / per
+            longs[at] = longs[at] | (v << ((n % per) * width))
+            continue
+        }
+        let bit = n * width
+        let at = bit / 64u64
+        let off = bit % 64u64
+        longs[at] = longs[at] | (v << off)
+        if off + width > 64u64 { longs[at + 1u64] = longs[at + 1u64] | (v >> (64u64 - off)) }
     }
     put_longs(mut body, longs)
+}
+
+/// 1.13 keeps a section's light beside its blocks: block light, then sky light under a sky.
+priv fn put_section_light(mut body: std.bytes.Bytes, d: Doc, root: u32, section: u64, sky: bool) {
+    for pair in [("blockLightMask", "blockLight"), ("skyLightMask", "skyLight")] {
+        let (mask, data) = pair
+        if data == "skyLight" && !sky { continue }
+        // Light arrays start one section below the world.
+        let found = light_of(d, root, mask, data, section + 1u64)
+        for k in 0..2048u64 {
+            let value: u8 = if found is .Some(l) && k < d.count(l) { (d.as_int(d.at(l, k)) & 0xff).to_u64().to_u8() } else { 0u8 }
+            body.push_byte(value)
+        }
+    }
 }
 
 /// A server block entity as the named NBT compound of the old clients, or nothing when this one
@@ -149,47 +173,92 @@ priv fn block_entity_update(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     }
 }
 
-/// The 1.16.5 chunk: light on its own, then sections 0 to 15 with one biome array for the column.
-priv fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
+/// The chunk before 1.18: sections and biomes as each release lays them out, and from 1.14 light on
+/// its own. Before 1.17 it is sixteen sections of the lifted world; 1.17 holds the server's 24.
+pub fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
     let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
     let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
-    light_packet(t, mut s, mut d, root)
+    if t.proto >= P_1_14 { light_packet(t, mut s, mut d, root) }
+    let low = low_world(t.proto)
+    let height: u64 = if low { 16 } else { sections.states.len() }
     let body = std.bytes.Bytes.with_capacity(65536)
     let mask: i64 = 0
-    let biomes = d.list()
-    for k in 0..16u64 {
+    let biomes: Vec<i64> = []
+    for k in 0..height {
         for c in 0..64u64 {
             let server: i64 = if k < sections.biomes.len() { sections.biomes[k][c].to_i64() } else { 0 }
-            let id: i64 = if server >= 0 && server.to_u64() < s.biome_map.len() { s.biome_map[server.to_u64()].to_i64() } else { 1 }
-            let cell = d.int(id)
-            d.push(biomes, cell)
+            biomes.push(if server >= 0 && server.to_u64() < s.biome_map.len() { s.biome_map[server.to_u64()].to_i64() } else { 1 })
         }
         if k >= sections.states.len() || sections.counts[k] == 0 { continue }
         mask = mask | (1 << k.to_i64())
         let values: Vec<u64> = Vec.with_capacity<u64>(4096)
         for n in 0..4096 { values.push(t.block(sections.states[k][n].to_i64()).to_u64()) }
-        put_section(mut body, values, sections.counts[k])
+        put_section(mut body, values, sections.counts[k], t.proto)
+        if t.proto < P_1_14 { put_section_light(mut body, d, root, k, s.dimension == "minecraft:overworld") }
     }
     let kept = d.list()
     if d.find(root, "blockEntities") is .Some(list) {
         let x = d.num(root, "x") * 16
         let z = d.num(root, "z") * 16
+        let lift_by: i64 = if low { LOW_LIFT } else { 0 }
         for i in 0..d.count(list) {
             let e = d.at(list, i)
             let packed = d.find(e, "_") ?? e
             let dx = if d.find(packed, "x") is .Some(v) { d.as_int(v) } else { 0 }
             let dz = if d.find(packed, "z") is .Some(v) { d.as_int(v) } else { 0 }
             let data = d.find(e, "nbtData")
-            if entity_nbt(t, mut d, d.num(e, "type"), x + dx, d.num(e, "y") + LOW_LIFT, z + dz, data) is .Some(n) { d.push(kept, n) }
+            if entity_nbt(t, mut d, d.num(e, "type"), x + dx, d.num(e, "y") + lift_by, z + dz, data) is .Some(n) { d.push(kept, n) }
         }
     }
     d.set_int(root, "groundUp", 1)
-    d.set_int(root, "bitMap", mask)
-    d.set(root, "biomes", biomes)
+    if low {
+        d.set_int(root, "bitMap", mask)
+    } else {
+        let masks = d.list()
+        let only = d.int(mask)
+        d.push(masks, only)
+        d.set(root, "bitMap", masks)
+    }
+    if t.proto < P_1_15 {
+        // One biome per block column, taken at sea level, after the sections.
+        for n in 0..256u64 {
+            let cell = (n / 64u64) * 4u64 + (n % 16u64) / 4u64
+            put_be(mut body, biomes[8u64 * 64u64 + cell].to_u64(), 4)
+        }
+    } else {
+        let list = d.list()
+        for i in 0..biomes.len() {
+            let cell = d.int(biomes[i])
+            d.push(list, cell)
+        }
+        d.set(root, "biomes", list)
+    }
     let bytes = d.bytes(std.bytes.Bytes.into_vec(move body))
     d.set(root, "chunkData", bytes)
     d.set(root, "blockEntities", kept)
     emit(t.client, mut s, true, "play", "map_chunk", d, root)
+}
+
+/// Block changes before 1.16.2 name the chunk column, and each record its own height.
+pub fn column_records(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(at) = d.find(root, "chunkCoordinates") else { return }
+    let .Some(list) = d.find(root, "records") else { return }
+    let base = d.num(at, "y") * 16 + LOW_LIFT
+    let records = d.list()
+    for i in 0..d.count(list) {
+        let v = d.as_int(d.at(list, i))
+        let y = base + (v & 15)
+        if y < 0 || y > 255 { continue }
+        let e = d.object()
+        d.set_int(e, "horizontalPos", (((v >> 8) & 15) << 4) | ((v >> 4) & 15))
+        d.set_int(e, "y", y)
+        d.set_int(e, "blockId", t.block(v >> 12))
+        d.push(records, e)
+    }
+    d.set_int(root, "chunkX", d.num(at, "x"))
+    d.set_int(root, "chunkZ", d.num(at, "z"))
+    d.set(root, "records", records)
+    emit(t.client, mut s, true, "play", "multi_block_change", d, root)
 }
 
 /// Moves a packet's heights, and handles the ones shaped by the old world; true when done with it.
@@ -203,9 +272,12 @@ pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u3
     if name == "map_chunk" {
         column(t, mut s, mut d, root)?
     } else if name == "update_light" {
-        light_packet(t, mut s, mut d, root)
+        // 1.13 has no light packet; its light came with the chunk.
+        if t.proto >= P_1_14 { light_packet(t, mut s, mut d, root) }
     } else if name == "tile_entity_data" {
         block_entity_update(t, mut s, mut d, root)
+    } else if name == "multi_block_change" && t.proto < P_1_16_2 {
+        column_records(t, mut s, mut d, root)
     } else if name == "multi_block_change" {
         let .Some(at) = d.find(root, "chunkCoordinates") else { return true }
         let y = d.num(at, "y") + LOW_LIFT / 16

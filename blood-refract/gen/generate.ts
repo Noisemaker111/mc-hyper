@@ -10,21 +10,42 @@ const legacy = require("minecraft-data/minecraft-data/data/pc/common/legacy.json
 
 const SERVER = "1.21.1";
 // Every connectable version, oldest first: adding one here generates its tables. `pack` is its
-// resource-pack format, for the items it lacks.
-// `as` names the version whose blocks an otherwise separate protocol shares.
-const VERSIONS: { name: string; pack: number; as?: string }[] = [
+// resource-pack format, for the items it lacks. `as` names the version whose blocks an otherwise
+// separate protocol shares. `proto` overrides a number minecraft-data has wrong. `also` lists
+// releases that speak this one's protocol (or, under another number, its exact wire format).
+const VERSIONS: { name: string; pack: number; as?: string; proto?: number; also?: Record<string, number> }[] = [
   { name: "1.8.9", pack: 1 },
+  { name: "1.9", pack: 2, as: "1.9.4" },
+  { name: "1.9.2", pack: 2, as: "1.9.4", also: { "1.9.1": 108 } },
   { name: "1.9.4", pack: 2 },
   { name: "1.10.2", pack: 2 },
+  { name: "1.11", pack: 3, as: "1.11.2" },
   { name: "1.11.2", pack: 3 },
   { name: "1.12", pack: 3 },
   { name: "1.12.1", pack: 3 },
   { name: "1.12.2", pack: 3 },
+  { name: "1.13", pack: 4, as: "1.13.1" },
+  { name: "1.13.1", pack: 4 },
+  { name: "1.13.2", pack: 4 },
+  { name: "1.14", pack: 4, as: "1.14.4" },
+  { name: "1.14.1", pack: 4, as: "1.14.4", also: { "1.14.2": 485 } },
+  { name: "1.14.3", pack: 4, as: "1.14.4" },
+  { name: "1.14.4", pack: 4 },
+  { name: "1.15", pack: 5, as: "1.15.2" },
+  { name: "1.15.1", pack: 5, as: "1.15.2" },
+  { name: "1.15.2", pack: 5 },
+  { name: "1.16", pack: 5, as: "1.16.1" },
+  { name: "1.16.1", pack: 5 },
   { name: "1.16.2", pack: 6, as: "1.16.5" },
   { name: "1.16.3", pack: 6, as: "1.16.5" },
   { name: "1.16.5", pack: 6 },
+  { name: "1.17", pack: 7, as: "1.18.2" },
+  { name: "1.17.1", pack: 7, as: "1.18.2" },
   { name: "1.18.1", pack: 8, as: "1.18.2" },
   { name: "1.18.2", pack: 8 },
+  { name: "1.19", pack: 9, as: "1.19.2" },
+  { name: "1.19.2", pack: 9, also: { "1.19.1": 760 } },
+  { name: "1.19.3", pack: 12 },
   { name: "1.19.4", pack: 13 },
   { name: "1.20.1", pack: 15 },
   { name: "1.20.2", pack: 18 },
@@ -36,10 +57,10 @@ const VERSIONS: { name: string; pack: number; as?: string }[] = [
 ];
 const CLIENTS = VERSIONS.map((v) => v.name);
 // Versions from before the flattening address blocks and items by numeric id and metadata.
-const NUMERIC = ["1.8.9", "1.9.4", "1.10.2", "1.11.2", "1.12", "1.12.1", "1.12.2"];
+const NUMERIC = ["1.8.9", "1.9", "1.9.2", "1.9.4", "1.10.2", "1.11", "1.11.2", "1.12", "1.12.1", "1.12.2"];
 // Block compatibility checkpoints need no packet codec. Compose the numeric edges once at
 // generation time, so translating a chunk does one lookup per palette entry.
-const CHECKPOINTS = ["1.8.9", "1.12.2", "1.13.2", "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
+const CHECKPOINTS = ["1.8.9", "1.9.4", "1.11.2", "1.12.2", "1.13.1", "1.13.2", "1.14.4", "1.15.2", "1.16.1", "1.16.5", "1.18.2", "1.19.2", "1.19.3", "1.19.4", "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4"];
 const data: Record<string, any> = Object.fromEntries([...new Set([...CHECKPOINTS, ...CLIENTS])].map((v) => [v, mcData(v)]));
 function route(from: string, to: string) {
   const a = CHECKPOINTS.indexOf(from), b = CHECKPOINTS.indexOf(to);
@@ -58,10 +79,10 @@ const compose = (path: string[], edge: (from: string, to: string) => number[]) =
   return out;
 };
 // Mojang's own renames (DataFixers), so a renamed block or item is the same thing on both ends.
-const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"]];
+const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"], ["cartography", "cartography_table"]];
 const renamed = <T>(name: string, find: (n: string) => T | undefined): T | undefined =>
   find(name) ?? RENAMES.flatMap(([a, b]) => (name === a ? [b] : name === b ? [a] : [])).map(find).find((hit) => hit !== undefined);
-const proto = (v: string) => data[v].version.version as number;
+const proto = (v: string) => VERSIONS.find((x) => x.name === v)?.proto ?? data[v].version.version as number;
 
 // ---- packet schema -> compact token stream ----------------------------------
 const PRIM: Record<string, string> = {
@@ -79,7 +100,7 @@ const tok = (s: unknown) => {
 // particle in 1.20.4's particle type), so a table that lists a registry takes Mojang's numbers.
 function mojangNumbers(v: string, mappings: Record<string, string>): Record<string, string> {
   const names = Object.values(mappings);
-  if (!stocks[v] || names.length < 8) return mappings;
+  if (!stocks[v] || !reported(v) || names.length < 8) return mappings;
   const bare = (n: string) => n.replace(/^minecraft:/, "");
   for (const registry of reportRegistries(stocks[v])) {
     const real = reportNames(stocks[v], registry);
@@ -96,17 +117,26 @@ function mojangNumbers(v: string, mappings: Record<string, string>): Record<stri
 const METADATA_TYPES = ["byte", "int", "float", "string", "component", "optional_component", "item_stack", "boolean",
   "rotations", "block_pos", "optional_block_pos", "direction", "optional_uuid", "optional_block_state", "compound_tag",
   "particle", "villager_data", "optional_unsigned_int", "pose"];
+const METADATA_1_19 = [...METADATA_TYPES, "cat_variant", "frog_variant", "optional_global_pos", "painting_variant"];
+const METADATA_1_19_3 = [...METADATA_1_19.slice(0, 2), "long", ...METADATA_1_19.slice(2)];
+// The serializers each release registers; minecraft-data misses the four 1.19 added from 1.19 itself.
+const metadataTypes = (v: string): string[] => {
+  const p = data[v].version.version;
+  return p >= 761 ? METADATA_1_19_3 : p >= 759 ? METADATA_1_19 : p >= 477 ? METADATA_TYPES : METADATA_TYPES.slice(0, 16);
+};
 function nameMetadataTypes(v: string, protocol: any) {
   const entry = protocol.types.entityMetadata?.[1]?.type?.[1];
   // Newer data names the entry type outright.
   if (!Array.isArray(entry)) return;
   const type = entry.flatMap((f: any) => (f.anon ? f.type[1] : [f])).find((f: any) => f.name === "type");
-  // 1.12.2 is written by hand in its own numbers.
-  if (v === "1.12.2" || type?.type !== "varint") return;
+  // 1.12.2 and older are written by hand in their own numbers.
+  if (type?.type !== "varint" || data[v].version.version <= 340) return;
+  const names = metadataTypes(v);
   const cases = protocol.types.entityMetadataItem[1].fields;
-  if (Object.keys(cases).length !== METADATA_TYPES.length) throw new Error(`${v}: unknown entity metadata types`);
-  type.type = ["mapper", { type: "varint", mappings: Object.fromEntries(METADATA_TYPES.map((n, i) => [i, n])) }];
-  protocol.types.entityMetadataItem[1].fields = Object.fromEntries(Object.entries(cases).map(([i, shape]) => [METADATA_TYPES[Number(i)], shape]));
+  if (v === "1.19") Object.assign(cases, structuredClone(data["1.19.2"].protocol.types.entityMetadataItem[1].fields));
+  if (Object.keys(cases).length !== names.length) throw new Error(`${v}: unknown entity metadata types`);
+  type.type = ["mapper", { type: "varint", mappings: Object.fromEntries(names.map((n, i) => [i, n])) }];
+  protocol.types.entityMetadataItem[1].fields = Object.fromEntries(Object.entries(cases).map(([i, shape]) => [names[Number(i)], shape]));
 }
 
 function emitSchema(v: string) {
@@ -309,16 +339,20 @@ function numericBlockEdge(from: string, to: string): number[] {
 }
 
 // ---- name-matched id maps ------------------------------------------------------
-// Id registries are read from each version's own Mojang report; 1.12.2 predates reports.
+// Id registries are read from each version's own Mojang report, which starts with 1.14.
+const reported = (v: string) => proto(v) >= 477;
 const stocks: Record<string, Stock> = {};
 for (const v of CLIENTS) if (!NUMERIC.includes(v)) stocks[v] = await stock(v);
+// What a stock server of a release without a registry report says, sent as it is.
+const unreported = (v: string) => !NUMERIC.includes(v) && !reported(v);
 const REPORT: Record<string, string> = { item: "item", entity: "entity_type", sound: "sound_event", particle: "particle_type", block_entity: "block_entity_type", menu: "menu" };
+const SOUNDS_OF: Record<string, string> = { "1.9": "1.9.4", "1.9.2": "1.9.4", "1.11": "1.11.2", "1.12": "1.12.2", "1.12.1": "1.12.2", "1.13": "1.13.2", "1.13.1": "1.13.2" };
 const registry = (v: string, kind: keyof typeof REPORT): string[] => {
-  if (stocks[v]) return reportNames(stocks[v], REPORT[kind]);
+  if (stocks[v] && reported(v)) return reportNames(stocks[v], REPORT[kind]);
   const d = data[v];
   const list: any[] = kind === "item" ? d.itemsArray : kind === "entity" ? d.entitiesArray
-    // The 1.12 releases share one sound registry, which minecraft-data lists only for 1.12.2.
-    : kind === "particle" ? d.particlesArray : d.soundsArray ?? data["1.12.2"].soundsArray;
+    // minecraft-data lists one sound registry per family; SOUNDS_OF names whose a release shares.
+    : kind === "particle" ? d.particlesArray : data[SOUNDS_OF[v] ?? v].soundsArray;
   const out: string[] = [];
   for (const e of list) out[e.id] = e.name;
   return out;
@@ -468,6 +502,15 @@ function customItems(to: string) {
   return out;
 }
 
+// 1.17 holds whatever height its dimension types declare, so it sees the server's whole world.
+function tallDimensions(codec: any) {
+  const types = codec.value["minecraft:dimension_type"].value.value.value.value;
+  for (const { name, element } of types) {
+    if (name.value !== "minecraft:overworld" && name.value !== "minecraft:overworld_caves") continue;
+    Object.assign(element.value, { min_y: { type: "int", value: -64 }, height: { type: "int", value: 384 }, logical_height: { type: "int", value: 384 } });
+  }
+}
+
 // ---- emit ---------------------------------------------------------------------
 const chunks = (s: string) => {
   // Keep individual string literals small for the compiler.
@@ -508,7 +551,8 @@ for (const v of CLIENTS) {
   const lines: string[] = [];
   const table = (tag: string, values: number[]) => lines.push(...wrapWords(tag, rle(values)));
   if (NUMERIC.includes(v)) {
-    const blocks = compose([...route(SERVER, "1.13.2"), v], (a, b) => b === v ? numericBlockEdge(a, b) : blockEdge(a, b));
+    const old = VERSIONS.find((x) => x.name === v)!.as ?? v;
+    const blocks = compose([...route(SERVER, "1.13.2"), old], (a, b) => b === old ? numericBlockEdge(a, b) : blockEdge(a, b));
     table("B", blocks);
     const { out, custom } = numericItems(v, blocks);
     table("I", out);
@@ -536,19 +580,31 @@ for (const v of CLIENTS) {
       table("L", Array.from(out, (x) => x ?? 0));
     }
     // Serializers the client lacks must never reach it.
-    const serializers = reportNames(stocks[v], "recipe_serializer");
-    if (reportNames(stocks[SERVER], "recipe_serializer").some((n) => !serializers.includes(n))) lines.push(`S ${serializers.join(" ")}`);
+    // 1.13 names its serializers bare; its packet layout lists them.
+    if (!reported(v)) {
+      const recipe = dst.protocol.play.toClient.types.packet_declare_recipes[1][0].type[1].type[1];
+      lines.push(`S ${Object.keys(recipe.find((f: any) => f.name === "data").type[1].fields).join(" ")}`);
+    }
+    if (reported(v)) {
+      const serializers = reportNames(stocks[v], "recipe_serializer");
+      if (reportNames(stocks[SERVER], "recipe_serializer").some((n) => !serializers.includes(n))) lines.push(`S ${serializers.join(" ")}`);
+    }
     // A client without the crafter shows its 3x3 grid as a dropper.
-    const menus = nameMap(SERVER, v, "menu");
-    const dropper = registry(v, "menu").indexOf("generic_3x3");
-    table("M", menus.map((id) => id < 0 ? dropper : id));
+    if (reported(v)) {
+      const menus = nameMap(SERVER, v, "menu");
+      const dropper = registry(v, "menu").indexOf("generic_3x3");
+      table("M", menus.map((id) => id < 0 ? dropper : id));
+    }
     // Where the client keeps enchantments built in, their ids are its own, not the server's order.
-    if (reportHas(stocks[v], "data_component_type") && reportHas(stocks[v], "enchantment")) {
+    if (reported(v) && reportHas(stocks[v], "data_component_type") && reportHas(stocks[v], "enchantment")) {
       lines.push(`N ${reportNames(stocks[v], "enchantment").join(" ")}`);
     }
     if (!dst.protocol.configuration) {
-      lines.push("J " + JSON.stringify(dst.loginPacket.dimensionCodec).replaceAll(`"#`, `"\\u0023`));
-      lines.push("G " + playTags(v, stocks[v].reports, stocks[v].data, dst.loginPacket.dimensionCodec, stocks[v].capture!.tags));
+      // Before 1.16 a dimension is a number, and there is no codec to send.
+      const codec = dst.loginPacket?.dimensionCodec;
+      if (proto(v) === 755 || proto(v) === 756) tallDimensions(codec);
+      if (proto(v) >= 735) lines.push("J " + JSON.stringify(codec).replaceAll(`"#`, `"\\u0023`));
+      lines.push("G " + playTags(v, stocks[v].reports, stocks[v].data, codec, stocks[v].capture!.tags));
     }
   }
   table("Q", await soundMap(v));
@@ -564,41 +620,46 @@ emitFile("names_767", "names_767",
    ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
 
-// The version list itself, so no Blood code names a version's tables.
-const newer = CLIENTS.filter((v) => v !== SERVER);
-const configured = newer.filter((v) => data[v].protocol.configuration);
-const arms = (list: string[], call: (p: number, v: string) => string, otherwise: string) =>
-  list.map((v) => `    if proto == ${proto(v)} { return ${call(proto(v), v)} }`).join("\n") + `\n    ${otherwise}`;
+// The version list itself, so no Blood code names a version's tables. A release in `also` speaks
+// another one's wire format under its own number, and shares its tables.
+const listed = VERSIONS.flatMap((v) => [
+  ...Object.entries(v.also ?? {}).map(([name, p]) => ({ name, proto: p, tables: proto(v.name), of: v.name })),
+  { name: v.name, proto: proto(v.name), tables: proto(v.name), of: v.name },
+]).sort((a, b) => a.proto - b.proto);
+const newer = listed.filter((v) => v.of !== SERVER);
+const configured = newer.filter((v) => data[v.of].protocol.configuration);
+const arms = (list: typeof listed, call: (v: typeof listed[number]) => string, otherwise: string) =>
+  list.map((v) => `    if proto == ${v.proto} { return ${call(v)} }`).join("\n") + `\n    ${otherwise}`;
 writeFileSync(new URL("../tables/versions.blood", import.meta.url),
   `// @generated by gen/generate.ts. Do not edit.
 namespace refract
 
-pub fn client_protocols() -> Vec<i32> { [${CLIENTS.map(proto).join(", ")}] }
+pub fn client_protocols() -> Vec<i32> { [${listed.map((v) => v.proto).join(", ")}] }
 
-pub const VERSION_LIST: str = "${CLIENTS.join(", ")}"
+pub const VERSION_LIST: str = "${listed.map((v) => v.name).join(", ")}"
 
 pub fn version_name(proto: i32) -> str {
-${arms(CLIENTS, (_, v) => `"${v}"`, `"protocol $proto"`)}
+${arms(listed, (v) => `"${v.name}"`, `"protocol $proto"`)}
 }
 
 pub fn pack_format(proto: i32) -> u64 {
-${arms(VERSIONS.map((v) => v.name), (_, v) => `${VERSIONS.find((x) => x.name === v)!.pack}`, "0")}
+${arms(listed, (v) => `${VERSIONS.find((x) => x.name === v.of)!.pack}`, "0")}
 }
 
 pub fn schema_text(proto: i32) -> str {
-${arms(CLIENTS, (p) => `schema_${p}()`, `""`)}
+${arms(listed, (v) => `schema_${v.tables}()`, `""`)}
 }
 
 pub fn maps_text(proto: i32) -> str {
-${arms(newer, (p) => `maps_${p}()`, `""`)}
+${arms(newer, (v) => `maps_${v.tables}()`, `""`)}
 }
 
 pub fn config_hex(proto: i32) -> Vec<Vec<str>> {
-${arms(configured, (p) => `config_${p}()`, "[]")}
+${arms(configured, (v) => `config_${v.tables}()`, "[]")}
 }
 
 pub fn registry_keys_text(proto: i32) -> str {
-${arms(configured, (p) => `registry_keys_${p}()`, `""`)}
+${arms(configured, (v) => `registry_keys_${v.tables}()`, `""`)}
 }
 `);
 console.log("tables written");

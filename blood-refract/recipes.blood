@@ -25,6 +25,7 @@ pub fn translate_play_recipes(t: Tables, mut s: Session, name: str, mut d: Doc, 
             }
         }
     }
+    if name == "declare_recipes" && named_windows(t.proto) { name_recipes_1_13(mut d, root) }
     convert_slots(t, mut d, root, false)
     emit(t.client, mut s, true, "play", name, d, root)
     s.translated += 1
@@ -52,4 +53,14 @@ priv fn keep_known_recipes(t: Tables, mut d: Doc, root: u32) {
         if known { kept.push(recipe) }
     }
     d.n[recipes.to_u64()].kids = kept
+}
+
+/// 1.13 spells serializers without the namespace.
+priv fn name_recipes_1_13(mut d: Doc, root: u32) {
+    let .Some(recipes) = d.find(root, "recipes") else { return }
+    for i in 0..d.count(recipes) {
+        let recipe = d.at(recipes, i)
+        let kind = d.string(recipe, "type")
+        if kind.starts_with("minecraft:") { d.set_str(recipe, "type", kind[10..kind.len()].clone()) }
+    }
 }

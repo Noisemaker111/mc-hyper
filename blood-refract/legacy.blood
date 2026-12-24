@@ -7,7 +7,7 @@ priv fn legacy_mode(name: str) -> i64 {
     if name == "creative" { 1 } else if name == "adventure" { 2 } else if name == "spectator" { 3 } else { 0 }
 }
 
-priv fn legacy_dimension(kind: str) -> i64 {
+pub fn legacy_dimension(kind: str) -> i64 {
     if kind == "minecraft:the_nether" { -1 } else if kind == "minecraft:the_end" { 1 } else { 0 }
 }
 
@@ -342,24 +342,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "type", t.block(d.num(root, "type")))
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "multi_block_change" {
-        let .Some(at) = d.find(root, "chunkCoordinates") else { return }
-        let .Some(list) = d.find(root, "records") else { return }
-        let base = d.num(at, "y") * 16 + LOW_LIFT
-        let records = d.list()
-        for i in 0..d.count(list) {
-            let v = d.as_int(d.at(list, i))
-            let y = base + (v & 15)
-            if y < 0 || y > 255 { continue }
-            let e = d.object()
-            d.set_int(e, "horizontalPos", (((v >> 8) & 15) << 4) | ((v >> 4) & 15))
-            d.set_int(e, "y", y)
-            d.set_int(e, "blockId", t.block(v >> 12))
-            d.push(records, e)
-        }
-        d.set_int(root, "chunkX", d.num(at, "x"))
-        d.set_int(root, "chunkZ", d.num(at, "z"))
-        d.set(root, "records", records)
-        emit(t.client, mut s, true, "play", name, d, root)
+        column_records(t, mut s, mut d, root)
     } else if name == "world_event" {
         if d.num(root, "effectId") == 2001 { d.set_int(root, "data", block_data(t.block(d.num(root, "data")))) }
         emit(t.client, mut s, true, "play", name, d, root)

@@ -11,7 +11,7 @@ const bare = name => name.replace(/^minecraft:/, '')
 
 module.exports = function correctProtocol (version) {
   // Before the flattening there are no registry reports.
-  if (mcData(version).version.version <= 340) return
+  if (mcData(version).version.version < 477) return
   const reports = JSON.parse(readFileSync(join(cache, version, 'generated/reports/registries.json'), 'utf8'))
   const real = ['recipe_serializer', 'particle_type'].map(registry => {
     const out = []

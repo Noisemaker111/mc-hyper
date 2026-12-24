@@ -112,11 +112,12 @@ priv fn slot_to_client(t: Tables, enchantments: Vec<str>, mut d: Doc, stack: u32
         let mapped: i64 = if count > 0 && server_id >= 0 && server_id.to_u64() < t.items.len() { t.items[server_id.to_u64()].to_i64() } else { 0 }
         let tag: Option<u32> = if count > 0 { .Some(old_tag(t, mut d, stack, server_id, false)) } else { .None }
         d.clear(stack)
+        let short = short_slots(t.proto)
         if count <= 0 || mapped == 0 {
-            d.set_int(stack, "present", 0)
+            if short { d.set_int(stack, "itemId", -1) } else { d.set_int(stack, "present", 0) }
             return
         }
-        d.set_int(stack, "present", 1)
+        if !short { d.set_int(stack, "present", 1) }
         d.set_int(stack, "itemId", mapped)
         d.set_int(stack, "itemCount", count)
         if tag is .Some(n) && d.count(n) > 0 { d.set(stack, "nbtData", n) }
@@ -226,7 +227,9 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
             }
         }
     } else if nbt_slots(t.proto) {
-        if d.num(stack, "present") != 0 {
+        let short = short_slots(t.proto)
+        let held = if short { d.find(stack, "itemId").is_some() && d.num(stack, "itemId") >= 0 } else { d.num(stack, "present") != 0 }
+        if held {
             count = d.num(stack, "itemCount")
             let id = d.num(stack, "itemId")
             server_id = (t.items_back.lookup(id) ?? 0).to_i64()

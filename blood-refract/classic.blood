@@ -69,6 +69,34 @@ priv fn classic_sound(t: Tables, mut s: Session, mut d: Doc, name: str, root: u3
     }
 }
 
+/// 1.19 to 1.19.2 already have signed chat and block sequences, but still the old player list,
+/// sounds named or numbered in place, and their own system line. False leaves the packet alone.
+pub fn signed_chat_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
+    if name == "player_info" || name == "player_remove" {
+        player_list(t, mut s, mut d, name, root)
+    } else if name == "sound_effect" || name == "entity_sound_effect" {
+        classic_sound(t, mut s, mut d, name, root)
+    } else if name == "system_chat" || name == "player_chat" || name == "profileless_chat" {
+        let system = name == "system_chat"
+        let content = if system {
+            let .Some(c) = d.find(root, "content") else { return true }
+            json_component(d, c)
+        } else {
+            spoken_line(d, name, root)
+        }
+        let bar = system && d.num(root, "isActionBar") == 1
+        let out = d.object()
+        d.set_str(out, "content", content)
+        // 1.19 numbers the kind of line where 1.19.2 flags the action bar.
+        d.set_int(out, "type", if bar { 2 } else { 1 })
+        d.set_int(out, "isActionBar", if bar { 1 } else { 0 })
+        emit(t.client, mut s, true, "play", "system_chat", d, out)
+    } else {
+        return false
+    }
+    true
+}
+
 /// Handles the server packets this era words differently; false leaves them to the shared steps.
 pub fn classic_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
     if name == "spawn_entity" {

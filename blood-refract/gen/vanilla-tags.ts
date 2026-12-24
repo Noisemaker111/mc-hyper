@@ -107,7 +107,9 @@ function tagPacket(version: string, state: string, rows: Group[]): number[] {
   };
   varint(tagPacketId(version, state));
   if (mcData(version).version.version < 755) {
-    for (const reg of ["minecraft:block", "minecraft:item", "minecraft:fluid", "minecraft:entity_type"]) {
+    // 1.13 has no entity type tags.
+    const regs = ["minecraft:block", "minecraft:item", "minecraft:fluid", "minecraft:entity_type"];
+    for (const reg of mcData(version).version.version < 477 ? regs.slice(0, 3) : regs) {
       list(rows.find((r) => r.tagType === reg)!.tags);
     }
   } else {
@@ -119,7 +121,12 @@ function tagPacket(version: string, state: string, rows: Group[]): number[] {
 
 /** The Play tags packet of a version without Configuration, checked against its stock server. */
 export function playTags(version: string, reports: string, vanilla: string, codec: any, stockTags: Group[]): string {
-  const synced: Codec = Object.fromEntries(Object.entries<any>(codec.value).map(([id, reg]) =>
+  // Without a registry report (1.13.x) the stock server's own numbering is all there is.
+  if (mcData(version).version.version < 477) {
+    return Buffer.from(tagPacket(version, "play", stockTags.filter((r) => r.tags))).toString("hex");
+  }
+  // 1.16 and 1.16.1 send only their dimension list, which no tag names.
+  const synced: Codec = Object.fromEntries(Object.entries<any>(codec?.value ?? {}).filter(([, reg]) => reg.value?.value?.value?.value).map(([id, reg]) =>
     [id, { entries: reg.value.value.value.value.map((e: any) => ({ key: e.name.value })), wire: "" }]));
   const stock = normalize(stockTags);
   // Only what that server sends; its own world may number synced entries differently from the

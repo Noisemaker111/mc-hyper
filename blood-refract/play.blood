@@ -124,7 +124,16 @@ priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) ->
 priv fn modern_join(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) fails { Bad } {
     if flat_spawn_info(t.proto) {
         flatten_spawn_info(mut s, mut d, root)
-        if classic_play(t.proto) {
+        if t.proto < P_1_16 {
+            // A dimension is a number here, and the world is named by its generator.
+            d.set_int(root, "dimension", legacy_dimension(s.dimension))
+            d.set_int(root, "difficulty", 2)
+            d.set_str(root, "levelType", "default")
+            let max = d.num(root, "maxPlayers")
+            d.set_int(root, "maxPlayers", if max > 60 { 60 } else { max })
+        } else if t.proto < P_1_16_2 {
+            d.set_str(root, "dimension", s.dimension)
+        } else if classic_play(t.proto) {
             if dimension_element(t, mut d, s.dimension) is .Some(element) {
                 d.set(root, "dimension", element)
             } else {
@@ -136,7 +145,7 @@ priv fn modern_join(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         d.set_int(w, "dimension", index_of(s.client_dimensions, s.dimension))
         d.set_int(w, "seaLevel", 63)
     }
-    if name == "login" && join_codec(t.proto) {
+    if name == "login" && join_codec(t.proto) && t.proto >= P_1_16 {
         let bytes = std.bytes.of_str(t.codec)
         try {
             let codec = nbt_from_typed_json(std.json.Cursor.new(bytes.view_of()), mut d)?
@@ -214,7 +223,10 @@ priv fn display_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32
 
 /// Edits for the flattened clients; returns false to skip the packet.
 priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
-    if name == "map_chunk" {
+    if name == "map_chunk" && t.proto < P_1_18 {
+        column(t, mut s, mut d, root)?
+        return false
+    } else if name == "map_chunk" {
         let .Some(raw) = d.find(root, "chunkData") else { return false }
         let fresh = remap_sections(t, d.n[raw.to_u64()].b.view_of(), s.biome_map, s.client_biomes)?
         d.n[raw.to_u64()].b = fresh
@@ -247,6 +259,9 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         if filter_metadata(mut d, root) == 0 { return false }
     } else if name == "login" || name == "respawn" {
         modern_join(t, mut s, name, mut d, root)?
+    } else if name == "open_window" && named_windows(t.proto) {
+        window(t, mut s, mut d, root)
+        return false
     } else if name == "open_window" {
         let menu = d.num(root, "inventoryType")
         s.window_menu = menu
@@ -385,6 +400,7 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         if name == "login" { s.drop_packet(name) }
         return
     }
+    if t.proto < P_1_19_3 && signed_chat_down(t, mut s, name, mut d, root) { return }
     if !modern_down(t, mut s, name, mut d, root)? { return }
     if t.proto <= P_1_19_4 { play_763_to_762(name, mut d, root) }
     convert_slots_ordered(t, s.server_enchantments, mut d, root, false)
