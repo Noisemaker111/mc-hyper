@@ -154,3 +154,61 @@ priv fn record_object_method(
     text.push("]")
     .Ref { id: vm.state.heap.alloc_string(move text) }
 }
+
+/// `Class.getRecordComponents0`. A record's instance fields are exactly its components, in order (JLS §8.10.3), and
+/// each has a same-named accessor; the annotations are those `javac` propagated to the field. `.None`: not this native.
+/// @derived java/lang/Class.getRecordComponents0
+pub fn try_record_native(mut vm: Vm, owner: str, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != "java/lang/Class" || name != "getRecordComponents0" { return .None }
+    let mirror = jval_as_ref(args[0u64])?
+    let handle = match vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] {
+        .ClassObj { idx } => vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+        _ => fail .TypeMismatch { detail: "getRecordComponents0 on a non-Class" }
+    }
+    let cid = vm.ensure_class_loaded(handle.clone())?
+    let fields: Vec<(str, str)> = []
+    for f in vm.classes.view_of()[cid.to_u64()].fields_meta.view_of() {
+        if (f.access_flags & ACC_STATIC) == 0u16 { fields.push((f.name.clone(), f.descriptor.clone())) }
+    }
+    let component_cid = vm.ensure_class_loaded("java/lang/reflect/RecordComponent")?
+    let scope = gc_enter(mut vm.state.heap, args)
+    let refs: Vec<u32> = []
+    for f in fields.view_of() {
+        let member = "${f.0}:${f.1}"
+        let signature: str = ""
+        let raw: Vec<i8> = []
+        if vm.classes.view_of()[cid.to_u64()].reflect.members.get_view(member) is .Some(attrs) {
+            signature = attrs.signature.clone()
+            for b in attrs.annotations.view_of() { raw.push(b.to_i8()) }
+        }
+        let defaults: Vec<JvmVal> = Vec.new()
+        for d in vm.classes.view_of()[component_cid.to_u64()].instance_field_defaults.view_of() {
+            defaults.push(d)
+        }
+        let component = vm.state.heap.alloc_instance(component_cid, move defaults)
+        vm.pin(component)
+        let field_name = vm.state.heap.intern_string(f.0.clone())
+        let type_mirror = vm.state.heap.alloc_class_obj(field_desc_to_class_name(f.1))
+        let accessor_desc = "()${f.1}"
+        let accessor = vm.state.heap.alloc_reflect_method(handle.clone(), f.0.clone(), move accessor_desc, false, 1u16)
+        set_field(mut vm.state, vm.classes.view_of(), component, "clazz", .Ref { id: mirror })
+        set_field(mut vm.state, vm.classes.view_of(), component, "name", .Ref { id: field_name })
+        set_field(mut vm.state, vm.classes.view_of(), component, "type", .Ref { id: type_mirror })
+        set_field(mut vm.state, vm.classes.view_of(), component, "accessor", .Ref { id: accessor })
+        if !signature.is_empty() {
+            let text = vm.state.heap.alloc_string(move signature)
+            set_field(mut vm.state, vm.classes.view_of(), component, "signature", .Ref { id: text })
+        }
+        if !raw.is_empty() {
+            let bytes = vm.state.heap.alloc_byte_array(move raw)
+            set_field(mut vm.state, vm.classes.view_of(), component, "annotations", .Ref { id: bytes })
+        }
+        refs.push(component)
+    }
+    let pinned: Vec<u32> = []
+    for r in refs.view_of() { pinned.push(r) }
+    let array = vm.state.heap.alloc_ref_array("[Ljava/lang/reflect/RecordComponent;", move refs)
+    for r in pinned.view_of() { vm.unpin(r) }
+    gc_leave(mut vm.state.heap, scope)
+    .Some(.Some(.Ref { id: array }))
+}
