@@ -8,7 +8,7 @@ pub fn try_extended_host_native(
     args: [JvmVal],
     classes: [LoadedClass],
     mut state: VmState,
-) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+) -> Option<Option<JvmVal>> needs { HostLibs, std.sys.Fs } fails { JvmError } {
     if try_extended_host_native_a(owner, name, desc, args, classes, mut state)? is .Some(done) { return .Some(done) }
     if try_extended_host_native_b(owner, name, desc, args, classes, mut state)? is .Some(done) { return .Some(done) }
     if try_extended_host_native_c(owner, name, desc, args, classes, mut state)? is .Some(done) { return .Some(done) }
@@ -330,7 +330,7 @@ priv fn try_extended_host_native_b(
     args: [JvmVal],
     classes: [LoadedClass],
     mut state: VmState,
-) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
+) -> Option<Option<JvmVal>> needs { HostLibs, std.sys.Fs } fails { JvmError } {
 
     if owner == "java/lang/Object" {
         if name == "equals" && desc == "(Ljava/lang/Object;)Z" {
@@ -519,6 +519,11 @@ priv fn try_extended_host_native_b(
         }
         if (name == "loadLibrary" || name == "load") && desc == "(Ljava/lang/String;)V" {
             state.native_calls += 1u64
+            let library = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            if HostLibs.load_library(library) is .Some(why) {
+                let ex = state.heap.alloc_host_exception("java/lang/UnsatisfiedLinkError", why)
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
             return .Some(.None)
         }
     }

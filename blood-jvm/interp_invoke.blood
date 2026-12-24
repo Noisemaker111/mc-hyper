@@ -14,7 +14,7 @@ priv fn exec_invoke_op(
     mut sp: u64,
     mut local_ops: u64,
     base_local: u64,
-) -> () needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     // Quickened site: an earlier execution went straight to bytecode for this receiver class.
@@ -110,7 +110,7 @@ priv fn resolve_invoke(
     mut local_ops: u64,
     base_local: u64,
     mut arg_count: u64,
-) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
@@ -344,7 +344,7 @@ priv fn intercept_heap_invoke(
     mut pc: u64,
     mut sp: u64,
     mut local_ops: u64,
-) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
 
     // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
     if op == 0xb8u8 && owner == "java/lang/MmtTrace" {
@@ -582,7 +582,7 @@ priv fn intercept_jdk_invoke(
     mut pc: u64,
     mut sp: u64,
     mut local_ops: u64,
-) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if owner == "java/lang/invoke/MethodHandles" || owner == "java/lang/invoke/MethodHandles$$Lookup" || owner == "java/lang/invoke/MethodHandle" || owner == "java/lang/invoke/VarHandle" || owner == "java/lang/invoke/MethodType" || owner == "java/lang/invoke/LambdaMetafactory" || owner == "java/lang/invoke/CallSite" || owner == "java/lang/invoke/ConstantCallSite" || owner == "java/lang/invoke/MutableCallSite" {
         let inv_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
         for ai in 0u64..arg_count {

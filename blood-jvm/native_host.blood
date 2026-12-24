@@ -1,0 +1,140 @@
+/// Natives that belong to the embedding program (a client's LWJGL, audio, window) instead of the VM. A host
+/// package provides `HostLibs`; the server runs with `HostLibs.None`. The host never calls back into the VM
+/// itself: it asks for a Java call with a `HostStep`, the VM makes it and hands the result to `resume`.
+namespace jvm
+
+/// What the host wants next. `saved` is returned to `resume` unchanged, so a host needs no state of its own.
+pub enum HostStep {
+    /// Not one of the host's natives.
+    Unhandled
+    Return { value: Option<JvmVal> }
+    /// Call a Java method (receiver first in `args` when it is not static).
+    Invoke { is_static: bool, class_name: str, method: str, descriptor: str, args: Vec<JvmVal>, saved: Vec<u64> }
+    /// Construct an object; `resume` receives its reference.
+    Construct { class_name: str, descriptor: str, args: Vec<JvmVal>, saved: Vec<u64> }
+}
+
+pub service HostLibs default HostLibs.None {
+    /// One native method the VM does not implement. `args` holds the receiver first for instance methods.
+    fn native(mut vm: Vm, class_name: str, name: str, descriptor: str, args: [JvmVal]) -> HostStep fails { JvmError }
+    /// The result of the Java call the previous step asked for (`.None` for void, or when it threw).
+    fn resume(mut vm: Vm, result: Option<JvmVal>, saved: [u64]) -> HostStep fails { JvmError }
+    /// `System.load` / `loadLibrary`. `.Some(message)` becomes `UnsatisfiedLinkError`.
+    fn load_library(name: str) -> Option<str>
+}
+
+/// @derived JNI: no native libraries beyond the JDK's own
+pub layer HostLibs.None: HostLibs {
+    fn native(mut vm: Vm, class_name: str, name: str, descriptor: str, args: [JvmVal]) -> HostStep fails { JvmError } { .Unhandled }
+    fn resume(mut vm: Vm, result: Option<JvmVal>, saved: [u64]) -> HostStep fails { JvmError } { .Unhandled }
+    fn load_library(name: str) -> Option<str> { .None }
+}
+
+/// @derived JNI §2 native method invocation and pending exceptions
+/// Run one host native to completion. `.None`: the host does not have it. As in JNI, an exception thrown by a
+/// Java method the native called surfaces only after the native has returned.
+pub fn run_host_native(
+    mut vm: Vm,
+    class_name: str,
+    name: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let step = HostLibs.native(mut vm, class_name, name, descriptor, args)?
+    let thrown: Option<JvmError> = .None
+    let out: Option<Option<JvmVal>> = .None
+    loop {
+        let result: Option<JvmVal> = .None
+        let saved: Vec<u64> = []
+        match step {
+            .Unhandled => break
+            .Return { value } => {
+                out = .Some(value)
+                break
+            }
+            .Invoke { is_static, class_name: cls, method, descriptor: desc, args: call, saved: keep } => {
+                for v in keep.view_of() { saved.push(v) }
+                try {
+                    result = host_invoke(mut vm, is_static, cls, method, desc, call.view_of(), sp, local_base)?
+                } catch {
+                    err => if thrown is .None { thrown = .Some(move err) }
+                }
+            }
+            .Construct { class_name: cls, descriptor: desc, args: call, saved: keep } => {
+                for v in keep.view_of() { saved.push(v) }
+                try {
+                    result = .Some(.Ref { id: host_construct(mut vm, cls, desc, call.view_of(), sp, local_base)? })
+                } catch {
+                    err => if thrown is .None { thrown = .Some(move err) }
+                }
+            }
+        }
+        step = HostLibs.resume(mut vm, result, saved.view_of())?
+    }
+    match move thrown {
+        .Some(e) => { fail move e }
+        .None => {}
+    }
+    out
+}
+
+/// @derived JVMS §2.6.1 local variables
+/// Lay `args` out above the running frame's locals, as a bytecode invoke would.
+priv fn place_args(mut vm: Vm, args: [JvmVal], local_base: u64) {
+    let slot = local_base
+    for a in args {
+        vm.state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+}
+
+/// @derived JNI CallStaticMethod / CallVirtualMethod
+priv fn host_invoke(
+    mut vm: Vm,
+    is_static: bool,
+    class_name: str,
+    method: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !is_static {
+        return invoke_receiver_dispatch(mut vm, method, descriptor, args, sp, local_base)?
+    }
+    let cid = vm.ensure_class_loaded(class_name)?
+    ensure_class_init(mut vm, cid, sp, local_base)?
+    let key = "$method$descriptor"
+    let .Some(resolved) = resolve_method_walk_vm(mut vm, cid, key)? else {
+        fail .MethodNotFound { class_name: class_name.clone(), name: method.clone(), descriptor: descriptor.clone() }
+    }
+    place_args(mut vm, args, local_base)
+    exec_frame(mut vm, resolved.0, resolved.1, sp, local_base)?
+}
+
+/// @derived JNI NewObject
+priv fn host_construct(
+    mut vm: Vm,
+    class_name: str,
+    descriptor: str,
+    args: [JvmVal],
+    sp: u64,
+    local_base: u64,
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cid = vm.ensure_class_loaded(class_name)?
+    ensure_class_init(mut vm, cid, sp, local_base)?
+    let fields: Vec<JvmVal> = []
+    for d in vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of() { fields.push(d) }
+    let obj = vm.state.heap.alloc_instance(cid, move fields)
+    let key = "<init>$descriptor"
+    let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else {
+        fail .MethodNotFound { class_name: class_name.clone(), name: "<init>", descriptor: descriptor.clone() }
+    }
+    let all: Vec<JvmVal> = [.Ref { id: obj }]
+    for a in args { all.push(a) }
+    place_args(mut vm, all.view_of(), local_base)
+    let _r = exec_frame(mut vm, cid, midx, sp, local_base)?
+    obj
+}

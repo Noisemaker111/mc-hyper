@@ -397,7 +397,7 @@ pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
 
 /// Invoke a static method on a loaded (or classpath-discoverable) class by name & JVM descriptor,
 /// automatically triggering the JVMS §5.5 `<clinit>` chain first.
-pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     vm.state.call_stack.clear()
     vm.state.unwound_stack.clear()
@@ -416,7 +416,7 @@ pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descripto
 }
 
 /// Allocate and construct an instance of a loaded class, triggering `<clinit>` first.
-pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     vm.state.call_stack.clear()
     vm.state.unwound_stack.clear()
@@ -441,7 +441,7 @@ pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVa
 }
 
 /// Invoke a virtual/interface method on a live heap object reference (instance or lambda).
-pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     if obj_ref == 0u32 {
         fail .NullPointer { pc: 0u64 }
@@ -453,7 +453,7 @@ pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor
 }
 
 /// Fire all Java lambda hooks registered via `mc/World.registerHook(eventName, consumer)` with `payload`.
-pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     let targets: Vec<u32> = []
     for h in vm.state.world.hooks.view_of() {
@@ -471,7 +471,7 @@ pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs 
 }
 
 /// Pipe an integer through all `IntUnaryOperator` lambda hooks registered for `event_name`.
-pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     let targets: Vec<u32> = []
     for h in vm.state.world.hooks.view_of() {
@@ -491,7 +491,7 @@ pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { 
 }
 
 /// Explicitly trigger JVMS §5.5 class initialization (`<clinit>` chain) for `class_name`.
-pub fn Vm.init_class(mut vm: Vm, class_name: str) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn Vm.init_class(mut vm: Vm, class_name: str) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
     let cid = vm.ensure_class_loaded(class_name)?
     ensure_class_init(mut vm, cid, 0u64, 0u64)?

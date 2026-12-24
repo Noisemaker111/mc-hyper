@@ -10,7 +10,7 @@ priv fn construct_real(
     ctor_args: [JvmVal],
     sp: u64,
     next_local_base: u64,
-) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let cid = vm.ensure_class_loaded(cname)?
     ensure_class_init(mut vm, cid, sp, next_local_base)?
     let .Some(ctor) = resolve_method_walk_vm(mut vm, cid, "<init>$ctor_desc")? else {
@@ -35,7 +35,7 @@ priv fn class_protection_domain(
     cname: str,
     sp: u64,
     next_local_base: u64,
-) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let archive: u32 = 0xffff_ffffu32
     if vm.classpath.class_entries.lookup(cname) is .Some(loc) {
         let found = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
@@ -65,7 +65,7 @@ priv fn materialize_host_exception(
     ref_id: u32,
     sp: u64,
     next_local_base: u64,
-) -> u32 needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let slot = ref_id.to_u64() - 1u64
     let .HostExceptionObj { idx } = vm.state.heap.kinds.view_of()[slot] else {
         fail .TypeMismatch { detail: "materialize of a non-exception" }
@@ -96,7 +96,7 @@ priv fn materialize_host_exception(
 /// thread would block or yield (`park`, `wait`, `sleep`, `yield`, or the end of `main`). `java.util.concurrent`
 /// permits spurious wakeups, so the blocked thread rechecks its condition afterwards.
 /// @derived java/lang/Thread.start
-pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+pub fn run_pending_thread(mut vm: Vm, sp: u64, next_local_base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if vm.state.pending_threads.is_empty() { return false }
     let thread = vm.state.pending_threads.view_of()[0u64]
     let rest: Vec<u32> = []
@@ -172,7 +172,7 @@ priv fn real_array_stream(
     mut vm: Vm,
     sp: u64,
     next_local_base: u64,
-) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let array = vm.state.heap.alloc_ref_array(move refs)
     let arrays = vm.ensure_class_loaded("java/util/Arrays")?
     ensure_class_init(mut vm, arrays, sp, next_local_base)?
@@ -218,7 +218,7 @@ priv fn try_callback_host_native(
     mut vm: Vm,
     sp: u64,
     next_local_base: u64,
-) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if try_callback_host_native_a(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     if try_callback_host_native_b(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     if try_callback_host_native_c(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
@@ -237,7 +237,7 @@ priv fn try_callback_host_native_a(
     mut vm: Vm,
     sp: u64,
     next_local_base: u64,
-) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     // The eager pack classpath has one application defining loader. A lookup
     // from a different loader is not a lookup in that global namespace.
     if has_recv && owner == "java/lang/ClassLoader" && mname == "findLoadedClass0" && mdesc == "(Ljava/lang/String;)Ljava/lang/Class;" {
@@ -402,7 +402,7 @@ priv fn try_callback_host_native_b(
     mut vm: Vm,
     sp: u64,
     next_local_base: u64,
-) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
 
     // ── java/util/stream/Stream higher-order operations ──
     if has_recv && (owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream") {

@@ -131,7 +131,7 @@ priv fn PluginRuntime.call(
     method: str,
     descriptor: str,
     args: [jvm.JvmVal],
-) -> Option<str> needs { std.sys.Fs, jvm.AotBridgeC } {
+) -> Option<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let res = try rt.vm.invoke_static("mchyper/Host", method, descriptor, args)
     match res {
         .Ok(_) => .None,
@@ -166,7 +166,7 @@ pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<st
 }
 
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
-priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC } {
+priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     let spec = jvm.discover_pack(server_dir, "")
     if spec.jmod_files.is_empty() {
         return "no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)"
@@ -218,7 +218,7 @@ priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str)
 /// Permission defaults and operator names, so `hasPermission` answers as Bukkit would.
 ///
 /// @derived org/bukkit/permissions/PermissibleBase.hasPermission
-priv fn PluginRuntime.load_permissions(mut rt: PluginRuntime, server_dir: str, plugins: [PluginInfo]) needs { std.sys.Fs, jvm.AotBridgeC } {
+priv fn PluginRuntime.load_permissions(mut rt: PluginRuntime, server_dir: str, plugins: [PluginInfo]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     for p in plugins {
         for pair in p.permission_defaults.view_of() {
             let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, pair.0), jvm_heap_string(mut rt, pair.1)]
@@ -240,7 +240,7 @@ priv fn PluginRuntime.load_permissions(mut rt: PluginRuntime, server_dir: str, p
 }
 
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.enablePlugin
-priv fn PluginRuntime.enable_one(mut rt: PluginRuntime, p: PluginInfo, jar_dir: str) -> str needs { std.sys.Fs, jvm.AotBridgeC } {
+priv fn PluginRuntime.enable_one(mut rt: PluginRuntime, p: PluginInfo, jar_dir: str) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     rt.vm.state.max_steps = rt.vm.state.ops_executed + PLUGIN_ENABLE_OPS
     let internal = p.main.replace(".", "/")
     let made = try rt.vm.new_instance(internal, "()V", [])
@@ -292,7 +292,7 @@ pub fn PluginRuntime.start(
     mut rt: PluginRuntime,
     mut host: PluginHost,
     server_dir: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     let out: Vec<str> = []
     if host.plugins.is_empty() {
         return out
@@ -349,7 +349,7 @@ pub fn PluginRuntime.dispatch(
     label: str,
     args: [str],
     online: [(str, Vec<u8>)],
-) -> (Vec<PluginMessage>, Vec<str>) needs { std.sys.Fs, jvm.AotBridgeC } {
+) -> (Vec<PluginMessage>, Vec<str>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     rt.vm.state.max_steps = rt.vm.state.ops_executed + PLUGIN_COMMAND_OPS
     let _cleared = rt.call("clearOnline", "()V", [])
     for player in online {
