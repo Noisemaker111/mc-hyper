@@ -842,30 +842,27 @@ priv fn pack_bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
 }
 
 /// Compute deterministic composite BLAKE3 pack hash over loader identity + target server JARs + all mod JARs.
-pub fn compute_pack_hash(spec: PackSpec) -> str needs { std.sys.Fs } {
-    let payload = std.bytes.Bytes.with_capacity(4096u64)
-    payload.push_str("mc-hyper-pack-v1:")
-    payload.push_str(spec.loader_detail)
-    payload.push_str(":")
-    payload.push_str(spec.main_class)
-    payload.push_str("\n")
+pub fn compute_pack_hash(spec: PackSpec, identity_root: str) -> str needs { std.sys.Fs } {
+    let layout = std.bytes.Bytes.with_capacity(4096u64)
+    layout.push_str("mc-hyper:pack-weave:v2\n")
+    layout.push_str("${spec.loader_detail}:${spec.main_class}\n")
+    let paths: Vec<str> = []
     for sj in spec.server_patch_jars.view_of() {
-        let raw = std.sys.Fs.read(sj) catch { std.sys.IoError { .. } => continue }
-        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
-        payload.push_str("SP:${path_basename(sj)}:$hex\n")
+        layout.push_str("SP:${path_basename(sj)}\n")
+        paths.push(sj.clone())
     }
     for sj in spec.server_base_jars.view_of() {
-        let raw = std.sys.Fs.read(sj) catch { std.sys.IoError { .. } => continue }
-        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
-        payload.push_str("SB:${path_basename(sj)}:$hex\n")
+        layout.push_str("SB:${path_basename(sj)}\n")
+        paths.push(sj.clone())
     }
     for mj in spec.mod_jars.view_of() {
-        let raw = std.sys.Fs.read(mj) catch { std.sys.IoError { .. } => continue }
-        let hex = pack_bytes32_to_hex(std.hash.blake3(raw.view_of()), 16u64)
-        payload.push_str("M:${path_basename(mj)}:$hex\n")
+        layout.push_str("M:${path_basename(mj)}\n")
+        paths.push(mj.clone())
     }
-    let key = std.hash.blake3_derive_key("mc-hyper:pack-weave:v1", payload.view_of())
-    pack_bytes32_to_hex(key, 16u64)
+    // Contents are hashed once; an unchanged file is recognised by its stamp. A jar that cannot be read, or
+    // changes while it is read, gets a name no later launch asks for.
+    let key = archive_content_key(identity_root, layout.view_of(), paths.view_of()) ?? "unstable-${std.perf.now_ns()}-unstable"
+    key[0u64..32u64].clone()
 }
 
 priv fn write_woven_bytes_to_dir(woven_dir: str, internal_name: str, bytes: [u8]) needs { std.sys.Fs } {
@@ -881,9 +878,9 @@ priv fn write_woven_bytes_to_dir(woven_dir: str, internal_name: str, bytes: [u8]
 
 /// Weave ALL discovered pack `@Mixin`s + Access Wideners / Access Transformers onto the pack's real
 /// server JAR(s) via `blood-mixin`, cached under `<cache_root>/<pack_hash>/woven/`.
-pub fn weave_pack_cached(spec: PackSpec, cache_root: str) -> PackWeaveResult needs { std.sys.Fs } {
+pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) -> PackWeaveResult needs { std.sys.Fs } {
     let t0 = std.perf.now_ns()
-    let pack_hash = compute_pack_hash(spec)
+    let pack_hash = compute_pack_hash(spec, identity_root)
     let pack_cache_dir = std.path.join(cache_root, pack_hash)
     let woven_dir = std.path.join(pack_cache_dir, "woven")
     let stamp_path = std.path.join(pack_cache_dir, "weave_stamp.json")
