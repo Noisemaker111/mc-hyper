@@ -34,16 +34,19 @@ HotSpot conformance matches and the original Mojang 1.21.1 `OctahedralGroup` pas
 
 **Refract / embedded MC Hyper, headless:** 1.12.2, 1.20.1, 1.21.1 and 1.21.4 each received all
 1,332 giveable 1.21.1 stacks (693 and 80 custom models for the older clients respectively) on
-a copy of the ATM10 8.7 base `.mca` world. The same real chunk contained 41 distinct source blocks
-and 42 states on the wire: 65,536 cell comparisons for 1.12.2, 98,304 per modern version against
-native 1.21.1. The generated table covers all 1,060 blocks / 26,684 states; those totals are not
-live-placement coverage. The 1.21.4 login matches the unmodified Mojang server JAR's 325 synced
+a copy of the ATM10 8.7 base `.mca` world with one section populated from the real 1.21.1 block
+registry. All **1,060 default block states** were present in the same native wire column, with
+65,536 cell comparisons for 1.12.2 and 98,304 per modern version. The generated table covers all
+26,684 block states; the full-state table and default-state stream are not placement parity.
+The 1.21.4 login matches the unmodified Mojang server JAR's 325 synced
 entries in 12 registries and 546 tags in 13 registries. Recipe/gameplay parity remains open.
 With the unmodified Mojang 1.21.1 client JAR, the same MC Hyper port also served both packs:
 693/693 item models for 1.12.2 and 80/80 for 1.20.1, downloaded headlessly with matching hashes.
-All four bots sent the dimension command and received MC Hyper's Ender Dragon boss bar. Wire
-tests cover translated scoreboard set/reset, positional sound IDs, particle layouts, and
-1.20.1 recipe declaration conversion; these are not live recipe-book or advancement parity.
+All four bots sent the dimension command and received MC Hyper's Ender Dragon boss bar. Each
+also crafted **10 of the 11 outputs advertised by MC Hyper's `/craft`** using vanilla inputs;
+the existing native bricks recipe takes the wrong inputs. Wire tests cover translated scoreboard
+set/reset, positional sound IDs, particle layouts, and 1.20.1 recipe declaration conversion;
+this is not live recipe-book or advancement parity.
 
 Component probes (region decoding, wire handshakes, static JAR scans, or protocol-bot runs) never count as playable modpack support.
 

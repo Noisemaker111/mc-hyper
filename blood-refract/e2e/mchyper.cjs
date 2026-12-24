@@ -10,6 +10,7 @@ const { join, resolve } = require('node:path')
 const { createClient } = require('minecraft-protocol')
 const mcData = require('minecraft-data')
 const Chunk = require('prismarine-chunk')
+const { addRegistryColumn } = require('./registry-column.cjs')
 const legacy = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').items
 const source = mcData('1.21.1')
 const oldStates = require('minecraft-data/minecraft-data/data/pc/common/legacy.json').blocks
@@ -74,13 +75,25 @@ for (const [id, full] of Object.entries(legacy)) {
   if (!oldNames.has(name)) oldNames.set(name, id.split(':').map(Number))
 }
 
-async function verify (version, port, admin) {
+function chatText (value) {
+  if (typeof value === 'string') {
+    if (!value.startsWith('{') && !value.startsWith('"')) return value
+    try { return chatText(JSON.parse(value)) } catch { return value }
+  }
+  if (value?.type === 'string' || value?.type === 'compound') return chatText(value.value)
+  if (value?.text) return chatText(value.text)
+  return ''
+}
+
+async function verify (version, port, admin, fixture) {
   const name = 'hyper' + version.replaceAll('.', '')
   const client = createClient({ host, port, version, username: name, auth: 'offline' })
   const data = mcData(version)
   const registries = {}
   const packets = new Set()
   const slots = new Map()
+  const itemsOnWire = new Map()
+  let reply = ''
   let position, chunk, tags, pack, boss, failure
   let wake = () => {}
   client.on('error', e => { failure = e; wake() })
@@ -93,9 +106,10 @@ async function verify (version, port, admin) {
       position = p
       client.write('teleport_confirm', { teleportId: p.teleportId })
     }
-    if (meta.name === 'map_chunk' && !chunk) chunk = p
+    if (meta.name === 'map_chunk' && p.x === fixture.x && p.z === fixture.z && !chunk) chunk = p
     if (meta.name === 'resource_pack_send') pack = p
     if (meta.name === 'boss_bar' && p.action === 0) boss = p
+    if (meta.name === 'system_chat' || meta.name === 'chat') reply = chatText(p.content ?? p.message)
     if (meta.name === 'chunk_batch_finished') client.write('chunk_batch_received', { chunksPerTick: 25 })
     if (meta.name === 'set_slot' && p.windowId === 0) slots.set(p.slot, p.item)
     wake()
@@ -142,6 +156,7 @@ async function verify (version, port, admin) {
       assert.ok(match, `${version} ${item.name}: ${reply}`)
       const actual = await wait(() => slots.get(36 + Number(match[1])), item.name)
       assert.equal(actual.itemCount, 1, item.name)
+      itemsOnWire.set(item.id, actual)
       if (version === '1.12.2') {
         const old = oldNames.get(item.name) ?? (data.itemsByName[item.name] && [data.itemsByName[item.name].id, 0])
         if (old) assert.deepEqual([actual.blockId, actual.itemDamage], old, item.name)
@@ -163,11 +178,39 @@ async function verify (version, port, admin) {
       items++
     }
     if (models) assert.deepEqual(models, customNames, `${version}: model for every missing item`)
+    await admin.run(`gamemode creative ${name}`)
+    // Ask the running server which craft commands it supports. For each advertised output,
+    // use actual vanilla ingredient variants and send only normal client inventory/command packets.
+    client.chat('/craft __refract_registry_probe__')
+    const usage = await wait(() => reply.includes('Try: ') && reply, 'server craft catalog')
+    const recipes = usage.split('Try: ')[1].split(', ')
+    const empty = version === '1.12.2' ? { blockId: -1 } : version === '1.20.1' ? { present: false } : { itemCount: 0 }
+    const recipeGaps = []
+    for (const recipe of recipes) {
+      const id = source.itemsByName[recipe]?.id
+      assert.ok(source.recipes[id]?.length, `missing vanilla recipe for ${recipe}`)
+      const registered = source.recipes[id]
+      let matches = false
+      for (const variant of registered) {
+        const counts = new Map()
+        for (const input of (variant.ingredients ?? variant.inShape.flat()).filter(Number.isInteger)) {
+          counts.set(input, (counts.get(input) ?? 0) + 1)
+        }
+        const input = [...counts.entries()].map(([itemId, itemCount]) => ({ ...itemsOnWire.get(itemId), itemCount }))
+        for (let i = 0; i < 9; i++) client.write('set_creative_slot', { slot: 36 + i, item: input[i] ?? empty })
+        reply = ''
+        client.chat(`/craft ${recipe}`)
+        const text = await wait(() => /^(Crafted|Need) /.test(reply) && reply, `craft result for ${recipe}`)
+        if (text.startsWith(`Crafted ${variant.result.count}x ${recipe}`)) { matches = true; break }
+      }
+      if (!matches) recipeGaps.push(recipe)
+    }
     client.chat('/dim end')
     const dragon = await wait(() => boss, 'real Ender Dragon boss bar after the dimension command')
     assert.match(JSON.stringify(dragon.title), /dragon/i)
     assert.ok(dragon.health > 0 && dragon.health <= 1)
-    return { version, chunk, items, custom, packBytes, packets: packets.size, registries: Object.keys(registries).length,
+    return { version, chunk, items, custom, packBytes, recipes: recipes.length - recipeGaps.length, recipeGaps,
+      packets: packets.size, registries: Object.keys(registries).length,
       tags: tags?.reduce((n, r) => n + r.tags.length, 0) ?? 0 }
   } finally {
     deadline.removeEventListener('abort', abort)
@@ -175,15 +218,23 @@ async function verify (version, port, admin) {
   }
 }
 
-function checkChunk (native, translated) {
+function checkChunk (native, translated, fixture) {
   const { version, chunk } = translated
   const data = mcData(version)
   const old = version === '1.12.2'
   const column = new (Chunk(version))({ minY: old ? 0 : -64, worldHeight: old ? 256 : 384 })
+  // The old direct palette uses 13 wire bits, not the bit width of minecraft-data's highest
+  // registered ID (12). See ViaVersion ChunkSectionType1_9.GLOBAL_PALETTE.
+  if (old) column.maxBitsPerBlock = 13
   const oracle = new (Chunk('1.21.1'))({ minY: -64, worldHeight: 384 })
   oracle.load(native.chunkData)
   assert.deepEqual([chunk.x, chunk.z], [native.x, native.z], 'compared chunk coordinates')
   column.load(chunk.chunkData, chunk.bitMap, true, chunk.groundUp)
+  for (let i = 0; i < source.blocksArray.length; i++) {
+    const block = source.blocksArray[i]
+    const pos = { x: i & 15, y: fixture.y + (i >> 8), z: (i >> 4) & 15 }
+    assert.equal(oracle.getBlockStateId(pos), block.defaultState, `native default state of ${block.name}`)
+  }
   const map = []
   if (version !== '1.21.1') {
     const file = readFileSync(join(__dirname, `../tables/maps_${data.version.version}.blood`), 'utf8')
@@ -217,14 +268,15 @@ function checkChunk (native, translated) {
 
 async function main () {
   const root = mkdtempSync(join(tmpdir(), 'refract-proof-'))
-  cpSync(world, join(root, 'world'), { recursive: true })
-  rmSync(join(root, 'world/playerdata'), { force: true, recursive: true })
-  const server = spawn(resolve(binary), ['--host', host, '--port', '0', '--rcon-port', '0', '--rcon-password', password,
-    '--world', join(root, 'world'), '--radius', '1', '--compress', '256',
-    ...(clientJar ? ['--refract-client-jar', resolve(clientJar)] : [])], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
-  const exited = once(server, 'exit')
-  let admin
+  let server, exited, admin
   try {
+    cpSync(world, join(root, 'world'), { recursive: true })
+    rmSync(join(root, 'world/playerdata'), { force: true, recursive: true })
+    const fixture = addRegistryColumn(join(root, 'world'), source.blocksArray)
+    server = spawn(resolve(binary), ['--host', host, '--port', '0', '--rcon-port', '0', '--rcon-password', password,
+      '--world', join(root, 'world'), '--radius', '1', '--compress', '256',
+      ...(clientJar ? ['--refract-client-jar', resolve(clientJar)] : [])], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] })
+    exited = once(server, 'exit').catch(error => { if (server.pid) throw error })
     const [port, rconPort] = await new Promise((resolve, reject) => {
       let text = ''
       server.once('error', reject)
@@ -238,15 +290,18 @@ async function main () {
     })
     admin = rcon(rconPort)
     await admin.login()
-    const results = await Promise.all(['1.12.2', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin)))
-    const native = results.find(r => r.version === '1.21.1').chunk
+    const results = await Promise.all(['1.12.2', '1.20.1', '1.21.1', '1.21.4'].map(v => verify(v, port, admin, fixture)))
+    const native = results.find(r => r.version === '1.21.1')
+    assert.ok(native.recipes >= 10, 'native vanilla craft coverage regressed')
     for (const r of results) {
-      const blocks = checkChunk(native, r)
-      console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags${r.packBytes ? `, ${r.packBytes} resource pack bytes` : ''}`)
+      const blocks = checkChunk(native.chunk, r, fixture)
+      assert.equal(r.recipes, native.recipes, `${r.version}: live crafting differs from native`)
+      assert.deepEqual(r.recipeGaps, native.recipeGaps, `${r.version}: recipe gaps differ from native`)
+      console.log(`${r.version}: ${r.items} item stacks (${r.custom} custom), ${blocks}, ${r.recipes} live vanilla crafts (${r.recipeGaps.length} server mismatches: ${r.recipeGaps.join(', ')}), ${r.packets} packet types, ${r.registries} synced registries, ${r.tags} tags${r.packBytes ? `, ${r.packBytes} resource pack bytes` : ''}`)
     }
   } finally {
     admin?.socket.destroy()
-    server.kill('SIGTERM')
+    server?.kill('SIGTERM')
     await exited
     rmSync(root, { force: true, recursive: true })
   }

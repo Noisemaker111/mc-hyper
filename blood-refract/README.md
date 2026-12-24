@@ -42,14 +42,15 @@ blood build refract_proxy.main -o ./refract-proxy
 ## Headless proof
 
 `e2e/mchyper.cjs` boots the actual server on an ephemeral port with a disposable copy of an
-existing 1.21.1 world. Four clients connect directly, compare the translated block states in
-the same chunk with the native wire stream, and verify all 1,332 giveable items through MC
-Hyper's real inventory path. The 1.21.4 client checks every registry packet byte against stock,
+existing 1.21.1 world. It fills one section of the copied spawn column with the default states
+of all 1,060 registered blocks. Four clients compare every translated cell with that same native
+wire column, and verify all 1,332 giveable items through MC Hyper's real inventory path. The
+1.21.4 client checks every registry packet byte against stock,
 and every tag membership against stock (set order is irrelevant). Pass the optional client JAR
 to also download both packs from the game port, verify their hashes, and check a model is present
-for every missing item. Each bot sends the actual dimension command and verifies the Ender Dragon
-boss bar from MC Hyper; the wire tests separately cover sound IDs, scoreboard updates, particles,
-and the 1.20.1 recipe adapter.
+for every missing item. Each bot exercises all recipes advertised by MC Hyper's craft command
+with actual vanilla ingredients, then enters the End and checks the Ender Dragon boss bar. The
+wire tests separately cover sound IDs, scoreboard updates, particles, and the 1.20.1 recipe adapter.
 
 From `blood-refract/`, with a clean offline Mojang 1.21.4 server running locally:
 
