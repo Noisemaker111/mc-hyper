@@ -1,9 +1,8 @@
 // A client of each release on MC Hyper's one port is handed decorated items and a saved map, checks
 // what it is shown and copies every one as creative mode does; it also writes a book and quill, signs
 // it, opens it and copies the signed stack. The player the server saves must hold each copy with
-// exactly the original's components, and both books with exactly the client's words. It then trades
-// with a villager and names a stick on an anvil, and the saved player must hold the bread, the change
-// and the named stick.
+// exactly the original's components, and both books with exactly the client's words. It then trades with a
+// villager and names a stick on an anvil; the save must hold the bread, the change and the named stick.
 //   node items.cjs <mchyper-blood binary>    (REFRACT_VERSIONS=1.8.9,26.4.1 picks releases; the default is all)
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
@@ -18,10 +17,9 @@ const mcData = require('minecraft-data')
 const { createClient } = require('minecraft-protocol')
 const correctProtocol = require('./correct-protocol.cjs')
 const dumpPackets = require('./dump.cjs')
-const rcon = require('./rcon.cjs')
+const { versions, rcon } = require('./shared.cjs')
 
 const binary = process.argv[2]
-const versions = require('./versions.cjs')
 
 const protocol = v => mcData(v).version.version
 const numeric = v => protocol(v) <= 340
@@ -156,8 +154,7 @@ function untrusted (client, version, item) {
   return { ...item, components }
 }
 
-// The villager and the anvil, as a player of the release uses them: the offers must name the server's
-// stacks by the client's own item ids, and the client's clicks must move them.
+// The villager and the anvil as the release uses them: offers in its own item ids, stacks moved by its clicks.
 async function stations (client, version, admin, { until, changed, at }) {
   const data = mcData(version)
   const id = name => data.itemsByName[name].id
@@ -240,8 +237,7 @@ function plainOffers (version, bytes) {
       id = varint()
       size = data[at++]
     }
-    // Trade stacks here carry no tag: one zero byte.
-    assert.equal(data[at++], 0, 'an untagged offer stack')
+    assert.equal(data[at++], 0, 'an untagged offer stack') // one zero byte where a tag would be
     return [id, size]
   }
   return Array.from({ length: count }, () => {
@@ -297,8 +293,7 @@ function visit (port, version, username, admin) {
       client.write('set_creative_slot', { slot: 37, item: copyable(client, version, slot) })
       const at = [Math.floor(position.x), Math.floor(position.y), Math.floor(position.z) - 2]
       await stations(client, version, admin, { at, until, changed: () => changed() })
-      // The keep-alive round trip that follows puts the writes behind us.
-      step = 'copying'
+      step = 'copying' // the keep-alive round trip that follows puts the writes behind us
       client.once('keep_alive', () => { clearTimeout(timer); client.end(); resolve(seen) })
     })().catch(error => fail(error.stack.slice(0, 600)))
   })

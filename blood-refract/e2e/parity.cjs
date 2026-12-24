@@ -14,7 +14,7 @@ const [proxyBinary] = process.argv.slice(2)
 if (!proxyBinary) throw new Error('Usage: node parity.cjs <refract-proxy>')
 const cache = process.env.REFRACT_CACHE ?? join(homedir(), '.cache/mchyper-refract')
 const SERVER = '1.21.1'
-const versions = require('./versions.cjs')
+const { versions, soundFiles } = require('./shared.cjs')
 const renames = { grass: 'short_grass', short_grass: 'grass', scute: 'turtle_scute', turtle_scute: 'scute', chain: 'iron_chain', iron_chain: 'chain' }
 // 1.12.2's names for mobs renamed since.
 const legacyNames = { evoker: 'evocation_illager', vindicator: 'vindication_illager', illusioner: 'illusion_illager', iron_golem: 'villager_golem', snow_golem: 'snowman', zombified_piglin: 'zombie_pigman' }
@@ -52,26 +52,6 @@ function names (version, kind) {
 const lookup = (list, name) => {
   const at = list.indexOf(name)
   return at >= 0 ? at : list.indexOf(renames[name])
-}
-
-function soundFiles (version) {
-  const events = JSON.parse(readFileSync(join(cache, version, 'sounds.json'), 'utf8'))
-  const done = new Map()
-  function files (name, seen = new Set()) {
-    if (done.has(name)) return done.get(name)
-    const out = new Set()
-    if (!seen.has(name)) {
-      seen.add(name)
-      for (const s of events[name]?.sounds ?? []) {
-        if (typeof s === 'string') out.add(bare(s))
-        else if (s.type === 'event') for (const f of files(bare(s.name), seen)) out.add(f)
-        else out.add(bare(s.name))
-      }
-      done.set(name, out)
-    }
-    return out
-  }
-  return files
 }
 
 // Mojang's own recipe files: what every recipe id makes and takes.
