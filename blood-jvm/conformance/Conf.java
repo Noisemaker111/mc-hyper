@@ -31,6 +31,10 @@ public class Conf {
     md.update(data,0,129); md.update(data,129,871);
     return hex(md.digest()).substring(0,24);
   }
+  static class Typed { List<String> names; public List<String> items() { return names; } void put(Map<String, Long> m) {} }
+  static class Boom extends RuntimeException { Boom() { super("boom"); } }
+  static StackTraceElement[] traced() { try { throwing(); return null; } catch (Boom b) { return b.getStackTrace(); } }
+  static void throwing() { throw new Boom(); }
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
     var ref = new java.util.concurrent.atomic.AtomicReference<String>();
@@ -117,6 +121,16 @@ public class Conf {
     r.append(System.in != null).append(new javax.script.SimpleScriptContext().getReader() != null).append(Conf.class.getModule().getClassLoader() == Conf.class.getClassLoader()).append(ClassLoader.getSystemClassLoader().getResource("Conf.class") != null).append('|');
     services(r);
     signers(r);
+    var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); unsafeField.setAccessible(true); var unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+    long textValue = unsafe.objectFieldOffset(String.class.getDeclaredField("value")), textCoder = unsafe.objectFieldOffset(String.class.getDeclaredField("coder"));
+    for (String text : new String[] {"h\u00e9llo", "a\u20acb"}) r.append(unsafe.getByte(text, textCoder)).append(Arrays.toString((byte[]) unsafe.getObject(text, textValue))).append('|');
+    Properties system = System.getProperties(); system.setProperty("conf.key", "set");
+    r.append(system.stringPropertyNames().contains("java.home")).append(system.getProperty("conf.key")).append(system.containsKey("line.separator")).append(new TreeMap<>(system).firstKey() != null).append(system instanceof Hashtable).append('|');
+    try { String.class.getField("TYPE"); } catch (NoSuchFieldException ex) { r.append("NoSuchField|"); }
+    r.append(Integer.class.getField("TYPE").get(null)).append(java.io.ObjectOutputStream.class.getField("STREAM_MAGIC").getName()).append('|');
+    for (var e : traced()) r.append(e.getClassName()).append('.').append(e.getMethodName()).append(';');
+    var here = Thread.currentThread().getStackTrace(); r.append(here[0].getMethodName()).append(here[1].getMethodName()).append(new IllegalStateException().getStackTrace()[0].getMethodName()).append('|');
+    r.append(Typed.class.getMethod("items").getGenericReturnType()).append(Typed.class.getDeclaredMethod("put", Map.class).getGenericParameterTypes()[0]).append(Typed.class.getDeclaredField("names").getGenericType()).append('|');
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }

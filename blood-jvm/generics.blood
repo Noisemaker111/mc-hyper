@@ -54,6 +54,54 @@ pub fn try_generic_reflection(
     .Some(invoke_receiver_dispatch(mut vm, getter, desc, [repository], sp, next_local_base)?)
 }
 
+/// `Field.getGenericType`, `Method.getGenericReturnType` and `getGenericParameterTypes` of a member with a
+/// `Signature`, parsed by the JDK. `.None` for a member without one, and for a method declaring its own type
+/// variables (no method scope yet: it still answers with the erased types).
+/// @derived java/lang/reflect/Method.getGenericReturnType
+pub fn try_member_generics(
+    mname: str,
+    mirror: JvmVal,
+    mut vm: Vm,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let at = jval_as_ref(mirror)?
+    if at == 0u32 { return .None }
+    let (owner, key, repository_class, getter, desc) = match vm.state.heap.kinds.view_of()[at.to_u64() - 1u64] {
+        .ReflectFieldObj { idx } => {
+            if mname != "getGenericType" { return .None }
+            let f = vm.state.heap.reflect_fields.view_of()[idx.to_u64()]
+            (f.owner.clone(), "${f.name}:${f.desc}", "sun/reflect/generics/repository/FieldRepository", "getGenericType", "()Ljava/lang/reflect/Type;")
+        }
+        .ReflectMethodObj { idx } => {
+            let m = vm.state.heap.reflect_methods.view_of()[idx.to_u64()]
+            let repo = if m.name == "<init>" { "sun/reflect/generics/repository/ConstructorRepository" } else { "sun/reflect/generics/repository/MethodRepository" }
+            if mname == "getGenericReturnType" {
+                (m.owner.clone(), "${m.name}${m.desc}", repo, "getReturnType", "()Ljava/lang/reflect/Type;")
+            } else if mname == "getGenericParameterTypes" {
+                (m.owner.clone(), "${m.name}${m.desc}", repo, "getParameterTypes", "()[Ljava/lang/reflect/Type;")
+            } else {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+    let .Some(cid) = vm.try_ensure_class_loaded(owner)? else { return .None }
+    let signature: str = match vm.classes.view_of()[cid.to_u64()].reflect.members.get_view(key) {
+        .Some(attrs) => attrs.signature.clone()
+        .None => ""
+    }
+    if signature.is_empty() || signature.starts_with("<") { return .None }
+    let class_val: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(owner.clone()) }
+    let scope = call_java_static(mut vm, "sun/reflect/generics/scope/ClassScope", "make", "(Ljava/lang/Class;)Lsun/reflect/generics/scope/ClassScope;", [class_val], sp, next_local_base)?
+    let factory = call_java_static(mut vm, "sun/reflect/generics/factory/CoreReflectionFactory", "make", "(Ljava/lang/reflect/GenericDeclaration;Lsun/reflect/generics/scope/Scope;)Lsun/reflect/generics/factory/CoreReflectionFactory;", [class_val, scope], sp, next_local_base)?
+    let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move signature) }
+    let make = "(Ljava/lang/String;Lsun/reflect/generics/factory/GenericsFactory;)L$repository_class;"
+    let repository = call_java_static(mut vm, repository_class, "make", make, [text, factory], sp, next_local_base)?
+    vm.state.native_calls += 1u64
+    .Some(invoke_receiver_dispatch(mut vm, getter, desc, [repository], sp, next_local_base)?)
+}
+
 /// @derived JVMS §6.5.invokestatic
 priv fn call_java_static(
     mut vm: Vm,

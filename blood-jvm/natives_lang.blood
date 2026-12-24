@@ -249,6 +249,16 @@ priv fn try_extended_host_native_a(
         state.native_calls += 1u64
         return .Some(.None)
     }
+    // Class initialisers of the platform MBeans only set up HotSpot-side state; a getter stays unimplemented.
+    if owner.starts_with("com/sun/management/internal/") && name == "initialize0" && desc == "()V" {
+        state.native_calls += 1u64
+        return .Some(.None)
+    }
+    // As `-XX:-UseContainerSupport`: the management beans report the host's figures, not cgroup limits.
+    if owner == "jdk/internal/platform/CgroupMetrics" && name == "isUseContainerSupport" {
+        state.native_calls += 1u64
+        return .Some(.Some(jval_int(0i32)))
+    }
     if is_known_host_exception_class(owner) && !args.is_empty() {
         let is_host_ex = match args[0u64] {
             .Ref { id: er } if er != 0u32 => state.heap.kinds.view_of()[er.to_u64() - 1u64] is .HostExceptionObj { .. }
@@ -496,24 +506,6 @@ priv fn try_extended_host_native_b(
         if name == "getenv" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
             state.native_calls += 1u64
             return .Some(.Some(jval_null()))
-        }
-        if name == "getProperties" && desc == "()Ljava/util/Properties;" {
-            state.native_calls += 1u64
-            let mid = state.heap.alloc_hash_map()
-            let .HashMapObj { idx: midx } = state.heap.kinds.view_of()[mid.to_u64() - 1u64] else {
-                fail .TypeMismatch { detail: "System.getProperties" }
-            }
-            let pkeys: Vec<str> = []
-            for k in state.sys_props.keys_view() { pkeys.push(k.clone()) }
-            for k in pkeys.view_of() {
-                if state.sys_props.lookup(k) is .Some(v) {
-                    let kr = state.heap.alloc_string(k.clone())
-                    let vr = state.heap.alloc_string(move v)
-                    let kh = java_string_hash(k)
-                    hashmap_push_hashed(mut state.heap.hash_maps[midx.to_u64()], .Ref { id: kr }, .Ref { id: vr }, kh, true)
-                }
-            }
-            return .Some(.Some(.Ref { id: mid }))
         }
         if name == "getenv" && desc == "()Ljava/util/Map;" {
             state.native_calls += 1u64

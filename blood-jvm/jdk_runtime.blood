@@ -27,6 +27,28 @@ pub fn construct_real(
     new_ref
 }
 
+/// A real `java.util.Properties` holding the VM's system properties as they are now.
+/// @derived java/lang/System.getProperties
+priv fn system_properties(mut vm: Vm, sp: u64, next_local_base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let props = construct_real(mut vm, "java/util/Properties", "()V", [], sp, next_local_base)?
+    vm.pin(props)
+    let keys: Vec<str> = []
+    for k in vm.state.sys_props.keys_view() { keys.push(k.clone()) }
+    for k in keys.view_of() {
+        let .Some(value) = vm.state.sys_props.lookup(k) else { continue }
+        let kr = vm.state.heap.alloc_string(k.clone())
+        vm.pin(kr)
+        let vr = vm.state.heap.alloc_string(move value)
+        vm.pin(vr)
+        let args: Vec<JvmVal> = [.Ref { id: props }, .Ref { id: kr }, .Ref { id: vr }]
+        let _old = invoke_receiver_dispatch(mut vm, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", args.view_of(), sp, next_local_base)?
+        vm.unpin(kr)
+        vm.unpin(vr)
+    }
+    vm.unpin(props)
+    props
+}
+
 /// The domain HotSpot's class loaders give a class: the code source is the archive that
 /// defined it (woven classes keep their original archive), and JDK modules have none.
 /// @derived java/security/SecureClassLoader.defineClass
@@ -203,6 +225,13 @@ pub fn try_callback_host_native(
     next_local_base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if try_annotation_native(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    if owner.starts_with("java/lang/reflect/") && mname.starts_with("getGeneric") && !call_args.is_empty() {
+        if try_member_generics(mname, call_args[0u64], mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    }
+    if owner == "java/lang/System" && mname == "getProperties" && mdesc == "()Ljava/util/Properties;" {
+        vm.state.native_calls += 1u64
+        return .Some(.Some(.Ref { id: system_properties(mut vm, sp, next_local_base)? }))
+    }
     if owner == "java/lang/Class" && (mname == "setSigners" || mname == "getSigners") && !call_args.is_empty() {
         let class_ref = jval_as_ref(call_args[0u64])?
         if vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx } {

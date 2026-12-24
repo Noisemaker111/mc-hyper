@@ -76,6 +76,28 @@ priv fn unsafe_read_slot(obj_ref: u32, offset: i64, heap: JvmHeap) -> Option<Jvm
     }
 }
 
+/// `String` is a host object, so `Unsafe` reads of its `value` and `coder` (LWJGL encodes text this way) are
+/// built from the text: Latin-1 when every unit fits a byte, else UTF-16 little endian, as compact strings are.
+/// @derived java/lang/String.value, java/lang/String.coder
+priv fn unsafe_string_field(obj_ref: u32, offset: i64, classes: [LoadedClass], index: Map<str, u32>, mut heap: JvmHeap) -> Option<JvmVal> {
+    if obj_ref == 0u32 { return .None }
+    let .StringObj { idx } = heap.kinds.view_of()[obj_ref.to_u64() - 1u64] else { return .None }
+    let .Some(cid) = find_loaded_class_idx(index, "java/lang/String") else { return .None }
+    let slot = ((offset / 8i64) - 1i64).to_u64()
+    let is_value = classes[cid].instance_field_slots.lookup("value") == .Some(slot)
+    if !is_value && classes[cid].instance_field_slots.lookup("coder") != .Some(slot) { return .None }
+    let units = str_to_utf16_units(heap.strings.view_of()[idx.to_u64()])
+    let latin1 = true
+    for u in units.view_of() { if u > 255u16 { latin1 = false } }
+    if !is_value { return .Some(jval_int(if latin1 { 0i32 } else { 1i32 })) }
+    let bytes: Vec<i8> = Vec.with_capacity(if latin1 { units.len() } else { units.len() * 2u64 })
+    for u in units.view_of() {
+        bytes.push((u & 255u16).to_u8().to_i8())
+        if !latin1 { bytes.push((u >> 8u16).to_u8().to_i8()) }
+    }
+    .Some(.Ref { id: heap.alloc_byte_array(move bytes) })
+}
+
 priv fn unsafe_write_slot(obj_ref: u32, offset: i64, val: JvmVal, mut heap: JvmHeap) -> bool fails { JvmError } {
     if obj_ref == 0u32 || offset < 8i64 { return false }
     match heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
@@ -324,6 +346,7 @@ priv fn try_unsafe_native(
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
+        if unsafe_string_field(obj, off, classes, state.class_map, mut state.heap) is .Some(v) { return .Some(.Some(v)) }
         let v = unsafe_read(obj, off, classes, state) ?? jval_null()
         return .Some(.Some(v))
     }
@@ -331,6 +354,7 @@ priv fn try_unsafe_native(
         state.native_calls += 1u64
         let obj = jval_as_ref(args[1u64])?
         let off = jval_as_long(args[2u64])?
+        if unsafe_string_field(obj, off, classes, state.class_map, mut state.heap) is .Some(v) { return .Some(.Some(v)) }
         let v = unsafe_read(obj, off, classes, state) ?? jval_int(0i32)
         return .Some(.Some(v))
     }

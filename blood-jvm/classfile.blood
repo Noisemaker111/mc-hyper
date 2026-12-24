@@ -146,6 +146,8 @@ pub struct MemberAttrs {
     pub annotation_default: Vec<u8>
     /// The `Exceptions` attribute, as class names.
     pub exceptions: Vec<str>
+    /// The `Signature` attribute of a field or method.
+    pub signature: str
 }
 
 /// Keyed `""` for the class, `name:desc` for a field and `name(params)ret` for a method.
@@ -160,7 +162,7 @@ pub struct ReflectAttrs {
 
 /// @derived JVMS §4.7
 priv fn empty_member_attrs() -> MemberAttrs {
-    MemberAttrs { annotations: [], parameter_annotations: [], type_annotations: [], annotation_default: [], exceptions: [] }
+    MemberAttrs { annotations: [], parameter_annotations: [], type_annotations: [], annotation_default: [], exceptions: [], signature: "" }
 }
 
 /// @derived JVMS §4.7.16-22
@@ -806,8 +808,9 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             }
             r.pos = end_pos
         }
-        if f_keep {
-            annotated = true
+        if f_keep || !f_sig.is_empty() {
+            if f_keep { annotated = true }
+            f_reflect.signature = f_sig.clone()
             members.insert("${f_name}:${f_desc}", move f_reflect)
         }
         fields.push(FieldInfo {
@@ -870,7 +873,9 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             }
             r.pos = end_pos
         }
-        if m_keep {
+        if m_keep || !m_sig.is_empty() {
+            if m_keep { annotated = true }
+            m_reflect.signature = m_sig.clone()
             members.insert("${m_name}${m_desc}", move m_reflect)
         }
         methods.push(MethodInfo {

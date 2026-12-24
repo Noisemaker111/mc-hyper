@@ -252,6 +252,16 @@ pub fn try_posix_file_native(
             .None
         }
         "sun/nio/ch/FileKey" => {
+            if name == "init" && desc == "(Ljava/io/FileDescriptor;[J)V" {
+                // JDK 25: a static native filling `{st_dev, st_ino}`.
+                let st = fstat_of(read_fd_int(classes, state, jval_as_ref(args[0u64])?))
+                if st.0 < 0i64 { fail io_error(mut state, st.0) }
+                let out = jval_as_ref(args[1u64])?
+                let .LongArray { idx } = state.heap.kinds.view_of()[out.to_u64() - 1u64] else { fail .TypeMismatch { detail: "FileKey.init needs a long[]" } }
+                state.heap.long_arrays[idx.to_u64()][0u64] = st.1.view_of()[2u64]
+                state.heap.long_arrays[idx.to_u64()][1u64] = st.1.view_of()[1u64]
+                return done_void(mut state)
+            }
             if name == "init" && desc == "(Ljava/io/FileDescriptor;)V" {
                 let key = jval_as_ref(args[0u64])?
                 let st = fstat_of(read_fd_int(classes, state, jval_as_ref(args[1u64])?))
