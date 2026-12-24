@@ -737,7 +737,7 @@ async function runOneProbe(
           continue;
         }
         if (p.id === 0x07) { registries++; continue; }
-        if (p.id === 0x0d) continue;
+        if (p.id === 0x0c || p.id === 0x0d) continue; // enabled features, tags
         if (p.id === 0x04) { conn.send(0x04, p.payload.subarray(0, 8)); continue; }
         if (p.id === 0x05) { conn.send(0x05, p.payload.subarray(0, 8)); continue; }
         if (p.id !== 0x03) throw new ProbeError(`unexpected configuration packet 0x${p.id.toString(16)}`);

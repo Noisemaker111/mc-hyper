@@ -435,3 +435,49 @@ priv fn management_native(
     if name == "initialize" || name == "setNotificationEnabled" { return nothing() }
     .None
 }
+
+/// Every Java thread's frames, innermost last, on stderr: the running one, then the suspended ones with what
+/// each waits for. `kill -3` asks for it, as on HotSpot.
+/// @derived HotSpot thread dump on SIGQUIT
+priv fn dump_threads(vm: Vm) needs { AotBridgeC } {
+    dump_line("Full thread dump (Blood JVM): running thread ${vm.state.green.current}")
+    dump_frames(vm.classes.view_of(), vm.state.call_stack.view_of())
+    for i in 0u64..vm.state.green.threads.len() {
+        let slot = vm.state.green.threads.view_of()[i].slot
+        if slot == vm.state.green.current { continue }
+        let waits = match vm.state.green.threads.view_of()[i].block {
+            .Ready => "ready"
+            .Park { .. } => "parked"
+            .Sleep { .. } => "sleeping"
+            .Wait { .. } => "in Object.wait"
+            .Monitor { .. } => "blocked on a monitor"
+            .ClassInit { .. } => "waiting for a class initializer"
+            .Io { .. } => "waiting for I/O"
+        }
+        dump_line("thread $slot: $waits")
+        dump_frames(vm.classes.view_of(), vm.state.green.threads.view_of()[i].call_stack.view_of())
+    }
+}
+
+/// @derived HotSpot thread dump on SIGQUIT
+priv fn dump_frames(classes: [LoadedClass], frames: [FrameRef]) needs { AotBridgeC } {
+    for i in 0u64..frames.len() {
+        let name = match frames[i] {
+            .Method { cid, midx } => frame_name(classes, .Method { cid, midx })
+            .Named { full_key } => full_key.clone()
+        }
+        dump_line("  at $name")
+    }
+}
+
+/// @derived HotSpot thread dump on SIGQUIT
+priv fn dump_line(text: str) needs { AotBridgeC } {
+    let _written = AotBridgeC.posix_dump_line(std.bytes.of_str(text).view_of())
+}
+
+/// Every 65,536 instructions of a frame: the collector's turn, and a requested thread dump.
+/// @derived HotSpot safepoint polling
+priv fn loop_safepoint(mut vm: Vm, stack_top: u64, locals_top: u64) needs { AotBridgeC } {
+    gc_safepoint(mut vm.state, stack_top, locals_top)
+    if AotBridgeC.posix_dump_wanted() != 0i64 { dump_threads(vm) }
+}

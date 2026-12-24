@@ -640,3 +640,5 @@ int64_t jvm_posix_system(int32_t what) {
         default: return -L_ENOSYS;
     }
 }
+int64_t jvm_posix_dump_wanted(void) { return 0; }
+int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { (void)text; (void)len; return -L_ENOSYS; }

@@ -26,6 +26,23 @@
 
 extern char **environ;
 
+static volatile sig_atomic_t dump_wanted;
+static void on_quit(int signal_number) { (void)signal_number; dump_wanted = 1; }
+
+// HotSpot prints every Java thread's stack on SIGQUIT (`kill -3`). True once per signal.
+int64_t jvm_posix_dump_wanted(void) {
+    static int installed;
+    if (!installed) {
+        installed = 1;
+        signal(SIGQUIT, on_quit);
+    }
+    int wanted = dump_wanted;
+    dump_wanted = 0;
+    return wanted;
+}
+
+int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { return fprintf(stderr, "%.*s\n", (int)len, (const char *)text); }
+
 static int64_t slurp(const char *path, char *out, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -errno;
@@ -283,5 +300,7 @@ int64_t jvm_posix_proc_spawn(const uint8_t *prog, size_t prog_len, const uint8_t
                              int32_t *fds, size_t nfds, int32_t merge_errors) { return -ENOSYS; }
 int64_t jvm_posix_environ(uint8_t *out, size_t cap) { return -ENOSYS; }
 int64_t jvm_posix_is_pipe(int32_t fd) { return 0; }
+int64_t jvm_posix_dump_wanted(void) { return 0; }
+int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { return -ENOSYS; }
 int64_t jvm_posix_system(int32_t what) { return -ENOSYS; }
 #endif
