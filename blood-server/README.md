@@ -17,7 +17,7 @@ Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood 
 
 ### Players
 
-On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving writes the fields stock writes (abilities, attributes, `OnGround`, `Brain` and the rest) and keeps every tag the server does not model: the off-hand, and item components on stacks that did not change. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gap: there is no Mojang authentication.
+On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving writes the fields stock writes (abilities, attributes, `OnGround`, `Brain` and the rest) and keeps every tag the server does not model: the off-hand, and item components on stacks that did not change, in the ender chest as in the inventory, and items it cannot read. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gap: there is no Mojang authentication.
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 

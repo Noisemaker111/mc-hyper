@@ -126,13 +126,13 @@ priv fn slot_print(item: ItemStack) -> str {
     if item.data == (ItemData {}) { "${item.item_id} ${item.count}" } else { "${item.item_id} ${item.count} ${std.text.show(item.data)}" }
 }
 
-/// The slot number of one `Inventory` entry, or `.None` for armor and offhand.
+/// The slot number of one stored entry below `slots`, or `.None` (armor, offhand).
 ///
 /// @derived net/minecraft/world/entity/player/Inventory.load
-priv fn inventory_slot(tag: anvil.NbtTag) -> Option<u64> {
+priv fn inventory_slot(tag: anvil.NbtTag, slots: u64) -> Option<u64> {
     let .Compound { compound: c } = tag else { return .None }
     let slot: i64 = pd_int(c, "Slot") ?? -1i64
-    if slot < 0i64 || slot >= PLAYERDATA_SLOTS.to_i64() {
+    if slot < 0i64 || slot >= slots.to_i64() {
         return .None
     }
     .Some(slot.to_u64())
@@ -255,7 +255,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     let data = root.value
     conn.bukkit_values = bukkit_values_of(data)
     for t in inventory_list(data).view_of() {
-        let .Some(slot) = inventory_slot(t) else { continue }
+        let .Some(slot) = inventory_slot(t, PLAYERDATA_SLOTS) else { continue }
         let .Compound { compound: c } = t else { continue }
         if slot >= conn.hotbar.len() {
             continue
@@ -264,28 +264,24 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.loaded_slots[slot] = slot_print(state)
         conn.hotbar[slot] = state
     }
-    conn.loaded_armor.clear()
     for i in 0u64..ARMOR_SLOTS {
         conn.armor[i] = ItemStack.empty()
         for t in inventory_list(data).view_of() {
             let .Compound { compound: c } = t else { continue }
             if pd_int(c, "Slot") == .Some(103i64 - i.to_i64()) { conn.armor[i] = read_slot(c, mut books) }
         }
-        conn.loaded_armor.push(slot_print(conn.armor[i]))
     }
     conn.offhand = ItemStack.empty()
     for t in inventory_list(data).view_of() {
         let .Compound { compound: c } = t else { continue }
         if pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT) { conn.offhand = read_slot(c, mut books) }
     }
-    conn.loaded_offhand = slot_print(conn.offhand)
     for t in ender_list(data).view_of() {
         let .Compound { compound: c } = t else { continue }
         let slot: i64 = pd_int(c, "Slot") ?? -1i64
         if slot < 0i64 || slot.to_u64() >= conn.menu.ender.len() { continue }
         conn.menu.ender[slot.to_u64()] = read_slot(c, mut books)
     }
-    conn.menu.ender_loaded = ender_print(conn)
     let held: i64 = pd_int(data, "SelectedItemSlot") ?? 0i64
     if held >= 0i64 && held <= 8i64 {
         conn.held_slot = held.to_i16()
@@ -343,11 +339,6 @@ priv fn double_list(values: [f64]) -> anvil.NbtTag {
     anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move items) }
 }
 
-/// @derived net/minecraft/world/entity/player/Inventory.getItem
-priv fn current_slot(conn: ConnState, i: u64) -> ItemStack {
-    if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() }
-}
-
 /// `entry` with its `Slot` and `count` replaced; every component stays.
 ///
 /// @derived net/minecraft/world/entity/player/Inventory.save
@@ -365,48 +356,52 @@ priv fn is_vacated(originals: [Option<anvil.NbtTag>], used: [bool], j: u64) -> b
     !used[j] && originals[j].is_some()
 }
 
-/// The new `Inventory` list. An untouched slot keeps its NBT byte for byte. A stack that only
-/// changed count, or moved to another slot, takes its original components with it. An item the
-/// server cannot read is never dropped or overwritten.
+/// The new list for the slots `now_held`, over the list the file holds. A slot that still matches
+/// the file keeps its NBT byte for byte. A stack that only changed count, or moved to another slot,
+/// takes its original components with it. An item the server cannot read is never dropped or
+/// overwritten, and entries outside these slots are appended as they were.
 ///
 /// @derived net/minecraft/world/entity/player/Inventory.save
-priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookStore) -> Vec<anvil.NbtTag> {
-    let originals: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(PLAYERDATA_SLOTS)
-    let out: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(PLAYERDATA_SLOTS)
-    let used: Vec<bool> = Vec.filled<bool>(PLAYERDATA_SLOTS, false)
-    for _ in 0u64..PLAYERDATA_SLOTS {
+priv fn merge_slots(now_held: [ItemStack], saved: [anvil.NbtTag], mut books: BookStore) -> Vec<anvil.NbtTag> {
+    let slots: u64 = now_held.len()
+    let originals: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(slots)
+    let out: Vec<Option<anvil.NbtTag>> = Vec.with_capacity(slots)
+    let used: Vec<bool> = Vec.filled<bool>(slots, false)
+    for _ in 0u64..slots {
         originals.push(.None)
         out.push(.None)
     }
     let others: Vec<anvil.NbtTag> = []
     for t in saved {
-        if inventory_slot(t) is .Some(slot) {
+        if inventory_slot(t, slots) is .Some(slot) {
             originals[slot] = .Some(t.clone())
-        } else if armor_entry(t).is_none() && !(t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT)) {
+        } else {
             others.push(t.clone())
         }
     }
 
     let changed: Vec<u64> = []
-    for i in 0u64..PLAYERDATA_SLOTS {
-        let unchanged = slot_print(current_slot(conn, i)) == conn.loaded_slots[i]
-        let unreadable: bool = match originals[i] {
-            .Some(.Compound { compound: c }) => read_slot(c, mut books).is_empty(),
-            _ => false,
+    for i in 0u64..slots {
+        let was: ItemStack = match originals[i] {
+            .Some(.Compound { compound: c }) => read_slot(c, mut books),
+            _ => ItemStack.empty(),
         }
+        // Against the file, not the login: an autosave has rewritten it since.
+        let unchanged = slot_print(now_held[i]) == slot_print(was)
+        let unreadable: bool = originals[i].is_some() && was.is_empty()
         if unchanged || unreadable {
             if originals[i] is .Some(t) {
                 out[i] = .Some(t.clone())
                 used[i] = true
             }
         }
-        if !unchanged && !current_slot(conn, i).is_empty() {
+        if !unchanged && !now_held[i].is_empty() {
             changed.push(i)
         }
     }
 
     for i in changed.view_of() {
-        let now = current_slot(conn, i)
+        let now = now_held[i]
         let tag: Option<anvil.NbtTag> = .None
         // Same stack, different count.
         if is_vacated(originals.view_of(), used.view_of(), i) {
@@ -420,7 +415,7 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
         }
         // Moved from another slot.
         if tag.is_none() {
-            for j in 0u64..PLAYERDATA_SLOTS {
+            for j in 0u64..slots {
                 if !is_vacated(originals.view_of(), used.view_of(), j) { continue }
                 if originals[j] is .Some(.Compound { compound: c }) {
                     if slot_print(read_slot(c, mut books)) == slot_print(now) {
@@ -434,16 +429,16 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
         let dest: u64 = if out[i].is_none() {
             i
         } else {
-            for k in 0u64..PLAYERDATA_SLOTS {
-                if out[k].is_none() && current_slot(conn, k).is_empty() { break k }
-            } else { PLAYERDATA_SLOTS }
+            for k in 0u64..slots {
+                if out[k].is_none() && now_held[k].is_empty() { break k }
+            } else { slots }
         }
-        if dest >= PLAYERDATA_SLOTS { continue }
+        if dest >= slots { continue }
         out[dest] = .Some(if tag is .Some(t) { retag(t, dest, now.count) } else { slot_tag(dest, now, books) })
     }
 
     let items: Vec<anvil.NbtTag> = []
-    for i in 0u64..PLAYERDATA_SLOTS {
+    for i in 0u64..slots {
         if out[i] is .Some(t) {
             items.push(t.clone())
         }
@@ -451,18 +446,49 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
     for t in others.view_of() {
         items.push(t.clone())
     }
+    items
+}
+
+/// The stack one stored entry holds, empty when there is none.
+///
+/// @derived net/minecraft/world/item/ItemStack.parse
+priv fn stored_stack(saved: [anvil.NbtTag], slot: i64, mut books: BookStore) -> ItemStack {
+    let out: ItemStack = ItemStack.empty()
+    for t in saved {
+        if t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(slot) { out = read_slot(c, mut books) }
+    }
+    out
+}
+
+/// The new `Inventory` list: the 36 slots, the armor and the offhand.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.save
+priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookStore) -> Vec<anvil.NbtTag> {
+    let main: Vec<ItemStack> = Vec.with_capacity(PLAYERDATA_SLOTS)
+    for i in 0u64..PLAYERDATA_SLOTS {
+        main.push(if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() })
+    }
+    let worn: Vec<anvil.NbtTag> = []
+    let others: Vec<anvil.NbtTag> = []
+    for t in saved {
+        if armor_entry(t).is_some() || (t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT)) {
+            worn.push(t.clone())
+        } else {
+            others.push(t.clone())
+        }
+    }
+    let items: Vec<anvil.NbtTag> = merge_slots(main.view_of(), others.view_of(), mut books)
     for i in 0u64..ARMOR_SLOTS {
-        let was: str = if i < conn.loaded_armor.len() { conn.loaded_armor[i].clone() } else { "" }
-        if slot_print(conn.armor[i]) == was {
-            for t in saved {
+        if slot_print(conn.armor[i]) == slot_print(stored_stack(worn.view_of(), 103i64 - i.to_i64(), mut books)) {
+            for t in worn.view_of() {
                 if armor_entry(t) == .Some(i) { items.push(t.clone()) }
             }
         } else if !conn.armor[i].is_empty() {
             items.push(slot_tag(103u64 - i, conn.armor[i], books))
         }
     }
-    if slot_print(conn.offhand) == conn.loaded_offhand {
-        for t in saved {
+    if slot_print(conn.offhand) == slot_print(stored_stack(worn.view_of(), OFFHAND_NBT_SLOT, mut books)) {
+        for t in worn.view_of() {
             if t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT) { items.push(t.clone()) }
         }
     } else if !conn.offhand.is_empty() {
@@ -510,15 +536,9 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
     if !conn.bukkit_values.is_empty() { set_bukkit_values(mut root.value, conn.bukkit_values.view_of()) }
 
     root.value.set("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
-    // An untouched ender chest keeps its NBT, components and all.
-    if ender_print(conn) != conn.menu.ender_loaded {
-        let held = Vec.with_capacity<anvil.NbtTag>(conn.menu.ender.len())
-        for i in 0u64..conn.menu.ender.len() {
-            if conn.menu.ender[i].is_empty() { continue }
-            held.push(slot_tag(i, conn.menu.ender[i], books))
-        }
-        root.value.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
-    }
+    let held = merge_slots(conn.menu.ender.view_of(), ender_list(root.value).view_of(), mut books)
+    // Stock writes the list even when it is empty.
+    root.value.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
     root.value.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
     root.value.set("Health", anvil.NbtTag.Float { v: conn.health })
     root.value.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
@@ -651,16 +671,6 @@ priv fn ender_list(c: anvil.NbtCompound) -> Vec<anvil.NbtTag> {
     let .Some(i) = c.find_index("EnderItems") else { return [] }
     let .List { list } = c.entries[i].tag else { return [] }
     list.items.clone()
-}
-
-/// @derived net/minecraft/world/inventory/PlayerEnderChestContainer.createTag
-priv fn ender_print(conn: ConnState) -> str {
-    let out = ""
-    for i in 0u64..conn.menu.ender.len() {
-        out.push(slot_print(conn.menu.ender[i]))
-        out.push("\n")
-    }
-    out
 }
 
 /// `<dir>/<uuid>.dat` -> `<uuid>`.

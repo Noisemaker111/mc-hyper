@@ -133,13 +133,13 @@ priv fn test_stack(slot: i8, id: str, count: i32, damage: i32) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move c }
 }
 
-priv fn saved_entry(raw: [u8], slot: i8) -> Option<anvil.NbtTag> {
+priv fn saved_entry(raw: [u8], slot: i8, key: str) -> Option<anvil.NbtTag> {
     let plain: Vec<u8> = Vec.with_capacity(4096u64)
     let inflated = try std.compress.gzip.decompress_into(raw, 1_048_576u64, mut plain)
     assert(!inflated.is_err())
     let decoded = try anvil.decode_nbt(plain.view_of())
     let .Ok(root) = decoded else { return .None }
-    let .Some(at) = root.value.find_index("Inventory") else { return .None }
+    let .Some(at) = root.value.find_index(key) else { return .None }
     if root.value.entries[at].tag is .List { list } {
         for t in list.items.view_of() {
             if t is .Compound { compound: c } {
@@ -189,11 +189,11 @@ test "playerdata_keeps_what_the_server_does_not_change" {
 
         let out = std.sys.Fs.read(path)?
         // The unreadable item stays put; the dirt takes the slot the pickaxe left.
-        assert(saved_entry(out.view_of(), 0i8) == .Some(test_stack(0i8, "minecraft:dirt", 3, 0)))
-        assert(saved_entry(out.view_of(), 5i8) == .Some(test_stack(5i8, "minecraft:diamond_pickaxe", 1, 42)))
-        assert(saved_entry(out.view_of(), 1i8) == .Some(test_stack(1i8, "minecraft:cobblestone", 29, 0)))
-        assert(saved_entry(out.view_of(), 2i8) == .Some(test_stack(2i8, "somemod:widget", 5, 0)))
-        assert(saved_entry(out.view_of(), 103i8) == .Some(test_stack(103i8, "minecraft:iron_helmet", 1, 7)))
+        assert(saved_entry(out.view_of(), 0i8, "Inventory") == .Some(test_stack(0i8, "minecraft:dirt", 3, 0)))
+        assert(saved_entry(out.view_of(), 5i8, "Inventory") == .Some(test_stack(5i8, "minecraft:diamond_pickaxe", 1, 42)))
+        assert(saved_entry(out.view_of(), 1i8, "Inventory") == .Some(test_stack(1i8, "minecraft:cobblestone", 29, 0)))
+        assert(saved_entry(out.view_of(), 2i8, "Inventory") == .Some(test_stack(2i8, "somemod:widget", 5, 0)))
+        assert(saved_entry(out.view_of(), 103i8, "Inventory") == .Some(test_stack(103i8, "minecraft:iron_helmet", 1, 7)))
     }
 }
 
@@ -232,6 +232,55 @@ test "a_stored_chunk_that_cannot_be_read_is_kept_before_it_is_saved_over" {
             assert(kept == record)
         }
     }
+    }
+}
+
+test "playerdata_saved_twice_loses_nothing_and_the_ender_chest_keeps_its_tags" {
+    provide { std.sys.MemFs } {
+        let named = anvil.NbtCompound.new()
+        named.push("Slot", anvil.NbtTag.Byte { v: 0i8 })
+        named.push("id", anvil.NbtTag.String { v: "minecraft:cobblestone" })
+        named.push("count", anvil.NbtTag.Int { v: 3 })
+        let comps = anvil.NbtCompound.new()
+        comps.push("minecraft:lore", anvil.NbtTag.String { v: "mine" })
+        named.push("components", anvil.NbtTag.Compound { compound: move comps })
+        let ender: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: move named }, test_stack(1i8, "somemod:widget", 5, 0)]
+        let items: Vec<anvil.NbtTag> = [test_stack(0i8, "minecraft:diamond_pickaxe", 1, 42), test_stack(103i8, "minecraft:iron_helmet", 1, 7)]
+        let c = anvil.NbtCompound.new()
+        c.push("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
+        c.push("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move ender) })
+        let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: move c })
+        let uuid = offline_player_uuid("Alice")
+        let path = playerdata_path("pd", uuid.view_of())
+        std.sys.Fs.make_dir_all("pd")?
+        std.sys.Fs.write(path, std.compress.gzip.compress(raw.view_of()))?
+
+        let conn = new_conn_state(1u64, 1, 0.0, 64.0, 0.0)
+        conn.uuid = uuid.clone()
+        assert(load_playerdata(mut conn, "pd", mut BookStore {}))
+        // Move the ender chest stack and the pickaxe, and take the helmet off; an autosave runs.
+        conn.menu.ender[5] = conn.menu.ender[0]
+        conn.menu.ender[0] = ItemStack.empty()
+        conn.hotbar[5] = conn.hotbar[0]
+        conn.hotbar[0] = ItemStack.empty()
+        let helmet = conn.armor[0]
+        let worn: u64 = if helmet.is_empty() { 3u64 } else { 0u64 }
+        let hat = conn.armor[worn]
+        conn.armor[worn] = ItemStack.empty()
+        assert(save_playerdata(conn, "pd", mut BookStore {}))
+        let out = std.sys.Fs.read(path)?
+        let moved = saved_entry(out.view_of(), 5i8, "EnderItems")
+        assert(moved is .Some(.Compound { compound: m }) && m.find_index("components").is_some())
+        assert(saved_entry(out.view_of(), 1i8, "EnderItems") == .Some(test_stack(1i8, "somemod:widget", 5, 0)))
+
+        // Everything goes back where it was before the next save.
+        conn.hotbar[0] = conn.hotbar[5]
+        conn.hotbar[5] = ItemStack.empty()
+        conn.armor[worn] = hat
+        assert(save_playerdata(conn, "pd", mut BookStore {}))
+        let out2 = std.sys.Fs.read(path)?
+        assert(saved_entry(out2.view_of(), 0i8, "Inventory") == .Some(test_stack(0i8, "minecraft:diamond_pickaxe", 1, 42)))
+        assert(saved_entry(out2.view_of(), 103i8, "Inventory") != .None)
     }
 }
 
