@@ -37,7 +37,7 @@ public final class FeatureTables {
     static final List<BlockState> states = new ArrayList<>();
     static final Map<String, String> skipped = new TreeMap<>();
     static final Set<String> survivors = new TreeSet<>();
-    static final Set<BlockState> plain = new HashSet<>(), mushroom = new HashSet<>(), cane = new HashSet<>(), seagrass = new HashSet<>(), tallSeagrass = new HashSet<>(), dead = new HashSet<>(), lily = new HashSet<>(), cactus = new HashSet<>(), blossom = new HashSet<>(), propagule = new HashSet<>(), roots = new HashSet<>();
+    static final Set<BlockState> plain = new HashSet<>(), mushroom = new HashSet<>(), cane = new HashSet<>(), seagrass = new HashSet<>(), tallSeagrass = new HashSet<>(), dead = new HashSet<>(), lily = new HashSet<>(), cactus = new HashSet<>(), blossom = new HashSet<>(), propagule = new HashSet<>(), roots = new HashSet<>(), azalea = new HashSet<>(), dripleaf = new HashSet<>();
     static final List<Integer> noises = new ArrayList<>();
 
     static Object get(Object o, String f) { return TerrainGraph.get(o, f); }
@@ -116,6 +116,12 @@ public final class FeatureTables {
         else if (b instanceof SporeBlossomBlock) blossom.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof MangrovePropaguleBlock) propagule.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof HangingRootsBlock) roots.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof AzaleaBlock) azalea.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof CarpetBlock) { /* SET_CARPET */ }
+        else if (b instanceof SmallDripleafBlock) {
+            if (s.getValue(BlockStateProperties.WATERLOGGED) || s.getValue(DoublePlantBlock.HALF) != DoubleBlockHalf.LOWER || id(s) - 1 != id(s.setValue(BlockStateProperties.WATERLOGGED, true)) || id(s) - 2 != id(s.setValue(DoublePlantBlock.HALF, DoubleBlockHalf.UPPER))) throw new Unported("halves of " + s);
+            dripleaf.add(s); return;
+        }
         else if (b instanceof SugarCaneBlock) cane.addAll(b.getStateDefinition().getPossibleStates());
         else if (may == BushBlock.class && (can == BushBlock.class || can == DoublePlantBlock.class)) plain.addAll(b.getStateDefinition().getPossibleStates());
         else if (may == null && can.getSimpleName().equals("BlockBehaviour")) { /* stands anywhere */ }
@@ -417,8 +423,48 @@ public final class FeatureTables {
                 return put(23, placed((Holder<PlacedFeature>) get(c, "treeFeature")), num(c, "requiredVerticalSpaceForTree"), num(c, "rootRadius"), set((TagKey<Block>) get(c, "rootReplaceable")), provider(get(c, "rootStateProvider"), false), num(c, "rootPlacementAttempts"),
                     num(c, "rootColumnMaxHeight"), num(c, "hangingRootRadius"), num(c, "hangingRootsVerticalSpan"), id(hang), num(c, "hangingRootPlacementAttempts"), num(c, "allowedVerticalWaterForTree"), predicate(get(c, "allowedTreePosition")));
             }
+            case "ice_spike": return put(24);
+            case "iceberg": return put(25, id((BlockState) get(c, "state")));
+            case "blue_ice": return put(26);
+            case "forest_rock": return put(27, id((BlockState) get(c, "state")));
+            case "desert_well": return put(28);
+            case "sea_pickle": return put(29, number(get(c, "count")));
+            case "coral_tree": return put(30);
+            case "coral_claw": return put(31);
+            case "coral_mushroom": return put(32);
+            case "vegetation_patch": return patch(33, c);
+            case "waterlogged_vegetation_patch": return patch(34, c);
+            case "dripstone_cluster": return put(35, num(c, "floorToCeilingSearchRange"), number(get(c, "height")), number(get(c, "radius")), num(c, "maxStalagmiteStalactiteHeightDiff"), num(c, "heightDeviation"), number(get(c, "dripstoneBlockLayerThickness")),
+                fraction(get(c, "density")), fraction(get(c, "wetness")), real((Float) get(c, "chanceOfDripstoneColumnAtMaxDistanceFromCenter")), num(c, "maxDistanceFromEdgeAffectingChanceOfDripstoneColumn"), num(c, "maxDistanceFromCenterAffectingHeightBias"));
+            case "large_dripstone": {
+                var r = (net.minecraft.util.valueproviders.IntProvider) get(c, "columnRadius");
+                return put(36, num(c, "floorToCeilingSearchRange"), r.getMinValue(), r.getMaxValue(), fraction(get(c, "heightScale")), real((Float) get(c, "maxColumnRadiusToCaveHeightRatio")), fraction(get(c, "stalactiteBluntness")), fraction(get(c, "stalagmiteBluntness")),
+                    fraction(get(c, "windSpeed")), num(c, "minRadiusForWind"), real((Float) get(c, "minBluntnessForWind")));
+            }
+            case "pointed_dripstone": return put(37, real((Float) get(c, "chanceOfTallerDripstone")), real((Float) get(c, "chanceOfDirectionalSpread")), real((Float) get(c, "chanceOfSpreadRadius2")), real((Float) get(c, "chanceOfSpreadRadius3")));
             default: throw new Unported(n);
         }
+    }
+
+    /** A FloatProvider. */
+    static int fraction(Object p) {
+        String n = p.getClass().getSimpleName();
+        switch (n) {
+            case "ConstantFloat": return put(0, real((Float) get(p, "value")));
+            case "UniformFloat": return put(1, real((Float) get(p, "minInclusive")), real((Float) get(p, "maxExclusive")));
+            case "ClampedNormalFloat": return put(2, real((Float) get(p, "min")), real((Float) get(p, "max")), real((Float) get(p, "mean")), real((Float) get(p, "deviation")));
+            default: throw new Unported("fraction " + n);
+        }
+    }
+    /** A patch of ground in a cave; what it is laid with must be a block of one state, for the reader compares states. */
+    @SuppressWarnings("unchecked")
+    static int patch(int kind, Object c) {
+        Object g = get(c, "groundState"); List<BlockState> of = new ArrayList<>();
+        if (g.getClass().getSimpleName().startsWith("Weighted")) for (var w : weighted(get(g, "weightedList"))) of.add((BlockState) w.data()); else of.add((BlockState) get(g, "state"));
+        for (BlockState s : of) if (s.getBlock().getStateDefinition().getPossibleStates().size() != 1) throw new Unported("ground " + s);
+        Direction d = (Direction) get(get(c, "surface"), "direction");
+        return put(kind, set((TagKey<Block>) get(c, "replaceable")), provider(g, false), placed((Holder<PlacedFeature>) get(c, "vegetationFeature")), d.getStepY(), number(get(c, "depth")), real((Float) get(c, "extraBottomBlockChance")),
+            num(c, "verticalRange"), real((Float) get(c, "vegetationChance")), number(get(c, "xzRadius")), real((Float) get(c, "extraEdgeColumnChance")));
     }
 
     static int geode(Object c) {
@@ -539,6 +585,24 @@ public final class FeatureTables {
         set("SET_PROPAGULE", "Mangrove propagules that stand.", set(s -> propagule.contains(s) && !s.getValue(BlockStateProperties.HANGING)));
         set("SET_PROPAGULE_SOIL", "What they stand on.", set(s -> dirt.contains(s.getBlock()) || s.is(Blocks.FARMLAND) || s.is(Blocks.CLAY)));
         set("SET_ROOTS", "Hanging roots.", set(roots::contains));
+        Set<Block> stone = tag(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD), drips = tag(net.minecraft.tags.BlockTags.DRIPSTONE_REPLACEABLE), corals = tag(net.minecraft.tags.BlockTags.CORALS), leafs = tag(net.minecraft.tags.BlockTags.SMALL_DRIPLEAF_PLACEABLE);
+        set("SET_AZALEA", "Azaleas; they stand on what propagules do.", set(azalea::contains));
+        set("SET_DRIPLEAF", "The lower half of a small dripleaf, dry.", set(dripleaf::contains));
+        set("SET_DRIPLEAF_SOIL", "What it stands on out of water.", set(s -> leafs.contains(s.getBlock())));
+        set("SET_SOAKS", "Dripleaf out of water; the wet one is one before it.", set(s -> (s.getBlock() instanceof BigDripleafBlock || s.getBlock() instanceof BigDripleafStemBlock || s.getBlock() instanceof SmallDripleafBlock) && !s.getValue(BlockStateProperties.WATERLOGGED)));
+        for (BlockState s : states) if ((s.getBlock() instanceof BigDripleafBlock || s.getBlock() instanceof BigDripleafStemBlock) && !s.getValue(BlockStateProperties.WATERLOGGED) && id(s) - 1 != id(s.setValue(BlockStateProperties.WATERLOGGED, true))) throw new IllegalStateException("wet " + s);
+        set("SET_ICE_ROOM", "What an ice spike takes the place of.", set(s -> s.isAir() || dirt.contains(s.getBlock()) || s.is(Blocks.SNOW_BLOCK) || s.is(Blocks.ICE)));
+        set("SET_ROCK_BED", "What a mossy rock lies on.", set(s -> dirt.contains(s.getBlock()) || stone.contains(s.getBlock())));
+        set("SET_PICKLE_HOLDS", "What sea pickles stand on.", set(s -> !s.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).getFaceShape(Direction.UP).isEmpty() || s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.UP)));
+        set("SET_CORAL", "Coral that is no full block.", set(s -> corals.contains(s.getBlock())));
+        set("SET_LAVA_BLOCK", "Lava, still or running.", set(s -> s.is(Blocks.LAVA)));
+        set("SET_BASE_STONE", "The stones of the overworld.", set(s -> stone.contains(s.getBlock())));
+        set("SET_DRIP_ROOM", "What great dripstone goes through.", set(s -> s.isAir() || s.is(Blocks.WATER) || s.is(Blocks.LAVA)));
+        set("SET_DRIP_REPLACES", "What turns to dripstone.", set(s -> drips.contains(s.getBlock())));
+        set("SET_DRIP_BASE", "What dripstone grows from.", set(s -> s.is(Blocks.DRIPSTONE_BLOCK) || drips.contains(s.getBlock())));
+        set("SET_DRIP_ENDS", "What ends a room for great dripstone.", set(s -> s.is(Blocks.DRIPSTONE_BLOCK) || drips.contains(s.getBlock()) || s.is(Blocks.LAVA)));
+        set("SET_NO_POOL", "What no pool among dripstone takes the place of.", set(s -> s.is(Blocks.WATER) || s.is(Blocks.DRIPSTONE_BLOCK) || s.is(Blocks.POINTED_DRIPSTONE)));
+        set("SET_POOL_SIDE", "What can be beside such a pool.", set(s -> stone.contains(s.getBlock()) || s.getFluidState().is(Fluids.WATER) || s.getFluidState().is(Fluids.FLOWING_WATER)));
         List<String> hold = new ArrayList<>(), firm = new ArrayList<>();
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);
@@ -580,6 +644,20 @@ public final class FeatureTables {
         for (Block b : List.of(Blocks.GRASS_BLOCK, Blocks.MYCELIUM)) if (id(b.defaultBlockState()) - 1 != id(b.defaultBlockState().setValue(BlockStateProperties.SNOWY, true))) throw new IllegalStateException("snowy " + b);
         BlockState shoot = Blocks.BAMBOO.defaultBlockState().setValue(BambooStalkBlock.AGE, 1).setValue(BambooStalkBlock.LEAVES, BambooLeaves.NONE).setValue(BambooStalkBlock.STAGE, 0), broad = shoot.setValue(BambooStalkBlock.LEAVES, BambooLeaves.LARGE);
         ClimateTables.array("BAMBOO", "u16", "Bamboo: its stalk, its last piece, the one under it and the one under that.", List.of("" + id(shoot), "" + id(broad.setValue(BambooStalkBlock.STAGE, 1)), "" + id(broad), "" + id(shoot.setValue(BambooStalkBlock.LEAVES, BambooLeaves.SMALL))));
+        state("BLUE_ICE", "Blue ice.", Blocks.BLUE_ICE.defaultBlockState());
+        for (int i = 0; i < 8; i++) if (id(Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, i + 1)) != id(Blocks.SNOW.defaultBlockState()) + i) throw new IllegalStateException("snow");
+        ClimateTables.array("WELL", "u16", "A desert well: sandstone, its slab, sand and suspicious sand.", List.of("" + id(Blocks.SANDSTONE.defaultBlockState()), "" + id(Blocks.SANDSTONE_SLAB.defaultBlockState()), "" + id(Blocks.SAND.defaultBlockState()), "" + id(Blocks.SUSPICIOUS_SAND.defaultBlockState())));
+        List<String> pickles = new ArrayList<>(), walls = new ArrayList<>(), drip = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) pickles.add("" + id(Blocks.SEA_PICKLE.defaultBlockState().setValue(SeaPickleBlock.PICKLES, i)));
+        ClimateTables.array("PICKLES", "u16", "One to four sea pickles, in water.", pickles);
+        ClimateTables.array("CORAL_BLOCKS", "u16", "Blocks of coral, in their tag's order.", tag(net.minecraft.tags.BlockTags.CORAL_BLOCKS).stream().map(b -> "" + id(b.defaultBlockState())).toList());
+        ClimateTables.array("CORALS", "u16", "Coral on top of others, in their tag's order.", corals.stream().map(b -> "" + id(b.defaultBlockState())).toList());
+        for (Block b : tag(net.minecraft.tags.BlockTags.WALL_CORALS)) for (Direction d : new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST}) walls.add("" + id(b.defaultBlockState().setValue(BaseCoralWallFanBlock.FACING, d)));
+        ClimateTables.array("WALL_CORALS", "u16", "Coral on the sides of others, in their tag's order, each facing north, east, south, west.", walls);
+        state("DRIPSTONE", "A block of dripstone.", Blocks.DRIPSTONE_BLOCK.defaultBlockState());
+        for (Direction d : new Direction[]{Direction.DOWN, Direction.UP}) for (DripstoneThickness t : DripstoneThickness.values()) for (boolean w : new boolean[]{false, true}) drip.add("" + id(Blocks.POINTED_DRIPSTONE.defaultBlockState().setValue(PointedDripstoneBlock.TIP_DIRECTION, d).setValue(PointedDripstoneBlock.THICKNESS, t).setValue(PointedDripstoneBlock.WATERLOGGED, w)));
+        if (!Arrays.toString(DripstoneThickness.values()).equals("[tip_merge, tip, frustum, middle, base]")) throw new IllegalStateException("points " + Arrays.toString(DripstoneThickness.values()));
+        ClimateTables.array("DRIPS", "u16", "Pointed dripstone, down then up: where two meet, a tip, under it, the middle and the base, each dry then in water.", drip);
         List<String> chests = new ArrayList<>();
         for (Direction d : new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST}) chests.add("" + id(Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, d)));
         ClimateTables.array("CHESTS", "u16", "A chest facing north, east, south, west.", chests);

@@ -249,7 +249,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     let out: Vec<DiskBlockEntity> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        if k.spawner || k.bees != 0u32 { continue }
+        if k.spawner || k.bees != 0u32 || p.blocks[k.place.to_u64()] == overworld.WELL[3] { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
             id: "minecraft:chest",
@@ -270,21 +270,30 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     out
 }
 
-/// Puts the spawners of a chunk in its NBT, each with the mob it was given, and the bee nests with their bees.
+/// Puts the spawners of a chunk in its NBT, each with the mob it was given, the bee nests with their bees, and
+/// the suspicious sand of desert wells with its loot.
 ///
+/// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/BaseSpawner.save
 priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
     let found: Vec<anvil.NbtTag> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        if !k.spawner && k.bees == 0u32 { continue }
+        let sand: bool = p.blocks[k.place.to_u64()] == overworld.WELL[3]
+        if !k.spawner && k.bees == 0u32 && !sand { continue }
         let place: i32 = k.place.to_i64().to_i32()
         let c = anvil.NbtCompound.with_capacity(13u64)
-        c.push("id", anvil.NbtTag.String { v: if k.spawner { "minecraft:mob_spawner" } else { "minecraft:beehive" } })
+        c.push("id", anvil.NbtTag.String { v: if k.spawner { "minecraft:mob_spawner" } else if sand { "minecraft:brushable_block" } else { "minecraft:beehive" } })
         c.push("x", anvil.NbtTag.Int { v: p.cx * 16 + (place & 15) })
         c.push("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
         c.push("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
+        if sand {
+            c.push("LootTable", anvil.NbtTag.String { v: "minecraft:archaeology/desert_well" })
+            c.push("LootTableSeed", anvil.NbtTag.Long { v: k.seed })
+            found.push(anvil.NbtTag.Compound { compound: move c })
+            continue
+        }
         if !k.spawner {
             let bees = anvil.NbtList.empty(anvil.TAG_COMPOUND)
             for b in 0u32..k.bees >> 30u32 {

@@ -1,0 +1,847 @@
+/// What stands out of frozen, warm and dry land and what grows in caves: ice spikes, icebergs, blue ice, mossy rocks, desert wells,
+/// sea pickles, coral, the patches of lush caves, and dripstone. Their numbers are in `FEATURES` (`oracle/FeatureTables.java`).
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/feature/IceSpikeFeature.place
+pub fn Land.ice_spike(mut l: Land, x: i32, y0: i32, z: i32) -> bool {
+    let y: i32 = y0
+    while l.has(x, y, z, SET_AIR) && y > -62 { y -= 1 }
+    if l.block(x, y, z) != SNOW_BLOCK { return false }
+    y += l.dice.under(4)
+    let tall: i32 = l.dice.under(4) + 7
+    let wide: i32 = tall / 4 + l.dice.under(2)
+    if wide > 1 && l.dice.under(60) == 0 { y += 10 + l.dice.under(30) }
+    for up in 0..tall {
+        let reach: f32 = (1.0f32 - up.to_f32() / tall.to_f32()) * wide.to_f32()
+        let r = ceil_of(reach)
+        for dx in -r..r + 1 {
+            let ax: f32 = std.i32.abs(dx).to_f32() - 0.25f32
+            for dz in -r..r + 1 {
+                let az: f32 = std.i32.abs(dz).to_f32() - 0.25f32
+                if !(dx == 0 && dz == 0) && ax * ax + az * az > reach * reach { continue }
+                if (dx == -r || dx == r || dz == -r || dz == r) && l.dice.float() > 0.75f32 { continue }
+                if l.has(x + dx, y + up, z + dz, SET_ICE_ROOM) { l.put(x + dx, y + up, z + dz, PACKED_ICE) }
+                if up != 0 && r > 1 && l.has(x + dx, y - up, z + dz, SET_ICE_ROOM) { l.put(x + dx, y - up, z + dz, PACKED_ICE) }
+            }
+        }
+    }
+    let foot: i32 = if wide - 1 < 0 { 0 } else if wide - 1 > 1 { 1 } else { wide - 1 }
+    for dx in -foot..foot + 1 {
+        for dz in -foot..foot + 1 {
+            let to: i32 = y - 1
+            let left: i32 = 50
+            if std.i32.abs(dx) == 1 && std.i32.abs(dz) == 1 { left = l.dice.under(5) }
+            while to > 50 {
+                let here = l.block(x + dx, to, z + dz)
+                if !l.is(here, SET_ICE_ROOM) && here != PACKED_ICE { break }
+                l.put(x + dx, to, z + dz, PACKED_ICE)
+                to -= 1
+                left -= 1
+                if left <= 0 {
+                    to -= l.dice.under(5) + 1
+                    left = l.dice.under(5)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// An iceberg being made: where it floats and what it is like.
+struct Berg {
+    x: i32
+    z: i32
+    /// Whether it is long rather than round, its size and the lesser one, and which way it points.
+    long: bool
+    size: i32
+    lesser: i32
+    turn: f64
+    snowy: bool
+    main: u16
+}
+
+/// How far across a berg is at a height over the sea.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.heightDependentRadiusRound
+priv fn Land.round_reach(mut l: Land, y: i32, tall: i32, wide: i32) -> i32 {
+    let k: f32 = 3.5f32 - l.dice.float()
+    let r: f32 = (1.0f32 - (y * y).to_f32() / (tall.to_f32() * k)) * wide.to_f32()
+    if tall > 15 + l.dice.under(5) {
+        let up: i32 = if y < 3 + l.dice.under(6) { y / 2 } else { y }
+        r = (1.0f32 - up.to_f32() / (tall.to_f32() * k * 0.4f32)) * wide.to_f32()
+    }
+    ceil_of(r / 2.0f32)
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.heightDependentRadiusEllipse
+priv fn long_reach(y: i32, tall: i32, wide: i32) -> i32 { ceil_of((1.0f32 - (y * y).to_f32() / tall.to_f32()) * wide.to_f32() / 2.0f32) }
+
+/// How far across a berg is under the sea.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.heightDependentRadiusSteep
+priv fn Land.steep_reach(mut l: Land, down: i32, deep: i32, wide: i32) -> i32 {
+    let k: f32 = 1.0f32 + l.dice.float() / 2.0f32
+    ceil_of((1.0f32 - down.to_f32() / (deep.to_f32() * k)) * wide.to_f32() / 2.0f32)
+}
+
+/// How far outside an oval a column is; under 0 is inside.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.signedDistanceEllipse
+priv fn oval(dx: i32, dz: i32, a: i32, b: i32, turn: f64) -> f64 {
+    let s: f64 = std.f64.sin(turn)
+    let c: f64 = std.f64.cos(turn)
+    let u: f64 = (dx.to_f64() * c - dz.to_f64() * s) / a.to_f64()
+    let v: f64 = (dx.to_f64() * s + dz.to_f64() * c) / b.to_f64()
+    u * u + v * v - 1.0
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.place
+pub fn Land.iceberg(mut l: Land, at: u64, x: i32, z: i32) -> bool {
+    let snowy: bool = l.dice.double() > 0.7
+    let turn: f64 = l.dice.double() * 2.0 * 3.141592653589793
+    let size: i32 = 11 - l.dice.under(5)
+    let lesser: i32 = 3 + l.dice.under(3)
+    let long: bool = l.dice.double() > 0.7
+    let tall: i32 = if long { l.dice.under(6) + 6 } else { l.dice.under(15) + 3 }
+    if !long && l.dice.double() > 0.9 { tall += l.dice.under(19) + 7 }
+    let deep: i32 = std.num.min(tall + l.dice.under(11), 18)
+    let more: i32 = tall + l.dice.under(7)
+    let wide: i32 = std.num.min(more - l.dice.under(5), 11)
+    let r: i32 = if long { size } else { 11 }
+    let b = Berg { x, z, long, size, lesser, turn, snowy, main: f_state(at + 1u64) }
+    for dx in -r..r {
+        for dz in -r..r {
+            for up in 0..tall {
+                let reach: i32 = if long { long_reach(up, tall, wide) } else { l.round_reach(up, tall, wide) }
+                if long || dx < reach { l.berg_block(b, tall, dx, up, dz, reach, r) }
+            }
+        }
+    }
+    l.smooth(b, wide, tall)
+    for dx in -r..r {
+        for dz in -r..r {
+            for down in 1..deep {
+                let across: i32 = if long { ceil_of(r.to_f32() * (1.0f32 - (down * down).to_f32() / (deep.to_f32() * 8.0f32))) } else { r }
+                let reach = l.steep_reach(down, deep, wide)
+                if dx < reach { l.berg_block(b, deep, dx, -down, dz, reach, across) }
+            }
+        }
+    }
+    if l.dice.double() > (if long { 0.1 } else { 0.7 }) { l.cut_berg(b, wide, tall) }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.generateIcebergBlock
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.signedDistanceCircle
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.setIcebergBlock
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.getEllipseC
+priv fn Land.berg_block(mut l: Land, b: Berg, tall: i32, dx: i32, dy: i32, dz: i32, reach: i32, across: i32) {
+    let out: f64 = 0.0
+    if b.long {
+        let lesser: i32 = if dy > 0 && tall - dy <= 3 { b.lesser - (4 - (tall - dy)) } else { b.lesser }
+        out = oval(dx, dz, across, lesser, b.turn)
+    } else {
+        let v = l.dice.float()
+        let rough: f32 = 10.0f32 * (if v < 0.2f32 { 0.2f32 } else if v > 0.8f32 { 0.8f32 } else { v }) / reach.to_f32()
+        out = rough.to_f64() + (dx * dx).to_f64() + (dz * dz).to_f64() - (reach * reach).to_f64()
+    }
+    if !(out < 0.0) { return }
+    let edge: f64 = if b.long { -0.5 } else { (-6 - l.dice.under(3)).to_f64() }
+    if out > edge && l.dice.double() > 0.9 { return }
+    let here = l.block(b.x + dx, 63 + dy, b.z + dz)
+    let wet = l.is(here, SET_WATER)
+    if !l.is(here, SET_AIR) && here != SNOW_BLOCK && here != ICE && !wet { return }
+    let may: bool = !b.long || l.dice.double() > 0.05
+    let state: u16 = b.main
+    if b.snowy && !wet && (tall - dy).to_f64() <= l.dice.under(std.num.max(1, tall / (if b.long { 3 } else { 2 }))).to_f64() + tall.to_f64() * 0.6 && may { state = SNOW_BLOCK }
+    l.put(b.x + dx, 63 + dy, b.z + dz, state)
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.isIcebergState
+@inline(always)
+priv fn of_berg(state: u16) -> bool { state == PACKED_ICE || state == SNOW_BLOCK || state == BLUE_ICE }
+
+/// Whether a state is snow lying on something.
+///
+/// @derived net/minecraft/world/level/block/SnowLayerBlock
+@inline(always)
+priv fn lies(state: u16) -> bool { state >= SNOW && state - SNOW < 8u16 }
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.smooth
+priv fn Land.smooth(mut l: Land, b: Berg, wide: i32, tall: i32) {
+    let r: i32 = if b.long { b.size } else { wide / 2 }
+    for x in b.x - r..b.x + r + 1 {
+        for z in b.z - r..b.z + r + 1 {
+            for y in 63..63 + tall + 1 {
+                let here = l.block(x, y, z)
+                if !of_berg(here) && !lies(here) { continue }
+                if l.has(x, y - 1, z, SET_AIR) {
+                    l.put(x, y, z, 0u16)
+                    l.put(x, y + 1, z, 0u16)
+                } else if of_berg(here) {
+                    let bare: i32 = 0
+                    for i in 0u64..4u64 { if !of_berg(l.block(x + ROUND[i].0, y, z + ROUND[i].1)) { bare += 1 } }
+                    if bare >= 3 { l.put(x, y, z, 0u16) }
+                }
+            }
+        }
+    }
+}
+
+/// Cuts a bay into a berg.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.generateCutOut
+priv fn Land.cut_berg(mut l: Land, b: Berg, wide: i32, tall: i32) {
+    let sx: i32 = if l.dice.flip() { -1 } else { 1 }
+    let sz: i32 = if l.dice.flip() { -1 } else { 1 }
+    let ox = l.dice.under(std.num.max(wide / 2 - 2, 1))
+    if l.dice.flip() { ox = wide / 2 + 1 - l.dice.under(std.num.max(wide - wide / 2 - 1, 1)) }
+    let oz = l.dice.under(std.num.max(wide / 2 - 2, 1))
+    if l.dice.flip() { oz = wide / 2 + 1 - l.dice.under(std.num.max(wide - wide / 2 - 1, 1)) }
+    if b.long {
+        ox = l.dice.under(std.num.max(b.size - 5, 1))
+        oz = ox
+    }
+    let turn: f64 = if b.long { b.turn + 1.5707963267948966 } else { l.dice.double() * 2.0 * 3.141592653589793 }
+    for up in 0..tall - 3 {
+        let reach = l.round_reach(up, tall, wide)
+        l.carve_berg(b, reach, up, false, turn, sx * ox, sz * oz)
+    }
+    let y: i32 = -1
+    while y > l.dice.under(5) - tall {
+        let reach = l.steep_reach(-y, tall, wide)
+        l.carve_berg(b, reach, y, true, turn, sx * ox, sz * oz)
+        y -= 1
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.carve
+/// @derived net/minecraft/world/level/levelgen/feature/IcebergFeature.removeFloatingSnowLayer
+priv fn Land.carve_berg(mut l: Land, b: Berg, reach: i32, dy: i32, under: bool, turn: f64, ox: i32, oz: i32) {
+    let r: i32 = reach + 1 + b.size / 3
+    let lesser: i32 = std.num.min(reach - 3, 3) + b.lesser / 2 - 1
+    for dx in -r..r {
+        for dz in -r..r {
+            if !(oval(dx - ox, dz - oz, r, lesser, turn) < 0.0) || !of_berg(l.block(b.x + dx, 63 + dy, b.z + dz)) { continue }
+            l.put(b.x + dx, 63 + dy, b.z + dz, if under { GROUND_STATES[9] } else { 0u16 })
+            if !under && lies(l.block(b.x + dx, 64 + dy, b.z + dz)) { l.put(b.x + dx, 64 + dy, b.z + dz, 0u16) }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/BlueIceFeature.place
+pub fn Land.blue_ice(mut l: Land, x: i32, y: i32, z: i32) -> bool {
+    if y > 62 || !l.has(x, y, z, SET_WATER) && !l.has(x, y - 1, z, SET_WATER) { return false }
+    let beside = false
+    for i in 1u64..6u64 { if l.block(x + WAYS[i].0, y + WAYS[i].1, z + WAYS[i].2) == PACKED_ICE { beside = true } }
+    if !beside { return false }
+    l.put(x, y, z, BLUE_ICE)
+    for _ in 0..200 {
+        let first = l.dice.under(5)
+        let dy: i32 = first - l.dice.under(6)
+        let wide: i32 = if dy < 2 { 3 + dy / 2 } else { 3 }
+        if wide < 1 { continue }
+        let ax = l.dice.under(wide)
+        let bx: i32 = x + ax - l.dice.under(wide)
+        let az = l.dice.under(wide)
+        let bz: i32 = z + az - l.dice.under(wide)
+        let here = l.block(bx, y + dy, bz)
+        if !l.is(here, SET_AIR) && !l.is(here, SET_WATER) && here != PACKED_ICE && here != ICE { continue }
+        for i in 0u64..6u64 {
+            if l.block(bx + WAYS[i].0, y + dy + WAYS[i].1, bz + WAYS[i].2) != BLUE_ICE { continue }
+            l.put(bx, y + dy, bz, BLUE_ICE)
+            break
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/BlockBlobFeature.place
+pub fn Land.rock(mut l: Land, at: u64, x0: i32, y0: i32, z0: i32) -> bool {
+    let (x, y, z) = (x0, y0, z0)
+    while y > -61 && !l.has(x, y - 1, z, SET_ROCK_BED) { y -= 1 }
+    if y <= -61 { return false }
+    for _ in 0..3 {
+        let rx = l.dice.under(2)
+        let ry = l.dice.under(2)
+        let rz = l.dice.under(2)
+        let r: f32 = (rx + ry + rz).to_f32() * 0.333f32 + 0.5f32
+        for dz in -rz..rz + 1 {
+            for dy in -ry..ry + 1 {
+                for dx in -rx..rx + 1 {
+                    if (dx * dx + dy * dy + dz * dz).to_f64() <= (r * r).to_f64() { l.put(x + dx, y + dy, z + dz, f_state(at + 1u64)) }
+                }
+            }
+        }
+        x += l.dice.under(2) - 1
+        y -= l.dice.under(2)
+        z += l.dice.under(2) - 1
+    }
+    true
+}
+
+/// @derived net/minecraft/core/BlockPos.asLong
+priv fn packed(x: i32, y: i32, z: i32) -> i64 { ((x.to_i64() & 67108863i64) << 38) | ((z.to_i64() & 67108863i64) << 12) | (y.to_i64() & 4095i64) }
+
+/// @derived net/minecraft/world/level/levelgen/feature/DesertWellFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/DesertWellFeature.placeSusSand
+pub fn Land.desert_well(mut l: Land, x: i32, y0: i32, z: i32) -> bool {
+    let y: i32 = y0 + 1
+    while l.has(x, y, z, SET_AIR) && y > -62 { y -= 1 }
+    if l.block(x, y, z) != WELL[2] { return false }
+    for dx in -2i32..3 {
+        for dz in -2i32..3 { if l.has(x + dx, y - 1, z + dz, SET_AIR) && l.has(x + dx, y - 2, z + dz, SET_AIR) { return false } }
+    }
+    for dy in -2i32..1 {
+        for dx in -2i32..3 {
+            for dz in -2i32..3 { l.put(x + dx, y + dy, z + dz, WELL[0]) }
+        }
+    }
+    l.put(x, y, z, GROUND_STATES[9])
+    l.put(x, y - 1, z, WELL[2])
+    for i in 0u64..4u64 {
+        l.put(x + ROUND[i].0, y, z + ROUND[i].1, GROUND_STATES[9])
+        l.put(x + ROUND[i].0, y - 1, z + ROUND[i].1, WELL[2])
+    }
+    for dx in -2i32..3 {
+        for dz in -2i32..3 {
+            if std.num.max(std.i32.abs(dx), std.i32.abs(dz)) == 2 { l.put(x + dx, y + 1, z + dz, if dx == 0 || dz == 0 { WELL[1] } else { WELL[0] }) }
+        }
+    }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            l.put(x + dx, y + 4, z + dz, if dx == 0 && dz == 0 { WELL[0] } else { WELL[1] })
+            if dx != 0 && dz != 0 { for up in 1i32..4 { l.put(x + dx, y + up, z + dz, WELL[0]) } }
+        }
+    }
+    // The middle, then east, south, west and north of it.
+    let places: [(i32, i32); 5] = [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)]
+    for down in 1i32..3 {
+        let (dx, dz) = places[l.dice.under(5).to_i64().to_u64()]
+        l.put(x + dx, y - down, z + dz, WELL[3])
+        l.keep(x + dx, y - down, z + dz, false, packed(x + dx, y - down, z + dz), 0u32)
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/SeaPickleFeature.place
+pub fn Land.sea_pickles(mut l: Land, at: u64, x0: i32, z0: i32) -> bool {
+    let any = false
+    for _ in 0..l.dice.number(f_at(at + 1u64)) {
+        let ax = l.dice.under(8)
+        let x: i32 = x0 + ax - l.dice.under(8)
+        let az = l.dice.under(8)
+        let z: i32 = z0 + az - l.dice.under(8)
+        let y = l.height(FLOOR, x, z)
+        let state = PICKLES[l.dice.under(4).to_i64().to_u64()]
+        if !l.has(x, y, z, SET_WATER) || !l.has(x, y - 1, z, SET_PICKLE_HOLDS) { continue }
+        l.put(x, y, z, state)
+        any = true
+    }
+    any
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/CoralFeature.place
+pub fn Land.coral(mut l: Land, kind: i32, x: i32, y: i32, z: i32) -> bool {
+    let state = CORAL_BLOCKS[l.dice.under(CORAL_BLOCKS.len().cast_signed().to_i32()).to_i64().to_u64()]
+    if kind == 30 { return l.coral_tree(state, x, y, z) }
+    if kind == 31 { return l.coral_claw(state, x, y, z) }
+    l.coral_mushroom(state, x, y, z)
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/CoralFeature.placeCoralBlock
+priv fn Land.coral_block(mut l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
+    let here = l.block(x, y, z)
+    if !l.is(here, SET_WATER) && !l.is(here, SET_CORAL) || !l.has(x, y + 1, z, SET_WATER) { return false }
+    l.put(x, y, z, state)
+    if l.dice.float() < 0.25f32 {
+        let on = CORALS[l.dice.under(CORALS.len().cast_signed().to_i32()).to_i64().to_u64()]
+        l.put(x, y + 1, z, on)
+    } else if l.dice.float() < 0.05f32 {
+        let on = PICKLES[l.dice.under(4).to_i64().to_u64()]
+        l.put(x, y + 1, z, on)
+    }
+    for i in 0u64..4u64 {
+        if l.dice.float() >= 0.2f32 || !l.has(x + ROUND[i].0, y, z + ROUND[i].1, SET_WATER) { continue }
+        let which: u64 = l.dice.under((WALL_CORALS.len() / 4u64).cast_signed().to_i32()).to_i64().to_u64()
+        l.put(x + ROUND[i].0, y, z + ROUND[i].1, WALL_CORALS[which * 4u64 + i])
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/CoralTreeFeature.placeFeature
+priv fn Land.coral_tree(mut l: Land, state: u16, x: i32, y0: i32, z: i32) -> bool {
+    let y: i32 = y0
+    let tall = l.dice.under(3) + 1
+    for _ in 0..tall {
+        if !l.coral_block(state, x, y, z) { return true }
+        y += 1
+    }
+    let arms: u64 = (l.dice.under(3) + 2).to_i64().to_u64()
+    let ways: Vec<u64> = [0u64, 1u64, 2u64, 3u64]
+    l.shuffle(mut ways)
+    for a in 0u64..arms {
+        let (wx, wz) = ROUND[ways[a]]
+        let (ax, ay, az) = (x + wx, y, z + wz)
+        let long = l.dice.under(5) + 2
+        let run: i32 = 0
+        for i in 0..long {
+            if !l.coral_block(state, ax, ay, az) { break }
+            run += 1
+            ay += 1
+            if i == 0 || run >= 2 && l.dice.float() < 0.25f32 {
+                ax += wx
+                az += wz
+                run = 0
+            }
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/CoralClawFeature.placeFeature
+priv fn Land.coral_claw(mut l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
+    if !l.coral_block(state, x, y, z) { return false }
+    let ahead: u64 = l.dice.under(4).to_i64().to_u64()
+    let arms: u64 = (l.dice.under(2) + 2).to_i64().to_u64()
+    let ways: Vec<u64> = [ahead, (ahead + 1u64) & 3u64, (ahead + 3u64) & 3u64]
+    l.shuffle(mut ways)
+    for a in 0u64..arms {
+        let way = ways[a]
+        let first = l.dice.under(2) + 1
+        let (ax, ay, az) = (x + ROUND[way].0, y, z + ROUND[way].1)
+        let (sx, sy, sz) = (ROUND[way].0, 0i32, ROUND[way].1)
+        let long: i32 = 0
+        if way == ahead { long = l.dice.under(3) + 2 } else {
+            ay += 1
+            if l.dice.under(2) == 1 {
+                sx = 0
+                sy = 1
+                sz = 0
+            }
+            long = l.dice.under(3) + 3
+        }
+        for _ in 0..first {
+            if !l.coral_block(state, ax, ay, az) { break }
+            ax += sx
+            ay += sy
+            az += sz
+        }
+        ax -= sx
+        ay += 1 - sy
+        az -= sz
+        for _ in 0..long {
+            ax += ROUND[ahead].0
+            az += ROUND[ahead].1
+            if !l.coral_block(state, ax, ay, az) { break }
+            if l.dice.float() < 0.25f32 { ay += 1 }
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/CoralMushroomFeature.placeFeature
+priv fn Land.coral_mushroom(mut l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
+    let my = l.dice.under(3) + 3
+    let mx = l.dice.under(3) + 3
+    let mz = l.dice.under(3) + 3
+    let down = l.dice.under(3) + 1
+    for dx in 0..mx + 1 {
+        for dy in 0..my + 1 {
+            for dz in 0..mz + 1 {
+                let ends: i32 = (if dx == 0 || dx == mx { 1 } else { 0 }) + (if dy == 0 || dy == my { 1 } else { 0 }) + (if dz == 0 || dz == mz { 1 } else { 0 })
+                if ends != 1 || l.dice.float() < 0.1f32 { continue }
+                let _ = l.coral_block(state, x + dx, y + dy - down, z + dz)
+            }
+        }
+    }
+    true
+}
+
+/// A patch of ground on a cave's floor or ceiling, or a pool of clay, and what grows there.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.distributeVegetation
+/// @derived net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.placeVegetation
+/// @derived net/minecraft/world/level/levelgen/feature/WaterloggedVegetationPatchFeature.placeGroundPatch
+/// @derived net/minecraft/world/level/levelgen/feature/WaterloggedVegetationPatchFeature.placeVegetation
+pub fn Land.cave_patch(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let rx = l.dice.number(f_at(at + 9u64)) + 1
+    let rz = l.dice.number(f_at(at + 9u64)) + 1
+    let ground = l.patch_ground(at, (x, y, z), rx, rz)
+    let pool: bool = f_num(at) == 34
+    if pool {
+        let held = Spots.new()
+        let all = ground.order()
+        for i in 0u64..all.len() {
+            let (px, py, pz) = all[i]
+            if !l.leaks(px, py, pz) { held.add(px, py, pz) }
+        }
+        ground = held
+    }
+    let all = ground.order()
+    if pool { for i in 0u64..all.len() { l.put(all[i].0, all[i].1, all[i].2, GROUND_STATES[9]) } }
+    let way = f_num(at + 4u64)
+    let chance: f32 = f_real(at + 8u64).to_f32()
+    for i in 0u64..all.len() {
+        if !(chance > 0.0f32 && l.dice.float() < chance) { continue }
+        let (px, py, pz) = all[i]
+        if !pool { let _ = l.place(f_at(at + 3u64), 0u64, px, py - way, pz) } else if l.place(f_at(at + 3u64), 0u64, px, py - 1 - way, pz) {
+            let grown = l.block(px, py, pz)
+            if l.is(grown, SET_SOAKS) { l.put(px, py, pz, grown - 1u16) }
+        }
+    }
+    all.len() != 0u64
+}
+
+/// Whether water at a place would run out: down, or to one of its sides.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/WaterloggedVegetationPatchFeature.isExposed
+priv fn Land.leaks(l: Land, x: i32, y: i32, z: i32) -> bool {
+    for i in [0u64, 2u64, 3u64, 4u64, 5u64] { if !l.has(x + WAYS[i].0, y + WAYS[i].1, z + WAYS[i].2, SET_STURDY[across(i)]) { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.placeGroundPatch
+priv fn Land.patch_ground(mut l: Land, at: u64, from: (i32, i32, i32), rx: i32, rz: i32) -> Spots {
+    let spots = Spots.new()
+    let way = f_num(at + 4u64)
+    let face: u64 = if way < 0 { 1u64 } else { 0u64 }
+    let range = f_num(at + 7u64)
+    let edge: f32 = f_real(at + 10u64).to_f32()
+    let extra: f32 = f_real(at + 6u64).to_f32()
+    for dx in -rx..rx + 1 {
+        for dz in -rz..rz + 1 {
+            let ends: bool = dx == -rx || dx == rx
+            let sides: bool = dz == -rz || dz == rz
+            if ends && sides || (ends || sides) && (edge == 0.0f32 || l.dice.float() > edge) { continue }
+            let (x, y, z) = (from.0 + dx, from.1, from.2 + dz)
+            for _ in 0..range {
+                if !l.has(x, y, z, SET_AIR) { break }
+                y += way
+            }
+            for _ in 0..range {
+                if l.has(x, y, z, SET_AIR) { break }
+                y -= way
+            }
+            if !l.has(x, y, z, SET_AIR) || !l.has(x, y + way, z, SET_STURDY[face]) { continue }
+            let deep = l.dice.number(f_at(at + 5u64))
+            if extra > 0.0f32 && l.dice.float() < extra { deep += 1 }
+            if l.patch_column(at, x, y + way, z, deep) { spots.add(x, y + way, z) }
+        }
+    }
+    spots
+}
+
+/// Lays a column of ground. Where the ground is what it would lay it does not go on, as in the game.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/VegetationPatchFeature.placeGround
+priv fn Land.patch_column(mut l: Land, at: u64, x: i32, y: i32, z: i32, deep: i32) -> bool {
+    let to: i32 = y
+    for i in 0..deep {
+        let state = l.pick(f_at(at + 2u64), x, to, z)
+        let here = l.block(x, to, z)
+        if here == state { continue }
+        if !l.is(here, f_at(at + 1u64)) { return i != 0 }
+        l.put(x, to, z, state)
+        to += f_num(at + 4u64)
+    }
+    true
+}
+
+/// Draws a fraction.
+///
+/// @derived net/minecraft/util/valueproviders/FloatProvider.sample
+/// @derived net/minecraft/util/valueproviders/ClampedNormalFloat.sample
+priv fn Dice.fraction(mut d: Dice, at: u64) -> f32 {
+    let kind = f_num(at)
+    let a: f32 = f_real(at + 1u64).to_f32()
+    if kind == 0 { return a }
+    let b: f32 = f_real(at + 2u64).to_f32()
+    if kind == 1 { return d.float() * (b - a) + a }
+    d.near(f_real(at + 3u64).to_f32(), f_real(at + 4u64).to_f32(), a, b)
+}
+
+/// A number near `mean`, kept from `least` to `most`.
+///
+/// @derived net/minecraft/util/valueproviders/ClampedNormalFloat.sample
+priv fn Dice.near(mut d: Dice, mean: f32, by: f32, least: f32, most: f32) -> f32 {
+    let v: f32 = mean + d.normal().to_f32() * by
+    if v < least { least } else if v > most { most } else { v }
+}
+
+/// The first block over and under a place that ends its room, where it is of `ends`.
+///
+/// @derived net/minecraft/world/level/levelgen/Column.scanDirection
+priv fn Land.end_of(l: Land, x: i32, y: i32, z: i32, way: i32, range: i32, bases: bool) -> Option<i32> {
+    let to: i32 = y
+    for _ in 1..range {
+        if !l.open(x, to, z) { break }
+        to += way
+    }
+    let end = l.block(x, to, z)
+    if bases && !l.is(end, SET_DRIP_ENDS) || !bases && l.open(x, to, z) { return .None }
+    .Some(to)
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.getChanceOfStalagmiteOrStalactite
+pub fn Land.drip_cluster(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if !l.open(x, y, z) { return false }
+    let tall = l.dice.number(f_at(at + 2u64))
+    let wet = l.dice.fraction(f_at(at + 8u64))
+    let dense = l.dice.fraction(f_at(at + 7u64))
+    let rx = l.dice.number(f_at(at + 3u64))
+    let rz = l.dice.number(f_at(at + 3u64))
+    let least: f32 = f_real(at + 9u64).to_f32()
+    for dx in -rx..rx + 1 {
+        for dz in -rz..rz + 1 {
+            let edge: i32 = std.num.min(rx - std.i32.abs(dx), rz - std.i32.abs(dz))
+            let part: f32 = edge.to_f32() / f_num(at + 10u64).to_f32()
+            let chance: f32 = if part < 0.0f32 { least } else if part > 1.0f32 { 1.0f32 } else { least + part * (1.0f32 - least) }
+            l.drip_column(at, (x + dx, y, z + dz), std.i32.abs(dx) + std.i32.abs(dz), wet, chance.to_f64(), tall, dense)
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.placeColumn
+priv fn Land.drip_column(mut l: Land, at: u64, on: (i32, i32, i32), far: i32, wet: f32, chance: f64, tall: i32, dense: f32) {
+    let (x, y, z) = on
+    if !l.open(x, y, z) { return }
+    let above = l.end_of(x, y, z, 1, f_num(at + 1u64), false)
+    let floor = l.end_of(x, y, z, -1, f_num(at + 1u64), false)
+    if above.is_none() && floor.is_none() { return }
+    let pool = l.dice.float() < wet
+    let low = floor
+    if pool && floor is .Some(f) && l.holds_pool(x, f, z) {
+        low = .Some(f - 1)
+        l.put(x, f, z, GROUND_STATES[9])
+    }
+    let hangs: i32 = 0
+    let down = l.dice.double() < chance
+    if above is .Some(c) && down && !l.has(x, c, z, SET_LAVA_BLOCK) {
+        let thick = l.dice.number(f_at(at + 6u64))
+        l.drip_layer(x, c, z, thick, 1)
+        let most: i32 = if low is .Some(f) { std.num.min(tall, c - f) } else { tall }
+        hangs = l.drip_height(at, far, dense, most)
+    }
+    let stands: i32 = 0
+    let up = l.dice.double() < chance
+    if low is .Some(f) && up && !l.has(x, f, z, SET_LAVA_BLOCK) {
+        let thick = l.dice.number(f_at(at + 6u64))
+        l.drip_layer(x, f, z, thick, -1)
+        let differ = f_num(at + 4u64)
+        stands = if above.is_some() { std.num.max(0, hangs + l.dice.between(-differ, differ)) } else { l.drip_height(at, far, dense, tall) }
+    }
+    let room: Option<i32> = .None
+    if above is .Some(c) && low is .Some(f) {
+        room = .Some(c - f - 1)
+        if c - hangs <= f + stands {
+            let meet = l.dice.between(std.num.max(c - hangs, f + 1), std.num.min(f + stands, c - 1) + 1)
+            hangs = c - meet
+            stands = meet - 1 - f
+        }
+    }
+    let joined: bool = l.dice.flip() && hangs > 0 && stands > 0 && (if room is .Some(r) { hangs + stands == r } else { false })
+    if above is .Some(c) { l.drip(x, c - 1, z, 0u64, hangs, joined) }
+    if low is .Some(f) { l.drip(x, f + 1, z, 1u64, stands, joined) }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.getDripstoneHeight
+/// @derived net/minecraft/util/Mth.clampedMap
+priv fn Land.drip_height(mut l: Land, at: u64, far: i32, dense: f32, tall: i32) -> i32 {
+    if l.dice.float() > dense { return 0 }
+    let half: f64 = tall.to_f64() / 2.0
+    let part: f64 = far.to_f64() / f_num(at + 11u64).to_f64()
+    let mean: f64 = if part < 0.0 { half } else if part > 1.0 { 0.0 } else { half + part * (0.0 - half) }
+    l.dice.near(mean.to_f32(), f_num(at + 5u64).to_f32(), 0.0f32, tall.to_f32()).to_i32()
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.canPlacePool
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.canBeAdjacentToWater
+priv fn Land.holds_pool(l: Land, x: i32, y: i32, z: i32) -> bool {
+    if l.has(x, y, z, SET_NO_POOL) || l.has(x, y + 1, z, SET_WET) { return false }
+    for i in 0u64..4u64 { if !l.has(x + ROUND[i].0, y, z + ROUND[i].1, SET_POOL_SIDE) { return false } }
+    l.has(x, y - 1, z, SET_POOL_SIDE)
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneClusterFeature.replaceBlocksWithDripstoneBlocks
+priv fn Land.drip_layer(mut l: Land, x: i32, y: i32, z: i32, thick: i32, way: i32) {
+    for i in 0..thick { if !l.drip_block(x, y + i * way, z) { return } }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneUtils.placeDripstoneBlockIfPossible
+priv fn Land.drip_block(mut l: Land, x: i32, y: i32, z: i32) -> bool {
+    if !l.has(x, y, z, SET_DRIP_REPLACES) { return false }
+    l.put(x, y, z, DRIPSTONE)
+    true
+}
+
+/// Grows a point of dripstone, down or up as `WAYS` has them.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneUtils.growPointedDripstone
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneUtils.buildBaseToTipColumn
+priv fn Land.drip(mut l: Land, x: i32, y: i32, z: i32, way: u64, long: i32, joined: bool) {
+    let step: i32 = WAYS[way].1
+    if !l.has(x, y - step, z, SET_DRIP_BASE) { return }
+    for i in 0..long {
+        let left: i32 = long - i
+        let part: u64 = if left == 1 { if joined { 0u64 } else { 1u64 } } else if left == 2 { 2u64 } else if i == 0 { 4u64 } else { 3u64 }
+        let to: i32 = y + i * step
+        let wet: u64 = if l.has(x, to, z, SET_WET) { 1u64 } else { 0u64 }
+        l.put(x, to, z, DRIPS[way * 10u64 + part * 2u64 + wet])
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/PointedDripstoneFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/PointedDripstoneFeature.getTipDirection
+/// @derived net/minecraft/world/level/levelgen/feature/PointedDripstoneFeature.createPatchOfDripstoneBlocks
+pub fn Land.drip_point(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let hangs = l.has(x, y + 1, z, SET_DRIP_BASE)
+    let stands = l.has(x, y - 1, z, SET_DRIP_BASE)
+    if !hangs && !stands { return false }
+    let way: u64 = if hangs && stands { if l.dice.flip() { 0u64 } else { 1u64 } } else if hangs { 0u64 } else { 1u64 }
+    let step: i32 = WAYS[way].1
+    let _ = l.drip_block(x, y - step, z)
+    for i in 0u64..4u64 {
+        if l.dice.float() > f_real(at + 2u64).to_f32() { continue }
+        let (bx, by, bz) = (x + ROUND[i].0, y - step, z + ROUND[i].1)
+        let _ = l.drip_block(bx, by, bz)
+        for k in 3u64..5u64 {
+            if l.dice.float() > f_real(at + k).to_f32() { break }
+            let (dx, dy, dz) = WAYS[l.dice.under(6).to_i64().to_u64()]
+            bx += dx
+            by += dy
+            bz += dz
+            let _ = l.drip_block(bx, by, bz)
+        }
+    }
+    let long: i32 = if l.dice.float() < f_real(at + 1u64).to_f32() && l.open(x, y + step, z) { 2 } else { 1 }
+    l.drip(x, y, z, way, long, false)
+    true
+}
+
+/// One half of a great dripstone.
+struct Spire {
+    x: i32
+    y: i32
+    z: i32
+    up: bool
+    r: i32
+    blunt: f64
+    scale: f64
+}
+
+/// How much the wind leans a great dripstone: blocks to the side for each one down.
+struct Wind {
+    y: i32
+    x: f64
+    z: f64
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$WindOffsetter.offset
+priv fn Wind.lean(w: Wind, x: i32, y: i32, z: i32) -> (i32, i32) {
+    let down: f64 = (w.y - y).to_f64()
+    (x + floor_of(w.x * down), z + floor_of(w.z * down))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneUtils.getDripstoneHeight
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$LargeDripstone.getHeightAtRadius
+priv fn Spire.height(s: Spire, off: f32) -> i32 {
+    let from: f64 = if off.to_f64() < s.blunt { s.blunt } else { off.to_f64() }
+    let part: f64 = from / s.r.to_f64() * 0.384
+    let v: f64 = s.scale * (0.75 * std.f64.pow(part, 1.3333333333333333) - std.f64.pow(part, 0.6666666666666666) - 0.3333333333333333 * std.f64.ln(part))
+    ((if v > 0.0 { v } else { 0.0 }) / 0.384 * s.r.to_f64()).to_i32()
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature.makeDripstone
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$LargeDripstone.isSuitableForWind
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$WindOffsetter.<init>
+pub fn Land.great_drip(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if !l.open(x, y, z) { return false }
+    let .Some(top) = l.end_of(x, y, z, 1, f_num(at + 1u64), true) else { return false }
+    let .Some(floor) = l.end_of(x, y, z, -1, f_num(at + 1u64), true) else { return false }
+    let room: i32 = top - floor - 1
+    if room < 4 { return false }
+    let least = f_num(at + 2u64)
+    let most = f_num(at + 3u64)
+    let fits: i32 = (room.to_f32() * f_real(at + 5u64).to_f32()).to_i32()
+    let r = l.dice.between(least, if fits < least { least } else if fits > most { most } else { fits })
+    let a = l.dice.fraction(f_at(at + 6u64)).to_f64()
+    let hangs = Spire { x, y: top - 1, z, up: false, r, blunt: a, scale: l.dice.fraction(f_at(at + 4u64)).to_f64() }
+    let b = l.dice.fraction(f_at(at + 7u64)).to_f64()
+    let stands = Spire { x, y: floor + 1, z, up: true, r, blunt: b, scale: l.dice.fraction(f_at(at + 4u64)).to_f64() }
+    let wind = Wind { y, x: 0.0, z: 0.0 }
+    let calm: f64 = f_real(at + 10u64)
+    if r >= f_num(at + 9u64) && a >= calm && b >= calm {
+        let speed = l.dice.fraction(f_at(at + 8u64))
+        let turn: f32 = l.dice.float() * 3.1415927f32
+        wind.x = (l.ground.cos(turn) * speed).to_f64()
+        wind.z = (l.ground.sin(turn) * speed).to_f64()
+    }
+    let one = l.root_spire(mut hangs, wind)
+    let two = l.root_spire(mut stands, wind)
+    if one { l.build_spire(hangs, wind) }
+    if two { l.build_spire(stands, wind) }
+    true
+}
+
+/// Moves a spire back into the rock till all its foot is in it, and makes it thinner where it finds none.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$LargeDripstone.moveBackUntilBaseIsInsideStoneAndShrinkRadiusIfNecessary
+priv fn Land.root_spire(mut l: Land, mut s: Spire, w: Wind) -> bool {
+    while s.r > 1 {
+        let y: i32 = s.y
+        for _ in 0..std.num.min(10i32, s.height(0.0f32)) {
+            if l.has(s.x, y, s.z, SET_LAVA_BLOCK) { return false }
+            let (x, z) = w.lean(s.x, y, s.z)
+            if l.is_footing(x, y, z, s.r) {
+                s.y = y
+                return true
+            }
+            y += if s.up { -1 } else { 1 }
+        }
+        s.r = s.r / 2
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/DripstoneUtils.isCircleMostlyEmbeddedInStone
+priv fn Land.is_footing(l: Land, x: i32, y: i32, z: i32, r: i32) -> bool {
+    if l.has(x, y, z, SET_DRIP_ROOM) { return false }
+    let step: f32 = 6.0f32 / r.to_f32()
+    let turn: f32 = 0.0f32
+    while turn < 6.2831855f32 {
+        if l.has(x + (l.ground.cos(turn) * r.to_f32()).to_i32(), y, z + (l.ground.sin(turn) * r.to_f32()).to_i32(), SET_DRIP_ROOM) { return false }
+        turn += step
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/LargeDripstoneFeature$LargeDripstone.placeBlocks
+priv fn Land.build_spire(mut l: Land, s: Spire, w: Wind) {
+    for dx in -s.r..s.r + 1 {
+        for dz in -s.r..s.r + 1 {
+            let off: f32 = std.f64.sqrt((dx * dx + dz * dz).to_f64()).to_f32()
+            if off > s.r.to_f32() { continue }
+            let tall = s.height(off)
+            if tall <= 0 { continue }
+            if l.dice.float().to_f64() < 0.2 { tall = (tall.to_f32() * (l.dice.float() * (1.0f32 - 0.8f32) + 0.8f32)).to_i32() }
+            let top: i32 = if s.up { l.height(SURFACE_BEFORE, s.x + dx, s.z + dz) } else { 2147483647 }
+            let out = false
+            let y: i32 = s.y
+            for _ in 0..tall {
+                if y >= top { break }
+                let (x, z) = w.lean(s.x + dx, y, s.z + dz)
+                let here = l.block(x, y, z)
+                if l.is(here, SET_DRIP_ROOM) {
+                    out = true
+                    l.put(x, y, z, DRIPSTONE)
+                } else if out && l.is(here, SET_BASE_STONE) { break }
+                y += if s.up { 1 } else { -1 }
+            }
+        }
+    }
+}

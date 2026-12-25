@@ -24,7 +24,7 @@ pub const ROOM_MOBS: [str; 5] = ["minecraft:skeleton", "minecraft:zombie", "mine
 
 /// @derived net/minecraft/core/Direction.getOpposite
 @inline(always)
-priv fn across(way: u64) -> u64 { way ^ 1u64 }
+fn across(way: u64) -> u64 { way ^ 1u64 }
 
 /// @derived net/minecraft/util/Mth.floor
 @inline(always)
@@ -32,7 +32,7 @@ fn floor_of(v: f64) -> i32 { std.f64.floor(v).to_i32() }
 
 /// @derived net/minecraft/util/Mth.ceil
 @inline(always)
-priv fn ceil_of(v: f32) -> i32 { std.f64.ceil(v.to_f64()).to_i32() }
+fn ceil_of(v: f32) -> i32 { std.f64.ceil(v.to_f64()).to_i32() }
 
 /// Puts one feature down.
 ///
@@ -73,6 +73,20 @@ pub fn Land.build(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
         21 => l.vines(x, y, z),
         22 => l.bamboo(at, x, y, z),
         23 => l.root_system(at, x, y, z),
+        24 => l.ice_spike(x, y, z),
+        25 => l.iceberg(at, x, z),
+        26 => l.blue_ice(x, y, z),
+        27 => l.rock(at, x, y, z),
+        28 => l.desert_well(x, y, z),
+        29 => l.sea_pickles(at, x, z),
+        30 => l.coral(30, x, y, z),
+        31 => l.coral(31, x, y, z),
+        32 => l.coral(32, x, y, z),
+        33 => l.cave_patch(at, x, y, z),
+        34 => l.cave_patch(at, x, y, z),
+        35 => l.drip_cluster(at, x, y, z),
+        36 => l.great_drip(at, x, y, z),
+        37 => l.drip_point(at, x, y, z),
         _ => false,
     }
 }
@@ -251,10 +265,16 @@ priv fn Land.seagrass(mut l: Land, at: u64, x: i32, z: i32) -> bool {
 
 /// @derived net/minecraft/world/level/levelgen/feature/SimpleBlockFeature.place
 /// @derived net/minecraft/world/level/block/DoublePlantBlock.placeAt
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.copyWaterloggedFrom
 priv fn Land.simple_block(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
     let state = l.pick(f_at(at + 1u64), x, y, z)
     if !l.survives(state, x, y, z) { return false }
-    if l.is(state, SET_TWO_HIGH) {
+    if l.is(state, SET_DRIPLEAF) {
+        // Its upper half is two before the lower, and a wet one is one before the dry.
+        if !l.has(x, y + 1, z, SET_AIR) { return false }
+        l.put(x, y, z, if l.has(x, y, z, SET_WET) { state - 1u16 } else { state })
+        l.put(x, y + 1, z, state - 2u16)
+    } else if l.is(state, SET_TWO_HIGH) {
         if !l.has(x, y + 1, z, SET_AIR) { return false }
         l.put(x, y, z, state)
         l.put(x, y + 1, z, state - 1u16)
@@ -333,7 +353,7 @@ priv fn Land.spring(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
 }
 
 /// @derived net/minecraft/world/level/levelgen/feature/UnderwaterMagmaFeature.isWaterOrAir
-priv fn Land.open(l: Land, x: i32, y: i32, z: i32) -> bool {
+fn Land.open(l: Land, x: i32, y: i32, z: i32) -> bool {
     let here = l.block(x, y, z)
     l.is(here, SET_WATER) || l.is(here, SET_AIR)
 }

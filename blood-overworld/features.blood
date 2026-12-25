@@ -9,7 +9,7 @@ namespace overworld
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom
 pub struct Dice {
     source: worldgen.Xoroshiro128PlusPlus
-    /// The second of a pair of normal numbers. The game does not forget it between features.
+    /// The second of a pair of normal numbers. The game does not forget it between a chunk's features.
     spare: Option<f64>
 }
 
@@ -260,6 +260,9 @@ priv fn Land.slow_pick(l: Land, at: u64, by: f32, x: i32, y: i32, z: i32) -> f64
 /// @derived net/minecraft/world/level/block/SporeBlossomBlock.canSurvive
 /// @derived net/minecraft/world/level/block/BambooStalkBlock.canSurvive
 /// @derived net/minecraft/world/level/block/HangingRootsBlock.canSurvive
+/// @derived net/minecraft/world/level/block/AzaleaBlock.mayPlaceOn
+/// @derived net/minecraft/world/level/block/CarpetBlock.canSurvive
+/// @derived net/minecraft/world/level/block/SmallDripleafBlock.mayPlaceOn
 pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
     let under = l.block(x, y - 1, z)
     if l.is(state, SET_PLANT) { return l.is(under, SET_SOIL) }
@@ -280,6 +283,9 @@ pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
     if l.is(state, SET_LILY) { return l.is(under, SET_LILY_HOLDS) && !l.has(x, y, z, SET_FLUID) }
     if l.is(state, SET_PROPAGULE) { return l.is(under, SET_PROPAGULE_SOIL) }
     if l.is(state, SET_BLOSSOM) { return l.has(x, y + 1, z, SET_BLOSSOM_HOLDS) && !l.has(x, y, z, SET_WET) }
+    if l.is(state, SET_AZALEA) { return l.is(under, SET_PROPAGULE_SOIL) }
+    if l.is(state, SET_CARPET) { return !l.is(under, SET_AIR) }
+    if l.is(state, SET_DRIPLEAF) { return l.is(under, SET_DRIPLEAF_SOIL) || l.has(x, y, z, SET_WATER_SOURCE) && l.is(under, SET_SOIL) }
     if l.is(state, SET_ROOTS) { return l.has(x, y + 1, z, SET_STURDY[0]) }
     if state == BAMBOO[0] || state == BAMBOO[1] || state == BAMBOO[2] || state == BAMBOO[3] { return l.is(under, SET_BAMBOO_SOIL) }
     true
@@ -382,6 +388,8 @@ fn Land.grow(mut l: Land) {
     }
     let x: i32 = l.cx * 16
     let z: i32 = l.cz * 16
+    // New for each chunk, so half a pair of normal numbers does not reach the next one.
+    l.dice = Dice.new()
     let seed = l.dice.decoration_seed(l.seed, x, z)
     for step in 0u64..FEATURE_STEPS.len() - 1u64 {
         l.raise(step, seed)
