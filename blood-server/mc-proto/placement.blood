@@ -382,7 +382,22 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         }
         // A listener may have changed the block it was told of.
         let now = try host.get_block_in_dim(dim, target_pos)
-        broadcast_block_update(mut slots, actor_idx, target_pos, match now { .Ok(state) => state, .Err(_) => shaped }, sequence)
+        let placed_state: u16 = match now { .Ok(state) => state, .Err(_) => shaped }
+        broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence)
+        if !mc_world.is_air_state(placed_state) && !mc_world.is_fluid_state(placed_state) {
+            play_sound_except(
+                mut slots,
+                actor_idx,
+                dim,
+                block_place_sound(placed_state),
+                SOURCE_BLOCKS,
+                target_pos.x.to_f64() + 0.5,
+                target_pos.y.to_f64() + 0.5,
+                target_pos.z.to_f64() + 0.5,
+                1.0f32,
+                0.8f32,
+            )
+        }
         settle_change(mut host, dim, target_pos, was, shaped)
         for (at, old) in replaced.view_of() {
             if (try host.get_block_in_dim(dim, at)) is .Ok(part) { settle_change(mut host, dim, at, old, part) }
