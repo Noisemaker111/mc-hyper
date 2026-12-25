@@ -77,6 +77,26 @@ public class Arrays {
         }
         note(fields);
         note(thrown(() -> poke(null, 3)) + thrown(() -> poke(cells[0], 3)));
+        // Type tests of more classes than one compiled site holds, beside null, strings, boxes and arrays.
+        Object[] mixed = {new Cell(), new T0(), new T1(), new T2(), new T3(), new T4(), new T5(), new T6(), new T7(), new T8(), new T9(), null, "s", 7, new int[1], new String[1]};
+        long types = 0;
+        for (int k = 0; k < 40000; k++) types = types * 31 + kind(mixed[k % mixed.length]) + kind(mixed[(k / 64) % mixed.length]);
+        note(types);
+        note(thrown(() -> cast(mixed, 3000)) + thrown(() -> cast(new Object[] {new T1(), null}, 3000)));
+    }
+
+    interface Odd {}
+    static class T0 {} static final class T1 extends T0 implements Odd {} static final class T2 extends T0 {}
+    static final class T3 extends T0 implements Odd {} static final class T4 {} static final class T5 implements Odd {}
+    static final class T6 extends T0 {} static final class T7 {} static final class T8 implements Odd {} static final class T9 {}
+
+    static int kind(Object o) {
+        return (o instanceof T0 ? 1 : 0) + (o instanceof Odd ? 2 : 0) + (o instanceof Cell ? 4 : 0) + (o instanceof String ? 8 : 0)
+            + (o instanceof Object ? 16 : 0) + (o instanceof int[] ? 32 : 0);
+    }
+
+    static void cast(Object[] all, int times) {
+        for (int k = 0; k < times; k++) { T0 t = (T0) all[k % 2 == 0 || k < 2000 ? 1 % all.length : k % all.length]; if (t != null) t.hashCode(); }
     }
 
     static int walk(int[] a, int end) {

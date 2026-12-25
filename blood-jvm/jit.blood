@@ -72,6 +72,8 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             }
         } else if op >= 0xb2u8 && op <= 0xb5u8 {
             site.kind = if op >= 0xb4u8 { SITE_FIELD } else { SITE_STATIC }
+        } else if op == 0xc0u8 || op == 0xc1u8 {
+            site.kind = SITE_TYPE
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
             if known != LEAF_SITE && known != POLY_SITE {
@@ -145,7 +147,7 @@ priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> J
 /// @derived JVMS §2.6 frames
 @inline
 priv fn jit_may_run(op: u8) -> bool {
-    op <= 0x52u8 || (op >= 0x54u8 && op <= 0xabu8) || (op >= 0xb2u8 && op <= 0xb9u8) || op == 0xbeu8 || (op >= 0xc6u8 && op <= 0xc8u8)
+    op <= 0x52u8 || (op >= 0x54u8 && op <= 0xabu8) || (op >= 0xb2u8 && op <= 0xb9u8) || (op >= 0xbeu8 && op <= 0xc1u8 && op != 0xbfu8) || (op >= 0xc6u8 && op <= 0xc8u8)
 }
 
 /// Put `value` in cell `word` of a site; false when it was there already.
@@ -155,6 +157,21 @@ priv fn jit_set_cell(cell: u64, word: u64, value: u64) -> bool needs { AotBridge
     if AotBridgeC.jit_peek(at) == value { return false }
     AotBridgeC.jit_poke(at, value)
     true
+}
+
+/// Give a type site the answer the interpreter remembers for `id`'s class.
+/// @derived JVMS §6.5.instanceof
+priv fn jit_link_type(state: VmState, cell: u64, is_test: bool, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
+    let .Instance { idx: at } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    let .Some(answer) = known_type_answer(state, cidx, idx, id) else { return false }
+    if !is_test && !answer { return false }
+    let key = state.heap.instances.view_of()[at.to_u64()].class_id.to_u64() + 1u64
+    for way in 0u64..TYPE_WAYS {
+        let held = AotBridgeC.jit_peek(cell + way * 8u64) & 0xffffffffu64
+        if held == key { return false }
+        if held == 0u64 { return jit_set_cell(cell, way, key | (if answer { 1u64 << 32u64 } else { 0u64 })) }
+    }
+    false
 }
 
 /// Compiled code of method `number` found the site at `pc` unlinked: link it from what the interpreter has
@@ -173,6 +190,10 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     let hi = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 1u64].to_u64()
     let lo = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 2u64].to_u64()
     let idx = (hi << 8u64) | lo
+    if site.kind == SITE_TYPE {
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+        return id != 0u32 && jit_link_type(vm.state, site.cell, op == 0xc1u8, cidx, idx, id)
+    }
     let cache = site_get(vm.state, cidx, idx)
     if cache.key == 0u32 { return false }
     if site.kind == SITE_FIELD { return jit_set_cell(site.cell, 0u64, cache.slot.to_u64() + 1u64) }

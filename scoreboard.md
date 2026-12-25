@@ -93,6 +93,8 @@ Known gap: a class in the default package named like a primitive descriptor (`B`
 
 Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the first 400M ops of the same boot took 16.5 / 15.3 CPU seconds against 17.6 / 17.3 before, two alternating runs each.
 
+Compiled type checks (`checkcast`/`instanceof`) followed: 13/13 conformance and 23/23 unit tests compiling from the first call. A boot with compiled calls but without them had not reached `Preparing level` after 8.5 minutes at load 14–19, where the build without compiled calls did at 4m09s under another load, so compiled calls have not yet shortened startup.
+
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
 | What | Exact input | Before | After |

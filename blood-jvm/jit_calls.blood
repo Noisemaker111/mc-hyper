@@ -31,6 +31,9 @@ const SITE_CALL: u8 = 1u8
 const SITE_FIELD: u8 = 2u8
 const SITE_STATIC: u8 = 3u8
 const SITE_CONST: u8 = 4u8
+const SITE_TYPE: u8 = 5u8
+/// Receiver classes one `checkcast`/`instanceof` site answers without the interpreter.
+const TYPE_WAYS: u64 = 8u64
 
 /// What the compiler is told about an instruction that reads the constant pool.
 @derive(Copy)
@@ -254,6 +257,37 @@ priv fn jit_truncate(mut out: Vec<u8>, double: bool, wide: bool, pc: u64, epilog
     store_imm(mut out, true, TOP, -16i32, if wide { 1i32 } else { 0i32 })
 }
 
+/// `checkcast`/`instanceof` of an object: a cell is `class + 1 | answer << 32`, and a `checkcast` keeps only passes.
+/// Arrays, strings and boxes miss the table's field entries and stay interpreted.
+/// @derived JVMS §6.5.instanceof; Intel SDM vol. 2
+priv fn jit_type(mut out: Vec<u8>, is_test: bool, site: JitSite, epilogue: u64) {
+    let pc = site.pc
+    load32(mut out, RAX, TOP, -8i32)
+    emit(mut out, [0x85u8, 0xc0u8]) // test eax, eax
+    let null = jcc_fwd(mut out, CC_E) // passes a cast, and is 0 already
+    jit_lookup(mut out, JIT_FIELDS, CC_E, pc, epilogue)
+    load32(mut out, RSI, RCX, 24i32)
+    emit(mut out, [0xffu8, 0xc6u8]) // inc esi
+    mov_imm64(mut out, RDX, site.cell)
+    let hits: Vec<u64> = []
+    for way in 0u64..TYPE_WAYS {
+        mem(mut out, 0u8, false, false, 0x39u8, RSI, RDX, (way * 8u64).to_i32())
+        let other = jcc_fwd(mut out, CC_NE)
+        load32(mut out, RAX, RDX, (way * 8u64 + 4u64).to_i32())
+        hits.push(jmp_fwd(mut out))
+        patch_rel(mut out, other, out.len())
+    }
+    jit_ask_link(mut out, pc, epilogue)
+    for hit in hits.view_of() { patch_rel(mut out, hit, out.len()) }
+    if is_test {
+        patch_rel(mut out, null, out.len())
+        store64(mut out, RAX, TOP, -8i32)
+        store_imm(mut out, true, TOP, -16i32, 0i32)
+    } else {
+        patch_rel(mut out, null, out.len())
+    }
+}
+
 /// The instruction at `site.pc`, which reads the constant pool.
 /// @derived JVMS §6.5 instructions
 priv fn jit_site_op(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue: u64) {
@@ -263,6 +297,8 @@ priv fn jit_site_op(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilog
         jit_field(mut out, op == 0xb5u8, site, epilogue)
     } else if site.kind == SITE_STATIC {
         jit_static(mut out, op == 0xb3u8, site, epilogue)
+    } else if site.kind == SITE_TYPE {
+        jit_type(mut out, op == 0xc1u8, site, epilogue)
     } else {
         store_imm(mut out, true, TOP, 0i32, site.tag)
         mov_imm64(mut out, RAX, site.bits)
