@@ -110,7 +110,7 @@ Fix after that boot: compiled code that paused for a reference or link could not
 
 A sampled profile of world preparation after these fixes (bj with symbols, one boot, about 26,600 samples): 80% in compiled code itself, 5.5% filling the reference table, about 14% in the rest of the VM. Exits are no longer the main cost; the code the templates emit is.
 
-First change for that: compiled code copies a 16-byte value as two 8-byte halves, so it no longer stalls reading what it just wrote in two pieces. `Bench`, five alternating rounds, median ns/op before → after: static call 26 → 22, virtual 25 → 26, interface 39 → 36, field 13 → 11, static field 12 → 9, array 16 → 13. 13/13 conformance, 23/23 unit tests; not yet timed on a boot.
+First change for that: compiled code copies a 16-byte value as two 8-byte halves, so it no longer stalls reading what it just wrote in two pieces. `Bench`, five alternating rounds, median ns/op before → after: static call 26 → 22, virtual 25 → 26, interface 39 → 36, field 13 → 11, static field 12 → 9, array 16 → 13. 13/13 conformance, 23/23 unit tests. Its boot (one run, load ~10–14) reached `Preparing level` at 190 CPU s and `Preparing start region` at 605 CPU s (15m11): 415 CPU s of world preparation against 490 for the previous build. Still no `Done` in 20 minutes.
 
 How far threads alone can go: stock HotSpot on the same server and host (load ~15, one run each) took 49.6 s from launch to `Done` on 8 CPUs (72 CPU s) and 95.9 s pinned to 1 CPU (62.5 CPU s), about 2x from cores. The busy host may understate it.
 
