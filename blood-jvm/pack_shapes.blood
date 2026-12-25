@@ -1,0 +1,182 @@
+/// What the game keeps ready about the shape of every block state, worked out here once a shape instead of once a state.
+/// Mojang's code asks the same questions of the same few hundred shapes for each of a pack's tens of thousands of states,
+/// twice at every start. A shape never changes, so its answers are kept with it.
+namespace jvm
+
+const SHAPE_CACHE: str = "net/minecraft/class_4970$$class_4971$$class_3752"
+const GAME_BLOCK: str = "net/minecraft/class_2248"
+const SHAPES: str = "net/minecraft/class_259"
+const IS_FULL: str = "method_9614"
+const SHAPE_ARG: str = "(Lnet/minecraft/class_265;)Z"
+/// A level with nothing in it and the place 0 0 0: what a state is asked about with no world around it.
+const NOWHERE: str = "Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;"
+/// Shapes kept before starting afresh: more than any pack's blocks have, so only shapes made on the fly get here.
+const MOST_SHAPES: u64 = 16384u64
+
+pub struct PackShapes {
+    /// Whether a shape fills its block.
+    full: Map<u32, bool>
+    /// Whether it reaches outside its block.
+    large: Map<u32, bool>
+    /// Its six faces, as the game's array of shapes.
+    faces: Map<u32, u32>
+    /// What each of its faces carries, as the game's array of six by three.
+    sturdy: Map<u32, u32>
+    /// What is kept from collection for the above.
+    held: Vec<u32>
+}
+
+/// @derived none
+pub fn PackShapes.none() -> PackShapes { PackShapes { full: Map.new(), large: Map.new(), faces: Map.new(), sturdy: Map.new(), held: [] } }
+
+/// @derived none
+priv fn shapes_answer(owner: str, name: str) -> bool { owner == SHAPE_CACHE && name == "<init>" || owner == GAME_BLOCK && name == IS_FULL }
+
+/// Whether a mod's hook is called from this method.
+/// @derived JVMS §6.5 invokestatic, invokevirtual
+priv fn calls_a_hook(c: LoadedClass, i: u64) -> bool {
+    let code = c.methods[i].bytecode.view_of()
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        if code[pc] >= 0xb6u8 && code[pc] <= 0xb9u8 {
+            let at: u64 = code[pc + 1u64].to_u64() << 8u64 | code[pc + 2u64].to_u64()
+            if c.cp_resolved[at] is .MemberRef { name, .. } && name.starts_with("blood_mixin$$") { return true }
+        }
+        let n = jit_insn_len(code, pc)
+        if n == 0u64 { return true }
+        pc += n
+    }
+    false
+}
+
+/// Whether this method is answered here: not when a mod has changed it or what it asks.
+/// @derived none
+priv fn takes_shapes(vm: Vm, c: LoadedClass, i: u64) -> bool {
+    if calls_a_hook(c, i) { return false }
+    for kind in ["1", "2", "3"] { if vm.state.image.classes.lookup("net/minecraft/class_5431$$$kind") is .Some(k) && k.flags == IMAGE_WOVEN { return false } }
+    true
+}
+
+/// @derived JNI NewGlobalRef
+priv fn hold_shape(mut vm: Vm, id: u32) {
+    vm.pin(id)
+    vm.state.image.shapes.held.push(id)
+}
+
+/// @derived JVMS §6.5 invokestatic
+priv fn static_yes(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if run_static(mut vm, class_name, key, args, sp, base)? is .Some(.Int { v }) { v != 0i32 } else { false }
+}
+
+/// @derived net/minecraft/world/level/block/Block.isShapeFullBlock
+priv fn fills_block(mut vm: Vm, shape: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.image.shapes.full.lookup(shape) is .Some(known) { return known }
+    if vm.state.image.shapes.held.len() > MOST_SHAPES {
+        let old = std.mem.replace(mut vm.state.image.shapes, PackShapes.none())
+        for id in old.held.view_of() { vm.unpin(id) }
+    }
+    hold_shape(mut vm, shape)
+    let whole = static_yes(mut vm, GAME_BLOCK, "$OWN_CODE$IS_FULL$SHAPE_ARG", [.Ref { id: shape }], sp, base)?
+    vm.state.image.shapes.full.insert(shape, whole)
+    whole
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase$Cache.isCollisionShapeLarge
+priv fn leaves_block(mut vm: Vm, shape: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.image.shapes.large.lookup(shape) is .Some(known) { return known }
+    let axes = call_static(mut vm, "net/minecraft/class_2350$$class_2351", "values()[Lnet/minecraft/class_2350$$class_2351;", [], sp, base)?
+    let out: bool = false
+    for axis in vm.objects_of(axes) {
+        let low = jval_as_double(call_on(mut vm, shape, "method_1091", "(Lnet/minecraft/class_2350$$class_2351;)D", [.Ref { id: axis }], sp, base)?)?
+        let high = jval_as_double(call_on(mut vm, shape, "method_1105", "(Lnet/minecraft/class_2350$$class_2351;)D", [.Ref { id: axis }], sp, base)?)?
+        if low < 0.0 || high > 1.0 { out = true }
+    }
+    hold_shape(mut vm, shape)
+    vm.state.image.shapes.large.insert(shape, out)
+    out
+}
+
+/// @derived net/minecraft/world/phys/shapes/Shapes.getFaceShape
+priv fn faces_of(mut vm: Vm, shape: u32, directions: [u32], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.image.shapes.faces.lookup(shape) is .Some(known) { return known }
+    let all: Vec<u32> = []
+    for d in directions { all.push(call_static(mut vm, SHAPES, "method_16344(Lnet/minecraft/class_265;Lnet/minecraft/class_2350;)Lnet/minecraft/class_265;", [.Ref { id: shape }, .Ref { id: d }], sp, base)?) }
+    let array = vm.state.heap.alloc_ref_array("[Lnet/minecraft/class_265;", move all)
+    hold_shape(mut vm, shape)
+    hold_shape(mut vm, array)
+    vm.state.image.shapes.faces.insert(shape, array)
+    array
+}
+
+/// @derived net/minecraft/world/level/block/SupportType.isSupporting
+priv fn sturdy_of(mut vm: Vm, state: u32, directions: [u32], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let empty: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2682", "field_12294") }
+    let origin: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2338", "field_10980") }
+    let shape = jval_as_ref(call_on(mut vm, state, "method_26222", "($NOWHERE)Lnet/minecraft/class_265;", [empty, origin], sp, base)?)?
+    if vm.state.image.shapes.sturdy.lookup(shape) is .Some(known) { return known }
+    let kinds = call_static(mut vm, "net/minecraft/class_5431", "values()[Lnet/minecraft/class_5431;", [], sp, base)?
+    let carries: Vec<i8> = []
+    for d in directions {
+        for kind in vm.objects_of(kinds) { carries.push(jval_as_int(call_on(mut vm, kind, "method_30367", "(Lnet/minecraft/class_2680;${NOWHERE}Lnet/minecraft/class_2350;)Z", [.Ref { id: state }, empty, origin, .Ref { id: d }], sp, base)?)?.to_i64().to_i8()) }
+    }
+    let array = vm.state.heap.alloc_byte_array(move carries)
+    hold_shape(mut vm, shape)
+    hold_shape(mut vm, array)
+    vm.state.image.shapes.sturdy.insert(shape, array)
+    array
+}
+
+/// Fills in what a state keeps. False when it is one the game refuses, which its own code is then left to say.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase$Cache.<init>
+priv fn fill_shape_cache(mut vm: Vm, cache: u32, state: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    for name in ["net/minecraft/class_2682", "net/minecraft/class_2338"] {
+        let .Some(cid) = vm.state.class_map.lookup(name) else { return false }
+        ensure_class_init(mut vm, cid, sp, base)?
+    }
+    let empty: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2682", "field_12294") }
+    let origin: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2338", "field_10980") }
+    let this: JvmVal = .Ref { id: state }
+    let block = jval_as_ref(call_on(mut vm, state, "method_26204", "()Lnet/minecraft/class_2248;", [], sp, base)?)?
+    let nobody: JvmVal = .Ref { id: call_static(mut vm, "net/minecraft/class_3726", "method_16194()Lnet/minecraft/class_3726;", [], sp, base)? }
+    let collides = call_on(mut vm, block, "method_9549", "(Lnet/minecraft/class_2680;${NOWHERE}Lnet/minecraft/class_3726;)Lnet/minecraft/class_265;", [this, empty, origin, nobody], sp, base)?
+    let shape = jval_as_ref(collides)?
+    let none = jval_as_int(call_on(mut vm, shape, "method_1110", "()Z", [], sp, base)?)? != 0i32
+    if !none && jval_as_int(call_on(mut vm, state, "method_49228", "()Z", [], sp, base)?)? != 0i32 { return false }
+    let directions = vm.objects_of(vm.static_object(SHAPE_CACHE, "field_16559"))
+    let solid = call_on(mut vm, state, "method_26216", "($NOWHERE)Z", [empty, origin], sp, base)?
+    let clear = call_on(mut vm, block, "method_9579", "(Lnet/minecraft/class_2680;$NOWHERE)Z", [this, empty, origin], sp, base)?
+    let dims = call_on(mut vm, block, "method_9505", "(Lnet/minecraft/class_2680;$NOWHERE)I", [this, empty, origin], sp, base)?
+    let hides = jval_as_int(call_on(mut vm, state, "method_26225", "()Z", [], sp, base)?)? != 0i32
+    let faces: u32 = 0u32
+    if hides {
+        let seen = jval_as_ref(call_on(mut vm, block, "method_9571", "(Lnet/minecraft/class_2680;$NOWHERE)Lnet/minecraft/class_265;", [this, empty, origin], sp, base)?)?
+        faces = faces_of(mut vm, seen, directions.view_of(), sp, base)?
+        vm.state.heap.gc.roots.push(faces)
+    }
+    let large = leaves_block(mut vm, shape, sp, base)?
+    let sturdy = sturdy_of(mut vm, state, directions.view_of(), sp, base)?
+    vm.state.heap.gc.roots.push(sturdy)
+    let stands = jval_as_ref(call_on(mut vm, state, "method_26220", "($NOWHERE)Lnet/minecraft/class_265;", [empty, origin], sp, base)?)?
+    let full = fills_block(mut vm, stands, sp, base)?
+    for (field, v) in [("field_16557", solid), ("field_16556", clear), ("field_16555", dims), ("field_16560", JvmVal.Ref { id: faces }), ("field_19360", collides), ("field_17651", jval_int(if large { 1i32 } else { 0i32 })), ("field_19429", JvmVal.Ref { id: sturdy }), ("field_20337", jval_int(if full { 1i32 } else { 0i32 }))] {
+        set_field(mut vm.state, vm.classes.view_of(), cache, field, v)
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/Block.isShapeFullBlock, BlockBehaviour$BlockStateBase.initCache
+priv fn try_shape_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.state.image.hands_over || !shapes_answer(owner, name) { return .None }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let done = try shape_answer(mut vm, owner, args, sp, base)
+    gc_leave(mut vm.state.heap, scope)
+    .Some(done?)
+}
+
+/// @derived none
+priv fn shape_answer(mut vm: Vm, owner: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner == GAME_BLOCK { return .Some(jval_int(if fills_block(mut vm, jval_as_ref(args[0u64])?, sp, base)? { 1i32 } else { 0i32 })) }
+    let cache = jval_as_ref(args[0u64])?
+    if !fill_shape_cache(mut vm, cache, jval_as_ref(args[1u64])?, sp, base)? { let _said = call_on(mut vm, cache, "$OWN_CODE<init>", "(Lnet/minecraft/class_2680;)V", [args[1u64]], sp, base)? }
+    .None
+}
