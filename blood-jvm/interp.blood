@@ -209,18 +209,27 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
     .Some((handler, ex))
 }
 
-/// Steps between `PACK_AT` lines: about a minute of interpreting.
-const REPORT_STEPS: u64 = 2_000_000_000u64
+/// Steps between looks at the clock for a `PACK_AT` line.
+const REPORT_STEPS: u64 = 20_000_000u64
 
-/// A long boot says where it is on stderr, so a run that is cut off still shows how far it got.
+/// A server that is booting or stalled says where it is on stderr every few seconds: the method it is
+/// in and the frames that called it, so a run that is cut off or lags still shows what it was doing.
 /// @derived JVMS §2.6 frames
 priv fn report_progress(mut state: VmState, classes: [LoadedClass]) needs { AotBridgeC } {
-    let depth = state.call_stack.len()
-    if depth == 0u64 { return }
-    let .Method { cid, midx } = state.call_stack.view_of()[depth - 1u64] else { return }
     state.next_report = state.ops_executed + REPORT_STEPS
-    let seconds = (std.perf.now_ns() - state.started_ns) / 1_000_000_000u64
-    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} in ${classes[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key}"
+    let now = std.perf.now_ns()
+    if now - state.reported_ns < 5_000_000_000u64 { return }
+    let frames: Vec<str> = []
+    let depth = state.call_stack.len()
+    for i in 0u64..std.num.min(depth, 12u64) {
+        let .Method { cid, midx } = state.call_stack.view_of()[depth - 1u64 - i] else { continue }
+        frames.push(classes[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key.clone())
+    }
+    if frames.is_empty() { return }
+    state.reported_ns = now
+    let seconds = (now - state.started_ns) / 1_000_000_000u64
+    let at = std.text.join(frames, " < ")
+    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} in $at"
     AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
 }
 
