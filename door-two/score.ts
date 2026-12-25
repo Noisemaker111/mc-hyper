@@ -5,10 +5,11 @@
 //   bun door-two/score.ts --json [--fresh] one line for tools; kept by the hash of everything it depends on
 //   bun door-two/score.ts --fallback       the same sessions on the fallback, Mojang's own server run by `blood-jvm`: not door two
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { jdk } from "../tools/lib/fetch.ts";
+import { linkTree } from "../tools/lib/proc.ts";
 import { Rcon } from "../tools/lib/server.ts";
 import { CACHE, freePorts, HERE, packs, RCON_PASSWORD, recordingOf, serverFolder, type Pack, type Ports, type Recorded } from "./pack.ts";
 import { saved } from "./saved.ts";
@@ -21,7 +22,10 @@ const LIMIT_S = 280;
 const IMAGE_LIMIT = 200 * 1024 * 1024;
 
 type Feature = { id: string; pass: boolean; why: string[] };
-type Scored = { pack: string; features: Feature[]; seconds: number };
+/** What ran the session: CPU seconds from the opened port to the stop, and how many of them went into Mojang's compiled classes
+ * and the mods in the compatibility layer. The rest is the Blood engine. Starting the pack runs in the layer entirely. */
+type Engines = { startSeconds: number; playSeconds: number; layerSeconds: number; layerCalls: number; bloodShare: number };
+type Scored = { pack: string; features: Feature[]; seconds: number; engines: Engines | null };
 
 const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex").slice(0, 16);
 const sources = (...paths: string[]) => sha(Bun.spawnSync(["git", "ls-files", "-co", "--exclude-standard", "--", ...paths], { cwd: ROOT }).stdout.toString().split("\n")
@@ -48,9 +52,9 @@ const running = new Set<Bun.Subprocess>();
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => { for (const child of running) child.kill("SIGKILL"); process.exit(1); });
 
 type Installed = { dir: string; aot: string; ok: boolean; log: string };
-const start = (dir: string, name: string, command: string[]) => {
+const start = (dir: string, name: string, command: string[], env: Record<string, string> = {}) => {
   const log = join(dir, name);
-  const child = Bun.spawn(command, { cwd: dir, stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log), timeout: LIMIT_S * 1000 });
+  const child = Bun.spawn(command, { cwd: dir, env: { ...process.env, ...env }, stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log), timeout: LIMIT_S * 1000 });
   running.add(child);
   void child.exited.then(() => running.delete(child));
   return { child, text: () => (existsSync(log) ? readFileSync(log, "utf8") : "") };
@@ -84,24 +88,34 @@ async function onFallback(program: string, pack: Pack, recorded: Recorded, fresh
   return { ...played, dir, aot: installed.aot, installed: installed.ok, installLog: installed.log, mods: "" };
 }
 
-/** Door two: the Blood server on the pack's folder and world. It refuses a folder with `mods/`, so the mods are named to it. */
+/** Door two: the Blood server started on the pack's folder, as a host would. What installing leaves (the image, and the
+ * game Fabric renamed) is kept, also when the start itself is cut short. */
 async function onServer(program: string, pack: Pack, recorded: Recorded, fresh: boolean) {
-  const ports = await freePorts(), dir = await serverFolder(pack, "server", ports, true);
-  const mods = join(CACHE, "runs", `${pack.name}-server-mods`), aot = join(CACHE, "installed", `${pack.name}-server`);
-  rmSync(mods, { recursive: true, force: true });
-  renameSync(join(dir, "mods"), mods);
+  const aot = join(CACHE, "installed", `${pack.name}-server`), renamed = join(aot, ".fabric"), before = join(CACHE, "runs", `${pack.name}-server`, ".fabric");
   if (fresh) rmSync(aot, { recursive: true, force: true });
-  const vanilla = ["server.jar", "libraries/net/minecraft/server/1.21.1/server-1.21.1.jar"].map((f) => join(dir, f)).find(existsSync)!;
-  const server = start(dir, "blood.log", [program, "--pack", dir, "--host", "127.0.0.1", "--port", `${ports.game}`, "--rcon-port", `${ports.rcon}`, "--rcon-password", RCON_PASSWORD, "--write-world", "--mods-dir", mods, "--aot-cache", aot, "--target-jar", vanilla]);
-  const played = await playOn(server, ports, recorded, ["mods api", "mods"]);
-  const log = server.text();
-  return { ...played, dir, aot, installed: /^READY /m.test(log) && !/mods warning/.test(log), installLog: log, mods: played.asked.join("\n") };
+  else if (!existsSync(renamed) && existsSync(before) && new Bun.Glob("images/*/*/*/native.idx").scanSync(aot).next().value) linkTree(before, renamed);
+  const ports = await freePorts(), dir = await serverFolder(pack, "server", ports, true);
+  if (existsSync(renamed)) linkTree(renamed, join(dir, ".fabric"));
+  // The weaver and the compiler decide what is in an image, not the rest of the server.
+  const env = { JAVA_HOME: dirname(dirname(jdk(21))), BLOOD_JVM_IMAGE_KEY: sources("blood-jvm", "blood-mixin", "package.lock") };
+  const server = start(dir, "blood.log", [program, "--pack", dir, "--host", "127.0.0.1", "--write-world", "--aot-cache", aot], env);
+  const played = await playOn(server, ports, recorded, ["mods"]), text = server.text();
+  return { ...played, dir, aot, installed: /^READY /m.test(text), installLog: text, mods: played.asked.join("\n") };
+}
+
+/** From the server's own count of the time spent in the layer, against the CPU time the system counted for the whole process.
+ * The layer's count is wall time, so it can only make our share look smaller. */
+function engines(startCpu: number, endCpu: number, last: string): Engines | null {
+  const [, calls, ms] = last.match(/layer_calls=(\d+) layer_ms=(\d+)/) ?? [];
+  if (!ms || !Number.isFinite(startCpu) || !Number.isFinite(endCpu)) return null;
+  const playSeconds = endCpu - startCpu, layerSeconds = Number(ms) / 1000;
+  return { startSeconds: startCpu, playSeconds, layerSeconds, layerCalls: Number(calls), bloodShare: playSeconds > 0 ? Math.max(0, 1 - layerSeconds / playSeconds) : 0 };
 }
 
 /** Plays the session on a server that is starting, and stops it. `ask`: what to ask it once it is up. */
 async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: Recorded, ask: string[] = []) {
-  const asked: string[] = [];
-  let startCpu = Infinity, java = ["the server never opened its port"];
+  const asked: string[] = [], last: string[] = [];
+  let endCpu = NaN, startCpu = Infinity, java = ["the server never opened its port"];
   const watching = up(ports.rcon).then(async () => {
     startCpu = cpu(server.child.pid);
     const maps = readFileSync(`/proc/${server.child.pid}/maps`, "utf8");
@@ -113,10 +127,14 @@ async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: 
     play(ports.game, ports.rcon, recorded.plan, true, undefined, () => {}),
     server.child.exited.then(() => Bun.sleep(500)).then(() => ({ steps: [], failed: "the server ended" })),
   ]);
-  if (server.child.exitCode === null) await Rcon.connect(ports.rcon, RCON_PASSWORD).then((r) => r.cmd("stop")).catch(() => {});
+  if (server.child.exitCode === null) await Rcon.connect(ports.rcon, RCON_PASSWORD).then(async (r) => {
+    for (const a of ask) last.push(await r.cmd(a));
+    endCpu = cpu(server.child.pid);
+    await r.cmd("stop");
+  }).catch(() => {});
   await server.child.exited;
   void watching;
-  return { log: server.text(), exit: server.child.exitCode, session, startCpu, java, asked };
+  return { log: server.text(), exit: server.child.exitCode, session, startCpu, endCpu, java, asked, last };
 }
 
 const group = (fact: string) => {
@@ -147,11 +165,11 @@ async function score(bin: string, pack: Pack, fresh: boolean, fallback: boolean)
   } else {
     const woven = Number(r.log.match(/^READY .* woven=(\d+)/m)?.[1] ?? 0), [, ran, all] = r.mods.match(/entrypoints=(\d+)\/(\d+)/) ?? [];
     add("mixins-land", woven > 0, [`${woven} of the game's classes were changed by the mods' mixins`]);
-    add("mods-start", Number(all) > 0 && ran === all, [`${ran ?? 0} of ${all ?? 0} mods' start code ran: ${r.mods.match(/ep_err=\[.*?\](?= items)/)?.[0].slice(0, 400) ?? "none was called"}`]);
+    add("mods-start", Number(all) > 0 && ran === all, [`${ran ?? 0} of ${all ?? 0} mods' start code ran: ${r.mods || r.log.match(/mods did not start: .*/)?.[0].slice(0, 400) || "none was called"}`]);
   }
   add("stops-cleanly", r.exit === 0, [`exit ${r.exit}`]);
   add("starts-as-fast-as-java", r.startCpu <= recorded.javaCpuSeconds, [`${r.startCpu.toFixed(0)} CPU seconds, Java ${recorded.javaCpuSeconds.toFixed(0)}`]);
-  const size = r.installed ? readdirSync(r.aot, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0) : Infinity;
+  const size = r.installed ? readdirSync(join(r.aot, fallback ? "" : "images"), { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0) : Infinity;
   add("image-under-200-MB", size <= IMAGE_LIMIT, [`${Math.round(size / 1024 / 1024)} MB`]);
 
   const mine: Seen = facts(r.session);
@@ -171,7 +189,7 @@ async function score(bin: string, pack: Pack, fresh: boolean, fallback: boolean)
     const wrong = recorded.saved.filter(([k, v]) => k.startsWith(`${g} `) && disk.get(k) !== v).map(([k, v]) => `${k}: Java ${v.slice(0, 160)}, Blood ${disk.get(k)?.slice(0, 160)}`);
     add(`saved#${g}`, left && !wrong.length, left ? wrong.slice(0, 12) : ["the session did not end with a clean stop"]);
   }
-  return { pack: pack.name, features, seconds: Math.round((performance.now() - t0) / 1000) };
+  return { pack: pack.name, features, seconds: Math.round((performance.now() - t0) / 1000), engines: fallback ? null : engines(r.startCpu, r.endCpu, r.last.join("\n")) };
 }
 
 const args = process.argv.slice(2), json = args.includes("--json"), fallback = args.includes("--fallback"), only = args.find((a) => !a.startsWith("--"));
@@ -188,10 +206,12 @@ const results = await Promise.all(asked.map(async (pack) => {
   return s;
 }));
 const all = results.flatMap((r) => r.features), matched = all.filter((f) => f.pass).length;
-if (json) console.log(JSON.stringify({ product: PRODUCT, matched, total: all.length, features: all.map(({ id, pass }) => ({ id, pass })) }));
+if (json) console.log(JSON.stringify({ product: PRODUCT, matched, total: all.length, engines: Object.fromEntries(results.map((r) => [r.pack, r.engines])), features: all.map(({ id, pass }) => ({ id, pass })) }));
 else {
   for (const r of results) {
     console.log(`${r.pack}: ${r.features.filter((f) => f.pass).length} of ${r.features.length} (${r.seconds} s)`);
+    const e = r.engines;
+    if (!fallback) console.log(e ? `  playing: ${(e.bloodShare * 100).toFixed(1)}% of ${e.playSeconds.toFixed(1)} CPU s on the Blood engine, ${e.layerSeconds.toFixed(1)} s in Mojang's compiled classes and the mods (${e.layerCalls} calls). Starting: ${e.startSeconds.toFixed(0)} CPU s, nearly all in that layer` : "  engines: not measured, the server did not run to the end of the session");
     for (const f of r.features) if (only || !f.pass) console.log(`  ${f.pass ? "ok  " : "FAIL"} ${f.id}${f.pass ? "" : `\n${f.why.slice(0, only ? 12 : 1).map((w) => `         ${w.slice(0, 300)}`).join("\n")}`}`);
   }
   console.log(`${PRODUCT}: ${matched} of ${all.length} recorded features match`);

@@ -71,6 +71,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     if image {
         // Fabric chooses and remaps its own class path, so the image is woven behind its loader (`pack_image.blood`).
         vm.state.image.on = true
+        vm.state.image.built_by = image_builder()
         vm.state.image.install_only = opts.install_only
         vm.state.image.cache_root = if opts.aot_cache.starts_with("/") { opts.aot_cache.clone() } else { jvm_cache_root() }
         vm.state.image.loader = spec.loader_detail.clone()
@@ -186,6 +187,90 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
         }
     }
 }
+
+/// @derived none
+priv fn image_builder() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let named = std.sys.Env.var("BLOOD_JVM_IMAGE_KEY")
+    if named is .Some(_) { named } else { running_binary_stamp() }
+}
+
+/// A VM that hosts a pack inside another program: the pack's own loader runs up to the server its `main` makes, and
+/// hands that server over instead of starting its loop (`PackImage.server`). The mods' code and the game's own classes
+/// they attach to then run only when the program calls into the VM.
+/// @derived net/minecraft/server/Main.main
+pub fn embed_pack(spec: PackSpec, aot_cache: str) -> Vm needs { std.sys.Fs, std.sys.Env, AotBridgeC, HostLibs } {
+    let archives = ordered_pack_archives(spec)
+    let built = build_cached_classpath(archives.view_of(), !spec.module_path_jars.is_empty(), "", jvm_cache_root())
+    let vm = Vm.new()
+    vm.state.max_steps = 100_000_000_000u64
+    vm.set_pack_root(spec.pack_dir.clone())
+    vm.state.image.on = true
+    vm.state.image.built_by = image_builder()
+    vm.state.image.hands_over = true
+    vm.state.image.cache_root = aot_cache.clone()
+    vm.state.image.loader = spec.loader_detail.clone()
+    for sp in spec.sys_props.view_of() { vm.set_sys_prop(sp.0, sp.1) }
+    vm.set_classpath(built.0)
+    vm.state.green.embedded = true
+    vm
+}
+
+/// Runs the embedded pack's `main` until it has made its server. The answer is what stopped it, or "".
+/// @derived net/minecraft/server/Main.main
+pub fn Vm.boot_pack(mut vm: Vm, spec: PackSpec) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } {
+    let booted = try boot_jdk(mut vm)
+    if booted is .Err(err) { return "the JDK's classes did not start: ${pack_failure(vm, err)}" }
+    let refs: Vec<u32> = []
+    for a in spec.program_args.view_of() { refs.push(vm.state.heap.alloc_string(a.clone())) }
+    let args = vm.state.heap.alloc_ref_array("[Ljava/lang/String;", move refs)
+    let ran = try vm.invoke_static(spec.main_class, "main", "([Ljava/lang/String;)V", [.Ref { id: args }])
+    if ran is .Err(err) { return pack_failure(vm, err) }
+    if vm.state.image.server == 0u32 {
+        // The game's `main` logs what stopped it and returns.
+        for line in vm.state.world.event_log.view_of() { if line.contains("ERROR]") || line.contains("uncaught in thread") { return line.clone() } }
+        return "the pack's main ended without making a server"
+    }
+    ""
+}
+
+/// What went wrong in a call, with Java's own message and where it was thrown.
+/// @derived JVMS §2.10
+pub fn Vm.failure(vm: Vm, err: JvmError) -> str { pack_failure(vm, err) }
+
+/// @derived JVMS §6.5 putfield
+pub fn Vm.set_object_field(mut vm: Vm, obj: u32, field: str, value: u32) { set_field(mut vm.state, vm.classes.view_of(), obj, field, .Ref { id: value }) }
+
+/// @derived JVMS §6.5 newarray
+pub fn Vm.byte_array(mut vm: Vm, bytes: [u8]) -> u32 { new_bytes(mut vm, bytes) }
+
+/// What a Java byte array holds.
+/// @derived JVMS §6.5 baload
+pub fn Vm.bytes_of(vm: Vm, array: u32) -> Vec<u8> { try { java_byte_array(vm, .Ref { id: array })? } catch { _ => [] } }
+
+/// @derived java/lang/String
+pub fn Vm.text_of(vm: Vm, text: u32) -> str { try { heap_read_string(vm.state.heap, text)? } catch { _ => "" } }
+
+/// @derived JVMS §2.10
+priv fn pack_failure(vm: Vm, err: JvmError) -> str {
+    let what = match err {
+        .UncaughtException { ref_id, .. } => fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+        other => fmt_jvm_err(other)
+    }
+    let at = std.text.join(vm.state.unwound_stack.slice(0u64, std.num.min(6u64, vm.state.unwound_stack.len())), " < ")
+    "$what at $at"
+}
+
+/// The object a static field of a loaded class holds, 0 when there is none.
+/// @derived JVMS §6.5 getstatic
+pub fn Vm.static_object(vm: Vm, class_name: str, field: str) -> u32 {
+    let .Some(cid) = vm.state.class_map.lookup(class_name) else { return 0u32 }
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup(field) else { return 0u32 }
+    if vm.state.statics.view_of()[cid.to_u64()].view_of()[slot] is .Ref { id } { id } else { 0u32 }
+}
+
+/// The object a field of `obj` holds, 0 when there is none.
+/// @derived JVMS §6.5 getfield
+pub fn Vm.object_field(vm: Vm, obj: u32, field: str) -> u32 { ref_field(vm, obj, field) }
 
 /// @derived net/minecraft/CrashReport.saveToFile: a server's reports land in `crash-reports/`
 priv fn count_crash_reports(pack_dir: str) -> u64 needs { std.sys.Fs } {

@@ -1,0 +1,275 @@
+/// Joining a pack: which mods, registries, tags and channels a client must agree on is decided by the mods' own code, so the
+/// configuration phase is answered by the game's `Connection` in the compatibility layer, which the mods have changed. The
+/// Blood server keeps the socket, the login, compression and everything from the moment the player enters the world.
+namespace mc_proto
+
+const CONNECTION: str = "net/minecraft/class_2535"
+const PIPELINE: str = "Lio/netty/channel/ChannelPipeline;"
+const FABRIC_LAUNCHER: str = "net/fabricmc/loader/impl/launch/FabricLauncherBase"
+const LOGIN_STATE: str = "net/minecraft/class_3248$$class_3249"
+
+/// One client that is being configured, and the objects that do it.
+priv struct ModJoin {
+    conn_id: u64
+    connection: u32
+    channel: u32
+    pinned: Vec<u32>
+}
+
+/// A packet between a client and the pack.
+priv struct PackPacket {
+    conn_id: u64
+    packet_id: i32
+    payload: Vec<u8>
+}
+
+priv struct JoinAsk {
+    conn_id: u64
+    name: str
+    uuid: Vec<u8>
+}
+
+pub struct PackJoins {
+    asked: Vec<JoinAsk>
+    inbound: Vec<PackPacket>
+    active: Vec<ModJoin>
+}
+
+/// What stopped the layer.
+priv enum PackFault { Stopped { why: str } }
+
+/// @derived none
+pub fn PackJoins.empty() -> PackJoins { PackJoins { asked: [], inbound: [], active: [] } }
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn ModPack.must(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack.error = ""
+    let said = pack.ask(obj, method, descriptor, args)
+    if !pack.error.is_empty() { fail .Stopped { why: pack.error.clone() } }
+    if obj == 0u32 { fail .Stopped { why: "$method: called on nothing" } }
+    said
+}
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn ModPack.object(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.must(obj, method, descriptor, args)? is .Some(.Ref { id }) { id } else { 0u32 }
+}
+
+/// @derived JVMS §6.5 invokestatic
+priv fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let t0 = std.perf.now_ns()
+    let said = try pack.vm[0u64].invoke_static(class_name, method, descriptor, args)
+    pack.layer_ns += std.perf.now_ns() - t0
+    pack.layer_calls += 1u64
+    match said {
+        .Ok(v) => v
+        .Err(e) => fail .Stopped { why: "$class_name.$method: ${pack.vm.view_of()[0u64].failure(e)}" }
+    }
+}
+
+/// A class of the game, through the pack's own class loader, so it is the one the mods changed.
+///
+/// @derived java/lang/ClassLoader.loadClass
+priv fn ModPack.game_class(mut pack: ModPack, name: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let launcher = pack.static_call(FABRIC_LAUNCHER, "getLauncher", "()Lnet/fabricmc/loader/impl/launch/FabricLauncher;", [])?
+    let .Some(.Ref { id: running }) = launcher else { fail .Stopped { why: "no Fabric launcher" } }
+    let loader = pack.object(running, "getTargetClassLoader", "()Ljava/lang/ClassLoader;", [])?
+    let text = pack.vm[0u64].state.heap.alloc_string(name.replace("/", "."))
+    let _class = pack.must(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: text }])?
+    let ready = try pack.vm[0u64].init_class(name)
+    if ready is .Err(e) { fail .Stopped { why: "$name: ${pack.vm.view_of()[0u64].failure(e)}" } }
+}
+
+/// @derived JVMS §6.5 new, invokespecial
+priv fn ModPack.make(mut pack: ModPack, mut pinned: Vec<u32>, class_name: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack.game_class(class_name)?
+    let t0 = std.perf.now_ns()
+    let made = try pack.vm[0u64].new_instance(class_name, descriptor, args)
+    pack.layer_ns += std.perf.now_ns() - t0
+    pack.layer_calls += 1u64
+    match made {
+        .Ok(id) => {
+            pinned.push(id)
+            id
+        }
+        .Err(e) => fail .Stopped { why: "new $class_name: ${pack.vm.view_of()[0u64].failure(e)}" }
+    }
+}
+
+/// @derived java/util/UUID.getMostSignificantBits
+priv fn uuid_half(uuid: [u8], at: u64) -> i64 {
+    let bits = 0u64
+    for i in at..at + 8u64 { bits = (bits << 8u64) | uuid[i].to_u64() }
+    bits.to_i64()
+}
+
+/// The connection as the game's own listener sets it up, on a channel in memory, brought through the handshake to the end
+/// of the login. The Blood server has let the player in already, so the login's answer is not sent again.
+///
+/// @derived net/minecraft/server/network/ServerConnectionListener$1.initChannel, ServerLoginPacketListenerImpl.finishLoginAndWaitForClient
+priv fn ModPack.connect(mut pack: ModPack, ask: JoinAsk) -> ModJoin needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let pinned: Vec<u32> = []
+    let server: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].state.image.server }
+    let none: jvm.JvmVal = .Ref { id: 0u32 }
+    pack.game_class("net/minecraft/class_2598")?
+    let serverbound: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2598", "field_11941") }
+    let connection = pack.make(mut pinned, CONNECTION, "(Lnet/minecraft/class_2598;)V", [serverbound])?
+    let channel = pack.make(mut pinned, "io/netty/channel/embedded/EmbeddedChannel", "()V", [])?
+    let pipeline = pack.object(channel, "pipeline", "()$PIPELINE", [])?
+    let _serial = pack.static_call(CONNECTION, "method_48311", "(${PIPELINE}Lnet/minecraft/class_2598;ZLnet/minecraft/class_8762;)V", [.Ref { id: pipeline }, serverbound, .Int { v: 0i32 }, none])?
+    let _handler = pack.must(connection, "method_53859", "($PIPELINE)V", [.Ref { id: pipeline }])?
+    let handshake = pack.make(mut pinned, "net/minecraft/class_3246", "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/class_2535;)V", [server, .Ref { id: connection }])?
+    let _active = pack.must(pipeline, "fireChannelActive", "()$PIPELINE", [])?
+    let _listens = pack.must(connection, "method_52912", "(Lnet/minecraft/class_2547;)V", [.Ref { id: handshake }])?
+    let join = ModJoin { conn_id: ask.conn_id, connection, channel, pinned: move pinned }
+
+    // @derived net/minecraft/network/protocol/handshake/ClientIntentionPacket: protocol 767, address, port, LOGIN
+    let intention = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut intention, 767)
+    write_string(mut intention, "localhost")
+    intention.push_byte(0x63u8)
+    intention.push_byte(0xddu8)
+    write_varint(mut intention, 2)
+    pack.feed(join, 0, intention.view_of())?
+    let login = pack.object(connection, "method_10744", "()Lnet/minecraft/class_2547;", [])?
+    if login == 0u32 { fail .Stopped { why: "the game refused the handshake" } }
+
+    let high: jvm.JvmVal = .Long { v: uuid_half(ask.uuid.view_of(), 0u64) }
+    let low: jvm.JvmVal = .Long { v: uuid_half(ask.uuid.view_of(), 8u64) }
+    let id = pack.make(mut join.pinned, "java/util/UUID", "(JJ)V", [high, low])?
+    let name = pack.vm[0u64].state.heap.alloc_string(ask.name.clone())
+    let profile = pack.make(mut join.pinned, "com/mojang/authlib/GameProfile", "(Ljava/util/UUID;Ljava/lang/String;)V", [.Ref { id }, .Ref { id: name }])?
+    let done = pack.make(mut join.pinned, "net/minecraft/class_2901", "(Lcom/mojang/authlib/GameProfile;Z)V", [.Ref { id: profile }, .Int { v: 1i32 }])?
+    let _sent = pack.must(connection, "method_10743", "(Lnet/minecraft/class_2596;)V", [.Ref { id: done }])?
+    let _answered = pack.drain(join)?
+    pack.game_class(LOGIN_STATE)?
+    let switching = pack.vm.view_of()[0u64].static_object(LOGIN_STATE, "field_45032")
+    pack.vm[0u64].set_object_field(login, "field_45029", profile)
+    pack.vm[0u64].set_object_field(login, "field_14163", switching)
+    pack.feed(join, 3, [])?
+    join
+}
+
+/// @derived io/netty/channel/embedded/EmbeddedChannel.writeInbound
+priv fn ModPack.feed(mut pack: ModPack, join: ModJoin, packet_id: i32, payload: [u8]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
+    encode_frame(mut frame, packet_id, payload, -1)
+    let bytes = pack.vm[0u64].byte_array(frame.view_of())
+    let buffer = pack.static_call("io/netty/buffer/Unpooled", "wrappedBuffer", "([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: bytes }])?
+    let .Some(.Ref { id }) = buffer else { fail .Stopped { why: "no buffer" } }
+    let messages = pack.vm[0u64].state.heap.alloc_ref_array("[Ljava/lang/Object;", [id])
+    let _in = pack.must(join.channel, "writeInbound", "([Ljava/lang/Object;)Z", [.Ref { id: messages }])?
+}
+
+/// What the game has written for this client.
+///
+/// @derived io/netty/channel/embedded/EmbeddedChannel.readOutbound
+priv fn ModPack.drain(mut pack: ModPack, join: ModJoin) -> Vec<PackPacket> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let raw: Vec<u8> = []
+    loop {
+        let buffer = pack.object(join.channel, "readOutbound", "()Ljava/lang/Object;", [])?
+        if buffer == 0u32 { break }
+        pack.vm[0u64].pin(buffer)
+        let size = if pack.must(buffer, "readableBytes", "()I", [])? is .Some(.Int { v }) { v } else { 0i32 }
+        let room: Vec<u8> = Vec.with_capacity(size.to_u64())
+        for _i in 0i32..size { room.push(0u8) }
+        let bytes = pack.vm[0u64].byte_array(room.view_of())
+        pack.vm[0u64].pin(bytes)
+        let _read = pack.must(buffer, "readBytes", "([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: bytes }])?
+        for b in pack.vm.view_of()[0u64].bytes_of(bytes) { raw.push(b) }
+        let _freed = pack.must(buffer, "release", "()Z", [])?
+        pack.vm[0u64].unpin(bytes)
+        pack.vm[0u64].unpin(buffer)
+    }
+    let out: Vec<PackPacket> = []
+    let at = 0u64
+    while at < raw.len() {
+        let decoded = try try_decode_frame(raw.view_of()[at..raw.len()], -1)
+        let .Ok(.Some(frame)) = decoded else { fail .Stopped { why: "the game wrote a broken frame" } }
+        at += frame.consumed
+        out.push(PackPacket { conn_id: join.conn_id, packet_id: frame.packet_id, payload: frame.payload.view_of().to_vec() })
+    }
+    out
+}
+
+/// The game's reason when it has hung up.
+///
+/// @derived net/minecraft/network/Connection.getDisconnectionDetails
+priv fn ModPack.hung_up(mut pack: ModPack, join: ModJoin) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.must(join.connection, "method_10758", "()Z", [])? is .Some(.Int { v }) && v != 0i32 { return "" }
+    let details = pack.object(join.connection, "method_60926", "()Lnet/minecraft/class_9812;", [])?
+    if details == 0u32 { return "disconnected" }
+    let reason = pack.object(details, "comp_2853", "()Lnet/minecraft/class_2561;", [])?
+    let text = pack.object(reason, "getString", "()Ljava/lang/String;", [])?
+    "disconnected: ${pack.vm.view_of()[0u64].text_of(text)}"
+}
+
+/// @derived none
+priv fn ModPack.forget(mut pack: ModPack, conn_id: u64) needs { jvm.AotBridgeC } {
+    let at = for i in 0u64..pack.joins.active.len() { if pack.joins.active.view_of()[i].conn_id == conn_id { break i } } else { return }
+    let .Ok(join) = try pack.joins.active.remove(at) else { return }
+    for id in join.pinned.view_of() { pack.vm[0u64].unpin(id) }
+}
+
+/// One client's turn: its join or its packets, then what the game answers.
+///
+/// @derived net/minecraft/network/Connection.tick
+priv fn ModPack.serve(mut pack: ModPack, mut conn: ConnState) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for ask in pack.joins.asked.view_of() {
+        if ask.conn_id != conn.id { continue }
+        let join = pack.connect(ask)?
+        pack.joins.active.push(join)
+    }
+    let mine = for j in pack.joins.active.view_of() { if j.conn_id == conn.id { break ModJoin { conn_id: j.conn_id, connection: j.connection, channel: j.channel, pinned: [] } } } else { return }
+    for p in pack.joins.inbound.view_of() { if p.conn_id == conn.id { pack.feed(mine, p.packet_id, p.payload.view_of())? } }
+    let _tick = pack.must(mine.connection, "method_10754", "()V", [])?
+    for p in pack.drain(mine)?.view_of() { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
+    let gone = pack.hung_up(mine)?
+    if !gone.is_empty() { fail .Stopped { why: gone } }
+}
+
+/// Lets the pack answer every client that is being configured. True when something may have been written.
+///
+/// @derived net/minecraft/server/network/ServerConnectionListener.tick
+pub fn pack_joins_turn(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.joins.asked.is_empty() && host.pack.joins.active.is_empty() { return false }
+    let seen: Set<u64> = Set.new()
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.ConfigByPack { continue }
+        seen.insert(slots[i].conn.id)
+        let served = try host.pack.serve(mut slots[i].conn)
+        if served is .Err(.Stopped { why }) {
+            std.sys.Stdio.eprintln("mchyper-blood: ${slots[i].conn.username} could not join the pack: $why")
+            host.pack.error = why.clone()
+            slots[i].conn.should_close = true
+            seen.remove(slots[i].conn.id)
+        }
+    }
+    host.pack.joins.asked.clear()
+    host.pack.joins.inbound.clear()
+    let over: Vec<u64> = []
+    for j in host.pack.joins.active.view_of() { if !seen.contains(j.conn_id) { over.push(j.conn_id) } }
+    for id in over { host.pack.forget(id) }
+    true
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleLoginAcknowledgement
+priv fn ask_pack_to_configure(mut conn: ConnState, mut host: WorldHost) {
+    conn.phase = ConnPhase.ConfigByPack
+    host.pack.joins.asked.push(JoinAsk { conn_id: conn.id, name: conn.username.clone(), uuid: conn.uuid.clone() })
+}
+
+/// A configuration packet of a client the pack configures. What the Blood server needs from it is read on the way.
+///
+/// @derived net/minecraft/server/network/ServerConfigurationPacketListenerImpl
+priv fn pass_to_pack(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, mut host: WorldHost, mut actions: Vec<ClientAction>) needs { std.sys.Fs } fails { WireError } {
+    if packet_id == 0x03 {
+        conn.phase = ConnPhase.Play
+        emit_play_join_burst(mut conn, cfg, mut host)
+        actions.push(ClientAction.EnteredPlay)
+        return
+    }
+    if packet_id == 0x00 { conn.locale = read_string(payload, 0u64)?.0 }
+    if packet_id == 0x07 { conn.client_has_core_pack = client_selected_vanilla_core_pack(payload)? }
+    host.pack.joins.inbound.push(PackPacket { conn_id: conn.id, packet_id, payload: payload.to_vec() })
+}

@@ -516,7 +516,7 @@ pub fn execute_admin_command(
         reply = "${base_tps} | p95=${p95}ms p99=${p99}ms | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} end_wg=${host.end_worldgen_chunks_generated} dragon_hp=${host.end_boss.hp.to_i32()} crystals=${host.end_boss.alive_crystal_count()} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} hoppers=${host.mech.hopper_transfers_total} pistons=${host.mech.piston_moves_total} disp=${host.mech.dispenser_fires_total} carts=${host.mech.minecarts.len()} loot=${host.loot_chests_resolved} rcon=${host.rcon_commands_executed} mods=${host.mods.mods.len()} mod_ticks=${host.mods.tick_hook_calls} switches=${host.dimension_switches}"
     } else if head == "mods" {
         if tokens.len() >= 2u64 && tokens[1] == "api" {
-            reply = host.mods.api.format_api_summary()
+            reply = if host.pack.mods > 0u64 { host.pack.describe() } else { host.mods.api.format_api_summary() }
         } else if tokens.len() >= 2u64 && tokens[1] == "hooks" {
             reply = host.mods.format_hooks_list()
         } else if tokens.len() >= 5u64 && tokens[1] == "call" {
@@ -533,7 +533,7 @@ pub fn execute_admin_command(
             }
             reply = host.mods.invoke_live_method(cls, mth, dsc, call_args.view_of())
         } else {
-            reply = host.mods.format_mods_list()
+            reply = if host.pack.mods > 0u64 { host.pack.describe() } else { host.mods.format_mods_list() }
         }
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
@@ -713,29 +713,9 @@ pub fn execute_admin_command(
     } else if head == "gamemode" {
         reply = gamemode_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
     } else if head == "time" {
-        if tokens.len() >= 3u64 && tokens[1] == "set" {
-            if parse_time_value(tokens[2]) is .Some(tv) {
-                host.set_day_time(tv)
-                let tpkt = host.time_packet()
-                broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
-                reply = "Set the time to $tv"
-            } else {
-                reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
-            }
-        } else if tokens.len() >= 3u64 && tokens[1] == "add" {
-            let delta: i64 = std.num.parse_i64(tokens[2]) catch {
-                std.Malformed { .. } => 0i64,
-                std.Overflow { .. } => 0i64,
-            }
-            host.set_day_time(host.full_day_time() + delta)
-            let tpkt = host.time_packet()
-            broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
-            reply = "Set the time to ${host.day_time}"
-        } else if tokens.len() >= 2u64 && tokens[1] == "query" {
-            reply = "The time is ${host.day_time}"
-        } else {
-            reply = "Usage: /time set <day|noon|night|midnight|ticks> | /time add <ticks> | /time query"
-        }
+        reply = time_command(tokens.view_of(), mut slots, mut host)
+    } else if head == "tick" {
+        reply = tick_command(tokens.view_of(), mut slots, mut host)
     } else if head == "weather" {
         if tokens.len() >= 2u64 {
             let w = tokens[1]
@@ -873,6 +853,8 @@ pub fn execute_admin_command(
         reply = "Unknown or incomplete command: /$clean"
     }
 
+    // Only a client can word a reply itself; the console is told in English.
+    if actor_idx_opt.is_none() { return (reply_in_english(reply), need_vis) }
     (move reply, need_vis)
 }
 

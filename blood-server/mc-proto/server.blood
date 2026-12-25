@@ -560,6 +560,8 @@ pub fn serve_live_20tps_with_rcon(
             }
         }
 
+        if pack_joins_turn(mut slots, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
+
         // Service 20 TPS tick deadline whenever reached
         let tick_now: u64 = std.perf.now_ns()
         let tick_due: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
@@ -614,6 +616,7 @@ pub fn serve_live_20tps_with_rcon(
     let _mod_stopping: u64 = host.mods.fire_server_stopping()
     flush_dirty_world_logged(mut host, "shutdown")
     let _mod_stopped: u64 = host.mods.fire_server_stopped()
+    host.pack.close()
     host.mods.close()
     host.release()
     let _sc = try std.sys.Signals.close(move sig_watcher)
@@ -627,6 +630,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     // Drop-in mode: `--pack <server dir>`, or started with no inputs inside a server folder.
     let pack_dir: str = ""
     let explicit_world = false
+    let modded = false
     let write_world = false
     for k in 0u64..args.len() {
         if args[k] == "--pack" && k + 1u64 < args.len() {
@@ -656,6 +660,8 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
             std.sys.Stdio.eprintln("mchyper-blood: online-mode/white-list are not enforced yet, so listening on 127.0.0.1 only (--host overrides)")
         }
         read_only_reason = pack.read_only_reason.clone()
+        modded = pack.mod_jars > 0u64
+        cfg.aot_cache_dir = pack.aot_cache_dir.clone()
         plugins = std.mem.replace(mut pack.plugins, PluginHost.empty())
     }
 
@@ -814,24 +820,6 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     }
     cfg.port = bound_port
 
-    let rcon_raw_fd: i32 = -1
-    let bound_rcon_port: u16 = 0u16
-    if cfg.rcon_enabled {
-        let raddr = std.sys.SocketAddr.V4 { ip, port: cfg.rcon_port }
-        let rlistener = std.sys.Net.listen(raddr, opts) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("mchyper-blood: failed to bind RCON ${cfg.host}:${cfg.rcon_port}")
-                std.sys.Net.close_quiet(move listener)
-                return 1u8
-            },
-        }
-        bound_rcon_port = std.sys.Net.local_port(rlistener) catch {
-            std.sys.IoError { .. } => cfg.rcon_port,
-        }
-        cfg.rcon_port = bound_rcon_port
-        rcon_raw_fd = std.os.into_raw(move rlistener)
-    }
-
     let t0: u64 = std.perf.now_ns()
     let shared = build_shared_payloads()
     if !pack_dir.is_empty() {
@@ -844,6 +832,18 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
             },
         }
     }
+    // Before the world opens: a pack without its mods must not touch it.
+    let mod_pack = ModPack.empty()
+    if modded {
+        let why = mod_pack.boot(absolute_dir(pack_dir), absolute_dir(cfg.aot_cache_dir))
+        std.sys.Stdio.eprintln("mchyper-blood: ${mod_pack.describe()}")
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("mchyper-blood: the pack's mods did not start: $why")
+            mod_pack.close()
+            std.sys.Net.close_quiet(move listener)
+            return 1u8
+        }
+    }
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     host.rules.difficulty = cfg.difficulty
     host.max_players = cfg.max_players
@@ -851,6 +851,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     load_weather(mut host)
     host.block_entities.maps.load(cfg.world_dir)
     host.plugins = move plugins
+    host.pack = move mod_pack
     if !pack_dir.is_empty() {
         for line in plugins_start(mut host, absolute_dir(pack_dir)).view_of() {
             std.sys.Stdio.eprintln("mchyper-blood: ${line}")
@@ -891,6 +892,28 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         std.sys.Net.close_quiet(move listener)
         return code
     }
+    // As on Java, the console opens last: whoever reaches it finds the server running.
+    let rcon_raw_fd: i32 = -1
+    let bound_rcon_port: u16 = 0u16
+    if cfg.rcon_enabled {
+        let raddr = std.sys.SocketAddr.V4 { ip, port: cfg.rcon_port }
+        let rlistener = std.sys.Net.listen(raddr, opts) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("mchyper-blood: failed to bind RCON ${cfg.host}:${cfg.rcon_port}")
+                host.pack.close()
+                host.mods.close()
+                host.release()
+                std.sys.Net.close_quiet(move listener)
+                return 1u8
+            },
+        }
+        bound_rcon_port = std.sys.Net.local_port(rlistener) catch {
+            std.sys.IoError { .. } => cfg.rcon_port,
+        }
+        cfg.rcon_port = bound_rcon_port
+        rcon_raw_fd = std.os.into_raw(move rlistener)
+    }
+
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()
     let n_mobs: u64 = host.mobs.len()
@@ -899,7 +922,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     let mod_dlopen_us: u64 = host.mods.aot_dlopen_ns / 1000u64
     let mod_status: str = mod_aot_status_name(host.mods.aot_status)
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len()} plugins=${host.plugins.plugins.len()} world_read_only=${host.world_read_only} aot_mode=${mod_status} aot_units=${host.mods.units_built}/${host.mods.units_total} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len()} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} rcon_port=${bound_rcon_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} wg_chunks=${host.worldgen_chunks_generated} regions=${n_regions} mobs=${n_mobs} disk_mobs=${host.mobs.disk_entities_loaded} disk_items=${host.disk_items_loaded} spawn_x=${host.spawn_x.to_i32()} spawn_y=${host.spawn_y.to_i32()} spawn_z=${host.spawn_z.to_i32()} compress=${cfg.compression_threshold} mods=${host.mods.mods.len() + host.pack.mods} plugins=${host.plugins.plugins.len()} world_read_only=${host.world_read_only} aot_mode=${mod_status} aot_units=${host.mods.units_built}/${host.mods.units_total} aot_syms=${host.mods.total_native_symbols} woven=${host.mods.woven_classes.len() + host.pack.woven} mod_hash=${host.mods.composite_hash} mod_boot_us=${mod_boot_us} mod_dlopen_us=${mod_dlopen_us} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

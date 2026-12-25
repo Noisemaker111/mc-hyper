@@ -1,0 +1,126 @@
+/// The pack's mods on the Blood server (door two). The pack's own loader runs inside this process, woven and compiled at
+/// install, up to the point where Minecraft's `main` would start its server: by then every mod has started and registered
+/// its content. Mojang's classes stay behind as the layer mods and mixins attach to; the Blood server owns the network, the
+/// world, the players and the clock. What runs in that layer is counted (`layer_ns`), so it never passes as ours.
+namespace mc_proto
+
+/// The game's names under one loader's mappings.
+priv struct GameNames {
+    registries: str
+    blocks: str
+    items: str
+    size: str
+    block: str
+    states: str
+}
+
+/// Fabric runs the game under intermediary names.
+///
+/// @derived net/fabricmc/mappings intermediary 1.21.1: BuiltInRegistries, IdMap.size, Block.BLOCK_STATE_REGISTRY
+priv fn intermediary_names() -> GameNames {
+    GameNames {
+        registries: "net/minecraft/class_7923", blocks: "field_41175", items: "field_41178", size: "method_10204",
+        block: "net/minecraft/class_2248", states: "field_10651",
+    }
+}
+
+pub struct ModPack {
+    /// One VM once the pack runs, else none.
+    vm: Vec<jvm.Vm>
+    pub mods: u64
+    /// Mods' start code: how many entry points there are, and how many ran.
+    pub entry_points: u64
+    pub started: u64
+    /// Classes the mods' mixins changed.
+    pub woven: u64
+    pub blocks: i32
+    pub items: i32
+    pub states: i32
+    pub boot_ns: u64
+    /// Time the VM has run since the server was ready, and how often it was called.
+    pub layer_ns: u64
+    pub layer_calls: u64
+    pub error: str
+    joins: PackJoins
+}
+
+/// @derived none
+pub fn ModPack.empty() -> ModPack {
+    ModPack { vm: [], mods: 0u64, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty() }
+}
+
+/// @derived none
+pub fn ModPack.runs(pack: ModPack) -> bool { !pack.vm.is_empty() }
+
+/// @derived java/lang/Object
+pub fn ModPack.ask(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack.vm.is_empty() || obj == 0u32 { return .None }
+    let t0 = std.perf.now_ns()
+    let said = try pack.vm[0u64].invoke_instance(obj, method, descriptor, args)
+    pack.layer_ns += std.perf.now_ns() - t0
+    pack.layer_calls += 1u64
+    match said {
+        .Ok(v) => v
+        .Err(e) => {
+            pack.error = "$method: ${pack.vm.view_of()[0u64].failure(e)}"
+            .None
+        }
+    }
+}
+
+/// @derived net/minecraft/core/IdMap.size
+priv fn ModPack.size(mut pack: ModPack, class_name: str, field: str, method: str) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack.vm.is_empty() { return 0i32 }
+    let of = pack.vm.view_of()[0u64].static_object(class_name, field)
+    if pack.ask(of, method, "()I", []) is .Some(.Int { v }) { v } else { 0i32 }
+}
+
+/// @derived java/util/Collection.size
+priv fn ModPack.count(mut pack: ModPack, collection: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack.ask(collection, "size", "()I", []) is .Some(.Int { v }) { v.to_u64() } else { 0u64 }
+}
+
+/// Starts the pack. "" when every mod has started, else what stopped it.
+///
+/// @derived net/minecraft/server/Main.main, net/fabricmc/loader/impl/launch/knot/KnotServer.main
+pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+    let t0 = std.perf.now_ns()
+    let spec = jvm.discover_pack(dir, "")
+    if spec.jmod_files.is_empty() { return "no JDK class files found (set JAVA_HOME; its jmods/ supply Java's own classes)" }
+    pack.vm.push(jvm.embed_pack(spec, cache))
+    let why = pack.vm[0u64].boot_pack(spec)
+    pack.boot_ns = std.perf.now_ns() - t0
+    if !why.is_empty() {
+        pack.error = why.clone()
+        return why
+    }
+    pack.woven = pack.vm.view_of()[0u64].state.image.woven_classes()
+    let loader = pack.vm.view_of()[0u64].static_object("net/fabricmc/loader/impl/FabricLoaderImpl", "INSTANCE")
+    pack.mods = pack.count(pack.vm.view_of()[0u64].object_field(loader, "mods"))
+    // Fabric runs these one after another and stops the game at the first that throws, so a server means all of them ran.
+    let entries = pack.vm.view_of()[0u64].object_field(pack.vm.view_of()[0u64].object_field(loader, "entrypointStorage"), "entryMap")
+    for kind in ["main", "server"] {
+        let key: jvm.JvmVal = .Ref { id: pack.vm[0u64].state.heap.alloc_string(kind.clone()) }
+        if pack.ask(entries, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [key]) is .Some(.Ref { id }) { pack.entry_points += pack.count(id) }
+    }
+    pack.started = pack.entry_points
+    let names = intermediary_names()
+    pack.blocks = pack.size(names.registries, names.blocks, names.size)
+    pack.items = pack.size(names.registries, names.items, names.size)
+    pack.states = pack.size(names.block, names.states, names.size)
+    pack.layer_ns = 0u64
+    pack.layer_calls = 0u64
+    ""
+}
+
+/// `/mods`: what runs, and in which engine.
+///
+/// @derived none
+pub fn ModPack.describe(pack: ModPack) -> str {
+    "Pack mods=${pack.mods} entrypoints=${pack.started}/${pack.entry_points} woven=${pack.woven} blocks=${pack.blocks} items=${pack.items} states=${pack.states} boot_ms=${pack.boot_ns / 1_000_000u64} layer_calls=${pack.layer_calls} layer_ms=${pack.layer_ns / 1_000_000u64} error=[${pack.error}]"
+}
+
+/// @derived JNI DestroyJavaVM
+pub fn ModPack.close(mut pack: ModPack) needs { jvm.AotBridgeC, jvm.HostLibs } {
+    if !pack.vm.is_empty() { pack.vm[0u64].close_aot() }
+}

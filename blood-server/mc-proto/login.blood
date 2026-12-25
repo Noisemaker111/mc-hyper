@@ -34,7 +34,7 @@ priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: S
 }
 
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl
-priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads) fails { WireError } {
+priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) fails { WireError } {
     if packet_id == 0x00 {
         let (name, p1) = read_string(payload, 0u64)?
         if p1 + 16u64 > payload.len() {
@@ -65,6 +65,8 @@ priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: Se
         write_varint(mut ls, 0)
         write_bool(mut ls, false)
         send_packet(mut conn, 0x02, ls.view_of())
+    } else if packet_id == 0x03 && host.pack.runs() {
+        ask_pack_to_configure(mut conn, mut host)
     } else if packet_id == 0x03 {
         // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
         conn.phase = ConnPhase.ConfigWaitKnownPacks

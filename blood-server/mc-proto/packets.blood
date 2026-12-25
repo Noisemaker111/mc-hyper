@@ -676,7 +676,16 @@ pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -
 
 /// Encodes `SystemChatMessageS2C` (0x6C) with anonymous network NBT text.
 pub fn encode_system_chat(msg: str) -> Vec<u8> {
-    let nbt = nbt_plain_text(msg)
+    let nbt = if is_worded(msg) {
+        let parts = worded_parts(msg)
+        let said = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+        nbt_start_root(mut said)
+        nbt_worded(mut said, parts[0u64], parts.view_of()[1u64..parts.len()])
+        nbt_end_compound(mut said)
+        std.bytes.Bytes.into_vec(move said)
+    } else {
+        nbt_plain_text(msg)
+    }
     let out = std.bytes.Bytes.with_capacity(nbt.len() + 1u64)
     out.push_bytes(nbt.view_of())
     write_bool(mut out, false)

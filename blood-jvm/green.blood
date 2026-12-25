@@ -255,9 +255,28 @@ fn green_holds_exit(vm: Vm, i: u64) -> bool {
     thread.slot == 1u32 || !thread_is_daemon(vm, thread.thread_ref)
 }
 
+/// How long a host's call may wait with every thread asleep.
+const EMBEDDED_WAIT_NS: u64 = 15_000_000_000u64
+
+/// Where the host's call stands, innermost frame first.
+/// @derived JVMS §2.6 frames
+priv fn waiting_call(vm: Vm) -> str {
+    let frames: Vec<str> = []
+    for t in vm.state.green.threads.view_of() {
+        if t.slot != 1u32 { continue }
+        let depth = t.call_stack.len()
+        for i in 0u64..std.num.min(depth, 16u64) {
+            let .Method { cid, midx } = t.call_stack.view_of()[depth - 1u64 - i] else { continue }
+            frames.push(vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx.to_u64()].full_key.clone())
+        }
+    }
+    std.text.join(frames, " < ")
+}
+
 /// The next thread to run: the longest suspended runnable one. `.None` when the program is over.
 /// @derived java/lang/Runtime shutdown sequence
 priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmError } {
+    let since = std.perf.now_ns()
     loop {
         // Only the host can go on.
         if vm.state.green.request is .Some(_) { return .None }
@@ -275,6 +294,10 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             return .None
         }
         if holding == 0u64 && !vm.state.green.embedded { return .None }
+        // The program that made this call is waiting too, so a call nobody will wake must end.
+        if vm.state.green.embedded && now - since > EMBEDDED_WAIT_NS {
+            fail .TypeMismatch { detail: "the call waited ${EMBEDDED_WAIT_NS / 1_000_000_000u64} s and nothing woke it: ${waiting_call(vm)}" }
+        }
         let due = 0u64
         let watched: Vec<i64> = []
         for i in 0u64..vm.state.green.threads.len() {
@@ -291,6 +314,7 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             }
             if until != 0u64 && (due == 0u64 || until < due) { due = until }
         }
+        if vm.state.green.embedded && (due == 0u64 && !watched.is_empty() || due > since + EMBEDDED_WAIT_NS) { due = since + EMBEDDED_WAIT_NS + 1u64 }
         if !watched.is_empty() {
             let wait: i64 = if due == 0u64 { -1i64 } else if due > now { (due - now).to_i64() } else { 0i64 }
             let rc = AotBridgeC.net_wait(watched.view_of(), wait)

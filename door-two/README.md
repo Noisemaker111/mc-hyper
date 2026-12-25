@@ -1,31 +1,42 @@
 # Door two's score
 
-Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. **Today that is 10 of 140, and no mod works.**
+Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. **Today that is 23 of 140, all on the Fabric pack: its mods start and its recorded player joins and plays the session through, but no mod does anything in the world yet.**
 
 ```
 bun door-two/score.ts            # every recorded pack: N of M recorded features match
 bun door-two/score.ts neoforge   # one pack: every feature, and what differs
-bun door-two/score.ts --json     # one line for tools: product, matched, total and every feature's pass
+bun door-two/score.ts --json     # one line for tools: product, matched, total, which engine ran each session, and every feature's pass
 bun door-two/score.ts --fallback # the same sessions on Mojang's own server run by `blood-jvm`: not door two
 ```
 
 It needs `bun`, `blood`, `unzip` and `xz` on x86-64 Linux; the packs' jars are fetched on the first run and never enter Git. An unchanged result is answered from `~/.cache/mc-hyper/door-two/scores` (`--fresh` plays it again).
 
-## What is missing
+## Whose engine ran it
 
-Measured on the packs' own jars (client classes left out) and on the Blood server running them, 2026-12-25:
+The mods talk to Minecraft's own classes, extend them and rewrite them, so those classes have to be there: 27,694 methods and fields in ATM10's case. They are, as a **temporary compatibility layer**. The pack's own loader runs inside the Blood server's process, woven and compiled at install, up to the point where Minecraft would start its server; by then every mod has started and registered its content. Mojang's server loop never starts. The Blood server owns the network, the world, the players and the clock, and calls into the layer only where the mods' own code has to answer.
 
-| | 4 NeoForge mods | ATM10, 468 mods |
-| --- | ---: | ---: |
-| Minecraft methods and fields the mods use | 963 | 27,694 |
-| of those, on the Blood server's stand-in classes, by name | 12 | not counted |
-| Minecraft classes their mixins name | 82 | 1,366 |
-| Minecraft classes they extend or implement | 21 | 1,007 |
+Every score prints how much ran where, so Mojang's code cannot pass as ours. On the Fabric pack, 2026-12-25:
 
-1. **There are no Minecraft classes for a mod to talk to.** The Blood server keeps its own blocks, entities and items; a mod calls, extends and rewrites Mojang's. Nine stand-in classes exist, and they do not reach the server's world.
-2. **Mixins have nothing to change.** They rewrite the inside of Mojang's methods, and the Blood server does not have those methods. `woven=0` in both packs.
-3. **The mods' libraries are not there.** Fabric mods stop at classes such as `org/slf4j/LoggerFactory` and those of the mods they depend on. NeoForge mods are never constructed: nothing calls an `@Mod` class or fires its events.
-4. **Blocks, items and entities are fixed.** The Blood server's registries are vanilla 1.21.1's; a mod's own block has no state, no save form and no network id, and the join handshake offers no mod channels, so the recorded players stop there.
+- **Starting:** 81 processor seconds (Java: 81), nearly all in the layer.
+- **Playing:** 21% of 4.0 processor seconds on the Blood engine; 3.2 s in the layer, all of it one player's join (185 calls).
+
+The share is the process's own processor time against the time the server spent inside the layer. The layer's figure is wall time, so on a busy machine it makes our share look smaller, never larger. The layer is to shrink, family by family, as the Blood engine takes over.
+
+## What works and what is missing
+
+| Fabric pack (Fabric API, Waystones, Balm, Clumps, FerriteCore, Let Me Despawn, Almanac) | |
+| --- | --- |
+| Mods started | 50 of 50 with the ones inside them, all 21 pieces of start code |
+| Classes their mixins changed | 414 |
+| Registered | 44 blocks, 55 items, 3,608 block states of their own |
+| Joining | the mods' own code answers: registry sync, channels, tags, every registry |
+
+1. **The mods' blocks and items are not in the Blood world.** They are registered in the layer and the client is told of them, but the Blood server cannot give, place or save one. A modded world is therefore served read-only unless `--write-world` is given.
+2. **Nothing that happens in the world reaches the mods.** No tick, use, break or spawn is passed on, so a woven method runs only when the layer is called.
+3. **The recipe list, the command list and the packets mods send in play are still vanilla's.**
+4. **Many of the session's commands are missing or worded wrongly on the Blood server** (`execute if`, `data get`, `@s`), which is vanilla work.
+5. **NeoForge packs are refused**, so that pack scores 0 of 69. (The 5 it had before were an empty server starting and stopping.)
+6. **The installed image is 210 MB**, over the 200 MB limit.
 
 ## What a feature is
 

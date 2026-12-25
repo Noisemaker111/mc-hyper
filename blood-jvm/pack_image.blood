@@ -6,6 +6,7 @@ namespace jvm
 const KNOT_DELEGATE: str = "net/fabricmc/loader/impl/launch/knot/KnotClassDelegate"
 const KNOT_LAUNCHER: str = "net/fabricmc/loader/impl/launch/FabricLauncherBase"
 const KNOT_MIXIN: str = "net/fabricmc/loader/impl/launch/FabricMixinBootstrap"
+const GAME_SERVER: str = "net/minecraft/server/MinecraftServer"
 /// Bump when the image's layout or what goes into it changes.
 const IMAGE_FORMAT: str = "mc-hyper:pack-image:v2"
 
@@ -26,7 +27,14 @@ pub struct ImageClass {
 pub struct PackImage {
     /// The launcher's own weaving is replaced by the image.
     pub on: bool
+    /// Names the weaver and compiler that made the image: this program, or their sources where whoever starts it knows them
+    /// (`BLOOD_JVM_IMAGE_KEY`).
+    pub built_by: Option<str>
     pub install_only: bool
+    /// The game's `main` hands its server to the program around this VM instead of starting it (`embed_pack`).
+    pub hands_over: bool
+    /// That server.
+    pub server: u32
     pub cache_root: str
     /// Names the loader build in the image's key.
     pub loader: str
@@ -43,28 +51,38 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, install_only: false, cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
+        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
+}
+
+/// Classes a mixin or access rule changed.
+/// @derived none
+pub fn PackImage.woven_classes(image: PackImage) -> u64 {
+    let n: u64 = 0u64
+    for name in image.classes.keys_view() { if image.classes.lookup(name) is .Some(c) && c.flags == IMAGE_WOVEN { n += 1u64 } }
+    n
 }
 
 /// The loader methods the image answers in place of Sponge Mixin.
 /// @derived net/fabricmc/loader/impl/launch/knot/Knot.init
 priv fn image_answers(owner: str, key: str) -> bool {
     if owner == KNOT_DELEGATE { return key == "initializeTransformers()V" || key == "getPostMixinClassByteArray(Ljava/lang/String;Z)[B" }
+    // `MinecraftServer.spin`, the only one of its shape under every set of names.
+    if owner == GAME_SERVER { return key.ends_with("(Ljava/util/function/Function;)Lnet/minecraft/server/MinecraftServer;") }
     if owner == KNOT_LAUNCHER { return key == "finishMixinBootstrapping()V" }
     owner == KNOT_MIXIN && key == "init(Lnet/fabricmc/api/EnvType;Lnet/fabricmc/loader/impl/FabricLoaderImpl;)V"
 }
 
 /// @derived none
-priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNOT_LAUNCHER || owner == KNOT_MIXIN }
+priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNOT_LAUNCHER || owner == KNOT_MIXIN || owner == GAME_SERVER }
 
 /// Hand the loader's mixin steps to the VM as the class that holds them loads.
 /// @derived JNI RegisterNatives
 priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
     let owner = vm.classes.view_of()[c].name.clone()
-    if !image_owner(owner) { return }
+    if !image_owner(owner) || (owner == GAME_SERVER && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
         if !image_answers(owner, "${m.name}${m.descriptor}") { continue }
@@ -88,6 +106,14 @@ priv fn image_error(detail: str) -> JvmError { .TypeMismatch { detail: "pack ima
 /// @derived net/fabricmc/loader/impl/launch/knot/KnotClassDelegate.getPostMixinClassByteArray
 priv fn try_image_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.on || !image_owner(owner) { return .None }
+    if owner == GAME_SERVER {
+        if !vm.state.image.hands_over { return .None }
+        let made = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [args[0u64], .Ref { id: vm.state.main_thread_ref }], sp, base)?
+        let server = jval_as_ref(made ?? jval_null())?
+        vm.pin(server)
+        vm.state.image.server = server
+        return .Some(.Some(.Ref { id: server }))
+    }
     if name == "init" { return .Some(.None) }
     if name == "finishMixinBootstrapping" {
         let .Some(cid) = vm.state.class_map.lookup(KNOT_LAUNCHER) else { return .None }
@@ -159,7 +185,7 @@ priv fn collection_strings(mut vm: Vm, collection: u32, sp: u64, base: u64) -> V
 /// This pack's folder for the image of exactly these jars and this program.
 /// @derived none
 priv fn image_folder(vm: Vm, sources: [str]) -> str needs { std.sys.Fs } fails { JvmError } {
-    let layout = std.bytes.of_str("$IMAGE_FORMAT\n${vm.state.image.loader}\n${running_binary_stamp() ?? "unstable-${std.perf.now_ns()}"}\n")
+    let layout = std.bytes.of_str("$IMAGE_FORMAT\n${vm.state.image.loader}\n${vm.state.image.built_by ?? "unstable-${std.perf.now_ns()}"}\n")
     let .Some(key) = archive_content_key(vm.state.image.cache_root, layout.view_of(), sources) else { fail image_error("cannot read every class path jar") }
     let images = "${vm.state.image.cache_root}/images/${bytes32_to_hex(std.hash.blake3(std.bytes.of_str(vm.state.pack_root).view_of()), 8u64)}"
     let pack_root = "$images/${key[0u64..32u64]}"
@@ -238,10 +264,7 @@ priv fn open_native(mut vm: Vm, dir: str) needs { std.sys.Fs, AotBridgeC } fails
 
 /// @derived none
 priv fn note_image(vm: Vm, status: str, t0: u64) needs { AotBridgeC } {
-    let woven: u64 = 0u64
-    for name in vm.state.image.classes.keys_view() {
-        if vm.state.image.classes.lookup(name) is .Some(c) && c.flags == IMAGE_WOVEN { woven += 1u64 }
-    }
+    let woven = vm.state.image.woven_classes()
     say("PACK_IMAGE status=$status classes=${vm.state.image.classes.len()} woven=$woven bytes=${vm.state.image.bytes.len()} dir=${vm.state.image.dir} | ${(std.perf.now_ns() - t0) / 1_000_000u64} ms")
 }
 

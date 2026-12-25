@@ -486,9 +486,10 @@ pub fn process_conn_rx(
                     }
                 },
                 ConnPhase.Status => handle_status(mut conn, frame.packet_id, raw_payload, cfg, online)?,
-                ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared)?,
+                ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host)?,
                 ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
+                ConnPhase.ConfigByPack => pass_to_pack(mut conn, frame.packet_id, raw_payload, cfg, mut host, mut actions)?,
                 ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)?,
                 ConnPhase.Closed => { conn.should_close = true },
             }
@@ -1167,15 +1168,20 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         tz.push(slots[i].conn.z)
     }
     let tm0: u64 = std.perf.now_ns()
-    host.probe_mob_terrain()
-    let moved_n: u64 = host.mobs.tick_zero_alloc(
-        tx.view_of(),
-        ty.view_of(),
-        tz.view_of(),
-        host.seed,
-        true,
-    )
-    start_strolls(mut host)
+    let moved_n: u64 = if host.ticking {
+        host.probe_mob_terrain()
+        let moved: u64 = host.mobs.tick_zero_alloc(
+            tx.view_of(),
+            ty.view_of(),
+            tz.view_of(),
+            host.seed,
+            true,
+        )
+        start_strolls(mut host)
+        moved
+    } else {
+        0u64
+    }
     if moved_n > 0u64 {
         host.entities_dirty = true
     }
@@ -1392,19 +1398,10 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     vis_pairs
 }
 
-/// Executes one 20 TPS server tick: advances world time/daylight cycle, steps item drops,
-/// steps `@derive(std.SoA)` mobs with zero-alloc AI + AVX2 SIMD AOI broadcast, runs player
-/// SIMD `trackXZ` movement sync, emits periodic `SetTime` / `PlayKeepAlive`, and records MSPT/TPS.
-pub fn step_server_tick(
-    mut slots: Vec<SessionSlot>,
-    mut host: WorldHost,
-    interval_ns: u64,
-    send_keepalive: bool,
-) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    let t0: u64 = std.perf.now_ns()
-
-    step_player_data(mut slots)
-    step_player_feet(mut slots, host)
+/// What a tick does to the world itself; none of it runs while `/tick freeze` holds.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tick
+priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     host.world_age += 1i64
     host.advance_day_time()
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
@@ -1432,6 +1429,30 @@ pub fn step_server_tick(
     let night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
     if night_spawned > 0u64 {
         host.entities_dirty = true
+    }
+}
+
+/// Executes one 20 TPS server tick: advances world time/daylight cycle, steps item drops,
+/// steps `@derive(std.SoA)` mobs with zero-alloc AI + AVX2 SIMD AOI broadcast, runs player
+/// SIMD `trackXZ` movement sync, emits periodic `SetTime` / `PlayKeepAlive`, and records MSPT/TPS.
+pub fn step_server_tick(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    interval_ns: u64,
+    send_keepalive: bool,
+) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let t0: u64 = std.perf.now_ns()
+
+    step_player_data(mut slots)
+    step_player_feet(mut slots, host)
+    host.ticking = host.tick_rate.next()
+    if host.ticking {
+        step_running_world(mut slots, mut host)
+    } else {
+        // `/tick freeze` stops the world, not the players, and what is made meanwhile still shows.
+        step_portal_cooldowns(mut slots, mut host)
+        let _seen: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
+        step_combat_and_hunger(mut slots, mut host)
     }
 
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)

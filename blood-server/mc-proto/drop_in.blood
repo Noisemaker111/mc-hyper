@@ -309,15 +309,18 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
         "server folder is installed for Minecraft ${other_version}; only 1.21.1 is supported"
     } else {
         let world = world_refusal(world_dir)
-        if world.is_empty() && mod_jars > 0u64 {
-            "mods/ has ${mod_jars} JARs and this server does not run mods; `blood-jvm run-pack --pack ${dir}` runs the folder's own modded server"
+        if world.is_empty() && mod_jars > 0u64 && !(jvm.discover_pack(dir, "").loader is .Fabric) {
+            "only Fabric packs run here yet: mods/ has ${mod_jars} JARs and this server does not run mods; `blood-jvm run-pack --pack ${dir}` runs the folder's own modded server"
         } else {
             world
         }
     }
 
     let split_dims = drop_in_exists("${world_dir}_nether") || drop_in_exists("${world_dir}_the_end")
-    let read_only_reason: str = if split_dims {
+    let read_only_reason: str = if mod_jars > 0u64 {
+        // A chunk or an inventory saved without them would lose them.
+        "the mods' own blocks and items are not kept yet"
+    } else if split_dims {
         "Paper keeps the Nether and End in separate folders, which are not read yet"
     } else {
         ""

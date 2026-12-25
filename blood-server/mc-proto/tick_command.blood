@@ -1,0 +1,156 @@
+/// `/tick`: freezing the world, and letting it run a number of ticks while frozen.
+///
+/// @derived net/minecraft/server/commands/TickCommand
+namespace mc_proto
+
+/// @derived net/minecraft/world/TickRateManager
+pub struct TickRate {
+    pub frozen: bool
+    /// Ticks still to run while frozen.
+    pub steps: i32
+}
+
+/// @derived net/minecraft/world/TickRateManager.<init>
+pub fn TickRate.new() -> TickRate { TickRate { frozen: false, steps: 0i32 } }
+
+/// Whether the coming tick moves the world.
+///
+/// @derived net/minecraft/world/TickRateManager.tick
+pub fn TickRate.next(mut rate: TickRate) -> bool {
+    let runs = !rate.frozen || rate.steps > 0i32
+    if rate.steps > 0i32 { rate.steps -= 1i32 }
+    runs
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundTickingStatePacket.write
+pub fn encode_ticking_state(rate: TickRate) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    write_f32_be(mut out, 20.0f32)
+    write_bool(mut out, rate.frozen)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundTickingStepPacket.write
+pub fn encode_ticking_step(rate: TickRate) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    write_varint(mut out, rate.steps)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `/tick freeze|unfreeze|step [ticks]|step stop`. Another rate and sprinting are not offered.
+///
+/// @derived net/minecraft/server/commands/TickCommand.register
+pub fn tick_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let what: str = if tokens.len() > 1u64 { tokens[1u64].clone() } else { "" }
+    if what == "freeze" || what == "unfreeze" {
+        host.tick_rate.frozen = what == "freeze"
+        if host.tick_rate.steps > 0i32 {
+            host.tick_rate.steps = 0i32
+            broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
+        }
+        broadcast_to_all_play(mut slots, S2C_TICKING_STATE, encode_ticking_state(host.tick_rate).view_of())
+        return if host.tick_rate.frozen { worded("commands.tick.status.frozen", []) } else { worded("commands.tick.status.running", []) }
+    }
+    if what != "step" { return "Usage: /tick <freeze|unfreeze|step [ticks]|step stop>" }
+    if tokens.len() > 2u64 && tokens[2u64] == "stop" {
+        if host.tick_rate.steps == 0i32 { return worded("commands.tick.step.stop.fail", []) }
+        host.tick_rate.steps = 0i32
+        broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
+        return worded("commands.tick.step.stop.success", [])
+    }
+    let given: str = if tokens.len() > 2u64 { tokens[2u64].clone() } else { "1" }
+    let .Some(ticks) = parse_time_argument(given) else { return "Invalid time '$given'" }
+    if !host.tick_rate.frozen { return worded("commands.tick.step.fail", []) }
+    host.tick_rate.steps = ticks
+    broadcast_to_all_play(mut slots, S2C_TICKING_STEP, encode_ticking_step(host.tick_rate).view_of())
+    worded("commands.tick.step.success", ["$ticks"])
+}
+
+/// `/time set|add|query`.
+///
+/// @derived net/minecraft/server/commands/TimeCommand
+pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let reply: str = ""
+    if tokens.len() >= 3u64 && tokens[1] == "set" {
+        if parse_time_value(tokens[2]) is .Some(tv) {
+            host.set_day_time(tv)
+            let tpkt = host.time_packet()
+            broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+            reply = worded("commands.time.set", ["$tv"])
+        } else {
+            reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
+        }
+    } else if tokens.len() >= 3u64 && tokens[1] == "add" {
+        let delta: i64 = std.num.parse_i64(tokens[2]) catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+        host.set_day_time(host.full_day_time() + delta)
+        let tpkt = host.time_packet()
+        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+        reply = "Set the time to ${host.day_time}"
+    } else if tokens.len() >= 2u64 && tokens[1] == "query" {
+        // @derived net/minecraft/server/commands/TimeCommand.queryTime
+        let asked: str = if tokens.len() >= 3u64 { tokens[2].clone() } else { "daytime" }
+        let time: i64 = if asked == "gametime" { host.world_age % 2147483647i64 } else if asked == "day" { host.full_day_time() / 24000i64 } else { host.day_time }
+        reply = worded("commands.time.query", ["$time"])
+    } else {
+        reply = "Usage: /time set <day|noon|night|midnight|ticks> | /time add <ticks> | /time query"
+    }
+    move reply
+}
+
+/// A length of time: ticks, or a number of seconds (`s`) or days (`d`).
+///
+/// @derived net/minecraft/commands/arguments/TimeArgument.parse
+priv fn parse_time_argument(text: str) -> Option<i32> {
+    let unit: f64 = if text.ends_with("d") { 24000.0 } else if text.ends_with("s") { 20.0 } else { 1.0 }
+    let digits: str = if text.ends_with("d") || text.ends_with("s") || text.ends_with("t") { text[0u64..text.len() - 1u64].clone() } else { text }
+    let .Ok(n) = try std.num.parse_f64(digits) else { return .None }
+    if n < 0.0 || n * unit > 2147483647.0 { return .None }
+    .Some((n * unit + 0.5).to_i32())
+}
+
+/// Splits a worded reply's key from what fills it.
+const WORDED_MARK: str = "\u{1}"
+
+/// A reply the client words in its own language; `reply_in_english` gives the console's version.
+///
+/// @derived net/minecraft/network/chat/Component.translatable
+pub fn worded(key: str, args: [str]) -> str {
+    let out: str = "$WORDED_MARK$key"
+    for a in args { out = "$out$WORDED_MARK$a" }
+    out
+}
+
+/// @derived net/minecraft/network/chat/Component.translatable
+pub fn is_worded(reply: str) -> bool { reply.starts_with(WORDED_MARK) }
+
+/// The key first, then what fills it.
+///
+/// @derived net/minecraft/network/chat/contents/TranslatableContents
+pub fn worded_parts(reply: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let rest: str = reply[WORDED_MARK.len()..reply.len()].clone()
+    for p in rest.split(WORDED_MARK) { parts.push(p.clone()) }
+    parts
+}
+
+/// @derived assets/minecraft/lang/en_us.json commands.tick, commands.time
+pub fn reply_in_english(reply: str) -> str {
+    if !is_worded(reply) { return reply.clone() }
+    let parts = worded_parts(reply)
+    let line: str = match parts[0u64] {
+        "commands.tick.status.frozen" => "The game is frozen"
+        "commands.tick.status.running" => "The game runs normally"
+        "commands.tick.step.fail" => "Unable to step the game - the game must be frozen first"
+        "commands.tick.step.success" => "Stepping %s tick(s)"
+        "commands.tick.step.stop.fail" => "No tick step in progress"
+        "commands.tick.step.stop.success" => "Interrupted the current tick step"
+        "commands.time.query" => "The time is %s"
+        "commands.time.set" => "Set the time to %s"
+        other => other.clone()
+    }
+    for i in 1u64..parts.len() { line = line.replace("%s", parts[i]) }
+    move line
+}

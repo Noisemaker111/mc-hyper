@@ -35,7 +35,7 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 ## Door two: the pack's mods on the Blood server (2026-12-25)
 
-**10 of 140 recorded features match** (`bun door-two/score.ts`: Fabric 5 of 71, NeoForge 5 of 69), and the 10 are installing, starting, no Java, start time and a clean stop. No mod works: Fabric starts 0 of 4 mods, NeoForge mods are never called, 0 mixins land, and neither recorded player gets past joining. [What is missing](door-two/README.md#what-is-missing).
+**23 of 140 recorded features match** (`bun door-two/score.ts`: Fabric 23 of 71, NeoForge 0 of 69, refused). On the Fabric pack all 50 mods start inside the Blood server, 414 classes carry their mixins, and the recorded packet player joins through the mods' own code and plays the session to the end. No mod does anything in the world yet. While playing, 21% of the processor time was the Blood engine's; the rest was the join, in Mojang's compiled classes. Starting costs 81 processor seconds, as on Java, nearly all in that layer. No stock client has joined. [What is missing](door-two/README.md#what-works-and-what-is-missing).
 
 ## The fallback: Mojang's server on `blood-jvm`, a Fabric pack (2026-12-25)
 
