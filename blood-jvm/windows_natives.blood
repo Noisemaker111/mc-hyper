@@ -335,7 +335,12 @@ priv fn windows_canonical_path(mut state: VmState, path: [u8]) -> str needs { Ao
 /// @derived java/io/WinNTFileSystem.getFinalPath0
 priv fn windows_final_path(classes: [LoadedClass], mut state: VmState, path: [u8]) -> JvmVal needs { AotBridgeC } fails { JvmError } {
     let out = zeroed(16384u64)
-    let n = win(classes, mut state, 79i32, [], path, mut out.items.slice_mut(0u64, 16384u64))?
+    let n = AotBridgeC.win_call(79i32, [], path, mut out.items.slice_mut(0u64, 16384u64))
+    // An `IOException`, which `canonicalize` catches for a file that does not exist yet.
+    if n < 0i64 {
+        let ex = state.heap.alloc_host_exception("java/io/IOException", "Win32 error ${-n}")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
     java_string(mut state, out.view_of()[0u64..n.to_u64()])
 }
 

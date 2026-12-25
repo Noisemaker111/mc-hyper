@@ -173,7 +173,7 @@ The VM builds and runs natively on Windows x86-64 with a Windows JDK 21 (`window
 
 A thread inside a host library's callback is not preempted, so no other Java thread calls into the library while its call is suspended. `Class.getSigners` verifies a signed class-path JAR's entry with the JDK's own `JarFile` and returns its certificates.
 
-`System.exit` ends the whole process with its status, whichever thread calls it, after the shutdown hooks.
+`System.exit` ends the whole process with its status, whichever thread calls it, after the shutdown hooks. On Windows, `File.getCanonicalPath` of a file that does not exist yet succeeds as in Java, so log4j creates `logs/latest.log`.
 
 Not on Windows yet: Unix domain sockets, subprocesses, AWT and file-watching. [docs/jvm-gaps-windows.md](../docs/jvm-gaps-windows.md) lists every Windows JDK native the client can reach that has no body (`bun tools/jvm-gaps.ts windows <JDK home> <game dir>`).
 
