@@ -82,6 +82,14 @@ test "drop_in_folder_refuses_modded_folders_before_writing" {
         assert(cfg.host == "127.0.0.1")
         assert(cfg.world_dir == "srv/w")
 
+        // An empty folder gets the world its properties ask for, and that world is served from then on.
+        std.sys.write_text("srv/server.properties", "level-name=w\nlevel-type=flat\nlevel-seed=7\n")?
+        let made = create_world("srv", cfg)
+        assert(made is .Ok(_) && create_world("srv", cfg) is .Ok(line) && line == "")
+        let info = mc_world.parse_level_dat_bytes(std.sys.Fs.read("srv/w/level.dat")?.view_of())?
+        assert(info.spawn_y == -60 && GameRules.load("srv/w").layers.len() == 4u64)
+        assert(discover_drop_in("srv", mut cfg).refusal == "")
+
         std.sys.write_text("srv/mods/a.jar", "x")?
         let modded = discover_drop_in("srv", mut cfg)
         assert(modded.refusal.starts_with("mods/ has 1 JARs"))

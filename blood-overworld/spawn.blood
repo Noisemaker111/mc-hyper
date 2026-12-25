@@ -1,0 +1,54 @@
+/// Where a new world has its players start: the climate stock asks for, searched outward from the middle.
+namespace overworld
+
+/// How badly a column suits the game's `spawn_target`, inland and off the rivers' middle, with a price for
+/// being far from the middle of the world.
+///
+/// @derived net/minecraft/world/level/biome/Climate$SpawnFinder.getSpawnPositionAndFitness
+priv fn Climate.spawn_unfit(mut c: Climate, x: i32, z: i32) -> i64 {
+    let far: f64 = (x.to_i64() * x.to_i64() + z.to_i64() * z.to_i64()).to_f64() / 6250000.0
+    let away: i64 = (100000000.0 * (far * far)).to_i64()
+    let xs: [i32; 16] = [(x >> 2) * 4; 16]
+    let zs: [i32; 16] = [(z >> 2) * 4; 16]
+    let v = c.columns(xs, zs)
+    let outside: i64 = 0i64
+    for i in [0u64, 1u64, 3u64] { outside += squared_gap(quantized(v[i]), -10000.0, 10000.0) }
+    outside += squared_gap(quantized(v[2]), -1100.0, 10000.0)
+    let river: i64 = std.num.min(squared_gap(quantized(v[5]), -10000.0, -1600.0), squared_gap(quantized(v[5]), 1600.0, 10000.0))
+    away + outside + river
+}
+
+/// @derived net/minecraft/world/level/biome/Climate$Parameter.distance
+priv fn squared_gap(v: f64, low: f64, high: f64) -> i64 {
+    let gap: f64 = if v > high { v - high } else if v < low { low - v } else { 0.0 }
+    (gap * gap).to_i64()
+}
+
+/// The block the search settles on; the players' own ground is then looked for around its chunk.
+///
+/// @derived net/minecraft/world/level/biome/Climate$SpawnFinder.<init>
+/// @derived net/minecraft/world/level/biome/Climate$SpawnFinder.radialSearch
+pub fn Climate.find_spawn(mut c: Climate) -> (i32, i32) {
+    let best: (i32, i32) = (0, 0)
+    let unfit: i64 = c.spawn_unfit(0, 0)
+    for (most, step) in [(2048.0f32, 512.0f32), (512.0f32, 32.0f32)] {
+        let middle: (i32, i32) = best
+        let angle: f32 = 0.0f32
+        let out: f32 = step
+        while out <= most {
+            let x: i32 = middle.0 + (std.f64.sin(angle.to_f64()) * out.to_f64()).to_i64().to_i32()
+            let z: i32 = middle.1 + (std.f64.cos(angle.to_f64()) * out.to_f64()).to_i64().to_i32()
+            let found: i64 = c.spawn_unfit(x, z)
+            if found < unfit {
+                unfit = found
+                best = (x, z)
+            }
+            angle += step / out
+            if angle.to_f64() > 6.283185307179586 {
+                angle = 0.0f32
+                out += step
+            }
+        }
+    }
+    best
+}

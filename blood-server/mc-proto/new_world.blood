@@ -1,0 +1,194 @@
+/// A server folder's first start: `level.dat` as stock writes it from `server.properties`, and the place
+/// where players begin.
+///
+/// @derived net/minecraft/server/Main.main
+namespace mc_proto
+
+/// @derived net/minecraft/nbt/CompoundTag.putString
+priv fn nbt_word(v: str) -> anvil.NbtTag { anvil.NbtTag.String { v: v.clone() } }
+
+/// @derived net/minecraft/nbt/CompoundTag.putBoolean
+priv fn nbt_flag(on: bool) -> anvil.NbtTag { anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } } }
+
+/// @derived net/minecraft/nbt/CompoundTag.put
+priv fn nbt_group(move fields: Vec<(str, anvil.NbtTag)>) -> anvil.NbtTag {
+    let out = anvil.NbtCompound.with_capacity(fields.len())
+    for f in fields.view_of() { out.push(f.0.clone(), f.1.clone()) }
+    anvil.NbtTag.Compound { compound: move out }
+}
+
+/// @derived net/minecraft/nbt/ListTag
+priv fn nbt_words(words: [str]) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = []
+    for w in words { items.push(nbt_word(w)) }
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move items) }
+}
+
+/// A generator that shapes ground from noise.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.CODEC
+priv fn noise_dimension(kind: str, settings: str, move source: Vec<(str, anvil.NbtTag)>) -> anvil.NbtTag {
+    nbt_group([
+        ("generator", nbt_group([("settings", nbt_word(settings)), ("biome_source", nbt_group(move source)), ("type", nbt_word("minecraft:noise"))])),
+        ("type", nbt_word(kind)),
+    ])
+}
+
+/// What `generator-settings` says of a flat world, or stock's own flat preset where it says nothing.
+///
+/// @derived net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings.getDefault
+priv fn flat_settings(text: str) -> Option<anvil.NbtTag> {
+    let asked = anvil.NbtCompound.new()
+    if !text.trim().is_empty() {
+        let raw = std.bytes.of_str(text)
+        let read: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(raw.view_of()), 0u64)
+        let .Some(tag) = read else { return .None }
+        let .Compound { compound } = tag else { return .None }
+        asked = compound.clone()
+    }
+    let layers: Vec<anvil.NbtTag> = []
+    let stock: [(str, i32); 3] = [("minecraft:bedrock", 1), ("minecraft:dirt", 2), ("minecraft:grass_block", 1)]
+    for (block, height) in stock {
+        layers.push(nbt_group([("block", nbt_word(block)), ("height", anvil.NbtTag.Int { v: height })]))
+    }
+    let preset: Vec<(str, anvil.NbtTag)> = [
+        ("biome", nbt_word("minecraft:plains")), ("features", nbt_flag(false)), ("lakes", nbt_flag(false)),
+        ("layers", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move layers) }),
+        ("structure_overrides", nbt_words(["minecraft:strongholds", "minecraft:villages"])),
+    ]
+    // Settings of a player's own that leave a field out have none of it, but always a biome.
+    for f in preset.view_of() {
+        if asked.find_index(f.0).is_none() && (f.0 == "biome" || text.trim().is_empty() || text.trim() == "{}") { asked.push(f.0.clone(), f.1.clone()) }
+    }
+    .Some(anvil.NbtTag.Compound { compound: move asked })
+}
+
+/// The top of the ground a player can stand on in a column, or `.None` where it is water or a hole.
+///
+/// @derived net/minecraft/server/level/PlayerRespawnLogic.getOverworldRespawnPos
+priv fn standing_height(chunk: mc_world.Chunk, x: i32, z: i32) -> Option<i32> {
+    let (lx, lz): (u8, u8) = ((x & 15).to_u32().to_u8(), (z & 15).to_u32().to_u8())
+    let surface: i32 = std.i32.MIN
+    let motion: i32 = std.i32.MIN
+    let floor: i32 = std.i32.MIN
+    let y: i32 = mc_world.CHUNK_MAX_Y
+    while y >= mc_world.CHUNK_MIN_Y && floor == std.i32.MIN {
+        let state: u16 = chunk.get_block(lx, y, lz) catch { _ => mc_world.AIR_STATE }
+        if !mc_world.is_air_state(state) {
+            if surface == std.i32.MIN { surface = y }
+            let solid: bool = mc_world.blocks_motion(state)
+            if motion == std.i32.MIN && (solid || is_wet(state)) { motion = y }
+            if solid { floor = y }
+        }
+        y -= 1
+    }
+    if motion == std.i32.MIN || surface <= motion && surface > floor { return .None }
+    let at: i32 = motion + 1
+    while at >= mc_world.CHUNK_MIN_Y {
+        let state: u16 = chunk.get_block(lx, at, lz) catch { _ => mc_world.AIR_STATE }
+        if is_wet(state) { return .None }
+        let boxes: Vec<Box> = []
+        push_boxes(mut boxes, state, mc_world.BlockPos { x: 0, y: 0, z: 0 }, false)
+        for b in boxes.view_of() {
+            if b.lo[0] <= 0.0 && b.lo[2] <= 0.0 && b.hi[0] >= 1.0 && b.hi[2] >= 1.0 && b.hi[1] == 1.0 { return .Some(at + 1) }
+        }
+        at -= 1
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+priv fn is_wet(state: u16) -> bool { mc_world.is_fluid_state(state) || mc_world.stands_in_water(state) }
+
+/// The first place to stand in the 11 by 11 chunks around the climate's choice, nearest first; the middle
+/// of that chunk at 64 when all of them are water.
+///
+/// @derived net/minecraft/server/MinecraftServer.setInitialSpawn
+fn first_spawn(mut eng: mc_world.OverworldGenEngine) -> mc_world.BlockPos {
+    let (bx, bz) = eng.land.climate.find_spawn()
+    let (cx, cz): (i32, i32) = (bx >> 4, bz >> 4)
+    let (east, south): (i32, i32) = (0, 0)
+    let (de, ds): (i32, i32) = (0, -1)
+    for _ in 0i32..121i32 {
+        if east >= -5 && east <= 5 && south >= -5 && south <= 5 {
+            let (chunk, _) = eng.generate_chunk(mc_world.ChunkPos { x: cx + east, z: cz + south })
+            for x in 0i32..16i32 {
+                for z in 0i32..16i32 {
+                    if standing_height(chunk, x, z) is .Some(y) { return mc_world.BlockPos { x: (cx + east) * 16 + x, y, z: (cz + south) * 16 + z } }
+                }
+            }
+        }
+        if east == south || east < 0 && east == -south || east > 0 && east == 1 - south {
+            let turned: i32 = de
+            de = -ds
+            ds = turned
+        }
+        east += de
+        south += ds
+    }
+    mc_world.BlockPos { x: cx * 16 + 8, y: 64, z: cz * 16 + 8 }
+}
+
+/// Makes the world a server folder asks for when it has none. The line to log, "" when there was a world
+/// already; a failure says what the folder asks for that this server cannot make.
+///
+/// @derived net/minecraft/world/level/storage/PrimaryLevelData.setTagData
+pub fn create_world(pack_dir: str, cfg: ServerConfig) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if drop_in_exists(level_dat_path(cfg.world_dir)) { return .Ok("") }
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(pack_dir, "server.properties"))
+    let props = parse_properties(text ?? "")
+    let asked: str = ascii_lower(prop(props, "level-type", "minecraft:normal"))
+    let kind: str = if asked.contains(":") { asked.clone() } else { "minecraft:$asked" }
+    let flat: bool = kind == "minecraft:flat"
+    if !flat && kind != "minecraft:normal" && kind != "minecraft:default" { return .Err("this server cannot make a new '$asked' world yet, only normal and flat ones") }
+    let structures: bool = prop(props, "generate-structures", "true") != "false"
+    if !flat && !structures { return .Err("this server cannot make a new world without structures yet (generate-structures=false)") }
+    // With no seed asked for, one nobody could know.
+    let seed: i64 = if prop(props, "level-seed", "").is_empty() { worldgen.mix_stafford_13(std.time.wall_ns().to_u64() ^ std.perf.now_ns()).to_i64() } else { cfg.seed.to_i64() }
+
+    let spawn = mc_world.BlockPos { x: 0, y: mc_world.CHUNK_MIN_Y, z: 0 }
+    let overworld: anvil.NbtTag = if flat {
+        let .Some(settings) = flat_settings(prop(props, "generator-settings", "{}")) else { return .Err("generator-settings is not the settings of a flat world") }
+        let layers: Vec<u16> = []
+        if settings is .Compound { compound } { read_flat_layers(compound, mut layers) }
+        spawn.y += layers.len().to_i32()
+        nbt_group([("generator", nbt_group([("settings", settings.clone()), ("type", nbt_word("minecraft:flat"))])), ("type", nbt_word("minecraft:overworld"))])
+    } else {
+        let eng = mc_world.OverworldGenEngine.new(seed)
+        let _ = eng.load_structures(game_jar(pack_dir))
+        spawn = first_spawn(mut eng)
+        noise_dimension("minecraft:overworld", "minecraft:overworld", [("preset", nbt_word("minecraft:overworld")), ("type", nbt_word("minecraft:multi_noise"))])
+    }
+    let dimensions = nbt_group([
+        ("minecraft:overworld", move overworld),
+        ("minecraft:the_nether", noise_dimension("minecraft:the_nether", "minecraft:nether", [("preset", nbt_word("minecraft:nether")), ("type", nbt_word("minecraft:multi_noise"))])),
+        ("minecraft:the_end", noise_dimension("minecraft:the_end", "minecraft:end", [("type", nbt_word("minecraft:the_end"))])),
+    ])
+    let rules = GameRules.new()
+    let kept = anvil.NbtCompound.new()
+    for i in 0u64..rules.names.len() { kept.push(rules.names[i].clone(), nbt_word(rules.values[i])) }
+    let none: Vec<anvil.NbtTag> = []
+    let data: Vec<(str, anvil.NbtTag)> = [
+        ("DataVersion", anvil.NbtTag.Int { v: DROP_IN_DATA_VERSION }), ("version", anvil.NbtTag.Int { v: 19133 }),
+        ("Version", nbt_group([("Id", anvil.NbtTag.Int { v: DROP_IN_DATA_VERSION }), ("Name", nbt_word("1.21.1")), ("Series", nbt_word("main")), ("Snapshot", nbt_flag(false))])),
+        ("ServerBrands", nbt_words(["vanilla"])), ("WasModded", nbt_flag(false)), ("initialized", nbt_flag(true)),
+        ("LevelName", nbt_word(prop(props, "level-name", "world"))), ("LastPlayed", anvil.NbtTag.Long { v: std.time.wall_ns() / 1_000_000i64 }),
+        ("WorldGenSettings", nbt_group([("seed", anvil.NbtTag.Long { v: seed }), ("generate_features", nbt_flag(structures)), ("bonus_chest", nbt_flag(false)), ("dimensions", move dimensions)])),
+        ("GameRules", anvil.NbtTag.Compound { compound: move kept }), ("GameType", anvil.NbtTag.Int { v: cfg.game_mode }),
+        ("Difficulty", anvil.NbtTag.Byte { v: cfg.difficulty.to_i8() }), ("DifficultyLocked", nbt_flag(false)),
+        ("hardcore", nbt_flag(prop(props, "hardcore", "false") == "true")), ("allowCommands", nbt_flag(cfg.game_mode == 1)),
+        ("SpawnX", anvil.NbtTag.Int { v: spawn.x }), ("SpawnY", anvil.NbtTag.Int { v: spawn.y }), ("SpawnZ", anvil.NbtTag.Int { v: spawn.z }), ("SpawnAngle", anvil.NbtTag.Float { v: 0.0f32 }),
+        ("Time", anvil.NbtTag.Long { v: 0i64 }), ("DayTime", anvil.NbtTag.Long { v: 0i64 }),
+        ("raining", nbt_flag(false)), ("rainTime", anvil.NbtTag.Int { v: 0 }), ("thundering", nbt_flag(false)), ("thunderTime", anvil.NbtTag.Int { v: 0 }), ("clearWeatherTime", anvil.NbtTag.Int { v: 0 }),
+        ("BorderCenterX", anvil.NbtTag.Double { v: 0.0 }), ("BorderCenterZ", anvil.NbtTag.Double { v: 0.0 }), ("BorderSize", anvil.NbtTag.Double { v: 59999968.0 }), ("BorderSizeLerpTarget", anvil.NbtTag.Double { v: 59999968.0 }),
+        ("BorderSizeLerpTime", anvil.NbtTag.Long { v: 0i64 }), ("BorderSafeZone", anvil.NbtTag.Double { v: 5.0 }), ("BorderDamagePerBlock", anvil.NbtTag.Double { v: 0.2 }), ("BorderWarningBlocks", anvil.NbtTag.Double { v: 5.0 }), ("BorderWarningTime", anvil.NbtTag.Double { v: 15.0 }),
+        ("WanderingTraderSpawnChance", anvil.NbtTag.Int { v: 25 }), ("WanderingTraderSpawnDelay", anvil.NbtTag.Int { v: 24000 }),
+        ("CustomBossEvents", nbt_group([])), ("ScheduledEvents", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_END, move none) }),
+        ("DataPacks", nbt_group([("Enabled", nbt_words(["vanilla"])), ("Disabled", nbt_words(["bundle", "trade_rebalance"]))])),
+    ]
+    if (try std.sys.Fs.make_dir_all(cfg.world_dir)) is .Err(_) { return .Err("cannot make ${cfg.world_dir}") }
+    let root = anvil.NbtCompound.new()
+    root.push("Data", nbt_group(move data))
+    if !write_level_dat(cfg.world_dir, anvil.NbtRoot { name: "", value: move root }) { return .Err("cannot write ${cfg.world_dir}/level.dat") }
+    .Ok("new ${if flat { "flat " } else { "" }}world ${cfg.world_dir}, seed $seed, spawn at ${spawn.x} ${spawn.y} ${spawn.z}")
+}

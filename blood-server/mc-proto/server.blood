@@ -834,6 +834,16 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
 
     let t0: u64 = std.perf.now_ns()
     let shared = build_shared_payloads()
+    if !pack_dir.is_empty() {
+        match create_world(pack_dir, cfg) {
+            .Ok(line) => { if !line.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: $line") } },
+            .Err(why) => {
+                std.sys.Stdio.eprintln("mchyper-blood: refusing to serve ${pack_dir}: $why. Nothing was written.")
+                std.sys.Net.close_quiet(move listener)
+                return 2u8
+            },
+        }
+    }
     let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     host.rules.difficulty = cfg.difficulty
     host.max_players = cfg.max_players
@@ -850,8 +860,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         host.playerdata_dir = std.path.join(cfg.world_dir, "playerdata")
         host.operators = read_operators(pack_dir)
         let jar: str = game_jar(pack_dir)
-        let templates: str = host.overworld_gen.load_structures(jar)
-        std.sys.Stdio.eprintln("mchyper-blood: ${templates}")
+        std.sys.Stdio.eprintln(if host.overworld_gen.router.structures is .Some(lib) { "mchyper-blood: structures from ${lib.templates.len()} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
         host.loot.world_seed = host.seed
         host.loot.load_sequences(cfg.world_dir)
         host.scores.load(cfg.world_dir)
