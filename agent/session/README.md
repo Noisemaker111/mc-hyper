@@ -54,7 +54,7 @@ Outcome the same, 5 of 5 kinds of work seen in Blood, and **no whole-process gai
 
 Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 of 164.3 s) and 52% of start-up (112.9 of 218.4 s), more than the server thread (40% of the session). Work moved to Blood saves about 11 s on the server thread; compiling, collecting and the drop-in's own cost take it back.
 
-**This replay is for the outcome, not the headline speed:** it forces one thread and a counted clock. Speed on normal threads and the real clock, with 20 players and 1,300 creatures, both sides at the same moment, 3.5 minutes: `bun tools/bench.ts ab --no-wait --target pack:<66-mod server folder> --scenario crowd --profile --b-agent build/mc-hyper.jar`. Seven pairs, 2026-12-25, load 14 to 42 on 12 threads, plain Java -> drop-in:
+**This replay is for the outcome, not the headline speed:** it forces one thread and a counted clock. Speed on normal threads and the real clock, with 20 players and 1,300 creatures, both sides at the same moment, 3.5 minutes: `bun tools/bench.ts ab --no-wait --target pack:<66-mod server folder> --scenario crowd --profile --b-agent build/mc-hyper.jar`. Eight pairs, 2026-12-25, load 14 to 42 on 12 threads, plain Java -> drop-in:
 
 | pair | ticks/s | whole process, CPU ms a tick | main thread, ms a tick | tracking between ticks, ms | start-up |
 |---|---:|---:|---:|---:|---:|
@@ -64,10 +64,33 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | 4 | 4.71 -> 4.60 | 268 -> 283 (0.95x) | 138 -> 126 | 34.0 -> 19.4 (1.8x) | 51 -> 55 s |
 | 5 | 4.29 -> 5.14 | 276 -> 230 (1.20x) | 148 -> 124 | 60.3 -> 20.6 (2.9x) | 85 -> 98 s |
 | 6 | 3.78 -> 5.31 | 313 -> 258 (1.21x) | 160 -> 131 | 46.3 -> 20.0 (2.3x) | 109 -> 122 s |
-| 7 | 7.43 -> 7.51 | 231 -> 201 (1.15x) | 109 -> 109 | see results | 47 -> 55 s |
+| 7 | 7.43 -> 7.51 | 231 -> 201 (1.15x) | 109 -> 109 | 20.4 -> 11.9 (1.7x) | 47 -> 55 s |
+| 8 | 5.91 -> 6.44 | 274 -> 227 (not the same scene) | 133 -> 129 | 32.96 -> 19.51 (1.69x) | 95 -> 101 s |
 
-**Pairs 5 to 7 are the current version, the first with batched packets: the whole server process uses 1.20x, 1.21x and 1.15x less CPU a tick.** Ticks a second rose 1.20x and 1.40x under load, and 1.01x in pair 7 on a quieter machine (load 14; both sides also logged compilations), where the main thread was no faster: do not promise a higher tick rate from this. In pairs 5 and 6: Network threads: 49.9 -> 25.3 and 66.1 -> 31.2 ms a tick (2.0x, 2.1x) while sending more packets a second (43,000 -> 67,000 and 55,000 -> 71,000), 319,105 batches, 5,017 read back with the JDK's zlib, none wrong. Before that no whole-server gain was proved: pairs 1 to 4 were 0.95x to 1.12x. Start-up is 8% to 17% slower in all seven. Pair 2 also carried a change since removed (mod-loading code kept off the optimising compiler: no gain). From pair 3 on, tracking installs its position hooks only once they pay: compiling fell from about 1.4x plain Java's to 1.08x (28.9 and 31.1 ms a tick) in pair 3, but was 1.34x again in pair 4 (25.7 and 34.4). Pair 4 added block collision in Blood: 1.07 million queries, 3 left to Java, 16,794 compared and none wrong; the collision scan itself went from about 6.2 to 4.7 ms a tick (1.3x), 1% of the main thread. The rest of entity ticking, over half the main thread, is still Java.
+**Pairs 5 to 7 are the current version, the first with batched packets: the whole server process uses 1.20x, 1.21x and 1.15x less CPU a tick.** Ticks a second rose 1.20x and 1.40x under load, and 1.01x in pair 7 on a quieter machine (load 14; both sides also logged compilations), where the main thread was no faster: do not promise a higher tick rate from this. In pairs 5 and 6: Network threads: 49.9 -> 25.3 and 66.1 -> 31.2 ms a tick (2.0x, 2.1x) while sending more packets a second (43,000 -> 67,000 and 55,000 -> 71,000), 319,105 batches, 5,017 read back with the JDK's zlib, none wrong. Before that no whole-server gain was proved: pairs 1 to 4 were 0.95x to 1.12x. Start-up is 8% to 17% slower in pairs 1 to 7.
+
+Pair 8 has the class scan in Blood: compiling 1.08x plain Java's a tick (1.15x to 1.37x in pairs 5 to 7 and 1, 2) and start-up 6% slower. Its plain side ended with 802 entities against 1,608, so its totals are not a comparison of the same scene. Pair 2 also carried a change since removed (mod-loading code kept off the optimising compiler: no gain). From pair 3 on, tracking installs its position hooks only once they pay: compiling fell from about 1.4x plain Java's to 1.08x (28.9 and 31.1 ms a tick) in pair 3, but was 1.34x again in pair 4 (25.7 and 34.4). Pair 4 added block collision in Blood: 1.07 million queries, 3 left to Java, 16,794 compared and none wrong; the collision scan itself went from about 6.2 to 4.7 ms a tick (1.3x), 1% of the main thread. The rest of entity ticking, over half the main thread, is still Java.
 
 The outcome of the current version is checked in full: one replay on 2026-12-25 sent all 115,227 recorded packets, matched the recording exactly, and saved 3,068 of 3,068 records the same; Blood answered 57,866 block-collision queries in it, 920 compared, none wrong. The version with batched packets repeats it exactly too. The harness counts a sent packet where it is encoded (`PacketEncoder.encode`), since the steps after it are what a batch replaces; the bytes compared are still those read from the socket, and plain Java still repeats the recording with that counter.
+
+**Where a tick goes** (`python3 tools/tick-map.py results/<profiled crowd results>`): plain Java, mean of pairs 5 to 7, 210.6 ms a tick, all of it:
+
+| family | ms a tick | of the tick | of the main thread's work |
+|---|---:|---:|---:|
+| waiting: no free core, locks, disk (shared machine) | 69.5 | 33.0% | |
+| **entity tracking: who sees whom, updates sent** | 53.7 | 25.5% | **38.6%** |
+| **block collision and movement** | 26.1 | 12.4% | **18.8%** |
+| villager and animal brains | 11.5 | 5.4% | 8.2% |
+| rest of entity ticking | 10.4 | 4.9% | 7.5% |
+| mods' entity events | 7.3 | 3.5% | 5.3% |
+| pathfinding | 5.3 | 2.5% | 3.8% |
+| goals and targeting | 5.2 | 2.5% | 3.7% |
+| searches for nearby entities | 4.7 | 2.2% | 3.4% |
+| spawning and random block ticks | 4.3 | 2.0% | 3.1% |
+| fluid and inside-block checks | 3.7 | 1.7% | 2.6% |
+| everything else, chunks, player packets | 7.0 | 3.3% | 5.1% |
+| garbage-collection pauses | 2.1 | 1.0% | |
+
+Nearly all of tracking is `ChunkMap.move`: each movement packet of each player asks every tracked entity again whether that player sees it, and the answer is almost always what it was.
 
 **Not measured:** any client, the full pack (468 mods do not finish starting within 5 minutes on the shared machine), Windows, Fabric, Forge, other versions.

@@ -18,6 +18,8 @@ public final class NbtPatch extends FamilyPatch {
 
     @Override public String id() { return "world-io-nbt.streams"; }
 
+    @Override public int needs() { return mchyper.bridge.Classes.ZIP; }
+
     @Override public boolean wants(String internalName, byte[] bytes) {
         return contains(bytes, "java/util/zip/GZIPOutputStream") && contains(bytes, "java/util/zip/GZIPInputStream") && contains(bytes, "(Ljava/io/DataInput;");
     }

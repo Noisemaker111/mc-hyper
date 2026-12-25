@@ -1,0 +1,154 @@
+/// One look at a class file as the game loads it: which of the drop-in's checks could apply. Java reads only the classes this keeps.
+namespace dropin
+
+pub const SEEN: u64 = 1
+pub const ZIP: u64 = 2
+pub const SWEEP: u64 = 4
+pub const RIDERS: u64 = 8
+pub const CLIMATE: u64 = 16
+pub const WRITES: u64 = 32
+
+/// `java/util/zip/`
+priv const T_JAVA_UTIL_ZIP: [u8; 14] = [106, 97, 118, 97, 47, 117, 116, 105, 108, 47, 122, 105, 112, 47]
+/// `hasNext`
+priv const T_HAS_NEXT: [u8; 7] = [104, 97, 115, 78, 101, 120, 116]
+/// `iterator`
+priv const T_ITERATOR: [u8; 8] = [105, 116, 101, 114, 97, 116, 111, 114]
+/// `next`
+priv const T_NEXT: [u8; 4] = [110, 101, 120, 116]
+/// `flatMap`
+priv const T_FLAT_MAP: [u8; 7] = [102, 108, 97, 116, 77, 97, 112]
+/// `()Ljava/lang/Iterable;`
+priv const T_RETURNS_ITERABLE: [u8; 22] = [40, 41, 76, 106, 97, 118, 97, 47, 108, 97, 110, 103, 47, 73, 116, 101, 114, 97, 98, 108, 101, 59]
+/// `([J`
+priv const T_TAKES_LONGS: [u8; 3] = [40, 91, 74]
+/// `(J)J`
+priv const T_LONG_TO_LONG: [u8; 4] = [40, 74, 41, 74]
+
+@inline(always)
+priv fn u2(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8) | b[at + 1].to_u64() }
+
+/// Whether the UTF8 entry at `at` (its length first) is, or starts with, `text`.
+@inline(always)
+priv fn utf(b: [u8], at: u64, text: [u8], whole: bool) -> bool {
+    let n: u64 = u2(b, at)
+    if n < text.len() || (whole && n != text.len()) { return false }
+    for i in 0u64..text.len() { if b[at + 2 + i] != text[i] { return false } }
+    true
+}
+
+@inline(always)
+priv fn same_utf(b: [u8], x: u64, y: u64) -> bool {
+    if x == y { return true }
+    let n: u64 = u2(b, x)
+    if n != u2(b, y) { return false }
+    for i in 0u64..n { if b[x + 2 + i] != b[y + 2 + i] { return false } }
+    true
+}
+
+/// `(Lone/object/Type;)V`
+priv fn takes_one_object(b: [u8], at: u64) -> bool {
+    let n: u64 = u2(b, at)
+    if n < 6 || b[at + 2] != 40 || b[at + 3] != 76 || b[at + 1 + n] != 86 || b[at + n] != 41 || b[at + n - 1] != 59 { return false }
+    for i in 4u64..n - 2 { if b[at + i] == 59 { return false } }
+    true
+}
+
+/// The flags above, with the offset of the superclass's name (0 for none) from bit 8. JVMS 4.1, 4.4 and 4.5 give the layout.
+pub fn class_facts(b: [u8]) -> u64 {
+    let n: u64 = u2(b, 8)
+    let at: Vec<u32> = Vec.with_capacity<u32>(n)
+    at.push(0)
+    let flags: u64 = SEEN
+    let p: u64 = 10
+    let iterator = false
+    let has_next = false
+    let next = false
+    let flat_map = false
+    let iterable = false
+    let refs = false
+    while at.len() < n {
+        at.push(p.to_u32())
+        let tag: u64 = b[p].to_u64()
+        if tag == 1 {
+            let c: u8 = if u2(b, p + 1) == 0 { 0 } else { b[p + 3] }
+            if c == 106 { if utf(b, p + 1, T_JAVA_UTIL_ZIP, false) { flags = flags | ZIP } }
+            else if c == 104 { if utf(b, p + 1, T_HAS_NEXT, true) { has_next = true } }
+            else if c == 105 { if utf(b, p + 1, T_ITERATOR, true) { iterator = true } }
+            else if c == 110 { if utf(b, p + 1, T_NEXT, true) { next = true } }
+            else if c == 102 { if utf(b, p + 1, T_FLAT_MAP, true) { flat_map = true } }
+            else if c == 40 {
+                if utf(b, p + 1, T_RETURNS_ITERABLE, true) { iterable = true }
+                else if utf(b, p + 1, T_TAKES_LONGS, false) || utf(b, p + 1, T_LONG_TO_LONG, false) { flags = flags | CLIMATE }
+            }
+            p += 3 + u2(b, p + 1)
+        } else if tag == 5 || tag == 6 {
+            if at.len() < n { at.push(0) }
+            p += 9
+        } else if tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20 { p += 3 }
+        else if tag == 15 { p += 4 }
+        else {
+            if tag == 9 { refs = true }
+            p += 5
+        }
+    }
+    if flat_map && iterable { flags = flags | RIDERS }
+    let head: u64 = p
+    let own: u64 = at[u2(b, at[u2(b, head + 2)].to_u64() + 1)].to_u64() + 1
+    let super_index: u64 = u2(b, head + 4)
+    let super_at: u64 = if super_index == 0 { 0 } else { at[u2(b, at[super_index].to_u64() + 1)].to_u64() + 1 }
+    let loops = iterator && has_next && next
+    if loops {
+        // a loop over its entries casts each one and stores it, then calls that class with one object
+        let call: Vec<bool> = Vec.filled(n, false)
+        let cast: Vec<bool> = Vec.filled(n, false)
+        for i in 1u64..n {
+            let r: u64 = at[i].to_u64()
+            if r != 0 && b[r] == 10 && takes_one_object(b, at[u2(b, at[u2(b, r + 3)].to_u64() + 3)].to_u64() + 1) { call[i] = true }
+        }
+        let q: u64 = head
+        while q + 3 < b.len() {
+            let i: u64 = u2(b, q + 1)
+            if i < n {
+                if b[q] == 192 {
+                    let then: u8 = b[q + 3]
+                    if then == 58 || then == 196 || (then >= 75 && then <= 78) { cast[i] = true }
+                } else if b[q] == 182 && call[i] && cast[u2(b, at[i].to_u64() + 1)] { flags = flags | SWEEP; break }
+            }
+            q += 1
+        }
+    }
+    if refs {
+        let fields: u64 = head + 10 + 2 * u2(b, head + 6)
+        let foreign: Vec<bool> = Vec.filled(n, false)
+        let any = false
+        for i in 1u64..n {
+            let r: u64 = at[i].to_u64()
+            if r == 0 || b[r] != 9 { continue }
+            let nat: u64 = at[u2(b, r + 3)].to_u64()
+            let name: u64 = at[u2(b, nat + 1)].to_u64() + 1
+            let mine = false
+            if same_utf(b, at[u2(b, at[u2(b, r + 1)].to_u64() + 1)].to_u64() + 1, own) {
+                let f: u64 = fields
+                for k in 0u64..u2(b, fields - 2) {
+                    if same_utf(b, at[u2(b, f + 2)].to_u64() + 1, name) { mine = true }
+                    let attrs: u64 = u2(b, f + 6)
+                    f += 8
+                    for a in 0u64..attrs { f += 6 + ((u2(b, f + 2) << 16) | u2(b, f + 4)) }
+                }
+            }
+            if !mine { foreign[i] = true; any = true }
+        }
+        if any {
+            let q: u64 = head
+            while q + 2 < b.len() {
+                if b[q] == 181 {
+                    let i: u64 = u2(b, q + 1)
+                    if i < n && foreign[i] { flags = flags | WRITES; break }
+                }
+                q += 1
+            }
+        }
+    }
+    flags | (super_at << 8)
+}

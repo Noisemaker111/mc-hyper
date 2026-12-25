@@ -31,16 +31,20 @@ public final class Writes {
     static final AtomicLong seen = new AtomicLong(), read = new AtomicLong();
 
     /** Called by the agent for every class it is handed (after every loader transform and mixin), before it is defined. */
-    public static void observe(String name, byte[] b) {
+    public static void observe(String name, byte[] b) { observe(name, b, 0); }
+
+    /** @param facts from {@link mchyper.bridge.Classes#facts}: many classes write no field but their own, and are not read further. */
+    public static void observe(String name, byte[] b, long facts) {
         if (!on) return;
         try {
             seen.incrementAndGet();
-            ClassReader r = new ClassReader(b);
-            String sup = r.getSuperName();
+            ClassReader r = mchyper.bridge.Classes.may(facts, mchyper.bridge.Classes.WRITES) ? new ClassReader(b) : null;
+            String sup = r != null ? r.getSuperName() : mchyper.bridge.Classes.superName(facts, b);
             if (sup != null && !sup.equals("java/lang/Object")) {
                 supers.put(name, sup);
                 if (!watched.isEmpty()) newSubclass(name);
             }
+            if (r == null) return;
             final Set<String> declared = declaredFields(r);
             if (!maybeWritesUndeclared(r, b, name, declared)) return;
             read.incrementAndGet();

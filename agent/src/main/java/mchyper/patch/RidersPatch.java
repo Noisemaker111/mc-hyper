@@ -16,6 +16,8 @@ public final class RidersPatch extends FamilyPatch {
 
     @Override public String id() { return "entity-tick.riders"; }
 
+    @Override public int needs() { return mchyper.bridge.Classes.RIDERS; }
+
     @Override public boolean wants(String name, byte[] bytes) {
         return NbtPatch.contains(bytes, "flatMap") && NbtPatch.contains(bytes, "()Ljava/lang/Iterable;") && NbtPatch.contains(bytes, "()Ljava/util/Iterator;");
     }

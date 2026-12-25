@@ -13,6 +13,7 @@ import mchyper.bridge.Bridge;
 import mchyper.bridge.NativeLib;
 import mchyper.bridge.Track;
 import mchyper.bridge.Shadow;
+import mchyper.bridge.Classes;
 import mchyper.discovery.Discovery;
 import mchyper.map.F1Patch;
 import mchyper.map.ServerMap;
@@ -78,7 +79,7 @@ public final class Agent {
         }
         if (!mode.equals("discover") && !mode.equals("patch")) throw new IllegalArgumentException("mode must be discover or patch, not " + mode);
         Log.open(out);
-        discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules());
+        discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules(), mode.equals("patch"));
         if (mode.equals("patch")) {
             if (backend.equals("native") && modular()) {
                 Log.info("native access: " + Class.forName("mchyper.agent.NativeAccess", true, null)
@@ -200,7 +201,8 @@ public final class Agent {
                 if (why != null) patch("entity.tracking", name.replace('/', '.'), "skipped", "per-pair update not proved on the defined class, its sweeps stay stock: " + why);
                 else if (tracking && reads.ensure() && visible(loader)) result = TrackSweep.defined(loader, name, bytes);
             }
-            List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
+            long facts = patching ? Classes.facts(bytes) : 0;
+            List<Discovery.Match> matches = Classes.may(facts, Classes.ZIP) ? discovery.observe(bytes, loaderName(loader)) : Collections.<Discovery.Match>emptyList();
             if (!patching) return null;
             for (Discovery.Match m : matches) {
                 boolean streams = "stream-swap".equals(m.rule.patch);
@@ -218,14 +220,14 @@ public final class Agent {
             }
             for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) {
                 byte[] now = result != null ? result : bytes;
-                if (!Bridge.active() || !f.wants(name, now)) continue;
+                if (!Bridge.active() || !Classes.may(facts, f.needs()) || !f.wants(name, now)) continue;
                 String cls = name.replace('/', '.');
                 if (!reads.ensure() || !visible(loader)) { patch(f.id(), cls, "skipped", "its class loader does not see the bridge"); continue; }
                 ZipSwap.Result r = f.apply(loader, name, now);
                 if (r.bytes != null) result = r.bytes;
                 patch(f.id(), cls, r.bytes != null ? "applied" : "skipped", r.detail);
             }
-            if (tracking && TrackSweep.prefilter(bytes)) {
+            if (tracking && Classes.may(facts, Classes.SWEEP) && TrackSweep.prefilter(bytes)) {
                 byte[] t = track(loader, name, result != null ? result : bytes, reads);
                 if (t != null) result = t;
             }
@@ -236,11 +238,11 @@ public final class Agent {
                     if (m != null) result = m;
                 }
             }
-            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes);
+            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes, facts);
             return result;
         } catch (Throwable t) {
             Log.info("transform " + name + " failed, left stock: " + t);
-            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, bytes);
+            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, bytes, 0);
             return null;
         }
     }

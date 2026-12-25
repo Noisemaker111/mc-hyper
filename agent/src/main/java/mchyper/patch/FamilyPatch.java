@@ -21,6 +21,9 @@ public abstract class FamilyPatch {
     /** Cheap test, run on every class the game loads: may this class hold the code? Recognise shape, not a mod's name. */
     public abstract boolean wants(String internalName, byte[] bytes);
 
+    /** The {@link mchyper.bridge.Classes} fact a class must have before {@link #wants} is asked; every class has {@code -1}. */
+    public int needs() { return -1; }
+
     /** Patched bytes, or null bytes with the reason the class stays stock. Must prove the shape on the bytes given: they already carry every mod's mixins. */
     public abstract ZipSwap.Result apply(ClassLoader loader, String internalName, byte[] bytes);
 }

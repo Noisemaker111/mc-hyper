@@ -18,6 +18,8 @@ public final class ClimatePatch extends FamilyPatch {
 
     @Override public String id() { return "worldgen-chunks.climate-search"; }
 
+    @Override public int needs() { return mchyper.bridge.Classes.CLIMATE; }
+
     @Override public boolean wants(String name, byte[] b) {
         boolean longs = false;
         for (int i = 0; i + 3 < b.length && !longs; i++)

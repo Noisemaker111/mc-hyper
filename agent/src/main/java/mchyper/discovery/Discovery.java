@@ -33,12 +33,16 @@ public final class Discovery {
         Match(Rule rule, Facts facts, Rule.Verdict verdict) { this.rule = rule; this.facts = facts; this.verdict = verdict; }
     }
 
+    public Discovery(String rulesJson) { this(rulesJson, false); }
+
+    /** @param patchesOnly leaves out the rules that only describe the game: a player's server has no use for them. */
     @SuppressWarnings("unchecked")
-    public Discovery(String rulesJson) {
+    public Discovery(String rulesJson, boolean patchesOnly) {
         Map<String, Object> root = (Map<String, Object>) Json.parse(rulesJson);
         List<Rule> list = new ArrayList<Rule>();
         for (Object o : (List<Object>) root.get("rules")) {
             Rule r = new Rule((Map<String, Object>) o);
+            if (patchesOnly && r.patch == null) continue;
             if (byId.put(r.id, r) != null) throw new IllegalArgumentException("duplicate rule " + r.id);
             list.add(r);
             candidates.put(r.id, new LinkedHashMap<String, Candidate>());
