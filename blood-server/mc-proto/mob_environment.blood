@@ -13,6 +13,40 @@ pub struct MobExposure {
     pub fire_ticks: i32
     pub fallen: f32
     pub last_y: f64
+    pub air: i32 = MOB_AIR
+}
+
+/// Ticks of air a mob has.
+///
+/// @derived net/minecraft/world/entity/Entity.getMaxAirSupply
+priv const MOB_AIR: i32 = 300
+
+/// @derived net/minecraft/world/entity/LivingEntity.canBreatheUnderwater
+priv fn breathes_water(kind: u8) -> bool {
+    if mob_is_undead(kind) { return true }
+    match mc_tick.mob_kind_name(kind) {
+        "axolotl" | "frog" | "guardian" | "elder_guardian" | "turtle" | "glow_squid" | "cod" | "pufferfish" | "salmon" | "squid"
+        | "tropical_fish" | "tadpole" | "armor_stand" | "iron_golem" | "dolphin" => true,
+        _ => false,
+    }
+}
+
+/// Air runs out under water and comes back four times as fast above it. Every change is told, and
+/// brings a fresh look at the mob with it. Whether it is drowning.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+priv fn mob_breathes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, eid: i32, kind: u8, mut e: MobExposure, under: bool) -> bool {
+    if !under && e.air >= MOB_AIR || under && breathes_water(kind) { return false }
+    e.air = if under { e.air - 1 } else { std.num.min(e.air + 4, MOB_AIR) }
+    let drowns: bool = e.air <= -20
+    if drowns { e.air = 0 }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    say_int(mut out, 1u8, e.air, -1000)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+    if mi < host.mech.mob_seen.len() { host.mech.mob_seen[mi].impulse = true }
+    drowns
 }
 
 /// @derived net/minecraft/world/entity/Entity.checkBelowWorld
@@ -135,11 +169,13 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         let beat: bool = e.fire_ticks > 0 && e.fire_ticks % 20 == 0
         if e.fire_ticks > 0 { e.fire_ticks -= 1 }
+        let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, under_water(host, DIM_OVERWORLD, x, y + mob_height(kind) * 0.85, z))
         host.mech.mob_exposure[mi] = e
 
         let lit: bool = e.fire_ticks > 0
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
+        if drowning { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
         if drop > 0 { scorch(mut slots, mut host, mi, eid, drop.to_f32(), DAMAGE_TYPE_FALL) }
         if lava { scorch(mut slots, mut host, mi, eid, 4.0f32, DAMAGE_TYPE_LAVA) }
         if flame && !wet { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_FIRE) }

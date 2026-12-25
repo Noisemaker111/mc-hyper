@@ -89,10 +89,25 @@ pub fn block_number(state: u16) -> i32 { worldgen.state_id_to_block_idx_1211(sta
 pub fn note_drop(mut host: WorldHost, stack: ItemStack, x: f64, y: f64, z: f64) {
     if stack.is_empty() { return }
     let dim: u8 = host.tick_sched.dim
-    host.drops.spawn_stack(stack, x, y, z)
+    host.drops.spawn_stack(mut host.mobs.next_entity_id, stack, x, y, z)
     let lies = host.drops.last_in(dim)
     host.entities_dirty = true
     host.updates.notes.push(WorldNote { kind: NOTE_DROP, dim, x, y, z, a: lies.entity_id, b: 0 })
+}
+
+/// Where in its block's place a broken block's item appears.
+///
+/// @derived net/minecraft/world/level/block/Block.popResource
+pub fn pop_spot(mut dice: JavaRandom, pos: mc_world.BlockPos) -> (f64, f64, f64) {
+    (pos.x.to_f64() + 0.25 + next_double(mut dice) * 0.5, pos.y.to_f64() + 0.125 + next_double(mut dice) * 0.5, pos.z.to_f64() + 0.25 + next_double(mut dice) * 0.5)
+}
+
+/// A stack pops out of the block at `pos`, in the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/Block.popResource
+pub fn pop_out(mut host: WorldHost, pos: mc_world.BlockPos, stack: ItemStack) {
+    let (x, y, z) = pop_spot(mut host.drops.dice, pos)
+    note_drop(mut host, stack, x, y, z)
 }
 
 /// @derived net/minecraft/server/players/PlayerList.broadcast

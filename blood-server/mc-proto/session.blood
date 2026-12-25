@@ -1240,7 +1240,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         host.mob_move_off.push(0u64)
         host.mob_move_len.push(0u64)
     }
-    let mv = host.mobs.mobs.view_of()
+    while host.mech.mob_seen.len() < n_mobs { host.mech.mob_seen.push(Tracked {}) }
     for w in 0u64..words {
         let mask: u64 = host.mob_any_vis[w]
         while mask != 0u64 {
@@ -1250,48 +1250,16 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
             if mi >= n_mobs {
                 break
             }
-            if mv.moved[mi] != 0u8 {
-                let dx: f64 = mv.x[mi] - mv.last_sent_x[mi]
-                let dy: f64 = mv.y[mi] - mv.last_sent_y[mi]
-                let dz: f64 = mv.z[mi] - mv.last_sent_z[mi]
-                let off: u64 = host.mob_move_frames.len()
-                if abs_f64(dx) < 7.9 && abs_f64(dy) < 7.9 && abs_f64(dz) < 7.9 {
-                    let qdx: i16 = wire_step(mv.last_sent_x[mi], mv.x[mi])
-                    let qdy: i16 = wire_step(mv.last_sent_y[mi], mv.y[mi])
-                    let qdz: i16 = wire_step(mv.last_sent_z[mi], mv.z[mi])
-                    encode_move_entity_pos_rot_into(
-                        mut host.mob_pkt_scratch,
-                        mv.id[mi],
-                        qdx,
-                        qdy,
-                        qdz,
-                        mv.yaw[mi],
-                        mv.pitch[mi],
-                        mv.on_ground[mi] != 0u8,
-                    )
-                    encode_frame(mut host.mob_move_frames, S2C_MOVE_ENTITY_POS_ROT, host.mob_pkt_scratch.view_of(), shared_thresh)
-                } else {
-                    let tp = encode_teleport_entity(
-                        mv.id[mi],
-                        mv.x[mi],
-                        mv.y[mi],
-                        mv.z[mi],
-                        mv.yaw[mi],
-                        mv.pitch[mi],
-                        mv.on_ground[mi] != 0u8,
-                    )
-                    encode_frame(mut host.mob_move_frames, S2C_TELEPORT_ENTITY, tp.view_of(), shared_thresh)
-                }
-                host.mob_move_off[mi] = off
-                host.mob_move_len[mi] = host.mob_move_frames.len() - off
-            } else {
-                host.mob_move_len[mi] = 0u64
-            }
+            let off: u64 = host.mob_move_frames.len()
+            look_at_mob(mut host, mi, shared_thresh)
+            host.mob_move_off[mi] = off
+            host.mob_move_len[mi] = host.mob_move_frames.len() - off
         }
     }
 
     // 5. Reconcile each viewer's `known_mobs` bitset via O(1) word XOR diffing
     let arena_view = host.mob_move_frames.view_of()
+    let mv = host.mobs.mobs.view_of()
     for vi in 0u64..n_play {
         let viewer_slot: u64 = play_indices[vi]
         let viewer_thresh: i32 = slots[viewer_slot].conn.compression_threshold
@@ -1320,9 +1288,9 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     mut host.mob_pkt_scratch,
                     mv.id[mi],
                     mc_tick.mob_kind_entity_type(mv.kind[mi]),
-                    mv.x[mi],
-                    mv.y[mi],
-                    mv.z[mi],
+                    host.mech.mob_seen[mi].x, // later steps count from here
+                    host.mech.mob_seen[mi].y,
+                    host.mech.mob_seen[mi].z,
                     mv.yaw[mi],
                     mv.pitch[mi],
                     entity_add_data(host, mi),
@@ -1347,29 +1315,9 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 }
                 let flen: u64 = host.mob_move_len[mi]
                 if flen > 0u64 {
-                    if viewer_thresh == shared_thresh {
-                        let foff: u64 = host.mob_move_off[mi]
-                        slots[viewer_slot].conn.tx.push_bytes(arena_view[foff..foff + flen])
-                        slots[viewer_slot].conn.packets_out += 1u64
-                    } else {
-                        let dx: f64 = mv.x[mi] - mv.last_sent_x[mi]
-                        let dy: f64 = mv.y[mi] - mv.last_sent_y[mi]
-                        let dz: f64 = mv.z[mi] - mv.last_sent_z[mi]
-                        let qdx: i16 = wire_step(mv.last_sent_x[mi], mv.x[mi])
-                        let qdy: i16 = wire_step(mv.last_sent_y[mi], mv.y[mi])
-                        let qdz: i16 = wire_step(mv.last_sent_z[mi], mv.z[mi])
-                        encode_move_entity_pos_rot_into(
-                            mut host.mob_pkt_scratch,
-                            mv.id[mi],
-                            qdx,
-                            qdy,
-                            qdz,
-                            mv.yaw[mi],
-                            mv.pitch[mi],
-                            mv.on_ground[mi] != 0u8,
-                        )
-                        send_packet(mut slots[viewer_slot].conn, S2C_MOVE_ENTITY_POS_ROT, host.mob_pkt_scratch.view_of())
-                    }
+                    let foff: u64 = host.mob_move_off[mi]
+                    slots[viewer_slot].conn.tx.push_bytes(arena_view[foff..foff + flen])
+                    slots[viewer_slot].conn.packets_out += 1u64
                 }
             }
 

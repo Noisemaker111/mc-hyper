@@ -111,11 +111,17 @@ pub fn show_pickup(mut slots: Vec<SessionSlot>, who: u64, item_entity: i32, coun
 /// @derived net/minecraft/server/commands/GiveCommand.giveItem
 pub fn show_given(mut slots: Vec<SessionSlot>, who: u64, stack: ItemStack, mut host: WorldHost) {
     let (dim, x, y, z): (u8, f64, f64, f64) = (slots[who].conn.dimension, slots[who].conn.x, slots[who].conn.y, slots[who].conn.z)
-    host.drops.spawn_stack(ItemStack { item_id: stack.item_id, count: 1, data: stack.data }, x, y + 1.32, z)
+    host.drops.spawn_stack(mut host.mobs.next_entity_id, ItemStack { item_id: stack.item_id, count: 1, data: stack.data }, x, y + 1.32, z)
     // Only for show: it is never in the world to be picked up.
     let shown = host.drops.last_in(dim)
     let _popped = try host.drops.items.pop()
+    let (vx, vy, vz) = thrown_from(slots[who].conn.yaw, slots[who].conn.pitch, mut host.drops.dice)
+    shown.vx = vx
+    shown.vy = vy
+    shown.vz = vz
     broadcast_item_drop_spawn(mut slots, shown, mut host.mob_pkt_scratch, host.books)
+    let seen: Tracked = Tracked.of(shown.entity_id, drop_now(shown), ITEM_LOOK_TICKS)
+    look_and_tell(mut slots, dim, mut seen, drop_now(shown))
     send_near(mut slots, dim, x, z, 64.0, S2C_REMOVE_ENTITIES, encode_remove_entity(shown.entity_id).view_of())
     play_sound(mut slots, dim, SOUND_ENTITY_ITEM_PICKUP, SOURCE_PLAYERS, x, y, z, 0.2f32, 2.0f32)
 }

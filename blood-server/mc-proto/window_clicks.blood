@@ -8,14 +8,13 @@ namespace mc_proto
 ///
 /// @derived net/minecraft/world/entity/player/Player.drop
 pub fn throw_item(mut slots: Vec<SessionSlot>, actor_idx: u64, st: ItemStack, from: u64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    let conn_yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * 0.017453292519943295
-    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * 0.017453292519943295
-    host.drops.spawn_stack(st, slots[actor_idx].conn.x, slots[actor_idx].conn.y + 1.32, slots[actor_idx].conn.z)
+    host.drops.spawn_stack(mut host.mobs.next_entity_id, st, slots[actor_idx].conn.x, slots[actor_idx].conn.y + 1.32, slots[actor_idx].conn.z)
     // It leaves at eye height along the player's look, and no one can take it for two seconds.
     let at: u64 = host.drops.items.len() - 1u64
-    host.drops.items[at].vx = 0.0 - std.f64.sin(conn_yaw) * std.f64.cos(pitch) * 0.3
-    host.drops.items[at].vy = 0.1 - std.f64.sin(pitch) * 0.3
-    host.drops.items[at].vz = std.f64.cos(conn_yaw) * std.f64.cos(pitch) * 0.3
+    let (vx, vy, vz) = thrown_from(slots[actor_idx].conn.yaw, slots[actor_idx].conn.pitch, mut host.drops.dice)
+    host.drops.items[at].vx = vx
+    host.drops.items[at].vy = vy
+    host.drops.items[at].vz = vz
     host.drops.items[at].pickup_delay = 40u16
     host.drops.items[at].dimension = slots[actor_idx].conn.dimension
     host.entities_dirty = true

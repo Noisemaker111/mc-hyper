@@ -9,7 +9,6 @@ namespace mc_proto
 
 pub const HOPPER_TRANSFER_COOLDOWN: i32 = 8
 pub const PISTON_PUSH_LIMIT: u64 = 12u64
-pub const MECH_ENTITY_ID_BASE: i32 = 80_000
 pub const MAX_MINECARTS: u64 = 256u64
 pub const MAX_PROJECTILES: u64 = 256u64
 pub const MAX_PRIMED_TNT: u64 = 128u64
@@ -75,6 +74,7 @@ pub struct ArrowEntity {
     pub in_x: i32 = 0
     pub in_y: i32 = 0
     pub in_z: i32 = 0
+    pub seen: Tracked = Tracked {}
 }
 
 @derive(Copy, Eq, Show)
@@ -97,7 +97,6 @@ pub struct MechanicalState {
     pub primed_tnt: Vec<PrimedTntEntity>
     /// Explosions that have gone off and not yet taken effect.
     pub blasts: Vec<Blast>
-    pub next_entity_id: i32
     pub hopper_transfers_total: u64
     pub piston_moves_total: u64
     pub dispenser_fires_total: u64
@@ -114,6 +113,8 @@ pub struct MechanicalState {
     pub orbs: Vec<ExperienceOrb>
     pub villagers: Map<i32, VillagerTradeState>
     /// What each entity that came with tags of its own looks like.
+    /// What clients were last told of the mob in each slot.
+    pub mob_seen: Vec<Tracked> = []
     pub looks: Map<i32, EntityLook> = Map.new<i32, EntityLook>()
 }
 
@@ -123,7 +124,6 @@ pub fn MechanicalState.new(seed: u64) -> MechanicalState {
         arrows: Vec.with_capacity<ArrowEntity>(MAX_PROJECTILES),
         primed_tnt: Vec.with_capacity<PrimedTntEntity>(MAX_PRIMED_TNT),
         blasts: [],
-        next_entity_id: MECH_ENTITY_ID_BASE,
         hopper_transfers_total: 0u64,
         piston_moves_total: 0u64,
         dispenser_fires_total: 0u64,
@@ -357,8 +357,8 @@ priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world
                 dim: host.tick_sched.dim,
             })
         } else if item_id == ITEM_TNT && host.tick_sched.dim == DIM_OVERWORLD {
-            let tid: i32 = host.mech.next_entity_id
-            host.mech.next_entity_id += 1
+            let tid: i32 = host.mobs.next_entity_id
+            host.mobs.next_entity_id += 1
             if host.mech.primed_tnt.len() < MAX_PRIMED_TNT {
                 host.mech.primed_tnt.push(PrimedTntEntity {
                     entity_id: tid,
@@ -562,8 +562,8 @@ pub fn spawn_minecart_at(
     if host.mech.minecarts.len() >= MAX_MINECARTS {
         return .None
     }
-    let eid: i32 = host.mech.next_entity_id
-    host.mech.next_entity_id += 1
+    let eid: i32 = host.mobs.next_entity_id
+    host.mobs.next_entity_id += 1
     host.mech.minecarts.push(MinecartEntity {
         entity_id: eid,
         x,

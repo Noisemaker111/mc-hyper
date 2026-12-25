@@ -6,7 +6,6 @@
 namespace mc_proto
 
 priv const ENTITY_TYPE_FALLING_BLOCK: i32 = 40
-priv const FALLING_ID_BASE: i32 = 90_000_000
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity
 @derive(Copy, Eq, Show)
@@ -19,6 +18,7 @@ pub struct FallingBlock {
     vy: f64 = 0.0
     state: u16
     time: i32 = 0
+    seen: Tracked = Tracked {}
 }
 
 /// @derived net/minecraft/world/level/block/FallingBlock.isFree
@@ -42,8 +42,8 @@ priv fn hardened_powder(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity.fall
 priv fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     if pos.y < mc_world.CHUNK_MIN_Y || !falls_into(get_block_or_air(host, step(pos, DOWN))) { return }
-    let id: i32 = FALLING_ID_BASE + (host.mech.next_entity_id - MECH_ENTITY_ID_BASE)
-    host.mech.next_entity_id += 1
+    let id: i32 = host.mobs.next_entity_id
+    host.mobs.next_entity_id += 1
     let dim: u8 = host.tick_sched.dim
     let fall = FallingBlock { entity_id: id, dim, x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5, state }
     let _ = put_state(mut host, pos, if mc_world.stands_in_water(state) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
@@ -59,7 +59,11 @@ priv fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     data.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
     data.push_byte(0xffu8)
     host.updates.packets.push((dim, chunk_of(pos), S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move data)))
+    host.updates.packets.push((dim, chunk_of(pos), S2C_SET_ENTITY_MOTION, encode_set_entity_motion(id, 0.0, 0.0, 0.0)))
 }
+
+/// @derived net/minecraft/world/entity/item/FallingBlockEntity
+priv fn falling_now(f: FallingBlock) -> Moving { Moving { x: f.x, y: f.y, z: f.z, vx: 0.0, vy: f.vy, vz: 0.0 } }
 
 /// @derived net/minecraft/world/entity/Entity.blockPosition
 priv fn falling_in(f: FallingBlock) -> mc_world.BlockPos {
@@ -75,8 +79,13 @@ pub fn step_falling_blocks(mut host: WorldHost) {
             host.updates.falling.push(was)
             continue
         }
+        let f: FallingBlock = was
+        if f.seen.id == 0 { f.seen = Tracked.of(f.entity_id, falling_now(f), 20) }
+        let told: Vec<(i32, Vec<u8>)> = []
+        track(mut f.seen, falling_now(f), false, mut told)
+        for t in told { host.updates.packets.push((f.dim, chunk_of(falling_in(f)), t.0, t.1.clone())) }
         host.swap_dim(was.dim)
-        if fall_on(mut host, was) is .Some(still) {
+        if fall_on(mut host, f) is .Some(still) {
             host.updates.falling.push(still)
         } else {
             host.updates.packets.push((was.dim, chunk_of(falling_in(was)), S2C_REMOVE_ENTITIES, encode_remove_entity(was.entity_id)))

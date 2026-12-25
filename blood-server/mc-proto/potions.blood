@@ -23,7 +23,7 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let dy: f64 = -std.f64.sin(pitch - 20.0 * DEG)
     let dz: f64 = std.f64.cos(yaw) * std.f64.cos(pitch)
     let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
     let vx: f64 = (dx / long + spread(mut r)) * 0.5
     let vy: f64 = (dy / long + spread(mut r)) * 0.5
     let vz: f64 = (dz / long + spread(mut r)) * 0.5
@@ -246,6 +246,7 @@ pub struct AreaCloud {
     pub potion: i32
     pub colour: i32
     pub owner: i32
+    pub seen: Tracked = Tracked {}
 }
 
 /// Who a cloud has just reached, and the cloud's age from which it may again.
@@ -280,7 +281,7 @@ priv fn cloud_data(c: AreaCloud) -> Vec<u8> {
 priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, colour: i32) {
     if host.mech.clouds.len() >= MAX_CLOUDS { return }
     let c = AreaCloud {
-        entity_id: host.mech.next_entity_id,
+        entity_id: host.mobs.next_entity_id,
         x: a.x,
         y: a.y,
         z: a.z,
@@ -291,12 +292,17 @@ priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
         colour,
         owner: a.owner,
     }
-    host.mech.next_entity_id += 1
+    host.mobs.next_entity_id += 1
+    c.seen = Tracked.of(c.entity_id, cloud_now(c), std.i32.MAX)
     host.mech.clouds.push(c)
     encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
     send_in_dim(mut slots, c.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
     send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c).view_of())
+    send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(c.entity_id, 0.0, 0.0, 0.0).view_of())
 }
+
+/// @derived net/minecraft/world/entity/AreaEffectCloud
+priv fn cloud_now(c: AreaCloud) -> Moving { Moving { x: c.x, y: c.y, z: c.z, vx: 0.0, vy: 0.0, vz: 0.0 } }
 
 /// The clouds already over chunk `cp` of the dimension this client has just been sent.
 ///
@@ -319,6 +325,7 @@ pub fn step_clouds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     while ci > 0u64 {
         ci -= 1u64
         let c: AreaCloud = host.mech.clouds[ci]
+        look_and_tell(mut slots, c.dim, mut c.seen, cloud_now(c))
         c.age += 1
         let gone: bool = c.age >= CLOUD_WAIT_TICKS + CLOUD_TICKS
         if !gone && c.age >= CLOUD_WAIT_TICKS {

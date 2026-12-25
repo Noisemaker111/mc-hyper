@@ -26,6 +26,7 @@ pub struct ExperienceOrb {
     pub age: i32 = 0
     /// Clients have been told of it.
     pub shown: bool = false
+    pub seen: Tracked = Tracked {}
 }
 
 /// @derived net/minecraft/util/RandomSource.nextDouble
@@ -34,10 +35,10 @@ priv fn orb_roll(mut mech: MechanicalState) -> f64 { (mech_next_u64(mut mech) >>
 /// One orb, thrown up a little.
 ///
 /// @derived net/minecraft/world/entity/ExperienceOrb.<init>
-pub fn drop_orb(mut mech: MechanicalState, dim: u8, x: f64, y: f64, z: f64, value: i32) {
+pub fn drop_orb(mut mech: MechanicalState, mut ids: i32, dim: u8, x: f64, y: f64, z: f64, value: i32) {
     if value <= 0 || mech.orbs.len() >= MAX_ORBS { return }
-    let id: i32 = mech.next_entity_id
-    mech.next_entity_id += 1
+    let id: i32 = ids
+    ids += 1
     let vx: f64 = orb_roll(mut mech) * 0.4 - 0.2
     let vy: f64 = orb_roll(mut mech) * 0.4
     let vz: f64 = orb_roll(mut mech) * 0.4 - 0.2
@@ -47,12 +48,12 @@ pub fn drop_orb(mut mech: MechanicalState, dim: u8, x: f64, y: f64, z: f64, valu
 /// `amount` of experience in as few orbs as stock's eleven sizes make of it.
 ///
 /// @derived net/minecraft/world/entity/ExperienceOrb.award
-pub fn award_orbs(mut mech: MechanicalState, dim: u8, x: f64, y: f64, z: f64, amount: i32) {
+pub fn award_orbs(mut mech: MechanicalState, mut ids: i32, dim: u8, x: f64, y: f64, z: f64, amount: i32) {
     let left: i32 = amount
     for size in [2477i32, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1] {
         while left >= size {
             left -= size
-            drop_orb(mut mech, dim, x, y, z, size)
+            drop_orb(mut mech, mut ids, dim, x, y, z, size)
         }
     }
 }
@@ -104,6 +105,8 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             o.shown = true
             show_orb(mut slots, o)
         }
+        if o.seen.id == 0 { o.seen = Tracked.of(o.entity_id, orb_now(o), 20) }
+        look_and_tell(mut slots, dim, mut o.seen, orb_now(o))
         if !host.ticking {
             host.mech.orbs[oi] = o
             continue
@@ -112,12 +115,6 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         move_orb(slots, host, mut o)
         host.swap_dim(dim)
         o.age += 1
-        if o.age % 20 == 0 {
-            let motion = encode_set_entity_motion(o.entity_id, o.vx, o.vy, o.vz)
-            send_in_dim(mut slots, dim, S2C_SET_ENTITY_MOTION, motion.view_of())
-            let place = encode_teleport_entity(o.entity_id, o.x, o.y, o.z, 0.0f32, 0.0f32, o.vy == 0.0)
-            send_in_dim(mut slots, dim, S2C_TELEPORT_ENTITY, place.view_of())
-        }
         if touch_orb(mut slots, mut host, o) { o.count -= 1 }
         if o.count > 0 && o.age < ORB_LIFE_TICKS && o.y > -128.0 {
             host.mech.orbs[oi] = o
@@ -130,6 +127,9 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let _ = try host.mech.orbs.pop()
     }
 }
+
+/// @derived net/minecraft/world/entity/ExperienceOrb
+priv fn orb_now(o: ExperienceOrb) -> Moving { Moving { x: o.x, y: o.y, z: o.z, vx: o.vx, vy: o.vy, vz: o.vz, grounded: o.vy == 0.0 } }
 
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 priv fn show_orb(mut slots: Vec<SessionSlot>, o: ExperienceOrb) {

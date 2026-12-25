@@ -45,7 +45,7 @@ fn complete_block_break(
                 // After whatever the block held up.
                 host.swap_dim(dim)
                 for st in loot.view_of() {
-                    note_drop(mut host, st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+                    pop_out(mut host, pos, st)
                 }
                 host.swap_dim(dim)
             }
@@ -71,8 +71,20 @@ fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8
     for bi in 0u64..be_drops.len() {
         let st = be_drops[bi]
         if !st.is_empty() {
-            host.drops.spawn_stack(st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+            // Spilled in handfuls of ten to thirty, all from one spot.
+            let (x, y, z) = (pos.x.to_f64() + next_double(mut host.drops.dice) * 0.75 + 0.125, pos.y.to_f64() + next_double(mut host.drops.dice) * 0.75, pos.z.to_f64() + next_double(mut host.drops.dice) * 0.75 + 0.125)
+            let left: ItemStack = st
+            while left.count > 0 {
+                let part: ItemStack = left
+                part.count = std.num.min(left.count, 10 + java_next_int(mut host.drops.dice, 21))
+                left.count -= part.count
+                host.drops.spawn_stack(mut host.mobs.next_entity_id, part, x, y, z)
+                let at: u64 = host.drops.items.len() - 1u64
+                host.drops.items[at].vx = 0.11485000171139836 * (next_double(mut host.drops.dice) - next_double(mut host.drops.dice))
+                host.drops.items[at].vy = 0.2 + 0.11485000171139836 * (next_double(mut host.drops.dice) - next_double(mut host.drops.dice))
+                host.drops.items[at].vz = 0.11485000171139836 * (next_double(mut host.drops.dice) - next_double(mut host.drops.dice))
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+            }
         }
     }
 }

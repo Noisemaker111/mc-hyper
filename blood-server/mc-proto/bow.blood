@@ -84,7 +84,7 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
     let speed: f64 = power * 3.0
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * speed
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * speed
@@ -156,14 +156,14 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let owner: i32 = slots[actor_idx].conn.entity_id
     let thrown: ItemStack = stack
     if !creative {
-        let wear = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+        let wear = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
         thrown = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
         slots[actor_idx].conn.hotbar[at] = ItemStack.empty()
         sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
     }
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 2.5
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 2.5
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 2.5
@@ -216,8 +216,6 @@ priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: 
     a.vx *= 0.99
     a.vy *= 0.99
     a.vz *= 0.99
-    let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, a.yaw, a.pitch, false)
-    send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
     take_arrow(mut slots, mut host, a)
 }
 
@@ -239,7 +237,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 3.15
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 3.15
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 3.15
@@ -262,7 +260,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         pickup: if creative { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
     sound_at_player(mut slots, actor_idx, "item.crossbow.shoot", SOURCE_PLAYERS, 1.0f32, 1.0f32)
-    wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mech.next_entity_id, host.books)
+    wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mobs.next_entity_id, host.books)
     true
 }
 
@@ -351,11 +349,15 @@ priv fn arrow_knocks(mut slots: Vec<SessionSlot>, a: ArrowEntity, body: bool) {
 pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: ArrowEntity) {
     if host.mech.arrows.len() >= MAX_PROJECTILES { return }
     let arrow: ArrowEntity = shot
-    arrow.entity_id = host.mech.next_entity_id
-    host.mech.next_entity_id += 1
+    arrow.entity_id = host.mobs.next_entity_id
+    host.mobs.next_entity_id += 1
+    aim_shot(mut arrow)
+    arrow.seen = Tracked.of(arrow.entity_id, shot_now(arrow), if arrow.potion > 0 { 10 } else { 20 })
+    arrow.seen.impulse = true
     host.mech.arrows.push(arrow)
     let kind: i32 = if arrow.potion > 0 { ENTITY_TYPE_THROWN_POTION } else if arrow.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
-    encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, kind, arrow.x, arrow.y, arrow.z, 0.0f32, 0.0f32, arrow.owner)
+    encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, kind, arrow.x, arrow.y, arrow.z, arrow.yaw, arrow.pitch, arrow.owner)
+    aim_added(mut host.mob_pkt_scratch, arrow.vx, arrow.vy, arrow.vz)
     send_in_dim(mut slots, arrow.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
     if arrow.potion > 0 {
         // Which bottle it looks like (index 8, `ITEM_STACK`).
@@ -381,9 +383,22 @@ priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.Ch
         if a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
         let kind: i32 = if a.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
         encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, kind, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
+        aim_added(mut host.mob_pkt_scratch, a.vx, a.vy, a.vz)
         send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
         if arrow_data(a) is .Some(looks) { send_packet(mut conn, S2C_SET_ENTITY_DATA, looks.view_of()) }
+        send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(a.entity_id, a.vx, a.vy, a.vz).view_of())
     }
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile
+priv fn shot_now(a: ArrowEntity) -> Moving { Moving { x: a.x, y: a.y, z: a.z, vx: a.vx, vy: a.vy, vz: a.vz, yaw: a.yaw, pitch: a.pitch, shot: a.potion <= 0 } }
+
+/// Turns a shot the way it flies.
+///
+/// @derived net/minecraft/world/entity/projectile/Projectile.updateRotation
+priv fn aim_shot(mut a: ArrowEntity) {
+    a.yaw = (std.f64.atan2(a.vx, a.vz) / DEG).to_f32()
+    a.pitch = (std.f64.atan2(a.vy, std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)) / DEG).to_f32()
 }
 
 /// What `entities/r.x.z.mca` holds for an arrow besides where it is.
@@ -625,14 +640,14 @@ priv fn bounce_trident(mut slots: Vec<SessionSlot>, mut a: ArrowEntity) {
     a.vx *= -0.01
     a.vy *= -0.1
     a.vz *= -0.01
-    let back = encode_set_entity_motion(a.entity_id, a.vx, a.vy, a.vz)
-    send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, back.view_of())
 }
 
 /// One tick of one arrow; true once it is gone.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
 priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity) -> bool {
+    if a.seen.id == 0 { a.seen = Tracked.of(a.entity_id, shot_now(a), 20) }
+    look_and_tell(mut slots, a.dim, mut a.seen, shot_now(a))
     a.age_ticks += 1u16
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
@@ -649,7 +664,12 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         }
         a.stuck = false
         a.age_ticks = 0u16
+        a.vx *= 0.1
+        a.vy *= 0.1
+        a.vz *= 0.1
     }
+    // Every tick of an arrow's flight is told at once; a bottle's is not.
+    if a.potion <= 0 { a.seen.impulse = true }
     let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
     let parts: i64 = (speed / ARROW_STEP).to_i64() + 1i64
     let sx: f64 = a.vx / parts.to_f64()
@@ -687,21 +707,18 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             // Stock leaves an arrow just short of what it struck.
             let step: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
             let along: f64 = lo - (if step > 0.0001 { 0.05 / step } else { 0.0 })
+            // It keeps as its speed the way it still had to go.
+            let gone: [f64; 3] = [a.x + sx * lo - from.x, a.y + sy * lo - from.y, a.z + sz * lo - from.z]
             a.x += sx * along
             a.y += sy * along
             a.z += sz * along
-            a.yaw = (std.f64.atan2(a.vx, a.vz) / DEG).to_f32()
-            a.pitch = (std.f64.atan2(a.vy, std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)) / DEG).to_f32()
+            aim_shot(mut a)
             a.in_x = floor_f64_i32(nx)
             a.in_y = floor_f64_i32(ny)
             a.in_z = floor_f64_i32(nz)
-            a.vx = 0.0
-            a.vy = 0.0
-            a.vz = 0.0
-            let stop = encode_set_entity_motion(a.entity_id, 0.0, 0.0, 0.0)
-            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, stop.view_of())
-            let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, a.yaw, a.pitch, true)
-            send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
+            a.vx = gone[0u64]
+            a.vy = gone[1u64]
+            a.vz = gone[2u64]
             arrow_knocks(mut slots, a, false)
             if a.crit {
                 a.crit = false
@@ -731,6 +748,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     a.vx *= drag
     a.vy = a.vy * drag - 0.05
     a.vz *= drag
+    aim_shot(mut a)
     false
 }
 

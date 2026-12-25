@@ -15,7 +15,9 @@ pub fn ItemDropPool.last_in(mut pool: ItemDropPool, dim: u8) -> DroppedItem {
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.defineSynchedData
 priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore) {
-    encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, drop.x, drop.y, drop.z, 0.0f32, 0.0f32, 0)
+    let at: Moving = if drop.seen.id == 0 { drop_now(drop) } else { Moving { x: drop.seen.x, y: drop.seen.y, z: drop.seen.z, vx: 0.0, vy: 0.0, vz: 0.0 } }
+    encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, at.x, at.y, at.z, 0.0f32, 0.0f32, 0)
+    aim_added(mut scratch, drop.vx, drop.vy, drop.vz)
     send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
     scratch.clear()
     write_varint(mut scratch, drop.entity_id)
@@ -24,7 +26,15 @@ priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: st
     write_wire_slot(mut scratch, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }, books)
     scratch.push_byte(0xffu8)
     send_packet(mut conn, S2C_SET_ENTITY_DATA, scratch.view_of())
+    let told: Tracked = if drop.seen.id == 0 { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
+    send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(drop.entity_id, told.vx, told.vy, told.vz).view_of())
 }
+
+/// @derived net/minecraft/world/entity/EntityType.ITEM
+priv const ITEM_LOOK_TICKS: i32 = 20
+
+/// @derived net/minecraft/world/entity/item/ItemEntity
+priv fn drop_now(d: DroppedItem) -> Moving { Moving { x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz, grounded: d.grounded } }
 
 /// The drops already lying in chunk `cp` of the dimension this client has just been sent.
 ///
@@ -109,7 +119,7 @@ pub fn drop_at_death(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     let dim: u8 = slots[si].conn.dimension
     sync_offhand(mut slots[si].conn, host.books)
     for st in stacks {
-        host.drops.spawn_stack(st, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z)
+        host.drops.spawn_stack(mut host.mobs.next_entity_id, st, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z)
         // Two seconds before anyone can take it, as `Player.drop` sets.
         host.drops.items[host.drops.items.len() - 1u64].pickup_delay = 40u16
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
@@ -128,6 +138,14 @@ priv fn burns_up(mut host: WorldHost, drop: DroppedItem) -> bool {
     if !mc_world.is_lava_state(state) && !mc_world.is_fire_state(state) { return false }
     let name: str = item_name_1211(drop.item_id)
     !name.starts_with("netherite_") && name != "ancient_debris"
+}
+
+/// Whether a player's box, a block wider to each side and half a block taller, touches the item's.
+///
+/// @derived net/minecraft/world/entity/player/Player.aiStep
+priv fn can_reach_drop(conn: ConnState, d: DroppedItem) -> bool {
+    let tall: f64 = if conn.sneaking { 1.5 } else { 1.8 }
+    abs_f64(conn.x - d.x) < 1.425 && abs_f64(conn.z - d.z) < 1.425 && d.y < conn.y + tall + 0.5 && d.y + 0.25 > conn.y - 0.5
 }
 
 /// Steps dropped item gravity and picks items up into a nearby player's inventory.
@@ -151,44 +169,18 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if drop.pickup_delay > 0u16 {
             drop.pickup_delay -= 1u16
         }
-        if drop.vx != 0.0 || drop.vz != 0.0 {
-            let ahead = mc_world.BlockPos { x: floor_f64_i32(drop.x + drop.vx), y: floor_f64_i32(drop.y), z: floor_f64_i32(drop.z + drop.vz) }
-            if (try host.get_block_in_dim(drop.dimension, ahead)) is .Ok(there) && mc_world.is_passable_state(there) {
-                drop.x += drop.vx
-                drop.z += drop.vz
-                // Air takes a little of a throw each tick, the ground most of it.
-                let drag: f64 = if drop.vy == 0.0 { 0.588 } else { 0.98 }
-                drop.vx *= drag
-                drop.vz *= drag
-            } else {
-                drop.vx = 0.0
-                drop.vz = 0.0
-            }
-        }
-        // Gravity, resting on whatever solid block it falls into in its own dimension.
-        drop.vy = (drop.vy - 0.04) * 0.98
-        let next: f64 = drop.y + drop.vy
-        let cell = mc_world.BlockPos { x: floor_f64_i32(drop.x), y: floor_f64_i32(next), z: floor_f64_i32(drop.z) }
-        let under = try host.get_block_in_dim(drop.dimension, cell)
-        if under is .Ok(state) && mc_world.is_passable_state(state) {
-            drop.y = next
-        } else {
-            // Unloaded ground holds it where it is; so does a block it is already inside.
-            if under is .Ok(_) && cell.y < floor_f64_i32(drop.y) { drop.y = (cell.y + 1).to_f64() }
-            drop.vy = 0.0
-        }
+        if drop.seen.id == 0 { drop.seen = Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) }
+        look_and_tell(mut slots, drop.dimension, mut drop.seen, drop_now(drop))
+        move_drop(host, mut drop)
 
-        let burnt: bool = under is .Ok(_) && burns_up(mut host, drop)
+        let burnt: bool = burns_up(mut host, drop)
         let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS || burnt
         if !remove_drop && drop.pickup_delay == 0u16 {
             for si in 0u64..slots.len() {
                 if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead || slots[si].conn.dimension != drop.dimension {
                     continue
                 }
-                let dx: f64 = slots[si].conn.x - drop.x
-                let dy: f64 = (slots[si].conn.y + 0.5) - drop.y
-                let dz: f64 = slots[si].conn.z - drop.z
-                if dx * dx + dy * dy + dz * dz <= ITEM_PICKUP_RANGE_SQ {
+                if can_reach_drop(slots[si].conn, drop) {
                     let stack = ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }
                     if plugins_hear(host, PLUGIN_EVENT_PICKUP) {
                         // Listeners decide on the next plugin tick whether what fits is picked up.
