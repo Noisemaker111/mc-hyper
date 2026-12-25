@@ -1,0 +1,507 @@
+/// Calls between methods the register compiler made: `call` and `ret` on compiled code's own stack
+/// (`jit_bridge.c`), arguments in registers. The first six ints, longs and references go in `JR_POOL`'s registers,
+/// the first fourteen floats and doubles in `xmm2`..`xmm15`, any more in the callee's own local slots; the result is
+/// in `rax` or `xmm0`. No register survives a call: the caller writes the values it still needs to their slots before
+/// (once: a local it has not changed since is there already) and reads those it uses again after.
+///
+/// `rbx` and `r14` (the locals and stack base) move to the callee's frame before the `call` and back after it, by
+/// amounts the caller's code knows. The frame records the VM reads are not written: `jit_frames` derives them from the
+/// return addresses, each followed by a no-op that says where its call block is, right in front of the site's way
+/// out. A callee that cannot run (no budget, no room, not linked) takes that way out: the arguments go from their
+/// registers to the caller's operand stack and the caller leaves at the call, as though it had not been made.
+namespace jvm
+
+/// The general registers values live in, in the order arguments take them.
+/// @derived Intel SDM vol. 2 (register numbers); the registers `jit_regs.blood` allocates
+const JR_POOL: [u8; 6] = [8u8, 9u8, 10u8, 11u8, 13u8, 5u8]
+
+/// Shared stubs, by their word after `CTX_STUBS`. `STUB_WAYS` finds the way of the key in `esi` among the ways past
+/// the first of the cells at `rdx`: `rdx` = the way and ZF clear, or ZF set with the miss (of the reference in `eax`)
+/// or the request to link noted for the VM. `STUB_WAYS_ANY` is that for keys which are not a directory entry's.
+const STUB_WAYS: u64 = 0u64
+const STUB_WAYS_ANY: u64 = 1u64
+/// The way out of the call whose return address is on top.
+const STUB_BAIL: u64 = 2u64
+/// What the ways of a call go to in place of a method: a site not linked yet, `Object.<init>`, the identity hash, a
+/// box's value (`_X` a `float` or `double`), and `STUB_STRING` plus one of the string calls (`jit_leaf_calls.blood`).
+const STUB_LINK: u64 = 3u64
+const STUB_RETURN: u64 = 4u64
+const STUB_IDENTITY: u64 = 5u64
+const STUB_VALUE: u64 = 6u64
+const STUB_VALUE_X: u64 = 7u64
+const STUB_STRING: u64 = 7u64
+const STUB_COUNT: u64 = 12u64
+
+/// What a call leaves to emit after the method's own code: its rarely taken ways.
+priv struct JitCold {
+    pc: u64
+    next: u64
+    op: u8
+    site: JitSite
+    /// Jumps to: the lookup of a further way (back to `linked`), and leaving at the call.
+    ways: Vec<u64>
+    exits: Vec<u64>
+    linked: u64
+    /// The no-op after the `call`.
+    after: u64
+}
+
+/// `rcx` = the directory entry of the reference in `r8`, the first argument.
+/// @derived Intel SDM vol. 2
+priv fn stub_entry(mut out: Vec<u8>) {
+    emit(mut out, [0x44u8, 0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // mov ecx, r8d; shl rcx, 4
+    emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]
+}
+
+/// Leave through the way out of the call whose return address is on top. Only `rax` and `rcx` change.
+/// @derived Intel SDM vol. 2 (POP, MOVSXD)
+priv fn stub_bail(mut out: Vec<u8>) {
+    emit(mut out, [0x59u8, 0x48u8, 0x63u8, 0x41u8, 0x03u8]) // pop rcx; movsxd rax, [rcx + 3]
+    emit(mut out, [0x48u8, 0x01u8, 0xc1u8, 0xffu8, 0xe1u8]) // add rcx, rax; jmp rcx
+}
+
+/// `STUB_WAYS`.
+/// @derived JVMS §5.4.6 method selection; Intel SDM vol. 2
+priv fn stub_ways(mut out: Vec<u8>, mut at: Vec<u32>) {
+    at.push(out.len().to_u32())
+    emit(mut out, [0xf7u8, 0xc6u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8]) // test esi, 0xff000000: the entry's kind
+    let known = jcc_fwd(mut out, CC_NE)
+    store64(mut out, RAX, CONTEXT, (CTX_MISS * 8u64).to_i32())
+    emit(mut out, [0x31u8, 0xc9u8, 0xc3u8]) // xor ecx, ecx; ret
+    patch_rel(mut out, known, out.len())
+    at.push(out.len().to_u32())
+    for way in 1u64..CALL_WAYS {
+        mem(mut out, 0u8, false, false, 0x39u8, RSI, RDX, (way * 24u64 + 8u64).to_i32())
+        let other = jcc_fwd(mut out, CC_NE)
+        add_imm(mut out, RDX, (way * 24u64).to_i32())
+        out.push(0xc3u8)
+        patch_rel(mut out, other, out.len())
+    }
+    // The ways every site shares, at the slot `jit_put_way` gives.
+    emit(mut out, [0x48u8, 0x89u8, 0xd0u8, 0x48u8, 0xc1u8, 0xe8u8, 0x03u8]) // mov rax, rdx; shr rax, 3
+    emit(mut out, [0x69u8, 0xceu8, 0xb1u8, 0x79u8, 0x37u8, 0x9eu8]) // imul ecx, esi, 0x9e3779b1
+    emit(mut out, [0x31u8, 0xc8u8, 0x25u8, 0xffu8, 0x3fu8, 0x00u8, 0x00u8]) // xor eax, ecx; and eax, 16383
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x05u8]) // shl rax, 5
+    mem(mut out, 0u8, true, false, 0x03u8, RAX, CONTEXT, (CTX_MEGA * 8u64).to_i32()) // add rax, the shared ways
+    emit(mut out, [0x48u8, 0x39u8, 0x50u8, 0x18u8]) // cmp [rax + 24], rdx
+    let other = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x39u8, 0x70u8, 0x08u8]) // cmp [rax + 8], esi
+    let other_key = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x48u8, 0x89u8, 0xc2u8, 0x48u8, 0x85u8, 0xd2u8, 0xc3u8]) // mov rdx, rax; test rdx, rdx; ret
+    patch_rel(mut out, other, out.len())
+    patch_rel(mut out, other_key, out.len())
+    store_imm(mut out, true, CONTEXT, (CTX_LINK * 8u64).to_i32(), 1i32)
+    emit(mut out, [0x31u8, 0xc9u8, 0xc3u8]) // xor ecx, ecx; ret
+}
+
+/// `String.length`, `charAt`, `isEmpty` and `hashCode` of the ASCII string in `r8`, whose directory entry (which the
+/// call was keyed by) holds its bytes; `charAt` with an index out of range goes to `bail`.
+/// @derived java/lang/String.length, java/lang/String.charAt, java/lang/String.hashCode; Intel SDM vol. 2
+priv fn stub_strings(mut out: Vec<u8>, mut at: Vec<u32>, bail: u64) {
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x8bu8, 0x41u8, 0x08u8, 0xc3u8]) // mov eax, [rcx + 8]; ret
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x44u8, 0x3bu8, 0x49u8, 0x08u8]) // cmp r9d, [rcx + 8]
+    let wrong = jcc_fwd(mut out, CC_AE) // unsigned: a negative index is too large
+    patch_rel(mut out, wrong, bail)
+    emit(mut out, [0x48u8, 0x8bu8, 0x31u8, 0x44u8, 0x89u8, 0xc8u8]) // mov rsi, [rcx]; mov eax, r9d
+    emit(mut out, [0x0fu8, 0xb6u8, 0x04u8, 0x06u8, 0xc3u8]) // movzx eax, byte [rsi + rax]; ret
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x31u8, 0xc0u8, 0x83u8, 0x79u8, 0x08u8, 0x00u8, 0x0fu8, 0x94u8, 0xc0u8, 0xc3u8]) // xor eax; cmp len, 0; sete al; ret
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x48u8, 0x8bu8, 0x31u8]) // mov rsi, [rcx]
+    emit(mut out, [0x8bu8, 0x79u8, 0x08u8, 0x48u8, 0x01u8, 0xf7u8]) // mov edi, [rcx + 8]; add rdi, rsi
+    emit(mut out, [0x31u8, 0xc0u8]) // xor eax, eax
+    let top = out.len()
+    emit(mut out, [0x48u8, 0x39u8, 0xfeu8]) // cmp rsi, rdi
+    let end = jcc_fwd(mut out, CC_AE)
+    emit(mut out, [0x6bu8, 0xc0u8, 0x1fu8]) // imul eax, eax, 31
+    emit(mut out, [0x0fu8, 0xb6u8, 0x0eu8, 0x01u8, 0xc8u8]) // movzx ecx, byte [rsi]; add eax, ecx
+    emit(mut out, [0x48u8, 0xffu8, 0xc6u8]) // inc rsi
+    let back = jmp_fwd(mut out)
+    patch_rel(mut out, back, top)
+    patch_rel(mut out, end, out.len())
+    out.push(0xc3u8)
+}
+
+/// Install the shared stubs and note their addresses in the context, once per VM.
+/// @derived MurmurHash3 fmix32 (the identity hash, `shims.blood`); Intel SDM vol. 2
+priv fn jit_ready(mut vm: Vm) needs { AotBridgeC } {
+    if vm.state.jit_table != 0u64 { return }
+    vm.state.jit_table = AotBridgeC.jit_table()
+    vm.state.jit_context.reserve(CTX_WORDS)
+    for _ in 0u64..CTX_WORDS { vm.state.jit_context.push(0u64) }
+    vm.state.jit_context[CTX_SP_BASE] = AotBridgeC.jit_words_addr(vm.state.jit_context.view_of()) + CTX_STACK_TOP * 8u64
+    vm.state.jit_context[CTX_BUDGET] = JIT_BUDGET
+    let out: Vec<u8> = []
+    let at: Vec<u32> = []
+    stub_ways(mut out, mut at)
+    let bail = out.len()
+    at.push(bail.to_u32())
+    stub_bail(mut out)
+    at.push(out.len().to_u32())
+    store_imm(mut out, true, CONTEXT, (CTX_LINK * 8u64).to_i32(), 1i32)
+    stub_bail(mut out)
+    at.push(out.len().to_u32())
+    out.push(0xc3u8)
+    at.push(out.len().to_u32())
+    emit(mut out, [0x44u8, 0x89u8, 0xc0u8]) // mov eax, r8d
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x10u8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 16; xor eax, ecx
+    emit(mut out, [0x69u8, 0xc0u8, 0x6bu8, 0xcau8, 0xebu8, 0x85u8]) // imul eax, eax, 0x85ebca6b
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x0du8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 13; xor eax, ecx
+    emit(mut out, [0x69u8, 0xc0u8, 0x35u8, 0xaeu8, 0xb2u8, 0xc2u8]) // imul eax, eax, 0xc2b2ae35
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x10u8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 16; xor eax, ecx
+    emit(mut out, [0x25u8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8, 0xc3u8]) // and eax, 0x7fffffff; ret
+    for x in 0u64..2u64 {
+        at.push(out.len().to_u32())
+        stub_entry(mut out)
+        emit(mut out, [0x48u8, 0x8bu8, 0x01u8]) // mov rax, [rcx]
+        if x == 1u64 { emit(mut out, [0x66u8, 0x48u8, 0x0fu8, 0x6eu8, 0xc0u8]) } // movq xmm0, rax
+        out.push(0xc3u8)
+    }
+    stub_strings(mut out, mut at, bail)
+    // The returns' half of the offsets (`jvm_jit_return_at`) is where the addresses are read from.
+    let offsets: Vec<u32> = []
+    for _ in 0u64..STUB_COUNT { offsets.push(JIT_NOT_NATIVE) }
+    for o in at.view_of() { offsets.push(o) }
+    let handle = AotBridgeC.jit_install(out.view_of(), offsets.view_of(), 0u32)
+    for i in 0u64..STUB_COUNT { vm.state.jit_context[CTX_STUBS + i] = AotBridgeC.jit_return_at(handle, i.to_u32()) }
+}
+
+/// The address of a shared stub.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_stub(vm: Vm, stub: u64) -> u64 { vm.state.jit_context.view_of()[CTX_STUBS + stub] }
+
+/// Whether a call site's code looks its way up by a key: the receiver's class, or `linkToStatic`'s `MemberName`.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_keyed(op: u8, site: JitSite) -> bool { site.bits == LINK_STATIC || (site.bits != LINK_ACCESS && (op == 0xb6u8 || op == 0xb9u8)) }
+
+/// Where a method's arguments are when compiled code calls it: a register each, or, past those, its local slot,
+/// `base` being the slot of its first local.
+/// @derived JVMS §2.6.1 local variables; Intel SDM vol. 1 (registers)
+priv fn jr_arguments(types: [u8], base: u64) -> Vec<JitLoc> {
+    let found: Vec<JitLoc> = []
+    let general: u64 = 0u64
+    let xmm: u8 = 0u8
+    let slot = base
+    for t in types {
+        let home = JR_MEMORY
+        if jr_is_x(t) {
+            if xmm < 14u8 { home = JR_XMM + 2u8 + xmm }
+            xmm += 1u8
+        } else {
+            if general < 6u64 { home = JR_POOL[general] }
+            general += 1u64
+        }
+        found.push(JitLoc { home, base: LOCALS, disp: (slot * 16u64).to_i32(), t })
+        slot += if jt_wide(t) { 2u64 } else { 1u64 }
+    }
+    found
+}
+
+/// Move every `from[i]` to `to[i]` as though at once. The registers in `to` are distinct; `rax` and `xmm0` are free.
+/// @derived Intel SDM vol. 2 (MOV)
+priv fn jr_move_all(mut out: Vec<u8>, move from: Vec<JitLoc>, to: [JitLoc]) {
+    let left: Vec<bool> = []
+    // Slots first: nothing reads them, and they may need the scratch registers.
+    for i in 0u64..to.len() {
+        if to[i].home == JR_MEMORY { jr_move(mut out, from.view_of()[i], to[i]) }
+        left.push(to[i].home != JR_MEMORY && to[i].home != from.view_of()[i].home)
+    }
+    loop {
+        let blocked: u64 = std.u64.MAX
+        let moved = false
+        for i in 0u64..to.len() {
+            if !left.view_of()[i] { continue }
+            let read = false
+            for j in 0u64..to.len() {
+                if j != i && left.view_of()[j] && from.view_of()[j].home == to[i].home { read = true }
+            }
+            if read {
+                blocked = i
+            } else {
+                jr_move(mut out, from.view_of()[i], to[i])
+                left[i] = false
+                moved = true
+            }
+        }
+        if moved { continue }
+        if blocked == std.u64.MAX { return }
+        // Only cycles are left: one value waits in a scratch register while its register is written.
+        let held = to[blocked].home
+        for j in 0u64..to.len() {
+            if left.view_of()[j] && from.view_of()[j].home == held {
+                let f = from.view_of()[j]
+                let aside = JitLoc { home: if jr_in_xmm(held) { JR_XMM } else { RAX }, base: f.base, disp: f.disp, t: f.t }
+                jr_move(mut out, f, aside)
+                from[j] = aside
+            }
+        }
+    }
+}
+
+/// The no-op a return address points at; `jr_way_out` fills in how far the call's block ends.
+/// @derived Intel SDM vol. 2 (NOP)
+priv fn jr_post_call(mut out: Vec<u8>) -> u64 {
+    let at = out.len()
+    emit(mut out, [0x0fu8, 0x1fu8, 0x80u8, 0u8, 0u8, 0u8, 0u8])
+    at
+}
+
+/// The block (read by `jit_frames`) of the call returning to `after`: made at `pc` of method `number`, which has
+/// `locals` locals and `base` stack values under the arguments. The site's way out follows.
+/// @derived JVMS §2.6 frames
+priv fn jr_way_out(mut out: Vec<u8>, after: u64, number: u64, pc: u64, locals: u64, base: u64) {
+    emit_u32(mut out, number.to_u32())
+    emit_u32(mut out, pc.to_u32())
+    emit_u32(mut out, locals.to_u32())
+    emit_u32(mut out, base.to_u32())
+    let here = out.len()
+    patch_u32(mut out, after + 3u64, (here - after).to_u32())
+}
+
+/// Move `rbx` and `r14` to a callee's frame past `locals` locals and `base` stack values, or `back`.
+/// @derived JVMS §2.6 frames
+priv fn jr_shift_frame(mut out: Vec<u8>, locals: u64, base: u64, back: bool) {
+    let sign: i32 = if back { -1i32 } else { 1i32 }
+    add_imm(mut out, LOCALS, (locals * 16u64).to_i32() * sign)
+    add_imm(mut out, TOP, (base * 16u64).to_i32() * sign)
+}
+
+/// `esi` = the class word of the directory entry of the reference in `src`, whose id is left in `eax`.
+/// @derived Intel SDM vol. 2
+priv fn jr_receiver_key(mut out: Vec<u8>, src: JitLoc) {
+    jr_to_gpr(mut out, RAX, src)
+    emit(mut out, [0x89u8, 0xc0u8, 0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // mov eax, eax; mov ecx, eax; shl rcx, 4
+    emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]
+    load32(mut out, RSI, RCX, 12i32)
+}
+
+/// Set the flags for whether reference `src` is null.
+/// @derived Intel SDM vol. 2 (TEST, CMP)
+priv fn jr_test_null(mut out: Vec<u8>, src: JitLoc) {
+    if jr_in_gpr(src.home) {
+        rr(mut out, 0u8, false, false, 0x85u8, src.home, src.home)
+    } else {
+        mem(mut out, 0u8, false, false, 0x83u8, 7u8, src.base, src.disp + 8i32)
+        out.push(0u8)
+    }
+}
+
+/// The values a call passes, as they are in the caller, and their types: its operands, with a linked site's
+/// changes (`LINK_ACCESS` adds the object in the site's cell, which is loaded into `rsi` here; `LINK_STATIC` drops
+/// the `MemberName`).
+/// @derived JVMS §6.5 invoke, §2.9.3
+priv fn jr_passed(g: JitRegs, site: JitSite, pc: u64) -> (Vec<JitLoc>, Vec<u8>) {
+    let d = jr_depth(g, pc)
+    let from: Vec<JitLoc> = []
+    let types: Vec<u8> = []
+    let n = if site.bits == LINK_STATIC { site.argc - 1u64 } else { site.argc }
+    for a in 0u64..n {
+        let v = jr_stack(g, pc, d - site.argc + a, 0i32)
+        from.push(v)
+        types.push(v.t)
+    }
+    if site.bits == LINK_ACCESS {
+        from.push(JitLoc { home: RSI, base: TOP, disp: 0i32, t: JT_REF })
+        types.push(JT_REF)
+    }
+    (from, types)
+}
+
+/// `invokevirtual` .. `invokeinterface` into another compiled method.
+/// @derived JVMS §6.5 invoke, §2.6 frames; Intel SDM vol. 2 (CALL)
+priv fn jr_call(mut g: JitRegs, op: u8, site: JitSite, pc: u64, next: u64, locals: u64) {
+    let d = jr_depth(g, pc)
+    let base = d - site.argc
+    // What the caller still needs goes to its slots; the arguments stay in registers.
+    jr_spill(mut g, pc, 0u64, base, 0i32, false, true)
+    let exits: Vec<u64> = []
+    let ways: Vec<u64> = []
+    if site.argc > 0u64 && (op == 0xb7u8 || site.bits == LINK_ACCESS) {
+        let receiver = jr_stack(g, pc, base, 0i32)
+        jr_test_null(mut g.out, receiver)
+        exits.push(jcc_fwd(mut g.out, CC_E))
+    }
+    if jit_keyed(op, site) {
+        if site.bits == LINK_STATIC {
+            let name = jr_stack(g, pc, d - 1u64, 0i32)
+            // The callee does not get it: should the call not be made, it is found in its slot.
+            jr_spill_one(mut g.out, name)
+            jr_to_gpr(mut g.out, RSI, name)
+            emit(mut g.out, [0x89u8, 0xf6u8, 0x85u8, 0xf6u8]) // mov esi, esi; test esi, esi
+            exits.push(jcc_fwd(mut g.out, CC_E))
+        } else {
+            let receiver = jr_stack(g, pc, base, 0i32)
+            jr_receiver_key(mut g.out, receiver)
+        }
+        mov_imm64(mut g.out, RDX, site.cell)
+        emit(mut g.out, [0x39u8, 0x72u8, 0x08u8]) // cmp [rdx + 8], esi
+        ways.push(jcc_fwd(mut g.out, CC_NE))
+    } else {
+        mov_imm64(mut g.out, RDX, site.cell)
+        if site.bits == LINK_ACCESS { load64(mut g.out, RSI, RDX, (CELL_APPENDIX * 8u64).to_i32()) }
+    }
+    let linked = g.out.len()
+    let (from, types) = jr_passed(g, site, pc)
+    let to = jr_arguments(types.view_of(), locals)
+    jr_move_all(mut g.out, move from, to.view_of())
+    jr_shift_frame(mut g.out, locals, base, false)
+    emit(mut g.out, [0xffu8, 0x12u8]) // call [rdx]
+    let after = jr_post_call(mut g.out)
+    jr_shift_frame(mut g.out, locals, base, true)
+    if jr_depth(g, next) > base {
+        let result = jr_stack(g, next, base, 0i32)
+        if jr_is_x(result.t) { jr_from_xmm(mut g.out, 0u8, result) } else { jr_from_gpr(mut g.out, RAX, result) }
+    }
+    jr_fill(mut g, next, 0u64, base)
+    let ml = g.s.flow.max_locals
+    for i in 0u64..ml {
+        let t = g.s.flow.locals.view_of()[next * ml + i]
+        if t != JT_TOP && jr_live(g.s.flow, next, i) {
+            let at = jr_local(g, i, t)
+            jr_fill_one(mut g.out, at)
+        }
+    }
+    g.returns.push(JitFix { at: after, target: pc })
+    g.cold.push(JitCold { pc, next, op, site, ways: move ways, exits: move exits, linked, after })
+}
+
+/// The rarely taken ways of the method's calls, after its own code.
+/// @derived JVMS §6.5 invoke, §2.6 frames
+priv fn jr_cold_calls(mut g: JitRegs, locals: u64) {
+    let cold = std.mem.take(mut g.cold)
+    for c in cold.view_of() {
+        // The locals are in their slots since before the call.
+        for i in 0u64..g.s.clean.len() { g.s.clean[i] = true }
+        let d = jr_depth(g, c.pc)
+        let base = d - c.site.argc
+        if !c.ways.is_empty() {
+            let here = g.out.len()
+            for at in c.ways.view_of() { patch_rel(mut g.out, at, here) }
+            let stub = if c.site.bits == LINK_STATIC { STUB_WAYS_ANY } else { STUB_WAYS }
+            mem(mut g.out, 0u8, false, false, 0xffu8, 2u8, CONTEXT, ((CTX_STUBS + stub) * 8u64).to_i32()) // call [stub]
+            let found = jcc_fwd(mut g.out, CC_NE)
+            patch_rel(mut g.out, found, c.linked)
+        }
+        if !c.ways.is_empty() || !c.exits.is_empty() {
+            let here = g.out.len()
+            for at in c.exits.view_of() { patch_rel(mut g.out, at, here) }
+            jr_exit(mut g, c.pc)
+        }
+        // The way out: the arguments from where the call passed them to the operand stack.
+        let number = g.number
+        jr_way_out(mut g.out, c.after, number, c.pc, locals, base)
+        jr_shift_frame(mut g.out, locals, base, true)
+        let (from, types) = jr_passed(g, c.site, c.pc)
+        let passed = jr_arguments(types.view_of(), locals)
+        for a in 0u64..std.num.min(from.len(), c.site.argc) {
+            jr_move(mut g.out, passed.view_of()[a], jr_slot(from.view_of()[a]))
+        }
+        add_imm(mut g.out, TOP, (d * 16u64).to_i32())
+        let to = g.epilogue
+        emit_exit(mut g.out, c.pc, to)
+    }
+}
+
+/// Where compiled callers call the method: room and budget for it, or the call's way out; then the arguments go
+/// from where they were passed to the homes its locals have, and its first instruction follows.
+/// @derived JVMS §2.6 frames, §2.5.2 stack overflow; Intel SDM vol. 2
+priv fn jr_call_entry(mut g: JitRegs) {
+    let ml = g.s.flow.max_locals
+    let out_ways: Vec<u64> = []
+    // Calls spend the same budget as back-edges, so recursion reaches a safepoint too.
+    mem(mut g.out, 0u8, true, false, 0x83u8, 5u8, CONTEXT, 0i32) // sub qword [budget], 1
+    g.out.push(1u8)
+    out_ways.push(jcc_fwd(mut g.out, CC_E))
+    mem(mut g.out, 0u8, true, false, 0x3bu8, RSP, CONTEXT, (CTX_SP_LIMIT * 8u64).to_i32())
+    out_ways.push(jcc_fwd(mut g.out, CC_B))
+    // Room in both arenas, with the interpreter's own margins.
+    let small = ml <= 64u64
+    if !small { mem(mut g.out, 0u8, true, false, 0x8du8, RAX, LOCALS, (ml * 16u64 + 4096u64).to_i32()) }
+    mem(mut g.out, 0u8, true, false, 0x3bu8, if small { LOCALS } else { RAX }, CONTEXT, ((if small { CTX_LOCALS_LIMIT } else { CTX_LOCALS_END }) * 8u64).to_i32())
+    out_ways.push(jcc_fwd(mut g.out, CC_A))
+    // `jit_flow` takes no method with more than 64 stack values.
+    mem(mut g.out, 0u8, true, false, 0x3bu8, TOP, CONTEXT, (CTX_STACK_LIMIT * 8u64).to_i32())
+    out_ways.push(jcc_fwd(mut g.out, CC_A))
+    let params = g.s.flow.params.clone()
+    let from = jr_arguments(params.view_of(), 0u64)
+    let to: Vec<JitLoc> = []
+    let slot: u64 = 0u64
+    for t in params.view_of() {
+        to.push(jr_local(g, slot, t))
+        slot += if jt_wide(t) { 2u64 } else { 1u64 }
+    }
+    jr_move_all(mut g.out, move from, to.view_of())
+    let start = jmp_fwd(mut g.out)
+    let here = g.out.len()
+    for at in out_ways.view_of() { patch_rel(mut g.out, at, here) }
+    mem(mut g.out, 0u8, false, false, 0xffu8, 4u8, CONTEXT, ((CTX_STUBS + STUB_BAIL) * 8u64).to_i32()) // jmp [bail]
+    let label = g.s.labels.view_of()[0u64].to_u64()
+    patch_rel(mut g.out, start, label)
+}
+
+/// `*return`: back to the compiled caller, or leave when the interpreter owns the frame below. Nothing reads the
+/// locals of a frame that returns, so only its stack is written.
+/// @derived JVMS §6.5.return; Intel SDM vol. 2 (RET)
+priv fn jr_return(mut g: JitRegs, pc: u64, value: bool) {
+    let d = jr_depth(g, pc)
+    if !g.outer.is_empty() {
+        // An inlined body hands its value to the caller's next stack slot and goes on after the call.
+        if value {
+            let v = jr_stack(g, pc, d - 1u64, 0i32)
+            let to = g.ret
+            jr_move(mut g.out, v, to)
+        }
+        let at = jmp_fwd(mut g.out)
+        g.ret_jumps.push(at)
+        return
+    }
+    mem(mut g.out, 0u8, true, false, 0x3bu8, RSP, CONTEXT, (CTX_SP_BASE * 8u64).to_i32())
+    let bottom = jcc_fwd(mut g.out, CC_E)
+    if value {
+        let v = jr_stack(g, pc, d - 1u64, 0i32)
+        if jr_is_x(v.t) { jr_to_xmm(mut g.out, 0u8, v) } else { jr_to_gpr(mut g.out, RAX, v) }
+    }
+    g.out.push(0xc3u8)
+    let here = g.out.len()
+    patch_rel(mut g.out, bottom, here)
+    jr_spill(mut g, pc, 0u64, d, 0i32, true, false)
+    add_imm(mut g.out, TOP, (d * 16u64).to_i32())
+    let to = g.epilogue
+    emit_exit(mut g.out, pc, to)
+}
+
+/// Where the call at `pc` of the scope being emitted returns once its inlined callee has become a frame of its own
+/// (`jr_leave`, whose addresses `fixes` are): the result goes to its slot, and the caller goes on at `next`, through
+/// the method's own way in there, or, inlined itself, by leaving in its own frame.
+/// @derived JVMS §6.5 invoke, §2.6 frames
+priv fn jr_landing(mut g: JitRegs, fixes: [u64], pc: u64, next: u64, argc: u64, locals: u64) {
+    let here = g.out.len()
+    for at in fixes { patch_rel(mut g.out, at, here) }
+    let after = jr_post_call(mut g.out)
+    let base = jr_depth(g, pc) - argc
+    let depth = jr_depth(g, next)
+    jr_shift_frame(mut g.out, locals, base, true)
+    if depth > base {
+        let ms = g.s.flow.max_stack
+        let t = g.s.flow.stack.view_of()[next * ms + base]
+        let slot = JitLoc { home: JR_MEMORY, base: TOP, disp: (base * 16u64).to_i32(), t }
+        if jr_is_x(t) { jr_from_xmm(mut g.out, 0u8, slot) } else { jr_from_gpr(mut g.out, RAX, slot) }
+    }
+    add_imm(mut g.out, TOP, (depth * 16u64).to_i32())
+    let number = if g.outer.is_empty() { g.number } else { g.s.method }
+    if g.outer.is_empty() {
+        let at = jmp_fwd(mut g.out)
+        g.landings.push(JitFix { at, target: next })
+    } else {
+        store_imm(mut g.out, true, CONTEXT, (CTX_METHOD * 8u64).to_i32(), number.to_i32())
+        let to = g.named_exit
+        emit_exit(mut g.out, next, to)
+    }
+    jr_way_out(mut g.out, after, number, pc, locals, base)
+}

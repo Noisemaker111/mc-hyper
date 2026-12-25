@@ -34,6 +34,8 @@ static void flush(void) {
     filled = 0;
 }
 
+uintptr_t jvm_jit_vm_stack(uintptr_t sp);
+
 static void on_prof(int sig, siginfo_t *info, void *context) {
     (void)sig, (void)info;
     static int busy;
@@ -43,9 +45,16 @@ static void on_prof(int sig, siginfo_t *info, void *context) {
     memset(row, 0, DEPTH * sizeof *row);
     row[0] = (uint64_t)m->gregs[REG_RIP];
     uintptr_t sp = (uintptr_t)m->gregs[REG_RSP], fp = (uintptr_t)m->gregs[REG_RBP];
+    // Compiled code has its own stack: go on from the VM's under it.
+    uintptr_t vm = jvm_jit_vm_stack(sp);
+    int first = 1;
+    if (vm >= stack_low && vm < stack_high) {
+        row[first++] = ((const uint64_t *)vm)[6];
+        sp = vm, fp = ((const uintptr_t *)vm)[1];
+    }
     // Only a frame chain inside the main thread's stack, going up, is followed.
     if (sp >= stack_low && sp < stack_high) {
-        for (int i = 1; i < DEPTH && fp >= sp && fp <= stack_high - 16 && (fp & 7) == 0; i++) {
+        for (int i = first; i < DEPTH && fp >= sp && fp <= stack_high - 16 && (fp & 7) == 0; i++) {
             row[i] = ((const uint64_t *)fp)[1];
             uintptr_t next = ((const uintptr_t *)fp)[0];
             if (next <= fp) break;

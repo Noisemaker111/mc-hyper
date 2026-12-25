@@ -1,7 +1,8 @@
 /// Baseline compiler: one template per instruction over the interpreter's own locals and operand stack, so the
 /// collector sees every value and any instruction may be left to the interpreter. Compiled code returns at an
 /// instruction it does not handle (calls, fields, arrays, allocation, returns, anything that throws) and after a
-/// budget of back-edges; the interpreter runs that one instruction and enters again.
+/// budget of back-edges; the interpreter runs that one instruction and enters again. It makes no calls and takes none
+/// from compiled code (`jit_native.blood` is the register compiler's), so a method compiled here is slow to call.
 namespace jvm
 
 priv const JIT_NOT_NATIVE: u32 = 0xffffffffu32
@@ -479,15 +480,15 @@ priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
 }
 
 /// Compile a method and install it: its handle, or 0 when it cannot be. `sites` are its constant-pool
-/// instructions in order, `locals` its `max_locals`.
+/// instructions in order, `number` its index in `jit_methods`.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBridgeC } {
+fn jit_compile(code: [u8], sites: [JitSite], number: u64) -> u32 needs { AotBridgeC } {
     let code_len = code.len()
     if code_len == 0u64 || code_len > 16000u64 { return 0u32 }
     let out: Vec<u8> = Vec.with_capacity(code_len * 24u64 + 64u64)
     emit_prologue(mut out)
     let epilogue = out.len()
-    emit_epilogue(mut out)
+    emit_epilogue(mut out, number)
     // `labels` is where a branch to each instruction lands; `entries` only those the interpreter may enter at.
     let labels: Vec<u32> = Vec.with_capacity(code_len)
     let entries: Vec<u32> = Vec.with_capacity(code_len)
@@ -507,10 +508,9 @@ fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBrid
         starts.push(pc)
         let op = code[pc]
         if op >= 0xacu8 && op <= 0xb1u8 {
-            // At depth 0 this leaves at once, so the interpreter never enters here.
-            jit_return(mut out, op != 0xb1u8, pc, epilogue)
+            emit_exit(mut out, pc, epilogue)
         } else if next_site < sites.len() && sites[next_site].pc == pc {
-            jit_site_op(mut out, op, sites[next_site], locals, epilogue)
+            jit_site_op(mut out, op, sites[next_site], epilogue)
             entries[pc] = at.to_u32()
             next_site += 1u64
         } else if jit_fused(mut out, code, pc, mut fixes) || jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue) {
@@ -532,5 +532,7 @@ fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBrid
         if to == JIT_NOT_NATIVE { return 0u32 }
         patch_rel(mut out, f.at, to.to_u64())
     }
-    AotBridgeC.jit_install(out.view_of(), entries.view_of(), labels.view_of()[0u64])
+    // Compiled callers never enter here, and no call in it returns here.
+    for _ in 0u64..code_len { entries.push(JIT_NOT_NATIVE) }
+    AotBridgeC.jit_install(out.view_of(), entries.view_of(), 0u32)
 }

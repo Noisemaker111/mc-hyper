@@ -113,7 +113,7 @@ public class Dispatch {
         for (Object o : hashed) out.append(' ').append(java.util.Objects.hashCode(o));
         for (int i = 0; i < 4; i++) out.append(' ').append(bytes.get(i)).append('/').append(bytes.getShort(i & 2))
             .append('/').append(Short.reverseBytes((short) (0x01f0 + i))).append(new Pair(i));
-        out.append(' ').append(texts());
+        out.append(' ').append(texts()).append(' ').append(passing());
         throw new RuntimeException(out.toString());
     }
     // One warm site each for `length`, `charAt`, `isEmpty` and `hashCode`, seeing strings of every kind, strings
@@ -136,5 +136,55 @@ public class Dispatch {
             if (round % 50 == 0) System.gc();
         }
         return Long.toString(sum);
+    }
+    // Arguments in registers and past the last one, handed on in another order, by static, virtual, interface and
+    // private calls that recurse (so none is compiled into its caller), and throws through them.
+    interface Mixer { double mix(int n, long a, double b, Object c, float d, int e, long f, String g, int h, double i); }
+    static final class Left implements Mixer {
+        public double mix(int n, long a, double b, Object c, float d, int e, long f, String g, int h, double i) {
+            if (n == 0) { if (e % 5 == 4) throw new IllegalStateException(g + h); return a - b * 3 + c.hashCode() + d * 7 + e * 11 - f + g.length() + h * 13 - i; }
+            return right.mix(n - 1, f, i, g, (float) b, h, a, c.toString(), e, d) + n;
+        }
+        final Mixer right;
+        Left(Mixer right) { this.right = right == null ? this : right; }
+    }
+    static final class Right implements Mixer {
+        Mixer left;
+        public double mix(int n, long a, double b, Object c, float d, int e, long f, String g, int h, double i) {
+            if (n == 0) return a + b + c.hashCode() + d + e + f + g.length() + h + i;
+            return left.mix(n - 1, f + 1, d, g, (float) i, e, a, "" + c, h, b) - own(n, h, g, e, a);
+        }
+        private long own(int n, int a, Object b, int c, long d) { return n <= 0 ? a * 3L + b.hashCode() + c * 5L - d : own(n - 1, c, b, a, d ^ n); }
+    }
+    static double floats(int n, double a, double b, double c, double d, double e, double f, double g, double h, double i, double j, double k, double l, double m, double o, double p, float q, long r) {
+        return n == 0 ? a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10 + k * 11 + l * 12 + m * 13 + o * 14 + p * 15 + q * 16 + r
+            : floats(n - 1, q, a, b, c, d, e, f, g, h, i, j, k, l, m, o, (float) p, r + n) + a;
+    }
+    static long deep(long n, long down, boolean fail) {
+        if (n == 0) { if (fail) throw new ArithmeticException("bottom"); return down; }
+        long got = deep(n - 1, down * 31 + n, fail);
+        return got ^ n;
+    }
+    static boolean even(int n) { return n == 0 || odd(n - 1); }
+    static boolean odd(int n) { return n != 0 && even(n - 1); }
+    static long caught(int n) {
+        try { return deep(n, 1, n % 2 == 0); } catch (ArithmeticException e) { return e.getStackTrace().length > n ? -n : 7; } finally { if (n == 3) count++; }
+    }
+    static int count;
+    static synchronized long locked(int n, long v) { return n == 0 ? v : locked(n - 1, v * 3 + n) + 1; }
+    static String passing() {
+        Right right = new Right();
+        Left left = new Left(right);
+        right.left = left;
+        double sum = 0; long bits = 0; int thrown = 0;
+        for (int i = 0; i < 400; i++) {
+            Mixer m = i % 3 == 0 ? right : i % 3 == 1 ? left : new Left(null);
+            try { sum = sum * 0.5 + m.mix(i % 9, i * 1234567891L, i / 7.0, "k" + i % 4, i * 0.25f, i, -i, "g", i * 3, i - 0.5); } catch (IllegalStateException e) { thrown += e.getMessage().length(); }
+            sum += floats(i % 20, 1, i, 2, 3, i * 0.5, 4, 5, 6, 7, 8, 9, 10, 11, -i, 12, i * 0.125f, i);
+            bits = bits * 31 + caught(i % 40) + locked(i % 6, i) + (even(i) ? 1 : 0);
+        }
+        // Deeper than one run of compiled code goes.
+        bits = bits * 31 + deep(1500, 5, false) + caught(1000) + (odd(1501) ? 3 : 0);
+        return sum + "/" + bits + "/" + thrown + "/" + count;
     }
 }

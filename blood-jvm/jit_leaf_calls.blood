@@ -1,12 +1,9 @@
 /// Calls the interpreter answers with a leaf body (`leaf.blood`) that compiled code makes as ordinary calls: once a
 /// site is a leaf one, compiled code would otherwise leave at it every time. Its way goes to the method the call
 /// selects, compiled; a call that selects the native identity `hashCode` (`Object.hashCode`,
-/// `System.identityHashCode`) gets a way compiled code answers in place (`JIT_IDENTITY_WAY`, `jit_calls.blood`).
+/// `System.identityHashCode`) gets a way to a stub that answers it (`STUB_IDENTITY`, `jit_native.blood`).
 /// Bodies over strings, boxes and arrays stay leaves: their receivers are not instances compiled code can see.
 namespace jvm
-
-/// The way whose entry tells compiled code to put the identity hash of the call's first value in its place.
-const JIT_IDENTITY_WAY: u64 = 1u64
 
 /// Leaf bodies whose method compiled code calls instead.
 /// @derived HotSpot vmIntrinsics.hpp
@@ -36,27 +33,22 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         c
     }
     let .Some(target) = resolve_method_walk(vm.classes.view_of(), start, key) else { return false }
-    let way = jit_free_way(site.cell, op, receiver_class)
+    let key_class = jit_instance_key(receiver_class)
+    let way = jit_free_way(vm, site, op, key_class)
     if way > CALL_WAYS { return false }
     let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()
     if (owner_name == "java/lang/Object" && key == "hashCode()I") || (owner_name == "java/lang/System" && key == "identityHashCode(Ljava/lang/Object;)I") {
-        jit_put_way(vm, site.cell, way, JIT_IDENTITY_WAY, receiver_class.to_u64(), 0u64)
+        jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_IDENTITY), key_class.to_u64())
         return true
     }
     if !runs_inline(vm, target.0, target.1) { return false }
-    let compiled = jit_force(mut vm, target.0.to_u64(), target.1)
+    let compiled = jit_callable(mut vm, target.0.to_u64(), target.1)
     if compiled == 0u64 { return false }
-    jit_put_compiled_way(vm, site.cell, way, receiver_class, compiled - 1u64)
+    jit_put_compiled_way(vm, site.cell, way, key_class, compiled - 1u64)
     true
 }
 
-/// A call way whose entry is this answers with the receiver's directory word (`jit_call`, `jit_calls.blood`): a
-/// box's value.
-const JIT_VALUE_WAY: u64 = 2u64
-
-/// A call way whose entry is this plus one of the string calls below answers from an ASCII string's directory
-/// entry (`jit_string_way`, `jit_calls.blood`).
-const JIT_STRING_WAY: u64 = 2u64
+/// The string calls compiled code answers from an ASCII string's directory entry (`stub_strings`).
 const STRING_LENGTH: i32 = 1i32
 const STRING_CHAR_AT: i32 = 2i32
 const STRING_IS_EMPTY: i32 = 3i32
@@ -92,16 +84,19 @@ priv fn jit_value_call(key: str) -> i32 {
 /// `Character` alike, `Boolean.booleanValue`, `Long.longValue`, `Float.floatValue`, `Double.doubleValue`): link a value way for its class. False for any
 /// other receiver or method.
 /// @derived java/lang/Integer.hashCode, java/lang/Short.hashCode, java/lang/Byte.hashCode, java/lang/Character.hashCode
-priv fn jit_link_value(vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
+priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
     let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
     let key = "$name$descriptor"
     let cls = jit_object_class(vm.state.heap, id)
     if cls == JIT_VM_STRING {
         let call = jit_string_call(key)
         if call == 0i32 { return false }
-        let way = jit_free_way(site.cell, 0xb6u8, cls)
-        if way > CALL_WAYS { return false }
-        jit_put_way(vm, site.cell, way, JIT_STRING_WAY + call.to_u32().to_u64(), cls.to_u64(), 0u64)
+        // Only an ASCII string's entry has this key; the others leave at the call.
+        let key_text = (JIT_TEXT << 24u32) | cls
+        let way = jit_free_way(vm, site, 0xb6u8, key_text)
+        let .StringObj { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+        if way > CALL_WAYS || !vm.state.heap.str_info(idx).ascii { return false }
+        jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_STRING + call.to_u32().to_u64()), key_text.to_u64())
         return true
     }
     let ok = if cls == JIT_BOX_INT {
@@ -124,9 +119,11 @@ priv fn jit_link_value(vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> b
         false
     }
     if !ok { return false }
-    let way = jit_free_way(site.cell, 0xb6u8, cls)
+    let key_box = jit_instance_key(cls)
+    let way = jit_free_way(vm, site, 0xb6u8, key_box)
     if way > CALL_WAYS { return false }
-    jit_put_way(vm, site.cell, way, JIT_VALUE_WAY, cls.to_u64(), 0u64)
+    let stub = if cls == JIT_BOX_FLOAT || cls == JIT_BOX_DOUBLE { STUB_VALUE_X } else { STUB_VALUE }
+    jit_put_way(vm, site.cell, way, jit_stub(vm, stub), key_box.to_u64())
     true
 }
 
@@ -144,7 +141,13 @@ priv fn jit_link_cast(mut vm: Vm, sp: u64) -> bool needs { AotBridgeC } {
     let .ClassObj { idx } = vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] else { return false }
     let name = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
     if !heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, id, name) { return false }
-    AotBridgeC.jit_cast(vm.state.jit_table, (mirror.to_u64() << 32u64) | cls.to_u64()) != 0u32
+    // One pair a slot, where `jit_cast` looks. There already: compiled code missed for another reason.
+    let key = (mirror.to_u64() << 32u64) | cls.to_u64()
+    let slot = ((mirror.to_u64() * 0x9e3779b1u64) ^ cls.to_u64()) & 4095u64
+    let at = vm.state.jit_context.view_of()[CTX_MEGA] + JIT_CASTS + slot * 8u64
+    if AotBridgeC.jit_peek(at) == key { return false }
+    AotBridgeC.jit_poke(at, key)
+    true
 }
 
 /// The compiled method (1 + its index) a linked site may call: a static one of an initialized class that
@@ -152,7 +155,7 @@ priv fn jit_link_cast(mut vm: Vm, sp: u64) -> bool needs { AotBridgeC } {
 /// @derived JVMS §5.5 initialization
 priv fn jit_linked_entry(mut vm: Vm, cid: u32, midx: u64) -> u64 needs { AotBridgeC } {
     if !(vm.state.class_init_state.view_of()[cid.to_u64()] == .Initialized) || !runs_inline(vm, cid, midx) { return 0u64 }
-    jit_force(mut vm, cid.to_u64(), midx)
+    jit_callable(mut vm, cid.to_u64(), midx)
 }
 
 /// A `VarHandle` access site the interpreter has linked: the method its access mode resolved to and the
@@ -160,7 +163,7 @@ priv fn jit_linked_entry(mut vm: Vm, cid: u32, midx: u64) -> u64 needs { AotBrid
 /// @derived java/lang/invoke/VarHandle access modes, java/lang/invoke/MethodHandleNatives.linkMethod
 priv fn jit_link_access(mut vm: Vm, site: JitSite, cidx: u64, idx: u64) -> bool needs { AotBridgeC } {
     let .Some(linked) = vm.state.linked_sites.lookup((cidx << 32u64) | idx) else { return false }
-    if linked.appendix == 0u32 || AotBridgeC.jit_peek(site.cell) != 0u64 { return false }
+    if linked.appendix == 0u32 || AotBridgeC.jit_peek(site.cell) != jit_stub(vm, STUB_LINK) { return false }
     let compiled = jit_linked_entry(mut vm, linked.cid, linked.midx.to_u64())
     if compiled == 0u64 { return false }
     AotBridgeC.jit_poke(site.cell + CELL_APPENDIX * 8u64, linked.appendix.to_u64())
@@ -179,7 +182,7 @@ priv fn jit_link_linker(mut vm: Vm, site: JitSite, sp: u64) -> bool needs { AotB
     let entry = member_index(vm, id) ?? none
     if entry == none { return false }
     let .Some(known) = vm.state.member_dispatch.lookup((entry << 40u64) | (POLY_LINK_STATIC.to_u64() << 32u64)) else { return false }
-    let way = jit_free_way(site.cell, 0xb6u8, id)
+    let way = jit_free_way(vm, site, 0xb8u8, id)
     if way > CALL_WAYS { return false }
     let compiled = jit_linked_entry(mut vm, known.0, known.1.to_u64())
     if compiled == 0u64 { return false }

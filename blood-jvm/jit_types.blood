@@ -24,6 +24,52 @@ priv struct JitFlow {
     weight: Vec<u64>
     /// Instructions a branch, a switch or a handler reaches.
     join: Vec<bool>
+    /// The types of the arguments, the receiver first, and per instruction the locals (one bit each, the first 64)
+    /// something may still read from there on.
+    params: Vec<u8>
+    live: Vec<u64>
+}
+
+/// Whether local `i` may still be read from the instruction at `pc` on, by this code or a handler.
+/// @derived JVMS §2.6.1 local variables
+priv fn jr_live(f: JitFlow, pc: u64, i: u64) -> bool { i >= 64u64 || ((f.live.view_of()[pc] >> i) & 1u64) == 1u64 }
+
+/// Which locals each instruction may still need: read before they are written on some way on from it. Backwards to a
+/// fixed point, a handler counting as a way on from everything it covers.
+/// @derived JVMS §2.6.1 local variables, §2.10 exceptions
+priv fn jt_liveness(code: [u8], handlers: [ExceptionHandler], mut f: JitFlow) {
+    let n = code.len()
+    let starts: Vec<u64> = []
+    let pc: u64 = 0u64
+    while pc < n {
+        if f.depth.view_of()[pc] != JT_UNREACHED { starts.push(pc) }
+        let len = jit_insn_len(code, pc)
+        pc += if len == 0u64 { 1u64 } else { len }
+    }
+    for _ in 0u64..n { f.live.push(0u64) }
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0u64..starts.len() {
+            let at = starts.view_of()[starts.len() - 1u64 - k]
+            let (targets, falls) = jt_targets(code, at)
+            let need: u64 = if falls { f.live.view_of()[at + jit_insn_len(code, at)] } else { 0u64 }
+            for t in targets.view_of() { need = need | f.live.view_of()[t] }
+            let idx = jr_local_index(code, at)
+            if idx < 64u64 {
+                let op = if code[at] == 0xc4u8 { code[at + 1u64] } else { code[at] }
+                let bit = 1u64 << idx
+                need = if op >= 0x36u8 && op <= 0x4eu8 { need & (0xffffffffffffffffu64 ^ bit) } else { need | bit }
+            }
+            for h in handlers {
+                if h.start_pc.to_u64() <= at && at < h.end_pc.to_u64() { need = need | f.live.view_of()[h.handler_pc.to_u64()] }
+            }
+            if need != f.live.view_of()[at] {
+                f.live[at] = need
+                changed = true
+            }
+        }
+    }
 }
 
 /// @derived JVMS §4.3.2 field descriptors
@@ -325,7 +371,7 @@ priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
     let ms = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
     let ml = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
     if n == 0u64 || n > 16000u64 || ms > 64u64 || ml > 255u64 { return .None }
-    let f = JitFlow { max_stack: ms, max_locals: ml, depth: [], stack: [], locals: [], weight: [], join: [] }
+    let f = JitFlow { max_stack: ms, max_locals: ml, depth: [], stack: [], locals: [], weight: [], join: [], params: [], live: [] }
     for _ in 0u64..n {
         f.depth.push(JT_UNREACHED)
         f.weight.push(0u64)
@@ -340,11 +386,13 @@ priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
     if (vm.classes.view_of()[cidx].methods.view_of()[midx].access_flags & 0x0008u16) == 0u16 {
         if ml == 0u64 { return .None }
         start[0u64] = JT_REF
+        f.params.push(JT_REF)
         at = 1u64
     }
     let (params, _) = jt_signature(vm.classes.view_of()[cidx].methods.view_of()[midx].descriptor)
     for p in params.view_of() {
         if !jt_store(mut start, at, p) { return .None }
+        f.params.push(p)
         at += if jt_wide(p) { 2u64 } else { 1u64 }
     }
     for h in handlers { f.join[h.handler_pc.to_u64()] = true }
@@ -394,6 +442,7 @@ priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
             }
         }
     }
+    jt_liveness(code, handlers, mut f)
     // A pc inside `k` loops counts 8^k: each back-edge covers its target up to itself.
     let nest: Vec<i64> = []
     for _ in 0u64..n + 1u64 { nest.push(0i64) }

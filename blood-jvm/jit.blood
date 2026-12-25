@@ -22,6 +22,8 @@ pub struct JitMethod {
     pub generation: u32
     /// Times its inlined code left through its callees' frames.
     pub deopts: u32
+    /// Compiled by the register compiler, so compiled code may call it (`jit_native.blood`).
+    pub registers: bool
 }
 
 /// Times a method is compiled again to take in callees that became hot after it was compiled.
@@ -124,6 +126,8 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
         }
         if site.kind != 0u8 {
             if site.kind != SITE_CONST && site.kind != SITE_MATH && site.kind != SITE_NEW && site.kind != SITE_ARRAY { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
+            // A call with one way goes to the stub that asks for it; no object has the key of a keyed one's first.
+            if site.kind == SITE_CALL { if jit_keyed(op, site) { AotBridgeC.jit_poke(site.cell + 8u64, 0xffffffffu64) } else { AotBridgeC.jit_poke(site.cell, jit_stub(vm, STUB_LINK)) } }
             sites.push(site)
         }
         pc += len
@@ -260,33 +264,38 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
     let known = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
     if known == JIT_NOT_NATIVE || known == JIT_COMPILING { return 0u64 }
     if known != 0u32 { return known.to_u64() }
+    jit_ready(mut vm)
     vm.classes[cidx].methods[midx].jit = JIT_COMPILING
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
     let sites = jit_sites(mut vm, cidx, midx)
     let inlined: Vec<u64> = []
+    let index: u64 = 0u64
     // The register compiler first; the baseline takes the methods it leaves.
     let handle = match jit_flow(vm, cidx, midx) {
         .Some(flow) => {
             let inlines = jit_inlines(mut vm, cidx, midx, sites.view_of(), 0u64)
             for inl in inlines.view_of() { inlined.push(inl.pc) }
-            jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow, move inlines)
+            // Its callees are compiled and numbered by now.
+            index = vm.state.jit_methods.len()
+            jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow, move inlines, index)
         }
         .None => 0u32
     }
-    if handle != 0u32 {
+    let registers = handle != 0u32
+    if registers {
         vm.state.jit_registers += 1u64
         vm.state.jit_inlined += inlined.len()
     } else {
         inlined.clear()
     }
-    if handle == 0u32 { handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), max_locals) }
+    if handle == 0u32 { handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), vm.state.jit_methods.len()) }
     if handle == 0u32 {
         vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
         return 0u64
     }
     AotBridgeC.jit_name(handle, std.bytes.of_str(vm.classes.view_of()[cidx].methods.view_of()[midx].full_key).view_of())
-    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32 })
+    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers })
     let number = vm.state.jit_methods.len()
     vm.classes[cidx].methods[midx].jit = number.to_u32()
     number
@@ -296,11 +305,6 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
 /// @derived JVMS §2.6 frames
 priv fn jit_frame(mut vm: Vm, number: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
     if number == 0u64 { return JitFrame { handle: 0u32, method: 0u64, locals: 0u64, stack: 0u64 } }
-    if vm.state.jit_table == 0u64 {
-        vm.state.jit_table = AotBridgeC.jit_table()
-        for _ in 0u64..CTX_RECORDS + CTX_FRAMES * 4u64 { vm.state.jit_context.push(0u64) }
-        vm.state.jit_context[CTX_BUDGET] = JIT_BUDGET
-    }
     let locals = AotBridgeC.jit_addr(vm.state.locals_buf.view_of()) + base_local * 16u64
     JitFrame { handle: vm.state.jit_methods.view_of()[number - 1u64].handle, method: number - 1u64, locals, stack: AotBridgeC.jit_addr(vm.state.eval_stack.view_of()) }
 }
@@ -371,7 +375,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     }
     if site.kind == SITE_CALL && site.tag != 0i32 && (op == 0xb6u8 || op == 0xb9u8) && sp >= site.argc {
         if vm.state.eval_stack.view_of()[sp - site.argc] is .Ref { id } {
-            if id != 0u32 && jit_link_value(vm, site, cidx, idx, id) { return true }
+            if id != 0u32 && jit_link_value(mut vm, site, cidx, idx, id) { return true }
         }
     }
     if site.kind == SITE_CAST { return jit_link_cast(mut vm, sp) }
@@ -384,7 +388,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
         let values = AotBridgeC.jit_addr(vm.state.statics.view_of()[cache.cid.to_u64()].view_of())
         return jit_set_cell(site.cell, 0u64, values + cache.slot.to_u64() * 16u64)
     }
-    if cache.key == OBJECT_INIT_SITE { return op == 0xb7u8 && jit_set_cell(site.cell, CELL_OBJECT_INIT, 1u64) }
+    if cache.key == OBJECT_INIT_SITE { return op == 0xb7u8 && jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_RETURN)) }
     if cache.key == POLY_SITE { return false }
     if cache.key == LEAF_SITE { return jit_link_leaf(mut vm, site, op, cidx, idx, sp) }
     let receiver_class: u32 = 0u32
@@ -403,7 +407,8 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
             (other.cid, other.slot.to_u64())
         }
     }
-    let way = jit_free_way(site.cell, op, receiver_class)
+    let key = jit_instance_key(receiver_class)
+    let way = jit_free_way(vm, site, op, key)
     if way > CALL_WAYS { return false }
     if !runs_inline(vm, target.0, target.1) { return false }
     // A fifth receiver class and more: the ways every site shares.
@@ -411,43 +416,57 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     let callee = target.0.to_u64()
     // Its own sites are resolved by the frames the interpreter has run of it.
     if vm.classes.view_of()[callee].methods.view_of()[target.1].calls < vm.state.jit_after { return false }
-    let compiled = jit_force(mut vm, callee, target.1)
+    let compiled = jit_callable(mut vm, callee, target.1)
     if compiled == 0u64 { return false }
     if !shared && !vm.state.jit_methods.view_of()[number].inlined.contains(pc) && jit_call_target(vm, cidx, idx, op) is .Some(_) && jit_inlinable(vm, callee, target.1, 0u64) { jit_recompile(mut vm, number) }
-    jit_put_compiled_way(vm, site.cell, way, receiver_class, compiled - 1u64)
+    jit_put_compiled_way(vm, site.cell, way, key, compiled - 1u64)
     true
 }
 
-/// The first of a call site's ways free for `receiver_class`: `CALL_WAYS` when the shared ways are to take it, past
-/// that when the site has it or (a direct call) is linked already.
+/// The key compiled code finds for an instance of a class, and for one of the VM's own objects in the directory: the
+/// kind and class of its entry (`jit_register`, `jit_access.blood`).
 /// @derived JVMS §5.4.6 method selection
-priv fn jit_free_way(cell: u64, op: u8, receiver_class: u32) -> u64 needs { AotBridgeC } {
+priv fn jit_instance_key(cls: u32) -> u32 { (JIT_FIELDS << 24u32) | cls }
+
+/// `jit_force` for a method compiled code is to call: 0 also when only the baseline could compile it.
+/// @derived JVMS §2.6 frames
+priv fn jit_callable(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
+    let number = jit_force(mut vm, cidx, midx)
+    if number == 0u64 || !vm.state.jit_methods.view_of()[number - 1u64].registers { return 0u64 }
+    number
+}
+
+/// The first of a call site's ways free for `key`: `CALL_WAYS` when the shared ways are to take it, past that when the
+/// site has it or (a site with one way) is linked already.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_free_way(vm: Vm, site: JitSite, op: u8, key: u32) -> u64 needs { AotBridgeC } {
+    if !jit_keyed(op, site) { return if AotBridgeC.jit_peek(site.cell) == jit_stub(vm, STUB_LINK) { 0u64 } else { CALL_WAYS + 1u64 } }
     let way: u64 = 0u64
-    while way < CALL_WAYS && AotBridgeC.jit_peek(cell + way * 24u64) != 0u64 {
-        if op == 0xb8u8 || op == 0xb7u8 { return CALL_WAYS + 1u64 }
-        if (AotBridgeC.jit_peek(cell + way * 24u64 + 8u64) & 0xffffffffu64) == receiver_class.to_u64() { return CALL_WAYS + 1u64 }
+    while way < CALL_WAYS && AotBridgeC.jit_peek(site.cell + way * 24u64) != 0u64 {
+        if (AotBridgeC.jit_peek(site.cell + way * 24u64 + 8u64) & 0xffffffffu64) == key.to_u64() { return CALL_WAYS + 1u64 }
         way += 1u64
     }
     way
 }
 
-/// Write a way to compiled method `m` (its index in `jit_methods`): entry, who, room, the entry last.
+/// Write a way to compiled method `m` (its index in `jit_methods`): its key, then the entry.
 /// @derived JVMS §5.4.6 method selection
-priv fn jit_put_compiled_way(vm: Vm, cell: u64, way: u64, receiver_class: u32, m: u64) needs { AotBridgeC } {
-    let handle = vm.state.jit_methods.view_of()[m].handle
-    let max_locals = vm.state.jit_methods.view_of()[m].max_locals
-    let max_stack = vm.state.jit_methods.view_of()[m].max_stack
-    jit_put_way(vm, cell, way, AotBridgeC.jit_entry(handle), receiver_class.to_u64() | (m << 32u64), max_locals | (max_stack << 32u64))
+priv fn jit_put_compiled_way(vm: Vm, cell: u64, way: u64, key: u32, m: u64) needs { AotBridgeC } {
+    jit_put_way(vm, cell, way, AotBridgeC.jit_entry(vm.state.jit_methods.view_of()[m].handle), key.to_u64() | (m << 32u64))
 }
 
 /// @derived JVMS §5.4.6 method selection
-priv fn jit_put_way(vm: Vm, cell: u64, way: u64, entry: u64, who: u64, room: u64) needs { AotBridgeC } {
+priv fn jit_put_way(vm: Vm, cell: u64, way: u64, entry: u64, who: u64) needs { AotBridgeC } {
     if way == CALL_WAYS {
-        AotBridgeC.jit_mega(vm.state.jit_table, cell, (who & 0xffffffffu64).to_u32(), entry, who, room)
+        // The ways every site shares, at the slot `stub_ways` computes; the way names the cells it belongs to.
+        let slot = ((cell >> 3u64) ^ ((who & 0xffffffffu64) * 0x9e3779b1u64)) & 16383u64
+        let shared = vm.state.jit_context.view_of()[CTX_MEGA] + slot * 32u64
+        AotBridgeC.jit_poke(shared, entry)
+        AotBridgeC.jit_poke(shared + 8u64, who)
+        AotBridgeC.jit_poke(shared + 24u64, cell)
         return
     }
     AotBridgeC.jit_poke(cell + way * 24u64 + 8u64, who)
-    AotBridgeC.jit_poke(cell + way * 24u64 + 16u64, room)
     AotBridgeC.jit_poke(cell + way * 24u64, entry)
 }
 
@@ -503,10 +522,18 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
     let locals_start = AotBridgeC.jit_addr(vm.state.locals_buf.view_of())
     vm.state.jit_context[CTX_METHOD] = jit.method
     vm.state.jit_context[CTX_LOCALS] = jit.locals
+    vm.state.jit_context[CTX_FRAME_LOCALS] = jit.locals
+    vm.state.jit_context[CTX_FRAME_STACK] = jit.stack + base_sp * 16u64
     vm.state.jit_context[CTX_DEPTH] = 0u64
+    vm.state.jit_context[CTX_SP] = vm.state.jit_context.view_of()[CTX_SP_BASE]
     vm.state.jit_context[CTX_ROOM] = std.num.min(CTX_FRAMES, (MAX_JAVA_DEPTH - std.num.min(MAX_JAVA_DEPTH, vm.state.call_depth)).to_u64())
     vm.state.jit_context[CTX_LOCALS_END] = locals_start + vm.state.locals_buf.len() * 16u64
     vm.state.jit_context[CTX_STACK_END] = jit.stack + vm.state.eval_stack.len() * 16u64
+    vm.state.jit_context[CTX_SP_LIMIT] = vm.state.jit_context.view_of()[CTX_SP_BASE] - vm.state.jit_context.view_of()[CTX_ROOM] * 8u64
+    // Where a frame of up to 64 locals and 64 stack values may still start, with the interpreter's margins; larger
+    // methods check their own size (`jr_call_entry`).
+    vm.state.jit_context[CTX_LOCALS_LIMIT] = vm.state.jit_context.view_of()[CTX_LOCALS_END] - 4096u64 - 64u64 * 16u64
+    vm.state.jit_context[CTX_STACK_LIMIT] = vm.state.jit_context.view_of()[CTX_STACK_END] - 128u64 - 64u64 * 16u64
     let handle = jit.handle
     let missed_at: u64 = 0xffffffffffffffffu64
     let resume: u32 = 0u32
@@ -521,7 +548,7 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         }
         vm.state.jit_context[CTX_IDS] = vm.state.heap.kinds.len() + 1u64
         let words = vm.state.jit_context.len()
-        let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, vm.state.heap.gc.collections + 1u64, mut vm.state.jit_context.items.slice_mut(0u64, words))
+        let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, mut vm.state.jit_context.items.slice_mut(0u64, words))
         pc = at >> 32u64
         sp = at & 0xffffffffu64
         let deopt = vm.state.jit_context.view_of()[CTX_DEOPT]
@@ -561,10 +588,49 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle
         resume = JIT_RESUME_ONLY
     }
-    if vm.state.jit_context.view_of()[CTX_DEPTH] != 0u64 { return true }
+    if jit_frames(mut vm) != 0u64 { return true }
     jit_spent(mut vm, sp, locals_top)?
     false
 }
+
+/// The calls under the innermost compiled frame, their records brought up to date from the return addresses on
+/// compiled code's stack: only what takes the frames apart or runs Java code over them needs those. A return address
+/// is followed by a no-op holding the distance to the end of what its call says (`jr_post_call`): caller `| pc << 32`,
+/// then the caller's locals `|` its values under the arguments `<< 32`. A frame's place follows from the calls under
+/// it, so a record whose return address, and those before it, are still there holds.
+/// @derived JVMS §2.6 frames
+priv fn jit_frames(mut vm: Vm) -> u64 needs { AotBridgeC } {
+    let depth = (vm.state.jit_context.view_of()[CTX_SP_BASE] - vm.state.jit_context.view_of()[CTX_SP]) / 8u64
+    let known = std.num.min(depth, vm.state.jit_context.view_of()[CTX_DEPTH])
+    let locals = vm.state.jit_context.view_of()[CTX_FRAME_LOCALS]
+    let stack = vm.state.jit_context.view_of()[CTX_FRAME_STACK]
+    for i in 0u64..depth {
+        let record = CTX_RECORDS + i * 4u64
+        let ret = vm.state.jit_context.view_of()[CTX_STACK_TOP - 1u64 - i]
+        if i < known {
+            if vm.state.jit_context.view_of()[record] == ret { continue }
+            known = i
+        }
+        if i == known && i > 0u64 {
+            locals = vm.state.jit_context.view_of()[record - 3u64] + (AotBridgeC.jit_peek(jit_call_block(vm.state.jit_context.view_of()[record - 4u64]) + 8u64) & 0xffffffffu64) * 16u64
+            stack = vm.state.jit_context.view_of()[record - 1u64]
+        }
+        let block = jit_call_block(ret)
+        let sizes = AotBridgeC.jit_peek(block + 8u64)
+        stack += (sizes >> 32u64) * 16u64
+        vm.state.jit_context[record] = ret
+        vm.state.jit_context[record + 1u64] = locals
+        vm.state.jit_context[record + 2u64] = AotBridgeC.jit_peek(block)
+        vm.state.jit_context[record + 3u64] = stack
+        locals += (sizes & 0xffffffffu64) * 16u64
+    }
+    vm.state.jit_context[CTX_DEPTH] = depth
+    depth
+}
+
+/// Where the call that returns to `ret` says which it is.
+/// @derived Intel SDM vol. 2 (nop r/m32)
+priv fn jit_call_block(ret: u64) -> u64 needs { AotBridgeC } { ret + (AotBridgeC.jit_peek(ret + 3u64) & 0xffffffffu64) - 16u64 }
 
 /// A safepoint when compiled code has spent its budget.
 /// @derived JVMS §2.5.3 heap

@@ -55,4 +55,6 @@ that walks reference maps instead of tags; and heap reads that stay valid across
 5. **Arrays in blocks**, reference arrays with their class in the header: compiled `newarray`/`anewarray`, and
    `aastore` raising `ArrayStoreException` as HotSpot does.
 6. **Packed fields** (8 bytes, class reference maps) and the collector on reference maps.
+   Field access is now the largest piece of compiled time ([compiled-calls.md](compiled-calls.md)): 8.6 ns each on the
+   Blocks probe through the directory.
 7. Then the persistent compiled-code cache, and real OS threads on top of the directory and per-thread pages.

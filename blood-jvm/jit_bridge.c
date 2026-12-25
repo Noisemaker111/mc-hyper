@@ -26,9 +26,9 @@ typedef struct {
 } jit_ref;
 
 /* A call site's way as compiled code reads it (`jit_calls.blood`: entry, class | method << 32,
- * max_locals | max_stack << 32), and the site's cells it belongs to. */
+ * a word unused), and the site's cells it belongs to. */
 typedef struct {
-    uint64_t entry, who, room, cell;
+    uint64_t entry, who, unused, cell;
 } jit_way;
 
 /* Ways for sites that have seen more receiver classes than their own four, shared by every site and kept across
@@ -130,21 +130,6 @@ void jvm_jit_ref_text(uint64_t table, uint32_t id, uint32_t cls, const void *dat
     refer(table, id, JIT_TEXT, cls, copy, len);
 }
 
-/* The slot `jit_calls.blood` computes for a site's cells and a receiver class. */
-static uint32_t mega_slot(uint64_t cell, uint32_t cls) { return ((uint32_t)(cell >> 3) ^ (cls * 0x9e3779b1u)) & (MEGA - 1u); }
-
-uint32_t jvm_jit_cast(uint64_t table, uint64_t key) {
-    jit_table *t = (jit_table *)(uintptr_t)table;
-    uint32_t slot = ((uint32_t)(key >> 32) * 0x9e3779b1u ^ (uint32_t)key) & (CASTS - 1u);
-    if (t->casts[slot] == key) return 0; /* there already: compiled code missed for another reason */
-    t->casts[slot] = key;
-    return 1;
-}
-
-void jvm_jit_mega(uint64_t table, uint64_t cell, uint32_t cls, uint64_t entry, uint64_t who, uint64_t room) {
-    ((jit_table *)(uintptr_t)table)->mega[mega_slot(cell, cls)] = (jit_way){entry, who, room, cell};
-}
-
 void jvm_jit_ref_values(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {
     refer(table, id, kind, cls, data, len);
 }
@@ -217,8 +202,8 @@ static jit_method *method_of(uint32_t handle) {
     return &blocks[(handle - 1) / BLOCK][(handle - 1) % BLOCK];
 }
 
-/* `offsets[pc]` is where the interpreter may enter at `pc`, or JIT_NONE; `call_entry` is where a compiled caller
- * enters. */
+/* `offsets[pc]` is where the interpreter may enter at `pc`, or JIT_NONE, and the second half of `offsets` where the
+ * call at `pc` returns; `call_entry` is where a compiled caller enters. */
 uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count, uint32_t call_entry) {
     size_t need = (n + 15) & ~(size_t)15;
     if (chunk == NULL || chunk_used + need > chunk_size) {
@@ -258,9 +243,7 @@ uint32_t jvm_jit_profiling(void) { return getenv("BLOOD_JVM_PROFILE") != NULL; }
 
 /* Names compiled code for the profiler: `BLOOD_JVM_PROFILE` set, `name` is kept for `jvm_jit_write_map`. */
 void jvm_jit_name(uint32_t handle, const uint8_t *name, size_t len) {
-    static int profiling = -1;
-    if (profiling < 0) profiling = getenv("BLOOD_JVM_PROFILE") != NULL;
-    if (!profiling || handle == 0) return;
+    if (handle == 0 || !jvm_jit_profiling()) return;
     jit_method *m = method_of(handle);
     free(m->name);
     m->name = malloc(len + 1);
@@ -279,7 +262,7 @@ void jvm_jit_write_map(void (*put)(const char *text, size_t len)) {
         int k = snprintf(line, sizeof line, "%llx %x ", (unsigned long long)(uintptr_t)m->code, m->size);
         put(line, (size_t)k);
         put(m->name ? m->name : "?", m->name ? strlen(m->name) : 1);
-        for (size_t pc = 0; pc < m->count; pc++) {
+        for (size_t pc = 0; pc < m->count / 2; pc++) {
             if (m->offsets[pc] == JIT_NONE) continue;
             k = snprintf(line, sizeof line, " %zu:%x", pc, m->offsets[pc] & 0x7fffffffu);
             put(line, (size_t)k);
@@ -288,41 +271,56 @@ void jvm_jit_write_map(void (*put)(const char *text, size_t len)) {
     }
 }
 
-/* Where a compiled caller jumps to enter `handle`. */
+/* Where a compiled caller calls `handle`: its arguments in registers (`jit_native.blood`). */
 uint64_t jvm_jit_entry(uint32_t handle) {
     jit_method *m = method_of(handle);
     return (uint64_t)(uintptr_t)(m->code + m->call_entry);
 }
 
-/* Where code returning to `pc` of `handle` goes on (an entry, resume-only ones included), or 0 when there is none. */
-uint64_t jvm_jit_entry_at(uint32_t handle, uint32_t pc) {
+/* Where the call at `pc` of `handle` returns to when compiled code made it, or 0 when it has no such place. The
+ * second half of `offsets` holds them. */
+uint64_t jvm_jit_return_at(uint32_t handle, uint32_t pc) {
     jit_method *m = method_of(handle);
-    uint32_t offset = pc < m->count ? m->offsets[pc] : JIT_NONE;
-    return offset == JIT_NONE ? 0 : (uint64_t)(uintptr_t)(m->code + (offset & 0x7fffffffu));
+    uint32_t offset = pc < m->count / 2 ? m->offsets[m->count / 2 + pc] : JIT_NONE;
+    return offset == JIT_NONE ? 0 : (uint64_t)(uintptr_t)(m->code + offset);
 }
 
+/* Context words (`jit_calls.blood`). */
+enum { C_DIR = 2, C_LOCALS = 4, C_MEGA = 11, C_IDS = 12, C_SP_BASE = 16, C_VM_SP = 18 };
+#define JIT_STACK ((uintptr_t)256 << 10) /* `CTX_STACK_WORDS` */
+static _Thread_local const uint64_t *jit_context; /* for the sampler */
+
 /* Run compiled code from `pc` until it reaches an instruction it leaves to the interpreter, or the budget of
- * back-edges and calls is spent. Returns `pc << 32 | sp`; `context` says which frame that is (`jit.blood`).
- * Values are 16 bytes: a u32 tag, then the payload at offset 8. Bit 30 of `pc` enters where compiled callers do. */
-uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t epoch,
-                     uint64_t *context, size_t words) {
+ * back-edges and calls is spent. Returns `pc << 32 | sp`; `context` says which frame that is (`jit.blood`) and holds
+ * the stack compiled code calls on. Values are 16 bytes: a u32 tag, then the payload at offset 8. Bit 30 of `pc`
+ * enters a method just called, its arguments in its locals. */
+uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t *context,
+                     size_t words) {
     (void)words;
     jit_method *m = method_of(handle);
     /* The top bit of an offset marks an entry only a resume takes, which the top bit of `pc` asks for. */
-    uint32_t resume = pc >> 31, call = pc >> 30 & 1u;
+    uint32_t resume = pc >> 30;
     pc &= 0x3fffffffu;
-    uint32_t offset = call ? m->call_entry : pc < m->count ? m->offsets[pc] : JIT_NONE;
-    if (offset == JIT_NONE || (offset >> 31 && !resume && !call)) return (uint64_t)pc << 32 | sp;
+    uint32_t offset = pc < m->count / 2 ? m->offsets[pc] : JIT_NONE;
+    if (offset == JIT_NONE || (offset >> 31 && !resume)) return (uint64_t)pc << 32 | sp;
     jit_table *t = (jit_table *)(uintptr_t)table;
-    (void)epoch;
-    /* Every id the frames can hold is below `context[12]`, the heap's id count. */
-    dir_commit(t, context[12]);
-    context[2] = (uint64_t)(uintptr_t)t->dir;
-    context[11] = (uint64_t)(uintptr_t)t->mega;
+    /* Every id the frames can hold is below `context[C_IDS]`, the heap's id count. */
+    dir_commit(t, context[C_IDS]);
+    context[C_DIR] = (uint64_t)(uintptr_t)t->dir;
+    context[C_MEGA] = (uint64_t)(uintptr_t)t->mega;
+    jit_context = context;
     uint8_t *base = (uint8_t *)(uintptr_t)stack;
-    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[4], m->code + (offset & 0x7fffffffu), base,
+    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[C_LOCALS], m->code + (offset & 0x7fffffffu), base,
                                         base + sp * 16, context);
 }
+
+/* The VM's stack under compiled code interrupted with `sp` on its own stack, for the sampler: `rbp` at 8, the return
+ * into `jvm_jit_run` at 48 (`emit_prologue`, `jit_x86.blood`). 0 for any other `sp`. */
+uintptr_t jvm_jit_vm_stack(uintptr_t sp) {
+    const uint64_t *c = jit_context;
+    return c != NULL && sp <= c[C_SP_BASE] && c[C_SP_BASE] - sp < JIT_STACK - 64 ? (uintptr_t)c[C_VM_SP] : 0;
+}
+
 /* The compiled code itself, for `tools/jvm-profile.ts` to disassemble: per method its start, size, then the bytes. */
 void jvm_jit_write_code(void (*put)(const char *text, size_t len)) {
     uint32_t count = __atomic_load_n(&method_count, __ATOMIC_ACQUIRE);
@@ -353,14 +351,14 @@ uint64_t jvm_jit_entry(uint32_t handle) {
     return 0;
 }
 
-uint64_t jvm_jit_entry_at(uint32_t handle, uint32_t pc) {
+uint64_t jvm_jit_return_at(uint32_t handle, uint32_t pc) {
     (void)handle, (void)pc;
     return 0;
 }
 
-uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t epoch,
-                     uint64_t *context, size_t words) {
-    (void)handle, (void)stack, (void)table, (void)epoch, (void)context, (void)words;
+uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t *context,
+                     size_t words) {
+    (void)handle, (void)stack, (void)table, (void)context, (void)words;
     return (uint64_t)pc << 32 | sp;
 }
 #endif

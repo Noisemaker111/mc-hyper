@@ -32,7 +32,7 @@ priv fn exec_invoke_op(
         if done == LEAF_CALL {
             sp = at
             let target = vm.state.leaf_target
-            call_from_stack(mut vm, cidx, method_idx, target.0, target.1, 2u64, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+            call_from_stack(mut vm, cidx, method_idx, target.0, target.1, 2u64, step_len, false, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
             return .None
         }
         if done != LEAF_MISS {
@@ -85,11 +85,12 @@ priv fn exec_invoke_op(
         let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, mut arg_count)? else { return .None }
         found
     }
-    if runs_inline(vm, resolved.0, resolved.1) {
+    let drops = drops_result(vm, cidx, idx, resolved.0, resolved.1)
+    if !drops && runs_inline(vm, resolved.0, resolved.1) {
         copy_args(mut vm.state, sp, arg_count, next_local_base)
         return .Some(.Call { cid: resolved.0, midx: resolved.1, step_len })
     }
-    call_from_stack(mut vm, cidx, method_idx, resolved.0, resolved.1, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+    call_from_stack(mut vm, cidx, method_idx, resolved.0, resolved.1, arg_count, step_len, drops, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
     .None
 }
 
@@ -99,8 +100,17 @@ priv fn virtual_key(cidx: u64, idx: u64, receiver_class: u32) -> u64 {
     (cidx << 40u64) | (idx << 24u64) | receiver_class.to_u64()
 }
 
-/// Call a bytecode (or native) method on the `arg_count` operands at `sp`, landing the result or the
-/// exception in the calling frame.
+/// Whether the call at pool entry `idx` drops what its target returns. `VarHandle` guards link a call used as a
+/// statement (`getAndAdd(1);`) as a void `linkToStatic` of a target that does return a value.
+/// @derived java/lang/invoke/VarHandleGuards, java/lang/invoke/MethodHandle.linkToStatic
+priv fn drops_result(vm: Vm, cidx: u64, idx: u64, target_cid: u32, target_midx: u64) -> bool {
+    if site_get(vm.state, cidx, idx).key != POLY_SITE { return false }
+    let .MemberRef { descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    descriptor.ends_with(")V") && !vm.classes.view_of()[target_cid.to_u64()].methods.view_of()[target_midx].descriptor.ends_with(")V")
+}
+
+/// Call a bytecode (or native) method on the `arg_count` operands at `sp`, landing the result (unless the site
+/// `drops` it) or the exception in the calling frame.
 /// @derived JVMS §2.6 frames
 priv fn call_from_stack(
     mut vm: Vm,
@@ -110,6 +120,7 @@ priv fn call_from_stack(
     target_midx: u64,
     arg_count: u64,
     step_len: u64,
+    drops: bool,
     base_sp: u64,
     next_local_base: u64,
     mut pc: u64,
@@ -165,7 +176,7 @@ priv fn call_from_stack(
         }
         if res is .Some(rv) {
             vm.state.eval_stack[sp] = rv
-            sp += 1u64
+            if !drops { sp += 1u64 }
         }
         pc += step_len
 }

@@ -1,6 +1,6 @@
 /// Register compiler, the second tier over the baseline (`jit_compile.blood`), with the same contract: an entry per
-/// instruction, exits that return `pc << 32 | sp` with every value in the interpreter's own locals and operand
-/// stack, and calls through frame records. Between exits, values stay in registers: each operand stack slot has a
+/// instruction and exits that return `pc << 32 | sp` with every value in the interpreter's own locals and operand
+/// stack. Calls go straight to other methods compiled here (`jit_native.blood`). Between exits, values stay in registers: each operand stack slot has a
 /// register chosen by its depth and kind (`jit_types.blood` knows both at every instruction, so branches need no
 /// moves), and the most used locals of one type have one register for the whole method. Every exit first writes the
 /// values held in registers to their slots, with their tags; every entry reads them back. Instructions it does not
@@ -44,6 +44,8 @@ priv struct JitScope {
     ret_pc: u64
     /// The callees to compile into its calls, by call site.
     inlines: Vec<JitInline>
+    /// For an inlined callee: where its exits take the address its call returns to (`jr_landing`).
+    landing_fixes: Vec<u64>
 }
 
 /// The compiler's state while it emits one method.
@@ -56,6 +58,12 @@ priv struct JitRegs {
     gstack: Vec<u8>
     xstack: Vec<u8>
     epilogue: u64
+    /// The epilogue for a frame that has set `CTX_METHOD` itself, and the method's index in `jit_methods`.
+    named_exit: u64
+    number: u64
+    /// Where each call returns, and what its rare cases still need emitted (`jit_native.blood`).
+    returns: Vec<JitFix>
+    cold: Vec<JitCold>
     /// Code that reads every local kept in a register from its slot, then jumps to `rdx`.
     reload: u64
     /// Registers the locals of the inlined scopes being emitted hold.
@@ -63,8 +71,8 @@ priv struct JitRegs {
     /// Where an inlined body's returns put the value, and their jumps to its end.
     ret: JitLoc
     ret_jumps: Vec<u64>
-    /// `lea` displacements to patch with the entry at a pc of the method: where an inlined call returns once its
-    /// callee has become a frame.
+    /// Jumps to patch with the entry at a pc of the method: where an inlined call goes on once its callee has become
+    /// a frame.
     landings: Vec<JitFix>
     /// Something could not be emitted: the method goes to the baseline.
     failed: bool
@@ -86,7 +94,7 @@ priv struct JitInline {
 /// An empty scope.
 /// @derived JVMS §2.6 frames
 priv fn jr_no_scope() -> JitScope {
-    JitScope { flow: JitFlow { max_stack: 0u64, max_locals: 0u64, depth: [], stack: [], locals: [], weight: [], join: [] }, homes: [], labels: [], fixes: [], clean: [], skip: [], local_base: 0u64, stack_base: 0u64, gbase: 0u64, xbase: 0u64, method: 0u64, call_pc: 0u64, call_args: 0u64, ret_pc: 0u64, inlines: [] }
+    JitScope { flow: JitFlow { max_stack: 0u64, max_locals: 0u64, depth: [], stack: [], locals: [], weight: [], join: [], params: [], live: [] }, homes: [], labels: [], fixes: [], clean: [], skip: [], local_base: 0u64, stack_base: 0u64, gbase: 0u64, xbase: 0u64, method: 0u64, call_pc: 0u64, call_args: 0u64, ret_pc: 0u64, inlines: [], landing_fixes: [] }
 }
 
 /// @derived JVMS §2.11.1 types
@@ -238,8 +246,8 @@ priv fn jr_fill_one(mut out: Vec<u8>, at: JitLoc) {
     if at.home != JR_MEMORY { jr_move(mut out, jr_slot(at), at) }
 }
 
-/// Write what registers hold at `pc` to the slots: the locals with a value there (unless `locals` is false or they
-/// are clean), and stack slots `from..to`. `bias` is how far `r14` is above the frame's stack base. On the main path
+/// Write what registers hold at `pc` to the slots: the locals still needed there (unless `locals` is false or they
+/// are clean; a dead one's register may hold anything), and stack slots `from..to`. `bias` is how far `r14` is above the frame's stack base. On the main path
 /// (`cold` false) the locals written are clean afterwards.
 /// @derived JVMS §2.6 frames
 priv fn jr_spill(mut g: JitRegs, pc: u64, from: u64, to: u64, bias: i32, cold: bool, locals: bool) {
@@ -247,7 +255,7 @@ priv fn jr_spill(mut g: JitRegs, pc: u64, from: u64, to: u64, bias: i32, cold: b
     if locals {
         for i in 0u64..ml {
             let t = g.s.flow.locals.view_of()[pc * ml + i]
-            if t != JT_TOP && g.s.homes.view_of()[i] != JR_MEMORY && !g.s.clean.view_of()[i] {
+            if t != JT_TOP && g.s.homes.view_of()[i] != JR_MEMORY && !g.s.clean.view_of()[i] && jr_live(g.s.flow, pc, i) {
                 let at = jr_local(g, i, t)
                 jr_spill_one(mut g.out, at)
                 if !cold { g.s.clean[i] = true }
@@ -269,16 +277,6 @@ priv fn jr_fill(mut g: JitRegs, pc: u64, from: u64, to: u64) {
     }
 }
 
-/// Read every local kept in a register (through `reload`), then go on here.
-/// @derived JVMS §2.6 frames
-priv fn jr_reload_locals(mut g: JitRegs) {
-    emit(mut g.out, [0x48u8, 0x8du8, 0x15u8, 5u8, 0u8, 0u8, 0u8]) // lea rdx, [rip + 5]: past the jump below
-    let at = jmp_fwd(mut g.out)
-    let to = g.reload
-    patch_rel(mut g.out, at, to)
-    for i in 0u64..g.s.clean.len() { g.s.clean[i] = true }
-}
-
 /// Leave so the interpreter runs the instruction at `pc`, with every value in its slot.
 /// @derived JVMS §2.6 frames
 priv fn jr_exit(mut g: JitRegs, pc: u64) {
@@ -286,18 +284,10 @@ priv fn jr_exit(mut g: JitRegs, pc: u64) {
     jr_leave(mut g, pc, d, 0i32)
 }
 
-/// `add r14, bytes`.
-/// @derived Intel SDM vol. 2 (ADD)
-priv fn jr_shift_top(mut out: Vec<u8>, bytes: i32) {
-    if bytes == 0i32 { return }
-    emit(mut out, [0x49u8, 0x81u8, 0xc6u8])
-    emit_u32(mut out, std.i32.cast_unsigned(bytes))
-}
-
 /// Leave at `pc` of the scope being emitted: registers go to their slots (stack slots `0..live`; those above
 /// are there already) with `r14` `bias` bytes above the frame's stack base. An inlined callee first becomes a
-/// frame of its own, as though its call had been made: its caller's values go to their slots, a frame record says
-/// where the call returns, and `rbx`, `CTX_METHOD` and `r14` become the callee's.
+/// frame of its own, as though its call had been made: its caller's values go to their slots, where the call returns
+/// goes on compiled code's stack, and `rbx`, `CTX_METHOD` and `r14` become the callee's.
 /// @derived JVMS §2.6 frames
 priv fn jr_leave(mut g: JitRegs, pc: u64, live: u64, bias: i32) {
     let d = jr_depth(g, pc)
@@ -305,55 +295,30 @@ priv fn jr_leave(mut g: JitRegs, pc: u64, live: u64, bias: i32) {
     let levels = g.outer.len()
     for level in 0u64..levels {
         // The call scope `level` made: its callee is the next scope out, or the one being emitted.
-        let (call_pc, call_args, ret_pc) = if level + 1u64 < levels { (g.outer.view_of()[level + 1u64].call_pc, g.outer.view_of()[level + 1u64].call_args, g.outer.view_of()[level + 1u64].ret_pc) } else { (g.s.call_pc, g.s.call_args, g.s.ret_pc) }
+        let (call_pc, call_args) = if level + 1u64 < levels { (g.outer.view_of()[level + 1u64].call_pc, g.outer.view_of()[level + 1u64].call_args) } else { (g.s.call_pc, g.s.call_args) }
         let current = std.mem.replace(mut g.s, jr_no_scope())
         let caller = std.mem.replace(mut g.outer[level], move current)
         g.s = move caller
         let base = jr_depth(g, call_pc) - call_args
         jr_spill(mut g, call_pc, 0u64, base, bias, true, true)
-        // Where the call returns, should the callee's own code run it to its return: the method's entry there, or,
-        // for an inlined caller, an exit at its next instruction.
-        let landing: u64 = 0u64
-        if level > 0u64 {
-            let over = jmp_fwd(mut g.out)
-            landing = g.out.len()
-            let to = g.epilogue
-            emit_exit(mut g.out, ret_pc, to)
-            let here = g.out.len()
-            patch_rel(mut g.out, over, here)
-        }
-        jit_record(mut g.out)
-        emit(mut g.out, [0x48u8, 0x8du8, 0x0du8]) // lea rcx, [rip + landing]
-        let at = g.out.len()
-        emit_u32(mut g.out, 0u32)
-        if level == 0u64 { g.landings.push(JitFix { at, target: ret_pc }) } else { patch_rel(mut g.out, at, landing) }
-        store64(mut g.out, RCX, RAX, 0i32)
-        mem(mut g.out, 0u8, true, false, 0x8du8, RCX, LOCALS, (g.s.local_base * 16u64).to_i32()) // lea rcx, the caller's locals
-        store64(mut g.out, RCX, RAX, 8i32)
-        if level == 0u64 {
-            load32(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
-            mem(mut g.out, 0u8, false, false, 0x89u8, RCX, RAX, 16i32)
-        } else {
-            store_imm(mut g.out, false, RAX, 16i32, g.s.method.to_i32())
-        }
-        store_imm(mut g.out, false, RAX, 20i32, call_pc.to_i32())
-        mem(mut g.out, 0u8, true, false, 0x8du8, RCX, TOP, ((g.s.stack_base + base) * 16u64).to_i32() - bias) // lea rcx, callee stack base
-        store64(mut g.out, RCX, RAX, 24i32)
-        ctx_step(mut g.out, CTX_DEPTH, false)
         let mine = std.mem.replace(mut g.s, jr_no_scope())
         let back = std.mem.replace(mut g.outer[level], move mine)
         g.s = move back
+        emit(mut g.out, [0x48u8, 0x8du8, 0x0du8]) // lea rcx, [rip + landing]
+        let at = g.out.len()
+        emit_u32(mut g.out, 0u32)
+        g.out.push(0x51u8) // push rcx
+        if level + 1u64 < levels { g.outer[level + 1u64].landing_fixes.push(at) } else { g.s.landing_fixes.push(at) }
     }
+    let to = g.epilogue
     if levels > 0u64 {
         // Which method's inlined code this was, so the VM can compile it again without what no longer holds.
-        load64(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
-        emit(mut g.out, [0x48u8, 0xffu8, 0xc1u8]) // inc rcx
-        store64(mut g.out, RCX, CONTEXT, (CTX_DEOPT * 8u64).to_i32())
+        store_imm(mut g.out, true, CONTEXT, (CTX_DEOPT * 8u64).to_i32(), (g.number + 1u64).to_i32())
         store_imm(mut g.out, true, CONTEXT, (CTX_METHOD * 8u64).to_i32(), g.s.method.to_i32())
-        mem(mut g.out, 0u8, true, false, 0x8du8, LOCALS, LOCALS, (g.s.local_base * 16u64).to_i32()) // lea rbx, callee locals
+        add_imm(mut g.out, LOCALS, (g.s.local_base * 16u64).to_i32())
+        to = g.named_exit
     }
-    jr_shift_top(mut g.out, ((g.s.stack_base + d) * 16u64).to_i32() - bias)
-    let to = g.epilogue
+    add_imm(mut g.out, TOP, ((g.s.stack_base + d) * 16u64).to_i32() - bias)
     emit_exit(mut g.out, pc, to)
 }
 
@@ -491,15 +456,14 @@ priv fn jr_allocate(code: [u8], mut g: JitRegs) {
         pc += if len == 0u64 { 1u64 } else { len }
     }
     // A local that holds values of more than one type stays in its slot.
-    let gpool: [u8; 6] = [8u8, 9u8, 10u8, 11u8, 13u8, 5u8]
     let taken: Vec<bool> = []
     for _ in 0u64..ml { taken.push(false) }
     for kind in 0u64..2u64 {
         let x = kind == 1u64
         let size: u64 = if x { 14u64 } else { 6u64 }
-        let next_stack: u64 = 0u64
-        for r in 0u64..size {
-            let home = if x { JR_XMM + 2u8 + r.to_u8() } else { gpool[r] }
+        let places: u64 = 0u64
+        let picked: Vec<u64> = []
+        while picked.len() + places < size {
             let best: u64 = std.u64.MAX
             let best_w: u64 = 0u64
             for i in 0u64..ml {
@@ -509,15 +473,44 @@ priv fn jr_allocate(code: [u8], mut g: JitRegs) {
                     best_w = uses.view_of()[i]
                 }
             }
-            let stack_w = if next_stack < ms { if x { xw.view_of()[next_stack] } else { gw.view_of()[next_stack] } } else { 0u64 }
+            let stack_w = if places < ms { if x { xw.view_of()[places] } else { gw.view_of()[places] } } else { 0u64 }
             if stack_w == 0u64 && best == std.u64.MAX { break }
             if stack_w >= best_w {
-                if x { g.xstack.push(home) } else { g.gstack.push(home) }
-                next_stack += 1u64
+                places += 1u64
             } else {
                 taken[best] = true
-                g.s.homes[best] = home
+                picked.push(best)
             }
         }
+        // An argument keeps the register it is passed in; the others share what is left.
+        let free: Vec<u8> = []
+        for r in 0u64..size { free.push(if x { JR_XMM + 2u8 + r.to_u8() } else { JR_POOL[r] }) }
+        for at in jr_arguments(g.s.flow.params.view_of(), 0u64).view_of() {
+            let i = (at.disp / 16i32).to_u64()
+            if at.home != JR_MEMORY && jr_is_x(at.t) == x && picked.contains(i) {
+                g.s.homes[i] = at.home
+                free = jr_without(free.view_of(), at.home)
+            }
+        }
+        for i in picked.view_of() {
+            if g.s.homes.view_of()[i] == JR_MEMORY {
+                let home = free.view_of()[0u64]
+                g.s.homes[i] = home
+                free = jr_without(free.view_of(), home)
+            }
+        }
+        for r in 0u64..places {
+            if x { g.xstack.push(free.view_of()[r]) } else { g.gstack.push(free.view_of()[r]) }
+        }
     }
+}
+
+/// `v` without `x`.
+/// @derived Intel SDM vol. 1 (registers)
+priv fn jr_without(v: [u8], x: u8) -> Vec<u8> {
+    let kept: Vec<u8> = []
+    for y in v {
+        if y != x { kept.push(y) }
+    }
+    kept
 }

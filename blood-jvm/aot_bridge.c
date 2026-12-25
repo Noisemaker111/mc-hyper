@@ -65,7 +65,6 @@ typedef struct AotFiber {
     uint32_t req_a0;
     uint32_t req_a1;
     uint64_t req_v0;
-    uint32_t req_extra_argc;
     uint64_t req_extra[AOT_MAX_ARGS];
     uint64_t resp;
 
@@ -146,10 +145,7 @@ static uint64_t aot_fiber_dispatch(
     f->req_a1 = a1;
     f->req_v0 = v0;
     uint32_t n = extra_argc > AOT_MAX_ARGS ? AOT_MAX_ARGS : extra_argc;
-    f->req_extra_argc = n;
-    for (uint32_t i = 0; i < n; i++) {
-        f->req_extra[i] = extra_args[i];
-    }
+    if (n) memcpy(f->req_extra, extra_args, n * sizeof *extra_args);
 #ifdef AOT_ASM_SWITCH
     aot_ctx_switch(&f->aot_sp, f->host_sp);
 #elif defined(_WIN32)
@@ -281,7 +277,6 @@ static int32_t aot_fiber_launch(int32_t fid) {
     f->done = 0;
     f->ret_val = 0ULL;
     f->req_op = 0u;
-    f->req_extra_argc = 0u;
 
 #ifdef AOT_ASM_SWITCH
     uintptr_t top_addr = ((uintptr_t)(f->stack + AOT_FIBER_STACK_SIZE)) & ~(uintptr_t)15;
@@ -348,9 +343,7 @@ int32_t jvm_aot_fiber_start_slice(int32_t fid, uint64_t fp, const uint64_t *args
     f->is_slice = 1;
     uint32_t n = len > AOT_MAX_ARGS ? AOT_MAX_ARGS : (uint32_t)len;
     f->argc = n;
-    for (uint32_t i = 0; i < n; i++) {
-        f->args[i] = args[i];
-    }
+    if (n) memcpy(f->args, args, n * sizeof *args);
     return aot_fiber_launch(fid);
 }
 
@@ -378,12 +371,10 @@ uint32_t jvm_aot_fiber_req_op(int32_t fid) { return g_fibers[fid].req_op; }
 uint32_t jvm_aot_fiber_req_a0(int32_t fid) { return g_fibers[fid].req_a0; }
 uint32_t jvm_aot_fiber_req_a1(int32_t fid) { return g_fibers[fid].req_a1; }
 uint64_t jvm_aot_fiber_req_v0(int32_t fid) { return g_fibers[fid].req_v0; }
-uint32_t jvm_aot_fiber_req_extra_argc(int32_t fid) { return g_fibers[fid].req_extra_argc; }
 uint64_t jvm_aot_fiber_req_extra_at(int32_t fid, uint32_t idx) {
     return idx < AOT_MAX_ARGS ? g_fibers[fid].req_extra[idx] : 0ULL;
 }
 uint64_t jvm_aot_fiber_ret(int32_t fid) { return g_fibers[fid].ret_val; }
-uint32_t jvm_aot_fiber_has_exc(int32_t fid) { return g_fibers[fid].ctx.has_exception; }
 
 /* ── Off-heap memory: the addresses Java holds are real ones, so native libraries read the same bytes. ── */
 

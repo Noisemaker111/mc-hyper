@@ -1,10 +1,11 @@
-/// The x86-64 encodings the baseline compiler emits. Memory operands are `[base + disp32]`; no base used here needs
-/// a SIB byte.
+/// The x86-64 encodings the compilers emit. Memory operands are `[base + disp8]` or `[base + disp32]`; no base used
+/// here needs a SIB byte.
 namespace jvm
 
 priv const RAX: u8 = 0u8
 priv const RCX: u8 = 1u8
 priv const RDX: u8 = 2u8
+priv const RSP: u8 = 4u8
 priv const RSI: u8 = 6u8
 priv const RDI: u8 = 7u8
 /// The frame's local variables.
@@ -62,8 +63,13 @@ priv fn mem(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg
     if rex != 0u8 { out.push(0x40u8 | rex) }
     if two { out.push(0x0fu8) }
     out.push(opcode)
-    out.push(0x80u8 | ((reg & 7u8) * 8u8) | (base & 7u8))
-    emit_u32(mut out, std.i32.cast_unsigned(disp))
+    if disp >= -128i32 && disp <= 127i32 {
+        out.push(0x40u8 | ((reg & 7u8) * 8u8) | (base & 7u8))
+        out.push((std.i32.cast_unsigned(disp) & 0xffu32).to_u8())
+    } else {
+        out.push(0x80u8 | ((reg & 7u8) * 8u8) | (base & 7u8))
+        emit_u32(mut out, std.i32.cast_unsigned(disp))
+    }
 }
 
 /// @derived Intel SDM vol. 2 (instruction encoding)
@@ -93,12 +99,21 @@ priv fn store_imm(mut out: Vec<u8>, wide: bool, base: u8, disp: i32, v: i32) {
     emit_u32(mut out, std.i32.cast_unsigned(v))
 }
 
+/// `add r64, imm`.
+/// @derived Intel SDM vol. 2 (ADD)
+priv fn add_imm(mut out: Vec<u8>, r: u8, v: i32) {
+    if v == 0i32 { return }
+    let short = v >= -128i32 && v <= 127i32
+    out.push(0x48u8 | (if r >= 8u8 { 1u8 } else { 0u8 }))
+    out.push(if short { 0x83u8 } else { 0x81u8 })
+    out.push(0xc0u8 | (r & 7u8))
+    if short { out.push((std.i32.cast_unsigned(v) & 0xffu32).to_u8()) } else { emit_u32(mut out, std.i32.cast_unsigned(v)) }
+}
+
 /// Grow or shrink the operand stack by `slots` values.
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn bump(mut out: Vec<u8>, slots: i32) {
-    let bytes = std.i32.cast_unsigned(slots * 16i32)
-    emit(mut out, [0x49u8, 0x81u8, 0xc6u8])
-    emit_u32(mut out, bytes)
+    add_imm(mut out, TOP, slots * 16i32)
 }
 
 /// A jump whose rel32 is patched later; returns where it is.
@@ -119,8 +134,8 @@ priv fn jcc_fwd(mut out: Vec<u8>, cc: u8) -> u64 {
     at
 }
 
-/// Save the callee-saved registers, take the arguments, and jump to the entry point in `rsi`. Every compiled method
-/// saves the same ones (the register compiler keeps values in `rbp` and `r13`), since a call between them is a jump.
+/// The way in from the VM (`jvm_jit_run`): save the callee-saved registers, take the arguments, move to compiled
+/// code's own stack and jump to the entry point in `rsi`.
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_prologue(mut out: Vec<u8>) {
     emit(mut out, [0x53u8, 0x41u8, 0x54u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8, 0x55u8, 0x41u8, 0x55u8]) // push rbx, r12, r14, r15, rbp, r13
@@ -128,19 +143,27 @@ priv fn emit_prologue(mut out: Vec<u8>) {
     emit(mut out, [0x49u8, 0x89u8, 0xd4u8]) // mov r12, rdx
     emit(mut out, [0x49u8, 0x89u8, 0xceu8]) // mov r14, rcx
     emit(mut out, [0x4du8, 0x89u8, 0xc7u8]) // mov r15, r8
+    store64(mut out, RSP, CONTEXT, (CTX_VM_SP * 8u64).to_i32())
+    load64(mut out, RSP, CONTEXT, (CTX_SP * 8u64).to_i32())
     emit(mut out, [0xffu8, 0xe6u8]) // jmp rsi
 }
 
-/// With the next `pc` in `eax`: record the frame's locals and return `pc << 32 | sp`.
+/// With the next `pc` in `eax`, in a frame of compiled method `number`: back to the VM's stack, returning
+/// `pc << 32 | sp`. Returns where a frame that has set `CTX_METHOD` itself (an inlined callee's) goes instead.
 /// @derived Intel SDM vol. 2 (instruction encoding)
-priv fn emit_epilogue(mut out: Vec<u8>) {
-    emit(mut out, [0x49u8, 0x89u8, 0x5fu8, 0x20u8]) // mov [r15 + 32], rbx
+priv fn emit_epilogue(mut out: Vec<u8>, number: u64) -> u64 {
+    store_imm(mut out, true, CONTEXT, (CTX_METHOD * 8u64).to_i32(), number.to_i32())
+    let named = out.len()
+    store64(mut out, LOCALS, CONTEXT, (CTX_LOCALS * 8u64).to_i32())
+    store64(mut out, RSP, CONTEXT, (CTX_SP * 8u64).to_i32())
+    load64(mut out, RSP, CONTEXT, (CTX_VM_SP * 8u64).to_i32())
     emit(mut out, [0x4cu8, 0x89u8, 0xf2u8]) // mov rdx, r14
     emit(mut out, [0x4cu8, 0x29u8, 0xe2u8]) // sub rdx, r12
     emit(mut out, [0x48u8, 0xc1u8, 0xeau8, 0x04u8]) // shr rdx, 4
     emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x20u8]) // shl rax, 32
     emit(mut out, [0x48u8, 0x09u8, 0xd0u8]) // or rax, rdx
     emit(mut out, [0x41u8, 0x5du8, 0x5du8, 0x41u8, 0x5fu8, 0x41u8, 0x5eu8, 0x41u8, 0x5cu8, 0x5bu8, 0xc3u8]) // pops, ret
+    named
 }
 
 /// Leave compiled code so the interpreter runs the instruction at `pc`.

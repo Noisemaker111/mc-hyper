@@ -372,50 +372,6 @@ priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
     }
 }
 
-/// `*return`: into the compiled caller's stack, or leave when the interpreter owns the frame below. Nothing reads
-/// the locals of a frame that returns, so only its stack is written.
-/// @derived JVMS §6.5.return; Intel SDM vol. 2
-priv fn jr_return(mut g: JitRegs, pc: u64, value: bool) {
-    let d = jr_depth(g, pc)
-    if !g.outer.is_empty() {
-        // An inlined body hands its value to the caller's next stack slot and goes on after the call.
-        if value {
-            let v = jr_stack(g, pc, d - 1u64, 0i32)
-            let to = g.ret
-            jr_move(mut g.out, v, to)
-        }
-        let at = jmp_fwd(mut g.out)
-        g.ret_jumps.push(at)
-        return
-    }
-    mem(mut g.out, 0u8, true, false, 0x83u8, 7u8, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
-    g.out.push(0u8)
-    let deeper = jcc_fwd(mut g.out, CC_NE)
-    jr_spill(mut g, pc, 0u64, d, 0i32, true, false)
-    if d != 0u64 { bump(mut g.out, d.to_i32()) }
-    let to = g.epilogue
-    emit_exit(mut g.out, pc, to)
-    let here = g.out.len()
-    patch_rel(mut g.out, deeper, here)
-    let t: u8 = if value { jr_stack(g, pc, d - 1u64, 0i32).t } else { JT_TOP }
-    if value {
-        let v = jr_stack(g, pc, d - 1u64, 0i32)
-        jr_to_gpr(mut g.out, RSI, v)
-    }
-    ctx_step(mut g.out, CTX_DEPTH, true)
-    jit_record(mut g.out)
-    load64(mut g.out, TOP, RAX, 24i32)
-    if value {
-        store64(mut g.out, RSI, TOP, 8i32)
-        store_imm(mut g.out, true, TOP, 0i32, t.to_i32())
-        bump(mut g.out, 1i32)
-    }
-    load64(mut g.out, LOCALS, RAX, 8i32)
-    load32(mut g.out, RCX, RAX, 16i32)
-    store64(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
-    emit(mut g.out, [0xffu8, 0x20u8]) // jmp [rax]
-}
-
 /// A baseline template that leaves the registers alone (arrays, fields, statics, type checks): its `pops`
 /// operands go to their slots, its exits first write everything else, and its results come back into registers.
 /// `which` is 0 for an array instruction, 1 a field, 2 a static, 3 a type check, 4 a `new`, 5 an array allocation, 6 `Class.cast`.
@@ -449,21 +405,6 @@ priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, s
     }
     if g.s.stack_base + after != 0u64 { bump(mut g.out, 0i32 - (g.s.stack_base + after).to_i32()) }
     jr_fill(mut g, next, d - pops, after)
-}
-
-/// A call into compiled code through the baseline's template: everything goes to its slot first, and comes back
-/// after, since the callee uses the same registers.
-/// @derived JVMS §6.5 invoke, §2.6 frames
-priv fn jr_call(mut g: JitRegs, op: u8, site: JitSite, pc: u64, next: u64, locals: u64) {
-    let d = jr_depth(g, pc)
-    let after = jr_depth(g, next)
-    jr_spill(mut g, pc, 0u64, d, 0i32, false, true)
-    if d != 0u64 { bump(mut g.out, d.to_i32()) }
-    let to = g.epilogue
-    jit_call(mut g.out, op, site, locals, to)
-    if after != 0u64 { bump(mut g.out, 0i32 - after.to_i32()) }
-    jr_fill(mut g, next, 0u64, after)
-    jr_reload_locals(mut g)
 }
 
 /// `iinc` of local `idx`.
@@ -674,19 +615,19 @@ priv fn jr_entry_stub(mut g: JitRegs, pc: u64) {
     patch_rel(mut g.out, leave, to)
 }
 
-/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it. `inlines`
-/// are the callees to compile into its calls.
+/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it. `number` is its
+/// index in `jit_methods`, `inlines` the callees to compile into its calls.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>) -> u32 needs { AotBridgeC } {
+fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>, number: u64) -> u32 needs { AotBridgeC } {
     let n = code.len()
     let ml = flow.max_locals
-    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, reload: 0u64, busy: [], ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
+    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, named_exit: 0u64, number, returns: [], cold: [], reload: 0u64, busy: [], ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
     g.s.flow = move flow
     g.s.inlines = move inlines
     jr_allocate(code, mut g)
     emit_prologue(mut g.out)
     g.epilogue = g.out.len()
-    emit_epilogue(mut g.out)
+    g.named_exit = emit_epilogue(mut g.out, number)
     g.reload = g.out.len()
     for i in 0u64..ml {
         let home = g.s.homes.view_of()[i]
@@ -701,7 +642,10 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
     let to = g.epilogue
     emit_exit(mut g.out, n, to)
     if !jr_patch_fixes(mut g) { return 0u32 }
-    // Where an inlined call returns is an entry too.
+    jr_cold_calls(mut g, ml)
+    let call_entry = g.out.len().to_u32()
+    jr_call_entry(mut g)
+    // Where an inlined call goes on is an entry too, and the VM enters a method it calls at 0.
     for f in g.landings.view_of() { wanted[f.target] = true }
     let entries: Vec<u32> = []
     for _ in 0u64..n { entries.push(JIT_NOT_NATIVE) }
@@ -711,21 +655,25 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
             jr_entry_stub(mut g, s)
         }
     }
-    let call_entry = if entries.view_of()[0u64] != JIT_NOT_NATIVE { entries.view_of()[0u64] } else { g.out.len().to_u32() }
-    if entries.view_of()[0u64] == JIT_NOT_NATIVE { jr_entry_stub(mut g, 0u64) }
+    if entries.view_of()[0u64] == JIT_NOT_NATIVE {
+        entries[0u64] = g.out.len().to_u32() | JIT_RESUME_ONLY
+        jr_entry_stub(mut g, 0u64)
+    }
     let landings = std.mem.take(mut g.landings)
     for f in landings.view_of() {
         let stub = entries.view_of()[f.target]
         if stub == JIT_NOT_NATIVE { return 0u32 }
-        patch_rel(mut g.out, f.at, stub.to_u64())
+        patch_rel(mut g.out, f.at, (stub & 0x7fffffffu32).to_u64())
     }
     jit_drop_short_entries(starts.view_of(), mut entries)
     // A call run in place for compiled code goes on at the next instruction, often a return.
     for s in starts.view_of() {
-        if code[s] >= 0xacu8 && code[s] <= 0xb1u8 {
+        if code[s] >= 0xacu8 && code[s] <= 0xb1u8 && entries.view_of()[s] == JIT_NOT_NATIVE {
             entries[s] = g.out.len().to_u32() | JIT_RESUME_ONLY
             jr_entry_stub(mut g, s)
         }
     }
+    for _ in 0u64..n { entries.push(JIT_NOT_NATIVE) }
+    for r in g.returns.view_of() { entries[n + r.target] = r.at.to_u32() }
     AotBridgeC.jit_install(g.out.view_of(), entries.view_of(), call_entry)
 }

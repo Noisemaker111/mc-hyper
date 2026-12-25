@@ -162,6 +162,20 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: native calls with arguments in registers (2026-12-25, OVH 8-core, load 6-8)
+
+Compiled code spent 57% of its time in the calls it could not inline (36.8 ns each, 457 million on the probe). They are now real `call`/`ret` with arguments in registers ([docs/compiled-calls.md](docs/compiled-calls.md), with the per-operation costs measured before choosing). Trunk `28273af` against this change, both at once on the `Blocks` probe:
+
+| Round | `Blocks` init, CPU s | one `rebuildCache` pass, wall s |
+|---:|---:|---:|
+| 1 | 36.8 → 26.5 | 15.1 → 10.4 |
+| 2 (profiled) | 36.4 → 25.4 | 18.5 → 11.2 |
+| 3 | 38.1 → 26.7 | over 18 (cut off) → 11.9 |
+
+In the profiled round compiled code took 28.3 → 13.2 CPU s of 53.5 → 36.0, and the code compiled shrank from 48.8 to 22.4 MB. A static call went from 10.9 to 3.2 ns (HotSpot 1.2), an interface call from 12.5 to 4.6 (1.5). That is 1.5x on the whole probe, not the 3x aimed at: HotSpot still does it in about 17 CPU s and a `rebuildCache` pass in 0.5 s. What is left: compiled code 37% (field access first), handling exits, allocation and GC.
+
+14/14 conformance runs match with every method compiled on its first call, with new cases for arguments past the registers, recursion past the depth limit and throws through compiled calls. They also found a fault: a `VarHandle` call used as a statement (`v.getAndAdd(1);`) left its result on the stack.
+
 ## Blood JVM: where the gap to HotSpot is (2026-12-25, OVH 8-core, load 6-10)
 
 Second side-by-side round of the whole wave (`55a6586` against trunk `94107d6` at `--opt 1`): all 26,684 block states cached by 51.6 → 38.4 CPU s (`Blocks` init 60.2 → 42.6 s wall), HotSpot 6.8 s wall. One `rebuildCache` pass stays 14-28 s across rounds under this load (HotSpot 0.5 s), far from the 1-2 s target.
