@@ -87,3 +87,21 @@ pub fn sync_container_window(mut conn: ConnState, window_id: u8, books: BookStor
     let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }
+
+/// A click in the player's own inventory window, then what the client should show.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
+fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, books: BookStore) {
+    let prev_carried = conn.carried
+    let new_carried = apply_container_click(
+        mut conn.hotbar,
+        mut conn.craft_grid,
+        prev_carried,
+        pkt.window_id,
+        pkt.slot,
+        pkt.button,
+        pkt.mode,
+    )
+    conn.carried = new_carried
+    sync_container_window(mut conn, pkt.window_id, books)
+}
