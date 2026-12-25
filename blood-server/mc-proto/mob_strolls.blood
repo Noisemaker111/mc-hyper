@@ -13,6 +13,13 @@ priv const STROLL_CLIMB: u64 = 7u64
 /// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPos
 priv const STROLL_TRIES: u64 = 10u64
 
+/// How far a hurt animal looks for somewhere to run to.
+///
+/// @derived net/minecraft/world/entity/ai/goal/PanicGoal.findRandomPosition
+priv const PANIC_REACH: u64 = 5u64
+/// @derived net/minecraft/world/entity/ai/goal/PanicGoal.findRandomPosition
+priv const PANIC_CLIMB: u64 = 4u64
+
 /// @derived net/minecraft/util/RandomSource.nextInt
 @overflow(wrap)
 priv fn stroll_roll(mut seed: u64, below: u64) -> i32 {
@@ -38,10 +45,18 @@ priv fn walkable_part(host: WorldHost, x: f64, y: f64, z: f64, tx: f64, tz: f64)
     let long: f64 = std.f64.sqrt((tx - x) * (tx - x) + (tz - z) * (tz - z))
     let parts: i64 = (long * 2.0).to_i64() + 1i64
     let feet: i32 = floor_f64_i32(y + 0.01)
+    let last_x: i32 = floor_f64_i32(x)
+    let last_z: i32 = floor_f64_i32(z)
     for k in 1i64..=parts {
         let along: f64 = k.to_f64() / parts.to_f64()
         let bx: i32 = floor_f64_i32(x + (tx - x) * along)
         let bz: i32 = floor_f64_i32(z + (tz - z) * along)
+        // A corner is only cut where both blocks beside it are free.
+        if bx != last_x && bz != last_z && (!is_open(host, bx, feet, last_z) || !is_open(host, last_x, feet, bz)) {
+            return (k - 1i64).to_f64() / parts.to_f64()
+        }
+        last_x = bx
+        last_z = bz
         if !is_open(host, bx, feet, bz) {
             feet += 1
             if !is_open(host, bx, feet, bz) || !is_open(host, bx, feet + 1, bz) { return (k - 1i64).to_f64() / parts.to_f64() }
@@ -71,8 +86,13 @@ priv fn stroll_speed(kind: u8) -> f64 {
 /// @derived net/minecraft/world/entity/ai/goal/RandomStrollGoal.canUse
 pub fn start_strolls(mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
-        let mv = host.mobs.mobs.view_of()
-        if mv.strolls[mi] == 0u8 { continue }
+        let mv = host.mobs.mobs.view_of_mut()
+        // One just hurt runs from place to place instead, as soon as it is on its feet again.
+        let runs: bool = mv.panic[mi] > 0u8 && panic_pace(mv.kind[mi]) > 0.0
+        let sets_off: bool = runs && mv.no_ai[mi] == 0u8 && mv.ai_timer[mi] == 0u16 && mv.hurt_cooldown[mi] <= 6u8
+        if mv.panic[mi] > 0u8 { mv.panic[mi] -= 1u8 }
+        if mv.strolls[mi] == 0u8 && !sets_off { continue }
+        let (reach, climb): (u64, u64) = if runs { (PANIC_REACH, PANIC_CLIMB) } else { (STROLL_REACH, STROLL_CLIMB) }
         let x: f64 = mv.x[mi]
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
@@ -84,12 +104,13 @@ pub fn start_strolls(mut host: WorldHost) {
         let found: Option<(i32, i32)> = .None
         let best: i32 = -1
         for _ in 0u64..STROLL_TRIES {
-            let bx: i32 = floor_f64_i32(x) + stroll_roll(mut seed, STROLL_REACH * 2u64 + 1u64) - STROLL_REACH.to_i32()
-            let by: i32 = floor_f64_i32(y) + stroll_roll(mut seed, STROLL_CLIMB * 2u64 + 1u64) - STROLL_CLIMB.to_i32()
-            let bz: i32 = floor_f64_i32(z) + stroll_roll(mut seed, STROLL_REACH * 2u64 + 1u64) - STROLL_REACH.to_i32()
+            let bx: i32 = floor_f64_i32(x) + stroll_roll(mut seed, reach * 2u64 + 1u64) - reach.to_i32()
+            let by: i32 = floor_f64_i32(y) + stroll_roll(mut seed, climb * 2u64 + 1u64) - climb.to_i32()
+            let bz: i32 = floor_f64_i32(z) + stroll_roll(mut seed, reach * 2u64 + 1u64) - reach.to_i32()
             if !lives || host.chunk_index.lookup(mc_world.BlockPos { x: bx, y: by, z: bz }.chunk_pos()).is_none() { continue }
             // The ground is looked for under the place first picked, before it is lifted out of a block.
             if is_open(host, bx, by - 1, bz) { continue }
+            if runs && !is_open(host, bx, by, bz) { continue }
             while by < 319 && !is_open(host, bx, by, bz) { by += 1 }
             let under: u16 = mob_block(host, bx.to_f64(), (by - 1).to_f64(), bz.to_f64())
             let liked: i32 = if !hostile && (under == mc_world.GRASS_BLOCK_STATE || under + 1u16 == mc_world.GRASS_BLOCK_STATE) { 10 } else { 0 }
@@ -103,8 +124,12 @@ pub fn start_strolls(mut host: WorldHost) {
         let .Some((bx, bz)) = found else { continue }
         let dx: f64 = bx.to_f64() + 0.5 - x
         let dz: f64 = bz.to_f64() + 0.5 - z
-        let long: f64 = std.f64.sqrt(dx * dx + dz * dz) * walkable_part(host, x, y, z, x + dx, z + dz)
-        let speed: f64 = stroll_speed(kind) * scale
+        let part: f64 = walkable_part(host, x, y, z, x + dx, z + dz)
+        // With no way out of its own block it stays put.
+        if floor_f64_i32(x + dx * part) == floor_f64_i32(x) && floor_f64_i32(z + dz * part) == floor_f64_i32(z) { continue }
+        let long: f64 = std.f64.sqrt(dx * dx + dz * dz) * part
+        let pace: f64 = if runs { panic_pace(kind) } else { 1.0 }
+        let speed: f64 = stroll_speed(kind) * pace * pace * scale
         if long < 0.5 || speed < 0.001 { continue }
         let whole: f64 = std.f64.sqrt(dx * dx + dz * dz)
         let mv_set = host.mobs.mobs.view_of_mut()

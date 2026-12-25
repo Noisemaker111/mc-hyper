@@ -1,5 +1,5 @@
 // Writes ../mc-proto/animals_1211.blood: what each breeding animal eats, the dyes in their own
-// order, as 1.21.1's own data and code give them.
+// order and the damage animals run from, as 1.21.1's own data and code give them.
 //   java -cp <mojang-named 1.21.1 jar>:<server libraries> Animals.java <out.blood> <data jar>
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,25 +11,26 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.DyeColor;
 
 public class Animals {
-    static void foods(ZipFile jar, String tag, List<String> out) throws Exception {
-        var entry = jar.getEntry("data/minecraft/tags/item/" + tag + ".json");
+    static void tag(ZipFile jar, String tag, List<String> out) throws Exception {
+        var entry = jar.getEntry("data/minecraft/tags/" + tag + ".json");
         var json = JsonParser.parseString(new String(jar.getInputStream(entry).readAllBytes(), "UTF-8"));
         for (var v : json.getAsJsonObject().getAsJsonArray("values")) {
             String name = v.getAsString().replace("minecraft:", "");
-            if (name.startsWith("#")) foods(jar, name.substring(1), out); else out.add(name);
+            if (name.startsWith("#")) tag(jar, tag.substring(0, tag.indexOf('/') + 1) + name.substring(1), out); else out.add(name);
         }
     }
 
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        List<String> eats = new ArrayList<>(), dyes = new ArrayList<>();
+        List<String> eats = new ArrayList<>(), dyes = new ArrayList<>(), scares = new ArrayList<>();
         try (ZipFile jar = new ZipFile(args[1])) {
             for (String kind : List.of("cow", "sheep", "pig", "chicken", "rabbit", "armadillo")) {
                 List<String> found = new ArrayList<>();
-                foods(jar, kind + "_food", found);
+                tag(jar, "item/" + kind + "_food", found);
                 eats.add(kind + "=" + String.join(" ", found));
             }
+            tag(jar, "damage_type/panic_causes", scares);
         }
         for (DyeColor dye : DyeColor.values()) dyes.add(dye.getName());
         Files.writeString(Path.of(args[0]), """
@@ -45,7 +46,12 @@ public class Animals {
                 ///
                 /// @derived net/minecraft/world/item/DyeColor
                 const DYES_1211: str = "%s"
-                """.formatted(String.join("|", eats), String.join(" ", dyes)));
+
+                /// The damage that sends an animal running.
+                ///
+                /// @derived net/minecraft/tags/DamageTypeTags.PANIC_CAUSES
+                const PANIC_CAUSES_1211: str = "%s"
+                """.formatted(String.join("|", eats), String.join(" ", dyes), String.join(" ", scares)));
         System.out.println(eats.size() + " animals, " + dyes.size() + " dyes");
     }
 }

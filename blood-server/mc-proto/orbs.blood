@@ -6,6 +6,8 @@ namespace mc_proto
 
 priv const ORB_LIFE_TICKS: i32 = 6000
 priv const MAX_ORBS: u64 = 2048u64
+/// @derived net/minecraft/world/entity/EntityType.EXPERIENCE_ORB
+priv const ORB_HALF_WIDE: f64 = 0.25
 
 /// @derived net/minecraft/world/entity/ExperienceOrb
 @derive(Copy, Eq, Show)
@@ -145,6 +147,29 @@ priv fn send_orbs_in(mut conn: ConnState, host: WorldHost, cp: mc_world.ChunkPos
     }
 }
 
+/// Whether the side of an orb facing the way it goes meets nothing, `across` being the side along x.
+///
+/// @derived net/minecraft/world/entity/Entity.collide
+priv fn orb_side_clear(host: WorldHost, x: f64, y: f64, z: f64, across: bool) -> bool {
+    // A hair inside its own width, so that a wall it slides along does not stop it.
+    let half: f64 = ORB_HALF_WIDE - 0.001
+    for part in [-half, half] {
+        for up in [0.1f64, 0.45f64] {
+            if !open_air(host, if across { x + part } else { x }, y + up, if across { z } else { z + part }) { return false }
+        }
+    }
+    true
+}
+
+/// How much of the step `by` brings the side at `from` up to the block it runs into.
+///
+/// @derived net/minecraft/world/phys/shapes/Shapes.collide
+priv fn against_wall(from: f64, by: f64) -> f64 {
+    let into: f64 = floor_f64_i32(from + by).to_f64()
+    let gap: f64 = if by < 0.0 { into + 1.0 - from } else { into - from }
+    if gap * by <= 0.0 { 0.0 } else { gap }
+}
+
 /// @derived net/minecraft/world/entity/ExperienceOrb.tick
 priv fn move_orb(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb) {
     o.vy -= 0.03
@@ -167,8 +192,17 @@ priv fn move_orb(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb)
     o.vx += px
     o.vy += py
     o.vz += pz
-    if open_air(host, o.x + o.vx, o.y + 0.1, o.z) { o.x += o.vx } else { o.vx = 0.0 }
-    if open_air(host, o.x, o.y + 0.1, o.z + o.vz) { o.z += o.vz } else { o.vz = 0.0 }
+    let (go_x, go_z): (f64, f64) = (o.vx, o.vz)
+    let side_x: f64 = if go_x < 0.0 { -ORB_HALF_WIDE } else { ORB_HALF_WIDE }
+    if orb_side_clear(host, o.x + go_x + side_x, o.y, o.z, false) { o.x += go_x } else {
+        o.x += against_wall(o.x + side_x, go_x)
+        o.vx = 0.0
+    }
+    let side_z: f64 = if go_z < 0.0 { -ORB_HALF_WIDE } else { ORB_HALF_WIDE }
+    if orb_side_clear(host, o.x, o.y, o.z + go_z + side_z, true) { o.z += go_z } else {
+        o.z += against_wall(o.z + side_z, go_z)
+        o.vz = 0.0
+    }
     let grip: f64 = 0.98
     if open_air(host, o.x, o.y + o.vy, o.z) {
         o.y += o.vy

@@ -25,6 +25,7 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
         let z: f64 = mv.z[i]
         let vx: f64 = mv.vx[i]
         let vz: f64 = mv.vz[i]
+        let half: f64 = mob_width(mv.kind[i]) / 2.0
 
         let bx: i32 = floor_f64_i32_wh(x)
         let by: i32 = floor_f64_i32_wh(y)
@@ -46,6 +47,8 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
                 // Kelp, seagrass and flooded blocks are water too.
                 if mc_world.is_fluid_state(feet_st) || (environment_facts_1211(feet_st) & FACT_WATER) != 0u16 {
                     flags |= mc_tick.WALL_FLAG_IN_WATER
+                    let above: u16 = region_block_or_air(r, mc_world.BlockPos { x: bx, y: by + 1, z: bz })
+                    if y - by.to_f64() < 0.48 || (environment_facts_1211(above) & FACT_WATER) != 0u16 { flags |= mc_tick.WALL_FLAG_FLOATS }
                 }
 
                 // Scan downward from feet to find real solid floor (keeps cave & surface mobs grounded).
@@ -77,7 +80,7 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
 
                 // Probe horizontal collision along X axis (with 1-block step-up support).
                 if vx != 0.0 {
-                    let probe_x: f64 = x + vx + (if vx > 0.0 { 0.35 } else { -0.35 })
+                    let probe_x: f64 = x + vx + (if vx > 0.0 { half } else { -half })
                     let nbx: i32 = floor_f64_i32_wh(probe_x)
                     if nbx != bx {
                         let npos_f = mc_world.BlockPos { x: nbx, y: by, z: bz }
@@ -100,7 +103,7 @@ pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
 
                 // Probe horizontal collision along Z axis (with 1-block step-up support).
                 if vz != 0.0 {
-                    let probe_z: f64 = z + vz + (if vz > 0.0 { 0.35 } else { -0.35 })
+                    let probe_z: f64 = z + vz + (if vz > 0.0 { half } else { -half })
                     let nbz: i32 = floor_f64_i32_wh(probe_z)
                     if nbz != bz {
                         let npos_f = mc_world.BlockPos { x: bx, y: by, z: nbz }

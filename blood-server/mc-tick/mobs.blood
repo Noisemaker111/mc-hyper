@@ -51,6 +51,10 @@ pub const WALL_FLAG_STEP_X: u8 = 0x04u8
 pub const WALL_FLAG_STEP_Z: u8 = 0x08u8
 pub const WALL_FLAG_IN_WATER: u8 = 0x10u8
 pub const WALL_FLAG_HAS_GROUND: u8 = 0x20u8
+/// The water comes further up the mob than it lets it before it swims.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FloatGoal.canUse
+pub const WALL_FLAG_FLOATS: u8 = 0x40u8
 
 pub const MOB_TRACK_RANGE: i32 = 64i32
 pub const MOB_AGGRO_RANGE_SQ: f64 = 256.0 // 16 blocks
@@ -234,6 +238,8 @@ pub struct Mob {
     pub age: i32
     /// Ticks it stays in love, which player fed it, and ticks spent with a partner.
     pub in_love: u16
+    /// Ticks an animal just hurt still runs about.
+    pub panic: u8
     pub fed_by: i32
     pub courting: u8
     /// A sheep's wool: its dye in the low four bits, sixteen when shorn.
@@ -574,6 +580,7 @@ pub fn MobPool.spawn_full(
         mv.aggressive[reuse_idx] = 0u8
         mv.age[reuse_idx] = 0
         mv.in_love[reuse_idx] = 0u16
+        mv.panic[reuse_idx] = 0u8
         mv.fed_by[reuse_idx] = 0
         mv.courting[reuse_idx] = 0u8
         mv.coat[reuse_idx] = coat
@@ -634,6 +641,7 @@ pub fn MobPool.spawn_full(
             aggressive: 0u8,
             age: 0,
             in_love: 0u16,
+            panic: 0u8,
             fed_by: 0,
             courting: 0u8,
             coat,
@@ -809,9 +817,11 @@ pub fn MobPool.tick_zero_alloc(
 
         let chased = false
         let chased_py: f64 = y
+        let swims: bool = use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8
         if in_knockback {
-            vx *= 0.72
-            vz *= 0.72
+            let drag: f64 = if swims { 0.8 } else { 0.72 }
+            vx *= drag
+            vz *= drag
             timer = 0u16
         } else if hostile != 0u8 && np > 0u64 {
             let best_d2: f64 = if kind == MOB_KIND_ZOMBIE { ZOMBIE_AGGRO_RANGE_SQ } else { MOB_AGGRO_RANGE_SQ }
@@ -903,8 +913,9 @@ pub fn MobPool.tick_zero_alloc(
             } else {
                 // Standing: what is left of a push dies away, and about every six seconds it strolls.
                 timer = 0u16
-                vx *= GROUND_DRAG
-                vz *= GROUND_DRAG
+                let drag: f64 = if swims { 0.8 } else { GROUND_DRAG }
+                vx *= drag
+                vz *= drag
                 if abs_f64_mob(vx) + abs_f64_mob(vz) < 0.003 {
                     vx = 0.0
                     vz = 0.0
@@ -963,13 +974,16 @@ pub fn MobPool.tick_zero_alloc(
         }
 
         // Vertical physics: gravity, water buoyancy, 1-block step-up, and real terrain floor clamping
-        let nvy: f64 = if use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8 {
-            // Gentle swimming buoyancy in real water blocks
-            (vy + 0.04) * 0.8
-        } else {
-            (vy - MOB_GRAVITY) * MOB_DRAG_Y
+        let nvy: f64 = (vy - MOB_GRAVITY) * MOB_DRAG_Y
+        let ny: f64 = y + nvy
+        if swims {
+            // It kicks four ticks in five while it is deep enough, and sinks a little all the while.
+            let kicks: bool = (wflags & WALL_FLAG_FLOATS) != 0u8 && !dying && ((s ^ lived.to_u64() * 0x9E37_79B9_7F4A_7C15u64) >> 32u64) % 5u64 != 0u64
+            let up: f64 = if kicks { vy + 0.04 } else { vy }
+            ny = y + up
+            nvy = up * 0.8 - 0.005
         }
-        let ny: f64 = if stepped { y + 1.0 } else { y + nvy }
+        if stepped { ny = y + 1.0 }
 
         let ground_y: f64 = if use_probed_terrain && (wflags & WALL_FLAG_HAS_GROUND) != 0u8 {
             mv.ground_y[i]
@@ -1002,7 +1016,7 @@ pub fn MobPool.tick_zero_alloc(
             0u8
         }
 
-        if on_g != 0u8 { mv.walked[i] += (0.6 * fast_sqrt((nx - x) * (nx - x) + (nz - z) * (nz - z))).to_f32() }
+        if on_g != 0u8 || swims { mv.walked[i] += (0.6 * fast_sqrt((nx - x) * (nx - x) + (nz - z) * (nz - z))).to_f32() }
         mv.x[i] = nx
         mv.y[i] = ny
         mv.z[i] = nz
