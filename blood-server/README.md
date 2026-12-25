@@ -4,13 +4,13 @@ Pure-Blood (`v0.0.19`) playable Minecraft 1.21.1 (protocol 767) multiplayer serv
 
 ## Drop into an existing server folder
 
-Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood --pack /path/to/server`. It reads `server.properties` (port, motd, view distance, seed, `level-name`, game mode, RCON) and `eula.txt`, serves the existing world, loads `mods/`, and runs `plugins/`. Command-line flags override the folder's values. Try it on a copy of the folder first.
+Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood --pack /path/to/server`. It reads `server.properties` (port, motd, view distance, seed, `level-name`, game mode, RCON) and `eula.txt`, serves the existing world and runs `plugins/`. Command-line flags override the folder's values. Try it on a copy of the folder first.
 
 | Folder contents | What happens |
 |---|---|
 | Vanilla 1.21.1 | The world and players' `playerdata/<uuid>.dat` are served **and saved**. Stock 1.21.1 was checked to read the result back (see below). |
 | World from another version (e.g. Forge 1.20.1), no `eula=true`, unreadable `level.dat` | Refused with exit code 2; nothing is written. |
-| `mods/` has JARs | World and playerdata are **read-only** (modded blocks and items are not understood). Mods are compiled as described below. `--write-world` overrides. |
+| `mods/` has JARs | **Refused**, nothing written: this server does not run mods. `blood-jvm run-pack --pack <dir>` runs the folder's own modded server ([blood-jvm](../blood-jvm/README.md)). |
 | Paper/Spigot with `world_nether` / `world_the_end` folders | World is **read-only** (split dimensions are not read yet). |
 | `plugins/` has JARs | Each plugin's bytecode is run: see **Plugins** below. |
 | `online-mode=true` (the default) or `white-list=true` | Neither is enforced, so the server listens on `127.0.0.1` only. `--host` overrides. |

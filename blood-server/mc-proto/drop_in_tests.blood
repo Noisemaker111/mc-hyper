@@ -57,7 +57,7 @@ test "plugin_order_dependencies_rejections_and_commands" {
     assert(host.command_labels().len() == 2u64)
 }
 
-test "drop_in_folder_refuses_before_writing_and_guards_modded_worlds" {
+test "drop_in_folder_refuses_modded_folders_before_writing" {
     provide { std.sys.Host } {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("srv/mods")?
@@ -69,19 +69,22 @@ test "drop_in_folder_refuses_before_writing_and_guards_modded_worlds" {
         assert(no_eula.refusal == "eula.txt does not say eula=true")
 
         std.sys.write_text("srv/eula.txt", "eula=true\n")?
-        std.sys.write_text("srv/mods/a.jar", "x")?
         let raw = test_plugin_jar("plugin.yml", "name: Core\nversion: 1\nmain: p.Main\n", "p/Main.class")
         std.sys.Fs.write("srv/plugins/core.jar", raw)?
         let ok = discover_drop_in("srv", mut cfg)
         assert(ok.refusal == "")
         assert(ok.loader == "paper")
-        assert(ok.mod_jars == 1u64)
+        assert(ok.mod_jars == 0u64)
         assert(ok.plugins.plugins.len() == 1u64)
-        assert(!ok.read_only_reason.is_empty())
+        assert(ok.read_only_reason.is_empty())
         assert(cfg.port == 25599u16)
         assert(cfg.rcon_port == 25575u16)
         assert(cfg.host == "127.0.0.1")
         assert(cfg.world_dir == "srv/w")
+
+        std.sys.write_text("srv/mods/a.jar", "x")?
+        let modded = discover_drop_in("srv", mut cfg)
+        assert(modded.refusal.starts_with("mods/ has 1 JARs"))
 
         std.sys.Fs.make_dir_all("srv/w")?
         std.sys.write_text("srv/w/level.dat", "not nbt")?

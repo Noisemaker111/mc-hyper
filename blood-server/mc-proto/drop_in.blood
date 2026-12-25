@@ -276,10 +276,6 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
     let mods = std.path.join(dir, "mods")
     let mod_jars = count_jars(mods)
     let aot_cache_dir = std.path.join(dir, ".mchyper/aot-cache")
-    if mod_jars > 0u64 {
-        cfg.mods_dir = mods.clone()
-        cfg.aot_cache_dir = aot_cache_dir.clone()
-    }
     let plugins_dir = std.path.join(dir, "plugins")
     let plugins = if drop_in_exists(plugins_dir) { PluginHost.load_dir(plugins_dir) } else { PluginHost.empty() }
 
@@ -303,13 +299,16 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
     } else if !other_version.is_empty() {
         "server folder is installed for Minecraft ${other_version}; only 1.21.1 is supported"
     } else {
-        world_refusal(world_dir)
+        let world = world_refusal(world_dir)
+        if world.is_empty() && mod_jars > 0u64 {
+            "mods/ has ${mod_jars} JARs and this server does not run mods; `blood-jvm run-pack --pack ${dir}` runs the folder's own modded server"
+        } else {
+            world
+        }
     }
 
     let split_dims = drop_in_exists("${world_dir}_nether") || drop_in_exists("${world_dir}_the_end")
-    let read_only_reason: str = if mod_jars > 0u64 {
-        "mods are present and modded blocks are not understood yet"
-    } else if split_dims {
+    let read_only_reason: str = if split_dims {
         "Paper keeps the Nether and End in separate folders, which are not read yet"
     } else {
         ""
