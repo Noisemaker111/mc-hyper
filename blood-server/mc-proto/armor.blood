@@ -48,7 +48,7 @@ priv fn defence_of(item_id: i32) -> (i32, i32) {
 /// @derived net/minecraft/world/damagesource/DamageSource.is
 priv fn bypasses_armor(source: i32) -> bool {
     // generic, on_fire, magic, wither, drown, fall, in_wall, out_of_world, starve, generic_kill
-    source == DAMAGE_TYPE_GENERIC || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_MAGIC || source == DAMAGE_TYPE_WITHER
+    source == DAMAGE_TYPE_GENERIC || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_MAGIC || source == DAMAGE_TYPE_INDIRECT_MAGIC || source == DAMAGE_TYPE_WITHER
         || source == DAMAGE_TYPE_DROWN || source == DAMAGE_TYPE_FALL || source == DAMAGE_TYPE_IN_WALL
         || source == DAMAGE_TYPE_OUT_OF_WORLD || source == DAMAGE_TYPE_STARVE || source == DAMAGE_TYPE_GENERIC_KILL
 }
@@ -118,62 +118,6 @@ pub fn wear_armor(mut conn: ConnState, damage: f32, source: i32) {
     }
 }
 
-/// Sends `UpdateAttributes` (`0x75`) for `generic.armor` (0) and `generic.armor_toughness` (1)
-/// matching the player's currently worn armor slots.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.collectEquipmentChanges
-pub fn sync_armor_attributes(mut conn: ConnState) {
-    let slot_names: [str; 4] = [
-        "minecraft:armor.helmet",
-        "minecraft:armor.chestplate",
-        "minecraft:armor.leggings",
-        "minecraft:armor.boots",
-    ]
-    let armor_mods: Vec<(u64, f64)> = []
-    let tough_mods: Vec<(u64, f64)> = []
-    for i in 0u64..ARMOR_SLOTS {
-        let piece: ItemStack = conn.armor[i]
-        if piece.is_empty() { continue }
-        let name: str = item_name_1211(piece.item_id)
-        if name == "elytra" { continue }
-        if armor_slot(piece.item_id) != .Some(i) { continue }
-        let (points, tough) = defence_of(piece.item_id)
-        armor_mods.push((i, points.to_f64()))
-        tough_mods.push((i, tough.to_f64()))
-    }
-    let out = std.bytes.Bytes.with_capacity(96u64)
-    write_varint(mut out, conn.entity_id)
-    write_varint(mut out, 2) // 2 attributes: armor (0) and armor_toughness (1)
-    // Attribute 0: minecraft:generic.armor
-    write_varint(mut out, 0)
-    write_f64_be(mut out, 0.0)
-    write_varint(mut out, armor_mods.len().to_i32())
-    for (idx, amt) in armor_mods.view_of() {
-        write_string(mut out, slot_names[idx])
-        write_f64_be(mut out, amt)
-        out.push_byte(0u8) // ADD_VALUE
-    }
-    // Attribute 1: minecraft:generic.armor_toughness
-    write_varint(mut out, 1)
-    write_f64_be(mut out, 0.0)
-    write_varint(mut out, tough_mods.len().to_i32())
-    for (idx, amt) in tough_mods.view_of() {
-        write_string(mut out, slot_names[idx])
-        write_f64_be(mut out, amt)
-        out.push_byte(0u8) // ADD_VALUE
-    }
-    send_packet(mut conn, S2C_UPDATE_ATTRIBUTES, out.view_of())
-}
-
-/// The equip sound for an armor piece.
-///
-/// @derived net/minecraft/world/item/ArmorMaterials
-pub fn armor_equip_sound(item_id: i32) -> i32 {
-    let name: str = item_name_1211(item_id)
-    if name.starts_with("iron_") { return SOUND_ITEM_ARMOR_EQUIP_IRON }
-    SOUND_ITEM_ARMOR_EQUIP_GENERIC
-}
-
 /// Using a piece in hand puts it on, taking off what was there.
 ///
 /// @derived net/minecraft/world/item/Equipable.swapWithEquipmentSlot
@@ -182,13 +126,9 @@ pub fn equip_held(mut conn: ConnState, books: BookStore) -> bool {
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
     let .Some(slot) = armor_slot(conn.hotbar[at].item_id) else { return false }
     let worn: ItemStack = conn.armor[slot]
-    let equipped: ItemStack = conn.hotbar[at]
-    conn.armor[slot] = equipped
+    conn.armor[slot] = conn.hotbar[at]
     conn.hotbar[at] = worn
     sync_hotbar_slot(mut conn, at, books)
-    sync_armor_attributes(mut conn)
-    let snd = encode_sound(armor_equip_sound(equipped.item_id), SOURCE_PLAYERS, conn.x, conn.y, conn.z, 1.0f32, 1.0f32)
-    send_packet(mut conn, S2C_SOUND, snd.view_of())
     true
 }
 

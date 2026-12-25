@@ -1,0 +1,275 @@
+/// A mob's body as clients hear and see it: its voice, its footsteps, a monster's raised arms, and
+/// the second it lies there once dead.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tickDeath
+namespace mc_proto
+
+/// Ticks after a mob appears that clients hear how fast it walks: stock has no speed to tell until
+/// the mob has first moved.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub const MOB_SPEED_TOLD_AT: u32 = 3u32
+/// @derived net/minecraft/world/entity/LivingEntity.tickDeath
+priv const DEATH_TICKS: u8 = 20u8
+priv const ENTITY_EVENT_POOF: u8 = 60u8
+
+/// Everyone who has the mob in slot `mi` in view.
+///
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
+pub fn send_to_mob_watchers(mut slots: Vec<SessionSlot>, mi: u64, packet_id: i32, payload: [u8]) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.known_mobs.len() <= mi >> 6u64 { continue }
+        if (slots[i].conn.known_mobs[mi >> 6u64] >> (mi & 63u64)) & 1u64 == 1u64 { send_packet(mut slots[i].conn, packet_id, payload) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Monster.getSoundSource
+priv fn mob_sound_source(kind: u8) -> i32 {
+    if mc_tick.mob_kind_is_hostile(kind) || kind == mc_tick.MOB_KIND_ENDERMAN { SOURCE_HOSTILE } else { SOURCE_NEUTRAL }
+}
+
+/// The voice of the mob in slot `mi`: `hurt`, `death`.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.playHurtSound
+pub fn mob_cries(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, what: str) {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let loud: f32 = if kind == mc_tick.MOB_KIND_COW || kind == mc_tick.MOB_KIND_WOLF { 0.4f32 } else { 1.0f32 }
+    play_named(mut slots, DIM_OVERWORLD, "entity.${mc_tick.mob_kind_name(kind)}.$what", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, 1.0f32, 0)
+}
+
+/// What everyone but the hurt player hears: their own client makes the sound itself.
+///
+/// @derived net/minecraft/world/entity/player/Player.getHurtSound
+pub fn player_cries(mut slots: Vec<SessionSlot>, si: u64, source: i32, died: bool) {
+    let name: str = if died { "entity.player.death" }
+        else if source == DAMAGE_TYPE_IN_FIRE || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_LAVA { "entity.player.hurt_on_fire" }
+        else if source == DAMAGE_TYPE_DROWN { "entity.player.hurt_drown" }
+        else { "entity.player.hurt" }
+    let dim: u8 = slots[si].conn.dimension
+    let x: f64 = slots[si].conn.x
+    let y: f64 = slots[si].conn.y
+    let z: f64 = slots[si].conn.z
+    let own: i32 = slots[si].conn.entity_id
+    play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
+}
+
+/// A mob dies: it topples (pose, index 6), its last cry having been heard, and lies there.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.die
+pub fn mob_falls(mut slots: Vec<SessionSlot>, eid: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(6u8)
+    write_varint(mut out, 21)
+    write_varint(mut out, 7) // DYING
+    out.push_byte(0xffu8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
+    let fell = encode_entity_event(eid, EVENT_DEATH)
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, fell.view_of())
+}
+
+/// The arm of the mob in slot `mi` swings.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+pub fn mob_swings(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, eid)
+    out.push_byte(0u8)
+    send_to_mob_watchers(mut slots, mi, S2C_ANIMATE, out.view_of())
+}
+
+/// What a mob's own feet sound like, and how loud; none for one heard by the ground it treads.
+///
+/// @derived net/minecraft/world/entity/animal/Cow.playStepSound
+priv fn mob_step(kind: u8) -> Option<(str, f32)> {
+    if kind == mc_tick.MOB_KIND_ENDERMAN || kind == mc_tick.MOB_KIND_CREEPER || kind == mc_tick.MOB_KIND_VILLAGER
+        || kind == mc_tick.MOB_KIND_CAT || kind == mc_tick.MOB_KIND_RABBIT { return .None }
+    if kind == mc_tick.MOB_KIND_TURTLE { return .Some(("entity.turtle.shamble", 0.15f32)) }
+    .Some(("entity.${mc_tick.mob_kind_name(kind)}.step", if kind == mc_tick.MOB_KIND_IRON_GOLEM { 1.0f32 } else { 0.15f32 }))
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.setArrowCount
+pub fn show_mob_arrows(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, count: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    write_arrow_count(mut out, count)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// How tall each kind stands.
+///
+/// @derived net/minecraft/world/entity/EntityType
+pub fn mob_height(kind: u8) -> f64 {
+    match kind {
+        0u8 => 1.4,
+        1u8 => 1.3,
+        2u8 => 0.9,
+        3u8 | 7u8 => 1.95,
+        4u8 => 1.99,
+        5u8 => 1.7,
+        6u8 => 0.7,
+        8u8 => 0.85,
+        9u8 => 1.6,
+        10u8 => 0.5,
+        11u8 => 0.65,
+        12u8 => 0.4,
+        13u8 => 0.9,
+        14u8 => 0.7,
+        15u8 => 2.9,
+        16u8 => 2.7,
+        _ => 1.4,
+    }
+}
+
+/// How wide each kind is.
+///
+/// @derived net/minecraft/world/entity/EntityType
+pub fn mob_width(kind: u8) -> f64 {
+    match kind {
+        3u8 | 4u8 | 5u8 | 7u8 | 8u8 | 14u8 | 15u8 => 0.6,
+        6u8 | 10u8 => 0.4,
+        9u8 => 1.3964844,
+        11u8 => 0.7,
+        12u8 => 1.2,
+        13u8 => 0.5,
+        16u8 => 1.4,
+        _ => 0.9,
+    }
+}
+
+/// Mob flags (index 15): bit four is the raised arms of one going for a player.
+///
+/// @derived net/minecraft/world/entity/Mob.setAggressive
+priv fn show_aggressive(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, on: bool) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(15u8)
+    write_varint(mut out, 0)
+    out.push_byte(if on { 4u8 } else { 0u8 })
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// A mob whose body overlaps a player's is pushed away once a tick.
+/// What it stores is let down once before it moves (`0.546`), so the push is that much larger. One on a stroll walks on.
+///
+/// @derived net/minecraft/world/entity/Entity.push
+priv fn players_push(slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
+        let px: f64 = slots[i].conn.x
+        let py: f64 = slots[i].conn.y
+        let pz: f64 = slots[i].conn.z
+        let tall: f64 = if slots[i].conn.sneaking { 1.5 } else { 1.8 }
+        let n: u64 = host.mobs.len()
+        let mv = host.mobs.mobs.view_of_mut()
+        for mi in 0u64..n {
+            let dx: f64 = mv.x[mi] - px
+            let dz: f64 = mv.z[mi] - pz
+            let far: f64 = std.num.max(abs_f64(dx), abs_f64(dz))
+            if far >= 1.0 || far < 0.01 || mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] != 0u8 || mv.ai_timer[mi] > 0u16 { continue }
+            if far >= mob_width(mv.kind[mi]) / 2.0 + 0.3 || mv.y[mi] >= py + tall || py >= mv.y[mi] + mob_height(mv.kind[mi]) { continue }
+            // Under a block apart the square root divides out once.
+            let push: f64 = 0.05 / std.f64.sqrt(far) / 0.546
+            mv.vx[mi] += dx * push
+            mv.vz[mi] += dz * push
+        }
+    }
+}
+
+/// One tick of what clients hear and see of every mob.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tick
+pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    // A villager stands still for whoever it is trading with.
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.open_window_id == 0u8 || slots[i].conn.open_container_kind != CONTAINER_MERCHANT { continue }
+        let .Some(mi) = host.mobs.find_index_by_id(slots[i].conn.open_merchant_eid) else { continue }
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vx[mi] = 0.0
+        mv.vz[mi] = 0.0
+        mv.ai_timer[mi] = 0u16
+    }
+    players_push(slots, mut host)
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of_mut()
+        if mv.alive[mi] == mc_tick.MOB_GONE { continue }
+        let eid: i32 = mv.id[mi]
+        let kind: u8 = mv.kind[mi]
+        if mv.alive[mi] == mc_tick.MOB_DYING {
+            if mv.dying[mi] < DEATH_TICKS { continue }
+            let poof = encode_entity_event(eid, ENTITY_EVENT_POOF)
+            send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, poof.view_of())
+            remove_mob_at(mut slots, mut host, mi)
+            continue
+        }
+        let x: f64 = mv.x[mi]
+        let y: f64 = mv.y[mi]
+        let z: f64 = mv.z[mi]
+        let steps: bool = mv.walked[mi] > mv.next_step[mi]
+        if steps { mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
+        // Arms go down as each chase and each blow begins, and up again half a swing later.
+        let hunting: bool = mv.engaged[mi] == mc_tick.MOB_HUNTING
+        let raised: u16 = if hunting { std.num.min(mv.raised[mi] + 1u16, 1000u16) } else { 0u16 }
+        if mv.arrows[mi] > 0u8 {
+            mv.arrow_ticks[mi] -= 1u16
+            if mv.arrow_ticks[mi] == 0u16 {
+                mv.arrows[mi] -= 1u8
+                mv.arrow_ticks[mi] = arrow_falls_after(mv.arrows[mi].to_i32()).to_u16()
+                show_mob_arrows(mut slots, mi, eid, mv.arrows[mi].to_i32())
+            }
+        }
+        let up: bool = hunting && (kind != mc_tick.MOB_KIND_ZOMBIE || raised >= 5u16 && mv.attack_cooldown[mi] < 10u8)
+        let shown: bool = mv.aggressive[mi] != 0u8
+        let starts: bool = raised == 1u16
+        mv.raised[mi] = raised
+        mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
+        let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT
+        if told {
+            let speed = mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
+            send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
+        }
+        if up != shown || starts { show_aggressive(mut slots, mi, eid, up) }
+        if !steps { continue }
+        if mob_step(kind) is .Some((name, loud)) {
+            play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
+            continue
+        }
+        let ground: u16 = mob_block(host, x, y - 0.2, z)
+        if mc_world.is_air_state(ground) { continue }
+        let (name, loud, pitch) = step_sound(ground)
+        play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)
+    }
+}
+
+/// Footsteps of players, for the others: a sneaking one makes none.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+pub fn step_player_feet(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let x: f64 = slots[i].conn.x
+        let z: f64 = slots[i].conn.z
+        let dx: f64 = x - slots[i].conn.step_x
+        let dz: f64 = z - slots[i].conn.step_z
+        slots[i].conn.step_x = x
+        slots[i].conn.step_z = z
+        let far: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        // A teleport is not a walk.
+        if far == 0.0 || far > 10.0 || !slots[i].conn.on_ground || slots[i].conn.game_mode == 3 { continue }
+        slots[i].conn.walked += (far * 0.6).to_f32()
+        if slots[i].conn.walked <= slots[i].conn.next_step { continue }
+        slots[i].conn.next_step = floor_f64_i32(slots[i].conn.walked.to_f64()).to_f32() + 1.0f32
+        if slots[i].conn.sneaking { continue }
+        let y: f64 = slots[i].conn.y
+        let dim: u8 = slots[i].conn.dimension
+        let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }
+        let ground: u16 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+        if mc_world.is_air_state(ground) { continue }
+        let (name, loud, pitch) = step_sound(ground)
+        let own: i32 = slots[i].conn.entity_id
+        play_named(mut slots, dim, name, SOURCE_PLAYERS, x, y, z, loud * 0.15f32, pitch, own)
+    }
+}

@@ -2,34 +2,8 @@
 /// (`ClientCommand(PerformRespawn)`), and Vanilla light-level hostile spawning at night.
 namespace mc_proto
 
-pub const SURVIVAL_ATTACK_REACH_SQ: f64 = 25.0 // 5.0 blocks
-pub const CREATIVE_ATTACK_REACH_SQ: f64 = 49.0 // 7.0 blocks
 pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
 pub const MAX_HOSTILE_MOBS: u64 = 70u64
-
-/// Exact Vanilla 1.21.1 melee attack damage for held items.
-pub fn weapon_melee_damage(item_id: i32) -> f32 {
-    match item_id {
-        818 => 4.0f32, // wooden_sword
-        823 => 5.0f32, // stone_sword
-        833 => 6.0f32, // iron_sword
-        838 => 7.0f32, // diamond_sword
-        843 => 8.0f32, // netherite_sword
-        821 => 7.0f32, // wooden_axe
-        826 => 9.0f32, // stone_axe
-        836 => 9.0f32, // iron_axe
-        841 => 9.0f32, // diamond_axe
-        820 => 2.0f32, // wooden_pickaxe
-        825 => 3.0f32, // stone_pickaxe
-        835 => 4.0f32, // iron_pickaxe
-        840 => 5.0f32, // diamond_pickaxe
-        819 => 2.5f32, // wooden_shovel
-        824 => 3.5f32, // stone_shovel
-        834 => 4.5f32, // iron_shovel
-        839 => 5.5f32, // diamond_shovel
-        _ => 1.0f32, // bare hand
-    }
-}
 
 /// Vanilla 1.21.1 mob death loot `(primary_item_id, secondary_item_id, xp_points)`.
 pub fn mob_death_loot(kind: u8) -> (i32, i32, i32) {
@@ -127,9 +101,10 @@ pub fn apply_damage_to_player(
     // A fall still hurts where PvP is on.
     let guarded: bool = slots[target_idx].conn.spawn_guard > 0 && (source_type_id != DAMAGE_TYPE_FALL || slots[target_idx].conn.pvp_off)
         && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD && source_type_id != DAMAGE_TYPE_GENERIC_KILL
-    if guarded || slots[target_idx].conn.hurt_cooldown > 0u8 {
-        return false
-    }
+    if guarded { return false }
+    // Within ten ticks of a blow only what a harder one adds is taken.
+    let glancing: bool = slots[target_idx].conn.hurt_cooldown > 0u8
+    if glancing && damage <= slots[target_idx].conn.last_hurt { return false }
     // With PvP off, nothing another player does lands.
     if slots[target_idx].conn.pvp_off {
         for si in 0u64..slots.len() {
@@ -137,13 +112,15 @@ pub fn apply_damage_to_player(
         }
     }
 
-    slots[target_idx].conn.hurt_cooldown = 10u8
+    let amount: f32 = if glancing { damage - slots[target_idx].conn.last_hurt } else { damage }
+    slots[target_idx].conn.last_hurt = damage
+    if !glancing { slots[target_idx].conn.hurt_cooldown = 10u8 }
     if slots[target_idx].conn.damage_heard {
-        slots[target_idx].conn.held_damage.push(HeldDamage { amount: damage, source: source_type_id, attacker: attacker_eid, death_reason: death_reason.clone() })
+        slots[target_idx].conn.held_damage.push(HeldDamage { amount, glancing, source: source_type_id, attacker: attacker_eid, death_reason: death_reason.clone() })
         return false
     }
-    let taken: f32 = damage_taken(slots[target_idx].conn, damage, source_type_id)
-    take_damage(mut slots, target_idx, damage, source_type_id, attacker_eid, death_reason, taken)
+    let taken: f32 = damage_taken(slots[target_idx].conn, amount, source_type_id)
+    take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing)
 }
 
 /// What a hit comes to after resistance and armour.
@@ -155,8 +132,9 @@ pub fn damage_taken(conn: ConnState, damage: f32, source_type_id: i32) -> f32 {
     armor_absorb(conn, after, source_type_id)
 }
 
-/// The damage itself, `taken` being what is left of it: `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`,
-/// `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death.
+/// The damage itself, `taken` being what is left of it: `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`
+/// for a blow that pushes, `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death. A
+/// glancing blow, inside the ten ticks of the last, only costs health.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
 pub fn take_damage(
@@ -167,6 +145,7 @@ pub fn take_damage(
     attacker_eid: i32,
     death_reason: str,
     taken: f32,
+    glancing: bool,
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
@@ -178,24 +157,15 @@ pub fn take_damage(
     if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
-    broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
-    if attacker_eid > 0 && !slots[target_idx].conn.in_combat {
-        slots[target_idx].conn.in_combat = true
-        let empty: [u8] = []
-        send_packet(mut slots[target_idx].conn, S2C_PLAYER_COMBAT_ENTER, empty)
-    }
-    if (NO_KNOCKBACK_1211 >> source_type_id.to_u64()) & 1u64 == 0u64 {
-        let hurt = encode_hurt_animation(target_eid, 0.0f32)
-        send_packet(mut slots[target_idx].conn, S2C_HURT_ANIMATION, hurt.view_of())
-        if taken > 0.0f32 {
-            let (tdim, tx, ty, tz): (u8, f64, f64, f64) = (
-                slots[target_idx].conn.dimension,
-                slots[target_idx].conn.x,
-                slots[target_idx].conn.y,
-                slots[target_idx].conn.z,
-            )
-            play_sound_except(mut slots, target_idx, tdim, SOUND_ENTITY_PLAYER_HURT, SOURCE_PLAYERS, tx, ty, tz, 1.0f32, 1.0f32)
+    if taken > 0.0f32 { record_damage(mut slots[target_idx].conn, attacker_eid != 0) }
+    if !glancing {
+        broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+        if (NO_KNOCKBACK_1211 >> source_type_id.to_u64()) & 1u64 == 0u64 {
+            // Only the one hurt sees their view tilt.
+            let hurt = encode_hurt_animation(target_eid, 0.0f32)
+            send_packet(mut slots[target_idx].conn, S2C_HURT_ANIMATION, hurt.view_of())
         }
+        player_cries(mut slots, target_idx, source_type_id, next_hp <= 0.0f32)
     }
 
     let hp_pkt = encode_set_health(
@@ -204,7 +174,6 @@ pub fn take_damage(
         slots[target_idx].conn.saturation,
     )
     send_packet(mut slots[target_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
-    send_player_health_data(mut slots[target_idx].conn)
 
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
@@ -221,13 +190,8 @@ pub fn take_damage(
 priv fn clear_hostile_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 { continue }
-        let meid: i32 = mv.id[mi]
-        let _ = host.mobs.damage_mob(mi, 1000.0f32, 0.0, 0.0, 0.0)
-        let gone = encode_remove_entity(meid)
-        broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, gone.view_of())
-        clear_mob_bit_for_all_players(mut slots, mi)
-        host.entities_dirty = true
+        if mv.alive[mi] == mc_tick.MOB_GONE || mv.hostile[mi] == 0u8 { continue }
+        remove_mob_at(mut slots, mut host, mi)
     }
 }
 
@@ -255,14 +219,18 @@ pub struct MobHit {
     pub source: i32
     pub cause_eid: i32
     pub direct_eid: i32
-    pub yaw: f32
 }
 
 /// Takes a mob out of the world and out of every client's view.
 ///
 /// @derived net/minecraft/world/entity/Entity.discard
 pub fn remove_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32) {
-    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    if host.mobs.find_index_by_id(eid) is .Some(mi) { remove_mob_at(mut slots, mut host, mi) }
+}
+
+/// @derived net/minecraft/world/entity/Entity.discard
+pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
     host.mobs.discard(mi)
     host.entities_dirty = true
     let gone = encode_remove_entity(eid)
@@ -285,14 +253,13 @@ pub fn hurt_mob(
     source: i32,
     cause_eid: i32,
     direct_eid: i32,
-    yaw: f32,
     killer: Option<u64>,
 ) {
     if host.mob_hits_heard {
-        host.held_mob_hits.push(MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid, yaw })
+        host.held_mob_hits.push(MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid })
         return
     }
-    let _died = strike_mob(mut slots, mut host, mi, MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid, yaw }, killer, true)
+    let _died = strike_mob(mut slots, mut host, mi, MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid }, killer, true)
 }
 
 /// The flash, the knockback and, when the mob dies, its drops and the killer's experience (the caller's
@@ -309,45 +276,23 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
     let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
+    let glancing: bool = host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
     let .Some(killed) = host.mobs.damage_mob(mi, left, kb_x, kb_y, kb_z) else {
         return false
     }
     host.entities_dirty = true
-    if !killed { send_mob_data(mut slots, host, mi) }
-
-    // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
-    let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
-    let hurt = encode_hurt_animation(target_eid, hit.yaw)
-    let hurt_ev = encode_entity_event(target_eid, 2u8)
-    broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
-    broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
-    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
-    let (mob_snd, mob_src): (i32, i32) = if mob_kind == mc_tick.MOB_KIND_COW {
-        (if killed { SOUND_ENTITY_COW_DEATH } else { SOUND_ENTITY_COW_HURT }, 6)
-    } else if mob_kind == mc_tick.MOB_KIND_PIG {
-        (if killed { SOUND_ENTITY_PIG_DEATH } else { SOUND_ENTITY_PIG_HURT }, 6)
-    } else if mob_kind == mc_tick.MOB_KIND_SHEEP {
-        (if killed { SOUND_ENTITY_SHEEP_DEATH } else { SOUND_ENTITY_SHEEP_HURT }, 6)
-    } else if mob_kind == mc_tick.MOB_KIND_ZOMBIE {
-        (if killed { SOUND_ENTITY_ZOMBIE_DEATH } else { SOUND_ENTITY_ZOMBIE_HURT }, 5)
-    } else if mob_kind == mc_tick.MOB_KIND_SKELETON {
-        (if killed { SOUND_ENTITY_SKELETON_DEATH } else { SOUND_ENTITY_SKELETON_HURT }, 5)
-    } else if mob_kind == mc_tick.MOB_KIND_CREEPER {
-        (if killed { SOUND_ENTITY_CREEPER_DEATH } else { SOUND_ENTITY_CREEPER_HURT }, 5)
-    } else {
-        (-1, 6)
+    send_mob_data(mut slots, host, mi)
+    if !glancing {
+        let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
+        broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     }
-    if mob_snd >= 0 {
-        play_sound(mut slots, DIM_OVERWORLD, mob_snd, mob_src, mx, my, mz, 1.0f32, 1.0f32)
-    }
+    if !glancing || killed { mob_cries(mut slots, host, mi, if killed { "death" } else { "hurt" }) }
+    let mv_hit = host.mobs.mobs.view_of_mut()
+    if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 
     if killed {
-        let death_ev = encode_entity_event(target_eid, 3u8)
-        let rem_pkt = encode_remove_entity(target_eid)
-        broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
-        broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
-        clear_mob_bit_for_all_players(mut slots, mi)
         let _ = host.mech.villagers.remove(target_eid)
+        mob_falls(mut slots, target_eid)
         if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
 
         // Spawn Vanilla death loot drops + award XP
@@ -362,6 +307,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
             broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
         }
         if killer is .Some(_) && host.rules.is_on("doMobLoot") { award_orbs(mut host.mech, DIM_OVERWORLD, mx, my, mz, xp) }
+    } else if glancing {
+        return false
     } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
         // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
         let mv_ro = host.mobs.mobs.view_of()
@@ -400,132 +347,6 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
     }
     killed
-}
-
-/// Handles `InteractC2S (0x16)` with `action_type == 1` (melee attack) from `slots[actor_idx]`
-/// against End Crystals / Ender Dragon (`DIM_END`), a mob, or a survival player.
-pub fn handle_player_attack_entity(
-    mut slots: Vec<SessionSlot>,
-    actor_idx: u64,
-    target_eid: i32,
-    mut host: WorldHost,
-) needs { std.sys.Fs } {
-    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
-        return
-    }
-    if slots[actor_idx].conn.is_dead {
-        return
-    }
-    let ax: f64 = slots[actor_idx].conn.x
-    let ay: f64 = slots[actor_idx].conn.y
-    let az: f64 = slots[actor_idx].conn.z
-    let attacker_eid: i32 = slots[actor_idx].conn.entity_id
-    let gm: i32 = slots[actor_idx].conn.game_mode
-    let reach_sq: f64 = if gm == 1 { CREATIVE_ATTACK_REACH_SQ } else { SURVIVAL_ATTACK_REACH_SQ }
-
-    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-    let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
-        slots[actor_idx].conn.hotbar[hs].item_id
-    } else {
-        0
-    }
-    let strength: i32 = effect_level(slots[actor_idx].conn, EFFECT_STRENGTH)
-    let weakness: i32 = effect_level(slots[actor_idx].conn, EFFECT_WEAKNESS)
-    let dmg: f32 = weapon_melee_damage(held_id) + (3 * strength - 4 * weakness).to_f32()
-    if dmg < 0.0f32 { dmg = 0.0f32 }
-    // Apply Sharpness enchantment bonus (`+0.5 * level + 0.5`, exact Vanilla 1.21.1 formula)
-    if hs < slots[actor_idx].conn.hotbar.len() {
-        let level: i32 = enchant_level(slots[actor_idx].conn.hotbar[hs].data, ENCHANT_SHARPNESS)
-        if level > 0 { dmg += 0.5f32 * level.to_f32() + 0.5f32 }
-    }
-
-    // 0. Check End Crystals & Ender Dragon in The End (`DIM1`)
-    if handle_end_boss_attack(mut slots, actor_idx, target_eid, dmg, mut host) {
-        return
-    }
-
-    // 1. Check live mobs in `host.mobs`
-    if host.mobs.find_index_by_id(target_eid) is .Some(mi) {
-        let mv = host.mobs.mobs.view_of()
-        let mx: f64 = mv.x[mi]
-        let my: f64 = mv.y[mi]
-        let mz: f64 = mv.z[mi]
-        let mob_kind: u8 = mv.kind[mi]
-        let dx: f64 = mx - ax
-        let dy: f64 = my - ay
-        let dz: f64 = mz - az
-        let d2: f64 = dx * dx + dy * dy + dz * dz
-        if d2 > reach_sq {
-            return
-        }
-
-        // Compute Vanilla knockback vector away from attacker
-        let hd2: f64 = dx * dx + dz * dz
-        let (kb_x, kb_z): (f64, f64) = if hd2 > 0.0001 {
-            let inv: f64 = 0.42 / fast_sqrt_combat(hd2)
-            (dx * inv, dz * inv)
-        } else {
-            (0.42, 0.0)
-        }
-        let kb_y: f64 = 0.36
-
-        hurt_mob(mut slots, mut host, mi, target_eid, dmg, kb_x, kb_y, kb_z, DAMAGE_TYPE_PLAYER_ATTACK, attacker_eid, attacker_eid, slots[actor_idx].conn.yaw, .Some(actor_idx))
-        return
-    }
-
-    // 2. Check PvP target player
-    for ti in 0u64..slots.len() {
-        if ti == actor_idx || !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play {
-            continue
-        }
-        if slots[ti].conn.entity_id != target_eid {
-            continue
-        }
-        let dx: f64 = slots[ti].conn.x - ax
-        let dy: f64 = slots[ti].conn.y - ay
-        let dz: f64 = slots[ti].conn.z - az
-        if dx * dx + dy * dy + dz * dz <= reach_sq {
-            let adim: u8 = slots[actor_idx].conn.dimension
-            if shield_stops(mut slots, ti, ax, az, dmg, host.books) {
-                play_sound(mut slots, adim, SOUND_ENTITY_PLAYER_ATTACK_NODAMAGE, SOURCE_PLAYERS, ax, ay, az, 1.0f32, 1.0f32)
-                // Stock pushes nobody back here; an axe takes the shield down.
-                let held: u64 = slots[actor_idx].conn.held_slot.to_u64()
-                if held < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[held].is_empty()
-                    && item_name_1211(slots[actor_idx].conn.hotbar[held].item_id).ends_with("_axe") {
-                    disable_shield(mut slots, ti)
-                }
-                return
-            }
-            play_sound(mut slots, adim, SOUND_ENTITY_PLAYER_ATTACK_STRONG, SOURCE_PLAYERS, ax, ay, az, 1.0f32, 1.0f32)
-            let aname: str = slots[actor_idx].conn.username.clone()
-            let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
-            let _ = apply_damage_to_player(
-                mut slots,
-                ti,
-                dmg,
-                DAMAGE_TYPE_PLAYER_ATTACK,
-                attacker_eid,
-                "was slain by ${aname}",
-            )
-            // A held hit pushes back only once its event has let it through.
-            if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard {
-                knock_back(mut slots, ti, actor_idx)
-            }
-        }
-        return
-    }
-}
-
-/// Pushes a player a hit landed on away from whoever dealt it.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.knockback
-pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64) {
-    let dx: f64 = slots[target_idx].conn.x - slots[from_idx].conn.x
-    let dz: f64 = slots[target_idx].conn.z - slots[from_idx].conn.z
-    let flat: f64 = dx * dx + dz * dz
-    let push: f64 = if flat > 0.0001 { 0.4 / fast_sqrt_combat(flat) } else { 0.0 }
-    let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, dx * push, 0.36, dz * push)
-    send_packet(mut slots[target_idx].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
 }
 
 /// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.
@@ -598,11 +419,11 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     }
     step_hunger(mut slots, host)
     step_burning(mut slots, host)
-    step_footsteps(mut slots, host)
     step_environment(mut slots, host)
     if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
     step_mob_effects(mut slots, mut host)
     step_mob_environment(mut slots, mut host)
+    step_mob_life(mut slots, mut host)
 
     // 2. Hostile mob-vs-player melee & creeper explosion attacks
     let n_mobs: u64 = host.mobs.len()
@@ -611,7 +432,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     }
     for mi in 0u64..n_mobs {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 || mv.no_ai[mi] != 0u8 || mv.attack_cooldown[mi] > 0u8 {
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.hostile[mi] == 0u8 || mv.engaged[mi] != mc_tick.MOB_HUNTING || mv.attack_cooldown[mi] > 0u8 {
             continue
         }
         let mx: f64 = mv.x[mi]
@@ -627,9 +448,8 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         } else if mkind == mc_tick.MOB_KIND_CREEPER {
             12.25 // 3.5 blocks
         } else {
-            9.0 // `melee_reaches` says exactly
+            4.1 // as far as two bodies a hair under 1.43 blocks apart each way
         }
-        let melee: bool = mkind != mc_tick.MOB_KIND_SKELETON && mkind != mc_tick.MOB_KIND_CREEPER
         let best_si: u64 = slots.len()
         let best_d2: f64 = range_sq
         for si in 0u64..slots.len() {
@@ -639,7 +459,6 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
                 || slots[si].conn.game_mode == 1
                 || slots[si].conn.game_mode == 3
                 || slots[si].conn.is_dead
-                || slots[si].conn.hurt_cooldown > 0u8
             {
                 continue
             }
@@ -647,7 +466,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let dy: f64 = slots[si].conn.y - my
             let dz: f64 = slots[si].conn.z - mz
             let d2: f64 = dx * dx + dy * dy + dz * dz
-            if d2 <= best_d2 && (!melee || melee_reaches(dx, dy, dz, mkind)) {
+            // A zombie reaches a player its own box, wider by 0.83, touches.
+            let near: bool = mkind != mc_tick.MOB_KIND_ZOMBIE
+                || abs_f64(dx) < 1.428 && abs_f64(dz) < 1.428 && dy > -1.8 && dy < 1.95
+            if near && d2 <= best_d2 || mkind == mc_tick.MOB_KIND_ZOMBIE && near && best_si == slots.len() {
                 best_d2 = d2
                 best_si = si
             }
@@ -668,70 +490,12 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 40u8
         } else {
-            let swing = std.bytes.Bytes.with_capacity(8u64)
-            write_varint(mut swing, meid)
-            swing.push_byte(0u8)
-            send_in_dim(mut slots, slots[best_si].conn.dimension, S2C_ANIMATE, swing.view_of())
+            mob_swings(mut slots, mi, meid)
             let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, if mkind == mc_tick.MOB_KIND_ENDERMAN { 7.0f32 } else { 3.0f32 })
             if blow > 0.0f32 { mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK) }
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 20u8
-            if mobs.arms[mi] == 0u8 && mkind == mc_tick.MOB_KIND_ZOMBIE {
-                mobs.arms[mi] = 1u8
-                show_arms(mut slots, meid, false)
-            }
         }
-    }
-    step_zombie_arms(mut slots, mut host)
-}
-
-/// Whether a mob's box, 0.83 wider on every side, touches the box of a player standing `d` away.
-///
-/// @derived net/minecraft/world/entity/Mob.isWithinMeleeAttackRange
-priv fn melee_reaches(dx: f64, dy: f64, dz: f64, kind: u8) -> bool {
-    // Both are 0.6 wide; stock adds sqrt(2.04) - 0.6.
-    let side: f64 = 0.6 + 0.8282856857085701
-    let tall: f64 = if kind == mc_tick.MOB_KIND_ENDERMAN { 2.9 } else { 1.95 }
-    dx < side && -dx < side && dz < side && -dz < side && dy < tall && -dy < 1.8
-}
-
-/// @derived net/minecraft/world/entity/Mob.setAggressive
-priv fn show_arms(mut slots: Vec<SessionSlot>, eid: i32, up: bool) {
-    let out = std.bytes.Bytes.with_capacity(12u64)
-    write_varint(mut out, eid)
-    out.push_byte(15u8)
-    write_varint(mut out, 0)
-    out.push_byte(if up { MOB_FLAG_AGGRESSIVE } else { 0u8 })
-    out.push_byte(0xffu8)
-    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_ENTITY_DATA, out.view_of())
-}
-
-/// A zombie going for a player raises its arms from the fifth tick on, while its next blow is
-/// under half a second away, and lowers them when it has nobody left to go for.
-///
-/// @derived net/minecraft/world/entity/ai/goal/ZombieAttackGoal.tick
-priv fn step_zombie_arms(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    for mi in 0u64..host.mobs.len() {
-        let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 || mv.kind[mi] != mc_tick.MOB_KIND_ZOMBIE || mv.no_ai[mi] != 0u8 { continue }
-        let was: u8 = mv.arms[mi]
-        let wait: u8 = mv.attack_cooldown[mi]
-        if was == 0u8 && wait > 0u8 { continue }
-        let quarry = false
-        for si in 0u64..slots.len() {
-            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD { continue }
-            if slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
-            let dx: f64 = slots[si].conn.x - mv.x[mi]
-            let dz: f64 = slots[si].conn.z - mv.z[mi]
-            if dx * dx + dz * dz < mc_tick.MOB_AGGRO_RANGE_SQ { quarry = true }
-        }
-        if was == 0u8 && !quarry { continue }
-        let going: u8 = std.num.min((was & 0x7fu8) + 1u8, mc_tick.ARMS_READY)
-        let up: bool = quarry && going == mc_tick.ARMS_READY && wait < 10u8
-        let now: u8 = if !quarry { 0u8 } else if up { going | mc_tick.ARMS_UP } else { going }
-        if was == 0u8 || up != (was >= mc_tick.ARMS_UP) { show_arms(mut slots, mv.id[mi], up) }
-        let mobs = host.mobs.mobs.view_of_mut()
-        mobs.arms[mi] = now
     }
 }
 

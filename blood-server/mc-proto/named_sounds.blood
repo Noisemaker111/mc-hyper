@@ -1,0 +1,115 @@
+/// Sounds and particles told of by name, at a place or on an entity, to whoever is near.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+namespace mc_proto
+
+pub const S2C_SOUND_ENTITY: i32 = 0x67
+/// @derived net/minecraft/sounds/SoundSource
+pub const SOURCE_HOSTILE: i32 = 5
+
+/// Picks among a sound's recordings, so the same one is not heard every time.
+///
+/// @derived net/minecraft/world/level/Level.threadSafeRandom
+@overflow(wrap)
+pub fn sound_seed(slots: Vec<SessionSlot>, x: f64) -> i64 {
+    let mixed: u64 = std.f64.to_bits(x)
+    for i in 0u64..slots.len() { mixed = (mixed ^ slots[i].conn.packets_out) * 0x9E37_79B9_7F4A_7C15u64 }
+    (mixed ^ (mixed >> 31u64)).to_i64()
+}
+
+/// Whether the player in slot `i` hears a sound of this loudness made at `x`, `y`, `z` of `dim`.
+///
+/// @derived net/minecraft/server/players/PlayerList.broadcast
+priv fn in_earshot(slots: Vec<SessionSlot>, i: u64, dim: u8, x: f64, y: f64, z: f64, volume: f32) -> bool {
+    if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { return false }
+    let far: f64 = if volume > 1.0f32 { 16.0 * volume.to_f64() } else { 16.0 }
+    let dx: f64 = slots[i].conn.x - x
+    let dy: f64 = slots[i].conn.y - y
+    let dz: f64 = slots[i].conn.z - z
+    dx * dx + dy * dy + dz * dz < far * far
+}
+
+/// A sound at a place. The player `except` made it and has heard it already; 0 for nobody.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+pub fn play_named(mut slots: Vec<SessionSlot>, dim: u8, name: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32, except: i32) {
+    let id: i32 = sound_id(name)
+    if id < 0 { return }
+    let pkt = encode_sound(id, source, x, y, z, volume, pitch, sound_seed(slots, x))
+    for i in 0u64..slots.len() {
+        if slots[i].conn.entity_id == except || !in_earshot(slots, i, dim, x, y, z, volume) { continue }
+        send_packet(mut slots[i].conn, S2C_SOUND, pkt.view_of())
+    }
+}
+
+/// A sound that follows entity `eid`, which stands at `x`, `y`, `z`.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundEntityPacket.write
+pub fn play_named_on(mut slots: Vec<SessionSlot>, dim: u8, eid: i32, name: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+    let id: i32 = sound_id(name)
+    if id < 0 { return }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, id + 1)
+    write_varint(mut out, source)
+    write_varint(mut out, eid)
+    write_f32_be(mut out, volume)
+    write_f32_be(mut out, pitch)
+    write_i64_be(mut out, sound_seed(slots, x))
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    for i in 0u64..slots.len() {
+        if in_earshot(slots, i, dim, x, y, z, volume) { send_packet(mut slots[i].conn, S2C_SOUND_ENTITY, pkt.view_of()) }
+    }
+}
+
+/// A sound made where the player in slot `si` stands, which they hear too.
+///
+/// @derived net/minecraft/world/level/Level.playSound
+pub fn sound_at_player(mut slots: Vec<SessionSlot>, si: u64, name: str, source: i32, volume: f32, pitch: f32) {
+    let dim: u8 = slots[si].conn.dimension
+    let x: f64 = slots[si].conn.x
+    let y: f64 = slots[si].conn.y
+    let z: f64 = slots[si].conn.z
+    play_named(mut slots, dim, name, source, x, y, z, volume, pitch, 0)
+}
+
+/// What walking on block `state` sounds like: the sound, its loudness and its pitch.
+///
+/// @derived net/minecraft/world/level/block/SoundType.getStepSound
+pub fn step_sound(state: u16) -> (str, f32, f32) {
+    let block: str = worldgen.state_id_to_block_name_1211(state).replace("minecraft:", "")
+    for row in BLOCK_STEPS_1211.split("|") {
+        let halves = row.split("=")
+        if !halves[1].contains(block) || !halves[1].split(" ").contains(block) { continue }
+        let words = halves[0].split(" ")
+        let volume: f64 = std.num.parse_f64(words[1]) catch { std.Malformed { .. } => 1.0 }
+        let pitch: f64 = std.num.parse_f64(words[2]) catch { std.Malformed { .. } => 1.0 }
+        return (words[0].clone(), volume.to_f32(), pitch.to_f32())
+    }
+    ("block.stone.step", 1.0f32, 1.0f32)
+}
+
+pub const S2C_LEVEL_PARTICLES: i32 = 0x29
+/// @derived net/minecraft/core/particles/ParticleTypes
+pub const PARTICLE_DAMAGE_INDICATOR: i32 = 6
+pub const PARTICLE_SWEEP_ATTACK: i32 = 61
+
+/// Particles without data of their own, `count` of them spread `spread` wide sideways, to who is within 32 blocks.
+///
+/// @derived net/minecraft/server/level/ServerLevel.sendParticles
+pub fn send_particles(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, x: f64, y: f64, z: f64, dx: f32, dz: f32, speed: f32, count: i32) {
+    let out = std.bytes.Bytes.with_capacity(56u64)
+    out.push_byte(0u8)
+    write_f64_be(mut out, x)
+    write_f64_be(mut out, y)
+    write_f64_be(mut out, z)
+    write_f32_be(mut out, dx)
+    write_f32_be(mut out, 0.0f32)
+    write_f32_be(mut out, dz)
+    write_f32_be(mut out, speed)
+    write_i32_be(mut out, count)
+    write_varint(mut out, kind)
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    for i in 0u64..slots.len() {
+        if in_earshot(slots, i, dim, x, y, z, 2.0f32) { send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, pkt.view_of()) }
+    }
+}

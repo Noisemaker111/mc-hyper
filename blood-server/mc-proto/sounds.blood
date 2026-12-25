@@ -23,16 +23,16 @@ pub struct Lid {
 /// `ClientboundSoundPacket` for a sound of the registry.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket.write
-pub fn encode_sound(sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) -> Vec<u8> {
+pub fn encode_sound(sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32, seed: i64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, sound + 1)
     write_varint(mut out, source)
-    write_i32_be(mut out, (x * 8.0).to_i64().to_i32())
-    write_i32_be(mut out, (y * 8.0).to_i64().to_i32())
-    write_i32_be(mut out, (z * 8.0).to_i64().to_i32())
+    write_i32_be(mut out, floor_f64_i32(x * 8.0))
+    write_i32_be(mut out, floor_f64_i32(y * 8.0))
+    write_i32_be(mut out, floor_f64_i32(z * 8.0))
     write_f32_be(mut out, volume)
     write_f32_be(mut out, pitch)
-    write_i64_be(mut out, 0i64)
+    write_i64_be(mut out, seed)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -53,7 +53,7 @@ priv fn send_near(mut slots: Vec<SessionSlot>, dim: u8, x: f64, z: f64, reach: f
 /// @derived net/minecraft/server/level/ServerLevel.playSeededSound
 pub fn play_sound(mut slots: Vec<SessionSlot>, dim: u8, sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
     let loud: f64 = if volume > 1.0f32 { volume.to_f64() } else { 1.0 }
-    send_near(mut slots, dim, x, z, 16.0 * loud, S2C_SOUND, encode_sound(sound, source, x, y, z, volume, pitch).view_of())
+    send_near(mut slots, dim, x, z, 16.0 * loud, S2C_SOUND, encode_sound(sound, source, x, y, z, volume, pitch, sound_seed(slots, x)).view_of())
 }
 
 /// A sound at a point heard by every nearby player except `except_idx` (`Level.playSound(Player except, ...)`).
@@ -62,7 +62,7 @@ pub fn play_sound(mut slots: Vec<SessionSlot>, dim: u8, sound: i32, source: i32,
 pub fn play_sound_except(mut slots: Vec<SessionSlot>, except_idx: u64, dim: u8, sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
     let loud: f64 = if volume > 1.0f32 { volume.to_f64() } else { 1.0 }
     let reach: f64 = 16.0 * loud
-    let pkt = encode_sound(sound, source, x, y, z, volume, pitch)
+    let pkt = encode_sound(sound, source, x, y, z, volume, pitch, sound_seed(slots, x))
     for i in 0u64..slots.len() {
         if i == except_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
         let dx: f64 = slots[i].conn.x - x
@@ -92,46 +92,6 @@ pub fn block_place_sound(state: u16) -> i32 {
         return sound_id("block.metal.place")
     }
     sound_id("block.stone.place")
-}
-
-/// Step sound for the block underfoot, heard by nearby players other than the walker.
-///
-/// @derived net/minecraft/world/level/block/SoundType.getStepSound
-pub fn block_step_sound(state: u16) -> i32 {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
-    if name.contains("wood") || name.contains("plank") || name.contains("log") || name.contains("chest")
-        || name.contains("barrel") || name.contains("bookshelf") || name.contains("crafting_table")
-        || name.contains("fence") || name.contains("sign") || name.contains("lectern") || name.contains("door") && !name.contains("iron") {
-        return sound_id("block.wood.step")
-    }
-    if name.contains("grass") || name.contains("dirt") || name.contains("podzol") || name.contains("mycelium") || name.contains("farmland") {
-        return sound_id("block.grass.step")
-    }
-    if name.contains("sand") && !name.contains("sandstone") { return sound_id("block.sand.step") }
-    if name.contains("gravel") { return sound_id("block.gravel.step") }
-    if name.contains("glass") { return sound_id("block.glass.step") }
-    if name.contains("wool") || name.contains("carpet") { return sound_id("block.wool.step") }
-    if name.contains("iron_") || name.contains("gold_") || name.contains("copper") || name.contains("anvil") {
-        return sound_id("block.metal.step")
-    }
-    sound_id("block.stone.step")
-}
-
-/// Emits footstep sounds to nearby peers when a walking player crosses their next step threshold.
-///
-/// @derived net/minecraft/world/entity/Entity.playStepSound
-pub fn step_footsteps(mut slots: Vec<SessionSlot>, host: WorldHost) {
-    for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.game_mode == 3 { continue }
-        if slots[i].conn.walk_dist <= slots[i].conn.next_step { continue }
-        slots[i].conn.next_step = slots[i].conn.walk_dist.to_i64().to_f64() + 1.0
-        let (dim, x, y, z): (u8, f64, f64, f64) = (slots[i].conn.dimension, slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
-        let under = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }
-        let st: u16 = host.get_block_in_dim(dim, under) catch { _ => mc_world.AIR_STATE }
-        if !mc_world.is_air_state(st) && !mc_world.is_fluid_state(st) {
-            play_sound_except(mut slots, i, dim, block_step_sound(st), SOURCE_PLAYERS, x, y, z, 0.15f32, 1.0f32)
-        }
-    }
 }
 
 /// The item flying into whoever took it; their client makes the pop.

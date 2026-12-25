@@ -5,6 +5,8 @@ namespace mc_proto
 pub const S2C_ANIMATE: i32 = 0x03
 pub const S2C_LEVEL_EVENT: i32 = 0x28
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+priv const EFFECT_INVISIBILITY: i32 = 13
+priv const EFFECT_GLOWING: i32 = 23
 
 /// Sends to everyone who has entity `eid` in view. A player is never in their own view.
 ///
@@ -67,110 +69,73 @@ priv fn encode_equipment_pairs(eid: i32, slot_ids: [u8], stacks: [ItemStack], bo
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `UpdateAttributesS2C` (`0x75`) for one attribute with zero or one modifier.
+/// The shared flags: alight, sneaking, sprinting, unseen, glowing, gliding.
 ///
-/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.write
-pub fn encode_update_attribute_single(
-    entity_id: i32,
-    attr_id: i32,
-    base: f64,
-    has_mod: bool,
-    mod_id: str,
-    mod_amount: f64,
-    mod_op: u8,
-) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(48u64)
-    write_varint(mut out, entity_id)
-    write_varint(mut out, 1)
-    write_varint(mut out, attr_id)
-    write_f64_be(mut out, base)
-    if has_mod {
-        write_varint(mut out, 1)
-        write_string(mut out, mod_id)
-        write_f64_be(mut out, mod_amount)
-        out.push_byte(mod_op)
-    } else {
-        write_varint(mut out, 0)
-    }
-    std.bytes.Bytes.into_vec(move out)
+/// @derived net/minecraft/world/entity/Entity.setSharedFlag
+priv fn shared_flags(conn: ConnState) -> u8 {
+    let flags: u8 = 0u8
+    if conn.fire_ticks > 0 { flags |= 0x01u8 }
+    if conn.sneaking { flags |= 0x02u8 }
+    if conn.sprinting { flags |= 0x08u8 }
+    if effect_level(conn, EFFECT_INVISIBILITY) > 0 { flags |= 0x20u8 }
+    if effect_level(conn, EFFECT_GLOWING) > 0 { flags |= 0x40u8 }
+    if conn.gliding { flags |= 0x80u8 }
+    flags
 }
 
-/// Encodes `UpdateAttributesS2C` (`0x75`) for creative block & entity interaction range modifiers.
-///
-/// @derived net/minecraft/world/entity/player/Player.onUpdateAbilities
-pub fn encode_creative_reach_attributes(entity_id: i32, creative: bool) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(96u64)
-    write_varint(mut out, entity_id)
-    write_varint(mut out, 2)
-    // attribute 6 = minecraft:player.block_interaction_range (base 4.5, creative +0.5 ADD_VALUE)
-    write_varint(mut out, 6)
-    write_f64_be(mut out, 4.5)
-    if creative {
-        write_varint(mut out, 1)
-        write_string(mut out, "minecraft:creative_mode_block_range")
-        write_f64_be(mut out, 0.5)
-        out.push_byte(0u8)
-    } else {
-        write_varint(mut out, 0)
-    }
-    // attribute 9 = minecraft:player.entity_interaction_range (base 3.0, creative +2.0 ADD_VALUE)
-    write_varint(mut out, 9)
-    write_f64_be(mut out, 3.0)
-    if creative {
-        write_varint(mut out, 1)
-        write_string(mut out, "minecraft:creative_mode_entity_range")
-        write_f64_be(mut out, 2.0)
-        out.push_byte(0u8)
-    } else {
-        write_varint(mut out, 0)
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
+/// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
+priv fn body_pose(conn: ConnState) -> i32 { if conn.gliding { 1 } else if conn.sneaking { 5 } else { 0 } }
 
-/// Encodes only the changed entries of a player's shared flags (`0`), living hand flags (`8`), and pose (`6`).
+/// The shared-flags byte and the pose, whichever is to be told.
 ///
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
-priv fn dirty_entity_data_packet(
-    eid: i32,
-    send_flags: bool,
-    flags: u8,
-    send_using: bool,
-    using: u8,
-    send_pose: bool,
-    pose: i32,
-) -> Vec<u8> {
+priv fn pose_packet(conn: ConnState, flagged: bool, posed: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
-    write_varint(mut out, eid)
-    if send_flags {
+    write_varint(mut out, conn.entity_id)
+    if flagged {
         out.push_byte(0u8)
         write_varint(mut out, 0)
-        out.push_byte(flags)
+        out.push_byte(shared_flags(conn))
     }
-    if send_using {
-        out.push_byte(8u8)
-        write_varint(mut out, 0)
-        out.push_byte(using)
-    }
-    if send_pose {
+    if posed {
         out.push_byte(6u8)
         write_varint(mut out, 21)
-        write_varint(mut out, pose)
+        write_varint(mut out, body_pose(conn))
     }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Index 9, `FLOAT`: the health a client draws and lays the dead down by.
+/// The clink of putting on a piece of armour, by what it is made of.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.setHealth
-priv fn health_packet(eid: i32, health: f32) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(16u64)
-    write_varint(mut out, eid)
-    out.push_byte(9u8)
-    write_varint(mut out, 3)
-    write_f32_be(mut out, health)
-    out.push_byte(0xffu8)
-    std.bytes.Bytes.into_vec(move out)
+/// @derived net/minecraft/world/entity/LivingEntity.onEquipItem
+priv fn equip_sound(mut slots: Vec<SessionSlot>, si: u64, worn: ItemStack) {
+    if worn.is_empty() { return }
+    let name: str = item_name_1211(worn.item_id)
+    let made: str = if name == "elytra" { "elytra" }
+        else if name.starts_with("leather_") { "leather" }
+        else if name.starts_with("chainmail_") { "chain" }
+        else if name.starts_with("iron_") { "iron" }
+        else if name.starts_with("golden_") { "gold" }
+        else if name.starts_with("diamond_") { "diamond" }
+        else if name.starts_with("netherite_") { "netherite" }
+        else if name.starts_with("turtle_") { "turtle" }
+        else { "generic" }
+    sound_at_player(mut slots, si, "item.armor.equip_$made", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+}
+
+/// Tells everyone, the player themselves too, when their flags or pose have changed.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn tell_stance(mut slots: Vec<SessionSlot>, i: u64) {
+    let flagged: bool = shared_flags(slots[i].conn) != slots[i].conn.shown_flags
+    let posed: bool = body_pose(slots[i].conn) != slots[i].conn.shown_pose
+    if !flagged && !posed { return }
+    slots[i].conn.shown_flags = shared_flags(slots[i].conn)
+    slots[i].conn.shown_pose = body_pose(slots[i].conn)
+    let pkt = pose_packet(slots[i].conn, flagged, posed)
+    send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
+    send_to_watchers(mut slots, slots[i].conn.entity_id, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 
 /// Tells watchers when a player's held item or stance changes.
@@ -183,106 +148,36 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         let held: ItemStack = held_stack(slots[i].conn)
         let eq_slots: Vec<u8> = []
         let eq_stacks: Vec<ItemStack> = []
-        let old_held: ItemStack = slots[i].conn.shown_held
-        if held != old_held {
+        if held != slots[i].conn.shown_held {
             slots[i].conn.shown_held = held
             eq_slots.push(0u8)
             eq_stacks.push(held)
-            let old_spd: Option<f32> = item_attack_speed_mod(old_held.item_id)
-            let new_spd: Option<f32> = item_attack_speed_mod(held.item_id)
-            if old_spd != new_spd {
-                let (has_mod, mod_val): (bool, f64) = match new_spd {
-                    .Some(v) => (true, v.to_f64()),
-                    .None => (false, 0.0),
-                }
-                let attr_pkt = encode_update_attribute_single(
-                    eid,
-                    4,
-                    4.0,
-                    has_mod,
-                    "minecraft:base_attack_speed",
-                    mod_val,
-                    0u8,
-                )
-                send_packet(mut slots[i].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
-                send_to_watchers(mut slots, eid, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
-            }
         }
-        if slots[i].conn.offhand != slots[i].conn.shown_offhand {
-            slots[i].conn.shown_offhand = slots[i].conn.offhand
+        let settled: bool = slots[i].conn.lived > 1i64
+        let other: ItemStack = slots[i].conn.offhand
+        if other != slots[i].conn.shown_offhand {
+            if settled && is_shield(other) && other.item_id != slots[i].conn.shown_offhand.item_id { equip_sound(mut slots, i, other) }
+            slots[i].conn.shown_offhand = other
             eq_slots.push(1u8)
-            eq_stacks.push(slots[i].conn.offhand)
+            eq_stacks.push(other)
         }
         for a in 0u64..ARMOR_SLOTS {
-            if slots[i].conn.armor[a] == slots[i].conn.shown_armor[a] { continue }
-            slots[i].conn.shown_armor[a] = slots[i].conn.armor[a]
+            let piece: ItemStack = slots[i].conn.armor[a]
+            if piece == slots[i].conn.shown_armor[a] { continue }
+            if settled && piece.item_id != slots[i].conn.shown_armor[a].item_id { equip_sound(mut slots, i, piece) }
+            slots[i].conn.shown_armor[a] = piece
             slots[i].conn.inv_state_id += 1
             let sid: i32 = slots[i].conn.inv_state_id
-            let own = encode_container_set_slot_stack(0u8, sid, 5i16 + a.to_i16(), slots[i].conn.armor[a], books)
+            let own = encode_container_set_slot_stack(0u8, sid, 5i16 + a.to_i16(), piece, books)
             send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, own.view_of())
-            let wire_slot: u8 = (5u64 - a).to_u8()
-            eq_slots.push(wire_slot)
-            eq_stacks.push(slots[i].conn.armor[a])
+            eq_slots.push((5u64 - a).to_u8())
+            eq_stacks.push(piece)
         }
         if !eq_slots.is_empty() {
             let pkt = encode_equipment_pairs(eid, eq_slots.view_of(), eq_stacks.view_of(), books)
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
         }
-        if slots[i].conn.health != slots[i].conn.shown_health {
-            let back: bool = slots[i].conn.shown_health < 0.0f32
-            slots[i].conn.shown_health = slots[i].conn.health
-            let pkt = health_packet(eid, slots[i].conn.health)
-            send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
-            // Whoever is hurt hears of it at once; this is for one who has come back.
-            if back { send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of()) }
-        }
-        let sneaking: bool = slots[i].conn.sneaking
-        let burning: bool = slots[i].conn.fire_ticks > 0
-        let sprinting: bool = slots[i].conn.sprinting
-        // The living-entity flags: a hand in use, and whether it is the other one (offhand bit persists on stopUsingItem).
-        let using: u8 = (if slots[i].conn.blocking { 1u8 } else { 0u8 }) | (if slots[i].conn.using_offhand { 2u8 } else { 0u8 })
-        let sneak_changed: bool = sneaking != slots[i].conn.shown_sneaking
-        let burn_changed: bool = burning != slots[i].conn.shown_burning
-        let sprint_changed: bool = sprinting != slots[i].conn.shown_sprinting
-        let using_changed: bool = using != slots[i].conn.shown_using
-        if sneak_changed || burn_changed || sprint_changed || using_changed {
-            slots[i].conn.shown_sneaking = sneaking
-            slots[i].conn.shown_burning = burning
-            slots[i].conn.shown_sprinting = sprinting
-            slots[i].conn.shown_using = using
-            let flags: u8 = (if burning { 1u8 } else { 0u8 })
-                | (if sneaking { 2u8 } else { 0u8 })
-                | (if sprinting { 8u8 } else { 0u8 })
-            let pose: i32 = if sneaking { 5 } else { 0 }
-            let pkt = dirty_entity_data_packet(
-                eid,
-                sneak_changed || burn_changed || sprint_changed,
-                flags,
-                using_changed,
-                using,
-                sneak_changed,
-                pose,
-            )
-            send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
-            // A player draws their own flames, sprint, and sneak pose from the same entity data.
-            if burn_changed || sprint_changed || sneak_changed {
-                let own_data = dirty_entity_data_packet(eid, true, flags, false, 0u8, sneak_changed, pose)
-                send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, own_data.view_of())
-            }
-            if sprint_changed {
-                let attr_pkt = encode_update_attribute_single(
-                    eid,
-                    21,
-                    0.1,
-                    sprinting,
-                    "minecraft:sprinting",
-                    (0.3f32).to_f64(),
-                    2u8,
-                )
-                send_packet(mut slots[i].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
-                send_to_watchers(mut slots, eid, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
-            }
-        }
+        tell_stance(mut slots, i)
     }
 }
 
@@ -312,34 +207,16 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
         let pkt = encode_equipment_pairs(slots[target].conn.entity_id, eq_slots.view_of(), eq_stacks.view_of(), books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
     }
-    if item_attack_speed_mod(held.item_id) is .Some(v) {
-        let attr_pkt = encode_update_attribute_single(
-            slots[target].conn.entity_id,
-            4,
-            4.0,
-            true,
-            "minecraft:base_attack_speed",
-            v.to_f64(),
-            0u8,
-        )
-        send_packet(mut slots[viewer].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
+    let body = player_body_packet(slots[target].conn)
+    send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, body.view_of())
+    if !slots[target].conn.shown_attributes.is_empty() {
+        let whole = attributes_packet(slots[target].conn.entity_id, slots[target].conn.shown_attributes)
+        send_packet(mut slots[viewer].conn, S2C_UPDATE_ATTRIBUTES, whole.view_of())
     }
-    let health = health_packet(slots[target].conn.entity_id, slots[target].conn.health)
-    send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, health.view_of())
-    if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_sprinting || slots[target].conn.shown_using != 0u8 {
-        let flags: u8 = (if slots[target].conn.shown_burning { 1u8 } else { 0u8 })
-            | (if slots[target].conn.sneaking { 2u8 } else { 0u8 })
-            | (if slots[target].conn.shown_sprinting { 8u8 } else { 0u8 })
-        let pose: i32 = if slots[target].conn.sneaking { 5 } else { 0 }
-        let pkt = dirty_entity_data_packet(
-            slots[target].conn.entity_id,
-            true,
-            flags,
-            slots[target].conn.shown_using != 0u8,
-            slots[target].conn.shown_using,
-            slots[target].conn.sneaking,
-            pose,
-        )
+    let flagged: bool = shared_flags(slots[target].conn) != 0u8
+    let posed: bool = body_pose(slots[target].conn) != 0
+    if flagged || posed {
+        let pkt = pose_packet(slots[target].conn, flagged, posed)
         send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
     }
 }
@@ -382,20 +259,4 @@ pub fn encode_player_left_chat(player_name: str) -> Vec<u8> {
     nbt_end_compound(mut out)
     write_bool(mut out, false)
     std.bytes.Bytes.into_vec(move out)
-}
-
-/// How fast each mob walks, which every client is told when it sees one.
-///
-/// @derived net/minecraft/world/entity/ai/attributes/DefaultAttributes.SUPPLIERS
-pub fn mob_base_speed(kind: u8) -> f64 {
-    match mc_tick.mob_kind_name(kind) {
-        "zombie" | "sheep" => 0.23,
-        "skeleton" | "creeper" | "pig" | "chicken" | "turtle" | "iron_golem" => 0.25,
-        "cow" | "parrot" => 0.2,
-        "enderman" | "wolf" | "rabbit" | "cat" => 0.3,
-        "horse" => 0.225,
-        "armadillo" => 0.14,
-        "villager" => 0.5,
-        _ => 0.0,
-    }
 }

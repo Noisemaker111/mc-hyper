@@ -80,8 +80,8 @@ priv fn plugin_held_damage(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: 
         if slots[i].conn.health - taken <= 0.0f32 && plugins_hear(host, PLUGIN_EVENT_DEATH) {
             plugin_death(mut host, mut slots, i, hit.source, attacker, "${slots[i].conn.username} ${hit.death_reason}")
         }
-        let _died = take_damage(mut slots, i, hit.amount, hit.source, hit.attacker, hit.death_reason.clone(), taken)
-        if hit.source == DAMAGE_TYPE_PLAYER_ATTACK && from < slots.len() { knock_back(mut slots, i, from) }
+        let _died = take_damage(mut slots, i, hit.amount, hit.source, hit.attacker, hit.death_reason.clone(), taken, hit.glancing)
+        if hit.source == DAMAGE_TYPE_PLAYER_ATTACK && from < slots.len() { knock_back(mut slots, i, from, 0) }
     }
 }
 
@@ -224,8 +224,8 @@ priv fn plugin_mob_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) need
 /// @derived net/minecraft/world/entity/LivingEntity.die
 priv fn plugin_mob_hit(mut host: WorldHost, mut slots: Vec<SessionSlot>, hit: MobHit) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let .Some(first) = host.mobs.find_index_by_id(hit.target_eid) else { return }
-    // Still flashing from the last hit: nothing happens, and no event.
-    if host.mobs.mobs.view_of().hurt_cooldown[first] > 0u8 { return }
+    // Still flashing from a last hit as hard: nothing happens, and no event.
+    if host.mobs.mobs.view_of().hurt_cooldown[first] > 0u8 && hit.dmg <= host.mobs.mobs.view_of().last_hurt[first] { return }
     let kind: u8 = host.mobs.mobs.view_of().kind[first]
     let from: u64 = for s in 0u64..slots.len() {
         if slots[s].active && slots[s].conn.entity_id == hit.cause_eid { break s }
@@ -336,7 +336,7 @@ fn plugin_mob(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostReque
     if q.b == 9i32 { return host.mobs.mobs.len().to_i64() }
     if q.b == 10i32 {
         let i: u64 = q.a.to_u64()
-        if i >= host.mobs.mobs.len() || host.mobs.mobs.view_of().alive[i] == 0u8 { return -1i64 }
+        if i >= host.mobs.mobs.len() || host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_LIVING { return -1i64 }
         return host.mobs.mobs.view_of().id[i].to_i64() * 256i64 + host.mobs.mobs.view_of().kind[i].to_i64()
     }
     if q.b == 11i32 {

@@ -51,6 +51,8 @@ pub struct HeldDamage {
     pub source: i32
     pub attacker: i32
     pub death_reason: str
+    /// Inside the ten ticks of the last blow: it costs health and nothing else shows.
+    pub glancing: bool = false
 }
 
 pub struct ConnState {
@@ -91,7 +93,6 @@ pub struct ConnState {
     pub using_offhand: bool
     pub shield_cooldown: i32
     pub shown_using: u8
-    pub shown_sneaking: bool
     pub last_sent_x: f64
     pub last_sent_y: f64
     pub last_sent_z: f64
@@ -142,7 +143,6 @@ pub struct ConnState {
     pub menu: MenuState
     pub inv_state_id: i32
     pub is_dead: bool
-    pub in_combat: bool
     /// A plugin listens for damage, so what would hurt is held for its event first.
     pub damage_heard: bool = false
     /// A plugin turned PvP off in this player's world.
@@ -152,16 +152,35 @@ pub struct ConnState {
     pub death_said: Option<str> = .None
     /// The kind of mob that hit last, which a death message names.
     pub striker: str = ""
-    /// The health clients were last told in the player's own data.
-    pub shown_health: f32 = 20.0f32
     pub death_keeps: Option<bool> = .None
     pub hurt_cooldown: u8
+    /// Ticks since the arm last swung, and what it held then.
+    pub attack_ticks: i32 = 0
+    pub arm_holds: i32 = 0
+    /// Arrows stuck in the body, ticks until one falls out, and how many the client knows of.
+    pub arrows: i32 = 0
+    pub arrow_ticks: i32 = 0
+    pub shown_arrows: i32 = 0
+    /// What the last blow was worth.
+    pub last_hurt: f32 = 0.0f32
+    /// Ticks played, and the health, effect swirls and attributes this player was last told of.
+    pub lived: i64 = 0i64
+    pub shown_health: f32 = 1.0f32
+    pub shown_swirls: Vec<i32> = []
+    pub shown_flags: u8 = 0u8
+    pub shown_pose: i32 = 0
+    pub shown_attributes: Vec<Vec<u8>> = []
+    /// Whether damage has come lately, whether from a fight, and when each began or last was.
+    pub taking_damage: bool = false
+    pub in_combat: bool = false
+    pub combat_began: i64 = 0i64
+    pub last_hurt_at: i64 = 0i64
+    /// Ground covered, where the next footstep is heard, and where the last tick saw the player.
+    pub walked: f32 = 0.0f32
+    pub next_step: f32 = 1.0f32
+    pub step_x: f64 = 0.0
+    pub step_z: f64 = 0.0
     pub food_ticks: u16
-    /// Server ticks this player has been in Play (`Entity.tickCount`).
-    pub tick_count: i64 = 0i64
-    /// Horizontal distance walked on the ground and the next step-sound threshold (`Entity.moveDist`, `nextStep`).
-    pub walk_dist: f64 = 0.0
-    pub next_step: f64 = 1.0
     /// Food spent since the last saturation or food point was taken for it.
     pub exhaustion: f32
     pub sprinting: bool
@@ -173,8 +192,6 @@ pub struct ConnState {
     pub spawn_guard: i32 = SPAWN_GUARD_TICKS
     /// Breath left under water.
     pub air: i32
-    /// What this client was last told about its own player.
-    pub told: ToldSelf
     /// Blocks fallen since last on the ground, and what the last landing ended.
     pub fall_distance: f32
     pub landed_fall: f32
@@ -186,8 +203,6 @@ pub struct ConnState {
     pub env_z: f64
     /// The last teleport the client has confirmed.
     pub confirmed_teleport: i32
-    pub shown_burning: bool
-    pub shown_sprinting: bool
     pub sleeping: bool
     pub sleep_pos: mc_world.BlockPos
     pub sleep_ticks: i32
@@ -292,7 +307,6 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         using_offhand: false,
         shield_cooldown: 0,
         shown_using: 0u8,
-        shown_sneaking: false,
         last_sent_x: spawn_x,
         last_sent_y: spawn_y,
         last_sent_z: spawn_z,
@@ -332,7 +346,6 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         menu: MenuState.new(),
         inv_state_id: 1,
         is_dead: false,
-        in_combat: false,
         damage_heard: false,
         pvp_off: false,
         held_damage: [],
@@ -345,7 +358,6 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         flying: false,
         fire_ticks: 0 - FIRE_IMMUNE_TICKS,
         air: MAX_AIR,
-        told: ToldSelf {},
         fall_distance: 0.0f32,
         landed_fall: 0.0f32,
         gliding: false,
@@ -353,8 +365,6 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         env_x: spawn_x,
         env_z: spawn_z,
         confirmed_teleport: 0,
-        shown_burning: false,
-        shown_sprinting: false,
         sleeping: false,
         sleep_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
         sleep_ticks: 0,

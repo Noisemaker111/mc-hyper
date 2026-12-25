@@ -1,0 +1,191 @@
+/// Attributes: what the held item, armour, effects and running do to how fast a body walks and
+/// strikes and how much it withstands, and telling clients when one changes.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/ai/attributes/Attributes
+priv const ATTR_ARMOR: i32 = 0
+priv const ATTR_ARMOR_TOUGHNESS: i32 = 1
+priv const ATTR_ATTACK_DAMAGE: i32 = 2
+priv const ATTR_ATTACK_SPEED: i32 = 4
+priv const ATTR_BLOCK_REACH: i32 = 6
+priv const ATTR_ENTITY_REACH: i32 = 9
+priv const ATTR_LUCK: i32 = 16
+priv const ATTR_MAX_ABSORPTION: i32 = 17
+priv const ATTR_MAX_HEALTH: i32 = 18
+priv const ATTR_MOVEMENT_SPEED: i32 = 21
+priv const ATTR_OXYGEN_BONUS: i32 = 22
+
+/// One change to one attribute: added to the base (0), or multiplying the total (2).
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeModifier
+pub struct AttributeChange {
+    pub attribute: i32
+    pub id: str
+    pub amount: f64
+    pub operation: u8
+}
+
+/// `key=value` rows split by `|`: the value for `key`.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeSupplier.getValue
+priv fn attribute_row(table: str, key: str) -> Option<str> {
+    let start: str = "$key="
+    for row in table.split("|") {
+        if row.starts_with(start) { return .Some(row[start.len()..row.len()].clone()) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeModifier.amount
+priv fn row_number(text: str) -> f64 { std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 } }
+
+/// What `item_id` changes while it is in `slot` (`mainhand`, `head`, `chest`, `legs`, `feet`).
+///
+/// @derived net/minecraft/world/item/ItemStack.forEachModifier
+pub fn item_changes(mut out: Vec<AttributeChange>, item_id: i32, slot: str) {
+    let .Some(row) = attribute_row(ITEM_ATTRIBUTES_1211, item_name_1211(item_id)) else { return }
+    for part in row.split(",") {
+        let words = part.split(" ")
+        if words.len() < 5u64 || words[4] != slot { continue }
+        out.push(AttributeChange {
+            attribute: row_number(words[0]).to_i64().to_i32(),
+            id: "minecraft:${words[1]}",
+            amount: row_number(words[2]),
+            operation: row_number(words[3]).to_i64().to_u8(),
+        })
+    }
+}
+
+/// What one effect changes, stronger with each level.
+///
+/// @derived net/minecraft/world/effect/MobEffects
+pub fn effect_changes(mut out: Vec<AttributeChange>, e: ActiveEffect) {
+    let level: f64 = (e.amplifier + 1).to_f64()
+    let (attribute, each, operation): (i32, f64, u8) = match e.id {
+        0 => (ATTR_MOVEMENT_SPEED, 0.20000000298023224, 2u8),
+        1 => (ATTR_MOVEMENT_SPEED, -0.15000000596046448, 2u8),
+        2 => (ATTR_ATTACK_SPEED, 0.10000000149011612, 2u8),
+        3 => (ATTR_ATTACK_SPEED, -0.10000000149011612, 2u8),
+        4 => (ATTR_ATTACK_DAMAGE, 3.0, 0u8),
+        17 => (ATTR_ATTACK_DAMAGE, -4.0, 0u8),
+        20 => (ATTR_MAX_HEALTH, 4.0, 0u8),
+        21 => (ATTR_MAX_ABSORPTION, 4.0, 0u8),
+        25 => (ATTR_LUCK, 1.0, 0u8),
+        26 => (ATTR_LUCK, -1.0, 0u8),
+        _ => return,
+    }
+    out.push(AttributeChange { attribute, id: "minecraft:effect.${effect_name(e.id).replace("minecraft:", "")}", amount: each * level, operation })
+}
+
+/// An attribute's value: what is added, then what multiplies.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeInstance.calculateValue
+pub fn attribute_value(changes: Vec<AttributeChange>, attribute: i32, base: f64) -> f64 {
+    let sum: f64 = base
+    for c in changes.view_of() {
+        if c.attribute == attribute && c.operation == 0u8 { sum += c.amount }
+    }
+    for c in changes.view_of() {
+        if c.attribute == attribute && c.operation == 2u8 { sum *= 1.0 + c.amount }
+    }
+    sum
+}
+
+/// Everything that changes the player's attributes now.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.handleEquipmentChanges
+pub fn player_changes(conn: ConnState) -> Vec<AttributeChange> {
+    let out: Vec<AttributeChange> = []
+    let held: ItemStack = held_stack(conn)
+    if !held.is_empty() { item_changes(mut out, held.item_id, "mainhand") }
+    let worn: [str; 4] = ["head", "chest", "legs", "feet"]
+    for i in 0u64..ARMOR_SLOTS {
+        if !conn.armor[i].is_empty() { item_changes(mut out, conn.armor[i].item_id, worn[i]) }
+    }
+    for e in conn.effects.view_of() { effect_changes(mut out, e) }
+    if conn.game_mode == 1 {
+        out.push(AttributeChange { attribute: ATTR_BLOCK_REACH, id: "minecraft:creative_mode_block_range", amount: 0.5, operation: 0u8 })
+        out.push(AttributeChange { attribute: ATTR_ENTITY_REACH, id: "minecraft:creative_mode_entity_range", amount: 2.0, operation: 0u8 })
+    }
+    if conn.sprinting {
+        out.push(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:sprinting", amount: 0.30000001192092896, operation: 2u8 })
+    }
+    out
+}
+
+/// One attribute as the wire has it.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket$AttributeSnapshot
+priv fn attribute_bytes(changes: Vec<AttributeChange>, attribute: i32, base: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    write_varint(mut out, attribute)
+    write_f64_be(mut out, base)
+    let n: i32 = 0
+    for c in changes.view_of() { if c.attribute == attribute { n += 1 } }
+    write_varint(mut out, n)
+    for c in changes.view_of() {
+        if c.attribute != attribute { continue }
+        write_string(mut out, c.id)
+        write_f64_be(mut out, c.amount)
+        out.push_byte(c.operation)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.write
+priv fn attributes_packet(eid: i32, rows: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + 48u64 * rows.len())
+    write_varint(mut out, eid)
+    let known: i32 = 0
+    for i in 0u64..rows.len() { if !rows[i].is_empty() { known += 1 } }
+    write_varint(mut out, known)
+    for i in 0u64..rows.len() { out.push_bytes(rows[i].view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether something has ever given this player `attribute`.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.getInstance
+pub fn knows_attribute(conn: ConnState, attribute: i32) -> bool {
+    for i in 0u64..std.num.min(conn.shown_attributes.len(), PLAYER_ATTRIBUTES_1211.len()) {
+        if PLAYER_ATTRIBUTES_1211[i] == attribute { return !conn.shown_attributes[i].is_empty() }
+    }
+    false
+}
+
+/// Tells a player, and whoever watches them, which of their attributes have changed.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn step_player_attributes(mut slots: Vec<SessionSlot>, si: u64) {
+    let changes: Vec<AttributeChange> = player_changes(slots[si].conn)
+    let told: Vec<Vec<u8>> = []
+    for i in 0u64..PLAYER_ATTRIBUTES_1211.len() {
+        let id: i32 = PLAYER_ATTRIBUTES_1211[i]
+        if slots[si].conn.shown_attributes.len() <= i { slots[si].conn.shown_attributes.push([]) }
+        let touched: bool = for c in changes.view_of() { if c.attribute == id { break true } } else { false }
+        // These four exist from the start, the others once something has changed them.
+        let from_start: bool = id == ATTR_BLOCK_REACH || id == ATTR_ENTITY_REACH || id == ATTR_MOVEMENT_SPEED || id == ATTR_OXYGEN_BONUS
+        if !from_start && !touched && slots[si].conn.shown_attributes[i].is_empty() { continue }
+        let now: Vec<u8> = attribute_bytes(changes, id, PLAYER_BASES_1211[i])
+        if now == slots[si].conn.shown_attributes[i] { continue }
+        told.push(now.clone())
+        slots[si].conn.shown_attributes[i] = move now
+    }
+    if told.is_empty() { return }
+    let eid: i32 = slots[si].conn.entity_id
+    let pkt = attributes_packet(eid, told)
+    send_packet(mut slots[si].conn, S2C_UPDATE_ATTRIBUTES, pkt.view_of())
+    send_to_watchers(mut slots, eid, S2C_UPDATE_ATTRIBUTES, pkt.view_of())
+}
+
+/// A mob's walking speed with what its effects do to it, as clients are told it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn mob_attributes_packet(eid: i32, kind: u8, rows: [MobEffect], wet: bool) -> Vec<u8> {
+    let changes: Vec<AttributeChange> = []
+    for e in mob_effect_list(rows, eid).view_of() { effect_changes(mut changes, e) }
+    let base: f64 = row_number((attribute_row(LIVING_ATTRIBUTES_1211, mc_tick.mob_kind_name(kind)) ?? "0.2 10 0").split(" ")[0])
+    attributes_packet(eid, [attribute_bytes(changes, ATTR_MOVEMENT_SPEED, base), if wet { attribute_bytes(changes, ATTR_OXYGEN_BONUS, 0.0) } else { [] }])
+}

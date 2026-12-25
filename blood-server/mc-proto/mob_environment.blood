@@ -20,7 +20,7 @@ priv const MOB_VOID_FLOOR: f64 = -128.0
 
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 priv fn scorch(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, eid: i32, amount: f32, kind: i32) {
-    hurt_mob(mut slots, mut host, mi, eid, amount, 0.0, 0.0, 0.0, kind, 0, 0, 0.0f32, .None)
+    hurt_mob(mut slots, mut host, mi, eid, amount, 0.0, 0.0, 0.0, kind, 0, 0, .None)
 }
 
 /// The shared-flags byte of an entity's data, whose first bit draws the flames.
@@ -70,6 +70,14 @@ priv fn mob_block(host: WorldHost, x: f64, y: f64, z: f64) -> u16 {
     host.get_block_in_dim(DIM_OVERWORLD, at) catch { _ => mc_world.AIR_STATE }
 }
 
+/// Whether the mob in slot `mi` stands in water or lava: only then has it breath to speak of.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.decreaseAirSupply
+pub fn mob_is_wet(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    mc_world.is_fluid_state(mob_block(host, mv.x[mi], mv.y[mi], mv.z[mi]))
+}
+
 /// One tick of the world acting on every mob.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
@@ -77,7 +85,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let n: u64 = host.mobs.len()
     for mi in 0u64..n {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 { continue }
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
         let eid: i32 = mv.id[mi]
         let kind: u8 = mv.kind[mi]
         let x: f64 = mv.x[mi]

@@ -1,0 +1,116 @@
+/// Where a mob goes when it feels like a stroll, and what `/summon` and the world's files say of a
+/// mob besides its kind and place.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RandomStrollGoal
+namespace mc_proto
+
+/// How far to the side and up or down a stroll looks, and how many places it considers.
+///
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPos
+priv const STROLL_REACH: u64 = 10u64
+/// @derived net/minecraft/world/entity/ai/util/LandRandomPos.getPos
+priv const STROLL_CLIMB: u64 = 7u64
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPos
+priv const STROLL_TRIES: u64 = 10u64
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+@overflow(wrap)
+priv fn stroll_roll(mut seed: u64, below: u64) -> i32 {
+    seed ^= seed << 13u64
+    seed ^= seed >> 7u64
+    seed ^= seed << 17u64
+    ((seed >> 11u64) % below).to_i32()
+}
+
+/// Whether a body can be in the block at `x`, `y`, `z`.
+///
+/// @derived net/minecraft/world/entity/ai/util/GoalUtils.isSolid
+priv fn is_open(host: WorldHost, x: i32, y: i32, z: i32) -> bool {
+    let at = mc_world.BlockPos { x, y, z }
+    mc_world.is_passable_state(host.get_block_in_dim(DIM_OVERWORLD, at) catch { _ => mc_world.AIR_STATE })
+}
+
+/// How far along the line from `x`, `z` to `tx`, `tz` a mob at height `y` can walk: up a block or
+/// down to three at a time, never into water, off an edge or through a wall.
+///
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNeighbors
+priv fn walkable_part(host: WorldHost, x: f64, y: f64, z: f64, tx: f64, tz: f64) -> f64 {
+    let long: f64 = std.f64.sqrt((tx - x) * (tx - x) + (tz - z) * (tz - z))
+    let parts: i64 = (long * 2.0).to_i64() + 1i64
+    let feet: i32 = floor_f64_i32(y + 0.01)
+    for k in 1i64..=parts {
+        let along: f64 = k.to_f64() / parts.to_f64()
+        let bx: i32 = floor_f64_i32(x + (tx - x) * along)
+        let bz: i32 = floor_f64_i32(z + (tz - z) * along)
+        if !is_open(host, bx, feet, bz) {
+            feet += 1
+            if !is_open(host, bx, feet, bz) || !is_open(host, bx, feet + 1, bz) { return (k - 1i64).to_f64() / parts.to_f64() }
+        }
+        let fell: i32 = 0
+        while fell <= 3 && is_open(host, bx, feet - 1, bz) {
+            feet -= 1
+            fell += 1
+        }
+        if fell > 3 { return (k - 1i64).to_f64() / parts.to_f64() }
+    }
+    1.0
+}
+
+/// How fast a mob strolls, in blocks a tick, from its speed attribute.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.travel
+priv fn stroll_speed(kind: u8) -> f64 {
+    let base: f64 = row_number((attribute_row(LIVING_ATTRIBUTES_1211, mc_tick.mob_kind_name(kind)) ?? "0.2 10 0").split(" ")[0])
+    let part: f64 = if kind == mc_tick.MOB_KIND_HORSE { 0.7 } else if kind == mc_tick.MOB_KIND_RABBIT { 0.6 } else if kind == mc_tick.MOB_KIND_VILLAGER { 0.5 } else { 1.0 }
+    base * part * base * part / 0.454
+}
+
+/// Sets off every mob that feels like it towards the best of ten places it can stand, animals
+/// liking grass. Where there is none, it stays.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RandomStrollGoal.canUse
+pub fn start_strolls(mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.strolls[mi] == 0u8 { continue }
+        let x: f64 = mv.x[mi]
+        let y: f64 = mv.y[mi]
+        let z: f64 = mv.z[mi]
+        let kind: u8 = mv.kind[mi]
+        let hostile: bool = mv.hostile[mi] != 0u8
+        let scale: f64 = mv.speed_scale[mi].to_f64()
+        let lives: bool = mv.alive[mi] == mc_tick.MOB_LIVING
+        let seed: u64 = mv.ai_seed[mi]
+        let found: Option<(i32, i32)> = .None
+        let best: i32 = -1
+        for _ in 0u64..STROLL_TRIES {
+            let bx: i32 = floor_f64_i32(x) + stroll_roll(mut seed, STROLL_REACH * 2u64 + 1u64) - STROLL_REACH.to_i32()
+            let by: i32 = floor_f64_i32(y) + stroll_roll(mut seed, STROLL_CLIMB * 2u64 + 1u64) - STROLL_CLIMB.to_i32()
+            let bz: i32 = floor_f64_i32(z) + stroll_roll(mut seed, STROLL_REACH * 2u64 + 1u64) - STROLL_REACH.to_i32()
+            if !lives || host.chunk_index.lookup(mc_world.BlockPos { x: bx, y: by, z: bz }.chunk_pos()).is_none() { continue }
+            // The ground is looked for under the place first picked, before it is lifted out of a block.
+            if is_open(host, bx, by - 1, bz) { continue }
+            while by < 319 && !is_open(host, bx, by, bz) { by += 1 }
+            let under: u16 = mob_block(host, bx.to_f64(), (by - 1).to_f64(), bz.to_f64())
+            let liked: i32 = if !hostile && (under == mc_world.GRASS_BLOCK_STATE || under + 1u16 == mc_world.GRASS_BLOCK_STATE) { 10 } else { 0 }
+            if liked <= best { continue }
+            best = liked
+            found = .Some((bx, bz))
+        }
+        let mv_go = host.mobs.mobs.view_of_mut()
+        mv_go.strolls[mi] = 0u8
+        mv_go.ai_seed[mi] = seed
+        let .Some((bx, bz)) = found else { continue }
+        let dx: f64 = bx.to_f64() + 0.5 - x
+        let dz: f64 = bz.to_f64() + 0.5 - z
+        let long: f64 = std.f64.sqrt(dx * dx + dz * dz) * walkable_part(host, x, y, z, x + dx, z + dz)
+        let speed: f64 = stroll_speed(kind) * scale
+        if long < 0.5 || speed < 0.001 { continue }
+        let whole: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let mv_set = host.mobs.mobs.view_of_mut()
+        mv_set.vx[mi] = dx / whole * speed
+        mv_set.vz[mi] = dz / whole * speed
+        mv_set.yaw[mi] = (std.f64.atan2(-dx, dz) * (180.0 / std.f64.PI)).to_f32()
+        mv_set.ai_timer[mi] = std.num.min(long / speed, 600.0).to_i64().to_u64().to_u16()
+    }
+}

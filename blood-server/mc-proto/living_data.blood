@@ -1,0 +1,158 @@
+/// What a player is told of their own body, and watchers with them: health, the swirls of their
+/// effects and a hand in use, each when it changes. Also when a fight begins and ends for them.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+namespace mc_proto
+
+priv const S2C_PLAYER_COMBAT_END: i32 = 0x3a
+/// @derived net/minecraft/world/entity/LivingEntity.DATA_LIVING_ENTITY_FLAGS
+priv const USING_ITEM: u8 = 1u8
+priv const USING_OTHER_HAND: u8 = 2u8
+
+/// The swirls of `effects`, as entity data index 10 has them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateSynchronizedMobEffectParticles
+pub fn write_swirls(mut out: std.bytes.Bytes, effects: [ActiveEffect]) {
+    out.push_byte(10u8)
+    write_varint(mut out, 18) // PARTICLES
+    write_varint(mut out, effects.len().to_i64().to_i32())
+    for e in effects {
+        write_varint(mut out, 20) // minecraft:entity_effect
+        write_i32_be(mut out, effect_colour(e.id) - 16777216)
+    }
+}
+
+/// Arrows stuck in a body, entity data index 12.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setArrowCount
+pub fn write_arrow_count(mut out: std.bytes.Bytes, count: i32) {
+    out.push_byte(12u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, count)
+}
+
+/// Ticks until the next of `count` arrows falls out.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tick
+pub fn arrow_falls_after(count: i32) -> i32 { std.num.max(20, 20 * (30 - count)) }
+
+/// The living-entity flags: a hand in use, and whether it is the other one, which stays said
+/// after that hand has let go.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.startUsingItem
+priv fn using_flags(conn: ConnState) -> u8 {
+    if !conn.blocking && conn.draw_ticks < 0 { return conn.shown_using & USING_OTHER_HAND }
+    if conn.using_offhand { USING_ITEM | USING_OTHER_HAND } else { USING_ITEM }
+}
+
+/// Health, and the hand in use and the swirls when there are any, for someone who has just come to
+/// see this player.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn player_body_packet(conn: ConnState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, conn.entity_id)
+    if conn.shown_using != 0u8 {
+        out.push_byte(8u8)
+        write_varint(mut out, 0)
+        out.push_byte(conn.shown_using)
+    }
+    out.push_byte(9u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, conn.health)
+    if !conn.effects.is_empty() { write_swirls(mut out, conn.effects.view_of()) }
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What has changed since the last tick, sent.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendChanges
+pub fn step_player_data(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        slots[i].conn.lived += 1i64
+        step_arm(mut slots[i].conn)
+        tell_body(mut slots, i)
+        if slots[i].conn.lived % 2i64 == 0i64 { step_player_attributes(mut slots, i) }
+        if slots[i].conn.lived % 20i64 == 0i64 { check_combat(mut slots[i].conn) }
+    }
+}
+
+/// What has changed of the body of the player in slot `i`, told to them and to who watches them.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let eid: i32 = slots[i].conn.entity_id
+    write_varint(mut out, eid)
+    let bare: u64 = out.len()
+    let using: u8 = using_flags(slots[i].conn)
+    if using != slots[i].conn.shown_using {
+        slots[i].conn.shown_using = using
+        out.push_byte(8u8)
+        write_varint(mut out, 0)
+        out.push_byte(using)
+    }
+    let health: f32 = slots[i].conn.health
+    if health != slots[i].conn.shown_health {
+        slots[i].conn.shown_health = health
+        out.push_byte(9u8)
+        write_varint(mut out, 3)
+        write_f32_be(mut out, health)
+    }
+    if slots[i].conn.arrows > 0 {
+        // One falls out now and then, sooner the more there are.
+        slots[i].conn.arrow_ticks -= 1
+        if slots[i].conn.arrow_ticks <= 0 {
+            slots[i].conn.arrows -= 1
+            slots[i].conn.arrow_ticks = arrow_falls_after(slots[i].conn.arrows)
+        }
+    }
+    let swirls: Vec<i32> = []
+    for e in slots[i].conn.effects.view_of() { if e.id != EFFECT_HEAL && e.id != EFFECT_HARM { swirls.push(e.id) } }
+    if swirls != slots[i].conn.shown_swirls {
+        let shown: Vec<ActiveEffect> = []
+        for id in swirls.view_of() { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }
+        write_swirls(mut out, shown.view_of())
+        slots[i].conn.shown_swirls = move swirls
+    }
+    if slots[i].conn.arrows != slots[i].conn.shown_arrows {
+        slots[i].conn.shown_arrows = slots[i].conn.arrows
+        write_arrow_count(mut out, slots[i].conn.arrows)
+    }
+    if out.len() > bare {
+        out.push_byte(0xffu8)
+        let pkt = std.bytes.Bytes.into_vec(move out)
+        send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
+        send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
+    }
+}
+
+/// A fight is over once nothing has hurt the player for fifteen seconds, five if no one fought them.
+///
+/// @derived net/minecraft/world/damagesource/CombatTracker.recheckStatus
+pub fn check_combat(mut conn: ConnState) {
+    let quiet: i64 = if conn.in_combat { 300i64 } else { 100i64 }
+    if !conn.taking_damage || !conn.is_dead && conn.lived - conn.last_hurt_at <= quiet { return }
+    conn.taking_damage = false
+    if !conn.in_combat { return }
+    conn.in_combat = false
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, (conn.lived - conn.combat_began).to_i32())
+    send_packet(mut conn, S2C_PLAYER_COMBAT_END, out.view_of())
+}
+
+/// Damage taken, from something alive when `attacked`.
+///
+/// @derived net/minecraft/world/damagesource/CombatTracker.recordDamage
+pub fn record_damage(mut conn: ConnState, attacked: bool) {
+    check_combat(mut conn)
+    conn.last_hurt_at = conn.lived
+    conn.taking_damage = true
+    if conn.in_combat || !attacked { return }
+    conn.in_combat = true
+    conn.combat_began = conn.lived
+    let nothing: Vec<u8> = []
+    send_packet(mut conn, S2C_PLAYER_COMBAT_ENTER, nothing.view_of())
+}

@@ -4,7 +4,6 @@
 namespace mc_proto
 
 priv const ENTITY_TYPE_THROWN_POTION: i32 = 82
-priv const DAMAGE_TYPE_INDIRECT_MAGIC: i32 = 22
 /// A drink takes this long.
 priv const DRINK_TICKS: i32 = 32
 priv const ENTITY_EVENT_USED_ITEM: u8 = 9u8
@@ -44,8 +43,8 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         potion: held.data.potion,
         item_id: held.item_id,
     })
-    let pitch: f32 = 0.4f32 / (note_roll(mut host) * 0.4f32 + 0.8f32)
-    note_sound(mut host, slots[actor_idx].conn.dimension, (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z), sound_id("entity.${name}.throw"), if name == "splash_potion" { SOURCE_PLAYERS } else { SOURCE_NEUTRAL }, (0.5f32, pitch), 0)
+    let splashes: bool = name == "splash_potion"
+    sound_at_player(mut slots, actor_idx, "entity.${name}.throw", if splashes { SOURCE_PLAYERS } else { SOURCE_NEUTRAL }, 0.5f32, 0.4f32 / (note_roll(mut host) * 0.4f32 + 0.8f32))
     if slots[actor_idx].conn.game_mode != 1 {
         slots[actor_idx].conn.hotbar[at].count -= 1
         if slots[actor_idx].conn.hotbar[at].count <= 0 { slots[actor_idx].conn.hotbar[at] = ItemStack.empty() }
@@ -54,29 +53,22 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     true
 }
 
+/// Every effect's colour, in the order of `EFFECT_NAMES`.
+///
+/// @derived net/minecraft/world/effect/MobEffects
+priv const EFFECT_COLOURS: [i32; 39] = [
+    3402751, 9154528, 14270531, 4866583, 16762624, 16262179, 11101546, 16646020, 5578058, 13458603, 9520880,
+    16750848, 10017472, 16185078, 2039587, 12779366, 5797459, 4738376, 8889187, 7561558, 16284963, 2445989,
+    16262179, 9740385, 13565951, 5882118, 12624973, 15978425, 1950417, 8954814, 745784, 4521796, 2696993,
+    1484454, 14565464, 12438015, 7891290, 10092451, 9214860,
+]
+
 /// The colour a burst takes from its effect.
 ///
 /// @derived net/minecraft/world/effect/MobEffects
-pub fn effect_colour(id: i32) -> i32 {
-    match id {
-        0 => 0x33EBFF,
-        1 => 0x8BAFE0,
-        4 => 0xFFC700,
-        5 => 0xF82423,
-        6 => 0xA9656A,
-        7 => 0xFDFF84,
-        9 => 0xCD5CAB,
-        10 => 0x9146F0,
-        11 => 0xFF9900,
-        12 => 0x98DAC0,
-        13 => 0xF6F6F6,
-        15 => 0xC2FF66,
-        16 => 0x587653,
-        17 => 0x484D48,
-        18 => 0x87A363,
-        19 => 0x736156,
-        _ => 0x385DC6,
-    }
+priv fn effect_colour(id: i32) -> i32 {
+    if id < 0 || id.to_u64() >= EFFECT_COLOURS.len() { return 0x385DC6 }
+    EFFECT_COLOURS[id.to_u64()]
 }
 
 /// How much of the burst reaches something standing at `x`, `y`, `z`; nothing past four blocks.
@@ -129,7 +121,7 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
     for mi in 0u64..n {
         if mi >= host.mobs.len() { break }
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 { continue }
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
         let .Some(near) = burst_reach(a, mv.x[mi], mv.y[mi], mv.z[mi], mv.id[mi] == direct_eid) else { continue }
         for e in effects.view_of() {
             if e.ticks != 1 {
@@ -164,7 +156,7 @@ priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
     let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
     let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
     if !heals {
-        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_INDIRECT_MAGIC, owner, source, 0.0f32, .None)
+        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_INDIRECT_MAGIC, owner, source, .None)
         return
     }
     let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
@@ -395,7 +387,7 @@ priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: A
     for mi in 0u64..n {
         if mi >= host.mobs.len() { break }
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 { continue }
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
         if !cloud_takes(mut host, c, mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], 1.4) { continue }
         for e in effects.view_of() {
             if e.ticks == 1 {

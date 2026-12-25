@@ -65,52 +65,42 @@ pub fn mob_speed_scale(rows: [MobEffect], mob_id: i32) -> f32 {
     fast * std.num.max(0.0f32, slow)
 }
 
-/// A mob's health and effect swirls, as its entity data says them (indices 9 and 10).
+/// What a mob's entity data says when it comes into view: its health, and its effects' swirls when
+/// it carries any.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.defineSynchedData
-pub fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect]) -> Vec<u8> {
+priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, eid)
     out.push_byte(9u8)
     write_varint(mut out, 3) // FLOAT
     write_f32_be(mut out, health)
     let carried: Vec<ActiveEffect> = mob_effect_list(rows, eid)
-    if !carried.is_empty() {
-        out.push_byte(10u8)
-        write_varint(mut out, 18) // PARTICLES
-        write_varint(mut out, carried.len().to_i64().to_i32())
-        for e in carried.view_of() {
-            write_varint(mut out, 20) // minecraft:entity_effect
-            write_i32_be(mut out, effect_colour(e.id) - 16777216)
-        }
+    if !carried.is_empty() { write_swirls(mut out, carried.view_of()) }
+    if flags != 0u8 {
+        out.push_byte(15u8)
+        write_varint(mut out, 0)
+        out.push_byte(flags)
     }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `SetEntityDataS2C` (`0x58`) entry `10` (`DATA_EFFECT_PARTICLES`) for a player's active effects.
+/// Everything a client is told of the mob in slot `mi` as it comes into view.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.updateInvisibilityStatus
-pub fn encode_player_effect_particles(eid: i32, effects: [ActiveEffect]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    write_varint(mut out, eid)
-    out.push_byte(10u8)
-    write_varint(mut out, 18) // PARTICLES
-    write_varint(mut out, effects.len().to_i64().to_i32())
-    for e in effects {
-        write_varint(mut out, 20) // minecraft:entity_effect
-        write_i32_be(mut out, effect_colour(e.id) - 16777216)
-    }
-    out.push_byte(0xffu8)
-    std.bytes.Bytes.into_vec(move out)
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
+    let mv = host.mobs.mobs.view_of()
+    let flags: u8 = (if mv.no_ai[mi] != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
+    encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of(), flags)
 }
 
-/// Tells everyone what the mob in slot `mi` has left and carries.
+/// Tells everyone what health the mob in slot `mi` has left.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
 pub fn send_mob_data(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    let pkt = encode_mob_data(eid, host.mobs.mobs.view_of().health[mi], host.mech.mob_effects.view_of())
+    let pkt = encode_mob_data(eid, host.mobs.mobs.view_of().health[mi], [], 0u8)
     broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 
@@ -120,8 +110,18 @@ pub fn send_mob_data(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
 priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let scale: f32 = mob_speed_scale(host.mech.mob_effects.view_of(), host.mobs.mobs.view_of().id[mi])
     let mv = host.mobs.mobs.view_of_mut()
+    let faster: bool = mv.speed_scale[mi] != scale
     mv.speed_scale[mi] = scale
-    send_mob_data(mut slots, host, mi)
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, eid)
+    write_swirls(mut out, mob_effect_list(host.mech.mob_effects.view_of(), eid).view_of())
+    out.push_byte(0xffu8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    if faster && host.mobs.mobs.view_of().lived[mi] >= MOB_SPEED_TOLD_AT {
+        let speed = mob_attributes_packet(eid, host.mobs.mobs.view_of().kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
+        broadcast_to_all_play(mut slots, S2C_UPDATE_ATTRIBUTES, speed.view_of())
+    }
 }
 
 /// Puts a timed effect on a mob. A weaker or shorter one of the same kind changes nothing.
@@ -165,10 +165,10 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 send_mob_data(mut slots, host, mi)
             }
             if e.id == EFFECT_POISON && e.ticks % std.num.max(1, 25 >> shift) == 0 && health > 1.0f32 {
-                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, 0.0f32, .None)
+                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
             }
             if e.id == EFFECT_WITHER && e.ticks % std.num.max(1, 40 >> shift) == 0 {
-                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_WITHER, 0, 0, 0.0f32, .None)
+                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_WITHER, 0, 0, .None)
             }
         }
         let live: Option<u64> = host.mobs.find_index_by_id(row.mob_id)

@@ -14,6 +14,7 @@ priv const EFFECT_TITLES: str = "Speed|Slowness|Haste|Mining Fatigue|Strength|In
 
 pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0B
 pub const EFFECT_HUNGER: i32 = 16
+priv const EFFECT_SATURATION: i32 = 22
 
 /// @derived net/minecraft/world/Difficulty.byName
 pub fn difficulty_by_name(name: str) -> Option<u8> {
@@ -110,9 +111,6 @@ pub fn move_player(mut conn: ConnState, x: f64, y: f64, z: f64, on_ground: bool)
         // A teleport is not a run.
         if flat < 10.0 { add_exhaustion(mut conn, flat.to_f32() * 0.1f32) }
     }
-    if on_ground && !conn.sneaking && flat < 10.0 {
-        conn.walk_dist += flat * 0.6
-    }
     track_fall(mut conn, y - conn.y, on_ground)
     conn.x = x
     conn.y = y
@@ -185,19 +183,17 @@ pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
         } else {
             slots[si].conn.food_ticks = 0u16
         }
-        slots[si].conn.tick_count += 1i64
         if difficulty == DIFFICULTY_PEACEFUL && regen {
-            if slots[si].conn.tick_count % 20i64 == 0i64 {
+            if slots[si].conn.lived % 20 == 0 {
                 restore(mut slots[si].conn, 1.0f32)
                 if slots[si].conn.saturation < 20.0f32 { slots[si].conn.saturation += 1.0f32 }
             }
-            if slots[si].conn.tick_count % 10i64 == 0i64 && slots[si].conn.food < 20 { slots[si].conn.food += 1 }
+            if slots[si].conn.lived % 10 == 0 && slots[si].conn.food < 20 { slots[si].conn.food += 1 }
         }
         if slots[si].conn.health != health || slots[si].conn.food != food
             || (slots[si].conn.saturation > 0.0f32) != had_saturation {
             let pkt = encode_set_health(slots[si].conn.health, slots[si].conn.food, slots[si].conn.saturation)
             send_packet(mut slots[si].conn, S2C_SET_HEALTH, pkt.view_of())
-            if slots[si].conn.health != health { send_player_health_data(mut slots[si].conn) }
         }
         if starve {
             let _died: bool = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_STARVE, 0, "starved to death")
@@ -223,6 +219,7 @@ priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec
     let player: str = slots[who].conn.username.clone()
     if tokens[1] == "clear" {
         clear_effects(mut slots[who].conn)
+        tell_body(mut slots, who)
         return "Removed every effect from ${player}"
     }
     if tokens[1] != "give" || tokens.len() < 4u64 { return usage }
@@ -232,8 +229,10 @@ priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec
     let level: Option<u64> = try std.num.parse_u64(if tokens.len() >= 6u64 { tokens[5] } else { "0" })
     let seconds: u64 = lasting ?? 30u64
     let amplifier: u64 = level ?? 0u64
-    let ticks: i32 = if seconds > 1000000u64 { 20000000 } else { seconds.to_i32() * 20 }
-    apply_effect(mut slots, who, ActiveEffect { id, amplifier: std.num.min(amplifier, 255u64).to_i32(), ticks })
+    // Healing and harm come at once: what is named for them is ticks.
+    let instant: bool = id == EFFECT_HEAL || id == EFFECT_HARM || id == EFFECT_SATURATION
+    let ticks: i32 = if instant { if lasting.is_none() || tokens.len() < 5u64 { 1 } else { std.num.min(seconds, 1000000u64).to_i32() } } else if seconds > 1000000u64 { 20000000 } else { seconds.to_i32() * 20 }
+    carry_effect(mut slots, who, ActiveEffect { id, amplifier: std.num.min(amplifier, 255u64).to_i32(), ticks })
     let titles = EFFECT_TITLES.split("|")
     let title: str = titles[id.to_i64().to_u64()].clone()
     "Applied effect ${title} to ${player}"

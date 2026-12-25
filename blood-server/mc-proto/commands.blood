@@ -106,7 +106,7 @@ fn teleport_player_slot(
     pos.push_byte(0u8)
     write_varint(mut pos, tid)
     send_packet(mut slots[target_idx].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
-    extinguish_if_in_water(mut slots[target_idx].conn, host)
+    extinguish_if_in_water(mut slots, target_idx, host)
 }
 
 @inline(always)
@@ -141,17 +141,12 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.setGameMode
 fn set_game_mode(mut slots: Vec<SessionSlot>, who: u64, gm: i32) {
-    let old_gm: i32 = slots[who].conn.game_mode
     slots[who].conn.game_mode = gm
     if gm != 1 && gm != 3 { slots[who].conn.flying = false }
     let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
     send_packet(mut slots[who].conn, S2C_GAME_EVENT, ge.view_of())
     let abil = encode_player_abilities(gm, slots[who].conn.flying)
     send_packet(mut slots[who].conn, S2C_PLAYER_ABILITIES, abil.view_of())
-    if (old_gm == 1) != (gm == 1) {
-        let reach = encode_creative_reach_attributes(slots[who].conn.entity_id, gm == 1)
-        send_packet(mut slots[who].conn, S2C_UPDATE_ATTRIBUTES, reach.view_of())
-    }
     let info = encode_player_info_game_mode(slots[who].conn.uuid.view_of(), gm)
     broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
 }
@@ -227,7 +222,6 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
         while left > 0 {
             let part: i32 = if left > most && most > 0 { most } else { left }
             give_item_to_slot(mut slots, tidx, ItemStack { item_id, count: part, data }, mut host)
-            show_given(mut slots, tidx, ItemStack { item_id, count: part, data }, mut host)
             left -= part
         }
         return "Gave $count [${item_display_name(item_id, data)}] to ${slots[tidx].conn.username}"
@@ -240,13 +234,18 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
 /// @derived net/minecraft/server/commands/GiveCommand.giveItem
 priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, stack: ItemStack, mut host: WorldHost) {
     let (added, _) = hotbar_add_stack(mut slots[target_idx].conn.hotbar, stack)
+    let dim: u8 = slots[target_idx].conn.dimension
+    if added == stack.count {
+        show_given(mut slots, target_idx, stack, mut host)
+    }
     sync_inventory(mut slots[target_idx].conn, host)
     if added < stack.count {
         let rest: ItemStack = stack
         rest.count -= added
         host.drops.spawn_stack(rest, slots[target_idx].conn.x, slots[target_idx].conn.y + 0.5, slots[target_idx].conn.z)
+        let last: u64 = host.drops.items.len() - 1u64
+        host.drops.items[last].pickup_delay = 0u16
         host.entities_dirty = true
-        let dim: u8 = slots[target_idx].conn.dimension
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
     }
 }
@@ -429,21 +428,14 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
         if !slots[tidx].conn.hotbar[i].is_empty() { removed += slots[tidx].conn.hotbar[i].count }
         slots[tidx].conn.hotbar[i] = ItemStack.empty()
     }
-    let had_armor: bool = false
     for i in 0u64..ARMOR_SLOTS {
-        if !slots[tidx].conn.armor[i].is_empty() {
-            removed += 1
-            had_armor = true
-        }
+        if !slots[tidx].conn.armor[i].is_empty() { removed += 1 }
         slots[tidx].conn.armor[i] = ItemStack.empty()
     }
     if !slots[tidx].conn.offhand.is_empty() { removed += slots[tidx].conn.offhand.count }
     slots[tidx].conn.offhand = ItemStack.empty()
     stop_using(mut slots[tidx].conn)
     sync_container_window(mut slots[tidx].conn, 0u8, books)
-    if had_armor {
-        sync_armor_attributes(mut slots[tidx].conn)
-    }
     let name = slots[tidx].conn.username.clone()
     if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
 }

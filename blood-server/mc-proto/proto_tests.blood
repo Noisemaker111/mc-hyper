@@ -64,6 +64,12 @@ priv fn drive_client_to_play(
     dispatch_client_actions(mut slots, slot_idx, actions.view_of(), mut host)
 }
 
+priv fn count_frames(frames: [DecodedFrame], id: i32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..frames.len() { if frames[i].packet_id == id { n += 1u64 } }
+    n
+}
+
 priv fn drain_frames(mut buf: std.bytes.Bytes, threshold: i32) -> Vec<DecodedFrame> fails { WireError } {
     let out: Vec<DecodedFrame> = []
     while buf.len() > 0u64 {
@@ -189,19 +195,15 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
     let alice_sees_bob = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let saw_bob_info = false
     let saw_bob_spawn = false
-    for i in 0u64..alice_sees_bob.len() {
-        if alice_sees_bob[i].packet_id == S2C_PLAYER_INFO_UPDATE { saw_bob_info = true }
-        if alice_sees_bob[i].packet_id == S2C_ADD_ENTITY { saw_bob_spawn = true }
-    }
+    saw_bob_info = count_frames(alice_sees_bob, S2C_PLAYER_INFO_UPDATE) > 0u64
+    saw_bob_spawn = count_frames(alice_sees_bob, S2C_ADD_ENTITY) > 0u64
     assert saw_bob_info && saw_bob_spawn
 
     let bob_join = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
     let saw_alice_spawn = false
     let bob_chunks: u64 = 0u64
-    for i in 0u64..bob_join.len() {
-        if bob_join[i].packet_id == S2C_CHUNK_DATA { bob_chunks += 1u64 }
-        if bob_join[i].packet_id == S2C_ADD_ENTITY { saw_alice_spawn = true }
-    }
+    bob_chunks += count_frames(bob_join, S2C_CHUNK_DATA)
+    saw_alice_spawn = count_frames(bob_join, S2C_ADD_ENTITY) > 0u64
     assert bob_chunks == 25u64 && saw_alice_spawn
 
     // 3. Alice moves 2 blocks -> 20 TPS tick runs mc_tick SIMD trackXZ -> Bob receives MoveEntityPosRot
@@ -219,9 +221,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
 
     let bob_after_move = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
     let saw_move = false
-    for i in 0u64..bob_after_move.len() {
-        if bob_after_move[i].packet_id == S2C_MOVE_ENTITY_POS_ROT { saw_move = true }
-    }
+    saw_move = count_frames(bob_after_move, S2C_MOVE_ENTITY_POS_ROT) > 0u64
     assert saw_move
 
     // 4. Alice breaks block (2, 64, 2) via PlayerAction (0x24) -> WorldRegions updates to AIR + both see BlockUpdate
@@ -298,10 +298,8 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
     let bob_gone = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
     let saw_rem_ent = false
     let saw_rem_info = false
-    for i in 0u64..bob_gone.len() {
-        if bob_gone[i].packet_id == S2C_REMOVE_ENTITIES { saw_rem_ent = true }
-        if bob_gone[i].packet_id == S2C_PLAYER_INFO_REMOVE { saw_rem_info = true }
-    }
+    saw_rem_ent = count_frames(bob_gone, S2C_REMOVE_ENTITIES) > 0u64
+    saw_rem_info = count_frames(bob_gone, S2C_PLAYER_INFO_REMOVE) > 0u64
     assert saw_rem_ent && saw_rem_info
 }
 
@@ -410,10 +408,8 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     let alice_join = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let hotbar_pkts: u64 = 0u64
     let time_pkts: u64 = 0u64
-    for i in 0u64..alice_join.len() {
-        if alice_join[i].packet_id == S2C_CONTAINER_SET_SLOT { hotbar_pkts += 1u64 }
-        if alice_join[i].packet_id == S2C_SET_TIME { time_pkts += 1u64 }
-    }
+    hotbar_pkts += count_frames(alice_join, S2C_CONTAINER_SET_SLOT)
+    time_pkts += count_frames(alice_join, S2C_SET_TIME)
     assert hotbar_pkts == 36u64 && time_pkts >= 1u64
 
     drive_client_to_play(mut slots, 1u64, "Bob", 2u8, cfg, shared, mut host)
@@ -429,9 +425,7 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
     let bob_chat = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
     let saw_chat = false
-    for i in 0u64..bob_chat.len() {
-        if bob_chat[i].packet_id == S2C_DISGUISED_CHAT { saw_chat = true }
-    }
+    saw_chat = count_frames(bob_chat, S2C_DISGUISED_CHAT) > 0u64
     assert saw_chat
     slots[0].conn.tx.clear()
 
@@ -440,18 +434,14 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     assert slots[0].conn.game_mode == 0
     let gm_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let saw_gm_ev = false
-    for i in 0u64..gm_frames.len() {
-        if gm_frames[i].packet_id == S2C_GAME_EVENT { saw_gm_ev = true }
-    }
+    saw_gm_ev = count_frames(gm_frames, S2C_GAME_EVENT) > 0u64
     assert saw_gm_ev
 
     send_test_cmd(mut slots, 0u64, "time set night", cfg, shared, mut host)
     assert host.day_time == 13_000i64
     let bob_time = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
     let saw_set_time = false
-    for i in 0u64..bob_time.len() {
-        if bob_time[i].packet_id == S2C_SET_TIME { saw_set_time = true }
-    }
+    saw_set_time = count_frames(bob_time, S2C_SET_TIME) > 0u64
     assert saw_set_time
 
     send_test_cmd(mut slots, 0u64, "weather rain", cfg, shared, mut host)
@@ -512,17 +502,16 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
     let mob_spawn_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let mob_adds: u64 = 0u64
-    for i in 0u64..mob_spawn_frames.len() {
-        if mob_spawn_frames[i].packet_id == S2C_ADD_ENTITY { mob_adds += 1u64 }
-    }
+    mob_adds += count_frames(mob_spawn_frames, S2C_ADD_ENTITY)
     assert mob_adds == 20u64
 
-    // Next tick -> mobs move -> Alice receives MoveEntityPosRot (0x2F)
-    step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    let mob_mv_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    // Within five seconds one has set off -> Alice receives MoveEntityPosRot (0x2F)
     let mob_moves: u64 = 0u64
-    for i in 0u64..mob_mv_frames.len() {
-        if mob_mv_frames[i].packet_id == S2C_MOVE_ENTITY_POS_ROT { mob_moves += 1u64 }
+    for _ in 0u64..100u64 {
+        if mob_moves > 0u64 { break }
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        let mob_mv_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+        mob_moves += count_frames(mob_mv_frames, S2C_MOVE_ENTITY_POS_ROT)
     }
     assert mob_moves > 0u64
 
@@ -535,11 +524,9 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     let saw_center = false
     let new_chunks: u64 = 0u64
     let forgot_chunks: u64 = 0u64
-    for i in 0u64..stream_frames.len() {
-        if stream_frames[i].packet_id == S2C_SET_CENTER_CHUNK { saw_center = true }
-        if stream_frames[i].packet_id == S2C_CHUNK_DATA { new_chunks += 1u64 }
-        if stream_frames[i].packet_id == S2C_FORGET_LEVEL_CHUNK { forgot_chunks += 1u64 }
-    }
+    saw_center = count_frames(stream_frames, S2C_SET_CENTER_CHUNK) > 0u64
+    new_chunks += count_frames(stream_frames, S2C_CHUNK_DATA)
+    forgot_chunks += count_frames(stream_frames, S2C_FORGET_LEVEL_CHUNK)
     assert saw_center && new_chunks == 25u64 && forgot_chunks == 25u64
     assert host.chunks_unloaded_total >= 20u64
 
@@ -664,10 +651,8 @@ priv fn run_phase4_protocol_and_survival(
     let batch1 = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let b1_chunks: u64 = 0u64
     let saw_health = false
-    for i in 0u64..batch1.len() {
-        if batch1[i].packet_id == S2C_CHUNK_DATA { b1_chunks += 1u64 }
-        if batch1[i].packet_id == S2C_SET_HEALTH { saw_health = true }
-    }
+    b1_chunks += count_frames(batch1, S2C_CHUNK_DATA)
+    saw_health = count_frames(batch1, S2C_SET_HEALTH) > 0u64
     assert b1_chunks == 25u64 && saw_health
     assert slots[0].conn.pending_chunk_queue.len() == 20u64
 
@@ -693,9 +678,7 @@ priv fn run_phase4_protocol_and_survival(
     assert slots[0].conn.pending_chunk_queue.len() == 0u64
     let batch2 = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let b2_chunks: u64 = 0u64
-    for i in 0u64..batch2.len() {
-        if batch2[i].packet_id == S2C_CHUNK_DATA { b2_chunks += 1u64 }
-    }
+    b2_chunks += count_frames(batch2, S2C_CHUNK_DATA)
     assert b2_chunks == 20u64
 
     // 5. Survival block-breaking hardness & tool timing validation
@@ -782,10 +765,8 @@ priv fn run_phase4_protocol_and_survival(
     let open_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let saw_open_screen = false
     let saw_set_content = false
-    for i in 0u64..open_frames.len() {
-        if open_frames[i].packet_id == S2C_OPEN_SCREEN { saw_open_screen = true }
-        if open_frames[i].packet_id == S2C_CONTAINER_SET_CONTENT { saw_set_content = true }
-    }
+    saw_open_screen = count_frames(open_frames, S2C_OPEN_SCREEN) > 0u64
+    saw_set_content = count_frames(open_frames, S2C_CONTAINER_SET_CONTENT) > 0u64
     assert saw_open_screen && saw_set_content
 
     // Evaluate 3x3 wooden_pickaxe recipe directly
@@ -1030,9 +1011,7 @@ priv fn run_phase5_block_entities_and_combat(
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
     let sign_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let saw_bed = false
-    for i in 0u64..sign_frames.len() {
-        if sign_frames[i].packet_id == S2C_BLOCK_ENTITY_DATA { saw_bed = true }
-    }
+    saw_bed = count_frames(sign_frames, S2C_BLOCK_ENTITY_DATA) > 0u64
     assert saw_bed
 
     // Tick 201 ticks -> furnace ignites, flips to lit=true (4294), and smelts 1 raw_iron into 1 iron_ingot!
@@ -1104,7 +1083,12 @@ priv fn run_phase5_block_entities_and_combat(
     slots[0].conn.food = 10
     let _z_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_ZOMBIE, 13.5, slots[0].conn.y, 12.5)
     slots[0].conn.tx.clear()
-    for _ in 0u64..45u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
+    // It has to notice the player, and weighs going for them once a second.
+    for _ in 0u64..100u64 {
+        if slots[0].conn.is_dead { continue }
+        slots[0].conn.health = 2.0f32
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
     assert slots[0].conn.is_dead && slots[0].conn.health == 0.0f32
 
     let resp_c2s = std.bytes.Bytes.new()
@@ -1677,6 +1661,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
         slots[0].conn.x = host.end_boss.x
         slots[0].conn.y = host.end_boss.y
         slots[0].conn.z = host.end_boss.z
+        slots[0].conn.attack_ticks = 20
         let da = std.bytes.Bytes.new()
         write_varint(mut da, host.end_boss.dragon_eid)
         write_varint(mut da, 1)
@@ -2648,6 +2633,7 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
         slots[0].conn.held_slot = 0i16
         slots[0].conn.tx.clear()
+        slots[0].conn.attack_ticks = 20
         handle_player_attack_entity(mut slots, 0u64, em_eid, mut host)
         let mv_after = host.mobs.mobs.view_of()
         assert mv_after.health[0] == 33.0f32

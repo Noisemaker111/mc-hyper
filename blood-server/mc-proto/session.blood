@@ -789,6 +789,7 @@ pub fn dispatch_client_actions(
             },
             ClientAction.SwingArm { offhand } => {
                 broadcast_swing(mut slots, actor_idx, offhand)
+                slots[actor_idx].conn.attack_ticks = 0
             },
             ClientAction.DropHeldItem { drop_all } => {
                 let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
@@ -1195,6 +1196,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         host.seed,
         true,
     )
+    start_strolls(mut host)
     if moved_n > 0u64 {
         host.entities_dirty = true
     }
@@ -1341,20 +1343,11 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     0,
                 )
                 send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-                let meta = encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of())
+                let meta = mob_pairing_packet(host, mi)
                 send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, meta.view_of())
                 let nature = mob_nature_packet(host, mi)
                 if !nature.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, nature.view_of()) }
-                let spd: f64 = mob_base_speed(mv.kind[mi])
-                if spd > 0.0 {
-                    let attr = encode_update_attribute_single(mv.id[mi], 21, spd, false, "", 0.0, 0u8)
-                    send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, attr.view_of())
-                    let mp = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
-                    if mc_world.is_fluid_state(get_block_or_air(host, mp)) {
-                        let ox = encode_update_attribute_single(mv.id[mi], 22, 0.0, false, "", 0.0, 0u8)
-                        send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, ox.view_of())
-                    }
-                }
+                if mv.lived[mi] >= MOB_SPEED_TOLD_AT { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly
@@ -1430,6 +1423,8 @@ pub fn step_server_tick(
 ) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let t0: u64 = std.perf.now_ns()
 
+    step_player_data(mut slots)
+    step_player_feet(mut slots, host)
     host.world_age += 1i64
     host.advance_day_time()
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
@@ -1462,7 +1457,6 @@ pub fn step_server_tick(
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
     step_player_looks(mut slots, host.books)
-    step_self_data(mut slots)
     step_item_drops(mut slots, mut host)
     step_lids(mut slots, mut host)
     send_world_notes(mut slots, mut host)

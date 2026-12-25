@@ -1,0 +1,285 @@
+/// A player's blow: how much of its strength the arm has got back, a critical hit, a sword's sweep,
+/// a sprinter's shove, and what is heard and seen of it.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+namespace mc_proto
+
+/// Two blocks past the hand's own reach, for what has moved since the client looked.
+///
+/// @derived net/minecraft/world/entity/player/Player.canInteractWithEntity
+priv const SURVIVAL_ATTACK_REACH_SQ: f64 = 25.0
+priv const CREATIVE_ATTACK_REACH_SQ: f64 = 49.0
+/// @derived net/minecraft/network/protocol/game/ClientboundAnimatePacket.CRITICAL_HIT
+priv const ANIMATE_CRITICAL: u8 = 4u8
+/// @derived net/minecraft/network/protocol/game/ClientboundAnimatePacket.MAGIC_CRITICAL_HIT
+priv const ANIMATE_MAGIC_CRITICAL: u8 = 5u8
+/// @derived net/minecraft/world/effect/MobEffects
+priv const EFFECT_BLINDNESS: i32 = 14
+
+/// One blow as it is dealt.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+@derive(Copy)
+pub struct Blow {
+    pub damage: f32
+    /// How hard it shoves beyond the push of any hit.
+    pub shove: i32
+    pub strong: bool
+    pub critical: bool
+    pub sweeping: bool
+    pub sharpened: bool
+}
+
+/// How much of its strength the arm has back, from 0 to 1.
+///
+/// @derived net/minecraft/world/entity/player/Player.getAttackStrengthScale
+pub fn attack_strength(conn: ConnState) -> f32 {
+    let speed: f64 = attribute_value(player_changes(conn), ATTR_ATTACK_SPEED, 4.0)
+    if speed <= 0.0 { return 0.0f32 }
+    let back: f64 = (conn.attack_ticks.to_f64() + 0.5) * speed / 20.0
+    if back > 1.0 { 1.0f32 } else { back.to_f32() }
+}
+
+/// What the player's next blow comes to.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+pub fn next_blow(conn: ConnState, host: WorldHost) -> Blow {
+    let back: f32 = attack_strength(conn)
+    let held: ItemStack = held_stack(conn)
+    let base: f64 = attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0)
+    let damage: f32 = std.num.max(0.0f32, base.to_f32()) * (0.2f32 + back * back * 0.8f32)
+    let sharp: i32 = enchant_level(held.data, ENCHANT_SHARPNESS)
+    let bonus: f32 = if sharp > 0 { (0.5f32 * sharp.to_f32() + 0.5f32) * back } else { 0.0f32 }
+    let strong: bool = back > 0.9f32
+    let runs: bool = conn.sprinting && strong
+    let cell = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) }
+    let around: u16 = environment_facts_1211(host.get_block_in_dim(conn.dimension, cell) catch { _ => mc_world.AIR_STATE })
+    let critical: bool = strong && conn.fall_distance > 0.0f32 && !conn.on_ground && !conn.sprinting
+        && (around & (FACT_WATER | FACT_CLIMBABLE)) == 0u16 && effect_level(conn, EFFECT_BLINDNESS) == 0
+    if critical { damage *= 1.5f32 }
+    let sword: bool = !held.is_empty() && item_name_1211(held.item_id).ends_with("_sword")
+    // Standing still or walking, not running.
+    let dx: f64 = conn.x - conn.step_x
+    let dz: f64 = conn.z - conn.step_z
+    let steady: bool = std.f64.sqrt(dx * dx + dz * dz) * 0.6 < attribute_value(player_changes(conn), ATTR_MOVEMENT_SPEED, 0.1)
+    Blow {
+        damage: damage + bonus,
+        shove: enchant_level(held.data, ENCHANT_KNOCKBACK) + (if runs { 1 } else { 0 }),
+        strong,
+        critical,
+        sweeping: strong && !critical && !runs && conn.on_ground && steady && sword,
+        sharpened: bonus > 0.0f32,
+    }
+}
+
+/// `InteractC2S (0x16)` with `action_type == 1`, a blow: on an End crystal or the dragon, a mob, or
+/// a survival player.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+pub fn handle_player_attack_entity(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_eid: i32,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play || slots[actor_idx].conn.is_dead { return }
+    if slots[actor_idx].conn.game_mode == 3 { return }
+    let blow: Blow = next_blow(slots[actor_idx].conn, host)
+    if handle_end_boss_attack(mut slots, actor_idx, target_eid, blow.damage, mut host) {
+        slots[actor_idx].conn.attack_ticks = 0
+        return
+    }
+
+    if mob_with_id(host, target_eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        if !in_reach(slots[actor_idx].conn, mv.x[mi], mv.y[mi], mv.z[mi]) { return }
+        slots[actor_idx].conn.attack_ticks = 0
+        strike_a_mob(mut slots, actor_idx, mi, target_eid, blow, mut host)
+        return
+    }
+    for ti in 0u64..slots.len() {
+        if ti == actor_idx || !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.entity_id != target_eid { continue }
+        if !in_reach(slots[actor_idx].conn, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z) { return }
+        slots[actor_idx].conn.attack_ticks = 0
+        strike_a_player(mut slots, actor_idx, ti, blow, mut host)
+        return
+    }
+}
+
+/// The slot of a mob still to be seen, one lying dead too.
+///
+/// @derived net/minecraft/server/level/ServerLevel.getEntity
+priv fn mob_with_id(host: WorldHost, eid: i32) -> Option<u64> {
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] != mc_tick.MOB_GONE && mv.id[i] == eid { return .Some(i) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/player/Player.canInteractWithEntity
+priv fn in_reach(conn: ConnState, x: f64, y: f64, z: f64) -> bool {
+    let dx: f64 = x - conn.x
+    let dy: f64 = y - conn.y
+    let dz: f64 = z - conn.z
+    dx * dx + dy * dy + dz * dz <= (if conn.game_mode == 1 { CREATIVE_ATTACK_REACH_SQ } else { SURVIVAL_ATTACK_REACH_SQ })
+}
+
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, target_eid: i32, blow: Blow, mut host: WorldHost) {
+    let mv = host.mobs.mobs.view_of()
+    let lives: bool = mv.alive[mi] == mc_tick.MOB_LIVING
+    let lands: bool = lives && blow.damage > 0.0f32 && (mv.hurt_cooldown[mi] == 0u8 || blow.damage > mv.last_hurt[mi])
+    let before: f32 = mv.health[mi]
+    let x: f64 = mv.x[mi]
+    let y: f64 = mv.y[mi]
+    let z: f64 = mv.z[mi]
+    let own: i32 = slots[actor_idx].conn.entity_id
+    if lands {
+        let (kx, kz) = push_from(slots[actor_idx].conn, x, z, blow.shove)
+        hurt_mob(mut slots, mut host, mi, target_eid, blow.damage, kx, 0.36, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
+    }
+    let lost: f32 = before - host.mobs.mobs.view_of().health[mi]
+    if lands && blow.sweeping { sweep(mut slots, actor_idx, target_eid, x, y, z, mut host) }
+    show_blow(mut slots, actor_idx, blow, lands, target_eid)
+    if !lands { return }
+    let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
+    show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
+    spend_weapon(mut slots[actor_idx].conn, target_eid, host.books)
+}
+
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, blow: Blow, mut host: WorldHost) {
+    let ax: f64 = slots[actor_idx].conn.x
+    let az: f64 = slots[actor_idx].conn.z
+    let target_eid: i32 = slots[ti].conn.entity_id
+    if shield_stops(mut slots, ti, ax, az, blow.damage, host.books) {
+        // Stock pushes nobody back here; an axe takes the shield down.
+        let held: ItemStack = held_stack(slots[actor_idx].conn)
+        if !held.is_empty() && item_name_1211(held.item_id).ends_with("_axe") { disable_shield(mut slots, ti) }
+        show_blow(mut slots, actor_idx, blow, false, target_eid)
+        return
+    }
+    let before: f32 = slots[ti].conn.health
+    let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+    let name: str = slots[actor_idx].conn.username.clone()
+    let own: i32 = slots[actor_idx].conn.entity_id
+    let _ = apply_damage_to_player(mut slots, ti, blow.damage, DAMAGE_TYPE_PLAYER_ATTACK, own, "was slain by ${name}")
+    let lands: bool = slots[ti].conn.health < before || !slots[ti].conn.held_damage.is_empty()
+    // A held hit pushes back only once its event has let it through.
+    if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard { knock_back(mut slots, ti, actor_idx, blow.shove) }
+    show_blow(mut slots, actor_idx, blow, lands, target_eid)
+    if !lands { return }
+    show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
+    spend_weapon(mut slots[actor_idx].conn, target_eid, host.books)
+}
+
+/// How a blow pushes what stands at `x`, `z`: away from the striker, and with a shove along their gaze.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+priv fn push_from(conn: ConnState, x: f64, z: f64, shove: i32) -> (f64, f64) {
+    let dx: f64 = x - conn.x
+    let dz: f64 = z - conn.z
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    let (kx, kz): (f64, f64) = if flat > 0.01 { (dx * 0.4 / flat, dz * 0.4 / flat) } else { (0.4, 0.0) }
+    if shove <= 0 { return (kx, kz) }
+    let yaw: f64 = conn.yaw.to_f64() * 0.017453292519943295
+    let hard: f64 = 0.5 * shove.to_f64()
+    (kx * 0.5 - std.f64.sin(yaw) * hard, kz * 0.5 + std.f64.cos(yaw) * hard)
+}
+
+/// Pushes a player a hit landed on away from whoever dealt it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, shove: i32) {
+    let (kx, kz) = push_from(slots[from_idx].conn, slots[target_idx].conn.x, slots[target_idx].conn.z, shove)
+    let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, kx, 0.36, kz)
+    send_packet(mut slots[target_idx].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
+}
+
+/// A sword's sweep hurts, for one point, whatever else stands by the one struck.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn sweep(mut slots: Vec<SessionSlot>, actor_idx: u64, struck: i32, x: f64, y: f64, z: f64, mut host: WorldHost) {
+    let own: i32 = slots[actor_idx].conn.entity_id
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.id[mi] == struck { continue }
+        if std.f64.abs(mv.x[mi] - x) > 1.9 || std.f64.abs(mv.z[mi] - z) > 1.9 || std.f64.abs(mv.y[mi] - y) > 2.0 { continue }
+        let dx: f64 = mv.x[mi] - slots[actor_idx].conn.x
+        let dy: f64 = mv.y[mi] - slots[actor_idx].conn.y
+        let dz: f64 = mv.z[mi] - slots[actor_idx].conn.z
+        if dx * dx + dy * dy + dz * dz >= 9.0 { continue }
+        let id: i32 = mv.id[mi]
+        let (kx, kz) = push_from(slots[actor_idx].conn, mv.x[mi], mv.z[mi], 0)
+        hurt_mob(mut slots, mut host, mi, id, 1.0f32, kx, 0.36, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
+    }
+}
+
+/// What everyone near hears of a blow, and the marks a critical or a sharpened one leaves.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn show_blow(mut slots: Vec<SessionSlot>, actor_idx: u64, blow: Blow, lands: bool, target_eid: i32) {
+    let runs: bool = slots[actor_idx].conn.sprinting && blow.strong
+    if runs { sound_at_player(mut slots, actor_idx, "entity.player.attack.knockback", SOURCE_PLAYERS, 1.0f32, 1.0f32) }
+    if !lands {
+        sound_at_player(mut slots, actor_idx, "entity.player.attack.nodamage", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+        return
+    }
+    if blow.shove > 0 { slots[actor_idx].conn.sprinting = false }
+    if blow.sweeping {
+        sound_at_player(mut slots, actor_idx, "entity.player.attack.sweep", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+        let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * 0.017453292519943295
+        let dx: f64 = 0.0 - std.f64.sin(yaw)
+        let dz: f64 = std.f64.cos(yaw)
+        let dim: u8 = slots[actor_idx].conn.dimension
+        let x: f64 = slots[actor_idx].conn.x + dx
+        let y: f64 = slots[actor_idx].conn.y + 0.9
+        let z: f64 = slots[actor_idx].conn.z + dz
+        send_particles(mut slots, dim, PARTICLE_SWEEP_ATTACK, x, y, z, dx.to_f32(), dz.to_f32(), 0.0f32, 0)
+    }
+    if blow.critical {
+        sound_at_player(mut slots, actor_idx, "entity.player.attack.crit", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+        show_mark(mut slots, actor_idx, target_eid, ANIMATE_CRITICAL)
+    } else if !blow.sweeping {
+        sound_at_player(mut slots, actor_idx, if blow.strong { "entity.player.attack.strong" } else { "entity.player.attack.weak" }, SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    }
+    if blow.sharpened { show_mark(mut slots, actor_idx, target_eid, ANIMATE_MAGIC_CRITICAL) }
+    add_exhaustion(mut slots[actor_idx].conn, 0.1f32)
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.crit
+priv fn show_mark(mut slots: Vec<SessionSlot>, actor_idx: u64, target_eid: i32, mark: u8) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, target_eid)
+    out.push_byte(mark)
+    let own: i32 = slots[actor_idx].conn.entity_id
+    send_packet(mut slots[actor_idx].conn, S2C_ANIMATE, out.view_of())
+    send_to_watchers(mut slots, own, S2C_ANIMATE, out.view_of())
+}
+
+/// The hearts that fly off a hard blow, one for every two points.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn show_damage(mut slots: Vec<SessionSlot>, dim: u8, x: f64, y: f64, z: f64, lost: f32) {
+    if lost <= 2.0f32 { return }
+    send_particles(mut slots, dim, PARTICLE_DAMAGE_INDICATOR, x, y, z, 0.1f32, 0.1f32, 0.2f32, (lost * 0.5f32).to_i64().to_i32())
+}
+
+/// @derived net/minecraft/world/item/ItemStack.postHurtEnemy
+priv fn spend_weapon(mut conn: ConnState, seed: i32, books: BookStore) {
+    let held: ItemStack = held_stack(conn)
+    if held.is_empty() { return }
+    wear_held(mut conn, attack_wear(held.item_id), seed * 31 + held.data.damage, books)
+}
+
+/// Whether the hand has changed what it holds, which starts the arm's wait over.
+///
+/// @derived net/minecraft/world/entity/player/Player.tick
+pub fn step_arm(mut conn: ConnState) {
+    conn.attack_ticks += 1
+    let held: i32 = held_stack(conn).item_id
+    if held == conn.arm_holds { return }
+    conn.arm_holds = held
+    conn.attack_ticks = 0
+}
