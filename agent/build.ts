@@ -58,7 +58,7 @@ function fresh(dir: string) {
 async function engine(): Promise<string> {
   const lib = join(out, "libmchyper.so");
   const blood = Bun.which("blood") ?? join(homedir(), ".blood", "bin", "blood");
-  await $`${blood} --db ${join(homedir(), ".cache", "mc-hyper", "dropin-db")} build dropin --release --emit cdylib -o ${lib}`.cwd(join(root, "blood-dropin"));
+  await $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib -o ${lib}`.cwd(join(root, "blood-dropin"));
   return lib;
 }
 
@@ -155,7 +155,8 @@ async function bench(libraries: string, region: string, only?: string[]) {
  * Exits 1 when a digest differs or a patched family is not faster.
  */
 async function families(java: string, game: string, jars: string[], classes: string, libraries: string, region: string, only: string[]) {
-  const cp = [classes, game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
+  // -extra.jar holds the game's data and language files, which Bootstrap reads.
+  const cp = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
   const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => !only.length || only.includes(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);

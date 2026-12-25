@@ -29,6 +29,7 @@ public final class Bridge {
             status = "off";
         }
         ListIndex.fault = fault != null && fault.contains("f1");
+        ClimateTree.fault = fault != null && fault.contains("climate");
         if (b != null && fault != null && !fault.isEmpty()) {
             b = new Backend.Faulty(b, fault);
             status += "; FAULT INJECTION " + fault;

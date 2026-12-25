@@ -10,6 +10,7 @@ The library is Blood ([`blood-dropin/`](../blood-dropin/README.md)); the Java si
 | --- | --- | --- |
 | `compress`, `decompress`, `compressBound` | zlib (1) or raw deflate (0) on whole buffers; `-1` bad data, `-2` output too small. Compressed bytes differ from the JDK's, decompressed bytes do not | the packet codecs, when a rule finds them |
 | `trackRow` | one player's range test over n entities, ORed into a bitmap; stock's exact double arithmetic | the per-player tracking sweep |
+| `ClimateTreeNative.search` | the leaf `Climate.RTree.search` returns for one point, from a flat preorder copy of the tree (16 doubles per node, a skip index per node) and the last leaf as hint; exact for values below 2^24 | the biome search |
 | `octaves` | `PerlinNoise.getValue` at n points, bit for bit | nothing yet |
 
 ## Rust-era reference (ABI 1)

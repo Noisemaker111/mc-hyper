@@ -6,6 +6,7 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | --- | --- |
 | `noise.blood` | `PerlinNoise` octaves at many points, four at a time. **Not called by the game yet** |
 | `tracking.blood` | which entities are in a player's tracking range |
+| `climate.blood` | the biome search (`Climate.RTree.search`) over a flat copy of the tree, two SIMD box distances per node |
 | `compression.blood` | deflate and inflate on whole buffers |
 | `jni.blood` | the functions Java sees |
 

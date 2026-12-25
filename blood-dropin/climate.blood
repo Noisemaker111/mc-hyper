@@ -1,0 +1,59 @@
+/// `Climate.RTree.search` over a flattened tree, with stock's visiting order, pruning, tie-breaking and last-result hint
+/// (read from the 1.21.1 bytecode).
+///
+/// Stock descends depth first, children in array order. A child is entered only when its box distance is strictly below the
+/// best leaf so far, and a leaf replaces the best only when strictly closer. The recursion hands the best leaf down and
+/// back up, so it is one scan of the nodes in preorder with one best: enter a node, or jump past its subtree.
+///
+/// Node `i` is 16 doubles at `bounds[i * 16]`: the eight minimums (seven parameters and a zero), then the eight maximums.
+/// `next[i]` is the first node after `i`'s subtree; a leaf has `next[i] == i + 1`. Node 0 is the root.
+/// The caller guarantees every value is an integer below 2^24 in size, so the double arithmetic is exact and equals stock's
+/// `long` arithmetic.
+namespace dropin
+
+/// Squared distance from the point to node `i`'s box.
+/// @derived net/minecraft/world/level/biome/Climate$RTree$Node.distance
+@inline(always)
+priv fn box_distance(bounds: [f64], i: u64, lo: simd<f64, 4>, hi: simd<f64, 4>) -> f64 {
+    let at: u64 = i * 16
+    let zero = std.simd.f64x4.splat(0.0)
+    let under = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at) - lo, zero)
+    let over = std.simd.f64x4.max(lo - std.simd.f64x4.load_slice(bounds, at + 8), zero)
+    let under2 = std.simd.f64x4.max(std.simd.f64x4.load_slice(bounds, at + 4) - hi, zero)
+    let over2 = std.simd.f64x4.max(hi - std.simd.f64x4.load_slice(bounds, at + 12), zero)
+    // At most one of the two is above zero (min <= max), which is Parameter.distance.
+    let a = under + over
+    let b = under2 + over2
+    std.simd.f64x4.reduce_add(a * a + b * b)
+}
+
+/// The leaf `RTree.search` returns for the point, as a node index; -1 only for a tree with no leaf. `hint` is the leaf of the
+/// thread's last search, or -1.
+/// @derived net/minecraft/world/level/biome/Climate$RTree$SubTree.search
+pub fn climate_search(bounds: [f64], next: [i32], q: [f64; 8], hint: i64) -> i64 {
+    let lo = std.simd.f64x4.from_array([q[0], q[1], q[2], q[3]])
+    let hi = std.simd.f64x4.from_array([q[4], q[5], q[6], q[7]])
+    let n: u64 = next.len()
+    let leaf: i64 = hint
+    let best: f64 = 1.0e300
+    if hint >= 0 {
+        best = box_distance(bounds, hint.to_u64(), lo, hi)
+    }
+    // A root that is a leaf is returned whatever the hint is.
+    if n == 1 { return 0 }
+    let i: u64 = 1
+    while i < n {
+        let d = box_distance(bounds, i, lo, hi)
+        let after: u64 = next[i].to_u64()
+        if best > d {
+            if after == i + 1 {
+                best = d
+                leaf = i.to_i64()
+            }
+            i += 1
+        } else {
+            i = after
+        }
+    }
+    leaf
+}
