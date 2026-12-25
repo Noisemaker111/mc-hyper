@@ -241,6 +241,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         dirty_save: false,
         stored_light,
         from_disk,
+        holds_slot: from_disk,
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
     })
@@ -358,7 +359,7 @@ pub fn DimWorld.save_dirty_chunks(
     world_dir: str,
     last_update: i64,
     books: BookStore,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { WorldSaveError } {
     if world_dir == "" {
         return 0u64
     }
@@ -413,6 +414,7 @@ pub fn DimWorld.save_dirty_chunks(
             []
         }
 
+        let existing: Vec<u8> = mca_bytes.clone()
         let region_saved: Vec<u64> = []
         let region_nbts: Vec<Vec<u8>> = []
 
@@ -459,6 +461,9 @@ pub fn DimWorld.save_dirty_chunks(
                 anvil.encode_nbt(root)
             }
 
+            if !dw.chunk_cache[ci].holds_slot {
+                keep_stored_chunk(reg_dir, existing.view_of(), cp)?
+            }
             let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
             let patch_mca = try anvil.patch_region_chunk_raw(
                 mca_bytes.view_of(),
@@ -485,6 +490,7 @@ pub fn DimWorld.save_dirty_chunks(
                 let .Ok(nbt_b) = try region_nbts.pop() else { break }
                 dw.chunk_cache[ci].base_nbt_bytes = move nbt_b
                 dw.chunk_cache[ci].dirty_save = false
+                dw.chunk_cache[ci].holds_slot = true
                 dw.chunk_cache[ci].pending_edits.clear()
                 let saved_cp = mc_world.ChunkPos { x: dw.chunk_cache[ci].cx, z: dw.chunk_cache[ci].cz }
                 dw.block_entities.mark_chunk_saved(saved_cp, books)

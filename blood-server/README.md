@@ -21,6 +21,10 @@ On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, 
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 
+### Unreadable chunks
+
+A stored chunk or entity record that cannot be read (damaged, or a format not read yet such as LZ4) is generated again, as stock does. Before the save writes over it, its stored bytes are copied to `c.<x>.<z>.unreadable-<n>` beside the region file (with its `.mcc` file, if it has one) and the server logs where. Stock keeps no such copy.
+
 ### Stock-code client
 
 The [truth pack](../truth-pack/README.md) holds recorded sessions of a windowless client, built from the 1.21.1 game's own classes, on a stock server: joining, building, crafting, combat, redstone, water and lava, animals, farming, the Nether and End, two players at once, and restarts with the saved world. `bun truth-pack/server/score.ts` plays them into this server in seconds and prints how many recorded features match; `bun truth-pack/server/score.ts <round>` says what differs. Only its recorder boots the stock server, and `door` refuses a change that loses a matched feature.

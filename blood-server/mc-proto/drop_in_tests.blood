@@ -197,6 +197,44 @@ test "playerdata_keeps_what_the_server_does_not_change" {
     }
 }
 
+test "a_stored_chunk_that_cannot_be_read_is_kept_before_it_is_saved_over" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("w/region")?
+        std.sys.Fs.make_dir_all("w/DIM-1/region")?
+        std.sys.Fs.make_dir_all("w/entities")?
+        // An LZ4 chunk (compression 4), which this server does not read.
+        let none: Vec<u8> = []
+        let slot = anvil.chunk_slot(5, 5)
+        let written = try anvil.patch_region_chunk_raw(none.view_of(), slot, 1u32, anvil.COMPRESSION_NONE, std.bytes.of_str("the only copy").view_of(), anvil.DEFAULT_ZLIB_LEVEL)
+        let mca: Vec<u8> = written.ok() ?? []
+        mca[8196u64] = 4u8
+        let record: Vec<u8> = []
+        record.push_bytes(mca[8192u64..mca.len()])
+        for path in ["w/region/r.0.0.mca", "w/DIM-1/region/r.0.0.mca", "w/entities/r.0.0.mca"] {
+            std.sys.Fs.write(path, mca.clone())?
+        }
+
+        let host = WorldHost.generate(0, 1u64)
+        host.world_dir = "w"
+        let cp = mc_world.ChunkPos { x: 5, z: 5 }
+        let _a = host.ensure_chunk_loaded(cp)
+        let _b = host.ensure_chunk_loaded_in_dim(DIM_NETHER, cp)
+        host.mark_chunk_dirty_save(cp)
+        host.mark_chunk_dirty_save_in_dim(DIM_NETHER, cp)
+        let _pig = host.mobs.spawn(mc_tick.parse_mob_kind("minecraft:pig") ?? 0u8, 83.5, 70.0, 83.5)
+        let saved = try host.save_dirty_chunks()
+        host.release()
+        assert(saved.is_ok())
+
+        for path in ["w/region/c.5.5.unreadable-0", "w/DIM-1/region/c.5.5.unreadable-0", "w/entities/c.5.5.unreadable-0"] {
+            let kept = std.sys.Fs.read(path)?
+            assert(kept == record)
+        }
+    }
+    }
+}
+
 test "saving_entities_keeps_what_an_unloaded_chunk_already_holds" {
     provide { std.sys.Host } {
     provide { std.sys.MemFs } {

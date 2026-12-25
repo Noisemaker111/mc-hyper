@@ -123,7 +123,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
 /// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.saveAll
 pub fn WorldHost.save_entities_mca(
     mut host: WorldHost,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { WorldSaveError } {
     if host.world_dir == "" {
         return 0u64
     }
@@ -283,7 +283,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
 priv fn save_entities_in(
     mut host: WorldHost,
     dim: u8,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { WorldSaveError } {
     let touched: Vec<mc_world.ChunkPos> = entity_chunks_to_save(host, dim)
     if touched.len() == 0u64 {
         return 0u64
@@ -353,6 +353,10 @@ priv fn save_entities_in(
                 if !loc.is_empty() {
                     if (try anvil.decompress_chunk_loc_into(original.view_of(), slot, loc, mut scratch, mut existing)) is .Ok(_) {
                         had = true
+                    }
+                    let readable: bool = had && (try mc_world.decode_entities_chunk_nbt(existing.view_of())) is .Ok(_)
+                    if !readable && recs.len() > 0u64 {
+                        keep_stored_chunk(entities_dir_path(host.world_dir, dim), original.view_of(), cp)?
                     }
                 }
             }

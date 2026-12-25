@@ -72,6 +72,8 @@ pub struct ChunkCacheEntry {
     /// The chunk's NBT holds light stock computed for its blocks as they are.
     pub stored_light: bool
     pub from_disk: bool
+    /// The region file's slot holds what this entry was loaded from or last wrote.
+    pub holds_slot: bool
     pub base_nbt_bytes: Vec<u8>
     pub pending_edits: Vec<mc_world.ChunkBlockEdit>
 }
@@ -311,6 +313,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             dirty_save: false,
             stored_light,
             from_disk: false,
+            holds_slot: false,
             base_nbt_bytes: [],
             pending_edits: [],
         })
@@ -654,6 +657,7 @@ pub fn WorldHost.load_or_generate(
             dirty_save: generated,
             stored_light,
             from_disk,
+            holds_slot: from_disk,
             base_nbt_bytes: move disk_nbt,
             pending_edits: [],
         })
@@ -882,6 +886,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         dirty_save: generated,
         stored_light,
         from_disk,
+        holds_slot: from_disk,
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
     })
@@ -1159,11 +1164,61 @@ pub fn WorldHost.dirty_chunk_count(host: WorldHost) -> u64 {
     n + host.nether.dirty_chunk_count() + host.the_end.dirty_chunk_count()
 }
 
+/// Copies the slot of `cp` in `mca` to `c.<x>.<z>.unreadable-<n>` in `dir`, with its `.mcc` file
+/// if it has one, before a save writes over a record the server never read. Stock logs such a
+/// chunk and generates it again (`ChunkMap.handleChunkLoadFailure`), losing the stored bytes.
+///
+/// @derived net/minecraft/world/level/chunk/storage/RegionFile.getChunkDataInputStream
+priv fn keep_stored_chunk(
+    dir: str,
+    mca: [u8],
+    cp: mc_world.ChunkPos,
+) needs { std.sys.Fs, std.sys.Stdio } fails { WorldSaveError } {
+    if mca.len() == 0u64 { return }
+    let .Ok(header) = try anvil.parse_region_header(mca) else { fail .Mca }
+    let loc = header.locations[anvil.chunk_slot(cp.x, cp.z)]
+    if loc.is_empty() { return }
+    let start: u64 = loc.offset_sectors.to_u64() * anvil.SECTOR_BYTES
+    let stop: u64 = start + loc.sector_count.to_u64() * anvil.SECTOR_BYTES
+    let end: u64 = if stop < mca.len() { stop } else { mca.len() }
+    let n: u64 = 0u64
+    let kept: str = ""
+    loop {
+        kept = std.path.join(dir, "c.${cp.x}.${cp.z}.unreadable-${n}")
+        let taken: bool = std.sys.Fs.exists(kept) catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+        if !taken { break }
+        n += 1u64
+    }
+    let record: Vec<u8> = []
+    record.push_bytes(mca[start..end])
+    std.sys.Fs.write_atomic(kept, record.view_of()) catch {
+        std.sys.IoError { .. } => fail .Io,
+    }
+    // The high bit of the compression byte puts the payload in `c.<x>.<z>.mcc`.
+    if record.len() > 4u64 && (record[4u64] & 128u8) != 0u8 {
+        let outside: str = std.path.join(dir, "c.${cp.x}.${cp.z}.mcc")
+        let there: bool = std.sys.Fs.exists(outside) catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+        if there {
+            let payload: Vec<u8> = std.sys.Fs.read(outside) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+            std.sys.Fs.write_atomic("${kept}.mcc", payload.view_of()) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("mchyper-blood: chunk (${cp.x}, ${cp.z}) could not be read; its stored bytes are kept in ${kept}")
+}
+
 /// Atomically flushes all dirty chunks across Overworld (`region/`), Nether (`DIM-1/region/`),
 /// and The End (`DIM1/region/`), plus lossless `entities/r.*.mca`, back to disk via `blood-anvil`.
 pub fn WorldHost.save_dirty_chunks(
     mut host: WorldHost,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { WorldSaveError } {
     if host.world_dir == "" || host.world_read_only {
         return 0u64
     }
@@ -1215,6 +1270,7 @@ pub fn WorldHost.save_dirty_chunks(
                 []
             }
 
+            let existing: Vec<u8> = mca_bytes.clone()
             let region_saved: Vec<u64> = []
             let region_nbts: Vec<Vec<u8>> = []
 
@@ -1267,6 +1323,9 @@ pub fn WorldHost.save_dirty_chunks(
                     anvil.encode_nbt(root)
                 }
 
+                if !host.chunk_cache[ci].holds_slot {
+                    keep_stored_chunk(reg_dir, existing.view_of(), cp)?
+                }
                 let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
                 let patch_mca = try anvil.patch_region_chunk_raw(
                     mca_bytes.view_of(),
@@ -1293,6 +1352,7 @@ pub fn WorldHost.save_dirty_chunks(
                     let .Ok(nbt_b) = try region_nbts.pop() else { break }
                     host.chunk_cache[ci].base_nbt_bytes = move nbt_b
                     host.chunk_cache[ci].dirty_save = false
+                    host.chunk_cache[ci].holds_slot = true
                     host.chunk_cache[ci].pending_edits.clear()
                     let saved_cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
                     host.block_entities.mark_chunk_saved(saved_cp, host.books)
