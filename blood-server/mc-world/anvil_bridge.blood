@@ -145,6 +145,31 @@ priv fn make_biomes_tag(biome_name: str) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move bm }
 }
 
+/// A section's biomes as it saves them: its own names, and an entry per 4x4x4 cell when it has more than one.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+priv fn section_biomes_tag(s: ChunkSection) -> anvil.NbtTag {
+    let names = BIOME_IDS_1211.split(" ")
+    if s.biome_cells.len() != 64u64 { return make_biomes_tag("minecraft:${names[s.biome_id.to_u64()]}") }
+    let palette: Vec<u8> = []
+    let indices: Vec<u16> = Vec.with_capacity<u16>(64u64)
+    for i in 0u64..64u64 {
+        let id: u8 = s.biome_cells[i]
+        let at: u64 = for p in 0u64..palette.len() {
+            if palette[p] == id { break p }
+        } else { palette.len() }
+        if at == palette.len() { palette.push(id) }
+        indices.push(at.to_u16())
+    }
+    if palette.len() == 1u64 { return make_biomes_tag("minecraft:${names[palette[0].to_u64()]}") }
+    let items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(palette.len())
+    for p in 0u64..palette.len() { items.push(anvil.NbtTag.String { v: "minecraft:${names[palette[p].to_u64()]}" }) }
+    let bm = anvil.NbtCompound.with_capacity(2u64)
+    bm.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move items) })
+    bm.push("data", anvil.NbtTag.LongArray { items: anvil.pack_paletted_indices(indices.view_of(), anvil.biome_bits_per_entry(palette.len())) })
+    anvil.NbtTag.Compound { compound: move bm }
+}
+
 priv fn make_default_biomes_tag() -> anvil.NbtTag {
     make_biomes_tag("minecraft:plains")
 }
@@ -211,7 +236,7 @@ priv fn u64s_to_i64s(src: [u64]) -> Vec<i64> {
 
 /// Encodes a full `mc_world.Chunk` into a standard Minecraft 1.21.1 Overworld `anvil.NbtRoot`.
 pub fn chunk_to_anvil_nbt(c: Chunk, last_update: i64) -> anvil.NbtRoot {
-    chunk_to_anvil_nbt_for_dim(c, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, c.sections.len(), "minecraft:plains", last_update)
+    chunk_to_anvil_nbt_for_dim(c, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, c.sections.len(), last_update)
 }
 
 /// Encodes a `mc_world.Chunk` into a standard Minecraft 1.21.1 `anvil.NbtRoot` for any
@@ -223,7 +248,6 @@ pub fn chunk_to_anvil_nbt_for_dim(
     max_y: i32,
     start_si: u64,
     section_count: u64,
-    biome_name: str,
     last_update: i64,
 ) -> anvil.NbtRoot {
     let root = anvil.NbtCompound.with_capacity(10u64)
@@ -246,7 +270,7 @@ pub fn chunk_to_anvil_nbt_for_dim(
         let sec = anvil.NbtCompound.with_capacity(3u64)
         sec.push("Y", anvil.NbtTag.Byte { v: c.sections[si].section_y })
         sec.push("block_states", build_section_block_states_tag(c.sections[si]))
-        sec.push("biomes", make_biomes_tag(biome_name))
+        sec.push("biomes", section_biomes_tag(c.sections[si]))
         sec_items.push(anvil.NbtTag.Compound { compound: move sec })
     }
     root.push("sections", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move sec_items) })

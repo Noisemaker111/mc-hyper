@@ -1,0 +1,71 @@
+/// A world's noises, seeded from its seed and laid out as the terrain kernels of `blood-dropin` read them.
+namespace overworld
+
+/// Octaves one after another: six doubles and a permutation each (`dropin.OCTAVE`).
+pub struct NoiseTable {
+    pub octaves: Vec<f64>
+    pub permutations: Vec<u8>
+}
+
+/// @derived net/minecraft/world/level/levelgen/RandomState.random
+pub fn world_random(seed: i64) -> worldgen.XoroshiroPositionalFactory {
+    let r = worldgen.Xoroshiro128PlusPlus.from_seed(seed)
+    r.fork_positional()
+}
+
+/// 2 to a whole power.
+///
+/// @derived java/lang/Math.pow
+priv fn power_of_two(n: i32) -> f64 {
+    let out: f64 = 1.0
+    if n < 0 {
+        for _ in n..0 { out *= 0.5 }
+    } else {
+        for _ in 0..n { out *= 2.0 }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.<init>
+priv fn NoiseTable.add_octave(mut t: NoiseTable, mut r: worldgen.Xoroshiro128PlusPlus, input: f64, amplitude: f64, value: f64) {
+    let n = worldgen.ImprovedNoise.from_xoro(mut r)
+    for v in [input, amplitude, value, n.xo, n.yo, n.zo] { t.octaves.push(v) }
+    for i in 0u64..256u64 { t.permutations.push(n.p[i]) }
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.<init>
+priv fn NoiseTable.add_perlin(mut t: NoiseTable, mut r: worldgen.Xoroshiro128PlusPlus, first: i32, amplitudes: [f64]) {
+    let octaves = r.fork_positional()
+    let count: i32 = amplitudes.len().to_i64().to_i32()
+    let input: f64 = power_of_two(first)
+    let value: f64 = power_of_two(count - 1) / (power_of_two(count) - 1.0)
+    for i in 0u64..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            let own = octaves.from_hash_of("octave_${first + i.to_i64().to_i32()}")
+            t.add_octave(mut own, input, amplitudes[i], value)
+        }
+        input *= 2.0
+        value /= 2.0
+    }
+}
+
+/// Seeds the noises a table lists as "name first-octave amplitudes...", in order.
+///
+/// @derived net/minecraft/world/level/levelgen/Noises.instantiate
+pub fn NoiseTable.new(random: worldgen.XoroshiroPositionalFactory, listed: [str]) -> NoiseTable {
+    let t = NoiseTable { octaves: [], permutations: [] }
+    for i in 0u64..listed.len() {
+        let words = listed[i].split(" ")
+        let octave: Option<i64> = try std.num.parse_i64(words[1])
+        let first: i32 = (octave ?? 0i64).to_i32()
+        let amplitudes: Vec<f64> = []
+        for w in 2u64..words.len() {
+            let amplitude: Option<f64> = try std.num.parse_f64(words[w])
+            amplitudes.push(amplitude ?? 0.0)
+        }
+        let r = random.from_hash_of(words[0])
+        t.add_perlin(mut r, first, amplitudes.view_of())
+        t.add_perlin(mut r, first, amplitudes.view_of())
+    }
+    t
+}

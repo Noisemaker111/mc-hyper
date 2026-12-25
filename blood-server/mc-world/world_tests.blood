@@ -205,6 +205,10 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     assert wg_chunk.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
     assert wg_nbt.len() > 256u64
     let decoded_wg = chunk_from_anvil_bytes(wg_nbt.view_of())?
+    for si in 0u64..SECTIONS_PER_CHUNK {
+        assert decoded_wg.sections[si].biome_id == wg_chunk.sections[si].biome_id
+        assert decoded_wg.sections[si].biome_cells == wg_chunk.sections[si].biome_cells
+    }
     assert decoded_wg.pos == ChunkPos { x: 12i32, z: -7i32 }
     assert decoded_wg.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
 
@@ -215,7 +219,7 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let _ = n_chunk.set_block(4u8, 64i32, 4u8, NETHER_PORTAL_Z_STATE)?
     let n_wire = n_chunk.encode_wire_data_range(4u64, 16u64)
     assert n_wire.len() > 16u64 * 8u64
-    let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 10i64)
+    let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, 10i64)
     let n_encoded = anvil.encode_nbt(n_root)
     let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of())?
     assert n_reloaded.get_block(4u8, 64i32, 4u8)? == NETHER_PORTAL_Z_STATE
@@ -226,7 +230,7 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let eye_state: u16 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
     assert end_portal_frame_has_eye(eye_state)
     let _ = e_chunk.set_block(4u8, 49i32, 0u8, eye_state)?
-    let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 10i64)
+    let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, 10i64)
     let e_reloaded = chunk_from_anvil_bytes(anvil.encode_nbt(e_root).view_of())?
     assert e_reloaded.get_block(4u8, 49i32, 0u8)? == eye_state
 }
@@ -484,12 +488,8 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     assert dec_bes[1].items.len() == 1u64 && dec_bes[1].items[0].count == 4
 
     let eng = OverworldGenEngine.new(42i64)
-    assert locate_overworld_structure(42i64, eng.router, "village", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "stronghold", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "end_city", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "trial_chamber", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "woodland_mansion", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "igloo", 0, 0).is_some()
-    assert locate_overworld_structure(42i64, eng.router, "swamp_hut", 0, 0).is_some()
-    assert locate_overworld_biome(eng.router, "plains", 0, 0).is_some()
+    for kind in ["village", "stronghold", "end_city", "trial_chamber", "woodland_mansion", "igloo", "swamp_hut"] {
+        assert locate_overworld_structure(42i64, eng.router, kind, 0, 0).is_some()
+    }
+    assert eng.locate_biome("plains", 0, 64, 0).is_some()
 }

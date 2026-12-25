@@ -110,6 +110,9 @@ pub fn worldgen_biome_to_wire_id(wg_biome: u8) -> u16 {
 pub struct OverworldGenEngine {
     pub seed: i64
     pub router: worldgen.OverworldNoiseRouter
+    pub climate: overworld.Climate
+    /// The registry ID of each of `overworld.BIOME_NAMES`.
+    pub biome_ids: Vec<u8>
     pub scratch: worldgen.ChunkScratch
     pub nbt_buf: Vec<u8>
     pub chunks_generated: u64
@@ -120,9 +123,19 @@ pub struct OverworldGenEngine {
 
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator
 pub fn OverworldGenEngine.new(seed: i64) -> OverworldGenEngine {
+    let names = BIOME_IDS_1211.split(" ")
+    let biome_ids: Vec<u8> = Vec.with_capacity<u8>(overworld.BIOME_NAMES.len())
+    for b in 0u64..overworld.BIOME_NAMES.len() {
+        let id: u64 = for i in 0u64..names.len() {
+            if "minecraft:${names[i]}" == overworld.BIOME_NAMES[b] { break i }
+        } else { WIRE_BIOME_PLAINS.to_u64() }
+        biome_ids.push(id.to_u8())
+    }
     OverworldGenEngine {
         seed,
         router: worldgen.OverworldNoiseRouter.new(seed),
+        climate: overworld.Climate.new(seed),
+        biome_ids,
         scratch: worldgen.ChunkScratch.new(),
         nbt_buf: Vec.with_capacity_u8(65_536u64),
         chunks_generated: 0u64,
@@ -159,15 +172,20 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     eng.total_gen_ns += dt
 
     let blocks_ro = eng.scratch.blocks.view_of()
-    let biomes_ro = eng.scratch.biomes.view_of()
+    let biomes = eng.climate.chunk_biomes(pos.x, pos.z)
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
     for si in 0u64..SECTIONS_PER_CHUNK {
         let sy: i8 = (si.to_i32() - 4i32).to_i8()
         let b_start: u64 = si * SECTION_VOLUME
         let sec = ChunkSection.from_states(sy, blocks_ro[b_start..(b_start + SECTION_VOLUME)])
-        // Representative center biome cell for this section (`bx=2, by=2, bz=2` => offset 42)
-        let wg_bio: u8 = biomes_ro[si * 64u64 + 42u64]
-        sec.biome_id = worldgen_biome_to_wire_id(wg_bio)
+        let cells: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        let mixed = false
+        for i in 0u64..64u64 {
+            cells.push(eng.biome_ids[biomes[si * 64u64 + i].to_u64()])
+            if cells[i] != cells[0] { mixed = true }
+        }
+        sec.biome_id = cells[0].to_u16()
+        if mixed { sec.biome_cells = move cells }
         sections.push(move sec)
     }
 
@@ -302,7 +320,7 @@ pub fn NetherGenEngine.generate_chunk(mut eng: NetherGenEngine, pos: ChunkPos) -
         revision: 1u64,
         item_count: 0i64,
     }
-    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 0i64)
+    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, 0i64)
     let wg_bes = collect_worldgen_block_entities(eng.scratch)
     if wg_bes.len() > 0u64 {
         apply_block_entities_to_nbt(mut root, wg_bes.view_of())
@@ -388,7 +406,7 @@ pub fn EndGenEngine.generate_chunk(mut eng: EndGenEngine, pos: ChunkPos) -> (Chu
         revision: 1u64,
         item_count: 0i64,
     }
-    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 0i64)
+    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, 0i64)
     let wg_bes = collect_worldgen_block_entities(eng.scratch)
     if wg_bes.len() > 0u64 {
         apply_block_entities_to_nbt(mut root, wg_bes.view_of())
@@ -672,41 +690,11 @@ pub fn locate_nether_structure(
     if found { .Some((best_x, best_y, best_z)) } else { .None }
 }
 
-/// Locates the nearest Overworld biome matching `raw_biome` around `(origin_x, origin_z)` by
-/// sampling `blood-worldgen`'s real 53-biome climate classifier on a 64-block spiral grid.
+/// The nearest cell of an Overworld biome around a block, or `.None` within 6400 blocks.
 ///
-/// @derived net/minecraft/world/level/biome/BiomeSource.findClosestBiome3d
-pub fn locate_overworld_biome(
-    router: worldgen.OverworldNoiseRouter,
-    raw_biome: str,
-    origin_x: i32,
-    origin_z: i32,
-) -> Option<(i32, i32, i32)> {
-    let want: str = if raw_biome.starts_with("minecraft:") {
-        raw_biome.clone()
-    } else {
-        "minecraft:${raw_biome}"
-    }
-    let step: i32 = 64i32
-    for ring in 0i32..=64i32 {
-        for dz in -ring..=ring {
-            for dx in -ring..=ring {
-                if ring > 0i32 && dx != -ring && dx != ring && dz != -ring && dz != ring {
-                    continue
-                }
-                let wx: i32 = origin_x + dx * step
-                let wz: i32 = origin_z + dz * step
-                let pt = worldgen.sample_climate(router, wx, 64, wz)
-                let bio: u8 = worldgen.classify_biome(pt)
-                if worldgen.biome_name(bio) == want {
-                    let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
-                    let sy: i32 = ty.to_i32()
-                    return .Some((wx, if sy < 63 { 63 } else { sy }, wz))
-                }
-            }
-        }
-    }
-    .None
+/// @derived net/minecraft/server/commands/LocateCommand.locateBiome
+pub fn OverworldGenEngine.locate_biome(mut eng: OverworldGenEngine, raw_biome: str, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    eng.climate.locate(if raw_biome.contains(":") { raw_biome.clone() } else { "minecraft:${raw_biome}" }, x, y, z)
 }
 
 // ---------------------------------------------------------------------------

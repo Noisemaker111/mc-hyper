@@ -1,0 +1,201 @@
+/// The biome of every 4x4x4 cell: stock's climate noises, then its nearest-range search. `climate_1211.blood` holds both as
+/// `oracle/ClimateTables.java` read them from the game.
+namespace overworld
+
+/// The climate of one world.
+pub struct Climate {
+    noises: NoiseTable
+    /// The search tree as `dropin.climate_search` reads it.
+    bounds: Vec<f64>
+    next: Vec<i32>
+    /// For each node its place in `BIOME_NAMES`; 0 where it is not a leaf.
+    biome: Vec<u8>
+    m: Vec<f64>
+    w: Vec<i32>
+    /// The leaf the last search ended on, which wins a tie.
+    last: i64
+}
+
+/// @derived net/minecraft/world/level/biome/Climate$RTree.buildParameterSpace
+priv fn widen(mut bounds: Vec<f64>, over: u64, from: u64) {
+    for i in 0u64..8u64 {
+        if bounds[from * 16u64 + i] < bounds[over * 16u64 + i] { bounds[over * 16u64 + i] = bounds[from * 16u64 + i] }
+        if bounds[from * 16u64 + 8u64 + i] > bounds[over * 16u64 + 8u64 + i] { bounds[over * 16u64 + 8u64 + i] = bounds[from * 16u64 + 8u64 + i] }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+pub fn Climate.new(seed: i64) -> Climate {
+    let nodes: u64 = TREE_NEXT.len()
+    let bounds: Vec<f64> = Vec.filled<f64>(nodes * 16u64, 0.0)
+    let next: Vec<i32> = Vec.with_capacity<i32>(nodes)
+    let biome: Vec<u8> = Vec.filled<u8>(nodes, 0u8)
+    let leaf: u64 = 0u64
+    for n in 0u64..nodes {
+        next.push(TREE_NEXT[n].to_i32())
+        if TREE_NEXT[n].to_u64() != n + 1u64 { continue }
+        for i in 0u64..7u64 {
+            let span: u64 = TREE_LEAVES[leaf * 8u64 + i].to_u64()
+            bounds[n * 16u64 + i] = SPAN_LOW[span].to_f64()
+            bounds[n * 16u64 + 8u64 + i] = SPAN_HIGH[span].to_f64()
+        }
+        biome[n] = TREE_LEAVES[leaf * 8u64 + 7u64]
+        leaf += 1u64
+    }
+    // A branch spans its children; they come after it, so work back from the end.
+    let n: u64 = nodes
+    while n > 0u64 {
+        n -= 1u64
+        let end: u64 = TREE_NEXT[n].to_u64()
+        if end == n + 1u64 { continue }
+        for i in 0u64..16u64 { bounds[n * 16u64 + i] = bounds[(n + 1u64) * 16u64 + i] }
+        let child: u64 = n + 1u64
+        while child < end {
+            widen(mut bounds, n, child)
+            child = TREE_NEXT[child].to_u64()
+        }
+    }
+    Climate {
+        noises: NoiseTable.new(world_random(seed), CLIMATE_NOISES[0..CLIMATE_NOISES.len()]),
+        bounds,
+        next,
+        biome,
+        m: Vec.filled<f64>(CLIMATE_DOUBLES, 0.0),
+        w: Vec.filled<i32>(CLIMATE_INTS, 0),
+        last: -1i64,
+    }
+}
+
+/// @derived net/minecraft/world/level/biome/Climate.quantizeCoord
+@inline(always)
+pub fn quantized(v: f64) -> f64 { (v.to_f32() * 10000.0f32).to_i64().to_f64() }
+
+/// Depth at a height, before the ground's own offset.
+///
+/// @derived net/minecraft/world/level/levelgen/DensityFunctions$YClampedGradient.compute
+priv fn depth_at(y: i32) -> f64 {
+    let t: f64 = (y.to_f64() - DEPTH_GRADIENT[0]) / (DEPTH_GRADIENT[1] - DEPTH_GRADIENT[0])
+    if t < 0.0 { DEPTH_GRADIENT[2] } else if t > 1.0 { DEPTH_GRADIENT[3] } else { DEPTH_GRADIENT[2] + t * (DEPTH_GRADIENT[3] - DEPTH_GRADIENT[2]) }
+}
+
+/// The six climate values of 16 columns `(xs[i], zs[i])`: temperature, humidity, continentalness, erosion, the ground's depth
+/// offset and weirdness, a column's six together.
+///
+/// @derived net/minecraft/world/level/biome/Climate$Sampler.sample
+pub fn Climate.columns(mut c: Climate, xs: [i32; 16], zs: [i32; 16]) -> [f64; 96] {
+    for i in 0u64..16u64 {
+        c.m[i] = xs[i].to_f64()
+        c.m[16u64 + i] = 0.0
+        c.m[32u64 + i] = zs[i].to_f64()
+    }
+    let g: [i32; 8] = [16, 0, 0, 0, 4, 8, 0, 0]
+    dropin.probe(g, CLIMATE_CODE, CLIMATE_K, CLIMATE_REGIONS, CLIMATE_NOISE, c.noises.octaves.view_of(), c.noises.permutations.view_of(), CLIMATE_SPLINES, CLIMATE_SPLINE_VALUES,
+        16u64, mut c.m, mut c.w)
+    let out: [f64; 96] = [0.0; 96]
+    for i in 0u64..16u64 {
+        for v in 0u64..6u64 { out[i * 6u64 + v] = c.m[CLIMATE_OUT[v].to_i64().to_u64() + i] }
+    }
+    out
+}
+
+/// The biome, as a place in `BIOME_NAMES`, where a column's climate meets height `y`.
+///
+/// @derived net/minecraft/world/level/biome/Climate$ParameterList.findValueIndex
+pub fn Climate.biome_at(mut c: Climate, climate: [f64], y: i32) -> u8 {
+    let q: [f64; 8] = [quantized(climate[0]), quantized(climate[1]), quantized(climate[2]), quantized(climate[3]), quantized(depth_at(y) + climate[4]), quantized(climate[5]), 0.0, 0.0]
+    c.last = dropin.climate_search(c.bounds.view_of(), c.next.view_of(), q, c.last)
+    c.biome[c.last.to_u64()]
+}
+
+/// A chunk's biomes from y -64 up, `y` then `z` then `x`, as places in `BIOME_NAMES`.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
+pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
+    let xs: [i32; 16] = [0; 16]
+    let zs: [i32; 16] = [0; 16]
+    for i in 0u64..16u64 {
+        xs[i] = cx * 16 + (i & 3u64).to_i64().to_i32() * 4
+        zs[i] = cz * 16 + (i >> 2u32).to_i64().to_i32() * 4
+    }
+    let climate = c.columns(xs, zs)
+    let out: Vec<u8> = Vec.filled<u8>(1536u64, 0u8)
+    for section in 0u64..24u64 {
+        // The game's order inside a section, which decides ties: x, y, z.
+        for x in 0u64..4u64 {
+            for y in 0u64..4u64 {
+                for z in 0u64..4u64 {
+                    let i: u64 = z * 4u64 + x
+                    let up: u64 = section * 4u64 + y
+                    out[up * 16u64 + i] = c.biome_at(climate[i * 6u64..i * 6u64 + 6u64], up.to_i64().to_i32() * 4 - 64)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The heights to look at from `y`: 64 apart, nearest first, the one above before the one below.
+///
+/// @derived net/minecraft/util/Mth.outFromOrigin
+priv fn heights_from(y: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if y < -63 || y > 320 { return out }
+    out.push(y)
+    let d: i32 = 64
+    while y - d >= -63 || y + d <= 320 {
+        if y + d <= 320 { out.push(y + d) }
+        if y - d >= -63 { out.push(y - d) }
+        d += 64
+    }
+    out
+}
+
+/// The first cell of a biome on a spiral of 32-block steps around a block, 200 steps out.
+///
+/// @derived net/minecraft/world/level/biome/BiomeSource.findClosestBiome3d
+/// @derived net/minecraft/core/BlockPos.spiralAround
+pub fn Climate.locate(mut c: Climate, name: str, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    let want: u64 = for i in 0u64..BIOME_NAMES.len() {
+        if BIOME_NAMES[i] == name { break i }
+    } else { return .None }
+    let heights = heights_from(y)
+    let east: [i32; 4] = [1, 0, -1, 0]
+    let south: [i32; 4] = [0, 1, 0, -1]
+    let (px, pz): (i32, i32) = (0, 0)
+    let leg: u64 = 0u64
+    let step: u64 = 0u64
+    let done = false
+    while !done {
+        // Sixteen columns at a time, which is what the noise kernel takes.
+        let xs: [i32; 16] = [0; 16]
+        let zs: [i32; 16] = [0; 16]
+        let count: u64 = 0u64
+        while count < 16u64 && !done {
+            xs[count] = x + px * 32
+            zs[count] = z + pz * 32
+            count += 1u64
+            // The last leg stops one short.
+            if leg == 800u64 && step == 400u64 { done = true }
+            px += east[leg % 4u64]
+            pz += south[leg % 4u64]
+            step += 1u64
+            if step > leg / 2u64 {
+                leg += 1u64
+                step = 0u64
+            }
+        }
+        let qx: [i32; 16] = xs
+        let qz: [i32; 16] = zs
+        for i in 0u64..16u64 {
+            qx[i] = (xs[i] >> 2) * 4
+            qz[i] = (zs[i] >> 2) * 4
+        }
+        let climate = c.columns(qx, qz)
+        for i in 0u64..count {
+            for h in 0u64..heights.len() {
+                if c.biome_at(climate[i * 6u64..i * 6u64 + 6u64], (heights[h] >> 2) * 4).to_u64() == want { return .Some((xs[i], heights[h], zs[i])) }
+            }
+        }
+    }
+    .None
+}
