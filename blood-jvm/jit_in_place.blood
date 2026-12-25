@@ -1,0 +1,96 @@
+/// Instructions the VM runs for compiled code without taking its frames apart: an allocation, a string or class
+/// literal, a cast or `instanceof` its site has answered before, an object array store, or a call the host answers
+/// itself (`leaf.blood`). Compiled code still leaves at them, with every value in its slot; `jit_step` runs the one
+/// instruction on the innermost frame's slots and goes back in at the next one, so the frames compiled code made
+/// stay compiled and their returns stay jumps. Anything more (a class to initialize, an exception, a new frame, a
+/// spent budget) leaves as before, and the interpreter runs the instruction from the start.
+namespace jvm
+
+/// The instruction at `pc` of compiled method `m`: its opcode and the two bytes after it.
+/// @derived JVMS §4.7.3 Code
+priv fn jit_insn_at(vm: Vm, m: u64, pc: u64) -> (u8, u8, u64) {
+    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[m].midx
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
+    if pc >= code.len() { return (0u8, 0u8, 0u64) }
+    if pc + 2u64 >= code.len() { return (code[pc], if pc + 1u64 < code.len() { code[pc + 1u64] } else { 0u8 }, 0u64) }
+    (code[pc], code[pc + 1u64], read_be_u16(code, pc + 1u64))
+}
+
+/// Run the instruction at `pc` of the innermost compiled frame on its slots, `sp` being its stack top. True when it
+/// ran, with `pc` and `sp` past it; false when the interpreter has to run it, nothing having changed.
+/// @derived JVMS §6.5 new, newarray, anewarray, ldc, aastore, checkcast, instanceof, invoke
+priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } {
+    if vm.state.jit_context.view_of()[CTX_BUDGET] == 0u64 || sp >= vm.state.eval_stack.len() { return false }
+    let m = vm.state.jit_context.view_of()[CTX_METHOD]
+    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
+    let (op, b1, idx) = jit_insn_at(vm, m, pc)
+    if op == 0xbbu8 {
+        let site = site_get(vm.state, cidx, idx)
+        if site.key == 0u32 { return false }
+        let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
+        let id = vm.state.heap.alloc_instance(site.cid, move fields)
+        vm.state.eval_stack[sp] = .Ref { id }
+        // The code goes on to fill it: known to the table now, its first field access does not miss.
+        jit_register(mut vm, vm.state.jit_table, id)
+        sp += 1u64
+        pc += 3u64
+        return true
+    }
+    if op == 0x12u8 || op == 0x13u8 {
+        if !quick_literal(mut vm.state, cidx, if op == 0x12u8 { b1.to_u64() } else { idx }, sp) { return false }
+        sp += 1u64
+        pc += if op == 0x12u8 { 2u64 } else { 3u64 }
+        return true
+    }
+    if op == 0xc0u8 || op == 0xc1u8 {
+        if sp == 0u64 { return false }
+        let done = if op == 0xc0u8 { quick_checkcast(vm.state, cidx, idx, sp) } else { quick_instanceof(mut vm.state, cidx, idx, sp) }
+        if done { pc += 3u64 }
+        return done
+    }
+    if op == 0xbcu8 || op == 0xbdu8 {
+        if sp == 0u64 { return false }
+        let .Int { v: count } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+        if count < 0i32 { return false }
+        let id = if op == 0xbcu8 {
+            new_primitive_array(mut vm.state.heap, b1, count.to_u64())
+        } else {
+            let array_class = anewarray_class(mut vm, cidx, idx) ?? ""
+            if array_class.is_empty() { return false }
+            let data: Vec<u32> = Vec.with_capacity(count.to_u64())
+            for _ in 0u64..count.to_u64() { data.push(0u32) }
+            vm.state.heap.alloc_ref_array(array_class, move data)
+        }
+        if id == 0u32 { return false }
+        vm.state.eval_stack[sp - 1u64] = .Ref { id }
+        jit_register(mut vm, vm.state.jit_table, id)
+        pc += if op == 0xbcu8 { 2u64 } else { 3u64 }
+        return true
+    }
+    if op == 0x53u8 {
+        if sp < 3u64 { return false }
+        let .Ref { id: array } = vm.state.eval_stack.view_of()[sp - 3u64] else { return false }
+        let .Int { v: at } = vm.state.eval_stack.view_of()[sp - 2u64] else { return false }
+        let .Ref { id: value } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+        if array == 0u32 || at < 0i32 { return false }
+        let .RefArray { idx: slot } = vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] else { return false }
+        if at.to_u64() >= vm.state.heap.ref_arrays.view_of()[slot.to_u64()].len() { return false }
+        vm.state.heap.ref_arrays[slot.to_u64()][at.to_u64()] = value
+        sp -= 3u64
+        pc += 1u64
+        return true
+    }
+    if op >= 0xb6u8 && op <= 0xb9u8 {
+        let site = site_get(vm.state, cidx, idx)
+        if site.key != LEAF_SITE || site.argc.to_u64() > sp { return false }
+        let at = sp - site.argc.to_u64()
+        let done = run_leaf(site.cid, op, at, mut vm) ?? LEAF_MISS
+        if done != LEAF_VALUE && done != LEAF_VOID { return false }
+        vm.state.native_calls += 1u64
+        sp = if done == LEAF_VALUE { at + 1u64 } else { at }
+        pc += if op == 0xb9u8 { 5u64 } else { 3u64 }
+        return true
+    }
+    false
+}

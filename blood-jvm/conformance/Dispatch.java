@@ -35,6 +35,27 @@ public class Dispatch {
     // A private method call never lands in a subclass's method of the same name.
     static class Handler { private String open() { return "handler"; } String set() { return open(); } }
     static class Stream extends Handler { private String open() { return "stream:" + set(); } String go() { return open(); } }
+    // Seven receiver classes at one virtual and one interface site: more than a compiled site keeps itself.
+    interface Weigh { long weigh(int k); }
+    static abstract class Shape implements Weigh { abstract int area(int k); public long weigh(int k) { return k + 7L; } }
+    static final class S0 extends Shape { int area(int k) { return k; } }
+    static final class S1 extends Shape { int area(int k) { return k * 2 + 1; } public long weigh(int k) { return -k; } }
+    static final class S2 extends Shape { int area(int k) { return k ^ 3; } }
+    static final class S3 extends Shape { int area(int k) { return k >> 1; } public long weigh(int k) { return (long) k * k; } }
+    static final class S4 extends Shape { int area(int k) { return 100 - k; } }
+    static final class S5 extends Shape { int area(int k) { return k * k; } public long weigh(int k) { return 5; } }
+    static final class S6 extends Shape { int area(int k) { return -k; } }
+    static long many(Shape[] shapes) {
+        long t = 0;
+        for (int r = 0; r < 300; r++) {
+            for (Shape s : shapes) {
+                t = t * 31 + s.area(r);
+                Weigh w = s;
+                t += w.weigh(r);
+            }
+        }
+        return t;
+    }
     public static void main(String[] args) {
         StringBuilder out = new StringBuilder("R:");
         User leaf = new User() {};
@@ -42,6 +63,7 @@ public class Dispatch {
         Sub sub = new Sub();
         for (int i = 0; i < 3; i++) out.append(sub.both(sub));
         out.append(' ').append(new Stream().go());
+        out.append(' ').append(many(new Shape[] { new S0(), new S1(), new S2(), new S3(), new S4(), new S5(), new S6(), new S3(), new S0() }));
         long wall = System.currentTimeMillis();
         out.append(' ').append(wall > 1_700_000_000_000L);
         class Local { class InLocal {} }

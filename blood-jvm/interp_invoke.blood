@@ -265,7 +265,12 @@ priv fn resolve_invoke(
     }
     if site_key != 0u32 {
         let entry = SiteCache { key: site_key, cid: target.0, slot: target.1.to_u32(), argc: arg_count.to_u32() }
-        if op == 0xb6u8 || op == 0xb9u8 { vm.state.virtual_targets.insert(virtual_key(cidx, idx, target.2), entry) }
+        if op == 0xb6u8 || op == 0xb9u8 {
+            // A second receiver class: compiled code calls this site instead of compiling one target into its caller.
+            let before = site_get(vm.state, cidx, idx).key
+            if before >= 2u32 && before != site_key && before != POLY_SITE && before != LEAF_SITE && before != OBJECT_INIT_SITE { vm.state.poly_receivers.insert(virtual_key(cidx, idx, 0u32)) }
+            vm.state.virtual_targets.insert(virtual_key(cidx, idx, target.2), entry)
+        }
         site_put(mut vm.state, cidx, idx, entry)
     }
     .Some((target.0, target.1))

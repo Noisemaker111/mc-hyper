@@ -80,47 +80,53 @@ priv fn exec_newarray_op(
     let atype = code[pc + 1u64]
     let count = jval_as_int(vm.state.eval_stack.view_of()[sp - 1u64])?
     if count < 0i32 { fail .UncaughtException { ref_id: vm.state.heap.alloc_host_exception("java/lang/NegativeArraySizeException", "$count"), pc } }
-    let n = count.to_u64()
-    let id: u32 = match atype {
+    let id = new_primitive_array(mut vm.state.heap, atype, count.to_u64())
+    if id == 0u32 { fail .TypeMismatch { detail: "unknown newarray atype" } }
+    vm.state.eval_stack[sp - 1u64] = .Ref { id }
+    pc += 2u64
+}
+
+/// A zeroed `newarray` of `n` elements of type code `atype` (JVMS Table 6.5.newarray-A); 0 for another code.
+/// @derived JVMS §6.5.newarray
+priv fn new_primitive_array(mut heap: JvmHeap, atype: u8, n: u64) -> u32 {
+    match atype {
         4u8 | 8u8 => { // T_BOOLEAN / T_BYTE
             let v: Vec<i8> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0i8) }
-            vm.state.heap.alloc_byte_array(move v)
+            heap.alloc_byte_array(move v)
         }
         5u8 => { // T_CHAR
             let v: Vec<u16> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0u16) }
-            vm.state.heap.alloc_char_array(move v)
+            heap.alloc_char_array(move v)
         }
         6u8 => { // T_FLOAT
             let v: Vec<f32> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0.0f32) }
-            vm.state.heap.alloc_float_array(move v)
+            heap.alloc_float_array(move v)
         }
         7u8 => { // T_DOUBLE
             let v: Vec<f64> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0.0f64) }
-            vm.state.heap.alloc_double_array(move v)
+            heap.alloc_double_array(move v)
         }
         9u8 => { // T_SHORT
             let v: Vec<i16> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0i16) }
-            vm.state.heap.alloc_short_array(move v)
+            heap.alloc_short_array(move v)
         }
         10u8 => { // T_INT
             let v: Vec<i32> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0i32) }
-            vm.state.heap.alloc_int_array(move v)
+            heap.alloc_int_array(move v)
         }
         11u8 => { // T_LONG
             let v: Vec<i64> = Vec.with_capacity(n)
             for _ in 0u64..n { v.push(0i64) }
-            vm.state.heap.alloc_long_array(move v)
+            heap.alloc_long_array(move v)
         }
-        _ => fail .TypeMismatch { detail: "unknown newarray atype" }
+        _ => 0u32
     }
-    vm.state.eval_stack[sp - 1u64] = .Ref { id }
-    pc += 2u64
 }
 
 /// @derived JVMS §6.5.anewarray

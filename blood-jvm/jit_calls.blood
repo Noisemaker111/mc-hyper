@@ -3,7 +3,8 @@
 /// leave from any depth, and `jit.blood` turns the records back into Java frames before the interpreter goes on.
 ///
 /// Each site has a block of link cells the code reads; an empty one asks the VM to link it. A call site holds four
-/// `(entry, class | method << 32, max_locals | max_stack << 32)` entries, one per receiver class seen. A field
+/// `(entry, class | method << 32, max_locals | max_stack << 32)` entries, one per receiver class seen; more classes
+/// go to ways every site shares (`jit_bridge.c`). A field
 /// site holds `slot + 1` and a static site the value's address.
 namespace jvm
 
@@ -19,6 +20,8 @@ const CTX_ROOM: u64 = 6u64
 const CTX_LOCALS_END: u64 = 7u64
 const CTX_STACK_END: u64 = 8u64
 const CTX_LINK: u64 = 9u64
+/// One more than the method whose inlined code last left through its callees' frames (`jr_leave`).
+const CTX_DEOPT: u64 = 10u64
 const CTX_RECORDS: u64 = 16u64
 const CTX_FRAMES: u64 = 256u64
 
@@ -124,6 +127,7 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
             patch_rel(mut out, other, out.len())
             patch_rel(mut out, empty, out.len())
         }
+        hits.push(jit_shared_way(mut out))
         jit_ask_link(mut out, pc, epilogue)
         for hit in hits.view_of() { patch_rel(mut out, hit, out.len()) }
     } else {
@@ -176,6 +180,26 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     emit(mut out, [0xffu8, 0x22u8]) // jmp [rdx]
     patch_rel(mut out, back, out.len())
     for at in done.view_of() { patch_rel(mut out, at, out.len()) }
+}
+
+/// After a site's own ways: `rdx` = the shared way (`jit_bridge.c`) for the site's cells in `rdx` and the receiver
+/// class in `esi`, jumping to the returned fix when it is theirs, falling through when not.
+/// @derived Intel SDM vol. 2
+priv fn jit_shared_way(mut out: Vec<u8>) -> u64 {
+    emit(mut out, [0x48u8, 0x89u8, 0xd0u8, 0x48u8, 0xc1u8, 0xe8u8, 0x03u8]) // mov rax, rdx; shr rax, 3
+    emit(mut out, [0x69u8, 0xceu8, 0xb1u8, 0x79u8, 0x37u8, 0x9eu8]) // imul ecx, esi, 0x9e3779b1
+    emit(mut out, [0x31u8, 0xc8u8, 0x25u8, 0xffu8, 0x3fu8, 0x00u8, 0x00u8]) // xor eax, ecx; and eax, 16383
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x05u8, 0x49u8, 0x03u8, 0x47u8, 0x10u8]) // shl rax, 5; add rax, [r15 + 16]
+    emit(mut out, [0x48u8, 0x05u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8]) // add rax, 4096 * 32: past the references
+    emit(mut out, [0x48u8, 0x39u8, 0x50u8, 0x18u8]) // cmp [rax + 24], rdx
+    let other = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x39u8, 0x70u8, 0x08u8]) // cmp [rax + 8], esi
+    let other_class = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x48u8, 0x89u8, 0xc2u8]) // mov rdx, rax
+    let hit = jmp_fwd(mut out)
+    patch_rel(mut out, other, out.len())
+    patch_rel(mut out, other_class, out.len())
+    hit
 }
 
 /// `*return`: back into the compiled caller, or leave when the interpreter owns the frame below.

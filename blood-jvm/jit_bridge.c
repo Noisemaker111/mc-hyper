@@ -26,10 +26,24 @@ typedef struct {
     uint32_t cls, unused;
 } jit_ref;
 
+/* A call site's way as compiled code reads it (`jit_calls.blood`: entry, class | method << 32,
+ * max_locals | max_stack << 32), and the site's cells it belongs to. */
+typedef struct {
+    uint64_t entry, who, room, cell;
+} jit_way;
+
+/* Ways for sites that have seen more receiver classes than their own four, shared by every site and kept across
+ * collections (they hold no references). Compiled code finds them right after `refs`. */
+#define MEGA 16384u
+
 typedef struct {
     uint64_t epoch;
     jit_ref refs[REFS];
+    jit_way mega[MEGA];
 } jit_table;
+
+_Static_assert(sizeof(jit_ref) == 32 && offsetof(jit_table, mega) - offsetof(jit_table, refs) == REFS * 32u,
+               "jit_calls.blood finds the shared ways 4096 * 32 bytes past the references");
 
 /* One table per VM, kept for the life of the process. */
 uint64_t jvm_jit_table(void) { return (uint64_t)(uintptr_t)calloc(1, sizeof(jit_table)); }
@@ -43,6 +57,13 @@ void jvm_jit_poke(uint64_t address, uint64_t value) { *(uint64_t *)(uintptr_t)ad
 
 static void refer(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {
     ((jit_table *)(uintptr_t)table)->refs[id % REFS] = (jit_ref){id, kind, len, data, cls, 0};
+}
+
+/* The slot `jit_calls.blood` computes for a site's cells and a receiver class. */
+static uint32_t mega_slot(uint64_t cell, uint32_t cls) { return ((uint32_t)(cell >> 3) ^ (cls * 0x9e3779b1u)) & (MEGA - 1u); }
+
+void jvm_jit_mega(uint64_t table, uint64_t cell, uint32_t cls, uint64_t entry, uint64_t who, uint64_t room) {
+    ((jit_table *)(uintptr_t)table)->mega[mega_slot(cell, cls)] = (jit_way){entry, who, room, cell};
 }
 
 void jvm_jit_ref_values(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {

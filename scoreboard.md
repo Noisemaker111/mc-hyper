@@ -132,6 +132,17 @@ Then inlining goes up to three levels (a callee's own calls are inlined when all
 
 Counting every exit from compiled code in `Blocks.rebuildCache` shows where its 36-45 s go: about 130 million exits to the interpreter per pass, mostly returns to interpreted callers, calls that are not linked, and allocation (`new`). Cutting those is the next step; register code alone does not move it.
 
+Third wave, staying in compiled code (load 8-12, one run each side by side, `Blocks.rebuildCache` probe with two passes): allocation, object array stores, string constants, type checks a site has answered and host-answered calls run on compiled code's slots without taking its frames apart; sites with more than four receiver classes use ways all sites share; a site that has seen a second receiver class is called instead of inlined, and a method whose inlined code keeps leaving is compiled again.
+
+| What | Second wave | Third wave |
+|---|---|---|
+| `Bootstrap.bootStrap`, s | 156 | 137 |
+| `Blocks.rebuildCache`, s per pass | 61.6 / 50.5 | 50.3 / 45.4 |
+| whole run, CPU s | 204 | 173 |
+| `Bench` new, ns (minimum of five) | 274 (load ~20) | 147 |
+
+`Bench` otherwise: arith 1, static 3, virtual 6, interface 19, field 5, static field 5, array 5 ns. 14/14 conformance runs (a new case calls seven receiver classes through one virtual and one interface site) and 23/23 unit tests with compiling forced on the first call. HotSpot's 0.43-0.74 s per pass is still about 100 times away: the exits left are calls through method handles and lambdas, natives, and calls on the VM's own string, map and box objects.
+
 HotSpot runs the same `rebuildCache` in 0.43-0.74 s per pass. That routine is not bound by arithmetic: the register compiler does not speed it up. 13/13 conformance programs (14 runs, a new case over NaN compares, long and double stack shuffles, saturating casts and division edges) and 23/23 unit tests match with compiling forced on the first call.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
