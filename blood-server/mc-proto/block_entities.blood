@@ -89,14 +89,6 @@ pub fn block_entity_kind_for_state(state_id: u16) -> Option<BlockEntityKind> {
     menu_block_entity(block_menu(state_id))
 }
 
-pub fn furnace_cook_total_ticks(kind: BlockEntityKind) -> i16 {
-    match kind {
-        .BlastFurnace => 100i16,
-        .Smoker => 100i16,
-        _ => 200i16,
-    }
-}
-
 pub fn furnace_window_type(kind: BlockEntityKind) -> i32 {
     match kind {
         .BlastFurnace => WINDOW_TYPE_BLAST_FURNACE,
@@ -114,15 +106,14 @@ pub fn furnace_window_title(kind: BlockEntityKind) -> str {
 }
 
 /// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
-pub fn furnace_smelt_result(input_item_id: i32, kind: BlockEntityKind) -> Option<i32> {
+pub fn RecipeBook.cooked_in(book: RecipeBook, item_id: i32, kind: BlockEntityKind) -> Option<CookRecipe> {
     let cooker: u8 = match kind {
         .Furnace => COOK_SMELTING,
         .BlastFurnace => COOK_BLASTING,
         .Smoker => COOK_SMOKING,
         _ => 0u8,
     }
-    let .Some((out, _)) = cooking_result(input_item_id, cooker) else { return .None }
-    .Some(out)
+    book.cooked(item_id, cooker)
 }
 
 /// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.getBurnDuration
@@ -578,19 +569,15 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
 
         let in_st = host.block_entities.entries[i].slots[0]
         let out_st = host.block_entities.entries[i].slots[2]
+        let recipe: Option<CookRecipe> = if in_st.is_empty() { .None } else { host.books.recipes.cooked_in(in_st.item_id, kind) }
+        // Stock takes 200 ticks for what it has no recipe for, whatever the furnace.
+        let takes: i16 = if recipe is .Some(r) { r.ticks.to_i64().to_i16() } else { 200i16 }
         if !in_st.is_empty() && host.block_entities.entries[i].cook_time_total == 0i16 {
-            host.block_entities.entries[i].cook_time_total = furnace_cook_total_ticks(kind)
+            host.block_entities.entries[i].cook_time_total = takes
             state_changed = true
         }
-        let smelt_opt: Option<i32> = if in_st.is_empty() {
-            .None
-        } else {
-            furnace_smelt_result(in_st.item_id, kind)
-        }
-        let can_smelt: bool = match smelt_opt {
-            .Some(res_id) => {
-                out_st.is_empty() || (out_st.item_id == res_id && out_st.count < item_max_stack(res_id))
-            },
+        let can_smelt: bool = match recipe {
+            .Some(r) => out_st.is_empty() || same_item(out_st, r.made) && out_st.count + r.made.count <= r.made.limit(),
             .None => false,
         }
 
@@ -617,7 +604,7 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         // Advance smelting progress when lit + smeltable
         if host.block_entities.entries[i].burn_time > 0i16 && can_smelt {
             if host.block_entities.entries[i].cook_time_total <= 0i16 {
-                host.block_entities.entries[i].cook_time_total = furnace_cook_total_ticks(kind)
+                host.block_entities.entries[i].cook_time_total = takes
             }
             active_count += 1u64
             host.block_entities.entries[i].cook_time += 1i16
@@ -625,15 +612,15 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
             let total: i16 = host.block_entities.entries[i].cook_time_total
             if host.block_entities.entries[i].cook_time >= total {
                 host.block_entities.entries[i].cook_time = 0i16
-                if smelt_opt is .Some(res_id) {
+                if recipe is .Some(r) {
                     host.block_entities.entries[i].slots[0].count -= 1
                     if host.block_entities.entries[i].slots[0].count <= 0 {
                         host.block_entities.entries[i].slots[0] = ItemStack.empty()
                     }
                     if host.block_entities.entries[i].slots[2].is_empty() {
-                        host.block_entities.entries[i].slots[2] = ItemStack { item_id: res_id, count: 1 }
+                        host.block_entities.entries[i].slots[2] = r.made
                     } else {
-                        host.block_entities.entries[i].slots[2].count += 1
+                        host.block_entities.entries[i].slots[2].count += r.made.count
                     }
                     items_changed = true
                 }

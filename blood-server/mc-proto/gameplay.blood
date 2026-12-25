@@ -962,15 +962,14 @@ priv fn tool_sword_for_mat(mat: i32) -> i32 {
     }
 }
 
-/// The stock result of a 2x2 (`dim = 2`) or 3x3 (`dim = 3`) crafting grid.
+/// The result of a 2x2 (`dim = 2`) or 3x3 (`dim = 3`) crafting grid.
 ///
 /// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
-pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
+pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64, book: RecipeBook) -> Option<ItemStack> {
     if dim != 2u64 && dim != 3u64 { return .None }
     if repaired_grid(grid, dim) is .Some(mended) { return .Some(mended) }
     if special_result(grid, dim) is .Some(made) { return .Some(made) }
-    let .Some(recipe) = match_crafting(grid, dim) else { return .None }
-    .Some(crafting_result(recipe))
+    book.crafted(grid, dim)
 }
 
 /// Builds the full wire slot array for `ContainerSetContentS2C` (`0x13`):
@@ -984,10 +983,11 @@ pub fn build_container_window_slots(
     inv: [ItemStack],
     craft_grid: [ItemStack],
     window_id: u8,
+    book: RecipeBook,
 ) -> Vec<ItemStack> {
     let out = Vec.with_capacity<ItemStack>(46u64)
     if window_id == 0u8 {
-        let res = evaluate_crafting_grid(craft_grid, 2u64) ?? ItemStack.empty()
+        let res = evaluate_crafting_grid(craft_grid, 2u64, book) ?? ItemStack.empty()
         out.push(res)
         for i in 0u64..4u64 {
             out.push(if i < craft_grid.len() { craft_grid[i] } else { ItemStack.empty() })
@@ -1007,7 +1007,7 @@ pub fn build_container_window_slots(
         // Offhand slot 45
         out.push(ItemStack.empty())
     } else {
-        let res = evaluate_crafting_grid(craft_grid, 3u64) ?? ItemStack.empty()
+        let res = evaluate_crafting_grid(craft_grid, 3u64, book) ?? ItemStack.empty()
         out.push(res)
         for i in 0u64..9u64 {
             out.push(if i < craft_grid.len() { craft_grid[i] } else { ItemStack.empty() })
@@ -1083,13 +1083,14 @@ pub fn apply_container_click(
     slot: i16,
     button: i8,
     mode: i32,
+    book: RecipeBook,
 ) -> ItemStack {
     let dim: u64 = if window_id == 0u8 { 2u64 } else { 3u64 }
     let grid_cells: u64 = dim * dim
 
     // Slot 0 = crafting result output
     if slot == 0i16 {
-        let .Some(result) = evaluate_crafting_grid(craft_grid.view_of(), dim) else {
+        let .Some(result) = evaluate_crafting_grid(craft_grid.view_of(), dim, book) else {
             return carried
         }
         if mode == 1 {
@@ -1102,7 +1103,7 @@ pub fn apply_container_click(
                 let added: i32 = take_to_inventory(mut inv, cur_res)
                 if added < cur_res.count { break }
                 consume_grid(mut craft_grid, grid_cells, mut inv)
-                cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim)
+                cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim, book)
                 cycles += 1
             }
             return carried

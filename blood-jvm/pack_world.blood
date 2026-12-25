@@ -13,6 +13,11 @@ const ANY_LEVEL: str = "net/minecraft/class_1937"
 const LEVEL_CHUNK: str = "net/minecraft/class_2818"
 const PLAYER_LIST: str = "net/minecraft/class_3324"
 const STRUCTURE_STATE: str = "net/minecraft/class_7869"
+const GAME_CONNECTION: str = "net/minecraft/class_2535"
+/// `Connection.doSendPacket`, below every hook a mod has on sending, and its own code under another name.
+const SEND_PACKET: str = "method_36942"
+const SEND_PACKET_TYPE: str = "(Lnet/minecraft/class_2596;Lnet/minecraft/class_7648;Z)V"
+const OWN_CODE: str = "blood$$"
 
 @derive(Copy, Eq, Hash, Show)
 pub struct PackPlace {
@@ -34,10 +39,12 @@ pub struct PackWorld {
     pub touched: Vec<PackPlace>
     /// Entities put into a level, pinned until the program has taken them.
     pub spawned: Vec<(i32, u32)>
+    /// While this names any, only packets of these classes are written: the program tells the client the rest itself.
+    pub heard: Set<str>
 }
 
 /// @derived none
-pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [] } }
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], heard: Set.new() } }
 
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
@@ -46,11 +53,12 @@ priv fn world_answers(owner: str, name: str) -> bool {
     if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" }
     if owner == ANY_LEVEL { return name == "method_8524" }
     if owner == PLAYER_LIST { return name == "method_14577" }
+    if owner == GAME_CONNECTION { return name == SEND_PACKET }
     owner == STRUCTURE_STATE && name == "method_46712"
 }
 
 /// @derived none
-priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE }
+priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
 
 /// Stop for the program's answer.
 /// @derived mchyper/Bridge.ask
@@ -163,6 +171,12 @@ priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: 
     // Strongholds stand where the Blood server's own ground puts them, and it writes the players' files.
     if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
     let this = jval_as_ref(args[0u64])?
+    if owner == GAME_CONNECTION {
+        if vm.state.image.world.heard.is_empty() || vm.state.image.world.heard.contains(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?)) {
+            let _sent = call_on(mut vm, this, "$OWN_CODE$SEND_PACKET", SEND_PACKET_TYPE, [args[1u64], args[2u64], args[3u64]], sp, base)?
+        }
+        return .Some(.None)
+    }
     if owner == CHUNK_SOURCE {
         let level = ref_field(vm, this, "field_13945")
         if name == "method_14128" {

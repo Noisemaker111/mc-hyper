@@ -20,7 +20,7 @@ The mods talk to Minecraft's own classes, extend them and rewrite them, so those
 Every score prints how much ran where, so Mojang's code cannot pass as ours. On the Fabric pack, 2026-12-25:
 
 - **Starting:** 77 processor seconds (Java: 81), nearly all in the layer.
-- **Playing:** 11 to 30% of about 9 processor seconds on the Blood engine, by how busy the machine was; 6 to 8 s in the layer (598 calls), for one player's join and four deeds with a mod's block. Most of what runs for a modded pack is still compiled Mojang code.
+- **Playing:** a third of about 7 processor seconds on the Blood engine; 4.7 s in the layer (562 calls), for one player's join and four deeds with a mod's block. The join was 2.7 s of it until the layer stopped writing what the Blood server tells a client itself; it is now 0.6 s, two thirds of that the list of commands, which is made once and kept. Most of what is left runs for the first time and pays for loading its classes.
 
 The share is the process's own processor time against the time the server spent inside the layer. The layer's figure is wall time, so on a busy machine it makes our share look smaller, never larger. The layer is to shrink, family by family, as the Blood engine takes over.
 
@@ -39,7 +39,7 @@ The Blood world holds the mods' blocks and items: they are placed, given, named,
 2. **Mobs, dropped items, orbs and other players of the Blood world are not in the layer**, so a mod does not find them.
 3. **To the Blood engine every mod's block has one shape and hardness**, the last vanilla block's; how it burns, pushes or holds water is not read from the mod.
 4. **A mod's block does not hear that a vanilla block beside it changed**, and what it adds to a player is not saved.
-5. **The recipe list and the command list are still vanilla's.**
+5. **Recipes of a kind only a mod's code can work do not craft.** All others do: the mods' recipes are read once at start, and the Blood server crafts, cooks, cuts and smiths by them and sends them. A command only a mod knows goes to the mod.
 6. **At most 32,768 block states work.** Chunks are sent with fifteen bits a block; above 65,536, which ATM10 is expected to pass, a pack is refused at start because the world keeps sixteen.
 7. **NeoForge packs are refused.**
 8. **The installed image is 210 MB**, over the 200 MB limit.

@@ -167,3 +167,26 @@ pub fn ModPack.read_tags(mut pack: ModPack) -> Vec<u8> needs { std.sys.Fs, jvm.A
     let _put = pack.must(told, "method_56471", "(Lnet/minecraft/class_2540;)V", [.Ref { id: room }])?
     pack.written(room)?
 }
+
+/// The recipes the mods made of the game's and their own, and where each ends in the packet. What stands in for a mod's own
+/// kind of ingredient is what the mod shows a client without it.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
+pub fn ModPack.read_recipes(mut pack: ModPack) -> (Vec<u8>, Vec<u64>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack.game_class("net/minecraft/class_8786")?
+    let server = pack.vm.view_of()[0u64].state.image.server
+    let manager = pack.object(server, "method_3772", "()Lnet/minecraft/class_1863;", [])?
+    let all = pack.hold(pack.object(pack.object(manager, "method_59822", "()Ljava/util/Collection;", [])?, "toArray", "()[Ljava/lang/Object;", [])?)
+    let codec = pack.vm.view_of()[0u64].static_object("net/minecraft/class_8786", "field_48357")
+    let room = pack.buffer([])?
+    let recipes = pack.vm.view_of()[0u64].objects_of(all)
+    let head = std.bytes.Bytes.with_capacity(5u64)
+    write_varint(mut head, recipes.len().to_i64().to_i32())
+    let ends: Vec<u64> = []
+    for r in recipes.view_of() {
+        let _put = pack.must(codec, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: room }, .Ref { id: r }])?
+        ends.push(head.len() + pack.number(room, "writerIndex", "()I", [])?.to_i64().to_u64())
+    }
+    head.push_bytes(pack.written(room)?.view_of())
+    (std.bytes.Bytes.into_vec(move head), move ends)
+}

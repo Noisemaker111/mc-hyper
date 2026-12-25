@@ -1,0 +1,299 @@
+/// The recipes of the world, read from the game's own recipe packet: stock's, or what a pack's mods made of them. One
+/// list serves the crafting grids, furnaces, stonecutter and smithing table, and is what a client is sent.
+namespace mc_proto
+
+pub const COOK_SMELTING: u8 = 1u8
+pub const COOK_BLASTING: u8 = 2u8
+pub const COOK_SMOKING: u8 = 3u8
+
+/// Recipe kinds by their number in the registry.
+///
+/// @derived net/minecraft/world/item/crafting/RecipeSerializer
+priv const KIND_SHAPED: i32 = 0
+priv const KIND_SHAPELESS: i32 = 1
+priv const KIND_SMELTING: i32 = 15
+priv const KIND_CAMPFIRE: i32 = 18
+priv const KIND_STONECUTTING: i32 = 19
+priv const KIND_SMITHING: i32 = 20
+priv const KIND_TRIM: i32 = 21
+priv const KIND_LAST: i32 = 22
+
+/// `w` is 0 for a shapeless recipe, whose `h` is how many things it takes. The cells are choices from `at` on.
+pub struct CraftRecipe {
+    pub w: u64
+    pub h: u64
+    pub at: u64
+    pub made: ItemStack
+}
+
+@derive(Copy)
+pub struct CookRecipe {
+    pub kind: u8
+    pub from: u64
+    pub made: ItemStack
+    pub ticks: i32
+}
+
+pub struct CutRecipe {
+    pub from: u64
+    pub made: ItemStack
+    /// The key of what it makes, which a client sorts its buttons by.
+    pub key: str
+}
+
+/// Nothing is made when the recipe only trims armor.
+pub struct SmithRecipe {
+    pub template: u64
+    pub base: u64
+    pub addition: u64
+    pub made: ItemStack
+}
+
+pub struct RecipeBook {
+    /// The packet that tells a client all of them.
+    pub packet: Vec<u8> = []
+    pub crafts: Vec<CraftRecipe> = []
+    pub cooks: Vec<CookRecipe> = []
+    pub cuts: Vec<CutRecipe> = []
+    pub smiths: Vec<SmithRecipe> = []
+    /// Recipes of kinds a mod's own code works.
+    pub coded: Vec<str> = []
+    /// Where each choice of items starts in `items`, and where it ends.
+    choices: Vec<(u64, u64)> = []
+    items: Vec<i32> = []
+}
+
+/// Whether a cell takes this item; a choice of nothing is a blank cell.
+///
+/// @derived net/minecraft/world/item/crafting/Ingredient.test
+pub fn RecipeBook.accepts(book: RecipeBook, choice: u64, item_id: i32) -> bool {
+    let (from, to) = book.choices[choice]
+    for i in from..to { if book.items[i] == item_id { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/item/crafting/Ingredient.isEmpty
+pub fn RecipeBook.blank(book: RecipeBook, choice: u64) -> bool { book.choices[choice].0 == book.choices[choice].1 }
+
+/// @derived net/minecraft/world/item/crafting/Ingredient.CONTENTS_STREAM_CODEC
+priv fn RecipeBook.read_choice(mut book: RecipeBook, wire: [u8], mut p: u64, mut books: BookStore) -> u64 fails { WireError } {
+    let (n, first) = read_varint(wire, p)?
+    p = first
+    let from: u64 = book.items.len()
+    for _i in 0i32..n { book.items.push(read_made(wire, mut p, mut books)?.item_id) }
+    book.choices.push((from, book.items.len()))
+    book.choices.len() - 1u64
+}
+
+/// @derived net/minecraft/world/item/ItemStack.STREAM_CODEC
+priv fn read_made(wire: [u8], mut p: u64, mut books: BookStore) -> ItemStack fails { WireError } {
+    let (st, end) = read_wire_slot_full(wire, p, mut books)?
+    p = end
+    st
+}
+
+/// @derived net/minecraft/network/FriendlyByteBuf.readVarInt
+priv fn read_count(wire: [u8], mut p: u64) -> i32 fails { WireError } {
+    let (n, end) = read_varint(wire, p)?
+    p = end
+    n
+}
+
+/// @derived net/minecraft/network/FriendlyByteBuf.readUtf
+priv fn read_name(wire: [u8], mut p: u64) -> str fails { WireError } {
+    let (text, end) = read_string(wire, p)?
+    p = end
+    text
+}
+
+/// Reads one recipe of the packet. False when its kind is a mod's own, whose data only the mod can read.
+///
+/// @derived net/minecraft/world/item/crafting/RecipeHolder.STREAM_CODEC
+priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut books: BookStore) -> bool fails { WireError } {
+    let name: str = read_name(wire, mut p)?
+    let kind: i32 = read_count(wire, mut p)?
+    if kind < 0 || kind > KIND_LAST {
+        book.coded.push(name)
+        return false
+    }
+    if kind == KIND_SMITHING || kind == KIND_TRIM {
+        let template: u64 = book.read_choice(wire, mut p, mut books)?
+        let base: u64 = book.read_choice(wire, mut p, mut books)?
+        let addition: u64 = book.read_choice(wire, mut p, mut books)?
+        let made: ItemStack = if kind == KIND_SMITHING { read_made(wire, mut p, mut books)? } else { ItemStack.empty() }
+        book.smiths.push(SmithRecipe { template, base, addition, made })
+        return true
+    }
+    if kind > KIND_SHAPELESS && kind < KIND_SMELTING || kind == KIND_LAST {
+        // The game's own coded recipes are only named: `special_result` makes them.
+        let _category: i32 = read_count(wire, mut p)?
+        return true
+    }
+    let _group: str = read_name(wire, mut p)?
+    if kind == KIND_STONECUTTING {
+        let from: u64 = book.read_choice(wire, mut p, mut books)?
+        let made: ItemStack = read_made(wire, mut p, mut books)?
+        let key: str = if books.pack.at(made.item_id) is .Some(i) { books.pack.items[i].key.clone() } else { item_key(made.item_id, made.data) }
+        book.cuts.push(CutRecipe { from, made, key })
+        return true
+    }
+    let _category: i32 = read_count(wire, mut p)?
+    if kind >= KIND_SMELTING {
+        let from: u64 = book.read_choice(wire, mut p, mut books)?
+        let made: ItemStack = read_made(wire, mut p, mut books)?
+        // The experience, four bytes.
+        p += 4u64
+        let ticks: i32 = read_count(wire, mut p)?
+        if kind < KIND_CAMPFIRE { book.cooks.push(CookRecipe { kind: (kind - KIND_SMELTING + 1).to_i64().to_u64().to_u8(), from, made, ticks }) }
+        return true
+    }
+    let w: u64 = if kind == KIND_SHAPED { read_count(wire, mut p)?.to_i64().to_u64() } else { 0u64 }
+    let h: u64 = read_count(wire, mut p)?.to_i64().to_u64()
+    let at: u64 = book.choices.len()
+    for _i in 0u64..(if w == 0u64 { h } else { w * h }) { let _cell: u64 = book.read_choice(wire, mut p, mut books)? }
+    let made: ItemStack = read_made(wire, mut p, mut books)?
+    if kind == KIND_SHAPED { p += 1u64 }
+    book.crafts.push(CraftRecipe { w, h, at, made })
+    true
+}
+
+/// Reads a recipe packet. `ends` is where each recipe ends in it, for a list with kinds only a mod can read; the game's own
+/// needs none.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
+pub fn RecipeBook.read(packet: [u8], ends: [u64], mut books: BookStore) -> RecipeBook fails { WireError } {
+    let book = RecipeBook {}
+    let p: u64 = 0u64
+    let count: u64 = read_count(packet, mut p)?.to_i64().to_u64()
+    for i in 0u64..count {
+        let whole: bool = book.read_one(packet, mut p, mut books)?
+        if i < ends.len() {
+            if whole && p != ends[i] { fail .InvalidData }
+            p = ends[i]
+        } else if !whole { fail .InvalidData }
+    }
+    if p != packet.len() { fail .InvalidData }
+    book.cuts.sort_by { a, b => if a.key < b.key { .Less } else if b.key < a.key { .Greater } else { .Equal } }
+    book.packet = packet.to_vec()
+    book
+}
+
+/// The game's own recipes, as a stock server sends them.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+pub fn RecipeBook.stock() -> RecipeBook {
+    let packet = std.bytes.Bytes.with_capacity(131072u64)
+    for part in recipe_packet_hex_1211() { packet.push_bytes(hex_bytes(part).view_of()) }
+    (try RecipeBook.read(packet.view_of(), [], mut BookStore {})) .unwrap_or(RecipeBook {})
+}
+
+/// The world crafts, cooks and cuts by this book from now on.
+///
+/// @derived net/minecraft/world/item/crafting/RecipeManager.apply
+pub fn WorldHost.use_recipes(mut host: WorldHost, move book: RecipeBook) {
+    host.loot.smelts.clear()
+    for r in book.cooks.view_of() {
+        if r.kind != COOK_SMELTING { continue }
+        let (from, to) = book.choices[r.from]
+        for i in from..to { if host.loot.smelts.lookup(book.items[i]).is_none() { host.loot.smelts.insert(book.items[i], r.made.item_id) } }
+    }
+    host.books.recipes = move book
+}
+
+/// Sends the client every recipe, which its recipe book, stonecutter and smithing table read.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+pub fn send_recipes(mut conn: ConnState, book: RecipeBook) { send_packet(mut conn, S2C_UPDATE_RECIPES, book.packet.view_of()) }
+
+/// @derived net/minecraft/world/item/crafting/ShapedRecipePattern.matches
+priv fn RecipeBook.fits(book: RecipeBook, r: CraftRecipe, grid: [ItemStack], dim: u64, top: u64, left: u64, mirrored: bool) -> bool {
+    for y in 0u64..r.h {
+        for x in 0u64..r.w {
+            let choice: u64 = r.at + y * r.w + (if mirrored { r.w - 1u64 - x } else { x })
+            let item: ItemStack = grid[(top + y) * dim + left + x]
+            if item.is_empty() != book.blank(choice) || !item.is_empty() && !book.accepts(choice, item.item_id) { return false }
+        }
+    }
+    true
+}
+
+/// Gives every one of `items` its own ingredient of a shapeless recipe, backtracking.
+///
+/// @derived net/minecraft/world/item/crafting/ShapelessRecipe.matches
+priv fn RecipeBook.assign(book: RecipeBook, r: CraftRecipe, items: [i32], next: u64, used: u64) -> bool {
+    if next == items.len() { return true }
+    for i in 0u64..r.h {
+        let bit: u64 = 1u64 << i
+        if used & bit == 0u64 && book.accepts(r.at + i, items[next]) && book.assign(r, items, next + 1u64, used | bit) { return true }
+    }
+    false
+}
+
+/// What a `dim` x `dim` grid makes.
+///
+/// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
+pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Option<ItemStack> {
+    if grid.len() < dim * dim { return .None }
+    let (top, left, bottom, right): (u64, u64, u64, u64) = (dim, dim, 0u64, 0u64)
+    let items = Vec.with_capacity<i32>(9u64)
+    for y in 0u64..dim {
+        for x in 0u64..dim {
+            let item: ItemStack = grid[y * dim + x]
+            if item.is_empty() { continue }
+            items.push(item.item_id)
+            top = std.num.min(top, y)
+            bottom = std.num.max(bottom, y)
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+        }
+    }
+    if items.is_empty() { return .None }
+    let w: u64 = right - left + 1u64
+    let h: u64 = bottom - top + 1u64
+    for r in book.crafts.view_of() {
+        let makes: bool = if r.w == 0u64 { r.h == items.len() && book.assign(r, items.view_of(), 0u64, 0u64) } else { r.w == w && r.h == h && (book.fits(r, grid, dim, top, left, false) || book.fits(r, grid, dim, top, left, true)) }
+        if makes { return .Some(r.made) }
+    }
+    .None
+}
+
+/// What a cooker of `kind` makes of `item_id`.
+///
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.serverTick
+pub fn RecipeBook.cooked(book: RecipeBook, item_id: i32, kind: u8) -> Option<CookRecipe> {
+    for r in book.cooks.view_of() { if r.kind == kind && book.accepts(r.from, item_id) { return .Some(r) } }
+    .None
+}
+
+/// What a stonecutter makes of `item_id`, in the order the client numbers its buttons.
+///
+/// @derived net/minecraft/world/inventory/StonecutterMenu.setupRecipeList
+pub fn RecipeBook.cuts_of(book: RecipeBook, item_id: i32) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    for r in book.cuts.view_of() { if book.accepts(r.from, item_id) { out.push(r.made) } }
+    out
+}
+
+/// What a smithing table makes `base` into.
+///
+/// @derived net/minecraft/world/item/crafting/SmithingTransformRecipe.matches
+pub fn RecipeBook.smithed(book: RecipeBook, template: i32, base: i32, addition: i32) -> Option<ItemStack> {
+    for r in book.smiths.view_of() { if !r.made.is_empty() && book.accepts(r.template, template) && book.accepts(r.base, base) && book.accepts(r.addition, addition) { return .Some(r.made) } }
+    .None
+}
+
+/// Whether the `slot`th slot of a smithing table takes this item in any recipe.
+///
+/// @derived net/minecraft/world/inventory/SmithingMenu.createInputSlotDefinitions
+pub fn RecipeBook.smith_takes(book: RecipeBook, slot: u64, item_id: i32) -> bool {
+    for r in book.smiths.view_of() { if book.accepts(if slot == 0u64 { r.template } else if slot == 1u64 { r.base } else { r.addition }, item_id) { return true } }
+    false
+}
+
+test "every stock recipe is read from the packet a stock server sends" {
+    let book = RecipeBook.stock()
+    assert book.crafts.len() == 887u64
+    assert book.cooks.len() == 103u64
+    assert book.cuts.len() == 250u64
+    assert book.coded.is_empty()
+}

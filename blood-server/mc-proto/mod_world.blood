@@ -47,6 +47,8 @@ pub struct PackSide {
     taking: bool = false
     /// Kinds of entity a mod put in the world that the Blood server cannot take over, each said once.
     refused: Set<str> = Set.new()
+    /// The command list of the game and the mods, as the pack makes it for a player who is an operator and for one who is not.
+    commands: Map<bool, Vec<u8>> = Map.new()
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -188,10 +190,15 @@ pub fn ModPack.written(mut pack: ModPack, buffer: u32) -> Vec<u8> needs { std.sy
 /// Makes the levels the mods work in, on the Blood world, and tells the mods the server has started.
 ///
 /// @derived net/minecraft/server/dedicated/DedicatedServer.initServer, net/minecraft/server/MinecraftServer.loadLevel
-priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let server = host.pack.vm.view_of()[0u64].state.image.server
     for name in ["net/minecraft/class_3218", "net/minecraft/class_3215", "net/minecraft/class_2818", "net/minecraft/class_1923", "net/minecraft/class_2540", "net/minecraft/class_2902", "net/minecraft/class_2586", "net/minecraft/class_2338", "net/minecraft/class_7869", "io/netty/buffer/Unpooled"] { host.pack.game_class(name)? }
     host.books.pack.tags = host.pack.read_tags()?
+    let (packet, ends) = host.pack.read_recipes()?
+    let read = try RecipeBook.read(packet.view_of(), ends.view_of(), mut host.books)
+    let .Ok(recipes) = read else { fail .Stopped { why: "the pack's recipes cannot be read" } }
+    if !recipes.coded.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: ${recipes.coded.len()} recipes are of mods' own kinds and do not craft yet: ${std.text.join(recipes.coded, " ")}") }
+    host.use_recipes(move recipes)
     host.pack.let_go()
     pack_event(mut host, "SERVER_STARTING", "onServerStarting", server)?
     let registries = host.pack.vm.view_of()[0u64].object_field(server, "field_25132")
@@ -225,7 +232,7 @@ priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) ne
 /// Starts the mods' side of the world. "" or what stopped it.
 ///
 /// @derived net/minecraft/server/MinecraftServer.loadLevel
-pub fn pack_open_world(mut host: WorldHost) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn pack_open_world(mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let made = try pack_levels(mut host)
     host.pack.let_go()
     if made is .Err(.Stopped { why }) { return why.clone() }
@@ -246,10 +253,12 @@ priv fn pack_feed(mut host: WorldHost, conn_id: u64, packet_id: i32, payload: [u
     if !gone.is_empty() { fail .Stopped { why: gone } }
 }
 
-/// Packets the layer writes that are the Blood server's to send: it answers for the player's state itself.
+/// The packets of a join that are the layer's to write, by class: the mods' own, bundles, the unlocked recipes
+/// and what the layer needs an answer to. The Blood server answers for everything else itself, so none of it is written.
 ///
 /// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
-priv fn passes_at_join(packet_id: i32) -> bool { packet_id == S2C_CUSTOM_PAYLOAD || packet_id == 0x41 || packet_id == 0x4b }
+priv const JOIN_WRITES: str = "class_2658 class_8042 class_2713 class_2708 class_2661"
+priv const COMMANDS_PACKET: str = "class_2641"
 
 /// Puts the player's double into the layer's world: the client has finished configuring.
 ///
@@ -261,7 +270,13 @@ priv fn pack_enter(mut conn: ConnState, mut host: WorldHost) needs { std.sys.Fs,
     let numbers = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1297", "field_5978")
     let last = host.pack.number(numbers, "get", "()I", [])?
     let _set = pack_call(mut host, numbers, "set", "(I)V", [.Int { v: conn.entity_id - 1 }])?
-    pack_feed(mut host, conn_id, 0x03, [])?
+    let operator: bool = host.is_operator(conn)
+    let listed: bool = host.pack.side.commands.contains(operator)
+    for name in JOIN_WRITES.split(" ") { host.pack.vm[0u64].state.image.world.heard.insert("net/minecraft/$name") }
+    if !listed { host.pack.vm[0u64].state.image.world.heard.insert("net/minecraft/$COMMANDS_PACKET") }
+    let fed = try pack_feed(mut host, conn_id, 0x03, [])
+    host.pack.vm[0u64].state.image.world.heard.clear()
+    fed?
     let _back = pack_call(mut host, numbers, "set", "(I)V", [.Int { v: std.num.max(last, conn.entity_id) }])?
     let server = host.pack.vm.view_of()[0u64].state.image.server
     let list = host.pack.vm.view_of()[0u64].object_field(server, "field_4550")
@@ -272,9 +287,9 @@ priv fn pack_enter(mut conn: ConnState, mut host: WorldHost) needs { std.sys.Fs,
     host.pack.side.players.push(PackPlayer { conn_id, player, held: Vec.filled<ItemStack>(SHARED_SLOTS, ItemStack.empty()) })
     let .Some(join) = host.pack.join_of(conn_id) else { return }
     for p in host.pack.drain(join)?.view_of() {
-        if p.packet_id == S2C_SYNC_PLAYER_POS { pack_confirm(mut host, conn_id, p.payload.view_of())? }
-        if passes_at_join(p.packet_id) { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
+        if p.packet_id == S2C_COMMANDS { host.pack.side.commands.insert(operator, p.payload.clone()) } else if p.packet_id == S2C_SYNC_PLAYER_POS { pack_confirm(mut host, conn_id, p.payload.view_of())? } else { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
     }
+    if host.pack.side.commands.get_view(operator) is .Some(list) { send_packet(mut conn, S2C_COMMANDS, list.view_of()) }
 }
 
 /// Tells the layer its client has gone where it was sent.
@@ -713,6 +728,17 @@ pub fn pack_break(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos,
 pub fn pack_packet(mut slots: Vec<SessionSlot>, idx: u64, packet_id: i32, payload: [u8], mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if pack_player_at(host, slots[idx].conn.id).is_none() { return }
     pack_deed(mut slots, idx, .Packet { id: packet_id, payload: payload.to_vec() }, mut host)
+}
+
+/// A command only the pack's mods know, answered by them. False when it is the game's own or no pack runs.
+///
+/// @derived net/minecraft/network/protocol/game/ServerboundChatCommandPacket
+pub fn pack_command(mut slots: Vec<SessionSlot>, idx: u64, line: str, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack_player_at(host, slots[idx].conn.id).is_none() || command_level(line.split(" ").view_of()[0u64]).is_some() { return false }
+    let packet = std.bytes.Bytes.with_capacity(line.len() + 2u64)
+    write_string(mut packet, line)
+    pack_deed(mut slots, idx, .Packet { id: C2S_CHAT_COMMAND, payload: std.bytes.Bytes.into_vec(move packet) }, mut host)
+    true
 }
 
 /// The client has finished configuring: its double enters the mods' world.

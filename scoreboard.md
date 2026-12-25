@@ -35,7 +35,7 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 ## Door two: the pack's mods on the Blood server (2026-12-25)
 
-**Unchecked builder's self-test, no locked scorer yet: 47 of 140** (`bun door-two/score.ts`: Fabric 47 of 71, NeoForge 0 of 69, refused). On the Fabric pack all 50 mods start inside the Blood server, their 44 blocks and 55 items are in the Blood world, and the recorded packet player joins through the mods' own code, then places, opens, uses and removes a Waystone. While playing, 11 to 30% of about 9 processor seconds (the machine was busy) was the Blood engine's; the rest was Mojang's compiled classes and the mods. Starting costs 77 processor seconds (Java: 81), nearly all in that layer. No stock client has joined. [What is missing](door-two/README.md#what-works-and-what-is-missing).
+**Unchecked builder's self-test, no locked scorer yet: 48 of 140** (`bun door-two/score.ts`: Fabric 48 of 71, NeoForge 0 of 69, refused). On the Fabric pack all 50 mods start inside the Blood server, their 44 blocks and 55 items are in the Blood world, and the recorded packet player joins through the mods' own code, then places, opens, uses and removes a Waystone. The mods' recipes are in the Blood engine's own book, and a player's recipe and command lists match Java's byte for byte. While playing, a third of about 7 processor seconds was the Blood engine's; the rest was Mojang's compiled classes and the mods. Starting costs 77 processor seconds (Java: 81), nearly all in that layer. No stock client has joined. [What is missing](door-two/README.md#what-works-and-what-is-missing).
 
 ## The fallback: Mojang's server on `blood-jvm`, a Fabric pack (2026-12-25)
 

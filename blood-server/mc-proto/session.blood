@@ -83,7 +83,6 @@ fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
 /// distance around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
 /// 9-slot hotbar, health/food, world time, and weather state.
 priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
-    let view_dist: i32 = if cfg.chunk_radius + 2 > 8 { cfg.chunk_radius + 2 } else { 8 }
     // A drop-in folder restores the saved player; one with no file starts empty at spawn.
     conn.x = host.spawn_x
     conn.y = host.spawn_y
@@ -107,7 +106,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
-    let login = encode_play_login_in(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat, conn.dimension)
+    let login = encode_play_login_in(conn.entity_id, cfg.max_players, cfg.chunk_radius, conn.game_mode.to_u8(), host.rules.flat, conn.dimension, cfg.simulation_distance, host.seed)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     send_difficulty(mut conn, host.rules.difficulty)
     send_own_abilities(mut conn)
@@ -128,12 +127,12 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
             })
         }
     }
-    // A pack's own lists hold what its mods add (`pack_enter`).
+    // A pack's own list holds what its mods add (`pack_enter`).
     if !host.pack.runs() {
         let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
         send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
-        send_recipes(mut conn)
     }
+    send_recipes(mut conn, host.books.recipes)
     send_scoreboard(mut conn, host.scores)
 
     // 3. SetHeldItemS2C (0x53) + the whole inventory (0x13) + SetHealthS2C (0x5D)
@@ -180,6 +179,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     pos.push_byte(0u8) // flags
     write_varint(mut pos, conn.teleport_id)
     send_packet(mut conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+    send_packet(mut conn, S2C_SERVER_DATA, encode_server_data(cfg.motd).view_of())
     enter_end_fight(mut conn, mut host)
 
     // 12. PlayKeepAliveS2C (0x26)

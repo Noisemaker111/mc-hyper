@@ -56,6 +56,7 @@ pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_KEEP_ALIVE: i32 = 0x26
 pub const S2C_CHUNK_DATA: i32 = 0x27
 pub const S2C_LOGIN: i32 = 0x2b
+pub const S2C_SERVER_DATA: i32 = 0x4b
 pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_OPEN_SCREEN: i32 = 0x33
@@ -620,19 +621,7 @@ pub fn build_shared_payloads() -> SharedPayloads {
     }
 }
 
-/// Encodes `VanillaPlayLoginS2C` (0x2B) declaring all 3 dimensions (`overworld`, `the_nether`,
-/// `the_end`) with explicit `game_mode` (`0=survival, 1=creative`).
-pub fn encode_play_login_with_mode(
-    entity_id: i32,
-    max_players: i32,
-    view_distance: i32,
-    game_mode: u8,
-    flat: bool,
-) -> Vec<u8> {
-    encode_play_login_in(entity_id, max_players, view_distance, game_mode, flat, DIM_OVERWORLD)
-}
-
-/// The same, for a player who was saved in dimension `dim`.
+/// What a client is told first, for a player who was saved in dimension `dim`.
 ///
 /// @derived net/minecraft/network/protocol/game/CommonPlayerSpawnInfo.write
 pub fn encode_play_login_in(
@@ -642,6 +631,8 @@ pub fn encode_play_login_in(
     game_mode: u8,
     flat: bool,
     dim: u8,
+    simulation_distance: i32,
+    seed: u64,
 ) -> Vec<u8> {
     let login = std.bytes.Bytes.with_capacity(192u64)
     write_i32_be(mut login, entity_id)
@@ -652,13 +643,13 @@ pub fn encode_play_login_in(
     write_string(mut login, "minecraft:the_end")
     write_varint(mut login, max_players)
     write_varint(mut login, view_distance)
-    write_varint(mut login, view_distance)
+    write_varint(mut login, simulation_distance)
     write_bool(mut login, false) // reduced_debug_info
     write_bool(mut login, true) // enable_respawn_screen
     write_bool(mut login, false) // do_limited_crafting
     write_varint(mut login, dim_registry_type_id(dim))
     write_string(mut login, dim_resource_name(dim))
-    write_i64_be(mut login, 0i64) // hashed_seed
+    write_i64_be(mut login, hashed_seed(seed))
     login.push_byte(game_mode)
     login.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut login, false) // is_debug
@@ -669,9 +660,28 @@ pub fn encode_play_login_in(
     std.bytes.Bytes.into_vec(move login)
 }
 
-/// Encodes `VanillaPlayLoginS2C` (0x2B) defaulting to creative mode (`1`).
-pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -> Vec<u8> {
-    encode_play_login_with_mode(entity_id, max_players, view_distance, 1u8, false)
+/// What a client is told of the world's seed: enough to blend biomes, not to find the seed.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.obfuscateSeed
+pub fn hashed_seed(seed: u64) -> i64 {
+    let raw: Vec<u8> = []
+    for i in 0u64..8u64 { raw.push(((seed >> (i * 8u64)) & 255u64).to_u8()) }
+    let digest = std.crypto.sha256(raw.view_of())
+    let out: u64 = 0u64
+    for i in 0u64..8u64 { out |= digest[i].to_u64() << (i * 8u64) }
+    out.to_i64()
+}
+
+/// The server's words for itself, with no icon.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundServerDataPacket.STREAM_CODEC
+pub fn encode_server_data(motd: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(motd.len() + 8u64)
+    out.push_byte(anvil.TAG_STRING)
+    out.push_u16_be(motd.len().to_u16())
+    out.push_bytes(std.bytes.of_str(motd).view_of())
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes `SystemChatMessageS2C` (0x6C) with anonymous network NBT text.
@@ -1277,7 +1287,7 @@ pub fn encode_set_experience(bar: f32, level: i32, total_xp: i32) -> Vec<u8> {
 pub fn encode_respawn_for_dim(
     dim_type_id: i32,
     dim_name: str,
-    hashed_seed: i64,
+    seed: u64,
     game_mode: u8,
     data_kept: u8,
     flat: bool,
@@ -1285,7 +1295,7 @@ pub fn encode_respawn_for_dim(
     let out = std.bytes.Bytes.with_capacity(64u64)
     write_varint(mut out, dim_type_id)
     write_string(mut out, dim_name)
-    write_i64_be(mut out, hashed_seed)
+    write_i64_be(mut out, hashed_seed(seed))
     out.push_byte(game_mode)
     out.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut out, false) // is_debug

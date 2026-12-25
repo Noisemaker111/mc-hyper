@@ -1,11 +1,7 @@
-/// Lookups over the stock recipe and item tables in `recipes_1211.blood`.
+/// What the crafting windows do around the recipes of `recipe_book.blood`, with the item tables in `recipes_1211.blood`.
 ///
 /// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
 namespace mc_proto
-
-pub const COOK_SMELTING: u8 = 1u8
-pub const COOK_BLASTING: u8 = 2u8
-pub const COOK_SMOKING: u8 = 3u8
 
 /// Position of `value` in an ascending table.
 ///
@@ -19,88 +15,6 @@ pub fn table_find(table: [u16], value: i32) -> Option<u64> {
         let mid: u64 = (lo + hi) / 2u64
         if table[mid] == want { return .Some(mid) }
         if table[mid] < want { lo = mid + 1u64 } else { hi = mid }
-    }
-    .None
-}
-
-/// Whether ingredient set `set` accepts `item_id`; set 0 is a blank cell.
-///
-/// @derived net/minecraft/world/item/crafting/Ingredient.test
-pub fn ingredient_has(set: u16, item_id: i32) -> bool {
-    let s: u64 = set.to_u64()
-    for i in SET_START[s].to_u64()..SET_START[s + 1u64].to_u64() {
-        if SET_ITEMS[i].to_i32() == item_id { return true }
-    }
-    false
-}
-
-/// @derived net/minecraft/world/item/crafting/ShapedRecipePattern.matches
-priv fn shaped_matches(recipe: u64, grid: [ItemStack], dim: u64, top: u64, left: u64, mirrored: bool) -> bool {
-    let w: u64 = CRAFT_W[recipe].to_u64()
-    let h: u64 = CRAFT_H[recipe].to_u64()
-    let at: u64 = CRAFT_AT[recipe].to_u64()
-    for r in 0u64..h {
-        for c in 0u64..w {
-            let col: u64 = if mirrored { w - 1u64 - c } else { c }
-            let set: u16 = CRAFT_CELLS[at + r * w + col]
-            let item: ItemStack = grid[(top + r) * dim + left + c]
-            if set == 0u16 {
-                if !item.is_empty() { return false }
-            } else if item.is_empty() || !ingredient_has(set, item.item_id) {
-                return false
-            }
-        }
-    }
-    true
-}
-
-/// Gives every one of `items` its own ingredient of a shapeless recipe, backtracking.
-///
-/// @derived net/minecraft/world/item/crafting/ShapelessRecipe.matches
-priv fn assign(recipe: u64, items: [i32], next: u64, used: u64) -> bool {
-    if next == items.len() { return true }
-    let at: u64 = CRAFT_AT[recipe].to_u64()
-    for i in 0u64..CRAFT_H[recipe].to_u64() {
-        let bit: u64 = 1u64 << i
-        if used & bit == 0u64 && ingredient_has(CRAFT_CELLS[at + i], items[next]) && assign(recipe, items, next + 1u64, used | bit) {
-            return true
-        }
-    }
-    false
-}
-
-/// The recipe a `dim` x `dim` grid makes, by index into the crafting table.
-///
-/// @derived net/minecraft/world/item/crafting/ShapedRecipePattern.matches
-pub fn match_crafting(grid: [ItemStack], dim: u64) -> Option<u64> {
-    if grid.len() < dim * dim { return .None }
-    let top: u64 = dim
-    let left: u64 = dim
-    let bottom: u64 = 0u64
-    let right: u64 = 0u64
-    let items = Vec.with_capacity<i32>(9u64)
-    for r in 0u64..dim {
-        for c in 0u64..dim {
-            let item: ItemStack = grid[r * dim + c]
-            if item.is_empty() { continue }
-            items.push(item.item_id)
-            if r < top { top = r }
-            if r > bottom { bottom = r }
-            if c < left { left = c }
-            if c > right { right = c }
-        }
-    }
-    if items.is_empty() { return .None }
-    let w: u64 = right - left + 1u64
-    let h: u64 = bottom - top + 1u64
-    for recipe in 0u64..CRAFT_OUT.len() {
-        if CRAFT_W[recipe] == 0u8 {
-            if CRAFT_H[recipe].to_u64() == items.len() && assign(recipe, items.view_of(), 0u64, 0u64) { return .Some(recipe) }
-        } else if CRAFT_W[recipe].to_u64() == w && CRAFT_H[recipe].to_u64() == h
-            && (shaped_matches(recipe, grid, dim, top, left, false) || shaped_matches(recipe, grid, dim, top, left, true))
-        {
-            return .Some(recipe)
-        }
     }
     .None
 }
@@ -125,11 +39,6 @@ pub fn repaired_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
     let data = ItemData { damage: merged_damage(id, pair[0].data.damage, pair[1].data.damage, 5) }
     set_enchants(mut data, curses.view_of())
     .Some(ItemStack { item_id: id, count: 1, data })
-}
-
-/// @derived net/minecraft/world/item/crafting/CraftingRecipe.assemble
-pub fn crafting_result(recipe: u64) -> ItemStack {
-    ItemStack { item_id: CRAFT_OUT[recipe].to_i32(), count: CRAFT_N[recipe].to_i32() }
 }
 
 /// What a crafted-with item leaves behind (an emptied bucket or bottle), or 0.
@@ -179,47 +88,12 @@ pub fn return_to_inventory(mut inv: Vec<ItemStack>, from: ItemStack) -> i32 {
     from.count - left
 }
 
-/// Output and cook time of `item_id` in a furnace of `kind`.
-///
-/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.serverTick
-pub fn cooking_result(item_id: i32, kind: u8) -> Option<(i32, i16)> {
-    for i in 0u64..COOK_OUT.len() {
-        if COOK_KIND[i] == kind && ingredient_has(COOK_SET[i], item_id) {
-            return .Some((COOK_OUT[i].to_i32(), COOK_TICKS[i].to_i64().to_i16()))
-        }
-    }
-    .None
-}
-
 /// Ticks one item burns as furnace fuel; 0 for anything that does not.
 ///
 /// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.getBurnDuration
 pub fn fuel_ticks(item_id: i32) -> i16 {
     let .Some(at) = table_find(FUEL_ITEM, item_id) else { return 0i16 }
     FUEL_TICKS[at].to_i64().to_i16()
-}
-
-/// Stonecutting recipes for `item_id`, in the order the client numbers its buttons.
-///
-/// @derived net/minecraft/world/inventory/StonecutterMenu.setupRecipeList
-pub fn stonecuts_of(item_id: i32) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0u64..CUT_OUT.len() {
-        if ingredient_has(CUT_SET[i], item_id) { out.push(i) }
-    }
-    out
-}
-
-/// The item a smithing table upgrades `base` into.
-///
-/// @derived net/minecraft/world/item/crafting/SmithingTransformRecipe.matches
-pub fn smithing_result(template: i32, base: i32, addition: i32) -> Option<i32> {
-    for i in 0u64..SMITH_OUT.len() {
-        if ingredient_has(SMITH_TEMPLATE[i], template) && ingredient_has(SMITH_BASE[i], base) && ingredient_has(SMITH_ADDITION[i], addition) {
-            return .Some(SMITH_OUT[i].to_i32())
-        }
-    }
-    .None
 }
 
 /// @derived net/minecraft/world/item/armortrim/TrimPatterns.getFromTemplate
@@ -246,30 +120,29 @@ pub fn trimmed(template: ItemStack, base: ItemStack, addition: ItemStack) -> Ite
     out
 }
 
-/// Crafts one `name` from what `inv` holds, through any stock recipe it can supply.
+/// Crafts one `name` from what `inv` holds, through any recipe it can supply.
 ///
 /// @derived net/minecraft/recipebook/ServerPlaceRecipe.recipeClicked
-pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, name: str) -> Result<str, str> {
+pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, name: str, book: RecipeBook) -> Result<str, str> {
     let short: str = if name == "sticks" { "stick" } else { name.clone() }
     let .Some(out) = parse_item_name_1211(short) else {
         return .Err("Unknown recipe '${name}'. Try: oak_planks, stick, crafting_table, chest, furnace, bricks, torch, wooden_pickaxe, stone_pickaxe, iron_pickaxe, diamond_pickaxe")
     }
     let wanted: str = item_name_1211(out)
     let known = false
-    for recipe in 0u64..CRAFT_OUT.len() {
-        if CRAFT_OUT[recipe].to_i32() != out { continue }
+    for r in book.crafts.view_of() {
+        if r.made.item_id != out { continue }
         known = true
-        let at: u64 = CRAFT_AT[recipe].to_u64()
-        let cells: u64 = if CRAFT_W[recipe] == 0u8 { CRAFT_H[recipe].to_u64() } else { CRAFT_W[recipe].to_u64() * CRAFT_H[recipe].to_u64() }
+        let cells: u64 = if r.w == 0u64 { r.h } else { r.w * r.h }
         let trial = inv.clone()
         let supplied = true
         let used = ""
         for i in 0u64..cells {
-            let set: u16 = CRAFT_CELLS[at + i]
-            if set == 0u16 { continue }
+            let choice: u64 = r.at + i
+            if book.blank(choice) { continue }
             let found: u64 = trial.len()
             for s in 0u64..trial.len() {
-                if !trial[s].is_empty() && ingredient_has(set, trial[s].item_id) {
+                if !trial[s].is_empty() && book.accepts(choice, trial[s].item_id) {
                     found = s
                     break
                 }
@@ -283,7 +156,7 @@ pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, name: str) -> Result<str, st
             if trial[found].count <= 0 { trial[found] = ItemStack.empty() }
         }
         if !supplied { continue }
-        let made: i32 = CRAFT_N[recipe].to_i32()
+        let made: i32 = r.made.count
         let (added, _) = hotbar_add_item(mut trial, out, made)
         if added < made { return .Err("Need a free slot to craft ${wanted}") }
         for s in 0u64..inv.len() {

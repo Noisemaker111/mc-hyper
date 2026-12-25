@@ -89,10 +89,26 @@ priv fn bind_image_methods(mut vm: Vm, cid: u32) {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
         if !(if world { world_answers(owner, m.name) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
         let flags = m.access_flags
+        if owner == GAME_CONNECTION { keep_own_code(mut vm, c, i) }
         vm.classes[c].methods[i].access_flags = flags | ACC_NATIVE
         vm.classes[c].methods[i].has_code = false
         vm.classes[c].methods[i].bytecode = []
     }
+}
+
+/// Keeps a method's code under another name, for the method that takes its place to call.
+/// @derived JVM TI SetNativeMethodPrefix
+priv fn keep_own_code(mut vm: Vm, c: u64, i: u64) {
+    let m = vm.classes.view_of()[c].methods.view_of()[i]
+    let name = "$OWN_CODE${m.name}"
+    let key = "$name${m.descriptor}"
+    let kept = LoadedMethod {
+        name, descriptor: m.descriptor.clone(), full_key: "${vm.classes.view_of()[c].name}.$key", access_flags: m.access_flags, has_code: m.has_code,
+        max_stack: m.max_stack, max_locals: m.max_locals, bytecode: m.bytecode.clone(), spare_code: [], exception_table: m.exception_table.clone(),
+        intrinsic: m.intrinsic, jit: 0u32, calls: 0u32,
+    }
+    vm.classes[c].method_map.insert(key, vm.classes.view_of()[c].methods.len())
+    vm.classes[c].methods.push(move kept)
 }
 
 /// @derived none
