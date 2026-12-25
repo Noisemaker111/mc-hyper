@@ -69,7 +69,4 @@ bun tools/dropin-map.ts --family gc-memory
 # List all named families or emit JSON for automated scoring
 bun tools/dropin-map.ts --list-families
 bun tools/dropin-map.ts --json --family worldgen-chunks
-
-# Unit & coverage invariant tests
-bun test tools/lib/dropin-map.test.ts
 ```
