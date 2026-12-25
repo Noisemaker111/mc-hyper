@@ -1350,8 +1350,9 @@ public class StockClient {
         lastBlow = 0;
         if (use("splash_potion[minecraft:potion_contents={potion:\"minecraft:harming\"}]", Items.SPLASH_POTION)) {
             check(until(3000, () -> lastBlow > 0), "a splash of harming hurts");
-            check(lastBlow == 5, "by what reaches from where the bottle broke: " + lastBlow);
-            dumpLines.add("harm " + lastBlow);
+            // A throw scatters, so where the bottle breaks leaves stock itself at 4 or 5.
+            check(lastBlow == 4 || lastBlow == 5, "by what reaches from where the bottle broke: " + lastBlow);
+            dumpLines.add("harm in-reach " + (lastBlow == 4 || lastBlow == 5));
             check(splashes.size() == 1, "the burst is told: " + splashes);
             check(inventory[36 + heldSlot].isEmpty(), "the bottle is thrown");
         }
