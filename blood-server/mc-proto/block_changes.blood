@@ -36,9 +36,15 @@ fn complete_block_break(
                 let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
                 wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
             }
-            if host.rules.is_on("doTileDrops") && block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                host.drops.spawn(drop_item_id, 1, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+            if host.rules.is_on("doTileDrops") {
+                let crop: Vec<ItemStack> = crop_yield(mut host, old_state)
+                if crop.is_empty() && block_state_to_drop_item(old_state) is .Some(drop_item_id) {
+                    crop.push(ItemStack { item_id: drop_item_id, count: 1 })
+                }
+                for st in crop.view_of() {
+                    host.drops.spawn_stack(st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+                }
             }
         }
     } else {

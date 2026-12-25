@@ -9,6 +9,10 @@ namespace mc_proto
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
 pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+    if composter_level(state) == 8 {
+        empty_composter(mut slots, actor_idx, pos, state, sequence, mut host)
+        return true
+    }
     let (next, stops) = use_result_1211(state)
     let dim: u8 = slots[actor_idx].conn.dimension
     if next != state {
@@ -19,6 +23,13 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
             host.swap_dim(dim)
             after_use(mut host, pos, state, next, actor)
             host.swap_dim(dim)
+            // Eating a slice swings the eater's own arm too, which only the server starts.
+            if worldgen.state_get_prop_1211(state, "bites") is .Some(_) {
+                let swing = std.bytes.Bytes.with_capacity(8u64)
+                write_varint(mut swing, actor)
+                swing.push_byte(0u8)
+                send_packet(mut slots[actor_idx].conn, S2C_ANIMATE, swing.view_of())
+            }
         }
     } else if stops {
         reject_block_change(mut slots, actor_idx, pos, sequence, host)

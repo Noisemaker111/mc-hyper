@@ -1,0 +1,184 @@
+/// Working the land: hoeing, sowing, bone meal, what a crop gives when broken, and the composter.
+///
+/// @derived net/minecraft/world/level/block/CropBlock
+namespace mc_proto
+
+/// What is sown, the block it grows into, and that block's last age.
+///
+/// @derived net/minecraft/world/level/block/CropBlock.getMaxAge
+const CROP_SEEDS: str = "wheat_seeds beetroot_seeds melon_seeds pumpkin_seeds carrot potato"
+/// @derived net/minecraft/world/level/block/CropBlock.getMaxAge
+const CROP_BLOCKS: str = "wheat beetroots melon_stem pumpkin_stem carrots potatoes"
+/// @derived net/minecraft/world/level/block/CropBlock.getMaxAge
+const CROP_AGES: [i32; 6] = [7, 3, 7, 7, 7, 7]
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+priv fn is_block(state: u16, name: str) -> bool {
+    let at: u16 = worldgen.block_default_state_1211("minecraft:$name") ?? 0u16
+    worldgen.state_id_to_block_idx_1211(state) == worldgen.state_id_to_block_idx_1211(at)
+}
+
+/// Which crop `state` is, as a place in the tables above.
+///
+/// @derived net/minecraft/world/level/block/CropBlock.getAge
+fn crop_of(state: u16) -> Option<u64> {
+    if worldgen.state_get_prop_1211(state, "age") is .None { return .None }
+    let blocks: Vec<str> = CROP_BLOCKS.split(" ")
+    for i in 0u64..blocks.len() {
+        if is_block(state, blocks[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/CropBlock.getAge
+priv fn crop_age(state: u16) -> i32 {
+    let text: str = worldgen.state_get_prop_1211(state, "age") ?? "0"
+    let age: i64 = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+    age.to_i32()
+}
+
+/// How full a composter is, 0 to 8; -1 for any other block.
+///
+/// @derived net/minecraft/world/level/block/ComposterBlock.LEVEL
+pub fn composter_level(state: u16) -> i32 {
+    let .Some(text) = worldgen.state_get_prop_1211(state, "level") else { return -1 }
+    if !is_block(state, "composter") { return -1 }
+    let n: i64 = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => -1i64,
+        std.Overflow { .. } => -1i64,
+    }
+    n.to_i32()
+}
+
+/// A full composter settles into bone meal a second after it fills.
+///
+/// @derived net/minecraft/world/level/block/ComposterBlock.tick
+pub fn ready_composter(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let _ = put_state(mut host, pos, worldgen.state_with_prop_1211(state, "level", "8"), 3u32)
+    block_sound(mut host, pos, sound_id("block.composter.ready"), 1.0f32, 1.0f32, 0)
+}
+
+/// Takes the bone meal out of a ready composter.
+///
+/// @derived net/minecraft/world/level/block/ComposterBlock.extractProduce
+pub fn empty_composter(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let next: u16 = worldgen.state_with_prop_1211(state, "level", "0")
+    change_clicked(mut slots, actor_idx, pos, state, next, sequence, mut host)
+    host.swap_dim(dim)
+    let meal: i32 = item_id_1211("bone_meal") ?? 0
+    note_drop(mut host, ItemStack { item_id: meal, count: 1 }, pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.01, pos.z.to_f64() + 0.5)
+    block_sound(mut host, pos, sound_id("block.composter.empty"), 1.0f32, 1.0f32, 0)
+    host.swap_dim(dim)
+}
+
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn change_clicked(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, was: u16, next: u16, sequence: i32, mut host: WorldHost) {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
+        broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
+        settle_change(mut host, dim, pos, was, next)
+    }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.consume
+priv fn spend_held(mut conn: ConnState, books: BookStore) {
+    if conn.game_mode == 1 { return }
+    let at: u64 = conn.held_slot.to_u64()
+    conn.hotbar[at].count -= 1
+    if conn.hotbar[at].count <= 0 { conn.hotbar[at] = ItemStack.empty() }
+    sync_hotbar_slot(mut conn, at, books)
+}
+
+/// What the held item does to the block clicked, for a hoe, seeds and bone meal; false leaves the
+/// click to ordinary placing.
+///
+/// @derived net/minecraft/world/item/HoeItem.useOn
+/// @derived net/minecraft/world/item/BoneMealItem.useOn
+pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() || slots[actor_idx].conn.game_mode >= 2 { return false }
+    let held: i32 = slots[actor_idx].conn.hotbar[at].item_id
+    let name: str = item_name_1211(held)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let above = mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
+    let open: bool = (try host.get_block_in_dim(dim, above)) is .Ok(over) && mc_world.is_air_state(over)
+    if name.ends_with("_hoe") {
+        let made: str = if is_block(state, "coarse_dirt") || is_block(state, "rooted_dirt") {
+            "dirt"
+        } else if is_block(state, "dirt") || is_block(state, "grass_block") || is_block(state, "dirt_path") {
+            "farmland"
+        } else {
+            ""
+        }
+        if made == "" || face == 0 || !open { return false }
+        change_clicked(mut slots, actor_idx, pos, state, worldgen.block_default_state_1211("minecraft:$made") ?? state, sequence, mut host)
+        let seed: i32 = host.world_age.to_i32() + slots[actor_idx].conn.entity_id
+        wear_held(mut slots[actor_idx].conn, 1, seed, host.books)
+        let actor: i32 = slots[actor_idx].conn.entity_id
+        host.swap_dim(dim)
+        block_sound(mut host, pos, sound_id("item.hoe.till"), 1.0f32, 1.0f32, actor)
+        host.swap_dim(dim)
+        return true
+    }
+    if name == "bone_meal" {
+        let .Some(crop) = crop_of(state) else { return false }
+        let age: i32 = crop_age(state)
+        if age >= CROP_AGES[crop] { return false }
+        // Beetroot takes a third of the others' step.
+        let gain: i32 = if CROP_AGES[crop] == 3 { 1 } else { 2 + (note_roll(mut host) * 4.0f32).to_f64().to_i64().to_i32() }
+        let next: i32 = std.num.min(age + gain, CROP_AGES[crop])
+        change_clicked(mut slots, actor_idx, pos, state, worldgen.state_with_prop_1211(state, "age", "$next"), sequence, mut host)
+        spend_held(mut slots[actor_idx].conn, host.books)
+        host.swap_dim(dim)
+        note_level_event(mut host, 1505, pos, 15)
+        host.swap_dim(dim)
+        return true
+    }
+    let seeds: Vec<str> = CROP_SEEDS.split(" ")
+    for i in 0u64..seeds.len() {
+        if name != seeds[i] { continue }
+        if face != 1 || !is_block(state, "farmland") || !open { return false }
+        let blocks: Vec<str> = CROP_BLOCKS.split(" ")
+        let block: str = blocks[i].clone()
+        let sown: u16 = worldgen.block_default_state_1211("minecraft:$block") ?? 0u16
+        change_clicked(mut slots, actor_idx, above, mc_world.AIR_STATE, sown, sequence, mut host)
+        spend_held(mut slots[actor_idx].conn, host.books)
+        did(mut slots[actor_idx].conn, "placed_block", block)
+        return true
+    }
+    false
+}
+
+/// What a broken crop gives; empty for a block that is not one of these crops.
+///
+/// @derived net/minecraft/data/loot/packs/VanillaBlockLoot.createCropDrops
+pub fn crop_yield(mut host: WorldHost, state: u16) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    let .Some(crop) = crop_of(state) else { return out }
+    // Stems give by their own table.
+    if crop == 2u64 || crop == 3u64 { return out }
+    let ripe: bool = crop_age(state) >= CROP_AGES[crop]
+    let extra: i32 = 0
+    if ripe {
+        for _ in 0u64..3u64 {
+            if note_roll(mut host) < 0.5714286f32 { extra += 1 }
+        }
+    }
+    let seeds: Vec<str> = CROP_SEEDS.split(" ")
+    let seed: i32 = item_id_1211(seeds[crop].clone()) ?? 0
+    if crop < 2u64 {
+        if ripe {
+            let grown: str = if crop == 0u64 { "wheat" } else { "beetroot" }
+            out.push(ItemStack { item_id: item_id_1211(grown) ?? 0, count: 1 })
+        }
+        out.push(ItemStack { item_id: seed, count: 1 + extra })
+    } else {
+        // Carrots and potatoes are their own seed.
+        out.push(ItemStack { item_id: seed, count: if ripe { 2 + extra } else { 1 } })
+    }
+    out
+}
