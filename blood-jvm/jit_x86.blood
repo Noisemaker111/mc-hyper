@@ -1,16 +1,18 @@
-/// The x86-64 encodings the baseline compiler emits. Memory operands are `[base + disp32]` with a base of `rbx`,
-/// `r14` or `r15`, none of which needs a SIB byte.
+/// The x86-64 encodings the baseline compiler emits. Memory operands are `[base + disp32]`; no base used here needs
+/// a SIB byte.
 namespace jvm
 
 priv const RAX: u8 = 0u8
 priv const RCX: u8 = 1u8
 priv const RDX: u8 = 2u8
+priv const RSI: u8 = 6u8
+priv const RDI: u8 = 7u8
 /// The frame's local variables.
 priv const LOCALS: u8 = 3u8
-/// The base of the operand arena, its top, and the back-edge budget.
+/// The base of the operand arena, its top, and the context `jit.blood` passes in.
 priv const STACK: u8 = 12u8
 priv const TOP: u8 = 14u8
-priv const BUDGET: u8 = 15u8
+priv const CONTEXT: u8 = 15u8
 
 priv const CC_E: u8 = 0x4u8
 priv const CC_NE: u8 = 0x5u8
@@ -21,6 +23,8 @@ priv const CC_G: u8 = 0xfu8
 priv const CC_A: u8 = 0x7u8
 priv const CC_B: u8 = 0x2u8
 priv const CC_P: u8 = 0xau8
+priv const CC_AE: u8 = 0x3u8
+priv const CC_BE: u8 = 0x6u8
 
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit(mut out: Vec<u8>, bytes: [u8]) {
@@ -119,9 +123,10 @@ priv fn emit_prologue(mut out: Vec<u8>) {
     emit(mut out, [0xffu8, 0xe6u8]) // jmp rsi
 }
 
-/// With the next `pc` in `eax`: return `pc << 32 | sp`.
+/// With the next `pc` in `eax`: record the frame's locals and return `pc << 32 | sp`.
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_epilogue(mut out: Vec<u8>) {
+    emit(mut out, [0x49u8, 0x89u8, 0x5fu8, 0x20u8]) // mov [r15 + 32], rbx
     emit(mut out, [0x4cu8, 0x89u8, 0xf2u8]) // mov rdx, r14
     emit(mut out, [0x4cu8, 0x29u8, 0xe2u8]) // sub rdx, r12
     emit(mut out, [0x48u8, 0xc1u8, 0xeau8, 0x04u8]) // shr rdx, 4

@@ -53,6 +53,18 @@ Subtype checks are cached per class and target. Before, they were 45% of early b
 
 A cold boot still interprets from op 0. There is no VM checkpoint: Java frames live on the native stack, so a snapshot cannot be resumed by a rebuilt binary.
 
+Compiled methods now call each other without returning to the interpreter (2026-12-25, OVH, load 18-21, one run each, ns per iteration; "loops only" is the commit before):
+
+| Loop | Interpreter only | Loops only | With compiled calls |
+|---|---|---|---|
+| static call | 450 | 355 | 48 |
+| virtual call | 492 | 418 | 44 |
+| interface call | 736 | 658 | 53 |
+| instance field | 198 | 33 | 19 |
+| array element | 296 | 81 | 30 |
+
+The host was heavily loaded, so compare within a row only.
+
 Hot loops are compiled to x86-64 (2026-12-24, OVH, load 9-11, Java loops of 2M iterations, ns per iteration, two alternating runs each; "off" is the same build with compiling switched off):
 
 | Loop | Off | Compiled |

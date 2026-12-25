@@ -1,6 +1,6 @@
 /* Executable memory and entry for the baseline compiler (`jit_compile.blood` writes the x86-64 code).
- * Code pages are writable or executable, never both. One OS thread runs the VM, so no compiled frame is live
- * while a method is installed. */
+ * Code pages are writable or executable, never both. One OS thread runs the VM and compiled code always returns
+ * before the VM installs or links, so nothing is live in a page while it changes. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,6 +23,7 @@ typedef struct {
     uint32_t id, kind;
     uint64_t len;
     const void *data;
+    uint32_t cls, unused;
 } jit_ref;
 
 typedef struct {
@@ -33,24 +34,41 @@ typedef struct {
 /* One table per VM, kept for the life of the process. */
 uint64_t jvm_jit_table(void) { return (uint64_t)(uintptr_t)calloc(1, sizeof(jit_table)); }
 
-static void refer(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) {
-    ((jit_table *)(uintptr_t)table)->refs[id % REFS] = (jit_ref){id, kind, len, data};
+/* `count` zeroed link cells for one method's call, field and static sites. */
+uint64_t jvm_jit_cells(uint64_t count) { return (uint64_t)(uintptr_t)calloc(count ? count : 1, 8); }
+
+uint64_t jvm_jit_peek(uint64_t address) { return *(const uint64_t *)(uintptr_t)address; }
+
+void jvm_jit_poke(uint64_t address, uint64_t value) { *(uint64_t *)(uintptr_t)address = value; }
+
+static void refer(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {
+    ((jit_table *)(uintptr_t)table)->refs[id % REFS] = (jit_ref){id, kind, len, data, cls, 0};
+}
+
+void jvm_jit_ref_values(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {
+    refer(table, id, kind, cls, data, len);
 }
 
 #define REF(name) \
     void jvm_jit_ref_##name(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) { \
-        refer(table, id, kind, data, len); \
+        refer(table, id, kind, 0, data, len); \
     }
-REF(values) REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(i64) REF(f32) REF(f64)
+REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(i64) REF(f32) REF(f64)
+
+uint64_t jvm_jit_addr(const uint8_t *values, size_t count) {
+    (void)count;
+    return (uint64_t)(uintptr_t)values;
+}
 
 #ifdef JIT_X64
 typedef uint64_t __attribute__((sysv_abi)) (*jit_entry)(void *locals, void *target, void *stack, void *top,
-                                                        uint64_t *budget);
+                                                        uint64_t *context);
 
 typedef struct {
     uint8_t *code;
     uint32_t *offsets;
     size_t count;
+    uint32_t call_entry;
 } jit_method;
 
 /* Blocks of the method table never move, and each thread fills its own code chunk, so parallel VMs (the test
@@ -81,8 +99,13 @@ static int protect(uint8_t *p, size_t n, int exec) {
 #endif
 }
 
-/* `offsets[pc]` is the native offset of the instruction at `pc`, or JIT_NONE where the interpreter runs it. */
-uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count) {
+static jit_method *method_of(uint32_t handle) {
+    return &blocks[(handle - 1) / BLOCK][(handle - 1) % BLOCK];
+}
+
+/* `offsets[pc]` is where the interpreter may enter at `pc`, or JIT_NONE; `call_entry` is where a compiled caller
+ * enters. */
+uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count, uint32_t call_entry) {
     size_t need = (n + 15) & ~(size_t)15;
     if (chunk == NULL || chunk_used + need > chunk_size) {
         size_t size = need > (1u << 20) ? (need + 4095) & ~(size_t)4095 : (1u << 20);
@@ -112,46 +135,48 @@ uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets,
         else
             free(fresh);
     }
-    block[slot % BLOCK] = (jit_method){at, copy, count};
+    block[slot % BLOCK] = (jit_method){at, copy, count, call_entry};
     return slot + 1;
 }
 
-uint64_t jvm_jit_addr(const uint8_t *values, size_t count) {
-    (void)count;
-    return (uint64_t)(uintptr_t)values;
+/* Where a compiled caller jumps to enter `handle`. */
+uint64_t jvm_jit_entry(uint32_t handle) {
+    jit_method *m = method_of(handle);
+    return (uint64_t)(uintptr_t)(m->code + m->call_entry);
 }
 
-/* Run compiled code from `pc` until it reaches an instruction it leaves to the interpreter, or `budget` back-edges
- * are spent. Returns `pc << 32 | sp`. Values are 16 bytes: a u32 tag, then the payload at offset 8. */
-uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t locals, uint64_t stack, uint64_t sp, uint64_t table,
-                     uint64_t epoch, uint64_t *state, size_t states) {
-    (void)states;
-    jit_method *m = &blocks[(handle - 1) / BLOCK][(handle - 1) % BLOCK];
+/* Run compiled code from `pc` until it reaches an instruction it leaves to the interpreter, or the budget of
+ * back-edges and calls is spent. Returns `pc << 32 | sp`; `context` says which frame that is (`jit.blood`).
+ * Values are 16 bytes: a u32 tag, then the payload at offset 8. */
+uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t epoch,
+                     uint64_t *context, size_t words) {
+    (void)words;
+    jit_method *m = method_of(handle);
     if (pc >= m->count || m->offsets[pc] == JIT_NONE) return (uint64_t)pc << 32 | sp;
     jit_table *t = (jit_table *)(uintptr_t)table;
     if (t->epoch != epoch) {
         memset(t->refs, 0, sizeof t->refs);
         t->epoch = epoch;
     }
-    state[2] = (uint64_t)(uintptr_t)t->refs;
+    context[2] = (uint64_t)(uintptr_t)t->refs;
     uint8_t *base = (uint8_t *)(uintptr_t)stack;
-    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)locals, m->code + m->offsets[pc], base, base + sp * 16,
-                                        state);
+    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[4], m->code + m->offsets[pc], base,
+                                        base + sp * 16, context);
 }
 #else
-uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count) {
-    (void)code, (void)n, (void)offsets, (void)count;
+uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count, uint32_t call_entry) {
+    (void)code, (void)n, (void)offsets, (void)count, (void)call_entry;
     return 0;
 }
 
-uint64_t jvm_jit_addr(const uint8_t *values, size_t count) {
-    (void)count;
-    return (uint64_t)(uintptr_t)values;
+uint64_t jvm_jit_entry(uint32_t handle) {
+    (void)handle;
+    return 0;
 }
 
-uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t locals, uint64_t stack, uint64_t sp, uint64_t table,
-                     uint64_t epoch, uint64_t *state, size_t states) {
-    (void)handle, (void)locals, (void)stack, (void)table, (void)epoch, (void)state, (void)states;
+uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t epoch,
+                     uint64_t *context, size_t words) {
+    (void)handle, (void)stack, (void)table, (void)epoch, (void)context, (void)words;
     return (uint64_t)pc << 32 | sp;
 }
 #endif

@@ -28,7 +28,7 @@ Live progress and every open gap are in **[scoreboard.md](scoreboard.md)**, the 
 | Path | Role |
 | --- | --- |
 | [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server |
-| [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter, x86-64 baseline compiler for hot loops, garbage collector and JDK boundary, shared with the client |
+| [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter, x86-64 baseline compiler for hot methods and the calls between them, garbage collector and JDK boundary, shared with the client |
 | [`blood-mixin/`](blood-mixin/README.md) | Mixin, MixinExtras, access widener and access transformer weaver |
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |
 | [`blood-anvil/`](blood-anvil/README.md) | `.mca` and NBT storage |

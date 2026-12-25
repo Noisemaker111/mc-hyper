@@ -1,0 +1,270 @@
+/// Calls, returns, fields, statics and constants in compiled code. A compiled call does not use the machine stack:
+/// it writes a record into the context, moves `rbx` to the callee's locals and jumps. Compiled code can therefore
+/// leave from any depth, and `jit.blood` turns the records back into Java frames before the interpreter goes on.
+///
+/// Each site has a block of link cells the code reads; an empty one asks the VM to link it. A call site holds four
+/// `(entry, class | method << 32, max_locals | max_stack << 32)` entries, one per receiver class seen. A field
+/// site holds `slot + 1` and a static site the value's address.
+namespace jvm
+
+/// Context words (`[r15 + 8n]`); the records of the callers follow from word 16, four words each.
+const CTX_BUDGET: u64 = 0u64
+const CTX_MISS: u64 = 1u64
+const CTX_METHOD: u64 = 3u64
+const CTX_LOCALS: u64 = 4u64
+const CTX_DEPTH: u64 = 5u64
+const CTX_MAX_DEPTH: u64 = 6u64
+const CTX_LOCALS_END: u64 = 7u64
+const CTX_STACK_END: u64 = 8u64
+const CTX_LINK: u64 = 9u64
+const CTX_RECORDS: u64 = 16u64
+const CTX_FRAMES: u64 = 256u64
+
+/// Cells of one site, and the one that marks a call to `Object.<init>`.
+const JIT_CELLS: u64 = 16u64
+const CELL_OBJECT_INIT: u64 = 12u64
+const CALL_WAYS: u64 = 4u64
+
+const SITE_CALL: u8 = 1u8
+const SITE_FIELD: u8 = 2u8
+const SITE_STATIC: u8 = 3u8
+const SITE_CONST: u8 = 4u8
+
+/// What the compiler is told about an instruction that reads the constant pool.
+@derive(Copy)
+struct JitSite {
+    pc: u64
+    kind: u8
+    /// Address of the site's cells.
+    cell: u64
+    /// Values a call takes, the receiver included, and which of them are `long` or `double`.
+    argc: u64
+    wide: u64
+    /// A constant's tag and bits.
+    tag: i32
+    bits: u64
+}
+
+/// @derived Intel SDM vol. 2
+priv fn mov_imm64(mut out: Vec<u8>, reg: u8, v: u64) {
+    out.push(0x48u8)
+    out.push(0xb8u8 + reg)
+    emit_u32(mut out, (v & 0xffffffffu64).to_u32())
+    emit_u32(mut out, (v >> 32u64).to_u32())
+}
+
+/// `inc` (`0`) or `dec` (`1`) of a context word.
+/// @derived Intel SDM vol. 2
+priv fn ctx_step(mut out: Vec<u8>, word: u64, down: bool) {
+    mem(mut out, 0u8, true, false, 0xffu8, if down { 1u8 } else { 0u8 }, CONTEXT, (word * 8u64).to_i32())
+}
+
+/// Ask the VM to link the site at `pc`, and leave.
+/// @derived Intel SDM vol. 2
+priv fn jit_ask_link(mut out: Vec<u8>, pc: u64, epilogue: u64) {
+    store_imm(mut out, true, CONTEXT, (CTX_LINK * 8u64).to_i32(), 1i32)
+    emit_exit(mut out, pc, epilogue)
+}
+
+/// `rax` = the record at the context's current depth.
+/// @derived Intel SDM vol. 2
+priv fn jit_record(mut out: Vec<u8>) {
+    load64(mut out, RAX, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x05u8]) // shl rax, 5
+    emit(mut out, [0x4cu8, 0x01u8, 0xf8u8]) // add rax, r15
+    emit(mut out, [0x48u8, 0x05u8]) // add rax, imm32
+    emit_u32(mut out, (CTX_RECORDS * 8u64).to_u32())
+}
+
+/// `invokevirtual` .. `invokeinterface` into another compiled method. `locals` is the caller's `max_locals`, where
+/// the callee's locals begin.
+/// @derived JVMS §6.5 invoke, §2.6 frames; Intel SDM vol. 2
+priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue: u64) {
+    let pc = site.pc
+    let receiver = (site.argc * 16u64).to_i32()
+    mov_imm64(mut out, RDX, site.cell)
+    let done: Vec<u64> = []
+    if op == 0xb7u8 {
+        mem(mut out, 0u8, false, false, 0x80u8, 7u8, RDX, (CELL_OBJECT_INIT * 8u64).to_i32()) // cmp byte, 1
+        out.push(1u8)
+        let ordinary = jcc_fwd(mut out, CC_NE)
+        bump(mut out, -1i32)
+        done.push(jmp_fwd(mut out))
+        patch_rel(mut out, ordinary, out.len())
+    }
+    // Calls spend the same budget as back-edges, so recursion reaches a safepoint too.
+    mem(mut out, 0u8, true, false, 0x83u8, 5u8, CONTEXT, 0i32) // sub qword [budget], 1
+    out.push(1u8)
+    jit_require(mut out, CC_NE, pc, epilogue)
+    load64(mut out, RAX, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    mem(mut out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_MAX_DEPTH * 8u64).to_i32())
+    jit_require(mut out, CC_B, pc, epilogue)
+    if op == 0xb6u8 || op == 0xb9u8 {
+        load32(mut out, RAX, TOP, 8i32 - receiver)
+        jit_lookup(mut out, JIT_FIELDS, CC_E, pc, epilogue)
+        load32(mut out, RSI, RCX, 24i32) // the receiver's class
+        let hits: Vec<u64> = []
+        for way in 0u64..CALL_WAYS {
+            mem(mut out, 0u8, false, false, 0x39u8, RSI, RDX, (way * 24u64 + 8u64).to_i32())
+            let other = jcc_fwd(mut out, CC_NE)
+            mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, (way * 24u64).to_i32()) // cmp qword entry, 0
+            out.push(0u8)
+            let empty = jcc_fwd(mut out, CC_E)
+            emit(mut out, [0x48u8, 0x81u8, 0xc2u8]) // add rdx, imm32
+            emit_u32(mut out, (way * 24u64).to_u32())
+            hits.push(jmp_fwd(mut out))
+            patch_rel(mut out, other, out.len())
+            patch_rel(mut out, empty, out.len())
+        }
+        jit_ask_link(mut out, pc, epilogue)
+        for hit in hits.view_of() { patch_rel(mut out, hit, out.len()) }
+    } else {
+        if op == 0xb7u8 {
+            mem(mut out, 0u8, false, false, 0x83u8, 7u8, TOP, 8i32 - receiver) // cmp dword receiver, 0
+            out.push(0u8)
+            jit_require(mut out, CC_NE, pc, epilogue)
+        }
+        mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, 0i32)
+        out.push(0u8)
+        let linked = jcc_fwd(mut out, CC_NE)
+        jit_ask_link(mut out, pc, epilogue)
+        patch_rel(mut out, linked, out.len())
+    }
+    // Room in both arenas, with the interpreter's own margins.
+    load32(mut out, RAX, RDX, 16i32)
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4
+    mem(mut out, 0u8, true, false, 0x8du8, RDI, LOCALS, (locals * 16u64).to_i32()) // lea rdi, callee locals
+    emit(mut out, [0x48u8, 0x01u8, 0xf8u8, 0x48u8, 0x05u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8]) // add rax, rdi; add rax, 4096
+    mem(mut out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_LOCALS_END * 8u64).to_i32())
+    jit_require(mut out, CC_BE, pc, epilogue)
+    load32(mut out, RAX, RDX, 20i32)
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8, 0x4cu8, 0x01u8, 0xf0u8, 0x48u8, 0x05u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8]) // shl; add rax, r14; add rax, 128
+    mem(mut out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_STACK_END * 8u64).to_i32())
+    jit_require(mut out, CC_BE, pc, epilogue)
+
+    jit_record(mut out)
+    emit(mut out, [0x48u8, 0x8du8, 0x0du8]) // lea rcx, [rip + back]
+    let back = out.len()
+    emit_u32(mut out, 0u32)
+    store64(mut out, RCX, RAX, 0i32)
+    store64(mut out, LOCALS, RAX, 8i32)
+    load64(mut out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
+    mem(mut out, 0u8, false, false, 0x89u8, RCX, RAX, 16i32)
+    store_imm(mut out, false, RAX, 20i32, pc.to_i32())
+    mem(mut out, 0u8, true, false, 0x8du8, RCX, TOP, 0i32 - receiver) // lea rcx, callee stack base
+    store64(mut out, RCX, RAX, 24i32)
+
+    let slot: u64 = 0u64
+    for arg in 0u64..site.argc {
+        value_load(mut out, 0u8, TOP, (arg * 16u64).to_i32() - receiver)
+        value_store(mut out, 0u8, RDI, (slot * 16u64).to_i32())
+        slot += if (site.wide >> arg) & 1u64 == 1u64 { 2u64 } else { 1u64 }
+    }
+    bump(mut out, 0i32 - site.argc.to_i32())
+    emit(mut out, [0x48u8, 0x89u8, 0xfbu8]) // mov rbx, rdi
+    load32(mut out, RAX, RDX, 12i32)
+    store64(mut out, RAX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
+    ctx_step(mut out, CTX_DEPTH, false)
+    emit(mut out, [0xffu8, 0x22u8]) // jmp [rdx]
+    patch_rel(mut out, back, out.len())
+    for at in done.view_of() { patch_rel(mut out, at, out.len()) }
+}
+
+/// `*return`: back into the compiled caller, or leave when the interpreter owns the frame below.
+/// @derived JVMS §6.5.return; Intel SDM vol. 2
+priv fn jit_return(mut out: Vec<u8>, value: bool, pc: u64, epilogue: u64) {
+    mem(mut out, 0u8, true, false, 0x83u8, 7u8, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    out.push(0u8)
+    jit_require(mut out, CC_NE, pc, epilogue)
+    ctx_step(mut out, CTX_DEPTH, true)
+    jit_record(mut out)
+    if value { value_load(mut out, 0u8, TOP, -16i32) }
+    load64(mut out, TOP, RAX, 24i32)
+    if value {
+        value_store(mut out, 0u8, TOP, 0i32)
+        bump(mut out, 1i32)
+    }
+    load64(mut out, LOCALS, RAX, 8i32)
+    load32(mut out, RCX, RAX, 16i32)
+    store64(mut out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
+    emit(mut out, [0xffu8, 0x20u8]) // jmp [rax]
+}
+
+/// `getfield`/`putfield`: the slot comes from the site's cell.
+/// @derived JVMS §6.5.getfield; Intel SDM vol. 2
+priv fn jit_field(mut out: Vec<u8>, put: bool, site: JitSite, epilogue: u64) {
+    let pc = site.pc
+    mov_imm64(mut out, RDX, site.cell)
+    load64(mut out, RSI, RDX, 0i32)
+    emit(mut out, [0x48u8, 0x85u8, 0xf6u8]) // test rsi, rsi
+    let linked = jcc_fwd(mut out, CC_NE)
+    jit_ask_link(mut out, pc, epilogue)
+    patch_rel(mut out, linked, out.len())
+    load32(mut out, RAX, TOP, if put { -24i32 } else { -8i32 })
+    jit_lookup(mut out, JIT_FIELDS, CC_E, pc, epilogue)
+    mem(mut out, 0u8, true, false, 0x39u8, RSI, RCX, 8i32) // cmp [rcx + 8], rsi: the length against slot + 1
+    jit_require(mut out, CC_AE, pc, epilogue)
+    emit(mut out, [0x48u8, 0xc1u8, 0xe6u8, 0x04u8]) // shl rsi, 4
+    mem(mut out, 0u8, true, false, 0x03u8, RSI, RCX, 16i32) // add rsi, data
+    if put {
+        value_load(mut out, 0u8, TOP, -16i32)
+        value_store(mut out, 0u8, RSI, -16i32)
+        bump(mut out, -2i32)
+    } else {
+        value_load(mut out, 0u8, RSI, -16i32)
+        value_store(mut out, 0u8, TOP, -16i32)
+    }
+}
+
+/// `getstatic`/`putstatic`: the cell holds the value's address.
+/// @derived JVMS §6.5.getstatic; Intel SDM vol. 2
+priv fn jit_static(mut out: Vec<u8>, put: bool, site: JitSite, epilogue: u64) {
+    mov_imm64(mut out, RDX, site.cell)
+    load64(mut out, RAX, RDX, 0i32)
+    emit(mut out, [0x48u8, 0x85u8, 0xc0u8]) // test rax, rax
+    let linked = jcc_fwd(mut out, CC_NE)
+    jit_ask_link(mut out, site.pc, epilogue)
+    patch_rel(mut out, linked, out.len())
+    if put {
+        value_load(mut out, 0u8, TOP, -16i32)
+        value_store(mut out, 0u8, RAX, 0i32)
+        bump(mut out, -1i32)
+    } else {
+        value_load(mut out, 0u8, RAX, 0i32)
+        value_store(mut out, 0u8, TOP, 0i32)
+        bump(mut out, 1i32)
+    }
+}
+
+/// `f2i` `f2l` `d2i` `d2l`: x86 answers the indefinite value for NaN and overflow, where the interpreter gives
+/// Java's saturated result.
+/// @derived JVMS §2.8 floating-point to integer; Intel SDM vol. 2
+priv fn jit_truncate(mut out: Vec<u8>, double: bool, wide: bool, pc: u64, epilogue: u64) {
+    mem(mut out, if double { 0xf2u8 } else { 0xf3u8 }, wide, true, 0x2cu8, RAX, TOP, -8i32) // cvtts*2si
+    if wide {
+        mov_imm64(mut out, RCX, 0x8000000000000000u64)
+        emit(mut out, [0x48u8, 0x39u8, 0xc8u8]) // cmp rax, rcx
+    } else {
+        emit(mut out, [0x3du8, 0x00u8, 0x00u8, 0x00u8, 0x80u8]) // cmp eax, MIN
+    }
+    jit_require(mut out, CC_NE, pc, epilogue)
+    store64(mut out, RAX, TOP, -8i32)
+    store_imm(mut out, true, TOP, -16i32, if wide { 1i32 } else { 0i32 })
+}
+
+/// The instruction at `site.pc`, which reads the constant pool.
+/// @derived JVMS §6.5 instructions
+priv fn jit_site_op(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue: u64) {
+    if site.kind == SITE_CALL {
+        jit_call(mut out, op, site, locals, epilogue)
+    } else if site.kind == SITE_FIELD {
+        jit_field(mut out, op == 0xb5u8, site, epilogue)
+    } else if site.kind == SITE_STATIC {
+        jit_static(mut out, op == 0xb3u8, site, epilogue)
+    } else {
+        store_imm(mut out, true, TOP, 0i32, site.tag)
+        mov_imm64(mut out, RAX, site.bits)
+        store64(mut out, RAX, TOP, 8i32)
+        bump(mut out, 1i32)
+    }
+}

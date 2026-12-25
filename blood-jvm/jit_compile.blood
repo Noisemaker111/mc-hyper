@@ -212,7 +212,7 @@ priv fn jit_branch(mut out: Vec<u8>, cc: u8, pc: u64, target: u64, epilogue: u64
         return
     }
     let skip = if cc == 0xffu8 { 0u64 } else { jcc_fwd(mut out, cc ^ 1u8) }
-    mem(mut out, 0u8, true, false, 0x83u8, 5u8, BUDGET, 0i32) // sub qword [budget], 1
+    mem(mut out, 0u8, true, false, 0x83u8, 5u8, CONTEXT, 0i32) // sub qword [budget], 1
     out.push(1u8)
     fixes.push(JitFix { at: jcc_fwd(mut out, CC_NE), target })
     emit_exit(mut out, target, epilogue)
@@ -354,6 +354,8 @@ priv fn jit_math_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64) -> boo
         0x91u8 => { jit_convert(mut out, 0u8, false, 0xbeu8, 0i32) }
         0x92u8 => { jit_convert(mut out, 0u8, false, 0xb7u8, 0i32) }
         0x93u8 => { jit_convert(mut out, 0u8, false, 0xbfu8, 0i32) }
+        0x8bu8 | 0x8cu8 => { jit_truncate(mut out, false, op == 0x8cu8, pc, epilogue) }
+        0x8eu8 | 0x8fu8 => { jit_truncate(mut out, true, op == 0x8fu8, pc, epilogue) }
         0x94u8 => {
             load64(mut out, RAX, TOP, -24i32)
             mem(mut out, 0u8, true, false, 0x3bu8, RAX, TOP, -8i32)
@@ -411,9 +413,10 @@ priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
     }
 }
 
-/// Compile a method and install it: its handle, or 0 when nothing in it can run natively.
+/// Compile a method and install it: its handle, or 0 when it cannot be. `sites` are its constant-pool
+/// instructions in order, `locals` its `max_locals`.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile(code: [u8], sites: [SiteCache]) -> u32 needs { AotBridgeC } {
+fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBridgeC } {
     let code_len = code.len()
     if code_len == 0u64 || code_len > 16000u64 { return 0u32 }
     let out: Vec<u8> = Vec.with_capacity(code_len * 24u64 + 64u64)
@@ -430,24 +433,28 @@ fn jit_compile(code: [u8], sites: [SiteCache]) -> u32 needs { AotBridgeC } {
     let fixes: Vec<JitFix> = []
     let starts: Vec<u64> = []
     let pc: u64 = 0u64
-    let loops = false
+    let next_site: u64 = 0u64
     while pc < code_len {
         let len = jit_insn_len(code, pc)
         if len == 0u64 || pc + len > code_len { return 0u32 }
         let at = out.len()
         labels[pc] = at.to_u32()
-        let done = jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue, sites)
         starts.push(pc)
-        if done {
+        let op = code[pc]
+        if op >= 0xacu8 && op <= 0xb1u8 {
+            // At depth 0 this leaves at once, so the interpreter never enters here.
+            jit_return(mut out, op != 0xb1u8, pc, epilogue)
+        } else if next_site < sites.len() && sites[next_site].pc == pc {
+            jit_site_op(mut out, op, sites[next_site], locals, epilogue)
             entries[pc] = at.to_u32()
-            if !fixes.is_empty() && fixes.view_of()[fixes.len() - 1u64].target <= pc { loops = true }
+            next_site += 1u64
+        } else if jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue) {
+            entries[pc] = at.to_u32()
         } else {
             emit_exit(mut out, pc, epilogue)
         }
         pc += len
     }
-    // Straight-line code costs more to enter and leave than it saves: only loops are installed.
-    if !loops { return 0u32 }
     jit_drop_short_entries(starts.view_of(), mut entries)
     // The last instruction never falls through in verified code.
     emit_exit(mut out, code_len, epilogue)
@@ -456,5 +463,5 @@ fn jit_compile(code: [u8], sites: [SiteCache]) -> u32 needs { AotBridgeC } {
         if to == JIT_NOT_NATIVE { return 0u32 }
         patch_rel(mut out, f.at, to.to_u64())
     }
-    AotBridgeC.jit_install(out.view_of(), entries.view_of())
+    AotBridgeC.jit_install(out.view_of(), entries.view_of(), labels.view_of()[0u64])
 }

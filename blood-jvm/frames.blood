@@ -37,6 +37,8 @@ pub enum FrameSwitch {
     /// The arguments are already in the callee's locals.
     Call { cid: u32, midx: u64, step_len: u64 }
     Return { value: Option<JvmVal> }
+    /// Compiled code left inside frames it called: rebuild them, then go on at `pc` and `sp`.
+    Deeper { pc: u64, sp: u64 }
 }
 
 /// @derived JVMS §2.6.1 local variables: `long` and `double` take two slots
@@ -103,6 +105,26 @@ priv fn enter_frame(
         fail .StackOverflow { pc: 0u64 }
     }
     gc_safepoint(mut vm.state, sp, base_local + max_locals)
+    push_frame(mut vm, mut cur, mut callers, cid, midx, step_len, move code, pc, sp)
+}
+
+/// `enter_frame` without its checks, for a call compiled code has already made.
+/// @derived JVMS §2.6 frames
+priv fn push_frame(
+    mut vm: Vm,
+    mut cur: JavaFrame,
+    mut callers: Vec<Suspended>,
+    cid: u32,
+    midx: u64,
+    step_len: u64,
+    move code: Vec<u8>,
+    pc: u64,
+    sp: u64,
+) -> Vec<u8> {
+    let c = cid.to_u64()
+    let base_local = cur.base_local + cur.max_locals
+    let max_locals = vm.classes.view_of()[c].methods.view_of()[midx].max_locals.to_u64()
+    let max_stack = vm.classes.view_of()[c].methods.view_of()[midx].max_stack.to_u64()
     vm.state.call_depth += 1u32
     vm.state.call_stack.push(.Method { cid, midx: midx.to_u32() })
     callers.push(Suspended { frame: cur, code: move code, pc, step_len, sp, sp_top: vm.state.frame_sp_top, locals_top: vm.state.frame_locals_top })

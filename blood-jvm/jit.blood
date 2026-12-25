@@ -1,41 +1,132 @@
-/// When a method is compiled and how a frame enters its compiled code. A method is compiled once it has been called
-/// `VmState.jit_after` times, or as soon as one frame of it reaches a safepoint in a long loop.
+/// When a method is compiled, how a frame enters its compiled code, how sites are linked, and how frames that
+/// compiled code pushed become Java frames again. A method is compiled once it has been called `VmState.jit_after`
+/// times, or as soon as one frame of it reaches a safepoint in a long loop.
 namespace jvm
 
 pub const JIT_AFTER_CALLS: u32 = 64u32
 
-/// Back-edges compiled code takes before it returns for a safepoint.
+/// Back-edges and calls compiled code takes before it returns for a safepoint.
 const JIT_BUDGET: u64 = 65536u64
+
+/// A compiled method: what `jit_methods[n]` is to the code, which names methods by `n`.
+pub struct JitMethod {
+    pub cid: u32
+    pub midx: u64
+    pub handle: u32
+    pub max_locals: u64
+    pub max_stack: u64
+    /// Its constant-pool instructions, in order, with the cells each reads.
+    pub sites: Vec<JitSite>
+}
 
 /// A frame's way into its compiled code: the handle (0 when interpreted) and where its values are. A frame stays on
 /// one green thread, so the addresses hold for as long as it runs.
 @derive(Copy)
 priv struct JitFrame {
     handle: u32
+    method: u64
     locals: u64
     stack: u64
-    table: u64
 }
 
-/// Compile the method now if it has not been tried.
-/// @derived JVMS §2.6 frames
-priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
-    let none = JitFrame { handle: 0u32, locals: 0u64, stack: 0u64, table: 0u64 }
-    if vm.state.jit_after == 0u32 || vm.state.profile_ops { return none }
-    let handle = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
-    if handle == JIT_NOT_NATIVE { return none }
-    let built = if handle != 0u32 {
-        handle
-    } else {
-        let no_sites: [SiteCache; 0] = []
-        let sites = if cidx < vm.state.sites.len() { vm.state.sites.view_of()[cidx].view_of() } else { no_sites[0u64..0u64] }
-        jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites)
+/// Parameter values of a descriptor that take two local slots, one bit per value, after `skip` receivers.
+/// @derived JVMS §4.3.3, §2.6.1
+priv fn jit_wide_mask(desc: str, skip: u64) -> u64 {
+    let n = desc.len()
+    let i: u64 = 1u64
+    let at = skip
+    let mask = 0u64
+    while i < n && desc.byte(i) != 41u8 && at < 64u64 {
+        let first = desc.byte(i)
+        if first == 74u8 || first == 68u8 { mask = mask | (1u64 << at) } // J, D
+        while i < n && desc.byte(i) == 91u8 { i += 1u64 } // [
+        if i < n && desc.byte(i) == 76u8 { // L...;
+            while i < n && desc.byte(i) != 59u8 { i += 1u64 }
+        }
+        i += 1u64
+        at += 1u64
     }
-    if handle == 0u32 { vm.classes[cidx].methods[midx].jit = if built == 0u32 { JIT_NOT_NATIVE } else { built } }
-    if built == 0u32 { return none }
+    mask
+}
+
+/// What the compiler needs from the constant pool; instructions left out stay interpreted.
+/// @derived JVMS §4.4, §6.5
+priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotBridgeC } {
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.clone()
+    let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let sites: Vec<JitSite> = []
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        let len = jit_insn_len(code.view_of(), pc)
+        if len == 0u64 || pc + len > code.len() { break }
+        let op = code.view_of()[pc]
+        let idx: u64 = if op == 0x12u8 { code.view_of()[pc + 1u64].to_u64() } else if len >= 3u64 { read_be_u16(code.view_of(), pc + 1u64) } else { 0u64 }
+        let site = JitSite { pc, kind: 0u8, cell: 0u64, argc: 0u64, wide: 0u64, tag: 0i32, bits: 0u64 }
+        if op >= 0x12u8 && op <= 0x14u8 && idx < pool.len() {
+            match pool[idx] {
+                .Int { v } => { site.kind = SITE_CONST; site.bits = std.i32.cast_unsigned(v).to_u64() }
+                .Long { v } => { site.kind = SITE_CONST; site.tag = 1i32; site.bits = std.i64.cast_unsigned(v) }
+                .Float { bits } => { site.kind = SITE_CONST; site.tag = 2i32; site.bits = bits.to_u64() }
+                .Double { bits } => { site.kind = SITE_CONST; site.tag = 3i32; site.bits = bits }
+                _ => {}
+            }
+        } else if op >= 0xb2u8 && op <= 0xb5u8 {
+            site.kind = if op >= 0xb4u8 { SITE_FIELD } else { SITE_STATIC }
+        } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
+            let known = site_get(vm.state, cidx, idx).key
+            if known != LEAF_SITE && known != POLY_SITE {
+                if pool[idx] is .MemberRef { descriptor, .. } {
+                    let receivers: u64 = if op == 0xb8u8 { 0u64 } else { 1u64 }
+                    let argc = count_method_args(descriptor) + receivers
+                    if argc <= 60u64 {
+                        site.kind = SITE_CALL
+                        site.argc = argc
+                        site.wide = jit_wide_mask(descriptor, receivers)
+                    }
+                }
+            }
+        }
+        if site.kind != 0u8 {
+            if site.kind != SITE_CONST { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
+            sites.push(site)
+        }
+        pc += len
+    }
+    sites
+}
+
+/// Compile the method now if it has not been tried: 1 + its index in `jit_methods`, or 0.
+/// @derived JVMS §2.6 frames
+priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
+    if vm.state.jit_after == 0u32 || vm.state.profile_ops { return 0u64 }
+    let known = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
+    if known == JIT_NOT_NATIVE { return 0u64 }
+    if known != 0u32 { return known.to_u64() }
+    let max_locals = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
+    let max_stack = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
+    let sites = jit_sites(mut vm, cidx, midx)
+    let handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), max_locals)
+    if handle == 0u32 {
+        vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
+        return 0u64
+    }
+    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites })
+    let number = vm.state.jit_methods.len()
+    vm.classes[cidx].methods[midx].jit = number.to_u32()
+    number
+}
+
+/// The method's way in for a frame whose locals start at `base_local`.
+/// @derived JVMS §2.6 frames
+priv fn jit_frame(mut vm: Vm, number: u64, base_local: u64) -> JitFrame needs { AotBridgeC } {
+    if number == 0u64 { return JitFrame { handle: 0u32, method: 0u64, locals: 0u64, stack: 0u64 } }
+    if vm.state.jit_table == 0u64 {
+        vm.state.jit_table = AotBridgeC.jit_table()
+        for _ in 0u64..CTX_RECORDS + CTX_FRAMES * 4u64 { vm.state.jit_context.push(0u64) }
+        vm.state.jit_context[CTX_BUDGET] = JIT_BUDGET
+    }
     let locals = AotBridgeC.jit_addr(vm.state.locals_buf.view_of()) + base_local * 16u64
-    if vm.state.jit_table == 0u64 { vm.state.jit_table = AotBridgeC.jit_table() }
-    JitFrame { handle: built, locals, stack: AotBridgeC.jit_addr(vm.state.eval_stack.view_of()), table: vm.state.jit_table }
+    JitFrame { handle: vm.state.jit_methods.view_of()[number - 1u64].handle, method: number - 1u64, locals, stack: AotBridgeC.jit_addr(vm.state.eval_stack.view_of()) }
 }
 
 /// Count a frame of the method and give it the compiled code once it is hot.
@@ -44,43 +135,162 @@ priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> J
     let calls = vm.classes.view_of()[cidx].methods.view_of()[midx].calls
     if calls < vm.state.jit_after {
         vm.classes[cidx].methods[midx].calls = calls + 1u32
-        return JitFrame { handle: 0u32, locals: 0u64, stack: 0u64, table: 0u64 }
+        return JitFrame { handle: 0u32, method: 0u64, locals: 0u64, stack: 0u64 }
     }
-    jit_force(mut vm, cidx, midx, base_local)
+    let number = jit_force(mut vm, cidx, midx)
+    jit_frame(mut vm, number, base_local)
 }
 
 /// Whether compiled code may start at `op`; the others go straight to the interpreter.
 /// @derived JVMS §2.6 frames
 @inline
 priv fn jit_may_run(op: u8) -> bool {
-    op < 0x12u8 || (op >= 0x15u8 && op <= 0x52u8) || (op >= 0x54u8 && op <= 0xabu8) || op == 0xb4u8 || op == 0xb5u8 || op == 0xbeu8 || (op >= 0xc6u8 && op <= 0xc8u8)
+    op <= 0x52u8 || (op >= 0x54u8 && op <= 0xabu8) || (op >= 0xb2u8 && op <= 0xb9u8) || op == 0xbeu8 || (op >= 0xc6u8 && op <= 0xc8u8)
 }
 
-/// Run compiled code from `pc` until the next instruction the interpreter must run.
-/// @derived JVMS §2.6 frames
-priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
-    // The budget left, the id a lookup missed, and the table's address for compiled code.
-    let state: [u64; 3] = [vm.state.jit_budget, 0u64, 0u64]
-    let missed_at: u64 = 0xffffffffffffffffu64
-    loop {
-        state[1u64] = 0u64
-        let at = AotBridgeC.jit_run(jit.handle, pc.to_u32(), jit.locals, jit.stack, sp, jit.table, vm.state.heap.gc.collections + 1u64, mut state[0u64..3u64])
-        pc = at >> 32u64
-        sp = at & 0xffffffffu64
-        if state[1u64] == 0u64 { break }
-        // Fill the entry and carry on, once per instruction and reference.
-        let miss = (pc << 32u64) | state[1u64]
-        if miss == missed_at || !jit_register(mut vm, jit.table, state[1u64].to_u32()) { break }
-        missed_at = miss
+/// Put `value` in cell `word` of a site; false when it was there already.
+/// @derived JVMS §5.4.3 resolution
+priv fn jit_set_cell(cell: u64, word: u64, value: u64) -> bool needs { AotBridgeC } {
+    let at = cell + word * 8u64
+    if AotBridgeC.jit_peek(at) == value { return false }
+    AotBridgeC.jit_poke(at, value)
+    true
+}
+
+/// Compiled code of method `number` found the site at `pc` unlinked: link it from what the interpreter has
+/// resolved there. False when nothing changed, and the interpreter runs the instruction.
+/// @derived JVMS §5.4.3 resolution, §5.4.6 method selection
+priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotBridgeC } {
+    let cidx = vm.state.jit_methods.view_of()[number].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[number].midx
+    let sites = vm.state.jit_methods.view_of()[number].sites.view_of()
+    let found: Option<JitSite> = .None
+    for s in sites {
+        if s.pc == pc { found = .Some(s) }
     }
-    vm.state.jit_budget = if state[0u64] == 0u64 { JIT_BUDGET } else { state[0u64] }
-    if state[0u64] == 0u64 {
-        vm.state.ops_executed += JIT_BUDGET
-        loop_safepoint(mut vm, sp, locals_top)
-        if vm.state.ops_executed > vm.state.max_steps {
-            fail .StepLimitExceeded { steps: vm.state.ops_executed }
+    let .Some(site) = found else { return false }
+    let op = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc]
+    let hi = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 1u64].to_u64()
+    let lo = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 2u64].to_u64()
+    let idx = (hi << 8u64) | lo
+    let cache = site_get(vm.state, cidx, idx)
+    if cache.key == 0u32 { return false }
+    if site.kind == SITE_FIELD { return jit_set_cell(site.cell, 0u64, cache.slot.to_u64() + 1u64) }
+    if site.kind == SITE_STATIC {
+        let values = AotBridgeC.jit_addr(vm.state.statics.view_of()[cache.cid.to_u64()].view_of())
+        return jit_set_cell(site.cell, 0u64, values + cache.slot.to_u64() * 16u64)
+    }
+    if cache.key == OBJECT_INIT_SITE { return op == 0xb7u8 && jit_set_cell(site.cell, CELL_OBJECT_INIT, 1u64) }
+    if cache.key == LEAF_SITE || cache.key == POLY_SITE { return false }
+    let receiver_class: u32 = 0u32
+    let target: (u32, u64) = if op == 0xb8u8 || op == 0xb7u8 {
+        if cache.key != 1u32 { return false }
+        (cache.cid, cache.slot.to_u64())
+    } else {
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - site.argc] else { return false }
+        if id == 0u32 { return false }
+        let .Instance { idx: ri } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+        receiver_class = vm.state.heap.instances.view_of()[ri.to_u64()].class_id
+        if cache.key == receiver_class + 2u32 {
+            (cache.cid, cache.slot.to_u64())
+        } else {
+            let .Some(other) = vm.state.virtual_targets.get_cloned(virtual_key(cidx, idx, receiver_class)) else { return false }
+            (other.cid, other.slot.to_u64())
         }
     }
+    let way: u64 = 0u64
+    while way < CALL_WAYS && AotBridgeC.jit_peek(site.cell + way * 24u64) != 0u64 {
+        if op == 0xb8u8 || op == 0xb7u8 { return false }
+        if (AotBridgeC.jit_peek(site.cell + way * 24u64 + 8u64) & 0xffffffffu64) == receiver_class.to_u64() { return false }
+        way += 1u64
+    }
+    if way == CALL_WAYS || !runs_inline(vm, target.0, target.1) { return false }
+    let callee = target.0.to_u64()
+    // Its own sites are resolved by the frames the interpreter has run of it.
+    if vm.classes.view_of()[callee].methods.view_of()[target.1].calls < vm.state.jit_after { return false }
+    let compiled = jit_force(mut vm, callee, target.1)
+    if compiled == 0u64 { return false }
+    let handle = vm.state.jit_methods.view_of()[compiled - 1u64].handle
+    let max_locals = vm.state.jit_methods.view_of()[compiled - 1u64].max_locals
+    let max_stack = vm.state.jit_methods.view_of()[compiled - 1u64].max_stack
+    AotBridgeC.jit_poke(site.cell + way * 24u64 + 8u64, receiver_class.to_u64() | ((compiled - 1u64) << 32u64))
+    AotBridgeC.jit_poke(site.cell + way * 24u64 + 16u64, max_locals | (max_stack << 32u64))
+    AotBridgeC.jit_poke(site.cell + way * 24u64, AotBridgeC.jit_entry(handle))
+    true
+}
+
+/// Run compiled code from `pc` until the next instruction the interpreter must run. True when that instruction is
+/// in a frame compiled code pushed: `jit_unwind` has to run before anything else.
+/// @derived JVMS §2.6 frames
+priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) -> bool needs { AotBridgeC } fails { JvmError } {
+    let locals_start = AotBridgeC.jit_addr(vm.state.locals_buf.view_of())
+    vm.state.jit_context[CTX_METHOD] = jit.method
+    vm.state.jit_context[CTX_LOCALS] = jit.locals
+    vm.state.jit_context[CTX_DEPTH] = 0u64
+    vm.state.jit_context[CTX_MAX_DEPTH] = std.num.min(CTX_FRAMES, (MAX_JAVA_DEPTH - std.num.min(MAX_JAVA_DEPTH, vm.state.call_depth)).to_u64())
+    vm.state.jit_context[CTX_LOCALS_END] = locals_start + vm.state.locals_buf.len() * 16u64
+    vm.state.jit_context[CTX_STACK_END] = jit.stack + vm.state.eval_stack.len() * 16u64
+    let handle = jit.handle
+    let missed_at: u64 = 0xffffffffffffffffu64
+    loop {
+        vm.state.jit_context[CTX_MISS] = 0u64
+        vm.state.jit_context[CTX_LINK] = 0u64
+        let words = vm.state.jit_context.len()
+        let at = AotBridgeC.jit_run(handle, pc.to_u32(), jit.stack, sp, vm.state.jit_table, vm.state.heap.gc.collections + 1u64, mut vm.state.jit_context.items.slice_mut(0u64, words))
+        pc = at >> 32u64
+        sp = at & 0xffffffffu64
+        let miss = vm.state.jit_context.view_of()[CTX_MISS]
+        if miss != 0u64 {
+            // Fill the entry and carry on, once per instruction and reference.
+            let key = (pc << 32u64) | miss
+            if key == missed_at || !jit_register(mut vm, vm.state.jit_table, miss.to_u32()) { break }
+            missed_at = key
+        } else if vm.state.jit_context.view_of()[CTX_LINK] == 0u64 || !jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp) {
+            break
+        }
+        handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle
+    }
+    if vm.state.jit_context.view_of()[CTX_DEPTH] != 0u64 { return true }
+    jit_spent(mut vm, sp, locals_top)?
+    false
+}
+
+/// A safepoint when compiled code has spent its budget.
+/// @derived JVMS §2.5.3 heap
+priv fn jit_spent(mut vm: Vm, sp: u64, locals_top: u64) needs { AotBridgeC } fails { JvmError } {
+    if vm.state.jit_context.view_of()[CTX_BUDGET] != 0u64 { return }
+    vm.state.jit_context[CTX_BUDGET] = JIT_BUDGET
+    vm.state.ops_executed += JIT_BUDGET
+    loop_safepoint(mut vm, sp, locals_top)
+    if vm.state.ops_executed > vm.state.max_steps {
+        fail .StepLimitExceeded { steps: vm.state.ops_executed }
+    }
+}
+
+/// Turn the records of the calls compiled code made into suspended Java frames, leaving `cur` the innermost one.
+/// Nothing may collect until this is done. Returns `cur`'s code.
+/// @derived JVMS §2.6 frames
+priv fn jit_unwind(mut vm: Vm, mut cur: JavaFrame, mut callers: Vec<Suspended>, move code: Vec<u8>, sp: u64) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
+    let depth = vm.state.jit_context.view_of()[CTX_DEPTH]
+    let stack = AotBridgeC.jit_addr(vm.state.eval_stack.view_of())
+    let running = code
+    for i in 0u64..depth {
+        let record = CTX_RECORDS + i * 4u64
+        let call_pc = vm.state.jit_context.view_of()[record + 2u64] >> 32u64
+        let base_sp = (vm.state.jit_context.view_of()[record + 3u64] - stack) / 16u64
+        let callee = if i + 1u64 < depth {
+            vm.state.jit_context.view_of()[record + 6u64] & 0xffffffffu64
+        } else {
+            vm.state.jit_context.view_of()[CTX_METHOD]
+        }
+        let cid = vm.state.jit_methods.view_of()[callee].cid
+        let midx = vm.state.jit_methods.view_of()[callee].midx
+        let step_len: u64 = if running.view_of()[call_pc] == 0xb9u8 { 5u64 } else { 3u64 }
+        running = push_frame(mut vm, mut cur, mut callers, cid, midx, step_len, move running, call_pc, base_sp)
+    }
+    vm.state.jit_context[CTX_DEPTH] = 0u64
+    jit_spent(mut vm, sp, cur.base_local + cur.max_locals)?
+    running
 }
 
 /// Every 65536 interpreted instructions of a frame: a safepoint, the step limit, and compiling the loop it is in.
@@ -91,5 +301,6 @@ priv fn frame_tick(mut vm: Vm, cidx: u64, midx: u64, sp: u64, base_local: u64, l
     if vm.state.ops_executed > vm.state.max_steps {
         fail .StepLimitExceeded { steps: vm.state.ops_executed }
     }
-    jit_force(mut vm, cidx, midx, base_local)
+    let number = jit_force(mut vm, cidx, midx)
+    jit_frame(mut vm, number, base_local)
 }
