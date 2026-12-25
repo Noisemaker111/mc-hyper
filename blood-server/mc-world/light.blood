@@ -237,3 +237,108 @@ pub fn LightVolume.nibbles(v: LightVolume, s: u64, sky: bool) -> Vec<u8> {
     }
     out
 }
+
+/// The lowest any of a chunk's columns lets the open sky down to.
+///
+/// @derived net/minecraft/world/level/lighting/ChunkSkyLightSources.findLowestSourceY
+pub fn sky_floor(sections: [LightSection], p: LightProps) -> i32 {
+    let least: i32 = std.i32.MAX
+    for c in 0u64..256u64 {
+        let above: u64 = 0u64
+        let floor: i32 = std.i32.MIN
+        let s: u64 = sections.len()
+        while s > 0u64 && floor == std.i32.MIN {
+            s -= 1u64
+            for down in 0u64..16u64 {
+                let here: u64 = p.table[sections[s].states[((15u64 - down) << 8u32) | c].to_u64()]
+                if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) {
+                    floor = sections[s].y * 16 + 16 - down.to_i64().to_i32()
+                    break
+                }
+                above = here
+            }
+        }
+        least = std.num.min(least, floor)
+    }
+    least
+}
+
+/// A block of the three by three chunks, as a place in the volume, and what stood there.
+@derive(Copy)
+pub struct LightMove {
+    pub x: u64
+    pub y: u64
+    pub z: u64
+    pub was: u16
+}
+
+/// Puts back what stood at each place before, the last change first.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.checkBlock
+pub fn LightVolume.put_back(mut v: LightVolume, moves: [LightMove]) {
+    let i: u64 = moves.len()
+    while i > 0u64 {
+        i -= 1u64
+        v.states[moves[i].y * LIGHT_AREA + moves[i].z * LIGHT_SPAN + moves[i].x] = moves[i].was
+    }
+}
+
+/// The middle chunk's held sections that stock's engine writes to in going from one light to the other, a bit for each. It
+/// first takes away all the light that may have come from a changed block, then lights again, and either tells of a section,
+/// also of the one beside the block written.
+///
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateDecrease
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.setStoredLevel
+pub fn LightVolume.touched(now: LightVolume, was: LightVolume, p: LightProps, moves: [LightMove], sky: bool) -> u64 {
+    let height: u64 = now.sections * 16u64
+    let old: [u8] = if sky { was.sky.view_of() } else { was.block.view_of() }
+    let new: [u8] = if sky { now.sky.view_of() } else { now.block.view_of() }
+    let gone: Vec<u8> = Vec.filled<u8>(old.len(), 0u8)
+    let queue: Vec<u32> = []
+    for m in moves {
+        let i: u64 = m.y * LIGHT_AREA + m.z * LIGHT_SPAN + m.x
+        let emits: u8 = if sky { 0u8 } else { (p.table[now.states[i].to_u64()] & 15u64).to_u8() }
+        if old[i] <= emits || gone[i] != 0u8 || sky && old[i] == 15u8 && new[i] == 15u8 { continue }
+        gone[i] = 1u8
+        queue.push(queued(m.x, m.y, m.z))
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let at: u64 = queue[head].to_u64()
+        head += 1u64
+        let level: u8 = old[(at >> 12u32) * LIGHT_AREA + ((at >> 6u32) & 63u64) * LIGHT_SPAN + (at & 63u64)]
+        for dir in 0u64..6u64 {
+            let x1: u64 = (at & 63u64) + LIGHT_STEP_X[dir]
+            let y1: u64 = (at >> 12u32) + LIGHT_STEP_Y[dir]
+            let z1: u64 = ((at >> 6u32) & 63u64) + LIGHT_STEP_Z[dir]
+            if x1 == 0u64 || y1 == 0u64 || z1 == 0u64 || x1 > LIGHT_SPAN || y1 > height || z1 > LIGHT_SPAN { continue }
+            let (x, y, z) = (x1 - 1u64, y1 - 1u64, z1 - 1u64)
+            let n: u64 = y * LIGHT_AREA + z * LIGHT_SPAN + x
+            if old[n] == 0u8 || old[n] >= level || gone[n] != 0u8 { continue }
+            gone[n] = 1u8
+            queue.push(queued(x, y, z))
+        }
+    }
+    let out: u64 = 0u64
+    // The middle chunk and the one block round it that also speaks for it.
+    for y in 0u64..height {
+        for z in 15u64..33u64 {
+            for x in 15u64..33u64 {
+                let i: u64 = y * LIGHT_AREA + z * LIGHT_SPAN + x
+                if gone[i] == 0u8 && old[i] == new[i] { continue }
+                out = out | (1u64 << (y >> 4u32).to_u32()) | (1u64 << ((y + 1u64) >> 4u32).to_u32())
+                if y > 0u64 { out = out | (1u64 << ((y - 1u64) >> 4u32).to_u32()) }
+            }
+        }
+    }
+    out
+}
+
+/// One more than each direction's step, down, up, north, south, west, east.
+///
+/// @derived net/minecraft/core/Direction
+priv const LIGHT_STEP_X: [u64; 6] = [1, 1, 1, 1, 0, 2]
+/// @derived net/minecraft/core/Direction
+priv const LIGHT_STEP_Y: [u64; 6] = [0, 2, 1, 1, 1, 1]
+/// @derived net/minecraft/core/Direction
+priv const LIGHT_STEP_Z: [u64; 6] = [1, 1, 0, 2, 1, 1]

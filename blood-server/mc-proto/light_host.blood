@@ -23,10 +23,17 @@ priv fn stale_at(cache: [ChunkCacheEntry], idx: u64) -> Option<mc_world.ChunkPos
 }
 
 /// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
-priv fn light_sections_in(regions: mc_world.WorldRegions, cp: mc_world.ChunkPos) -> Vec<mc_world.LightSection> {
+priv fn light_sections_in(host: WorldHost, dim: u8, cp: mc_world.ChunkPos, low: i32, high: i32) -> Vec<mc_world.LightSection> {
     let none: Vec<mc_world.LightSection> = []
-    let .Some(bucket) = regions.share_bucket(cp.region_pos()) else { return none }
-    let got: Vec<mc_world.LightSection> = Shared.with_mutex(bucket.handle) { mut r => r.light_sections(cp) }
+    let shared = if dim == DIM_NETHER {
+        host.nether.regions.share_bucket(cp.region_pos())
+    } else if dim == DIM_END {
+        host.the_end.regions.share_bucket(cp.region_pos())
+    } else {
+        host.regions.share_bucket(cp.region_pos())
+    }
+    let .Some(bucket) = shared else { return none }
+    let got: Vec<mc_world.LightSection> = Shared.with_mutex(bucket.handle) { mut r => r.light_sections(cp, low, high) }
     bucket.release()
     got
 }
@@ -53,13 +60,7 @@ pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u
     for n in 0u64..9u64 {
         let at = mc_world.ChunkPos { x: cp.x + (n % 3u64).to_i64().to_i32() - 1, z: cp.z + (n / 3u64).to_i64().to_i32() - 1 }
         let _ = host.ensure_chunk_loaded_in_dim(dim, at)
-        let sections = if dim == DIM_NETHER {
-            light_sections_in(host.nether.regions, at)
-        } else if dim == DIM_END {
-            light_sections_in(host.the_end.regions, at)
-        } else {
-            light_sections_in(host.regions, at)
-        }
+        let sections = light_sections_in(host, dim, at, std.i32.MIN, std.i32.MAX)
         for i in 0u64..sections.len() {
             // One section of air above the highest block: light still spreads into it.
             if sections[i].y + 2 > top { top = sections[i].y + 2 }
@@ -89,6 +90,7 @@ pub fn relight_around(mut cache: Vec<ChunkCacheEntry>, cp: mc_world.ChunkPos) {
         let dz: i32 = cache[i].cz - cp.z
         if dx < -1 || dx > 1 || dz < -1 || dz > 1 { continue }
         cache[i].dirty = true
+        if dx == 0 && dz == 0 { cache[i].sky_floor = .None }
         if !cache[i].stored_light { continue }
         cache[i].stored_light = false
         let root = chunk_root(cache[i].base_nbt_bytes.view_of())
@@ -132,6 +134,8 @@ pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u
         first = host.world_age - host.chunk_cache[idx].first_lit <= LIGHT_CATCHES_UP
         if !first { host.chunk_cache[idx].first_light = [] }
         host.chunk_cache[idx].dirty = true
+        // What its fluids have made of it since is told next.
+        host.chunk_cache[idx].sent_first = first
     }
     let light = if first { host.chunk_cache[idx].first_light.clone() } else { host.light_for_send(dim, idx) }
     if dim == DIM_NETHER {
@@ -188,4 +192,185 @@ pub fn WorldHost.ensure_chunk_framed(mut host: WorldHost, idx: u64, threshold: i
         host.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
         host.chunk_cache[idx].framed_threshold = threshold
     }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacket
+const S2C_LIGHT_UPDATE: i32 = 0x2a
+
+/// How far light goes.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.MAX_LEVEL
+priv const LIGHT_REACH: i32 = 15
+
+/// Whether the chunk is among those a player holds and one beside it is not: only there does the client need telling of
+/// light, which it works out for itself elsewhere.
+///
+/// @derived net/minecraft/server/level/ChunkMap.isChunkOnTrackedBorder
+priv fn on_tracked_border(conn: ConnState, cp: mc_world.ChunkPos, radius: i32) -> bool {
+    let mid = mc_world.ChunkPos { x: conn.current_chunk_x, z: conn.current_chunk_z }
+    if abs_i32(cp.x - mid.x) > radius + 1 || abs_i32(cp.z - mid.z) > radius + 1 { return false }
+    if !vec_contains_chunk(conn.sent_chunks.view_of(), cp) { return false }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            let beside = mc_world.ChunkPos { x: cp.x + dx, z: cp.z + dz }
+            if !chunk_tracked(beside.x - mid.x, beside.z - mid.z, radius) || vec_contains_chunk(conn.pending_chunk_queue.view_of(), beside) { return true }
+        }
+    }
+    false
+}
+
+/// Tells of light that changed at the edge of what a player holds.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
+pub fn tell_edge_light(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    let moves: Vec<(u8, mc_world.BlockPos, u16)> = std.mem.replace(mut host.updates.light_moves, [])
+    let chunks: Vec<(u8, mc_world.ChunkPos)> = []
+    for m in moves.view_of() {
+        let mid: mc_world.ChunkPos = chunk_of(m.1)
+        for n in 0i32..9 {
+            let at = (m.0, mc_world.ChunkPos { x: mid.x + n % 3 - 1, z: mid.z + n / 3 - 1 })
+            if !chunks.contains(at) { chunks.push(at) }
+        }
+    }
+    for i in 0u64..host.chunk_cache.len() {
+        if !host.chunk_cache[i].sent_first { continue }
+        host.chunk_cache[i].sent_first = false
+        let cp = mc_world.ChunkPos { x: host.chunk_cache[i].cx, z: host.chunk_cache[i].cz }
+        host.chunk_cache[i].dirty = true
+        let light = host.light_for_send(DIM_OVERWORLD, i)
+        let news = changed_light(host.chunk_cache[i].first_light.view_of(), light.view_of())
+        for s in 0u64..slots.len() {
+            if slots[s].active && slots[s].conn.phase == ConnPhase.Play && slots[s].conn.dimension == DIM_OVERWORLD && on_tracked_border(slots[s].conn, cp, host.chunk_radius) { send_light(mut slots[s].conn, cp, news.view_of()) }
+        }
+    }
+    for (dim, cp) in chunks.view_of() {
+        let told: Vec<u64> = []
+        for s in 0u64..slots.len() {
+            if slots[s].active && slots[s].conn.phase == ConnPhase.Play && slots[s].conn.dimension == dim && on_tracked_border(slots[s].conn, cp, host.chunk_radius) { told.push(s) }
+        }
+        if told.is_empty() { continue }
+        let news = moved_light(mut host, dim, cp, moves.view_of())
+        for s in told.view_of() { send_light(mut slots[s].conn, cp, news.view_of()) }
+    }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacket.write
+priv fn send_light(mut conn: ConnState, cp: mc_world.ChunkPos, light: [u8]) {
+    if light.len() == 0u64 { return }
+    let out = std.bytes.Bytes.with_capacity(light.len() + 10u64)
+    write_varint(mut out, cp.x)
+    write_varint(mut out, cp.z)
+    out.push_bytes(light)
+    send_packet(mut conn, S2C_LIGHT_UPDATE, out.view_of())
+}
+
+/// Where each array of a light message starts, sky before block; 0 for a dark or untold section.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.<init>
+priv fn light_arrays(light: [u8]) -> [u64; 52] {
+    let out: [u64; 52] = [0u64; 52]
+    let at: u64 = 36u64
+    for layer in 0u64..2u64 {
+        let mask: u64 = 0u64
+        for b in 0u64..8u64 { mask = (mask << 8u32) | light[layer * 9u64 + 1u64 + b].to_u64() }
+        at += 1u64
+        for bit in 0u64..26u64 {
+            if (mask >> bit.to_u32()) & 1u64 == 0u64 { continue }
+            out[layer * 26u64 + bit] = at + 2u64
+            at += 2050u64
+        }
+    }
+    out
+}
+
+/// The part of `now` that is not as in `was`; empty when it is all the same.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.<init>
+priv fn changed_light(was: [u8], now: [u8]) -> Vec<u8> {
+    let masks: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let counts: [i32; 2] = [0, 0]
+    let before: [u64; 52] = light_arrays(was)
+    let after: [u64; 52] = light_arrays(now)
+    for k in 0u64..52u64 {
+        let (a, b): (u64, u64) = (before[k], after[k])
+        if a == b && a == 0u64 { continue }
+        if a != 0u64 && b != 0u64 && was[a..a + 2048u64] == now[b..b + 2048u64] { continue }
+        let layer: u64 = k / 26u64
+        let mask: u64 = if b == 0u64 { layer + 2u64 } else { layer }
+        masks[mask] = masks[mask] | (1u64 << (k % 26u64).to_u32())
+        if b == 0u64 { continue }
+        write_varint(mut data[layer], 2048)
+        data[layer].push_bytes(now[b..b + 2048u64])
+        counts[layer] += 1
+    }
+    let out = std.bytes.Bytes.new()
+    if masks[0u64] | masks[1u64] | masks[2u64] | masks[3u64] != 0u64 { write_light(masks, counts, data, mut out) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What this tick's changes did to the light of the chunk at `cp`, as a light message; empty when nothing. Only as much of
+/// the world is lit as they can reach.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.onLightUpdate
+priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(u8, mc_world.BlockPos, u16)]) -> Vec<u8> needs { std.sys.Fs } {
+    let west: i32 = cp.x * 16 - 16
+    let north: i32 = cp.z * 16 - 16
+    let mine: Vec<(mc_world.BlockPos, u16)> = []
+    let low: i32 = std.i32.MAX
+    let high: i32 = std.i32.MIN
+    for m in all {
+        if m.0 != dim || m.1.x < west || m.1.x >= west + 48 || m.1.z < north || m.1.z >= north + 48 { continue }
+        mine.push((m.1, m.2))
+        low = std.num.min(low, m.1.y)
+        high = std.num.max(high, m.1.y)
+    }
+    let floor: i32 = std.i32.MAX
+    for n in 0i32..9 {
+        let at = mc_world.ChunkPos { x: cp.x + n % 3 - 1, z: cp.z + n / 3 - 1 }
+        let i: u64 = host.ensure_chunk_loaded_in_dim(dim, at)
+        if dim != DIM_OVERWORLD { continue }
+        let known: i32 = host.chunk_cache[i].sky_floor ?? mc_world.sky_floor(light_sections_in(host, dim, at, std.i32.MIN, std.i32.MAX).view_of(), host.light_props)
+        host.chunk_cache[i].sky_floor = .Some(known)
+        floor = std.num.min(floor, known)
+    }
+    let lowest: i32 = mc_world.floor_div_16(dim_min_y(dim)) - 1
+    let ceiling: i32 = lowest + dim_section_count(dim).to_i64().to_i32() + 2
+    // Open sky somewhere near enough to be let in or shut out: all of it is lit again.
+    let sky: bool = floor != std.i32.MAX && (floor == std.i32.MIN || floor - LIGHT_REACH <= high + 1)
+    let from: i32 = if sky { lowest } else { std.num.max(lowest, mc_world.floor_div_16(low - LIGHT_REACH * 2 - 1)) }
+    let to: i32 = if sky { ceiling } else { std.num.min(ceiling, mc_world.floor_div_16(high + LIGHT_REACH * 2 + 1) + 1) }
+    let now = mc_world.LightVolume.new(from, to)
+    for n in 0u64..9u64 {
+        let at = mc_world.ChunkPos { x: cp.x + (n % 3u64).to_i64().to_i32() - 1, z: cp.z + (n / 3u64).to_i64().to_i32() - 1 }
+        for s in light_sections_in(host, dim, at, from, to).view_of() { now.set_section(n % 3u64, n / 3u64, s.y, s.states.view_of()) }
+    }
+    let moves: Vec<mc_world.LightMove> = []
+    for (pos, was) in mine.view_of() {
+        moves.push(mc_world.LightMove { x: (pos.x - west).to_i64().to_u64(), y: (pos.y - from * 16).to_i64().to_u64(), z: (pos.z - north).to_i64().to_u64(), was })
+    }
+    let was = now.clone()
+    was.put_back(moves.view_of())
+    was.run(host.light_props, sky)
+    now.run(host.light_props, sky)
+    let masks: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let counts: [i32; 2] = [0, 0]
+    for layer in 0u64..2u64 {
+        if layer == 0u64 && !sky { continue }
+        let touched: u64 = now.touched(was, host.light_props, moves.view_of(), layer == 0u64)
+        for s in 0u64..now.sections {
+            if (touched >> s.to_u32()) & 1u64 == 0u64 { continue }
+            let nibbles = now.nibbles(s, layer == 0u64)
+            let mask: u64 = if nibbles.is_empty() { layer + 2u64 } else { layer }
+            masks[mask] = masks[mask] | (1u64 << (s + (from - lowest).to_i64().to_u64()).to_u32())
+            if nibbles.is_empty() { continue }
+            write_varint(mut data[layer], 2048)
+            data[layer].push_bytes(nibbles.view_of())
+            counts[layer] += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if masks[0u64] | masks[1u64] | masks[2u64] | masks[3u64] != 0u64 { write_light(masks, counts, data, mut out) }
+    std.bytes.Bytes.into_vec(move out)
 }

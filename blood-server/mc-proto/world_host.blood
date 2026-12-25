@@ -79,6 +79,10 @@ pub struct ChunkCacheEntry {
     /// The light it had before it or a chunk beside it began to run, and the world's age then.
     pub first_light: Vec<u8> = []
     pub first_lit: i64 = -1000i64
+    /// It has just gone out with that light, which what its fluids have done since has yet to follow.
+    pub sent_first: bool = false
+    /// How far down the open sky comes in it, once asked for.
+    pub sky_floor: Option<i32> = .None
 }
 
 /// Why persisting dirty chunks to disk `.mca` files failed.
@@ -1071,12 +1075,18 @@ pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockP
 pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
     if dim == DIM_NETHER {
         let was: u16 = host.nether.set_block(pos, state_id)?
-        if host.light_props.differ(was, state_id) { relight_around(mut host.nether.chunk_cache, pos.chunk_pos()) }
+        if host.light_props.differ(was, state_id) {
+            relight_around(mut host.nether.chunk_cache, pos.chunk_pos())
+            host.updates.light_moves.push((DIM_NETHER, pos, was))
+        }
         return was
     }
     if dim == DIM_END {
         let was: u16 = host.the_end.set_block(pos, state_id)?
-        if host.light_props.differ(was, state_id) { relight_around(mut host.the_end.chunk_cache, pos.chunk_pos()) }
+        if host.light_props.differ(was, state_id) {
+            relight_around(mut host.the_end.chunk_cache, pos.chunk_pos())
+            host.updates.light_moves.push((DIM_END, pos, was))
+        }
         return was
     }
     host.set_block(pos, state_id)?
@@ -1150,7 +1160,10 @@ pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id
             host.chunk_cache[ci].dirty_save = true
             host.chunk_cache[ci].pending_edits.push(edit)
         }
-        if host.light_props.differ(old, state_id) { relight_around(mut host.chunk_cache, cp) }
+        if host.light_props.differ(old, state_id) {
+            relight_around(mut host.chunk_cache, cp)
+            host.updates.light_moves.push((host.tick_sched.dim, pos, old))
+        }
     }
     old
 }

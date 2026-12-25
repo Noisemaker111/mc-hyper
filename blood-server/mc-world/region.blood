@@ -187,20 +187,21 @@ pub struct LightSection {
     pub states: Vec<u16>
 }
 
-/// Chunk `pos`'s sections that hold any block; none when it is not in this region.
+/// Chunk `pos`'s sections from `low` up to `high` that hold any block; none when it is not in this region.
 ///
 /// @derived net/minecraft/world/level/lighting/LevelLightEngine.updateSectionStatus
-pub fn Region.light_sections(r: Region, pos: ChunkPos) -> Vec<LightSection> {
+pub fn Region.light_sections(r: Region, pos: ChunkPos, low: i32, high: i32) -> Vec<LightSection> {
     let out: Vec<LightSection> = []
     if pos.region_pos() != r.pos { return out }
     let idx: i32 = r.slot_to_idx[pos.region_slot()]
     if idx < 0i32 { return out }
     let at: u64 = idx.to_u64()
     for si in 0u64..r.chunks[at].sections.len() {
-        if r.chunks[at].sections[si].non_air_count == 0u16 { continue }
+        let y: i32 = r.chunks[at].sections[si].section_y.to_i32()
+        if r.chunks[at].sections[si].non_air_count == 0u16 || y < low || y >= high { continue }
         let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
         r.chunks[at].sections[si].blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
-        out.push(LightSection { y: r.chunks[at].sections[si].section_y.to_i32(), states })
+        out.push(LightSection { y, states })
     }
     out
 }
