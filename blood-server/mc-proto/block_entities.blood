@@ -185,7 +185,8 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         burn_time: 0i16,
         burn_duration: 0i16,
         cook_time: 0i16,
-        cook_time_total: furnace_cook_total_ticks(kind),
+        // Set when something is first put in to cook.
+        cook_time_total: 0i16,
         transfer_cooldown: 0,
         loot_table: "",
         loot_table_seed: 0i64,
@@ -296,7 +297,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
         be.cook_time = dbe.cook_time
         be.page = dbe.page
         be.signal = dbe.signal
-        be.cook_time_total = if dbe.cook_time_total > 0i16 { dbe.cook_time_total } else { furnace_cook_total_ticks(kind) }
+        be.cook_time_total = dbe.cook_time_total
         be.transfer_cooldown = dbe.transfer_cooldown
         be.loot_table = dbe.loot_table.clone()
         be.loot_table_seed = dbe.loot_table_seed
@@ -547,6 +548,10 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
 
         let in_st = host.block_entities.entries[i].slots[0]
         let out_st = host.block_entities.entries[i].slots[2]
+        if !in_st.is_empty() && host.block_entities.entries[i].cook_time_total == 0i16 {
+            host.block_entities.entries[i].cook_time_total = furnace_cook_total_ticks(kind)
+            state_changed = true
+        }
         let smelt_opt: Option<i32> = if in_st.is_empty() {
             .None
         } else {
