@@ -44,6 +44,52 @@ pub fn start_draw(mut conn: ConnState) -> bool {
     true
 }
 
+/// A sound a player makes, heard by everyone near them and by themselves.
+///
+/// @derived net/minecraft/world/level/Level.playSound
+pub fn player_sound(conn: ConnState, mut host: WorldHost, name: str, volume: f32, pitch: f32) {
+    note_sound(mut host, conn.dimension, (conn.x, conn.y, conn.z), sound_id(name), SOURCE_PLAYERS, (volume, pitch), 0)
+}
+
+/// What an arrow or a trident sounds like when it strikes the ground or something alive.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.getDefaultHitGroundSoundEvent
+priv fn strike_sound(mut host: WorldHost, a: ArrowEntity, ground: bool) {
+    if a.potion > 0 { return }
+    let name: str = if a.trident { if ground { "item.trident.hit_ground" } else { "item.trident.hit" } } else if a.crossbow { "item.crossbow.hit" } else { "entity.arrow.hit" }
+    let pitch: f32 = if a.trident && !ground { 1.0f32 } else { 1.2f32 / (note_roll(mut host) * 0.2f32 + 0.9f32) }
+    note_sound(mut host, a.dim, (a.x, a.y, a.z), sound_id(name), SOURCE_NEUTRAL, (1.0f32, pitch), 0)
+}
+
+/// Index 8, `BYTE`: 1 while the arrow flies hard enough to strike a critical blow.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.setCritArrow
+priv fn send_arrow_flags(mut slots: Vec<SessionSlot>, a: ArrowEntity) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, a.entity_id)
+    out.push_byte(8u8)
+    write_varint(mut out, 0)
+    out.push_byte(if a.crit { 1u8 } else { 0u8 })
+    out.push_byte(0xffu8)
+    send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+}
+
+/// The clicks of a crossbow being wound, a fifth and half of the way; Quick Charge has its own
+/// first one and no second.
+///
+/// @derived net/minecraft/world/item/CrossbowItem.onUseTick
+priv fn winding_sound(conn: ConnState, mut host: WorldHost) {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || !is_crossbow(conn.hotbar[at]) || conn.hotbar[at].data.loaded > 0 { return }
+    let quick: i32 = std.num.min(enchant_level(conn.hotbar[at].data, ENCHANT_QUICK_CHARGE), 3)
+    let whole: i32 = 25 - 5 * quick
+    if conn.draw_ticks == (whole + 4) / 5 {
+        player_sound(conn, mut host, if quick > 0 { "item.crossbow.quick_charge_${quick}" } else { "item.crossbow.loading_start" }, 0.5f32, 1.0f32)
+    } else if quick == 0 && conn.draw_ticks == (whole + 1) / 2 {
+        player_sound(conn, mut host, "item.crossbow.loading_middle", 0.5f32, 1.0f32)
+    }
+}
+
 /// @derived net/minecraft/world/entity/projectile/Projectile.getMovementToShoot
 priv fn spread(mut r: JavaRandom) -> f64 {
     let a: f64 = java_next_int(mut r, 1000000).to_f64()
@@ -107,6 +153,8 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
         // An arrow that cost nothing can only be cleared away, not collected.
         pickup: if kept { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
+    let pitch: f32 = 1.0f32 / (note_roll(mut host) * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32
+    player_sound(slots[actor_idx].conn, mut host, "entity.arrow.shoot", 1.0f32, pitch)
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + drawn, host.books)
 }
 
@@ -184,6 +232,7 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
         item_id: stack.item_id,
         held: thrown.data,
     })
+    player_sound(slots[actor_idx].conn, mut host, "item.trident.throw", 1.0f32, 1.0f32)
 }
 
 /// A trident with Loyalty flies back through anything to its thrower's eyes; true once it is in
@@ -191,6 +240,10 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
 ///
 /// @derived net/minecraft/world/entity/projectile/ThrownTrident.tick
 priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, si: u64) -> bool {
+    if !a.homing {
+        a.homing = true
+        note_sound(mut host, a.dim, (a.x, a.y, a.z), sound_id("item.trident.return"), SOURCE_NEUTRAL, (10.0f32, 1.0f32), 0)
+    }
     a.stuck = false
     a.dealt = true
     let level: f64 = enchant_level(a.held, ENCHANT_LOYALTY).to_f64()
@@ -251,8 +304,10 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         owner,
         base: 2.0,
         crit: true,
+        crossbow: true,
         pickup: if creative { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
+    player_sound(slots[actor_idx].conn, mut host, "item.crossbow.shoot", 1.0f32, 1.0f32)
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mech.next_entity_id, host.books)
     true
 }
@@ -271,6 +326,8 @@ priv fn load_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     if !creative { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
     slots[actor_idx].conn.hotbar[at].data.loaded = 1
     sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    let pitch: f32 = 1.0f32 / (note_roll(mut host) * 0.5f32 + 1.0f32) + 0.2f32
+    player_sound(slots[actor_idx].conn, mut host, "item.crossbow.loading_end", 1.0f32, pitch)
 }
 
 /// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
@@ -304,6 +361,7 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
         out.push_byte(0xffu8)
         send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
     }
+    if arrow.crit { send_arrow_flags(mut slots, arrow) }
     let loyalty: i32 = if arrow.trident { enchant_level(arrow.held, ENCHANT_LOYALTY) } else { 0 }
     if loyalty > 0 {
         // Index 10, `BYTE`: clients fly it home themselves.
@@ -444,6 +502,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             }
             let target: i32 = host.mobs.mobs.view_of().id[mi]
             if killer is .Some(who) { did(mut slots[who].conn, "player_hurt_entity", if a.trident { "trident" } else { "arrow" }) }
+            strike_sound(mut host, a, false)
             hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, 0.36, a.vz * push, DAMAGE_TYPE_ARROW, a.owner, a.entity_id, 0.0f32, killer)
             return true
         }
@@ -467,6 +526,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), host.books) { return true }
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+        if unhurt { strike_sound(mut host, a, false) }
         let _ = apply_damage_to_player(mut slots, ti, points.to_f32(), DAMAGE_TYPE_ARROW, a.owner, death)
         // A hit that did not land (PvP off) pushes nothing.
         if unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
@@ -575,6 +635,11 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, stop.view_of())
             let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, a.yaw, a.pitch, true)
             send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
+            strike_sound(mut host, a, true)
+            if a.crit {
+                a.crit = false
+                send_arrow_flags(mut slots, a)
+            }
             return false
         }
         a.x = nx
@@ -605,7 +670,9 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
 /// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
 pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..slots.len() {
-        if slots[i].active && slots[i].conn.draw_ticks >= 0 { slots[i].conn.draw_ticks += 1 }
+        if !slots[i].active || slots[i].conn.draw_ticks < 0 { continue }
+        slots[i].conn.draw_ticks += 1
+        winding_sound(slots[i].conn, mut host)
     }
     let ai: u64 = host.mech.arrows.len()
     while ai > 0u64 {

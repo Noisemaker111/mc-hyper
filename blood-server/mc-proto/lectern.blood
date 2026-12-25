@@ -39,6 +39,7 @@ pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bl
     host.block_entities.entries[at].slots[0] = ItemStack { item_id: held.item_id, count: 1, data: held.data }
     host.block_entities.entries[at].page = 0
     host.block_entities.entries[at].dirty_save = true
+    block_sound(mut host, pos, sound_id("item.book.put"), 1.0f32, 1.0f32, 0)
     host.swap_dim(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
     if slots[actor_idx].conn.game_mode != 1 {
@@ -84,6 +85,26 @@ priv fn send_lectern(mut conn: ConnState, mut host: WorldHost) {
     send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
 }
 
+/// A turned page rustles and gives a redstone pulse two ticks long.
+///
+/// @derived net/minecraft/world/level/block/LecternBlock.signalPageChange
+priv fn turn_page(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let state: u16 = get_block_or_air(host, pos)
+    if !is_lectern(state) { return }
+    let _ = put_state(mut host, pos, with_flag(state, "powered", true), 3u32)
+    update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+    tick_later(mut host, pos, state, 2i64, 0i8)
+    note_level_event(mut host, 1043, pos, 0)
+}
+
+/// The end of a turned page's pulse.
+///
+/// @derived net/minecraft/world/level/block/LecternBlock.tick
+pub fn lectern_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
+    update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+}
+
 /// The screen's buttons: 1 turns back, 2 forward, 3 takes the book, and 100 up jumps to a page.
 ///
 /// @derived net/minecraft/world/inventory/LecternMenu.clickMenuButton
@@ -102,9 +123,13 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
             let page: i32 = host.block_entities.entries[at].page
             let wanted: i32 = if button == 1u8 { page - 1 } else if button == 2u8 { page + 1 } else if button >= 100u8 { button.to_i32() - 100 } else { page }
             let pages: i32 = page_count(host.books, host.block_entities.entries[at].slots[0])
-            host.block_entities.entries[at].page = std.num.max(0, std.num.min(wanted, pages - 1))
+            let turned: i32 = std.num.max(0, std.num.min(wanted, pages - 1))
+            if turned != page {
+                host.block_entities.entries[at].page = turned
+                turn_page(mut host, pos)
+            }
         }
-        host.block_entities.entries[at].dirty_save = true
+        if host.block_entities.get_index(pos) is .Some(here) { host.block_entities.entries[here].dirty_save = true }
     }
     host.swap_dim(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
@@ -125,6 +150,9 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
         if taken.is_empty() {
             send_lectern(mut slots[i].conn, mut host)
         } else {
+            slots[i].conn.inv_state_id += 1
+            let bare = encode_container_set_slot_stack(slots[i].conn.open_window_id, slots[i].conn.inv_state_id, 0i16, ItemStack.empty(), host.books)
+            send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, bare.view_of())
             let shut: Vec<u8> = [slots[i].conn.open_window_id]
             send_packet(mut slots[i].conn, S2C_CONTAINER_CLOSE, shut.view_of())
             slots[i].conn.open_window_id = 0u8
