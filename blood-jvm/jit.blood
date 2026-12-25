@@ -463,6 +463,12 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         vm.state.jit_context[CTX_MISS] = 0u64
         vm.state.jit_context[CTX_LINK] = 0u64
         vm.state.jit_context[CTX_DEOPT] = 0u64
+        // The collector ran or an id took another object since compiled code last ran: those entries go.
+        if !vm.state.heap.gc.freed.is_empty() {
+            AotBridgeC.jit_forget(vm.state.jit_table, vm.state.heap.gc.freed.view_of())
+            vm.state.heap.gc.freed.clear()
+        }
+        vm.state.jit_context[CTX_IDS] = vm.state.heap.kinds.len() + 1u64
         let words = vm.state.jit_context.len()
         let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, vm.state.heap.gc.collections + 1u64, mut vm.state.jit_context.items.slice_mut(0u64, words))
         pc = at >> 32u64

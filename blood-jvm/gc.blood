@@ -30,6 +30,9 @@ pub struct GcState {
     pub live_objects: u64
     pub pause_ns: u64
     pub max_pause_ns: u64
+    /// Ids freed or given another object since compiled code last ran: their object directory entries go first
+    /// (`jit_step`).
+    pub freed: Vec<u32>
 }
 
 /// @derived JVMS §2.5.3 heap: automatic storage management
@@ -49,6 +52,7 @@ pub fn GcState.new() -> GcState {
         live_objects: 0u64,
         pause_ns: 0u64,
         max_pause_ns: 0u64,
+        freed: [],
     }
 }
 
@@ -125,6 +129,8 @@ pub fn JvmHeap.replace_object(mut h: JvmHeap, slot: u64, real: u32) {
     h.kinds[slot] = kind
     h.kinds[real.to_u64() - 1u64] = .Free
     h.free.slots.push(real - 1u32)
+    h.gc.freed.push(real)
+    h.gc.freed.push(slot.to_u32() + 1u32)
 }
 
 /// Drop the payload of a dead object and hand its arena slot back.
@@ -342,8 +348,10 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         state.heap.release_payload(kind)
         state.heap.kinds[slot] = .Free
         state.heap.free.slots.push(slot.to_u32())
+        if state.jit_table != 0u64 { state.heap.gc.freed.push(slot.to_u32() + 1u32) }
         state.heap.gc.freed_objects += 1u64
     }
+    if state.jit_table == 0u64 { state.heap.gc.freed.clear() }
     state.heap.gc.live_objects = live
     state.heap.gc.since = 0u64
     state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, live_bytes)

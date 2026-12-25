@@ -67,6 +67,7 @@ static void copy_maps(void) {
 }
 
 void jvm_jit_write_map(void (*put)(const char *text, size_t len));
+void jvm_jit_write_code(void (*put)(const char *text, size_t len));
 
 static int map_fd = -1;
 static void put_map(const char *text, size_t len) {
@@ -88,6 +89,12 @@ static void finish(void) {
     map_fd = open(jit_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (map_fd >= 0) {
         jvm_jit_write_map(put_map);
+        close(map_fd);
+    }
+    strcpy(jit_path + strlen(jit_path) - 4, ".code");
+    map_fd = open(jit_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (map_fd >= 0) {
+        jvm_jit_write_code(put_map);
         close(map_fd);
     }
 }

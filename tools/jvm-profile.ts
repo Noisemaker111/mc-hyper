@@ -1,13 +1,15 @@
 // Where blood-jvm's own CPU time goes. Run the VM (built with `--symbols`) with `BLOOD_JVM_PROFILE=<file>`; it
 // samples every millisecond of CPU (`blood-jvm/sampler.c`). Then:
-//   bun tools/jvm-profile.ts <blood-jvm binary> <file> [top N]
+//   bun tools/jvm-profile.ts <blood-jvm binary> <file> [top N] [regex]
 // prints the share of samples per VM function where the sample landed (self), per function anywhere on the sampled
 // frame chain (total), and per caller of compiled Java code. Addresses in anonymous executable memory are compiled
-// Java code ("[compiled]").
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+// Java code ("[compiled]"). With a regex, it also prints the caller chains of the functions it matches.
+import { existsSync, readFileSync, realpathSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
-const [bin, file, topArg] = process.argv.slice(2);
+const [bin, file, topArg, focusArg] = process.argv.slice(2);
+const focus = focusArg ? new RegExp(focusArg) : undefined;
 if (!bin || !file) {
   console.error("usage: bun tools/jvm-profile.ts <blood-jvm binary built with --symbols> <profile file> [top N]");
   process.exit(2);
@@ -78,17 +80,20 @@ function name(addr: bigint): string {
 }
 
 const self = new Map<string, number>(), total = new Map<string, number>(), compiledCaller = new Map<string, number>();
-const byMethod = new Map<string, number>(), byPc = new Map<string, number>();
+const byMethod = new Map<string, number>(), byPc = new Map<string, number>(), chains = new Map<string, number>();
+const hotRip = new Map<bigint, number>();
 const bump = (map: Map<string, number>, k: string) => map.set(k, (map.get(k) ?? 0) + 1);
 for (let s = 0; s < samples; s++) {
   const row = words.subarray(s * DEPTH, s * DEPTH + DEPTH);
   const names: string[] = [];
   for (const a of row) if (a !== 0n) names.push(name(a));
   bump(self, names[0]);
+  if (focus && focus.test(names[0])) bump(chains, names.slice(0, 5).map((n) => n.replace(/^blood\$jvm_jvm\./, "").replace(/[_$][0-9a-f]{20,}.*$/, "")).join(" < "));
   for (const n of new Set(names)) bump(total, n);
   if (names[0] === "[compiled]") {
     bump(compiledCaller, names.find((n) => n !== "[compiled]") ?? "[none]");
     const at = jitAt(row[0]);
+    hotRip.set(row[0], (hotRip.get(row[0]) ?? 0) + 1);
     bump(byMethod, at ? at.name : "[not in the map]");
     if (at) bump(byPc, `${at.name} pc ${at.pc}`);
   }
@@ -102,7 +107,33 @@ console.log(`${samples} samples (${(samples / 1000).toFixed(1)} CPU s)`);
 show("self", self);
 show("total (on the frame chain)", total);
 show("compiled code, by the first VM function under it", compiledCaller);
+if (focus) show(`caller chains of ${focus}`, chains);
 if (jits.length) {
   show("compiled code, by method", byMethod);
   show("compiled code, by method and the instruction whose code the sample is in", byPc);
+}
+
+// With `<file>.code` (the compiled bytes), the hottest compiled methods disassembled, samples per instruction.
+if (existsSync(`${file}.code`)) {
+  const code = readFileSync(`${file}.code`);
+  const blobs: { lo: bigint; bytes: Buffer }[] = [];
+  for (let at = 0; at + 16 <= code.length;) {
+    const lo = code.readBigUInt64LE(at), size = Number(code.readBigUInt64LE(at + 8));
+    blobs.push({ lo, bytes: code.subarray(at + 16, at + 16 + size) });
+    at += 16 + size;
+  }
+  const dir = mkdtempSync(`${tmpdir()}/jvm-profile-`);
+  for (const [name] of [...byMethod].sort((a, b) => b[1] - a[1]).slice(0, Number(process.env.JVM_PROFILE_DISASM ?? 0))) {
+    const j = jits.find((x) => x.name === name);
+    const blob = j && blobs.find((b) => b.lo === j.lo);
+    if (!j || !blob) continue;
+    writeFileSync(`${dir}/code.bin`, blob.bytes);
+    const asm = spawnSync("objdump", ["-D", "-b", "binary", "-mi386:x86-64", `--adjust-vma=0x${j.lo.toString(16)}`, `${dir}/code.bin`]).stdout.toString();
+    console.log(`\n${name}: samples per instruction (only instructions with samples, and their neighbours)`);
+    const lines = asm.split("\n").filter((l) => /^\s+[0-9a-f]+:/.test(l));
+    const counts = lines.map((l) => hotRip.get(BigInt(`0x${l.trim().split(":")[0]}`)) ?? 0);
+    lines.forEach((l, i) => {
+      if (counts.slice(Math.max(0, i - 2), i + 3).some((c) => c > 0)) console.log(`${String(counts[i] || "").padStart(6)} ${l.trim().replace(/\s+/g, " ")}`);
+    });
+  }
 }

@@ -1,6 +1,8 @@
-/// Array access in compiled code, and the reference lookup fields and virtual calls share. A reference is found in a small table of `(id, kind, length, data)`
-/// that `jit_step` fills when code misses; `jit_bridge.c` empties it after every collection, the only time a
-/// payload is freed or an id reused. A null, a bad index or a miss leaves the instruction to the interpreter.
+/// Array access in compiled code, and the reference lookup fields and virtual calls share. A reference's entry is
+/// `dir[id]` of the object directory (`jit_bridge.c`, `docs/object-layout.md`): `(data, length: u32, kind << 24 |
+/// class: u32)`, 16 bytes, filled by `jit_step` when code finds it empty and emptied when the collector frees the id,
+/// the only time a payload is freed or an id reused. A null, a bad index or a miss leaves the instruction to the
+/// interpreter.
 namespace jvm
 
 priv const JIT_FIELDS: u32 = 1u32
@@ -13,18 +15,15 @@ priv const JIT_CHARS: u32 = 7u32
 priv const JIT_SHORTS: u32 = 8u32
 priv const JIT_REFS: u32 = 9u32
 
-/// With the reference's id in `eax`: `rcx` = its table entry, or report the miss and leave at `pc`. `cc` is the
-/// condition on the kind that passes.
+/// With the reference's id in `eax`: `rcx` = its directory entry, or report the miss and leave at `pc`. `cc` is the
+/// condition on the kind that passes (an empty entry's kind is 0, a null's entry is always empty).
 /// @derived Intel SDM vol. 2
 priv fn jit_lookup(mut out: Vec<u8>, kind: u32, cc: u8, pc: u64, epilogue: u64) {
-    emit(mut out, [0x89u8, 0xc1u8, 0x81u8, 0xe1u8, 0xffu8, 0x0fu8, 0x00u8, 0x00u8]) // mov ecx, eax; and ecx, 4095
-    emit(mut out, [0x48u8, 0xc1u8, 0xe1u8, 0x05u8]) // shl rcx, 5
+    emit(mut out, [0x89u8, 0xc1u8]) // mov ecx, eax
+    emit(mut out, [0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // shl rcx, 4
     emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]
-    emit(mut out, [0x39u8, 0x01u8]) // cmp [rcx], eax
-    let other = jcc_fwd(mut out, CC_NE)
-    emit(mut out, [0x83u8, 0x79u8, 0x04u8, kind.to_u8()]) // cmp dword [rcx + 4], kind
+    emit(mut out, [0x80u8, 0x79u8, 0x0fu8, kind.to_u8()]) // cmp byte [rcx + 15], kind
     let found = jcc_fwd(mut out, cc)
-    patch_rel(mut out, other, out.len())
     emit(mut out, [0x49u8, 0x89u8, 0x47u8, 0x08u8]) // mov [r15 + 8], rax
     emit_exit(mut out, pc, epilogue)
     patch_rel(mut out, found, out.len())
@@ -44,9 +43,9 @@ priv fn jit_element(mut out: Vec<u8>, kind: u32, ref_at: i32, pc: u64, epilogue:
     load32(mut out, RAX, TOP, ref_at)
     jit_lookup(mut out, kind, CC_E, pc, epilogue)
     load32(mut out, RDX, TOP, ref_at + 16i32)
-    emit(mut out, [0x48u8, 0x3bu8, 0x51u8, 0x08u8]) // cmp rdx, [rcx + 8]
+    emit(mut out, [0x3bu8, 0x51u8, 0x08u8]) // cmp edx, [rcx + 8]
     jit_require(mut out, CC_B, pc, epilogue) // unsigned: a negative index is too large
-    emit(mut out, [0x48u8, 0x8bu8, 0x49u8, 0x10u8]) // mov rcx, [rcx + 16]
+    emit(mut out, [0x48u8, 0x8bu8, 0x09u8]) // mov rcx, [rcx]
 }
 
 /// `iaload` .. `saload`.
@@ -104,7 +103,7 @@ priv fn jit_array_store(mut out: Vec<u8>, op: u8, pc: u64, epilogue: u64) {
 priv fn jit_array_length(mut out: Vec<u8>, pc: u64, epilogue: u64) {
     load32(mut out, RAX, TOP, -8i32)
     jit_lookup(mut out, JIT_INTS, CC_GE, pc, epilogue)
-    emit(mut out, [0x48u8, 0x8bu8, 0x41u8, 0x08u8]) // mov rax, [rcx + 8]
+    emit(mut out, [0x8bu8, 0x41u8, 0x08u8]) // mov eax, [rcx + 8]
     store64(mut out, RAX, TOP, -8i32)
     store_imm(mut out, true, TOP, -16i32, 0i32)
 }

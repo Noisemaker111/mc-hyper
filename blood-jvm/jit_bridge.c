@@ -17,14 +17,12 @@
 #endif
 
 #define JIT_NONE 0xffffffffu
-#define REFS 4096u
 
-/* What compiled code knows about a reference; the layout is fixed by `jit_access.blood`. */
+/* What compiled code knows about object `id`: `dir[id]` of the table's directory, the layout fixed by
+ * `jit_access.blood`. `kind_cls` is the kind in the top byte and the class below; kind 0 is an empty entry. */
 typedef struct {
-    uint32_t id, kind;
-    uint64_t len;
     const void *data;
-    uint32_t cls, unused;
+    uint32_t len, kind_cls;
 } jit_ref;
 
 /* A call site's way as compiled code reads it (`jit_calls.blood`: entry, class | method << 32,
@@ -34,20 +32,66 @@ typedef struct {
 } jit_way;
 
 /* Ways for sites that have seen more receiver classes than their own four, shared by every site and kept across
- * collections (they hold no references). Compiled code finds them right after `refs`. */
+ * collections (they hold no references). Compiled code finds them at context word 11. */
 #define MEGA 16384u
 
+/* Every id a `u32` can name, 16 bytes each: reserved address space, committed as ids are handed out
+ * (`docs/object-layout.md`). It never moves, so compiled code keeps its address. */
+#define DIR_IDS ((uint64_t)1 << 32)
+#define DIR_BYTES (DIR_IDS * sizeof(jit_ref))
+#define DIR_STEP ((uint64_t)1 << 20)
+
 typedef struct {
-    uint64_t epoch;
-    jit_ref refs[REFS];
+    jit_ref *dir;
+    uint64_t committed; /* bytes of `dir` that may be read */
     jit_way mega[MEGA];
 } jit_table;
 
-_Static_assert(sizeof(jit_ref) == 32 && offsetof(jit_table, mega) - offsetof(jit_table, refs) == REFS * 32u,
-               "jit_calls.blood finds the shared ways 4096 * 32 bytes past the references");
+_Static_assert(sizeof(jit_ref) == 16, "jit_access.blood indexes the directory by id * 16");
+
+static jit_ref *dir_reserve(void) {
+#if defined(JIT_X64) && defined(_WIN32)
+    return VirtualAlloc(NULL, DIR_BYTES, MEM_RESERVE, PAGE_READWRITE);
+#elif defined(JIT_X64)
+    void *p = mmap(NULL, DIR_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#else
+    return NULL;
+#endif
+}
+
+/* Entries of ids below `ids` may be read from now on. Unix maps the whole range zeroed on first touch. */
+static void dir_commit(jit_table *t, uint64_t ids) {
+    uint64_t want = (ids * sizeof(jit_ref) + DIR_STEP - 1) / DIR_STEP * DIR_STEP;
+    if (want <= t->committed) return;
+    if (want > DIR_BYTES) want = DIR_BYTES;
+#if defined(JIT_X64) && defined(_WIN32)
+    if (VirtualAlloc((uint8_t *)t->dir + t->committed, want - t->committed, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        fputs("blood-jvm: cannot commit the object directory\n", stderr);
+        abort();
+    }
+#endif
+    t->committed = want;
+}
 
 /* One table per VM, kept for the life of the process. */
-uint64_t jvm_jit_table(void) { return (uint64_t)(uintptr_t)calloc(1, sizeof(jit_table)); }
+uint64_t jvm_jit_table(void) {
+    jit_table *t = calloc(1, sizeof(jit_table));
+    if (t == NULL) return 0;
+    t->dir = dir_reserve();
+    if (t->dir == NULL) {
+        fputs("blood-jvm: cannot reserve the object directory (64 GiB of address space)\n", stderr);
+        abort();
+    }
+    return (uint64_t)(uintptr_t)t;
+}
+
+/* The collector freed these ids (`gc.blood`): their entries go, so a reused id misses first. */
+void jvm_jit_forget(uint64_t table, const uint32_t *ids, size_t count) {
+    jit_table *t = (jit_table *)(uintptr_t)table;
+    for (size_t i = 0; i < count; i++)
+        if ((uint64_t)ids[i] * sizeof(jit_ref) < t->committed) t->dir[ids[i]] = (jit_ref){NULL, 0, 0};
+}
 
 /* `count` zeroed link cells for one method's call, field and static sites. */
 uint64_t jvm_jit_cells(uint64_t count) { return (uint64_t)(uintptr_t)calloc(count ? count : 1, 8); }
@@ -57,7 +101,10 @@ uint64_t jvm_jit_peek(uint64_t address) { return *(const uint64_t *)(uintptr_t)a
 void jvm_jit_poke(uint64_t address, uint64_t value) { *(uint64_t *)(uintptr_t)address = value; }
 
 static void refer(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, const void *data, size_t len) {
-    ((jit_table *)(uintptr_t)table)->refs[id % REFS] = (jit_ref){id, kind, len, data, cls, 0};
+    jit_table *t = (jit_table *)(uintptr_t)table;
+    if (len > 0xffffffffu || cls > 0xffffffu) return; /* stays a miss */
+    dir_commit(t, (uint64_t)id + 1);
+    t->dir[id] = (jit_ref){data, (uint32_t)len, kind << 24 | cls};
 }
 
 /* The slot `jit_calls.blood` computes for a site's cells and a receiver class. */
@@ -224,17 +271,30 @@ uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, 
     uint32_t offset = call ? m->call_entry : pc < m->count ? m->offsets[pc] : JIT_NONE;
     if (offset == JIT_NONE || (offset >> 31 && !resume && !call)) return (uint64_t)pc << 32 | sp;
     jit_table *t = (jit_table *)(uintptr_t)table;
-    if (t->epoch != epoch) {
-        memset(t->refs, 0, sizeof t->refs);
-        t->epoch = epoch;
-    }
-    context[2] = (uint64_t)(uintptr_t)t->refs;
+    (void)epoch;
+    /* Every id the frames can hold is below `context[12]`, the heap's id count. */
+    dir_commit(t, context[12]);
+    context[2] = (uint64_t)(uintptr_t)t->dir;
+    context[11] = (uint64_t)(uintptr_t)t->mega;
     uint8_t *base = (uint8_t *)(uintptr_t)stack;
     return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[4], m->code + (offset & 0x7fffffffu), base,
                                         base + sp * 16, context);
 }
+/* The compiled code itself, for `tools/jvm-profile.ts` to disassemble: per method its start, size, then the bytes. */
+void jvm_jit_write_code(void (*put)(const char *text, size_t len)) {
+    uint32_t count = __atomic_load_n(&method_count, __ATOMIC_ACQUIRE);
+    for (uint32_t slot = 0; slot < count; slot++) {
+        jit_method *m = &blocks[slot / BLOCK][slot % BLOCK];
+        if (m->code == NULL) continue;
+        uint64_t head[2] = {(uint64_t)(uintptr_t)m->code, m->size};
+        put((const char *)head, sizeof head);
+        put((const char *)m->code, m->size);
+    }
+}
 #else
 uint32_t jvm_jit_profiling(void) { return 0; }
+
+void jvm_jit_write_code(void (*put)(const char *text, size_t len)) { (void)put; }
 
 void jvm_jit_name(uint32_t handle, const uint8_t *name, size_t len) { (void)handle, (void)name, (void)len; }
 
