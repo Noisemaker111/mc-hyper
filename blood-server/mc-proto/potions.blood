@@ -84,7 +84,7 @@ priv fn burst_reach(a: ArrowEntity, x: f64, y: f64, z: f64, direct: bool) -> Opt
     .Some(if direct { 1.0 } else { 1.0 - std.f64.sqrt(d2) / 4.0 })
 }
 
-/// The bottle breaks: its effects reach every player around it, the instant ones mobs too.
+/// The bottle breaks: its effects reach every player and mob around it.
 ///
 /// @derived net/minecraft/world/entity/projectile/ThrownPotion.applySplash
 pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, direct_eid: i32) {
@@ -120,21 +120,37 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
         }
     }
 
-    if !instant || a.dim != DIM_OVERWORLD { return }
-    let e: ActiveEffect = effects[0]
+    if a.dim != DIM_OVERWORLD { return }
     let n: u64 = host.mobs.len()
     for mi in 0u64..n {
         if mi >= host.mobs.len() { break }
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == 0u8 { continue }
         let target: i32 = mv.id[mi]
-        // Healing harms the undead, and harming heals them.
-        let undead: bool = mv.kind[mi] == 3u8 || mv.kind[mi] == 4u8
-        if (e.id == EFFECT_HEAL) != undead { continue }
+        let undead: bool = mob_is_undead(mv.kind[mi])
         let .Some(near) = burst_reach(a, mv.x[mi], mv.y[mi], mv.z[mi], target == direct_eid) else { continue }
-        let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
-        let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
-        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, a.owner, a.entity_id, 0.0f32, .None)
+        for e in effects.view_of() {
+            if e.ticks != 1 {
+                let ticks: i32 = (near * e.ticks.to_f64() + 0.5).to_i64().to_i32()
+                if ticks > 20 { add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
+                continue
+            }
+            // Healing harms the undead, and harming heals them.
+            let heals: bool = (e.id == EFFECT_HEAL) != undead
+            let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+            let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+            if !heals {
+                hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, a.owner, a.entity_id, 0.0f32, .None)
+                continue
+            }
+            let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
+            let health: f32 = host.mobs.mobs.view_of().health[mi]
+            if health >= full { continue }
+            let mv_mut = host.mobs.mobs.view_of_mut()
+            mv_mut.health[mi] = std.num.min(full, health + amount.to_f32())
+            host.entities_dirty = true
+            send_mob_data(mut slots, host, mi)
+        }
     }
 }
 

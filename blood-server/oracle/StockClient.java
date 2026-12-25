@@ -138,6 +138,7 @@ public class StockClient {
     }
 
     static synchronized void sendFrame(byte[] data) throws IOException {
+        trace("C", java.util.HexFormat.of().formatHex(data));
         var body = new ByteArrayOutputStream();
         if (threshold >= 0) {
             if (data.length >= threshold) {
@@ -203,6 +204,29 @@ public class StockClient {
     static final Map<Integer, Tracked> entities = new HashMap<>();
     static DimensionType dimension;
     static int playerId;
+
+    /** The recording `replay.ts` cuts up: every packet sent and command given, what the server
+     * answered that is worth comparing, and where each feature starts, all with the time. */
+    static java.io.PrintWriter traced;
+    static final long traceStart = System.nanoTime();
+    static final Set<Integer> WATCHED = Set.of(0x01, 0x09, 0x0b, 0x13, 0x15, 0x1a, 0x28, 0x33, 0x40, 0x42, 0x43, 0x49, 0x58, 0x5c, 0x5d, 0x6c, 0x76);
+
+    static synchronized void trace(String kind, String rest) {
+        if (traced != null) traced.println((System.nanoTime() - traceStart) / 1_000_000 + " " + kind + " " + rest);
+    }
+
+    static void feature(String name) {
+        trace("M", name);
+    }
+
+    /** The names behind the numbers the recorded packets carry. */
+    static void traceNames() {
+        for (var e : BuiltInRegistries.ENTITY_TYPE) trace("N", "entity " + BuiltInRegistries.ENTITY_TYPE.getId(e) + " " + BuiltInRegistries.ENTITY_TYPE.getKey(e).getPath());
+        for (var e : BuiltInRegistries.ITEM) trace("N", "item " + BuiltInRegistries.ITEM.getId(e) + " " + BuiltInRegistries.ITEM.getKey(e).getPath());
+        for (var e : BuiltInRegistries.MOB_EFFECT) trace("N", "effect " + BuiltInRegistries.MOB_EFFECT.getId(e) + " " + BuiltInRegistries.MOB_EFFECT.getKey(e).getPath());
+        var damage = registries.registryOrThrow(net.minecraft.core.registries.Registries.DAMAGE_TYPE);
+        for (var e : damage) trace("N", "damage " + damage.getId(e) + " " + damage.getKey(e).getPath());
+    }
     static double x, y, z;
     static float yaw, pitch;
     static boolean positioned;
@@ -228,6 +252,9 @@ public class StockClient {
     static final Map<String, Integer> effects = new TreeMap<>();
     static final List<String> splashes = new ArrayList<>();
     static float lastBlow;
+    /** What mobs say of themselves: health, and how many effect swirls. */
+    static final Map<Integer, Float> healths = new HashMap<>();
+    static final Map<Integer, Integer> swirls = new HashMap<>();
     static int food = -1;
     static String difficulty = "";
     static boolean flat;
@@ -317,7 +344,10 @@ public class StockClient {
         switch (phase) {
             case LOGIN -> login(decode(LoginProtocols.CLIENTBOUND, frame));
             case CONFIG -> configure(decode(ConfigurationProtocols.CLIENTBOUND, frame));
-            case PLAY -> game(decode(playIn, frame));
+            case PLAY -> {
+                if (WATCHED.contains((int) frame[0])) trace("S", java.util.HexFormat.of().formatHex(frame));
+                game(decode(playIn, frame));
+            }
         }
     }
 
@@ -373,6 +403,7 @@ public class StockClient {
         if (p instanceof ClientboundBundlePacket) return;
         if (p instanceof ClientboundLoginPacket l) {
             playerId = l.playerId();
+            trace("P", Integer.toString(playerId));
             flat = l.commonPlayerSpawnInfo().isFlat();
             dimension = l.commonPlayerSpawnInfo().dimensionType().value();
         } else if (p instanceof ClientboundRespawnPacket r) {
@@ -530,6 +561,8 @@ public class StockClient {
             if (value.value() == net.minecraft.world.entity.Pose.CROUCHING) crouching.add(d.id());
             else if (value.value() instanceof net.minecraft.world.entity.Pose) crouching.remove(d.id());
             if (entity != null && entity.type == EntityType.ITEM && value.value() instanceof ItemStack stack) stacks.put(d.id(), stack);
+            if (entity != null && value.id() == 9 && value.value() instanceof Float f) healths.put(d.id(), f);
+            if (entity != null && value.id() == 10 && value.value() instanceof List<?> l) swirls.put(d.id(), l.size());
             var expected = known.get(value.id());
             // SynchedEntityData.assignValue throws on either, which drops the real client.
             if (expected == null) fail("entity data index " + value.id() + " does not exist on " + type.getSimpleName());
@@ -630,6 +663,7 @@ public class StockClient {
     }
 
     static String command(String text) throws Exception {
+        trace("R", text);
         String reply = rconCall(2, text);
         pump(150);
         return reply;
@@ -1023,6 +1057,7 @@ public class StockClient {
         check(!difficulty.isEmpty(), "the client is told the difficulty when it joins");
         BlockPos origin = stage(false);
         command("time set 18000");
+        feature("difficulty");
         String at = (origin.getX() + 1.6) + " " + origin.getY() + " " + (origin.getZ() + 0.5);
         for (String level : new String[] {"easy", "normal", "hard"}) {
             String said = command("difficulty " + level).trim();
@@ -1038,6 +1073,7 @@ public class StockClient {
             command("difficulty peaceful");
             check(until(3000, () -> entities.values().stream().noneMatch(e -> e.type() == EntityType.ZOMBIE)), "peaceful takes the zombie away");
         }
+        feature("hunger");
         command("difficulty normal");
         give("instant_health 1 4");
         check(until(3000, () -> health == 20), "healed to " + health);
@@ -1050,6 +1086,7 @@ public class StockClient {
         check(until(5000, () -> food >= 6), "peaceful fills the food bar again: " + food);
         dumpLines.add("fed peaceful " + (food >= 6));
 
+        feature("fire");
         command("difficulty normal");
         give("instant_health 1 4");
         check(until(3000, () -> health == 20), "healed to " + health);
@@ -1102,6 +1139,7 @@ public class StockClient {
         vy = 0;
         for (int i = 0; i < 10; i++) tick(0, 0, false);
 
+        feature("armour");
         // Armour goes on by use, takes its share of a hit and wears by a quarter of it.
         command("give " + NAME + " minecraft:iron_chestplate 1");
         pump(500);
@@ -1119,6 +1157,7 @@ public class StockClient {
             check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
         }
 
+        feature("bow");
         // A drawn bow spends an arrow, which sticks where it lands, comes back to who stands there
         // and hurts what it strikes.
         command("give " + NAME + " minecraft:bow 1");
@@ -1153,7 +1192,97 @@ public class StockClient {
                 check(arrows() == 7, "an arrow in a cow does not come back: " + arrows());
             }
         }
+        feature("potions");
         potions();
+    }
+
+    /** A glass cell two high around the block at x, y, z, so what stands there stays. */
+    static void pen(int x, int y, int z) throws Exception {
+        for (int[] side : new int[][] {{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+            command("fill " + (x + side[0]) + " " + y + " " + (z + side[1]) + " " + (x + side[0]) + " " + (y + 1) + " " + (z + side[1]) + " minecraft:glass");
+        }
+    }
+
+    static int summon(EntityType<?> type, double sx, double sy, double sz) throws Exception {
+        Set<Integer> before = new HashSet<>(entities.keySet());
+        command("summon " + BuiltInRegistries.ENTITY_TYPE.getKey(type) + " " + sx + " " + sy + " " + sz);
+        java.util.function.Supplier<Integer> fresh = () -> entities.entrySet().stream()
+                .filter(e -> e.getValue().type == type && !before.contains(e.getKey()))
+                .map(Map.Entry::getKey).findFirst().orElse(-1);
+        check(until(3000, () -> fresh.get() >= 0), "summoned " + type);
+        return fresh.get();
+    }
+
+    static void splash(String potion) throws Exception {
+        command("clear " + NAME);
+        pump(200);
+        yaw = 180;
+        use("splash_potion[minecraft:potion_contents={potion:\"minecraft:" + potion + "\"}]", Items.SPLASH_POTION);
+    }
+
+    static void heal() throws Exception {
+        give("instant_health 1 4");
+        check(until(3000, () -> health == 20), "healed to " + health);
+    }
+
+    /** How hard the next blow lands, healed first so that none of them kills. */
+    static String nextBlow() throws Exception {
+        give("instant_health 1 4");
+        lastBlow = 0;
+        check(until(4000, () -> lastBlow > 0), "a blow lands");
+        return String.format(Locale.ROOT, "%.1f", lastBlow);
+    }
+
+    /** Potions on mobs: what ticks, what the undead shrug off, and what it does to their blows. */
+    static void mobsSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        command("time set 18000");
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        pen(px + 2, py, pz);
+        int cow = summon(EntityType.COW, px + 2.5, py, pz + 0.5);
+        if (cow < 0) return;
+        splash("strong_poison");
+        check(until(9000, () -> healths.getOrDefault(cow, 10f) <= 1), "poison wears a cow down: " + healths.get(cow));
+        pump(1000);
+        dumpLines.add("mob cow poisoned " + healths.get(cow));
+        check(swirls.getOrDefault(cow, 0) > 0, "the cow shows what it carries: " + swirls.get(cow));
+        command("effect clear " + NAME);
+        splash("strong_regeneration");
+        check(until(12000, () -> healths.getOrDefault(cow, 0f) >= 4), "regeneration mends it: " + healths.get(cow));
+        dumpLines.add("mob cow mends " + (healths.get(cow) >= 4));
+        command("effect clear " + NAME);
+    }
+
+    /** What strength and weakness do to a zombie's blow, and that the undead take no poison. */
+    static void blowsSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        command("time set 18000");
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        heal();
+        int zombie = summon(EntityType.ZOMBIE, px - 1.5, py, pz + 0.5);
+        if (zombie < 0) return;
+        dumpLines.add("mob plain blow " + nextBlow());
+        splash("strength");
+        check(until(3000, () -> swirls.getOrDefault(zombie, 0) == 1), "the zombie is strengthened: " + swirls.get(zombie));
+        command("effect clear " + NAME);
+        dumpLines.add("mob strong blow " + nextBlow());
+        splash("weakness");
+        check(until(3000, () -> swirls.getOrDefault(zombie, 0) == 2), "and weakened: " + swirls.get(zombie));
+        command("effect clear " + NAME);
+        dumpLines.add("mob weak blow " + nextBlow());
+        give("instant_health 1 4");
+        splash("strong_poison");
+        check(until(3000, () -> effects.containsKey("minecraft:poison")), "the burst reaches us: " + effects);
+        command("effect clear " + NAME);
+        pump(1500);
+        check(swirls.getOrDefault(zombie, 0) == 2, "the undead take no poison: " + swirls.get(zombie));
+        dumpLines.add("mob zombie poisoned " + healths.getOrDefault(zombie, 20f) + " " + swirls.getOrDefault(zombie, 0));
+        command("difficulty peaceful");
+        check(until(3000, () -> !entities.containsKey(zombie)), "peaceful takes the zombie away");
     }
 
     /** Drinks or throws whatever potion `item` names, from the hotbar, looking at our feet. */
@@ -1334,6 +1463,9 @@ public class StockClient {
             if (e.type() != EntityType.ARROW) continue;
             var at = e.at();
             dumpLines.add(String.format(Locale.ROOT, "arrow %.1f %.1f %.1f", at[0] - origin.getX(), at[1] - origin.getY(), at[2] - origin.getZ()));
+        }
+        for (var e : entities.entrySet()) {
+            if (e.getValue().type() == EntityType.COW && swirls.getOrDefault(e.getKey(), 0) > 0) dumpLines.add("cow weakened " + swirls.get(e.getKey()));
         }
         BlockPos chest = floorAt(origin, 2, 0), furnace = floorAt(origin, 4, 0);
         if (block(chest).is(Blocks.CHEST) && open(chest, MenuType.GENERIC_9x3)) {
@@ -1558,6 +1690,14 @@ public class StockClient {
     /** A lectern, a villager's trade and a torch. */
     static void booksSession() throws Exception {
         BlockPos origin = stage(false);
+        // A cow in a cell, under a potion that has to outlast the restart.
+        int bx = origin.getX() - 2, by = origin.getY(), bz = origin.getZ() + 2;
+        pen(bx, by, bz);
+        int penned = summon(EntityType.COW, bx + 0.5, by, bz + 0.5);
+        splash("long_weakness");
+        check(until(3000, () -> swirls.getOrDefault(penned, 0) > 0), "the penned cow is weakened");
+        command("effect clear " + NAME);
+        command("clear " + NAME);
         // One arrow into the floor, which has to still be there after the restart.
         command("give " + NAME + " minecraft:bow 1");
         command("give " + NAME + " minecraft:arrow 1");
@@ -2077,6 +2217,7 @@ public class StockClient {
         int port = Integer.parseInt(args[0]);
         String mode = args[3];
         Path dump = Path.of(args[4]);
+        traced = new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(Path.of(dump + ".trace")));
         if (args.length > 5) NAME = args[5];
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -2088,6 +2229,8 @@ public class StockClient {
         try {
             rconCall(3, args[2]);
             join(port);
+            traceNames();
+            feature(mode);
             switch (mode) {
                 case "world" -> dumpWorld();
                 case "move" -> stage(true);
@@ -2097,6 +2240,8 @@ public class StockClient {
                 case "books" -> booksSession();
                 case "gear" -> gearSession();
                 case "survival" -> survivalSession();
+                case "mobs" -> mobsSession();
+                case "blows" -> blowsSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);
@@ -2120,6 +2265,7 @@ public class StockClient {
         Files.write(dump, dumpLines);
         System.out.println("     packets " + seen);
         System.out.println("RESULT " + mode + ": " + failures.size() + " distinct failures " + failures);
+        if (traced != null) traced.close();
         System.exit(failures.isEmpty() ? 0 : 1);
     }
 }

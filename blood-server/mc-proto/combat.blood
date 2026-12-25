@@ -244,10 +244,12 @@ pub fn hurt_mob(
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
-    let .Some(killed) = host.mobs.damage_mob(mi, dmg, kb_x, kb_y, kb_z) else {
+    let left: f32 = if source == DAMAGE_TYPE_GENERIC_KILL { dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, dmg) }
+    let .Some(killed) = host.mobs.damage_mob(mi, left, kb_x, kb_y, kb_z) else {
         return
     }
     host.entities_dirty = true
+    if !killed { send_mob_data(mut slots, host, mi) }
 
     // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
     let dmg_ev = encode_damage_event(target_eid, source, cause_eid, direct_eid)
@@ -567,6 +569,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     step_hunger(mut slots, host)
     step_burning(mut slots, host)
     if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
+    step_mob_effects(mut slots, mut host)
 
     // 2. Hostile mob-vs-player melee & creeper explosion attacks
     let n_mobs: u64 = host.mobs.len()
@@ -648,25 +651,31 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 40u8
         } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
-            let _ = apply_damage_to_player(
-                mut slots,
-                best_si,
-                scaled_damage(host.rules.difficulty, 7.0f32),
-                DAMAGE_TYPE_MOB_ATTACK,
-                meid,
-                "was slain by Enderman",
-            )
+            let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 7.0f32)
+            if blow > 0.0f32 {
+                let _ = apply_damage_to_player(
+                    mut slots,
+                    best_si,
+                    scaled_damage(host.rules.difficulty, blow),
+                    DAMAGE_TYPE_MOB_ATTACK,
+                    meid,
+                    "was slain by Enderman",
+                )
+            }
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 20u8
         } else {
-            let _ = apply_damage_to_player(
-                mut slots,
-                best_si,
-                scaled_damage(host.rules.difficulty, 3.0f32),
-                DAMAGE_TYPE_MOB_ATTACK,
-                meid,
-                "was slain by Zombie",
-            )
+            let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 3.0f32)
+            if blow > 0.0f32 {
+                let _ = apply_damage_to_player(
+                    mut slots,
+                    best_si,
+                    scaled_damage(host.rules.difficulty, blow),
+                    DAMAGE_TYPE_MOB_ATTACK,
+                    meid,
+                    "was slain by Zombie",
+                )
+            }
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 20u8
         }

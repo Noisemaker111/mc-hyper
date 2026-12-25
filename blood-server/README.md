@@ -33,6 +33,8 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `smith` | Renames and enchants a sword, drops and picks it up and stores it in a chest, then the same restart and reopen |
 | `books` | Shoots an arrow into the floor, reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
 | `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
+| `mobs` | Splashes a penned cow with poison until it is down to half a heart, then with regeneration, on both servers |
+| `blows` | Takes a zombie's blow plain, strengthened and also weakened, and checks poison does nothing to it, on both servers |
 | `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
 | `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
@@ -43,6 +45,20 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `flat` | On the same superflat world, MC Hyper streams and builds on ground beyond the stored chunks, restarts, and stock's server reopens it |
 
 The comparisons print every line that differs. Fire and random ticks can make a few world sections differ between runs, so read the list rather than the exit code alone.
+
+`ONLY=stock` records stock's side of a round without running MC Hyper's, and `ONLY=ours` runs MC Hyper's without stock's session: on a loaded host the two do not fit two minutes together.
+
+### Replay one feature
+
+Stock's side of a round is also recorded as a trace: every packet the client sent and command it gave, with the time, and what stock answered. `oracle/replay.ts` indexes the traces by feature (each round, and the sections inside `gear` and `survival`) and replays one into `mchyper-blood --replay` in memory: no client process, no sockets, and waiting is ticked through, not slept.
+
+```
+bun oracle/replay.ts list                       # the recorded features
+bun oracle/replay.ts query damage_event         # or a feature: what stock sent, from the recording
+bun oracle/replay.ts mobs ./mchyper-blood       # MC Hyper's answers to that feature, against stock's
+```
+
+The `mobs` round (796 ticks, 40 s of play) replays in 0.5 s, about 2.4 s with the server's start, on the Linux build host. It compares what the player was shown about itself, what the feature summoned and the blocks around it, ignoring ids and timing. A replayed client cannot react to MC Hyper, and health between two beats can differ by a tick, so it is the loop to edit against; the live round still decides.
 
 It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks.
 
@@ -118,7 +134,9 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `hunger.blood` — the difficulty from `server.properties` and `/difficulty` (sent to clients, saved in `level.dat`; monsters hit harder or softer by it, peaceful removes them), food spent by sprinting, jumping, mining, fighting, taking hits and the hunger effect, healing and starving as stock's `FoodData` does, and `/effect give|clear`.
   - `burning.blood` — fire, soul fire and lava hurt and set a player alight as in stock, the flames are shown to everyone, water puts them out, and fire resistance and `fireDamage` stop the damage.
   - `effects.blood`, `potions.blood` — status effects (their timers, healing and harm, strength, weakness and resistance, saved with the player), splash potions thrown and burst, potions and milk drunk; `/give` takes a potion in `potion_contents`.
+  - `mob_effects.blood` — what a burst leaves on a mob: poison, wither and regeneration on their beats, resistance, strength and weakness in zombie and enderman blows, speed and slowness in the walk, the undead shrugging off poison and regeneration and being harmed by healing, the health and swirls watchers see, and `active_effects` saved with the mob.
   - `login.blood`, `conn_state.blood` — the phases before play, and what is held for each connection.
+  - `replay.blood` — `--replay <trace> --replay-out <file>`: feeds a recorded client's packets and commands to the server in memory and writes what it answers; teleport and entity ids are swapped for this server's, keep-alives are answered as they come, nothing is saved.
   - `armor.blood` — the four worn slots: putting pieces on, armour and Protection against hits, wear, shift-clicks in the player's own window and `/damage`.
   - `lectern.blood` — a book put on a lectern, read a page at a time, taken back and saved with its page.
   - `wire_slot.blood` — the item stack a client sends, with its custom name, enchantments, wear and potion.

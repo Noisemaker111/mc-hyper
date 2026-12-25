@@ -661,6 +661,8 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
 
     let refract_jar = ""
     let refract_origin = ""
+    let replay_trace: str = ""
+    let replay_out: str = ""
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -705,6 +707,12 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
                 std.Overflow { .. } => 42u64,
             }
             cfg.seed = s
+            i += 2u64
+        } else if a == "--replay" && i + 1u64 < args.len() {
+            replay_trace = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--replay-out" && i + 1u64 < args.len() {
+            replay_out = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--motd" && i + 1u64 < args.len() {
             cfg.motd = args[i + 1u64].clone()
@@ -834,6 +842,14 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
             std.sys.Stdio.eprintln("mchyper-blood: mods warning: ${host.mods.last_error}")
         }
         let _mod_started: u64 = host.mods.fire_server_started()
+    }
+    // A recorded session instead of a live one: nothing is listened to and nothing saved.
+    if !replay_trace.is_empty() {
+        let code: u8 = run_replay(lib, cfg, shared, mut host, replay_trace, replay_out)
+        host.mods.close()
+        host.release()
+        std.sys.Net.close_quiet(move listener)
+        return code
     }
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()

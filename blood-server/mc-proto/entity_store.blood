@@ -61,6 +61,15 @@ priv fn hydrate_disk_entities_into(
                 e.on_ground,
                 mc_tick.MobSpawnOrigin.FromDisk,
             )
+            if (try anvil.decode_nbt(e.raw_compound_nbt.view_of())) is .Ok(root) {
+                let carried: Vec<ActiveEffect> = []
+                read_effects(root.value, mut carried)
+                for c in carried.view_of() { mech.mob_effects.push(MobEffect { mob_id: eid, e: c }) }
+                if mobs.find_index_by_id(eid) is .Some(mi) {
+                    let mv = mobs.mobs.view_of_mut()
+                    mv.speed_scale[mi] = mob_speed_scale(mech.mob_effects.view_of(), eid)
+                }
+            }
             if e.raw_compound_nbt.len() > 0u64 {
                 preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
             }
@@ -189,7 +198,11 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             if host.preserved_entity_nbt.get_view(eid) is .Some(pb) {
                 pres.push_bytes(pb.view_of())
             }
+            let extra = anvil.NbtCompound.new()
+            let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
+            if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of())) }
             recs.push(mc_world.SaveEntityRecord {
+                extra: move extra,
                 entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
                 entity_num: eid,
                 x: mv.x[mi],

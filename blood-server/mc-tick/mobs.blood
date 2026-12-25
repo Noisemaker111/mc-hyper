@@ -190,6 +190,8 @@ pub struct Mob {
     pub ai_timer: u16
     pub ai_seed: u64
     pub track_range: i32
+    /// Walking speed against its own, as speed and slowness set it.
+    pub speed_scale: f32
 }
 
 /// Owns all active mobs in SoA columns plus a mirrored `Entity.SoA` table for SIMD AOI culling.
@@ -465,6 +467,7 @@ pub fn MobPool.spawn_full(
         mv.ai_timer[reuse_idx] = timer
         mv.ai_seed[reuse_idx] = ai_seed
         mv.track_range[reuse_idx] = MOB_TRACK_RANGE
+        mv.speed_scale[reuse_idx] = 1.0f32
 
         let ev = pool.entities.view_of_mut()
         ev.id[reuse_idx] = eid.to_u32()
@@ -505,6 +508,7 @@ pub fn MobPool.spawn_full(
             ai_timer: timer,
             ai_seed,
             track_range: MOB_TRACK_RANGE,
+            speed_scale: 1.0f32,
         })
         pool.entities.push(Entity {
             id: eid.to_u32(),
@@ -708,7 +712,7 @@ pub fn MobPool.tick_zero_alloc(
                     } else {
                         0.105
                     }
-                    let inv: f64 = speed / dist
+                    let inv: f64 = speed * mv.speed_scale[i].to_f64() / dist
                     vx = best_dx * inv
                     vz = best_dz * inv
                     if kind == MOB_KIND_CREEPER && fuse > 0u16 {
@@ -749,8 +753,8 @@ pub fn MobPool.tick_zero_alloc(
                         0.070
                     }
                     let dir: u64 = (s >> 4u64) & 7u64
-                    vx = dir8_x(dir) * speed
-                    vz = dir8_z(dir) * speed
+                    vx = dir8_x(dir) * speed * mv.speed_scale[i].to_f64()
+                    vz = dir8_z(dir) * speed * mv.speed_scale[i].to_f64()
                     yaw = vec_to_mc_yaw(vx, vz)
                     timer = (30u64 + ((s >> 12u64) % 50u64)).to_u16()
                 }

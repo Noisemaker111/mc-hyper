@@ -1,0 +1,214 @@
+/// Replays a recorded client session into the server in memory: no sockets, no client process and
+/// no waiting for the clock. `oracle/replay.ts` cuts the recording up by feature and reads back what
+/// this writes.
+///
+/// @derived net/minecraft/server/MinecraftServer.runServer
+namespace mc_proto
+
+/// An entity a client was told about.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundAddEntityPacket
+@derive(Copy, Eq, Show)
+priv struct ReplayEntity {
+    pub eid: i32
+    pub kind: i32
+}
+
+/// What the replayer keeps between frames to answer for the recorded client.
+///
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+priv struct ReplayClient {
+    pub teleport: i32
+    pub recorded: Vec<ReplayEntity>
+    pub ours: Vec<ReplayEntity>
+}
+
+/// The clientbound play packets worth comparing; chunks and light stay out.
+priv const REPLAY_WATCHED: [i32; 17] = [0x01, 0x09, 0x0b, 0x13, 0x15, 0x1a, 0x28, 0x33, 0x40, 0x42, 0x43, 0x49, 0x58, 0x5c, 0x5d, 0x6c, 0x76]
+
+priv fn replay_hex(part: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i + 1u64 < part.len() {
+        out.push(hex_nibble(part.byte(i)) * 16u8 + hex_nibble(part.byte(i + 1u64)))
+        i += 2u64
+    }
+    out
+}
+
+priv fn replay_push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    for b in data {
+        let high: u8 = b / 16u8
+        let low: u8 = b % 16u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+}
+
+/// The entity of an add-entity body, past its uuid.
+priv fn replay_added(body: [u8]) -> Option<ReplayEntity> {
+    let .Ok((eid, at)) = (try read_varint(body, 0u64)) else { return .None }
+    let .Ok((kind, _)) = (try read_varint(body, at + 16u64)) else { return .None }
+    .Some(ReplayEntity { eid, kind })
+}
+
+/// Our entity id for the recorded one: the same kind, in the same order of appearing.
+priv fn replay_mapped(client: ReplayClient, eid: i32) -> i32 {
+    let at: u64 = client.recorded.len()
+    for i in 0u64..client.recorded.len() {
+        if client.recorded[i].eid == eid { at = i }
+    }
+    if at == client.recorded.len() { return eid }
+    let kind: i32 = client.recorded[at].kind
+    let nth: u64 = 0u64
+    for i in 0u64..at {
+        if client.recorded[i].kind == kind { nth += 1u64 }
+    }
+    for i in 0u64..client.ours.len() {
+        if client.ours[i].kind != kind { continue }
+        if nth == 0u64 { return client.ours[i].eid }
+        nth -= 1u64
+    }
+    eid
+}
+
+/// Queues one recorded serverbound packet, with the ids this server chose in place of the
+/// recorded server's.
+priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
+    if packet.len() == 0u64 { return }
+    let body = std.bytes.Bytes.with_capacity(packet.len() + 8u64)
+    let id: i32 = packet[0u64].to_i32()
+    if conn.phase == ConnPhase.Play && id == 0x18 { return } // keep-alives are answered as ours arrive
+    if conn.phase == ConnPhase.Play && id == 0x00 {
+        body.push_byte(0u8)
+        write_varint(mut body, client.teleport)
+    } else if conn.phase == ConnPhase.Play && id == 0x16 && (try read_varint(packet, 1u64)) is .Ok((eid, at)) {
+        body.push_byte(0x16u8)
+        write_varint(mut body, replay_mapped(client, eid))
+        body.push_bytes(packet[at..packet.len()])
+    } else {
+        body.push_bytes(packet)
+    }
+    write_varint(mut conn.rx, body.len().to_i64().to_i32())
+    conn.rx.push_bytes(body.view_of())
+}
+
+/// Takes what the server sent, notes what the recorded client would answer and writes the watched
+/// packets as `S <tick> <hex>`.
+priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64, mut out: std.bytes.Bytes) {
+    let sent = if slot.relay.mode == refract.M_PASSTHROUGH {
+        std.mem.take(mut slot.conn.tx)
+    } else {
+        std.mem.take(mut slot.relay.to_client)
+    }
+    while sent.len() > 0u64 {
+        let .Ok(next) = (try try_decode_frame(sent.view_of(), -1)) else { break }
+        let .Some(frame) = next else { break }
+        sent.consume(frame.consumed)
+        if slot.conn.phase != ConnPhase.Play { continue }
+        let id: i32 = frame.packet_id
+        if id == 0x26 {
+            let answer = std.bytes.Bytes.with_capacity(16u64)
+            answer.push_byte(0x18u8)
+            answer.push_bytes(frame.payload.view_of())
+            write_varint(mut slot.conn.rx, answer.len().to_i64().to_i32())
+            slot.conn.rx.push_bytes(answer.view_of())
+        }
+        let watched = false
+        for i in 0u64..REPLAY_WATCHED.len() {
+            if REPLAY_WATCHED[i] == id { watched = true }
+        }
+        if !watched { continue }
+        if id == 0x40 && (try read_varint(frame.payload.view_of(), 33u64)) is .Ok((tid, _)) { client.teleport = tid }
+        if id == 0x01 && replay_added(frame.payload.view_of()) is .Some(e) { client.ours.push(e) }
+        out.push_str("S ${tick} ")
+        let head: [u8; 1] = [id.to_u8()]
+        replay_push_hex(mut out, head[0u64..1u64])
+        replay_push_hex(mut out, frame.payload.view_of())
+        out.push_byte(10u8)
+    }
+}
+
+/// Runs the trace at `trace_path` and writes what the server answered to `out_path`. Lines are
+/// `<milliseconds> C|S <hex packet>` or `<milliseconds> R <command>`, in order.
+pub fn run_replay(
+    lib: refract.Library,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+    trace_path: str,
+    out_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let began: u64 = std.perf.now_ns()
+    let raw = std.sys.Fs.read(trace_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mchyper-blood: cannot read the trace ${trace_path}")
+            return 1u8
+        },
+    }
+    let held = std.bytes.Bytes.with_capacity(raw.len())
+    held.push_bytes(raw.view_of())
+    let text: str = held.to_str() catch { std.Malformed { .. } => "" }
+    host.world_read_only = true
+    let local = cfg.clone()
+    local.compression_threshold = -1
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z) })
+    let actions: Vec<ClientAction> = []
+    let client = ReplayClient { teleport: 0, recorded: [], ours: [] }
+    let out = std.bytes.Bytes.with_capacity(262_144u64)
+    let tick: u64 = 0u64
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let first: u64 = line.len()
+        for i in 0u64..line.len() {
+            if line.byte(i) == 32u8 {
+                first = i
+                break
+            }
+        }
+        if first + 3u64 > line.len() { continue }
+        let at: u64 = (std.num.parse_u64(line[0u64..first].clone()) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }) / 50u64
+        let kind: u8 = line.byte(first + 1u64)
+        let rest = line[first + 3u64..line.len()].clone()
+        // Time the recording spent waiting is spent ticking.
+        while tick < at {
+            step_server_tick(mut slots, mut host, 50_000_000u64, tick % KEEPALIVE_INTERVAL_TICKS == 0u64)
+            send_held_maps(mut slots, host.block_entities.maps)
+            tick += 1u64
+            if slots[0u64].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, 0u64, local, shared, mut host, false, mut actions) }
+            replay_drain(mut slots[0u64], mut client, tick, mut out)
+            if slots[0u64].conn.rx.len() > 0u64 { let _ = drive_connection(lib, mut slots, 0u64, local, shared, mut host, true, mut actions) }
+        }
+        if kind == 67u8 { // C
+            let packet: Vec<u8> = replay_hex(rest)
+            replay_queue(mut slots[0u64].conn, client, packet.view_of())
+            let _ = drive_connection(lib, mut slots, 0u64, local, shared, mut host, true, mut actions)
+            replay_drain(mut slots[0u64], mut client, tick, mut out)
+        } else if kind == 83u8 { // S: only what the recorded server spawned matters here
+            let packet: Vec<u8> = replay_hex(rest)
+            if packet.len() > 1u64 && packet[0u64] == 1u8 && replay_added(packet.view_of()[1u64..packet.len()]) is .Some(e) {
+                client.recorded.push(e)
+            }
+        } else if kind == 82u8 { // R
+            let (reply, _) = execute_admin_command(.None, rest, local, mut slots, mut host)
+            out.push_str("R ${tick} ${reply}\n")
+            let _ = sync_player_visibility_simd(mut slots, mut host)
+            if slots[0u64].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, 0u64, local, shared, mut host, false, mut actions) }
+            replay_drain(mut slots[0u64], mut client, tick, mut out)
+        }
+        if slots[0u64].conn.should_close {
+            std.sys.Stdio.eprintln("mchyper-blood: the replayed client was disconnected at tick ${tick}")
+            break
+        }
+    }
+    let written: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let wrote = try std.sys.Fs.write(out_path, written)
+    let ms: u64 = (std.perf.now_ns() - began) / 1_000_000u64
+    std.sys.Stdio.eprintln("mchyper-blood: replayed ${tick} ticks in ${ms} ms")
+    if wrote is .Ok(_) { 0u8 } else { 1u8 }
+}

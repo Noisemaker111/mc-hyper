@@ -3,7 +3,7 @@
 // compares what the same client sees on both.
 //   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
 // Each suite is one round that fits under two minutes; the table in README.md says what each covers:
-// `play`, `move`, `craft`, `smith`, `books`, `gear`, `survival`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
+// `play`, `move`, `craft`, `smith`, `books`, `gear`, `mobs`, `blows`, `survival`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
 // The folder is a stock 1.21.1 server folder with `world`, `libraries` and `versions`; only copies
 // of it are served. The work directory is printed and keeps the logs and dumps; the copied server
 // folders are deleted when the run ends, however it ends.
@@ -160,12 +160,21 @@ async function stockSide(dumps: string[], session: () => Promise<boolean>) {
   if (!(await session())) return;
   mkdirSync(kept, { recursive: true });
   for (const dump of dumps) cpSync(join(work, dump), join(kept, dump));
+  // The session itself, for replay.ts.
+  for (const name of readdirSync(work).filter((n) => n.endsWith(".trace") && n.includes("stock"))) cpSync(join(work, name), join(kept, name));
+  writeFileSync(join(kept, "folder"), folder);
   writeFileSync(join(kept, "passed"), "");
 }
 
 /** The same session on each server at once, stock's replayed once it has been recorded. */
 async function both(dumps: string[], session: (kind: "stock" | "ours") => Promise<boolean>) {
-  await Promise.all([stockSide(dumps, () => session("stock")), session("ours")]);
+  // On a loaded host the two sides of a round's first run do not fit its clock together:
+  // ONLY=stock records stock's side, ONLY=ours runs MC Hyper's and compares nothing.
+  const only = process.env.ONLY;
+  if (only === "ours") await session("ours");
+  else if (only === "stock") await stockSide(dumps, () => session("stock"));
+  else await Promise.all([stockSide(dumps, () => session("stock")), session("ours")]);
+  if (only) process.exit(failed ? 1 : 0);
 }
 
 /** Lines the two dumps disagree on, by the key in front of each value. */
@@ -306,7 +315,13 @@ async function everyday(part: "play" | "craft" | "smith" | "books") {
       })(),
     ]);
   };
-  await Promise.all([stock(), hyper()]);
+  // ONLY=ours still restarts MC Hyper and opens its world in stock: nothing it compares needs
+  // stock's own session.
+  if (process.env.ONLY === "stock") {
+    await stock();
+    process.exit(failed ? 1 : 0);
+  }
+  await Promise.all(process.env.ONLY === "ours" ? [hyper()] : [stock(), hyper()]);
   compare("after restarting MC Hyper", unlit("play.txt"), unlit("restart.txt"), stateKey);
   compare("MC Hyper's saved world in the stock server", unlit("play.txt"), unlit("reopen.txt"), stateKey);
   compare("light of the built blocks, MC Hyper against stock", "restart.txt", "reopen.txt", stateKey, false, /^light /);
@@ -321,6 +336,16 @@ async function gear() {
     return ok;
   });
   compare("potion bursts and harm, MC Hyper against stock", "gear-ours.txt", "gear-stock.txt", () => 2, false, /^(burst|harm) /);
+}
+
+async function mobs(part: "mobs" | "blows") {
+  await both([`${part}-stock.txt`], async (kind) => {
+    const server = await start(kind, copy(`${part}-${kind}`), `${part}-${kind}.log`);
+    const ok = await client(server, part, `${part}-${kind}.txt`);
+    await server.stop();
+    return ok;
+  });
+  compare("potions on mobs, MC Hyper against stock", `${part}-ours.txt`, `${part}-stock.txt`, () => 3, false, /^mob /);
 }
 
 async function survival() {
@@ -449,6 +474,8 @@ const run = {
   craft: () => everyday("craft"),
   smith: () => everyday("smith"),
   books: () => everyday("books"),
+  mobs: () => mobs("mobs"),
+  blows: () => mobs("blows"),
   nether: () => dims("nether"),
   end: () => dims("end"),
   gear, survival, village, light, portal, duo, rules, flat,

@@ -1,0 +1,167 @@
+/// Status effects on mobs: what a burst leaves on them, what they do each tick, and what the
+/// clients watching are told.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tickEffects
+namespace mc_proto
+
+/// One effect on one mob.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance
+@derive(Copy, Eq, Show)
+pub struct MobEffect {
+    pub mob_id: i32
+    pub e: ActiveEffect
+}
+
+priv const EFFECT_SPEED: i32 = 0
+priv const EFFECT_SLOWNESS: i32 = 1
+
+/// The amplifier plus one of effect `id` on a mob, 0 without it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getEffect
+priv fn mob_effect_level(rows: [MobEffect], mob_id: i32, id: i32) -> i32 {
+    for r in rows {
+        if r.mob_id == mob_id && r.e.id == id { return r.e.amplifier + 1 }
+    }
+    0
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.getActiveEffects
+pub fn mob_effect_list(rows: [MobEffect], mob_id: i32) -> Vec<ActiveEffect> {
+    let out: Vec<ActiveEffect> = []
+    for r in rows {
+        if r.mob_id == mob_id { out.push(r.e) }
+    }
+    out
+}
+
+/// Zombies and skeletons: poison and regeneration do nothing to them, and healing harms them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.isInvertedHealAndHarm
+pub fn mob_is_undead(kind: u8) -> bool { kind == mc_tick.MOB_KIND_ZOMBIE || kind == mc_tick.MOB_KIND_SKELETON }
+
+/// What a mob's blow is worth with the strength and weakness it carries.
+///
+/// @derived net/minecraft/world/effect/MobEffects
+pub fn mob_melee(rows: [MobEffect], mob_id: i32, base: f32) -> f32 {
+    let blow: i32 = 3i32 * mob_effect_level(rows, mob_id, EFFECT_STRENGTH) - 4i32 * mob_effect_level(rows, mob_id, EFFECT_WEAKNESS)
+    std.num.max(0.0f32, base + blow.to_f32())
+}
+
+/// Damage left after the resistance a mob carries.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterMagicAbsorb
+pub fn mob_resisted(rows: [MobEffect], mob_id: i32, dmg: f32) -> f32 {
+    let level: i32 = mob_effect_level(rows, mob_id, EFFECT_RESISTANCE)
+    dmg * std.num.max(0i32, 25i32 - 5i32 * level).to_f32() / 25.0f32
+}
+
+/// How fast a mob walks with speed and slowness on it.
+///
+/// @derived net/minecraft/world/effect/MobEffects
+pub fn mob_speed_scale(rows: [MobEffect], mob_id: i32) -> f32 {
+    let fast: f32 = 1.0f32 + 0.2f32 * mob_effect_level(rows, mob_id, EFFECT_SPEED).to_f32()
+    let slow: f32 = 1.0f32 - 0.15f32 * mob_effect_level(rows, mob_id, EFFECT_SLOWNESS).to_f32()
+    fast * std.num.max(0.0f32, slow)
+}
+
+/// A mob's health and effect swirls, as its entity data says them (indices 9 and 10).
+///
+/// @derived net/minecraft/world/entity/LivingEntity.defineSynchedData
+pub fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, eid)
+    out.push_byte(9u8)
+    write_varint(mut out, 3) // FLOAT
+    write_f32_be(mut out, health)
+    let carried: Vec<ActiveEffect> = mob_effect_list(rows, eid)
+    out.push_byte(10u8)
+    write_varint(mut out, 18) // PARTICLES
+    write_varint(mut out, carried.len().to_i64().to_i32())
+    for e in carried.view_of() {
+        write_varint(mut out, 20) // minecraft:entity_effect
+        write_i32_be(mut out, effect_colour(e.id) - 16777216)
+    }
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tells everyone what the mob in slot `mi` has left and carries.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn send_mob_data(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let pkt = encode_mob_data(eid, host.mobs.mobs.view_of().health[mi], host.mech.mob_effects.view_of())
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
+}
+
+/// The walking speed and the swirls, after what the mob carries has changed.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.onEffectUpdated
+priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let scale: f32 = mob_speed_scale(host.mech.mob_effects.view_of(), host.mobs.mobs.view_of().id[mi])
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.speed_scale[mi] = scale
+    send_mob_data(mut slots, host, mi)
+}
+
+/// Puts a timed effect on a mob. A weaker or shorter one of the same kind changes nothing.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.addEffect
+pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect) {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    if mob_is_undead(kind) && (e.id == EFFECT_POISON || e.id == EFFECT_REGENERATION) { return }
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let found = false
+    for i in 0u64..host.mech.mob_effects.len() {
+        let row: MobEffect = host.mech.mob_effects[i]
+        if row.mob_id != eid || row.e.id != e.id { continue }
+        if e.amplifier < row.e.amplifier || e.amplifier == row.e.amplifier && e.ticks <= row.e.ticks { return }
+        host.mech.mob_effects[i] = MobEffect { mob_id: eid, e }
+        found = true
+    }
+    if !found { host.mech.mob_effects.push(MobEffect { mob_id: eid, e }) }
+    host.entities_dirty = true
+    refresh_mob(mut slots, mut host, mi)
+}
+
+/// Counts every mob's effects down, heals and harms on their beats, and drops the ones that run
+/// out or whose mob is gone.
+///
+/// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
+pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let i: u64 = host.mech.mob_effects.len()
+    while i > 0u64 {
+        i -= 1u64
+        if i >= host.mech.mob_effects.len() { continue }
+        let row: MobEffect = host.mech.mob_effects[i]
+        let e: ActiveEffect = row.e
+        if host.mobs.find_index_by_id(row.mob_id) is .Some(mi) {
+            let shift: i32 = std.num.min(e.amplifier, 5)
+            let health: f32 = host.mobs.mobs.view_of().health[mi]
+            let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
+            if e.id == EFFECT_REGENERATION && e.ticks % std.num.max(1, 50 >> shift) == 0 && health < full {
+                let mv = host.mobs.mobs.view_of_mut()
+                mv.health[mi] = std.num.min(full, health + 1.0f32)
+                send_mob_data(mut slots, host, mi)
+            }
+            if e.id == EFFECT_POISON && e.ticks % std.num.max(1, 25 >> shift) == 0 && health > 1.0f32 {
+                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, 0.0f32, .None)
+            }
+            if e.id == EFFECT_WITHER && e.ticks % std.num.max(1, 40 >> shift) == 0 {
+                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_WITHER, 0, 0, 0.0f32, .None)
+            }
+        }
+        let live: Option<u64> = host.mobs.find_index_by_id(row.mob_id)
+        if live is .Some(_) && e.ticks > 1 {
+            host.mech.mob_effects[i] = MobEffect { mob_id: row.mob_id, e: ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks - 1 } }
+            continue
+        }
+        let last: u64 = host.mech.mob_effects.len() - 1u64
+        if i != last { host.mech.mob_effects[i] = host.mech.mob_effects[last] }
+        let _gone: MobEffect = host.mech.mob_effects.pop() catch {
+            NotFound { .. } => row,
+        }
+        if live is .Some(mi) { refresh_mob(mut slots, mut host, mi) }
+    }
+}
