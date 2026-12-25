@@ -87,6 +87,12 @@ test "drop_in_folder_refuses_modded_folders_before_writing" {
         assert(modded.refusal.starts_with("mods/ has 1 JARs"))
 
         std.sys.Fs.make_dir_all("srv/w")?
+        let board = ScoreBoard { objectives: [ScoreObjective { name: "k", criteria: "dummy", title: "{\"text\":\"K\"}" }], scores: [HeldScore { holder: "A", objective: "k", value: -7 }] }
+        board.shown.insert(1, "k")
+        assert(board.save("srv/w"))
+        let again = ScoreBoard {}
+        again.load("srv/w")
+        assert(again.scores.len() == 1u64 && again.scores[0].value == -7 && (again.shown.lookup(1) ?? "") == "k" && component_words(again.objectives[0].title) == "K")
         std.sys.write_text("srv/w/level.dat", "not nbt")?
         let broken = discover_drop_in("srv", mut cfg)
         assert(broken.refusal.starts_with("cannot parse"))
@@ -129,6 +135,10 @@ test "drop_in_join_starts_with_an_empty_inventory" {
         host.operators = [Operator { name: "Alice", uuid: dashed_uuid(slots[0].conn.uuid.view_of()), level: 2u8 }]
         let _ran = handle_slash_command(mut slots, 0u64, "gamemode creative", mut host)
         assert(slots[0].conn.game_mode == 1)
+        for line in ["scoreboard objectives add kills dummy", "scoreboard objectives setdisplay sidebar kills", "scoreboard players set Alice kills 3", "scoreboard players add @s kills 4"] {
+            let _scored = handle_slash_command(mut slots, 0u64, line, mut host)
+        }
+        assert(host.scores.scores.len() == 1u64 && host.scores.scores[0].value == 7 && (host.scores.shown.lookup(1) ?? "") == "kills")
         let _still = handle_slash_command(mut slots, 0u64, "stop", mut host)
         assert(!host.stop_requested)
         host.release()

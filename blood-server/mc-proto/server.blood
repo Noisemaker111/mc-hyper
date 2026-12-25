@@ -201,6 +201,7 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
 priv fn save_maps(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
     if !host.world_read_only && !host.block_entities.maps.save() { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save maps") }
     if !host.world_read_only && !host.loot.save_sequences(host.world_dir) { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save random sequences") }
+    if !host.world_read_only && !host.scores.save(host.world_dir) { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save the scoreboard") }
 }
 
 /// What `/save-all` saves beside the dirty chunks its caller writes next.
@@ -210,6 +211,7 @@ pub fn begin_save_all(mut host: WorldHost) needs { std.sys.Fs } {
     host.entities_dirty = true
     if !host.block_entities.maps.save() { host.plugin_log.push("could not save maps") }
     if !host.loot.save_sequences(host.world_dir) { host.plugin_log.push("could not save random sequences") }
+    if !host.scores.save(host.world_dir) { host.plugin_log.push("could not save the scoreboard") }
 }
 
 /// Flushes all dirty chunks & entities to disk via `blood-anvil`, reporting errors cleanly to stderr.
@@ -852,6 +854,8 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         std.sys.Stdio.eprintln("mchyper-blood: ${templates}")
         host.loot.world_seed = host.seed
         host.loot.load_sequences(cfg.world_dir)
+        host.scores.load(cfg.world_dir)
+        if host.scores.unreadable { std.sys.Stdio.eprintln("mchyper-blood: CANNOT READ data/scoreboard.dat, so the scoreboard starts empty and is not saved") }
         let tables: u64 = host.loot.read_jar(jar)
         std.sys.Stdio.eprintln(if tables > 0u64 { "mchyper-blood: ${tables} loot tables" } else { "mchyper-blood: NO LOOT TABLES, so mobs and chests give nothing: cannot read ${jar}" })
     }

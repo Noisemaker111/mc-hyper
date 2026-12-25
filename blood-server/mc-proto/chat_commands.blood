@@ -1,0 +1,373 @@
+/// What players and the console say, and the commands that show words and play sounds: `/say`, `/me`,
+/// `/msg`, `/tellraw`, `/title`, `/playsound` and `/stopsound`.
+///
+/// @derived net/minecraft/network/chat/ChatType
+namespace mc_proto
+
+/// The place of each chat type in the registry the client is given.
+///
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
+pub const CHAT_SAID: i32 = 0
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
+pub const CHAT_EMOTE: i32 = 1
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
+pub const CHAT_WHISPER_IN: i32 = 2
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
+pub const CHAT_WHISPER_OUT: i32 = 3
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
+pub const CHAT_SAY_COMMAND: i32 = 4
+
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerChatPacket
+pub const S2C_PLAYER_CHAT: i32 = 0x39
+/// @derived net/minecraft/network/protocol/game/ClientboundClearTitlesPacket
+priv const S2C_CLEAR_TITLES: i32 = 0x0f
+/// @derived net/minecraft/network/protocol/game/ClientboundSetActionBarTextPacket
+priv const S2C_SET_ACTION_BAR: i32 = 0x4c
+/// @derived net/minecraft/network/protocol/game/ClientboundSetSubtitleTextPacket
+priv const S2C_SET_SUBTITLE: i32 = 0x63
+/// @derived net/minecraft/network/protocol/game/ClientboundSetTitleTextPacket
+priv const S2C_SET_TITLE: i32 = 0x65
+/// @derived net/minecraft/network/protocol/game/ClientboundSetTitlesAnimationPacket
+priv const S2C_SET_TITLE_TIMES: i32 = 0x66
+/// @derived net/minecraft/network/protocol/game/ClientboundStopSoundPacket
+priv const S2C_STOP_SOUND: i32 = 0x6a
+
+/// @derived net/minecraft/sounds/SoundSource
+priv const SOUND_SOURCES: str = "master music record weather block hostile neutral player ambient voice"
+
+/// How a line is worded: its chat type, counted from 1 since 0 would announce a type written out in full,
+/// then who says it and to whom.
+///
+/// @derived net/minecraft/network/chat/ChatType$Bound
+priv fn write_chat_type(mut out: std.bytes.Bytes, kind: i32, sender: str, target: str) {
+    write_varint(mut out, kind + 1)
+    out.push_bytes(nbt_plain_text(sender).view_of())
+    write_bool(mut out, !target.is_empty())
+    if !target.is_empty() { out.push_bytes(nbt_plain_text(target).view_of()) }
+}
+
+/// A line no player signed or sent: the console's, or one a plugin worded.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundDisguisedChatPacket.write
+pub fn encode_disguised_chat(kind: i32, sender: str, msg: str, target: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sender.len() + msg.len() + 48u64)
+    out.push_bytes(nbt_plain_text(msg).view_of())
+    write_chat_type(mut out, kind, sender, target)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A line a player said, unsigned as every line is on a server that does not ask for signatures.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerChatPacket.write
+pub fn encode_player_chat(kind: i32, uuid: [u8], sender: str, msg: str, target: str) -> Vec<u8> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(sender.len() + msg.len() + 80u64)
+    out.push_bytes(uuid)
+    write_varint(mut out, 0) // its place in the sender's signed chain
+    write_bool(mut out, false) // no signature
+    write_string(mut out, msg)
+    write_i64_be(mut out, std.time.wall_ns() / 1_000_000i64)
+    write_i64_be(mut out, 0i64) // salt
+    write_varint(mut out, 0) // no signed lines seen before it
+    write_bool(mut out, false) // nothing shown in its place
+    write_varint(mut out, 0) // passes the filter
+    write_chat_type(mut out, kind, sender, target)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Says a line to the players in `to`, from the player `actor` or from the console.
+///
+/// @derived net/minecraft/server/players/PlayerList.broadcastChatMessage
+pub fn say_line(mut slots: Vec<SessionSlot>, actor: Option<u64>, to: [u64], kind: i32, msg: str, target: str) needs { std.sys.Clock } {
+    let (id, packet) = match actor {
+        .Some(who) => (S2C_PLAYER_CHAT, encode_player_chat(kind, slots[who].conn.uuid.view_of(), slots[who].conn.username, msg, target)),
+        .None => (S2C_DISGUISED_CHAT, encode_disguised_chat(kind, "Rcon", msg, target)),
+    }
+    for who in to { send_packet(mut slots[who].conn, id, packet.view_of()) }
+}
+
+/// Everybody in the world.
+///
+/// @derived net/minecraft/server/players/PlayerList.getPlayers
+pub fn players_in_play(slots: Vec<SessionSlot>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && !slots[i].conn.should_close { found.push(i) }
+    }
+    found
+}
+
+/// The players a command's `targets` names: a name, a UUID, or `@a`, `@p`, `@r` and `@s`. The failure is
+/// stock's wording.
+///
+/// @derived net/minecraft/commands/arguments/EntityArgument.getPlayers
+pub fn players_named(slots: Vec<SessionSlot>, token: str, actor: Option<u64>, host: WorldHost) -> Result<Vec<u64>, str> {
+    let all = players_in_play(slots)
+    let found: Vec<u64> = []
+    if token == "@a" {
+        found = move all
+    } else if token == "@s" {
+        if actor is .Some(who) { found.push(who) }
+    } else if token == "@p" || token == "@r" {
+        let (x, y, z): (f64, f64, f64) = match actor {
+            .Some(who) => (slots[who].conn.x, slots[who].conn.y, slots[who].conn.z),
+            .None => (host.spawn_x, host.spawn_y, host.spawn_z),
+        }
+        let nearest: f64 = 1.0e300
+        for i in all.view_of() {
+            let dx: f64 = slots[i].conn.x - x
+            let dy: f64 = slots[i].conn.y - y
+            let dz: f64 = slots[i].conn.z - z
+            let far: f64 = dx * dx + dy * dy + dz * dz
+            if far < nearest {
+                nearest = far
+                found = [i]
+            }
+        }
+    } else if token.starts_with("@") {
+        return .Err("This server cannot narrow '$token' yet: use a name, @a, @p, @r or @s")
+    } else {
+        for i in all.view_of() {
+            if ascii_lower(slots[i].conn.username) == ascii_lower(token) || dashed_uuid(slots[i].conn.uuid.view_of()) == ascii_lower(token) { found.push(i) }
+        }
+    }
+    if found.is_empty() { return .Err("No player was found") }
+    .Ok(move found)
+}
+
+/// Stock's reply for one target by its name, or for several by how many: `one` and `many` hold a `%`.
+///
+/// @derived net/minecraft/commands/CommandSourceStack.sendSuccess
+pub fn told_of(slots: Vec<SessionSlot>, targets: [u64], one: str, many: str) -> str {
+    if targets.len() == 1u64 { one.replace("%", slots[targets[0]].conn.username) } else { many.replace("%", "${targets.len()}") }
+}
+
+/// The rest of a command line after its first `words` words, spaces and all.
+///
+/// @derived com/mojang/brigadier/StringReader.getRemaining
+pub fn after_words(line: str, words: u64) -> str {
+    let rest: str = line.trim().clone()
+    for _ in 0u64..words {
+        let cut: u64 = rest.find(" ") catch { NotFound => return "" }
+        rest = rest[cut + 1u64..rest.len()].trim().clone()
+    }
+    rest
+}
+
+/// A length of time: ticks, or a number with `t`, `s` or `d`.
+///
+/// @derived net/minecraft/commands/arguments/TimeArgument.parse
+priv fn time_argument(token: str) -> Option<i32> {
+    let unit: f64 = if token.ends_with("d") { 24000.0 } else if token.ends_with("s") { 20.0 } else { 1.0 }
+    let digits: str = if token.ends_with("d") || token.ends_with("s") || token.ends_with("t") { token[0u64..token.len() - 1u64].clone() } else { token.clone() }
+    let count: f64 = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .None }
+    if count < 0.0 || count * unit > 2147483647.0 { return .None }
+    .Some((count * unit + 0.5).floor().to_i64().to_i32())
+}
+
+/// A coordinate: a number, or `~` and how far from `base`.
+///
+/// @derived net/minecraft/commands/arguments/coordinates/WorldCoordinate.parseDouble
+pub fn coordinate(token: str, base: f64, middle: bool) -> Option<f64> {
+    if token == "~" { return .Some(base) }
+    let near: bool = token.starts_with("~")
+    let digits: str = if near { token[1u64..token.len()].clone() } else { token.clone() }
+    let v: f64 = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .None }
+    .Some(if near { base + v } else if middle { centered(token, v) } else { v })
+}
+
+/// Runs one of this file's commands; `.None` when `head` is none of them. A line that is said has no
+/// reply, since everybody hears it.
+///
+/// @derived net/minecraft/commands/Commands.performCommand
+pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> Option<str> needs { std.sys.Clock } {
+    let head: str = tokens[0]
+    if head == "say" || head == "me" {
+        let msg: str = after_words(line, 1u64)
+        if msg.is_empty() { return .Some("Usage: /$head <words>") }
+        let all = players_in_play(slots)
+        say_line(mut slots, actor, all.view_of(), if head == "me" { CHAT_EMOTE } else { CHAT_SAY_COMMAND }, msg, "")
+        return .Some("")
+    }
+    if head == "msg" || head == "tell" || head == "w" { return .Some(whisper(actor, line, tokens, mut slots, host)) }
+    if head == "tellraw" {
+        if tokens.len() < 3u64 { return .Some("Usage: /tellraw <targets> <message>") }
+        let targets = match players_named(slots, tokens[1], actor, host) {
+            .Ok(found) => found.clone(),
+            .Err(why) => return .Some(why.clone()),
+        }
+        let words: str = after_words(line, 2u64)
+        let .Some(packet) = component_wire(words) else { return .Some("Invalid chat component: $words") }
+        packet.push(0u8) // in the chat, not above the hotbar
+        for who in targets.view_of() { send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, packet.view_of()) }
+        return .Some("")
+    }
+    if head == "title" { return .Some(title_command(actor, line, tokens, mut slots, host)) }
+    if head == "playsound" { return .Some(playsound_command(actor, tokens, mut slots, host)) }
+    if head == "stopsound" { return .Some(stopsound_command(actor, tokens, mut slots, host)) }
+    .None
+}
+
+/// `/msg <targets> <message>`: the whisper, and what the sender sees of it.
+///
+/// @derived net/minecraft/server/commands/MsgCommand.sendMessage
+priv fn whisper(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str needs { std.sys.Clock } {
+    let msg: str = after_words(line, 2u64)
+    if msg.is_empty() { return "Usage: /msg <targets> <message>" }
+    let targets = match players_named(slots, tokens[1], actor, host) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let reply: str = ""
+    for who in targets.view_of() {
+        let name: str = slots[who].conn.username.clone()
+        match actor {
+            .Some(sender) => say_line(mut slots, actor, [sender], CHAT_WHISPER_OUT, msg, name),
+            .None => reply.push("You whisper to $name: $msg"),
+        }
+        say_line(mut slots, actor, [who], CHAT_WHISPER_IN, msg, "")
+    }
+    reply
+}
+
+/// `/title <targets> title|subtitle|actionbar|times|clear|reset`.
+///
+/// @derived net/minecraft/server/commands/TitleCommand.register
+priv fn title_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    let usage: str = "Usage: /title <targets> <title|subtitle|actionbar <text>|times <in> <stay> <out>|clear|reset>"
+    if tokens.len() < 3u64 { return usage }
+    let targets = match players_named(slots, tokens[1], actor, host) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let kind: str = tokens[2]
+    let packet: Vec<u8> = []
+    let (id, one, many): (i32, str, str) = match kind {
+        "title" => (S2C_SET_TITLE, "Showing new title for %", "Showing new title for % players"),
+        "subtitle" => (S2C_SET_SUBTITLE, "Showing new subtitle for %", "Showing new subtitle for % players"),
+        "actionbar" => (S2C_SET_ACTION_BAR, "Showing new actionbar title for %", "Showing new actionbar title for % players"),
+        "times" => (S2C_SET_TITLE_TIMES, "Changed title display times for %", "Changed title display times for % players"),
+        "clear" => (S2C_CLEAR_TITLES, "Cleared titles for %", "Cleared titles for % players"),
+        "reset" => (S2C_CLEAR_TITLES, "Reset title options for %", "Reset title options for % players"),
+        _ => return usage,
+    }
+    if id == S2C_CLEAR_TITLES {
+        packet.push(if kind == "reset" { 1u8 } else { 0u8 })
+    } else if id == S2C_SET_TITLE_TIMES {
+        if tokens.len() != 6u64 { return usage }
+        let out = std.bytes.Bytes.with_capacity(12u64)
+        for i in 3u64..6u64 {
+            let .Some(ticks) = time_argument(tokens[i]) else { return "Invalid unit" }
+            write_i32_be(mut out, ticks)
+        }
+        packet = std.bytes.Bytes.into_vec(move out)
+    } else {
+        let words: str = after_words(line, 3u64)
+        let .Some(text) = component_wire(words) else { return "Invalid chat component: $words" }
+        packet = text.clone()
+    }
+    for who in targets.view_of() { send_packet(mut slots[who].conn, id, packet.view_of()) }
+    told_of(slots, targets.view_of(), one, many)
+}
+
+/// @derived net/minecraft/sounds/SoundSource.getName
+priv fn sound_source(name: str) -> Option<i32> {
+    let at: i32 = 0
+    for known in SOUND_SOURCES.split(" ") {
+        if known == name { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// @derived net/minecraft/resources/ResourceLocation.parse
+priv fn full_id(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+/// `/playsound <sound> [<source> [<targets> [<x y z> [<volume> [<pitch> [<least volume>]]]]]]`. The
+/// sound goes by its name, so a resource pack's own sounds play too.
+///
+/// @derived net/minecraft/server/commands/PlaySoundCommand.playSound
+priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    let usage: str = "Usage: /playsound <sound> <source> <targets> [<x> <y> <z>] [<volume>] [<pitch>] [<minVolume>]"
+    if tokens.len() < 2u64 || tokens.len() == 5u64 || tokens.len() == 6u64 || tokens.len() > 10u64 { return usage }
+    let .Some(source) = sound_source(if tokens.len() > 2u64 { tokens[2] } else { "master" }) else { return usage }
+    let targets = match players_named(slots, if tokens.len() > 3u64 { tokens[3] } else { "@s" }, actor, host) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let (x, y, z): (f64, f64, f64) = match actor {
+        .Some(who) => (slots[who].conn.x, slots[who].conn.y, slots[who].conn.z),
+        .None => (host.spawn_x.floor(), host.spawn_y.floor(), host.spawn_z.floor()),
+    }
+    if tokens.len() > 6u64 {
+        let (.Some(ax), .Some(ay), .Some(az)) = (coordinate(tokens[4], x, true), coordinate(tokens[5], y, false), coordinate(tokens[6], z, true)) else { return usage }
+        x = ax
+        y = ay
+        z = az
+    }
+    let set: [f64; 3] = [1.0, 1.0, 0.0]
+    for i in 7u64..tokens.len() {
+        set[i - 7u64] = std.num.parse_f64(tokens[i]) catch { std.Malformed { .. } => return usage }
+    }
+    let (volume, pitch, least): (f64, f64, f64) = (set[0], set[1], set[2])
+    if volume < 0.0 || pitch < 0.0 || pitch > 2.0 || least < 0.0 || least > 1.0 { return usage }
+    let reach: f64 = if volume > 1.0 { 16.0 * volume } else { 16.0 }
+    let heard: Vec<u64> = []
+    for who in targets.view_of() {
+        let dx: f64 = x - slots[who].conn.x
+        let dy: f64 = y - slots[who].conn.y
+        let dz: f64 = z - slots[who].conn.z
+        let far: f64 = dx * dx + dy * dy + dz * dz
+        let (ax, ay, az, loud): (f64, f64, f64, f64) = if far <= reach * reach {
+            (x, y, z, volume)
+        } else if least > 0.0 {
+            // Out of earshot, but never quieter than asked: from two blocks away, on that side.
+            let away: f64 = std.f64.sqrt(far)
+            (slots[who].conn.x + dx / away * 2.0, slots[who].conn.y + dy / away * 2.0, slots[who].conn.z + dz / away * 2.0, least)
+        } else {
+            continue
+        }
+        let out = std.bytes.Bytes.with_capacity(tokens[1].len() + 48u64)
+        write_varint(mut out, 0) // a sound written out by its name
+        write_string(mut out, full_id(tokens[1]))
+        write_bool(mut out, false) // heard as far as its volume carries
+        write_varint(mut out, source)
+        write_i32_be(mut out, floor_f64_i32(ax * 8.0))
+        write_i32_be(mut out, floor_f64_i32(ay * 8.0))
+        write_i32_be(mut out, floor_f64_i32(az * 8.0))
+        write_f32_be(mut out, loud.to_f32())
+        write_f32_be(mut out, pitch.to_f32())
+        write_i64_be(mut out, sound_seed(slots, ax))
+        let packet = std.bytes.Bytes.into_vec(move out)
+        send_packet(mut slots[who].conn, S2C_SOUND, packet.view_of())
+        heard.push(who)
+    }
+    if heard.is_empty() { return "The sound is too far away to be heard" }
+    told_of(slots, targets.view_of(), "Played sound ${full_id(tokens[1])} to %", "Played sound ${full_id(tokens[1])} to % players")
+}
+
+/// `/stopsound <targets> [<source>|*] [<sound>]`.
+///
+/// @derived net/minecraft/server/commands/StopSoundCommand.stopSound
+priv fn stopsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    let usage: str = "Usage: /stopsound <targets> [<source>|*] [<sound>]"
+    if tokens.len() < 2u64 || tokens.len() > 4u64 { return usage }
+    let targets = match players_named(slots, tokens[1], actor, host) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let one: Option<i32> = .None
+    if tokens.len() > 2u64 && tokens[2] != "*" {
+        one = sound_source(tokens[2])
+        if one.is_none() { return usage }
+    }
+    let sound: str = if tokens.len() > 3u64 { full_id(tokens[3]) } else { "" }
+    let out = std.bytes.Bytes.with_capacity(sound.len() + 4u64)
+    out.push_byte((if one is .Some(_) { 1u8 } else { 0u8 }) | (if sound.is_empty() { 0u8 } else { 2u8 }))
+    if one is .Some(source) { write_varint(mut out, source) }
+    if !sound.is_empty() { write_string(mut out, sound) }
+    let packet = std.bytes.Bytes.into_vec(move out)
+    for who in targets.view_of() { send_packet(mut slots[who].conn, S2C_STOP_SOUND, packet.view_of()) }
+    if one is .Some(_) {
+        if sound.is_empty() { "Stopped all '${tokens[2]}' sounds" } else { "Stopped sound '$sound' on source '${tokens[2]}'" }
+    } else if sound.is_empty() { "Stopped all sounds" } else { "Stopped sound '$sound'" }
+}

@@ -1,0 +1,147 @@
+/// `/item replace`: puts a stack in one slot of a player or of a container.
+///
+/// @derived net/minecraft/server/commands/ItemCommands
+namespace mc_proto
+
+/// The number in `inventory.4`, when `name` is `kind` followed by one below `size`.
+///
+/// @derived net/minecraft/world/inventory/SlotRanges.addSlotRange
+priv fn slot_in(name: str, kind: str, size: u64) -> Option<u64> {
+    if !name.starts_with(kind) { return .None }
+    let n: Option<u64> = try std.num.parse_u64(name[kind.len()..name.len()])
+    if n is .Some(at) && at < size { n } else { .None }
+}
+
+/// The stack `<item> [<count>]` names, or what stock says is wrong with it.
+///
+/// @derived net/minecraft/commands/arguments/item/ItemInput.createItemStack
+priv fn named_stack(tokens: [str], host: WorldHost) -> Result<ItemStack, str> {
+    let (name, data) = item_argument(tokens[0])
+    let count: i64 = if tokens.len() < 2u64 { 1i64 } else {
+        std.num.parse_i64(tokens[1]) catch {
+            std.Malformed { .. } => return .Err("Expected integer"),
+            std.Overflow { .. } => return .Err("Invalid integer '${tokens[1]}'"),
+        }
+    }
+    if count < 1i64 { return .Err("Integer must not be less than 1, found $count") }
+    if count > 99i64 { return .Err("Integer must not be more than 99, found $count") }
+    let (item_id, most): (i32, i32) = if name == "air" || name == "minecraft:air" {
+        return .Ok(ItemStack.empty())
+    } else if parse_item_name_1211(name) is .Some(id) {
+        (id, item_max_stack(id))
+    } else if host.mods.api.lookup_item(name) is .Some(mi) {
+        (mi.base_item_id, mi.max_stack)
+    } else {
+        return .Err("Unknown item '$name'")
+    }
+    if count > most.to_i64() { return .Err("${full_id(name)} can only stack up to $most") }
+    .Ok(ItemStack { item_id, count: count.to_i32(), data })
+}
+
+/// The armour slot an item belongs in, counting heads and carved pumpkins, which a click does not put on.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getEquipmentSlotForItem
+priv fn worn_on(item_id: i32) -> Option<u64> {
+    let name: str = item_name_1211(item_id)
+    if name == "carved_pumpkin" || name.ends_with("_head") || name.ends_with("_skull") { .Some(0u64) } else { armor_slot(item_id) }
+}
+
+/// Puts a stack in a player's slot; false when that slot takes no such item, `.None` when they have no
+/// such slot.
+///
+/// @derived net/minecraft/world/entity/player/Player.getSlot
+priv fn put_in_player(mut conn: ConnState, slot: str, stack: ItemStack, host: WorldHost) -> Option<bool> {
+    let at: Option<u64> = .None
+    if slot_in(slot, "hotbar.", 9u64) is .Some(n) { at = .Some(n) }
+    if slot_in(slot, "inventory.", 27u64) is .Some(n) { at = .Some(n + 9u64) }
+    if slot_in(slot, "container.", 36u64) is .Some(n) { at = .Some(n) }
+    if slot == "weapon" || slot == "weapon.mainhand" { at = .Some(conn.held_slot.to_u64()) }
+    if at is .Some(i) {
+        conn.hotbar[i] = stack
+        if conn.open_window_id == 0u8 { sync_hotbar_slot(mut conn, i, host.books) } else { sync_inventory(mut conn, host) }
+        return .Some(true)
+    }
+    if slot == "weapon.offhand" {
+        conn.offhand = stack
+        return .Some(true)
+    }
+    let worn: u64 = match slot {
+        "armor.head" => 0u64,
+        "armor.chest" => 1u64,
+        "armor.legs" => 2u64,
+        "armor.feet" => 3u64,
+        _ => return .None,
+    }
+    if !stack.is_empty() && worn_on(stack.item_id) != .Some(worn) { return .Some(false) }
+    conn.armor[worn] = stack
+    .Some(true)
+}
+
+/// `/item replace entity <players> <slot> with <item> [<count>]` and `/item replace block <x y z> ...`.
+///
+/// @derived net/minecraft/server/commands/ItemCommands.setEntityItem
+pub fn item_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let usage: str = "Usage: /item replace <entity <targets>|block <x> <y> <z>> <slot> with <item> [<count>]"
+    if tokens.len() < 7u64 || tokens[1] != "replace" { return usage }
+    let block: bool = tokens[2] == "block"
+    if !block && tokens[2] != "entity" { return usage }
+    let slot_word: u64 = if block { 6u64 } else { 4u64 }
+    if tokens.len() < slot_word + 3u64 || tokens.len() > slot_word + 4u64 { return usage }
+    if tokens[slot_word + 1u64] != "with" { return "This server cannot copy from another slot yet: use `with <item>`" }
+    let slot: str = tokens[slot_word]
+    let stack: ItemStack = match named_stack(tokens[slot_word + 2u64..tokens.len()], host) {
+        .Ok(st) => st,
+        .Err(why) => return why.clone(),
+    }
+    let shown: str = if stack.is_empty() { "[Air]" } else { "[${item_display_name(stack.item_id, stack.data)}]" }
+    if block { return fill_block_slot(actor, tokens, slot, stack, shown, mut slots, mut host) }
+    let targets = match players_named(slots, tokens[3], actor, host) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return why.clone(),
+    }
+    let done: Vec<u64> = []
+    let has_slot = false
+    for who in targets.view_of() {
+        let .Some(took) = put_in_player(mut slots[who].conn, slot, stack, host) else { continue }
+        has_slot = true
+        if !took { continue }
+        done.push(who)
+        if (slot.starts_with("armor.") || slot == "weapon.offhand") && slots[who].conn.open_window_id == 0u8 { sync_container_window(mut slots[who].conn, 0u8, host.books) }
+    }
+    if !has_slot { return if slot.starts_with("enderchest.") { "This server cannot reach into an ender chest yet" } else { "The target does not have slot $slot" } }
+    if done.is_empty() { return "No targets accepted item $shown into slot $slot" }
+    told_of(slots, done.view_of(), "Replaced a slot on % with $shown", "Replaced a slot on % entities with $shown")
+}
+
+/// @derived net/minecraft/server/commands/ItemCommands.setBlockItem
+priv fn fill_block_slot(actor: Option<u64>, tokens: [str], slot: str, stack: ItemStack, shown: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let (bx, by, bz, dim): (f64, f64, f64, u8) = match actor {
+        .Some(who) => (slots[who].conn.x.floor(), slots[who].conn.y.floor(), slots[who].conn.z.floor(), slots[who].conn.dimension),
+        .None => (host.spawn_x.floor(), host.spawn_y.floor(), host.spawn_z.floor(), DIM_OVERWORLD),
+    }
+    let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[3], bx, false), coordinate(tokens[4], by, false), coordinate(tokens[5], bz, false)) else { return "Expected a block position" }
+    let pos = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    let read = try host.get_block_in_dim(dim, pos)
+    let .Ok(state) = read else { return "That position is not loaded" }
+    let place: str = "${pos.x}, ${pos.y}, ${pos.z}"
+    let .Some(kind) = block_entity_kind_for_state(state) else { return "Target position $place is not a container" }
+    host.swap_dim(dim)
+    let e: u64 = host.block_entities.ensure_at(pos, kind)
+    let at: Option<u64> = slot_in(slot, "container.", host.block_entities.entries[e].slots.len())
+    let empty: bool = host.block_entities.entries[e].slots.is_empty()
+    if at is .Some(i) {
+        host.block_entities.entries[e].slots[i] = stack
+        host.block_entities.entries[e].dirty_save = true
+    }
+    host.swap_dim(dim)
+    if empty { return "Target position $place is not a container" }
+    if at.is_none() { return "The target does not have slot $slot" }
+    // Whoever has it open sees it, from either half of a double chest.
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.open_window_id == 0u8 || slots[i].conn.dimension != dim { continue }
+        let open = slots[i].conn.open_container_pos
+        let apart: i64 = (open.x - pos.x).to_i64() * (open.x - pos.x).to_i64() + (open.z - pos.z).to_i64() * (open.z - pos.z).to_i64()
+        if open.y == pos.y && apart <= 1i64 { sync_inventory(mut slots[i].conn, host) }
+    }
+    "Replaced a slot at $place with $shown"
+}

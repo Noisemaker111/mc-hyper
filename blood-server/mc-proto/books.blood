@@ -353,18 +353,10 @@ priv fn uniform_list(move items: Vec<anvil.NbtTag>) -> anvil.NbtList {
     anvil.NbtList.new(anvil.TAG_COMPOUND, move wrapped)
 }
 
-/// Writes a JSON text component as the anonymous NBT 1.21.1 sends. Text that is not JSON is sent
-/// as the plain words.
+/// A tag as the anonymous NBT packets carry: its type, then its value with no name.
 ///
-/// @derived net/minecraft/network/chat/ComponentSerialization.STREAM_CODEC
-priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
-    let raw = std.bytes.of_str(json)
-    let tag: anvil.NbtTag = try {
-        json_to_nbt(std.json.Cursor.new(raw.view_of()), 0u64)?
-    } catch {
-        std.json.Bad { .. } => anvil.NbtTag.String { v: json.clone() },
-        WireError.InvalidData | WireError.Truncated | WireError.VarIntTooLong | WireError.InvalidLength | WireError.DecompressFailed => anvil.NbtTag.String { v: json.clone() },
-    }
+/// @derived net/minecraft/nbt/NbtIo.writeAnyTag
+pub fn write_wire_tag(mut out: std.bytes.Bytes, move tag: anvil.NbtTag) {
     let id: u8 = tag.id()
     let root = anvil.NbtCompound.with_capacity(1u64)
     root.push("", move tag)
@@ -374,6 +366,46 @@ priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
     out.push_byte(id)
     let all = bytes.view_of()
     out.push_bytes(all[6u64..all.len() - 1u64])
+}
+
+/// A JSON text component as NBT, or `.None` when it is not one. Bare text without style is the plain
+/// string, as stock shortens it.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
+pub fn component_tag(json: str) -> Option<anvil.NbtTag> {
+    let raw = std.bytes.of_str(json)
+    let read: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(raw.view_of()), 0u64)
+    let .Some(tag) = read else { return .None }
+    match tag {
+        .String { .. } => .Some(tag.clone()),
+        .List { list } => if list.items.is_empty() { .None } else { .Some(tag.clone()) },
+        .Compound { compound } => {
+            if compound.entries.len() == 1u64 && compound.entries[0].name == "text" && compound.entries[0].tag is .String { .. } { return .Some(compound.entries[0].tag.clone()) }
+            for key in ["text", "translate", "score", "selector", "keybind", "nbt"] {
+                if compound.find_index(key) is .Some(_) { return .Some(tag.clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC
+pub fn component_wire(json: str) -> Option<Vec<u8>> {
+    let .Some(tag) = component_tag(json) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(json.len() + 16u64)
+    write_wire_tag(mut out, tag.clone())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Writes a JSON text component as the anonymous NBT 1.21.1 sends. Text that is not JSON is sent
+/// as the plain words.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.STREAM_CODEC
+priv fn write_wire_component(mut out: std.bytes.Bytes, json: str) {
+    let raw = std.bytes.of_str(json)
+    let read: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(raw.view_of()), 0u64)
+    write_wire_tag(mut out, if read is .Some(tag) { tag.clone() } else { anvil.NbtTag.String { v: json.clone() } })
 }
 
 /// @derived net/minecraft/nbt/NbtOps.convertTo

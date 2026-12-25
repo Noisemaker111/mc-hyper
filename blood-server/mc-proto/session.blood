@@ -132,6 +132,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
 
     send_recipes(mut conn)
+    send_scoreboard(mut conn, host.scores)
 
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)
@@ -653,8 +654,8 @@ pub fn dispatch_client_actions(
                     plugin_chat(mut host, mut slots, sender, msg)
                     continue
                 }
-                let pkt = encode_disguised_chat(sender, msg)
-                broadcast_to_all_play(mut slots, S2C_DISGUISED_CHAT, pkt.view_of())
+                let all = players_in_play(slots)
+                say_line(mut slots, .Some(actor_idx), all.view_of(), CHAT_SAID, msg, "")
             },
             ClientAction.StartDig { pos, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode

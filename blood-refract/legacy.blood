@@ -260,22 +260,38 @@ priv fn plain(name: str) -> bool {
     false
 }
 
-/// What a player said, as one chat component: the old clients have no chat types.
+/// The chat type of a line, by its place in the registry; 0, what players say, when it has none.
+///
+/// @derived net/minecraft/network/chat/ChatType$Bound
+pub fn chat_type_of(d: Doc, root: u32) -> i64 {
+    let .Some(kind) = d.find(root, "type") else { return 0 }
+    if d.find(kind, "chatType") is .Some(_) { d.num(kind, "chatType") } else { 0 }
+}
+
+/// What was said, as one chat component worded the way its chat type words it: the old clients have no
+/// chat types, but the same translations.
+///
+/// @derived net/minecraft/network/chat/ChatType.bootstrap
 pub fn spoken_line(d: Doc, name: str, root: u32) -> str {
-    let who = if d.find(root, "networkName") is .Some(n) { json_component(d, n) } else if d.find(root, "name") is .Some(n) { json_component(d, n) } else { "{\"text\":\"?\"}" }
+    let kind = chat_type_of(d, root)
+    // A whisper going out names who it is for.
+    let named = d.find(root, if kind == 3 { if name == "player_chat" { "networkTargetName" } else { "target" } } else if name == "player_chat" { "networkName" } else { "name" })
+    let who = if named is .Some(n) { json_component(d, n) } else { "{\"text\":\"?\"}" }
+    let worded = if kind == 1 { "chat.type.emote" } else if kind == 2 { "commands.message.display.incoming" } else if kind == 3 { "commands.message.display.outgoing" } else if kind == 4 { "chat.type.announcement" } else { "chat.type.text" }
     let said = std.bytes.Bytes.new()
-    said.push_str("{\"text\":\"\",\"extra\":[{\"text\":\"<\"},")
+    said.push_str("{\"translate\":\"$worded\",")
+    if kind == 2 || kind == 3 { said.push_str("\"color\":\"gray\",\"italic\":true,") }
+    said.push_str("\"with\":[")
     said.push_str(who)
-    said.push_str(",{\"text\":")
+    said.push_str(",")
     if d.find(root, "message") is .Some(m) && name == "profileless_chat" {
-        json_quote("> ", mut said)
-        said.push_str("},")
         said.push_str(json_component(d, m))
-        said.push_str("]}")
     } else {
-        json_quote("> ${d.string(root, "plainMessage")}", mut said)
-        said.push_str("}]}")
+        said.push_str("{\"text\":")
+        json_quote(d.string(root, "plainMessage"), mut said)
+        said.push_str("}")
     }
+    said.push_str("]}")
     try { said.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"\"}" }
 }
 
