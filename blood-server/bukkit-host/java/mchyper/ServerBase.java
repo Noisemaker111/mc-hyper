@@ -50,7 +50,9 @@ public abstract class ServerBase implements Server {
     public File getPluginsFolder() { return pluginsDir; }
     public String getUpdateFolder() { return "update"; }
     public File getUpdateFolderFile() { return new File(pluginsDir, "update"); }
-    public boolean isPrimaryThread() { return true; }
+    /** The thread that started the host is the server's. */
+    private final Thread primary = Thread.currentThread();
+    public boolean isPrimaryThread() { return Thread.currentThread() == primary; }
     public UnsafeValues getUnsafe() { return unsafe; }
     public PluginManager getPluginManager() { return pluginManager; }
     public ServicesManager getServicesManager() { return services; }

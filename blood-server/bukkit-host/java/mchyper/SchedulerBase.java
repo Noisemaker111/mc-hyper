@@ -5,7 +5,7 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
 
-/** Bukkit's tick scheduler: sync tasks run on the server tick, async ones on their own thread. */
+/** Bukkit's tick scheduler: due tasks run on the server tick, async ones on their own thread while it waits. */
 public abstract class SchedulerBase implements BukkitScheduler {
     private static final class Task implements BukkitTask {
         final int id;
@@ -60,6 +60,13 @@ public abstract class SchedulerBase implements BukkitScheduler {
                 Thread thread = new Thread(run, "Craft Scheduler Thread - " + task.id);
                 thread.setDaemon(true);
                 thread.start();
+                // MC Hyper runs plugin threads only while a call into the plugin lasts, so the tick waits.
+                try {
+                    thread.join(2000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                if (thread.isAlive()) task.owner.getLogger().warning("Async task #" + task.id + " is still running after 2 s and is stopped");
             } else {
                 run.run();
             }
