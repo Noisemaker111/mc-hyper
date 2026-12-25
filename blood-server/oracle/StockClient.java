@@ -1188,59 +1188,95 @@ public class StockClient {
         }
     }
 
-    static void playSession() throws Exception {
+    /**
+     * The stone stage every everyday session builds on; {@code roam} also checks streaming, walking,
+     * sprinting and jumping on the way there.
+     */
+    static BlockPos stage(boolean roam) throws Exception {
         command("gamemode survival " + NAME);
         command("time set 1000");
         pump(1000);
         for (int i = 0; i < 20; i++) tick(0, 0, false);
-        // Real terrain first: far enough that chunks must stream in.
         command("fill -28 149 -8 24 149 12 minecraft:stone");
         int loaded = chunks.size(), before = corrections;
-        double wx = x, wz = z;
-        command("tp " + NAME + " " + (wx + 160) + " 200 " + wz);
-        check(until(8000, () -> Math.abs(x - wx - 160) < 1 && chunks.containsKey(ChunkPos.asLong((int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4))),
-                "teleport 160 blocks streams new chunks");
-        pump(1500);
-        checkBlockEntities();
-        command("tp " + NAME + " -23.5 150 0.5");
-        pump(2500);
+        if (roam) {
+            // Real terrain first: far enough that chunks must stream in.
+            double wx = x, wz = z;
+            command("tp " + NAME + " " + (wx + 160) + " 200 " + wz);
+            check(until(8000, () -> Math.abs(x - wx - 160) < 1 && chunks.containsKey(ChunkPos.asLong((int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4))),
+                    "teleport 160 blocks streams new chunks");
+            pump(1500);
+            checkBlockEntities();
+        }
+        // Only the walking round starts further off; the others stand where it ends.
+        command("tp " + NAME + (roam ? " -23.5 150 0.5" : " -9.5 150 0.5"));
+        pump(roam ? 2500 : 600);
         onGround = true;
         vy = 0;
         for (int i = 0; i < 20; i++) tick(0, 0, false);
         check(block(new BlockPos(0, 149, 0)).is(Blocks.STONE), "/fill lays the stage: " + describe(block(new BlockPos(0, 149, 0))));
-        double sx = x, sz = z;
-        before = corrections;
-        look(-90, 0);
-        walkTo(sx + 40, sz, 0.2158, 260);
-        walkTo(sx + 40, sz + 8, 0.2158, 80);
-        System.out.printf("     walked to %.1f %.1f %.1f%n", x, y, z);
-        check(Math.abs(x - sx - 40) < 2 && Math.abs(y - 150) < 0.1, "walk 40 blocks");
-        raw(0x25, playerId, 3, 0); // start sprinting
-        walkTo(sx, sz, 0.2806, 200);
-        raw(0x25, playerId, 4, 0);
-        check(Math.hypot(x - sx, z - sz) < 2, "sprint back");
-        double base = y, peak = y;
-        for (int i = 0; i < 36; i++) {
-            tick(0, 0, i % 12 == 0);
-            peak = Math.max(peak, y);
+        if (roam) {
+            double sx = x, sz = z;
+            before = corrections;
+            look(-90, 0);
+            walkTo(sx + 40, sz, 0.2158, 260);
+            walkTo(sx + 40, sz + 8, 0.2158, 80);
+            System.out.printf("     walked to %.1f %.1f %.1f%n", x, y, z);
+            check(Math.abs(x - sx - 40) < 2 && Math.abs(y - 150) < 0.1, "walk 40 blocks");
+            raw(0x25, playerId, 3, 0); // start sprinting
+            walkTo(sx, sz, 0.2806, 200);
+            raw(0x25, playerId, 4, 0);
+            check(Math.hypot(x - sx, z - sz) < 2, "sprint back");
+            double base = y, peak = y;
+            for (int i = 0; i < 36; i++) {
+                tick(0, 0, i % 12 == 0);
+                peak = Math.max(peak, y);
+            }
+            for (int i = 0; i < 12; i++) tick(0, 0, false);
+            check(peak - base > 1.0 && Math.abs(y - base) < 0.01, "jump three times");
+            check(corrections == before, "no position corrections while walking, sprinting and jumping (" + (corrections - before) + ")");
+            System.out.println("     chunks held on join / now: " + loaded + " / " + chunks.size());
         }
-        for (int i = 0; i < 12; i++) tick(0, 0, false);
-        check(peak - base > 1.0 && Math.abs(y - base) < 0.01, "jump three times");
-        check(corrections == before, "no position corrections while walking, sprinting and jumping (" + (corrections - before) + ")");
-        System.out.println("     chunks held on join / now: " + loaded + " / " + chunks.size());
         walkTo(-9.5, 0.5, 0.2158, 120);
+        BlockPos origin = BlockPos.containing(x, y + 0.1, z);
+        dumpLines.add("origin " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
+        return origin;
+    }
 
-        for (String give : new String[] {"iron_pickaxe 1", "dirt 16", "oak_planks 32", "chest 1", "crafting_table 1",
-                "furnace 1", "anvil 1", "enchanting_table 1", "cobblestone 32"}) {
+    /** Stands where the chest and furnace are both in reach, which is where the rejoin starts, and dumps. */
+    static void finish(BlockPos origin) throws Exception {
+        walkTo(origin.getX() + 2.5, origin.getZ() - 0.5, 0.2158, 120);
+        for (int i = 0; i < 10; i++) tick(0, 0, false);
+        dumpLines.add(String.format(Locale.ROOT, "position %.1f %.1f %.1f", x, y, z));
+        dumpInventory();
+        dumpBox(origin);
+        dumpContainers(origin);
+    }
+
+    static void dumpContainers(BlockPos origin) throws Exception {
+        BlockPos chest = floorAt(origin, 2, 0), furnace = floorAt(origin, 4, 0);
+        if (block(chest).is(Blocks.CHEST) && open(chest, MenuType.GENERIC_9x3)) {
+            dumpWindow("chest", 27);
+            closeWindow();
+        }
+        if (block(furnace).is(Blocks.FURNACE) && open(furnace, MenuType.FURNACE)) {
+            dumpWindow("furnace", 3);
+            closeWindow();
+        }
+        BlockPos lectern = floorAt(origin, 6, -2);
+        if (block(lectern).is(Blocks.LECTERN)) dumpLectern(lectern);
+    }
+
+    /** Reach, placing, breaking and picking up, the inventory and a chest. */
+    static void playSession() throws Exception {
+        BlockPos origin = stage(false);
+        for (String give : new String[] {"iron_pickaxe 1", "dirt 16", "oak_planks 32", "chest 1", "cobblestone 32"}) {
             command("give " + NAME + " minecraft:" + give);
         }
         pump(800);
         for (var item : new net.minecraft.world.item.Item[] {Items.IRON_PICKAXE, Items.DIRT, Items.OAK_PLANKS, Items.CHEST}) {
             check(hotbarWith(item) >= 0, "/give " + BuiltInRegistries.ITEM.getKey(item).getPath() + " shows in the hotbar");
         }
-
-        BlockPos origin = BlockPos.containing(x, y + 0.1, z);
-        dumpLines.add("origin " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
 
         // Reach is stock's: the eye within 5.5 blocks of the clicked block's cube.
         BlockPos near = floorAt(origin, 0, -5), far = floorAt(origin, 8, 0);
@@ -1276,13 +1312,15 @@ public class StockClient {
         check(block(sod.above()).is(Blocks.COBBLESTONE), "placing on short grass replaces it: " + describe(block(sod.above())));
 
         // Overflow past the nine hotbar slots goes to main storage.
+        command("give " + NAME + " minecraft:crafting_table 1");
+        command("give " + NAME + " minecraft:furnace 1");
         command("give " + NAME + " minecraft:raw_iron 1");
         command("give " + NAME + " minecraft:coal 2");
         command("give " + NAME + " minecraft:diamond_sword 1");
         command("give " + NAME + " minecraft:lapis_lazuli 8");
         pump(800);
         System.out.println("     inventory after the gifts: " + Arrays.stream(inventory).filter(i -> !i.isEmpty()).map(StockClient::describe).toList());
-        check(Arrays.stream(inventory).anyMatch(i -> i.is(Items.DIAMOND_SWORD)), "/give past the hotbar reaches main storage");
+        check(hotbarWith(Items.DIAMOND_SWORD) < 0 && Arrays.stream(inventory).anyMatch(i -> i.is(Items.DIAMOND_SWORD)), "/give past the hotbar reaches main storage");
 
         BlockPos chest = floorAt(origin, 2, 0).above();
         beside(chest);
@@ -1298,6 +1336,25 @@ public class StockClient {
             command("give " + NAME + " minecraft:gold_ingot 3");
             pump(800);
             check(inPlayerPart(Items.GOLD_INGOT) >= 0, "an item given while the chest is open shows in the window");
+            closeWindow();
+        }
+
+        finish(origin);
+    }
+
+    /** A chest, a sign, the crafting table and the furnace. */
+    static void craftSession() throws Exception {
+        BlockPos origin = stage(false);
+        for (String give : new String[] {"chest 1", "crafting_table 1", "furnace 1", "oak_planks 32", "raw_iron 1", "coal 2", "cobblestone 32"}) {
+            command("give " + NAME + " minecraft:" + give);
+        }
+        pump(800);
+        BlockPos chest = floorAt(origin, 2, 0).above();
+        beside(chest);
+        if (place(Items.CHEST, chest.below()) && open(chest, MenuType.GENERIC_9x3)) {
+            move(Items.COBBLESTONE, 4);
+            closeWindow();
+            if (open(chest, MenuType.GENERIC_9x3)) check(window.slots[4].is(Items.COBBLESTONE), "chest keeps its stack on reopen: " + describe(window.slots[4]));
             closeWindow();
         }
 
@@ -1340,6 +1397,19 @@ public class StockClient {
             closeWindow();
         }
 
+        finish(origin);
+    }
+
+    /** Anvil, enchanting table, and what a named sword keeps. */
+    static void smithSession() throws Exception {
+        BlockPos origin = stage(false);
+        for (String give : new String[] {"chest 1", "anvil 1", "enchanting_table 1", "diamond_sword 1", "lapis_lazuli 8"}) {
+            command("give " + NAME + " minecraft:" + give);
+        }
+        pump(800);
+        BlockPos chest = floorAt(origin, 2, 0).above();
+        beside(chest);
+        check(place(Items.CHEST, chest.below()), "a chest for the sword");
         command("xp add " + NAME + " 30 levels");
         command("xp set " + NAME + " 30 levels");
         BlockPos anvil = floorAt(origin, 4, 2).above();
@@ -1401,6 +1471,12 @@ public class StockClient {
             }
         }
 
+        finish(origin);
+    }
+
+    /** A lectern, a villager's trade and a torch. */
+    static void booksSession() throws Exception {
+        BlockPos origin = stage(false);
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
         command("give " + NAME + " minecraft:lectern 1");
         command("give " + NAME + " minecraft:writable_book 1");
@@ -1485,21 +1561,7 @@ public class StockClient {
         beside(lamp.above());
         place(Items.TORCH, lamp);
 
-        // Finish where the chest and furnace are both in reach, which is where the rejoin starts.
-        walkTo(origin.getX() + 2.5, origin.getZ() - 0.5, 0.2158, 120);
-        for (int i = 0; i < 10; i++) tick(0, 0, false);
-        dumpLines.add(String.format(Locale.ROOT, "position %.1f %.1f %.1f", x, y, z));
-        dumpInventory();
-        dumpBox(origin);
-        if (open(chest, MenuType.GENERIC_9x3)) {
-            dumpWindow("chest", 27);
-            closeWindow();
-        }
-        if (open(furnace, MenuType.FURNACE)) {
-            dumpWindow("furnace", 3);
-            closeWindow();
-        }
-        dumpLectern(lectern);
+        finish(origin);
     }
 
     static void dumpLectern(BlockPos at) throws Exception {
@@ -1630,15 +1692,7 @@ public class StockClient {
         dumpInventory();
         dumpBox(origin);
         dumpLight(origin);
-        if (open(floorAt(origin, 2, 0).below(0), MenuType.GENERIC_9x3)) {
-            dumpWindow("chest", 27);
-            closeWindow();
-        }
-        if (open(floorAt(origin, 4, 0).below(0), MenuType.FURNACE)) {
-            dumpWindow("furnace", 3);
-            closeWindow();
-        }
-        dumpLectern(floorAt(origin, 6, -2));
+        dumpContainers(origin);
     }
 
     static void dumpLight(BlockPos origin) {
@@ -1681,7 +1735,7 @@ public class StockClient {
     static boolean travel(Stage s) throws Exception {
         window = null;
         command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
-        boolean there = until(15000, () -> !dimension.hasSkyLight() && Math.abs(x - s.x() - 0.5) < 2
+        boolean there = until(30000, () -> !dimension.hasSkyLight() && Math.abs(x - s.x() - 0.5) < 2
                 && chunks.containsKey(ChunkPos.asLong(s.x() >> 4, s.z() >> 4)));
         pump(2500);
         check(there, "travel to the " + s.name() + " (" + chunks.size() + " chunks)");
@@ -1694,60 +1748,63 @@ public class StockClient {
         for (int i = 0; i < 10; i++) tick(0, 0, false);
     }
 
-    static void dimsSession() throws Exception {
+    /** Builds and leaves things in one dimension, where the player is then left for the restart. */
+    static void dimsSession(Stage s) throws Exception {
         command("gamemode survival " + NAME);
         command("time set 40000");
         command("weather rain 100000");
         pump(500);
-        for (Stage s : STAGES) {
-            if (!travel(s)) continue;
-            // A sealed stone room, so nothing outside flows in and only the torch lights it.
-            command(box(s, -9, -2, -9, 9, 5, 9, "minecraft:stone"));
-            command(box(s, -8, 0, -8, 8, 4, 8, "minecraft:air"));
-            command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
-            pump(1500);
-            settle();
-            BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
-            check(block(origin.below()).is(Blocks.STONE) && block(origin).isAir(), "the room is built in the " + s.name());
-            for (String give : new String[] {"chest 1", "dirt 4", "torch 4", "cobblestone 8"}) command("give " + NAME + " minecraft:" + give);
-            pump(600);
-            dumpLines.add("origin_" + s.name() + " " + s.x() + " " + s.y() + " " + s.z());
-            int before = corrections;
-            walkTo(s.x() + 4.5, s.z() + 0.5, 0.2158, 60);
-            walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 60);
-            check(corrections == before, "walking in the " + s.name() + " draws no corrections (" + (corrections - before) + ")");
-            BlockPos at = origin.offset(-2, -1, 2);
-            int had = count(Items.DIRT);
-            if (place(Items.DIRT, at)) {
-                hold(8);
-                dig(at.above(), "dirt in the " + s.name());
-                walkTo(at.getX() + 0.5, at.getZ() + 0.5, 0.2158, 40);
-                check(until(3000, () -> count(Items.DIRT) == had), "its drop is picked up in the " + s.name());
-                walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 40);
-            }
-            place(Items.TORCH, origin.offset(3, -1, -3));
-            BlockPos chest = origin.offset(2, 0, 0);
-            if (place(Items.CHEST, chest.below()) && open(chest, MenuType.GENERIC_9x3)) {
-                move(Items.COBBLESTONE, 7);
-                closeWindow();
-                if (open(chest, MenuType.GENERIC_9x3)) {
-                    check(window.slots[7].is(Items.COBBLESTONE), "the chest in the " + s.name() + " keeps its stack");
-                    dumpWindow("chest_" + s.name(), 27);
-                    closeWindow();
-                }
-            }
-            // A drop left lying out of reach, to be found again after the restart.
-            BlockPos lose = origin.offset(-3, -1, -3);
-            if (place(Items.DIRT, lose)) {
-                hold(8);
-                dig(lose.above(), "a block to leave behind in the " + s.name());
-                pump(1000);
-                check(lying(s.x(), s.z()).equals("dirt*1"), "its drop says what it is in the " + s.name() + ": " + lying(s.x(), s.z()));
-                dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
-            }
-            dumpBox(origin);
+        if (!travel(s)) return;
+        // A sealed stone room, so nothing outside flows in and only the torch lights it.
+        command(box(s, -9, -2, -9, 9, 5, 9, "minecraft:stone"));
+        command(box(s, -8, 0, -8, 8, 4, 8, "minecraft:air"));
+        command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
+        pump(1500);
+        settle();
+        BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
+        check(block(origin.below()).is(Blocks.STONE) && block(origin).isAir(), "the room is built in the " + s.name());
+        for (String give : new String[] {"chest 1", "dirt 4", "torch 4", "cobblestone 8"}) command("give " + NAME + " minecraft:" + give);
+        pump(600);
+        dumpLines.add("origin_" + s.name() + " " + s.x() + " " + s.y() + " " + s.z());
+        int before = corrections;
+        walkTo(s.x() + 4.5, s.z() + 0.5, 0.2158, 60);
+        walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 60);
+        check(corrections == before, "walking in the " + s.name() + " draws no corrections (" + (corrections - before) + ")");
+        BlockPos at = origin.offset(-2, -1, 2);
+        int had = count(Items.DIRT);
+        if (place(Items.DIRT, at)) {
+            hold(8);
+            dig(at.above(), "dirt in the " + s.name());
+            walkTo(at.getX() + 0.5, at.getZ() + 0.5, 0.2158, 40);
+            check(until(3000, () -> count(Items.DIRT) == had), "its drop is picked up in the " + s.name());
+            walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 40);
         }
-        // Back through a real portal: an obsidian frame on the overworld, lit and stood in.
+        place(Items.TORCH, origin.offset(3, -1, -3));
+        BlockPos chest = origin.offset(2, 0, 0);
+        if (place(Items.CHEST, chest.below()) && open(chest, MenuType.GENERIC_9x3)) {
+            move(Items.COBBLESTONE, 7);
+            closeWindow();
+            if (open(chest, MenuType.GENERIC_9x3)) {
+                check(window.slots[7].is(Items.COBBLESTONE), "the chest in the " + s.name() + " keeps its stack");
+                dumpWindow("chest_" + s.name(), 27);
+                closeWindow();
+            }
+        }
+        // A drop left lying out of reach, to be found again after the restart.
+        BlockPos lose = origin.offset(-3, -1, -3);
+        if (place(Items.DIRT, lose)) {
+            hold(8);
+            dig(lose.above(), "a block to leave behind in the " + s.name());
+            pump(1000);
+            check(lying(s.x(), s.z()).equals("dirt*1"), "its drop says what it is in the " + s.name() + ": " + lying(s.x(), s.z()));
+            dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
+        }
+        dumpBox(origin);
+    }
+
+    /** Through a real portal: an obsidian frame on the overworld, lit and stood in. */
+    static void portalSession() throws Exception {
+        command("gamemode survival " + NAME);
         command("execute in minecraft:overworld run tp " + NAME + " 0.5 152 100.5");
         check(until(15000, () -> dimension.hasSkyLight() && chunks.containsKey(ChunkPos.asLong(0, 100 >> 4))), "travel back to the overworld");
         pump(2500);
@@ -1765,7 +1822,7 @@ public class StockClient {
         check(block(new BlockPos(1, 150, 98)).is(Blocks.NETHER_PORTAL), "flint and steel lights a portal: " + describe(block(new BlockPos(1, 150, 98))));
         walkTo(1.5, 98.5, 0.1, 80);
         settle();
-        check(until(20000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
+        check(until(45000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
         for (int i = 0; i < 6; i++) {
             pump(1000);
             settle();
@@ -1773,26 +1830,24 @@ public class StockClient {
         check(!dimension.hasSkyLight(), "and staying in the one arrived at goes nowhere");
     }
 
-    static void verifyDims(Path dump) throws Exception {
+    static void verifyDims(Path dump, Stage s) throws Exception {
         String where = dimension.hasSkyLight() ? "overworld" : dimension.ultraWarm() ? "nether" : "end";
         System.out.println("     logged in to the " + where);
         dumpLines.add(String.format(Locale.ROOT, "login %s %.0f %.0f %.0f", where, x, y, z));
-        check(where.equals("nether"), "the player logs back into the dimension they left");
+        check(where.equals(s.name()), "the player logs back into the dimension they left");
         check(until(3000, () -> daytime >= 40000), "the clock carries on across the restart: " + daytime);
         command("gamemode survival " + NAME);
-        for (Stage s : STAGES) {
-            if (!travel(s)) continue;
-            settle();
-            BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
-            dumpBox(origin);
-            dumpLight(origin);
-            checkBlockEntities();
-            dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
-            check(lying(s.x(), s.z()).equals("dirt*1"), "the drop is still lying in the " + s.name() + ": " + lying(s.x(), s.z()));
-            if (open(origin.offset(2, 0, 0), MenuType.GENERIC_9x3)) {
-                dumpWindow("chest_" + s.name(), 27);
-                closeWindow();
-            }
+        if (!travel(s)) return;
+        settle();
+        BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
+        dumpBox(origin);
+        dumpLight(origin);
+        checkBlockEntities();
+        dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
+        check(lying(s.x(), s.z()).equals("dirt*1"), "the drop is still lying in the " + s.name() + ": " + lying(s.x(), s.z()));
+        if (open(origin.offset(2, 0, 0), MenuType.GENERIC_9x3)) {
+            dumpWindow("chest_" + s.name(), 27);
+            closeWindow();
         }
         command("execute in minecraft:overworld run tp " + NAME + " 0.5 152 100.5");
         check(until(15000, () -> dimension.hasSkyLight() && raining), "it is still raining in the overworld");
@@ -1943,12 +1998,19 @@ public class StockClient {
             join(port);
             switch (mode) {
                 case "world" -> dumpWorld();
+                case "move" -> stage(true);
                 case "play" -> playSession();
+                case "craft" -> craftSession();
+                case "smith" -> smithSession();
+                case "books" -> booksSession();
                 case "gear" -> gearSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
-                case "dims" -> dimsSession();
-                case "verify-dims" -> verifyDims(dump);
+                case "nether" -> dimsSession(STAGES[0]);
+                case "end" -> dimsSession(STAGES[1]);
+                case "portal" -> portalSession();
+                case "verify-nether" -> verifyDims(dump, STAGES[0]);
+                case "verify-end" -> verifyDims(dump, STAGES[1]);
                 case "rules" -> rulesSession();
                 case "flat-build" -> flatBuild();
                 case "flat" -> flatSession();
