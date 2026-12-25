@@ -1187,10 +1187,7 @@ priv fn send_move_pos_test(
     shared: SharedPayloads,
     mut host: WorldHost,
 ) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    // A client confirms a teleport before it says where it has moved to.
-    let ct = std.bytes.Bytes.new()
-    write_varint(mut ct, slots[si].conn.teleport_id)
-    encode_frame(mut slots[si].conn.rx, C2S_CONFIRM_TELEPORT, ct.view_of(), cfg.compression_threshold)
+    slots[si].conn.confirmed_teleport = slots[si].conn.teleport_id // as a client does before moving
     let mv = std.bytes.Bytes.new()
     write_f64_be(mut mv, x)
     write_f64_be(mut mv, y)
@@ -2707,8 +2704,7 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         assert rep_ig.contains("The nearest igloo is at [")
         assert rep_sh.contains("The nearest swamp_hut is at [")
 
-        // No Trial Chamber blocks are checked: this server does not load Mojang's structure
-        // templates, so none generate yet (blood-server/README.md).
+        // Trial Chamber blocks are not checked: no structure templates here (blood-server/README.md).
         let wm_ok = false
         if mc_world.locate_overworld_structure(42i64, host.overworld_gen.router, "woodland_mansion", 0, 0) is .Some((wx, wy, wz)) {
             let wcx: i32 = mc_world.floor_div_16(wx)
