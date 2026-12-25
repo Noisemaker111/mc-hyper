@@ -845,20 +845,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             actions.push(ClientAction.DropHeldItem { drop_all: status == 3 })
         }
     } else if packet_id == C2S_USE_ITEM_ON {
-        let (_hand, p1) = read_varint(payload, 0u64)?
-        let (packed, p2) = read_u64_be(payload, p1)?
-        let (face, p3) = read_varint(payload, p2)?
-        let (cursor_x, p4) = read_f32_be(payload, p3)?
-        let (cursor_y, p5) = read_f32_be(payload, p4)?
-        let (cursor_z, p6) = read_f32_be(payload, p5)?
-        let (_inside, p7) = read_bool(payload, p6)?
-        let (sequence, _p8) = read_varint(payload, p7)?
-        actions.push(ClientAction.PlaceBlock {
-            clicked: unpack_block_pos_1211(packed),
-            face,
-            cursor: (cursor_x, cursor_y, cursor_z),
-            sequence,
-        })
+        queue_use_item_on(mut conn, payload, mut actions)?
     } else if packet_id == C2S_PLAYER_COMMAND {
         let (_entity, p1) = read_varint(payload, 0u64)?
         let (action, _p2) = read_varint(payload, p1)?
@@ -1013,33 +1000,6 @@ pub fn broadcast_to_all_play(mut slots: Vec<SessionSlot>, packet_id: i32, payloa
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
             send_packet(mut slots[i].conn, packet_id, payload)
-        }
-    }
-}
-
-/// Broadcasts a spawned dropped item entity (`ENTITY_TYPE_ITEM = 58`) to nearby Play players.
-pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes) {
-    encode_add_entity_into(
-        mut scratch,
-        drop.entity_id,
-        ENTITY_TYPE_ITEM,
-        drop.x,
-        drop.y,
-        drop.z,
-        0.0f32,
-        0.0f32,
-        drop.item_id,
-    )
-    let view = scratch.view_of()
-    let max_d2: f64 = 4096.0
-    for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
-            continue
-        }
-        let dx: f64 = slots[i].conn.x - drop.x
-        let dz: f64 = slots[i].conn.z - drop.z
-        if dx * dx + dz * dz <= max_d2 {
-            send_packet(mut slots[i].conn, S2C_ADD_ENTITY, view)
         }
     }
 }
@@ -1248,14 +1208,15 @@ pub fn dispatch_client_actions(
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
                     sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
-                    let drop = host.drops.spawn_stack(
+                    host.drops.spawn_stack(
                         ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data },
                         slots[actor_idx].conn.x + 1.5,
                         slots[actor_idx].conn.y + 1.0,
                         slots[actor_idx].conn.z,
                     )
                     host.entities_dirty = true
-                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+                    let dim: u8 = slots[actor_idx].conn.dimension
+                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
                 }
             },
             ClientAction.PlaceBlock { clicked, face, cursor, sequence } => {
@@ -1601,65 +1562,6 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
     }
 
     visible_pairs
-}
-
-/// Steps dropped item gravity & checks automatic player pickup into 9-slot hotbars.
-priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    if host.drops.items.len() == 0u64 {
-        return
-    }
-    let i: u64 = host.drops.items.len()
-    while i > 0u64 {
-        i -= 1u64
-        let drop = host.drops.items[i]
-        drop.age_ticks += 1u16
-        if drop.pickup_delay > 0u16 {
-            drop.pickup_delay -= 1u16
-        }
-        // Simple gravity onto terrain
-        drop.vy = (drop.vy - 0.04) * 0.98
-        drop.y += drop.vy
-        let surf: f64 = (host.surface_y_at(floor_f64_i32(drop.x), floor_f64_i32(drop.z)) + 1).to_f64() + 0.125
-        if drop.y < surf {
-            drop.y = surf
-            drop.vy = 0.0
-        }
-
-        let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS
-        if !remove_drop && drop.pickup_delay == 0u16 {
-            for si in 0u64..slots.len() {
-                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play {
-                    continue
-                }
-                let dx: f64 = slots[si].conn.x - drop.x
-                let dy: f64 = (slots[si].conn.y + 0.5) - drop.y
-                let dz: f64 = slots[si].conn.z - drop.z
-                if dx * dx + dy * dy + dz * dz <= ITEM_PICKUP_RANGE_SQ {
-                    let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data })
-                    if added > 0 {
-                        sync_all_hotbar_slots(mut slots[si].conn, host.books)
-                        remove_drop = true
-                        break
-                    }
-                }
-            }
-        }
-
-        if remove_drop {
-            host.entities_dirty = true
-            let rem = encode_remove_entity(drop.entity_id)
-            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
-            let last: u64 = host.drops.items.len() - 1u64
-            if i != last {
-                host.drops.items[i] = host.drops.items[last]
-            }
-            let _popped: DroppedItem = host.drops.items.pop() catch {
-                NotFound { .. } => drop,
-            }
-        } else {
-            host.drops.items[i] = drop
-        }
-    }
 }
 
 /// Steps all `@derive(std.SoA)` mobs via `@budget(max_heap_allocs: 0)` `MobPool.tick_zero_alloc`,

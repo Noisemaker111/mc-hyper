@@ -225,6 +225,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         },
     }
 
+    let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
     let idx: u64 = dw.chunk_cache.len()
     dw.chunk_index.insert(cp, idx)
     dw.chunk_cache.push(ChunkCacheEntry {
@@ -233,8 +234,9 @@ pub fn DimWorld.ensure_chunk_loaded(
         wire_payload,
         framed_chunk: [],
         framed_threshold: -2,
-        dirty: false,
+        dirty: !stored_light,
         dirty_save: false,
+        stored_light,
         from_disk,
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
@@ -279,7 +281,7 @@ pub fn DimWorld.set_block(mut dw: DimWorld, pos: mc_world.BlockPos, state_id: u1
     old
 }
 
-pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore) {
+pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore, light: [u8]) {
     if idx >= dw.chunk_cache.len() || !dw.chunk_cache[idx].dirty {
         return
     }
@@ -305,10 +307,10 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore)
             cp.z,
             sections.view_of(),
             hm.view_of(),
-            false,
             cells.view_of(),
             dw.chunk_cache[idx].base_nbt_bytes.view_of(),
             live.view_of(),
+            light,
         )
         dw.chunk_cache[idx].framed_chunk.clear()
         dw.chunk_cache[idx].framed_threshold = -2
@@ -316,11 +318,11 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore)
     }
 }
 
-pub fn DimWorld.ensure_chunk_framed(mut dw: DimWorld, idx: u64, threshold: i32, books: BookStore) {
+pub fn DimWorld.ensure_chunk_framed(mut dw: DimWorld, idx: u64, threshold: i32, books: BookStore, light: [u8]) {
     if idx >= dw.chunk_cache.len() {
         return
     }
-    dw.refresh_chunk_wire(idx, books)
+    dw.refresh_chunk_wire(idx, books, light)
     if dw.chunk_cache[idx].framed_chunk.len() == 0u64 || dw.chunk_cache[idx].framed_threshold != threshold {
         let out = std.bytes.Bytes.with_capacity(4096u64)
         encode_frame(mut out, S2C_CHUNK_DATA, dw.chunk_cache[idx].wire_payload.view_of(), threshold)

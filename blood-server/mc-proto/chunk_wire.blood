@@ -14,6 +14,7 @@ pub fn encode_chunk_data_packet(
     cells: [mc_world.BlockEntityCell],
     base_nbt: [u8],
     live: [mc_world.DiskBlockEntity],
+    computed: [u8],
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
     nbt_start_root(mut hm_nbt)
@@ -38,40 +39,11 @@ pub fn encode_chunk_data_packet(
     let light = std.bytes.Bytes.new()
     let stored: bool = encode_stored_light(root, -4, 24u64, mut light)
     encode_block_entities(cells, mut root, live, mut out)
-    if stored {
-        out.push_bytes(light.view_of())
-        return std.bytes.Bytes.into_vec(move out)
+    if computed.len() > 0u64 {
+        out.push_bytes(computed)
+    } else {
+        write_stored_or_no_light(stored, light.view_of(), mut out)
     }
-
-    // A chunk with no usable light is sent lit: there is no light engine here yet.
-    // 26 light sections (1 below + 24 chunk sections + 1 above).
-    // Bits 0..7 are underground (y = -80..47, empty sky light).
-    // Bits 8..25 (18 sections, y = 48..335) carry full daylight (0xFF) so valleys,
-    // lakes, shores, hills, and tree canopies render brightly lit.
-    let sky_mask: u64 = 0x03ff_ff00u64 // 18 bits (8..=25)
-    let empty_sky_mask: u64 = 0x0000_00ffu64 // 8 bits (0..=7)
-    let empty_block_mask: u64 = 0x03ff_ffffu64 // all 26 bits
-
-    write_varint(mut out, 1)
-    out.push_u64_be(sky_mask)
-    write_varint(mut out, 0)
-    write_varint(mut out, 1)
-    out.push_u64_be(empty_sky_mask)
-    write_varint(mut out, 1)
-    out.push_u64_be(empty_block_mask)
-
-    let full_light = std.bytes.Bytes.with_capacity(2048u64)
-    full_light.resize(2048u64, 0xffu8)
-    let light_slice = full_light.view_of()
-    write_varint(mut out, 18)
-    for _ in 0u64..18u64 {
-        write_varint(mut out, 2048)
-        out.push_bytes(light_slice)
-    }
-
-    // 0 block light arrays
-    write_varint(mut out, 0)
-
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -81,7 +53,8 @@ pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8]) -> Vec<u8>
     let heightmap = chunk.compute_motion_blocking_heightmap()
     let cells = chunk.block_entity_cells()
     let live: Vec<mc_world.DiskBlockEntity> = []
-    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), cells.view_of(), base_nbt, live.view_of())
+    let unlit: Vec<u8> = []
+    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), cells.view_of(), base_nbt, live.view_of(), unlit.view_of())
 }
 
 /// Builds a complete Vanilla 1.21.1 `ChunkData` (`0x27`) payload for 16-section dimensions
@@ -91,10 +64,10 @@ pub fn encode_chunk_data_packet_16sec(
     chunk_z: i32,
     sections_wire: [u8],
     heightmap_longs: [u64],
-    has_skylight: bool,
     cells: [mc_world.BlockEntityCell],
     base_nbt: [u8],
     live: [mc_world.DiskBlockEntity],
+    computed: [u8],
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
     nbt_start_root(mut hm_nbt)
@@ -115,48 +88,11 @@ pub fn encode_chunk_data_packet_16sec(
     let light = std.bytes.Bytes.new()
     let stored: bool = encode_stored_light(root, 0, 16u64, mut light)
     encode_block_entities(cells, mut root, live, mut out)
-    if stored {
-        out.push_bytes(light.view_of())
-        return std.bytes.Bytes.into_vec(move out)
-    }
-
-    // 18 light sections (1 below + 16 chunk sections + 1 above) = 0x0003_ffff
-    let all_18: u64 = 0x0003_ffffu64
-    let full_light = std.bytes.Bytes.with_capacity(2048u64)
-    full_light.resize(2048u64, 0xffu8)
-    let light_slice = full_light.view_of()
-
-    if has_skylight {
-        write_varint(mut out, 1)
-        out.push_u64_be(all_18)
-        write_varint(mut out, 0)
-        write_varint(mut out, 0)
-        write_varint(mut out, 1)
-        out.push_u64_be(all_18)
-
-        write_varint(mut out, 18)
-        for _ in 0u64..18u64 {
-            write_varint(mut out, 2048)
-            out.push_bytes(light_slice)
-        }
-        write_varint(mut out, 0)
+    if computed.len() > 0u64 {
+        out.push_bytes(computed)
     } else {
-        // Nether / The End: no skylight, full ambient block light across all 18 light sections
-        write_varint(mut out, 0) // sky_light_mask (empty)
-        write_varint(mut out, 1) // block_light_mask
-        out.push_u64_be(all_18)
-        write_varint(mut out, 1) // empty_sky_light_mask
-        out.push_u64_be(all_18)
-        write_varint(mut out, 0) // empty_block_light_mask (empty)
-
-        write_varint(mut out, 0) // 0 sky light arrays
-        write_varint(mut out, 18) // 18 block light arrays
-        for _ in 0u64..18u64 {
-            write_varint(mut out, 2048)
-            out.push_bytes(light_slice)
-        }
+        write_stored_or_no_light(stored, light.view_of(), mut out)
     }
-
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -169,5 +105,6 @@ pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt:
     let heightmap = chunk.compute_motion_blocking_heightmap_from(dim_min_y(dim), dim_max_y(dim))
     let cells = chunk.block_entity_cells()
     let live: Vec<mc_world.DiskBlockEntity> = []
-    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), false, cells.view_of(), base_nbt, live.view_of())
+    let unlit: Vec<u8> = []
+    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), cells.view_of(), base_nbt, live.view_of(), unlit.view_of())
 }

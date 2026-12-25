@@ -5,7 +5,8 @@
 // disconnect or crash on is reported as a FAIL line. It draws nothing, so it proves nothing about
 // rendering. Run through stock-client.ts.
 //   java -cp <mojang-named 1.21.1 jar>:<server libraries>:<server-1.21.1.jar> \
-//        StockClient.java <port> <rcon-port> <rcon-password> <world|play|verify> <dump>
+//        StockClient.java <port> <rcon-port> <rcon-password> <mode> <dump> [name]
+// Modes: world, play, verify, dims, verify-dims, and duo-a with duo-b running beside it.
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -53,7 +54,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 public class StockClient {
-    static final String NAME = "StockBot";
+    static String NAME = "StockBot";
     static final TreeMap<String, Integer> failures = new TreeMap<>();
     static final TreeMap<String, Integer> seen = new TreeMap<>();
     static final List<String> notes = new ArrayList<>();
@@ -217,6 +218,8 @@ public class StockClient {
     static net.minecraft.world.item.trading.MerchantOffers offers;
 
     record Tracked(EntityType<?> type, double[] at) {}
+    static final Map<UUID, String> listed = new HashMap<>();
+    static final Set<Integer> swung = new HashSet<>();
 
     static final class Window {
         int id, state;
@@ -408,6 +411,23 @@ public class StockClient {
                 e.at[1] = t.getY();
                 e.at[2] = t.getZ();
             }
+        } else if (p instanceof ClientboundMoveEntityPacket m) {
+            Field id = ClientboundMoveEntityPacket.class.getDeclaredField("entityId");
+            id.setAccessible(true);
+            var e = entities.get(id.getInt(m));
+            if (e != null && m.hasPosition()) {
+                e.at[0] = (Math.round(e.at[0] * 4096) + m.getXa()) / 4096.0;
+                e.at[1] = (Math.round(e.at[1] * 4096) + m.getYa()) / 4096.0;
+                e.at[2] = (Math.round(e.at[2] * 4096) + m.getZa()) / 4096.0;
+            }
+        } else if (p instanceof ClientboundPlayerInfoUpdatePacket u) {
+            for (var entry : u.newEntries()) listed.put(entry.profileId(), entry.profile().getName());
+        } else if (p instanceof ClientboundPlayerInfoRemovePacket r) {
+            r.profileIds().forEach(listed::remove);
+        } else if (p instanceof ClientboundAnimatePacket a) {
+            swung.add(a.getId());
+        } else if (p instanceof ClientboundPlayerChatPacket c) {
+            chat.add(c.body().content());
         } else if (p instanceof ClientboundSetEntityDataPacket d) {
             entityData(d);
         } else if (p instanceof ClientboundOpenScreenPacket o) {
@@ -796,10 +816,11 @@ public class StockClient {
         long start = System.currentTimeMillis();
         check(until(60000, () -> positioned), "join: registries, tags and position accepted in " + (System.currentTimeMillis() - start) + " ms");
         int count;
+        // Stock can take seconds to produce the first chunk of a dimension it has to load.
         do {
             count = chunks.size();
             pump(1500);
-        } while (chunks.size() != count);
+        } while (chunks.size() != count || chunks.isEmpty() && System.currentTimeMillis() - start < 60000);
         System.out.println("     " + chunks.size() + " chunks read, " + entities.size() + " entities");
         check(!chunks.isEmpty(), "chunks received");
         checkBlockEntities();
@@ -831,12 +852,39 @@ public class StockClient {
         check(missing == 0, "every block entity the client needs is sent (" + wanted + " in view" + (missing == 0 ? ")" : ", " + missing + " missing, e.g. " + first + ")"));
     }
 
-    static String lightOf(BitSet mask, BitSet empty, List<byte[]> arrays, int section) {
-        if (empty.get(section)) return "dark";
-        if (!mask.get(section)) return "unsent";
+    /** The light the client ends up with in a section, however the server chose to say it. */
+    static byte[] lightIn(BitSet mask, BitSet empty, List<byte[]> arrays, int section, boolean sky) {
+        if (mask.get(section)) return arrays.get(mask.get(0, section).cardinality());
+        byte[] held = new byte[2048];
+        if (sky && !empty.get(section)) {
+            // Unsent sky takes the bottom layer of the next section sent above, or open sky.
+            int above = section + 1;
+            while (above < 32 && !mask.get(above) && !empty.get(above)) above++;
+            if (above == 32) Arrays.fill(held, (byte) 0xff);
+            else if (mask.get(above)) {
+                byte[] from = arrays.get(mask.get(0, above).cardinality());
+                for (int y = 0; y < 16; y++) System.arraycopy(from, 0, held, y * 128, 128);
+            }
+        }
+        return held;
+    }
+
+    static String lightOf(BitSet mask, BitSet empty, List<byte[]> arrays, int section, boolean sky) {
         var crc = new CRC32();
-        crc.update(arrays.get(mask.get(0, section).cardinality()));
+        crc.update(lightIn(mask, empty, arrays, section, sky));
         return Long.toHexString(crc.getValue());
+    }
+
+    /** "sky/block" at a position, as the chunk packet gave it. */
+    static String lightAt(BlockPos p) {
+        var light = lights.get(ChunkPos.asLong(p.getX() >> 4, p.getZ() >> 4));
+        if (light == null) return "none";
+        int section = ((p.getY() - dimension.minY()) >> 4) + 1;
+        int cell = (p.getY() & 15) << 8 | (p.getZ() & 15) << 4 | (p.getX() & 15);
+        byte[] sky = lightIn(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), section, dimension.hasSkyLight());
+        byte[] block = lightIn(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), section, false);
+        int shift = 4 * (cell & 1);
+        return (dimension.hasSkyLight() ? sky[cell >> 1] >> shift & 15 : 0) + "/" + (block[cell >> 1] >> shift & 15);
     }
 
     static void dumpWorld() {
@@ -868,9 +916,9 @@ public class StockClient {
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " biomes " + Long.toHexString(biomes.getValue()));
                 var light = lights.get(key);
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " skylight "
-                        + lightOf(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), i + 1));
+                        + lightOf(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), i + 1, dimension.hasSkyLight()));
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " blocklight "
-                        + lightOf(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), i + 1));
+                        + lightOf(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), i + 1, false));
             }
         }
     }
@@ -961,6 +1009,14 @@ public class StockClient {
         BlockPos origin = BlockPos.containing(x, y + 0.1, z);
         dumpLines.add("origin " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
 
+        // Reach is stock's: the eye within 5.5 blocks of the clicked block's cube.
+        BlockPos near = floorAt(origin, 0, -5), far = floorAt(origin, 8, 0);
+        hold(hotbarWith(Items.COBBLESTONE));
+        useOn(far, Direction.UP);
+        check(block(far.above()).isAir(), "a click 7.5 blocks away places nothing: " + describe(block(far.above())));
+        useOn(near, Direction.UP);
+        check(block(near.above()).is(Blocks.COBBLESTONE), "a click 4.8 blocks away places: " + describe(block(near.above())));
+
         // Each block is placed, broken, walked over to pick up and counted back.
         record Dug(net.minecraft.world.item.Item item, boolean pickaxe, int dz) {}
         for (var dug : new Dug[] {new Dug(Items.DIRT, false, 2), new Dug(Items.OAK_PLANKS, false, -2),
@@ -1001,6 +1057,14 @@ public class StockClient {
             move(Items.COBBLESTONE, 4);
             closeWindow();
             if (open(chest, MenuType.GENERIC_9x3)) check(window.slots[4].is(Items.COBBLESTONE), "chest keeps its stack on reopen: " + describe(window.slots[4]));
+            closeWindow();
+        }
+
+        // An item that lands in main storage while a window is open shows in that window.
+        if (open(chest, MenuType.GENERIC_9x3)) {
+            command("give " + NAME + " minecraft:gold_ingot 3");
+            pump(800);
+            check(inPlayerPart(Items.GOLD_INGOT) >= 0, "an item given while the chest is open shows in the window");
             closeWindow();
         }
 
@@ -1113,6 +1177,13 @@ public class StockClient {
             closeWindow();
         }
 
+        // A torch beside the builds, so the rejoin has block light to compare.
+        command("give " + NAME + " minecraft:torch 4");
+        pump(400);
+        BlockPos lamp = floorAt(origin, 2, -2);
+        beside(lamp.above());
+        place(Items.TORCH, lamp);
+
         // Finish where the chest and furnace are both in reach, which is where the rejoin starts.
         walkTo(origin.getX() + 2.5, origin.getZ() - 0.5, 0.2158, 120);
         for (int i = 0; i < 10; i++) tick(0, 0, false);
@@ -1143,6 +1214,7 @@ public class StockClient {
         pump(500);
         dumpInventory();
         dumpBox(origin);
+        dumpLight(origin);
         if (open(floorAt(origin, 2, 0).below(0), MenuType.GENERIC_9x3)) {
             dumpWindow("chest", 27);
             closeWindow();
@@ -1153,10 +1225,240 @@ public class StockClient {
         }
     }
 
+    static void dumpLight(BlockPos origin) {
+        for (int dy = -1; dy <= 3; dy++)
+            for (int dz = -3; dz <= 5; dz++)
+                for (int dx = -3; dx <= 9; dx++) {
+                    var p = origin.offset(dx, dy, dz);
+                    if (block(p).getLightBlock(EmptyBlockGetter.INSTANCE, p) < 15)
+                        dumpLines.add("light " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + lightAt(p));
+                }
+    }
+
+    // ---- Nether and End --------------------------------------------------------------------
+
+    record Stage(String dimension, String name, int x, int y, int z) {}
+
+    static final Stage[] STAGES = {
+        new Stage("minecraft:the_nether", "nether", 296, 90, 8),
+        new Stage("minecraft:the_end", "end", 1000, 90, 8),
+    };
+
+    static String box(Stage s, int fromX, int fromY, int fromZ, int toX, int toY, int toZ, String block) {
+        return "execute in " + s.dimension() + " run fill " + (s.x() + fromX) + " " + (s.y() + fromY) + " " + (s.z() + fromZ)
+                + " " + (s.x() + toX) + " " + (s.y() + toY) + " " + (s.z() + toZ) + " " + block;
+    }
+
+    static boolean travel(Stage s) throws Exception {
+        window = null;
+        command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
+        boolean there = until(15000, () -> !dimension.hasSkyLight() && Math.abs(x - s.x() - 0.5) < 2
+                && chunks.containsKey(ChunkPos.asLong(s.x() >> 4, s.z() >> 4)));
+        pump(2500);
+        check(there, "travel to the " + s.name() + " (" + chunks.size() + " chunks)");
+        return there;
+    }
+
+    static void settle() throws Exception {
+        onGround = true;
+        vy = 0;
+        for (int i = 0; i < 10; i++) tick(0, 0, false);
+    }
+
+    static void dimsSession() throws Exception {
+        command("gamemode survival " + NAME);
+        pump(500);
+        for (Stage s : STAGES) {
+            if (!travel(s)) continue;
+            // A sealed stone room, so nothing outside flows in and only the torch lights it.
+            command(box(s, -9, -2, -9, 9, 5, 9, "minecraft:stone"));
+            command(box(s, -8, 0, -8, 8, 4, 8, "minecraft:air"));
+            command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
+            pump(1500);
+            settle();
+            BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
+            check(block(origin.below()).is(Blocks.STONE) && block(origin).isAir(), "the room is built in the " + s.name());
+            for (String give : new String[] {"chest 1", "dirt 4", "torch 4", "cobblestone 8"}) command("give " + NAME + " minecraft:" + give);
+            pump(600);
+            dumpLines.add("origin_" + s.name() + " " + s.x() + " " + s.y() + " " + s.z());
+            int before = corrections;
+            walkTo(s.x() + 4.5, s.z() + 0.5, 0.2158, 60);
+            walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 60);
+            check(corrections == before, "walking in the " + s.name() + " draws no corrections (" + (corrections - before) + ")");
+            BlockPos at = origin.offset(-2, -1, 2);
+            int had = count(Items.DIRT);
+            if (place(Items.DIRT, at)) {
+                hold(8);
+                dig(at.above(), "dirt in the " + s.name());
+                walkTo(at.getX() + 0.5, at.getZ() + 0.5, 0.2158, 40);
+                check(until(3000, () -> count(Items.DIRT) == had), "its drop is picked up in the " + s.name());
+                walkTo(s.x() + 0.5, s.z() + 0.5, 0.2158, 40);
+            }
+            place(Items.TORCH, origin.offset(3, -1, -3));
+            BlockPos chest = origin.offset(2, 0, 0);
+            if (place(Items.CHEST, chest.below()) && open(chest, MenuType.GENERIC_9x3)) {
+                move(Items.COBBLESTONE, 7);
+                closeWindow();
+                if (open(chest, MenuType.GENERIC_9x3)) {
+                    check(window.slots[7].is(Items.COBBLESTONE), "the chest in the " + s.name() + " keeps its stack");
+                    dumpWindow("chest_" + s.name(), 27);
+                    closeWindow();
+                }
+            }
+            dumpBox(origin);
+        }
+        // Back through a real portal: an obsidian frame on the overworld, lit and stood in.
+        command("execute in minecraft:overworld run tp " + NAME + " 0.5 152 100.5");
+        check(until(15000, () -> dimension.hasSkyLight() && chunks.containsKey(ChunkPos.asLong(0, 100 >> 4))), "travel back to the overworld");
+        pump(2500);
+        command("fill -4 149 96 6 149 104 minecraft:stone");
+        command("fill -4 150 96 6 155 104 minecraft:air");
+        command("fill 0 149 98 3 153 98 minecraft:obsidian");
+        command("fill 1 150 98 2 152 98 minecraft:air");
+        command("tp " + NAME + " 1.5 150 101.5");
+        pump(1000);
+        settle();
+        command("give " + NAME + " minecraft:flint_and_steel");
+        pump(500);
+        hold(Math.max(0, hotbarWith(Items.FLINT_AND_STEEL)));
+        useOn(new BlockPos(1, 149, 98), Direction.UP);
+        check(block(new BlockPos(1, 150, 98)).is(Blocks.NETHER_PORTAL), "flint and steel lights a portal: " + describe(block(new BlockPos(1, 150, 98))));
+        walkTo(1.5, 98.5, 0.1, 80);
+        check(until(12000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
+    }
+
+    static void verifyDims(Path dump) throws Exception {
+        command("gamemode survival " + NAME);
+        for (Stage s : STAGES) {
+            if (!travel(s)) continue;
+            settle();
+            BlockPos origin = new BlockPos(s.x(), s.y(), s.z());
+            dumpBox(origin);
+            dumpLight(origin);
+            checkBlockEntities();
+            if (open(origin.offset(2, 0, 0), MenuType.GENERIC_9x3)) {
+                dumpWindow("chest_" + s.name(), 27);
+                closeWindow();
+            }
+        }
+    }
+
+    // ---- two players -----------------------------------------------------------------------
+
+    static void say(String text) throws Exception {
+        play(new ServerboundChatPacket(text, java.time.Instant.now(), 0L, null,
+                new net.minecraft.network.chat.LastSeenMessages.Update(0, new BitSet())));
+    }
+
+    static boolean hear(String text) throws Exception {
+        boolean heard = until(30000, () -> chat.stream().anyMatch(line -> line.contains(text)));
+        if (!heard) fail("never heard \"" + text + "\"");
+        return heard;
+    }
+
+    static Map.Entry<Integer, Tracked> otherPlayer() {
+        return entities.entrySet().stream().filter(e -> e.getValue().type() == EntityType.PLAYER).findFirst().orElse(null);
+    }
+
+    static final BlockPos BUILD = new BlockPos(-5, 150, 2), SHARED = new BlockPos(-7, 150, -2);
+
+    /** The one who builds. */
+    static void duoA() throws Exception {
+        hear("B is here");
+        command("fill -16 149 -8 4 149 10 minecraft:stone");
+        command("fill -16 150 -8 4 154 10 minecraft:air");
+        command("gamemode survival " + NAME);
+        command("gamemode survival StockPal");
+        command("tp " + NAME + " -9.5 150 0.5");
+        command("tp StockPal -9.5 150 4.5");
+        pump(1500);
+        settle();
+        say("go");
+        hear("B is settled");
+        check(listed.containsValue("StockPal"), "the other player is in the player list");
+        check(otherPlayer() != null, "the other player appears in the world");
+        walkTo(-5.5, 0.5, 0.2158, 80);
+        say("A walked");
+        hear("B saw the walk");
+        for (String give : new String[] {"cobblestone 4", "iron_pickaxe 1", "chest 1", "gold_ingot 5"}) command("give " + NAME + " minecraft:" + give);
+        pump(800);
+        place(Items.COBBLESTONE, BUILD.below());
+        say("A placed");
+        hear("B saw the block");
+        hold(hotbarWith(Items.IRON_PICKAXE));
+        dig(BUILD, "cobblestone beside the other player");
+        say("A dug");
+        hear("B saw it go");
+        beside(SHARED);
+        if (place(Items.CHEST, SHARED.below()) && open(SHARED, MenuType.GENERIC_9x3)) {
+            say("A opened");
+            hear("B opened");
+            move(Items.GOLD_INGOT, 4);
+            say("A stored");
+            hear("B took it");
+            check(until(3000, () -> window.slots[4].isEmpty()), "what the other player takes leaves my open chest: " + describe(window.slots[4]));
+            closeWindow();
+        }
+        var pal = otherPlayer();
+        if (pal != null) {
+            walkTo(pal.getValue().at()[0], pal.getValue().at()[2] - 1.5, 0.2158, 80);
+            raw(0x16, pal.getKey(), 1, 0);
+            say("A hit you");
+            hear("B felt it");
+        }
+        hear("B leaves");
+        check(until(8000, () -> otherPlayer() == null && !listed.containsValue("StockPal")), "a player who leaves disappears");
+    }
+
+    /** The one who watches, then takes. */
+    static void duoB() throws Exception {
+        // The other one may still be joining, so keep saying it until answered.
+        for (int i = 0; i < 20 && chat.stream().noneMatch(line -> line.equals("go")); i++) {
+            say("B is here");
+            until(2000, () -> chat.stream().anyMatch(line -> line.equals("go")));
+        }
+        hear("go");
+        pump(500);
+        settle();
+        say("B is settled");
+        hear("A walked");
+        var a = otherPlayer();
+        check(a != null && listed.containsValue("StockBot"), "the other player appears and is listed");
+        check(a != null && until(3000, () -> Math.abs(a.getValue().at()[0] + 5.5) < 0.4 && Math.abs(a.getValue().at()[2] - 0.5) < 0.4),
+                "their walk is seen: " + (a == null ? "nobody" : String.format(Locale.ROOT, "%.2f %.2f", a.getValue().at()[0], a.getValue().at()[2])));
+        say("B saw the walk");
+        hear("A placed");
+        check(until(3000, () -> block(BUILD).is(Blocks.COBBLESTONE)), "their block appears: " + describe(block(BUILD)));
+        check(a != null && swung.contains(a.getKey()), "their arm swings");
+        say("B saw the block");
+        hear("A dug");
+        check(until(3000, () -> block(BUILD).isAir()), "their digging clears it: " + describe(block(BUILD)));
+        say("B saw it go");
+        hear("A opened");
+        walkTo(SHARED.getX() + 2.5, SHARED.getZ() + 0.5, 0.2158, 80);
+        if (open(SHARED, MenuType.GENERIC_9x3)) {
+            say("B opened");
+            hear("A stored");
+            check(until(3000, () -> window.slots[4].is(Items.GOLD_INGOT)), "what they store shows in my open chest: " + describe(window.slots[4]));
+            take(4);
+            say("B took it");
+            closeWindow();
+        }
+        float before = health;
+        walkTo(-9.5, 6.5, 0.2158, 80);
+        hear("A hit you");
+        check(until(3000, () -> health < before), "their punch hurts: " + before + " -> " + health);
+        say("B felt it");
+        pump(500);
+        say("B leaves");
+        pump(800);
+    }
+
     public static void main(String[] args) throws Exception {
         int port = Integer.parseInt(args[0]);
         String mode = args[3];
         Path dump = Path.of(args[4]);
+        if (args.length > 5) NAME = args[5];
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         knownPacks = new KnownPacksManager();
@@ -1170,6 +1472,10 @@ public class StockClient {
             switch (mode) {
                 case "world" -> dumpWorld();
                 case "play" -> playSession();
+                case "dims" -> dimsSession();
+                case "verify-dims" -> verifyDims(dump);
+                case "duo-a" -> duoA();
+                case "duo-b" -> duoB();
                 case "verify" -> verifySession(dump);
                 default -> throw new IllegalArgumentException(mode);
             }

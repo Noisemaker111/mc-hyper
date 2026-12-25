@@ -1057,6 +1057,33 @@ pub fn open_block_menu(
     true
 }
 
+/// Shows the player their inventory after the server changed it. While another window is open a
+/// client takes only the hotbar from the inventory window, so it goes through the open one.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+pub fn sync_inventory(mut conn: ConnState, host: WorldHost) {
+    if conn.open_window_id == 0u8 {
+        sync_all_hotbar_slots(mut conn, host.books)
+    } else if conn.open_container_kind == CONTAINER_CRAFTING_TABLE {
+        let wid: u8 = conn.open_window_id
+        sync_container_window(mut conn, wid, host.books)
+    } else if conn.open_container_kind == CONTAINER_MERCHANT {
+        // Merchant slots 0..2 are the trade; main storage follows at 3, then the hotbar.
+        for i in 0u64..PLAYER_INV_SLOTS {
+            conn.inv_state_id += 1
+            let at: i16 = if i < HOTBAR_SLOTS { 30i16 + i.to_i16() } else { i.to_i16() - 6i16 }
+            let wid: u8 = conn.open_window_id
+            let none: Vec<ItemEnchantment> = []
+            let name: str = if i < conn.item_custom_names.len() { conn.item_custom_names[i].clone() } else { "" }
+            let enchants = if i < conn.item_enchants.len() { conn.item_enchants[i].clone() } else { none }
+            let pkt = encode_container_set_slot_full(wid, conn.inv_state_id, at, conn.hotbar[i], name, enchants.view_of(), host.books)
+            send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
+        }
+    } else {
+        send_window(mut conn, host)
+    }
+}
+
 /// A click in an open storage, furnace, brewing or station window.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick

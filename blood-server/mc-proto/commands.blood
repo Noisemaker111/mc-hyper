@@ -394,16 +394,17 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id:
             slots[target_idx].conn.item_enchants[i].clear()
         }
     }
-    sync_all_hotbar_slots(mut slots[target_idx].conn, host.books)
+    sync_inventory(mut slots[target_idx].conn, host)
     if added < count {
-        let drop = host.drops.spawn_stack(
+        host.drops.spawn_stack(
             ItemStack { item_id, count: count - added },
             slots[target_idx].conn.x,
             slots[target_idx].conn.y + 0.5,
             slots[target_idx].conn.z,
         )
         host.entities_dirty = true
-        broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+        let dim: u8 = slots[target_idx].conn.dimension
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
     }
     "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username}"
 }
@@ -510,7 +511,11 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
                             changed += 1i64
                             origins.push(pos)
                             let upd = encode_block_update(pos, state.to_i32())
-                            broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                            for i in 0u64..slots.len() {
+                                if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == dim {
+                                    send_packet(mut slots[i].conn, S2C_BLOCK_UPDATE, upd.view_of())
+                                }
+                            }
                         }
                     },
                     .Err(_) => return "That position is not loaded",
@@ -555,6 +560,32 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
     if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
 }
 
+/// `/execute in <dimension> run`, for the commands that take a place: `tp <player> <x> <y> <z>`
+/// moves the player into that dimension, `setblock` and `fill` change blocks there.
+///
+/// @derived net/minecraft/server/commands/ExecuteCommand.register
+priv fn execute_in_dimension(dim: u8, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
+    if tokens[0] == "setblock" || tokens[0] == "fill" {
+        return (set_blocks_command(tokens, tokens[0] == "fill", dim, mut slots, mut host), false)
+    }
+    if tokens[0] != "tp" || tokens.len() != 5u64 { return ("Only tp <player> <x> <y> <z>, setblock and fill run in another dimension", false) }
+    let .Some(who) = find_player_slot_by_name(slots.view_of(), tokens[1]) else { return ("Player '${tokens[1]}' not found", false) }
+    let rx = try std.num.parse_f64(tokens[2])
+    let ry = try std.num.parse_f64(tokens[3])
+    let rz = try std.num.parse_f64(tokens[4])
+    match (rx, ry, rz) {
+        (.Ok(x), .Ok(y), .Ok(z)) => {
+            if slots[who].conn.dimension == dim {
+                teleport_player_slot(mut slots, who, x, y, z, mut host)
+            } else {
+                transition_player_dimension(mut slots, who, dim, x, y, z, mut host)
+            }
+            ("Teleported ${slots[who].conn.username} to ${dim_resource_name(dim)}", true)
+        },
+        _ => ("Usage: /tp <player> <x> <y> <z>", false),
+    }
+}
+
 /// Unified operator & player slash-command executor shared by in-game `C2S_CHAT_COMMAND`
 /// (`actor_idx_opt = .Some(idx)`) and remote RCON TCP `SERVERDATA_EXECCOMMAND` (`actor_idx_opt = .None`).
 /// Returns `(reply_text, need_visibility_sync)`.
@@ -574,6 +605,12 @@ pub fn execute_admin_command(
     let tokens = split_cmd_tokens(clean)
     if tokens.len() == 0u64 {
         return ("", false)
+    }
+    if tokens.len() >= 5u64 && tokens[0] == "execute" && tokens[1] == "in" && tokens[3] == "run" {
+        let .Some(dim) = parse_dimension_name(tokens[2]) else { return ("Unknown dimension '${tokens[2]}'", false) }
+        let rest: Vec<str> = []
+        for i in 4u64..tokens.len() { rest.push(tokens[i].clone()) }
+        return execute_in_dimension(dim, rest.view_of(), mut slots, mut host)
     }
     let head = tokens[0]
     let online: i32 = count_online_players(slots.view_of())

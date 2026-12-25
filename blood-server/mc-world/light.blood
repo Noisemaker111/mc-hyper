@@ -1,0 +1,239 @@
+/// Block and sky light for one chunk, worked out from the blocks of the 3x3 chunks around it by the
+/// rules of stock's `BlockLightEngine` and `SkyLightEngine`. Light reaches 15 blocks at most, so
+/// nothing further out can change the middle chunk.
+///
+/// @derived net/minecraft/world/level/lighting/LevelLightEngine.runLightUpdates
+namespace mc_world
+
+priv const LIGHT_SPAN: u64 = 48u64
+priv const LIGHT_AREA: u64 = 2304u64
+
+/// The light facts of every block state, spread out of `light_1211.blood`'s runs.
+pub struct LightProps {
+    table: Vec<u64>
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
+pub fn LightProps.new() -> LightProps {
+    let table: Vec<u64> = Vec.filled<u64>(65536u64, 0u64)
+    let runs: u64 = LIGHT_RUN_START.len()
+    for r in 0u64..runs {
+        let from: u64 = LIGHT_RUN_START[r].to_u64()
+        let to: u64 = if r + 1u64 < runs { LIGHT_RUN_START[r + 1u64].to_u64() } else { 26684u64 }
+        for id in from..to {
+            table[id] = LIGHT_RUN_PROPS[r]
+        }
+    }
+    LightProps { table }
+}
+
+/// Whether swapping one state for the other can change any light.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.hasDifferentLightProperties
+pub fn LightProps.differ(p: LightProps, a: u16, b: u16) -> bool {
+    p.table[a.to_u64()] != p.table[b.to_u64()]
+}
+
+/// The blocks and light of three chunks by three, from the section under the dimension to just
+/// above the highest block.
+pub struct LightVolume {
+    /// Section `y` of the lowest layer.
+    pub base_section: i32
+    /// Sections held.
+    pub sections: u64
+    states: Vec<u16>
+    sky: Vec<u8>
+    block: Vec<u8>
+    queue: Vec<u32>
+}
+
+/// A volume of air for sections `base_section..top_section`.
+///
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.updateSectionStatus
+pub fn LightVolume.new(base_section: i32, top_section: i32) -> LightVolume {
+    let sections: u64 = if top_section > base_section { (top_section - base_section).to_i64().to_u64() } else { 0u64 }
+    let cells: u64 = sections * 16u64 * LIGHT_AREA
+    LightVolume {
+        base_section,
+        sections,
+        states: Vec.filled<u16>(cells, 0u16),
+        sky: Vec.filled<u8>(cells, 0u8),
+        block: Vec.filled<u8>(cells, 0u8),
+        queue: [],
+    }
+}
+
+/// Puts one section's 4096 states at chunk `(dx, dz)` of the 3x3, both `0..3`.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.getBlockState
+pub fn LightVolume.set_section(mut v: LightVolume, dx: u64, dz: u64, section_y: i32, states: [u16]) {
+    if section_y < v.base_section { return }
+    let s: u64 = (section_y - v.base_section).to_i64().to_u64()
+    if s >= v.sections { return }
+    let origin: u64 = s * 16u64 * LIGHT_AREA + dz * 16u64 * LIGHT_SPAN + dx * 16u64
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            let row: u64 = origin + y * LIGHT_AREA + z * LIGHT_SPAN
+            let from: u64 = (y << 8u32) | (z << 4u32)
+            for x in 0u64..16u64 {
+                v.states[row + x] = states[from + x]
+            }
+        }
+    }
+}
+
+/// Whether the faces two states turn to each other close the edge between them. `dir` points from
+/// the first to the second: down, up, north, south, west, east.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes
+priv fn closes(from: u64, to: u64, dir: u32) -> bool {
+    let a: u64 = (from >> (8u32 + 6u32 * dir)) & 63u64
+    let b: u64 = (to >> (8u32 + 6u32 * (dir ^ 1u32))) & 63u64
+    (a != 0u64 || b != 0u64) && (LIGHT_OCCLUDES[a] >> b.to_u32()) & 1u64 != 0u64
+}
+
+/// A queued cell: `y << 12 | z << 6 | x` in the volume.
+///
+/// @derived net/minecraft/core/BlockPos.asLong
+priv fn queued(x: u64, y: u64, z: u64) -> u32 { ((y << 12u32) | (z << 6u32) | x).to_u32() }
+
+/// Carries the queued light outwards: each step costs the block entered its light block, at least 1.
+///
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateIncrease
+priv fn spread(mut light: Vec<u8>, states: [u16], props: [u64], mut queue: Vec<u32>, height: u64) {
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let at: u64 = queue[head].to_u64()
+        head += 1u64
+        let x: u64 = at & 63u64
+        let z: u64 = (at >> 6u32) & 63u64
+        let y: u64 = at >> 12u32
+        let i: u64 = y * LIGHT_AREA + z * LIGHT_SPAN + x
+        let level: u8 = light[i]
+        if level <= 1u8 { continue }
+        let from: u64 = props[states[i].to_u64()]
+        for dir in 0u32..6u32 {
+            let nx: u64 = x
+            let ny: u64 = y
+            let nz: u64 = z
+            let n: u64 = i
+            if dir == 0u32 {
+                if y == 0u64 { continue }
+                ny = y - 1u64
+                n = i - LIGHT_AREA
+            } else if dir == 1u32 {
+                if y + 1u64 >= height { continue }
+                ny = y + 1u64
+                n = i + LIGHT_AREA
+            } else if dir == 2u32 {
+                if z == 0u64 { continue }
+                nz = z - 1u64
+                n = i - LIGHT_SPAN
+            } else if dir == 3u32 {
+                if z + 1u64 >= LIGHT_SPAN { continue }
+                nz = z + 1u64
+                n = i + LIGHT_SPAN
+            } else if dir == 4u32 {
+                if x == 0u64 { continue }
+                nx = x - 1u64
+                n = i - 1u64
+            } else {
+                if x + 1u64 >= LIGHT_SPAN { continue }
+                nx = x + 1u64
+                n = i + 1u64
+            }
+            let held: u8 = light[n]
+            if level - 1u8 <= held { continue }
+            let to: u64 = props[states[n].to_u64()]
+            let cost: u8 = ((to >> 4u32) & 15u64).to_u8()
+            let step: u8 = if cost == 0u8 { 1u8 } else { cost }
+            if level <= step || level - step <= held { continue }
+            if closes(from, to, dir) { continue }
+            light[n] = level - step
+            queue.push(queued(nx, ny, nz))
+        }
+    }
+}
+
+/// Lights the volume. Above each column's first closed edge the sky is a source.
+///
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.propagateLightSources
+pub fn LightVolume.run(mut v: LightVolume, p: LightProps, has_sky: bool) {
+    let height: u64 = v.sections * 16u64
+    if height == 0u64 { return }
+    if has_sky {
+        v.queue.clear()
+        let lowest: Vec<u64> = Vec.filled<u64>(LIGHT_AREA, 0u64)
+        for c in 0u64..LIGHT_AREA {
+            let y: u64 = height
+            let above: u64 = 0u64
+            while y > 0u64 {
+                let i: u64 = (y - 1u64) * LIGHT_AREA + c
+                let here: u64 = p.table[v.states[i].to_u64()]
+                if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) { break }
+                v.sky[i] = 15u8
+                above = here
+                y -= 1u64
+            }
+            lowest[c] = y
+        }
+        // Only sources beside a shaded cell, and the lowest of each column, have anywhere to go.
+        for z in 0u64..LIGHT_SPAN {
+            for x in 0u64..LIGHT_SPAN {
+                let c: u64 = z * LIGHT_SPAN + x
+                let low: u64 = lowest[c]
+                let high: u64 = low + 1u64
+                if x > 0u64 && lowest[c - 1u64] > high { high = lowest[c - 1u64] }
+                if x + 1u64 < LIGHT_SPAN && lowest[c + 1u64] > high { high = lowest[c + 1u64] }
+                if z > 0u64 && lowest[c - LIGHT_SPAN] > high { high = lowest[c - LIGHT_SPAN] }
+                if z + 1u64 < LIGHT_SPAN && lowest[c + LIGHT_SPAN] > high { high = lowest[c + LIGHT_SPAN] }
+                if high > height { high = height }
+                for y in low..high {
+                    v.queue.push(queued(x, y, z))
+                }
+            }
+        }
+        spread(mut v.sky, v.states.view_of(), p.table.view_of(), mut v.queue, height)
+    }
+    v.queue.clear()
+    for y in 0u64..height {
+        for z in 0u64..LIGHT_SPAN {
+            for x in 0u64..LIGHT_SPAN {
+                let i: u64 = y * LIGHT_AREA + z * LIGHT_SPAN + x
+                let emits: u8 = (p.table[v.states[i].to_u64()] & 15u64).to_u8()
+                if emits > 0u8 {
+                    v.block[i] = emits
+                    v.queue.push(queued(x, y, z))
+                }
+            }
+        }
+    }
+    spread(mut v.block, v.states.view_of(), p.table.view_of(), mut v.queue, height)
+}
+
+/// The middle chunk's 2048-byte nibble array for held section `s`; empty when the section is dark.
+///
+/// @derived net/minecraft/world/level/chunk/DataLayer.set
+pub fn LightVolume.nibbles(v: LightVolume, s: u64, sky: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let any: bool = false
+    let origin: u64 = s * 16u64 * LIGHT_AREA + 16u64 * LIGHT_SPAN + 16u64
+    for y in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            let row: u64 = origin + y * LIGHT_AREA + z * LIGHT_SPAN
+            let into: u64 = ((y << 8u32) | (z << 4u32)) >> 1u32
+            for x in 0u64..16u64 {
+                let level: u8 = if sky { v.sky[row + x] } else { v.block[row + x] }
+                if level == 0u8 { continue }
+                any = true
+                let at: u64 = into + (x >> 1u32)
+                out[at] = if x & 1u64 == 0u64 { out[at] | level } else { out[at] | (level * 16u8) }
+            }
+        }
+    }
+    if !any {
+        let none: Vec<u8> = []
+        return none
+    }
+    out
+}

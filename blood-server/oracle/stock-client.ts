@@ -1,14 +1,21 @@
 // Plays a real 1.21.1 server folder with Mojang's own client code and no window (StockClient.java),
 // restarts MC Hyper, plays it back, then opens the world MC Hyper saved in the stock server and
 // compares what the same client sees on both.
-//   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar>
+//   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
+// Suites, each a few minutes: `play` (default) as above; `light` serves copies with `isLightOn`
+// cleared, so both servers have to light every chunk themselves, and compares what arrives; `dims`
+// builds in the Nether and the End and lights a portal, then restarts and reopens in stock; `duo`
+// puts two clients on one server at once and has each check what it sees of the other.
 // The folder is a stock 1.21.1 server folder with `world`, `libraries` and `versions`; only copies
-// of it are served. The work directory, with both servers' logs, is printed and kept.
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+// of it are served. The work directory is printed and keeps the logs and dumps; the copied server
+// folders are deleted when the run ends, however it ends.
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { deflateSync, inflateSync } from "node:zlib";
 
-const [folder, binary, named] = process.argv.slice(2).map((p) => resolve(p));
+const [folder, binary, named] = process.argv.slice(2, 5).map((p) => resolve(p));
+const suite = process.argv[5] ?? "play";
 if (!folder || !binary || !named) throw new Error("usage: bun stock-client.ts <server folder> <mchyper-blood> <named jar>");
 const serverJar = join(folder, "versions/1.21.1/server-1.21.1.jar");
 for (const p of [folder, binary, named, serverJar]) if (!existsSync(p)) throw new Error(`missing ${p}`);
@@ -24,6 +31,13 @@ console.log(`work ${work}`);
 const javac = Bun.spawnSync(["javac", "-nowarn", "-d", join(work, "classes"), "-cp", classpath, join(import.meta.dir, "StockClient.java")]);
 if (javac.exitCode !== 0) throw new Error(`StockClient.java does not compile:\n${javac.stderr}`);
 
+const copies: string[] = [];
+const servers: { kill: (signal?: NodeJS.Signals) => void }[] = [];
+process.on("exit", () => {
+  for (const s of servers) s.kill("SIGKILL");
+  for (const dir of [...copies, join(work, "classes")]) rmSync(dir, { recursive: true, force: true });
+});
+
 const PASSWORD = "oracle";
 const freePort = () => {
   const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
@@ -34,12 +48,13 @@ const freePort = () => {
 
 function copy(name: string, world = join(folder, "world")): string {
   const dir = join(work, name);
+  copies.push(dir);
   cpSync(folder, dir, { recursive: true, filter: (p) => p !== join(folder, "world") });
   cpSync(world, join(dir, "world"), { recursive: true });
   const set: Record<string, string> = {
     "view-distance": "5", "simulation-distance": "5", difficulty: "peaceful", gamemode: "survival",
     "spawn-protection": "0", "online-mode": "false", "enable-rcon": "true", "rcon.password": PASSWORD,
-    "server-ip": "127.0.0.1", "broadcast-rcon-to-ops": "false",
+    "server-ip": "127.0.0.1", "broadcast-rcon-to-ops": "false", "enforce-secure-profile": "false",
   };
   const file = join(dir, "server.properties");
   const lines = readFileSync(file, "utf8").split("\n").filter((l) => !(l.split("=")[0] in set) && !/^(server-port|rcon\.port)=/.test(l));
@@ -60,6 +75,7 @@ async function start(kind: "ours" | "stock", dir: string, log: string): Promise<
     ? [binary, "--pack", dir, "--host", "127.0.0.1", "--port", String(port), "--rcon-port", String(rcon), "--rcon-password", PASSWORD]
     : ["java", "-Xmx2G", "-cp", [...jars(join(folder, "libraries")), serverJar].join(":"), "net.minecraft.server.Main", "nogui"];
   const proc = Bun.spawn(cmd, { cwd: dir, stdin: "ignore", stdout: Bun.file(out), stderr: Bun.file(`${out}.err`) });
+  servers.push(proc);
   const ready = kind === "ours" ? /READY / : /RCON running on/;
   const deadline = Date.now() + 90_000;
   while (!(existsSync(out) && ready.test(readFileSync(out, "utf8")))) {
@@ -77,24 +93,40 @@ async function start(kind: "ours" | "stock", dir: string, log: string): Promise<
 }
 
 let failed = false;
-function client(server: Server, mode: "world" | "play" | "verify", dump: string) {
+const clientCmd = (server: Server, mode: string, dump: string, name?: string) => [
+  "java", "-cp", `${join(work, "classes")}:${classpath}`, "StockClient",
+  String(server.port), String(server.rcon), PASSWORD, mode, join(work, dump), ...(name ? [name] : []),
+];
+
+function report(mode: string, dump: string, code: number | null, text: string, err: string) {
   console.log(`\n== ${dump}`);
-  const run = Bun.spawnSync(
-    ["java", "-cp", `${join(work, "classes")}:${classpath}`, "StockClient", String(server.port), String(server.rcon), PASSWORD, mode, join(work, dump)],
-    { cwd: work, timeout: 180_000 },
-  );
-  const text = run.stdout.toString();
-  writeFileSync(join(work, `${dump}.log`), text + run.stderr.toString());
-  console.log(text.split("\n").filter((l) => /^(ok |FAIL|RESULT|     )/.test(l) || l.includes("Exception")).join("\n"));
-  if (run.exitCode !== 0) failed = true;
-  if (!text.includes("RESULT ")) throw new Error(`the client died in ${mode}:\n${(text + run.stderr).slice(-3000)}`);
+  writeFileSync(join(work, `${dump}.log`), text + err);
+  // Minecraft's logging takes over stdout once it has started, so its prefix comes off first.
+  const said = text.split("\n").map((l) => l.replace(/^\[[\d:]+\] \[[^\]]*\]: \[STDOUT\]: /, ""));
+  console.log(said.filter((l) => /^(ok |FAIL|RESULT|     )/.test(l) || l.includes("Exception")).join("\n"));
+  if (code !== 0) failed = true;
+  if (!text.includes("RESULT ")) throw new Error(`the client died in ${mode}:\n${(text + err).slice(-3000)}`);
+}
+
+function client(server: Server, mode: string, dump: string) {
+  const run = Bun.spawnSync(clientCmd(server, mode, dump), { cwd: work, timeout: 180_000 });
+  report(mode, dump, run.exitCode, run.stdout.toString(), run.stderr.toString());
+}
+
+/** Two clients on one server at the same time: the builder and the watcher. */
+async function pair(server: Server, kind: string) {
+  const runs = [["duo-a", "StockBot"], ["duo-b", "StockPal"]].map(([mode, name]) => {
+    const proc = Bun.spawn(clientCmd(server, mode, `${kind}-${mode}.txt`, name), { cwd: work, stdout: "pipe", stderr: "pipe", timeout: 180_000 });
+    return { mode, proc, out: new Response(proc.stdout).text(), err: new Response(proc.stderr).text() };
+  });
+  for (const r of runs) report(r.mode, `${kind}-${r.mode}.txt`, await r.proc.exited, await r.out, await r.err);
 }
 
 /** Lines the two dumps disagree on, by the key in front of each value. */
-function compare(what: string, a: string, b: string, keyWords: (line: string) => number, onlyA = false) {
+function compare(what: string, a: string, b: string, keyWords: (line: string) => number, onlyA = false, only = /./) {
   const load = (name: string) => {
     const map = new Map<string, string>();
-    for (const line of readFileSync(join(work, name), "utf8").split("\n").filter(Boolean)) {
+    for (const line of readFileSync(join(work, name), "utf8").split("\n").filter((l) => l && only.test(l))) {
       const words = line.split(" ");
       const n = keyWords(line);
       map.set(words.slice(0, n).join(" "), words.slice(n).join(" "));
@@ -126,8 +158,70 @@ function describe(a = "-", b = "-") {
 
 const sectionKey = () => 5;
 const stateKey = (line: string) =>
-  /^(block|sign) /.test(line) ? 4 : /^(inventory|chest|furnace) /.test(line) ? 2 : 1;
+  /^(block|sign|light) /.test(line) ? 4 : /^(inventory|chest\w*|furnace) /.test(line) ? 2 : 1;
 
+/** A dump without what only a freshly streamed chunk can be asked: its light, and where the rooms are. */
+function unlit(name: string) {
+  const out = `unlit.${name}`;
+  writeFileSync(join(work, out), readFileSync(join(work, name), "utf8").split("\n").filter((l) => !/^(light |origin_)/.test(l)).join("\n"));
+  return out;
+}
+
+function complaints(log: string) {
+  const lines = readFileSync(join(work, log), "utf8").split("\n").filter((l) => /\/(WARN|ERROR)\]/.test(l));
+  console.log(`stock server warnings while reopening: ${lines.length}`);
+  for (const l of lines.slice(0, 10)) console.log(`  ${l.slice(0, 220)}`);
+}
+
+/** Clears `isLightOn` in every stored chunk, so whoever loads it has to light it. */
+function unlight(regions: string) {
+  if (!existsSync(regions)) return;
+  const tag = Buffer.from("\x01\x00\x09isLightOn", "latin1");
+  for (const name of readdirSync(regions).filter((n) => n.endsWith(".mca"))) {
+    const file = readFileSync(join(regions, name));
+    if (file.length < 8192) continue;
+    const header = Buffer.from(file.subarray(0, 8192));
+    const chunks: Buffer[] = [];
+    let sector = 2;
+    for (let i = 0; i < 1024; i++) {
+      const at = header.readUIntBE(i * 4, 3) * 4096;
+      header.writeUInt32BE(0, i * 4);
+      if (!at) continue;
+      const body = file.subarray(at + 5, at + 4 + file.readUInt32BE(at));
+      if (file[at + 4] !== 2) throw new Error(`${name}: chunk ${i} is not zlib`);
+      const nbt = inflateSync(body);
+      const lit = nbt.indexOf(tag);
+      if (lit >= 0) nbt[lit + tag.length] = 0;
+      const packed = deflateSync(nbt);
+      const out = Buffer.alloc(Math.ceil((packed.length + 5) / 4096) * 4096);
+      out.writeUInt32BE(packed.length + 1, 0);
+      out[4] = 2;
+      packed.copy(out, 5);
+      header.writeUInt32BE(((sector << 8) | (out.length / 4096)) >>> 0, i * 4);
+      sector += out.length / 4096;
+      chunks.push(out);
+    }
+    writeFileSync(join(regions, name), Buffer.concat([header, ...chunks]));
+  }
+}
+
+async function light() {
+  const dumps: string[] = [];
+  for (const kind of ["stock", "ours"] as const) {
+    const dir = copy(`unlit-${kind}`);
+    unlight(join(dir, "world/region"));
+    const server = await start(kind, dir, `unlit-${kind}.log`);
+    // Stock lights in the background after the first chunks go out: ask again once it has settled.
+    if (kind === "stock") client(server, "world", "unlit-first.txt");
+    client(server, "world", `unlit-${kind}.txt`);
+    await server.stop();
+    dumps.push(`unlit-${kind}.txt`);
+  }
+  // Against stock's first view: by its second, lava and fire have moved.
+  compare("unlit world, lit by MC Hyper against lit by stock", dumps[1], "unlit-first.txt", sectionKey, true, /^section \S+ \S+ \S+ (sky|block)light /);
+}
+
+async function play() {
 // The untouched world, as each server streams it.
 let server = await start("stock", copy("pristine-stock"), "pristine-stock.log");
 client(server, "world", "world-stock.txt");
@@ -151,15 +245,48 @@ await server.stop();
 server = await start("ours", ours, "ours-3.log");
 client(server, "verify", "restart.txt");
 await server.stop();
-compare("after restarting MC Hyper", "play.txt", "restart.txt", stateKey);
+compare("after restarting MC Hyper", unlit("play.txt"), unlit("restart.txt"), stateKey);
 
 server = await start("stock", copy("reopen", join(ours, "world")), "reopen.log");
 client(server, "verify", "reopen.txt");
 await server.stop();
-compare("MC Hyper's saved world in the stock server", "play.txt", "reopen.txt", stateKey);
-const complaints = readFileSync(join(work, "reopen.log"), "utf8").split("\n").filter((l) => /\/(WARN|ERROR)\]/.test(l));
-console.log(`stock server warnings while reopening: ${complaints.length}`);
-for (const l of complaints.slice(0, 10)) console.log(`  ${l.slice(0, 220)}`);
+compare("MC Hyper's saved world in the stock server", unlit("play.txt"), unlit("reopen.txt"), stateKey);
+compare("light of the built blocks, MC Hyper against stock", "restart.txt", "reopen.txt", stateKey, false, /^light /);
+complaints("reopen.log");
+}
 
+async function dims() {
+  let server = await start("stock", copy("dims-stock"), "dims-stock.log");
+  client(server, "dims", "stock-dims.txt");
+  await server.stop();
+
+  const ours = copy("dims-ours");
+  server = await start("ours", ours, "dims-ours-1.log");
+  client(server, "dims", "dims.txt");
+  await server.stop();
+
+  server = await start("ours", ours, "dims-ours-2.log");
+  client(server, "verify-dims", "dims-restart.txt");
+  await server.stop();
+  compare("Nether and End after restarting MC Hyper", unlit("dims.txt"), unlit("dims-restart.txt"), stateKey);
+
+  server = await start("stock", copy("dims-reopen", join(ours, "world")), "dims-reopen.log");
+  client(server, "verify-dims", "dims-reopen.txt");
+  await server.stop();
+  compare("MC Hyper's Nether and End in the stock server", "dims-restart.txt", "dims-reopen.txt", stateKey);
+  complaints("dims-reopen.log");
+}
+
+async function duo() {
+  for (const kind of ["stock", "ours"] as const) {
+    const server = await start(kind, copy(`duo-${kind}`), `duo-${kind}.log`);
+    await pair(server, kind);
+    await server.stop();
+  }
+}
+
+const run = { play, light, dims, duo }[suite];
+if (!run) throw new Error(`no suite ${suite}`);
+await run();
 console.log(failed ? "\nSTOCK-CLIENT: differences or failures above" : "\nSTOCK-CLIENT: all equal");
 process.exit(failed ? 1 : 0);

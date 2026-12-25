@@ -22,29 +22,23 @@ fn complete_block_break(
         host.metrics.blocks_broken += 1u64
         let _mod_brk = host.mods.fire_block_break(pos, old_state)
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
+        // Drop stored block entity contents (chest, furnace, hopper...) from this dimension's store.
+        let (rolled, be_drops) = if dim == DIM_NETHER {
+            spill_block_entity(mut host.nether.block_entities, pos, host.seed)
+        } else if dim == DIM_END {
+            spill_block_entity(mut host.the_end.block_entities, pos, host.seed)
+        } else {
+            spill_block_entity(mut host.block_entities, pos, host.seed)
+        }
+        host.loot_chests_resolved += rolled
+        for bi in 0u64..be_drops.len() {
+            let st = be_drops[bi]
+            if !st.is_empty() {
+                host.drops.spawn(st.item_id, st.count, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+            }
+        }
         if dim == DIM_OVERWORLD {
-            // Resolve any unopened loot table chest before dropping contents on break
-            if host.block_entities.get_index(pos) is .Some(be_idx) {
-                let r_n: u64 = resolve_chest_loot_table_if_pending(mut host.block_entities.entries[be_idx], host.seed)
-                if r_n > 0u64 {
-                    host.loot_chests_resolved += 1u64
-                }
-            }
-            // Drop stored block entity contents (e.g. chest / furnace / hopper / dispenser items) & clean up BE
-            let be_drops = host.block_entities.remove_at(pos)
-            for bi in 0u64..be_drops.len() {
-                let st = be_drops[bi]
-                if !st.is_empty() {
-                    let d = host.drops.spawn(
-                        st.item_id,
-                        st.count,
-                        pos.x.to_f64() + 0.5,
-                        pos.y.to_f64() + 0.35,
-                        pos.z.to_f64() + 0.5,
-                    )
-                    broadcast_item_drop_spawn(mut slots, d, mut host.mob_pkt_scratch)
-                }
-            }
             // Trigger neighbor fluid & redstone ticks
             schedule_updates_around(mut host, pos, host.world_age)
         }
@@ -57,14 +51,8 @@ fn complete_block_break(
             }
             if harvest_ok {
                 if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                    let drop = host.drops.spawn(
-                        drop_item_id,
-                        1,
-                        pos.x.to_f64() + 0.5,
-                        pos.y.to_f64() + 0.35,
-                        pos.z.to_f64() + 0.5,
-                    )
-                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+                    host.drops.spawn(drop_item_id, 1, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
                 }
             }
         }
@@ -72,6 +60,18 @@ fn complete_block_break(
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     }
+}
+
+/// Takes a broken block's entity out of its store: chests rolled from loot first, then every stack.
+///
+/// @derived net/minecraft/world/Containers.dropContentsOnDestroy
+priv fn spill_block_entity(mut store: BlockEntityStore, pos: mc_world.BlockPos, seed: u64) -> (u64, Vec<ItemStack>) {
+    let rolled: u64 = if store.get_index(pos) is .Some(i) {
+        resolve_chest_loot_table_if_pending(mut store.entries[i], seed)
+    } else {
+        0u64
+    }
+    (rolled, store.remove_at(pos))
 }
 
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
@@ -88,5 +88,54 @@ fn reject_block_change(
     if (try host.get_block_in_dim(dim, pos)) is .Ok(cur_st) {
         let resync = encode_block_update(pos, cur_st.to_i32())
         send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
+    }
+}
+
+/// How far outside the block's cube, along one axis, the coordinate `v` is.
+///
+/// @derived net/minecraft/world/phys/AABB.distanceToSqr
+priv fn off_cube(v: f64, block: i32) -> f64 {
+    let below: f64 = block.to_f64() - v
+    let above: f64 = v - block.to_f64() - 1.0
+    if below > 0.0 { below } else if above > 0.0 { above } else { 0.0 }
+}
+
+/// Stock's `canInteractWithBlock(pos, 1.0)`: the eye is closer to the block's cube than the
+/// interaction range (4.5, creative 5.0) plus one.
+///
+/// @derived net/minecraft/world/entity/player/Player.canInteractWithBlock
+pub fn is_within_reach(px: f64, py: f64, pz: f64, pos: mc_world.BlockPos, game_mode: i32) -> bool {
+    let limit: f64 = if game_mode == 1 { 6.0 } else { 5.5 }
+    let dx: f64 = off_cube(px, pos.x)
+    let dy: f64 = off_cube(py + 1.62, pos.y)
+    let dz: f64 = off_cube(pz, pos.z)
+    dx * dx + dy * dy + dz * dz < limit * limit
+}
+
+/// A right click on a block. One out of reach, or aimed further than a block from the clicked
+/// cube's centre, is acknowledged and dropped, so the client takes back what it predicted.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+fn queue_use_item_on(mut conn: ConnState, payload: [u8], mut actions: Vec<ClientAction>) fails { WireError } {
+    let (_hand, p1) = read_varint(payload, 0u64)?
+    let (packed, p2) = read_u64_be(payload, p1)?
+    let (face, p3) = read_varint(payload, p2)?
+    let (cursor_x, p4) = read_f32_be(payload, p3)?
+    let (cursor_y, p5) = read_f32_be(payload, p4)?
+    let (cursor_z, p6) = read_f32_be(payload, p5)?
+    let (_inside, p7) = read_bool(payload, p6)?
+    let (sequence, _p8) = read_varint(payload, p7)?
+    let clicked = unpack_block_pos_1211(packed)
+    // A sneaking player's eye is 0.35 lower.
+    let feet: f64 = if conn.sneaking { conn.y - 0.35 } else { conn.y }
+    let near: bool = is_within_reach(conn.x, feet, conn.z, clicked, conn.game_mode)
+        && cursor_x > -0.5000001f32 && cursor_x < 1.5000001f32
+        && cursor_y > -0.5000001f32 && cursor_y < 1.5000001f32
+        && cursor_z > -0.5000001f32 && cursor_z < 1.5000001f32
+    if near {
+        actions.push(ClientAction.PlaceBlock { clicked, face, cursor: (cursor_x, cursor_y, cursor_z), sequence })
+    } else {
+        let ack = encode_ack_block_change(sequence)
+        send_packet(mut conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     }
 }

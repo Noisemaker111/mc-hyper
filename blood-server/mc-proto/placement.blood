@@ -242,19 +242,11 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         .Err(_) => mc_world.AIR_STATE,
     }
 
-    // Reach validation
-    let reach_ok: bool = is_within_reach(
-        slots[actor_idx].conn.x,
-        slots[actor_idx].conn.y,
-        slots[actor_idx].conn.z,
-        target_pos,
-        gm,
-    )
     // Player & mob AABB collision validation
     // A block with no collision box (a plate, a torch) goes where a player or mob stands.
     let solid: bool = blocks.is_empty() || !passable_1211(blocks[0u64].state)
     let collides = false
-    if reach_ok && solid {
+    if solid {
         for pi in 0u64..slots.len() {
             if slots[pi].active && slots[pi].conn.phase == ConnPhase.Play {
                 if block_intersects_player(target_pos, slots[pi].conn.x, slots[pi].conn.y, slots[pi].conn.z) {
@@ -264,7 +256,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             }
         }
     }
-    if reach_ok && solid && !collides && host.mobs.len() > 0u64 {
+    if solid && !collides && host.mobs.len() > 0u64 {
         let mv = host.mobs.mobs.view_of()
         for mi in 0u64..host.mobs.len() {
             if block_intersects_mob(target_pos, mv.x[mi], mv.y[mi], mv.z[mi]) {
@@ -314,7 +306,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         clear
     }
 
-    if !reach_ok || collides || !fits {
+    if collides || !fits {
         reject_block_change(mut slots, actor_idx, target_pos, sequence, host)
         return
     }
@@ -352,9 +344,15 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     let res = try host.set_block_in_dim(dim, target_pos, shaped)
     if res is .Ok(_) {
         host.metrics.blocks_placed += 1u64
-        if dim == DIM_OVERWORLD && block_entity_kind_for_state(shaped) is .Some(be_kind) {
-            let _ = host.block_entities.ensure_at(target_pos, be_kind)
-            host.mark_chunk_dirty_save(target_pos.chunk_pos())
+        if block_entity_kind_for_state(shaped) is .Some(be_kind) {
+            if dim == DIM_NETHER {
+                let _ = host.nether.block_entities.ensure_at(target_pos, be_kind)
+            } else if dim == DIM_END {
+                let _ = host.the_end.block_entities.ensure_at(target_pos, be_kind)
+            } else {
+                let _ = host.block_entities.ensure_at(target_pos, be_kind)
+            }
+            host.mark_chunk_dirty_save_in_dim(dim, target_pos.chunk_pos())
         }
         // Consume 1 item in Survival mode (or empty a filled bucket) and sync ContainerSetSlotS2C
         if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {

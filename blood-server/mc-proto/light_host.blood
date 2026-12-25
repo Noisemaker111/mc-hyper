@@ -1,0 +1,160 @@
+/// Lights chunks before they are sent: a chunk with no light of its own, or whose blocks or
+/// neighbours changed, is lit from the 3x3 chunks around it.
+namespace mc_proto
+
+/// Whether a chunk's stored light can be sent as it is: read from disk with `isLightOn` set.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.read
+priv fn has_stored_light(from_disk: bool, base_nbt: [u8]) -> bool {
+    if !from_disk || base_nbt.len() == 0u64 { return false }
+    let root = chunk_root(base_nbt)
+    mc_world.compound_int_or(root.value, "isLightOn", 0) != 0
+}
+
+/// The position of the chunk at `idx` when its wire copy is out of date.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
+priv fn stale_at(cache: [ChunkCacheEntry], idx: u64) -> Option<mc_world.ChunkPos> {
+    if idx < cache.len() && cache[idx].dirty {
+        .Some(mc_world.ChunkPos { x: cache[idx].cx, z: cache[idx].cz })
+    } else {
+        .None
+    }
+}
+
+/// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
+priv fn light_sections_in(regions: mc_world.WorldRegions, cp: mc_world.ChunkPos) -> Vec<mc_world.LightSection> {
+    let none: Vec<mc_world.LightSection> = []
+    let .Some(bucket) = regions.share_bucket(cp.region_pos()) else { return none }
+    let got: Vec<mc_world.LightSection> = Shared.with_mutex(bucket.handle) { mut r => r.light_sections(cp) }
+    bucket.release()
+    got
+}
+
+/// The light to send with the chunk at `idx` of `dim`; empty when its wire copy is current. The
+/// eight chunks around it are loaded first, as stock lights a chunk only among its neighbours.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
+pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let stale: Option<mc_world.ChunkPos> = if dim == DIM_NETHER {
+        stale_at(host.nether.chunk_cache.view_of(), idx)
+    } else if dim == DIM_END {
+        stale_at(host.the_end.chunk_cache.view_of(), idx)
+    } else {
+        stale_at(host.chunk_cache.view_of(), idx)
+    }
+    let .Some(cp) = stale else {
+        let none: Vec<u8> = []
+        return none
+    }
+    let around: Vec<Vec<mc_world.LightSection>> = []
+    let min_section: i32 = mc_world.floor_div_16(dim_min_y(dim))
+    let top: i32 = min_section - 1
+    for n in 0u64..9u64 {
+        let at = mc_world.ChunkPos { x: cp.x + (n % 3u64).to_i64().to_i32() - 1, z: cp.z + (n / 3u64).to_i64().to_i32() - 1 }
+        let _ = host.ensure_chunk_loaded_in_dim(dim, at)
+        let sections = if dim == DIM_NETHER {
+            light_sections_in(host.nether.regions, at)
+        } else if dim == DIM_END {
+            light_sections_in(host.the_end.regions, at)
+        } else {
+            light_sections_in(host.regions, at)
+        }
+        for i in 0u64..sections.len() {
+            // One section of air above the highest block: light still spreads into it.
+            if sections[i].y + 2 > top { top = sections[i].y + 2 }
+        }
+        around.push(move sections)
+    }
+    let total: u64 = dim_section_count(dim) + 2u64
+    let ceiling: i32 = min_section + dim_section_count(dim).to_i64().to_i32() + 1
+    let volume = mc_world.LightVolume.new(min_section - 1, if top > ceiling { ceiling } else { top })
+    for n in 0u64..around.len() {
+        for i in 0u64..around[n].len() {
+            volume.set_section(n % 3u64, n / 3u64, around[n][i].y, around[n][i].states.view_of())
+        }
+    }
+    let has_sky: bool = dim == DIM_OVERWORLD
+    volume.run(host.light_props, has_sky)
+    encode_volume_light(volume, total, has_sky)
+}
+
+/// A change that alters light also alters it in the chunks around: their wire copies are lit again,
+/// and those still holding stock's light drop it, so stock relights them on load too.
+///
+/// @derived net/minecraft/world/level/lighting/LevelLightEngine.checkBlock
+pub fn relight_around(mut cache: Vec<ChunkCacheEntry>, cp: mc_world.ChunkPos) {
+    for i in 0u64..cache.len() {
+        let dx: i32 = cache[i].cx - cp.x
+        let dz: i32 = cache[i].cz - cp.z
+        if dx < -1 || dx > 1 || dz < -1 || dz > 1 { continue }
+        cache[i].dirty = true
+        if !cache[i].stored_light { continue }
+        cache[i].stored_light = false
+        let root = chunk_root(cache[i].base_nbt_bytes.view_of())
+        root.value.set("isLightOn", anvil.NbtTag.Byte { v: 0i8 })
+        cache[i].base_nbt_bytes = anvil.encode_nbt(root)
+        cache[i].dirty_save = true
+    }
+}
+
+/// Frames the chunk at `idx` of `dim` for sending, lit.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.write
+pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) needs { std.sys.Fs } {
+    let light = host.light_for_send(dim, idx)
+    if dim == DIM_NETHER {
+        host.nether.ensure_chunk_framed(idx, threshold, host.books, light.view_of())
+    } else if dim == DIM_END {
+        host.the_end.ensure_chunk_framed(idx, threshold, host.books, light.view_of())
+    } else {
+        host.ensure_chunk_framed(idx, threshold, light.view_of())
+    }
+}
+
+/// Ensures `chunk_cache[idx]` reflects the latest `mc_world.WorldRegions` state before sending.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
+pub fn WorldHost.refresh_chunk_wire(mut host: WorldHost, idx: u64, light: [u8]) {
+    if idx >= host.chunk_cache.len() || !host.chunk_cache[idx].dirty {
+        return
+    }
+    let cp = mc_world.ChunkPos { x: host.chunk_cache[idx].cx, z: host.chunk_cache[idx].cz }
+    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else {
+        return
+    }
+    let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.encode_chunk_wire(cp)
+    }
+    let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.block_entity_cells(cp)
+    }
+    bucket.release()
+    if encoded is .Some((sections, hm)) {
+        let live = host.block_entities.collect_for_chunk(cp, host.chunk_cache[idx].base_nbt_bytes.len() > 0u64, host.books)
+        host.chunk_cache[idx].wire_payload = encode_chunk_data_packet(
+            cp.x, cp.z, sections.view_of(), hm.view_of(),
+            cells.view_of(), host.chunk_cache[idx].base_nbt_bytes.view_of(), live.view_of(), light,
+        )
+        host.chunk_cache[idx].framed_chunk.clear()
+        host.chunk_cache[idx].framed_threshold = -2
+        host.chunk_cache[idx].dirty = false
+    }
+}
+
+/// Ensures `chunk_cache[idx].framed_chunk` holds the exact framed (and zlib-compressed if
+/// `threshold >= 0`) `ChunkData` packet ready for zero-recompression streaming to clients.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.write
+pub fn WorldHost.ensure_chunk_framed(mut host: WorldHost, idx: u64, threshold: i32, light: [u8]) {
+    if idx >= host.chunk_cache.len() {
+        return
+    }
+    host.refresh_chunk_wire(idx, light)
+    if host.chunk_cache[idx].framed_chunk.len() == 0u64 || host.chunk_cache[idx].framed_threshold != threshold {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        encode_frame(mut out, S2C_CHUNK_DATA, host.chunk_cache[idx].wire_payload.view_of(), threshold)
+        host.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
+        host.chunk_cache[idx].framed_threshold = threshold
+    }
+}

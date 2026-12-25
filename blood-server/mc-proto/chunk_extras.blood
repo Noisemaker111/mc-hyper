@@ -159,6 +159,15 @@ priv fn encode_stored_light(root: anvil.NbtRoot, min_section: i32, sections: u64
             masks[mask] = masks[mask] | (1u64 << bit.to_u32())
         }
     }
+    write_light(masks, counts, data, mut out)
+    true
+}
+
+/// The light part of a chunk packet: four section masks (sky, block, empty sky, empty block), then
+/// the sky and block arrays.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.write
+priv fn write_light(masks: [u64; 4], counts: [i32; 2], data: [std.bytes.Bytes; 2], mut out: std.bytes.Bytes) {
     for m in 0u64..4u64 {
         write_varint(mut out, 1)
         out.push_u64_be(masks[m])
@@ -167,5 +176,44 @@ priv fn encode_stored_light(root: anvil.NbtRoot, min_section: i32, sections: u64
         write_varint(mut out, counts[layer])
         out.push_bytes(data[layer].view_of())
     }
-    true
+}
+
+/// A chunk with no stored light and none worked out yet carries none; it is lit before it is sent.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.prepareSectionData
+priv fn write_stored_or_no_light(stored: bool, light: [u8], mut out: std.bytes.Bytes) {
+    if stored {
+        out.push_bytes(light)
+    } else {
+        for _ in 0u64..6u64 {
+            write_varint(mut out, 0)
+        }
+    }
+}
+
+/// The worked-out light of the volume's middle chunk. `total` is the dimension's light sections;
+/// those above the volume are left unsent, which the client reads as open sky.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.prepareSectionData
+priv fn encode_volume_light(v: mc_world.LightVolume, total: u64, has_sky: bool) -> Vec<u8> {
+    let masks: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let counts: [i32; 2] = [0, 0]
+    for bit in 0u64..total {
+        if bit >= v.sections { break }
+        for layer in 0u64..2u64 {
+            if layer == 0u64 && !has_sky { continue }
+            let nibbles = v.nibbles(bit, layer == 0u64)
+            let mask: u64 = if nibbles.len() > 0u64 { layer } else { layer + 2u64 }
+            masks[mask] = masks[mask] | (1u64 << bit.to_u32())
+            if nibbles.len() > 0u64 {
+                write_varint(mut data[layer], 2048)
+                data[layer].push_bytes(nibbles.view_of())
+                counts[layer] += 1
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    write_light(masks, counts, data, mut out)
+    std.bytes.Bytes.into_vec(move out)
 }

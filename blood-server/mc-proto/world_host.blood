@@ -65,6 +65,8 @@ pub struct ChunkCacheEntry {
     pub framed_threshold: i32
     pub dirty: bool
     pub dirty_save: bool
+    /// The chunk's NBT holds light stock computed for its blocks as they are.
+    pub stored_light: bool
     pub from_disk: bool
     pub base_nbt_bytes: Vec<u8>
     pub pending_edits: Vec<mc_world.ChunkBlockEdit>
@@ -84,6 +86,7 @@ pub enum WorldSaveError {
 /// `@derive(std.SoA)` `mc_tick.MobPool` + zero-alloc SIMD AOI scratch,
 /// dropped item pool, world time/weather, and rolling telemetry.
 pub linear struct WorldHost {
+    pub light_props: mc_world.LightProps
     pub regions: mc_world.WorldRegions
     pub chunk_cache: Vec<ChunkCacheEntry>
     pub chunk_index: Map<mc_world.ChunkPos, u64>
@@ -327,6 +330,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         }
         let no_nbt: Vec<u8> = []
         let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of())
+        let stored_light: bool = false
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
@@ -335,8 +339,9 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             wire_payload,
             framed_chunk: [],
             framed_threshold: -2,
-            dirty: false,
+            dirty: !stored_light,
             dirty_save: false,
+            stored_light,
             from_disk: false,
             base_nbt_bytes: [],
             pending_edits: [],
@@ -361,6 +366,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
     }
 
     WorldHost {
+        light_props: mc_world.LightProps.new(),
         regions,
         chunk_cache,
         chunk_index,
@@ -647,6 +653,7 @@ pub fn WorldHost.load_or_generate(
         }
 
         let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+        let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
@@ -655,8 +662,9 @@ pub fn WorldHost.load_or_generate(
             wire_payload,
             framed_chunk: [],
             framed_threshold: -2,
-            dirty: false,
+            dirty: !stored_light,
             dirty_save: false,
+            stored_light,
             from_disk,
             base_nbt_bytes: move disk_nbt,
             pending_edits: [],
@@ -685,6 +693,7 @@ pub fn WorldHost.load_or_generate(
     }
 
     WorldHost {
+        light_props: mc_world.LightProps.new(),
         regions,
         chunk_cache,
         chunk_index,
@@ -850,6 +859,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         },
     }
 
+    let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
     let idx: u64 = host.chunk_cache.len()
     host.chunk_index.insert(cp, idx)
     host.chunk_cache.push(ChunkCacheEntry {
@@ -858,8 +868,9 @@ pub fn WorldHost.ensure_chunk_loaded(
         wire_payload,
         framed_chunk: [],
         framed_threshold: -2,
-        dirty: false,
+        dirty: !stored_light,
         dirty_save: false,
+        stored_light,
         from_disk,
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
@@ -970,17 +981,6 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
     host.ensure_chunk_loaded(cp)
 }
 
-/// Dimension-aware framed `ChunkData` cache warmer.
-pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) {
-    if dim == DIM_NETHER {
-        host.nether.ensure_chunk_framed(idx, threshold, host.books)
-    } else if dim == DIM_END {
-        host.the_end.ensure_chunk_framed(idx, threshold, host.books)
-    } else {
-        host.ensure_chunk_framed(idx, threshold)
-    }
-}
-
 /// Appends the pre-framed `ChunkData` bytes for `(dim, idx)` directly into `out`.
 pub fn WorldHost.push_framed_chunk_in_dim(host: WorldHost, dim: u8, idx: u64, mut out: std.bytes.Bytes) {
     if dim == DIM_NETHER {
@@ -1012,10 +1012,14 @@ pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockP
 /// Mutates a block at `pos` inside dimension `dim` and marks its chunk dirty for `.mca` save.
 pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
     if dim == DIM_NETHER {
-        return host.nether.set_block(pos, state_id)?
+        let was: u16 = host.nether.set_block(pos, state_id)?
+        if host.light_props.differ(was, state_id) { relight_around(mut host.nether.chunk_cache, pos.chunk_pos()) }
+        return was
     }
     if dim == DIM_END {
-        return host.the_end.set_block(pos, state_id)?
+        let was: u16 = host.the_end.set_block(pos, state_id)?
+        if host.light_props.differ(was, state_id) { relight_around(mut host.the_end.chunk_cache, pos.chunk_pos()) }
+        return was
     }
     host.set_block(pos, state_id)?
 }
@@ -1088,6 +1092,7 @@ pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id
             host.chunk_cache[ci].dirty_save = true
             host.chunk_cache[ci].pending_edits.push(edit)
         }
+        if host.light_props.differ(old, state_id) { relight_around(mut host.chunk_cache, cp) }
     }
     old
 }
@@ -1180,6 +1185,7 @@ pub fn WorldHost.save_entities_mca(
     }
     for i in 0u64..host.drops.items.len() {
         let d = host.drops.items[i]
+        if d.dimension != DIM_OVERWORLD { continue }
         let cp = mc_world.ChunkPos {
             x: mc_world.floor_div_16(floor_f64_i32_wh(d.x)),
             z: mc_world.floor_div_16(floor_f64_i32_wh(d.z)),
@@ -1285,7 +1291,7 @@ pub fn WorldHost.save_entities_mca(
                 let d = host.drops.items[di]
                 let dcx: i32 = mc_world.floor_div_16(floor_f64_i32_wh(d.x))
                 let dcz: i32 = mc_world.floor_div_16(floor_f64_i32_wh(d.z))
-                if dcx != cp.x || dcz != cp.z { continue }
+                if d.dimension != DIM_OVERWORLD || dcx != cp.x || dcz != cp.z { continue }
                 let pres: Vec<u8> = []
                 if host.preserved_entity_nbt.get_view(d.entity_id) is .Some(pb) {
                     pres.push_bytes(pb.view_of())
@@ -1516,49 +1522,6 @@ pub fn WorldHost.save_dirty_chunks(
         host.chunks_saved_total += total_saved
     }
     total_saved
-}
-
-/// Ensures `chunk_cache[idx]` reflects the latest `mc_world.WorldRegions` state before sending.
-pub fn WorldHost.refresh_chunk_wire(mut host: WorldHost, idx: u64) {
-    if idx >= host.chunk_cache.len() || !host.chunk_cache[idx].dirty {
-        return
-    }
-    let cp = mc_world.ChunkPos { x: host.chunk_cache[idx].cx, z: host.chunk_cache[idx].cz }
-    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else {
-        return
-    }
-    let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
-        r.encode_chunk_wire(cp)
-    }
-    let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-        r.block_entity_cells(cp)
-    }
-    bucket.release()
-    if encoded is .Some((sections, hm)) {
-        let live = host.block_entities.collect_for_chunk(cp, host.chunk_cache[idx].base_nbt_bytes.len() > 0u64, host.books)
-        host.chunk_cache[idx].wire_payload = encode_chunk_data_packet(
-            cp.x, cp.z, sections.view_of(), hm.view_of(),
-            cells.view_of(), host.chunk_cache[idx].base_nbt_bytes.view_of(), live.view_of(),
-        )
-        host.chunk_cache[idx].framed_chunk.clear()
-        host.chunk_cache[idx].framed_threshold = -2
-        host.chunk_cache[idx].dirty = false
-    }
-}
-
-/// Ensures `chunk_cache[idx].framed_chunk` holds the exact framed (and zlib-compressed if
-/// `threshold >= 0`) `ChunkData` packet ready for zero-recompression streaming to clients.
-pub fn WorldHost.ensure_chunk_framed(mut host: WorldHost, idx: u64, threshold: i32) {
-    if idx >= host.chunk_cache.len() {
-        return
-    }
-    host.refresh_chunk_wire(idx)
-    if host.chunk_cache[idx].framed_chunk.len() == 0u64 || host.chunk_cache[idx].framed_threshold != threshold {
-        let out = std.bytes.Bytes.with_capacity(4096u64)
-        encode_frame(mut out, S2C_CHUNK_DATA, host.chunk_cache[idx].wire_payload.view_of(), threshold)
-        host.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
-        host.chunk_cache[idx].framed_threshold = threshold
-    }
 }
 
 @inline(always)

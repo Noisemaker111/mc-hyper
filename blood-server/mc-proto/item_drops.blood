@@ -1,0 +1,103 @@
+/// Items lying in the world: each belongs to one dimension, falls there, and is picked up there.
+namespace mc_proto
+
+/// Puts the newest drop in `dim` and returns it as it now is.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.<init>
+pub fn ItemDropPool.last_in(mut pool: ItemDropPool, dim: u8) -> DroppedItem {
+    let last: u64 = pool.items.len() - 1u64
+    pool.items[last].dimension = dim
+    pool.items[last]
+}
+
+/// Broadcasts a spawned dropped item entity (`ENTITY_TYPE_ITEM = 58`) to nearby Play players in its dimension.
+pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes) {
+    encode_add_entity_into(
+        mut scratch,
+        drop.entity_id,
+        ENTITY_TYPE_ITEM,
+        drop.x,
+        drop.y,
+        drop.z,
+        0.0f32,
+        0.0f32,
+        drop.item_id,
+    )
+    let view = scratch.view_of()
+    let max_d2: f64 = 4096.0
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != drop.dimension {
+            continue
+        }
+        let dx: f64 = slots[i].conn.x - drop.x
+        let dz: f64 = slots[i].conn.z - drop.z
+        if dx * dx + dz * dz <= max_d2 {
+            send_packet(mut slots[i].conn, S2C_ADD_ENTITY, view)
+        }
+    }
+}
+
+/// Steps dropped item gravity and picks items up into a nearby player's inventory.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.tick
+priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.drops.items.len() == 0u64 {
+        return
+    }
+    let i: u64 = host.drops.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let drop = host.drops.items[i]
+        drop.age_ticks += 1u16
+        if drop.pickup_delay > 0u16 {
+            drop.pickup_delay -= 1u16
+        }
+        // Gravity, resting on whatever solid block it falls into in its own dimension.
+        drop.vy = (drop.vy - 0.04) * 0.98
+        let next: f64 = drop.y + drop.vy
+        let cell = mc_world.BlockPos { x: floor_f64_i32(drop.x), y: floor_f64_i32(next), z: floor_f64_i32(drop.z) }
+        let under = try host.get_block_in_dim(drop.dimension, cell)
+        if under is .Ok(state) && mc_world.is_passable_state(state) {
+            drop.y = next
+        } else {
+            // Unloaded ground holds it where it is; so does a block it is already inside.
+            if under is .Ok(_) && cell.y < floor_f64_i32(drop.y) { drop.y = (cell.y + 1).to_f64() }
+            drop.vy = 0.0
+        }
+
+        let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS
+        if !remove_drop && drop.pickup_delay == 0u16 {
+            for si in 0u64..slots.len() {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != drop.dimension {
+                    continue
+                }
+                let dx: f64 = slots[si].conn.x - drop.x
+                let dy: f64 = (slots[si].conn.y + 0.5) - drop.y
+                let dz: f64 = slots[si].conn.z - drop.z
+                if dx * dx + dy * dy + dz * dz <= ITEM_PICKUP_RANGE_SQ {
+                    let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data })
+                    if added > 0 {
+                        sync_inventory(mut slots[si].conn, host)
+                        remove_drop = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if remove_drop {
+            host.entities_dirty = true
+            let rem = encode_remove_entity(drop.entity_id)
+            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+            let last: u64 = host.drops.items.len() - 1u64
+            if i != last {
+                host.drops.items[i] = host.drops.items[last]
+            }
+            let _popped: DroppedItem = host.drops.items.pop() catch {
+                NotFound { .. } => drop,
+            }
+        } else {
+            host.drops.items[i] = drop
+        }
+    }
+}
