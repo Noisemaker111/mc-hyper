@@ -68,7 +68,7 @@ bun tools/plugin-replay.ts --server <mchyper-blood>     # 15 min or more: the bu
 
 Fix a whole ranked cause with the `--java` loop, then measure on the built server. `--resume` finishes a sweep that a command limit cut off. The `--java` engine runs the same host classes against an empty stand-in for the server, so it says nothing about `blood-jvm`; a plugin clean there and not on the server is listed by the server sweep.
 
-On 25 December 2026, `--java`: 34 of 80 enable cleanly, 15 enable with errors, 31 do not enable. On the built server, last full sweep (before items and registries): 31 clean, 10 with errors, 38 not enabling, 1 stopping the server's start; the sweep with registries was cut off after 63 plugins (31 clean, 8 with errors, 24 not). The scan found 82.7% of API call sites answered and 29.8% of event listeners able to fire; 25 of the plugins also reach server internals (NMS), which are not there.
+On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 26 do not enable (first run of that engine the same day: 34, 15, 31). On the built server, last full sweep (before items and registries): 31 clean, 10 with errors, 38 not enabling, 1 stopping the server's start; the sweep with registries was cut off after 63 plugins (31 clean, 8 with errors, 24 not). The scan found 82.7% of API call sites answered and 29.8% of event listeners able to fire; 25 of the plugins also reach server internals (NMS), which are not there.
 
 ## Workspace Layout
 

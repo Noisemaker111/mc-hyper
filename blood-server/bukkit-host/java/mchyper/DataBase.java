@@ -9,6 +9,9 @@ public abstract class DataBase implements BlockData {
 
     protected DataBase(int state) { this.state = state; }
 
+    /** The 1.21.1 block state id. */
+    public final int getStateId() { return state; }
+
     public Material getMaterial() { return BlockTable.at(state).material; }
     public String getAsString() { return BlockTable.text(state); }
     public String getAsString(boolean hideUnspecified) { return BlockTable.text(state); }

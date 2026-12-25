@@ -16,17 +16,20 @@ public abstract class StateBase implements org.bukkit.block.BlockState {
         this.state = state;
     }
 
+    public final int getStateId() { return state; }
+
     public Block getBlock() { return block; }
     public int getX() { return block.getX(); }
     public int getY() { return block.getY(); }
     public int getZ() { return block.getZ(); }
-    public World getWorld() { return block.getWorld(); }
+    /** A state from item metadata stands nowhere. */
+    public World getWorld() { return block == null ? null : block.getWorld(); }
     public Location getLocation() { return block.getLocation(); }
     public Material getType() { return BlockTable.at(state).material; }
     public BlockData getBlockData() { return Blocks.data(state); }
     public void setType(Material type) { state = Blocks.state(type); }
     public void setBlockData(BlockData data) { state = Blocks.state(data); }
-    public boolean isPlaced() { return true; }
+    public boolean isPlaced() { return block != null; }
     public boolean update() { return update(false, true); }
     public boolean update(boolean force) { return update(force, true); }
 

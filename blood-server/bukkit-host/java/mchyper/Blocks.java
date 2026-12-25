@@ -15,7 +15,7 @@ public final class Blocks {
         return blocks.apply(world.dim, new int[] {x, y, z});
     }
 
-    static BlockData data(int state) { return data.apply(state); }
+    public static BlockData data(int state) { return data.apply(state); }
 
     static org.bukkit.block.BlockState snapshot(BlockBase block, int state) { return snapshots.apply(block, state); }
 

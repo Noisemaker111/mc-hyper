@@ -37,11 +37,18 @@ public final class Game {
             var data = RegistryDataLoader.load(files, layers.getAccessForLoading(RegistryLayer.WORLDGEN),
                     RegistryDataLoader.WORLDGEN_REGISTRIES);
             layers = layers.replaceFrom(RegistryLayer.WORLDGEN, data);
-            CraftRegistry.setMinecraftRegistry(layers.compositeAccess().freeze());
+            var registries = layers.compositeAccess().freeze();
+            CraftRegistry.setMinecraftRegistry(registries);
+            // What Paper's command argument types parse items and blocks with.
+            var context = io.papermc.paper.command.brigadier.PaperCommands.class.getDeclaredField("buildContext");
+            context.setAccessible(true);
+            context.set(io.papermc.paper.command.brigadier.PaperCommands.INSTANCE,
+                    net.minecraft.commands.CommandBuildContext.simple(registries, net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS));
             bind(BuiltInRegistries.BLOCK, files);
             bind(BuiltInRegistries.ITEM, files);
             bind(BuiltInRegistries.FLUID, files);
             bind(BuiltInRegistries.ENTITY_TYPE, files);
+            bind(BuiltInRegistries.GAME_EVENT, files);
             return "";
         } catch (Throwable t) {
             return Host.report(t);

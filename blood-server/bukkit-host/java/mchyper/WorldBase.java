@@ -98,6 +98,21 @@ public abstract class WorldBase implements World {
     public void save() { Bridge.world(Bridge.SAVE, dim, 0, 0); }
     public void save(boolean flush) { save(); }
 
+    public boolean getPVP() {
+        return Boolean.parseBoolean(((ServerBase) org.bukkit.Bukkit.getServer()).property("pvp", "true").trim());
+    }
+
+    /** The chunks the server holds in memory now. */
+    public org.bukkit.Chunk[] getLoadedChunks() {
+        int count = (int) Bridge.world(Bridge.LOADED_COUNT, dim, 0, 0);
+        org.bukkit.Chunk[] chunks = new org.bukkit.Chunk[count];
+        for (int i = 0; i < count; i++) {
+            long at = Bridge.world(Bridge.LOADED_AT, dim, i, 0);
+            chunks[i] = Blocks.chunks.apply(this, new int[] {(int) (at >> 32), (int) at});
+        }
+        return chunks;
+    }
+
     /** Tickets as the plugins hold them: a ticketed chunk is loaded when taken, and again on any later access. */
     private final java.util.Map<Long, java.util.Set<org.bukkit.plugin.Plugin>> tickets = new java.util.HashMap<>();
     private static long at(int x, int z) { return (long) x << 32 | z & 0xFFFFFFFFL; }

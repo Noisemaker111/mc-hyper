@@ -63,7 +63,12 @@ public abstract class ServerBase implements Server {
 
     public String getName() { return "MC Hyper"; }
 
-    private String property(String key, String fallback) {
+    /** Set while the plugins are being disabled. */
+    boolean stopping;
+
+    public boolean isStopping() { return stopping; }
+
+    String property(String key, String fallback) {
         java.util.Properties properties = new java.util.Properties();
         File file = new File(pluginsDir.getAbsoluteFile().getParentFile(), "server.properties");
         try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
@@ -225,10 +230,35 @@ public abstract class ServerBase implements Server {
                 yield net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getTag(key).isPresent()
                         ? new org.bukkit.craftbukkit.tag.CraftEntityTag(net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE, key) : null;
             }
+            case org.bukkit.Tag.REGISTRY_GAME_EVENTS -> {
+                var key = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.GAME_EVENT, id);
+                yield net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.getTag(key).isPresent()
+                        ? new io.papermc.paper.CraftGameEventTag(net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT, key) : null;
+            }
             default -> throw Log.missing("Server.getTag(" + registry + ")");
         };
         return (org.bukkit.Tag<T>) found;
     }
+
+    @SuppressWarnings("unchecked")
+    public <T extends org.bukkit.Keyed> Iterable<org.bukkit.Tag<T>> getTags(String registry, Class<T> type) {
+        var names = switch (registry) {
+            case org.bukkit.Tag.REGISTRY_BLOCKS -> net.minecraft.core.registries.BuiltInRegistries.BLOCK.getTagNames();
+            case org.bukkit.Tag.REGISTRY_ITEMS -> net.minecraft.core.registries.BuiltInRegistries.ITEM.getTagNames();
+            case org.bukkit.Tag.REGISTRY_FLUIDS -> net.minecraft.core.registries.BuiltInRegistries.FLUID.getTagNames();
+            case org.bukkit.Tag.REGISTRY_ENTITY_TYPES -> net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getTagNames();
+            case org.bukkit.Tag.REGISTRY_GAME_EVENTS -> net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.getTagNames();
+            default -> throw Log.missing("Server.getTags(" + registry + ")");
+        };
+        return names.map(key -> getTag(registry, org.bukkit.craftbukkit.util.CraftNamespacedKey.fromMinecraft(key.location()), type))
+                .toList();
+    }
+
+    public org.bukkit.profile.PlayerProfile createPlayerProfile(UUID id, String name) {
+        return new com.destroystokyo.paper.profile.CraftPlayerProfile(id, name);
+    }
+    public org.bukkit.profile.PlayerProfile createPlayerProfile(UUID id) { return createPlayerProfile(id, null); }
+    public org.bukkit.profile.PlayerProfile createPlayerProfile(String name) { return createPlayerProfile(null, name); }
 
     public AsyncScheduler getAsyncScheduler() { return asyncScheduler; }
     public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }

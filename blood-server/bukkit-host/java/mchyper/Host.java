@@ -3,6 +3,7 @@ package mchyper;
 import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.entrypoint.DependencyContext;
 import io.papermc.paper.plugin.bootstrap.PluginBootstrapContextImpl;
+import io.papermc.paper.plugin.entrypoint.classloader.PaperPluginClassLoader;
 import io.papermc.paper.plugin.provider.configuration.PaperPluginMeta;
 import io.papermc.paper.plugin.provider.type.paper.PaperPluginParent;
 import java.io.File;
@@ -147,6 +148,10 @@ public final class Host {
         java.lang.reflect.Method build = type.getMethod("build", JarFile.class, PaperPluginMeta.class, java.nio.file.Path.class);
         build.setAccessible(true);
         PaperPluginParent parent = (PaperPluginParent) build.invoke(factory, jar, meta, file.toPath());
+        // As Paper's loading strategy: a closed class loader learns whom it may see before it loads anything.
+        Field made = PaperPluginParent.class.getDeclaredField("classLoader");
+        made.setAccessible(true);
+        ((PaperPluginClassLoader) made.get(parent)).refreshClassloaderDependencyTree(new Dependencies());
         PaperPluginParent.PaperBootstrapProvider boot = null;
         if (parent.shouldCreateBootstrap()) {
             boot = parent.createBootstrapProvider();
@@ -258,6 +263,7 @@ public final class Host {
 
     /** As `CraftServer.disablePlugins`, last loaded first; each one's tasks, services and listeners go with it. */
     public static void stop() {
+        server.stopping = true;
         Plugin[] plugins = manager.getPlugins();
         for (int i = plugins.length - 1; i >= 0; i--) {
             JavaPlugin plugin = (JavaPlugin) plugins[i];

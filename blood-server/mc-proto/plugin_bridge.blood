@@ -140,6 +140,28 @@ priv fn plugin_world(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: i32
         broadcast_weather_state(mut slots, kind)
         return 0i64
     }
+    if what == 10i32 || what == 11i32 {
+        // The loaded chunks of the dimension: how many, or the one at `a` as `x << 32 | z`.
+        let count: u64 = if dim == DIM_NETHER {
+            host.nether.chunk_cache.len()
+        } else if dim == DIM_END {
+            host.the_end.chunk_cache.len()
+        } else {
+            host.chunk_cache.len()
+        }
+        if what == 10i32 { return count.to_i64() }
+        let i: u64 = a.to_u64()
+        if i >= count { return -1i64 }
+        let at: (i32, i32) = if dim == DIM_NETHER {
+            (host.nether.chunk_cache[i].cx, host.nether.chunk_cache[i].cz)
+        } else if dim == DIM_END {
+            (host.the_end.chunk_cache[i].cx, host.the_end.chunk_cache[i].cz)
+        } else {
+            (host.chunk_cache[i].cx, host.chunk_cache[i].cz)
+        }
+        let low: i64 = if at.1 < 0i32 { at.1.to_i64() + 4294967296i64 } else { at.1.to_i64() }
+        return at.0.to_i64() * 4294967296i64 + low
+    }
     host.plugin_log.push("plugin asked the server an unknown world question ${what}")
     -1i64
 }

@@ -52,7 +52,9 @@ public final class Stubs {
         }
         String pkg = name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : "mchyper";
         String simple = name.substring(name.lastIndexOf('.') + 1);
-        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic class " + simple + " extends " + parent.getCanonicalName() + " {\n");
+        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic class " + simple + " extends " + parent.getCanonicalName()
+                // Paper asks a block data for its first own interface, to know its Bukkit type.
+                + (name.equals("org.bukkit.craftbukkit.block.data.CraftBlockData") ? " implements org.bukkit.block.data.BlockData" : "") + " {\n");
         src.append("    public ").append(simple).append('(').append(params).append(") { super(").append(pass).append("); }\n");
         // Plugins look methods up with `getDeclaredMethod` on the implementation, which CraftBukkit's classes
         // declare themselves, so the ones written in the base are redeclared here.
@@ -87,8 +89,38 @@ public final class Stubs {
             }
             src.append(" }\n");
         }
+        src.append(extras(name));
         src.append("}\n");
         Files.writeString(out.resolve(simple + ".java"), src.toString());
+    }
+
+    /**
+     * The members Minecraft's and CraftBukkit's own classes link against by signature, which name the generated
+     * class itself and so cannot be written in a base.
+     */
+    static String extras(String name) {
+        String state = "net.minecraft.world.level.block.state.BlockState";
+        String id = "net.minecraft.world.level.block.Block.getId(";
+        return switch (name) {
+            case "org.bukkit.craftbukkit.block.data.CraftBlockData" -> """
+                    public static CraftBlockData fromData(STATE data) { return (CraftBlockData) mchyper.Blocks.data(IDdata)); }
+                    public static CraftBlockData createData(STATE data) { return fromData(data); }
+                    public static CraftBlockData newData(org.bukkit.block.BlockType type, String data) {
+                        return (CraftBlockData) org.bukkit.Bukkit.createBlockData(data == null ? type.getKey().toString()
+                                : data.startsWith("[") ? type.getKey() + data : data);
+                    }
+                    public STATE getState() { return net.minecraft.world.level.block.Block.stateById(getStateId()); }
+                    """.replace("STATE", state).replace("ID", id);
+            case "org.bukkit.craftbukkit.block.CraftBlockState" -> """
+                    public CraftBlockState(org.bukkit.World world, net.minecraft.core.BlockPos at, STATE data) {
+                        // Item metadata makes states that stand nowhere.
+                        super(world == null ? null : (mchyper.BlockBase) world.getBlockAt(at.getX(), at.getY(), at.getZ()), IDdata));
+                    }
+                    public net.minecraft.core.BlockPos getPosition() { return new net.minecraft.core.BlockPos(getX(), getY(), getZ()); }
+                    public STATE getHandle() { return net.minecraft.world.level.block.Block.stateById(getStateId()); }
+                    """.replace("STATE", state).replace("ID", id);
+            default -> "";
+        };
     }
 
     static String params(Method m) {
