@@ -200,24 +200,9 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
             }
         }
         .Long { v: x } => "$x"
-        .Float { bits } => {
-            let f = std.f32.from_bits(bits)
-            let s = "$f"
-            if !s.contains(".") && !s.contains("e") && !s.contains("E") && !s.contains("NaN") && !s.contains("inf") && !s.contains("Inf") {
-                "$s.0"
-            } else {
-                s
-            }
-        }
-        .Double { bits } => {
-            let d = std.f64.from_bits(bits)
-            let s = "$d"
-            if !s.contains(".") && !s.contains("e") && !s.contains("E") && !s.contains("NaN") && !s.contains("inf") && !s.contains("Inf") {
-                "$s.0"
-            } else {
-                s
-            }
-        }
+        // The smallest subnormals print two digits in Java.
+        .Float { bits } => if bits == 1u32 { "1.4E-45" } else { java_decimal("${std.f32.from_bits(bits)}") }
+        .Double { bits } => if bits == 1u64 { "4.9E-324" } else { java_decimal("${std.f64.from_bits(bits)}") }
         .Ref { id } => {
             if id == 0u32 {
                 return "null"
@@ -260,21 +245,14 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     let bb = heap.byte_buffers.view_of()[bidx.to_u64()]
                     "java.nio.HeapByteBuffer[pos=${bb.pos} lim=${bb.limit} cap=${bb.capacity}]"
                 }
-                .ClassObj { idx: cidx } => {
-                    let cname = heap.class_objs.view_of()[cidx.to_u64()]
-                    if is_primitive_class_name(cname) {
-                        format_java_class_name(cname)
-                    } else {
-                        "class ${format_java_class_name(cname)}"
-                    }
-                }
+                .ClassObj { idx: cidx } => java_class_text(classes, heap.class_objs.view_of()[cidx.to_u64()])
                 .ReflectFieldObj { idx: fidx } => {
                     let rf = heap.reflect_fields.view_of()[fidx.to_u64()]
-                    "${format_java_class_name(rf.owner)}.${rf.name}"
+                    java_field_text(rf.owner, rf.name, rf.desc, rf.access_flags)
                 }
                 .ReflectMethodObj { idx: midx } => {
                     let rm = heap.reflect_methods.view_of()[midx.to_u64()]
-                    "${format_java_class_name(rm.owner)}.${rm.name}${rm.desc}"
+                    java_method_text(classes, rm.owner, rm.name, rm.desc, rm.access_flags)
                 }
                 .PathObj { idx: pidx } => heap.paths.view_of()[pidx.to_u64()].clone()
                 .MapEntryObj { idx: meidx } => {

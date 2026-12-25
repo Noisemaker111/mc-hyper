@@ -617,6 +617,7 @@ priv fn try_callback_host_native_e(
                 let ex = vm.state.heap.alloc_host_exception("java/lang/IllegalArgumentException", "wrong number of constructor arguments")
                 fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
+            check_primitive_args(passed.view_of(), pdescs.view_of(), mut vm.state.heap)?
             let new_ref = alloc_object_by_name(mut vm, rm_owner, sp + call_args.len(), next_local_base)?
             let full_args: Vec<JvmVal> = Vec.with_capacity(pdescs.len() + 1u64)
             full_args.push(.Ref { id: new_ref })
@@ -666,9 +667,10 @@ priv fn try_callback_host_native_e(
                 }
             }
             if passed.len() != pdescs.len() {
-                fail .TypeMismatch { detail: "IllegalArgumentException: wrong number of arguments" }
+                fail host_throw(mut vm.state.heap, "java/lang/IllegalArgumentException", "wrong number of arguments")
             }
 
+            check_primitive_args(passed.view_of(), pdescs.view_of(), mut vm.state.heap)?
             let full_args: Vec<JvmVal> = Vec.with_capacity(pdescs.len() + 1u64)
             if !rm_static {
                 let target_r = jval_as_ref(target_val)?
@@ -697,7 +699,7 @@ priv fn try_callback_host_native_e(
                         .ClassObj { .. } | .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
                             vm.ensure_class_loaded(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), tr))?
                         }
-                        _ => fail .TypeMismatch { detail: "Method.invoke of $rm_owner.$rm_name on a ${heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), tr)} object" }
+                        _ => fail host_throw(mut vm.state.heap, "java/lang/IllegalArgumentException", "object is not an instance of declaring class: $rm_owner.$rm_name")
                     }
                 }
                 let key = "$rm_name$rm_desc"
@@ -729,9 +731,7 @@ priv fn try_callback_host_native_e(
     }
 
     // ── Ensure class loaded before java/lang/Class reflection queries ──
-    if has_recv && owner == "java/lang/Class" && (mname == "isEnum" || mname == "isInterface" || mname == "getModifiers"
-        || mname == "getSuperclass" || mname == "getInterfaces" || mname == "isAnnotation" || mname == "isSynthetic" || mname == "isRecord" || mname == "getDeclaredField" || mname == "getField" || mname == "getDeclaredFields" || mname == "getFields" || mname == "getDeclaredMethod" || mname == "getMethod" || mname == "getDeclaredMethods" || mname == "getMethods" || mname == "getDeclaredConstructor" || mname == "getConstructor" || mname == "getDeclaredConstructors" || mname == "getConstructors"
-        || mname == "getDeclaredFields0" || mname == "getDeclaredMethods0" || mname == "getDeclaredConstructors0") {
+    if has_recv && owner == "java/lang/Class" && mname != "getName" && mname != "equals" && mname != "hashCode" && mname != "desiredAssertionStatus" {
         let cr = jval_as_ref(call_args[0u64])?
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
@@ -802,4 +802,19 @@ priv fn class_assignable(mut vm: Vm, super_cn: str, sub_cn: str) -> bool needs {
     }
     let .Some(sub_cid) = vm.try_ensure_class_loaded(sub_cn)? else { return false }
     is_subclass_of_vm(mut vm, sub_cid, super_cn)?
+}
+
+/// Reflection unboxes a primitive parameter from a box; anything else is an `IllegalArgumentException`.
+/// @derived java/lang/reflect/Method.invoke
+priv fn check_primitive_args(passed: [JvmVal], params: [str], mut heap: JvmHeap) fails { JvmError } {
+    for i in 0u64..params.len() {
+        let p = params[i]
+        if p.len() != 1u64 || i >= passed.len() { continue }
+        let .Ref { id } = passed[i] else { continue }
+        let boxed = id != 0u32 && match heap.kinds.view_of()[id.to_u64() - 1u64] {
+            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => true
+            _ => false
+        }
+        if !boxed { fail host_throw(mut heap, "java/lang/IllegalArgumentException", "argument type mismatch") }
+    }
 }

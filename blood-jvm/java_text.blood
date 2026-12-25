@@ -1,0 +1,142 @@
+// The text Java gives numbers, classes and reflected members, where the host formats them itself
+// (`String.valueOf`, concatenation, `StringBuilder.append`).
+namespace jvm
+
+/// The host's shortest decimal of a float or double, laid out as `Double.toString` does: `Infinity`, always a
+/// fraction digit, and scientific `E` notation below 10^-3 and from 10^7 up.
+/// @derived java/lang/Double.toString
+pub fn java_decimal(host: str) -> str {
+    if host.contains("NaN") { return "NaN" }
+    let sign = if host.starts_with("-") { "-" } else { "" }
+    if host.contains("inf") || host.contains("Inf") { return "${sign}Infinity" }
+    let digits = std.text.Builder.new()
+    let count: i64 = 0i64
+    // Digits before the point, then the written exponent: the value is 0.d1d2d3... times 10^point.
+    let point: i64 = 0i64
+    let seen_point = false
+    let exponent: i64 = 0i64
+    let exponent_sign: i64 = 1i64
+    let in_exponent = false
+    let zeros: i64 = 0i64
+    for i in sign.len()..host.len() {
+        let c = host.byte(i)
+        if c == 101u8 || c == 69u8 { in_exponent = true }
+        else if in_exponent {
+            if c == 45u8 { exponent_sign = -1i64 }
+            else if c >= 48u8 && c <= 57u8 { exponent = exponent * 10i64 + (c - 48u8).to_i64() }
+        } else if c == 46u8 { seen_point = true }
+        else if c == 48u8 && count == 0i64 {
+            // A leading zero moves the point, if it follows it.
+            if seen_point { point -= 1i64 }
+        } else {
+            if !seen_point { point += 1i64 }
+            if c == 48u8 { zeros += 1i64 }
+            else {
+                while zeros > 0i64 { digits.push_str("0")
+                    count += 1i64
+                    zeros -= 1i64 }
+                let _n = digits.push_scalar(c.to_u32())
+                count += 1i64
+            }
+        }
+    }
+    if count == 0i64 { return "${sign}0.0" }
+    let text = digits.finish()
+    let scale = point + exponent_sign * exponent - 1i64
+    let n = count.to_u64()
+    if scale < -3i64 || scale >= 7i64 {
+        let rest = if n == 1u64 { "0" } else { text[1u64..n].clone() }
+        return "$sign${text[0u64..1u64].clone()}.${rest}E$scale"
+    }
+    let out = std.text.Builder.new()
+    out.push_str(sign)
+    if scale < 0i64 {
+        out.push_str("0.")
+        for _ in 0u64..(-scale - 1i64).to_u64() { out.push_str("0") }
+        out.push_str(text)
+    } else {
+        let whole = (scale + 1i64).to_u64()
+        out.push_str(text[0u64..(if whole < n { whole } else { n })].clone())
+        for _ in n..whole { out.push_str("0") }
+        out.push_str(".")
+        out.push_str(if whole < n { text[whole..n].clone() } else { "0" })
+    }
+    out.finish()
+}
+
+/// `Class.toString` of a mirror: `interface` for a loaded interface, the bare keyword for a primitive.
+/// @derived java/lang/Class.toString
+pub fn java_class_text(classes: [LoadedClass], cname: str) -> str {
+    if is_primitive_class_name(cname) { return format_java_class_name(cname) }
+    let kind = "class"
+    if !cname.starts_with("[") {
+        for i in 0u64..classes.len() {
+            if classes[i].handle == cname {
+                if (classes[i].access_flags & ACC_INTERFACE) != 0u16 { kind = "interface" }
+                break
+            }
+        }
+    }
+    "$kind ${format_java_class_name(cname)}"
+}
+
+/// A type as source spells it: `int[]`, `java.lang.String`.
+/// @derived java/lang/Class.getTypeName
+priv fn java_type_name(desc: str) -> str {
+    let dims: u64 = 0u64
+    while dims < desc.len() && desc.byte(dims) == 91u8 { dims += 1u64 }
+    let name = format_java_class_name(field_desc_to_class_name(desc[dims..desc.len()].clone()))
+    for _ in 0u64..dims { name = "$name[]" }
+    name
+}
+
+priv fn modifier_words(flags: u16, is_field: bool, is_default: bool) -> str {
+    let out = std.text.Builder.new()
+    if (flags & ACC_PUBLIC) != 0u16 { out.push_str("public ") }
+    if (flags & ACC_PROTECTED) != 0u16 { out.push_str("protected ") }
+    if (flags & ACC_PRIVATE) != 0u16 { out.push_str("private ") }
+    if (flags & ACC_ABSTRACT) != 0u16 { out.push_str("abstract ") }
+    if is_default { out.push_str("default ") }
+    if (flags & ACC_STATIC) != 0u16 { out.push_str("static ") }
+    if (flags & ACC_FINAL) != 0u16 { out.push_str("final ") }
+    if is_field && (flags & 0x0080u16) != 0u16 { out.push_str("transient ") }
+    if is_field && (flags & 0x0040u16) != 0u16 { out.push_str("volatile ") }
+    if (flags & ACC_SYNCHRONIZED) != 0u16 { out.push_str("synchronized ") }
+    if (flags & ACC_NATIVE) != 0u16 { out.push_str("native ") }
+    out.finish()
+}
+
+/// @derived java/lang/reflect/Field.toString
+pub fn java_field_text(owner: str, name: str, desc: str, flags: u16) -> str {
+    "${modifier_words(flags, true, false)}${java_type_name(desc)} ${format_java_class_name(owner)}.$name"
+}
+
+/// `Method.toString` or, for `<init>`, `Constructor.toString`, with the `throws` clause its class file records.
+/// @derived java/lang/reflect/Executable.toString
+pub fn java_method_text(classes: [LoadedClass], owner: str, name: str, desc: str, flags: u16) -> str {
+    let out = std.text.Builder.new()
+    let declared: Vec<str> = []
+    let is_default = false
+    for i in 0u64..classes.len() {
+        if classes[i].handle == owner {
+            is_default = (classes[i].access_flags & ACC_INTERFACE) != 0u16
+                && (flags & (ACC_PUBLIC | ACC_ABSTRACT | ACC_STATIC)) == ACC_PUBLIC
+            if classes[i].reflect.members.get_view("$name$desc") is .Some(attrs) {
+                for e in attrs.exceptions.view_of() { declared.push(format_java_class_name(e)) }
+            }
+            break
+        }
+    }
+    out.push_str(modifier_words(flags, false, is_default))
+    if name == "<init>" {
+        out.push_str(format_java_class_name(owner))
+    } else {
+        out.push_str(java_type_name(parse_method_return_desc(desc)))
+        out.push_str(" ${format_java_class_name(owner)}.$name")
+    }
+    let params: Vec<str> = []
+    for p in parse_method_param_descs(desc).view_of() { params.push(java_type_name(p)) }
+    out.push_str("(${std.text.join(params, ",")})")
+    if !declared.is_empty() { out.push_str(" throws ${std.text.join(declared, ",")}") }
+    out.finish()
+}

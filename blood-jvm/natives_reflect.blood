@@ -159,6 +159,37 @@ priv fn public_field(classes: [LoadedClass], index: Map<str, u32>, cname: str, f
     public_field(classes, index, classes[up.to_u64()].handle, fname)
 }
 
+/// A Java exception a host native raises, catchable like one the bytecode threw.
+/// @derived JVMS §2.10
+pub fn host_throw(mut heap: JvmHeap, cls: str, msg: str) -> JvmError {
+    .UncaughtException { ref_id: heap.alloc_host_exception(cls.clone(), msg.clone()), pc: 0u64 }
+}
+
+/// What `Field.get<T>` and `set<T>` refuse: a primitive accessor the field's type does not widen to or from, and
+/// writing a `final` field that is static or not made accessible.
+/// @derived java/lang/reflect/Field.set
+pub fn check_field_use(rf: ReflectFieldData, method: str, mut heap: JvmHeap) fails { JvmError } {
+    let setting = method.starts_with("set")
+    if !setting && !method.starts_with("get") { return }
+    let kind = method[3u64..method.len()].clone()
+    let allowed = if kind == "Boolean" { "Z" }
+        else if kind == "Byte" { if setting { "BSIJFD" } else { "B" } }
+        else if kind == "Char" { if setting { "CIJFD" } else { "C" } }
+        else if kind == "Short" { if setting { "SIJFD" } else { "BS" } }
+        else if kind == "Int" { if setting { "IJFD" } else { "BSCI" } }
+        else if kind == "Long" { if setting { "JFD" } else { "BSCIJ" } }
+        else if kind == "Float" { if setting { "FD" } else { "BSCIJF" } }
+        else if kind == "Double" { if setting { "D" } else { "BSCIJFD" } }
+        else if kind.is_empty() { "" }
+        else { return }
+    if !kind.is_empty() && !(rf.desc.len() == 1u64 && allowed.contains(rf.desc)) {
+        fail host_throw(mut heap, "java/lang/IllegalArgumentException", "Attempt to ${method[0u64..3u64].clone()} field ${rf.name} as $kind")
+    }
+    if setting && (rf.access_flags & ACC_FINAL) != 0u16 && (rf.is_static || !rf.accessible) {
+        fail host_throw(mut heap, "java/lang/IllegalAccessException", "Can not set final field ${rf.name}")
+    }
+}
+
 /// @derived java/lang/reflect/Field.get
 pub fn read_reflect_field_raw(
     rf: ReflectFieldData,
@@ -180,11 +211,11 @@ pub fn read_reflect_field_raw(
     let tr = jval_as_ref(target_val)?
     if tr == 0u32 { fail .NullPointer { pc: 0u64 } }
     let .Instance { idx: iidx } = state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
-        fail .TypeMismatch { detail: "Field.get target is not an instance" }
+        fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "object is not an instance of the declaring class")
     }
     let inst_cid = state.heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[inst_cid].instance_field_slots.lookup(rf.name) else {
-        fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+        fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "object has no field ${rf.name}")
     }
     state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
 }
@@ -210,11 +241,11 @@ pub fn write_reflect_field_raw(
     let tr = jval_as_ref(target_val)?
     if tr == 0u32 { fail .NullPointer { pc: 0u64 } }
     let .Instance { idx: iidx } = state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
-        fail .TypeMismatch { detail: "Field.set target is not an instance" }
+        fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "object is not an instance of the declaring class")
     }
     let inst_cid = state.heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[inst_cid].instance_field_slots.lookup(rf.name) else {
-        fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+        fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "object has no field ${rf.name}")
     }
     state.heap.instances[iidx.to_u64()].fields[slot] = new_val
 }
@@ -610,7 +641,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             if name == "cast" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
                 let obj_r = jval_as_ref(args[1u64])?
                 if obj_r != 0u32 && !heap_ref_instanceof(state.heap, classes, state.class_map, obj_r, cname) {
-                    fail .TypeMismatch { detail: "ClassCastException" }
+                    fail host_throw(mut state.heap, "java/lang/ClassCastException", "Cannot cast to ${format_java_class_name(cname)}")
                 }
                 return .Some(.Some(args[1u64]))
             }
@@ -828,6 +859,7 @@ priv fn try_phase3_stream_and_reflect_native_c(
                         access_flags: rf_view.access_flags,
                         accessible: rf_view.accessible,
                     }
+                    check_field_use(rf, name, mut state.heap)?
                     if name == "getName" && desc == "()Ljava/lang/String;" {
                         return .Some(.Some(.Ref { id: state.heap.intern_string(rf.name.clone()) }))
                     }
@@ -1042,7 +1074,7 @@ priv fn try_phase3_stream_and_reflect_native_d(
                 .CharArray { idx: ai } => state.heap.char_arrays.view_of()[ai.to_u64()].len()
                 .ShortArray { idx: ai } => state.heap.short_arrays.view_of()[ai.to_u64()].len()
                 .RefArray { idx: ai } => state.heap.ref_arrays.view_of()[ai.to_u64()].len()
-                _ => fail .TypeMismatch { detail: "Array.getLength on non-array" }
+                _ => fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array")
             }
             return .Some(.Some(jval_int(ln.to_i32())))
         }
@@ -1093,7 +1125,7 @@ priv fn try_phase3_stream_and_reflect_native_d(
                     if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
                     return .Some(.Some(.Ref { id: s[iu] }))
                 }
-                _ => fail .TypeMismatch { detail: "Array.get on non-array" }
+                _ => fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array")
             }
         }
         if name == "set" && desc == "(Ljava/lang/Object;ILjava/lang/Object;)V" {
@@ -1159,14 +1191,14 @@ priv fn try_phase3_stream_and_reflect_native_d(
                     state.heap.ref_arrays[ai.to_u64()][iu] = r
                     return .Some(.None)
                 }
-                _ => fail .TypeMismatch { detail: "Array.set on non-array" }
+                _ => fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array")
             }
         }
         if name == "getInt" && desc == "(Ljava/lang/Object;I)I" {
             let ar = jval_as_ref(args[0u64])?
             let idx = jval_as_int(args[1u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Array.getInt" } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array") }
             let s = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
             if idx < 0i32 || idx.to_u64() >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
             return .Some(.Some(jval_int(s[idx.to_u64()])))
@@ -1176,7 +1208,7 @@ priv fn try_phase3_stream_and_reflect_native_d(
             let idx = jval_as_int(args[1u64])?
             let v = jval_as_int(args[2u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Array.setInt" } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array") }
             let ln = state.heap.int_arrays.view_of()[ai.to_u64()].len()
             if idx < 0i32 || idx.to_u64() >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
             state.heap.int_arrays[ai.to_u64()][idx.to_u64()] = v
