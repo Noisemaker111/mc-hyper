@@ -25,18 +25,43 @@ jobs:
           CARGO_NET_GIT_FETCH_WITH_CLI=true bun run check
   blood:
     if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
-    # Our own server: the ARK tests read the real game's files, and a warm build here is four times faster than a cold one there.
-    runs-on: [self-hosted, ours]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          clean: false
-      - run: git clean -ffdxq -e .blood
-      - run: blood pkg fetch
-      - run: blood test
+      - name: Today
+        run: |
+          echo "day=$(date +%F)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            .blood
+          key: blood-${{ env.day }}
+          restore-keys: blood-
+      - name: Blood
+        run: |
+          command -v ld.lld || sudo apt-get install -y -qq lld >/dev/null
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          [ -x ~/.blood/bin/blood ] || sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: |
+          blood pkg fetch
+      - uses: actions/cache@v4
+        with:
+          path: ~/.mmt/mc-hyper/vanilla/1.21.1
+          key: minecraft-server-1.21.1
+      - name: The real Minecraft server, from Mojang
+        run: |
+          jar=~/.mmt/mc-hyper/vanilla/1.21.1/server.jar; mkdir -p "$(dirname $jar)"
+          [ -f $jar ] || curl -fsSL --retry 6 --retry-all-errors https://piston-data.mojang.com/v1/objects/59353fb40c36d304f2035d51e7d6e6baa98dc05c/server.jar -o $jar
+          echo "59353fb40c36d304f2035d51e7d6e6baa98dc05c  $jar" | sha1sum -c
+      - run: |
+          blood test
   protect:
     if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: [self-hosted, ours]

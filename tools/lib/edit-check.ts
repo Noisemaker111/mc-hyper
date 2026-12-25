@@ -143,7 +143,7 @@ export function plan(root:string, files:string[]) {
   // infrastructure still select the complete suite, including Git and servers.
   const local = new Set(["./tools/lib/lint.test.ts"]);
   const isolated = tools && files.every(file=>{
-    const name=/^tools\/(?:lib\/)?(constructor-loop|constructor-results|pack-blockers|edit-check|inspect-code)(?:\.test)?\.ts$/.exec(file)?.[1];
+    const name=/^tools\/(?:lib\/)?(constructor-loop|constructor-results|pack-blockers|edit-check)(?:\.test)?\.ts$/.exec(file)?.[1];
     if (!name || !existsSync(join(root,file))) return false;
     const suites = name.startsWith("constructor-") || name==="pack-blockers" ?
       ["constructor-loop","constructor-results"] : [name];
