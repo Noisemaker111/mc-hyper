@@ -11,7 +11,8 @@ public abstract class FamilyPatch {
         new LightPatch(),
         new NbtPatch(),
         new RidersPatch(),
-        new TerrainPatch()
+        new TerrainPatch(),
+        new WirePatch()
     ));
 
     /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */

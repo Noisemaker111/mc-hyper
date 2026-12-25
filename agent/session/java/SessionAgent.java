@@ -38,7 +38,7 @@ public final class SessionAgent implements ClassFileTransformer {
         {MC + "Util", "makeExecutor(", null, "wrap"},
         {MC + "Util", "makeIoExecutor(", null, "wrap"},
         {MC + "world/level/levelgen/RandomSupport", "generateUniqueSeed()J", "seed", null},
-        {MC + "network/Varint21LengthFieldPrepender", "encode(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Lio/netty/buffer/ByteBuf;)V", null, "sent"},
+        {MC + "network/PacketEncoder", "encode(Lio/netty/channel/ChannelHandlerContext;Lnet/minecraft/network/protocol/Packet;Lio/netty/buffer/ByteBuf;)V", null, "sent"},
         {MC + "network/PacketDecoder", "decode(", null, "received"},
     };
     static final Set<String> todo = Collections.synchronizedSet(new TreeSet<>());

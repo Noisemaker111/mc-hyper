@@ -1,0 +1,53 @@
+/// Turns a batch of encoded packets into the stream a client reads, in one call.
+namespace dropin
+
+/// A VarInt at `at`; returns where it ends.
+/// @derived net/minecraft/network/VarInt.write
+@inline(always)
+priv fn put_varint(mut out: [u8], at: u64, value: u64) -> u64 {
+    let v: u64 = value
+    let o: u64 = at
+    while v >= 128 {
+        out[o] = ((v & 127) | 128).to_u8()
+        v = v >> 7
+        o += 1
+    }
+    out[o] = v.to_u8()
+    o + 1
+}
+
+/// How many bytes `put_varint` writes.
+/// @derived net/minecraft/network/VarInt.getByteSize
+@inline(always)
+priv fn varint_size(value: u64) -> u64 {
+    if value < 128 { 1 } else if value < 16384 { 2 } else if value < 2097152 { 3 } else if value < 268435456 { 4 } else { 5 }
+}
+
+/// Frames each packet of `raw` (back to back, `lens` long each) into `out`: its length, then 0 and the bytes, or its unpacked size
+/// and the bytes as zlib from `threshold` up. Returns the bytes written, or -1 when a frame would not fit a 3-byte length.
+/// @derived net/minecraft/network/CompressionEncoder.encode, net/minecraft/network/Varint21LengthFieldPrepender.encode
+pub fn frame_packets(raw: [u8], lens: [i32], threshold: i32, level: u8, mut out: [u8]) -> i64 {
+    let from: u64 = 0
+    let at: u64 = 0
+    let packed: Vec<u8> = Vec.with_capacity<u8>(4096)
+    for i in 0u64..lens.len() {
+        let n: u64 = lens[i].to_u64()
+        let small = lens[i] < threshold
+        let body = raw[from..from + n]
+        let size: u64 = n
+        if !small {
+            packed.clear()
+            std.compress.deflate.deflate_zlib_level_into(body, level, mut packed)
+            size = packed.len()
+        }
+        let head: u64 = if small { 0 } else { n }
+        let total: u64 = varint_size(head) + size
+        if total >= 2097152 { return -1 }
+        at = put_varint(mut out, at, total)
+        at = put_varint(mut out, at, head)
+        if small { std.slice.copy_bytes(mut out[at..at + n], body) } else { std.slice.copy_bytes(mut out[at..at + size], packed.view_of()) }
+        at += size
+        from += n
+    }
+    at.to_i64()
+}

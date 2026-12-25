@@ -73,3 +73,43 @@ test "collide: every box position agrees with the block-by-block rule" {
         assert(n == want)
     }
 }
+
+test "frame_packets: small packets are stored, large ones are zlib, in order" {
+    let raw: Vec<u8> = []
+    let lens: Vec<i32> = [3, 0, 200, 300, 20000, 255, 256]
+    for i in 0u64..21014u64 { raw.push((i * 7 % 251 % 32).to_u8()) }
+    let out: Vec<u8> = Vec.filled(40000, 0u8)
+    let n = frame_packets(raw, lens, 256, 6, mut out.items.slice_mut(0, out.len()))
+    assert(n > 0)
+    let at: u64 = 0
+    let from: u64 = 0
+    for i in 0u64..lens.len() {
+        let nums: Vec<u64> = [0, 0]
+        let body: u64 = 0
+        for k in 0u64..2u64 {
+            let shift: u64 = 0
+            while true {
+                let b: u64 = out[at].to_u64()
+                nums[k] = nums[k] | ((b & 127) << shift)
+                shift += 7
+                at += 1
+                if k == 1 { body += 1 }
+                if b < 128 { break }
+            }
+        }
+        let size: u64 = nums[0] - body
+        let want: u64 = lens[i].to_u64()
+        if want < 256 {
+            assert(nums[1] == 0 && size == want)
+            for k in 0u64..want { assert(out[at + k] == raw[from + k]) }
+        } else {
+            assert(nums[1] == want)
+            let back: Vec<u8> = Vec.filled(want, 0u8)
+            assert(decompress(true, out.view_of()[at..at + size], mut back.items.slice_mut(0, back.len())) == lens[i].to_i64())
+            for k in 0u64..want { assert(back[k] == raw[from + k]) }
+        }
+        at += size
+        from += want
+    }
+    assert(at == n.to_u64())
+}

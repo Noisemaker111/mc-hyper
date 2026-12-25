@@ -104,7 +104,15 @@ async function build(): Promise<string> {
   await $`${javac} -encoding UTF-8 -d ${tools} -cp ${asm}:${commons} ${join(agent, "tools", "Pack.java")}`;
   const jar = join(out, "mc-hyper-engine.jar");
   const lib = await engine();
-  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${lib.linux} ${lib.windows} ${asm} ${tree}`;
+  // Classes that must live in the game's own packages: compiled against stubs, packed as data, defined beside the game's by bridge/Wire.
+  const resources = join(out, "agent-resources"), gameStubs = join(out, "game-stubs"), game = join(out, "game-classes");
+  for (const d of [resources, gameStubs, game]) fresh(d);
+  cpSync(join(agent, "src", "main", "resources"), resources, { recursive: true });
+  await $`${javac} --release 9 -nowarn -d ${gameStubs} ${javaFiles(join(agent, "src", "game-stubs"))}`.quiet();
+  await $`${javac} --release 9 -encoding UTF-8 -nowarn -d ${game} -cp ${gameStubs}:${classes} ${javaFiles(join(agent, "src", "game"))}`.quiet();
+  mkdirSync(join(resources, "mchyper", "game"), { recursive: true });
+  for (const f of new Bun.Glob("**/*.class").scanSync({ cwd: game })) copyFileSync(join(game, f), join(resources, "mchyper", "game", f.split("/").pop()!.replace(".class", ".bin")));
+  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${resources} ${lib.linux} ${lib.windows} ${asm} ${tree}`;
   await dropin(jar);
   return jar;
 }
@@ -185,6 +193,9 @@ async function bench(libraries: string, region: string, only?: string[]) {
 async function families(java: string, game: string, jars: string[], classes: string, libraries: string, region: string, only: string[]) {
   // -extra.jar holds the game's data and language files, which Bootstrap reads.
   const cp = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
+  // The packet path includes a NeoForge handler, which runs on NeoForge's build of the game.
+  const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
+  const neoforge = (name: string) => (name === "WireFamily" && patched ? patched + ":" : "");
   const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => !only.length || only.includes(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);
@@ -197,7 +208,7 @@ async function families(java: string, game: string, jars: string[], classes: str
     const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; alloc: { stock: number; dropin: number }; digests: Set<string> }>();
     for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
       const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
-      const r = await $`${java} -Xmx3G ${agentArg} -cp ${cp} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
+      const r = await $`${java} -Xmx3G ${agentArg} -cp ${neoforge(name)}${cp} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
       const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+) (\d+)$/gm)];
       if (r.exitCode !== 0 || !rows.length) throw new Error(`${name} ${side}: exit ${r.exitCode}\n${(r.stdout.toString() + r.stderr.toString()).slice(-2500)}`);
       if (round === 0) for (const [, w] of r.stdout.toString().matchAll(/^WIRE (.*)$/gm)) console.log(`  ${name} ${side}: average frame ${w} packet bytes`);
