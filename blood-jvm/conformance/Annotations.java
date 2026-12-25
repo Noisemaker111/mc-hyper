@@ -90,6 +90,8 @@ public class Annotations {
         add(Passed.class.isAnnotationPresent(Inherited.class));
         add(Use.class.getAnnotation(Target.class).value()[0]);
 
+        for (java.lang.reflect.Parameter p : method.getParameters())
+            add(p.getName() + " " + p.getType().getSimpleName() + " " + p.getModifiers() + " " + p.getDeclaredAnnotations().length);
         Method typed = Members.class.getDeclaredMethod("typed", int.class);
         add(typed.getAnnotatedReturnType().getAnnotation(Use.class).value());
         add(typed.getAnnotatedParameterTypes()[0].getAnnotation(Use.class).value());

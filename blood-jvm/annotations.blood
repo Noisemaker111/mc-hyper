@@ -330,7 +330,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getAnnotationType" || mname == "casAnnotationType"
         || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
         || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass"
-        || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0"
+        || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters"
 }
 
 /// @derived java/lang/reflect/AnnotatedElement
@@ -383,6 +383,9 @@ priv fn annotation_method(
     }
     if mname == "getParameterAnnotations" && target.is_method {
         return .Some(.Some(parameter_annotations(mut vm, target, sp, base)?))
+    }
+    if mname == "getParameters" && target.is_method {
+        return .Some(.Some(parameters_of(mut vm, call_args[0u64], target, sp, base)?))
     }
     if mname == "getDefaultValue" && target.is_method {
         return .Some(.Some(default_value(mut vm, target, sp, base)?))
@@ -440,6 +443,46 @@ priv fn parameter_annotations(
     let args: Vec<JvmVal> = [raw, constant_pool(mut vm, target.owner, sp, base)?, class_mirror(mut vm, target.owner)]
     static_call(mut vm, annotation_parser_class(), "parseParameterAnnotations",
         "([BLjdk/internal/reflect/ConstantPool;Ljava/lang/Class;)[[Ljava/lang/annotation/Annotation;", args.view_of(), sp, base)?
+}
+
+/// `Executable.getParameters`: names and flags from `MethodParameters`, else `arg0`, `arg1`, ...
+/// @derived java/lang/reflect/Executable.getParameters
+priv fn parameters_of(
+    mut vm: Vm,
+    executable: JvmVal,
+    target: Annotated,
+    sp: u64,
+    base: u64,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let count = parse_method_param_descs(target.desc).len()
+    let names: Vec<str> = []
+    let flags: Vec<i32> = []
+    if annotated_class(mut vm, target.owner.clone())? is .Some(cid) {
+        let reflect = vm.classes.view_of()[cid.to_u64()].reflect
+        if reflect.members.get_view(target.member.clone()) is .Some(attrs) {
+            let raw = attrs.method_parameters.view_of()
+            if raw.len() == 1u64 + 4u64 * count {
+                for i in 0u64..count {
+                    let at = 1u64 + 4u64 * i
+                    let index = (raw[at].to_u64() << 8u64) | raw[at + 1u64].to_u64()
+                    names.push(if index != 0u64 && index < reflect.utf8.len() { reflect.utf8.view_of()[index].clone() } else { "" })
+                    flags.push(((raw[at + 2u64].to_u32() << 8u32) | raw[at + 3u64].to_u32()).to_i32())
+                }
+            }
+        }
+    }
+    let refs: Vec<u32> = []
+    for i in 0u64..count {
+        let text: str = if i < names.len() && !names.view_of()[i].is_empty() { names.view_of()[i].clone() } else { "arg$i" }
+        let name: JvmVal = .Ref { id: vm.state.heap.intern_string(move text) }
+        let modifiers = if i < flags.len() { flags.view_of()[i] } else { 0i32 }
+        let made = construct_real(mut vm, "java/lang/reflect/Parameter",
+            "(Ljava/lang/String;ILjava/lang/reflect/Executable;I)V",
+            [name, jval_int(modifiers), executable, jval_int(i.to_u32().to_i32())], sp, base)?
+        hold(mut vm, .Ref { id: made })
+        refs.push(made)
+    }
+    .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/reflect/Parameter;", move refs) }
 }
 
 /// @derived java/lang/reflect/Method.getDefaultValue
