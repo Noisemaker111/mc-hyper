@@ -1,0 +1,332 @@
+/// What covers the ground: stock's surface rules, badlands pillars and icebergs.
+namespace overworld
+
+/// A column with no water over it.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.buildSurface
+const NO_WATER: i32 = -2147483648
+
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.makeBands
+priv fn add_bands(mut r: worldgen.Xoroshiro128PlusPlus, mut bands: Vec<u16>, least: u64, state: u16) {
+    let count: u32 = 6u32 + r.next_int_bound(10u32)
+    for _ in 0u32..count {
+        let tall: u64 = least + r.next_int_bound(3u32).to_u64()
+        let from: u64 = r.next_int_bound(192u32).to_u64()
+        let i: u64 = 0u64
+        while from + i < 192u64 && i < tall {
+            bands[from + i] = state
+            i += 1u64
+        }
+    }
+}
+
+/// The badlands' layers of clay.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.generateBands
+priv fn clay_bands(random: worldgen.XoroshiroPositionalFactory) -> Vec<u16> {
+    let r = random.from_hash_of("minecraft:clay_bands")
+    let bands: Vec<u16> = Vec.filled<u16>(192u64, CLAY[0])
+    let at: u64 = 0u64
+    while at < 192u64 {
+        at += r.next_int_bound(5u32).to_u64() + 1u64
+        if at < 192u64 { bands[at] = CLAY[1] }
+        at += 1u64
+    }
+    add_bands(mut r, mut bands, 1u64, CLAY[2])
+    add_bands(mut r, mut bands, 2u64, CLAY[3])
+    add_bands(mut r, mut bands, 1u64, CLAY[4])
+    let whites: u32 = 9u32 + r.next_int_bound(7u32)
+    let done: u32 = 0u32
+    at = 0u64
+    while done < whites && at < 192u64 {
+        bands[at] = CLAY[5]
+        if at > 1u64 && r.next_bool() { bands[at - 1u64] = CLAY[6] }
+        if at + 1u64 < 192u64 && r.next_bool() { bands[at + 1u64] = CLAY[6] }
+        done += 1u32
+        at += r.next_int_bound(16u32).to_u64() + 4u64
+    }
+    bands
+}
+
+/// The column a rule is being tried on.
+struct Column {
+    x: i32
+    z: i32
+    /// Its place among the chunk's 256.
+    at: u64
+    depth: i32
+    second: f64
+    /// From where the surface begins; worked out when first asked for.
+    floor: Option<i32>
+    y: i32
+    water: i32
+    above: i32
+    below: i32
+}
+
+/// The value of one surface noise in a column.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.getValue
+@inline(always)
+priv fn Ground.cover(g: Ground, which: u64, at: u64) -> f64 { g.cover_m[SURFACE_OUT[which].to_i64().to_u64() + at] }
+
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.getSectionIndex
+@inline(always)
+priv fn block_place(at: u64, y: i32) -> u64 { (y + 64).to_i64().to_u64() * 256u64 + at }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+@inline(always)
+priv fn is_fluid(state: u16) -> bool { state == GROUND_STATES[8] || state == GROUND_STATES[9] }
+
+/// Changes a block of the surface; a fluid put there will run.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem$1.setBlock
+fn Ground.cover_with(mut g: Ground, at: u64, y: i32, state: u16) {
+    if y < -64 || y > 319 { return }
+    g.set_block(at, y, state)
+    if is_fluid(state) { g.unsettled.push(block_place(at, y).to_u32()) }
+}
+
+/// Changes a block and keeps the column's height right.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap.update
+fn Ground.set_block(mut g: Ground, at: u64, y: i32, state: u16) {
+    g.blocks[block_place(at, y)] = state
+    if state != 0u16 {
+        if y >= g.heights[at] { g.heights[at] = y + 1 }
+    } else if y == g.heights[at] - 1 {
+        let top: i32 = y
+        while top > -64 && g.blocks[block_place(at, top - 1)] == 0u16 { top -= 1 }
+        g.heights[at] = top
+    }
+}
+
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+priv fn Ground.biome(g: Ground, field: BiomeField, x: i32, y: i32, z: i32) -> u8 {
+    if field.one_biome((x - 2) >> 2, (y - 2) >> 2, (z - 2) >> 2) is .Some(only) { return only }
+    let (qx, qy, qz) = block_cell(g.zoom, x, y, z)
+    field.at(qx, qy, qz)
+}
+
+/// The height under which the rough ground has no surface.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context.getMinSurfaceLevel
+@overflow(wrap)
+priv fn Ground.surface_floor(mut g: Ground, mut c: Column) -> i32 {
+    if c.floor is .Some(known) { return known }
+    let x0: i32 = (c.x >> 4) * 16
+    let z0: i32 = (c.z >> 4) * 16
+    let a = g.rough_level(x0, z0).to_f64()
+    let b = g.rough_level(x0 + 16, z0).to_f64()
+    let d = g.rough_level(x0, z0 + 16).to_f64()
+    let e = g.rough_level(x0 + 16, z0 + 16).to_f64()
+    let tx: f64 = ((c.x & 15).to_f32() / 16.0f32).to_f64()
+    let tz: f64 = ((c.z & 15).to_f32() / 16.0f32).to_f64()
+    let near: f64 = a + tx * (b - a)
+    let far: f64 = d + tx * (e - d)
+    let floor: i32 = std.f64.floor(near + tz * (far - near)).to_i32() + c.depth - 8
+    c.floor = .Some(floor)
+    floor
+}
+
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context$SteepMaterialCondition.compute
+priv fn Ground.steep(g: Ground, at: u64) -> bool {
+    let x: u64 = at & 15u64
+    let z: u64 = at >> 4u32
+    let north: u64 = if z == 0u64 { 0u64 } else { z - 1u64 }
+    let south: u64 = if z == 15u64 { 15u64 } else { z + 1u64 }
+    if g.heights[south * 16u64 + x] >= g.heights[north * 16u64 + x] + 4 { return true }
+    let west: u64 = if x == 0u64 { 0u64 } else { x - 1u64 }
+    let east: u64 = if x == 15u64 { 15u64 } else { x + 1u64 }
+    g.heights[z * 16u64 + west] >= g.heights[z * 16u64 + east] + 4
+}
+
+/// The block the surface rules put at a column's `y`, or `.None` when they leave the stone.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$SequenceRule.tryApply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$TestRule.tryApply
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getBand
+fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16> {
+    let biome: Option<u8> = .None
+    let pc: u64 = 0u64
+    while pc < RULES.len() / 7u64 {
+        let op: i32 = RULES[pc * 7u64]
+        let not: bool = RULES[pc * 7u64 + 1u64] != 0
+        let a: i32 = RULES[pc * 7u64 + 2u64]
+        let b: i32 = RULES[pc * 7u64 + 3u64]
+        let d: i32 = RULES[pc * 7u64 + 4u64]
+        let e: i32 = RULES[pc * 7u64 + 5u64]
+        if op == 0 { return .Some(a.to_i64().to_u16()) }
+        if op == 1 {
+            let shift: i64 = std.f64.floor(g.cover(2u64, c.at) * 4.0 + 0.5).to_i64()
+            return .Some(g.clay[((c.y.to_i64() + shift + 192i64) % 192i64).to_u64()])
+        }
+        if biome is .None && (op == 2 || op == 7) { biome = .Some(g.biome(field, c.x, c.y, c.z)) }
+        let here: u8 = biome ?? 0u8
+        let stone: i32 = if d != 0 { c.above } else { 0 }
+        let yes: bool = if op == 2 { (RULE_BIOMES[a.to_i64().to_u64()] >> here.to_i64()) & 1i64 == 1i64 } else if op == 3 {
+            let v = g.cover(a.to_i64().to_u64(), c.at)
+            v >= RULE_LIMITS[b.to_i64().to_u64()] && v <= RULE_LIMITS[b.to_i64().to_u64() + 1u64]
+        } else if op == 4 {
+            if c.y <= b { true } else if c.y >= d { false } else {
+                let own = g.gradients[a.to_i64().to_u64()].at(c.x, c.y, c.z)
+                own.next_float().to_f64() < mapped(c.y.to_f64(), b.to_f64(), d.to_f64(), 1.0, 0.0)
+            }
+        } else if op == 5 { c.y + stone >= a + c.depth * b } else if op == 6 { c.water == NO_WATER || c.y + stone >= c.water + a + c.depth * b } else if op == 7 {
+            !(g.warmth.at(here, c.x, c.y, c.z) >= 0.15f32)
+        } else if op == 8 { g.steep(c.at) } else if op == 9 { c.depth <= 0 } else if op == 10 { c.y >= g.surface_floor(mut c) } else {
+            let thick: i32 = if e != 0 { c.below } else { c.above }
+            let more: i32 = if b != 0 { c.depth } else { 0 }
+            let second: i32 = if d == 0 { 0 } else { mapped(c.second, -1.0, 1.0, 0.0, d.to_f64()).to_i32() }
+            thick <= 1 + a + more + second
+        }
+        pc = if yes != not { pc + 1u64 } else { RULES[pc * 7u64 + 6u64].to_i64().to_u64() }
+    }
+    .None
+}
+
+/// @derived java/lang/Math.min
+@inline(always)
+priv fn java_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+/// Raises the pillars of eroded badlands over their ground.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.erodedBadlandsExtension
+priv fn Ground.badlands_pillar(mut g: Ground, at: u64, height: i32) {
+    let v: f64 = java_min(std.f64.abs(g.cover(3u64, at) * 8.25), g.cover(4u64, at) * 15.0)
+    if v <= 0.0 { return }
+    let roof: f64 = std.f64.abs(g.cover(5u64, at) * 1.5)
+    let top: i32 = std.f64.floor(64.0 + java_min(v * v * 2.5, std.f64.ceil(roof * 50.0) + 24.0)).to_i32()
+    if height > top { return }
+    let y: i32 = top
+    while y >= -64 {
+        let state = g.blocks[block_place(at, y)]
+        if state == GROUND_STATES[1] { break }
+        if state == GROUND_STATES[9] { return }
+        y -= 1
+    }
+    y = top
+    while y >= -64 && g.blocks[block_place(at, y)] == 0u16 {
+        g.cover_with(at, y, GROUND_STATES[1])
+        y -= 1
+    }
+}
+
+/// Builds the icebergs of frozen oceans.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.frozenOceanExtension
+priv fn Ground.iceberg(mut g: Ground, floor: i32, biome: u8, at: u64, x: i32, z: i32, height: i32) {
+    let v: f64 = java_min(std.f64.abs(g.cover(6u64, at) * 8.25), g.cover(7u64, at) * 15.0)
+    if v <= 1.8 { return }
+    let roof: f64 = std.f64.abs(g.cover(8u64, at) * 1.5)
+    let top: f64 = java_min(v * v * 1.2, std.f64.ceil(roof * 40.0) + 14.0)
+    if g.warmth.at(biome, x, 63, z) > 0.1f32 { top -= 2.0 }
+    let bottom: f64 = 0.0
+    if top > 2.0 {
+        bottom = 63.0 - top - 7.0
+        top += 63.0
+    } else { top = 0.0 }
+    let r = g.random.at(x, 0, z)
+    let snow: i32 = 2 + r.next_int_bound(4u32).to_i64().to_i32()
+    let snow_from: i32 = 81 + r.next_int_bound(10u32).to_i64().to_i32()
+    let capped: i32 = 0
+    let y: i32 = if height > top.to_i32() + 1 { height } else { top.to_i32() + 1 }
+    while y >= floor {
+        // The game reads air above and below the world.
+        let state: u16 = if y < -64 || y > 319 { 0u16 } else { g.blocks[block_place(at, y)] }
+        if state == 0u16 && y < top.to_i32() && r.next_double() > 0.01 || state == GROUND_STATES[9] && y > bottom.to_i32() && y < 63 && bottom != 0.0 && r.next_double() > 0.15 {
+            if capped <= snow && y > snow_from {
+                g.cover_with(at, y, SNOW_BLOCK)
+                capped += 1
+            } else { g.cover_with(at, y, PACKED_ICE) }
+        }
+        y -= 1
+    }
+}
+
+/// Goes down one column and lets the rules turn its stone into what covers it.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.buildSurface
+priv fn Ground.cover_column(mut g: Ground, field: BiomeField, mut c: Column) {
+    // The lowest block of the stone being gone through.
+    let bottom: i32 = std.i32.MAX
+    let y: i32 = g.heights[c.at]
+    while y >= -64 {
+        let state: u16 = if y > 319 { 0u16 } else { g.blocks[block_place(c.at, y)] }
+        if state == 0u16 {
+            c.above = 0
+            c.water = NO_WATER
+        } else if is_fluid(state) {
+            if c.water == NO_WATER { c.water = y + 1 }
+        } else {
+            if bottom >= y {
+                bottom = WAY_BELOW
+                let d: i32 = y - 1
+                while d >= -65 {
+                    let under: u16 = if d < -64 { 0u16 } else { g.blocks[block_place(c.at, d)] }
+                    if under == 0u16 || is_fluid(under) {
+                        bottom = d + 1
+                        break
+                    }
+                    d -= 1
+                }
+            }
+            c.above += 1
+            c.below = y - bottom + 1
+            c.y = y
+            if state == GROUND_STATES[1] && g.rule_at(field, mut c) is .Some(cover) { g.cover_with(c.at, y, cover) }
+        }
+        y -= 1
+    }
+}
+
+/// A column before any rule is tried on it.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context.updateXZ
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getSurfaceDepth
+fn Ground.column(g: Ground, at: u64, x: i32, z: i32) -> Column {
+    let r = g.random.at(x, 0, z)
+    Column {
+        x,
+        z,
+        at,
+        depth: (g.cover(0u64, at) * 2.75 + 3.0 + r.next_double() * 0.25).to_i32(),
+        second: g.cover(1u64, at),
+        floor: .None,
+        y: 0,
+        water: NO_WATER,
+        above: 0,
+        below: 0,
+    }
+}
+
+/// Covers the ground `fill` made.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.buildSurface
+pub fn Ground.build_surface(mut g: Ground, field: BiomeField) {
+    for i in 0u64..256u64 {
+        g.cover_m[i] = (g.cx * 16 + (i & 15u64).to_i64().to_i32()).to_f64()
+        g.cover_m[256u64 + i] = 0.0
+        g.cover_m[512u64 + i] = (g.cz * 16 + (i >> 4u32).to_i64().to_i32()).to_f64()
+    }
+    let all: [i32; 8] = [256, 0, 0, 0, 4, 8, 0, 0]
+    dropin.probe(all, SURFACE_CODE, SURFACE_K, SURFACE_REGIONS, SURFACE_NOISE, g.covers.octaves.view_of(), g.covers.permutations.view_of(), SURFACE_SPLINES, SURFACE_SPLINE_VALUES,
+        256u64, mut g.cover_m, mut g.cover_w)
+    for lx in 0u64..16u64 {
+        for lz in 0u64..16u64 {
+            let at: u64 = lz * 16u64 + lx
+            let x: i32 = g.cx * 16 + lx.to_i64().to_i32()
+            let z: i32 = g.cz * 16 + lz.to_i64().to_i32()
+            let height: i32 = g.heights[at]
+            let biome = g.biome(field, x, height, z)
+            let name = BIOME_NAMES[biome.to_u64()]
+            if name == "minecraft:eroded_badlands" { g.badlands_pillar(at, height) }
+            let c = g.column(at, x, z)
+            g.cover_column(field, mut c)
+            if name == "minecraft:frozen_ocean" || name == "minecraft:deep_frozen_ocean" {
+                let floor = g.surface_floor(mut c)
+                g.iceberg(floor, biome, at, x, z, height)
+            }
+        }
+    }
+}

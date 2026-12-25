@@ -111,8 +111,10 @@ pub struct OverworldGenEngine {
     pub seed: i64
     pub router: worldgen.OverworldNoiseRouter
     pub climate: overworld.Climate
-    /// The registry ID of each of `overworld.BIOME_NAMES`.
+    pub ground: overworld.Ground
+    /// The registry ID of each of `overworld.BIOME_NAMES`, and `worldgen`'s number for it.
     pub biome_ids: Vec<u8>
+    pub decor_ids: Vec<u8>
     pub scratch: worldgen.ChunkScratch
     pub nbt_buf: Vec<u8>
     pub chunks_generated: u64
@@ -125,17 +127,24 @@ pub struct OverworldGenEngine {
 pub fn OverworldGenEngine.new(seed: i64) -> OverworldGenEngine {
     let names = BIOME_IDS_1211.split(" ")
     let biome_ids: Vec<u8> = Vec.with_capacity<u8>(overworld.BIOME_NAMES.len())
+    let decor_ids: Vec<u8> = Vec.with_capacity<u8>(overworld.BIOME_NAMES.len())
     for b in 0u64..overworld.BIOME_NAMES.len() {
         let id: u64 = for i in 0u64..names.len() {
             if "minecraft:${names[i]}" == overworld.BIOME_NAMES[b] { break i }
         } else { WIRE_BIOME_PLAINS.to_u64() }
         biome_ids.push(id.to_u8())
+        let decor: u8 = for i in 0u8..=62u8 {
+            if worldgen.biome_name(i) == overworld.BIOME_NAMES[b] { break i }
+        } else { worldgen.BIOME_PLAINS }
+        decor_ids.push(decor)
     }
     OverworldGenEngine {
         seed,
         router: worldgen.OverworldNoiseRouter.new(seed),
         climate: overworld.Climate.new(seed),
+        ground: overworld.Ground.new(seed),
         biome_ids,
+        decor_ids,
         scratch: worldgen.ChunkScratch.new(),
         nbt_buf: Vec.with_capacity_u8(65_536u64),
         chunks_generated: 0u64,
@@ -158,6 +167,88 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
     "structures from ${templates} stock templates"
 }
 
+/// Each kind of structure this server places from a grid, with how many chunks it can reach.
+///
+/// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
+const PLACED: [(i32, i32, i64, i32); 11] = [
+    (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 6),
+    (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 2),
+    (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 5),
+    (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 2),
+    (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 1),
+    (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 1),
+    (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
+    (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
+    (worldgen.SWAMP_HUT_SPACING, worldgen.SWAMP_HUT_SEPARATION, worldgen.SWAMP_HUT_SALT, 1),
+    (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, 8),
+    (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, 8),
+]
+
+/// The biomes a structure is chosen by, in `worldgen`'s numbers: of the surface (from high above it, where no cave biome is), y -24 and y -51.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
+priv fn OverworldGenEngine.anchor_biomes(mut eng: OverworldGenEngine, x: i32, z: i32) -> (u8, u8, u8) {
+    (
+        eng.decor_ids[eng.climate.at_block(x, 256, z).to_u64()],
+        eng.decor_ids[eng.climate.at_block(x, -24, z).to_u64()],
+        eng.decor_ids[eng.climate.at_block(x, -51, z).to_u64()],
+    )
+}
+
+/// The height a structure stands on.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseHeight
+priv fn OverworldGenEngine.anchor_height(mut eng: OverworldGenEngine, x: i32, z: i32) -> i32 {
+    eng.ground.fill(mut eng.climate, x >> 4, z >> 4)
+    let y: i32 = eng.ground.heights[((z & 15) * 16 + (x & 15)).to_i64().to_u64()]
+    if y < 63 { 63 } else if y > 220 { 220 } else { y }
+}
+
+/// Works out the ground under every structure that can reach the chunk.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
+priv fn OverworldGenEngine.know_anchors(mut eng: OverworldGenEngine, pos: ChunkPos) {
+    for i in 0u64..PLACED.len() {
+        let (spacing, separation, salt, reach) = PLACED[i]
+        for gx in wg_floor_div(pos.x - reach, spacing)..=wg_floor_div(pos.x + reach, spacing) {
+            for gz in wg_floor_div(pos.z - reach, spacing)..=wg_floor_div(pos.z + reach, spacing) {
+                let (cx, cz) = worldgen.potential_structure_chunk(eng.seed, gx, gz, spacing, separation, salt)
+                if std.i32.abs(cx - pos.x) > reach || std.i32.abs(cz - pos.z) > reach { continue }
+                let x: i32 = cx * 16 + 8
+                let z: i32 = cz * 16 + 8
+                if eng.router.known_anchor(x, z) is .Some(_) { continue }
+                let (surface, at_24, at_51) = eng.anchor_biomes(x, z)
+                let y = eng.anchor_height(x, z)
+                if eng.router.anchors.len() >= 512u64 { eng.router.anchors.clear() }
+                eng.router.anchors.push(worldgen.KnownAnchor { x, z, y, surface, at_24, at_51 })
+            }
+        }
+    }
+}
+
+/// Puts a chunk's exact ground in the scratch the decoration works on, and gives its biomes.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
+priv fn OverworldGenEngine.shape_chunk(mut eng: OverworldGenEngine, pos: ChunkPos) -> Vec<u8> {
+    eng.know_anchors(pos)
+    let field = eng.climate.field(pos.x, pos.z)
+    eng.ground.fill(mut eng.climate, pos.x, pos.z)
+    eng.ground.build_surface(field)
+    eng.ground.carve(mut eng.climate, field)
+    eng.scratch.ground_given = true
+    for i in 0u64..eng.ground.blocks.len() { eng.scratch.blocks[i] = eng.ground.blocks[i] }
+    let biomes = eng.climate.chunk_biomes(pos.x, pos.z)
+    for i in 0u64..biomes.len() { eng.scratch.biomes[i] = eng.decor_ids[biomes[i].to_u64()] }
+    for i in 0u64..256u64 {
+        let y: i32 = eng.ground.heights[i] - 1
+        let up: u64 = ((y + 64) >> 2).to_i64().to_u64()
+        eng.scratch.col_biomes[i] = eng.scratch.biomes[up * 16u64 + (i >> 6u32) * 4u64 + ((i & 15u64) >> 2u32)]
+        while y > -64 && worldgen.is_fluid_state(eng.ground.blocks[(y + 64).to_i64().to_u64() * 256u64 + i]) { y -= 1 }
+        eng.scratch.surface_y[i] = y.to_i16()
+    }
+    biomes
+}
+
 /// Generates one authentic 1.21.1 Overworld chunk via `blood-worldgen` and returns both the
 /// live 24-section `mc_world.Chunk` (with mapped Vanilla 1.21.1 biome IDs) and its standard
 /// uncompressed 1.21.1 binary NBT bytes (ready for lossless `.mca` persistence if edited).
@@ -165,6 +256,7 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
 pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
     let t0: u64 = std.perf.now_ns()
+    let biomes = eng.shape_chunk(pos)
     worldgen.generate_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
     eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed)
     let dt: u64 = std.perf.now_ns() - t0
@@ -172,7 +264,6 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     eng.total_gen_ns += dt
 
     let blocks_ro = eng.scratch.blocks.view_of()
-    let biomes = eng.climate.chunk_biomes(pos.x, pos.z)
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
     for si in 0u64..SECTIONS_PER_CHUNK {
         let sy: i8 = (si.to_i32() - 4i32).to_i8()
@@ -198,6 +289,7 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
         item_count: 0i64,
     }
     let root = chunk_to_anvil_nbt(chunk, 0i64)
+    put_unsettled(mut root, eng.ground.unsettled.view_of())
     let wg_bes = collect_worldgen_block_entities(eng.scratch)
     if wg_bes.len() > 0u64 {
         apply_block_entities_to_nbt(mut root, wg_bes.view_of())
@@ -424,9 +516,8 @@ priv fn wg_floor_div(a: i32, b: i32) -> i32 {
 /// using Vanilla 1.21.1 `RandomSpreadStructurePlacement` & 8-ring Stronghold math.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.getPotentialStructureChunk
-pub fn locate_overworld_structure(
-    world_seed: i64,
-    router: worldgen.OverworldNoiseRouter,
+pub fn OverworldGenEngine.locate_structure(
+    mut eng: OverworldGenEngine,
     raw_kind: str,
     origin_x: i32,
     origin_z: i32,
@@ -444,7 +535,7 @@ pub fn locate_overworld_structure(
         for ring in 0u64..worldgen.STRONGHOLD_RING_COUNT {
             let sz: u64 = worldgen.stronghold_ring_size(ring)
             for idx in 0u64..sz {
-                let (cx, cz) = worldgen.stronghold_ring_chunk(world_seed, ring, idx)
+                let (cx, cz) = worldgen.stronghold_ring_chunk(eng.seed, ring, idx)
                 let wx: i32 = cx * 16 + 8
                 let wz: i32 = cz * 16 + 8
                 let dx: i64 = (wx - origin_x).to_i64()
@@ -474,7 +565,7 @@ pub fn locate_overworld_structure(
             for dz in -r..=r {
                 for dx in -r..=r {
                     let (cx, cz) = worldgen.potential_structure_chunk(
-                        world_seed,
+                        eng.seed,
                         gx0 + dx,
                         gz0 + dz,
                         worldgen.END_CITY_SPACING,
@@ -523,6 +614,7 @@ pub fn locate_overworld_structure(
         _ => return .None,
     }
 
+    let world_seed: i64 = eng.seed
     let ocx: i32 = floor_div_16(origin_x)
     let ocz: i32 = floor_div_16(origin_z)
     let gx0: i32 = wg_floor_div(ocx, spacing)
@@ -542,21 +634,13 @@ pub fn locate_overworld_structure(
                 let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
                 let wx: i32 = cx * 16 + 8
                 let wz: i32 = cz * 16 + 8
-                let sample_y: i32 = if kind == "ancient_city" {
-                    -51i32
-                } else if kind == "trial_chamber" || kind == "trial_chambers" {
-                    -24i32
-                } else {
-                    64i32
-                }
-                let pt = worldgen.sample_climate(router, wx, sample_y, wz)
-                let bio: u8 = worldgen.classify_biome(pt)
+                let (bio, at_24, at_51) = eng.anchor_biomes(wx, wz)
                 let biome_ok: bool = if kind == "monument" || kind == "ocean_monument" {
                     worldgen.is_deep_ocean_biome(bio)
                 } else if kind == "ancient_city" {
-                    worldgen.classify_biome_3d(pt, -51i32, bio) == worldgen.BIOME_DEEP_DARK
+                    at_51 == worldgen.BIOME_DEEP_DARK
                 } else if kind == "trial_chamber" || kind == "trial_chambers" {
-                    worldgen.classify_biome_3d(pt, -24i32, bio) != worldgen.BIOME_DEEP_DARK
+                    at_24 != worldgen.BIOME_DEEP_DARK
                 } else if kind == "woodland_mansion" || kind == "mansion" {
                     bio == worldgen.BIOME_DARK_FOREST
                 } else if kind == "igloo" {
@@ -594,9 +678,7 @@ pub fn locate_overworld_structure(
                     } else if kind == "mineshaft" || kind == "abandoned_mineshaft" {
                         24i32
                     } else {
-                        let (ty, _, _) = worldgen.evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
-                        let sy: i32 = ty.to_i32()
-                        if sy < 63 { 63 } else if sy > 220 { 220 } else { sy }
+                        eng.anchor_height(wx, wz)
                     }
                     best_z = wz
                     found = true

@@ -15,7 +15,7 @@ import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.levelgen.*;
-import net.minecraft.world.level.levelgen.synth.NormalNoise;
+import net.minecraft.world.level.levelgen.synth.*;
 
 public class ClimateTables {
     static final StringBuilder out = new StringBuilder();
@@ -70,20 +70,7 @@ public class ClimateTables {
         String from = "/// The room one run of it needs.\n///\n/// @derived net/minecraft/world/level/" + source + "\n";
         out.append(from).append("pub const CLIMATE_DOUBLES: u64 = ").append(p.doubles).append("\n\n").append(from).append("pub const CLIMATE_INTS: u64 = ").append(p.ints).append("\n\n");
 
-        // the noises, in the order their octaves were written
-        Map<?, ?> made = (Map<?, ?>) get(rs, "noiseIntances"), ids = (Map<?, ?>) get(g, "noiseIds");
-        TreeMap<Integer, String> order = new TreeMap<>();
-        for (var e : ids.entrySet())
-            for (var m : made.entrySet())
-                if (m.getValue() == e.getKey()) {
-                    NormalNoise.NoiseParameters np = ((NormalNoise) m.getValue()).parameters();
-                    StringJoiner amps = new StringJoiner(" ");
-                    for (double d : np.amplitudes()) amps.add(real(d));
-                    order.put((Integer) e.getValue(), ((net.minecraft.resources.ResourceKey<?>) m.getKey()).location() + " " + np.firstOctave() + " " + amps);
-                }
-        if (order.size() != ids.size()) throw new IllegalStateException("a noise without a name");
-        List<String> names = new ArrayList<>();
-        for (String n : order.values()) names.add('"' + n + '"');
+        List<String> names = noises(g, rs);
         source = "levelgen/Noises.instantiate";
         array("CLIMATE_NOISES", "str", "The noises: name, first octave, amplitudes.", names);
 
@@ -108,6 +95,26 @@ public class ClimateTables {
         for (int[] at : new int[][]{{0, 0, 0}, {25, 10, -40}, {-300, -12, 777}})
             System.out.println(Arrays.toString(at) + " " + s.sample(at[0], at[1], at[2]) + " " + list.findValue(s.sample(at[0], at[1], at[2])).unwrapKey().get().location());
         System.exit(0);
+    }
+
+    /** A graph's noises in the order their octaves were written. */
+    static List<String> noises(TerrainGraph g, RandomState rs) {
+        Map<?, ?> made = (Map<?, ?>) get(rs, "noiseIntances"), ids = (Map<?, ?>) get(g, "noiseIds");
+        TreeMap<Integer, String> order = new TreeMap<>();
+        for (var e : ids.entrySet()) {
+            if (e.getKey() instanceof BlendedNoise) { order.put((Integer) e.getValue(), "blended"); continue; }
+            for (var m : made.entrySet())
+                if (m.getValue() == e.getKey()) {
+                    NormalNoise.NoiseParameters np = ((NormalNoise) m.getValue()).parameters();
+                    StringJoiner amps = new StringJoiner(" ");
+                    for (double d : np.amplitudes()) amps.add(real(d));
+                    order.put((Integer) e.getValue(), ((net.minecraft.resources.ResourceKey<?>) m.getKey()).location() + " " + np.firstOctave() + " " + amps);
+                }
+        }
+        if (order.size() != ids.size()) throw new IllegalStateException("a noise without a name");
+        List<String> names = new ArrayList<>();
+        for (String n : order.values()) names.add('"' + n + '"');
+        return names;
     }
 
     static int id(List<String> l, String s, int most) { int i = l.indexOf(s); if (i < 0) { i = l.size(); l.add(s); if (i >= most) throw new IllegalStateException("too many " + s); } return i; }

@@ -1111,6 +1111,24 @@ pub fn chunk_unsettled(root: anvil.NbtRoot, cp: ChunkPos, min_y: i32) -> Vec<Blo
     out
 }
 
+/// Puts the places generation left to settle in a new chunk's NBT, each a place in the chunk's blocks.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.packOffsets
+pub fn put_unsettled(mut root: anvil.NbtRoot, places: [u32]) {
+    let lists: Vec<Vec<anvil.NbtTag>> = []
+    for _ in 0u64..SECTIONS_PER_CHUNK { lists.push([]) }
+    for at in places {
+        let packed: u32 = (at & 15u32) | ((at >> 8u32) & 15u32) << 4u32 | ((at >> 4u32) & 15u32) << 8u32
+        lists[(at >> 12u32).to_u64()].push(anvil.NbtTag.Short { v: packed.to_i64().to_i16() })
+    }
+    let sections: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(SECTIONS_PER_CHUNK)
+    for list in lists {
+        let kind = if list.len() == 0u64 { anvil.TAG_END } else { anvil.TAG_SHORT }
+        sections.push(anvil.NbtTag.List { list: anvil.NbtList.new(kind, list.clone()) })
+    }
+    root.value.push("PostProcessing", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_LIST, move sections) })
+}
+
 /// Puts the ticks a chunk is waiting for in its NBT. Nothing in it is left to settle by then.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.saveTicks

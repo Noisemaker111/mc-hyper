@@ -1,0 +1,144 @@
+/// Which biome a single block belongs to, and how cold it is there.
+namespace overworld
+
+/// SHA-256's round constants.
+///
+/// @derived com/google/common/hash/Hashing.sha256
+const SHA_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+/// @derived java/lang/Integer.rotateRight
+@inline(always)
+priv fn turned(v: u32, by: u32) -> u32 { (v >> by) | (v << (32u32 - by)) }
+
+/// @derived java/lang/Integer.reverseBytes
+@inline(always)
+priv fn swapped(v: u32) -> u32 { (v >> 24u32) | ((v >> 8u32) & 0xff00u32) | ((v << 8u32) & 0xff0000u32) | (v << 24u32) }
+
+/// The seed that decides where biomes meet: the first eight bytes of the SHA-256 of the world's seed, low byte first both ways.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.obfuscateSeed
+@overflow(wrap)
+pub fn zoom_seed(seed: i64) -> i64 {
+    let bits: u64 = seed.cast_unsigned()
+    let w: [u32; 64] = [0u32; 64]
+    w[0] = swapped((bits & 0xffffffffu64).to_u32())
+    w[1] = swapped((bits >> 32u32).to_u32())
+    w[2] = 0x80000000u32
+    w[15] = 64u32
+    for i in 16u64..64u64 {
+        let a = w[i - 15u64]
+        let b = w[i - 2u64]
+        w[i] = w[i - 16u64] + (turned(a, 7u32) ^ turned(a, 18u32) ^ (a >> 3u32)) + w[i - 7u64] + (turned(b, 17u32) ^ turned(b, 19u32) ^ (b >> 10u32))
+    }
+    let start: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    let h: [u32; 8] = start
+    for i in 0u64..64u64 {
+        let t = h[7] + (turned(h[4], 6u32) ^ turned(h[4], 11u32) ^ turned(h[4], 25u32)) + ((h[4] & h[5]) ^ ((h[4] ^ 0xffffffffu32) & h[6])) + SHA_K[i] + w[i]
+        let v = (turned(h[0], 2u32) ^ turned(h[0], 13u32) ^ turned(h[0], 22u32)) + ((h[0] & h[1]) ^ (h[0] & h[2]) ^ (h[1] & h[2]))
+        h = [t + v, h[0], h[1], h[2], h[3] + t, h[4], h[5], h[6]]
+    }
+    (swapped(h[0] + start[0]).to_u64() | (swapped(h[1] + start[1]).to_u64() << 32u32)).cast_signed()
+}
+
+/// @derived net/minecraft/util/LinearCongruentialGenerator.next
+@inline(always) @overflow(wrap)
+priv fn stirred(v: i64, by: i64) -> i64 { v * (v * 6364136223846793005i64 + 1442695040888963407i64) + by }
+
+/// @derived net/minecraft/world/level/biome/BiomeManager.getFiddle
+@inline(always)
+priv fn fiddle(v: i64) -> f64 { (((v >> 24) & 1023i64).to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// The cell, by its cell coordinates, whose biome a block has.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+/// @derived net/minecraft/world/level/biome/BiomeManager.getFiddledDistance
+pub fn block_cell(seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let qx: i32 = (x - 2) >> 2
+    let qy: i32 = (y - 2) >> 2
+    let qz: i32 = (z - 2) >> 2
+    let fx: f64 = ((x - 2) & 3).to_f64() / 4.0
+    let fy: f64 = ((y - 2) & 3).to_f64() / 4.0
+    let fz: f64 = ((z - 2) & 3).to_f64() / 4.0
+    let best: (i32, i32, i32) = (qx, qy, qz)
+    let least: f64 = 1.0e300
+    for i in 0i32..8 {
+        let ax: i32 = i >> 2
+        let ay: i32 = (i >> 1) & 1
+        let az: i32 = i & 1
+        let cx: i64 = (qx + ax).to_i64()
+        let cy: i64 = (qy + ay).to_i64()
+        let cz: i64 = (qz + az).to_i64()
+        let v = stirred(stirred(stirred(stirred(stirred(stirred(seed, cx), cy), cz), cx), cy), cz)
+        let dx: f64 = fx - ax.to_f64() + fiddle(v)
+        v = stirred(v, seed)
+        let dy: f64 = fy - ay.to_f64() + fiddle(v)
+        v = stirred(v, seed)
+        let dz: f64 = fz - az.to_f64() + fiddle(v)
+        let far: f64 = dz * dz + dy * dy + dx * dx
+        if least > far {
+            least = far
+            best = (qx + ax, qy + ay, qz + az)
+        }
+    }
+    best
+}
+
+/// The noises of temperature, the same in every world.
+pub struct Warmth {
+    height: worldgen.EndSimplexNoise
+    frozen: Vec<worldgen.EndSimplexNoise>
+    info: worldgen.EndSimplexNoise
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.<init>
+priv fn simplex(mut r: worldgen.LegacyRandomSource) -> worldgen.EndSimplexNoise {
+    let xo: f64 = r.next_double() * 256.0
+    let yo: f64 = r.next_double() * 256.0
+    let zo: f64 = r.next_double() * 256.0
+    let p: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 { p.push(i.to_u8()) }
+    for i in 0u64..256u64 {
+        let j: u64 = i + r.next_int_bound((256u64 - i).to_u32()).to_u64()
+        let kept: u8 = p[i]
+        p[i] = p[j]
+        p[j] = kept
+    }
+    worldgen.EndSimplexNoise { p: move p, xo, yo, zo }
+}
+
+/// @derived net/minecraft/world/level/biome/Biome.<clinit>
+pub fn Warmth.new() -> Warmth {
+    let a = worldgen.LegacyRandomSource.from_seed(1234i64)
+    let b = worldgen.LegacyRandomSource.from_seed(3456i64)
+    let c = worldgen.LegacyRandomSource.from_seed(2345i64)
+    let frozen: Vec<worldgen.EndSimplexNoise> = []
+    for _ in 0..3 { frozen.push(simplex(mut b)) }
+    Warmth { height: simplex(mut a), frozen, info: simplex(mut c) }
+}
+
+/// The temperature of a block in a biome, given by its place in `BIOME_NAMES`.
+///
+/// @derived net/minecraft/world/level/biome/Biome.getHeightAdjustedTemperature
+/// @derived net/minecraft/world/level/biome/Biome$TemperatureModifier$2.modifyTemperature
+pub fn Warmth.at(t: Warmth, biome: u8, x: i32, y: i32, z: i32) -> f32 {
+    let base: f32 = BIOME_TEMPERATURE[biome.to_u64()]
+    if BIOME_FROZEN[biome.to_u64()] == 1u8 {
+        let sum: f64 = 0.0
+        let input: f64 = 1.0
+        let value: f64 = 1.0 / 7.0
+        for i in 0u64..3u64 {
+            sum += t.frozen[i].get_value_2d(x.to_f64() * 0.05 * input, z.to_f64() * 0.05 * input) * value
+            input /= 2.0
+            value *= 2.0
+        }
+        if sum * 7.0 + t.info.get_value_2d(x.to_f64() * 0.2, z.to_f64() * 0.2) < 0.3 && t.info.get_value_2d(x.to_f64() * 0.09, z.to_f64() * 0.09) < 0.8 { base = 0.2f32 }
+    }
+    if y <= 80 { return base }
+    let bump: f32 = (t.height.get_value_2d((x.to_f32() / 8.0f32).to_f64(), (z.to_f32() / 8.0f32).to_f64()) * 8.0).to_f32()
+    base - (bump + y.to_f32() - 80.0f32) * 0.05f32 / 40.0f32
+}

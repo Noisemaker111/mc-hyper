@@ -14,6 +14,9 @@ pub struct Climate {
     w: Vec<i32>
     /// The leaf the last search ended on, which wins a tie.
     last: i64
+    /// Biomes of the chunks last asked for, 1,536 cells each, and which chunks they are.
+    kept: Vec<u8>
+    kept_keys: Vec<i64>
 }
 
 /// @derived net/minecraft/world/level/biome/Climate$RTree.buildParameterSpace
@@ -63,6 +66,8 @@ pub fn Climate.new(seed: i64) -> Climate {
         m: Vec.filled<f64>(CLIMATE_DOUBLES, 0.0),
         w: Vec.filled<i32>(CLIMATE_INTS, 0),
         last: -1i64,
+        kept: Vec.filled<u8>(1572864u64, 0u8),
+        kept_keys: Vec.filled<i64>(1024u64, std.i64.MIN),
     }
 }
 
@@ -107,6 +112,16 @@ pub fn Climate.biome_at(mut c: Climate, climate: [f64], y: i32) -> u8 {
     c.biome[c.last.to_u64()]
 }
 
+/// The biome of the cell a block is in, as a place in `BIOME_NAMES`.
+///
+/// @derived net/minecraft/world/level/biome/MultiNoiseBiomeSource.getNoiseBiome
+pub fn Climate.at_block(mut c: Climate, x: i32, y: i32, z: i32) -> u8 {
+    let xs: [i32; 16] = [(x >> 2) * 4; 16]
+    let zs: [i32; 16] = [(z >> 2) * 4; 16]
+    let climate = c.columns(xs, zs)
+    c.biome_at(climate[0u64..6u64], (y >> 2) * 4)
+}
+
 /// A chunk's biomes from y -64 up, `y` then `z` then `x`, as places in `BIOME_NAMES`.
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
@@ -118,6 +133,8 @@ pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
         zs[i] = cz * 16 + (i >> 2u32).to_i64().to_i32() * 4
     }
     let climate = c.columns(xs, zs)
+    // A tie goes to the biome found last; no chunk's answer may hang on which was asked before it.
+    c.last = -1i64
     let out: Vec<u8> = Vec.filled<u8>(1536u64, 0u8)
     for section in 0u64..24u64 {
         // The game's order inside a section, which decides ties: x, y, z.
@@ -132,6 +149,72 @@ pub fn Climate.chunk_biomes(mut c: Climate, cx: i32, cz: i32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A chunk's biome cells with one more on every side, each as its own chunk has it.
+pub struct BiomeField {
+    /// The first cell along x and z.
+    x: i32
+    z: i32
+    /// 96 layers of 6 x 6 cells, `y` then `z` then `x`.
+    cells: Vec<u8>
+}
+
+/// The cells of a chunk and round it.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.getUncachedNoiseBiome
+pub fn Climate.field(mut c: Climate, cx: i32, cz: i32) -> BiomeField {
+    let f = BiomeField { x: cx * 4 - 1, z: cz * 4 - 1, cells: Vec.filled<u8>(3456u64, 0u8) }
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            let place = c.remember(cx + dx, cz + dz)
+            for z in 0i32..4 {
+                for x in 0i32..4 {
+                    let fx: i32 = dx * 4 + x + 1
+                    let fz: i32 = dz * 4 + z + 1
+                    if fx < 0 || fx > 5 || fz < 0 || fz > 5 { continue }
+                    let to: u64 = (fz * 6 + fx).to_i64().to_u64()
+                    let from: u64 = place * 1536u64 + (z * 4 + x).to_i64().to_u64()
+                    for up in 0u64..96u64 { f.cells[up * 36u64 + to] = c.kept[from + up * 16u64] }
+                }
+            }
+        }
+    }
+    f
+}
+
+/// Works out a chunk's biomes unless they are still kept, and says where they are.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
+priv fn Climate.remember(mut c: Climate, cx: i32, cz: i32) -> u64 {
+    // A 32 x 32 window: neighbours never push each other out.
+    let place: u64 = ((cz & 31) * 32 + (cx & 31)).to_i64().to_u64()
+    let key: i64 = (cx.to_i64() << 32) | (cz.to_i64() & 0xffffffffi64)
+    if c.kept_keys[place] != key {
+        let cells = c.chunk_biomes(cx, cz)
+        for i in 0u64..1536u64 { c.kept[place * 1536u64 + i] = cells[i] }
+        c.kept_keys[place] = key
+    }
+    place
+}
+
+/// The biome of a cell, by its cell coordinates; above and below the world it is the last one inside.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.getNoiseBiome
+pub fn BiomeField.at(f: BiomeField, x: i32, y: i32, z: i32) -> u8 {
+    let up: i32 = if y < -16 { 0 } else if y > 79 { 95 } else { y + 16 }
+    f.cells[(up * 36 + (z - f.z) * 6 + x - f.x).to_i64().to_u64()]
+}
+
+/// The biome of a cell and the seven past it, when they all have the same: then where in them a block is does not matter.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+pub fn BiomeField.one_biome(f: BiomeField, x: i32, y: i32, z: i32) -> Option<u8> {
+    if y < -16 || y > 78 { return .None }
+    let at: u64 = ((y + 16) * 36 + (z - f.z) * 6 + x - f.x).to_i64().to_u64()
+    let c = f.cells[at..at + 44u64]
+    let b: u8 = c[0]
+    if c[1] == b && c[6] == b && c[7] == b && c[36] == b && c[37] == b && c[42] == b && c[43] == b { .Some(b) } else { .None }
 }
 
 /// The heights to look at from `y`: 64 apart, nearest first, the one above before the one below.

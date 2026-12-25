@@ -1,0 +1,356 @@
+/// The shape of the ground: stock's density, aquifers and ore veins, run by the kernels of `blood-dropin` on the tables of
+/// `ground_1211.blood`. The surface that covers it is in `surface.blood`.
+namespace overworld
+
+/// A chunk's aquifer grid: 3 x 35 x 3.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.<init>
+const SLOTS: u64 = 315
+
+/// How many rough surface heights are kept.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.preliminarySurfaceLevel
+const KNOWN_COLUMNS: u64 = 16384
+
+/// `dropin`'s marks for a fluid level nobody asked for and one it asks for.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.getAquiferStatus
+const LEVEL_UNKNOWN: i32 = -2147483648
+
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.getAquiferStatus
+const LEVEL_WANTED: i32 = -2147483647
+
+/// How far around an aquifer's centre the ground is looked at, in chunks; the centre itself first.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.SURFACE_SAMPLING_OFFSETS_IN_CHUNKS
+const AROUND: [(i32, i32); 13] = [(0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1)]
+
+/// One world's ground, and the last chunk made with it.
+pub struct Ground {
+    seed: i64
+    noises: NoiseTable
+    fluids: NoiseTable
+    covers: NoiseTable
+    random: worldgen.XoroshiroPositionalFactory
+    aquifer: worldgen.XoroshiroPositionalFactory
+    ore: [i64; 2]
+    gradients: Vec<worldgen.XoroshiroPositionalFactory>
+    clay: Vec<u16>
+    warmth: Warmth
+    sines: Vec<f32>
+    /// By state: whether a cave can cut it. By place: whether one tried.
+    carvable: Vec<bool>
+    carved: Vec<bool>
+    /// Whether the fluid an aquifer last gave should run on.
+    running: bool
+    zoom: i64
+    /// The fluid of an open world at each height, from one below the bottom, and what each block id is.
+    global: Vec<u8>
+    flags: Vec<u8>
+    // work space of the kernels
+    m: Vec<f64>
+    w: Vec<i32>
+    flats: Vec<f64>
+    corners: Vec<f64>
+    density: Vec<f64>
+    kind: Vec<u8>
+    ids: Vec<u8>
+    keep: Vec<f64>
+    levels: Vec<i32>
+    centre: Vec<i32>
+    status: Vec<i32>
+    cover_m: Vec<f64>
+    cover_w: Vec<i32>
+    /// Rough surface heights already worked out, each column in the one place it can be.
+    level_keys: Vec<i64>
+    level_values: Vec<i32>
+    pub cx: i32
+    pub cz: i32
+    /// The chunk's block states, `y` then `z` then `x`, from y -64.
+    pub blocks: Vec<u16>
+    /// The first air above each column, `z` then `x`.
+    pub heights: Vec<i32>
+    /// Fluids the game lets run when the chunk is first used, as places in `blocks`.
+    pub unsettled: Vec<u32>
+}
+
+/// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+pub fn Ground.new(seed: i64) -> Ground {
+    let random = world_random(seed)
+    let water = random.from_hash_of("minecraft:aquifer")
+    let vein = random.from_hash_of("minecraft:ore")
+    let ore = vein.fork_positional()
+    let gradients: Vec<worldgen.XoroshiroPositionalFactory> = []
+    for i in 0u64..RULE_RANDOMS.len() {
+        let own = random.from_hash_of(RULE_RANDOMS[i])
+        gradients.push(own.fork_positional())
+    }
+    let global: Vec<u8> = Vec.with_capacity<u8>(385u64)
+    for y in -65i32..320 { global.push(if y < -54 { 8u8 } else if y < 63 { 9u8 } else { 0u8 }) }
+    let flags: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+    flags[8] = 5u8
+    flags[9] = 6u8
+    let carvable: Vec<bool> = Vec.filled<bool>(32768u64, false)
+    for i in 0u64..CARVABLE.len() / 2u64 {
+        for s in CARVABLE[i * 2u64]..CARVABLE[i * 2u64 + 1u64] { carvable[s.to_u64()] = true }
+    }
+    Ground {
+        seed,
+        noises: NoiseTable.new(random, GROUND_NOISES[0..GROUND_NOISES.len()]),
+        fluids: NoiseTable.new(random, FLUID_NOISES[0..FLUID_NOISES.len()]),
+        covers: NoiseTable.new(random, SURFACE_NOISES[0..SURFACE_NOISES.len()]),
+        random,
+        aquifer: water.fork_positional(),
+        ore: [ore.seed_lo.cast_signed(), ore.seed_hi.cast_signed()],
+        gradients,
+        clay: clay_bands(random),
+        warmth: Warmth.new(),
+        sines: sine_table(),
+        carvable,
+        carved: Vec.filled<bool>(98304u64, false),
+        running: false,
+        zoom: zoom_seed(seed),
+        global,
+        flags,
+        m: Vec.filled<f64>(GROUND_DOUBLES, 0.0),
+        w: Vec.filled<i32>(GROUND_INTS, 0),
+        flats: Vec.filled<f64>(GROUND_FLATS * 25u64, 0.0),
+        corners: Vec.filled<f64>(GROUND_CORNERS * 25u64 * 49u64, 0.0),
+        density: Vec.filled<f64>(98304u64, 0.0),
+        kind: Vec.filled<u8>(768u64, 0u8),
+        ids: Vec.filled<u8>(98304u64, 0u8),
+        keep: Vec.filled<f64>(GROUND_SURFACE_VALUES, 0.0),
+        levels: Vec.filled<i32>(GROUND_COLUMNS, 0),
+        centre: Vec.filled<i32>(SLOTS * 3u64, 0),
+        status: Vec.filled<i32>(SLOTS * 2u64, 0),
+        cover_m: Vec.filled<f64>(SURFACE_DOUBLES, 0.0),
+        cover_w: Vec.filled<i32>(SURFACE_INTS, 0),
+        level_keys: Vec.filled<i64>(KNOWN_COLUMNS, std.i64.MIN),
+        level_values: Vec.filled<i32>(KNOWN_COLUMNS, 0),
+        cx: 0,
+        cz: 0,
+        blocks: Vec.filled<u16>(98304u64, 0u16),
+        heights: Vec.filled<i32>(256u64, -64),
+        unsettled: [],
+    }
+}
+
+/// What every kernel is told of a chunk: 4 x 48 x 4 cells of 4 x 8 x 4 blocks.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.<init>
+priv fn shape(cx: i32, cz: i32) -> [i32; 16] { [252, cx * 4, cz * 4, 5, 4, 8, 5, 49, 4, 4, 48, cx * 16, -64, cz * 16, GROUND_BLOCK_COORDS, 0] }
+
+/// @derived net/minecraft/server/level/ColumnPos.asLong
+@inline(always)
+priv fn column_key(x: i32, z: i32) -> i64 { (x.to_i64() << 32) | (z.to_i64() & 0xffffffffi64) }
+
+/// Where a column's height is kept.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.preliminarySurfaceLevel
+@inline(always) @overflow(wrap)
+priv fn column_place(key: i64) -> u64 { (key.cast_unsigned() * 0x9E3779B97F4A7C15u64) >> 50u32 }
+
+/// Works out the rough surface of up to `GROUND_COLUMNS` columns, `x` then `z` for each.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.computePreliminarySurfaceLevel
+priv fn Ground.work_out(mut g: Ground, wanted: [i32]) {
+    dropin.surface_levels(shape(g.cx, g.cz), GROUND_CODE, GROUND_K, GROUND_REGIONS, GROUND_NOISE, g.noises.octaves.view_of(), g.noises.permutations.view_of(), GROUND_SPLINES,
+        GROUND_SPLINE_VALUES, GROUND_SURFACE, GROUND_SURFACE_OUTS, wanted, mut g.keep, mut g.m, mut g.w, mut g.levels)
+    for i in 0u64..wanted.len() / 2u64 {
+        let key = column_key(wanted[i * 2u64], wanted[i * 2u64 + 1u64])
+        g.level_keys[column_place(key)] = key
+        g.level_values[column_place(key)] = g.levels[i]
+    }
+}
+
+/// How high the ground roughly is at a block's column.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.preliminarySurfaceLevel
+pub fn Ground.rough_level(mut g: Ground, x: i32, z: i32) -> i32 {
+    let ax: i32 = (x >> 2) * 4
+    let az: i32 = (z >> 2) * 4
+    let key = column_key(ax, az)
+    if g.level_keys[column_place(key)] != key {
+        let one: [i32; 2] = [ax, az]
+        g.work_out(one)
+    }
+    g.level_values[column_place(key)]
+}
+
+/// Notes a column whose rough surface will be asked for.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.preliminarySurfaceLevel
+priv fn Ground.want_level(mut g: Ground, mut wanted: Vec<i32>, x: i32, z: i32) {
+    let ax: i32 = (x >> 2) * 4
+    let az: i32 = (z >> 2) * 4
+    let key = column_key(ax, az)
+    if g.level_keys[column_place(key)] == key { return }
+    for i in 0u64..wanted.len() / 2u64 {
+        if wanted[i * 2u64] == ax && wanted[i * 2u64 + 1u64] == az { return }
+    }
+    wanted.push(ax)
+    wanted.push(az)
+    if wanted.len() == GROUND_COLUMNS * 2u64 {
+        g.work_out(wanted.view_of())
+        wanted.clear()
+    }
+}
+
+/// The open world's fluid at a height: its level, and its block id.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.createFluidPicker
+@inline(always)
+priv fn open_fluid(y: i32) -> (i32, i32) { if y < -54 { (-54, 8) } else { (63, 9) } }
+
+/// @derived net/minecraft/util/Mth.map
+@inline(always)
+priv fn mapped(v: f64, a: f64, b: f64, c: f64, d: f64) -> f64 { c + (v - a) / (b - a) * (d - c) }
+
+/// One of the four fluid noises at a point.
+///
+/// @derived net/minecraft/world/level/levelgen/DensityFunctions$Noise.compute
+fn Ground.fluid_noise(mut g: Ground, which: u64, x: i32, y: i32, z: i32) -> f64 {
+    g.m[0] = x.to_f64()
+    g.m[64] = y.to_f64()
+    g.m[128] = z.to_f64()
+    let one: [i32; 8] = [64, 0, 0, 0, 4, 8, 0, 0]
+    dropin.probe(one, FLUID_CODE, FLUID_K, FLUID_REGIONS, FLUID_NOISE, g.fluids.octaves.view_of(), g.fluids.permutations.view_of(), FLUID_SPLINES, FLUID_SPLINE_VALUES, 1u64, mut g.m, mut g.w)
+    g.m[FLUID_OUT[which].to_i64().to_u64()]
+}
+
+/// Whether the deep dark's climate is at a block. Inside the chunk the game has it once per 4 x 4 columns.
+///
+/// @derived net/minecraft/world/level/biome/OverworldBiomeBuilder.isDeepDarkRegion
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk$FlatCache.compute
+priv fn Ground.deep_dark(g: Ground, mut climate: Climate, x: i32, y: i32, z: i32) -> bool {
+    let qx: i32 = (x >> 2) - g.cx * 4
+    let qz: i32 = (z >> 2) - g.cz * 4
+    let cached: bool = qx >= 0 && qx < 5 && qz >= 0 && qz < 5
+    let xs: [i32; 16] = [if cached { (x >> 2) * 4 } else { x }; 16]
+    let zs: [i32; 16] = [if cached { (z >> 2) * 4 } else { z }; 16]
+    let v = climate.columns(xs, zs)
+    v[3] < (-0.225f32).to_f64() && depth_at(y) + v[4] > 0.9f32.to_f64()
+}
+
+/// The fluid of one aquifer: its level and block id.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeFluid
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSurfaceLevel
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeRandomizedFluidSurfaceLevel
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeFluidType
+fn Ground.aquifer_fluid(mut g: Ground, mut climate: Climate, x: i32, y: i32, z: i32) -> (i32, i32) {
+    let (open_level, open_id) = open_fluid(y)
+    let lowest: i32 = std.i32.MAX
+    let under_water = false
+    for i in 0u64..13u64 {
+        let (ox, oz) = AROUND[i]
+        let rough = g.rough_level(x + ox * 16, z + oz * 16)
+        // A column with no rough surface has the largest height, and the game's sum wraps.
+        let top: i32 = if rough == std.i32.MAX { -2147483641 } else { rough + 8 }
+        if i == 0u64 && y - 12 > top { return (open_level, open_id) }
+        let above: bool = y + 12 > top
+        if above || i == 0u64 {
+            let (level, id) = open_fluid(top)
+            if top < level {
+                if i == 0u64 { under_water = true }
+                if above { return (level, id) }
+            }
+        }
+        if rough < lowest { lowest = rough }
+    }
+    let some: f64 = -1.0
+    let full: f64 = -1.0
+    if !g.deep_dark(mut climate, x, y, z) {
+        let under: f64 = (lowest.to_i64() + 8i64 - y.to_i64()).to_f64() / 64.0
+        let near: f64 = if !under_water { 0.0 } else if under < 0.0 { 1.0 } else if under > 1.0 { 0.0 } else { 1.0 + under * (0.0 - 1.0) }
+        let noise = g.fluid_noise(0u64, x, y, z)
+        let flood: f64 = if noise < -1.0 { -1.0 } else if noise > 1.0 { 1.0 } else { noise }
+        some = flood - mapped(near, 1.0, 0.0, -0.8, 0.4)
+        full = flood - mapped(near, 1.0, 0.0, -0.3, 0.8)
+    }
+    let forty: i32 = std.f64.floor(y.to_f64() / 40.0).to_i32()
+    let level: i32 = if full > 0.0 { open_level } else if some > 0.0 {
+        let spread = g.fluid_noise(1u64, x >> 4, forty, z >> 4) * 10.0
+        let own: i32 = forty * 40 + 20 + std.f64.floor(spread / 3.0).to_i32() * 3
+        if lowest < own { lowest } else { own }
+    } else { WAY_BELOW }
+    if level <= -10 && level != WAY_BELOW && open_id != 8 && std.f64.abs(g.fluid_noise(2u64, x >> 6, forty, z >> 6)) > 0.3 { return (level, 8) }
+    (level, open_id)
+}
+
+/// Fills in the aquifers the chunk's open blocks can ask for.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
+priv fn Ground.fill_aquifers(mut g: Ground, mut climate: Climate, q: [i32; 6]) {
+    for i in 0u64..SLOTS {
+        g.status[i * 2u64] = LEVEL_UNKNOWN
+        g.status[i * 2u64 + 1u64] = 0
+        let at: i32 = i.to_i64().to_i32()
+        let ax: i32 = q[0] + at % 3
+        let az: i32 = q[2] + at / 3 % 3
+        let ay: i32 = q[1] + at / 9
+        let r = g.aquifer.at(ax, ay, az)
+        g.centre[i * 3u64] = ax * 16 + r.next_int_bound(10u32).to_i64().to_i32()
+        g.centre[i * 3u64 + 1u64] = ay * 12 + r.next_int_bound(9u32).to_i64().to_i32()
+        g.centre[i * 3u64 + 2u64] = az * 16 + r.next_int_bound(10u32).to_i64().to_i32()
+    }
+    if dropin.aquifer_wants(shape(g.cx, g.cz), q, g.global.view_of(), g.flags.view_of(), g.density.view_of(), g.kind.view_of(), mut g.status) == 0i64 { return }
+    let wanted: Vec<i32> = []
+    for pass in 0..2 {
+        for i in 0u64..SLOTS {
+            if g.status[i * 2u64] != LEVEL_WANTED { continue }
+            let x = g.centre[i * 3u64]
+            let z = g.centre[i * 3u64 + 2u64]
+            if pass == 0 { g.want_level(mut wanted, x, z) } else if g.centre[i * 3u64 + 1u64] - 20 <= g.rough_level(x, z) {
+                for o in 1u64..13u64 {
+                    let (ox, oz) = AROUND[o]
+                    g.want_level(mut wanted, x + ox * 16, z + oz * 16)
+                }
+            }
+        }
+        if wanted.len() > 0u64 { g.work_out(wanted.view_of()) }
+        wanted.clear()
+    }
+    for i in 0u64..SLOTS {
+        if g.status[i * 2u64] != LEVEL_WANTED { continue }
+        let (level, id) = g.aquifer_fluid(mut climate, g.centre[i * 3u64], g.centre[i * 3u64 + 1u64], g.centre[i * 3u64 + 2u64])
+        g.status[i * 2u64] = level
+        g.status[i * 2u64 + 1u64] = id
+    }
+}
+
+/// Makes a chunk's ground before its surface: stone, veins, water, lava and air.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+pub fn Ground.fill(mut g: Ground, mut climate: Climate, cx: i32, cz: i32) {
+    g.cx = cx
+    g.cz = cz
+    let q: [i32; 6] = [cx - 1, -7, cz - 1, 3, 3, -65]
+    let none: [f64; 1] = [0.0]
+    dropin.fill_density(shape(cx, cz), GROUND_CODE, GROUND_K, GROUND_REGIONS, GROUND_NOISE, g.noises.octaves.view_of(), g.noises.permutations.view_of(), GROUND_SPLINES,
+        GROUND_SPLINE_VALUES, GROUND_OUTS, none[0..0], GROUND_SIGN, GROUND_SURE, mut g.flats, mut g.corners, mut g.m, mut g.w, mut g.density, mut g.kind)
+    g.fill_aquifers(mut climate, q)
+    dropin.fill_blocks(shape(cx, cz), GROUND_CODE, GROUND_K, GROUND_REGIONS, GROUND_NOISE, g.noises.octaves.view_of(), g.noises.permutations.view_of(), GROUND_SPLINES,
+        GROUND_SPLINE_VALUES, g.flats.view_of(), g.corners.view_of(), mut g.m, mut g.w, mut g.density, g.kind.view_of(), GROUND_RESULT, q, -65, g.centre.view_of(), g.status.view_of(),
+        g.global.view_of(), g.flags.view_of(), GROUND_ORE, g.ore, GROUND_BARRIER, mut g.ids)
+    g.unsettled.clear()
+    for i in 0u64..256u64 { g.heights[i] = -64 }
+    let from: u64 = 0u64
+    for x0 in 0u64..4u64 {
+        for z0 in 0u64..4u64 {
+            for down in 0u64..384u64 {
+                let y: u64 = 383u64 - down
+                for x1 in 0u64..4u64 {
+                    for z1 in 0u64..4u64 {
+                        let id: u8 = g.ids[from]
+                        from += 1u64
+                        let column: u64 = (z0 * 4u64 + z1) * 16u64 + x0 * 4u64 + x1
+                        g.blocks[y * 256u64 + column] = GROUND_STATES[(id & 127u8).to_u64()]
+                        if id >= 128u8 { g.unsettled.push((y * 256u64 + column).to_u32()) }
+                        if id != 0u8 && g.heights[column] == -64 { g.heights[column] = y.to_i64().to_i32() - 63 }
+                    }
+                }
+            }
+        }
+    }
+}

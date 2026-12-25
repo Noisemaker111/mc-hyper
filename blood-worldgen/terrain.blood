@@ -483,6 +483,8 @@ pub struct ChunkScratch {
     pub block_entities: Vec<ChunkBlockEntity>
     /// Pre-allocated Jigsaw assembly scratch buffers for zero-alloc on-demand structure assembly.
     pub jigsaw: JigsawScratch
+    /// The caller has put the ground, biomes and `surface_y` in already, so only the rest is added.
+    pub ground_given: bool
 }
 
 pub fn ChunkScratch.new() -> ChunkScratch {
@@ -503,6 +505,7 @@ pub fn ChunkScratch.new() -> ChunkScratch {
         light_queue: Vec.filled<u32>(LIGHT_QUEUE_CAP, 0u32),
         block_entities: Vec.with_capacity<ChunkBlockEntity>(MAX_CHUNK_BLOCK_ENTITIES),
         jigsaw: JigsawScratch.new(),
+        ground_given: false,
     }
 }
 
@@ -998,559 +1001,552 @@ pub fn generate_chunk_into(
     let base_wx: i32 = chunk_x * 16i32
     let base_wz: i32 = chunk_z * 16i32
 
-    let col_offset = scratch.noise.col_offset.slice_mut(0u64, 25u64)
-    let col_factor = scratch.noise.col_factor.slice_mut(0u64, 25u64)
-    let col_jagged = scratch.noise.col_jagged.slice_mut(0u64, 25u64)
-    let col_est_h = scratch.noise.col_est_height.slice_mut(0u64, 25u64)
-    let corners = scratch.noise.corners.slice_mut(0u64, NOISE_CORNER_COUNT)
-    let surf_noise = scratch.noise.col_surface_noise.slice_mut(0u64, 256u64)
-    let aq_levels = scratch.noise.col_aquifer_level.slice_mut(0u64, 256u64)
-    let biomes_out = scratch.biomes.slice_mut(0u64, CHUNK_BIOME_VOLUME)
-    let col_biomes = scratch.col_biomes.slice_mut(0u64, 256u64)
+    if !scratch.ground_given {
+        let col_offset = scratch.noise.col_offset.slice_mut(0u64, 25u64)
+        let col_factor = scratch.noise.col_factor.slice_mut(0u64, 25u64)
+        let col_jagged = scratch.noise.col_jagged.slice_mut(0u64, 25u64)
+        let col_est_h = scratch.noise.col_est_height.slice_mut(0u64, 25u64)
+        let corners = scratch.noise.corners.slice_mut(0u64, NOISE_CORNER_COUNT)
+        let surf_noise = scratch.noise.col_surface_noise.slice_mut(0u64, 256u64)
+        let aq_levels = scratch.noise.col_aquifer_level.slice_mut(0u64, 256u64)
+        let biomes_out = scratch.biomes.slice_mut(0u64, CHUNK_BIOME_VOLUME)
+        let col_biomes = scratch.col_biomes.slice_mut(0u64, 256u64)
 
-    // -----------------------------------------------------------------------
-    // 1. Sample 6-parameter Overworld climate on the 5x5 cell corner grid
-    //    and populate 3D 4x96x4 biome cells (surface + subterranean cave biomes).
-    // -----------------------------------------------------------------------
-    let grid_surf: [f64; 25] = [
-        0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0,
-    ]
-    let grid_aq: [i32; 25] = [
-        63i32, 63i32, 63i32, 63i32, 63i32,
-        63i32, 63i32, 63i32, 63i32, 63i32,
-        63i32, 63i32, 63i32, 63i32, 63i32,
-        63i32, 63i32, 63i32, 63i32, 63i32,
-        63i32, 63i32, 63i32, 63i32, 63i32,
-    ]
+        // 1. Sample 6-parameter Overworld climate on the 5x5 cell corner grid
+        //    and populate 3D 4x96x4 biome cells (surface + subterranean cave biomes).
+        let grid_surf: [f64; 25] = [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+        ]
+        let grid_aq: [i32; 25] = [
+            63i32, 63i32, 63i32, 63i32, 63i32,
+            63i32, 63i32, 63i32, 63i32, 63i32,
+            63i32, 63i32, 63i32, 63i32, 63i32,
+            63i32, 63i32, 63i32, 63i32, 63i32,
+            63i32, 63i32, 63i32, 63i32, 63i32,
+        ]
 
-    for gx in 0u64..5u64 {
-        let wx: i32 = base_wx + (gx * 4u64).to_i32()
-        for gz in 0u64..5u64 {
-            let wz: i32 = base_wz + (gz * 4u64).to_i32()
-            let gidx: u64 = gx * 5u64 + gz
-            let pt = sample_climate(router, wx, 64i32, wz)
-            let (ty, fac, jag) = evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
-            col_offset[gidx] = ty
-            col_factor[gidx] = fac
-            col_jagged[gidx] = jag
-            col_est_h[gidx] = ty
+        for gx in 0u64..5u64 {
+            let wx: i32 = base_wx + (gx * 4u64).to_i32()
+            for gz in 0u64..5u64 {
+                let wz: i32 = base_wz + (gz * 4u64).to_i32()
+                let gidx: u64 = gx * 5u64 + gz
+                let pt = sample_climate(router, wx, 64i32, wz)
+                let (ty, fac, jag) = evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
+                col_offset[gidx] = ty
+                col_factor[gidx] = fac
+                col_jagged[gidx] = jag
+                col_est_h[gidx] = ty
 
-            grid_surf[gidx] = router.surface.sample_2d(wx.to_f64(), wz.to_f64())
-            let fl: f64 = router.aquifer_floodedness.sample_2d(wx.to_f64(), wz.to_f64())
-            let sp: f64 = router.aquifer_spread.sample_2d(wx.to_f64(), wz.to_f64())
-            let aq_y: i32 = if fl > 0.35 {
-                let lv: i32 = 20i32 + floor_i32(sp * 36.0)
-                if lv > SEA_LEVEL { SEA_LEVEL } else if lv < -48i32 { -48i32 } else { lv }
-            } else {
-                LAVA_LEVEL
-            }
-            grid_aq[gidx] = aq_y
-
-            if gx < 4u64 && gz < 4u64 {
-                let surf_b: u8 = classify_biome(pt)
-                let mid_b: u8 = classify_biome_3d(pt, 0i32, surf_b)
-                let deep_b: u8 = classify_biome_3d(pt, -32i32, surf_b)
-                // Vertical biome quart cells:
-                // by_total 0..12 => y = -64..-17 (deep underground / deep_dark)
-                // by_total 12..27 => y = -16..43 (mid underground / lush & dripstone caves)
-                // by_total 27..96 => y = 44..319 (surface & sky)
-                for by_total in 0u64..12u64 {
-                    biomes_out[biome_index(gx, by_total, gz)] = deep_b
-                }
-                for by_total in 12u64..27u64 {
-                    biomes_out[biome_index(gx, by_total, gz)] = mid_b
-                }
-                for by_total in 27u64..96u64 {
-                    biomes_out[biome_index(gx, by_total, gz)] = surf_b
-                }
-                let bx0: u64 = gx * 4u64
-                let bz0: u64 = gz * 4u64
-                for dz in 0u64..4u64 {
-                    let row: u64 = (bz0 + dz) * 16u64 + bx0
-                    col_biomes[row] = surf_b
-                    col_biomes[row + 1u64] = surf_b
-                    col_biomes[row + 2u64] = surf_b
-                    col_biomes[row + 3u64] = surf_b
-                }
-            }
-        }
-    }
-
-    // Bilinearly expand 5x5 surface noise & aquifer levels to 16x16 columns.
-    for cx in 0u64..4u64 {
-        for cz in 0u64..4u64 {
-            let s00: f64 = grid_surf[cx * 5u64 + cz]
-            let s10: f64 = grid_surf[(cx + 1u64) * 5u64 + cz]
-            let s01: f64 = grid_surf[cx * 5u64 + (cz + 1u64)]
-            let s11: f64 = grid_surf[(cx + 1u64) * 5u64 + (cz + 1u64)]
-            let aq: i32 = grid_aq[cx * 5u64 + cz]
-            for dz in 0u64..4u64 {
-                let tz: f64 = dz.to_f64() * 0.25
-                let a: f64 = lerp_f64(tz, s00, s01)
-                let b: f64 = lerp_f64(tz, s10, s11)
-                let lz: u64 = cz * 4u64 + dz
-                for dx in 0u64..4u64 {
-                    let lx: u64 = cx * 4u64 + dx
-                    let idx: u64 = lz * 16u64 + lx
-                    surf_noise[idx] = lerp_f64(dx.to_f64() * 0.25, a, b)
-                    aq_levels[idx] = aq
-                }
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 2. Evaluate 3D Density Function on the 5x97x5 corner grid (4-lane SIMD along Y).
-    // -----------------------------------------------------------------------
-    let max_est_h: f64 = 64.0
-    for gx in 0u64..5u64 {
-        let wx: f64 = (base_wx + (gx * 4u64).to_i32()).to_f64()
-        for gz in 0u64..5u64 {
-            let wz: f64 = (base_wz + (gz * 4u64).to_i32()).to_f64()
-            let gidx: u64 = gx * 5u64 + gz
-            let ty: f64 = col_offset[gidx]
-            let fac: f64 = col_factor[gidx]
-            let jag: f64 = col_jagged[gidx]
-            if ty > max_est_h { max_est_h = ty }
-            let col_base: u64 = corner_index(gx, 0u64, gz)
-            let jag_val: f64 = if jag > 0.0 {
-                abs_f64(router.jagged.sample_2d(wx * 1.5, wz * 1.5)) * jag * 0.04
-            } else {
-                0.0
-            }
-            let cy: u64 = 0u64
-            while cy + 4u64 <= NOISE_CORNERS_Y {
-                let wy0: f64 = (CHUNK_MIN_Y + (cy * 4u64).to_i32()).to_f64()
-                let wy3: f64 = wy0 + 12.0
-                if wy0 > ty + 42.0 {
-                    corners[col_base + cy] = -4.0
-                    corners[col_base + cy + 1u64] = -4.0
-                    corners[col_base + cy + 2u64] = -4.0
-                    corners[col_base + cy + 3u64] = -4.0
-                } else if wy3 <= -60.0 {
-                    corners[col_base + cy] = 4.0
-                    corners[col_base + cy + 1u64] = 4.0
-                    corners[col_base + cy + 2u64] = 4.0
-                    corners[col_base + cy + 3u64] = 4.0
-                } else if wy0 >= ty - 36.0 && wy3 <= ty + 42.0 && wy0 > -58.0 {
-                    let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
-                    let low4 = std.simd.f64x4.to_array(router.base_3d_low.sample_4y_simd(wx * 0.65, yv * std.simd.f64x4.splat(1.1), wz * 0.65))
-                    let high4 = std.simd.f64x4.to_array(router.base_3d_high.sample_4y_simd(wx * 1.25, yv * std.simd.f64x4.splat(1.5), wz * 1.25))
-                    for lane in 0u64..4u64 {
-                        let wy: f64 = wy0 + (lane * 4u64).to_f64()
-                        let ceil_s: f64 = if wy > 256.0 { (wy - 256.0) / 16.0 } else { 0.0 }
-                        let base_g: f64 = (ty - wy) * (0.045 * fac)
-                        let j_add: f64 = if wy > 80.0 { jag_val } else { 0.0 }
-                        let d: f64 = base_g + (low4[lane] * 1.15 + high4[lane] * 0.45) + j_add - ceil_s
-                        if d > 0.0 && wy < ty + 6.0 && !(ty < 58.0 && wy > ty - 6.0) {
-                            let cheese_raw: f64 = router.cave_cheese.sample(wx * 1.0, wy * 1.5, wz * 1.0)
-                            let depth_bias: f64 = if wy < 20.0 { 0.27 } else { 0.34 + (wy - 20.0) * 0.004 }
-                            let cd: f64 = cheese_raw + depth_bias
-                            if cd < 0.0 {
-                                let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.35 } else { 0.0 }
-                                let carved: f64 = cd * 2.2 + fc
-                                if carved < d { d = carved }
-                            }
-                            let s1: f64 = abs_f64(router.spaghetti_1.sample(wx * 1.8, wy * 2.4, wz * 1.8))
-                            let s2: f64 = abs_f64(router.spaghetti_2.sample(wx * 1.8, wy * 2.4, wz * 1.8))
-                            let spag: f64 = s1 + s2
-                            let th: f64 = if wy < 40.0 { 0.145 } else { 0.115 }
-                            if spag < th {
-                                let ent: f64 = router.cave_entrance.sample(wx * 0.75, wy * 0.5, wz * 0.75)
-                                if ent > -0.45 {
-                                    let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.45 } else { 0.0 }
-                                    let tun: f64 = (spag - th) * 8.0 + fc
-                                    if tun < d { d = tun }
-                                }
-                            }
-                        }
-                        corners[col_base + cy + lane] = d
-                    }
-                } else if wy0 > -58.0 && wy3 < ty - 36.0 {
-                    let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
-                    let ch4 = std.simd.f64x4.to_array(router.cave_cheese.sample_4y_simd(wx, yv * std.simd.f64x4.splat(1.5), wz))
-                    let s1_4 = std.simd.f64x4.to_array(router.spaghetti_1.sample_4y_simd(wx * 1.8, yv * std.simd.f64x4.splat(2.4), wz * 1.8))
-                    let s2_4 = std.simd.f64x4.to_array(router.spaghetti_2.sample_4y_simd(wx * 1.8, yv * std.simd.f64x4.splat(2.4), wz * 1.8))
-                    for lane in 0u64..4u64 {
-                        let wy: f64 = wy0 + (lane * 4u64).to_f64()
-                        let d: f64 = (ty - wy) * (0.045 * fac)
-                        if d > 0.0 && !(ty < 58.0 && wy > ty - 6.0) {
-                            let depth_bias: f64 = if wy < 20.0 { 0.27 } else { 0.34 + (wy - 20.0) * 0.004 }
-                            let cd: f64 = ch4[lane] + depth_bias
-                            if cd < 0.0 {
-                                let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.35 } else { 0.0 }
-                                let carved: f64 = cd * 2.2 + fc
-                                if carved < d { d = carved }
-                            }
-                            let spag: f64 = abs_f64(s1_4[lane]) + abs_f64(s2_4[lane])
-                            let th: f64 = if wy < 40.0 { 0.145 } else { 0.115 }
-                            if spag < th {
-                                let ent: f64 = router.cave_entrance.sample(wx * 0.75, wy * 0.5, wz * 0.75)
-                                if ent > -0.45 {
-                                    let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.45 } else { 0.0 }
-                                    let tun: f64 = (spag - th) * 8.0 + fc
-                                    if tun < d { d = tun }
-                                }
-                            }
-                        }
-                        corners[col_base + cy + lane] = d
-                    }
+                grid_surf[gidx] = router.surface.sample_2d(wx.to_f64(), wz.to_f64())
+                let fl: f64 = router.aquifer_floodedness.sample_2d(wx.to_f64(), wz.to_f64())
+                let sp: f64 = router.aquifer_spread.sample_2d(wx.to_f64(), wz.to_f64())
+                let aq_y: i32 = if fl > 0.35 {
+                    let lv: i32 = 20i32 + floor_i32(sp * 36.0)
+                    if lv > SEA_LEVEL { SEA_LEVEL } else if lv < -48i32 { -48i32 } else { lv }
                 } else {
-                    for lane in 0u64..4u64 {
-                        let wy: f64 = wy0 + (lane * 4u64).to_f64()
-                        corners[col_base + cy + lane] = eval_density_corner(router, wx, wy, wz, ty, fac, jag)
+                    LAVA_LEVEL
+                }
+                grid_aq[gidx] = aq_y
+
+                if gx < 4u64 && gz < 4u64 {
+                    let surf_b: u8 = classify_biome(pt)
+                    let mid_b: u8 = classify_biome_3d(pt, 0i32, surf_b)
+                    let deep_b: u8 = classify_biome_3d(pt, -32i32, surf_b)
+                    // Vertical biome quart cells:
+                    // by_total 0..12 => y = -64..-17 (deep underground / deep_dark)
+                    // by_total 12..27 => y = -16..43 (mid underground / lush & dripstone caves)
+                    // by_total 27..96 => y = 44..319 (surface & sky)
+                    for by_total in 0u64..12u64 {
+                        biomes_out[biome_index(gx, by_total, gz)] = deep_b
+                    }
+                    for by_total in 12u64..27u64 {
+                        biomes_out[biome_index(gx, by_total, gz)] = mid_b
+                    }
+                    for by_total in 27u64..96u64 {
+                        biomes_out[biome_index(gx, by_total, gz)] = surf_b
+                    }
+                    let bx0: u64 = gx * 4u64
+                    let bz0: u64 = gz * 4u64
+                    for dz in 0u64..4u64 {
+                        let row: u64 = (bz0 + dz) * 16u64 + bx0
+                        col_biomes[row] = surf_b
+                        col_biomes[row + 1u64] = surf_b
+                        col_biomes[row + 2u64] = surf_b
+                        col_biomes[row + 3u64] = surf_b
                     }
                 }
-                cy += 4u64
-            }
-            while cy < NOISE_CORNERS_Y {
-                let wy: f64 = (CHUNK_MIN_Y + (cy * 4u64).to_i32()).to_f64()
-                corners[col_base + cy] = eval_density_corner(router, wx, wy, wz, ty, fac, jag)
-                cy += 1u64
             }
         }
-    }
 
-    // -----------------------------------------------------------------------
-    // 3. SIMD 4x4x4 Trilinear Interpolation -> 98,304 Voxels.
-    // -----------------------------------------------------------------------
-    let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
-    let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
-    let corners_ro = scratch.noise.corners.view_of()
-    let aq_ro = scratch.noise.col_aquifer_level.view_of()
-    let max_active_cy_i32: i32 = (floor_i32(max_est_h) + 48i32 - CHUNK_MIN_Y) / 4i32 + 1i32
-    let max_active_cy: u64 = if max_active_cy_i32 < 36i32 {
-        36u64
-    } else if max_active_cy_i32.to_u64() > NOISE_CELLS_Y {
-        NOISE_CELLS_Y
-    } else {
-        max_active_cy_i32.to_u64()
-    }
-
-    let first_sky_sec: u64 = (max_active_cy * 4u64 + 15u64) / 16u64
-    for si in first_sky_sec..SECTIONS_PER_CHUNK {
-        let base_s: u64 = si << 12u64
-        for k in 0u64..SECTION_VOLUME {
-            blocks[base_s + k] = BLOCK_AIR
+        // Bilinearly expand 5x5 surface noise & aquifer levels to 16x16 columns.
+        for cx in 0u64..4u64 {
+            for cz in 0u64..4u64 {
+                let s00: f64 = grid_surf[cx * 5u64 + cz]
+                let s10: f64 = grid_surf[(cx + 1u64) * 5u64 + cz]
+                let s01: f64 = grid_surf[cx * 5u64 + (cz + 1u64)]
+                let s11: f64 = grid_surf[(cx + 1u64) * 5u64 + (cz + 1u64)]
+                let aq: i32 = grid_aq[cx * 5u64 + cz]
+                for dz in 0u64..4u64 {
+                    let tz: f64 = dz.to_f64() * 0.25
+                    let a: f64 = lerp_f64(tz, s00, s01)
+                    let b: f64 = lerp_f64(tz, s10, s11)
+                    let lz: u64 = cz * 4u64 + dz
+                    for dx in 0u64..4u64 {
+                        let lx: u64 = cx * 4u64 + dx
+                        let idx: u64 = lz * 16u64 + lx
+                        surf_noise[idx] = lerp_f64(dx.to_f64() * 0.25, a, b)
+                        aq_levels[idx] = aq
+                    }
+                }
+            }
         }
-    }
 
-    let seed_i64: i64 = router.seed
-    for cell_y in 0u64..max_active_cy {
-        let y0_rel: u64 = cell_y * 4u64
-        let y0_world: i32 = CHUNK_MIN_Y + y0_rel.to_i32()
-        for cell_x in 0u64..4u64 {
-            let x0: u64 = cell_x * 4u64
-            for cell_z in 0u64..4u64 {
-                let z0: u64 = cell_z * 4u64
-                interpolate_cell_4x4x4_simd(corners_ro, cell_x, cell_y, cell_z, mut cell_d)
-
-                let di: u64 = 0u64
-                for dy in 0u64..4u64 {
-                    let y_rel: u64 = y0_rel + dy
-                    let wy: i32 = y0_world + dy.to_i32()
-                    let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
-
-                    for dz in 0u64..4u64 {
-                        let lz: u64 = z0 + dz
-                        let row_off: u64 = sec_y_off | (lz << 4u64) | x0
-                        let col_row: u64 = lz * 16u64 + x0
-                        for dx in 0u64..4u64 {
-                            let dens: f64 = cell_d[di]
-                            di += 1u64
-                            let lx: u64 = x0 + dx
-                            let wx: i32 = base_wx + lx.to_i32()
-                            let wz: i32 = base_wz + lz.to_i32()
-
-                            let blk: u16 = if wy == CHUNK_MIN_Y {
-                                BLOCK_BEDROCK
-                            } else if wy <= -60i32 {
-                                let thresh: u64 = ((wy - CHUNK_MIN_Y).to_u64()) * 204u64
-                                if pos_hash_10(seed_i64, wx, wy, wz) >= thresh {
-                                    BLOCK_BEDROCK
-                                } else {
-                                    BLOCK_DEEPSLATE
+        // 2. Evaluate 3D Density Function on the 5x97x5 corner grid (4-lane SIMD along Y).
+        let max_est_h: f64 = 64.0
+        for gx in 0u64..5u64 {
+            let wx: f64 = (base_wx + (gx * 4u64).to_i32()).to_f64()
+            for gz in 0u64..5u64 {
+                let wz: f64 = (base_wz + (gz * 4u64).to_i32()).to_f64()
+                let gidx: u64 = gx * 5u64 + gz
+                let ty: f64 = col_offset[gidx]
+                let fac: f64 = col_factor[gidx]
+                let jag: f64 = col_jagged[gidx]
+                if ty > max_est_h { max_est_h = ty }
+                let col_base: u64 = corner_index(gx, 0u64, gz)
+                let jag_val: f64 = if jag > 0.0 {
+                    abs_f64(router.jagged.sample_2d(wx * 1.5, wz * 1.5)) * jag * 0.04
+                } else {
+                    0.0
+                }
+                let cy: u64 = 0u64
+                while cy + 4u64 <= NOISE_CORNERS_Y {
+                    let wy0: f64 = (CHUNK_MIN_Y + (cy * 4u64).to_i32()).to_f64()
+                    let wy3: f64 = wy0 + 12.0
+                    if wy0 > ty + 42.0 {
+                        corners[col_base + cy] = -4.0
+                        corners[col_base + cy + 1u64] = -4.0
+                        corners[col_base + cy + 2u64] = -4.0
+                        corners[col_base + cy + 3u64] = -4.0
+                    } else if wy3 <= -60.0 {
+                        corners[col_base + cy] = 4.0
+                        corners[col_base + cy + 1u64] = 4.0
+                        corners[col_base + cy + 2u64] = 4.0
+                        corners[col_base + cy + 3u64] = 4.0
+                    } else if wy0 >= ty - 36.0 && wy3 <= ty + 42.0 && wy0 > -58.0 {
+                        let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
+                        let low4 = std.simd.f64x4.to_array(router.base_3d_low.sample_4y_simd(wx * 0.65, yv * std.simd.f64x4.splat(1.1), wz * 0.65))
+                        let high4 = std.simd.f64x4.to_array(router.base_3d_high.sample_4y_simd(wx * 1.25, yv * std.simd.f64x4.splat(1.5), wz * 1.25))
+                        for lane in 0u64..4u64 {
+                            let wy: f64 = wy0 + (lane * 4u64).to_f64()
+                            let ceil_s: f64 = if wy > 256.0 { (wy - 256.0) / 16.0 } else { 0.0 }
+                            let base_g: f64 = (ty - wy) * (0.045 * fac)
+                            let j_add: f64 = if wy > 80.0 { jag_val } else { 0.0 }
+                            let d: f64 = base_g + (low4[lane] * 1.15 + high4[lane] * 0.45) + j_add - ceil_s
+                            if d > 0.0 && wy < ty + 6.0 && !(ty < 58.0 && wy > ty - 6.0) {
+                                let cheese_raw: f64 = router.cave_cheese.sample(wx * 1.0, wy * 1.5, wz * 1.0)
+                                let depth_bias: f64 = if wy < 20.0 { 0.27 } else { 0.34 + (wy - 20.0) * 0.004 }
+                                let cd: f64 = cheese_raw + depth_bias
+                                if cd < 0.0 {
+                                    let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.35 } else { 0.0 }
+                                    let carved: f64 = cd * 2.2 + fc
+                                    if carved < d { d = carved }
                                 }
-                            } else if dens > 0.0 {
-                                if wy < 0i32 {
-                                    BLOCK_DEEPSLATE
-                                } else if wy <= 7i32 {
-                                    let thresh: u64 = (wy.to_u64() + 1u64) * 128u64
+                                let s1: f64 = abs_f64(router.spaghetti_1.sample(wx * 1.8, wy * 2.4, wz * 1.8))
+                                let s2: f64 = abs_f64(router.spaghetti_2.sample(wx * 1.8, wy * 2.4, wz * 1.8))
+                                let spag: f64 = s1 + s2
+                                let th: f64 = if wy < 40.0 { 0.145 } else { 0.115 }
+                                if spag < th {
+                                    let ent: f64 = router.cave_entrance.sample(wx * 0.75, wy * 0.5, wz * 0.75)
+                                    if ent > -0.45 {
+                                        let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.45 } else { 0.0 }
+                                        let tun: f64 = (spag - th) * 8.0 + fc
+                                        if tun < d { d = tun }
+                                    }
+                                }
+                            }
+                            corners[col_base + cy + lane] = d
+                        }
+                    } else if wy0 > -58.0 && wy3 < ty - 36.0 {
+                        let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
+                        let ch4 = std.simd.f64x4.to_array(router.cave_cheese.sample_4y_simd(wx, yv * std.simd.f64x4.splat(1.5), wz))
+                        let s1_4 = std.simd.f64x4.to_array(router.spaghetti_1.sample_4y_simd(wx * 1.8, yv * std.simd.f64x4.splat(2.4), wz * 1.8))
+                        let s2_4 = std.simd.f64x4.to_array(router.spaghetti_2.sample_4y_simd(wx * 1.8, yv * std.simd.f64x4.splat(2.4), wz * 1.8))
+                        for lane in 0u64..4u64 {
+                            let wy: f64 = wy0 + (lane * 4u64).to_f64()
+                            let d: f64 = (ty - wy) * (0.045 * fac)
+                            if d > 0.0 && !(ty < 58.0 && wy > ty - 6.0) {
+                                let depth_bias: f64 = if wy < 20.0 { 0.27 } else { 0.34 + (wy - 20.0) * 0.004 }
+                                let cd: f64 = ch4[lane] + depth_bias
+                                if cd < 0.0 {
+                                    let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.35 } else { 0.0 }
+                                    let carved: f64 = cd * 2.2 + fc
+                                    if carved < d { d = carved }
+                                }
+                                let spag: f64 = abs_f64(s1_4[lane]) + abs_f64(s2_4[lane])
+                                let th: f64 = if wy < 40.0 { 0.145 } else { 0.115 }
+                                if spag < th {
+                                    let ent: f64 = router.cave_entrance.sample(wx * 0.75, wy * 0.5, wz * 0.75)
+                                    if ent > -0.45 {
+                                        let fc: f64 = if wy < -57.0 { (-57.0 - wy) * 0.45 } else { 0.0 }
+                                        let tun: f64 = (spag - th) * 8.0 + fc
+                                        if tun < d { d = tun }
+                                    }
+                                }
+                            }
+                            corners[col_base + cy + lane] = d
+                        }
+                    } else {
+                        for lane in 0u64..4u64 {
+                            let wy: f64 = wy0 + (lane * 4u64).to_f64()
+                            corners[col_base + cy + lane] = eval_density_corner(router, wx, wy, wz, ty, fac, jag)
+                        }
+                    }
+                    cy += 4u64
+                }
+                while cy < NOISE_CORNERS_Y {
+                    let wy: f64 = (CHUNK_MIN_Y + (cy * 4u64).to_i32()).to_f64()
+                    corners[col_base + cy] = eval_density_corner(router, wx, wy, wz, ty, fac, jag)
+                    cy += 1u64
+                }
+            }
+        }
+
+        // 3. SIMD 4x4x4 Trilinear Interpolation -> 98,304 Voxels.
+        let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
+        let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
+        let corners_ro = scratch.noise.corners.view_of()
+        let aq_ro = scratch.noise.col_aquifer_level.view_of()
+        let max_active_cy_i32: i32 = (floor_i32(max_est_h) + 48i32 - CHUNK_MIN_Y) / 4i32 + 1i32
+        let max_active_cy: u64 = if max_active_cy_i32 < 36i32 {
+            36u64
+        } else if max_active_cy_i32.to_u64() > NOISE_CELLS_Y {
+            NOISE_CELLS_Y
+        } else {
+            max_active_cy_i32.to_u64()
+        }
+
+        let first_sky_sec: u64 = (max_active_cy * 4u64 + 15u64) / 16u64
+        for si in first_sky_sec..SECTIONS_PER_CHUNK {
+            let base_s: u64 = si << 12u64
+            for k in 0u64..SECTION_VOLUME {
+                blocks[base_s + k] = BLOCK_AIR
+            }
+        }
+
+        let seed_i64: i64 = router.seed
+        for cell_y in 0u64..max_active_cy {
+            let y0_rel: u64 = cell_y * 4u64
+            let y0_world: i32 = CHUNK_MIN_Y + y0_rel.to_i32()
+            for cell_x in 0u64..4u64 {
+                let x0: u64 = cell_x * 4u64
+                for cell_z in 0u64..4u64 {
+                    let z0: u64 = cell_z * 4u64
+                    interpolate_cell_4x4x4_simd(corners_ro, cell_x, cell_y, cell_z, mut cell_d)
+
+                    let di: u64 = 0u64
+                    for dy in 0u64..4u64 {
+                        let y_rel: u64 = y0_rel + dy
+                        let wy: i32 = y0_world + dy.to_i32()
+                        let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
+
+                        for dz in 0u64..4u64 {
+                            let lz: u64 = z0 + dz
+                            let row_off: u64 = sec_y_off | (lz << 4u64) | x0
+                            let col_row: u64 = lz * 16u64 + x0
+                            for dx in 0u64..4u64 {
+                                let dens: f64 = cell_d[di]
+                                di += 1u64
+                                let lx: u64 = x0 + dx
+                                let wx: i32 = base_wx + lx.to_i32()
+                                let wz: i32 = base_wz + lz.to_i32()
+
+                                let blk: u16 = if wy == CHUNK_MIN_Y {
+                                    BLOCK_BEDROCK
+                                } else if wy <= -60i32 {
+                                    let thresh: u64 = ((wy - CHUNK_MIN_Y).to_u64()) * 204u64
                                     if pos_hash_10(seed_i64, wx, wy, wz) >= thresh {
+                                        BLOCK_BEDROCK
+                                    } else {
                                         BLOCK_DEEPSLATE
+                                    }
+                                } else if dens > 0.0 {
+                                    if wy < 0i32 {
+                                        BLOCK_DEEPSLATE
+                                    } else if wy <= 7i32 {
+                                        let thresh: u64 = (wy.to_u64() + 1u64) * 128u64
+                                        if pos_hash_10(seed_i64, wx, wy, wz) >= thresh {
+                                            BLOCK_DEEPSLATE
+                                        } else {
+                                            BLOCK_STONE
+                                        }
                                     } else {
                                         BLOCK_STONE
                                     }
+                                } else if wy <= LAVA_LEVEL {
+                                    BLOCK_LAVA
+                                } else if wy < SEA_LEVEL {
+                                    let est_h: f64 = scratch.noise.col_est_height[cell_x * 5u64 + cell_z]
+                                    if est_h < 63.5 || wy <= aq_ro[col_row + dx] {
+                                        BLOCK_WATER
+                                    } else {
+                                        BLOCK_CAVE_AIR
+                                    }
                                 } else {
-                                    BLOCK_STONE
+                                    BLOCK_AIR
                                 }
-                            } else if wy <= LAVA_LEVEL {
-                                BLOCK_LAVA
-                            } else if wy < SEA_LEVEL {
-                                let est_h: f64 = scratch.noise.col_est_height[cell_x * 5u64 + cell_z]
-                                if est_h < 63.5 || wy <= aq_ro[col_row + dx] {
-                                    BLOCK_WATER
-                                } else {
-                                    BLOCK_CAVE_AIR
-                                }
-                            } else {
-                                BLOCK_AIR
+                                blocks[row_off + dx] = blk
                             }
-                            blocks[row_off + dx] = blk
                         }
                     }
                 }
             }
         }
-    }
 
-    let clear_start_y: u64 = max_active_cy * 4u64
-    let clear_end_y: u64 = first_sky_sec * 16u64
-    for y_rel in clear_start_y..clear_end_y {
-        let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
-        for k in 0u64..256u64 {
-            blocks[sec_y_off + k] = BLOCK_AIR
+        let clear_start_y: u64 = max_active_cy * 4u64
+        let clear_end_y: u64 = first_sky_sec * 16u64
+        for y_rel in clear_start_y..clear_end_y {
+            let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
+            for k in 0u64..256u64 {
+                blocks[sec_y_off + k] = BLOCK_AIR
+            }
         }
-    }
 
-    // -----------------------------------------------------------------------
-    // 4. Biome Surface Rules (Top-down column scan for authentic 1.21.1 surfaces).
-    // -----------------------------------------------------------------------
-    let surface_y = scratch.surface_y.slice_mut(0u64, 256u64)
-    let col_biomes_ro = scratch.col_biomes.view_of()
-    let surf_noise_ro = scratch.noise.col_surface_noise.view_of()
-    let top_scan_y: i32 = (max_active_cy * 4u64).to_i32() + CHUNK_MIN_Y - 1i32
+        // 4. Biome Surface Rules (Top-down column scan for authentic 1.21.1 surfaces).
+        let surface_y = scratch.surface_y.slice_mut(0u64, 256u64)
+        let col_biomes_ro = scratch.col_biomes.view_of()
+        let surf_noise_ro = scratch.noise.col_surface_noise.view_of()
+        let top_scan_y: i32 = (max_active_cy * 4u64).to_i32() + CHUNK_MIN_Y - 1i32
 
-    for lz in 0u64..16u64 {
-        for lx in 0u64..16u64 {
-            let cidx: u64 = lz * 16u64 + lx
-            let biome: u8 = col_biomes_ro[cidx]
-            let sn: f64 = surf_noise_ro[cidx]
-            let soil_depth: i32 = 3i32 + floor_i32((sn + 1.0) * 1.5)
-            let depth_below_air: i32 = -1i32
-            let found_top: bool = false
-            let top_solid_y: i32 = CHUNK_MIN_Y
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let cidx: u64 = lz * 16u64 + lx
+                let biome: u8 = col_biomes_ro[cidx]
+                let sn: f64 = surf_noise_ro[cidx]
+                let soil_depth: i32 = 3i32 + floor_i32((sn + 1.0) * 1.5)
+                let depth_below_air: i32 = -1i32
+                let found_top: bool = false
+                let top_solid_y: i32 = CHUNK_MIN_Y
 
-            if is_frozen_water_biome(biome) {
-                let ice_idx: u64 = block_index(lx, (SEA_LEVEL - 1i32 - CHUNK_MIN_Y).to_u64(), lz)
-                let above_idx: u64 = block_index(lx, (SEA_LEVEL - CHUNK_MIN_Y).to_u64(), lz)
-                if blocks[ice_idx] == BLOCK_WATER && blocks[above_idx] == BLOCK_AIR {
-                    // Frozen oceans get patchy ice floes; snowy land/rivers freeze solid.
-                    if (biome != BIOME_FROZEN_OCEAN && biome != BIOME_DEEP_FROZEN_OCEAN) || sn > -0.15 {
-                        blocks[ice_idx] = BLOCK_ICE
+                if is_frozen_water_biome(biome) {
+                    let ice_idx: u64 = block_index(lx, (SEA_LEVEL - 1i32 - CHUNK_MIN_Y).to_u64(), lz)
+                    let above_idx: u64 = block_index(lx, (SEA_LEVEL - CHUNK_MIN_Y).to_u64(), lz)
+                    if blocks[ice_idx] == BLOCK_WATER && blocks[above_idx] == BLOCK_AIR {
+                        // Frozen oceans get patchy ice floes; snowy land/rivers freeze solid.
+                        if (biome != BIOME_FROZEN_OCEAN && biome != BIOME_DEEP_FROZEN_OCEAN) || sn > -0.15 {
+                            blocks[ice_idx] = BLOCK_ICE
+                        }
                     }
                 }
-            }
 
-            let y: i32 = top_scan_y
-            while y >= -4i32 {
-                let y_rel: u64 = (y - CHUNK_MIN_Y).to_u64()
-                let idx: u64 = block_index(lx, y_rel, lz)
-                let b: u16 = blocks[idx]
-                if b == BLOCK_AIR || b == BLOCK_CAVE_AIR || b == BLOCK_WATER || b == BLOCK_ICE {
-                    depth_below_air = -1i32
-                } else if b == BLOCK_STONE || b == BLOCK_DEEPSLATE {
-                    if !found_top {
-                        found_top = true
-                        top_solid_y = y
-                    }
-                    depth_below_air += 1i32
-                    let underwater: bool = y < SEA_LEVEL - 1i32
+                let y: i32 = top_scan_y
+                while y >= -4i32 {
+                    let y_rel: u64 = (y - CHUNK_MIN_Y).to_u64()
+                    let idx: u64 = block_index(lx, y_rel, lz)
+                    let b: u16 = blocks[idx]
+                    if b == BLOCK_AIR || b == BLOCK_CAVE_AIR || b == BLOCK_WATER || b == BLOCK_ICE {
+                        depth_below_air = -1i32
+                    } else if b == BLOCK_STONE || b == BLOCK_DEEPSLATE {
+                        if !found_top {
+                            found_top = true
+                            top_solid_y = y
+                        }
+                        depth_below_air += 1i32
+                        let underwater: bool = y < SEA_LEVEL - 1i32
 
-                    if biome == BIOME_DESERT || biome == BIOME_BEACH || biome == BIOME_SNOWY_BEACH {
-                        if depth_below_air <= soil_depth {
-                            blocks[idx] = BLOCK_SAND
-                            if biome == BIOME_SNOWY_BEACH && depth_below_air == 0i32 && !underwater && y + 1i32 <= CHUNK_MAX_Y {
-                                let ab: u64 = block_index(lx, (y + 1i32 - CHUNK_MIN_Y).to_u64(), lz)
-                                if blocks[ab] == BLOCK_AIR {
-                                    blocks[ab] = BLOCK_SNOW
-                                }
-                            }
-                        } else if depth_below_air <= soil_depth + 4i32 {
-                            blocks[idx] = BLOCK_SANDSTONE
-                        }
-                    } else if biome == BIOME_STONY_SHORE {
-                        if depth_below_air <= 1i32 && sn < -0.35 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if is_badlands_biome(biome) {
-                        if biome == BIOME_WOODED_BADLANDS && y >= 90i32 && !underwater && depth_below_air <= 2i32 {
-                            blocks[idx] = if depth_below_air == 0i32 {
-                                if sn > 0.05 { BLOCK_GRASS_BLOCK } else { BLOCK_COARSE_DIRT }
-                            } else {
-                                BLOCK_COARSE_DIRT
-                            }
-                        } else if depth_below_air == 0i32 && !underwater {
-                            blocks[idx] = BLOCK_RED_SAND
-                        } else if depth_below_air <= soil_depth + 6i32 {
-                            let band_y: i32 = y + floor_i32(sn * 2.5)
-                            let band: i32 = (band_y & 15i32)
-                            let tc: u16 = if band == 0i32 || band == 7i32 {
-                                BLOCK_ORANGE_TERRACOTTA
-                            } else if band == 2i32 || band == 11i32 {
-                                BLOCK_YELLOW_TERRACOTTA
-                            } else if band == 4i32 || band == 13i32 {
-                                BLOCK_RED_TERRACOTTA
-                            } else if band == 6i32 {
-                                BLOCK_WHITE_TERRACOTTA
-                            } else if band == 9i32 {
-                                BLOCK_BROWN_TERRACOTTA
-                            } else {
-                                BLOCK_TERRACOTTA
-                            }
-                            blocks[idx] = tc
-                        } else if depth_below_air <= soil_depth + 9i32 {
-                            blocks[idx] = BLOCK_RED_SANDSTONE
-                        }
-                    } else if biome == BIOME_STONY_PEAKS {
-                        if depth_below_air <= 2i32 && y > 96i32 && sn > 0.25 {
-                            blocks[idx] = BLOCK_CALCITE
-                        } else if depth_below_air <= 1i32 && sn < -0.35 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if biome == BIOME_JAGGED_PEAKS {
-                        if depth_below_air <= 1i32 && !underwater && (sn > -0.10 || y > 118i32) {
-                            blocks[idx] = BLOCK_SNOW_BLOCK
-                        }
-                    } else if biome == BIOME_FROZEN_PEAKS {
-                        if depth_below_air <= 2i32 && !underwater {
-                            blocks[idx] = if sn > 0.25 { BLOCK_PACKED_ICE } else if sn < -0.25 { BLOCK_ICE } else { BLOCK_SNOW_BLOCK }
-                        }
-                    } else if biome == BIOME_SNOWY_SLOPES || biome == BIOME_GROVE {
-                        if !underwater {
-                            if depth_below_air <= 2i32 {
-                                blocks[idx] = if sn > 0.22 { BLOCK_POWDER_SNOW } else { BLOCK_SNOW_BLOCK }
-                            } else if depth_below_air <= soil_depth + 1i32 {
-                                blocks[idx] = BLOCK_DIRT
-                            }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if biome == BIOME_ICE_SPIKES {
-                        if !underwater {
-                            if depth_below_air <= 2i32 {
-                                blocks[idx] = BLOCK_SNOW_BLOCK
-                            } else if depth_below_air <= soil_depth + 1i32 {
-                                blocks[idx] = BLOCK_DIRT
-                            }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if biome == BIOME_MUSHROOM_FIELDS {
-                        if !underwater {
-                            if depth_below_air == 0i32 {
-                                blocks[idx] = BLOCK_MYCELIUM
-                            } else if depth_below_air <= soil_depth {
-                                blocks[idx] = BLOCK_DIRT
-                            }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if biome == BIOME_MANGROVE_SWAMP {
-                        if depth_below_air <= soil_depth {
-                            blocks[idx] = if depth_below_air == 0i32 && sn > 0.45 && !underwater {
-                                BLOCK_MUDDY_MANGROVE_ROOTS
-                            } else {
-                                BLOCK_MUD
-                            }
-                        }
-                    } else if biome == BIOME_WINDSWEPT_GRAVELLY_HILLS {
-                        if depth_below_air <= 2i32 && sn > -0.25 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        } else if !underwater && depth_below_air == 0i32 {
-                            blocks[idx] = BLOCK_GRASS_BLOCK
-                        } else if !underwater && depth_below_air <= soil_depth {
-                            blocks[idx] = BLOCK_DIRT
-                        }
-                    } else if biome == BIOME_WINDSWEPT_HILLS || biome == BIOME_WINDSWEPT_FOREST || biome == BIOME_WINDSWEPT_SAVANNA {
-                        if sn > 0.20 || y > 112i32 {
-                            if depth_below_air <= 1i32 && sn > 0.45 {
-                                blocks[idx] = if biome == BIOME_WINDSWEPT_SAVANNA { BLOCK_COARSE_DIRT } else { BLOCK_GRAVEL }
-                            }
-                        } else if !underwater {
-                            if depth_below_air == 0i32 {
-                                blocks[idx] = if biome == BIOME_WINDSWEPT_SAVANNA && sn < -0.20 { BLOCK_COARSE_DIRT } else { BLOCK_GRASS_BLOCK }
-                            } else if depth_below_air <= soil_depth {
-                                blocks[idx] = BLOCK_DIRT
-                            }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if is_ocean_biome(biome) || biome == BIOME_RIVER || biome == BIOME_FROZEN_RIVER {
-                        if depth_below_air <= 2i32 {
-                            if biome == BIOME_WARM_OCEAN || biome == BIOME_LUKEWARM_OCEAN || biome == BIOME_DEEP_LUKEWARM_OCEAN {
+                        if biome == BIOME_DESERT || biome == BIOME_BEACH || biome == BIOME_SNOWY_BEACH {
+                            if depth_below_air <= soil_depth {
                                 blocks[idx] = BLOCK_SAND
-                            } else if is_deep_ocean_biome(biome) || biome == BIOME_COLD_OCEAN || biome == BIOME_FROZEN_OCEAN {
-                                blocks[idx] = BLOCK_GRAVEL
-                            } else if sn > 0.30 {
-                                blocks[idx] = BLOCK_CLAY
-                            } else {
-                                blocks[idx] = BLOCK_SAND
-                            }
-                        } else if depth_below_air <= 4i32 {
-                            blocks[idx] = BLOCK_DIRT
-                        }
-                    } else if biome == BIOME_SNOWY_PLAINS || biome == BIOME_SNOWY_TAIGA {
-                        if !underwater {
-                            if depth_below_air == 0i32 {
-                                blocks[idx] = BLOCK_GRASS_BLOCK
-                                if y + 1i32 <= CHUNK_MAX_Y {
+                                if biome == BIOME_SNOWY_BEACH && depth_below_air == 0i32 && !underwater && y + 1i32 <= CHUNK_MAX_Y {
                                     let ab: u64 = block_index(lx, (y + 1i32 - CHUNK_MIN_Y).to_u64(), lz)
                                     if blocks[ab] == BLOCK_AIR {
-                                        blocks[ab] = if sn > 0.45 { BLOCK_SNOW_BLOCK } else { BLOCK_SNOW }
+                                        blocks[ab] = BLOCK_SNOW
                                     }
                                 }
-                            } else if depth_below_air <= soil_depth {
-                                blocks[idx] = BLOCK_DIRT
+                            } else if depth_below_air <= soil_depth + 4i32 {
+                                blocks[idx] = BLOCK_SANDSTONE
                             }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else if biome == BIOME_OLD_GROWTH_PINE_TAIGA || biome == BIOME_OLD_GROWTH_SPRUCE_TAIGA || biome == BIOME_BAMBOO_JUNGLE {
-                        if !underwater {
-                            if depth_below_air == 0i32 {
-                                blocks[idx] = if sn > 0.05 {
-                                    BLOCK_PODZOL
-                                } else if sn < -0.35 && biome != BIOME_BAMBOO_JUNGLE {
-                                    BLOCK_COARSE_DIRT
+                        } else if biome == BIOME_STONY_SHORE {
+                            if depth_below_air <= 1i32 && sn < -0.35 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if is_badlands_biome(biome) {
+                            if biome == BIOME_WOODED_BADLANDS && y >= 90i32 && !underwater && depth_below_air <= 2i32 {
+                                blocks[idx] = if depth_below_air == 0i32 {
+                                    if sn > 0.05 { BLOCK_GRASS_BLOCK } else { BLOCK_COARSE_DIRT }
                                 } else {
-                                    BLOCK_GRASS_BLOCK
+                                    BLOCK_COARSE_DIRT
                                 }
-                            } else if depth_below_air <= soil_depth {
-                                blocks[idx] = BLOCK_DIRT
+                            } else if depth_below_air == 0i32 && !underwater {
+                                blocks[idx] = BLOCK_RED_SAND
+                            } else if depth_below_air <= soil_depth + 6i32 {
+                                let band_y: i32 = y + floor_i32(sn * 2.5)
+                                let band: i32 = (band_y & 15i32)
+                                let tc: u16 = if band == 0i32 || band == 7i32 {
+                                    BLOCK_ORANGE_TERRACOTTA
+                                } else if band == 2i32 || band == 11i32 {
+                                    BLOCK_YELLOW_TERRACOTTA
+                                } else if band == 4i32 || band == 13i32 {
+                                    BLOCK_RED_TERRACOTTA
+                                } else if band == 6i32 {
+                                    BLOCK_WHITE_TERRACOTTA
+                                } else if band == 9i32 {
+                                    BLOCK_BROWN_TERRACOTTA
+                                } else {
+                                    BLOCK_TERRACOTTA
+                                }
+                                blocks[idx] = tc
+                            } else if depth_below_air <= soil_depth + 9i32 {
+                                blocks[idx] = BLOCK_RED_SANDSTONE
                             }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = BLOCK_GRAVEL
-                        }
-                    } else {
-                        if !underwater {
-                            if depth_below_air == 0i32 {
+                        } else if biome == BIOME_STONY_PEAKS {
+                            if depth_below_air <= 2i32 && y > 96i32 && sn > 0.25 {
+                                blocks[idx] = BLOCK_CALCITE
+                            } else if depth_below_air <= 1i32 && sn < -0.35 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if biome == BIOME_JAGGED_PEAKS {
+                            if depth_below_air <= 1i32 && !underwater && (sn > -0.10 || y > 118i32) {
+                                blocks[idx] = BLOCK_SNOW_BLOCK
+                            }
+                        } else if biome == BIOME_FROZEN_PEAKS {
+                            if depth_below_air <= 2i32 && !underwater {
+                                blocks[idx] = if sn > 0.25 { BLOCK_PACKED_ICE } else if sn < -0.25 { BLOCK_ICE } else { BLOCK_SNOW_BLOCK }
+                            }
+                        } else if biome == BIOME_SNOWY_SLOPES || biome == BIOME_GROVE {
+                            if !underwater {
+                                if depth_below_air <= 2i32 {
+                                    blocks[idx] = if sn > 0.22 { BLOCK_POWDER_SNOW } else { BLOCK_SNOW_BLOCK }
+                                } else if depth_below_air <= soil_depth + 1i32 {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if biome == BIOME_ICE_SPIKES {
+                            if !underwater {
+                                if depth_below_air <= 2i32 {
+                                    blocks[idx] = BLOCK_SNOW_BLOCK
+                                } else if depth_below_air <= soil_depth + 1i32 {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if biome == BIOME_MUSHROOM_FIELDS {
+                            if !underwater {
+                                if depth_below_air == 0i32 {
+                                    blocks[idx] = BLOCK_MYCELIUM
+                                } else if depth_below_air <= soil_depth {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if biome == BIOME_MANGROVE_SWAMP {
+                            if depth_below_air <= soil_depth {
+                                blocks[idx] = if depth_below_air == 0i32 && sn > 0.45 && !underwater {
+                                    BLOCK_MUDDY_MANGROVE_ROOTS
+                                } else {
+                                    BLOCK_MUD
+                                }
+                            }
+                        } else if biome == BIOME_WINDSWEPT_GRAVELLY_HILLS {
+                            if depth_below_air <= 2i32 && sn > -0.25 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            } else if !underwater && depth_below_air == 0i32 {
                                 blocks[idx] = BLOCK_GRASS_BLOCK
-                            } else if depth_below_air <= soil_depth {
+                            } else if !underwater && depth_below_air <= soil_depth {
                                 blocks[idx] = BLOCK_DIRT
                             }
-                        } else if depth_below_air <= 2i32 {
-                            blocks[idx] = if biome == BIOME_SWAMP { BLOCK_CLAY } else if sn > 0.15 { BLOCK_SAND } else { BLOCK_DIRT }
+                        } else if biome == BIOME_WINDSWEPT_HILLS || biome == BIOME_WINDSWEPT_FOREST || biome == BIOME_WINDSWEPT_SAVANNA {
+                            if sn > 0.20 || y > 112i32 {
+                                if depth_below_air <= 1i32 && sn > 0.45 {
+                                    blocks[idx] = if biome == BIOME_WINDSWEPT_SAVANNA { BLOCK_COARSE_DIRT } else { BLOCK_GRAVEL }
+                                }
+                            } else if !underwater {
+                                if depth_below_air == 0i32 {
+                                    blocks[idx] = if biome == BIOME_WINDSWEPT_SAVANNA && sn < -0.20 { BLOCK_COARSE_DIRT } else { BLOCK_GRASS_BLOCK }
+                                } else if depth_below_air <= soil_depth {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if is_ocean_biome(biome) || biome == BIOME_RIVER || biome == BIOME_FROZEN_RIVER {
+                            if depth_below_air <= 2i32 {
+                                if biome == BIOME_WARM_OCEAN || biome == BIOME_LUKEWARM_OCEAN || biome == BIOME_DEEP_LUKEWARM_OCEAN {
+                                    blocks[idx] = BLOCK_SAND
+                                } else if is_deep_ocean_biome(biome) || biome == BIOME_COLD_OCEAN || biome == BIOME_FROZEN_OCEAN {
+                                    blocks[idx] = BLOCK_GRAVEL
+                                } else if sn > 0.30 {
+                                    blocks[idx] = BLOCK_CLAY
+                                } else {
+                                    blocks[idx] = BLOCK_SAND
+                                }
+                            } else if depth_below_air <= 4i32 {
+                                blocks[idx] = BLOCK_DIRT
+                            }
+                        } else if biome == BIOME_SNOWY_PLAINS || biome == BIOME_SNOWY_TAIGA {
+                            if !underwater {
+                                if depth_below_air == 0i32 {
+                                    blocks[idx] = BLOCK_GRASS_BLOCK
+                                    if y + 1i32 <= CHUNK_MAX_Y {
+                                        let ab: u64 = block_index(lx, (y + 1i32 - CHUNK_MIN_Y).to_u64(), lz)
+                                        if blocks[ab] == BLOCK_AIR {
+                                            blocks[ab] = if sn > 0.45 { BLOCK_SNOW_BLOCK } else { BLOCK_SNOW }
+                                        }
+                                    }
+                                } else if depth_below_air <= soil_depth {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else if biome == BIOME_OLD_GROWTH_PINE_TAIGA || biome == BIOME_OLD_GROWTH_SPRUCE_TAIGA || biome == BIOME_BAMBOO_JUNGLE {
+                            if !underwater {
+                                if depth_below_air == 0i32 {
+                                    blocks[idx] = if sn > 0.05 {
+                                        BLOCK_PODZOL
+                                    } else if sn < -0.35 && biome != BIOME_BAMBOO_JUNGLE {
+                                        BLOCK_COARSE_DIRT
+                                    } else {
+                                        BLOCK_GRASS_BLOCK
+                                    }
+                                } else if depth_below_air <= soil_depth {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            }
+                        } else {
+                            if !underwater {
+                                if depth_below_air == 0i32 {
+                                    blocks[idx] = BLOCK_GRASS_BLOCK
+                                } else if depth_below_air <= soil_depth {
+                                    blocks[idx] = BLOCK_DIRT
+                                }
+                            } else if depth_below_air <= 2i32 {
+                                blocks[idx] = if biome == BIOME_SWAMP { BLOCK_CLAY } else if sn > 0.15 { BLOCK_SAND } else { BLOCK_DIRT }
+                            }
+                        }
+
+                        if depth_below_air > 14i32 && y < 48i32 {
+                            break
                         }
                     }
-
-                    if depth_below_air > 14i32 && y < 48i32 {
-                        break
-                    }
+                    y -= 1i32
                 }
-                y -= 1i32
+                surface_y[cidx] = top_solid_y.to_i16()
             }
-            surface_y[cidx] = top_solid_y.to_i16()
         }
     }
+    let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
 
-    // -----------------------------------------------------------------------
     // 5. Authentic 1.21.1 Ore Veins (Deterministic per-chunk Xoroshiro128++).
-    // -----------------------------------------------------------------------
     let ore_rng = router.random_factory.at(base_wx, 17i32, base_wz)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_COAL_ORE, BLOCK_DEEPSLATE_COAL_ORE, 0i32, 192i32, 14u64, 18u64)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_COPPER_ORE, BLOCK_DEEPSLATE_COPPER_ORE, -16i32, 112i32, 10u64, 14u64)
@@ -1561,14 +1557,10 @@ pub fn generate_chunk_into(
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_REDSTONE_ORE, BLOCK_DEEPSLATE_REDSTONE_ORE, -63i32, 15i32, 8u64, 8u64)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_DIAMOND_ORE, BLOCK_DEEPSLATE_DIAMOND_ORE, -63i32, 16i32, 6u64, 7u64)
 
-    // -----------------------------------------------------------------------
     // 6. Subterranean Biomes & Cave Features (Dripstone, Lush, Deep Dark, Geodes, Springs).
-    // -----------------------------------------------------------------------
     decorate_subterranean_caves(router, chunk_x, chunk_z, mut scratch)
 
-    // -----------------------------------------------------------------------
     // 7. Deterministic Trees, Biome Surface Features & Ocean Reefs / Icebergs.
-    // -----------------------------------------------------------------------
     let blocks2 = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
     let col_biomes_ro2 = scratch.col_biomes.view_of()
     let tree_rng = router.random_factory.at(base_wx, 73i32, base_wz)
@@ -1769,8 +1761,8 @@ pub fn generate_chunk_into(
         }
     }
 
-    let flora_rng = LegacyRandomSource.from_seed(seed_i64)
-    let dec_seed: i64 = flora_rng.set_decoration_seed(seed_i64, base_wx, base_wz)
+    let flora_rng = LegacyRandomSource.from_seed(router.seed)
+    let dec_seed: i64 = flora_rng.set_decoration_seed(router.seed, base_wx, base_wz)
     flora_rng.set_feature_seed(dec_seed, 2i32, 9i32)
     let flora_density: f64 = flora_rng.next_double()
     let flora_extra: i32 = flora_rng.next_int() & 3i32
@@ -1837,14 +1829,10 @@ pub fn generate_chunk_into(
         }
     }
 
-    // -----------------------------------------------------------------------
     // 8. Authentic Multi-Chunk Overworld Structures (Villages, Portals, Temples, Outposts).
-    // -----------------------------------------------------------------------
     place_overworld_structures(router, chunk_x, chunk_z, mut scratch)
 
-    // -----------------------------------------------------------------------
     // 9. Exact SkyLight & BlockLight Propagation (Zero-Alloc Nibble-Ready Arrays).
-    // -----------------------------------------------------------------------
     compute_chunk_lighting(mut scratch)
 }
 

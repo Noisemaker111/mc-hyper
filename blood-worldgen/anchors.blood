@@ -1,0 +1,45 @@
+/// Where structures stand: from the exact ground when the caller knows it, else from this package's own estimate.
+namespace worldgen
+
+/// The ground at a structure's anchor column.
+@derive(Copy)
+pub struct KnownAnchor {
+    pub x: i32
+    pub z: i32
+    /// The first air above the ground or sea.
+    pub y: i32
+    /// This package's biome numbers of the surface, of y -24 and of y -51.
+    pub surface: u8
+    pub at_24: u8
+    pub at_51: u8
+}
+
+/// The anchor of a column, when it is known.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/Structure$GenerationContext
+pub fn OverworldNoiseRouter.known_anchor(router: OverworldNoiseRouter, wx: i32, wz: i32) -> Option<KnownAnchor> {
+    for i in 0u64..router.anchors.len() {
+        if router.anchors[i].x == wx && router.anchors[i].z == wz { return .Some(router.anchors[i]) }
+    }
+    .None
+}
+
+/// Ground height and surface biome of an anchor column, the same for every chunk the structure reaches.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.getFirstOccupiedHeight
+pub fn structure_anchor_surface(router: OverworldNoiseRouter, wx: i32, wz: i32) -> (i32, u8) {
+    if router.known_anchor(wx, wz) is .Some(known) { return (known.y, known.surface) }
+    let pt = sample_climate(router, wx, 64i32, wz)
+    let (ty, _, _) = evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
+    let y: i32 = floor_i32(ty)
+    (if y < SEA_LEVEL { SEA_LEVEL } else if y > 220i32 { 220i32 } else { y }, classify_biome(pt))
+}
+
+/// Whether an anchor column is in the deep dark at `wy`, -24 or -51.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
+pub fn anchor_in_deep_dark(router: OverworldNoiseRouter, wx: i32, wy: i32, wz: i32) -> bool {
+    if router.known_anchor(wx, wz) is .Some(known) { return (if wy == -24i32 { known.at_24 } else { known.at_51 }) == BIOME_DEEP_DARK }
+    let pt = sample_climate(router, wx, wy, wz)
+    classify_biome_3d(pt, wy, classify_biome(pt)) == BIOME_DEEP_DARK
+}

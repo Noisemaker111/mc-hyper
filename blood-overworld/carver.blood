@@ -1,0 +1,398 @@
+/// Carved caves and ravines, cut into the ground after its surface.
+namespace overworld
+
+/// `Math.sin` as the game has it: 65,536 steps to a turn.
+///
+/// @derived net/minecraft/util/Mth.SIN
+pub fn sine_table() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(65536u64)
+    for i in 0u64..65536u64 { out.push(std.f64.sin(i.to_f64() * std.f64.PI * 2.0 / 65536.0).to_f32()) }
+    out
+}
+
+/// @derived net/minecraft/util/Mth.sin
+@inline(always)
+priv fn Ground.sin(g: Ground, v: f32) -> f32 { g.sines[((v * 10430.378f32).to_i32() & 65535).to_i64().to_u64()] }
+
+/// @derived net/minecraft/util/Mth.cos
+@inline(always)
+priv fn Ground.cos(g: Ground, v: f32) -> f32 { g.sines[((v * 10430.378f32 + 16384.0f32).to_i32() & 65535).to_i64().to_u64()] }
+
+/// @derived net/minecraft/util/Mth.randomBetween
+@inline(always)
+priv fn between(mut r: worldgen.LegacyRandomSource, a: f32, b: f32) -> f32 { r.next_float() * (b - a) + a }
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+@inline(always)
+priv fn under(mut r: worldgen.LegacyRandomSource, bound: i32) -> i32 { r.next_int_bound(bound.to_i64().to_u32()).to_i64().to_i32() }
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setLargeFeatureSeed
+@overflow(wrap)
+pub fn large_feature_random(seed: i64, cx: i32, cz: i32) -> worldgen.LegacyRandomSource {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let a: i64 = r.next_long()
+    let b: i64 = r.next_long()
+    worldgen.LegacyRandomSource.from_seed((cx.to_i64() * a) ^ (cz.to_i64() * b) ^ seed)
+}
+
+/// What an open block is filled with: its id among `GROUND_STATES`, 1 for stone. Leaves in `running` whether a fluid there should run on.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
+priv fn Ground.substance(mut g: Ground, mut climate: Climate, x: i32, y: i32, z: i32) -> u8 {
+    g.running = false
+    if y < -54 { return 8u8 }
+    let base: i32 = ((std.f64.floor((y + 1).to_f64() / 12.0).to_i32() + 6) * 3 + ((z - 5) >> 4) - g.cz + 1) * 3 + ((x - 5) >> 4) - g.cx + 1
+    let slot: [i32; 3] = [0, 0, 0]
+    let far: [i32; 3] = [std.i32.MAX, std.i32.MAX, std.i32.MAX]
+    for a in 0i32..2 {
+        for b in 0i32..3 {
+            for c in 0i32..2 {
+                let s: i32 = base + a + c * 3 + b * 9
+                let at: u64 = s.to_i64().to_u64() * 3u64
+                let ex = g.centre[at] - x
+                let ey = g.centre[at + 1u64] - y
+                let ez = g.centre[at + 2u64] - z
+                let d: i32 = ex * ex + ey * ey + ez * ez
+                if far[0] >= d {
+                    slot = [s, slot[0], slot[1]]
+                    far = [d, far[0], far[1]]
+                } else if far[1] >= d {
+                    slot = [slot[0], s, slot[1]]
+                    far = [far[0], d, far[1]]
+                } else if far[2] >= d {
+                    slot[2] = s
+                    far[2] = d
+                }
+            }
+        }
+    }
+    let (l1, t1) = g.fluid_of(mut climate, slot[0], y)
+    let s12 = alike(far[0], far[1])
+    if s12 <= 0.0 {
+        g.running = s12 >= alike(100, 144)
+        return t1
+    }
+    if t1 == 9u8 && y - 1 < -54 {
+        g.running = true
+        return t1
+    }
+    let barrier: Option<f64> = .None
+    let (l2, t2) = g.fluid_of(mut climate, slot[1], y)
+    if s12 * g.pressure(mut barrier, x, y, z, (l1, t1), (l2, t2)) > 0.0 { return 1u8 }
+    let (l3, t3) = g.fluid_of(mut climate, slot[2], y)
+    let s13 = alike(far[0], far[2])
+    if s13 > 0.0 && s12 * s13 * g.pressure(mut barrier, x, y, z, (l1, t1), (l3, t3)) > 0.0 { return 1u8 }
+    let s23 = alike(far[1], far[2])
+    if s23 > 0.0 && s12 * s23 * g.pressure(mut barrier, x, y, z, (l2, t2), (l3, t3)) > 0.0 { return 1u8 }
+    g.running = true
+    t1
+}
+
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.similarity
+@inline(always)
+priv fn alike(a: i32, b: i32) -> f64 { 1.0 - std.i32.abs(b - a).to_f64() / 25.0 }
+
+/// An aquifer's level and what it has at `y`.
+///
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.getAquiferStatus
+priv fn Ground.fluid_of(mut g: Ground, mut climate: Climate, slot: i32, y: i32) -> (i32, u8) {
+    let s: u64 = slot.to_i64().to_u64()
+    if g.status[s * 2u64] == LEVEL_UNKNOWN {
+        let (level, id) = g.aquifer_fluid(mut climate, g.centre[s * 3u64], g.centre[s * 3u64 + 1u64], g.centre[s * 3u64 + 2u64])
+        g.status[s * 2u64] = level
+        g.status[s * 2u64 + 1u64] = id
+    }
+    let level = g.status[s * 2u64]
+    (level, if y < level { g.status[s * 2u64 + 1u64].to_i64().to_u8() } else { 0u8 })
+}
+
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.calculatePressure
+priv fn Ground.pressure(mut g: Ground, mut barrier: Option<f64>, x: i32, y: i32, z: i32, one: (i32, u8), two: (i32, u8)) -> f64 {
+    let (la, ta) = one
+    let (lb, tb) = two
+    if ta == 8u8 && tb == 9u8 || ta == 9u8 && tb == 8u8 { return 2.0 }
+    if la == lb { return 0.0 }
+    let off: f64 = y.to_f64() + 0.5 - 0.5 * (la + lb).to_f64()
+    let v: f64 = std.i32.abs(la - lb).to_f64() / 2.0 - std.f64.abs(off)
+    let slope: f64 = if off > 0.0 { if v > 0.0 { v / 1.5 } else { v / 2.5 } } else if 3.0 + v > 0.0 { (3.0 + v) / 3.0 } else { (3.0 + v) / 10.0 }
+    if slope < -2.0 || slope > 2.0 { return 2.0 * slope }
+    let extra: f64 = match barrier {
+        .Some(known) => known,
+        .None => g.fluid_noise(3u64, x, y, z),
+    }
+    barrier = .Some(extra)
+    2.0 * (extra + slope)
+}
+
+/// One cave system or ravine being cut.
+struct Cut {
+    seed: i64
+    x: f64
+    y: f64
+    z: f64
+    /// Sideways and upright stretch.
+    wide: f64
+    tall: f64
+    thick: f32
+    yaw: f32
+    pitch: f32
+    from: i32
+    to: i32
+    /// How flat the sphere is.
+    scale: f64
+    /// The floor caves keep, or `.None` in a ravine.
+    floor: Option<f64>
+}
+
+/// Whether the rest of a tunnel can still come near the chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.canReach
+priv fn Ground.can_reach(g: Ground, x: f64, z: f64, step: i32, steps: i32, thick: f32) -> bool {
+    let dx: f64 = x - (g.cx * 16 + 8).to_f64()
+    let dz: f64 = z - (g.cz * 16 + 8).to_f64()
+    let left: f64 = (steps - step).to_f64()
+    let most: f64 = (thick + 2.0f32 + 16.0f32).to_f64()
+    dx * dx + dz * dz - left * left <= most * most
+}
+
+/// Cuts one flattened sphere. `widths` are a ravine's, one a height.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.carveEllipsoid
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.shouldSkip
+/// @derived net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.shouldSkip
+priv fn Ground.carve_ellipsoid(mut g: Ground, mut climate: Climate, field: BiomeField, x: f64, y: f64, z: f64, wide: f64, tall: f64, floor: Option<f64>, widths: Vec<f32>) {
+    let x0: i32 = g.cx * 16
+    let z0: i32 = g.cz * 16
+    let reach: f64 = 16.0 + wide * 2.0
+    if std.f64.abs(x - (x0 + 8).to_f64()) > reach || std.f64.abs(z - (z0 + 8).to_f64()) > reach { return }
+    let west: i32 = std.num.max(std.f64.floor(x - wide).to_i32() - x0 - 1, 0)
+    let east: i32 = std.num.min(std.f64.floor(x + wide).to_i32() - x0, 15)
+    let low: i32 = std.num.max(std.f64.floor(y - tall).to_i32() - 1, -63)
+    let high: i32 = std.num.min(std.f64.floor(y + tall).to_i32() + 1, 312)
+    let north: i32 = std.num.max(std.f64.floor(z - wide).to_i32() - z0 - 1, 0)
+    let south: i32 = std.num.min(std.f64.floor(z + wide).to_i32() - z0, 15)
+    for lx in west..east + 1 {
+        let dx: f64 = ((x0 + lx).to_f64() + 0.5 - x) / wide
+        for lz in north..south + 1 {
+            let dz: f64 = ((z0 + lz).to_f64() + 0.5 - z) / wide
+            if dx * dx + dz * dz >= 1.0 { continue }
+            let grass = false
+            let at: u64 = (lz * 16 + lx).to_i64().to_u64()
+            let by: i32 = high
+            while by > low {
+                let dy: f64 = (by.to_f64() - 0.5 - y) / tall
+                let skip: bool = match floor {
+                    .Some(f) => dy <= f || dx * dx + dy * dy + dz * dz >= 1.0,
+                    .None => (dx * dx + dz * dz) * widths[(by + 63).to_i64().to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
+                }
+                let place: u64 = block_place(at, by)
+                if !skip && !g.carved[place] {
+                    g.carved[place] = true
+                    g.carve_block(mut climate, field, at, x0 + lx, by, z0 + lz, mut grass)
+                }
+                by -= 1
+            }
+        }
+    }
+}
+
+/// Opens one block, and grows the grass back on the dirt a cut leaves bare.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.carveBlock
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.getCarveState
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.topMaterial
+priv fn Ground.carve_block(mut g: Ground, mut climate: Climate, field: BiomeField, at: u64, x: i32, y: i32, z: i32, mut grass: bool) {
+    let state = g.blocks[block_place(at, y)]
+    if state == GRASS_BLOCK || state == MYCELIUM { grass = true }
+    if !g.carvable[state.to_u64()] { return }
+    let id: u8 = if y <= -56 { 8u8 } else { g.substance(mut climate, x, y, z) }
+    if id == 1u8 { return }
+    let into: u16 = GROUND_STATES[id.to_u64()]
+    g.set_block(at, y, into)
+    // For the deep lava no aquifer was asked, so the game goes by the answer before.
+    if g.running && is_fluid(into) { g.unsettled.push(block_place(at, y).to_u32()) }
+    if grass && y > -64 && g.blocks[block_place(at, y - 1)] == DIRT {
+        let c = g.column(at, x, z)
+        c.above = 1
+        c.below = 1
+        c.water = if is_fluid(into) { y } else { NO_WATER }
+        c.y = y - 1
+        if g.rule_at(field, mut c) is .Some(cover) { g.cover_with(at, y - 1, cover) }
+    }
+}
+
+/// Digs a winding tunnel, which may fork once.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.createTunnel
+priv fn Ground.carve_tunnel(mut g: Ground, mut climate: Climate, field: BiomeField, cut: Cut) {
+    let r = worldgen.LegacyRandomSource.from_seed(cut.seed)
+    let fork: i32 = under(mut r, cut.to / 2) + cut.to / 4
+    let steep: bool = under(mut r, 6) == 0
+    let (x, y, z): (f64, f64, f64) = (cut.x, cut.y, cut.z)
+    let yaw: f32 = cut.yaw
+    let pitch: f32 = cut.pitch
+    let turn: f32 = 0.0f32
+    let lift: f32 = 0.0f32
+    let none: Vec<f32> = []
+    for i in cut.from..cut.to {
+        let wide: f64 = 1.5 + (g.sin(3.1415927f32 * i.to_f32() / cut.to.to_f32()) * cut.thick).to_f64()
+        let tall: f64 = wide * cut.scale
+        let flat: f32 = g.cos(pitch)
+        x += (g.cos(yaw) * flat).to_f64()
+        y += g.sin(pitch).to_f64()
+        z += (g.sin(yaw) * flat).to_f64()
+        pitch *= if steep { 0.92f32 } else { 0.7f32 }
+        pitch += lift * 0.1f32
+        yaw += turn * 0.1f32
+        lift *= 0.9f32
+        turn *= 0.75f32
+        lift += wobble(mut r) * 2.0f32
+        turn += wobble(mut r) * 4.0f32
+        if i == fork && cut.thick > 1.0f32 {
+            for side in 0..2 {
+                let seed: i64 = r.next_long()
+                let thick: f32 = r.next_float() * 0.5f32 + 0.5f32
+                g.carve_tunnel(mut climate, field, Cut {
+                    seed,
+                    x,
+                    y,
+                    z,
+                    wide: cut.wide,
+                    tall: cut.tall,
+                    thick,
+                    yaw: if side == 0 { yaw - 1.5707964f32 } else { yaw + 1.5707964f32 },
+                    pitch: pitch / 3.0f32,
+                    from: i,
+                    to: cut.to,
+                    scale: 1.0,
+                    floor: cut.floor,
+                })
+            }
+            return
+        }
+        if under(mut r, 4) != 0 {
+            if !g.can_reach(x, z, i, cut.to, cut.thick) { return }
+            g.carve_ellipsoid(mut climate, field, x, y, z, wide * cut.wide, tall * cut.tall, cut.floor, none)
+        }
+    }
+}
+
+/// The difference of two throws, scaled by a third.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.createTunnel
+@inline(always)
+priv fn wobble(mut r: worldgen.LegacyRandomSource) -> f32 {
+    let a: f32 = r.next_float()
+    let b: f32 = r.next_float()
+    let c: f32 = r.next_float()
+    (a - b) * c
+}
+
+/// Digs the caves that start in one chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.carve
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.createRoom
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.getThickness
+priv fn Ground.carve_caves(mut g: Ground, mut climate: Climate, field: BiomeField, mut r: worldgen.LegacyRandomSource, cx: i32, cz: i32, highest: i32) {
+    let count: i32 = under(mut r, 15) + 1
+    count = under(mut r, count) + 1
+    count = under(mut r, count)
+    let none: Vec<f32> = []
+    for _ in 0i32..count {
+        let x: f64 = (cx * 16 + under(mut r, 16)).to_f64()
+        let y: f64 = (under(mut r, highest + 57) - 56).to_f64()
+        let z: f64 = (cz * 16 + under(mut r, 16)).to_f64()
+        let wide: f64 = between(mut r, 0.7f32, 1.4f32).to_f64()
+        let tall: f64 = between(mut r, 0.8f32, 1.3f32).to_f64()
+        let floor: f64 = between(mut r, -1.0f32, -0.4f32).to_f64()
+        let tunnels: i32 = 1
+        if under(mut r, 4) == 0 {
+            let scale: f64 = between(mut r, 0.1f32, 0.9f32).to_f64()
+            let size: f32 = 1.0f32 + r.next_float() * 6.0f32
+            let radius: f64 = 1.5 + (g.sin(1.5707964f32) * size).to_f64()
+            g.carve_ellipsoid(mut climate, field, x + 1.0, y, z, radius, radius * scale, .Some(floor), none)
+            tunnels += under(mut r, 4)
+        }
+        for _ in 0i32..tunnels {
+            let yaw: f32 = r.next_float() * 6.2831855f32
+            let pitch: f32 = (r.next_float() - 0.5f32) / 4.0f32
+            let a: f32 = r.next_float() * 2.0f32
+            let thick: f32 = a + r.next_float()
+            if under(mut r, 10) == 0 {
+                let b: f32 = r.next_float()
+                thick *= b * r.next_float() * 3.0f32 + 1.0f32
+            }
+            let to: i32 = 112 - under(mut r, 28)
+            let seed: i64 = r.next_long()
+            g.carve_tunnel(mut climate, field, Cut { seed, x, y, z, wide, tall, thick, yaw, pitch, from: 0, to, scale: 1.0, floor: .Some(floor) })
+        }
+    }
+}
+
+/// Cuts the ravine that starts in one chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.carve
+/// @derived net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.doCarve
+/// @derived net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.initWidthFactors
+/// @derived net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.updateVerticalRadius
+priv fn Ground.carve_ravine(mut g: Ground, mut climate: Climate, field: BiomeField, mut r: worldgen.LegacyRandomSource, cx: i32, cz: i32) {
+    let x: f64 = (cx * 16 + under(mut r, 16)).to_f64()
+    let y: f64 = (under(mut r, 58) + 10).to_f64()
+    let z: f64 = (cz * 16 + under(mut r, 16)).to_f64()
+    let yaw: f32 = r.next_float() * 6.2831855f32
+    let pitch: f32 = between(mut r, -0.125f32, 0.125f32)
+    let a: f32 = r.next_float() * 4.0f32
+    let thick: f32 = 0.0f32 + a + r.next_float() * 2.0f32
+    let steps: i32 = (112.0f32 * between(mut r, 0.75f32, 1.0f32)).to_i32()
+    let own = worldgen.LegacyRandomSource.from_seed(r.next_long())
+    let widths: Vec<f32> = Vec.with_capacity<f32>(384u64)
+    let width: f32 = 1.0f32
+    for i in 0..384 {
+        if i == 0 || under(mut own, 3) == 0 {
+            let b: f32 = own.next_float()
+            width = 1.0f32 + b * own.next_float()
+        }
+        widths.push(width * width)
+    }
+    let turn: f32 = 0.0f32
+    let lift: f32 = 0.0f32
+    for i in 0i32..steps {
+        let wide: f64 = 1.5 + (g.sin(i.to_f32() * 3.1415927f32 / steps.to_f32()) * thick).to_f64()
+        let tall: f64 = wide * 3.0
+        wide *= between(mut own, 0.75f32, 1.0f32).to_f64()
+        tall = tall * between(mut own, 0.75f32, 1.0f32).to_f64()
+        let flat: f32 = g.cos(pitch)
+        x += (g.cos(yaw) * flat).to_f64()
+        y += g.sin(pitch).to_f64()
+        z += (g.sin(yaw) * flat).to_f64()
+        pitch *= 0.7f32
+        pitch += lift * 0.05f32
+        yaw += turn * 0.05f32
+        lift *= 0.8f32
+        turn *= 0.5f32
+        lift += wobble(mut own) * 2.0f32
+        turn += wobble(mut own) * 4.0f32
+        if under(mut own, 4) != 0 {
+            if !g.can_reach(x, z, i, steps, thick) { return }
+            g.carve_ellipsoid(mut climate, field, x, y, z, wide, tall, .None, widths)
+        }
+    }
+}
+
+/// Cuts every cave and ravine that reaches the chunk. All overworld biomes carve the same three kinds.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.applyCarvers
+pub fn Ground.carve(mut g: Ground, mut climate: Climate, field: BiomeField) {
+    for i in 0u64..98304u64 { g.carved[i] = false }
+    g.running = false
+    for cx in g.cx - 8..g.cx + 9 {
+        for cz in g.cz - 8..g.cz + 9 {
+            let caves = large_feature_random(g.seed, cx, cz)
+            if caves.next_float() <= 0.15f32 { g.carve_caves(mut climate, field, mut caves, cx, cz, 180) }
+            let deep = large_feature_random(g.seed + 1i64, cx, cz)
+            if deep.next_float() <= 0.07f32 { g.carve_caves(mut climate, field, mut deep, cx, cz, 47) }
+            let ravine = large_feature_random(g.seed + 2i64, cx, cz)
+            if ravine.next_float() <= 0.01f32 { g.carve_ravine(mut climate, field, mut ravine, cx, cz) }
+        }
+    }
+}

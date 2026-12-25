@@ -49,12 +49,55 @@ priv fn NoiseTable.add_perlin(mut t: NoiseTable, mut r: worldgen.Xoroshiro128Plu
     }
 }
 
-/// Seeds the noises a table lists as "name first-octave amplitudes...", in order.
+/// The octaves of one old noise. The game makes the highest first and keeps the lowest first.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.createLegacyForBlendedNoise
+priv fn legacy_octaves(mut r: worldgen.Xoroshiro128PlusPlus, count: u64) -> NoiseTable {
+    let made: Vec<worldgen.ImprovedNoise> = []
+    for _ in 0u64..count { made.push(worldgen.ImprovedNoise.from_xoro(mut r)) }
+    let t = NoiseTable { octaves: [], permutations: [] }
+    let levels: i32 = count.to_i64().to_i32()
+    let input: f64 = power_of_two(1 - levels)
+    let value: f64 = power_of_two(levels - 1) / (power_of_two(levels) - 1.0)
+    for i in 0u64..count {
+        let at: u64 = count - 1u64 - i
+        for v in [input, 1.0, value, made[at].xo, made[at].yo, made[at].zo] { t.octaves.push(v) }
+        for b in 0u64..256u64 { t.permutations.push(made[at].p[b]) }
+        input *= 2.0
+        value /= 2.0
+    }
+    t
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/BlendedNoise.<init>
+priv fn NoiseTable.add_all(mut t: NoiseTable, other: NoiseTable) {
+    for i in 0u64..other.octaves.len() { t.octaves.push(other.octaves[i]) }
+    for i in 0u64..other.permutations.len() { t.permutations.push(other.permutations[i]) }
+}
+
+/// The old terrain noise. The game seeds its two limits before its main noise; the kernels want the main noise first.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/BlendedNoise.<init>
+priv fn NoiseTable.add_blended(mut t: NoiseTable, mut r: worldgen.Xoroshiro128PlusPlus) {
+    let low = legacy_octaves(mut r, 16u64)
+    let high = legacy_octaves(mut r, 16u64)
+    let main = legacy_octaves(mut r, 8u64)
+    t.add_all(main)
+    t.add_all(low)
+    t.add_all(high)
+}
+
+/// Seeds the noises a table lists as "name first-octave amplitudes..." or "blended", in order.
 ///
 /// @derived net/minecraft/world/level/levelgen/Noises.instantiate
 pub fn NoiseTable.new(random: worldgen.XoroshiroPositionalFactory, listed: [str]) -> NoiseTable {
     let t = NoiseTable { octaves: [], permutations: [] }
     for i in 0u64..listed.len() {
+        if listed[i] == "blended" {
+            let old = random.from_hash_of("minecraft:terrain")
+            t.add_blended(mut old)
+            continue
+        }
         let words = listed[i].split(" ")
         let octave: Option<i64> = try std.num.parse_i64(words[1])
         let first: i32 = (octave ?? 0i64).to_i32()

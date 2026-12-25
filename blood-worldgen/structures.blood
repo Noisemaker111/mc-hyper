@@ -118,18 +118,6 @@ pub fn potential_structure_chunk(
     (cx, cz)
 }
 
-/// Computes deterministic ground height & surface biome at `(wx, wz)` directly from `router`
-/// so all chunks overlapping a multi-chunk structure share the exact same foundation elevation.
-@inline
-priv fn structure_anchor_surface(router: OverworldNoiseRouter, wx: i32, wz: i32) -> (i32, u8) {
-    let pt = sample_climate(router, wx, 64i32, wz)
-    let (ty, _, _) = evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
-    let b: u8 = classify_biome(pt)
-    let y: i32 = floor_i32(ty)
-    let clamped_y: i32 = if y < SEA_LEVEL { SEA_LEVEL } else if y > 220i32 { 220i32 } else { y }
-    (clamped_y, b)
-}
-
 /// Clips and writes a block at world coordinates `(wx, wy, wz)` into `scratch` if it lies inside
 /// the current chunk (`[base_wx..base_wx+16, base_wz..base_wz+16]`).
 @inline(always)
@@ -580,9 +568,7 @@ pub fn preassemble_overworld_structures_for_bounds(
             if acx >= min_cx - 8i32 && acx <= max_cx + 8i32 && acz >= min_cz - 8i32 && acz <= max_cz + 8i32 {
                 let awx: i32 = acx * 16i32 + 8i32
                 let awz: i32 = acz * 16i32 + 8i32
-                let pt = sample_climate(router, awx, -24i32, awz)
-                let sb: u8 = classify_biome(pt)
-                if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                if !anchor_in_deep_dark(router, awx, -24i32, awz) {
                     let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
                     let ay: i32 = -40i32 + (h % 21u64).to_i32()
                     assemble_jigsaw_into(lib, seed, awx, ay, awz, "minecraft:trial_chambers/chamber/end", 20u32, 116i32, -56i32, 40i32, true, mut jscratch)
@@ -714,9 +700,7 @@ pub fn preassemble_overworld_structures_for_bounds(
             if acx >= min_cx - 8i32 && acx <= max_cx + 8i32 && acz >= min_cz - 8i32 && acz <= max_cz + 8i32 {
                 let awx: i32 = acx * 16i32 + 8i32
                 let awz: i32 = acz * 16i32 + 8i32
-                let pt = sample_climate(router, awx, -51i32, awz)
-                let sb: u8 = classify_biome(pt)
-                if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                if anchor_in_deep_dark(router, awx, -51i32, awz) {
                     assemble_ancient_city_jigsaw(lib, seed, awx, awz, mut jscratch)
                     if snapshot_assembled_structure(jscratch) is .Some(st) {
                         router.preassembled.push(move st)
@@ -2175,9 +2159,7 @@ pub fn place_overworld_structures(
                     if abs_i32(acx - chunk_x) <= 8i32 && abs_i32(acz - chunk_z) <= 8i32 {
                         let awx: i32 = acx * 16i32 + 8i32
                         let awz: i32 = acz * 16i32 + 8i32
-                        let pt = sample_climate(router, awx, -24i32, awz)
-                        let sb: u8 = classify_biome(pt)
-                        if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                        if !anchor_in_deep_dark(router, awx, -24i32, awz) {
                             let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
                             let ay: i32 = -40i32 + (h % 21u64).to_i32()
                             assemble_trial_chamber_jigsaw(lib, seed, awx, ay, awz, mut scratch.jigsaw)
@@ -2314,9 +2296,7 @@ pub fn place_overworld_structures(
                     if abs_i32(acx - chunk_x) <= 8i32 && abs_i32(acz - chunk_z) <= 8i32 {
                         let awx: i32 = acx * 16i32 + 8i32
                         let awz: i32 = acz * 16i32 + 8i32
-                        let pt = sample_climate(router, awx, -51i32, awz)
-                        let sb: u8 = classify_biome(pt)
-                        if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                        if anchor_in_deep_dark(router, awx, -51i32, awz) {
                             assemble_ancient_city_jigsaw(lib, seed, awx, awz, mut scratch.jigsaw)
                             let n_p: u64 = scratch.jigsaw.pieces.len()
                             for pi in 0u64..n_p {
@@ -2394,9 +2374,7 @@ pub fn place_overworld_structures(
                 if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
                     let awx: i32 = acx * 16i32 + 8i32
                     let awz: i32 = acz * 16i32 + 8i32
-                    let pt = sample_climate(router, awx, -51i32, awz)
-                    let sb: u8 = classify_biome(pt)
-                    if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                    if anchor_in_deep_dark(router, awx, -51i32, awz) {
                         place_ancient_city(router, mut scratch, base_wx, base_wz, awx, awz)
                     }
                 }
