@@ -165,7 +165,7 @@ const stateKey = (line: string) =>
 /** A dump without what only a freshly streamed chunk can be asked: its light, and where the rooms are. */
 function unlit(name: string) {
   const out = `unlit.${name}`;
-  writeFileSync(join(work, out), readFileSync(join(work, name), "utf8").split("\n").filter((l) => !/^(light |origin_)/.test(l)).join("\n"));
+  writeFileSync(join(work, out), readFileSync(join(work, name), "utf8").split("\n").filter((l) => !/^(light |origin_|login )/.test(l)).join("\n"));
   return out;
 }
 
@@ -266,13 +266,15 @@ async function dims() {
   server = await start("ours", ours, "dims-ours-1.log");
   client(server, "dims", "dims.txt");
   await server.stop();
+  // Stock gets the world as the session left it: the restart run below moves the player on.
+  const left = copy("dims-reopen", join(ours, "world"));
 
   server = await start("ours", ours, "dims-ours-2.log");
   client(server, "verify-dims", "dims-restart.txt");
   await server.stop();
   compare("Nether and End after restarting MC Hyper", unlit("dims.txt"), unlit("dims-restart.txt"), stateKey);
 
-  server = await start("stock", copy("dims-reopen", join(ours, "world")), "dims-reopen.log");
+  server = await start("stock", left, "dims-reopen.log");
   client(server, "verify-dims", "dims-reopen.txt");
   await server.stop();
   compare("MC Hyper's Nether and End in the stock server", "dims-restart.txt", "dims-reopen.txt", stateKey);
@@ -292,10 +294,22 @@ async function rules() {
   let server = await start("stock", flat, "flat-stock.log");
   client(server, "rules", "rules-stock.txt");
   await server.stop();
-  server = await start("ours", copy("flat-ours", join(flat, "world")), "flat-ours.log");
+  const ours = copy("flat-ours", join(flat, "world"));
+  server = await start("ours", ours, "flat-ours.log");
   client(server, "rules", "rules-ours.txt");
+  client(server, "flat-build", "flat-built.txt");
   await server.stop();
   compare("login to a superflat world, MC Hyper against stock", "rules-ours.txt", "rules-stock.txt", () => 3, false, /^login /);
+
+  // Ground neither server had stored, built on by MC Hyper, then opened by both.
+  server = await start("ours", ours, "flat-ours-2.log");
+  client(server, "flat", "flat-ours.txt");
+  await server.stop();
+  server = await start("stock", copy("flat-reopen", join(ours, "world")), "flat-reopen.log");
+  client(server, "flat", "flat-stock.txt");
+  await server.stop();
+  compare("superflat ground beyond the stored chunks", "flat-ours.txt", "flat-stock.txt", () => 2);
+  complaints("flat-reopen.log");
 }
 
 const run = { play, light, dims, duo, rules }[suite];

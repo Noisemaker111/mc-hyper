@@ -8,13 +8,15 @@ namespace mc_proto
 priv const RULE_NAMES: str = "announceAdvancements blockExplosionDropDecay commandBlockOutput commandModificationBlockLimit disableElytraMovementCheck disableRaids doDaylightCycle doEntityDrops doFireTick doImmediateRespawn doInsomnia doLimitedCrafting doMobLoot doMobSpawning doPatrolSpawning doTileDrops doTraderSpawning doVinesSpread doWardenSpawning doWeatherCycle drowningDamage enderPearlsVanishOnDeath fallDamage fireDamage forgiveDeadPlayers freezeDamage globalSoundEvents keepInventory lavaSourceConversion logAdminCommands maxCommandChainLength maxCommandForkCount maxEntityCramming mobExplosionDropDecay mobGriefing naturalRegeneration playersNetherPortalCreativeDelay playersNetherPortalDefaultDelay playersSleepingPercentage projectilesCanBreakBlocks randomTickSpeed reducedDebugInfo sendCommandFeedback showDeathMessages snowAccumulationHeight spawnChunkRadius spawnRadius spectatorsGenerateChunks tntExplosionDropDecay universalAnger waterSourceConversion"
 priv const RULE_DEFAULTS: str = "true true true 32768 false false true true true false true false true true true true true true true true true true true true true true true false false true 65536 65536 24 true true true 1 80 100 true 3 false true true 1 2 10 true false false true"
 /// The rules the server acts on. The rest are kept and saved, and change nothing yet.
-priv const RULES_ACTED_ON: str = "doDaylightCycle doMobLoot doMobSpawning doTileDrops doWeatherCycle keepInventory naturalRegeneration randomTickSpeed"
+priv const RULES_ACTED_ON: str = "doDaylightCycle doFireTick doMobLoot doMobSpawning doTileDrops doWeatherCycle keepInventory naturalRegeneration randomTickSpeed"
 
 pub struct GameRules {
     pub names: Vec<str>
     pub values: Vec<str>
     /// Stock's flat generator, for which the client draws no darkness below the horizon.
     pub flat: bool
+    /// The flat preset's blocks, one per height from the bottom of the world.
+    pub layers: Vec<u16>
 }
 
 /// @derived net/minecraft/world/level/GameRules.<init>
@@ -27,7 +29,7 @@ pub fn GameRules.new() -> GameRules {
         names.push(all_names[i].clone())
         values.push(all_values[i].clone())
     }
-    GameRules { names, values, flat: false }
+    GameRules { names, values, flat: false, layers: [] }
 }
 
 /// @derived net/minecraft/nbt/CompoundTag.getCompound
@@ -52,7 +54,40 @@ pub fn GameRules.load(world_dir: str) -> GameRules needs { std.sys.Fs } {
     }
     let generator = compound_at(compound_at(compound_at(compound_at(data, "WorldGenSettings"), "dimensions"), "minecraft:overworld"), "generator")
     rules.flat = mc_world.compound_str_or(generator, "type", "") == "minecraft:flat"
+    if rules.flat { read_flat_layers(compound_at(generator, "settings"), mut rules.layers) }
     move rules
+}
+
+/// @derived net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings.CODEC
+priv fn read_flat_layers(settings: anvil.NbtCompound, mut out: Vec<u16>) {
+    let .Some(i) = settings.find_index("layers") else { return }
+    let .List { list } = settings.entries[i].tag else { return }
+    for k in 0u64..list.items.len() {
+        let .Compound { compound } = list.items[k] else { continue }
+        let state: u16 = mc_world.vanilla_block_name_to_state_id(mc_world.compound_str_or(compound, "block", "")) ?? mc_world.AIR_STATE
+        let height: i64 = pd_int(compound, "height") ?? 0i64
+        for _ in 0i64..height {
+            if out.len() >= 384u64 { return }
+            out.push(state)
+        }
+    }
+}
+
+/// A chunk of a superflat world that no file holds.
+///
+/// @derived net/minecraft/world/level/levelgen/FlatLevelSource.fillFromNoise
+priv fn flat_chunk(cp: mc_world.ChunkPos, layers: [u16]) -> mc_world.Chunk {
+    let chunk = mc_world.Chunk.new_empty(cp)
+    for i in 0u64..layers.len() {
+        if layers[i] == mc_world.AIR_STATE { continue }
+        let y: i32 = mc_world.CHUNK_MIN_Y + i.to_u32().to_i32()
+        for x in 0u8..16u8 {
+            for z in 0u8..16u8 {
+                let _set = try chunk.set_block(x, y, z, layers[i])
+            }
+        }
+    }
+    move chunk
 }
 
 /// @derived net/minecraft/world/level/GameRules.getRule
@@ -90,6 +125,12 @@ priv fn save_game_rules(rules: GameRules, world_dir: str) -> bool needs { std.sy
     }
     data.set("GameRules", anvil.NbtTag.Compound { compound: move stored })
     root.value.set("Data", anvil.NbtTag.Compound { compound: move data })
+    write_level_dat(world_dir, root)
+}
+
+/// @derived net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess.saveDataTag
+priv fn write_level_dat(world_dir: str, root: anvil.NbtRoot) -> bool needs { std.sys.Fs } {
+    let path: str = level_dat_path(world_dir)
     let raw = anvil.encode_nbt(root)
     let packed = std.compress.gzip.compress(raw.view_of())
     if (try std.sys.Fs.read(path)) is .Ok(previous) {
@@ -125,17 +166,73 @@ pub fn gamerule_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wo
     "Gamerule ${name} is now set to: ${value}${note}"
 }
 
+/// Puts the clock and the weather back into `level.dat`.
+///
+/// @derived net/minecraft/world/level/storage/PrimaryLevelData.setTagData
+pub fn save_level_clock(host: WorldHost) -> bool needs { std.sys.Fs } {
+    if host.world_dir == "" || host.world_read_only { return false }
+    let .Some(root) = read_player_nbt(level_dat_path(host.world_dir)) else { return false }
+    let data = compound_at(root.value, "Data")
+    data.set("Time", anvil.NbtTag.Long { v: host.world_age })
+    data.set("DayTime", anvil.NbtTag.Long { v: host.full_day_time() })
+    data.set("raining", anvil.NbtTag.Byte { v: if host.weather_rain { 1i8 } else { 0i8 } })
+    data.set("thundering", anvil.NbtTag.Byte { v: if host.weather_thunder { 1i8 } else { 0i8 } })
+    data.set("rainTime", anvil.NbtTag.Int { v: host.random_ticks.rain_ticks })
+    data.set("thunderTime", anvil.NbtTag.Int { v: host.random_ticks.thunder_ticks })
+    data.set("clearWeatherTime", anvil.NbtTag.Int { v: host.random_ticks.clear_weather_ticks })
+    root.value.set("Data", anvil.NbtTag.Compound { compound: move data })
+    write_level_dat(host.world_dir, root)
+}
+
+/// Takes up the weather the folder was saved in.
+///
+/// @derived net/minecraft/world/level/storage/PrimaryLevelData.parse
+priv fn load_weather(mut host: WorldHost) needs { std.sys.Fs } {
+    if host.world_dir == "" { return }
+    let .Some(root) = read_player_nbt(level_dat_path(host.world_dir)) else { return }
+    let data = compound_at(root.value, "Data")
+    let raining: bool = (pd_int(data, "raining") ?? 0i64) != 0i64
+    let thundering: bool = (pd_int(data, "thundering") ?? 0i64) != 0i64
+    let rain: i32 = (pd_int(data, "rainTime") ?? 0i64).to_i32()
+    let thunder: i32 = (pd_int(data, "thunderTime") ?? 0i64).to_i32()
+    let clear: i32 = (pd_int(data, "clearWeatherTime") ?? 0i64).to_i32()
+    host.weather_rain = raining
+    host.weather_thunder = raining && thundering
+    if raining {
+        host.random_ticks.clear_weather_ticks = 0
+        host.random_ticks.rain_ticks = if rain > 0 { rain } else { 1 }
+        host.random_ticks.thunder_ticks = if thundering { thunder } else { 0 }
+    } else if clear > 0 || rain > 0 {
+        host.random_ticks.clear_weather_ticks = if clear > 0 { clear } else { rain }
+    }
+}
+
+/// Days since the world began and the time of this one, as stock's `DayTime` counts them.
+///
+/// @derived net/minecraft/world/level/Level.getDayTime
+pub fn WorldHost.full_day_time(host: WorldHost) -> i64 {
+    host.day_count * 24_000i64 + host.day_time
+}
+
+/// @derived net/minecraft/server/level/ServerLevel.setDayTime
+pub fn WorldHost.set_day_time(mut host: WorldHost, full: i64) {
+    let kept: i64 = if full < 0i64 { 0i64 } else { full }
+    host.day_count = kept / 24_000i64
+    host.day_time = kept % 24_000i64
+}
+
 /// The time of day moves only while `doDaylightCycle` is on.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickTime
 pub fn WorldHost.advance_day_time(mut host: WorldHost) {
-    if host.rules.is_on("doDaylightCycle") { host.day_time = (host.day_time + 1i64) % 24_000i64 }
+    if host.rules.is_on("doDaylightCycle") { host.set_day_time(host.full_day_time() + 1i64) }
 }
 
 /// `SetTime`, where a frozen clock is told to the client as a negative time of day.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSetTimePacket.<init>
 pub fn WorldHost.time_packet(host: WorldHost) -> Vec<u8> {
-    let frozen: i64 = if host.day_time == 0i64 { -1i64 } else { 0i64 - host.day_time }
-    encode_set_time(host.world_age, if host.rules.is_on("doDaylightCycle") { host.day_time } else { frozen })
+    let full: i64 = host.full_day_time()
+    let frozen: i64 = if full == 0i64 { -1i64 } else { 0i64 - full }
+    encode_set_time(host.world_age, if host.rules.is_on("doDaylightCycle") { full } else { frozen })
 }

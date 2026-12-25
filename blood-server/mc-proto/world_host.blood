@@ -103,6 +103,8 @@ pub linear struct WorldHost {
     pub spawn_z: f64
     pub world_dir: str
     pub world_age: i64
+    /// Whole days before the one `day_time` is in.
+    pub day_count: i64
     pub day_time: i64
     pub rules: GameRules
     pub weather_rain: bool
@@ -180,67 +182,12 @@ fn region_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
     "${region_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
 }
 
-priv fn entities_dir_path(world_dir: str) -> str {
-    if world_dir.ends_with("/") {
-        "${world_dir}entities"
-    } else {
-        "${world_dir}/entities"
-    }
-}
-
-priv fn entities_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
-    "${entities_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
-}
-
 priv fn level_dat_path(world_dir: str) -> str {
     if world_dir.ends_with("/") {
         "${world_dir}level.dat"
     } else {
         "${world_dir}/level.dat"
     }
-}
-
-/// Spawns decoded real `.mca` entities into `mobs` (living mobs) or `drops` (`minecraft:item`),
-/// storing each hydrated entity's untouched original NBT compound in `preserved_nbt` for
-/// lossless atomic `entities/r.*.mca` round-trip persistence.
-priv fn hydrate_disk_entities_into(
-    entities: [mc_world.DiskEntity],
-    mut mobs: mc_tick.MobPool,
-    mut drops: ItemDropPool,
-    mut preserved_nbt: Map<i32, Vec<u8>>,
-) -> u64 {
-    let items_loaded: u64 = 0u64
-    for i in 0u64..entities.len() {
-        let e = entities[i]
-        if mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
-            let eid: i32 = mobs.spawn_full(
-                kind,
-                e.x,
-                e.y,
-                e.z,
-                e.vx,
-                e.vy,
-                e.vz,
-                e.yaw,
-                e.pitch,
-                e.health,
-                e.on_ground,
-                mc_tick.MobSpawnOrigin.FromDisk,
-            )
-            if e.raw_compound_nbt.len() > 0u64 {
-                preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
-            }
-        } else if e.entity_id_str == "minecraft:item" {
-            let item_id: i32 = parse_item_name_1211(e.item_id_str) ?? ITEM_COBBLESTONE
-            let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
-            let d = drops.spawn(item_id, cnt, e.x, e.y, e.z)
-            if e.raw_compound_nbt.len() > 0u64 {
-                preserved_nbt.insert(d.entity_id, e.raw_compound_nbt.clone())
-            }
-            items_loaded += 1u64
-        }
-    }
-    items_loaded
 }
 
 /// Collects all chunk coords in `(center_x - r ..= center_x + r) x (center_z - r ..= center_z + r)`
@@ -261,50 +208,6 @@ pub fn collect_sorted_chunk_coords_around(center_x: i32, center_z: i32, chunk_ra
         }
     }
     coords
-}
-
-/// Loads the entities `<world_dir>/entities/r.x.z.mca` holds for `cp`, once per chunk.
-priv fn hydrate_entity_chunk(mut host: WorldHost, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
-    let rp = cp.region_pos()
-    if !host.entities_loaded_chunks.contains(cp) {
-        let _ = host.entities_loaded_chunks.insert(cp)
-        let epath: str = entities_file_path(host.world_dir, rp)
-        let e_exists: bool = std.sys.Fs.exists(epath) catch {
-            std.sys.IoError { .. } => false,
-        }
-        if e_exists {
-            let eread = try std.sys.Fs.read(epath)
-            if eread is .Ok(ebytes) {
-                let ehdr = try anvil.parse_region_header(ebytes.view_of())
-                if ehdr is .Ok(eheader) {
-                    let eslot: u64 = anvil.chunk_slot(cp.x, cp.z)
-                    let eloc = eheader.locations[eslot]
-                    if !eloc.is_empty() {
-                        let escratch = std.compress.deflate.InflateScratch.new()
-                        let eraw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
-                        let edec = try anvil.decompress_chunk_loc_into(
-                            ebytes.view_of(),
-                            eslot,
-                            eloc,
-                            mut escratch,
-                            mut eraw,
-                        )
-                        if edec is .Ok(_) {
-                            let ents_res = try mc_world.decode_entities_chunk_nbt(eraw.view_of())
-                            if ents_res is .Ok(ents) {
-                                host.disk_items_loaded += hydrate_disk_entities_into(
-                                    ents.view_of(),
-                                    mut host.mobs,
-                                    mut host.drops,
-                                    mut host.preserved_entity_nbt,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 priv struct LoadedMcaRegion {
@@ -384,6 +287,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         spawn_z: 0.5,
         world_dir: "",
         world_age: 0i64,
+        day_count: 0i64,
         day_time: 1000i64,
         rules: GameRules.new(),
         weather_rain: false,
@@ -458,8 +362,10 @@ pub fn WorldHost.load_or_generate(
     let spawn_block_z: i32 = 0
     let spawn_surface_y: i32 = 64i32
     let has_level_dat = false
+    let rules = GameRules.load(world_dir)
     let init_world_age: i64 = 0i64
     let init_day_time: i64 = 1000i64
+    let init_day_count: i64 = 0i64
     let effective_seed: i64 = seed.to_i64()
 
     let lpath: str = level_dat_path(world_dir)
@@ -476,6 +382,7 @@ pub fn WorldHost.load_or_generate(
                 spawn_surface_y = info.spawn_y
                 init_world_age = info.world_age
                 init_day_time = (info.day_time % 24_000i64 + 24_000i64) % 24_000i64
+                if info.day_time > 0i64 { init_day_count = info.day_time / 24_000i64 }
                 if info.has_seed {
                     effective_seed = info.world_seed
                 }
@@ -525,7 +432,7 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
-        let epath: str = entities_file_path(world_dir, rp)
+        let epath: str = entities_file_path(world_dir, DIM_OVERWORLD, rp)
         let e_exists: bool = std.sys.Fs.exists(epath) catch {
             std.sys.IoError { .. } => false,
         }
@@ -613,7 +520,7 @@ pub fn WorldHost.load_or_generate(
                 if edec is .Ok(_) {
                     let ents_res = try mc_world.decode_entities_chunk_nbt(raw_buf.view_of())
                     if ents_res is .Ok(ents) {
-                        disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), mut mobs, mut drops, mut preserved_entity_nbt)
+                        disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut mobs, mut drops, mut preserved_entity_nbt)
                     }
                 }
             }
@@ -628,7 +535,9 @@ pub fn WorldHost.load_or_generate(
             },
             .None => {
                 gen_loaded += 1u64
-                if has_level_dat {
+                if rules.flat {
+                    flat_chunk(cp, rules.layers.view_of())
+                } else if has_level_dat {
                     // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
                     if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
@@ -709,8 +618,9 @@ pub fn WorldHost.load_or_generate(
         spawn_z: spawn_block_z.to_f64() + 0.5,
         world_dir: world_dir.clone(),
         world_age: init_world_age,
+        day_count: init_day_count,
         day_time: init_day_time,
-        rules: GameRules.load(world_dir),
+        rules: move rules,
         weather_rain: false,
         weather_thunder: false,
         disk_chunks_loaded: disk_loaded,
@@ -817,7 +727,7 @@ pub fn WorldHost.ensure_chunk_loaded(
             }
         }
 
-        hydrate_entity_chunk(mut host, cp)
+        hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
     }
 
     let from_disk: bool = disk_chunk.is_some()
@@ -831,13 +741,17 @@ pub fn WorldHost.ensure_chunk_loaded(
             // terrain & biomes via `blood-worldgen` (~0.33 ms/chunk) and retain full Anvil NBT bytes
             // so any player edits automatically persist into new `region/r.<rx>.<rz>.mca` files!
             host.gen_chunks_loaded += 1u64
-            host.worldgen_chunks_generated += 1u64
-            let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
-            if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
+            if host.rules.flat {
+                flat_chunk(cp, host.rules.layers.view_of())
+            } else {
+                host.worldgen_chunks_generated += 1u64
+                let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
+                if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
+                    let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
+                }
+                disk_nbt = move wg_nbt
+                move wg_chunk
             }
-            disk_nbt = move wg_nbt
-            move wg_chunk
         },
     }
 
@@ -968,6 +882,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
             host.worldgen_chunks_generated += 1u64
             host.nether_worldgen_chunks_generated += 1u64
         }
+        hydrate_entity_chunk(mut host, dim, cp)
         return idx
     }
     if dim == DIM_END {
@@ -976,6 +891,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
             host.worldgen_chunks_generated += 1u64
             host.end_worldgen_chunks_generated += 1u64
         }
+        hydrate_entity_chunk(mut host, dim, cp)
         return idx
     }
     host.ensure_chunk_loaded(cp)
@@ -1145,231 +1061,6 @@ pub fn WorldHost.dirty_chunk_count(host: WorldHost) -> u64 {
         }
     }
     n + host.nether.dirty_chunk_count() + host.the_end.dirty_chunk_count()
-}
-
-/// Atomically persists all live managed mobs and dropped items to `<world_dir>/entities/r.<rx>.<rz>.mca`
-/// via `blood-anvil`, preserving untouched/unmanaged entity NBT compounds verbatim and patching
-/// `Pos`, `Motion`, `Rotation`, `Health`, and `OnGround` onto preserved disk mob compounds.
-pub fn WorldHost.save_entities_mca(
-    mut host: WorldHost,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
-    if host.world_dir == "" {
-        return 0u64
-    }
-    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 {
-        return 0u64
-    }
-
-    // Collect every chunk that either was hydrated from disk entities or currently holds a live mob/drop.
-    let touched_chunks: Vec<mc_world.ChunkPos> = []
-    let seen_chunks: Set<mc_world.ChunkPos> = Set.new<mc_world.ChunkPos>()
-
-    let loaded_view = host.entities_loaded_chunks.items_view()
-    for i in 0u64..loaded_view.len() {
-        let cp = loaded_view[i]
-        if seen_chunks.insert(cp) {
-            touched_chunks.push(cp)
-        }
-    }
-
-    for i in 0u64..host.mobs.len() {
-        let live = host.mobs.mobs.view_of()
-        if live.alive[i] == 0u8 { continue }
-        let cp = mc_world.ChunkPos {
-            x: mc_world.floor_div_16(floor_f64_i32_wh(live.x[i])),
-            z: mc_world.floor_div_16(floor_f64_i32_wh(live.z[i])),
-        }
-        if seen_chunks.insert(cp) {
-            touched_chunks.push(cp)
-        }
-    }
-    for i in 0u64..host.drops.items.len() {
-        let d = host.drops.items[i]
-        if d.dimension != DIM_OVERWORLD { continue }
-        let cp = mc_world.ChunkPos {
-            x: mc_world.floor_div_16(floor_f64_i32_wh(d.x)),
-            z: mc_world.floor_div_16(floor_f64_i32_wh(d.z)),
-        }
-        if seen_chunks.insert(cp) {
-            touched_chunks.push(cp)
-        }
-    }
-
-    if touched_chunks.len() == 0u64 {
-        host.entities_dirty = false
-        return 0u64
-    }
-
-    // A mob can walk or teleport into a chunk whose own entities were never loaded. That chunk's
-    // record is about to be rewritten from the live set, so load what it holds first.
-    for i in 0u64..touched_chunks.len() {
-        hydrate_entity_chunk(mut host, touched_chunks[i])
-    }
-    let n_mobs: u64 = host.mobs.len()
-    let mv = host.mobs.mobs.view_of()
-
-    let ent_dir: str = entities_dir_path(host.world_dir)
-    std.sys.Fs.make_dir_all(ent_dir) catch {
-        std.sys.IoError { .. } => fail .Io,
-    }
-
-    // Group touched chunks by RegionPos so each `entities/r.x.z.mca` is written atomically once.
-    let touched_regions: Vec<mc_world.RegionPos> = []
-    for i in 0u64..touched_chunks.len() {
-        let rp = touched_chunks[i].region_pos()
-        let seen: bool = for ri in 0u64..touched_regions.len() {
-            if touched_regions[ri] == rp { break true }
-        } else { false }
-        if !seen {
-            touched_regions.push(rp)
-        }
-    }
-
-    let wall_s: i64 = std.time.wall_ns() / 1_000_000_000i64
-    let ts_u32: u32 = if wall_s > 0i64 { wall_s.to_u32() } else { 0u32 }
-    let inflate_scratch = std.compress.deflate.InflateScratch.new()
-    let existing_raw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
-    let saved_entity_chunks: u64 = 0u64
-
-    for ri in 0u64..touched_regions.len() {
-        let rp = touched_regions[ri]
-        let path: str = entities_file_path(host.world_dir, rp)
-        let has_file: bool = std.sys.Fs.exists(path) catch {
-            std.sys.IoError { .. } => fail .Io,
-        }
-        let mca_bytes: Vec<u8> = if has_file {
-            std.sys.Fs.read(path) catch {
-                std.sys.IoError { .. } => fail .Io,
-            }
-        } else {
-            []
-        }
-
-        let orig_header: Option<anvil.RegionHeader> = if mca_bytes.len() >= anvil.HEADER_BYTES {
-            try anvil.parse_region_header(mca_bytes.view_of())
-        } else {
-            .None
-        }
-        let orig_bytes_copy: Vec<u8> = if orig_header.is_some() { mca_bytes.clone() } else { [] }
-        let any_chunk_written = false
-
-        for ci in 0u64..touched_chunks.len() {
-            let cp = touched_chunks[ci]
-            if cp.region_pos() != rp { continue }
-
-            // Collect live managed mobs & drops inside chunk `cp`.
-            let chunk_recs: Vec<mc_world.SaveEntityRecord> = []
-            for mi in 0u64..n_mobs {
-                if mv.alive[mi] == 0u8 { continue }
-                let mcx: i32 = mc_world.floor_div_16(floor_f64_i32_wh(mv.x[mi]))
-                let mcz: i32 = mc_world.floor_div_16(floor_f64_i32_wh(mv.z[mi]))
-                if mcx != cp.x || mcz != cp.z { continue }
-                let eid: i32 = mv.id[mi]
-                let pres: Vec<u8> = []
-                if host.preserved_entity_nbt.get_view(eid) is .Some(pb) {
-                    pres.push_bytes(pb.view_of())
-                }
-                chunk_recs.push(mc_world.SaveEntityRecord {
-                    entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
-                    entity_num: eid,
-                    x: mv.x[mi],
-                    y: mv.y[mi],
-                    z: mv.z[mi],
-                    vx: mv.vx[mi],
-                    vy: mv.vy[mi],
-                    vz: mv.vz[mi],
-                    yaw: mv.yaw[mi],
-                    pitch: mv.pitch[mi],
-                    health: mv.health[mi],
-                    on_ground: mv.on_ground[mi] != 0u8,
-                    item_id_str: "",
-                    item_count: 0,
-                    preserved_nbt: move pres,
-                })
-            }
-            for di in 0u64..host.drops.items.len() {
-                let d = host.drops.items[di]
-                let dcx: i32 = mc_world.floor_div_16(floor_f64_i32_wh(d.x))
-                let dcz: i32 = mc_world.floor_div_16(floor_f64_i32_wh(d.z))
-                if d.dimension != DIM_OVERWORLD || dcx != cp.x || dcz != cp.z { continue }
-                let pres: Vec<u8> = []
-                if host.preserved_entity_nbt.get_view(d.entity_id) is .Some(pb) {
-                    pres.push_bytes(pb.view_of())
-                }
-                let iname: str = item_name_1211(d.item_id)
-                chunk_recs.push(mc_world.SaveEntityRecord {
-                    entity_id_str: "minecraft:item",
-                    entity_num: d.entity_id,
-                    x: d.x,
-                    y: d.y,
-                    z: d.z,
-                    vx: 0.0,
-                    vy: d.vy,
-                    vz: 0.0,
-                    yaw: 0.0f32,
-                    pitch: 0.0f32,
-                    health: 5.0f32,
-                    on_ground: true,
-                    item_id_str: "minecraft:${iname}",
-                    item_count: d.count,
-                    preserved_nbt: move pres,
-                })
-            }
-
-            // Read existing entity chunk NBT if present so unmanaged/modded entities stay untouched.
-            existing_raw.clear()
-            let had_existing = false
-            let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
-            if orig_header is .Some(hdr) {
-                let loc = hdr.locations[slot]
-                if !loc.is_empty() {
-                    if (try anvil.decompress_chunk_loc_into(
-                        orig_bytes_copy.view_of(),
-                        slot,
-                        loc,
-                        mut inflate_scratch,
-                        mut existing_raw,
-                    )) is .Ok(_) {
-                        had_existing = true
-                    }
-                }
-            }
-
-            // Skip completely empty chunks that never existed on disk
-            if !had_existing && chunk_recs.len() == 0u64 {
-                continue
-            }
-
-            let new_ent_nbt = mc_world.patch_entities_chunk_nbt(
-                existing_raw.view_of(),
-                cp.x,
-                cp.z,
-                chunk_recs.view_of(),
-            )
-            let patch_res = try anvil.patch_region_chunk_raw(
-                mca_bytes.view_of(),
-                slot,
-                ts_u32,
-                anvil.COMPRESSION_ZLIB,
-                new_ent_nbt.view_of(),
-                anvil.DEFAULT_ZLIB_LEVEL,
-            )
-            let .Ok(updated_mca) = patch_res else { fail .Mca }
-            mca_bytes = move updated_mca
-            any_chunk_written = true
-            saved_entity_chunks += 1u64
-        }
-
-        if any_chunk_written {
-            std.sys.Fs.write_atomic(path, mca_bytes.view_of()) catch {
-                std.sys.IoError { .. } => fail .Io,
-            }
-        }
-    }
-
-    host.entities_dirty = false
-    host.entity_chunks_saved_total += saved_entity_chunks
-    saved_entity_chunks
 }
 
 /// Atomically flushes all dirty chunks across Overworld (`region/`), Nether (`DIM-1/region/`),

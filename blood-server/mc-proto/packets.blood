@@ -129,8 +129,8 @@ pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 32
 pub const DAMAGE_TYPE_STARVE: i32 = 37
 
 // GameEventS2C (0x22) event IDs
-pub const GAME_EVENT_END_RAINING: u8 = 1u8
-pub const GAME_EVENT_BEGIN_RAINING: u8 = 2u8
+pub const GAME_EVENT_END_RAINING: u8 = 2u8
+pub const GAME_EVENT_BEGIN_RAINING: u8 = 1u8
 pub const GAME_EVENT_CHANGE_GAME_MODE: u8 = 3u8
 pub const GAME_EVENT_RAIN_LEVEL: u8 = 7u8
 pub const GAME_EVENT_THUNDER_LEVEL: u8 = 8u8
@@ -719,6 +719,20 @@ pub fn encode_play_login_with_mode(
     game_mode: u8,
     flat: bool,
 ) -> Vec<u8> {
+    encode_play_login_in(entity_id, max_players, view_distance, game_mode, flat, DIM_OVERWORLD)
+}
+
+/// The same, for a player who was saved in dimension `dim`.
+///
+/// @derived net/minecraft/network/protocol/game/CommonPlayerSpawnInfo.write
+pub fn encode_play_login_in(
+    entity_id: i32,
+    max_players: i32,
+    view_distance: i32,
+    game_mode: u8,
+    flat: bool,
+    dim: u8,
+) -> Vec<u8> {
     let login = std.bytes.Bytes.with_capacity(192u64)
     write_i32_be(mut login, entity_id)
     write_bool(mut login, false) // is_hardcore
@@ -732,13 +746,13 @@ pub fn encode_play_login_with_mode(
     write_bool(mut login, false) // reduced_debug_info
     write_bool(mut login, true) // enable_respawn_screen
     write_bool(mut login, false) // do_limited_crafting
-    write_varint(mut login, 0) // dimension_type_id = minecraft:overworld
-    write_string(mut login, "minecraft:overworld")
+    write_varint(mut login, dim_registry_type_id(dim))
+    write_string(mut login, dim_resource_name(dim))
     write_i64_be(mut login, 0i64) // hashed_seed
     login.push_byte(game_mode)
     login.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut login, false) // is_debug
-    write_bool(mut login, flat) // is_flat
+    write_bool(mut login, flat && dim == DIM_OVERWORLD) // is_flat
     write_bool(mut login, false) // has_death_location
     write_varint(mut login, 0) // portal_cooldown
     write_bool(mut login, false) // enforces_secure_chat

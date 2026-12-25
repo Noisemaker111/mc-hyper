@@ -82,6 +82,19 @@ pub fn RandomTickState.new(seed: u64) -> RandomTickState {
     }
 }
 
+/// `/weather`'s duration argument: ticks, or seconds (`s`) or days (`d`).
+///
+/// @derived net/minecraft/commands/arguments/TimeArgument.parse
+priv fn weather_duration(text: str) -> i32 {
+    let unit: i64 = if text.ends_with("d") { 24_000i64 } else if text.ends_with("s") { 20i64 } else { 1i64 }
+    let parts = text.split(if unit == 20i64 { "s" } else { "d" })
+    let count: i64 = std.num.parse_i64(parts[0]) catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }
+    if count <= 0i64 { 0 } else if count > 1_000_000i64 { 1_000_000_000 } else { (count * unit).to_i32() }
+}
+
 /// Resets weather countdown timers when `/weather <clear|rain|thunder> [seconds]` is run.
 pub fn RandomTickState.set_weather_manual(mut rt: RandomTickState, kind: WeatherKind, duration_ticks: i32) {
     let dur: i32 = if duration_ticks <= 0 { 6000 } else { duration_ticks }
@@ -153,6 +166,18 @@ pub fn RandomTickState.step_weather_zero_alloc(
     (changed, next_w)
 }
 
+/// Tells a player who has just entered the overworld that it is raining there.
+///
+/// @derived net/minecraft/server/players/PlayerList.sendLevelInfo
+priv fn send_weather(mut conn: ConnState, host: WorldHost) {
+    if conn.dimension != DIM_OVERWORLD || !host.weather_rain { return }
+    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32).view_of())
+    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_RAIN_LEVEL, 1.0f32).view_of())
+    if host.weather_thunder {
+        send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_THUNDER_LEVEL, 1.0f32).view_of())
+    }
+}
+
 /// Broadcasts a weather change (`GameEvent 0x22`: begin/end rain + rain/thunder levels)
 /// to all Overworld Play players.
 pub fn broadcast_weather_state(mut slots: Vec<SessionSlot>, kind: WeatherKind) {
@@ -201,7 +226,7 @@ priv fn rt_queue_change(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u
 }
 
 priv fn is_farmland_hydrated_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
-    if host.weather_rain {
+    if host.weather_rain && host.tick_sched.dim == DIM_OVERWORLD {
         return true
     }
     for dy in 0i32..=1i32 {
@@ -436,7 +461,19 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
         return
     }
 
-    // 6. Ice melt near torches / warm light sources
+    // 6. Lava sets light to what is near it
+    if mc_world.is_lava_state(st) {
+        lava_random_tick(mut host, pos)
+        return
+    }
+
+    // 7. A flame loaded from disk takes up burning again
+    if mc_world.is_fire_state(st) {
+        schedule_fire(mut host, pos, host.world_age)
+        return
+    }
+
+    // 8. Ice melt near torches / warm light sources
     if st == mc_world.ICE_STATE {
         if has_warm_light_for_ice(host, pos) {
             rt_queue_change(mut host, pos, mc_world.WATER_STATE)
@@ -444,9 +481,9 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
     }
 }
 
-priv fn chunk_near_any_overworld_player(slots: [SessionSlot], cx: i32, cz: i32) -> bool {
+priv fn chunk_near_a_player(slots: [SessionSlot], dim: u8, cx: i32, cz: i32) -> bool {
     for si in 0u64..slots.len() {
-        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim {
             continue
         }
         let dx: i32 = cx - slots[si].conn.current_chunk_x
@@ -460,22 +497,32 @@ priv fn chunk_near_any_overworld_player(slots: [SessionSlot], cx: i32, cz: i32) 
     false
 }
 
-/// Runs one server tick of deterministic Vanilla random block ticks across active Overworld
-/// chunks (`randomTickSpeed` samples per non-empty section), applies mutations, schedules fluid
-/// ticks for melted ice, and broadcasts `BlockUpdate (0x09)` to nearby Overworld Play players.
+/// Runs one server tick of random block ticks in every dimension that has a player in it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
 pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let applied: u64 = 0u64
+    for dim in 0u8..3u8 {
+        let watched: bool = for si in 0u64..slots.len() {
+            if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == dim {
+                break true
+            }
+        } else { false }
+        if !watched { continue }
+        host.swap_dim(dim)
+        applied += random_ticks_here(mut slots, mut host, dim)
+        host.swap_dim(dim)
+    }
+    applied
+}
+
+/// `randomTickSpeed` samples per non-empty section of the chunks around `dim`'s players, which is
+/// the dimension swapped in: applies what changes, wakes water, and tells the players near it.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.tickChunks
+priv fn random_ticks_here(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) -> u64 {
     let speed: u32 = host.random_ticks.random_tick_speed
     if speed == 0u32 || host.chunk_cache.len() == 0u64 {
-        return 0u64
-    }
-
-    // Skip chunk random ticks when no Overworld Play player is online (exact Vanilla behavior)
-    let has_ow_player: bool = for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == DIM_OVERWORLD {
-            break true
-        }
-    } else { false }
-    if !has_ow_player {
         return 0u64
     }
 
@@ -487,7 +534,7 @@ pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost)
     for ci in 0u64..n_chunks {
         let cx: i32 = host.chunk_cache[ci].cx
         let cz: i32 = host.chunk_cache[ci].cz
-        if !chunk_near_any_overworld_player(slots.view_of(), cx, cz) {
+        if !chunk_near_a_player(slots.view_of(), dim, cx, cz) {
             continue
         }
         let cp = mc_world.ChunkPos { x: cx, z: cz }
@@ -527,14 +574,13 @@ pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost)
         eval_random_tick_block(mut host, sample.pos, sample.state_id)
     }
 
-    // 3. Apply mutations & broadcast `BlockUpdateS2C (0x09)` to nearby Overworld Play players
+    // 3. Apply mutations & broadcast `BlockUpdateS2C (0x09)` to nearby players
     let n_changes: u64 = host.random_ticks.change_pos.len()
     if n_changes == 0u64 {
         return 0u64
     }
 
     let applied: u64 = 0u64
-    let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
     for i in 0u64..n_changes {
         let bpos = host.random_ticks.change_pos[i]
         let next_st: u16 = host.random_ticks.change_state[i]
@@ -542,20 +588,10 @@ pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost)
             applied += 1u64
             if mc_world.is_water_state(next_st) {
                 schedule_updates_around(mut host, bpos, host.world_age)
+            } else if mc_world.is_fire_state(next_st) {
+                schedule_fire(mut host, bpos, host.world_age)
             }
-            let upd = encode_block_update(bpos, next_st.to_i32())
-            let bx: f64 = bpos.x.to_f64() + 0.5
-            let bz: f64 = bpos.z.to_f64() + 0.5
-            for si in 0u64..slots.len() {
-                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD {
-                    continue
-                }
-                let dx: f64 = slots[si].conn.x - bx
-                let dz: f64 = slots[si].conn.z - bz
-                if dx * dx + dz * dz <= max_d2 {
-                    send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
-                }
-            }
+            broadcast_block_update_in_dim(mut slots, dim, bpos, next_st)
         }
     }
     host.random_ticks.total_block_mutations += applied

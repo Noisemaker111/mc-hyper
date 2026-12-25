@@ -404,7 +404,7 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id:
         )
         host.entities_dirty = true
         let dim: u8 = slots[target_idx].conn.dimension
-        broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
     }
     "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username}"
 }
@@ -870,7 +870,7 @@ pub fn execute_admin_command(
     } else if head == "time" {
         if tokens.len() >= 3u64 && tokens[1] == "set" {
             if parse_time_value(tokens[2]) is .Some(tv) {
-                host.day_time = tv % 24_000i64
+                host.set_day_time(tv)
                 let tpkt = host.time_packet()
                 broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
                 reply = "Set the time to ${host.day_time}"
@@ -882,8 +882,7 @@ pub fn execute_admin_command(
                 std.Malformed { .. } => 0i64,
                 std.Overflow { .. } => 0i64,
             }
-            host.day_time = (host.day_time + delta) % 24_000i64
-            if host.day_time < 0i64 { host.day_time += 24_000i64 }
+            host.set_day_time(host.full_day_time() + delta)
             let tpkt = host.time_packet()
             broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
             reply = "Set the time to ${host.day_time}"
@@ -895,15 +894,7 @@ pub fn execute_admin_command(
     } else if head == "weather" {
         if tokens.len() >= 2u64 {
             let w = tokens[1]
-            let dur_ticks: i32 = if tokens.len() >= 3u64 {
-                let sec: i64 = std.num.parse_i64(tokens[2]) catch {
-                    std.Malformed { .. } => 300i64,
-                    std.Overflow { .. } => 300i64,
-                }
-                if sec <= 0i64 { 20 } else if sec > 86400i64 { 1_728_000 } else { (sec * 20i64).to_i32() }
-            } else {
-                6000
-            }
+            let dur_ticks: i32 = if tokens.len() >= 3u64 { weather_duration(tokens[2]) } else { 6000 }
             if w == "clear" {
                 host.weather_rain = false
                 host.weather_thunder = false

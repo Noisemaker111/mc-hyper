@@ -451,7 +451,7 @@ pub fn try_use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         }
         if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
             broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
-            if dim == DIM_OVERWORLD { schedule_updates_around(mut host, pos, host.world_age) }
+            host.schedule_updates_in(dim, pos)
             settle_and_announce(mut slots, mut host, dim, [pos])
             return true
         }
@@ -524,11 +524,11 @@ pub fn settle_and_announce(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim
         if (mc_world.is_air_state(state) || mc_world.is_fluid_state(state)) && needs_support(was) && !(worldgen.state_get_prop_1211(was, "half") is .Some(v) && v == "upper") {
             if block_state_to_drop_item(was) is .Some(item) {
                 host.drops.spawn(item, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
             }
         }
         let upd = encode_block_update(at, state.to_i32())
         broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
-        if dim == DIM_OVERWORLD { schedule_updates_around(mut host, at, host.world_age) }
+        host.schedule_updates_in(dim, at)
     }
 }

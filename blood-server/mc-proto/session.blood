@@ -475,48 +475,6 @@ priv fn handle_config(
     }
 }
 
-/// Flushes up to `max_batch` chunks from `conn.pending_chunk_queue` wrapped in
-/// `ChunkBatchStartS2C` (`0x0D`) / `ChunkBatchFinishedS2C` (`0x0C`) for Vanilla 1.21.1 pacing.
-priv fn flush_next_chunk_batch(
-    mut conn: ConnState,
-    mut host: WorldHost,
-    max_batch: u64,
-) -> u64 needs { std.sys.Fs } {
-    let qlen: u64 = conn.pending_chunk_queue.len()
-    if qlen == 0u64 {
-        return 0u64
-    }
-    let batch_n: u64 = if qlen < max_batch { qlen } else { max_batch }
-    let empty: [u8] = []
-    send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
-    let thresh: i32 = conn.compression_threshold
-    let dim: u8 = conn.dimension
-    for i in 0u64..batch_n {
-        let cp = conn.pending_chunk_queue[i]
-        let ci: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
-        host.ensure_chunk_framed_in_dim(dim, ci, thresh)
-        host.push_framed_chunk_in_dim(dim, ci, mut conn.tx)
-        conn.packets_out += 1u64
-        conn.sent_chunks.push(cp)
-    }
-    // Shift remaining queued chunks down (preserves center-out ordering)
-    let rem: u64 = qlen - batch_n
-    for j in 0u64..rem {
-        conn.pending_chunk_queue[j] = conn.pending_chunk_queue[j + batch_n]
-    }
-    for _ in 0u64..batch_n {
-        let _popped: mc_world.ChunkPos = conn.pending_chunk_queue.pop() catch {
-            NotFound { .. } => break,
-        }
-    }
-    let cbf = std.bytes.Bytes.with_capacity(4u64)
-    write_varint(mut cbf, batch_n.to_i32())
-    send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
-    conn.unacked_chunk_batches += 1u64
-    host.chunks_streamed_total += batch_n
-    batch_n
-}
-
 /// Emits the full 1.21.1 Play join burst, streaming the `(2*radius + 1)^2` chunk window
 /// around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
 /// 9-slot hotbar, health/food, world time, and weather state.
@@ -537,7 +495,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
-    let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat)
+    let login = encode_play_login_in(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat, conn.dimension)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
@@ -580,16 +538,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     // 4. SetTimeS2C (0x64) + Weather state (GameEvent 0x22)
     let time_pkt = host.time_packet()
     send_packet(mut conn, S2C_SET_TIME, time_pkt.view_of())
-    if host.weather_rain {
-        let rain_ev = encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32)
-        send_packet(mut conn, S2C_GAME_EVENT, rain_ev.view_of())
-        let rlvl = encode_game_event(GAME_EVENT_RAIN_LEVEL, 1.0f32)
-        send_packet(mut conn, S2C_GAME_EVENT, rlvl.view_of())
-        if host.weather_thunder {
-            let tlvl = encode_game_event(GAME_EVENT_THUNDER_LEVEL, 1.0f32)
-            send_packet(mut conn, S2C_GAME_EVENT, tlvl.view_of())
-        }
-    }
+    send_weather(mut conn, host)
 
     // 5. GameEventS2C(13 = StartWaitingForLevelChunks) (0x22)
     let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
@@ -628,6 +577,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     pos.push_byte(0u8) // flags
     write_varint(mut pos, conn.teleport_id)
     send_packet(mut conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+    enter_end_fight(mut conn, mut host)
 
     // 12. PlayKeepAliveS2C (0x26)
     let ka = std.bytes.Bytes.with_capacity(8u64)
@@ -1202,7 +1152,7 @@ pub fn dispatch_client_actions(
                     )
                     host.entities_dirty = true
                     let dim: u8 = slots[actor_idx].conn.dimension
-                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
                 }
             },
             ClientAction.PlaceBlock { clicked, face, cursor, sequence } => {
@@ -1228,11 +1178,8 @@ pub fn dispatch_client_actions(
                         continue
                     }
                 }
-                if held_id0 == ITEM_FLINT_AND_STEEL {
-                    let ignite_pos = offset_by_face(clicked, face)
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    let _ = try_ignite_nether_portal(mut slots, actor_idx, ignite_pos, mut host)
+                if held_id0 == ITEM_FLINT_AND_STEEL || held_id0 == ITEM_FIRE_CHARGE {
+                    use_igniter(mut slots, actor_idx, clicked, face, sequence, mut host)
                     continue
                 }
                 if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && mc_world.is_rail_state(ex_st) {
@@ -1824,17 +1771,17 @@ pub fn step_server_tick(
     host.advance_day_time()
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
 
-    for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.portal_cooldown_ticks > 0u16 {
-            slots[si].conn.portal_cooldown_ticks -= 1u16
-        }
-    }
+    step_portal_cooldowns(mut slots, host)
 
     let _bt_changed: u64 = step_world_block_ticks(mut slots, mut host)
     let _rt_changed: u64 = step_random_block_ticks(mut slots, mut host)
     let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
-    let _hopper_xfers: u64 = step_hopper_ticks(mut slots, mut host)
+    for dim in 0u8..3u8 {
+        host.swap_dim(dim)
+        let _hopper_xfers: u64 = step_hopper_ticks(mut slots, mut host)
+        host.swap_dim(dim)
+    }
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)

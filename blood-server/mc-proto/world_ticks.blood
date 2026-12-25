@@ -25,6 +25,7 @@ pub struct ScheduledBlockTick {
     pub seq: u64
     pub pos: mc_world.BlockPos
     pub kind: u8
+    pub dim: u8
 }
 
 /// Deterministic strict ordering: earliest `trigger_tick`, then lowest `priority`, then FIFO `seq`.
@@ -46,6 +47,8 @@ pub struct BlockTickScheduler {
     pub due_buf: Vec<ScheduledBlockTick>
     pub next_seq: u64
     pub total_executed: u64
+    /// The dimension `WorldHost.swap_dim` has put in the overworld's place.
+    pub dim: u8
 }
 
 /// @derived net/minecraft/world/level/ticks/LevelTicks.<init>
@@ -55,6 +58,7 @@ pub fn BlockTickScheduler.new() -> BlockTickScheduler {
         due_buf: Vec.with_capacity<ScheduledBlockTick>(BLOCK_TICK_MAX_PER_TICK),
         next_seq: 1u64,
         total_executed: 0u64,
+        dim: 0u8,
     }
 }
 
@@ -64,7 +68,7 @@ pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 {
 }
 
 /// Schedules `(pos, kind)` at `trigger_tick` with `priority` (lower runs first).
-/// Deduplicates existing pending ticks at `<= trigger_tick` for the same `(pos, kind)`.
+/// The tick belongs to the dimension swapped in. Deduplicates existing pending ticks at `<= trigger_tick` for the same `(pos, kind)`.
 @budget(max_heap_allocs: 0)
 /// @derived net/minecraft/world/level/ticks/LevelTicks.schedule
 pub fn BlockTickScheduler.schedule(
@@ -78,7 +82,7 @@ pub fn BlockTickScheduler.schedule(
     // Deduplicate: skip if an equal-or-earlier tick for the exact same (pos, kind) is already queued.
     for i in 0u64..n {
         let cur = sched.heap[i]
-        if cur.pos == pos && cur.kind == kind && cur.trigger_tick <= trigger_tick {
+        if cur.pos == pos && cur.kind == kind && cur.dim == sched.dim && cur.trigger_tick <= trigger_tick {
             return false
         }
     }
@@ -87,7 +91,7 @@ pub fn BlockTickScheduler.schedule(
     }
     let seq: u64 = sched.next_seq
     sched.next_seq += 1u64
-    sched.heap.push(ScheduledBlockTick { trigger_tick, priority, seq, pos, kind })
+    sched.heap.push(ScheduledBlockTick { trigger_tick, priority, seq, pos, kind, dim: sched.dim })
 
     // Sift up
     let idx: u64 = n
@@ -411,7 +415,10 @@ pub fn schedule_updates_around(
         if mc_world.is_water_state(st) {
             let _ = host.tick_sched.schedule(current_tick + WATER_FLOW_DELAY_TICKS, 0i8, p, TICK_KIND_FLUID)
         } else if mc_world.is_lava_state(st) {
-            let _ = host.tick_sched.schedule(current_tick + LAVA_FLOW_DELAY_TICKS, 0i8, p, TICK_KIND_FLUID)
+            let delay: i64 = if host.tick_sched.dim == DIM_NETHER { 10i64 } else { LAVA_FLOW_DELAY_TICKS }
+            let _ = host.tick_sched.schedule(current_tick + delay, 0i8, p, TICK_KIND_FLUID)
+        } else if mc_world.is_fire_state(st) {
+            let _ = host.tick_sched.schedule(current_tick + 1i64, 0i8, p, TICK_KIND_FIRE_CHECK)
         } else if mc_world.is_redstone_wire_state(st)
             || mc_world.is_door_state(st)
             || mc_world.is_any_piston_state(st)
@@ -629,8 +636,9 @@ priv fn eval_fluid_tick(
 
     let base_state: u16 = if is_water { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
     let falling_state: u16 = base_state + 8u16
-    let step: u16 = if is_water { 1u16 } else { 2u16 }
-    let max_level: u16 = if is_water { 7u16 } else { 6u16 }
+    let thin: bool = is_water || host.tick_sched.dim == DIM_NETHER
+    let step: u16 = if thin { 1u16 } else { 2u16 }
+    let max_level: u16 = if thin { 7u16 } else { 6u16 }
     let lvl: u16 = st - base_state
 
     let hx: [i32; 4] = [1, -1, 0, 0]
@@ -716,6 +724,7 @@ priv fn eval_fluid_tick(
     let below = mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
     let below_st: u16 = get_block_or_air(host, below)
     let below_can_fill: bool = mc_world.is_air_state(below_st)
+        || mc_world.is_fire_state(below_st)
         || (is_water && mc_world.is_lava_state(below_st))
         || (is_lava && mc_world.is_water_state(below_st))
     if pos.y > mc_world.CHUNK_MIN_Y && below_can_fill {
@@ -747,7 +756,7 @@ priv fn eval_fluid_tick(
     for i in 0u64..4u64 {
         let nb = mc_world.BlockPos { x: pos.x + hx[i], y: pos.y, z: pos.z + hz[i] }
         let nst: u16 = get_block_or_air(host, nb)
-        if mc_world.is_air_state(nst) {
+        if mc_world.is_air_state(nst) || mc_world.is_fire_state(nst) {
             apply_scheduled_block_change(mut host, nb, spread_st, current_tick, mut changed)
         } else if is_water && nst == mc_world.LAVA_STATE {
             apply_scheduled_block_change(mut host, nb, mc_world.OBSIDIAN_1211_STATE, current_tick, mut changed)
@@ -769,8 +778,61 @@ priv fn eval_fluid_tick(
     }
 }
 
-/// Steps all due redstone & fluid scheduled block ticks for `host.world_age` and broadcasts
-/// resulting `BlockUpdateS2C` (`0x09`) packets to nearby Play players.
+/// Runs one due tick in the dimension swapped in.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickBlock
+priv fn eval_block_tick(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    t: ScheduledBlockTick,
+    now_tick: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    if t.kind == TICK_KIND_REDSTONE {
+        eval_redstone_tick(mut slots, mut host, t.pos, now_tick, mut changed)
+    } else if t.kind == TICK_KIND_FLUID {
+        eval_fluid_tick(mut host, t.pos, now_tick, mut changed)
+    } else if t.kind == TICK_KIND_RELEASE {
+        release_button(mut host, t.pos, now_tick, mut changed)
+    } else if t.kind == TICK_KIND_FIRE {
+        eval_fire_tick(mut slots, mut host, t.pos, now_tick, mut changed)
+    } else if t.kind == TICK_KIND_FIRE_CHECK {
+        eval_fire_check(mut host, t.pos, now_tick, mut changed)
+    }
+}
+
+/// Puts `dim`'s blocks and block entities where the overworld's are, so everything that reads and
+/// writes the overworld runs on `dim`. The same call again puts them back.
+///
+/// @derived net/minecraft/server/MinecraftServer.tickChildren
+pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
+    if dim == DIM_NETHER {
+        std.mem.swap(mut host.regions, mut host.nether.regions)
+        std.mem.swap(mut host.chunk_cache, mut host.nether.chunk_cache)
+        std.mem.swap(mut host.chunk_index, mut host.nether.chunk_index)
+        std.mem.swap(mut host.block_entities, mut host.nether.block_entities)
+    } else if dim == DIM_END {
+        std.mem.swap(mut host.regions, mut host.the_end.regions)
+        std.mem.swap(mut host.chunk_cache, mut host.the_end.chunk_cache)
+        std.mem.swap(mut host.chunk_index, mut host.the_end.chunk_index)
+        std.mem.swap(mut host.block_entities, mut host.the_end.block_entities)
+    } else {
+        return
+    }
+    host.tick_sched.dim = if host.tick_sched.dim == dim { DIM_OVERWORLD } else { dim }
+}
+
+/// `schedule_updates_around` for a change made in `dim`.
+///
+/// @derived net/minecraft/world/level/Level.updateNeighborsAt
+pub fn WorldHost.schedule_updates_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    host.swap_dim(dim)
+    schedule_updates_around(mut host, pos, host.world_age)
+    host.swap_dim(dim)
+}
+
+/// Steps all due redstone & fluid scheduled block ticks for `host.world_age`, each in its own
+/// dimension, and tells that dimension's nearby players what changed.
 ///
 /// @derived net/minecraft/world/level/ticks/LevelTicks.tick
 pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
@@ -781,34 +843,18 @@ pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     }
 
     let changed: Vec<(mc_world.BlockPos, u16)> = Vec.with_capacity< (mc_world.BlockPos, u16) >(due_n)
+    let total: u64 = 0u64
     for i in 0u64..due_n {
         let t = host.tick_sched.due_buf[i]
-        if t.kind == TICK_KIND_REDSTONE {
-            eval_redstone_tick(mut slots, mut host, t.pos, now_tick, mut changed)
-        } else if t.kind == TICK_KIND_FLUID {
-            eval_fluid_tick(mut host, t.pos, now_tick, mut changed)
-        } else if t.kind == TICK_KIND_RELEASE {
-            release_button(mut host, t.pos, now_tick, mut changed)
+        changed.clear()
+        host.swap_dim(t.dim)
+        eval_block_tick(mut slots, mut host, t, now_tick, mut changed)
+        host.swap_dim(t.dim)
+        for ci in 0u64..changed.len() {
+            let (bpos, new_st) = changed[ci]
+            broadcast_block_update_in_dim(mut slots, t.dim, bpos, new_st)
         }
+        total += changed.len()
     }
-
-    // Broadcast all block state changes to players within view range
-    let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
-    for ci in 0u64..changed.len() {
-        let (bpos, new_st) = changed[ci]
-        let upd = encode_block_update(bpos, new_st.to_i32())
-        let bx: f64 = bpos.x.to_f64() + 0.5
-        let bz: f64 = bpos.z.to_f64() + 0.5
-        for si in 0u64..slots.len() {
-            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD {
-                continue
-            }
-            let dx: f64 = slots[si].conn.x - bx
-            let dz: f64 = slots[si].conn.z - bz
-            if dx * dx + dz * dz <= max_d2 {
-                send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
-            }
-        }
-    }
-    changed.len()
+    total
 }

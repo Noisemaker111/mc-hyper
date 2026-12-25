@@ -1,0 +1,328 @@
+/// Mobs and dropped items on disk: `entities/r.x.z.mca` under the world folder, `DIM-1/entities`
+/// and `DIM1/entities`. Mobs live in the overworld only, so in the other two only items are taken
+/// up, and every other entity stays on disk as it was.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/dimension/DimensionType.getStorageFolder
+priv fn entities_dir_path(world_dir: str, dim: u8) -> str {
+    let sub: str = if dim == DIM_NETHER { "DIM-1/entities" } else if dim == DIM_END { "DIM1/entities" } else { "entities" }
+    std.path.join(world_dir, sub)
+}
+
+/// @derived net/minecraft/world/level/chunk/storage/RegionFileStorage.getRegionFile
+priv fn entities_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str {
+    std.path.join(entities_dir_path(world_dir, dim), "r.${rp.rx}.${rp.rz}.mca")
+}
+
+/// Spawns decoded `.mca` entities into `mobs` (living mobs, overworld) or `drops`
+/// (`minecraft:item`), keeping each one's original compound for a lossless rewrite.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.processPendingLoads
+priv fn hydrate_disk_entities_into(
+    entities: [mc_world.DiskEntity],
+    dim: u8,
+    mut mobs: mc_tick.MobPool,
+    mut drops: ItemDropPool,
+    mut preserved_nbt: Map<i32, Vec<u8>>,
+) -> u64 {
+    let items_loaded: u64 = 0u64
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        if e.entity_id_str == "minecraft:item" {
+            let item_id: i32 = parse_item_name_1211(e.item_id_str) ?? ITEM_COBBLESTONE
+            let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
+            let spawned = drops.spawn(item_id, cnt, e.x, e.y, e.z)
+            drops.items[drops.items.len() - 1u64].dimension = dim
+            if e.raw_compound_nbt.len() > 0u64 {
+                preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
+            }
+            items_loaded += 1u64
+        } else if dim == DIM_OVERWORLD && mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
+            let eid: i32 = mobs.spawn_full(
+                kind,
+                e.x,
+                e.y,
+                e.z,
+                e.vx,
+                e.vy,
+                e.vz,
+                e.yaw,
+                e.pitch,
+                e.health,
+                e.on_ground,
+                mc_tick.MobSpawnOrigin.FromDisk,
+            )
+            if e.raw_compound_nbt.len() > 0u64 {
+                preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
+            }
+        }
+    }
+    items_loaded
+}
+
+/// Loads the entities the disk holds for `cp` of `dim`, once per chunk.
+///
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage.loadEntities
+priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
+    let first: bool = if dim == DIM_NETHER {
+        host.nether.entities_loaded.insert(cp)
+    } else if dim == DIM_END {
+        host.the_end.entities_loaded.insert(cp)
+    } else {
+        host.entities_loaded_chunks.insert(cp)
+    }
+    if !first || host.world_dir == "" { return }
+    let path: str = entities_file_path(host.world_dir, dim, cp.region_pos())
+    let exists: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return }
+    let .Ok(header) = try anvil.parse_region_header(bytes.view_of()) else { return }
+    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+    let loc = header.locations[slot]
+    if loc.is_empty() { return }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
+    if (try anvil.decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw)) is .Ok(_) {
+        if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
+            host.disk_items_loaded += hydrate_disk_entities_into(
+                ents.view_of(),
+                dim,
+                mut host.mobs,
+                mut host.drops,
+                mut host.preserved_entity_nbt,
+            )
+        }
+    }
+}
+
+/// Atomically persists all live mobs and dropped items of the three dimensions, keeping every
+/// other entity's NBT verbatim.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.saveAll
+pub fn WorldHost.save_entities_mca(
+    mut host: WorldHost,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+    if host.world_dir == "" {
+        return 0u64
+    }
+    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 {
+        return 0u64
+    }
+    let saved: u64 = save_entities_in(mut host, DIM_OVERWORLD)?
+    saved += save_entities_in(mut host, DIM_NETHER)?
+    saved += save_entities_in(mut host, DIM_END)?
+    host.entities_dirty = false
+    host.entity_chunks_saved_total += saved
+    saved
+}
+
+/// Every chunk of `dim` whose record has to be rewritten: the ones read from disk and the ones
+/// now holding a mob or a drop.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.getAllChunksToSave
+priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos> {
+    let touched: Vec<mc_world.ChunkPos> = []
+    let seen: Set<mc_world.ChunkPos> = Set.new<mc_world.ChunkPos>()
+    let loaded = if dim == DIM_NETHER {
+        host.nether.entities_loaded.items_view()
+    } else if dim == DIM_END {
+        host.the_end.entities_loaded.items_view()
+    } else {
+        host.entities_loaded_chunks.items_view()
+    }
+    for i in 0u64..loaded.len() {
+        let cp = loaded[i]
+        if seen.insert(cp) { touched.push(cp) }
+    }
+    if dim == DIM_OVERWORLD {
+        let live = host.mobs.mobs.view_of()
+        for i in 0u64..host.mobs.len() {
+            if live.alive[i] == 0u8 { continue }
+            let cp = entity_chunk(live.x[i], live.z[i])
+            if seen.insert(cp) { touched.push(cp) }
+        }
+    }
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        if d.dimension != dim { continue }
+        let cp = entity_chunk(d.x, d.z)
+        if seen.insert(cp) { touched.push(cp) }
+    }
+    touched
+}
+
+/// @derived net/minecraft/world/level/entity/EntitySection
+priv fn entity_chunk(x: f64, z: f64) -> mc_world.ChunkPos {
+    mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32_wh(x)), z: mc_world.floor_div_16(floor_f64_i32_wh(z)) }
+}
+
+/// What lives in chunk `cp` of `dim` now, as records to write.
+///
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
+priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_world.SaveEntityRecord> {
+    let recs: Vec<mc_world.SaveEntityRecord> = []
+    if dim == DIM_OVERWORLD {
+        let mv = host.mobs.mobs.view_of()
+        for mi in 0u64..host.mobs.len() {
+            if mv.alive[mi] == 0u8 || entity_chunk(mv.x[mi], mv.z[mi]) != cp { continue }
+            let eid: i32 = mv.id[mi]
+            let pres: Vec<u8> = []
+            if host.preserved_entity_nbt.get_view(eid) is .Some(pb) {
+                pres.push_bytes(pb.view_of())
+            }
+            recs.push(mc_world.SaveEntityRecord {
+                entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
+                entity_num: eid,
+                x: mv.x[mi],
+                y: mv.y[mi],
+                z: mv.z[mi],
+                vx: mv.vx[mi],
+                vy: mv.vy[mi],
+                vz: mv.vz[mi],
+                yaw: mv.yaw[mi],
+                pitch: mv.pitch[mi],
+                health: mv.health[mi],
+                on_ground: mv.on_ground[mi] != 0u8,
+                item_id_str: "",
+                item_count: 0,
+                preserved_nbt: move pres,
+            })
+        }
+    }
+    for di in 0u64..host.drops.items.len() {
+        let d = host.drops.items[di]
+        if d.dimension != dim || entity_chunk(d.x, d.z) != cp { continue }
+        let pres: Vec<u8> = []
+        if host.preserved_entity_nbt.get_view(d.entity_id) is .Some(pb) {
+            pres.push_bytes(pb.view_of())
+        }
+        let iname: str = item_name_1211(d.item_id)
+        recs.push(mc_world.SaveEntityRecord {
+            entity_id_str: "minecraft:item",
+            entity_num: d.entity_id,
+            x: d.x,
+            y: d.y,
+            z: d.z,
+            vx: 0.0,
+            vy: d.vy,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 5.0f32,
+            on_ground: true,
+            item_id_str: "minecraft:${iname}",
+            item_count: d.count,
+            preserved_nbt: move pres,
+        })
+    }
+    recs
+}
+
+/// @derived net/minecraft/world/level/chunk/storage/RegionFileStorage.write
+priv fn save_entities_in(
+    mut host: WorldHost,
+    dim: u8,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { WorldSaveError } {
+    let touched: Vec<mc_world.ChunkPos> = entity_chunks_to_save(host, dim)
+    if touched.len() == 0u64 {
+        return 0u64
+    }
+
+    // A mob can walk or teleport into a chunk whose own entities were never loaded. That chunk's
+    // record is about to be rewritten from the live set, so load what it holds first.
+    for i in 0u64..touched.len() {
+        hydrate_entity_chunk(mut host, dim, touched[i])
+    }
+
+    std.sys.Fs.make_dir_all(entities_dir_path(host.world_dir, dim)) catch {
+        std.sys.IoError { .. } => fail .Io,
+    }
+
+    // Group touched chunks by RegionPos so each `r.x.z.mca` is written atomically once.
+    let regions: Vec<mc_world.RegionPos> = []
+    for i in 0u64..touched.len() {
+        let rp = touched[i].region_pos()
+        let seen: bool = for ri in 0u64..regions.len() {
+            if regions[ri] == rp { break true }
+        } else { false }
+        if !seen {
+            regions.push(rp)
+        }
+    }
+
+    let wall_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let stamp: u32 = if wall_s > 0i64 { wall_s.to_u32() } else { 0u32 }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let existing: Vec<u8> = Vec.with_capacity_u8(16_384u64)
+    let saved: u64 = 0u64
+
+    for ri in 0u64..regions.len() {
+        let rp = regions[ri]
+        let path: str = entities_file_path(host.world_dir, dim, rp)
+        let has_file: bool = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => fail .Io,
+        }
+        let mca: Vec<u8> = if has_file {
+            std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+        } else {
+            []
+        }
+
+        let header: Option<anvil.RegionHeader> = if mca.len() >= anvil.HEADER_BYTES {
+            try anvil.parse_region_header(mca.view_of())
+        } else {
+            .None
+        }
+        let original: Vec<u8> = if header.is_some() { mca.clone() } else { [] }
+        let written = false
+
+        for ci in 0u64..touched.len() {
+            let cp = touched[ci]
+            if cp.region_pos() != rp { continue }
+            let recs: Vec<mc_world.SaveEntityRecord> = entity_records(host, dim, cp)
+
+            // Read the chunk's record so entities that are not simulated here stay untouched.
+            existing.clear()
+            let had = false
+            let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+            if header is .Some(hdr) {
+                let loc = hdr.locations[slot]
+                if !loc.is_empty() {
+                    if (try anvil.decompress_chunk_loc_into(original.view_of(), slot, loc, mut scratch, mut existing)) is .Ok(_) {
+                        had = true
+                    }
+                }
+            }
+
+            // Skip completely empty chunks that never existed on disk
+            if !had && recs.len() == 0u64 {
+                continue
+            }
+
+            let next = mc_world.patch_entities_chunk_nbt(existing.view_of(), cp.x, cp.z, recs.view_of(), dim != DIM_OVERWORLD)
+            let patched = try anvil.patch_region_chunk_raw(
+                mca.view_of(),
+                slot,
+                stamp,
+                anvil.COMPRESSION_ZLIB,
+                next.view_of(),
+                anvil.DEFAULT_ZLIB_LEVEL,
+            )
+            let .Ok(updated) = patched else { fail .Mca }
+            mca = move updated
+            written = true
+            saved += 1u64
+        }
+
+        if written {
+            std.sys.Fs.write_atomic(path, mca.view_of()) catch {
+                std.sys.IoError { .. } => fail .Io,
+            }
+        }
+    }
+    saved
+}

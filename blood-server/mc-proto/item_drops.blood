@@ -10,22 +10,37 @@ pub fn ItemDropPool.last_in(mut pool: ItemDropPool, dim: u8) -> DroppedItem {
     pool.items[last]
 }
 
-/// Broadcasts a spawned dropped item entity (`ENTITY_TYPE_ITEM = 58`) to nearby Play players in its dimension.
+/// The entity and then its `SetEntityData` stack (index 8, `ITEM_STACK`): without the second the
+/// client draws nothing.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.defineSynchedData
+priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore) {
+    encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, drop.x, drop.y, drop.z, 0.0f32, 0.0f32, 0)
+    send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
+    scratch.clear()
+    write_varint(mut scratch, drop.entity_id)
+    scratch.push_byte(8u8)
+    write_varint(mut scratch, 7)
+    write_wire_slot(mut scratch, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }, books)
+    scratch.push_byte(0xffu8)
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, scratch.view_of())
+}
+
+/// The drops already lying in chunk `cp` of the dimension this client has just been sent.
+///
+/// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
+priv fn send_drops_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+    for i in 0u64..host.drops.items.len() {
+        let drop = host.drops.items[i]
+        if drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp { continue }
+        send_item_entity(mut conn, drop, mut host.mob_pkt_scratch, host.books)
+    }
+}
+
+/// Broadcasts a spawned dropped item entity to nearby Play players in its dimension.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.addPairing
-pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes) {
-    encode_add_entity_into(
-        mut scratch,
-        drop.entity_id,
-        ENTITY_TYPE_ITEM,
-        drop.x,
-        drop.y,
-        drop.z,
-        0.0f32,
-        0.0f32,
-        drop.item_id,
-    )
-    let view = scratch.view_of()
+pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore) {
     let max_d2: f64 = 4096.0
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != drop.dimension {
@@ -34,7 +49,7 @@ pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem,
         let dx: f64 = slots[i].conn.x - drop.x
         let dz: f64 = slots[i].conn.z - drop.z
         if dx * dx + dz * dz <= max_d2 {
-            send_packet(mut slots[i].conn, S2C_ADD_ENTITY, view)
+            send_item_entity(mut slots[i].conn, drop, mut scratch, books)
         }
     }
 }
@@ -55,7 +70,7 @@ priv fn drop_the_dead(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.drops.spawn_stack(st, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z)
             // Two seconds before anyone can take it, as `Player.drop` sets.
             host.drops.items[host.drops.items.len() - 1u64].pickup_delay = 40u16
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
             fell = true
         }
         if fell {

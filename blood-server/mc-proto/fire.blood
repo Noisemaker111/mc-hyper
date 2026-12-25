@@ -1,0 +1,336 @@
+/// Fire: where it stands, how it ages, spreads and burns blocks away, lava lighting what is near
+/// it, and flint and steel. `doFireTick` stops the ageing, spreading and burning. Everything here
+/// acts on the dimension `swap_dim` has put in the overworld's place.
+///
+/// @derived net/minecraft/world/level/block/FireBlock
+namespace mc_proto
+
+pub const TICK_KIND_FIRE: u8 = 4u8
+/// A neighbour changed: fire that lost what holds it goes out.
+pub const TICK_KIND_FIRE_CHECK: u8 = 5u8
+
+/// The server keeps stock's default difficulty, easy.
+priv const FIRE_DIFFICULTY: u32 = 1u32
+
+/// @derived net/minecraft/world/level/block/FireBlock.getIgniteOdds
+priv fn catch_odds(state: u16) -> u32 {
+    mc_world.fire_facts(state) & 255u32
+}
+
+/// @derived net/minecraft/world/level/block/FireBlock.getBurnOdds
+priv fn burn_odds(state: u16) -> u32 {
+    (mc_world.fire_facts(state) >> 8u32) & 255u32
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
+priv fn fire_fact(state: u16, bit: u32) -> bool {
+    (mc_world.fire_facts(state) & (1u32 << bit)) != 0u32
+}
+
+/// The six neighbours: east, north, south, up, west (the order of fire's sides), then down.
+///
+/// @derived net/minecraft/core/Direction
+priv fn beside(p: mc_world.BlockPos, side: u32) -> mc_world.BlockPos {
+    match side {
+        0u32 => mc_world.BlockPos { x: p.x + 1, y: p.y, z: p.z },
+        1u32 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z - 1 },
+        2u32 => mc_world.BlockPos { x: p.x, y: p.y, z: p.z + 1 },
+        3u32 => mc_world.BlockPos { x: p.x, y: p.y + 1, z: p.z },
+        4u32 => mc_world.BlockPos { x: p.x - 1, y: p.y, z: p.z },
+        _ => mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z },
+    }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+@overflow(wrap)
+priv fn fire_roll(mut host: WorldHost, bound: u32) -> u32 {
+    let r: u64 = rt_next_u64(host.random_ticks.rng_state)
+    host.random_ticks.rng_state = r
+    ((r >> 16u64) % bound.to_u64()).to_u32()
+}
+
+/// @derived net/minecraft/world/level/block/FireBlock.isValidFireLocation
+priv fn has_fuel_beside(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    for side in 0u32..6u32 {
+        if catch_odds(get_block_or_air(host, beside(pos, side))) > 0u32 { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/FireBlock.canSurvive
+priv fn fire_can_stand(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    fire_fact(get_block_or_air(host, beside(pos, 5u32)), 17u32) || has_fuel_beside(host, pos)
+}
+
+/// The fire that belongs at `pos`: soul fire on soul ground, else one lying on a floor or clinging
+/// to whatever beside it burns.
+///
+/// @derived net/minecraft/world/level/block/BaseFireBlock.getState
+priv fn fire_for(host: WorldHost, pos: mc_world.BlockPos, age: u32) -> u16 {
+    let below: u16 = get_block_or_air(host, beside(pos, 5u32))
+    if fire_fact(below, 19u32) { return mc_world.SOUL_FIRE_STATE }
+    let sides: u32 = 0u32
+    if catch_odds(below) == 0u32 && !fire_fact(below, 17u32) {
+        for side in 0u32..5u32 {
+            if catch_odds(get_block_or_air(host, beside(pos, side))) > 0u32 { sides |= 1u32 << side }
+        }
+    }
+    mc_world.fire_state(age, sides)
+}
+
+/// One pending tick per flame, `30..39` ticks ahead.
+///
+/// @derived net/minecraft/world/level/block/FireBlock.getFireTickDelay
+priv fn schedule_fire(mut host: WorldHost, pos: mc_world.BlockPos, now: i64) {
+    for i in 0u64..host.tick_sched.heap.len() {
+        let t = host.tick_sched.heap[i]
+        if t.kind == TICK_KIND_FIRE && t.dim == host.tick_sched.dim && t.pos == pos { return }
+    }
+    let delay: i64 = 30i64 + fire_roll(mut host, 10u32).to_i64()
+    let _queued: bool = host.tick_sched.schedule(now + delay, 0i8, pos, TICK_KIND_FIRE)
+}
+
+/// Sets the block, and drops what a burnt block entity held.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn burn_to(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    state: u16,
+    now: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    apply_scheduled_block_change(mut host, pos, state, now, mut changed)
+    if mc_world.is_fire_state(state) {
+        schedule_fire(mut host, pos, now)
+        return
+    }
+    let held: Vec<ItemStack> = host.block_entities.remove_at(pos)
+    for i in 0u64..held.len() {
+        if held[i].is_empty() { continue }
+        host.drops.spawn_stack(held[i], pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
+        host.entities_dirty = true
+    }
+}
+
+/// @derived net/minecraft/world/level/Level.isRainingAt
+priv fn rained_on(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    host.weather_rain && host.tick_sched.dim == DIM_OVERWORLD && pos.y >= host.surface_y_at(pos.x, pos.z)
+}
+
+/// @derived net/minecraft/world/level/block/FireBlock.isNearRain
+priv fn rained_on_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    rained_on(host, pos)
+        || rained_on(host, beside(pos, 0u32))
+        || rained_on(host, beside(pos, 1u32))
+        || rained_on(host, beside(pos, 2u32))
+        || rained_on(host, beside(pos, 4u32))
+}
+
+/// The block at `pos` may burn away, leaving air or a new flame.
+///
+/// @derived net/minecraft/world/level/block/FireBlock.checkBurnOut
+priv fn burn_out(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    chance: u32,
+    age: u32,
+    now: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let state: u16 = get_block_or_air(host, pos)
+    if fire_roll(mut host, chance) >= burn_odds(state) { return }
+    let next: u16 = if fire_roll(mut host, age + 10u32) < 5u32 && !rained_on(host, pos) {
+        let older: u32 = age + fire_roll(mut host, 5u32) / 4u32
+        fire_for(host, pos, if older > 15u32 { 15u32 } else { older })
+    } else {
+        mc_world.AIR_STATE
+    }
+    burn_to(mut slots, mut host, pos, next, now, mut changed)
+    if fire_fact(state, 22u32) && host.tick_sched.dim == DIM_OVERWORLD {
+        prime_burnt_tnt(mut slots, mut host, pos)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/TntBlock.explode
+priv fn prime_burnt_tnt(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos) {
+    if host.mech.primed_tnt.len() >= MAX_PRIMED_TNT { return }
+    let id: i32 = host.mech.next_entity_id
+    host.mech.next_entity_id += 1
+    let x: f64 = pos.x.to_f64() + 0.5
+    let y: f64 = pos.y.to_f64()
+    let z: f64 = pos.z.to_f64() + 0.5
+    host.mech.primed_tnt.push(PrimedTntEntity { entity_id: id, x, y, z, vx: 0.0, vy: 0.2, vz: 0.0, fuse_ticks: 80i16, active: true })
+    encode_add_entity_into(mut host.mob_pkt_scratch, id, ENTITY_TYPE_TNT, x, y, z, 0.0f32, 0.0f32, 0)
+    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+}
+
+/// How readily an empty cell catches from what is around it.
+///
+/// @derived net/minecraft/world/level/block/FireBlock.getIgniteOdds
+priv fn catch_odds_at(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
+    if !mc_world.is_air_state(get_block_or_air(host, pos)) { return 0u32 }
+    let best: u32 = 0u32
+    for side in 0u32..6u32 {
+        let odds: u32 = catch_odds(get_block_or_air(host, beside(pos, side)))
+        if odds > best { best = odds }
+    }
+    best
+}
+
+/// @derived net/minecraft/world/level/block/FireBlock.tick
+priv fn eval_fire_tick(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    pos: mc_world.BlockPos,
+    now: i64,
+    mut changed: Vec<(mc_world.BlockPos, u16)>,
+) {
+    let state: u16 = get_block_or_air(host, pos)
+    if !mc_world.is_fire_state(state) { return }
+    schedule_fire(mut host, pos, now)
+    if !host.rules.is_on("doFireTick") { return }
+    if !fire_can_stand(host, pos) {
+        burn_to(mut slots, mut host, pos, mc_world.AIR_STATE, now, mut changed)
+        return
+    }
+    let below: u16 = get_block_or_air(host, beside(pos, 5u32))
+    let dim: u8 = host.tick_sched.dim
+    let forever: bool = fire_fact(below, 20u32) || (dim == DIM_END && fire_fact(below, 21u32))
+    let age: u32 = mc_world.fire_age(state)
+    if !forever && rained_on_near(host, pos) && fire_roll(mut host, 100u32) < 20u32 + age * 3u32 {
+        burn_to(mut slots, mut host, pos, mc_world.AIR_STATE, now, mut changed)
+        return
+    }
+    let aged: u32 = age + fire_roll(mut host, 3u32) / 2u32
+    let older: u32 = if aged > 15u32 { 15u32 } else { aged }
+    if older != age {
+        // Only the age moves, which no client draws.
+        let _was = try host.set_block(pos, state + 32u16)
+    }
+    if !forever {
+        if !has_fuel_beside(host, pos) {
+            if !fire_fact(below, 17u32) || age > 3u32 {
+                burn_to(mut slots, mut host, pos, mc_world.AIR_STATE, now, mut changed)
+            }
+            return
+        }
+        if older == 15u32 && fire_roll(mut host, 4u32) == 0u32 && catch_odds(below) == 0u32 {
+            burn_to(mut slots, mut host, pos, mc_world.AIR_STATE, now, mut changed)
+            return
+        }
+    }
+    for side in 0u32..6u32 {
+        let chance: u32 = if side == 3u32 || side == 5u32 { 250u32 } else { 300u32 }
+        burn_out(mut slots, mut host, beside(pos, side), chance, age, now, mut changed)
+    }
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            for dy in -1i32..=4i32 {
+                if dx == 0 && dy == 0 && dz == 0 { continue }
+                let at = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+                let odds: u32 = catch_odds_at(host, at)
+                if odds == 0u32 { continue }
+                let weight: u32 = if dy > 1 { 100u32 + (dy - 1).to_u32() * 100u32 } else { 100u32 }
+                let reach: u32 = (odds + 40u32 + FIRE_DIFFICULTY * 7u32) / (age + 30u32)
+                if reach == 0u32 || fire_roll(mut host, weight) > reach || rained_on_near(host, at) { continue }
+                let next: u32 = age + fire_roll(mut host, 5u32) / 4u32
+                burn_to(mut slots, mut host, at, fire_for(host, at, if next > 15u32 { 15u32 } else { next }), now, mut changed)
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/BaseFireBlock.updateShape
+priv fn eval_fire_check(mut host: WorldHost, pos: mc_world.BlockPos, now: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
+    if !mc_world.is_fire_state(get_block_or_air(host, pos)) { return }
+    if !fire_can_stand(host, pos) {
+        apply_scheduled_block_change(mut host, pos, mc_world.AIR_STATE, now, mut changed)
+    } else {
+        schedule_fire(mut host, pos, now)
+    }
+}
+
+/// A random tick on lava: it may set light to what is above it or beside it.
+///
+/// @derived net/minecraft/world/level/material/LavaFluid.randomTick
+priv fn lava_random_tick(mut host: WorldHost, pos: mc_world.BlockPos) {
+    if !host.rules.is_on("doFireTick") { return }
+    let climbs: u32 = fire_roll(mut host, 3u32)
+    if climbs > 0u32 {
+        let at = pos
+        for _ in 0u32..climbs {
+            at = mc_world.BlockPos {
+                x: at.x + fire_roll(mut host, 3u32).to_i32() - 1,
+                y: at.y + 1,
+                z: at.z + fire_roll(mut host, 3u32).to_i32() - 1,
+            }
+            let .Ok(state) = try host.get_block(at) else { return }
+            if mc_world.is_air_state(state) {
+                for side in 0u32..6u32 {
+                    if fire_fact(get_block_or_air(host, beside(at, side)), 16u32) {
+                        rt_queue_change(mut host, at, fire_for(host, at, 0u32))
+                        return
+                    }
+                }
+            } else if fire_fact(state, 18u32) {
+                return
+            }
+        }
+        return
+    }
+    for _ in 0u32..3u32 {
+        let at = mc_world.BlockPos {
+            x: pos.x + fire_roll(mut host, 3u32).to_i32() - 1,
+            y: pos.y,
+            z: pos.z + fire_roll(mut host, 3u32).to_i32() - 1,
+        }
+        let .Ok(state) = try host.get_block(at) else { return }
+        let above = beside(at, 3u32)
+        if fire_fact(state, 16u32) && mc_world.is_air_state(get_block_or_air(host, above)) {
+            rt_queue_change(mut host, above, fire_for(host, above, 0u32))
+        }
+    }
+}
+
+/// Flint and steel, or a fire charge, on a block face: a Nether portal if the frame is there, else a
+/// flame.
+///
+/// @derived net/minecraft/world/item/FlintAndSteelItem.useOn
+priv fn use_igniter(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    clicked: mc_world.BlockPos,
+    face: i32,
+    sequence: i32,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    let at = offset_by_face(clicked, face)
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let lit: bool = try_ignite_nether_portal(mut slots, actor_idx, at, mut host)
+    if !lit {
+        host.swap_dim(dim)
+        if (try host.get_block(at)) is .Ok(state) && mc_world.is_air_state(state) && fire_can_stand(host, at) {
+            let flame: u16 = fire_for(host, at, 0u32)
+            if (try host.set_block(at, flame)) is .Ok(_) {
+                broadcast_block_update_in_dim(mut slots, dim, at, flame)
+                schedule_fire(mut host, at, host.world_age)
+                lit = true
+            }
+        }
+        host.swap_dim(dim)
+    }
+    let held: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if lit && slots[actor_idx].conn.game_mode == 0 && slots[actor_idx].conn.hotbar[held].item_id == ITEM_FIRE_CHARGE {
+        slots[actor_idx].conn.hotbar[held].count -= 1
+        if slots[actor_idx].conn.hotbar[held].count <= 0 {
+            slots[actor_idx].conn.hotbar[held] = ItemStack.empty()
+        }
+        sync_hotbar_slot(mut slots[actor_idx].conn, held, host.books)
+    }
+}

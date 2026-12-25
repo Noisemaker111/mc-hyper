@@ -224,6 +224,9 @@ public class StockClient {
     static final Set<BlockPos> burst = new HashSet<>();
     static boolean flat;
     static long daytime;
+    static boolean raining;
+    /** The stack each item entity says it is. */
+    static final Map<Integer, ItemStack> stacks = new HashMap<>();
 
     static final class Window {
         int id, state;
@@ -431,6 +434,9 @@ public class StockClient {
             r.profileIds().forEach(listed::remove);
         } else if (p instanceof ClientboundSetTimePacket t) {
             daytime = t.getDayTime();
+        } else if (p instanceof ClientboundGameEventPacket g
+                && (g.getEvent() == ClientboundGameEventPacket.START_RAINING || g.getEvent() == ClientboundGameEventPacket.STOP_RAINING)) {
+            raining = g.getEvent() == ClientboundGameEventPacket.START_RAINING;
         } else if (p instanceof ClientboundSetEquipmentPacket q) {
             for (var pair : q.getSlots())
                 if (pair.getFirst() == net.minecraft.world.entity.EquipmentSlot.MAINHAND) holding.put(q.getEntity(), pair.getSecond());
@@ -502,6 +508,7 @@ public class StockClient {
         for (var value : d.packedItems()) {
             if (value.value() == net.minecraft.world.entity.Pose.CROUCHING) crouching.add(d.id());
             else if (value.value() instanceof net.minecraft.world.entity.Pose) crouching.remove(d.id());
+            if (entity != null && entity.type == EntityType.ITEM && value.value() instanceof ItemStack stack) stacks.put(d.id(), stack);
             var expected = known.get(value.id());
             // SynchedEntityData.assignValue throws on either, which drops the real client.
             if (expected == null) fail("entity data index " + value.id() + " does not exist on " + type.getSimpleName());
@@ -1229,6 +1236,30 @@ public class StockClient {
         pump(1500);
     }
 
+    /** Far from anything the preset world's own start generated. */
+    static final int FAR = 2500;
+
+    static void flatSession() throws Exception {
+        command("gamemode creative " + NAME);
+        command("tp " + NAME + " " + FAR + ".5 -60 " + FAR + ".5");
+        check(until(20000, () -> chunks.containsKey(ChunkPos.asLong(FAR >> 4, FAR >> 4))), "a chunk nobody has stored arrives");
+        pump(1500);
+        if (!dumpLines.isEmpty()) dumpLines.clear();
+        for (int dx : new int[] {0, 2, 9}) {
+            var column = new StringBuilder();
+            for (int dy = -64; dy <= -58; dy++) column.append(describe(block(new BlockPos(FAR + dx, dy, FAR)))).append(' ');
+            dumpLines.add("flat " + dx + " " + column.toString().trim());
+            System.out.println("     column " + dx + ": " + column);
+        }
+    }
+
+    /** Puts a block on ground that had no stored chunk, for the next server to find. */
+    static void flatBuild() throws Exception {
+        flatSession();
+        command("setblock " + (FAR + 2) + " -60 " + FAR + " minecraft:gold_block");
+        check(until(3000, () -> block(new BlockPos(FAR + 2, -60, FAR)).is(Blocks.GOLD_BLOCK)), "and takes a block");
+    }
+
     static void rulesSession() throws Exception {
         dumpLines.add("login flat " + flat);
         System.out.println("     login flat " + flat);
@@ -1249,6 +1280,32 @@ public class StockClient {
         check(until(3000, () -> daytime < 0), "a stopped clock is told as stopped: " + daytime);
         command("gamerule doDaylightCycle true");
         check(until(3000, () -> daytime >= 0), "and started again: " + daytime);
+        // doFireTick is off from above: flint and steel still lights, and nothing burns away.
+        BlockPos wool = BlockPos.containing(x + 3, y, z);
+        command("setblock " + wool.getX() + " " + wool.getY() + " " + wool.getZ() + " minecraft:white_wool");
+        command("give " + NAME + " minecraft:flint_and_steel");
+        pump(700);
+        hold(Math.max(0, hotbarWith(Items.FLINT_AND_STEEL)));
+        useOn(wool, Direction.UP);
+        check(until(3000, () -> block(wool.above()).is(Blocks.FIRE)), "flint and steel lights a fire: " + describe(block(wool.above())));
+        pump(12000);
+        check(block(wool).is(Blocks.WHITE_WOOL) && block(wool.above()).is(Blocks.FIRE),
+                "with doFireTick off it burns nothing: " + describe(block(wool)) + " " + describe(block(wool.above())));
+        command("gamerule doFireTick true");
+        check(until(90000, () -> !block(wool).is(Blocks.WHITE_WOOL)), "with it on the wool burns away");
+        command("gamerule doFireTick false");
+        BlockPos dirt = BlockPos.containing(x, y, z + 3);
+        for (boolean drops : new boolean[] {false, true}) {
+            command("gamerule doTileDrops " + drops);
+            command("setblock " + dirt.getX() + " " + dirt.getY() + " " + dirt.getZ() + " minecraft:dirt");
+            pump(500);
+            hold(8);
+            long lying = entities.values().stream().filter(e -> e.type() == EntityType.ITEM).count();
+            dig(dirt, "dirt with doTileDrops " + drops);
+            pump(1500);
+            long after = entities.values().stream().filter(e -> e.type() == EntityType.ITEM).count();
+            check(drops ? after > lying : after == lying, "doTileDrops " + drops + ": " + (after - lying) + " items");
+        }
         command("gamerule keepInventory true");
         command("clear " + NAME);
         command("give " + NAME + " minecraft:diamond 3");
@@ -1264,6 +1321,7 @@ public class StockClient {
         die();
         check(until(3000, () -> entities.values().stream().filter(e -> e.type() == EntityType.ITEM).count() > before),
                 "without it they fall where the player died");
+        check(until(3000, () -> lying(x, z).contains("diamond*3") || stacks.values().stream().anyMatch(s -> s.is(Items.DIAMOND))), "and say they are diamonds");
         respawn();
         check(count(Items.DIAMOND) == 0 || until(3000, () -> count(Items.DIAMOND) == 0), "and are gone from the inventory: " + count(Items.DIAMOND));
     }
@@ -1317,6 +1375,19 @@ public class StockClient {
                 + " " + (s.x() + toX) + " " + (s.y() + toY) + " " + (s.z() + toZ) + " " + block;
     }
 
+    /** The dirt lying within 12 blocks of `near`, and any item that does not say what it is. */
+    static String lying(double nx, double nz) {
+        var out = new ArrayList<String>();
+        entities.forEach((id, e) -> {
+            if (e.type() != EntityType.ITEM || Math.abs(e.at()[0] - nx) > 12 || Math.abs(e.at()[2] - nz) > 12) return;
+            var stack = stacks.get(id);
+            if (stack != null && !stack.is(Items.DIRT)) return;
+            out.add(stack == null ? "unnamed" : "dirt*" + stack.getCount());
+        });
+        Collections.sort(out);
+        return out.isEmpty() ? "nothing" : String.join(",", out);
+    }
+
     static boolean travel(Stage s) throws Exception {
         window = null;
         command("execute in " + s.dimension() + " run tp " + NAME + " " + (s.x() + 0.5) + " " + s.y() + " " + (s.z() + 0.5));
@@ -1335,6 +1406,8 @@ public class StockClient {
 
     static void dimsSession() throws Exception {
         command("gamemode survival " + NAME);
+        command("time set 40000");
+        command("weather rain 100000");
         pump(500);
         for (Stage s : STAGES) {
             if (!travel(s)) continue;
@@ -1373,6 +1446,15 @@ public class StockClient {
                     closeWindow();
                 }
             }
+            // A drop left lying out of reach, to be found again after the restart.
+            BlockPos lose = origin.offset(-3, -1, -3);
+            if (place(Items.DIRT, lose)) {
+                hold(8);
+                dig(lose.above(), "a block to leave behind in the " + s.name());
+                pump(1000);
+                check(lying(s.x(), s.z()).equals("dirt*1"), "its drop says what it is in the " + s.name() + ": " + lying(s.x(), s.z()));
+                dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
+            }
             dumpBox(origin);
         }
         // Back through a real portal: an obsidian frame on the overworld, lit and stood in.
@@ -1393,9 +1475,19 @@ public class StockClient {
         check(block(new BlockPos(1, 150, 98)).is(Blocks.NETHER_PORTAL), "flint and steel lights a portal: " + describe(block(new BlockPos(1, 150, 98))));
         walkTo(1.5, 98.5, 0.1, 80);
         check(until(12000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
+        for (int i = 0; i < 6; i++) {
+            pump(1000);
+            settle();
+        }
+        check(!dimension.hasSkyLight(), "and staying in the one arrived at goes nowhere");
     }
 
     static void verifyDims(Path dump) throws Exception {
+        String where = dimension.hasSkyLight() ? "overworld" : dimension.ultraWarm() ? "nether" : "end";
+        System.out.println("     logged in to the " + where);
+        dumpLines.add(String.format(Locale.ROOT, "login %s %.0f %.0f %.0f", where, x, y, z));
+        check(where.equals("nether"), "the player logs back into the dimension they left");
+        check(until(3000, () -> daytime >= 40000), "the clock carries on across the restart: " + daytime);
         command("gamemode survival " + NAME);
         for (Stage s : STAGES) {
             if (!travel(s)) continue;
@@ -1404,11 +1496,15 @@ public class StockClient {
             dumpBox(origin);
             dumpLight(origin);
             checkBlockEntities();
+            dumpLines.add("lying_" + s.name() + " " + lying(s.x(), s.z()));
+            check(lying(s.x(), s.z()).equals("dirt*1"), "the drop is still lying in the " + s.name() + ": " + lying(s.x(), s.z()));
             if (open(origin.offset(2, 0, 0), MenuType.GENERIC_9x3)) {
                 dumpWindow("chest_" + s.name(), 27);
                 closeWindow();
             }
         }
+        command("execute in minecraft:overworld run tp " + NAME + " 0.5 152 100.5");
+        check(until(15000, () -> dimension.hasSkyLight() && raining), "it is still raining in the overworld");
     }
 
     // ---- two players -----------------------------------------------------------------------
@@ -1560,6 +1656,8 @@ public class StockClient {
                 case "dims" -> dimsSession();
                 case "verify-dims" -> verifyDims(dump);
                 case "rules" -> rulesSession();
+                case "flat-build" -> flatBuild();
+                case "flat" -> flatSession();
                 case "duo-a" -> duoA();
                 case "duo-b" -> duoB();
                 case "verify" -> verifySession(dump);

@@ -94,6 +94,8 @@ pub linear struct DimWorld {
     pub chunk_cache: Vec<ChunkCacheEntry>
     pub chunk_index: Map<mc_world.ChunkPos, u64>
     pub block_entities: BlockEntityStore
+    /// Chunks whose `entities/r.x.z.mca` record has been read.
+    pub entities_loaded: Set<mc_world.ChunkPos>
     pub disk_chunks_loaded: u64
     pub gen_chunks_loaded: u64
     pub chunks_saved_total: u64
@@ -107,6 +109,7 @@ pub fn DimWorld.new(dim: u8) -> DimWorld {
         chunk_cache: [],
         chunk_index: Map.new<mc_world.ChunkPos, u64>(),
         block_entities: BlockEntityStore.new(),
+        entities_loaded: Set.new<mc_world.ChunkPos>(),
         disk_chunks_loaded: 0u64,
         gen_chunks_loaded: 0u64,
         chunks_saved_total: 0u64,
@@ -1073,6 +1076,7 @@ pub fn transition_player_dimension(
     // 4. Emit GameEvent(13 = StartWaitingForLevelChunks) (0x22)
     let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
     send_packet(mut slots[actor_idx].conn, S2C_GAME_EVENT, ge.view_of())
+    send_weather(mut slots[actor_idx].conn, host)
 
     // 5. Sync spawn, time, health, XP, held slot
     let spawn = std.bytes.Bytes.with_capacity(16u64)
@@ -1130,6 +1134,27 @@ pub fn transition_player_dimension(
 
     // 8. Reclaim clean unviewed chunks across all 3 dimensions
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)
+}
+
+/// Counts down the wait after a dimension switch. As on stock it only runs out once the player has
+/// left the portal, so standing where they arrived does not send them back.
+///
+/// @derived net/minecraft/world/entity/Entity.setAsInsidePortal
+priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.portal_cooldown_ticks == 0u16 { continue }
+        let at = mc_world.BlockPos {
+            x: floor_f64_i32_d(slots[si].conn.x),
+            y: floor_f64_i32_d(slots[si].conn.y),
+            z: floor_f64_i32_d(slots[si].conn.z),
+        }
+        let feet: u16 = get_block_dim_or(host, slots[si].conn.dimension, at, mc_world.AIR_STATE)
+        if mc_world.is_nether_portal_state(feet) {
+            slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+        } else {
+            slots[si].conn.portal_cooldown_ticks -= 1u16
+        }
+    }
 }
 
 /// Checks if `slots[actor_idx]` has stepped into a `nether_portal` (`5864`/`5865`) or

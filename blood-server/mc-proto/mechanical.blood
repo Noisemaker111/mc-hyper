@@ -589,13 +589,13 @@ pub fn eval_dispenser_redstone_tick(
             }
         }
         if !inserted {
-            let drop = host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.drops.spawn(item_id, 1, fx, fy, fz)
             host.entities_dirty = true
-            broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
         }
     } else {
         // Dispenser special behaviors: Arrow, Primed TNT, Water/Lava Bucket, else item drop
-        if item_id == ITEM_ARROW {
+        if item_id == ITEM_ARROW && host.tick_sched.dim == DIM_OVERWORLD {
             let aid: i32 = host.mech.next_entity_id
             host.mech.next_entity_id += 1
             if host.mech.arrows.len() < MAX_PROJECTILES {
@@ -613,7 +613,7 @@ pub fn eval_dispenser_redstone_tick(
                 encode_add_entity_into(mut host.mob_pkt_scratch, aid, ENTITY_TYPE_ARROW, fx, fy, fz, 0.0f32, 0.0f32, 0)
                 broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
             }
-        } else if item_id == ITEM_TNT {
+        } else if item_id == ITEM_TNT && host.tick_sched.dim == DIM_OVERWORLD {
             let tid: i32 = host.mech.next_entity_id
             host.mech.next_entity_id += 1
             if host.mech.primed_tnt.len() < MAX_PRIMED_TNT {
@@ -643,9 +643,9 @@ pub fn eval_dispenser_redstone_tick(
                 return
             }
         } else {
-            let drop = host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.drops.spawn(item_id, 1, fx, fy, fz)
             host.entities_dirty = true
-            broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
         }
     }
 
@@ -687,8 +687,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
         if want_enabled != was_enabled {
             let next_st: u16 = mc_world.hopper_state_from(want_enabled, facing)
             if (try host.set_block(hpos, next_st)) is .Ok(_) {
-                let upd = encode_block_update(hpos, next_st.to_i32())
-                broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
+                broadcast_block_update_in_dim(mut slots, host.tick_sched.dim, hpos, next_st)
             }
         }
 
@@ -775,7 +774,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
             while di > 0u64 {
                 di -= 1u64
                 let d = host.drops.items[di]
-                if d.dimension != DIM_OVERWORLD { continue }
+                if d.dimension != host.tick_sched.dim { continue }
                 let min_x: f64 = hpos.x.to_f64() - 0.1
                 let max_x: f64 = hpos.x.to_f64() + 1.1
                 let min_z: f64 = hpos.z.to_f64() - 0.1
