@@ -1,0 +1,331 @@
+/// The game's own structure templates, read from the player's server jar, and how one is put into the world.
+namespace overworld
+
+/// The bones features bury; the one with ore over each is named after it.
+///
+/// @derived net/minecraft/data/worldgen/features/CaveFeatures.bootstrap
+const FOSSILS: [str; 8] = ["fossil/spine_1", "fossil/spine_2", "fossil/spine_3", "fossil/spine_4", "fossil/skull_1", "fossil/skull_2", "fossil/skull_3", "fossil/skull_4"]
+
+/// The ways a template can be turned, in the game's order.
+///
+/// @derived net/minecraft/world/level/block/Rotation.getRandom
+const TURNS: [worldgen.StructureRotation; 4] = [worldgen.StructureRotation.None, worldgen.StructureRotation.Cw90, worldgen.StructureRotation.Cw180, worldgen.StructureRotation.Ccw90]
+
+/// One block of a template: where, its state before it is turned, and where its data is in `raw`, 0 for none.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate$StructureBlockInfo
+@derive(Copy)
+struct Cell {
+    at: (i32, i32, i32)
+    state: u16
+    data: u64
+}
+
+/// A template, packed as it is in the jar until it is first used.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate
+pub struct Template {
+    pub id: str
+    packed: Vec<u8>
+    raw: Vec<u8>
+    pub size: (i32, i32, i32)
+    /// Its blocks, once for each set of materials it comes in, in the order they are put down.
+    palettes: Vec<Vec<Cell>>
+}
+
+/// How a template is put down: turned about a pivot, inside a box, through the steps at a place in `FEATURES`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings
+@derive(Copy)
+pub struct Setting {
+    pub turn: worldgen.StructureRotation
+    pub flip: worldgen.StructureMirror
+    pub pivot: (i32, i32, i32)
+    pub box: Box
+    pub steps: u64
+}
+
+/// Takes the templates out of a server jar.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
+pub fn Land.learn(mut l: Land, jar: worldgen.JarArchive) {
+    l.templates.clear()
+    for i in 0u64..jar.names.len() {
+        let name = jar.names[i]
+        if !name.starts_with("data/minecraft/structure/fossil/") || !name.ends_with(".nbt") { continue }
+        let packed = jar.read_entry(name) catch { _ => continue }
+        l.templates.push(Template { id: name[25u64..name.len() - 4u64].clone(), packed: move packed, raw: [], size: (0i32, 0i32, 0i32), palettes: [] })
+    }
+}
+
+/// Where a template is in `templates`, unpacked; `.None` when there is no server jar to take it from.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.getOrCreate
+fn Land.template(mut l: Land, id: str) -> Option<u64> {
+    for i in 0u64..l.templates.len() {
+        if l.templates[i].id != id { continue }
+        if l.templates[i].palettes.len() == 0u64 { l.unpack(i) }
+        return .Some(i)
+    }
+    .None
+}
+
+/// @derived net/minecraft/nbt/IntTag
+@inline(always)
+priv fn int_at(raw: [u8], at: u64) -> i32 { std.bytes.load_u32_be(raw, at).cast_signed() }
+
+/// The text at a place, after its length.
+///
+/// @derived net/minecraft/nbt/StringTag
+priv fn text_at(raw: [u8], at: u64) -> str {
+    let n: u64 = std.bytes.load_u16_be(raw, at).to_u64()
+    std.text.from_utf8_slice(raw[at + 2u64..at + 2u64 + n]) catch { _ => "" }
+}
+
+/// Where a value of a kind ends.
+///
+/// @derived net/minecraft/nbt/TagType.skip
+priv fn past(raw: [u8], kind: u8, at: u64) -> u64 {
+    match kind {
+        1u8 => at + 1u64,
+        2u8 => at + 2u64,
+        3u8 | 5u8 => at + 4u64,
+        4u8 | 6u8 => at + 8u64,
+        7u8 => at + 4u64 + int_at(raw, at).to_i64().to_u64(),
+        8u8 => at + 2u64 + std.bytes.load_u16_be(raw, at).to_u64(),
+        9u8 => {
+            let to: u64 = at + 5u64
+            for _ in 0i32..int_at(raw, at + 1u64) { to = past(raw, raw[at], to) }
+            to
+        },
+        10u8 => {
+            let to: u64 = at
+            while raw[to] != 0u8 {
+                let of: u64 = past(raw, 8u8, to + 1u64)
+                to = past(raw, raw[to], of)
+            }
+            to + 1u64
+        },
+        11u8 => at + 4u64 + int_at(raw, at).to_i64().to_u64() * 4u64,
+        _ => at + 4u64 + int_at(raw, at).to_i64().to_u64() * 8u64,
+    }
+}
+
+/// Where a compound's value of a name is; 0 if it has none.
+///
+/// @derived net/minecraft/nbt/CompoundTag.get
+priv fn field(raw: [u8], compound: u64, name: str) -> u64 {
+    let at: u64 = compound
+    let want: [u8] = name
+    while raw[at] != 0u8 {
+        let of: u64 = past(raw, 8u8, at + 1u64)
+        if of - at - 3u64 == want.len() {
+            let same = true
+            for i in 0u64..want.len() { if raw[at + 3u64 + i] != want[i] { same = false } }
+            if same { return of }
+        }
+        at = past(raw, raw[at], of)
+    }
+    0u64
+}
+
+/// The states of a palette.
+///
+/// @derived net/minecraft/nbt/NbtUtils.readBlockState
+priv fn states_of(raw: [u8], list: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let at: u64 = list + 5u64
+    for _ in 0i32..int_at(raw, list + 1u64) {
+        let props: Vec<worldgen.BlockPropKV> = []
+        let of = field(raw, at, "Properties")
+        if of != 0u64 {
+            while raw[of] != 0u8 {
+                let value: u64 = past(raw, 8u8, of + 1u64)
+                props.push(worldgen.BlockPropKV { key: text_at(raw, of + 1u64), value: text_at(raw, value) })
+                of = past(raw, 8u8, value)
+            }
+        }
+        out.push(worldgen.resolve_block_state_1211(text_at(raw, field(raw, at, "Name")), props.view_of()))
+        at = past(raw, 10u8, at)
+    }
+    out
+}
+
+/// Reads a template. Its blocks go down whole ones first, then the others, then those with data, each from the bottom up.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.load
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.addToLists
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.buildInfoList
+priv fn Land.unpack(mut l: Land, which: u64) {
+    let store: Vec<u8> = []
+    let done = try std.compress.gzip.decompress_into(l.templates[which].packed.view_of(), 16_777_216u64, mut store)
+    if done is .Err(_) { return }
+    let raw: [u8] = store.view_of()
+    let root: u64 = past(raw, 8u8, 1u64)
+    let size: u64 = field(raw, root, "size") + 5u64
+    let blocks = field(raw, root, "blocks")
+    let materials: Vec<Vec<u16>> = []
+    let many = field(raw, root, "palettes")
+    if many == 0u64 { materials.push(states_of(raw, field(raw, root, "palette"))) } else {
+        let at: u64 = many + 5u64
+        for _ in 0i32..int_at(raw, many + 1u64) {
+            materials.push(states_of(raw, at))
+            at = past(raw, 9u8, at)
+        }
+    }
+    let read: Vec<(Cell, u64)> = []
+    let at: u64 = blocks + 5u64
+    for _ in 0i32..int_at(raw, blocks + 1u64) {
+        let pos: u64 = field(raw, at, "pos") + 5u64
+        let data = field(raw, at, "nbt")
+        let state: u64 = int_at(raw, field(raw, at, "state")).to_i64().to_u64()
+        read.push((Cell { at: (int_at(raw, pos), int_at(raw, pos + 4u64), int_at(raw, pos + 8u64)), state: 0u16, data }, state))
+        at = past(raw, 10u8, at)
+    }
+    for m in 0u64..materials.len() {
+        let order: Vec<u64> = []
+        for i in 0u64..read.len() {
+            let c = read[i].0
+            let late: u64 = if c.data != 0u64 { 2u64 } else if l.is(materials[m][read[i].1], SET_FULL_SHAPE) { 0u64 } else { 1u64 }
+            order.push((late << 60u32) | (c.at.1.to_i64().to_u64() << 48u32) | (c.at.0.to_i64().to_u64() << 36u32) | (c.at.2.to_i64().to_u64() << 24u32) | i)
+        }
+        order.sort()
+        let cells: Vec<Cell> = Vec.with_capacity<Cell>(order.len())
+        for i in 0u64..order.len() {
+            let (c, state) = read[order[i] & 0xffffffu64]
+            cells.push(Cell { at: c.at, state: materials[m][state], data: c.data })
+        }
+        l.templates[which].palettes.push(move cells)
+    }
+    l.templates[which].size = (int_at(raw, size), int_at(raw, size + 4u64), int_at(raw, size + 8u64))
+    l.templates[which].raw = move store
+    l.templates[which].packed = []
+}
+
+/// A place of a template, flipped and turned.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.transform
+@inline(always)
+fn Setting.turned(s: Setting, p: (i32, i32, i32)) -> (i32, i32, i32) {
+    let (x, _, z) = worldgen.transform_template_pos(p.0 - s.pivot.0, 0, p.2 - s.pivot.2, s.turn, .None)
+    if s.flip == .None { return (s.pivot.0 + x, p.1, s.pivot.2 + z) }
+    let flipped: (i32, i32, i32) = if s.flip == .FrontBack { (-p.0, p.1, p.2) } else { (p.0, p.1, -p.2) }
+    let (fx, _, fz) = worldgen.transform_template_pos(flipped.0 - s.pivot.0, 0, flipped.2 - s.pivot.2, s.turn, .None)
+    (s.pivot.0 + fx, p.1, s.pivot.2 + fz)
+}
+
+/// The box a template of a size fills when it is put down at a place.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.getBoundingBox
+fn Setting.room(s: Setting, at: (i32, i32, i32), size: (i32, i32, i32)) -> Box {
+    let a = s.turned((0i32, 0i32, 0i32))
+    let b = s.turned((size.0 - 1, size.1 - 1, size.2 - 1))
+    Box { x0: at.0 + std.num.min(a.0, b.0), y0: at.1, z0: at.2 + std.num.min(a.2, b.2), x1: at.0 + std.num.max(a.0, b.0), y1: at.1 + size.1 - 1, z1: at.2 + std.num.max(a.2, b.2) }
+}
+
+/// What a block of a template becomes on its way to a place; `.None` when it is left out.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockRotProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/RuleProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/ProtectedBlockProcessor.processBlock
+priv fn Land.treated(mut l: Land, steps: u64, from: u16, at: (i32, i32, i32)) -> Option<u16> {
+    let state = from
+    for i in 0u64..f_at(steps) {
+        let step = f_at(steps + 1u64 + i)
+        let kind = f_num(step)
+        if kind == 0 {
+            if f_num(step + 2u64) >= 0 && !l.is(state, f_at(step + 2u64)) { continue }
+            if l.dice.float() > f_real(step + 1u64).to_f32() { return .None }
+        } else if kind == 1 {
+            for r in 0u64..f_at(step + 1u64) {
+                let rule: u64 = step + 2u64 + r * 3u64
+                if state < f_state(rule) || state > f_state(rule + 1u64) { continue }
+                state = f_state(rule + 2u64)
+                break
+            }
+        } else if l.has(at.0, at.1, at.2, f_at(step + 1u64)) { return .None }
+    }
+    .Some(state)
+}
+
+/// Puts a template down. Every block goes through the steps before the first is put, those outside the box too.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeInWorld
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.processBlockInfos
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+fn Land.put_template(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
+    let palette: u64 = l.dice.under(l.templates[which].palettes.len().to_i64().to_i32()).to_i64().to_u64()
+    let ready: Vec<((i32, i32, i32), u16)> = []
+    let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
+    let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
+    for i in 0u64..l.templates[which].palettes[palette].len() {
+        let c = l.templates[which].palettes[palette][i]
+        let p = s.turned(c.at)
+        let to: (i32, i32, i32) = (at.0 + p.0, at.1 + p.1, at.2 + p.2)
+        let .Some(state) = l.treated(s.steps, c.state, to) else { continue }
+        if !(Box { x0: to.0, y0: to.1, z0: to.2, x1: to.0, y1: to.1, z1: to.2 }).meets(s.box) { continue }
+        low = (std.num.min(low.0, to.0), std.num.min(low.1, to.1), std.num.min(low.2, to.2))
+        high = (std.num.max(high.0, to.0), std.num.max(high.1, to.1), std.num.max(high.2, to.2))
+        ready.push((to, worldgen.rotate_mirror_state_1211(state, s.turn, s.flip)))
+    }
+    if ready.len() == 0u64 { return }
+    let full = Shape.new(low, high)
+    for i in 0u64..ready.len() {
+        let (p, state) = ready[i]
+        l.put(p.0, p.1, p.2, state)
+        full.fill(p)
+    }
+    l.settle_edges(full)
+    for i in 0u64..ready.len() {
+        let p = ready[i].0
+        for way in [4u64, 5u64, 2u64, 3u64, 0u64, 1u64] {
+            let was = l.block(p.0, p.1, p.2)
+            let now = l.reshape(was, p.0, p.1, p.2, way, l.block(p.0 + WAYS[way].0, p.1 + WAYS[way].1, p.2 + WAYS[way].2))
+            if now != was { l.put(p.0, p.1, p.2, now) }
+        }
+    }
+}
+
+/// Buries bones, and ore over them, where the ground closes over enough of their corners.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/FossilFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/FossilFeature.countEmptyCorners
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.getZeroPositionWithTransform
+pub fn Land.fossil(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let turn = TURNS[l.dice.under(4).to_i64().to_u64()]
+    let which: u64 = l.dice.under(f_num(at + 2u64)).to_i64().to_u64()
+    let .Some(bones) = l.template(FOSSILS[which]) else { return false }
+    let .Some(ore) = l.template("${FOSSILS[which]}_coal") else { return false }
+    let size = l.templates[bones].size
+    let side: bool = turn == .Cw90 || turn == .Ccw90
+    let wide: i32 = if side { size.2 } else { size.0 }
+    let long: i32 = if side { size.0 } else { size.2 }
+    let x0: i32 = x - wide / 2
+    let z0: i32 = z - long / 2
+    let floor: i32 = y
+    for dx in 0..wide {
+        for dz in 0..long { floor = std.num.min(floor, l.height(FLOOR_BEFORE, x0 + dx, z0 + dz)) }
+    }
+    let to_y: i32 = std.num.max(floor - 15 - l.dice.under(10), -54)
+    let from: (i32, i32, i32) = match turn {
+        .None => (x0, to_y, z0),
+        .Cw90 => (x0 + size.2 - 1, to_y, z0),
+        .Cw180 => (x0 + size.0 - 1, to_y, z0 + size.2 - 1),
+        .Ccw90 => (x0, to_y, z0 + size.0 - 1),
+    }
+    let cx: i32 = (x >> 4) * 16
+    let cz: i32 = (z >> 4) * 16
+    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64) }
+    let room = s.room(from, size)
+    let open: i32 = 0
+    for bx in [room.x0, room.x1] {
+        for by in [room.y0, room.y1] {
+            for bz in [room.z0, room.z1] { if l.has(bx, by, bz, SET_DRIP_ROOM) { open += 1 } }
+        }
+    }
+    if open > f_num(at + 1u64) { return false }
+    l.put_template(bones, from, s)
+    s.steps = f_at(at + 4u64)
+    l.put_template(ore, from, s)
+    true
+}

@@ -72,6 +72,36 @@ public final class FeatureTables {
         return set(s -> b.contains(s.getBlock()));
     }
 
+    /** What a template's blocks go through on their way into the world: a count, and where each step is. */
+    @SuppressWarnings("unchecked")
+    static int processors(Object holder) {
+        List<Integer> l = new ArrayList<>();
+        for (var p : ((Holder<net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessorList>) holder).value().list()) l.add(processor(p));
+        l.add(0, l.size());
+        return put(l);
+    }
+    @SuppressWarnings("unchecked")
+    static int processor(Object p) {
+        switch (p.getClass().getSimpleName()) {
+            case "BlockRotProcessor": {
+                var only = (Optional<HolderSet<Block>>) get(p, "rottableBlocks");
+                return put(0, real((Float) get(p, "integrity")), only.isPresent() ? set(only.get()) : -1);
+            }
+            case "ProtectedBlockProcessor": return put(2, set((TagKey<Block>) get(p, "cannotReplace")));
+            case "RuleProcessor": {
+                List<Integer> l = new ArrayList<>(List.of(1, 0));
+                for (Object r : (List<?>) get(p, "rules")) {
+                    Object in = get(r, "inputPredicate");
+                    if (!in.getClass().getSimpleName().equals("BlockMatchTest") || !get(r, "locPredicate").getClass().getSimpleName().equals("AlwaysTrueTest") || !get(r, "posPredicate").getClass().getSimpleName().equals("PosAlwaysTrueTest") || !get(r, "blockEntityModifier").getClass().getSimpleName().equals("Passthrough")) throw new Unported("rule");
+                    var of = ((Block) get(in, "block")).getStateDefinition().getPossibleStates();
+                    l.addAll(List.of(id(of.get(0)), id(of.get(of.size() - 1)), id((BlockState) get(r, "outputState")))); l.set(1, l.get(1) + 1);
+                }
+                return put(l);
+            }
+            default: throw new Unported(p.getClass().getSimpleName());
+        }
+    }
+
     static List<? extends WeightedEntry.Wrapper<?>> weighted(Object list) {
         List<WeightedEntry.Wrapper<?>> l = new ArrayList<>();
         for (Object w : ((WeightedRandomList<?>) list).unwrap()) l.add((WeightedEntry.Wrapper<?>) w);
@@ -443,6 +473,7 @@ public final class FeatureTables {
             }
             case "sculk_patch": return put(38, num(c, "chargeCount"), num(c, "amountPerCharge"), num(c, "spreadAttempts"), num(c, "growthRounds"), num(c, "spreadRounds"), number(get(c, "extraRareGrowths")), real((Float) get(c, "catalystChance")));
             case "pointed_dripstone": return put(37, real((Float) get(c, "chanceOfTallerDripstone")), real((Float) get(c, "chanceOfDirectionalSpread")), real((Float) get(c, "chanceOfSpreadRadius2")), real((Float) get(c, "chanceOfSpreadRadius3")));
+            case "fossil": return put(39, num(c, "maxEmptyCornersAllowed"), ((List<?>) get(c, "fossilStructures")).size(), processors(get(c, "fossilProcessors")), processors(get(c, "overlayProcessors")));
             default: throw new Unported(n);
         }
     }
@@ -584,6 +615,7 @@ public final class FeatureTables {
         set("SET_BLOSSOM", "Spore blossoms.", set(blossom::contains));
         set("SET_BLOSSOM_HOLDS", "What they hang from.", set(s -> !loose.contains(s.getBlock()) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
         set("SET_PROPAGULE", "Mangrove propagules that stand.", set(s -> propagule.contains(s) && !s.getValue(BlockStateProperties.HANGING)));
+        set("SET_PROPAGULE_HUNG", "Mangrove propagules that hang from their leaves.", set(s -> s.is(Blocks.MANGROVE_PROPAGULE) && s.getValue(BlockStateProperties.HANGING)));
         set("SET_PROPAGULE_SOIL", "What they stand on.", set(s -> dirt.contains(s.getBlock()) || s.is(Blocks.FARMLAND) || s.is(Blocks.CLAY)));
         set("SET_ROOTS", "Hanging roots.", set(roots::contains));
         Set<Block> stone = tag(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD), drips = tag(net.minecraft.tags.BlockTags.DRIPSTONE_REPLACEABLE), corals = tag(net.minecraft.tags.BlockTags.CORALS), leafs = tag(net.minecraft.tags.BlockTags.SMALL_DRIPLEAF_PLACEABLE);

@@ -922,8 +922,6 @@ fn Land.log_distance(l: Land, state: u16) -> Option<i32> {
 /// Tells leaves how far they are from the trunk, then has everything on the tree's outside, and what it touches, take its shape.
 ///
 /// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.updateLeaves
-/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
-/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.forAllFaces
 priv fn Land.finish_tree(mut l: Land, t: Tree) {
     let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
     let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
@@ -933,8 +931,7 @@ priv fn Land.finish_tree(mut l: Land, t: Tree) {
             high = (std.num.max(high.0, part[i].0), std.num.max(high.1, part[i].1), std.num.max(high.2, part[i].2))
         }
     }
-    let full = Shape { low, size: (high.0 - low.0 + 1, high.1 - low.1 + 1, high.2 - low.2 + 1), cells: [] }
-    full.cells = Vec.filled<bool>((full.size.0 * full.size.1 * full.size.2).to_i64().to_u64(), false)
+    let full = Shape.new(low, high)
     for i in 0u64..t.worn.at.len() { full.fill(t.worn.at[i]) }
     for i in 0u64..t.roots.at.len() { full.fill(t.roots.at[i]) }
     let far: Vec<Spots> = []
@@ -966,13 +963,30 @@ priv fn Land.finish_tree(mut l: Land, t: Tree) {
             }
         }
     }
+    l.settle_edges(full)
+}
+
+/// Has everything on the outside of what was put down, and what it touches, take its shape.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
+/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.forAllFaces
+fn Land.settle_edges(mut l: Land, full: Shape) {
+    let low = full.low
     let (sx, sy, sz) = full.size
     for x in 0..sx { for y in 0..sy { l.edges(full, (low.0 + x, low.1 + y, low.2), 2u64, sz) } }
     for z in 0..sz { for x in 0..sx { l.edges(full, (low.0 + x, low.1, low.2 + z), 0u64, sy) } }
     for y in 0..sy { for z in 0..sz { l.edges(full, (low.0, low.1 + y, low.2 + z), 4u64, sx) } }
 }
 
-/// The room a tree takes, and which of it is the tree.
+/// The room between two corners, with nothing in it yet.
+///
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.<init>
+fn Shape.new(low: (i32, i32, i32), high: (i32, i32, i32)) -> Shape {
+    let size: (i32, i32, i32) = (high.0 - low.0 + 1, high.1 - low.1 + 1, high.2 - low.2 + 1)
+    Shape { low, size, cells: Vec.filled<bool>((size.0 * size.1 * size.2).to_i64().to_u64(), false) }
+}
+
+/// The room a tree or a template takes, and which of it is its own.
 struct Shape {
     low: (i32, i32, i32)
     size: (i32, i32, i32)
@@ -995,7 +1009,7 @@ priv fn Shape.is_full(s: Shape, p: (i32, i32, i32)) -> bool { s.cells[s.cell(p)]
 
 /// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.fill
 @inline(always)
-priv fn Shape.fill(mut s: Shape, p: (i32, i32, i32)) {
+fn Shape.fill(mut s: Shape, p: (i32, i32, i32)) {
     let at = s.cell(p)
     s.cells[at] = true
 }
@@ -1043,6 +1057,7 @@ priv fn Land.touch(mut l: Land, x: i32, y: i32, z: i32, way: u64) {
 /// @derived net/minecraft/world/level/block/SeagrassBlock.updateShape
 /// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
 /// @derived net/minecraft/world/level/block/CocoaBlock.updateShape
+/// @derived net/minecraft/world/level/block/MangrovePropaguleBlock.updateShape
 pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, there: u16) -> u16 {
     if l.is(state, SET_AIR) { return state }
     if l.is(state, SET_LEAVES) {
@@ -1065,14 +1080,25 @@ pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, t
         l.look_again(x, y, z, state)
         return state
     }
-    if l.is(state, SET_TALL) {
+    if l.is(state, SET_TALL) || state == TALL_SEAGRASS || state == TALL_SEAGRASS - 1u16 {
         let lower: bool = l.is(state, SET_TWO_HIGH)
         // One half without the other goes, and the lower half with its ground.
         if way <= 1u64 && lower == (way == 1u64) && there != (if lower { state - 1u16 } else { state + 1u16 }) { return 0u16 }
-        return if lower && !l.survives(state, x, y, z) || !lower && !l.has(x, y - 1, z, SET_TWO_HIGH) { 0u16 } else { state }
+        return if lower && !l.survives(state, x, y, z) || !lower && l.block(x, y - 1, z) != state + 1u16 { 0u16 } else { state }
     }
-    if l.is(state, SET_PLANT) || l.is(state, SET_MUSHROOM) || l.is(state, SET_DEAD_BUSH) || l.is(state, SET_LILY) || l.is(state, SET_PROPAGULE) || l.is(state, SET_BLOSSOM) { return if l.survives(state, x, y, z) { state } else { 0u16 } }
-    if l.is(state, SET_SEAGRASS) || state == TALL_SEAGRASS || l.is(state, SET_KELP) {
+    if l.is(state, SET_PROPAGULE_HUNG) || l.is(state, SET_PROPAGULE) {
+        if l.is(state, SET_WATERED) { l.run_fluid(x, y, z) }
+        return if l.survives(state, x, y, z) { state } else { 0u16 }
+    }
+    if l.is(state, SET_PLANT) || l.is(state, SET_MUSHROOM) || l.is(state, SET_DEAD_BUSH) || l.is(state, SET_LILY) || l.is(state, SET_BLOSSOM) { return if l.survives(state, x, y, z) { state } else { 0u16 } }
+    if l.is(state, SET_SEAGRASS) {
+        if !l.survives(state, x, y, z) { return 0u16 }
+        l.run_fluid(x, y, z)
+        return state
+    }
+    if l.is(state, SET_KELP) {
+        if way == 0u64 && !l.survives(state, x, y, z) { l.look_again(x, y, z, state) }
+        if way == 1u64 && l.is(state, SET_KELP_TOP) && l.is(there, SET_KELP) { return KELP_STEM }
         l.run_fluid(x, y, z)
         return state
     }

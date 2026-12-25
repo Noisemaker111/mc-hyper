@@ -27,7 +27,7 @@ import net.minecraft.world.level.material.*;
 
 /**
  * Chunks with the game's own features in them, written to a file. No server and no structures. Arguments: file, seed, features_1211.blood,
- * chunks a biome. Of each biome it takes that many chunks, gives each and its eight neighbours the features the table has ported, x then z,
+ * chunks a biome, and perhaps the only biomes to look for. Of each biome it takes that many chunks, gives each and its eight neighbours the features the table has ported, x then z,
  * and writes the middle one: blocks, what is to settle, and the ticks asked for.
  */
 public class FeatureCheck {
@@ -117,12 +117,13 @@ public class FeatureCheck {
                 case "getSeaLevel": return 63;
                 case "getRandom": return loose;
                 case "getChunk": return at != null ? near(mid, at).c : ground(new ChunkPos((Integer) v[0], (Integer) v[1])).c;
-                case "getLevel": return null;
+                case "getLevel": return templates;
                 case "getBrightness": return v[0] == LightLayer.SKY ? 15 : 0;
                 case "getRawBrightness": return 15;
                 case "levelEvent", "gameEvent", "playSound": return null;
                 case "getEntities", "getEntitiesOfClass": return List.of();
                 case "isClientSide": return false;
+                case "dimensionType": return all.lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD).value();
                 default:
                     if (m.isDefault()) return InvocationHandler.invokeDefault(me, m, v);
                     throw new IllegalStateException(m.toString());
@@ -130,6 +131,28 @@ public class FeatureCheck {
         };
         return (WorldGenLevel) Proxy.newProxyInstance(FeatureCheck.class.getClassLoader(), new Class<?>[]{WorldGenLevel.class}, on);
     }
+    /** A level that knows only the game's templates. */
+    static net.minecraft.server.level.ServerLevel templates;
+    static void learn() throws Exception {
+        Field u = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); u.setAccessible(true); var unsafe = (sun.misc.Unsafe) u.get(null);
+        Map<ResourceLocation, Optional<net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate>> known = new java.util.concurrent.ConcurrentHashMap<>();
+        try (var fs = FileSystems.newFileSystem(Path.of(java.net.URI.create(Block.class.getResource("/data/minecraft/structure/igloo/top.nbt").toString().replaceAll("^jar:|!.*", ""))))) {
+            Path root = fs.getPath("/data/minecraft/structure");
+            for (Path p : (Iterable<Path>) Files.walk(root).filter(q -> q.toString().endsWith(".nbt"))::iterator) {
+                var t = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate();
+                t.load(BuiltInRegistries.BLOCK.asLookup(), net.minecraft.nbt.NbtIo.readCompressed(new ByteArrayInputStream(Files.readAllBytes(p)), net.minecraft.nbt.NbtAccounter.unlimitedHeap()));
+                known.put(ResourceLocation.withDefaultNamespace(root.relativize(p).toString().replace(".nbt", "")), Optional.of(t));
+            }
+        }
+        var manager = unsafe.allocateInstance(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class);
+        put(unsafe, manager, manager.getClass(), "structureRepository", known);
+        var server = unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
+        put(unsafe, server, net.minecraft.server.MinecraftServer.class, "structureTemplateManager", manager);
+        templates = (net.minecraft.server.level.ServerLevel) unsafe.allocateInstance(net.minecraft.server.level.ServerLevel.class);
+        put(unsafe, templates, net.minecraft.server.level.ServerLevel.class, "server", server);
+    }
+    @SuppressWarnings("deprecation")
+    static void put(sun.misc.Unsafe u, Object o, Class<?> c, String f, Object v) throws Exception { u.putObject(o, u.objectFieldOffset(c.getDeclaredField(f)), v); }
     static boolean writes(ChunkPos mid, BlockPos at) { return Math.abs((at.getX() >> 4) - mid.x) <= 1 && Math.abs((at.getZ() >> 4) - mid.z) <= 1; }
     static Made near(ChunkPos mid, BlockPos at) {
         if (!writes(mid, at)) throw new IllegalStateException("too far: " + at + " from " + mid);
@@ -142,6 +165,7 @@ public class FeatureCheck {
         // a bees' nest hangs on whichever side a random nobody seeded says; here on the first
         Field loose = Collections.class.getDeclaredField("r"); loose.setAccessible(true);
         loose.set(null, new Random() { @Override public int nextInt(int n) { return n - 1; } });
+        learn();
         all = VanillaRegistries.createLookup(); seed = Long.parseLong(a[1]);
         rs = RandomState.create(all.asGetterLookup(), NoiseGeneratorSettings.OVERWORLD, seed);
         settings = all.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD);
@@ -155,16 +179,16 @@ public class FeatureCheck {
         for (var k : List.of(net.minecraft.data.worldgen.Carvers.CAVE, net.minecraft.data.worldgen.Carvers.CAVE_EXTRA_UNDERGROUND, net.minecraft.data.worldgen.Carvers.CANYON)) carvers.add(all.lookupOrThrow(Registries.CONFIGURED_CARVER).getOrThrow(k).value());
         zoom = new BiomeManager((x, y, z) -> carved(new ChunkPos(x >> 2, z >> 2)).c.getNoiseBiome(x, y, z), BiomeManager.obfuscateSeed(seed));
 
-        String table = Files.readString(Path.of(a[2])); int each = Integer.parseInt(a[3]);
+        String table = Files.readString(Path.of(a[2])); int each = Integer.parseInt(a[3]); Set<String> only = a.length > 4 ? Set.of(a[4].split(",")) : null;
         String[] names = list(table, "FEATURE_NAMES"), at = list(table, "FEATURE_AT");
         Set<PlacedFeature> ported = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int i = 0; i < names.length; i++) if (!at[i].equals("0")) ported.add(all.lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(ResourceKey.create(Registries.PLACED_FEATURE, ResourceLocation.parse(names[i].replace("\"", "")))).value());
         List<FeatureSorter.StepFeatureData> steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(src.possibleBiomes()), b -> b.value().getGenerationSettings().features(), true);
 
         Map<String, List<ChunkPos>> want = new LinkedHashMap<>();
-        int kinds = src.possibleBiomes().size(); long began = System.nanoTime();
+        int kinds = only == null ? src.possibleBiomes().size() : only.size(); long began = System.nanoTime();
         for (int r = 0; r < 260 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() == each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r)
-            for (int y : new int[]{16, 0, -12}) { int bx = x * 20, bz = z * 20; var l = want.computeIfAbsent(src.getNoiseBiome(bx + 2, y, bz + 2, rs.sampler()).unwrapKey().get().location().getPath(), k -> new ArrayList<>()); if (l.size() < each) l.add(new ChunkPos(bx >> 2, bz >> 2)); }
+            for (int y : new int[]{16, 0, -12}) { int bx = x * 20, bz = z * 20; String b = src.getNoiseBiome(bx + 2, y, bz + 2, rs.sampler()).unwrapKey().get().location().getPath(); if (only != null && !only.contains(b)) continue; var l = want.computeIfAbsent(b, k -> new ArrayList<>()); if (l.size() < each) l.add(new ChunkPos(bx >> 2, bz >> 2)); }
         long found = System.nanoTime();
         record One(String biome, ChunkPos at) { }
         List<One> todo = new ArrayList<>(); want.forEach((b, l) -> l.forEach(q -> todo.add(new One(b, q))));

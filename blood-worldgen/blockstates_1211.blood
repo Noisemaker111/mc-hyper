@@ -3248,11 +3248,15 @@ priv fn transform_rail_shape_str(sh: str, rot: StructureRotation, mir: Structure
     }
 }
 
-priv fn transform_stair_shape_str(sh: str, mir: StructureMirror) -> str {
-    if mir == .None { return sh.clone() }
+/// A mirror only turns the stairs that face along it, and front to back it leaves inner corners as they were.
+///
+/// @derived net/minecraft/world/level/block/StairBlock.mirror
+priv fn transform_stair_shape_str(sh: str, mir: StructureMirror, facing: str) -> str {
+    let along_z: bool = facing == "north" || facing == "south"
+    if mir == .None || along_z != (mir == .LeftRight) { return sh.clone() }
     match sh {
-        "inner_left" => "inner_right",
-        "inner_right" => "inner_left",
+        "inner_left" => if along_z { "inner_right" } else { "inner_left" },
+        "inner_right" => if along_z { "inner_left" } else { "inner_right" },
         "outer_left" => "outer_right",
         "outer_right" => "outer_left",
         _ => sh.clone(),
@@ -3276,16 +3280,16 @@ priv fn transform_rot16(r: u16, rot: StructureRotation, mir: StructureMirror) ->
 /// Transforms any Vanilla 1.21.1 blockstate ID (`0..=26683`) under exact Vanilla
 /// `state.mirror(mir).rotate(rot)` semantics (`facing`, `axis`, `orientation`, `hinge`,
 /// `shape` for stairs & rails, `rotation` 0..15, and `north`/`east`/`south`/`west` sides).
-pub fn rotate_mirror_state_1211(state_id: u16, rot: StructureRotation, mir: StructureMirror) -> u16 {
-    if (rot == .None && mir == .None) || state_id >= 26684u16 {
-        return state_id
-    }
+pub fn rotate_mirror_state_1211(state_id: u16, rot: StructureRotation, mirrored: StructureMirror) -> u16 {
+    if (rot == .None && mirrored == .None) || state_id >= 26684u16 { return state_id }
     let bidx: u64 = state_id_to_block_idx_1211(state_id)
     let arch: u64 = BLK_ARCH_ID[bidx].to_u64()
     let plen: u64 = ARCH_LEN[arch].to_u64()
-    if plen == 0u64 {
-        return state_id
-    }
+    if plen == 0u64 { return state_id }
+    let name = block_idx_to_name(bidx)
+    // The game turns neither of these, and mirrors no anvil.
+    if name == "minecraft:fire" || name == "minecraft:chorus_plant" { return state_id }
+    let mir: StructureMirror = if name.ends_with("anvil") { .None } else { mirrored }
     let poff: u64 = ARCH_OFF[arch].to_u64()
     let base_id: u16 = BLK_BASE_ID[bidx]
     let vals: [u16; 10] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
@@ -3334,7 +3338,10 @@ pub fn rotate_mirror_state_1211(state_id: u16, rot: StructureRotation, mir: Stru
         } else if pk == "shape" {
             let sh: str = prop_def_val_at(pid, vals[k])
             let sh2: str = if sh == "straight" || sh.starts_with("inner_") || sh.starts_with("outer_") {
-                transform_stair_shape_str(sh, mir)
+                transform_stair_shape_str(sh, mir, state_get_prop_1211(state_id, "facing") ?? "")
+            } else if rot == .Cw180 && name != "minecraft:rail" && (sh == "north_south" || sh == "east_west") {
+                // Half a turn takes the level rails of these for a quarter: `PoweredRailBlock.rotate` falls through.
+                if sh == "north_south" { "east_west" } else { "north_south" }
             } else {
                 transform_rail_shape_str(sh, rot, mir)
             }
@@ -3357,26 +3364,13 @@ pub fn rotate_mirror_state_1211(state_id: u16, rot: StructureRotation, mir: Stru
     }
 
     if idx_n >= 0i32 && idx_e >= 0i32 && idx_s >= 0i32 && idx_w >= 0i32 {
-        let mn: u16 = val_n
-        let me: u16 = val_e
-        let ms: u16 = val_s
-        let mw: u16 = val_w
-        if mir == .LeftRight {
-            mn = val_s
-            ms = val_n
-        } else if mir == .FrontBack {
-            me = val_w
-            mw = val_e
-        }
-        let rn: u16 = mn
-        let re: u16 = me
-        let rs: u16 = ms
-        let rw: u16 = mw
-        match rot {
-            .None => {},
-            .Cw90 => { rn = mw; re = mn; rs = me; rw = ms },
-            .Cw180 => { rn = ms; re = mw; rs = mn; rw = me },
-            .Ccw90 => { rn = me; re = ms; rs = mw; rw = mn },
+        let (mn, ms) = if mir == .LeftRight { (val_s, val_n) } else { (val_n, val_s) }
+        let (me, mw) = if mir == .FrontBack { (val_w, val_e) } else { (val_e, val_w) }
+        let (rn, re, rs, rw) = match rot {
+            .None => (mn, me, ms, mw),
+            .Cw90 => (mw, mn, me, ms),
+            .Cw180 => (ms, mw, mn, me),
+            .Ccw90 => (me, ms, mw, mn),
         }
         vals[idx_n.to_u64()] = rn
         vals[idx_e.to_u64()] = re
