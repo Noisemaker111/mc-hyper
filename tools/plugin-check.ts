@@ -2,10 +2,11 @@
 // Starts the built server on a real Paper 1.21.1 folder holding the published Vault and Simple Welcome Message jars,
 // runs Vault's command over RCON and joins a player. The expected lines are what Paper on HotSpot prints.
 // Run: bun tools/fetch-paper.ts once, then JAVA_HOME=<jdk 21> bun tools/plugin-check.ts [--server <mchyper-blood>]
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, runProbe } from "./lib/client-probe.ts";
+import { linkTree } from "./lib/proc.ts";
 import { freePort, Rcon } from "./lib/server.ts";
 
 const root = join(import.meta.dir, "..");
@@ -23,7 +24,7 @@ if (!server) {
 }
 const dir = join(work, "server");
 mkdirSync(join(dir, "plugins"), { recursive: true });
-for (const name of ["libraries", "versions"]) symlinkSync(join(paper, name), join(dir, name), "junction");
+for (const name of ["libraries", "versions"]) linkTree(join(paper, name), join(dir, name));
 for (const jar of ["Vault.jar", "WelcomeMessage.jar"]) copyFileSync(join(paper, "plugins", jar), join(dir, "plugins", jar));
 writeFileSync(join(dir, "eula.txt"), "eula=true\n");
 const port = await freePort();
