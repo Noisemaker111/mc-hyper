@@ -202,6 +202,13 @@ public class JdkDiffGen {
                 }
             } catch (ReflectiveOperationException | LinkageError e) { skipped++; }
         }
+        // Written cases: `owner name ;; statements`.
+        for (String line : Files.readAllLines(Path.of(args[3]))) {
+            if (line.isBlank() || line.startsWith("#")) continue;
+            String[] part = line.split(" ;; ", 2);
+            calls.add(part[1]);
+            names.add(part[0] + " #case");
+        }
         write(args[1], calls);
         Files.write(Path.of(args[2]), names);
         System.out.println(calls.size() + " calls, " + skipped + " methods not generated");
@@ -209,7 +216,7 @@ public class JdkDiffGen {
 
     static void write(String path, List<String> calls) throws IOException {
         try (PrintWriter out = new PrintWriter(path)) {
-            out.println("import java.lang.reflect.*;\nimport java.util.*;\n@SuppressWarnings({\"all\"})\npublic class JdkDiff {");
+            out.println("import java.lang.invoke.*;\nimport java.lang.reflect.*;\nimport java.util.*;\n@SuppressWarnings({\"all\"})\npublic class JdkDiff {");
             out.println("""
                 public static class Nest {
                     public interface Item { String B = "b"; }
@@ -223,6 +230,19 @@ public class JdkDiffGen {
                     @Deprecated public static <T> T text(T in) throws java.io.IOException { return in; }
                     public synchronized String many(int a, String... rest) { return a + " " + rest.length; }
                 }
+                public static class H {
+                    public int n = 5; public long l; public volatile int v; public boolean z; public Object o = "o";
+                    public static int s = 9; private String secret = "s";
+                    public H() {}
+                }
+                static sun.misc.Unsafe U() throws Exception { var f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); f.setAccessible(true); return (sun.misc.Unsafe) f.get(null); }
+                public interface Greet { String greet(String a); default String twice(String a) { return a + a; } }
+                public static abstract class Base<T> {}
+                public static class Typed<K extends Number> extends Base<List<String>> implements Comparable<Typed<K>> {
+                    public int compareTo(Typed<K> o) { return 0; }
+                    public <V> Map<K, V> all(Map<? extends V, int[]> in) { return null; }
+                }
+                @Nest.Tag(7) public static class Marked {}
                 static Method method(String name) { for (Method m : Nest.class.getDeclaredMethods()) if (m.getName().equals(name)) return m; return null; }
                 static Field field(String name) { try { return Nest.class.getDeclaredField(name); } catch (Exception e) { return null; } }
                 static LinkedHashMap<String, Integer> linked() { var m = new LinkedHashMap<String, Integer>(); m.put("b", 2); m.put("a", 1); return m; }

@@ -1,0 +1,109 @@
+# Hand-written calls for what generated ones cannot reach safely or at all. One per line:
+#   owner name ;; Java statements ending in `return show(...);` (or any String)
+# `owner name` ranks the case by how many mods call it. H is a holder class, U() is sun.misc.Unsafe.
+
+# Unsafe
+sun/misc/Unsafe objectFieldOffset ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("n")); return show(U().getInt(h, at));
+sun/misc/Unsafe putInt ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("n")); U().putInt(h, at, 41); return show(h.n);
+sun/misc/Unsafe putObject ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("o")); U().putObject(h, at, "new"); return show(h.o);
+sun/misc/Unsafe getObjectVolatile ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("o")); return show(U().getObjectVolatile(h, at));
+sun/misc/Unsafe compareAndSwapInt ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("v")); return show(U().compareAndSwapInt(h, at, 0, 3) + " " + U().compareAndSwapInt(h, at, 0, 4) + " " + h.v);
+sun/misc/Unsafe compareAndSwapLong ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("l")); return show(U().compareAndSwapLong(h, at, 0L, 3L) + " " + h.l);
+sun/misc/Unsafe compareAndSwapObject ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("o")); return show(U().compareAndSwapObject(h, at, h.o, "z") + " " + h.o);
+sun/misc/Unsafe getAndAddInt ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("n")); return show(U().getAndAddInt(h, at, 3) + " " + h.n);
+sun/misc/Unsafe staticFieldOffset ;; var f = H.class.getDeclaredField("s"); Object base = U().staticFieldBase(f); long at = U().staticFieldOffset(f); U().putInt(base, at, 12); return show(U().getInt(base, at) + " " + H.s);
+sun/misc/Unsafe putBoolean ;; H h = new H(); long at = U().objectFieldOffset(H.class.getDeclaredField("z")); U().putBoolean(h, at, true); return show(h.z + " " + U().getBoolean(h, at));
+sun/misc/Unsafe arrayBaseOffset ;; int[] a = {1, 2, 3}; long at = U().arrayBaseOffset(int[].class) + 2L * U().arrayIndexScale(int[].class); U().putInt(a, at, 9); return show(U().getInt(a, at) + " " + a[2]);
+sun/misc/Unsafe getByte ;; byte[] a = {1, 2, 3, 4, 5, 6, 7, 8}; long base = U().arrayBaseOffset(byte[].class); return show(U().getByte(a, base + 1) + " " + U().getInt(a, base) + " " + U().getLong(a, base));
+sun/misc/Unsafe getObject ;; String[] a = {"a", "b"}; long at = U().arrayBaseOffset(String[].class) + U().arrayIndexScale(String[].class); return show(U().getObject(a, at));
+sun/misc/Unsafe allocateInstance ;; H h = (H) U().allocateInstance(H.class); return show(h.n + " " + h.o);
+sun/misc/Unsafe allocateMemory ;; long p = U().allocateMemory(16); U().putLong(p, 0x0102030405060708L); int b = U().getByte(p); long v = U().getLong(p); U().freeMemory(p); return show(b + " " + v);
+sun/misc/Unsafe copyMemory ;; byte[] a = {1, 2, 3, 4}, b = new byte[4]; long base = U().arrayBaseOffset(byte[].class); U().copyMemory(a, base, b, base, 4); return show(b);
+sun/misc/Unsafe throwException ;; try { U().throwException(new java.io.IOException("x")); return "no"; } catch (Throwable t) { return show(t); }
+sun/misc/Unsafe ensureClassInitialized ;; U().ensureClassInitialized(H.class); return show(H.s);
+sun/misc/Unsafe addressSize ;; return show(U().addressSize() + " " + U().pageSize());
+
+# Method handles
+java/lang/invoke/MethodHandles$Lookup findVirtual ;; var m = MethodHandles.lookup().findVirtual(String.class, "length", MethodType.methodType(int.class)); return show((int) m.invokeExact("abcd"));
+java/lang/invoke/MethodHandles$Lookup findStatic ;; var m = MethodHandles.lookup().findStatic(Math.class, "max", MethodType.methodType(int.class, int.class, int.class)); return show((int) m.invokeExact(2, 7));
+java/lang/invoke/MethodHandles$Lookup findConstructor ;; var m = MethodHandles.lookup().findConstructor(StringBuilder.class, MethodType.methodType(void.class, String.class)); return show((Object) m.invoke("ab"));
+java/lang/invoke/MethodHandles$Lookup findGetter ;; var m = MethodHandles.lookup().findGetter(H.class, "n", int.class); return show((int) m.invoke(new H()));
+java/lang/invoke/MethodHandles$Lookup findSetter ;; H h = new H(); MethodHandles.lookup().findSetter(H.class, "o", Object.class).invoke(h, "q"); return show(h.o);
+java/lang/invoke/MethodHandles$Lookup findStaticGetter ;; return show((int) MethodHandles.lookup().findStaticGetter(H.class, "s", int.class).invoke());
+java/lang/invoke/MethodHandles$Lookup unreflect ;; var m = MethodHandles.lookup().unreflect(String.class.getMethod("concat", String.class)); return show((String) m.invoke("a", "b"));
+java/lang/invoke/MethodHandles$Lookup unreflectGetter ;; var f = H.class.getDeclaredField("secret"); f.setAccessible(true); return show((Object) MethodHandles.lookup().unreflectGetter(f).invoke(new H()));
+java/lang/invoke/MethodHandles$Lookup unreflectConstructor ;; return show((Object) MethodHandles.lookup().unreflectConstructor(H.class.getConstructor()).invoke().getClass().getSimpleName());
+java/lang/invoke/MethodHandles privateLookupIn ;; var l = MethodHandles.privateLookupIn(H.class, MethodHandles.lookup()); return show((Object) l.findGetter(H.class, "secret", String.class).invoke(new H()));
+java/lang/invoke/MethodHandles insertArguments ;; var m = MethodHandles.lookup().findStatic(Math.class, "max", MethodType.methodType(int.class, int.class, int.class)); return show((int) MethodHandles.insertArguments(m, 0, 5).invoke(3));
+java/lang/invoke/MethodHandles dropArguments ;; var m = MethodHandles.identity(String.class); return show((String) MethodHandles.dropArguments(m, 0, int.class).invoke(1, "k"));
+java/lang/invoke/MethodHandles constant ;; return show((Object) MethodHandles.constant(String.class, "c").invoke());
+java/lang/invoke/MethodHandles filterReturnValue ;; var len = MethodHandles.lookup().findVirtual(String.class, "length", MethodType.methodType(int.class)); var neg = MethodHandles.lookup().findStatic(Math.class, "negateExact", MethodType.methodType(int.class, int.class)); return show((int) MethodHandles.filterReturnValue(len, neg).invoke("abc"));
+java/lang/invoke/MethodHandles filterArguments ;; var up = MethodHandles.lookup().findVirtual(String.class, "toUpperCase", MethodType.methodType(String.class)); return show((String) MethodHandles.filterArguments(MethodHandles.identity(String.class), 0, up).invoke("ab"));
+java/lang/invoke/MethodHandles guardWithTest ;; var test = MethodHandles.lookup().findVirtual(String.class, "isEmpty", MethodType.methodType(boolean.class)); var yes = MethodHandles.dropArguments(MethodHandles.constant(String.class, "empty"), 0, String.class); var m = MethodHandles.guardWithTest(test, yes, MethodHandles.identity(String.class)); return show((String) m.invoke("") + (String) m.invoke("x"));
+java/lang/invoke/MethodHandles catchException ;; var parse = MethodHandles.lookup().findStatic(Integer.class, "parseInt", MethodType.methodType(int.class, String.class)); var other = MethodHandles.dropArguments(MethodHandles.constant(int.class, -1), 0, NumberFormatException.class); return show((int) MethodHandles.catchException(parse, NumberFormatException.class, other).invoke("zz"));
+java/lang/invoke/MethodHandles arrayElementGetter ;; return show((int) MethodHandles.arrayElementGetter(int[].class).invoke(new int[] {4, 5}, 1));
+java/lang/invoke/MethodHandles throwException ;; try { MethodHandles.throwException(void.class, IllegalStateException.class).invoke(new IllegalStateException("m")); return "no"; } catch (Throwable t) { return show(t); }
+java/lang/invoke/MethodHandle bindTo ;; var m = MethodHandles.lookup().findVirtual(String.class, "concat", MethodType.methodType(String.class, String.class)); return show((String) m.bindTo("pre-").invoke("x"));
+java/lang/invoke/MethodHandle asType ;; var m = MethodHandles.lookup().findStatic(Math.class, "abs", MethodType.methodType(int.class, int.class)); return show((Object) m.asType(MethodType.methodType(Object.class, Integer.class)).invoke(Integer.valueOf(-4)));
+java/lang/invoke/MethodHandle asSpreader ;; var m = MethodHandles.lookup().findStatic(Math.class, "max", MethodType.methodType(int.class, int.class, int.class)); return show((int) m.asSpreader(int[].class, 2).invoke(new int[] {8, 2}));
+java/lang/invoke/MethodHandle asCollector ;; var m = MethodHandles.lookup().findStatic(java.util.Arrays.class, "toString", MethodType.methodType(String.class, Object[].class)); return show((String) m.asCollector(Object[].class, 2).invoke("a", "b"));
+java/lang/invoke/MethodHandle invokeWithArguments ;; var m = MethodHandles.lookup().findStatic(Math.class, "max", MethodType.methodType(int.class, int.class, int.class)); return show(m.invokeWithArguments(1, 9));
+java/lang/invoke/MethodHandle invokeExact ;; var m = MethodHandles.lookup().findStatic(Math.class, "abs", MethodType.methodType(int.class, int.class)); try { long r = (long) m.invokeExact(3); return show(r); } catch (WrongMethodTypeException e) { return "wrong type"; }
+java/lang/invoke/MethodHandle type ;; var m = MethodHandles.lookup().findVirtual(String.class, "charAt", MethodType.methodType(char.class, int.class)); return show(m.type());
+java/lang/invoke/MethodHandle toString ;; return show(MethodHandles.identity(int.class));
+java/lang/invoke/MethodType methodType ;; var t = MethodType.methodType(void.class, String.class, int[].class); return show(t + " " + t.parameterCount() + " " + t.returnType() + " " + t.toMethodDescriptorString() + " " + t.changeReturnType(int.class) + " " + t.generic() + " " + t.equals(MethodType.fromMethodDescriptorString("(Ljava/lang/String;[I)V", null)));
+java/lang/invoke/MethodHandleProxies asInterfaceInstance ;; var m = MethodHandles.lookup().findStatic(Math.class, "abs", MethodType.methodType(int.class, int.class)); java.util.function.IntUnaryOperator op = MethodHandleProxies.asInterfaceInstance(java.util.function.IntUnaryOperator.class, m); return show(op.applyAsInt(-3));
+java/lang/invoke/LambdaMetafactory metafactory ;; var l = MethodHandles.lookup(); var impl = l.findStatic(Math.class, "abs", MethodType.methodType(int.class, int.class)); var site = LambdaMetafactory.metafactory(l, "applyAsInt", MethodType.methodType(java.util.function.IntUnaryOperator.class), impl.type(), impl, impl.type()); return show(((java.util.function.IntUnaryOperator) site.getTarget().invoke()).applyAsInt(-6));
+java/lang/invoke/MutableCallSite dynamicInvoker ;; var site = new MutableCallSite(MethodHandles.constant(int.class, 1)); var inv = site.dynamicInvoker(); int a = (int) inv.invoke(); site.setTarget(MethodHandles.constant(int.class, 2)); return show(a + " " + (int) inv.invoke());
+
+# Var handles
+java/lang/invoke/VarHandle get ;; var v = MethodHandles.lookup().findVarHandle(H.class, "n", int.class); H h = new H(); v.set(h, 8); return show((int) v.get(h));
+java/lang/invoke/VarHandle compareAndSet ;; var v = MethodHandles.lookup().findVarHandle(H.class, "v", int.class); H h = new H(); return show(v.compareAndSet(h, 0, 2) + " " + v.compareAndSet(h, 0, 3) + " " + h.v);
+java/lang/invoke/VarHandle getAndAdd ;; var v = MethodHandles.lookup().findVarHandle(H.class, "l", long.class); H h = new H(); v.getAndAdd(h, 5L); return show((long) v.getVolatile(h));
+java/lang/invoke/VarHandle getAndSet ;; var v = MethodHandles.lookup().findVarHandle(H.class, "o", Object.class); H h = new H(); Object was = v.getAndSet(h, "y"); return show(was + " " + h.o);
+java/lang/invoke/VarHandle setRelease ;; var v = MethodHandles.lookup().findStaticVarHandle(H.class, "s", int.class); v.setRelease(77); return show((int) v.getAcquire());
+java/lang/invoke/MethodHandles arrayElementVarHandle ;; var v = MethodHandles.arrayElementVarHandle(String[].class); String[] a = {"a"}; return show(v.compareAndSet(a, 0, "a", "b") + " " + a[0]);
+java/lang/invoke/MethodHandles byteArrayViewVarHandle ;; var v = MethodHandles.byteArrayViewVarHandle(int[].class, java.nio.ByteOrder.LITTLE_ENDIAN); byte[] a = new byte[8]; v.set(a, 1, 0x01020304); return show((int) v.get(a, 1) + " " + java.util.Arrays.toString(a));
+
+# Proxies
+java/lang/reflect/Proxy newProxyInstance ;; Object p = java.lang.reflect.Proxy.newProxyInstance(H.class.getClassLoader(), new Class<?>[] {Greet.class}, (self, m, a) -> m.getName() + ":" + (a == null ? 0 : a.length)); return show(((Greet) p).greet("x"));
+java/lang/reflect/Proxy isProxyClass ;; Object p = java.lang.reflect.Proxy.newProxyInstance(H.class.getClassLoader(), new Class<?>[] {Greet.class}, (self, m, a) -> "r"); return show(java.lang.reflect.Proxy.isProxyClass(p.getClass()) + " " + (java.lang.reflect.Proxy.getInvocationHandler(p) != null) + " " + p.getClass().getInterfaces().length);
+java/lang/reflect/InvocationHandler invokeDefault ;; Object p = java.lang.reflect.Proxy.newProxyInstance(H.class.getClassLoader(), new Class<?>[] {Greet.class}, (self, m, a) -> m.isDefault() ? java.lang.reflect.InvocationHandler.invokeDefault(self, m, a) : "n"); return show(((Greet) p).twice("q"));
+
+# Sealed types, records, generics, annotations
+java/lang/Class getRecordComponents ;; var out = new StringBuilder(); for (var c : Nest.Pair.class.getRecordComponents()) out.append(c.getName()).append(':').append(c.getType()).append(' ').append(c.getAccessor().getName()).append(';'); return show(out);
+java/lang/Class isSealed ;; return show(Nest.Shape.class.isSealed() + " " + java.util.Arrays.toString(Nest.Shape.class.getPermittedSubclasses()) + " " + String.class.isSealed() + " " + String.class.getPermittedSubclasses());
+java/lang/Class getGenericSuperclass ;; return show(Typed.class.getGenericSuperclass());
+java/lang/Class getGenericInterfaces ;; return show(java.util.Arrays.toString(Typed.class.getGenericInterfaces()));
+java/lang/Class getTypeParameters ;; return show(java.util.Arrays.toString(java.util.HashMap.class.getTypeParameters()) + java.util.Arrays.toString(Typed.class.getTypeParameters()));
+java/lang/reflect/Field getGenericType ;; return show(Nest.class.getField("NAMES").getGenericType());
+java/lang/reflect/Method getGenericReturnType ;; var m = Typed.class.getMethod("all", java.util.Map.class); return show(m.getGenericReturnType() + " " + java.util.Arrays.toString(m.getGenericParameterTypes()));
+java/lang/reflect/ParameterizedType getActualTypeArguments ;; var t = (java.lang.reflect.ParameterizedType) Typed.class.getGenericSuperclass(); return show(java.util.Arrays.toString(t.getActualTypeArguments()) + t.getRawType());
+java/lang/Class getEnumConstants ;; return show(java.util.Arrays.toString(Nest.Color.class.getEnumConstants()) + java.util.EnumSet.allOf(Nest.Color.class) + Nest.Color.valueOf("RED").getDeclaringClass().getSimpleName());
+java/lang/Class getAnnotationsByType ;; return show(Marked.class.getAnnotation(Nest.Tag.class).value() + " " + Marked.class.getAnnotationsByType(Nest.Tag.class).length + " " + Marked.class.getAnnotations().length);
+java/lang/Class forName ;; String r = show(Class.forName("java.util.ArrayList").getSimpleName()); try { Class.forName("no.such.Thing"); } catch (ClassNotFoundException e) { r += " " + e.getMessage(); } return r + " " + Class.forName("[Ljava.lang.String;").getSimpleName();
+java/lang/Class asSubclass ;; try { Integer.class.asSubclass(Number.class); String.class.asSubclass(Number.class); return "no"; } catch (ClassCastException e) { return "cce"; }
+java/lang/Class arrayType ;; return show(String.class.arrayType().getSimpleName() + int[][].class.componentType().getSimpleName() + Nest.Item.class.descriptorString());
+
+# Modules and loaders
+java/lang/Class getModule ;; var m = H.class.getModule(); return show(m.isNamed() + " " + m.getName() + " " + (m == Nest.class.getModule()) + " " + Object.class.getModule().getName() + " " + m.toString().startsWith("unnamed module @"));
+java/lang/Module getLayer ;; var m = String.class.getModule(); return show(m + " " + (m.getLayer() == ModuleLayer.boot()) + " " + m.getDescriptor().name() + " " + m.getPackages().contains("java.util"));
+java/lang/ClassLoader loadClass ;; var c = H.class.getClassLoader().loadClass("java.util.List"); return show(c == java.util.List.class);
+java/util/ServiceLoader load ;; int n = 0; for (var p : java.util.ServiceLoader.load(java.nio.file.spi.FileSystemProvider.class)) n++; return show(n > 0);
+java/lang/StackWalker getCallerClass ;; String top = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(s -> s.findFirst().get().getDeclaringClass().getSimpleName()); return top;
+java/lang/Throwable getStackTrace ;; var e = new RuntimeException("t"); return show(e.getStackTrace().length > 0 ? e.getStackTrace()[0].getClassName() : "none");
+java/lang/Throwable getSuppressed ;; var e = new RuntimeException("t"); e.addSuppressed(new Error("s")); e.initCause(new Exception("c")); return show(java.util.Arrays.toString(e.getSuppressed()) + e.getCause() + e);
+
+# Text
+java/lang/String format ;; return show(String.format("%05d|%-4s|%.3f|%x|%,d|%+d|%10.4e|%b|%c|%08.2f|%S", 42, "ab", Math.PI, 255, 1234567, 5, 12345.678, null, 'z', -3.5, "up"));
+java/lang/String split ;; return show(java.util.Arrays.toString("a1b22c333".split("[0-9]+")) + java.util.Arrays.toString("a,b,,".split(",")) + java.util.Arrays.toString("abc".split("")));
+java/lang/String replaceAll ;; return show("key=value; k2=v2".replaceAll("(\\w+)=(\\w+)", "$2:$1") + "aaa".replaceFirst("a+?", "b"));
+java/lang/String toUpperCase ;; return show("straße ǅ İ".toUpperCase(java.util.Locale.ROOT) + " " + "ΑΒΓ İ".toLowerCase(java.util.Locale.ROOT));
+java/lang/String compareToIgnoreCase ;; return show("Äb".compareToIgnoreCase("äB") + " " + "abc".compareTo("abd") + " " + "é".equalsIgnoreCase("É"));
+java/lang/String indexOf ;; String s = "héllo 😀 x"; return show(s.length() + " " + s.indexOf('x') + " " + s.codePointCount(0, s.length()) + " " + s.substring(1, 4) + " " + s.indexOf("llo") + " " + s.lastIndexOf('l') + " " + s.hashCode());
+java/lang/String getBytes ;; String s = "hé😀"; return show(java.util.Arrays.toString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + java.util.Arrays.toString(s.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)) + new String(s.getBytes("UTF-16"), "UTF-16").equals(s));
+java/util/regex/Pattern compile ;; var m = java.util.regex.Pattern.compile("(?<k>[a-z]+):(?<v>\\d+)").matcher("aa:1 bb:22"); var out = new StringBuilder(); while (m.find()) out.append(m.group("k")).append(m.group("v")).append(m.start()); return show(out);
+java/lang/Double toString ;; return show("" + 1.0e10 + " " + 1.0e-7 + " " + 100.0f + " " + (0.1 + 0.2) + " " + 1.0f / 3 + " " + -0.0 + " " + Double.MAX_VALUE + " " + Float.MIN_VALUE);
+java/lang/Integer parseInt ;; try { return show(Integer.parseInt("-2147483648") + " " + Long.parseLong("123456789012") + " " + Double.parseDouble("1e3") + " " + Integer.toHexString(-1) + " " + Integer.parseInt("12a")); } catch (NumberFormatException e) { return show(e.getMessage()); }
+java/lang/String compareTo ;; String a = "é", b = "e", c = "😀", d = "�"; return show(a.compareTo(b) + " " + c.compareTo(d) + " " + "abü".compareTo("abz"));
+java/util/Comparator compare ;; var t = new java.util.TreeMap<String, Integer>(String.CASE_INSENSITIVE_ORDER); t.put("Ärger", 1); t.put("äRGER", 2); t.put("zeta", 3); t.put("Alpha", 4); return show(t);

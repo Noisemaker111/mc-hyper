@@ -164,6 +164,8 @@ pub struct ReflectAttrs {
     pub inner: Option<InnerSelf>
     /// The member classes this one declares, with their `InnerClasses` flags, in the order it lists them.
     pub declared: Vec<(str, u16)>
+    /// `PermittedSubclasses`: empty for a class that is not sealed.
+    pub permitted: Vec<str>
     /// The class named by `EnclosingMethod`: set for local and anonymous classes.
     pub enclosing: str
     /// The name and descriptor `EnclosingMethod` gives; both empty outside a method or constructor.
@@ -923,6 +925,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let enclosing: str = ""
     let enclosing_method: (str, str) = ("", "")
     let declared: Vec<(str, u16)> = []
+    let permitted: Vec<str> = []
     let c_reflect = empty_member_attrs()
     let c_keep = false
     for _ in 0u64..class_attr_count {
@@ -969,6 +972,10 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                     })
                 }
             }
+        } else if aname == "PermittedSubclasses" && alen >= 2u64 {
+            for _ in 0u64..read_u16(data, mut r)?.to_u64() {
+                permitted.push(cp_class_name(cp_view, read_u16(data, mut r)?)?)
+            }
         } else if aname == "EnclosingMethod" && alen == 4u64 {
             enclosing = cp_class_name(cp_view, read_u16(data, mut r)?)?
             let method = read_u16(data, mut r)?
@@ -1013,7 +1020,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         bootstrap_methods: move bootstrap_methods,
         annotations: move class_anns,
         inner_class_count,
-        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, declared: move declared, enclosing: move enclosing, enclosing_method: move enclosing_method },
+        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, declared: move declared, permitted: move permitted, enclosing: move enclosing, enclosing_method: move enclosing_method },
     }
 }
 

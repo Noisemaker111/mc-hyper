@@ -332,6 +332,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass" || mname == "getAnnotatedReceiverType"
         || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters" || mname == "hasRealParameterData"
         || mname == "getClasses" || mname == "getDeclaredClasses"
+        || mname == "isSealed" || mname == "getPermittedSubclasses"
 }
 
 /// @derived java/lang/reflect/AnnotatedElement
@@ -399,6 +400,9 @@ priv fn annotation_method(
     }
     if (mname == "getClasses" || mname == "getDeclaredClasses") && target.is_class {
         return .Some(.Some(member_classes(mut vm, owner, mname == "getClasses")?))
+    }
+    if (mname == "isSealed" || mname == "getPermittedSubclasses") && target.is_class {
+        return .Some(.Some(sealed_query(mut vm, owner, mname == "isSealed")?))
     }
     if mname == "getRawAnnotations" && target.is_class {
         return .Some(.Some(attr_array(mut vm, owner, "", .Annotations)?))
@@ -479,6 +483,30 @@ priv fn member_classes(
             hold(mut vm, mirror)
             refs.push(jval_as_ref(mirror)?)
         }
+    }
+    .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }
+}
+
+/// `Class.isSealed`, or `getPermittedSubclasses`: the permitted classes that load, `null` when not sealed.
+/// @derived java/lang/Class.getPermittedSubclasses
+priv fn sealed_query(
+    mut vm: Vm,
+    owner: str,
+    asking: bool,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let names: Vec<str> = []
+    if annotated_class(mut vm, owner.clone())? is .Some(cid) {
+        for name in vm.classes.view_of()[cid.to_u64()].reflect.permitted.view_of() { names.push(name.clone()) }
+    }
+    if asking { return jval_int(if names.is_empty() { 0i32 } else { 1i32 }) }
+    if names.is_empty() { return jval_null() }
+    let refs: Vec<u32> = []
+    for name in names.view_of() {
+        let handle = member_type_handle(mut vm.state, owner, "L$name;")
+        if annotated_class(mut vm, handle.clone())? is .None { continue }
+        let mirror = class_mirror(mut vm, handle)
+        hold(mut vm, mirror)
+        refs.push(jval_as_ref(mirror)?)
     }
     .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }
 }
