@@ -31,25 +31,26 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 - `control.*`: plain Java repeats its own recording, replayed beside the drop-in each time. If it does not, the rest means nothing.
 - `packets.*`, `saved.*`, `outcome.*`: hashes with the drop-in equal the recording's.
 - `engine.*`: each engine ran, stayed on and found no difference from the game in its own sampled comparisons.
-- `faster.*`: CPU time of the whole game method the family sits in, less than plain Java's in the same run. The network threads, the server thread and the whole process (compiling, garbage collection and the drop-in's own threads included) count too.
+- `faster.*`: CPU time of the whole game method the family sits in, at least 1.1x less than plain Java's in the same run: one run repeats to about 10% (with tracking switched off its row still read 0.93x). The network threads, the server thread and the whole process (compiling, garbage collection and the drop-in's own threads included) count too.
 
 A drop-in with a deliberately wrong biome search (`MCHYPER_SESSION_OPTIONS=fault=climate,shadow=0/1000000000`) scores 10 of 174.
 
 ## Result, 2026-12-25
 
-Outcome identical in both runs below. CPU ms, plain Java and drop-in side by side on 12 threads:
+171 of 174 features. The outcome was identical in all three runs below. CPU ms of the last one, and the speed-up in each, plain Java and drop-in side by side on 12 threads:
 
-| | load 12 | | load 6 | |
-| --- | --- | --- | --- | --- |
-| packet compression | 1,415 -> 805 | 1.76x | 1,431 -> 834 | 1.72x |
-| packet decompression (4 compressed packets) | 4.5 -> 4.4 | 1.02x | 4.5 -> 5.3 | **0.84x** |
-| entity tracking | 952 -> 890 | 1.07x | 955 -> 992 | **0.96x** |
-| chunk load | 365 -> 318 | 1.15x | 357 -> 321 | 1.11x |
-| chunk save | 3,881 -> 2,002 | 1.94x | 3,846 -> 2,098 | 1.83x |
-| lighting | 1,139 -> 1,003 | 1.14x | 1,202 -> 961 | 1.25x |
-| terrain | 12,043 -> 6,997 | 1.72x | 12,153 -> 6,719 | 1.81x |
-| biomes | 1,132 -> 1,083 | 1.05x | 1,161 -> 1,077 | 1.08x |
-| server thread | 60,563 -> 53,868 | 1.12x | 59,887 -> 52,427 | 1.14x |
-| whole process | 153,130 -> 146,450 | 1.05x | 143,050 -> 149,050 | **0.96x** |
+| | last run | speed-up, three runs |
+| --- | --- | --- |
+| terrain | 12,296 -> 6,784 | 1.72x, 1.81x, 1.81x |
+| chunk save | 3,807 -> 2,070 | 1.94x, 1.83x, 1.84x |
+| packet compression | 1,484 -> 813 | 1.76x, 1.72x, 1.83x |
+| lighting | 1,178 -> 1,000 | 1.14x, 1.25x, 1.18x |
+| chunk load | 377 -> 324 | 1.15x, 1.11x, 1.16x |
+| biomes | 1,139 -> 1,031 | 1.05x, 1.08x, 1.11x |
+| entity tracking | 1,038 -> 945 | 1.07x, 0.96x, 1.10x: **not measurable** |
+| packet decompression (4 compressed packets) | 4.1 -> 4.0 | 1.02x, 0.84x, 1.02x: **not measurable** |
+| server thread | 60,148 -> 52,367 | 1.12x, 1.14x, 1.15x |
+| network threads | 5,827 -> 5,126 | 1.14x, 1.06x, 1.14x |
+| whole process | 141,720 -> 144,600 | 1.05x, 0.96x, 0.98x: **no gain** |
 
-Packet decompression, entity tracking and the whole process are at break-even and change sides from run to run. Decompression has next to nothing to do on a server. Tracking gains with many players, and this session has one. The whole process is mostly Java compiling its own code in the first two minutes, and it compiles more with the drop-in.
+Biomes, chunk load and the network threads sit close enough to 1.1x that they may fail in another run. Decompression has next to nothing to do on a server. Tracking gains with many players, and this session has one. Much of the whole process is Java compiling its own code and collecting garbage in a server's first two minutes. Tracking's position hooks are not the cause: with them off (`trackPass=1`, `track=off`) it read 1.00x and 1.01x.

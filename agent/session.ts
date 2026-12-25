@@ -346,6 +346,9 @@ const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(CACHE, 
 const ENGINES = ["chunk-load", "chunk-save", "deflate", "entity-tracking", "inflate", "lighting.increase", "nbt-load", "nbt-save", "worldgen-chunks.climate-search", "worldgen-chunks.terrain"];
 const FAMILIES = ["packet-compress", "packet-decompress", "entity-tracking", "chunk-load", "chunk-save", "lighting", "terrain", "biomes"];
 
+/** One run repeats to about 10%: with tracking switched off its row still read 0.93x, and biomes ranged from 0.88x to 1.08x. Less is not a gain. */
+const MEASURABLE = 1.1;
+
 interface Score { at: string; load: number; plain: Result; dropin: Result; engines: Engine[]; plainDiffers: string[]; dropinDiffers: string[] }
 
 /** Everything a score depends on, except the clock. */
@@ -362,7 +365,7 @@ function features(s: Score): { id: string; pass: boolean }[] {
   out.push({ id: "outcome.nothing-else-differs", pass: s.dropinDiffers.length === 0 });
   for (const id of ENGINES) out.push({ id: `engine.${id}`, pass: s.engines.some((e) => e.id === id && e.state === "active" && e.calls > 0 && e.mismatches === 0) });
   const ms = (r: Result, id: string) => r.families.find((f) => f.id === id)?.ms ?? 0;
-  const faster = (id: string, plain: number, dropin: number) => out.push({ id: `faster.${id}`, pass: dropin > 0 && dropin < plain });
+  const faster = (id: string, plain: number, dropin: number) => out.push({ id: `faster.${id}`, pass: dropin > 0 && plain / dropin >= MEASURABLE });
   for (const id of FAMILIES) faster(id, ms(s.plain, id), ms(s.dropin, id));
   faster("server-thread", s.plain.session.serverMs, s.dropin.session.serverMs);
   faster("network-threads", s.plain.session.networkMs, s.dropin.session.networkMs);
