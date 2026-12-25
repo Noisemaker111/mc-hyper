@@ -325,7 +325,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             let sy: i32 = chunk.surface_y(0u8, 0u8)
             spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
         }
-        let wire_payload = encode_chunk_from_world(chunk)
+        let no_nbt: Vec<u8> = []
+        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
@@ -645,7 +646,7 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
-        let wire_payload = encode_chunk_from_world(chunk)
+        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
         chunk_cache.push(ChunkCacheEntry {
@@ -831,7 +832,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         },
     }
 
-    let wire_payload = encode_chunk_from_world(chunk)
+    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
 
     // Insert chunk into existing RegionBucket or create a new RegionBucket dynamically.
     let bucket_opt = host.regions.share_bucket(rp)
@@ -972,9 +973,9 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
 /// Dimension-aware framed `ChunkData` cache warmer.
 pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) {
     if dim == DIM_NETHER {
-        host.nether.ensure_chunk_framed(idx, threshold)
+        host.nether.ensure_chunk_framed(idx, threshold, host.books)
     } else if dim == DIM_END {
-        host.the_end.ensure_chunk_framed(idx, threshold)
+        host.the_end.ensure_chunk_framed(idx, threshold, host.books)
     } else {
         host.ensure_chunk_framed(idx, threshold)
     }
@@ -1113,6 +1114,8 @@ pub fn WorldHost.surface_y_at(host: WorldHost, wx: i32, wz: i32) -> i32 {
 /// Marks chunk `cp` dirty for disk `.mca` persistence (e.g. after block entity edits).
 pub fn WorldHost.mark_chunk_dirty_save(mut host: WorldHost, cp: mc_world.ChunkPos) {
     if host.chunk_index.lookup(cp) is .Some(ci) && ci < host.chunk_cache.len() {
+        // The next player to get this chunk must see the block entity as it is now.
+        host.chunk_cache[ci].dirty = true
         host.chunk_cache[ci].dirty_save = true
     }
 }
@@ -1454,10 +1457,14 @@ pub fn WorldHost.save_dirty_chunks(
                     let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
                         r.encode_chunk_anvil_nbt(cp, last_update)
                     }
+                    let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+                        r.block_entity_cells(cp)
+                    }
                     bucket.release()
                     let .Some(root) = root_opt else {
                         continue
                     }
+                    mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                     mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
                     anvil.encode_nbt(root)
                 }
@@ -1523,9 +1530,16 @@ pub fn WorldHost.refresh_chunk_wire(mut host: WorldHost, idx: u64) {
     let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
         r.encode_chunk_wire(cp)
     }
+    let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.block_entity_cells(cp)
+    }
     bucket.release()
     if encoded is .Some((sections, hm)) {
-        host.chunk_cache[idx].wire_payload = encode_chunk_data_packet(cp.x, cp.z, sections.view_of(), hm.view_of())
+        let live = host.block_entities.collect_for_chunk(cp, host.chunk_cache[idx].base_nbt_bytes.len() > 0u64, host.books)
+        host.chunk_cache[idx].wire_payload = encode_chunk_data_packet(
+            cp.x, cp.z, sections.view_of(), hm.view_of(),
+            cells.view_of(), host.chunk_cache[idx].base_nbt_bytes.view_of(), live.view_of(),
+        )
         host.chunk_cache[idx].framed_chunk.clear()
         host.chunk_cache[idx].framed_threshold = -2
         host.chunk_cache[idx].dirty = false

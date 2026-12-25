@@ -1,0 +1,1186 @@
+// A Minecraft 1.21.1 client with no window, made of the game's own classes: every packet is read
+// and written by Mojang's codecs, registries and tags are resolved the way the client resolves
+// them, chunks are read into real chunk sections, entity data is checked against the real entity
+// classes and container contents against the real menus. What the graphical client would
+// disconnect or crash on is reported as a FAIL line. It draws nothing, so it proves nothing about
+// rendering. Run through stock-client.ts.
+//   java -cp <mojang-named 1.21.1 jar>:<server libraries>:<server-1.21.1.jar> \
+//        StockClient.java <port> <rcon-port> <rcon-password> <world|play|verify> <dump>
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import java.io.*;
+import java.lang.reflect.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.zip.*;
+import net.minecraft.SharedConstants;
+import net.minecraft.client.multiplayer.*;
+import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.core.*;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.*;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.*;
+import net.minecraft.network.protocol.common.custom.BrandPayload;
+import net.minecraft.network.protocol.configuration.*;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.network.protocol.handshake.*;
+import net.minecraft.network.protocol.login.*;
+import net.minecraft.network.syncher.*;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.player.*;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.inventory.*;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+public class StockClient {
+    static final String NAME = "StockBot";
+    static final TreeMap<String, Integer> failures = new TreeMap<>();
+    static final TreeMap<String, Integer> seen = new TreeMap<>();
+    static final List<String> notes = new ArrayList<>();
+
+    static void fail(String what) {
+        if (failures.merge(what, 1, Integer::sum) == 1) System.out.println("FAIL " + what);
+    }
+
+    static void check(boolean ok, String what) {
+        if (ok) System.out.println("ok   " + what);
+        else fail(what);
+    }
+
+    // ---- connection ------------------------------------------------------------------------
+
+    enum Phase { LOGIN, CONFIG, PLAY }
+
+    static Socket socket;
+    static OutputStream out;
+    static final LinkedBlockingQueue<byte[]> inbox = new LinkedBlockingQueue<>();
+    static volatile boolean closed;
+    static volatile int threshold = -1;
+    static Phase phase = Phase.LOGIN;
+    static RegistryAccess.Frozen registries;
+    static ProtocolInfo<ClientGamePacketListener> playIn;
+    static ProtocolInfo<ServerGamePacketListener> playOut;
+
+    static int readVarInt(InputStream in) throws IOException {
+        int value = 0;
+        for (int shift = 0; shift < 35; shift += 7) {
+            int b = in.read();
+            if (b < 0) throw new EOFException();
+            value |= (b & 127) << shift;
+            if ((b & 128) == 0) return value;
+        }
+        throw new IOException("varint too long");
+    }
+
+    static byte[] varInt(int v) {
+        var o = new ByteArrayOutputStream();
+        while ((v & ~127) != 0) {
+            o.write(v & 127 | 128);
+            v >>>= 7;
+        }
+        o.write(v);
+        return o.toByteArray();
+    }
+
+    static void readLoop(InputStream in) {
+        try {
+            while (true) {
+                int length = readVarInt(in);
+                byte[] frame = in.readNBytes(length);
+                if (frame.length != length) throw new EOFException();
+                if (threshold >= 0) {
+                    var body = new ByteArrayInputStream(frame);
+                    int size = readVarInt(body);
+                    byte[] rest = body.readAllBytes();
+                    if (size == 0) {
+                        frame = rest;
+                    } else {
+                        var inflater = new Inflater();
+                        inflater.setInput(rest);
+                        frame = new byte[size];
+                        int got = 0;
+                        while (got < size && !inflater.finished()) got += inflater.inflate(frame, got, size - got);
+                        if (got != size) throw new IOException("compressed frame claims " + size + ", has " + got);
+                    }
+                }
+                // The login compression packet changes how the very next frame is framed.
+                if (phase == Phase.LOGIN && frame.length > 1 && frame[0] == 3) {
+                    var body = new ByteArrayInputStream(frame, 1, frame.length - 1);
+                    threshold = readVarInt(body);
+                }
+                inbox.add(frame);
+            }
+        } catch (Exception e) {
+            closed = true;
+        }
+    }
+
+    static synchronized void sendFrame(byte[] data) throws IOException {
+        var body = new ByteArrayOutputStream();
+        if (threshold >= 0) {
+            if (data.length >= threshold) {
+                body.write(varInt(data.length));
+                var deflater = new Deflater();
+                deflater.setInput(data);
+                deflater.finish();
+                byte[] chunk = new byte[4096];
+                while (!deflater.finished()) body.write(chunk, 0, deflater.deflate(chunk));
+            } else {
+                body.write(0);
+                body.write(data);
+            }
+        } else {
+            body.write(data);
+        }
+        out.write(varInt(body.size()));
+        body.writeTo(out);
+        out.flush();
+    }
+
+    static <B extends ByteBuf, T> byte[] encode(net.minecraft.network.codec.StreamCodec<B, T> codec, B buf, T value) {
+        codec.encode(buf, value);
+        byte[] data = new byte[buf.readableBytes()];
+        buf.readBytes(data);
+        return data;
+    }
+
+    static <L extends PacketListener> void send(ProtocolInfo<L> info, Packet<? super L> packet) throws IOException {
+        sendFrame(encode(info.codec(), Unpooled.buffer(), packet));
+    }
+
+    static void play(Packet<? super ServerGamePacketListener> packet) throws IOException {
+        send(playOut, packet);
+    }
+
+    /** For the packets whose stock constructors want a live entity. */
+    static void raw(int id, int... varints) throws IOException {
+        var o = new ByteArrayOutputStream();
+        o.write(id);
+        for (int v : varints) o.write(varInt(v));
+        sendFrame(o.toByteArray());
+    }
+
+    static <L extends PacketListener> Packet<?> decode(ProtocolInfo<L> info, byte[] frame) {
+        ByteBuf buf = Unpooled.wrappedBuffer(frame);
+        Packet<?> packet = info.codec().decode(buf);
+        if (buf.readableBytes() != 0) {
+            fail(phase + " " + packet.type().id().getPath() + " left " + buf.readableBytes() + " bytes unread");
+        }
+        return packet;
+    }
+
+    // ---- client state ----------------------------------------------------------------------
+
+    static final RegistryDataCollector collector = new RegistryDataCollector();
+    static KnownPacksManager knownPacks;
+    static boolean usedKnownPacks;
+
+    static final Map<Long, LevelChunkSection[]> chunks = new HashMap<>();
+    static final Map<BlockPos, String> blockEntities = new HashMap<>();
+    static final Map<Long, ClientboundLightUpdatePacketData> lights = new HashMap<>();
+    static final Map<Integer, Tracked> entities = new HashMap<>();
+    static DimensionType dimension;
+    static int playerId;
+    static double x, y, z;
+    static float yaw, pitch;
+    static boolean positioned;
+    static int corrections;
+    static final ItemStack[] inventory = new ItemStack[46];
+    static ItemStack carried;
+    static int heldSlot;
+    static Window window;
+    static int inventoryState;
+    static int sequence, acked;
+    static float health = -1;
+    static final List<String> chat = new ArrayList<>();
+    static int merchantOffers = -1;
+    static net.minecraft.world.item.trading.MerchantOffers offers;
+
+    record Tracked(EntityType<?> type, double[] at) {}
+
+    static final class Window {
+        int id, state;
+        MenuType<?> type;
+        ItemStack[] slots;
+        boolean filled;
+        final Map<Integer, Integer> data = new TreeMap<>();
+    }
+
+    static final Map<EntityType<?>, Class<?>> entityClasses = new HashMap<>();
+    static final Map<Class<?>, Map<Integer, EntityDataSerializer<?>>> accessors = new HashMap<>();
+
+    static void loadEntityClasses() throws Exception {
+        for (Field f : EntityType.class.getDeclaredFields()) {
+            if (f.getType() == EntityType.class && f.getGenericType() instanceof ParameterizedType p
+                    && p.getActualTypeArguments()[0] instanceof Class<?> c) {
+                f.setAccessible(true);
+                entityClasses.put((EntityType<?>) f.get(null), c);
+            }
+        }
+        entityClasses.put(EntityType.PLAYER, Player.class);
+    }
+
+    static Map<Integer, EntityDataSerializer<?>> accessorsOf(Class<?> type) throws Exception {
+        var known = accessors.get(type);
+        if (known != null) return known;
+        var found = new HashMap<Integer, EntityDataSerializer<?>>();
+        for (Class<?> c = type; c != null && Entity.class.isAssignableFrom(c); c = c.getSuperclass()) {
+            Class.forName(c.getName(), true, c.getClassLoader());
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) && f.getType() == EntityDataAccessor.class) {
+                    f.setAccessible(true);
+                    var accessor = (EntityDataAccessor<?>) f.get(null);
+                    found.put(accessor.id(), accessor.serializer());
+                }
+            }
+        }
+        accessors.put(type, found);
+        return found;
+    }
+
+    static LevelChunkSection sectionAt(int bx, int by, int bz) {
+        LevelChunkSection[] chunk = chunks.get(ChunkPos.asLong(bx >> 4, bz >> 4));
+        if (chunk == null) return null;
+        int index = (by - dimension.minY()) >> 4;
+        return index < 0 || index >= chunk.length ? null : chunk[index];
+    }
+
+    static BlockState block(BlockPos p) {
+        LevelChunkSection s = sectionAt(p.getX(), p.getY(), p.getZ());
+        return s == null ? Blocks.AIR.defaultBlockState() : s.getBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15);
+    }
+
+    static void setBlock(BlockPos p, BlockState state) {
+        LevelChunkSection s = sectionAt(p.getX(), p.getY(), p.getZ());
+        if (dimension.height() <= p.getY() - dimension.minY() || p.getY() < dimension.minY()) fail("block update outside the dimension at y " + p.getY());
+        else if (s != null) s.setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, state, false);
+    }
+
+    static final Map<BlockState, String> names = new IdentityHashMap<>();
+
+    static String describe(BlockState s) {
+        return names.computeIfAbsent(s, k -> k.toString().replace("Block{minecraft:", "").replace("}", ""));
+    }
+
+    static String describe(ItemStack s) {
+        if (s.isEmpty()) return "empty";
+        // Sorted: two servers may list the same components in different orders.
+        var parts = new ArrayList<String>();
+        for (var e : s.getComponentsPatch().entrySet())
+            parts.add(e.getKey() + "=>" + e.getValue().map(Object::toString).orElse("removed"));
+        Collections.sort(parts);
+        String patch = parts.isEmpty() ? "" : " " + parts;
+        return BuiltInRegistries.ITEM.getKey(s.getItem()).getPath() + " x" + s.getCount() + patch;
+    }
+
+    // ---- packet handling -------------------------------------------------------------------
+
+    static void handle(byte[] frame) throws Exception {
+        switch (phase) {
+            case LOGIN -> login(decode(LoginProtocols.CLIENTBOUND, frame));
+            case CONFIG -> configure(decode(ConfigurationProtocols.CLIENTBOUND, frame));
+            case PLAY -> game(decode(playIn, frame));
+        }
+    }
+
+    static void login(Packet<?> p) throws Exception {
+        if (p instanceof ClientboundGameProfilePacket) {
+            send(LoginProtocols.SERVERBOUND, ServerboundLoginAcknowledgedPacket.INSTANCE);
+            phase = Phase.CONFIG;
+            send(ConfigurationProtocols.SERVERBOUND, new ServerboundCustomPayloadPacket(new BrandPayload("vanilla")));
+            var base = ClientInformation.createDefault();
+            send(ConfigurationProtocols.SERVERBOUND, new ServerboundClientInformationPacket(new ClientInformation(
+                    base.language(), 8, base.chatVisibility(), base.chatColors(), 127, base.mainHand(), false, true)));
+        } else if (p instanceof ClientboundLoginDisconnectPacket d) {
+            fail("login disconnect " + d.getReason().getString());
+        } else if (!(p instanceof ClientboundLoginCompressionPacket)) {
+            fail("unexpected login packet " + p.type().id().getPath());
+        }
+    }
+
+    static void configure(Packet<?> p) throws Exception {
+        if (p instanceof ClientboundSelectKnownPacks select) {
+            var chosen = knownPacks.trySelectingPacks(select.knownPacks());
+            usedKnownPacks = !chosen.isEmpty();
+            send(ConfigurationProtocols.SERVERBOUND, new ServerboundSelectKnownPacks(chosen));
+        } else if (p instanceof ClientboundRegistryDataPacket data) {
+            collector.appendContents(data.registry(), data.entries());
+        } else if (p instanceof ClientboundUpdateTagsPacket tags) {
+            collector.appendTags(tags.getTags());
+        } else if (p instanceof ClientboundKeepAlivePacket ka) {
+            send(ConfigurationProtocols.SERVERBOUND, new ServerboundKeepAlivePacket(ka.getId()));
+        } else if (p instanceof ClientboundPingPacket ping) {
+            send(ConfigurationProtocols.SERVERBOUND, new ServerboundPongPacket(ping.getId()));
+        } else if (p instanceof ClientboundDisconnectPacket d) {
+            fail("configuration disconnect " + d.reason().getString());
+        } else if (p instanceof ClientboundFinishConfigurationPacket) {
+            var base = ClientRegistryLayer.createRegistryAccess().compositeAccess();
+            if (usedKnownPacks) {
+                try (var resources = knownPacks.createResourceManager()) {
+                    registries = collector.collectGameRegistries(resources, base, false);
+                }
+            } else {
+                registries = collector.collectGameRegistries(
+                        net.minecraft.server.packs.resources.ResourceProvider.EMPTY, base, false);
+            }
+            playIn = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(registries));
+            playOut = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(registries));
+            send(ConfigurationProtocols.SERVERBOUND, ServerboundFinishConfigurationPacket.INSTANCE);
+            phase = Phase.PLAY;
+        }
+    }
+
+    static void game(Packet<?> p) throws Exception {
+        seen.merge(p.type().id().getPath(), 1, Integer::sum);
+        if (p instanceof ClientboundBundlePacket) return;
+        if (p instanceof ClientboundLoginPacket l) {
+            playerId = l.playerId();
+            dimension = l.commonPlayerSpawnInfo().dimensionType().value();
+        } else if (p instanceof ClientboundRespawnPacket r) {
+            dimension = r.commonPlayerSpawnInfo().dimensionType().value();
+            chunks.clear();
+            entities.clear();
+        } else if (p instanceof ClientboundLevelChunkWithLightPacket c) {
+            chunk(c);
+        } else if (p instanceof ClientboundForgetLevelChunkPacket f) {
+            chunks.remove(f.pos().toLong());
+        } else if (p instanceof ClientboundBlockUpdatePacket u) {
+            setBlock(u.getPos(), u.getBlockState());
+        } else if (p instanceof ClientboundSectionBlocksUpdatePacket u) {
+            u.runUpdates((pos, state) -> setBlock(pos.immutable(), state));
+        } else if (p instanceof ClientboundBlockEntityDataPacket b) {
+            blockEntities.put(b.getPos(), String.valueOf(b.getTag()));
+        } else if (p instanceof ClientboundBlockChangedAckPacket a) {
+            acked = Math.max(acked, a.sequence());
+        } else if (p instanceof ClientboundKeepAlivePacket ka) {
+            play(new ServerboundKeepAlivePacket(ka.getId()));
+        } else if (p instanceof ClientboundPingPacket ping) {
+            play(new ServerboundPongPacket(ping.getId()));
+        } else if (p instanceof ClientboundChunkBatchFinishedPacket) {
+            play(new ServerboundChunkBatchReceivedPacket(20.0f));
+        } else if (p instanceof ClientboundPlayerPositionPacket m) {
+            var rel = m.getRelativeArguments();
+            x = rel.contains(RelativeMovement.X) ? x + m.getX() : m.getX();
+            y = rel.contains(RelativeMovement.Y) ? y + m.getY() : m.getY();
+            z = rel.contains(RelativeMovement.Z) ? z + m.getZ() : m.getZ();
+            yaw = m.getYRot();
+            pitch = m.getXRot();
+            if (positioned) corrections++;
+            positioned = true;
+            play(new ServerboundAcceptTeleportationPacket(m.getId()));
+            play(new ServerboundMovePlayerPacket.PosRot(x, y, z, yaw, pitch, false));
+        } else if (p instanceof ClientboundSetHealthPacket h) {
+            health = h.getHealth();
+        } else if (p instanceof ClientboundDisconnectPacket d) {
+            fail("play disconnect " + d.reason().getString());
+        } else if (p instanceof ClientboundSystemChatPacket s) {
+            chat.add(s.content().getString());
+        } else if (p instanceof ClientboundCommandsPacket c) {
+            c.getRoot(CommandBuildContext.simple(registries, FeatureFlags.DEFAULT_FLAGS));
+        } else if (p instanceof ClientboundAddEntityPacket a) {
+            entities.put(a.getId(), new Tracked(a.getType(), new double[] {a.getX(), a.getY(), a.getZ()}));
+        } else if (p instanceof ClientboundRemoveEntitiesPacket r) {
+            for (int id : r.getEntityIds()) entities.remove(id);
+        } else if (p instanceof ClientboundTeleportEntityPacket t) {
+            var e = entities.get(t.getId());
+            if (e != null) {
+                e.at[0] = t.getX();
+                e.at[1] = t.getY();
+                e.at[2] = t.getZ();
+            }
+        } else if (p instanceof ClientboundSetEntityDataPacket d) {
+            entityData(d);
+        } else if (p instanceof ClientboundOpenScreenPacket o) {
+            var w = new Window();
+            w.id = o.getContainerId();
+            w.type = o.getType();
+            // The furnace and enchanting menus ask their player for things this client has no player to ask.
+            boolean smelts = w.type == MenuType.FURNACE || w.type == MenuType.BLAST_FURNACE || w.type == MenuType.SMOKER;
+            int own = smelts ? 3 : w.type == MenuType.ENCHANTMENT ? 2 : -1;
+            w.slots = new ItemStack[own >= 0 ? own + 36 : w.type.create(w.id, new Inventory(null)).slots.size()];
+            Arrays.fill(w.slots, ItemStack.EMPTY);
+            window = w;
+        } else if (p instanceof ClientboundContainerSetContentPacket c) {
+            content(c);
+        } else if (p instanceof ClientboundContainerSetSlotPacket s) {
+            slot(s);
+        } else if (p instanceof ClientboundContainerSetDataPacket d) {
+            if (window != null && window.id == d.getContainerId()) window.data.put(d.getId(), d.getValue());
+        } else if (p instanceof ClientboundContainerClosePacket) {
+            window = null;
+        } else if (p instanceof ClientboundSetCarriedItemPacket h) {
+            heldSlot = h.getSlot();
+        } else if (p instanceof ClientboundMerchantOffersPacket m) {
+            offers = m.getOffers();
+            merchantOffers = offers.size();
+        }
+    }
+
+    static void chunk(ClientboundLevelChunkWithLightPacket c) {
+        var data = c.getChunkData();
+        FriendlyByteBuf buf = data.getReadBuffer();
+        var biomes = registries.registryOrThrow(Registries.BIOME);
+        var sections = new LevelChunkSection[dimension.height() >> 4];
+        for (int i = 0; i < sections.length; i++) {
+            sections[i] = new LevelChunkSection(biomes);
+            sections[i].read(buf);
+        }
+        if (buf.readableBytes() != 0) fail("chunk data has " + buf.readableBytes() + " bytes past its last section");
+        chunks.put(ChunkPos.asLong(c.getX(), c.getZ()), sections);
+        lights.put(ChunkPos.asLong(c.getX(), c.getZ()), c.getLightData());
+        data.getBlockEntitiesTagsConsumer(c.getX(), c.getZ()).accept((pos, type, tag) -> {
+            blockEntities.put(pos.immutable(), String.valueOf(tag));
+            var state = block(pos);
+            if (!type.isValid(state)) fail("block entity " + BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type) + " sent for " + describe(state));
+        });
+        var light = c.getLightData();
+        if (light.getSkyYMask().cardinality() != light.getSkyUpdates().size()
+                || light.getBlockYMask().cardinality() != light.getBlockUpdates().size()) {
+            fail("light masks do not match the light arrays sent");
+        }
+        for (byte[] a : light.getSkyUpdates()) if (a.length != 2048) fail("sky light array of " + a.length);
+        for (byte[] a : light.getBlockUpdates()) if (a.length != 2048) fail("block light array of " + a.length);
+    }
+
+    static void entityData(ClientboundSetEntityDataPacket d) throws Exception {
+        var entity = entities.get(d.id());
+        Class<?> type = d.id() == playerId ? Player.class : entity == null ? null : entityClasses.get(entity.type);
+        if (type == null) return;
+        var known = accessorsOf(type);
+        for (var value : d.packedItems()) {
+            var expected = known.get(value.id());
+            // SynchedEntityData.assignValue throws on either, which drops the real client.
+            if (expected == null) fail("entity data index " + value.id() + " does not exist on " + type.getSimpleName());
+            else if (expected != value.serializer()) fail("entity data index " + value.id() + " has the wrong type for " + type.getSimpleName());
+        }
+    }
+
+    static void content(ClientboundContainerSetContentPacket c) {
+        var items = c.getItems();
+        if (c.getContainerId() == 0) {
+            if (items.size() > 46) fail("player inventory content of " + items.size() + " slots");
+            for (int i = 0; i < Math.min(46, items.size()); i++) inventory[i] = items.get(i);
+            inventoryState = c.getStateId();
+            carried = c.getCarriedItem();
+        } else if (window != null && window.id == c.getContainerId()) {
+            if (items.size() != window.slots.length) {
+                fail("window " + BuiltInRegistries.MENU.getKey(window.type).getPath() + " sent " + items.size()
+                        + " slots, the client menu has " + window.slots.length);
+            }
+            for (int i = 0; i < Math.min(items.size(), window.slots.length); i++) window.slots[i] = items.get(i);
+            window.state = c.getStateId();
+            window.filled = true;
+            carried = c.getCarriedItem();
+            mirror();
+        }
+    }
+
+    static void slot(ClientboundContainerSetSlotPacket s) {
+        int id = s.getContainerId(), i = s.getSlot();
+        if (id == -1 && i == -1) {
+            carried = s.getItem();
+        } else if (id == -2) {
+            if (i >= 0 && i < 9) inventory[36 + i] = s.getItem();
+            else if (i < 36) inventory[i] = s.getItem();
+        } else if (id == 0 && (window == null || i >= 36 && i < 45)) {
+            // With another window open the client takes only the hotbar from the inventory window.
+            if (i < 0 || i >= 46) fail("set_slot " + i + " in the player inventory");
+            else inventory[i] = s.getItem();
+            inventoryState = s.getStateId();
+        } else if (window != null && window.id == id) {
+            if (i < 0 || i >= window.slots.length) fail("set_slot " + i + " past the end of a window");
+            else window.slots[i] = s.getItem();
+            window.state = s.getStateId();
+            mirror();
+        }
+    }
+
+    /** The last 36 slots of a block window are the player's own inventory (slots 9..45). */
+    static void mirror() {
+        if (window == null || window.slots.length < 36) return;
+        for (int i = 0; i < 36; i++) inventory[9 + i] = window.slots[window.slots.length - 36 + i];
+    }
+
+    static void pump(long millis) throws Exception {
+        long end = System.nanoTime() + millis * 1_000_000;
+        while (true) {
+            long left = end - System.nanoTime();
+            byte[] frame = inbox.poll(Math.max(0, left), TimeUnit.NANOSECONDS);
+            if (frame != null) {
+                try {
+                    handle(frame);
+                } catch (Exception e) {
+                    var buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(frame));
+                    Throwable root = e;
+                    while (root.getCause() != null) root = root.getCause();
+                    fail(phase + " packet 0x" + Integer.toHexString(buf.readVarInt()) + " (" + frame.length + " bytes): "
+                            + e.getMessage() + " / " + root);
+                }
+            }
+            if (closed && inbox.isEmpty()) throw new EOFException("server closed the connection");
+            if (System.nanoTime() >= end && inbox.isEmpty()) return;
+        }
+    }
+
+    static boolean until(long millis, java.util.function.BooleanSupplier done) throws Exception {
+        long end = System.currentTimeMillis() + millis;
+        while (!done.getAsBoolean()) {
+            if (System.currentTimeMillis() > end) return false;
+            pump(20);
+        }
+        return true;
+    }
+
+    // ---- rcon ------------------------------------------------------------------------------
+
+    static Socket rcon;
+    static int rconSeq;
+
+    static String rconCall(int type, String text) throws Exception {
+        byte[] body = text.getBytes(StandardCharsets.UTF_8);
+        var b = java.nio.ByteBuffer.allocate(body.length + 14).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.putInt(body.length + 10).putInt(++rconSeq).putInt(type).put(body).put((byte) 0).put((byte) 0);
+        rcon.getOutputStream().write(b.array());
+        var in = new DataInputStream(rcon.getInputStream());
+        int size = Integer.reverseBytes(in.readInt());
+        byte[] reply = in.readNBytes(size);
+        return new String(reply, 8, size - 10, StandardCharsets.UTF_8);
+    }
+
+    static String command(String text) throws Exception {
+        String reply = rconCall(2, text);
+        pump(150);
+        return reply;
+    }
+
+    // ---- play ------------------------------------------------------------------------------
+
+    /** Highest collision surface under a player-sized footprint, no higher than {@code from}. */
+    static double ground(double px, double from, double pz) {
+        double best = dimension.minY();
+        for (double dx : new double[] {-0.29, 0.29}) {
+            for (double dz : new double[] {-0.29, 0.29}) {
+                int bx = (int) Math.floor(px + dx), bz = (int) Math.floor(pz + dz);
+                for (int by = (int) Math.floor(from); by >= dimension.minY() && by >= from - 12; by--) {
+                    var pos = new BlockPos(bx, by, bz);
+                    VoxelShape shape = block(pos).getCollisionShape(EmptyBlockGetter.INSTANCE, pos);
+                    if (shape.isEmpty()) continue;
+                    double top = by + shape.max(Direction.Axis.Y);
+                    if (top <= from + 1e-7) {
+                        best = Math.max(best, top);
+                        break;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    static double vy;
+    static boolean onGround = true;
+
+    /** One client tick: horizontal step, stock jump and gravity numbers, one move packet. */
+    static void tick(double dx, double dz, boolean jump) throws Exception {
+        double nx = x + dx, nz = z + dz;
+        if (ground(nx, y + 1.2, nz) > y + 0.6 + 1e-7) {
+            // A full block ahead: the player stops against it unless a jump clears it.
+            nx = x;
+            nz = z;
+            jump = onGround;
+        }
+        if (jump && onGround) vy = 0.42;
+        double ny = y + vy;
+        double floor = ground(nx, Math.max(y, ny) + (onGround ? 0.6 : 0.0), nz);
+        if (ny <= floor) {
+            ny = floor;
+            vy = 0;
+            onGround = true;
+        } else {
+            onGround = false;
+        }
+        vy = onGround ? 0 : (vy - 0.08) * 0.98;
+        x = nx;
+        y = ny;
+        z = nz;
+        play(new ServerboundMovePlayerPacket.Pos(x, y, z, onGround));
+        pump(50);
+    }
+
+    static void walkTo(double tx, double tz, double speed, int limit) throws Exception {
+        for (int i = 0; i < limit; i++) {
+            double dx = tx - x, dz = tz - z, d = Math.hypot(dx, dz);
+            if (d < 0.05) break;
+            double s = Math.min(speed, d);
+            tick(dx / d * s, dz / d * s, false);
+        }
+        for (int i = 0; i < 20 && !onGround; i++) tick(0, 0, false);
+    }
+
+    static void look(float newYaw, float newPitch) throws Exception {
+        yaw = newYaw;
+        pitch = newPitch;
+        play(new ServerboundMovePlayerPacket.Rot(yaw, pitch, onGround));
+    }
+
+    static int hotbarWith(net.minecraft.world.item.Item item) {
+        for (int i = 0; i < 9; i++) if (inventory[36 + i].is(item)) return i;
+        return -1;
+    }
+
+    static void hold(int slot) throws Exception {
+        heldSlot = slot;
+        play(new ServerboundSetCarriedItemPacket(slot));
+        pump(100);
+    }
+
+    /** Right-click the given face of a block with the held item. */
+    static void useOn(BlockPos pos, Direction face) throws Exception {
+        var hit = Vec3.atCenterOf(pos).add(face.getStepX() * 0.5, face.getStepY() * 0.5, face.getStepZ() * 0.5);
+        play(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, new BlockHitResult(hit, face, pos, false), ++sequence));
+        play(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+        pump(250);
+    }
+
+    static boolean place(net.minecraft.world.item.Item item, BlockPos on) throws Exception {
+        int slot = hotbarWith(item);
+        if (slot < 0) {
+            fail("no " + BuiltInRegistries.ITEM.getKey(item).getPath() + " in the hotbar to place");
+            return false;
+        }
+        hold(slot);
+        int before = sequence;
+        useOn(on, Direction.UP);
+        boolean placed = !block(on.above()).isAir();
+        check(placed, "place " + BuiltInRegistries.ITEM.getKey(item).getPath() + " -> " + describe(block(on.above())));
+        if (acked < before + 1) fail("block placement never acknowledged");
+        return placed;
+    }
+
+    static int count(net.minecraft.world.item.Item item) {
+        return Arrays.stream(inventory, 9, 45).filter(i -> i.is(item)).mapToInt(ItemStack::getCount).sum();
+    }
+
+    /** Walk to within reach of a spot, two blocks to its west and one north. */
+    static void beside(BlockPos spot) throws Exception {
+        walkTo(spot.getX() - 1.5, spot.getZ() - 0.5, 0.2158, 120);
+    }
+
+    static void dig(BlockPos pos, String what) throws Exception {
+        BlockState state = block(pos);
+        ItemStack tool = inventory[36 + heldSlot];
+        float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, pos);
+        boolean harvest = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
+        int ticks = (int) Math.ceil(1.0 / (tool.getDestroySpeed(state) / hardness / (harvest ? 30 : 100)));
+        int start = ++sequence;
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, Direction.UP, start));
+        for (int i = 0; i < ticks; i++) {
+            play(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+            pump(50);
+        }
+        int stop = ++sequence;
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, Direction.UP, stop));
+        pump(400);
+        check(block(pos).isAir(), "break " + what + " (" + describe(state) + ", " + ticks + " ticks)");
+        if (acked < stop) fail("block break never acknowledged");
+    }
+
+    static boolean open(BlockPos pos, MenuType<?> type) throws Exception {
+        window = null;
+        hold(8);
+        useOn(pos, Direction.UP);
+        boolean opened = until(3000, () -> window != null && window.filled);
+        check(opened && window.type == type, "open " + BuiltInRegistries.MENU.getKey(type).getPath());
+        return opened && window.type == type;
+    }
+
+    static void closeWindow() throws Exception {
+        if (window == null) return;
+        play(new ServerboundContainerClosePacket(window.id));
+        window = null;
+        pump(300);
+    }
+
+    /** A click with the client's own prediction of a plain pick up / put down. */
+    static void click(int slotIndex, int button) throws Exception {
+        ItemStack in = window.slots[slotIndex], held = carried;
+        ItemStack newSlot = in, newHeld = held;
+        if (button == 0) {
+            if (held.isEmpty()) {
+                newHeld = in;
+                newSlot = ItemStack.EMPTY;
+            } else if (in.isEmpty()) {
+                newSlot = held;
+                newHeld = ItemStack.EMPTY;
+            } else if (!ItemStack.isSameItemSameComponents(in, held)) {
+                newSlot = held;
+                newHeld = in;
+            }
+        } else if (button == 1 && !held.isEmpty() && in.isEmpty()) {
+            newSlot = held.copyWithCount(1);
+            newHeld = held.copyWithCount(held.getCount() - 1);
+        }
+        var changed = new Int2ObjectOpenHashMap<ItemStack>();
+        if (newSlot != in) changed.put(slotIndex, newSlot.copy());
+        window.slots[slotIndex] = newSlot;
+        carried = newHeld;
+        mirror();
+        play(new ServerboundContainerClickPacket(window.id, window.state, slotIndex, button, ClickType.PICKUP, newHeld.copy(), changed));
+        pump(250);
+    }
+
+    /** Window slot holding the given item in the player part of the open window. */
+    static int inPlayerPart(net.minecraft.world.item.Item item) {
+        for (int i = window.slots.length - 36; i < window.slots.length; i++) if (window.slots[i].is(item)) return i;
+        return -1;
+    }
+
+    static boolean move(net.minecraft.world.item.Item item, int to) throws Exception {
+        int from = inPlayerPart(item);
+        if (from < 0) {
+            fail("no " + BuiltInRegistries.ITEM.getKey(item).getPath() + " in the inventory");
+            return false;
+        }
+        click(from, 0);
+        click(to, 0);
+        return true;
+    }
+
+    /** Take a result slot into an empty inventory slot. */
+    static ItemStack take(int result) throws Exception {
+        ItemStack got = window.slots[result].copy();
+        click(result, 0);
+        for (int i = window.slots.length - 9; i < window.slots.length; i++) {
+            if (window.slots[i].isEmpty() && !carried.isEmpty()) {
+                click(i, 0);
+                break;
+            }
+        }
+        return got;
+    }
+
+    // ---- scenarios -------------------------------------------------------------------------
+
+    static List<String> dumpLines = new ArrayList<>();
+
+    static void join(int port) throws Exception {
+        socket = new Socket("127.0.0.1", port);
+        socket.setTcpNoDelay(true);
+        out = socket.getOutputStream();
+        var in = new BufferedInputStream(socket.getInputStream(), 1 << 16);
+        var reader = new Thread(() -> readLoop(in));
+        reader.setDaemon(true);
+        reader.start();
+        send(HandshakeProtocols.SERVERBOUND, new ClientIntentionPacket(
+                SharedConstants.getProtocolVersion(), "127.0.0.1", port, ClientIntent.LOGIN));
+        send(LoginProtocols.SERVERBOUND, new ServerboundHelloPacket(NAME, UUIDUtil.createOfflinePlayerUUID(NAME)));
+        long start = System.currentTimeMillis();
+        check(until(60000, () -> positioned), "join: registries, tags and position accepted in " + (System.currentTimeMillis() - start) + " ms");
+        int count;
+        do {
+            count = chunks.size();
+            pump(1500);
+        } while (chunks.size() != count);
+        System.out.println("     " + chunks.size() + " chunks read, " + entities.size() + " entities");
+        check(!chunks.isEmpty(), "chunks received");
+        checkBlockEntities();
+    }
+
+    /** A chest, sign, bed or banner is drawn from its block entity: one the chunk did not list is invisible. */
+    static void checkBlockEntities() {
+        int wanted = 0, missing = 0;
+        String first = "";
+        for (var chunk : chunks.entrySet()) {
+            var pos = new ChunkPos((long) chunk.getKey());
+            var sections = chunk.getValue();
+            for (int i = 0; i < sections.length; i++) {
+                if (!sections[i].maybeHas(BlockState::hasBlockEntity)) continue;
+                for (int by = 0; by < 16; by++)
+                    for (int bz = 0; bz < 16; bz++)
+                        for (int bx = 0; bx < 16; bx++) {
+                            BlockState state = sections[i].getBlockState(bx, by, bz);
+                            if (!state.hasBlockEntity()) continue;
+                            wanted++;
+                            var at = new BlockPos(pos.getMinBlockX() + bx, dimension.minY() + i * 16 + by, pos.getMinBlockZ() + bz);
+                            if (!blockEntities.containsKey(at)) {
+                                missing++;
+                                first = describe(state) + " at " + at.toShortString();
+                            }
+                        }
+            }
+        }
+        check(missing == 0, "every block entity the client needs is sent (" + wanted + " in view" + (missing == 0 ? ")" : ", " + missing + " missing, e.g. " + first + ")"));
+    }
+
+    static String lightOf(BitSet mask, BitSet empty, List<byte[]> arrays, int section) {
+        if (empty.get(section)) return "dark";
+        if (!mask.get(section)) return "unsent";
+        var crc = new CRC32();
+        crc.update(arrays.get(mask.get(0, section).cardinality()));
+        return Long.toHexString(crc.getValue());
+    }
+
+    static void dumpWorld() {
+        var keys = new ArrayList<>(chunks.keySet());
+        Collections.sort(keys);
+        for (long key : keys) {
+            var pos = new ChunkPos(key);
+            var sections = chunks.get(key);
+            for (int i = 0; i < sections.length; i++) {
+                var blocks = new CRC32();
+                var counts = new TreeMap<String, Integer>();
+                for (int by = 0; by < 16; by++)
+                    for (int bz = 0; bz < 16; bz++)
+                        for (int bx = 0; bx < 16; bx++) {
+                            BlockState state = sections[i].getBlockState(bx, by, bz);
+                            int id = net.minecraft.world.level.block.Block.getId(state);
+                            blocks.update(id);
+                            blocks.update(id >> 8);
+                            counts.merge(describe(state), 1, Integer::sum);
+                        }
+                var biomes = new CRC32();
+                for (int by = 0; by < 4; by++)
+                    for (int bz = 0; bz < 4; bz++)
+                        for (int bx = 0; bx < 4; bx++)
+                            biomes.update(sections[i].getNoiseBiome(bx, by, bz).unwrapKey()
+                                    .map(k -> k.location().toString()).orElse("?").getBytes(StandardCharsets.UTF_8));
+                int sy = (dimension.minY() >> 4) + i;
+                dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " blocks " + Long.toHexString(blocks.getValue()) + " " + counts);
+                dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " biomes " + Long.toHexString(biomes.getValue()));
+                var light = lights.get(key);
+                dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " skylight "
+                        + lightOf(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), i + 1));
+                dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " blocklight "
+                        + lightOf(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), i + 1));
+            }
+        }
+    }
+
+    static void dumpInventory() {
+        for (int i = 0; i < 46; i++) if (!inventory[i].isEmpty()) dumpLines.add("inventory " + i + " " + describe(inventory[i]));
+    }
+
+    static void dumpBox(BlockPos origin) {
+        for (int dy = -1; dy <= 3; dy++)
+            for (int dz = -3; dz <= 5; dz++)
+                for (int dx = -3; dx <= 9; dx++) {
+                    var p = origin.offset(dx, dy, dz);
+                    dumpLines.add("block " + p.getX() + " " + p.getY() + " " + p.getZ() + " " + describe(block(p)));
+                    String data = blockEntities.get(p);
+                    if (data != null && data.contains("front_text")) {
+                        String front = data.substring(data.indexOf("front_text"));
+                        dumpLines.add("sign " + p.getX() + " " + p.getY() + " " + p.getZ() + " "
+                                + (front.contains("stock") && front.contains("client") ? "stock/client" : front));
+                    }
+                }
+    }
+
+    static void dumpWindow(String name, int slots) {
+        for (int i = 0; i < slots; i++) dumpLines.add(name + " " + i + " " + describe(window.slots[i]));
+    }
+
+    /** Ground blocks of the row the play session builds on, relative to where the player stands. */
+    static BlockPos floorAt(BlockPos origin, int dx, int dz) {
+        for (int dy = 4; dy >= -5; dy--) {
+            var p = origin.offset(dx, dy, dz);
+            if (!block(p).getCollisionShape(EmptyBlockGetter.INSTANCE, p).isEmpty()) return p;
+        }
+        return origin.offset(dx, -1, dz);
+    }
+
+    static void playSession() throws Exception {
+        command("gamemode survival " + NAME);
+        command("time set 1000");
+        pump(1000);
+        for (int i = 0; i < 20; i++) tick(0, 0, false);
+        // Real terrain first: far enough that chunks must stream in.
+        command("fill -28 149 -8 24 149 12 minecraft:stone");
+        int loaded = chunks.size(), before = corrections;
+        double wx = x, wz = z;
+        command("tp " + NAME + " " + (wx + 160) + " 200 " + wz);
+        check(until(8000, () -> Math.abs(x - wx - 160) < 1 && chunks.containsKey(ChunkPos.asLong((int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4))),
+                "teleport 160 blocks streams new chunks");
+        pump(1500);
+        checkBlockEntities();
+        command("tp " + NAME + " -23.5 150 0.5");
+        pump(2500);
+        onGround = true;
+        vy = 0;
+        for (int i = 0; i < 20; i++) tick(0, 0, false);
+        check(block(new BlockPos(0, 149, 0)).is(Blocks.STONE), "/fill lays the stage: " + describe(block(new BlockPos(0, 149, 0))));
+        double sx = x, sz = z;
+        before = corrections;
+        look(-90, 0);
+        walkTo(sx + 40, sz, 0.2158, 260);
+        walkTo(sx + 40, sz + 8, 0.2158, 80);
+        System.out.printf("     walked to %.1f %.1f %.1f%n", x, y, z);
+        check(Math.abs(x - sx - 40) < 2 && Math.abs(y - 150) < 0.1, "walk 40 blocks");
+        raw(0x25, playerId, 3, 0); // start sprinting
+        walkTo(sx, sz, 0.2806, 200);
+        raw(0x25, playerId, 4, 0);
+        check(Math.hypot(x - sx, z - sz) < 2, "sprint back");
+        double base = y, peak = y;
+        for (int i = 0; i < 36; i++) {
+            tick(0, 0, i % 12 == 0);
+            peak = Math.max(peak, y);
+        }
+        for (int i = 0; i < 12; i++) tick(0, 0, false);
+        check(peak - base > 1.0 && Math.abs(y - base) < 0.01, "jump three times");
+        check(corrections == before, "no position corrections while walking, sprinting and jumping (" + (corrections - before) + ")");
+        System.out.println("     chunks held on join / now: " + loaded + " / " + chunks.size());
+        walkTo(-9.5, 0.5, 0.2158, 120);
+
+        for (String give : new String[] {"iron_pickaxe 1", "dirt 16", "oak_planks 32", "chest 1", "crafting_table 1",
+                "furnace 1", "anvil 1", "enchanting_table 1", "cobblestone 32"}) {
+            command("give " + NAME + " minecraft:" + give);
+        }
+        pump(800);
+        for (var item : new net.minecraft.world.item.Item[] {Items.IRON_PICKAXE, Items.DIRT, Items.OAK_PLANKS, Items.CHEST}) {
+            check(hotbarWith(item) >= 0, "/give " + BuiltInRegistries.ITEM.getKey(item).getPath() + " shows in the hotbar");
+        }
+
+        BlockPos origin = BlockPos.containing(x, y + 0.1, z);
+        dumpLines.add("origin " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
+
+        // Each block is placed, broken, walked over to pick up and counted back.
+        record Dug(net.minecraft.world.item.Item item, boolean pickaxe, int dz) {}
+        for (var dug : new Dug[] {new Dug(Items.DIRT, false, 2), new Dug(Items.OAK_PLANKS, false, -2),
+                new Dug(Items.COBBLESTONE, true, 4)}) {
+            BlockPos at = floorAt(origin, -2, dug.dz);
+            int had = count(dug.item);
+            if (!place(dug.item, at)) continue;
+            hold(dug.pickaxe ? hotbarWith(Items.IRON_PICKAXE) : 8);
+            dig(at.above(), BuiltInRegistries.ITEM.getKey(dug.item).getPath() + (dug.pickaxe ? " with a pickaxe" : " by hand"));
+            double bx = x, bz = z;
+            walkTo(at.getX() + 0.5, at.getZ() + 0.5, 0.2158, 60);
+            boolean back = until(3000, () -> count(dug.item) == had);
+            check(back, "its drop is picked up (" + count(dug.item) + " of " + had + ")");
+            walkTo(bx, bz, 0.2158, 60);
+        }
+        // Leave blocks standing for the restart, one of them put into short grass, which it replaces.
+        place(Items.DIRT, floorAt(origin, -1, -2));
+        BlockPos sod = origin.offset(-2, -1, 0);
+        command("fill " + sod.getX() + " " + sod.getY() + " " + sod.getZ() + " " + sod.getX() + " " + sod.getY() + " " + sod.getZ() + " minecraft:grass_block");
+        command("fill " + sod.getX() + " " + (sod.getY() + 1) + " " + sod.getZ() + " " + sod.getX() + " " + (sod.getY() + 1) + " " + sod.getZ() + " minecraft:short_grass");
+        pump(300);
+        hold(hotbarWith(Items.COBBLESTONE));
+        useOn(sod.above(), Direction.UP);
+        check(block(sod.above()).is(Blocks.COBBLESTONE), "placing on short grass replaces it: " + describe(block(sod.above())));
+
+        // Overflow past the nine hotbar slots goes to main storage.
+        command("give " + NAME + " minecraft:raw_iron 1");
+        command("give " + NAME + " minecraft:coal 2");
+        command("give " + NAME + " minecraft:diamond_sword 1");
+        command("give " + NAME + " minecraft:lapis_lazuli 8");
+        pump(800);
+        System.out.println("     inventory after the gifts: " + Arrays.stream(inventory).filter(i -> !i.isEmpty()).map(StockClient::describe).toList());
+        check(Arrays.stream(inventory).anyMatch(i -> i.is(Items.DIAMOND_SWORD)), "/give past the hotbar reaches main storage");
+
+        BlockPos chest = floorAt(origin, 2, 0).above();
+        beside(chest);
+        if (place(Items.CHEST, chest.below()) && open(chest, MenuType.GENERIC_9x3)) {
+            move(Items.COBBLESTONE, 4);
+            closeWindow();
+            if (open(chest, MenuType.GENERIC_9x3)) check(window.slots[4].is(Items.COBBLESTONE), "chest keeps its stack on reopen: " + describe(window.slots[4]));
+            closeWindow();
+        }
+
+        command("give " + NAME + " minecraft:oak_sign 1");
+        pump(500);
+        BlockPos sign = origin.offset(0, 0, 4);
+        beside(sign);
+        if (place(Items.OAK_SIGN, sign.below())) {
+            play(new ServerboundSignUpdatePacket(sign, true, "stock", "client", "", ""));
+            pump(500);
+            check(String.valueOf(blockEntities.get(sign)).contains("stock"), "sign text comes back: " + blockEntities.get(sign));
+        }
+
+        BlockPos table = floorAt(origin, 2, 2).above();
+        beside(table);
+        if (place(Items.CRAFTING_TABLE, table.below()) && open(table, MenuType.CRAFTING)) {
+            int planks = inPlayerPart(Items.OAK_PLANKS);
+            if (planks >= 0) {
+                click(planks, 0);
+                click(1, 1);
+                click(4, 1);
+                click(planks, 0);
+                check(window.slots[0].is(Items.STICK), "two planks offer sticks: " + describe(window.slots[0]));
+                if (window.slots[0].is(Items.STICK)) take(0);
+            } else {
+                fail("no planks for the crafting table");
+            }
+            closeWindow();
+        }
+
+        BlockPos furnace = floorAt(origin, 4, 0).above();
+        beside(furnace);
+        if (place(Items.FURNACE, furnace.below()) && open(furnace, MenuType.FURNACE)) {
+            move(Items.RAW_IRON, 0);
+            move(Items.COAL, 1);
+            pump(1000);
+            check(window.data.getOrDefault(2, 0) > 0, "furnace cook progress is sent");
+            check(block(furnace).toString().contains("lit=true"), "furnace lights: " + describe(block(furnace)));
+            check(until(14000, () -> window.slots[2].is(Items.IRON_INGOT)), "furnace smelts raw iron: " + describe(window.slots[2]));
+            closeWindow();
+        }
+
+        command("xp add " + NAME + " 30 levels");
+        command("xp set " + NAME + " 30 levels");
+        BlockPos anvil = floorAt(origin, 4, 2).above();
+        beside(anvil);
+        if (place(Items.ANVIL, anvil.below()) && open(anvil, MenuType.ANVIL)) {
+            if (move(Items.DIAMOND_SWORD, 0)) {
+                play(new ServerboundRenameItemPacket("Probe"));
+                pump(500);
+                check(window.slots[2].is(Items.DIAMOND_SWORD), "anvil offers the renamed sword: " + describe(window.slots[2]));
+                if (window.slots[2].is(Items.DIAMOND_SWORD)) take(2);
+            }
+            closeWindow();
+        }
+
+        BlockPos enchanter = floorAt(origin, 6, 0).above();
+        beside(enchanter);
+        if (place(Items.ENCHANTING_TABLE, enchanter.below()) && open(enchanter, MenuType.ENCHANTMENT)) {
+            if (move(Items.DIAMOND_SWORD, 0) && move(Items.LAPIS_LAZULI, 1)) {
+                pump(500);
+                check(window.data.getOrDefault(0, 0) > 0, "enchanting table offers a level");
+                play(new ServerboundContainerButtonClickPacket(window.id, 0));
+                pump(800);
+                check(window.slots[0].getComponentsPatch().toString().contains("enchantments"), "enchanting applies: " + describe(window.slots[0]));
+                take(0);
+            }
+            closeWindow();
+        }
+
+        String summoned = command("summon minecraft:villager " + (origin.getX() + 6.5) + " " + origin.getY() + " " + (origin.getZ() + 3.5)
+                + " {NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"}}");
+        pump(1500);
+        var villager = entities.entrySet().stream().filter(e -> e.getValue().type() == EntityType.VILLAGER).map(Map.Entry::getKey).findFirst();
+        check(villager.isPresent(), "a villager appears (" + summoned.trim() + ")");
+        if (villager.isPresent()) {
+            var at = entities.get(villager.get()).at();
+            walkTo(at[0] - 2, at[2], 0.2158, 80);
+            window = null;
+            merchantOffers = -1;
+            hold(8);
+            raw(0x16, villager.get(), 0, 0, 0); // interact, main hand, not sneaking
+            boolean opened = until(3000, () -> window != null && merchantOffers >= 0);
+            check(opened && window.type == MenuType.MERCHANT && merchantOffers > 0, "villager trade window with " + merchantOffers + " offers");
+            if (opened && offers != null && !offers.isEmpty()) {
+                var offer = offers.get(0);
+                var cost = offer.getCostA();
+                var result = offer.getResult();
+                closeWindow();
+                command("give " + NAME + " " + BuiltInRegistries.ITEM.getKey(cost.getItem()) + " " + cost.getCount());
+                pump(500);
+                window = null;
+                hold(8);
+                raw(0x16, villager.get(), 0, 0, 0);
+                if (until(3000, () -> window != null && window.filled)) {
+                    play(new ServerboundSelectTradePacket(0));
+                    pump(400);
+                    if (window.slots[2].isEmpty()) {
+                        int from = inPlayerPart(cost.getItem());
+                        if (from >= 0) {
+                            click(from, 0);
+                            click(0, 0);
+                        }
+                        pump(400);
+                    }
+                    check(window.slots[2].is(result.getItem()), "trade offers " + describe(result) + " for " + describe(cost) + ": " + describe(window.slots[2]));
+                    if (window.slots[2].is(result.getItem())) take(2);
+                }
+            }
+            closeWindow();
+        }
+
+        // Finish where the chest and furnace are both in reach, which is where the rejoin starts.
+        walkTo(origin.getX() + 2.5, origin.getZ() - 0.5, 0.2158, 120);
+        for (int i = 0; i < 10; i++) tick(0, 0, false);
+        dumpLines.add(String.format(Locale.ROOT, "position %.1f %.1f %.1f", x, y, z));
+        dumpInventory();
+        dumpBox(origin);
+        if (open(chest, MenuType.GENERIC_9x3)) {
+            dumpWindow("chest", 27);
+            closeWindow();
+        }
+        if (open(furnace, MenuType.FURNACE)) {
+            dumpWindow("furnace", 3);
+            closeWindow();
+        }
+    }
+
+    /** Rejoin and print what the world holds where the play session left things. */
+    static void verifySession(Path dump) throws Exception {
+        BlockPos origin = null;
+        for (String line : Files.readAllLines(dump.resolveSibling("play.txt"))) {
+            if (line.startsWith("origin ")) {
+                var p = line.split(" ");
+                origin = new BlockPos(Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]));
+            }
+        }
+        dumpLines.add("origin " + origin.getX() + " " + origin.getY() + " " + origin.getZ());
+        dumpLines.add(String.format(Locale.ROOT, "position %.1f %.1f %.1f", x, y, z));
+        pump(500);
+        dumpInventory();
+        dumpBox(origin);
+        if (open(floorAt(origin, 2, 0).below(0), MenuType.GENERIC_9x3)) {
+            dumpWindow("chest", 27);
+            closeWindow();
+        }
+        if (open(floorAt(origin, 4, 0).below(0), MenuType.FURNACE)) {
+            dumpWindow("furnace", 3);
+            closeWindow();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(args[0]);
+        String mode = args[3];
+        Path dump = Path.of(args[4]);
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        knownPacks = new KnownPacksManager();
+        loadEntityClasses();
+        carried = ItemStack.EMPTY;
+        Arrays.fill(inventory, ItemStack.EMPTY);
+        rcon = new Socket("127.0.0.1", Integer.parseInt(args[1]));
+        try {
+            rconCall(3, args[2]);
+            join(port);
+            switch (mode) {
+                case "world" -> dumpWorld();
+                case "play" -> playSession();
+                case "verify" -> verifySession(dump);
+                default -> throw new IllegalArgumentException(mode);
+            }
+            pump(500);
+        } catch (Throwable e) {
+            e.printStackTrace(System.out);
+            fail("session ended: " + e);
+        }
+        Files.write(dump, dumpLines);
+        System.out.println("     packets " + seen);
+        System.out.println("RESULT " + mode + ": " + failures.size() + " distinct failures " + failures);
+        System.exit(failures.isEmpty() ? 0 : 1);
+    }
+}

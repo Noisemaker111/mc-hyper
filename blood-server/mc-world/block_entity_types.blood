@@ -1,0 +1,86 @@
+/// Which 1.21.1 block states carry a block entity, and of which `block_entity_type` registry ID:
+/// `(first state, last state, type)`, recorded from the stock server's `EntityBlock.newBlockEntity`.
+/// A client draws a chest, sign, bed or banner from that entry, not from the block.
+///
+/// @derived net/minecraft/world/level/block/EntityBlock.newBlockEntity
+namespace mc_world
+
+priv const BLOCK_ENTITY_RANGES: [u16; 141] = [
+    113u16, 116u16, 39u16, 119u16, 122u16, 39u16, 523u16, 534u16, 5u16, 1688u16, 1943u16, 24u16,
+    2097u16, 2352u16, 38u16, 2873u16, 2873u16, 9u16, 2954u16, 2977u16, 1u16, 4294u16, 4301u16, 0u16,
+    4302u16, 4589u16, 7u16, 4762u16, 4833u16, 7u16, 4834u16, 5625u16, 8u16, 5815u16, 5816u16, 4u16,
+    7389u16, 7389u16, 12u16, 7390u16, 7397u16, 11u16, 7406u16, 7406u16, 13u16, 7513u16, 7520u16, 3u16,
+    7906u16, 7917u16, 22u16, 7918u16, 7918u16, 14u16, 8827u16, 9106u16, 15u16, 9119u16, 9142u16, 2u16,
+    9175u16, 9190u16, 18u16, 9191u16, 9222u16, 16u16, 9225u16, 9234u16, 17u16, 9344u16, 9355u16, 6u16,
+    10759u16, 11078u16, 19u16, 12514u16, 12514u16, 21u16, 12515u16, 12538u16, 22u16, 12562u16, 12663u16, 23u16,
+    12942u16, 12943u16, 25u16, 18408u16, 18419u16, 26u16, 18420u16, 18427u16, 27u16, 18428u16, 18435u16, 28u16,
+    18450u16, 18465u16, 29u16, 18471u16, 18502u16, 30u16, 18511u16, 18574u16, 32u16, 19276u16, 19355u16, 7u16,
+    19356u16, 19359u16, 20u16, 19360u16, 19371u16, 31u16, 19397u16, 19444u16, 33u16, 22319u16, 22414u16, 34u16,
+    22415u16, 22798u16, 35u16, 22928u16, 22929u16, 36u16, 22930u16, 22937u16, 37u16, 26574u16, 26589u16, 40u16,
+    26590u16, 26637u16, 41u16, 26638u16, 26649u16, 42u16, 26650u16, 26681u16, 43u16,
+]
+
+/// The block entity type of `state_id`, `.None` for a plain block.
+pub fn block_entity_type_1211(state_id: u16) -> Option<u8> {
+    let lo: u64 = 0u64
+    let hi: u64 = 47u64
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        if state_id < BLOCK_ENTITY_RANGES[mid * 3u64] {
+            hi = mid
+        } else if state_id > BLOCK_ENTITY_RANGES[mid * 3u64 + 1u64] {
+            lo = mid + 1u64
+        } else {
+            return .Some(BLOCK_ENTITY_RANGES[mid * 3u64 + 2u64].to_u8())
+        }
+    }
+    .None
+}
+
+priv const BLOCK_ENTITY_NAMES: str = "furnace chest trapped_chest ender_chest jukebox dispenser dropper sign hanging_sign mob_spawner piston brewing_stand enchanting_table end_portal beacon skull daylight_detector hopper comparator banner structure_block end_gateway command_block shulker_box bed conduit barrel smoker blast_furnace lectern bell jigsaw campfire beehive sculk_sensor calibrated_sculk_sensor sculk_catalyst sculk_shrieker chiseled_bookshelf brushable_block decorated_pot crafter trial_spawner vault"
+
+/// The `block_entities[].id` of a `block_entity_type` registry ID.
+pub fn block_entity_name_1211(type_id: u8) -> str {
+    let names = BLOCK_ENTITY_NAMES.split(" ")
+    "minecraft:${names[type_id.to_u64()]}"
+}
+
+/// A block entity's place in its chunk: section-local `x`/`z`, world `y`.
+@derive(Copy, Eq, Show)
+pub struct BlockEntityCell {
+    pub x: u8
+    pub y: i32
+    pub z: u8
+    pub type_id: u8
+}
+
+/// Every block in the chunk that has a block entity.
+pub fn Chunk.block_entity_cells(c: Chunk) -> Vec<BlockEntityCell> {
+    let out: Vec<BlockEntityCell> = []
+    let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+    for si in 0u64..c.sections.len() {
+        if c.sections[si].non_air_count == 0u16 { continue }
+        // A palette without a block entity rules the whole section out.
+        let possible: bool = match c.sections[si].blocks.mode {
+            .SingleValue => block_entity_type_1211(c.sections[si].blocks.single_state).is_some(),
+            .Indirect => for p in 0u64..c.sections[si].blocks.palette.len() {
+                if block_entity_type_1211(c.sections[si].blocks.palette[p]).is_some() { break true }
+            } else { false },
+            .Direct => true,
+        }
+        if !possible { continue }
+        c.sections[si].blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
+        let base_y: i32 = c.sections[si].section_y.to_i32() * 16
+        for i in 0u64..SECTION_VOLUME {
+            if block_entity_type_1211(states[i]) is .Some(type_id) {
+                out.push(BlockEntityCell {
+                    x: (i & 15u64).to_u8(),
+                    y: base_y + (i >> 8u32).to_i64().to_i32(),
+                    z: ((i >> 4u32) & 15u64).to_u8(),
+                    type_id,
+                })
+            }
+        }
+    }
+    out
+}

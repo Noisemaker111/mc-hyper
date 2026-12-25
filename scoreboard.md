@@ -6,7 +6,7 @@ The single place for live progress and gaps. Update the affected row after each 
 
 | Area | Furthest point | Next gap |
 | --- | --- | --- |
-| Stock client play | No graphical client has been run | Join a stock 1.21.1 client, break and place, restart, reopen the world in stock |
+| Stock client play | Headless client built from stock 1.21.1 classes: everyday play, restart and reopening the save in stock's server pass. No graphical client has been run | A person, or an allowed graphical run, joins and looks: rendering, models and feel are unproven. Then a light engine |
 | Vanilla world serving | Headless: loads, serves and saves a real 1.21.1 world | Nether and End player positions, authentication, live structure templates |
 | Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
 | Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |

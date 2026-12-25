@@ -86,6 +86,8 @@ pub struct ChunkSection {
     pub non_air_count: u16
     pub dirty_mesh: bool
     pub biome_id: u16
+    /// The 64 biome registry IDs of a section with more than one, in `y`, `z`, `x` order; else empty.
+    pub biome_cells: Vec<u8>
 }
 
 pub fn ChunkSection.new_air(section_y: i8) -> ChunkSection {
@@ -95,6 +97,7 @@ pub fn ChunkSection.new_air(section_y: i8) -> ChunkSection {
         non_air_count: 0u16,
         dirty_mesh: false,
         biome_id: 0u16,
+        biome_cells: [],
     }
 }
 
@@ -106,6 +109,7 @@ pub fn ChunkSection.new_filled(section_y: i8, state_id: u16) -> ChunkSection {
         non_air_count: non_air,
         dirty_mesh: non_air > 0u16,
         biome_id: 0u16,
+        biome_cells: [],
     }
 }
 
@@ -122,6 +126,7 @@ pub fn ChunkSection.from_states(section_y: i8, states: [u16]) -> ChunkSection re
         non_air_count: non_air.to_u16(),
         dirty_mesh: non_air > 0u64,
         biome_id: 0u16,
+        biome_cells: [],
     }
 }
 
@@ -161,14 +166,54 @@ pub fn ChunkSection.clear_dirty_mesh(mut s: ChunkSection) {
 /// Encodes one `ChunkSection` in Minecraft 1.21.1 `ClientboundLevelChunkWithLightPacket` format:
 /// - `i16_be` `non_air_count`
 /// - `PalettedContainer` block states
-/// - `PalettedContainer` biomes (single-value `biome_id`)
+/// - `PalettedContainer` biomes
 pub fn ChunkSection.encode_wire_into(s: ChunkSection, mut out: std.bytes.Bytes) {
     out.push_u16_be(s.non_air_count)
     s.blocks.encode_wire_into(mut out)
-    // Biome paletted container: SingleValue (`bits = 0`, `VarInt(biome_id)`, `VarInt(0)` longs).
-    out.push_byte(0u8)
-    write_var_int(mut out, s.biome_id.to_i32())
-    write_var_int(mut out, 0i32)
+    encode_biomes_into(s, mut out)
+}
+
+/// The section's biome `PalettedContainer`: one ID; up to 8 IDs as a palette with 1-3 bit
+/// entries; else registry IDs at 6 bits (64 biomes). Entries never cross a long.
+priv fn encode_biomes_into(s: ChunkSection, mut out: std.bytes.Bytes) {
+    if s.biome_cells.len() != 64u64 {
+        out.push_byte(0u8)
+        write_var_int(mut out, s.biome_id.to_i32())
+        write_var_int(mut out, 0i32)
+        return
+    }
+    let palette: Vec<u8> = []
+    let indices: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    for i in 0u64..64u64 {
+        let id: u8 = s.biome_cells[i]
+        let at: u64 = for p in 0u64..palette.len() {
+            if palette[p] == id { break p }
+        } else { palette.len() }
+        if at == palette.len() { palette.push(id) }
+        indices.push(at)
+    }
+    let direct: bool = palette.len() > 8u64
+    let bits: u64 = if direct { 6u64 } else if palette.len() > 4u64 { 3u64 } else if palette.len() > 2u64 { 2u64 } else { 1u64 }
+    out.push_byte(bits.to_u8())
+    if !direct {
+        write_var_int(mut out, palette.len().to_i32())
+        for p in 0u64..palette.len() {
+            write_var_int(mut out, palette[p].to_i32())
+        }
+    }
+    let per_long: u64 = 64u64 / bits
+    let longs: u64 = (64u64 + per_long - 1u64) / per_long
+    write_var_int(mut out, longs.to_i32())
+    for l in 0u64..longs {
+        let word: u64 = 0u64
+        for k in 0u64..per_long {
+            let i: u64 = l * per_long + k
+            if i >= 64u64 { break }
+            let v: u64 = if direct { s.biome_cells[i].to_u64() } else { indices[i] }
+            word = word | (v << (k * bits).to_u32())
+        }
+        out.push_u64_be(word)
+    }
 }
 
 /// A full `16x384x16` Minecraft 1.21.1 Overworld chunk (`24` sections covering `Y = -64..=319`).

@@ -5,8 +5,9 @@
 ///   mapping all 1,060 Vanilla 1.21.1 block names to exact protocol 767 block state IDs.
 /// - Encodes newly generated `mc_world.Chunk`s into standard 1.21.1 `anvil.NbtRoot` compounds.
 /// - Patches player block edits directly into a chunk's preserved `anvil.NbtRoot`, keeping
-///   untouched sections, block state `Properties`, modded blocks, biomes, lighting,
-///   block entities, heightmaps, and structures intact across disk round-trips.
+///   untouched blocks, block state `Properties`, modded blocks, biomes, other block entities and
+///   structures. An edited chunk drops its stored light and derived heightmaps and sets
+///   `isLightOn` to 0, so stock computes them again.
 namespace mc_world
 
 /// A single block mutation within a chunk (`x, z` in `0..16`, world `y` in `-64..=319`).
@@ -18,245 +19,45 @@ pub struct ChunkBlockEdit {
     pub state_id: u16
 }
 
-priv fn palette_prop_value(entry: anvil.BlockPaletteEntry, key: str) -> Option<str> {
-    for i in 0u64..entry.properties.len() {
-        if entry.properties[i].key == key {
-            return .Some(entry.properties[i].value.clone())
-        }
+/// Resolves an Anvil `BlockPaletteEntry` (name + `Properties`) to its 1.21.1 state ID. Properties
+/// left out take the block's defaults; a block that is not Vanilla's shows as stone and keeps its
+/// own palette entry on disk.
+pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
+    if worldgen.block_default_state_1211(entry.name) is .None {
+        return block_name_to_wire_state_1211(entry.name)
     }
-    .None
+    let props: Vec<worldgen.BlockPropKV> = Vec.with_capacity<worldgen.BlockPropKV>(entry.properties.len())
+    for i in 0u64..entry.properties.len() {
+        props.push(worldgen.BlockPropKV { key: entry.properties[i].key.clone(), value: entry.properties[i].value.clone() })
+    }
+    worldgen.resolve_block_state_1211(entry.name, props.view_of())
 }
 
-/// Resolves an Anvil `BlockPaletteEntry` (name + optional `Properties`) to an exact
-/// Minecraft 1.21.1 protocol-767 wire state ID for fluids, redstone, doors, and furnaces.
-pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
-    let base: u16 = block_name_to_wire_state_1211(entry.name)
-    if entry.properties.len() == 0u64 {
-        return base
+/// The 1.21.1 `worldgen/biome` registry in the order the server sends it (`plains` first).
+pub const BIOME_IDS_1211: str = "plains badlands bamboo_jungle basalt_deltas beach birch_forest cherry_grove cold_ocean crimson_forest dark_forest deep_cold_ocean deep_dark deep_frozen_ocean deep_lukewarm_ocean deep_ocean desert dripstone_caves end_barrens end_highlands end_midlands eroded_badlands flower_forest forest frozen_ocean frozen_peaks frozen_river grove ice_spikes jagged_peaks jungle lukewarm_ocean lush_caves mangrove_swamp meadow mushroom_fields nether_wastes ocean old_growth_birch_forest old_growth_pine_taiga old_growth_spruce_taiga river savanna savanna_plateau small_end_islands snowy_beach snowy_plains snowy_slopes snowy_taiga soul_sand_valley sparse_jungle stony_peaks stony_shore sunflower_plains swamp taiga the_end the_void warm_ocean warped_forest windswept_forest windswept_gravelly_hills windswept_hills windswept_savanna wooded_badlands"
+
+/// A section's biomes as registry IDs: the single one, or all 64. A modded biome shows as plains
+/// and keeps its name on disk.
+priv fn section_biomes(s: anvil.ChunkSection) -> (u16, Vec<u8>) {
+    let none: Vec<u8> = []
+    if s.biome_palette.len() == 0u64 { return (0u16, none) }
+    let names = BIOME_IDS_1211.split(" ")
+    let ids: Vec<u8> = Vec.with_capacity<u8>(s.biome_palette.len())
+    for p in 0u64..s.biome_palette.len() {
+        let full: str = s.biome_palette[p]
+        let short: str = if full.starts_with("minecraft:") { full[10u64..full.len()] } else { full }
+        let id: u64 = for i in 0u64..names.len() {
+            if names[i] == short { break i }
+        } else { 0u64 }
+        ids.push(id.to_u8())
     }
-    if entry.name == "minecraft:water" || entry.name == "minecraft:lava" {
-        if palette_prop_value(entry, "level") is .Some(lv_s) {
-            let lv: u64 = std.num.parse_u64(lv_s) catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            }
-            if lv <= 15u64 {
-                return base + lv.to_u16()
-            }
-        }
-        return base
+    if ids.len() == 1u64 || s.biomes.len() != 64u64 { return (ids[0].to_u16(), none) }
+    let cells: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 {
+        let at: u64 = s.biomes[i].to_u64()
+        cells.push(if at < ids.len() { ids[at] } else { ids[0] })
     }
-    if entry.name == "minecraft:redstone_lamp" {
-        if palette_prop_value(entry, "lit") is .Some(v) && v == "true" {
-            return REDSTONE_LAMP_LIT_STATE
-        }
-        return REDSTONE_LAMP_UNLIT_STATE
-    }
-    if entry.name == "minecraft:redstone_torch" {
-        if palette_prop_value(entry, "lit") is .Some(v) && v == "false" {
-            return REDSTONE_TORCH_UNLIT_STATE
-        }
-        return REDSTONE_TORCH_LIT_STATE
-    }
-    if entry.name == "minecraft:lever" {
-        if palette_prop_value(entry, "powered") is .Some(v) && v == "true" {
-            return toggle_lever_state(LEVER_DEFAULT_STATE)
-        }
-        return LEVER_DEFAULT_STATE
-    }
-    if entry.name == "minecraft:redstone_wire" {
-        if palette_prop_value(entry, "power") is .Some(ps) {
-            let p: u64 = std.num.parse_u64(ps) catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            }
-            if p <= 15u64 {
-                return redstone_wire_with_power(REDSTONE_WIRE_DEFAULT_STATE, p.to_u8())
-            }
-        }
-        return REDSTONE_WIRE_DEFAULT_STATE
-    }
-    if entry.name == "minecraft:repeater" {
-        let st: u16 = REPEATER_DEFAULT_STATE
-        if palette_prop_value(entry, "delay") is .Some(ds) {
-            let d: u64 = std.num.parse_u64(ds) catch {
-                std.Malformed { .. } => 1u64,
-                std.Overflow { .. } => 1u64,
-            }
-            if d >= 2u64 && d <= 4u64 {
-                st = REPEATER_MIN_STATE + (d - 1u64).to_u16() * 16u16 + 3u16
-            }
-        }
-        if palette_prop_value(entry, "powered") is .Some(pv) && pv == "true" {
-            st = repeater_with_powered(st, true)
-        }
-        return st
-    }
-    if entry.name == "minecraft:oak_door" || entry.name == "minecraft:iron_door" {
-        let open: bool = palette_prop_value(entry, "open") is .Some(ov) && ov == "true"
-        let powered: bool = palette_prop_value(entry, "powered") is .Some(pv) && pv == "true"
-        return door_with_state(base, DoorStateFlags { open, powered })
-    }
-    if entry.name == "minecraft:furnace" || entry.name == "minecraft:blast_furnace" || entry.name == "minecraft:smoker" {
-        let lit: bool = palette_prop_value(entry, "lit") is .Some(lv) && lv == "true"
-        return furnace_with_lit(base, lit)
-    }
-    if entry.name == "minecraft:nether_portal" {
-        if palette_prop_value(entry, "axis") is .Some(ax) && ax == "z" {
-            return NETHER_PORTAL_Z_STATE
-        }
-        return NETHER_PORTAL_X_STATE
-    }
-    if entry.name == "minecraft:end_portal_frame" {
-        let facing_off: u16 = match palette_prop_value(entry, "facing") {
-            .Some("south") => 1u16,
-            .Some("west") => 2u16,
-            .Some("east") => 3u16,
-            _ => 0u16,
-        }
-        let has_eye: bool = palette_prop_value(entry, "eye") is .Some(ev) && ev == "true"
-        return if has_eye { END_PORTAL_FRAME_MIN_STATE + facing_off } else { END_PORTAL_FRAME_DEFAULT_STATE + facing_off }
-    }
-    if entry.name == "minecraft:wheat" || entry.name == "minecraft:carrots" || entry.name == "minecraft:potatoes" {
-        if palette_prop_value(entry, "age") is .Some(age_s) {
-            let age: u64 = std.num.parse_u64(age_s) catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            }
-            if age <= 7u64 {
-                return base + age.to_u16()
-            }
-        }
-        return base
-    }
-    if entry.name == "minecraft:beetroots" {
-        if palette_prop_value(entry, "age") is .Some(age_s) {
-            let age: u64 = std.num.parse_u64(age_s) catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            }
-            if age <= 3u64 {
-                return BEETROOTS_MIN_STATE + age.to_u16()
-            }
-        }
-        return base
-    }
-    if entry.name == "minecraft:farmland" {
-        if palette_prop_value(entry, "moisture") is .Some(ms) {
-            let m: u64 = std.num.parse_u64(ms) catch {
-                std.Malformed { .. } => 0u64,
-                std.Overflow { .. } => 0u64,
-            }
-            if m <= 7u64 {
-                return FARMLAND_MIN_STATE + m.to_u16()
-            }
-        }
-        return base
-    }
-    if entry.name == "minecraft:oak_sapling" || entry.name == "minecraft:spruce_sapling" || entry.name == "minecraft:birch_sapling" {
-        if palette_prop_value(entry, "stage") is .Some(st_s) && st_s == "1" {
-            return base + 1u16
-        }
-        return base
-    }
-    if entry.name == "minecraft:oak_leaves" || entry.name == "minecraft:spruce_leaves" || entry.name == "minecraft:birch_leaves" {
-        let min_st: u16 = if entry.name == "minecraft:oak_leaves" {
-            OAK_LEAVES_MIN_STATE
-        } else if entry.name == "minecraft:spruce_leaves" {
-            SPRUCE_LEAVES_MIN_STATE
-        } else {
-            BIRCH_LEAVES_MIN_STATE
-        }
-        let dist: u64 = if palette_prop_value(entry, "distance") is .Some(ds) {
-            let d: u64 = std.num.parse_u64(ds) catch {
-                std.Malformed { .. } => 7u64,
-                std.Overflow { .. } => 7u64,
-            }
-            if d >= 1u64 && d <= 7u64 { d } else { 7u64 }
-        } else { 7u64 }
-        let pers: bool = palette_prop_value(entry, "persistent") is .Some(pv) && pv == "true"
-        let wl: bool = palette_prop_value(entry, "waterlogged") is .Some(wv) && wv == "true"
-        let p_off: u16 = if pers { 0u16 } else { 2u16 }
-        let w_off: u16 = if wl { 0u16 } else { 1u16 }
-        return min_st + (dist - 1u64).to_u16() * 4u16 + p_off + w_off
-    }
-    if entry.name == "minecraft:hopper" {
-        let enabled: bool = !(palette_prop_value(entry, "enabled") is .Some(ev) && ev == "false")
-        let facing: u8 = match palette_prop_value(entry, "facing") {
-            .Some("north") => 1u8,
-            .Some("south") => 2u8,
-            .Some("west") => 3u8,
-            .Some("east") => 4u8,
-            _ => 0u8,
-        }
-        return hopper_state_from(enabled, facing)
-    }
-    if entry.name == "minecraft:piston" || entry.name == "minecraft:sticky_piston" {
-        let sticky: bool = entry.name == "minecraft:sticky_piston"
-        let extended: bool = palette_prop_value(entry, "extended") is .Some(ev) && ev == "true"
-        let facing: u8 = match palette_prop_value(entry, "facing") {
-            .Some("east") => 1u8,
-            .Some("south") => 2u8,
-            .Some("west") => 3u8,
-            .Some("up") => 4u8,
-            .Some("down") => 5u8,
-            _ => 0u8,
-        }
-        return if sticky { sticky_piston_state(facing, extended) } else { piston_state(facing, extended) }
-    }
-    if entry.name == "minecraft:piston_head" {
-        let sticky: bool = palette_prop_value(entry, "type") is .Some(tv) && tv == "sticky"
-        let facing: u8 = match palette_prop_value(entry, "facing") {
-            .Some("east") => 1u8,
-            .Some("south") => 2u8,
-            .Some("west") => 3u8,
-            .Some("up") => 4u8,
-            .Some("down") => 5u8,
-            _ => 0u8,
-        }
-        return piston_head_state_from(sticky, facing)
-    }
-    if entry.name == "minecraft:dispenser" || entry.name == "minecraft:dropper" {
-        let is_disp: bool = entry.name == "minecraft:dispenser"
-        let triggered: bool = palette_prop_value(entry, "triggered") is .Some(tv) && tv == "true"
-        let facing: u8 = match palette_prop_value(entry, "facing") {
-            .Some("east") => 1u8,
-            .Some("south") => 2u8,
-            .Some("west") => 3u8,
-            .Some("up") => 4u8,
-            .Some("down") => 5u8,
-            _ => 0u8,
-        }
-        return if is_disp { dispenser_state(facing, triggered) } else { dropper_state(facing, triggered) }
-    }
-    if entry.name == "minecraft:rail" {
-        let shape: u8 = match palette_prop_value(entry, "shape") {
-            .Some("east_west") => 1u8,
-            .Some("ascending_east") => 2u8,
-            .Some("ascending_west") => 3u8,
-            .Some("ascending_north") => 4u8,
-            .Some("ascending_south") => 5u8,
-            .Some("south_east") => 6u8,
-            .Some("south_west") => 7u8,
-            .Some("north_west") => 8u8,
-            .Some("north_east") => 9u8,
-            _ => 0u8,
-        }
-        return regular_rail_state_from(shape)
-    }
-    if entry.name == "minecraft:powered_rail" {
-        let powered: bool = palette_prop_value(entry, "powered") is .Some(pv) && pv == "true"
-        let shape: u8 = match palette_prop_value(entry, "shape") {
-            .Some("east_west") => 1u8,
-            .Some("ascending_east") => 2u8,
-            .Some("ascending_west") => 3u8,
-            .Some("ascending_north") => 4u8,
-            .Some("ascending_south") => 5u8,
-            _ => 0u8,
-        }
-        return powered_rail_state_from(shape, powered)
-    }
-    base
+    (ids[0].to_u16(), move cells)
 }
 
 /// Converts a decoded `anvil.ChunkColumn` into a live 24-section `mc_world.Chunk`.
@@ -269,6 +70,10 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
         if sy < -4i32 || sy > 19i32 {
             continue
         }
+        let si: u64 = (sy + 4i32).to_u64()
+        let (biome_id, biome_cells) = section_biomes(col.sections[i])
+        chunk.sections[si].biome_id = biome_id
+        chunk.sections[si].biome_cells = biome_cells
         if !col.sections[i].has_blocks() || col.sections[i].block_palette.len() == 0u64 {
             continue
         }
@@ -277,7 +82,7 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
         for pi in 0u64..pal_len {
             pal_ids.push(palette_entry_to_wire_state_1211(col.sections[i].block_palette[pi]))
         }
-        let si: u64 = (sy + 4i32).to_u64()
+        let (kept_id, kept_cells) = section_biomes(col.sections[i])
         if pal_len == 1u64 {
             chunk.sections[si] = ChunkSection.new_filled(col.sections[i].section_y, pal_ids[0])
         } else {
@@ -290,6 +95,8 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
             }
             chunk.sections[si] = ChunkSection.from_states(col.sections[i].section_y, states.view_of())
         }
+        chunk.sections[si].biome_id = kept_id
+        chunk.sections[si].biome_cells = kept_cells
     }
 
     chunk.dirty_mesh = true
@@ -312,193 +119,20 @@ priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
 }
 
 priv fn make_palette_entry_tag_for_state(state_id: u16) -> anvil.NbtTag {
-    if is_nether_portal_state(state_id) {
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: "minecraft:nether_portal" })
-        let props = anvil.NbtCompound.with_capacity(1u64)
-        props.push("axis", anvil.NbtTag.String { v: if state_id == NETHER_PORTAL_Z_STATE { "z" } else { "x" } })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
+    if state_id.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT {
+        return make_palette_entry_tag(wire_state_to_block_name_1211(state_id))
     }
-    if is_end_portal_frame_state(state_id) {
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: "minecraft:end_portal_frame" })
-        let props = anvil.NbtCompound.with_capacity(2u64)
-        let has_eye: bool = end_portal_frame_has_eye(state_id)
-        let facing_idx: u16 = (state_id - END_PORTAL_FRAME_MIN_STATE) & 3u16
-        let facing_str: str = match facing_idx {
-            1u16 => "south",
-            2u16 => "west",
-            3u16 => "east",
-            _ => "north",
+    let c = anvil.NbtCompound.with_capacity(2u64)
+    c.push("Name", anvil.NbtTag.String { v: worldgen.state_id_to_block_name_1211(state_id) })
+    let props = worldgen.state_props_1211(state_id)
+    if props.len() > 0u64 {
+        let tags = anvil.NbtCompound.with_capacity(props.len())
+        for i in 0u64..props.len() {
+            tags.push(props[i].key.clone(), anvil.NbtTag.String { v: props[i].value.clone() })
         }
-        props.push("eye", anvil.NbtTag.String { v: if has_eye { "true" } else { "false" } })
-        props.push("facing", anvil.NbtTag.String { v: facing_str })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
+        c.push("Properties", anvil.NbtTag.Compound { compound: move tags })
     }
-    if is_crop_state(state_id) {
-        let (cname, age): (str, u16) = if state_id >= WHEAT_MIN_STATE && state_id <= WHEAT_MAX_STATE {
-            ("minecraft:wheat", state_id - WHEAT_MIN_STATE)
-        } else if state_id >= CARROTS_MIN_STATE && state_id <= CARROTS_MAX_STATE {
-            ("minecraft:carrots", state_id - CARROTS_MIN_STATE)
-        } else if state_id >= POTATOES_MIN_STATE && state_id <= POTATOES_MAX_STATE {
-            ("minecraft:potatoes", state_id - POTATOES_MIN_STATE)
-        } else {
-            ("minecraft:beetroots", state_id - BEETROOTS_MIN_STATE)
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: move cname })
-        let props = anvil.NbtCompound.with_capacity(1u64)
-        props.push("age", anvil.NbtTag.String { v: "${age}" })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_farmland_state(state_id) {
-        let m: u16 = state_id - FARMLAND_MIN_STATE
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: "minecraft:farmland" })
-        let props = anvil.NbtCompound.with_capacity(1u64)
-        props.push("moisture", anvil.NbtTag.String { v: "${m}" })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_sapling_state(state_id) {
-        let (sname, stage): (str, u16) = if state_id <= OAK_SAPLING_MAX_STATE {
-            ("minecraft:oak_sapling", state_id - OAK_SAPLING_MIN_STATE)
-        } else if state_id <= SPRUCE_SAPLING_MAX_STATE {
-            ("minecraft:spruce_sapling", state_id - SPRUCE_SAPLING_MIN_STATE)
-        } else {
-            ("minecraft:birch_sapling", state_id - BIRCH_SAPLING_MIN_STATE)
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: move sname })
-        let props = anvil.NbtCompound.with_capacity(1u64)
-        props.push("stage", anvil.NbtTag.String { v: "${stage}" })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_leaves_state(state_id) {
-        let (lname, off): (str, u16) = if state_id <= OAK_LEAVES_STATE {
-            ("minecraft:oak_leaves", state_id - OAK_LEAVES_MIN_STATE)
-        } else if state_id <= SPRUCE_LEAVES_STATE {
-            ("minecraft:spruce_leaves", state_id - SPRUCE_LEAVES_MIN_STATE)
-        } else {
-            ("minecraft:birch_leaves", state_id - BIRCH_LEAVES_MIN_STATE)
-        }
-        let dist: u16 = (off / 4u16) + 1u16
-        let pers: bool = (off & 2u16) == 0u16
-        let wl: bool = (off & 1u16) == 0u16
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: move lname })
-        let props = anvil.NbtCompound.with_capacity(3u64)
-        props.push("distance", anvil.NbtTag.String { v: "${dist}" })
-        props.push("persistent", anvil.NbtTag.String { v: if pers { "true" } else { "false" } })
-        props.push("waterlogged", anvil.NbtTag.String { v: if wl { "true" } else { "false" } })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_hopper_state(state_id) {
-        let (enabled, facing) = hopper_props(state_id)
-        let fstr: str = match facing {
-            1u8 => "north",
-            2u8 => "south",
-            3u8 => "west",
-            4u8 => "east",
-            _ => "down",
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: "minecraft:hopper" })
-        let props = anvil.NbtCompound.with_capacity(2u64)
-        props.push("enabled", anvil.NbtTag.String { v: if enabled { "true" } else { "false" } })
-        props.push("facing", anvil.NbtTag.String { v: fstr })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_any_piston_state(state_id) {
-        let (sticky, extended, facing) = piston_props(state_id)
-        let fstr: str = match facing {
-            1u8 => "east",
-            2u8 => "south",
-            3u8 => "west",
-            4u8 => "up",
-            5u8 => "down",
-            _ => "north",
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: if sticky { "minecraft:sticky_piston" } else { "minecraft:piston" } })
-        let props = anvil.NbtCompound.with_capacity(2u64)
-        props.push("extended", anvil.NbtTag.String { v: if extended { "true" } else { "false" } })
-        props.push("facing", anvil.NbtTag.String { v: fstr })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_piston_head_state(state_id) {
-        let off: u16 = state_id - PISTON_HEAD_MIN_STATE
-        let fidx: u16 = off / 4u16
-        let sticky: bool = (off & 1u16) == 1u16
-        let fstr: str = match fidx {
-            1u16 => "east",
-            2u16 => "south",
-            3u16 => "west",
-            4u16 => "up",
-            5u16 => "down",
-            _ => "north",
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: "minecraft:piston_head" })
-        let props = anvil.NbtCompound.with_capacity(3u64)
-        props.push("facing", anvil.NbtTag.String { v: fstr })
-        props.push("short", anvil.NbtTag.String { v: "false" })
-        props.push("type", anvil.NbtTag.String { v: if sticky { "sticky" } else { "normal" } })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_dispenser_or_dropper_state(state_id) {
-        let (is_disp, facing, triggered) = dispenser_props(state_id)
-        let fstr: str = match facing {
-            1u8 => "east",
-            2u8 => "south",
-            3u8 => "west",
-            4u8 => "up",
-            5u8 => "down",
-            _ => "north",
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        c.push("Name", anvil.NbtTag.String { v: if is_disp { "minecraft:dispenser" } else { "minecraft:dropper" } })
-        let props = anvil.NbtCompound.with_capacity(2u64)
-        props.push("facing", anvil.NbtTag.String { v: fstr })
-        props.push("triggered", anvil.NbtTag.String { v: if triggered { "true" } else { "false" } })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    if is_regular_rail_state(state_id) || is_powered_rail_state(state_id) {
-        let shape: u8 = rail_shape(state_id)
-        let sstr: str = match shape {
-            1u8 => "east_west",
-            2u8 => "ascending_east",
-            3u8 => "ascending_west",
-            4u8 => "ascending_north",
-            5u8 => "ascending_south",
-            6u8 => "south_east",
-            7u8 => "south_west",
-            8u8 => "north_west",
-            9u8 => "north_east",
-            _ => "north_south",
-        }
-        let c = anvil.NbtCompound.with_capacity(2u64)
-        let is_pr: bool = is_powered_rail_state(state_id)
-        c.push("Name", anvil.NbtTag.String { v: if is_pr { "minecraft:powered_rail" } else { "minecraft:rail" } })
-        let props = anvil.NbtCompound.with_capacity(3u64)
-        if is_pr {
-            props.push("powered", anvil.NbtTag.String { v: if is_powered_rail_lit(state_id) { "true" } else { "false" } })
-        }
-        props.push("shape", anvil.NbtTag.String { v: sstr })
-        props.push("waterlogged", anvil.NbtTag.String { v: "false" })
-        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
-        return anvil.NbtTag.Compound { compound: move c }
-    }
-    make_palette_entry_tag(wire_state_to_block_name_1211(state_id))
+    anvil.NbtTag.Compound { compound: move c }
 }
 
 priv fn make_biomes_tag(biome_name: str) -> anvil.NbtTag {
@@ -627,17 +261,21 @@ priv fn section_compound_y(sec: anvil.NbtCompound) -> Option<i8> {
     }
 }
 
-priv fn palette_entry_matches_plain_name(tag: anvil.NbtTag, want_name: str) -> bool {
-    let .Compound { compound: c } = tag else { return false }
-    let .Some(nidx) = c.find_index("Name") else { return false }
-    let .String { v: nm } = c.entries[nidx].tag else { return false }
-    if nm != want_name {
-        return false
+/// The state a Vanilla palette entry names; `.None` for a block the game does not have.
+priv fn palette_tag_state(tag: anvil.NbtTag) -> Option<u16> {
+    let .Compound { compound: c } = tag else { return .None }
+    let .Some(nidx) = c.find_index("Name") else { return .None }
+    let .String { v: name } = c.entries[nidx].tag else { return .None }
+    if worldgen.block_default_state_1211(name) is .None { return .None }
+    let props: Vec<worldgen.BlockPropKV> = []
+    if c.find_index("Properties") is .Some(pidx) && c.entries[pidx].tag is .Compound { compound: pc } {
+        for i in 0u64..pc.entries.len() {
+            if pc.entries[i].tag is .String { v } {
+                props.push(worldgen.BlockPropKV { key: pc.entries[i].name.clone(), value: v.clone() })
+            }
+        }
     }
-    if anvil.is_air_block(want_name) {
-        return true
-    }
-    !c.contains("Properties")
+    .Some(worldgen.resolve_block_state_1211(name, props.view_of()))
 }
 
 /// Patches a single section's `block_states` NBT compound in-place with all `edits` targeting
@@ -686,29 +324,12 @@ priv fn patch_section_nbt_blocks(
         if floor_div_16(ed.y) != target_sy_i32 {
             continue
         }
-        let want_name: str = wire_state_to_block_name_1211(ed.state_id)
-        let needs_props: bool = is_nether_portal_state(ed.state_id)
-            || is_end_portal_frame_state(ed.state_id)
-            || is_crop_state(ed.state_id)
-            || is_farmland_state(ed.state_id)
-            || is_sapling_state(ed.state_id)
-            || is_leaves_state(ed.state_id)
-            || is_hopper_state(ed.state_id)
-            || is_any_piston_state(ed.state_id)
-            || is_piston_head_state(ed.state_id)
-            || is_dispenser_or_dropper_state(ed.state_id)
-            || is_regular_rail_state(ed.state_id)
-            || is_powered_rail_state(ed.state_id)
         let pal_len: u64 = pal_items.len()
-        let found: u64 = if needs_props {
-            pal_len
-        } else {
-            for pi in 0u64..pal_len {
-                if palette_entry_matches_plain_name(pal_items[pi], want_name) {
-                    break pi
-                }
-            } else { pal_len }
-        }
+        let found: u64 = for pi in 0u64..pal_len {
+            if palette_tag_state(pal_items[pi]) is .Some(have) && have == ed.state_id {
+                break pi
+            }
+        } else { pal_len }
         let slot_idx: u16 = if found < pal_len {
             found.to_u16()
         } else {
@@ -790,6 +411,25 @@ pub fn apply_block_edits_to_nbt(
         }
     }
 
+    // Light and the other heightmaps describe the blocks as they were. Without them, and with
+    // `isLightOn` off, stock computes both again when it loads the chunk.
+    root.value.set("isLightOn", anvil.NbtTag.Byte { v: 0i8 })
+    if root.value.find_index("Heightmaps") is .Some(hm_idx) {
+        let taken = root.value.entries.replace(hm_idx, anvil.NbtEntry { name: "Heightmaps", tag: .End }) catch {
+            std.NotFound { .. } => fail .MissingField,
+        }
+        let kept = anvil.NbtCompound.with_capacity(1u64)
+        if heightmap_longs.len() > 0u64 {
+            kept.push("MOTION_BLOCKING", anvil.NbtTag.LongArray { items: u64s_to_i64s(heightmap_longs) })
+        }
+        let _ = root.value.entries.replace(
+            hm_idx,
+            anvil.NbtEntry { name: "Heightmaps", tag: anvil.NbtTag.Compound { compound: move kept } },
+        ) catch {
+            std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
+        }
+    }
+
     // Extract `sections` list (creating if absent), patch each touched section, put back.
     let sec_list: anvil.NbtList = if root.value.find_index("sections") is .Some(s_idx) {
         let taken = root.value.entries.replace(s_idx, anvil.NbtEntry { name: "sections", tag: .End }) catch {
@@ -799,6 +439,24 @@ pub fn apply_block_edits_to_nbt(
         move list
     } else {
         anvil.NbtList.empty(anvil.TAG_COMPOUND)
+    }
+
+    for si in 0u64..sec_list.items.len() {
+        let taken_sec = sec_list.items.replace(si, .End) catch {
+            std.NotFound { .. } => fail .MissingField,
+        }
+        let .Compound { compound: sc } = taken_sec else { fail .InvalidType }
+        let kept = anvil.NbtCompound.with_capacity(sc.entries.len())
+        for ei in 0u64..sc.entries.len() {
+            if sc.entries[ei].name == "SkyLight" || sc.entries[ei].name == "BlockLight" { continue }
+            let entry = sc.entries.replace(ei, anvil.NbtEntry { name: "", tag: .End }) catch {
+                std.NotFound { .. } => fail .MissingField,
+            }
+            kept.entries.push(move entry)
+        }
+        let _ = sec_list.items.replace(si, anvil.NbtTag.Compound { compound: move kept }) catch {
+            std.NotFound { .. } => .End,
+        }
     }
 
     for ti in 0u64..touched_ys.len() {
@@ -830,6 +488,81 @@ pub fn apply_block_edits_to_nbt(
     }
 
     root.value.set("sections", anvil.NbtTag.List { list: move sec_list })
+
+    let cells: Vec<BlockEntityCell> = Vec.with_capacity<BlockEntityCell>(edits.len())
+    for ei in 0u64..edits.len() {
+        cells.push(BlockEntityCell {
+            x: edits[ei].x,
+            y: edits[ei].y,
+            z: edits[ei].z,
+            type_id: block_entity_type_1211(edits[ei].state_id) ?? NO_BLOCK_ENTITY,
+        })
+    }
+    sync_block_entity_records(mut root, cells.view_of())
+}
+
+priv const NO_BLOCK_ENTITY: u8 = 255u8
+
+/// Gives each position in `cells` the `block_entities` record its block calls for. Stock sends, and
+/// a client draws, only the block entities the chunk lists: an enchanting table without a record
+/// has no book.
+pub fn sync_block_entity_records(mut root: anvil.NbtRoot, cells: [BlockEntityCell]) {
+    if cells.len() == 0u64 {
+        return
+    }
+    let base_x: i32 = compound_int_or(root.value, "xPos", 0) * 16
+    let base_z: i32 = compound_int_or(root.value, "zPos", 0) * 16
+    let records: Vec<anvil.NbtTag> = if root.value.find_index("block_entities") is .Some(bidx) {
+        let taken = root.value.entries.replace(bidx, anvil.NbtEntry { name: "block_entities", tag: .End }) catch {
+            std.NotFound { .. } => anvil.NbtEntry { name: "block_entities", tag: .End },
+        }
+        if taken.tag is .List { list } {
+            move list.items
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+
+    for ci in 0u64..cells.len() {
+        let x: i32 = base_x + cells[ci].x.to_i32()
+        let z: i32 = base_z + cells[ci].z.to_i32()
+        let want: str = if cells[ci].type_id == NO_BLOCK_ENTITY { "" } else { block_entity_name_1211(cells[ci].type_id) }
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < records.len() {
+            let here: bool = if records[i] is .Compound { compound: rc } {
+                compound_int_or(rc, "x", 0) == x && compound_int_or(rc, "y", 0) == cells[ci].y && compound_int_or(rc, "z", 0) == z
+            } else { false }
+            if !here {
+                i += 1u64
+                continue
+            }
+            let same: bool = if records[i] is .Compound { compound: rc } {
+                compound_str_or(rc, "id", "") == want
+            } else { false }
+            if same {
+                found = true
+                i += 1u64
+            } else {
+                let _ = records.remove(i) catch {
+                    std.NotFound { .. } => .End,
+                }
+            }
+        }
+        if !found && want != "" {
+            let c = anvil.NbtCompound.with_capacity(5u64)
+            c.push("id", anvil.NbtTag.String { v: want })
+            c.push("x", anvil.NbtTag.Int { v: x })
+            c.push("y", anvil.NbtTag.Int { v: cells[ci].y })
+            c.push("z", anvil.NbtTag.Int { v: z })
+            c.push("keepPacked", anvil.NbtTag.Byte { v: 0i8 })
+            records.push(anvil.NbtTag.Compound { compound: move c })
+        }
+    }
+
+    root.value.set("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move records) })
 }
 
 /// Parsed Overworld metadata from a real Vanilla 1.21.1 `level.dat`.

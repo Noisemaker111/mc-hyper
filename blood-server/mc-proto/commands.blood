@@ -378,38 +378,34 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
-priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id: i32, count: i32, books: BookStore) -> str {
-    let hs: u64 = slots[target_idx].conn.held_slot.to_u64()
-    let placed_slot: i16 = -1i16
-    let max_st: i32 = item_max_stack(item_id)
-    for hi in 0u64..HOTBAR_SLOTS {
-        if slots[target_idx].conn.hotbar[hi].item_id == item_id
-            && slots[target_idx].conn.hotbar[hi].count + count <= max_st
-        {
-            slots[target_idx].conn.hotbar[hi].count += count
-            placed_slot = hi.to_i16()
-            break
+/// `/give`: onto matching stacks, then free slots, across the hotbar and main storage. What
+/// does not fit is dropped at the player's feet.
+///
+/// @derived net/minecraft/server/commands/GiveCommand.giveItem
+priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, item_id: i32, count: i32, mut host: WorldHost) -> str {
+    let was_empty: Vec<bool> = Vec.with_capacity<bool>(PLAYER_INV_SLOTS)
+    for i in 0u64..slots[target_idx].conn.hotbar.len() {
+        was_empty.push(slots[target_idx].conn.hotbar[i].is_empty())
+    }
+    let (added, _) = hotbar_add_item(mut slots[target_idx].conn.hotbar, item_id, count)
+    for i in 0u64..was_empty.len() {
+        if was_empty[i] && !slots[target_idx].conn.hotbar[i].is_empty() {
+            slots[target_idx].conn.item_custom_names[i] = ""
+            slots[target_idx].conn.item_enchants[i].clear()
         }
     }
-    if placed_slot < 0i16 {
-        for hi in 0u64..HOTBAR_SLOTS {
-            if slots[target_idx].conn.hotbar[hi].is_empty() {
-                slots[target_idx].conn.hotbar[hi] = ItemStack { item_id, count }
-                placed_slot = hi.to_i16()
-                break
-            }
-        }
+    sync_all_hotbar_slots(mut slots[target_idx].conn, host.books)
+    if added < count {
+        let drop = host.drops.spawn_stack(
+            ItemStack { item_id, count: count - added },
+            slots[target_idx].conn.x,
+            slots[target_idx].conn.y + 0.5,
+            slots[target_idx].conn.z,
+        )
+        host.entities_dirty = true
+        broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
     }
-    if placed_slot >= 0i16 {
-        sync_all_hotbar_slots(mut slots[target_idx].conn, books)
-        "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username} (slot ${placed_slot})"
-    } else {
-        slots[target_idx].conn.hotbar[hs] = ItemStack { item_id, count }
-        slots[target_idx].conn.item_custom_names[hs] = ""
-        slots[target_idx].conn.item_enchants[hs].clear()
-        sync_hotbar_slot(mut slots[target_idx].conn, hs, books)
-        "Gave ${count}x ${item_name_1211(item_id)} into held slot ${hs}"
-    }
+    "Gave ${count}x ${item_name_1211(item_id)} to ${slots[target_idx].conn.username}"
 }
 
 /// `/locate structure|biome <name>` from the player, or from spawn for the console.
@@ -912,7 +908,7 @@ pub fn execute_admin_command(
                     } else {
                         1
                     }
-                    reply = give_item_to_slot(mut slots, tidx, item_id, count, host.books)
+                    reply = give_item_to_slot(mut slots, tidx, item_id, count, mut host)
                 } else {
                     reply = "Target player not found (usage: /give <player> <item> [count])"
                 }
@@ -927,7 +923,7 @@ pub fn execute_admin_command(
                     } else {
                         1
                     }
-                    let _g = give_item_to_slot(mut slots, tidx, mi.base_item_id, count, host.books)
+                    let _g = give_item_to_slot(mut slots, tidx, mi.base_item_id, count, mut host)
                     reply = "Gave ${count}x ${mi.id} (mod_item#${mi.numeric_id}) to ${slots[tidx].conn.username}"
                 } else {
                     reply = "Target player not found (usage: /give <player> <item> [count])"

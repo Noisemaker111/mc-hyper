@@ -5,9 +5,11 @@ namespace mc_proto
 
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
 pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
-    if slot_idx >= HOTBAR_SLOTS || slot_idx >= conn.hotbar.len() {
+    if slot_idx >= conn.hotbar.len() {
         return
     }
+    // The inventory window numbers the hotbar 36..44 and main storage 9..35.
+    let window_slot: i16 = if slot_idx < HOTBAR_SLOTS { PLAYER_INV_HOTBAR_BASE + slot_idx.to_i16() } else { slot_idx.to_i16() }
     conn.inv_state_id += 1
     let st = conn.hotbar[slot_idx]
     let nm: str = if slot_idx < conn.item_custom_names.len() { conn.item_custom_names[slot_idx].clone() } else { "" }
@@ -16,7 +18,7 @@ pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
         encode_container_set_slot_full(
             0u8,
             conn.inv_state_id,
-            PLAYER_INV_HOTBAR_BASE + slot_idx.to_i16(),
+            window_slot,
             st,
             nm,
             conn.item_enchants[slot_idx].view_of(),
@@ -26,7 +28,7 @@ pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
         encode_container_set_slot_full(
             0u8,
             conn.inv_state_id,
-            PLAYER_INV_HOTBAR_BASE + slot_idx.to_i16(),
+            window_slot,
             st,
             nm,
             empty_e.view_of(),
@@ -38,7 +40,7 @@ pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
 
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastFullState
 fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) {
-    for i in 0u64..HOTBAR_SLOTS {
+    for i in 0u64..PLAYER_INV_SLOTS {
         sync_hotbar_slot(mut conn, i, books)
     }
 }

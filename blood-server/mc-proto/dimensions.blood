@@ -208,7 +208,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         },
     }
 
-    let wire_payload = encode_chunk_from_world_for_dim(chunk, dw.dim)
+    let wire_payload = encode_chunk_from_world_for_dim(chunk, dw.dim, disk_nbt.view_of())
 
     let bucket_opt = dw.regions.share_bucket(rp)
     match bucket_opt {
@@ -279,7 +279,7 @@ pub fn DimWorld.set_block(mut dw: DimWorld, pos: mc_world.BlockPos, state_id: u1
     old
 }
 
-pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64) {
+pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore) {
     if idx >= dw.chunk_cache.len() || !dw.chunk_cache[idx].dirty {
         return
     }
@@ -294,14 +294,21 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64) {
     let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
         r.encode_chunk_wire_for_dim(cp, min_y, max_y, start_si, sec_cnt)
     }
+    let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.block_entity_cells(cp)
+    }
     bucket.release()
     if encoded is .Some((sections, hm)) {
+        let live = dw.block_entities.collect_for_chunk(cp, dw.chunk_cache[idx].base_nbt_bytes.len() > 0u64, books)
         dw.chunk_cache[idx].wire_payload = encode_chunk_data_packet_16sec(
             cp.x,
             cp.z,
             sections.view_of(),
             hm.view_of(),
             false,
+            cells.view_of(),
+            dw.chunk_cache[idx].base_nbt_bytes.view_of(),
+            live.view_of(),
         )
         dw.chunk_cache[idx].framed_chunk.clear()
         dw.chunk_cache[idx].framed_threshold = -2
@@ -309,11 +316,11 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64) {
     }
 }
 
-pub fn DimWorld.ensure_chunk_framed(mut dw: DimWorld, idx: u64, threshold: i32) {
+pub fn DimWorld.ensure_chunk_framed(mut dw: DimWorld, idx: u64, threshold: i32, books: BookStore) {
     if idx >= dw.chunk_cache.len() {
         return
     }
-    dw.refresh_chunk_wire(idx)
+    dw.refresh_chunk_wire(idx, books)
     if dw.chunk_cache[idx].framed_chunk.len() == 0u64 || dw.chunk_cache[idx].framed_threshold != threshold {
         let out = std.bytes.Bytes.with_capacity(4096u64)
         encode_frame(mut out, S2C_CHUNK_DATA, dw.chunk_cache[idx].wire_payload.view_of(), threshold)
@@ -334,6 +341,7 @@ pub fn DimWorld.dirty_chunk_count(dw: DimWorld) -> u64 {
 
 pub fn DimWorld.mark_chunk_dirty_save(mut dw: DimWorld, cp: mc_world.ChunkPos) {
     if dw.chunk_index.lookup(cp) is .Some(ci) && ci < dw.chunk_cache.len() {
+        dw.chunk_cache[ci].dirty = true
         dw.chunk_cache[ci].dirty_save = true
     }
 }
@@ -434,10 +442,14 @@ pub fn DimWorld.save_dirty_chunks(
                 let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
                     r.encode_chunk_anvil_nbt_for_dim(cp, min_y, max_y, start_si, sec_cnt, bname, last_update)
                 }
+                let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+                    r.block_entity_cells(cp)
+                }
                 bucket.release()
                 let .Some(root) = root_opt else {
                     continue
                 }
+                mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                 mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
                 anvil.encode_nbt(root)
             }

@@ -3,13 +3,17 @@
 namespace mc_proto
 
 /// Builds a complete Vanilla 1.21.1 `ChunkData` (Play S2C `0x27`) payload from a
-/// pre-encoded 24-section byte slice (`mc_world.Chunk.encode_wire_data`) and
-/// 37-long `MOTION_BLOCKING` heightmap (`mc_world.Chunk.compute_motion_blocking_heightmap`).
+/// pre-encoded 24-section byte slice (`mc_world.Chunk.encode_wire_data`), its
+/// `MOTION_BLOCKING` heightmap, the chunk's block entity cells, and the chunk NBT and live
+/// block entities that hold their data and the stored light.
 pub fn encode_chunk_data_packet(
     chunk_x: i32,
     chunk_z: i32,
     sections_wire: [u8],
     heightmap_longs: [u64],
+    cells: [mc_world.BlockEntityCell],
+    base_nbt: [u8],
+    live: [mc_world.DiskBlockEntity],
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
     nbt_start_root(mut hm_nbt)
@@ -30,9 +34,16 @@ pub fn encode_chunk_data_packet(
     write_varint(mut out, sections_wire.len().to_i32())
     out.push_bytes(sections_wire)
 
-    // Block entity count = 0
-    write_varint(mut out, 0)
+    let root = chunk_root(base_nbt)
+    let light = std.bytes.Bytes.new()
+    let stored: bool = encode_stored_light(root, -4, 24u64, mut light)
+    encode_block_entities(cells, mut root, live, mut out)
+    if stored {
+        out.push_bytes(light.view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
 
+    // A chunk with no usable light is sent lit: there is no light engine here yet.
     // 26 light sections (1 below + 24 chunk sections + 1 above).
     // Bits 0..7 are underground (y = -80..47, empty sky light).
     // Bits 8..25 (18 sections, y = 48..335) carry full daylight (0xFF) so valleys,
@@ -65,10 +76,12 @@ pub fn encode_chunk_data_packet(
 }
 
 /// Convenience helper encoding an Overworld 24-section `mc_world.Chunk` into a 1.21.1 `ChunkData` payload.
-pub fn encode_chunk_from_world(chunk: mc_world.Chunk) -> Vec<u8> {
+pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8]) -> Vec<u8> {
     let sections = chunk.encode_wire_data()
     let heightmap = chunk.compute_motion_blocking_heightmap()
-    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of())
+    let cells = chunk.block_entity_cells()
+    let live: Vec<mc_world.DiskBlockEntity> = []
+    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), cells.view_of(), base_nbt, live.view_of())
 }
 
 /// Builds a complete Vanilla 1.21.1 `ChunkData` (`0x27`) payload for 16-section dimensions
@@ -79,6 +92,9 @@ pub fn encode_chunk_data_packet_16sec(
     sections_wire: [u8],
     heightmap_longs: [u64],
     has_skylight: bool,
+    cells: [mc_world.BlockEntityCell],
+    base_nbt: [u8],
+    live: [mc_world.DiskBlockEntity],
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
     nbt_start_root(mut hm_nbt)
@@ -95,8 +111,14 @@ pub fn encode_chunk_data_packet_16sec(
     write_varint(mut out, sections_wire.len().to_i32())
     out.push_bytes(sections_wire)
 
-    // Block entity count = 0
-    write_varint(mut out, 0)
+    let root = chunk_root(base_nbt)
+    let light = std.bytes.Bytes.new()
+    let stored: bool = encode_stored_light(root, 0, 16u64, mut light)
+    encode_block_entities(cells, mut root, live, mut out)
+    if stored {
+        out.push_bytes(light.view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
 
     // 18 light sections (1 below + 16 chunk sections + 1 above) = 0x0003_ffff
     let all_18: u64 = 0x0003_ffffu64
@@ -139,11 +161,13 @@ pub fn encode_chunk_data_packet_16sec(
 }
 
 /// Dimension-aware `ChunkData` (`0x27`) encoder (24 sections for Overworld, 16 sections for Nether/End).
-pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8) -> Vec<u8> {
+pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt: [u8]) -> Vec<u8> {
     if dim == DIM_OVERWORLD {
-        return encode_chunk_from_world(chunk)
+        return encode_chunk_from_world(chunk, base_nbt)
     }
     let sections = chunk.encode_wire_data_range(dim_start_section_idx(dim), dim_section_count(dim))
     let heightmap = chunk.compute_motion_blocking_heightmap_from(dim_min_y(dim), dim_max_y(dim))
-    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), false)
+    let cells = chunk.block_entity_cells()
+    let live: Vec<mc_world.DiskBlockEntity> = []
+    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of(), false, cells.view_of(), base_nbt, live.view_of())
 }

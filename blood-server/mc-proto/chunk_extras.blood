@@ -1,0 +1,159 @@
+/// What a chunk packet carries besides its blocks: the block entities and the light.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.write
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.write
+namespace mc_proto
+
+/// Block entity fields the client draws from, by `block_entity_type` ID. Signs, banners and
+/// skulls name theirs; the types listed in `WHOLE` send everything; containers send nothing.
+priv const SIGN_KEYS: str = "front_text back_text is_waxed"
+priv const BANNER_KEYS: str = "patterns CustomName"
+priv const SKULL_KEYS: str = "profile note_block_sound custom_name"
+/// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot
+priv const WHOLE: str = "9 14 20 21 25 31 32 39 40"
+
+priv fn client_sees(type_id: u8, key: str) -> bool {
+    if type_id == 7u8 || type_id == 8u8 { return SIGN_KEYS.split(" ").contains(key) }
+    if type_id == 19u8 { return BANNER_KEYS.split(" ").contains(key) }
+    if type_id == 15u8 { return SKULL_KEYS.split(" ").contains(key) }
+    if !WHOLE.split(" ").contains("${type_id}") { return false }
+    key != "id" && key != "x" && key != "y" && key != "z" && key != "keepPacked" && key != "SpawnPotentials"
+}
+
+/// The chunk's NBT as the server last read or wrote it; empty for a chunk that has none.
+priv fn chunk_root(base_nbt: [u8]) -> anvil.NbtRoot {
+    if base_nbt.len() > 0u64 {
+        if (try anvil.decode_nbt(base_nbt)) is .Ok(root) { return move root }
+    }
+    anvil.NbtRoot.unnamed(anvil.NbtCompound.with_capacity(1u64))
+}
+
+priv fn cell_key(x: u8, y: i32, z: u8) -> u64 {
+    ((y + 2048).to_i64().to_u64() << 8u32) | (x.to_u64() << 4u32) | z.to_u64()
+}
+
+/// A compound as the network sends it: the type byte and the body, with no root name.
+priv fn network_compound(move body: anvil.NbtCompound, mut out: std.bytes.Bytes) {
+    let named = anvil.encode_nbt(anvil.NbtRoot.unnamed(move body))
+    out.push_byte(10u8)
+    out.push_bytes(named[3u64..named.len()])
+}
+
+/// The packet's block entity list: one entry per block that has one, its data taken from the
+/// chunk's NBT with the server's own changes (`live`) over it.
+priv fn encode_block_entities(
+    cells: [mc_world.BlockEntityCell],
+    mut root: anvil.NbtRoot,
+    live: [mc_world.DiskBlockEntity],
+    mut out: std.bytes.Bytes,
+) {
+    write_varint(mut out, cells.len().to_i32())
+    if cells.len() == 0u64 { return }
+    mc_world.apply_block_entities_to_nbt(mut root, live)
+    let saved: Vec<anvil.NbtTag> = []
+    let by_cell: Map<u64, u64> = Map.new()
+    if root.value.find_index("block_entities") is .Some(bidx) {
+        let taken = root.value.entries.replace(bidx, anvil.NbtEntry { name: "block_entities", tag: .End }) catch {
+            std.NotFound { .. } => anvil.NbtEntry { name: "block_entities", tag: .End },
+        }
+        if taken.tag is .List { list } { saved = move list.items }
+    }
+    for i in 0u64..saved.len() {
+        if saved[i] is .Compound { compound: c } {
+            let x: i32 = mc_world.compound_int_or(c, "x", 0)
+            let y: i32 = mc_world.compound_int_or(c, "y", 0)
+            let z: i32 = mc_world.compound_int_or(c, "z", 0)
+            by_cell.insert(cell_key(mc_world.floor_mod_16(x), y, mc_world.floor_mod_16(z)), i)
+        }
+    }
+    for i in 0u64..cells.len() {
+        let cell = cells[i]
+        out.push_byte(cell.x * 16u8 + cell.z)
+        out.push_u16_be(cell.y.to_i16().to_u16())
+        write_varint(mut out, cell.type_id.to_i32())
+        let kept = anvil.NbtCompound.with_capacity(4u64)
+        if by_cell.lookup(cell_key(cell.x, cell.y, cell.z)) is .Some(at) {
+            let tag = saved.replace(at, .End) catch { std.NotFound { .. } => .End }
+            if tag is .Compound { compound: c } {
+                for e in 0u64..c.entries.len() {
+                    if !client_sees(cell.type_id, c.entries[e].name) { continue }
+                    let entry = c.entries.replace(e, anvil.NbtEntry { name: "", tag: .End }) catch {
+                        std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
+                    }
+                    kept.entries.push(move entry)
+                }
+            }
+        }
+        if kept.entries.len() == 0u64 {
+            out.push_byte(0u8)
+        } else {
+            network_compound(move kept, mut out)
+        }
+    }
+}
+
+/// One section's stored light array, `.None` when the chunk holds none for it.
+priv fn light_index(sec: anvil.NbtCompound, key: str) -> Option<u64> {
+    let .Some(at) = sec.find_index(key) else { return .None }
+    let .ByteArray { items } = sec.entries[at].tag else { return .None }
+    if items.len() != 2048u64 { return .None }
+    .Some(at)
+}
+
+/// Light as the world stored it. Sections run from one below the dimension to one above it. The
+/// world stores no array for an unlit section, so below the highest stored one a missing array is
+/// sent as dark, and above it nothing is sent, which the client reads as open sky. `false` when
+/// the chunk has no usable light (generated here, or changed since it was last lit).
+priv fn encode_stored_light(root: anvil.NbtRoot, min_section: i32, sections: u64, mut out: std.bytes.Bytes) -> bool {
+    if mc_world.compound_int_or(root.value, "isLightOn", 0) == 0 { return false }
+    let .Some(sidx) = root.value.find_index("sections") else { return false }
+    let .List { list } = root.value.entries[sidx].tag else { return false }
+    let at_y: Map<i32, u64> = Map.new()
+    let highest: i32 = -1000
+    for i in 0u64..list.items.len() {
+        if list.items[i] is .Compound { compound: sec } {
+            let y: i32 = mc_world.compound_int_or(sec, "Y", 1000)
+            at_y.insert(y, i)
+            if y > highest && (light_index(sec, "SkyLight").is_some() || light_index(sec, "BlockLight").is_some()) {
+                highest = y
+            }
+        }
+    }
+    if highest == -1000 { return false }
+    let masks: [u64; 4] = [0u64, 0u64, 0u64, 0u64] // sky, block, empty sky, empty block
+    let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let counts: [i32; 2] = [0, 0]
+    for bit in 0u64..(sections + 2u64) {
+        let y: i32 = min_section - 1 + bit.to_i64().to_i32()
+        if y > highest { break }
+        for layer in 0u64..2u64 {
+            let key: str = if layer == 0u64 { "SkyLight" } else { "BlockLight" }
+            let lit: bool = if at_y.lookup(y) is .Some(li) && list.items[li] is .Compound { compound: sec } {
+                if light_index(sec, key) is .Some(ai) && sec.entries[ai].tag is .ByteArray { items } {
+                    let any: bool = for b in 0u64..items.len() {
+                        if items[b] != 0i8 { break true }
+                    } else { false }
+                    if any {
+                        write_varint(mut data[layer], 2048)
+                        for b in 0u64..items.len() {
+                            data[layer].push_byte(items[b].to_u8())
+                        }
+                        counts[layer] += 1
+                    }
+                    any
+                } else { false }
+            } else { false }
+            let mask: u64 = if lit { layer } else { layer + 2u64 }
+            masks[mask] = masks[mask] | (1u64 << bit.to_u32())
+        }
+    }
+    for m in 0u64..4u64 {
+        write_varint(mut out, 1)
+        out.push_u64_be(masks[m])
+    }
+    for layer in 0u64..2u64 {
+        write_varint(mut out, counts[layer])
+        out.push_bytes(data[layer].view_of())
+    }
+    true
+}
