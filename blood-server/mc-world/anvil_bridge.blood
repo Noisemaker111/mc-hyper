@@ -735,34 +735,9 @@ pub struct SaveEntityRecord {
     pub preserved_nbt: Vec<u8>
 }
 
-/// Whether `id` is an entity type actively simulated by `blood-server` (all 15 managed mobs +
-/// dropped `minecraft:item`). Any other entity compound (e.g. `item_frame`, `minecart`,
-/// `painting`, `armor_stand`, modded entities) is preserved verbatim during entity saves.
-pub fn is_managed_entity_id_str(id: str) -> bool {
-    match id {
-        "minecraft:cow"
-        | "minecraft:sheep"
-        | "minecraft:pig"
-        | "minecraft:zombie"
-        | "minecraft:skeleton"
-        | "minecraft:creeper"
-        | "minecraft:chicken"
-        | "minecraft:villager"
-        | "minecraft:wolf"
-        | "minecraft:horse"
-        | "minecraft:rabbit"
-        | "minecraft:armadillo"
-        | "minecraft:turtle"
-        | "minecraft:parrot"
-        | "minecraft:iron_golem"
-        | "minecraft:cat"
-        | "minecraft:arrow"
-        | "minecraft:trident"
-        | "minecraft:experience_orb"
-        | "minecraft:item" => true,
-        _ => false,
-    }
-}
+/// Whether the server holds `id` itself. Any other entity compound (modded ones, passing things) is
+/// preserved verbatim during entity saves.
+pub fn is_managed_entity_id_str(id: str) -> bool { id == "minecraft:item" || is_shot_or_orb(id) || entity_is_kept(id) }
 
 priv fn double_triple_tag(a: f64, b: f64, c: f64) -> anvil.NbtTag {
     let items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(3u64)
@@ -782,7 +757,10 @@ priv fn float_pair_tag(a: f32, b: f32) -> anvil.NbtTag {
 /// Shots and orbs, whose own tags say everything: `Health` is not a float on them, if there at all.
 ///
 /// @derived net/minecraft/world/entity/Entity.addAdditionalSaveData
-priv fn has_no_life(id: str) -> bool { id == "minecraft:arrow" || id == "minecraft:trident" || id == "minecraft:experience_orb" }
+priv fn is_shot_or_orb(id: str) -> bool { id == "minecraft:arrow" || id == "minecraft:trident" || id == "minecraft:experience_orb" }
+
+/// @derived net/minecraft/world/entity/LivingEntity.addAdditionalSaveData
+priv fn has_no_life(id: str) -> bool { !(entity_number(id) is .Some(n) && entity_is(n, "l")) }
 
 priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
     if rec.preserved_nbt.len() > 0u64 {
@@ -795,7 +773,7 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
             for i in 0u64..rec.extra.entries.len() {
                 c.set(rec.extra.entries[i].name.clone(), rec.extra.entries[i].tag.clone())
             }
-            if has_no_life(rec.entity_id_str) {
+            if rec.entity_id_str != "minecraft:item" && has_no_life(rec.entity_id_str) {
             } else if rec.entity_id_str != "minecraft:item" {
                 c.set("Health", anvil.NbtTag.Float { v: rec.health })
                 // Effects that have run out must not come back from what was read.
@@ -850,8 +828,7 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
 }
 
 /// Losslessly patches one `entities/r.x.z.mca` chunk NBT record:
-/// - Preserves every unmanaged / modded entity compound (e.g. `item_frame`, `painting`,
-///   `minecart`, `armor_stand`, etc.) verbatim from `existing_raw_nbt`.
+/// - Preserves every unmanaged / modded entity compound verbatim from `existing_raw_nbt`.
 /// - Writes every live managed mob & dropped item currently located in `(chunk_x, chunk_z)`,
 ///   patching `Pos`, `Motion`, `Rotation`, `Health`, `OnGround` onto preserved disk NBT when
 ///   available so untouched tags (`UUID`, `VillagerData`, `Offers`, `Brain`, `Color`) survive.
@@ -874,7 +851,7 @@ pub fn patch_entities_chunk_nbt(
                         let keep = false
                         if ent_list.items[i] is .Compound { compound: ec } {
                             let id_str: str = compound_str_or(ec, "id", "")
-                            if id_str != "" && (if only_items { id_str != "minecraft:item" && !has_no_life(id_str) } else { !is_managed_entity_id_str(id_str) }) {
+                            if id_str != "" && (if only_items { id_str != "minecraft:item" && !is_shot_or_orb(id_str) } else { !is_managed_entity_id_str(id_str) }) {
                                 keep = true
                             }
                         }

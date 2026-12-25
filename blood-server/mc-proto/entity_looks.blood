@@ -1,0 +1,249 @@
+/// How an entity looks beyond its kind, worked out once from its own tags: which way it hangs, the
+/// data clients are told of it, and what it wears and holds.
+namespace mc_proto
+
+pub struct EntityLook {
+    /// The number `AddEntity` carries, when the tags say it.
+    pub facing: Option<i32> = .None
+    pub values: Vec<u8> = []
+    /// Everything after the entity's number in `SetEquipment`.
+    pub worn: Vec<u8> = []
+}
+
+/// Boats in the order of their number.
+///
+/// @derived net/minecraft/world/entity/vehicle/Boat$Type
+priv const BOAT_WOODS: str = "oak spruce birch jungle acacia cherry dark_oak mangrove bamboo"
+
+/// A number, unless it is the one clients take for granted.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+priv fn say_int(mut out: std.bytes.Bytes, index: u8, v: i32, usual: i32) {
+    if v == usual { return }
+    out.push_byte(index)
+    write_varint(mut out, 1)
+    write_varint(mut out, v)
+}
+
+/// @derived net/minecraft/network/syncher/SynchedEntityData$DataValue.write
+priv fn say_yes(mut out: std.bytes.Bytes, index: u8) {
+    out.push_byte(index)
+    write_varint(mut out, 8)
+    out.push_byte(1u8)
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.getBoolean
+priv fn tag_is_on(tags: anvil.NbtCompound, key: str) -> bool { (pd_int(tags, key) ?? 0i64) != 0i64 }
+
+/// The stacks of a list of items, an empty compound being an empty hand.
+///
+/// @derived net/minecraft/world/entity/Mob.readAdditionalSaveData
+priv fn read_stacks(tags: anvil.NbtCompound, key: str, mut books: BookStore) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    let .Some(at) = tags.find_index(key) else { return out }
+    let .List { list } = tags.entries[at].tag else { return out }
+    for t in list.items.view_of() {
+        if t is .Compound { compound: c } && !c.is_empty() { out.push(read_slot(c, mut books)) } else { out.push(ItemStack.empty()) }
+    }
+    out
+}
+
+/// What `tags` say of the look of a `kind`.
+///
+/// @derived net/minecraft/world/entity/Entity.load
+pub fn look_from_tags(kind: u8, tags: anvil.NbtCompound, mut books: BookStore) -> EntityLook {
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let look = EntityLook {}
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let shared: u8 = (if tag_is_on(tags, "Glowing") { 0x40u8 } else { 0u8 }) | (if name == "armor_stand" && tag_is_on(tags, "Invisible") { 0x20u8 } else { 0u8 })
+    if shared != 0u8 {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(shared)
+    }
+    if component_wire(pd_str(tags, "CustomName")) is .Some(called) {
+        out.push_byte(2u8)
+        write_varint(mut out, 6)
+        out.push_byte(1u8)
+        out.push_bytes(called.view_of())
+    }
+    if tag_is_on(tags, "CustomNameVisible") { say_yes(mut out, 3u8) }
+    if tag_is_on(tags, "Silent") { say_yes(mut out, 4u8) }
+    if tag_is_on(tags, "NoGravity") { say_yes(mut out, 5u8) }
+    match name {
+        "boat" | "chest_boat" => if tags.contains("Type") { say_int(mut out, 11u8, place_of(BOAT_WOODS, pd_str(tags, "Type")), 0) },
+        "slime" | "magma_cube" => say_int(mut out, 16u8, std.num.clamp((pd_int(tags, "Size") ?? 0i64).to_i32(), 0, 126) + 1, 1),
+        "phantom" => say_int(mut out, 16u8, (pd_int(tags, "Size") ?? 0i64).to_i32(), 0),
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => if tag_is_on(tags, "IsBaby") { say_yes(mut out, 16u8) },
+        "armor_stand" => {
+            let built: u8 = (if tag_is_on(tags, "Small") { 1u8 } else { 0u8 }) | (if tag_is_on(tags, "ShowArms") { 4u8 } else { 0u8 })
+                | (if tag_is_on(tags, "NoBasePlate") { 8u8 } else { 0u8 }) | (if tag_is_on(tags, "Marker") { 16u8 } else { 0u8 })
+            if built != 0u8 {
+                out.push_byte(15u8)
+                write_varint(mut out, 0)
+                out.push_byte(built)
+            }
+        },
+        "item_frame" | "glow_item_frame" => {
+            look.facing = .Some((pd_int(tags, "Facing") ?? 0i64).to_i32())
+            let held = tag_compound(tags, "Item")
+            if !held.is_empty() {
+                out.push_byte(8u8)
+                write_varint(mut out, 7)
+                write_wire_slot(mut out, read_slot(held, mut books), books)
+            }
+            say_int(mut out, 9u8, (pd_int(tags, "ItemRotation") ?? 0i64).to_i32(), 0)
+        },
+        "painting" => {
+            // South, west, north, east on disk; the six sides on the wire.
+            let sides: Vec<i32> = [3, 4, 2, 5]
+            look.facing = .Some(sides[((pd_int(tags, "facing") ?? 0i64) & 3i64).to_u64()])
+            if painting_number(pd_str(tags, "variant")) is .Some(shown) {
+                out.push_byte(8u8)
+                write_varint(mut out, 26)
+                write_varint(mut out, shown + 1)
+            }
+        },
+        _ => {},
+    }
+    look.values = std.bytes.Bytes.into_vec(move out)
+    if !mc_world.entity_is(id, "l") { return look }
+
+    // Hands are slots 0 and 1, then feet to head; all but the last say another follows.
+    let on = read_stacks(tags, "HandItems", mut books)
+    while on.len() < 2u64 { on.push(ItemStack.empty()) }
+    for st in read_stacks(tags, "ArmorItems", mut books).view_of() { on.push(st) }
+    let last: Option<u64> = .None
+    for i in 0u64..std.num.min(on.len(), 6u64) { if !on[i].is_empty() { last = .Some(i) } }
+    let .Some(end) = last else { return look }
+    let worn = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..=end {
+        if on[i].is_empty() { continue }
+        worn.push_byte(i.to_u8() | (if i < end { 0x80u8 } else { 0u8 }))
+        write_wire_slot(mut worn, on[i], books)
+    }
+    look.worn = std.bytes.Bytes.into_vec(move worn)
+    look
+}
+
+/// @derived net/minecraft/world/entity/decoration/PaintingVariant
+priv fn painting_number(variant: str) -> Option<i32> {
+    let names = painting_names()
+    for i in 0u64..names.len() { if variant == "minecraft:${names[i]}" { return .Some(i.to_i64().to_i32()) } }
+    .None
+}
+
+/// The data every one of a `kind` has, but for its health, which goes with what it has left.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+pub fn write_kind_values(mut out: std.bytes.Bytes, kind: u8) {
+    if kind < mc_tick.MOB_KIND_OTHERS { return }
+    let told: str = mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 8u64)
+    if told == "-" { return }
+    out.push_bytes(hex_bytes(told[(if told.starts_with("0903") { 12u64 } else { 0u64 })..told.len()]).view_of())
+}
+
+/// The attributes of a kind from the table that differ from what a client takes for granted.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn kind_attributes_packet(eid: i32, kind: u8) -> Vec<u8> {
+    let told: str = mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 7u64)
+    if told == "-" || told.is_empty() { return [] }
+    let rows: Vec<Vec<u8>> = []
+    for one in told.split(",") {
+        let parts = one.split(":")
+        rows.push(attribute_bytes([], row_number(parts[0]).to_i64().to_i32(), row_number(parts[1])))
+    }
+    attributes_packet(eid, rows)
+}
+
+/// The number `AddEntity` carries for the mob in slot `mi`: which way it hangs, or its kind's own.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundAddEntityPacket.getData
+pub fn entity_add_data(host: WorldHost, mi: u64) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    if mv.kind[mi] < mc_tick.MOB_KIND_OTHERS { return 0 }
+    if host.mech.looks.get_view(mv.id[mi]) is .Some(look) && look.facing is .Some(side) { return side }
+    row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(mv.kind[mi]), 6u64)).to_i64().to_i32()
+}
+
+/// Its attributes and what it wears, for one who has just seen it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn show_look(mut conn: ConnState, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let eid: i32 = mv.id[mi]
+    if mv.kind[mi] >= mc_tick.MOB_KIND_OTHERS && mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
+        let speeds = kind_attributes_packet(eid, mv.kind[mi])
+        if !speeds.is_empty() { send_packet(mut conn, S2C_UPDATE_ATTRIBUTES, speeds.view_of()) }
+    }
+    if host.mech.looks.get_view(eid) is .Some(look) && !look.worn.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(look.worn.len() + 5u64)
+        write_varint(mut out, eid)
+        out.push_bytes(look.worn.view_of())
+        send_packet(mut conn, S2C_SET_EQUIPMENT, out.view_of())
+    }
+}
+
+/// Damage a boat or a minecart takes before it falls apart, each blow counting tenfold.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+priv const VEHICLE_HOLDS: f32 = 40.0f32
+
+/// What the thing in slot `mi` leaves when it is broken: itself and all it held. `.None` for what no
+/// blow breaks, and for what holds loot nobody has rolled yet, which would be lost.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.destroy
+priv fn broken_into(mut host: WorldHost, mi: u64) -> Option<Vec<ItemStack>> {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let tags = anvil.NbtCompound.new()
+    if host.preserved_entity_nbt.get_view(eid) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) { tags = root.value.clone() }
+    if tags.contains("LootTable") { return .None }
+    let wood: str = if tags.contains("Type") { pd_str(tags, "Type") } else { "oak" }
+    let craft: str = if wood == "bamboo" { "raft" } else { "boat" }
+    let own: str = match kind {
+        "painting" | "item_frame" | "glow_item_frame" | "minecart" | "chest_minecart" | "furnace_minecart" | "hopper_minecart" | "tnt_minecart" => kind.clone(),
+        "spawner_minecart" | "command_block_minecart" => "minecart",
+        "boat" => "${wood}_$craft",
+        "chest_boat" => "${wood}_chest_$craft",
+        "leash_knot" => "",
+        _ => return .None,
+    }
+    let out: Vec<ItemStack> = read_stacks(tags, "Items", mut host.books)
+    let shown = tag_compound(tags, "Item")
+    if !shown.is_empty() { out.push(read_slot(shown, mut host.books)) }
+    if parse_item_name_1211(own) is .Some(id) { out.push(ItemStack { item_id: id, count: 1 }) }
+    .Some(move out)
+}
+
+/// A blow to something that is not alive: whether it is gone.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+pub fn break_thing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>) -> bool {
+    if hit.source == DAMAGE_TYPE_GENERIC_KILL {
+        remove_mob_at(mut slots, mut host, mi)
+        return true
+    }
+    let .Some(left) = broken_into(mut host, mi) else { return false }
+    let mv = host.mobs.mobs.view_of_mut()
+    let kind: str = mc_tick.mob_kind_name(mv.kind[mi])
+    let creative: bool = if killer is .Some(who) { slots[who].conn.game_mode == 1 } else { false }
+    if kind.contains("boat") || kind.contains("minecart") {
+        mv.last_hurt[mi] += hit.dmg * 10.0f32
+        if !creative && mv.last_hurt[mi] <= VEHICLE_HOLDS { return false }
+    }
+    let x: f64 = mv.x[mi]
+    let y: f64 = mv.y[mi]
+    let z: f64 = mv.z[mi]
+    remove_mob_at(mut slots, mut host, mi)
+    if !host.rules.is_on("doEntityDrops") { return true }
+    for i in 0u64..left.len() {
+        // The thing itself is last, and a creative player leaves only what it held.
+        if left[i].is_empty() || creative && i + 1u64 == left.len() { continue }
+        host.drops.spawn_stack(left[i], x, y, z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    }
+    true
+}

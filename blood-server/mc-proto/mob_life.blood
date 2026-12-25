@@ -98,6 +98,17 @@ pub fn show_mob_arrows(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, count: i3
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
+/// Ticks a lightning bolt or an evoker's fangs are there for.
+///
+/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
+priv const FLEETING_TICKS: u32 = 22u32
+
+/// @derived net/minecraft/world/entity/LightningBolt.tick
+priv fn is_fleeting(kind: u8) -> bool {
+    let name: str = mc_tick.mob_kind_name(kind)
+    name == "lightning_bolt" || name == "evoker_fangs"
+}
+
 /// How tall each kind stands.
 ///
 /// @derived net/minecraft/world/entity/EntityType
@@ -119,7 +130,7 @@ pub fn mob_height(kind: u8) -> f64 {
         14u8 => 0.7,
         15u8 => 2.9,
         16u8 => 2.7,
-        _ => 1.4,
+        _ => row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 3u64)),
     }
 }
 
@@ -135,7 +146,7 @@ pub fn mob_width(kind: u8) -> f64 {
         12u8 => 1.2,
         13u8 => 0.5,
         16u8 => 1.4,
-        _ => 0.9,
+        _ => row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 2u64)),
     }
 }
 
@@ -206,6 +217,11 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             remove_mob_at(mut slots, mut host, mi)
             continue
         }
+        if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
+            // A bolt and a set of fangs are over by themselves.
+            if mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
+            continue
+        }
         let x: f64 = mv.x[mi]
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
@@ -229,7 +245,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         mv.raised[mi] = raised
         mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
         let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT
-        if told {
+        if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }

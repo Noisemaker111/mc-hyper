@@ -38,7 +38,10 @@ pub fn mob_effect_list(rows: [MobEffect], mob_id: i32) -> Vec<ActiveEffect> {
 /// Zombies and skeletons: poison and regeneration do nothing to them, and healing harms them.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.isInvertedHealAndHarm
-pub fn mob_is_undead(kind: u8) -> bool { kind == mc_tick.MOB_KIND_ZOMBIE || kind == mc_tick.MOB_KIND_SKELETON }
+pub fn mob_is_undead(kind: u8) -> bool {
+    kind == mc_tick.MOB_KIND_ZOMBIE || kind == mc_tick.MOB_KIND_SKELETON
+        || kind >= mc_tick.MOB_KIND_OTHERS && mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "u")
+}
 
 /// What a mob's blow is worth with the strength and weakness it carries.
 ///
@@ -87,14 +90,26 @@ priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8, mor
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Everything a client is told of the mob in slot `mi` as it comes into view.
+/// Everything a client is told of the mob in slot `mi` as it comes into view; empty when there is
+/// nothing to say.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     let mv = host.mobs.mobs.view_of()
-    let flags: u8 = (if mv.no_ai[mi] != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
+    let still: u8 = mv.no_ai[mi]
+    let flags: u8 = (if still & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
     let own = std.bytes.Bytes.with_capacity(8u64)
-    write_animal_data(mut own, host, mi)
+    write_kind_values(mut own, mv.kind[mi])
+    if still & mc_tick.STILL_LIFELESS == 0u8 { write_animal_data(mut own, host, mi) }
+    if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { own.push_bytes(look.values.view_of()) }
+    if still & mc_tick.STILL_LIFELESS != 0u8 {
+        if own.is_empty() { return [] }
+        let out = std.bytes.Bytes.with_capacity(own.len() + 6u64)
+        write_varint(mut out, mv.id[mi])
+        out.push_bytes(own.view_of())
+        out.push_byte(0xffu8)
+        return std.bytes.Bytes.into_vec(move out)
+    }
     encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of(), flags, own.view_of())
 }
 
@@ -132,6 +147,7 @@ priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 /// @derived net/minecraft/world/entity/LivingEntity.addEffect
 pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect) {
     let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return }
     if mob_is_undead(kind) && (e.id == EFFECT_POISON || e.id == EFFECT_REGENERATION) { return }
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     let found = false

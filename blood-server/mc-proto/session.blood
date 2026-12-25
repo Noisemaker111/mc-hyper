@@ -1319,14 +1319,15 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     mv.z[mi],
                     mv.yaw[mi],
                     mv.pitch[mi],
-                    0,
+                    entity_add_data(host, mi),
                 )
                 send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
                 let meta = mob_pairing_packet(host, mi)
-                send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, meta.view_of())
+                if !meta.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, meta.view_of()) }
+                show_look(mut slots[viewer_slot].conn, host, mi)
                 let nature = mob_nature_packet(host, mi)
                 if !nature.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, nature.view_of()) }
-                if mv.lived[mi] >= MOB_SPEED_TOLD_AT { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
+                if mv.lived[mi] >= MOB_SPEED_TOLD_AT && mv.kind[mi] < mc_tick.MOB_KIND_OTHERS { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly

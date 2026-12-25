@@ -1,0 +1,63 @@
+/// What the game itself says of each of its 130 kinds of entity, by number and by name.
+namespace mc_world
+
+/// Row `id` of the table, or `.None` past its end.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
+pub fn entity_row(id: i32) -> Option<str> {
+    let at: u64 = 0u64
+    let row: i32 = 0
+    let text: str = ENTITY_KINDS_1211
+    let bar: u8 = '|'
+    for i in 0u64..=text.len() {
+        if i < text.len() && text.byte(i) != bar { continue }
+        if row == id { return .Some(text[at..i].clone()) }
+        row += 1
+        at = i + 1u64
+    }
+    .None
+}
+
+/// The number of the kind called `name`, with or without `minecraft:`.
+///
+/// @derived net/minecraft/world/entity/EntityType.byString
+pub fn entity_number(name: str) -> Option<i32> {
+    let bare: str = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
+    let row: i32 = 0
+    for r in ENTITY_KINDS_1211.split("|") {
+        if r == bare || r.starts_with("$bare ") { return .Some(row) }
+        row += 1
+    }
+    .None
+}
+
+/// Column `field` of kind `id`: name, nature, width, height, range, interval, data, attributes and
+/// values, in that order; empty for a kind that has none.
+///
+/// @derived net/minecraft/world/entity/EntityType
+pub fn entity_field(id: i32, field: u64) -> str {
+    let .Some(row) = entity_row(id) else { return "" }
+    let parts = row.split(" ")
+    if field < parts.len() { parts[field].clone() } else { "" }
+}
+
+/// Whether kind `id` is of `nature`: `l` living, `m` a mob, `u` undead, `f` floats, `i` fireproof.
+///
+/// @derived net/minecraft/world/entity/EntityType
+pub fn entity_is(id: i32, nature: str) -> bool { entity_field(id, 1u64).contains(nature) }
+
+/// Whether the server keeps this kind itself, from disk to disk: everything alive, and what stays
+/// where it was put. Shots and other passing things are not taken up, and stay on disk as they were.
+///
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage.loadEntities
+pub fn entity_is_kept(name: str) -> bool {
+    let .Some(id) = entity_number(name) else { return false }
+    let own: str = entity_field(id, 0u64)
+    if entity_is(id, "l") { return true }
+    match own {
+        "boat" | "chest_boat" | "end_crystal" | "item_frame" | "glow_item_frame" | "painting" | "leash_knot"
+        | "minecart" | "chest_minecart" | "command_block_minecart" | "furnace_minecart" | "hopper_minecart" | "spawner_minecart" | "tnt_minecart"
+        | "block_display" | "item_display" | "text_display" | "interaction" => true,
+        _ => false,
+    }
+}

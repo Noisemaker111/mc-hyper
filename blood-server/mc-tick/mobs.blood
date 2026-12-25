@@ -92,8 +92,49 @@ pub fn mob_kind_entity_type(kind: u8) -> i32 {
         14u8 => MOB_ENTITY_TYPE_CAT,
         15u8 => MOB_ENTITY_TYPE_ENDERMAN,
         16u8 => MOB_ENTITY_TYPE_IRON_GOLEM,
-        _ => MOB_ENTITY_TYPE_COW,
+        _ => kind.to_i32() - MOB_KIND_OTHERS.to_i32(),
     }
+}
+
+/// A kind this server gives no mind of its own is numbered from here, by its entity number.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
+pub const MOB_KIND_OTHERS: u8 = 100u8
+
+/// What keeps a mob from acting (`Mob.no_ai`): it was told to have no mind, or has none here; it
+/// does not fall either; it is not alive at all.
+///
+/// @derived net/minecraft/world/entity/Mob.isNoAi
+pub const STILL_TOLD: u8 = 1u8
+pub const STILL_MINDLESS: u8 = 2u8
+pub const STILL_FIXED: u8 = 4u8
+pub const STILL_LIFELESS: u8 = 8u8
+
+/// How still `kind` is before anyone says a word to it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.isEffectiveAi
+pub fn mob_kind_stillness(kind: u8) -> u8 {
+    if kind < MOB_KIND_OTHERS { return 0u8 }
+    let id: i32 = mob_kind_entity_type(kind)
+    if !mc_world.entity_is(id, "l") { return STILL_MINDLESS | STILL_FIXED | STILL_LIFELESS }
+    STILL_MINDLESS | (if mc_world.entity_is(id, "f") { STILL_FIXED } else { 0u8 })
+}
+
+/// The health the game gives kind `id`, out of what clients are told of it (`09 03` and a float).
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getMaxHealth
+priv fn told_health(id: i32) -> f32 {
+    let told: str = mc_world.entity_field(id, 8u64)
+    let at: u64 = told.find("0903") catch { NotFound => return 1.0f32 }
+    if at % 2u64 != 0u64 || at + 12u64 > told.len() { return 1.0f32 }
+    let bits: u32 = 0u32
+    for i in at + 4u64..at + 12u64 {
+        let c: u8 = told.byte(i)
+        let nine: u8 = '9'
+        let digit: u8 = if c <= nine { c - '0' } else { c - 'a' + 10u8 }
+        bits = (bits << 4u32) | digit.to_u32()
+    }
+    std.f32.from_bits(bits)
 }
 
 /// Whether `kind` is a hostile mob that aggros onto nearby players.
@@ -123,7 +164,7 @@ pub fn mob_kind_default_health(kind: u8) -> f32 {
         14u8 => 10.0f32, // cat
         15u8 => 40.0f32, // enderman
         16u8 => 100.0f32, // iron golem
-        _ => 10.0f32,
+        _ => told_health(mob_kind_entity_type(kind)),
     }
 }
 
@@ -152,7 +193,11 @@ pub fn parse_mob_kind(raw_name: str) -> Option<u8> {
         "cat" => .Some(MOB_KIND_CAT),
         "enderman" => .Some(MOB_KIND_ENDERMAN),
         "iron_golem" => .Some(MOB_KIND_IRON_GOLEM),
-        _ => .None,
+        _ => {
+            let .Some(id) = mc_world.entity_number(name) else { return .None }
+            // Nobody can summon a player or a bobber, and a marker is no client's business.
+            if mc_world.entity_field(id, 1u64).is_empty() || name == "fishing_bobber" { .None } else { .Some(MOB_KIND_OTHERS + id.to_u64().to_u8()) }
+        },
     }
 }
 
@@ -176,7 +221,7 @@ pub fn mob_kind_name(kind: u8) -> str {
         14u8 => "cat",
         15u8 => "enderman",
         16u8 => "iron_golem",
-        _ => "cow",
+        _ => mc_world.entity_field(mob_kind_entity_type(kind), 0u64),
     }
 }
 
@@ -525,6 +570,7 @@ pub fn MobPool.spawn_full(
     let ai_seed: u64 = if rseed == 0u64 { 0xCAFE_BABE_1234_5678u64 } else { rseed }
     let hostile: u8 = if mob_kind_is_hostile(kind) { 1u8 } else { 0u8 }
     let etype: i32 = mob_kind_entity_type(kind)
+    let stillness: u8 = mob_kind_stillness(kind)
     let coat: u8 = if kind == MOB_KIND_SHEEP && origin == MobSpawnOrigin.Live { wild_coat(ai_seed) } else { 0u8 }
 
     // Reuse first dead slot if available so long-running night spawning never grows SoA tables unboundedly.
@@ -572,7 +618,7 @@ pub fn MobPool.spawn_full(
         mv.walked[reuse_idx] = 0.0f32
         mv.next_step[reuse_idx] = 1.0f32
         mv.raised[reuse_idx] = 0u16
-        mv.no_ai[reuse_idx] = 0u8
+        mv.no_ai[reuse_idx] = stillness
         mv.strolls[reuse_idx] = 0u8
         mv.arrows[reuse_idx] = 0u8
         mv.arrow_ticks[reuse_idx] = 0u16
@@ -633,7 +679,7 @@ pub fn MobPool.spawn_full(
             walked: 0.0f32,
             next_step: 1.0f32,
             raised: 0u16,
-            no_ai: 0u8,
+            no_ai: stillness,
             strolls: 0u8,
             arrows: 0u8,
             arrow_ticks: 0u16,
@@ -752,12 +798,12 @@ pub fn MobPool.tick_zero_alloc(
         if dying { mv.dying[i] += 1u8 }
         mv.lived[i] += 1u32
         let lived: u32 = mv.lived[i]
-        if mv.no_ai[i] != 0u8 && !dying {
+        if mv.no_ai[i] & (STILL_TOLD | STILL_FIXED) != 0u8 && !dying {
             mv.moved[i] = 0u8
             continue
         }
         // Stock runs a mob's goals every other tick.
-        let thinks: bool = (lived + mv.id[i].to_u32()) % 2u32 == 0u32
+        let thinks: bool = mv.no_ai[i] == 0u8 && (lived + mv.id[i].to_u32()) % 2u32 == 0u32
         let in_knockback: bool = hc > 6u8 || dying
         let x: f64 = mv.x[i]
         let y: f64 = mv.y[i]

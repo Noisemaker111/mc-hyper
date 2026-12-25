@@ -430,7 +430,11 @@ pub fn read_mob_nature(tags: anvil.NbtCompound, eid: i32, mut mobs: mc_tick.MobP
     let scale: f32 = mob_speed_scale(mech.mob_effects.view_of(), eid)
     let mv = mobs.mobs.view_of_mut()
     mv.speed_scale[mi] = scale
-    mv.no_ai[mi] = if (pd_int(tags, "NoAI") ?? 0i64) != 0i64 { 1u8 } else { 0u8 }
+    let kind: u8 = mv.kind[mi]
+    mv.no_ai[mi] = mc_tick.mob_kind_stillness(kind)
+        | (if tag_is_on(tags, "NoAI") && (kind < mc_tick.MOB_KIND_OTHERS || mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "m")) { mc_tick.STILL_TOLD } else { 0u8 })
+        | (if tag_is_on(tags, "NoGravity") && kind >= mc_tick.MOB_KIND_OTHERS { mc_tick.STILL_FIXED } else { 0u8 })
+    mech.looks.insert(eid, look_from_tags(kind, tags, mut books))
 }
 
 /// A `/summon` with tags: the mob takes them, and keeps the ones this server does not know for when

@@ -1,0 +1,155 @@
+/// `/kill`, and the entities a command's `targets` names.
+namespace mc_proto
+
+priv enum Among { Players, Mobs, Drops, Arrows, Orbs, Tnt, Minecarts }
+
+/// One entity a selector may pick.
+priv struct Picked {
+    among: Among
+    /// Its entity number, or its slot for a player.
+    id: i32
+    kind: str
+    name: str
+    x: f64
+    y: f64
+    z: f64
+}
+
+/// Everything in the world a selector looks through.
+///
+/// @derived net/minecraft/server/level/ServerLevel.getEntities
+priv fn everything(slots: Vec<SessionSlot>, host: WorldHost) -> Vec<Picked> {
+    let out: Vec<Picked> = []
+    for i in players_in_play(slots).view_of() {
+        out.push(Picked { among: .Players, id: i.to_i64().to_i32(), kind: "player", name: slots[i].conn.username.clone(), x: slots[i].conn.x, y: slots[i].conn.y, z: slots[i].conn.z })
+    }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] != mc_tick.MOB_LIVING { continue }
+        let kind: str = mc_tick.mob_kind_name(mv.kind[i])
+        out.push(Picked { among: .Mobs, id: mv.id[i], name: title_case(kind), kind, x: mv.x[i], y: mv.y[i], z: mv.z[i] })
+    }
+    for d in host.drops.items.view_of() {
+        out.push(Picked { among: .Drops, id: d.entity_id, kind: "item", name: title_case(item_name_1211(d.item_id)), x: d.x, y: d.y, z: d.z })
+    }
+    for a in host.mech.arrows.view_of() {
+        let kind: str = if a.trident { "trident" } else { "arrow" }
+        out.push(Picked { among: .Arrows, id: a.entity_id, name: title_case(kind), kind, x: a.x, y: a.y, z: a.z })
+    }
+    for o in host.mech.orbs.view_of() { out.push(Picked { among: .Orbs, id: o.entity_id, kind: "experience_orb", name: "Experience Orb", x: o.x, y: o.y, z: o.z }) }
+    for t in host.mech.primed_tnt.view_of() { out.push(Picked { among: .Tnt, id: t.entity_id, kind: "tnt", name: "Primed TNT", x: t.x, y: t.y, z: t.z }) }
+    for m in host.mech.minecarts.view_of() { out.push(Picked { among: .Minecarts, id: m.entity_id, kind: "minecart", name: "Minecart", x: m.x, y: m.y, z: m.z }) }
+    out
+}
+
+/// The entities `token` names: a name, a UUID, `@a`, `@p`, `@r`, `@s`, or `@e`, whose `type`, `name`,
+/// `distance` and `limit` narrow it. The failure is what the one who asked is told.
+///
+/// @derived net/minecraft/commands/arguments/selector/EntitySelectorParser.parse
+priv fn entities_named(slots: Vec<SessionSlot>, token: str, actor: Option<u64>, host: WorldHost) -> Result<Vec<Picked>, str> {
+    let all = everything(slots, host)
+    if !token.starts_with("@e") {
+        let who = match players_named(slots, token, actor, host) { .Ok(w) => w, .Err(why) => return .Err(if why == "No player was found" { "No entity was found" } else { why }) }
+        let out: Vec<Picked> = []
+        for p in all { if p.among is .Players && who.contains(p.id.to_i64().to_u64()) { out.push(p.clone()) } }
+        return .Ok(move out)
+    }
+    let (x, y, z): (f64, f64, f64) = match actor {
+        .Some(who) => (slots[who].conn.x, slots[who].conn.y, slots[who].conn.z),
+        .None => (host.spawn_x, host.spawn_y, host.spawn_z),
+    }
+    let limit: u64 = std.u64.MAX
+    let asked: str = token[2u64..token.len()].clone()
+    if !asked.is_empty() {
+        if !asked.starts_with("[") || !asked.ends_with("]") { return .Err("Expected end of options") }
+        let options: Vec<str> = asked[1u64..asked.len() - 1u64].clone().split(",")
+        for oi in 0u64..options.len() {
+            let one: str = options[oi].clone()
+            if one.trim().is_empty() { continue }
+            let at: u64 = one.find("=") catch { NotFound => return .Err("Expected value for option '$one'") }
+            let key: str = one[0u64..at].trim()
+            let value: str = one[at + 1u64..one.len()].trim()
+            let not: bool = value.starts_with("!")
+            let wanted: str = if not { value[1u64..value.len()].clone() } else { value.clone() }
+            let left: Vec<Picked> = []
+            match key {
+                "type" => {
+                    let bare: str = if wanted.starts_with("minecraft:") { wanted[10u64..wanted.len()].clone() } else { wanted.clone() }
+                    if mc_world.entity_number(bare).is_none() { return .Err("Invalid or unknown entity type '$wanted'") }
+                    for p in all { if (p.kind == bare) != not { left.push(p.clone()) } }
+                },
+                "name" => { for p in all { if (p.name == wanted.replace("\"", "")) != not { left.push(p.clone()) } } },
+                "limit" => {
+                    limit = std.num.parse_u64(value) catch { std.Malformed { .. } => return .Err("Expected integer"), std.Overflow { .. } => return .Err("Expected integer") }
+                    if limit == 0u64 { return .Err("Limit must be at least 1") }
+                    left = move all
+                },
+                "distance" => {
+                    let ends = value.split("..")
+                    let near: f64 = if ends[0].is_empty() { 0.0 } else { std.num.parse_f64(ends[0]) catch { std.Malformed { .. } => return .Err("Expected float") } }
+                    let last: str = ends[ends.len() - 1u64].clone()
+                    let far: f64 = if last.is_empty() { 1.0e300 } else { std.num.parse_f64(last) catch { std.Malformed { .. } => return .Err("Expected float") } }
+                    for p in all {
+                        let away: f64 = std.f64.sqrt((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) + (p.z - z) * (p.z - z))
+                        if away >= near && away <= far { left.push(p.clone()) }
+                    }
+                },
+                _ => return .Err("This server cannot narrow @e by '$key' yet"),
+            }
+            all = move left
+        }
+    }
+    let out: Vec<Picked> = []
+    for p in all { if out.len() < limit { out.push(p.clone()) } }
+    if out.is_empty() { return .Err("No entity was found") }
+    .Ok(move out)
+}
+
+/// `/kill [targets]`: the living die and leave what they leave, the rest is gone.
+///
+/// @derived net/minecraft/server/commands/KillCommand.kill
+pub fn kill_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, actor, host) { .Ok(f) => f, .Err(why) => return why }
+    for p in found.view_of() {
+        match p.among {
+            .Players => kill_player(mut slots, p.id.to_i64().to_u64()),
+            .Mobs => {
+                let .Some(mi) = host.mobs.find_index_by_id(p.id) else { continue }
+                // The one blow no pause after a hit and no armour takes anything from.
+                let mv = host.mobs.mobs.view_of_mut()
+                mv.hurt_cooldown[mi] = 0u8
+                let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC_KILL, cause_eid: 0, direct_eid: 0 }, .None, true)
+            },
+            .Drops => { for i in 0u64..host.drops.items.len() { if host.drops.items[i].entity_id == p.id { remove_drop_at(mut slots, mut host, i); break } } },
+            .Arrows => drop_from(mut slots, mut host.mech.arrows, p.id) { a => a.entity_id },
+            .Orbs => drop_from(mut slots, mut host.mech.orbs, p.id) { o => o.entity_id },
+            .Tnt => drop_from(mut slots, mut host.mech.primed_tnt, p.id) { t => t.entity_id },
+            .Minecarts => drop_from(mut slots, mut host.mech.minecarts, p.id) { m => m.entity_id },
+        }
+    }
+    host.entities_dirty = true
+    if found.len() == 1u64 { "Killed ${found[0].name}" } else { "Killed ${found.len()} entities" }
+}
+
+/// Takes the entity numbered `id` out of `pool` and out of sight.
+///
+/// @derived net/minecraft/world/entity/Entity.discard
+priv fn drop_from<T>(mut slots: Vec<SessionSlot>, mut pool: Vec<T>, id: i32, number: (T) -> i32) {
+    for i in 0u64..pool.len() {
+        if number(pool[i]) != id { continue }
+        let _ = try pool.remove(i)
+        broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(id).view_of())
+        return
+    }
+}
+
+/// `/kill` works in any game mode and through the pause after a hit.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.kill
+priv fn kill_player(mut slots: Vec<SessionSlot>, who: u64) {
+    let mode: i32 = slots[who].conn.game_mode
+    slots[who].conn.game_mode = 0
+    slots[who].conn.hurt_cooldown = 0u8
+    let _died: bool = apply_damage_to_player(mut slots, who, 1.0e9f32, DAMAGE_TYPE_GENERIC_KILL, 0, "was killed")
+    slots[who].conn.game_mode = mode
+}
