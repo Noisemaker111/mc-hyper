@@ -373,16 +373,7 @@ Component probes (region decoding, wire handshakes, static JAR scans, or protoco
 
 ## Archived reference: legacy Rust server (`crates/`) — stopped
 
-> The Rust server (`crates/mchyper-*`) and Horizon Rust client fork are **stopped / reference-only**. No new features are built there. The automated coverage block below is retained solely because `door.json` (`tools/land-slice.ts --after`) and `tools/lib/land-slice.test.ts` read and verify it.
-
-<!-- generated:headline (bun tools/land-slice.ts) -->
-**External Java/MC call surface run from original bytecode or verified against the Java oracle: 176,201/284,710 (61.9%)**, over the server-side calls ATM10's 468 jars make into the JDK, Minecraft, NeoForge and libraries (one count per distinct method per jar; calls between mods in the pack excluded). Oracle-verified shims: 0.
-
-**Hand-written shims remaining: 2,130.** 1,696 reimplement pure Java whose original bytecode ships in the pack or the JDK, 400 sit at the native boundary, 34 are unmapped. They serve 94,521 of the references above (33.2%). **Hand-written static field values remaining: 5,433** (5,433 stand in for a class whose original initializer ships).
-
-**Invented runtime semantics open: 13/16** ([ledger](docs/invented-semantics.tsv)): `exec-step-budget`, `exec-depth-limit`, `platform-clinit-best-effort`, `eiie-enum-only`, `static-field-shim-descriptor-tolerant`, `method-shim-descriptor-tolerant`, `string-value-copy`, `string-unknown-field-default`, `native-getfield-default`, `native-putfield-dropped`, `interp-external-field-default`, `getfield-null-not-npe`, `object-tostring-stringify`.
-<!-- /generated:headline -->
-
+> The Rust server (`crates/mchyper-*`) and Horizon Rust client fork are **stopped / reference-only**. No new features are built there.
 ### Final legacy Rust snapshot (2026-12-20, frozen)
 
 - **1.21.1 Fabric (1 small mod):** `Disenchanting Table 5.0.2` (3 original JARs) placed across two Horizon clients on `mchyper-server`, recovered after restart, and reopened in stock Fabric 1.21.1 (`dt-two-0fb68fa7`, `dt-stock-to-rust-13vnyl_q`).

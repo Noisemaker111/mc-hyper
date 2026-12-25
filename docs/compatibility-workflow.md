@@ -27,11 +27,6 @@ When a stage fails, trace the earliest divergence that explains it. A failed ini
 
 ## Repository checks
 
-### Landing a shim-family slice
-
-Family owners land their own small slices with `door` from a clean branch. After each landing, door.json's after runs `bun tools/land-slice.ts --after` on this PC (it reads the local pack): it builds the server, runs the reference ratchet and the six-mod construct gate against the last landed receipts, then regenerates the scoreboard headline, `tools/reference-baseline.json` and a `docs/throughput.tsv` row and lands them as a `records:` commit with one `door` run. A failure, or a gate outcome that changed, becomes a GitHub issue; once a changed outcome is judged faithful, `bun tools/land-slice.ts --accept-gate-change "what it exposed"` makes it the new baseline. Never edit those three records by hand.
-
-
 - `bun tools/reference-coverage.ts --check` keeps the scoreboard headline from sliding: original-bytecode coverage, hand-written shims and open invented semantics against `tools/reference-baseline.json`.
 - The same command links every shim to the original it replaces. It resolves each registered `(owner, name, descriptor)` against the pinned inputs with JVMS member lookup. The inputs are the loader's patched game classes, the game jar, the loader libraries and the JDK 21 jmods. Each shim is then resolved, signature-blind or owner missing. Signature-blind means the class exists but no original member has that name and descriptor. The check fails when unresolved method or static-field shims rise. A new shim must name a real member. Fix the key or delete the shim; don't raise the baseline. `--list-unresolved` prints every unresolved key with its registering line and any same-name original. Native-boundary method shims each need a real-Java oracle check, recorded in `docs/shim-oracle.tsv`. The check fails when one has no row. `--write-oracle-map` regenerates the file and keeps each row's status. Set status to `verified <receipt>` only after `bun tools/mmt-oracle.ts check` has compared that member on JDK 21. Those rows count as oracle-verified.
 - `bun tools/status.ts` shows branch sync, worktrees, unmerged branches, maps and receipts. `bun tools/native-check.ts` runs build, unit tests and clippy (`--clippy` for warnings as errors). `bun tools/job.ts smoke` checks the tools themselves.
