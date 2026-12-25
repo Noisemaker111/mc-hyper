@@ -297,7 +297,10 @@ async function main() {
     const part = (n: number) => `${((n / whole) * 100).toFixed(1)}%`;
     say(whole ? `${r}, playing: ${part(sum("server"))} of processor time in the Blood server; ${part(sum("java"))} in compiled Java (Mojang's classes, the mods, Java's library), ${part(sum("vm"))} in the Blood JVM on its behalf (${whole} samples)` : `${r}: whose code ran is not known, nothing was played`);
   }
-  if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched, family: groupOf(family(r.feature)) })) }));
+  // Whoever reads this line may stop at 128 KB: a family's name is said once, not beside every feature.
+  const families: Record<string, { matched: number; total: number }> = {};
+  for (const r of shown) { const f = (families[groupOf(family(r.feature))] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(r.matched); }
+  if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
   if (against) {
     // The same server matches the same. Of another, only rounds with something wrong now can show a loss.

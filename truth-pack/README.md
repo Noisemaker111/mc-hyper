@@ -7,7 +7,7 @@ bun truth-pack/server/score.ts                   # Hyper MC server: N of M recor
 bun truth-pack/server/score.ts --family redstone # the builder's quick check: one round (or a few, a,b,c) and what differs
 bun truth-pack/server/score.ts --family plugins  # the same for a whole family: vanilla, clients, versions, plugins
 bun truth-pack/server/score.ts craft/place-chest # one feature
-bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, every feature's pass and family
+bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, each family's count, every feature's pass
 bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same for servers with mods, and whose code ran
 ```
 
