@@ -12,7 +12,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { agree, GRACE, Timeline } from "./compare.ts";
-import { observe, saved, type Names } from "./facts.ts";
+import { observe, saved, unordered, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, type Line, type Recorded, frames, lines, load, marks, placeWorld, save, stockFolder } from "./pack.ts";
 import { PLAYERS, PROPERTIES, ROUNDS } from "./rounds.ts";
 
@@ -256,6 +256,8 @@ function derive(round: string) {
     return { input: input(all[0]), asked, steps, ...whole };
   });
   const disks = takes.map((t) => JSON.parse(readFileSync(join(kept, `${t}-saved.json`), "utf8")) as Record<string, string>);
+  // Kept takes may have been read before the order of attributes was known to mean nothing.
+  for (const d of disks) if (d["saved-player attributes"]) d["saved-player attributes"] = unordered(d["saved-player attributes"]);
   const onDisk = Object.entries(disks[0]).filter(([k, v]) => disks.every((d) => d[k] === v)).sort() as [string, string][];
   save(`round-${round}`, { takes: takes.length, sessions, saved: onDisk } satisfies Recorded);
   const count = sessions.flatMap((s) => s.steps.flat()).reduce((n, s) => n + s.must.length, 0);

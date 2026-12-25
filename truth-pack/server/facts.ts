@@ -106,6 +106,21 @@ export function canon(v: Nbt): string {
   return typeof v === "string" ? JSON.stringify(v) : String(v);
 }
 
+/** The particle a mob effect swirls as, in the particle registry. */
+const ENTITY_EFFECT = 20;
+
+/** A list `canon` wrote whose order means nothing, sorted. */
+export function unordered(list: string): string {
+  const parts: string[] = [];
+  let depth = 0, from = 1;
+  for (let i = 1; i < list.length; i++) {
+    if ("[{".includes(list[i])) depth++;
+    else if (depth && "]}".includes(list[i])) depth--;
+    else if (!depth && ",]".includes(list[i])) { if (i > from) parts.push(list.slice(from, i)); from = i + 1; }
+  }
+  return `[${parts.sort().join(",")}]`;
+}
+
 /** The words of a text component; a plain string and `{text:…}` are the same words. */
 function words(v: Nbt): string {
   if (Array.isArray(v)) return v.map(words).join("");
@@ -446,6 +461,15 @@ export function observe(frames: Frame[], options: Options): Fact[] {
           else if (type === 10) state("entities", key, r.position().join(" "));
           else if (type === 11) state("entities", key, r.byte() ? r.position().join(" ") : "none");
           else if (type === 13) state("entities", key, r.byte() ? (r.bytes(16), "someone") : "nobody");
+          else if (type === 18) {
+            // The swirls of its effects. Stock lists them as a map keyed by memory address does: in no order.
+            const from = r.at, swirls: string[] = [];
+            for (let n = r.varint(); n > 0; n--) {
+              if (r.varint() !== ENTITY_EFFECT) { r.at = from; return state("entities", key, `type 18 ${short(r.rest())}`); }
+              swirls.push(r.bytes(4).toString("hex"));
+            }
+            state("entities", key, `swirls ${swirls.sort().join(" ")}`);
+          }
           else if (type === 16) state("entities", key, canon(networkNbt(r)));
           else if (type === 19) state("entities", key, `${r.varint()} ${r.varint()} ${r.varint()}`);
           else if (type === 30) r.bytes(16);
@@ -665,7 +689,7 @@ export function saved(world: string): { [key: string]: string } {
     const tag = fileNbt(readFileSync(join(players, name)));
     for (const [k, v] of Object.entries(tag)) {
       if (k === "UUID" || k === "Motion") continue;
-      out[`saved-player ${k}`] = k === "Pos" ? (v as number[]).map((n) => n.toFixed(1)).join(" ") : canon(v);
+      out[`saved-player ${k}`] = k === "Pos" ? (v as number[]).map((n) => n.toFixed(1)).join(" ") : k === "attributes" ? unordered(canon(v)) : canon(v);
     }
   }
   return out;
