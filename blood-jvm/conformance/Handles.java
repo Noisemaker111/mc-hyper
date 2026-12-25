@@ -105,6 +105,12 @@ public class Handles {
         for (int i = 0; i < 8; i++) eight[i] = l.findVirtual(Eight.class, "abcdefgh".substring(i, i + 1), MethodType.methodType(String.class));
         out.append(' ');
         for (int i = 0; i < 16; i++) out.append((String) eight[i % 8].invoke(new Eight()));
+        // reflected members are equal, and hash, by what they name: `HashSet` over getMethods and getDeclaredMethods
+        Set<Object> members = new HashSet<>(List.of(Box.class.getDeclaredMethods()));
+        members.addAll(List.of(Box.class.getDeclaredMethods()));
+        members.add(Box.class.getDeclaredField("v")); members.add(Box.class.getDeclaredField("v"));
+        members.add(Box.class.getDeclaredConstructor(int.class)); members.add(Box.class.getDeclaredConstructor(int.class));
+        out.append(' ').append(members.size());
         throw new RuntimeException(out.toString());
     }
 

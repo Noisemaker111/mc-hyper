@@ -1,5 +1,5 @@
 // Installs the real Paper 1.21.1 server folder the plugin host is built and tested against, with
-// the published Vault plugin in plugins/. Nothing is checked into Git. Run: bun tools/fetch-paper.ts
+// the published Vault and Simple Welcome Message plugins in plugins/. Nothing is checked into Git. Run: bun tools/fetch-paper.ts
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -29,4 +29,6 @@ const unpack = Bun.spawnSync([java, "-Dpaperclip.patchonly=true", "-jar", "paper
 if (unpack.exitCode !== 0) throw new Error(`paperclip exited ${unpack.exitCode}`);
 await get("https://github.com/MilkBowl/Vault/releases/download/1.7.3/Vault.jar", join(dir, "plugins/Vault.jar"),
   "a6b5ed97f43a5cf5bbaf00a7c8cd23c5afc9bd003f849875af8b36e6cf77d01d");
-console.log(`Paper 1.21.1 with Vault: ${dir}`);
+await get("https://cdn.modrinth.com/data/rGE6Kmx6/versions/nT8NKyfu/WelcomeMessage-1.0.jar", join(dir, "plugins/WelcomeMessage.jar"),
+  "9557626f24b7a3dc159672fb1c124b204fd909905716a9df747e737e4b4618c0");
+console.log(`Paper 1.21.1 with Vault and Simple Welcome Message: ${dir}`);

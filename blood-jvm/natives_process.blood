@@ -439,7 +439,7 @@ priv fn management_native(
 /// Every Java thread's frames, innermost last, on stderr: the running one, then the suspended ones with what
 /// each waits for. `kill -3` asks for it, as on HotSpot.
 /// @derived HotSpot thread dump on SIGQUIT
-priv fn dump_threads(vm: Vm) needs { AotBridgeC } {
+fn dump_threads(vm: Vm) needs { AotBridgeC } {
     dump_line("Full thread dump (Blood JVM): running thread ${vm.state.green.current}")
     dump_frames(vm.classes.view_of(), vm.state.call_stack.view_of())
     for i in 0u64..vm.state.green.threads.len() {
@@ -454,9 +454,18 @@ priv fn dump_threads(vm: Vm) needs { AotBridgeC } {
             .ClassInit { .. } => "waiting for a class initializer"
             .Io { .. } => "waiting for I/O"
         }
-        dump_line("thread $slot: $waits")
+        let thread = vm.state.green.threads.view_of()[i].thread_ref
+        let shown = thread_name(vm, thread)
+        let holds = if green_holds_exit(vm, i) { ", keeps the VM running" } else { "" }
+        dump_line("thread $slot \"$shown\": $waits$holds")
         dump_frames(vm.classes.view_of(), vm.state.green.threads.view_of()[i].call_stack.view_of())
     }
+}
+
+/// @derived java/lang/Thread.getName
+fn thread_name(vm: Vm, thread: u32) -> str {
+    let name = try { heap_read_string(vm.state.heap, jval_as_ref(read_field(vm, thread, "name")?)?)? }
+    match name { .Ok(n) => n.clone(), .Err(_) => "?" }
 }
 
 /// @derived HotSpot thread dump on SIGQUIT

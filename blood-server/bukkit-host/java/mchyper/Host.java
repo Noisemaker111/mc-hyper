@@ -8,12 +8,18 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.jar.JarFile;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommandYamlParser;
 import org.bukkit.command.SimpleCommandMap;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
@@ -97,10 +103,26 @@ public final class Host {
         return HandlerList.getRegisteredListeners(manager.getPlugin(name)).size();
     }
 
-    public static void clearOnline() { server.online.clear(); }
-
     public static void join(String name, long high, long low) {
-        server.online.add(new HostPlayer(name, new UUID(high, low)));
+        HostPlayer player = new HostPlayer(name, new UUID(high, low));
+        server.online.add(player);
+        event(new PlayerJoinEvent(player, Component.translatable("multiplayer.player.joined", NamedTextColor.YELLOW, player.name())));
+    }
+
+    public static void quit(String name) {
+        Player player = server.getPlayerExact(name);
+        event(new PlayerQuitEvent(player, Component.translatable("multiplayer.player.left", NamedTextColor.YELLOW, player.name()),
+                PlayerQuitEvent.QuitReason.DISCONNECTED));
+        server.online.remove(player);
+    }
+
+    /** A plugin's listener that fails is logged by Paper's event manager and the others still run. */
+    private static void event(Event event) {
+        try {
+            manager.callEvent(event);
+        } catch (Throwable t) {
+            report(t);
+        }
     }
 
     /** "" sender means the console. */

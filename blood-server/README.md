@@ -29,13 +29,13 @@ A book and quill is written and signed (`edit_book`), a written book opens when 
 
 Plugins run on the **real Paper API and server jars** in the folder's `libraries/` and `versions/`, so the folder has to be a Paper 1.21.1 server that has been started once (a folder without the Paper API says so and runs no plugin). Only the running-server side is MC Hyper's (`bukkit-host/`): the server, players, console, scheduler, commands and permissions. `plugin.yml` is read by Paper's own classes, each plugin's `onEnable` runs on the pure-Blood JVM (`blood-jvm`) with JDK classes from an installed JDK 21's `jmods/`, and commands run from chat and RCON. `/plugins` shows what happened to each.
 
-Not built: events are not delivered, `onDisable` does not run at stop, and there are no worlds, blocks, entities or inventories. A server call MC Hyper has not built throws `UnsupportedOperationException` and logs `[severe/MC Hyper] not implemented: <Class.method>`, so the log names what a plugin needs.
+Join and quit events are delivered; no other event is. Plugin background threads (and async scheduler tasks) stop when the call into the plugin that started them returns, and the log names each one. Not built: `onDisable` at stop, and worlds, blocks, entities and inventories. A server call MC Hyper has not built throws `UnsupportedOperationException` and logs `[severe/MC Hyper] not implemented: <Class.method>`, so the log names what a plugin needs.
 
-The published Vault 1.7.3 is the one plugin tried on this host: it enables, and `vault-info` answers as on Paper. Check it against the built server:
+The published Vault 1.7.3 enables and `vault-info` answers as on Paper, and the published Simple Welcome Message greets a joining player. TAB 6.3.0 enables from the command line. Check the first two against the built server:
 
 ```sh
-bun tools/fetch-paper.ts                                  # Paper 1.21.1 and Vault, once
-JAVA_HOME=<jdk 21> bun tools/plugin-check.ts              # start the server, run vault-info
+bun tools/fetch-paper.ts                                  # Paper 1.21.1 and the two plugins, once
+JAVA_HOME=<jdk 21> bun tools/plugin-check.ts              # start the server, run vault-info, join
 ```
 
 Regenerate `mc-proto/bukkit_host_classes.blood` after editing the Java with `bun blood-server/bukkit-host/generate.ts`.

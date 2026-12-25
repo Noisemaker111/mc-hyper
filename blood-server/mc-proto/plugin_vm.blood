@@ -26,13 +26,13 @@ pub struct PluginRuntime {
     /// Names of the plugins that are enabled.
     priv enabled: Set<str>
     /// The joined players the VM was last told about.
-    priv online_key: str
+    priv online: Vec<str>
     priv event_cursor: u64
 }
 
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
 pub fn PluginRuntime.empty() -> PluginRuntime {
-    PluginRuntime { vm: jvm.Vm.new(), started: false, enabled: Set.new(), online_key: "", event_cursor: 0u64 }
+    PluginRuntime { vm: jvm.Vm.new(), started: false, enabled: Set.new(), online: [], event_cursor: 0u64 }
 }
 
 /// Eight big-endian bytes as a Java `long` (two's complement).
@@ -238,6 +238,8 @@ priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str)
     // The application class loader reads `META-INF/services` and resources from `java.class.path`.
     rt.vm.set_sys_prop("java.class.path", std.text.join(jars, ":"))
     rt.vm.set_classpath(move cp)
+    // The server is what keeps running: a plugin's background thread must not hold a host call open.
+    rt.vm.state.green.embedded = true
     let booted = try jvm.boot_jdk(mut rt.vm)
     if booted is .Err(err) {
         return "the JDK did not start: ${jvm.fmt_jvm_err(err)}"
@@ -336,7 +338,7 @@ pub fn PluginRuntime.start(
                 rt.enabled.insert(host.plugins[i].name.clone())
                 let name: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, host.plugins[i].name)]
                 match rt.call("listeners", "(Ljava/lang/String;)I", name.view_of(), PLUGIN_COMMAND_OPS).0 {
-                    .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) get no events yet",
+                    .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) get join and quit events only",
                     _ => "enabled",
                 }
             } else {
@@ -354,26 +356,36 @@ pub fn PluginRuntime.is_enabled(rt: PluginRuntime, plugin: str) -> bool {
     rt.enabled.contains(plugin)
 }
 
-/// Tells the VM who is online (name, UUID), when that changed.
+/// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
 ///
-/// @derived org/bukkit/Server.getOnlinePlayers
+/// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent
 priv fn PluginRuntime.sync_online(mut rt: PluginRuntime, online: [(str, Vec<u8>)]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let names: Vec<str> = []
     for player in online {
         names.push(player.0.clone())
     }
-    let key = std.text.join(names, "\n")
-    if key == rt.online_key {
-        return
+    let known = std.mem.replace(mut rt.online, [])
+    for name in known.view_of() {
+        if !names.contains(name.clone()) {
+            let left: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, name.clone())]
+            let quit = rt.call("quit", "(Ljava/lang/String;)V", left.view_of(), PLUGIN_COMMAND_OPS)
+            if !quit.1.is_empty() {
+                rt.vm.state.world.event_log.push("plugin quit event for $name failed: ${quit.1}")
+            }
+        }
     }
-    rt.online_key = move key
-    let _cleared = rt.call("clearOnline", "()V", [], PLUGIN_COMMAND_OPS)
     for player in online {
-        let high = java_long(player.1, 0u64)
-        let low = java_long(player.1, 8u64)
-        let join_args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, player.0), .Long { v: high }, .Long { v: low }]
-        let _joined = rt.call("join", "(Ljava/lang/String;JJ)V", join_args.view_of(), PLUGIN_COMMAND_OPS)
+        if !known.contains(player.0.clone()) {
+            let high = java_long(player.1, 0u64)
+            let low = java_long(player.1, 8u64)
+            let join_args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, player.0), .Long { v: high }, .Long { v: low }]
+            let joined = rt.call("join", "(Ljava/lang/String;JJ)V", join_args.view_of(), PLUGIN_COMMAND_OPS)
+            if !joined.1.is_empty() {
+                rt.vm.state.world.event_log.push("plugin join event for ${player.0} failed: ${joined.1}")
+            }
+        }
     }
+    rt.online = move names
 }
 
 /// One server tick of the plugin scheduler.

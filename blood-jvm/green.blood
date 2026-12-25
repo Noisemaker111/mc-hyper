@@ -71,6 +71,10 @@ pub struct Green {
     pub switches: u64
     /// When a running thread was last made to give way.
     pub sliced_at: u64
+    /// A host calls methods of a program that has no `main` to outlive: a call returns when its own thread does.
+    pub embedded: bool
+    /// Names of the non-daemon threads already reported as stopped at a call's return.
+    pub stopped: Set<str>
 }
 
 /// @derived JVMS §2.5.1 one `pc` and stack per thread
@@ -80,6 +84,8 @@ pub fn Green.new() -> Green {
         monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
         switches: 0u64,
         sliced_at: 0u64,
+        embedded: false,
+        stopped: Set.new(),
     }
 }
 
@@ -206,7 +212,7 @@ priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool needs { AotBridgeC } {
 
 /// Whether the VM exits only after the suspended thread `i` has finished.
 /// @derived java/lang/Thread.isDaemon
-priv fn green_holds_exit(vm: Vm, i: u64) -> bool {
+fn green_holds_exit(vm: Vm, i: u64) -> bool {
     let thread = vm.state.green.threads.view_of()[i]
     thread.slot == 1u32 || !thread_is_daemon(vm, thread.thread_ref)
 }
@@ -221,6 +227,9 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             if green_holds_exit(vm, i) { holding += 1u64 }
         }
         if holding == 0u64 { return .None }
+        if vm.state.green.embedded && !(for t in vm.state.green.threads.view_of() { if t.slot == 1u32 { break true } } else { false }) {
+            return .None
+        }
         let due = 0u64
         let watched: Vec<i64> = []
         for i in 0u64..vm.state.green.threads.len() {
@@ -247,6 +256,8 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             fail .TypeMismatch { detail: "deadlock: all $blocked Java threads are blocked with nothing to wake them" }
         }
         if watched.is_empty() && due > now { AotBridgeC.green_idle_ns(due - now) }
+        // Every thread is waiting, so no safepoint will see a `kill -3`; the signal ends the sleep above.
+        if AotBridgeC.posix_dump_wanted() != 0i64 { dump_threads(vm) }
     }
 }
 
@@ -304,6 +315,18 @@ priv fn green_retire(mut vm: Vm) {
     vm.state.green.current = 0u32
 }
 
+/// An embedded call ends its other threads too; a non-daemon one had work a JVM would have kept running.
+/// @derived JVMS §5.7 Java virtual machine exit
+priv fn report_stopped(mut vm: Vm) {
+    for i in 0u64..vm.state.green.threads.len() {
+        if !green_holds_exit(vm, i) || vm.state.green.threads.view_of()[i].slot == 1u32 { continue }
+        let name = thread_name(vm, vm.state.green.threads.view_of()[i].thread_ref)
+        if vm.state.green.stopped.contains(name.clone()) { continue }
+        vm.state.green.stopped.insert(name.clone())
+        vm.state.world.event_log.push("[MC Hyper] thread \"$name\" does not keep running after the call that started it returns")
+    }
+}
+
 /// Run `class_id.method_idx` as the primordial thread, then every thread until none but daemons remain.
 /// @derived JVMS §5.7 Java virtual machine exit
 pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
@@ -316,6 +339,7 @@ pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> n
     // The base is this frame: everything the scheduler and the threads push below it is per thread.
     AotBridgeC.green_base(mut vm.state.green.epoch)
     let out = try green_schedule(mut vm, class_id, method_idx, 0u64)
+    if vm.state.green.embedded { report_stopped(mut vm) }
     // Daemons left suspended end with the VM.
     while vm.state.green.threads.len() > 0u64 {
         let left = vm.state.green.threads.pop() catch { NotFound => break }

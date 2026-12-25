@@ -473,6 +473,16 @@ pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
                 .OptionalObj { idx: oidx } => jval_hashcode(heap.optionals.view_of()[oidx.to_u64()], heap)
                 .ClassObj { idx: cidx } => java_string_hash(heap.class_objs.view_of()[cidx.to_u64()])
                 .PathObj { idx: pidx } => java_string_hash(nio_normalize_path(heap.paths.view_of()[pidx.to_u64()]))
+                // Members equal by what they name hash by it, as `Field`, `Method` and `Constructor` do.
+                .ReflectFieldObj { idx: fidx } => {
+                    let f = heap.reflect_fields.view_of()[fidx.to_u64()]
+                    java_string_hash(format_java_class_name(plain_name(f.owner))) ^ java_string_hash(f.name)
+                }
+                .ReflectMethodObj { idx: midx } => {
+                    let m = heap.reflect_methods.view_of()[midx.to_u64()]
+                    let owner = java_string_hash(format_java_class_name(plain_name(m.owner)))
+                    if m.name == "<init>" { owner } else { owner ^ java_string_hash(m.name) }
+                }
                 _ => identity_hash(id)
             }
         }

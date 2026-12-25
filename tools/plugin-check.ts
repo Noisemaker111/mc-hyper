@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-// Starts the built server on a real Paper 1.21.1 folder holding the published Vault.jar and runs its command over RCON.
-// The expected lines are what Paper on HotSpot prints for the same folder.
+// Starts the built server on a real Paper 1.21.1 folder holding the published Vault and Simple Welcome Message jars,
+// runs Vault's command over RCON and joins a player. The expected lines are what Paper on HotSpot prints.
 // Run: bun tools/fetch-paper.ts once, then JAVA_HOME=<jdk 21> bun tools/plugin-check.ts [--server <mchyper-blood>]
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -13,7 +13,7 @@ const paper = process.env.MC_PAPER_1211_DIR ?? join(homedir(), ".mmt/mc-hyper/pa
 const blood = existsSync(join(homedir(), ".blood/bin/blood")) ? join(homedir(), ".blood/bin/blood") : "blood";
 const flag = process.argv.indexOf("--server");
 let server = flag > 0 ? process.argv[flag + 1] : "";
-if (!existsSync(join(paper, "plugins/Vault.jar"))) throw new Error(`no Paper folder at ${paper}: run bun tools/fetch-paper.ts`);
+if (!existsSync(join(paper, "plugins/WelcomeMessage.jar"))) throw new Error(`no Paper folder at ${paper}: run bun tools/fetch-paper.ts`);
 
 const work = mkdtempSync(join(tmpdir(), "plugin-check-"));
 if (!server) {
@@ -24,7 +24,7 @@ if (!server) {
 const dir = join(work, "server");
 mkdirSync(join(dir, "plugins"), { recursive: true });
 for (const name of ["libraries", "versions"]) symlinkSync(join(paper, name), join(dir, name), "junction");
-copyFileSync(join(paper, "plugins/Vault.jar"), join(dir, "plugins/Vault.jar"));
+for (const jar of ["Vault.jar", "WelcomeMessage.jar"]) copyFileSync(join(paper, "plugins", jar), join(dir, "plugins", jar));
 writeFileSync(join(dir, "eula.txt"), "eula=true\n");
 const port = await freePort();
 writeFileSync(join(dir, "server.properties"),
@@ -51,14 +51,17 @@ try {
     "[Vault] Permission: SuperPerms [SuperPerms]", "[Vault] Chat: None [null]"];
   if (said !== expected.join("\n") && said !== expected.join("")) throw new Error(`vault-info said ${JSON.stringify(said)}`);
   if (!log.includes("[info/Vault] Enabled Version 1.7.3-b131")) throw new Error("Vault did not log that it enabled");
+  // Two commands: the welcome can arrive while the first one's reply is awaited.
   const joined = await runProbe(parseArgs(["--host", "127.0.0.1", "--port", String(port), "--mode", "play",
-    "--protocol", "767", "--cmd", "vault-info", "--timeout-ms", "30000"]));
-  if (!joined.chat?.includes("do not have permission")) throw new Error(`a non-op player's vault-info said ${JSON.stringify(joined.chat)}`);
+    "--protocol", "767", "--cmd", "vault-info", "--cmd", "vault-info", "--timeout-ms", "30000"]));
+  const chat = (joined.systemChat ?? []).join("\n");
+  if (!chat.includes("Welcome to the server ")) throw new Error(`the join event sent no welcome: ${JSON.stringify(chat)}`);
+  if (!chat.includes("do not have permission")) throw new Error(`a non-op player's vault-info said ${JSON.stringify(chat)}`);
   await rcon.cmd("stop");
   rcon.close();
   const code = await child.exited;
   if (code !== 0) throw new Error(`server stopped with ${code}`);
-  console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op was refused (server ready in ${readyS} s)`);
+  console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op got Welcome Message's greeting and was refused (server ready in ${readyS} s)`);
 } catch (error) {
   console.error(log.slice(-4000));
   throw error;

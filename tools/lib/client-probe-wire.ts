@@ -222,7 +222,7 @@ export function extractSystemChatText(payload: Buffer): string {
     } catch { /* fall through to scan */ }
   }
   const text = payload.toString("utf8");
-  const runs = text.match(/[\x20-\x7e]{4,}/g) ?? [];
+  const runs = text.match(/[\x20-\x7e\n§]{4,}/g) ?? []; // a chat message can hold several lines and § colours
   runs.sort((a, b) => b.length - a.length);
   return runs[0] ?? "";
 }

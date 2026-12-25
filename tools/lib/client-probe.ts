@@ -88,6 +88,8 @@ export type ProbeResult = {
   slotPackets?: number;
   elapsedMs: number;
   chat?: string;
+  /** Every system chat message seen in play, command replies or not. */
+  systemChat?: string[];
   terrainReady?: boolean;
   keepaliveAcked?: boolean;
   cmdReply?: string;
@@ -645,6 +647,7 @@ async function runOneProbe(
     let keepaliveAcked = false;
     let sentPlay = false;
     let chat = "";
+    const systemChat: string[] = [];
     const cmdReplies: string[] = [];
     let awaitingCmd = false;
     let spawnX = 0;
@@ -814,6 +817,7 @@ async function runOneProbe(
           dimPosSyncSeen = true;
         }
       } else if (p.id === 0x6c) {
+        systemChat.push(extractSystemChatText(p.payload));
         if (opts.testDim && dimSent && !dimChatSeen && !awaitingCmd) {
           const text = extractSystemChatText(p.payload);
           if (!text.trim()) throw new ProbeError(`empty system chat reply for /dim ${opts.testDim}`);
@@ -848,6 +852,7 @@ async function runOneProbe(
           slotPackets,
           elapsedMs: Date.now() - started,
           chat,
+          systemChat,
           terrainReady,
           keepaliveAcked,
           cmdReply: "OK",
@@ -896,6 +901,7 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
     slotPackets: Math.min(...results.map((r) => r.slotPackets ?? 0)),
     elapsedMs,
     chat: results[0].chat,
+    systemChat: results[0].systemChat,
     terrainReady: results.every((r) => r.terrainReady),
     keepaliveAcked: results.every((r) => r.keepaliveAcked),
     cmdReply: opts.mode === "play" ? "OK" : "SKIP",
