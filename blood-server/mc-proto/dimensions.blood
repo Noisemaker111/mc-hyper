@@ -29,14 +29,6 @@ pub fn dim_resource_name(dim: u8) -> str {
     }
 }
 
-/// Region subdirectory under `<world_dir>` for `dim`.
-pub fn dim_region_subdir(dim: u8) -> str {
-    match dim {
-        1u8 => "DIM-1/region",
-        2u8 => "DIM1/region",
-        _ => "region",
-    }
-}
 
 pub fn dim_min_y(dim: u8) -> i32 {
     if dim == DIM_OVERWORLD { mc_world.CHUNK_MIN_Y } else { 0i32 }
@@ -64,16 +56,9 @@ pub fn parse_dimension_name(raw: str) -> Option<u8> {
     }
 }
 
-priv fn dim_region_dir_path(world_dir: str, dim: u8) -> str {
-    let sub: str = dim_region_subdir(dim)
-    if world_dir.ends_with("/") {
-        "${world_dir}${sub}"
-    } else {
-        "${world_dir}/${sub}"
-    }
-}
+priv fn dim_region_dir_path(world_dir: str, dim: u8) -> str needs { std.sys.Fs } { std.path.join(dimension_dir(world_dir, dim), "region") }
 
-fn dim_region_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str {
+fn dim_region_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str needs { std.sys.Fs } {
     "${dim_region_dir_path(world_dir, dim)}/r.${rp.rx}.${rp.rz}.mca"
 }
 
@@ -157,6 +142,7 @@ pub fn DimWorld.ensure_chunk_loaded(
                             mut raw_buf,
                         )
                         if dec_res is .Ok(_) {
+                            read_old_chunk(mut raw_buf, false, mut books)
                             let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)

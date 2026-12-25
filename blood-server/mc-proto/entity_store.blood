@@ -4,13 +4,10 @@
 namespace mc_proto
 
 /// @derived net/minecraft/world/level/dimension/DimensionType.getStorageFolder
-priv fn entities_dir_path(world_dir: str, dim: u8) -> str {
-    let sub: str = if dim == DIM_NETHER { "DIM-1/entities" } else if dim == DIM_END { "DIM1/entities" } else { "entities" }
-    std.path.join(world_dir, sub)
-}
+priv fn entities_dir_path(world_dir: str, dim: u8) -> str needs { std.sys.Fs } { std.path.join(dimension_dir(world_dir, dim), "entities") }
 
 /// @derived net/minecraft/world/level/chunk/storage/RegionFileStorage.getRegionFile
-priv fn entities_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str {
+priv fn entities_file_path(world_dir: str, dim: u8, rp: mc_world.RegionPos) -> str needs { std.sys.Fs } {
     std.path.join(entities_dir_path(world_dir, dim), "r.${rp.rx}.${rp.rz}.mca")
 }
 
@@ -104,6 +101,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
     let scratch = std.compress.deflate.InflateScratch.new()
     let raw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
     if (try anvil.decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw)) is .Ok(_) {
+        if mc_world.stored_version(raw.view_of()) != DROP_IN_DATA_VERSION { host.books.held_back = "mobs" }
         if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
             host.disk_items_loaded += hydrate_disk_entities_into(
                 ents.view_of(),

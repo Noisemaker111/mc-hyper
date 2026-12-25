@@ -617,7 +617,7 @@ pub fn compound_int_or(c: anvil.NbtCompound, key: str, fallback: i32) -> i32 {
     }
 }
 
-priv fn compound_long_or(c: anvil.NbtCompound, key: str, fallback: i64) -> i64 {
+pub fn compound_long_or(c: anvil.NbtCompound, key: str, fallback: i64) -> i64 {
     let .Some(idx) = c.find_index(key) else { return fallback }
     match c.entries[idx].tag {
         .Long { v } => v,
@@ -643,7 +643,7 @@ pub fn compound_str_or(c: anvil.NbtCompound, key: str, fallback: str) -> str {
     }
 }
 
-/// Parses a real Vanilla 1.21.1 `level.dat` (GZip-compressed or raw NBT) via `blood-anvil`.
+/// What a real `level.dat` (gzipped or raw NBT) says of its world, whatever release wrote it.
 pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError } {
     if bytes.len() < 3u64 {
         fail anvil.NbtError.Truncated
@@ -659,7 +659,11 @@ pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError
         out.push_bytes(bytes)
         move out
     }
-    let root = anvil.decode_nbt(raw.view_of())?
+    level_info(anvil.decode_nbt(raw.view_of())?)?
+}
+
+/// @derived net/minecraft/world/level/storage/PrimaryLevelData.parse
+pub fn level_info(root: anvil.NbtRoot) -> LevelDatInfo fails { anvil.NbtError } {
     let .Some(didx) = root.value.find_index("Data") else {
         fail anvil.NbtError.InvalidTag { id: 0u8 }
     }
@@ -682,7 +686,7 @@ pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError
         spawn_z: compound_int_or(data, "SpawnZ", 0),
         world_age: compound_long_or(data, "Time", 0i64),
         day_time: compound_long_or(data, "DayTime", 1000i64),
-        data_version: compound_int_or(data, "DataVersion", DATA_VERSION_1_21_1),
+        data_version: compound_int_or(data, "DataVersion", 0),
         world_seed,
         has_seed,
     }

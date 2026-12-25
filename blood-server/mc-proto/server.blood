@@ -197,8 +197,16 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
     }
 }
 
+/// Says that nothing is written, and why.
+///
+/// @derived net/minecraft/server/MinecraftServer.saveAllChunks
+priv fn tell_held_back(host: WorldHost) needs { std.sys.Stdio } {
+    if !host.books.held_back.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: world is READ-ONLY, changes are not saved: it holds ${host.books.held_back} from another release, which are not converted yet") }
+}
+
 /// @derived net/minecraft/server/MinecraftServer.saveAllChunks
 priv fn save_maps(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    tell_held_back(host)
     if !host.world_read_only && !host.block_entities.maps.save() { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save maps") }
     if !host.world_read_only && !host.loot.save_sequences(host.world_dir) { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save random sequences") }
     if !host.world_read_only && !host.scores.save(host.world_dir) { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save the scoreboard") }
@@ -873,7 +881,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         }
     }
     if !pack_dir.is_empty() {
-        host.playerdata_dir = std.path.join(cfg.world_dir, "playerdata")
+        host.playerdata_dir = players_dir(cfg.world_dir)
         host.operators = read_operators(pack_dir)
         let jar: str = game_jar(pack_dir)
         std.sys.Stdio.eprintln(if host.overworld_gen.router.structures is .Some(lib) { "mchyper-blood: structures from ${lib.templates.len()} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
@@ -886,7 +894,9 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     }
     host.local_only = pack_dir.is_empty() && ip == std.sys.Ipv4Addr.LOCALHOST
     host.world_read_only = !read_only_reason.is_empty() && !write_world
-    if host.world_read_only {
+    host.hold_back()
+    tell_held_back(host)
+    if host.world_read_only && host.books.held_back.is_empty() {
         std.sys.Stdio.eprintln("mchyper-blood: world is READ-ONLY, changes are not saved: ${read_only_reason} (--write-world overrides)")
     }
     if cfg.initial_mobs > 0u64 {

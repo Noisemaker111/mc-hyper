@@ -170,6 +170,8 @@ pub linear struct WorldHost {
     pub plugins: PluginHost
     /// Drop-in safety: keep edits in memory and never write the world folder.
     pub world_read_only: bool
+    /// The world was begun before 1.18, when the ground stopped at 0.
+    pub low_ground: bool = false
     /// Drop-in safety: joining a real server must not mint the standalone starter blocks.
     /// Drop-in mode: `<world>/playerdata`, else `""` (standalone starter inventory).
     pub playerdata_dir: str
@@ -225,15 +227,9 @@ priv fn abs_i32(v: i32) -> i32 {
     if v < 0 { -v } else { v }
 }
 
-priv fn region_dir_path(world_dir: str) -> str {
-    if world_dir.ends_with("/") {
-        "${world_dir}region"
-    } else {
-        "${world_dir}/region"
-    }
-}
+priv fn region_dir_path(world_dir: str) -> str needs { std.sys.Fs } { std.path.join(dimension_dir(world_dir, DIM_OVERWORLD), "region") }
 
-fn region_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
+fn region_file_path(world_dir: str, rp: mc_world.RegionPos) -> str needs { std.sys.Fs } {
     "${region_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
 }
 
@@ -489,6 +485,7 @@ pub fn WorldHost.load_or_generate(
     let init_world_age: i64 = 0i64
     let init_day_time: i64 = 1000i64
     let init_day_count: i64 = 0i64
+    let low_ground = false
     let effective_seed: i64 = seed.to_i64()
 
     let lpath: str = level_dat_path(world_dir)
@@ -496,9 +493,9 @@ pub fn WorldHost.load_or_generate(
         std.sys.IoError { .. } => false,
     }
     if has_ld {
-        let lbytes = try std.sys.Fs.read(lpath)
-        if lbytes is .Ok(raw_ld) {
-            let parsed_ld = try mc_world.parse_level_dat_bytes(raw_ld.view_of())
+        if read_level(world_dir) is .Some(level) {
+            low_ground = begun_low(level)
+            let parsed_ld = try mc_world.level_info(level)
             if parsed_ld is .Ok(info) {
                 spawn_block_x = info.spawn_x
                 spawn_block_z = info.spawn_z
@@ -617,6 +614,7 @@ pub fn WorldHost.load_or_generate(
                     mut raw_buf,
                 )
                 if dec_res is .Ok(_) {
+                    read_old_chunk(mut raw_buf, true, mut books)
                     let parsed_chunk: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
                     if parsed_chunk is .Some(c) {
                         disk_chunk = .Some(move c)
@@ -646,6 +644,7 @@ pub fn WorldHost.load_or_generate(
                     mut raw_buf,
                 )
                 if edec is .Ok(_) {
+                    if mc_world.stored_version(raw_buf.view_of()) != DROP_IN_DATA_VERSION { books.held_back = "mobs" }
                     let ents_res = try mc_world.decode_entities_chunk_nbt(raw_buf.view_of())
                     if ents_res is .Ok(ents) {
                         disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut mobs, mut drops, mut preserved_entity_nbt, mut books, mut mech)
@@ -789,6 +788,7 @@ pub fn WorldHost.load_or_generate(
         mods: ModRuntimeHost.empty(),
         pack: ModPack.empty(),
         plugins: PluginHost.empty(),
+        low_ground,
         world_read_only: false,
         playerdata_dir: "",
         save_players_requested: false,
@@ -863,6 +863,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                             mut raw_buf,
                         )
                         if dec_res is .Ok(_) {
+                            read_old_chunk(mut raw_buf, true, mut host.books)
                             let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), host.books.pack.blocks)
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
@@ -879,6 +880,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         }
 
         hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
+        host.hold_back()
     }
 
     let from_disk: bool = disk_chunk.is_some()
@@ -1039,6 +1041,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
     if dim == DIM_NETHER {
         let had: bool = host.nether.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
+        host.hold_back()
         if !had && !used_wg && idx < host.nether.chunk_cache.len() && host.nether.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
             keep_saved_ticks(mut host.tick_sched, DIM_NETHER, cp, host.nether.chunk_cache[idx].base_nbt_bytes.view_of())
         }
@@ -1052,6 +1055,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
     if dim == DIM_END {
         let had: bool = host.the_end.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
+        host.hold_back()
         if !had && !used_wg && idx < host.the_end.chunk_cache.len() && host.the_end.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
             keep_saved_ticks(mut host.tick_sched, DIM_END, cp, host.the_end.chunk_cache[idx].base_nbt_bytes.view_of())
         }

@@ -1,9 +1,16 @@
-/// Clients before 1.17 hold heights 0 to 255, so their world is the server's lifted by the depth
-/// below 0: they see -64 to 191. This moves every packet's heights and writes the packets whose
+/// Clients before 1.17 hold heights 0 to 255, so their overworld is the server's lifted by the depth
+/// below 0: they see -64 to 191. A world begun before 1.18, the Nether and the End have nothing down
+/// there and stay where they are. This moves every packet's heights and writes the packets whose
 /// shape depends on the lower, shorter world.
 namespace refract
 
-pub const LOW_LIFT: i64 = 64
+const LOW_LIFT: i64 = 64
+
+/// How far this client's world lies above the server's.
+pub fn low_lift(s: Session) -> i64 { if s.dimension == "minecraft:overworld" && !s.low_ground { LOW_LIFT } else { 0 } }
+
+/// The server's section, counted from its lowest, that is this client's section 0.
+pub fn low_first(s: Session) -> u64 { if s.dimension == "minecraft:overworld" && s.low_ground { 4 } else { 0 } }
 
 /// Moves the height of a position field (a packet's `y`, or a block position's) by `by`.
 pub fn lift(mut d: Doc, at: u32, by: i64) {
@@ -13,15 +20,17 @@ pub fn lift(mut d: Doc, at: u32, by: i64) {
     }
 }
 
-priv fn lift_packet(mut d: Doc, name: str, root: u32) {
+priv fn lift_packet(s: Session, mut d: Doc, name: str, root: u32) {
+    let by = low_lift(s)
+    if by == 0 { return }
     // A relative position keeps its offset: only absolute heights are lifted.
     if name == "position" && !(d.find(root, "flags") is .Some(f) && d.num(f, "y") == 0) { return }
     let direct = name == "position" || name == "entity_teleport" || name == "spawn_entity" || name == "vehicle_move"
         || name == "spawn_entity_experience_orb" || name == "explosion" || name == "world_particles" || name == "face_player"
-    if direct { lift(mut d, root, LOW_LIFT) }
+    if direct { lift(mut d, root, by) }
     // A positional sound counts in eighths of a block.
-    if name == "sound_effect" { lift(mut d, root, LOW_LIFT * 8) }
-    if d.find(root, "location") is .Some(l) { lift(mut d, l, LOW_LIFT) }
+    if name == "sound_effect" { lift(mut d, root, by * 8) }
+    if d.find(root, "location") is .Some(l) { lift(mut d, l, by) }
 }
 
 /// The title packets as one packet with an action number, as before 1.17.
@@ -50,11 +59,12 @@ priv fn title(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
 priv fn light_packet(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let body = std.bytes.Bytes.with_capacity(65536)
     let out = d.object()
+    let first = low_first(s)
     for pair in [("skyLightMask", "skyLight", "emptySkyLightMask"), ("blockLightMask", "blockLight", "emptyBlockLightMask")] {
         let (mask_name, data_name, empty_name) = pair
         let mask: i64 = 0
         for i in 0..18u64 {
-            if light_of(d, root, mask_name, data_name, i) is .Some(l) {
+            if light_of(d, root, mask_name, data_name, first + i) is .Some(l) {
                 mask = mask | (1 << i.to_i64())
                 put_var(mut body, 2048)
                 for k in 0..2048u64 {
@@ -62,7 +72,7 @@ priv fn light_packet(t: Tables, mut s: Session, mut d: Doc, root: u32) {
                 }
             }
         }
-        let empty: i64 = if d.find(root, empty_name) is .Some(e) && d.count(e) > 0 { d.as_int(d.at(e, 0)) & 0x3ffff } else { 0 }
+        let empty: i64 = if d.find(root, empty_name) is .Some(e) && d.count(e) > 0 { (d.as_int(d.at(e, 0)) >> first.to_i64()) & 0x3ffff } else { 0 }
         d.set_int(out, mask_name, mask)
         d.set_int(out, empty_name, empty)
     }
@@ -181,26 +191,27 @@ pub fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
     if t.proto >= P_1_14 { light_packet(t, mut s, mut d, root) }
     let low = low_world(t.proto)
     let height: u64 = if low { 16 } else { sections.states.len() }
+    let first: u64 = if low { low_first(s) } else { 0 }
     let body = std.bytes.Bytes.with_capacity(65536)
     let mask: i64 = 0
     let biomes: Vec<i64> = []
     for k in 0..height {
         for c in 0..64u64 {
-            let server: i64 = if k < sections.biomes.len() { sections.biomes[k][c].to_i64() } else { 0 }
+            let server: i64 = if first + k < sections.biomes.len() { sections.biomes[first + k][c].to_i64() } else { 0 }
             biomes.push(if server >= 0 && server.to_u64() < s.biome_map.len() { s.biome_map[server.to_u64()].to_i64() } else { 1 })
         }
-        if k >= sections.states.len() || sections.counts[k] == 0 { continue }
+        if first + k >= sections.states.len() || sections.counts[first + k] == 0 { continue }
         mask = mask | (1 << k.to_i64())
         let values: Vec<u64> = Vec.with_capacity<u64>(4096)
-        for n in 0..4096 { values.push(t.block(sections.states[k][n].to_i64()).to_u64()) }
-        put_section(mut body, values, sections.counts[k], t.proto)
-        if t.proto < P_1_14 { put_section_light(mut body, d, root, k, s.dimension == "minecraft:overworld") }
+        for n in 0..4096 { values.push(t.block(sections.states[first + k][n].to_i64()).to_u64()) }
+        put_section(mut body, values, sections.counts[first + k], t.proto)
+        if t.proto < P_1_14 { put_section_light(mut body, d, root, first + k, s.dimension == "minecraft:overworld") }
     }
     let kept = d.list()
     if d.find(root, "blockEntities") is .Some(list) {
         let x = d.num(root, "x") * 16
         let z = d.num(root, "z") * 16
-        let lift_by: i64 = if low { LOW_LIFT } else { 0 }
+        let lift_by: i64 = if low { low_lift(s) } else { 0 }
         for i in 0..d.count(list) {
             let e = d.at(list, i)
             let packed = d.find(e, "_") ?? e
@@ -243,7 +254,7 @@ pub fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
 pub fn column_records(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let .Some(at) = d.find(root, "chunkCoordinates") else { return }
     let .Some(list) = d.find(root, "records") else { return }
-    let base = d.num(at, "y") * 16 + LOW_LIFT
+    let base = d.num(at, "y") * 16 + low_lift(s)
     let records = d.list()
     for i in 0..d.count(list) {
         let v = d.as_int(d.at(list, i))
@@ -263,7 +274,7 @@ pub fn column_records(t: Tables, mut s: Session, mut d: Doc, root: u32) {
 
 /// Moves a packet's heights, and handles the ones shaped by the old world; true when done with it.
 pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool fails { Bad } {
-    lift_packet(mut d, name, root)
+    lift_packet(s, mut d, name, root)
     if name == "set_title_text" || name == "set_title_subtitle" || name == "action_bar" || name == "set_title_time" || name == "clear_titles" {
         title(t, mut s, name, mut d, root)
         return true
@@ -280,7 +291,7 @@ pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u3
         column_records(t, mut s, mut d, root)
     } else if name == "multi_block_change" {
         let .Some(at) = d.find(root, "chunkCoordinates") else { return true }
-        let y = d.num(at, "y") + LOW_LIFT / 16
+        let y = d.num(at, "y") + low_lift(s) / 16
         if y < 0 || y > 15 { return true }
         d.set_int(at, "y", y)
         return false
