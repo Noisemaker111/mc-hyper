@@ -202,6 +202,11 @@ const S2C_LIGHT_UPDATE: i32 = 0x2a
 /// @derived net/minecraft/world/level/lighting/LightEngine.MAX_LEVEL
 priv const LIGHT_REACH: i32 = 15
 
+/// How many chunks' light is kept for the next change: all round one block, and as many again.
+///
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.CACHE_SIZE
+priv const LIGHT_SEEN_MAX: u64 = 18u64
+
 /// Whether the chunk is among those a player holds and one beside it is not: only there does the client need telling of
 /// light, which it works out for itself elsewhere.
 ///
@@ -317,14 +322,20 @@ priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(
     let west: i32 = cp.x * 16 - 16
     let north: i32 = cp.z * 16 - 16
     let mine: Vec<(mc_world.BlockPos, u16)> = []
+    let reached: bool = false
     let low: i32 = std.i32.MAX
     let high: i32 = std.i32.MIN
     for m in all {
         if m.0 != dim || m.1.x < west || m.1.x >= west + 48 || m.1.z < north || m.1.z >= north + 48 { continue }
         mine.push((m.1, m.2))
+        // The chunk is told of what changes in it and in the one block round it.
+        let off_x: i32 = std.num.max(0, std.num.max(west + 15 - m.1.x, m.1.x - west - 32))
+        let off_z: i32 = std.num.max(0, std.num.max(north + 15 - m.1.z, m.1.z - north - 32))
+        reached = reached || off_x + off_z < LIGHT_REACH
         low = std.num.min(low, m.1.y)
         high = std.num.max(high, m.1.y)
     }
+    if !reached { return [] }
     let floor: i32 = std.i32.MAX
     for n in 0i32..9 {
         let at = mc_world.ChunkPos { x: cp.x + n % 3 - 1, z: cp.z + n / 3 - 1 }
@@ -351,8 +362,29 @@ priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(
     }
     let was = now.clone()
     was.put_back(moves.view_of())
-    was.run(host.light_props, sky)
-    now.run(host.light_props, sky)
+    // Mostly it is as it was left the last time, and is not lit again.
+    let known: Option<u64> = .None
+    for i in 0u64..host.updates.light_seen.len() {
+        if host.updates.light_seen[i].dim == dim && host.updates.light_seen[i].cp == cp { known = .Some(i) }
+    }
+    let lit: bool = false
+    if known is .Some(i) {
+        if host.updates.light_seen[i].sky == sky && host.updates.light_seen[i].volume.same_blocks(was) {
+            was = host.updates.light_seen[i].volume.clone()
+            lit = true
+        }
+    }
+    if !lit { was.run(host.light_props, sky) }
+    now.relight(was, host.light_props, moves.view_of(), sky)
+    let next: SeenLight = SeenLight { dim, cp, sky, volume: now.clone() }
+    if known is .Some(i) {
+        host.updates.light_seen[i] = next
+    } else if host.updates.light_seen.len() < LIGHT_SEEN_MAX {
+        host.updates.light_seen.push(next)
+    } else {
+        host.updates.light_seen[host.updates.light_at] = next
+        host.updates.light_at = (host.updates.light_at + 1u64) % LIGHT_SEEN_MAX
+    }
     let masks: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
     let data: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
     let counts: [i32; 2] = [0, 0]

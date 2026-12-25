@@ -283,6 +283,110 @@ pub fn LightVolume.put_back(mut v: LightVolume, moves: [LightMove]) {
     }
 }
 
+/// Whether both hold the same blocks at the same height, so that they are lit the same.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.hasDifferentLightProperties
+pub fn LightVolume.same_blocks(v: LightVolume, o: LightVolume) -> bool {
+    v.base_section == o.base_section && v.sections == o.sections && v.states.view_of() == o.states.view_of()
+}
+
+/// The light of `was`, which is lit, carried over to `now`, which differs from it only at `moves`: what light came from a
+/// changed block is taken away, and what is beside it shines in again.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.runLightUpdates
+pub fn LightVolume.relight(mut now: LightVolume, was: LightVolume, p: LightProps, moves: [LightMove], has_sky: bool) {
+    let height: u64 = now.sections * 16u64
+    let lit: Vec<u32> = []
+    now.block = was.block.clone()
+    let out: Vec<u32> = []
+    for m in moves { out.push(queued(m.x, m.y, m.z)) }
+    darken(mut now.block, out.view_of(), mut lit, height)
+    let seeds: Vec<u32> = []
+    for at in lit.view_of() {
+        let i: u64 = cell(at)
+        let emits: u8 = (p.table[now.states[i].to_u64()] & 15u64).to_u8()
+        if emits > now.block[i] { now.block[i] = emits }
+        if now.block[i] > 1u8 { seeds.push(at) }
+    }
+    spread(mut now.block, now.states.view_of(), p.table.view_of(), mut seeds, height)
+    if !has_sky { return }
+    now.sky = was.sky.clone()
+    out.clear()
+    lit.clear()
+    let open: Vec<u32> = []
+    for m in moves {
+        out.push(queued(m.x, m.y, m.z))
+        let c: u64 = m.z * LIGHT_SPAN + m.x
+        let (before, after): (u64, u64) = (open_down_to(was, p, c, height), open_down_to(now, p, c, height))
+        for y in before..after { out.push(queued(m.x, y, m.z)) }
+        for y in after..before { open.push(queued(m.x, y, m.z)) }
+        if m.y >= after { open.push(queued(m.x, m.y, m.z)) }
+    }
+    darken(mut now.sky, out.view_of(), mut lit, height)
+    for at in open.view_of() {
+        now.sky[cell(at)] = 15u8
+        lit.push(at)
+    }
+    spread(mut now.sky, now.states.view_of(), p.table.view_of(), mut lit, height)
+}
+
+/// The place in the volume's arrays of a queued cell.
+///
+/// @derived net/minecraft/core/SectionPos.sectionRelativePos
+priv fn cell(at: u32) -> u64 {
+    let a: u64 = at.to_u64()
+    (a >> 12u32) * LIGHT_AREA + ((a >> 6u32) & 63u64) * LIGHT_SPAN + (a & 63u64)
+}
+
+/// The lowest cell of column `c` that the open sky reaches; `height` when it reaches none.
+///
+/// @derived net/minecraft/world/level/lighting/ChunkSkyLightSources.findLowestSourceY
+priv fn open_down_to(v: LightVolume, p: LightProps, c: u64, height: u64) -> u64 {
+    let y: u64 = height
+    let above: u64 = 0u64
+    while y > 0u64 {
+        let here: u64 = p.table[v.states[(y - 1u64) * LIGHT_AREA + c].to_u64()]
+        if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) { break }
+        above = here
+        y -= 1u64
+    }
+    y
+}
+
+/// Takes away the light at `from` and all that may have come from it. What it leaves lit beside that is put in `lit`, as is
+/// every darkened cell, which may shine by itself.
+///
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateDecrease
+priv fn darken(mut light: Vec<u8>, from: [u32], mut lit: Vec<u32>, height: u64) {
+    let queue: Vec<(u32, u8)> = []
+    for at in from {
+        queue.push((at, light[cell(at)]))
+        light[cell(at)] = 0u8
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let (at, level) = queue[head]
+        head += 1u64
+        let a: u64 = at.to_u64()
+        lit.push(at)
+        for dir in 0u64..6u64 {
+            let x1: u64 = (a & 63u64) + LIGHT_STEP_X[dir]
+            let y1: u64 = (a >> 12u32) + LIGHT_STEP_Y[dir]
+            let z1: u64 = ((a >> 6u32) & 63u64) + LIGHT_STEP_Z[dir]
+            if x1 == 0u64 || y1 == 0u64 || z1 == 0u64 || x1 > LIGHT_SPAN || y1 > height || z1 > LIGHT_SPAN { continue }
+            let beside: u32 = queued(x1 - 1u64, y1 - 1u64, z1 - 1u64)
+            let held: u8 = light[cell(beside)]
+            if held == 0u8 { continue }
+            if held < level {
+                light[cell(beside)] = 0u8
+                queue.push((beside, held))
+            } else {
+                lit.push(beside)
+            }
+        }
+    }
+}
+
 /// The middle chunk's held sections that stock's engine writes to in going from one light to the other, a bit for each. It
 /// first takes away all the light that may have come from a changed block, then lights again, and either tells of a section,
 /// also of the one beside the block written.
