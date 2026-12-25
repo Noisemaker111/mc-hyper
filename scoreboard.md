@@ -501,3 +501,5 @@ With the method handle and member hashing fixes, the same 31-mod Forge 47.4.28 s
 ## Blood JVM: the modded mod scan boots again (2026-12-25, Contabo 12-core)
 
 The 43-mod NeoForge server (`run-pack`, ATM10 mod jars) had stopped about 19 s into boot, in mod scanning, since `keep compiled frames through allocation and host calls`: compiled code resolved an `anewarray` element class on top of its own live frames, which can run a Java class loader over them. It now takes only a site the interpreter's step has resolved. The same boot runs the whole 108 s it was given without a failure, to Minecraft's bootstrap with MixinExtras initialised; it has not been run to `Done` since. All conformance programs match.
+
+On a NeoForge server `blood-mixin` is not what weaves: every logged run loaded `woven=0` classes, while the pack's own Sponge Mixin changed up to 2,549 (`PACK_WOVEN`). `run-pack` no longer pre-weaves NeoForge packs (3-4 s of each first boot). The [mixin scan](docs/mixin-scan.md) therefore measures the weaver on the `run-woven`/AOT path only, not what a modded server runs.
