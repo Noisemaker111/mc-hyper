@@ -332,7 +332,7 @@ pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn find_player_slot_by_name(slots: [SessionSlot], name: str) -> Option<u64> {
+fn find_player_slot_by_name(slots: [SessionSlot], name: str) -> Option<u64> {
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.username == name {
             return .Some(i)
@@ -561,6 +561,10 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
     for i in 0u64..slots[tidx].conn.hotbar.len() {
         if !slots[tidx].conn.hotbar[i].is_empty() { removed += slots[tidx].conn.hotbar[i].count }
         slots[tidx].conn.hotbar[i] = ItemStack.empty()
+    }
+    for i in 0u64..ARMOR_SLOTS {
+        if !slots[tidx].conn.armor[i].is_empty() { removed += 1 }
+        slots[tidx].conn.armor[i] = ItemStack.empty()
     }
     sync_container_window(mut slots[tidx].conn, 0u8, books)
     let name = slots[tidx].conn.username.clone()
@@ -911,6 +915,8 @@ pub fn execute_admin_command(
         reply = experience_command(tokens.view_of(), mut slots)
     } else if head == "gamerule" {
         reply = gamerule_command(tokens.view_of(), mut slots, mut host)
+    } else if head == "damage" {
+        reply = damage_command(tokens.view_of(), mut slots)
     } else if head == "clear" || head == "kill" {
         reply = clear_or_kill(actor_idx_opt, tokens.view_of(), mut slots, host.books)
     } else if head == "give" {

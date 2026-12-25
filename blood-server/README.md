@@ -17,7 +17,7 @@ Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood 
 
 ### Players
 
-On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving keeps every tag the server does not model: armour, off-hand, and item components on stacks that did not change. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gap: there is no Mojang authentication.
+On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving keeps every tag the server does not model: the off-hand, and item components on stacks that did not change. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gap: there is no Mojang authentication.
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 
@@ -27,7 +27,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 | Suite | What it does |
 | --- | --- |
-| `play` (default) | Joins, compares every streamed section, walks, sprints and jumps without a correction, breaks, places and picks up, checks reach, uses a chest, sign, crafting table, furnace, anvil, enchanting table and villager, drops and picks up the named, enchanted sword, reads a book on a lectern, restarts the server, and has stock's server reopen the saved world |
+| `play` (default) | Joins, compares every streamed section, walks, sprints and jumps without a correction, breaks, places and picks up, checks reach, uses a chest, sign, crafting table, furnace, anvil, enchanting table and villager, drops and picks up the named, enchanted sword, reads a book on a lectern, wears a chestplate through a hit, restarts the server, and has stock's server reopen the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
 | `dims` | Builds, digs, picks up, leaves an item lying and fills a chest in the Nether and the End, lights and walks through a real Nether portal, restarts (the player logs back into the Nether, the items, clock and rain are still there), and reopens in stock |
 | `duo` | Two clients at once: player list, walking, placing, digging, arm swing, held item, sneaking, a shared chest, a punch, and leaving |
@@ -105,6 +105,7 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `random_ticks.blood` — deterministic zero-alloc Vanilla random block ticks (`randomTickSpeed`, default `3` blocks/section/tick + `/gamerule randomTickSpeed`) driving crop growth (`wheat`, `carrots`, `potatoes`, `beetroots`), farmland hydration, sapling-to-tree growth, grass/mycelium spread & opaque decay, leaf decay (no log within 6 steps through leaves), ice melt near warm light, plus zero-alloc natural `clear`/`rain`/`thunder` weather transitions (`GameEvent 0x22`).
   - `trading_and_stations.blood` — Protocol-767 Villager trading (`Interact` -> `OpenScreen` merchant `type=19` + `MerchantOffers 0x2D` + `SelectTrade 0x2D` + trade execution/XP).
   - `anvil_enchant.blood` — stock anvil combining and enchanting-table offers, seeded like `java.util.Random`.
+  - `armor.blood` — the four worn slots: putting pieces on, armour and Protection against hits, wear, shift-clicks in the player's own window and `/damage`.
   - `lectern.blood` — a book put on a lectern, read a page at a time, taken back and saved with its page.
   - `wire_slot.blood` — the item stack a client sends, with its custom name, enchantments, wear and potion.
   - `end_boss.blood` — full Vanilla 1.21.1 Ender Dragon boss fight (`BossEvent 0x0A` purple boss bar, 10 End Crystals atop real `blood-worldgen` Phase 3 obsidian pillars with `SetEntityData 0x58` healing beams, crystal destruction feedback damage, circling/perching flight AI, Dragon defeat `200 -> 0 HP` awarding 12,000 XP via `AddExperienceOrb 0x02` + `SetExperience 0x5C`, activating the central bedrock exit portal back to Overworld, and placing `minecraft:dragon_egg` at `(0, 67, 0)` persisted to `DIM1/region/*.mca`).

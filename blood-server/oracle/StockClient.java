@@ -1196,6 +1196,23 @@ public class StockClient {
             }
         }
 
+        // Armour goes on by use, takes its share of a hit and wears by a quarter of it.
+        command("give " + NAME + " minecraft:iron_chestplate 1");
+        pump(500);
+        int plate = hotbarWith(Items.IRON_CHESTPLATE);
+        check(plate >= 0, "the chestplate is in the hotbar");
+        if (plate >= 0) {
+            hold(plate);
+            play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, 0));
+            check(until(3000, () -> inventory[6].is(Items.IRON_CHESTPLATE) && inventory[36 + heldSlot].isEmpty()), "using it puts it on");
+            pump(1000);
+            float before = health;
+            command("damage " + NAME + " 10 minecraft:mob_attack");
+            check(until(3000, () -> health < before), "the blow lands");
+            check(Math.abs(before - health - 9.52f) < 0.01f, "the plate takes its share: " + before + " -> " + health);
+            check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
+        }
+
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
         command("give " + NAME + " minecraft:lectern 1");
         command("give " + NAME + " minecraft:writable_book 1");

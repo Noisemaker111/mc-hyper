@@ -227,6 +227,15 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.loaded_slots[slot] = slot_print(state)
         conn.hotbar[slot] = state
     }
+    conn.loaded_armor.clear()
+    for i in 0u64..ARMOR_SLOTS {
+        conn.armor[i] = ItemStack.empty()
+        for t in inventory_list(data).view_of() {
+            let .Compound { compound: c } = t else { continue }
+            if pd_int(c, "Slot") == .Some(103i64 - i.to_i64()) { conn.armor[i] = read_slot(c, mut books) }
+        }
+        conn.loaded_armor.push(slot_print(conn.armor[i]))
+    }
     for t in ender_list(data).view_of() {
         let .Compound { compound: c } = t else { continue }
         let slot: i64 = pd_int(c, "Slot") ?? -1i64
@@ -324,7 +333,7 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
     for t in saved {
         if inventory_slot(t) is .Some(slot) {
             originals[slot] = .Some(t.clone())
-        } else {
+        } else if armor_entry(t).is_none() {
             others.push(t.clone())
         }
     }
@@ -393,7 +402,27 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
     for t in others.view_of() {
         items.push(t.clone())
     }
+    for i in 0u64..ARMOR_SLOTS {
+        let was: str = if i < conn.loaded_armor.len() { conn.loaded_armor[i].clone() } else { "" }
+        if slot_print(conn.armor[i]) == was {
+            for t in saved {
+                if armor_entry(t) == .Some(i) { items.push(t.clone()) }
+            }
+        } else if !conn.armor[i].is_empty() {
+            items.push(slot_tag(103u64 - i, conn.armor[i], books))
+        }
+    }
     items
+}
+
+/// Which worn slot an `Inventory` entry is; stock numbers feet 100 up to head 103.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.load
+priv fn armor_entry(tag: anvil.NbtTag) -> Option<u64> {
+    let .Compound { compound: c } = tag else { return .None }
+    let slot: i64 = pd_int(c, "Slot") ?? -1i64
+    if slot < 100i64 || slot > 103i64 { return .None }
+    .Some((103i64 - slot).to_u64())
 }
 
 /// Writes `conn` back into its playerdata file, keeping the previous one as `.dat_old`.

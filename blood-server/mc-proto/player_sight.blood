@@ -53,14 +53,19 @@ priv fn held_stack(conn: ConnState) -> ItemStack {
     if hs < conn.hotbar.len() { conn.hotbar[hs] } else { ItemStack.empty() }
 }
 
-/// What `conn` holds in its main hand, as the players watching it are told.
+/// What `conn` holds and wears, as the players watching it are told: main hand, then feet to head.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket.write
 priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, conn.entity_id)
-    out.push_byte(0u8)
+    out.push_byte(0x80u8)
     write_wire_slot(mut out, held_stack(conn), books)
+    for i in 0u64..ARMOR_SLOTS {
+        let slot: u8 = (2u64 + i).to_u8()
+        out.push_byte(if i + 1u64 < ARMOR_SLOTS { slot | 0x80u8 } else { slot })
+        write_wire_slot(mut out, conn.armor[ARMOR_SLOTS - 1u64 - i], books)
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -88,7 +93,17 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
         let eid: i32 = slots[i].conn.entity_id
         let held: ItemStack = held_stack(slots[i].conn)
-        if held != slots[i].conn.shown_held {
+        let dressed = false
+        for a in 0u64..ARMOR_SLOTS {
+            if slots[i].conn.armor[a] == slots[i].conn.shown_armor[a] { continue }
+            slots[i].conn.shown_armor[a] = slots[i].conn.armor[a]
+            slots[i].conn.inv_state_id += 1
+            let sid: i32 = slots[i].conn.inv_state_id
+            let own = encode_container_set_slot_stack(0u8, sid, 5i16 + a.to_i16(), slots[i].conn.armor[a], books)
+            send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, own.view_of())
+            dressed = true
+        }
+        if held != slots[i].conn.shown_held || dressed {
             slots[i].conn.shown_held = held
             let pkt = equipment_packet(slots[i].conn, books)
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
@@ -106,7 +121,10 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, books: BookStore) {
-    if !held_stack(slots[target].conn).is_empty() {
+    let worn: bool = for a in 0u64..ARMOR_SLOTS {
+        if !slots[target].conn.armor[a].is_empty() { break true }
+    } else { false }
+    if worn || !held_stack(slots[target].conn).is_empty() {
         let pkt = equipment_packet(slots[target].conn, books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
     }

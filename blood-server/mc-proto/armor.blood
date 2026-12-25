@@ -1,0 +1,178 @@
+/// Worn armour: the four slots, putting pieces on, what they take off a hit and how they wear.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
+namespace mc_proto
+
+/// Head, chest, legs, feet: inventory window slots 5..8.
+pub const ARMOR_SLOTS: u64 = 4u64
+priv const DAMAGE_TYPE_GENERIC: i32 = 17
+
+/// The worn slot `item_id` goes in.
+///
+/// @derived net/minecraft/world/item/ArmorItem$Type
+priv fn armor_slot(item_id: i32) -> Option<u64> {
+    let name: str = item_name_1211(item_id)
+    if name.ends_with("_helmet") { return .Some(0u64) }
+    if name.ends_with("_chestplate") || name == "elytra" { return .Some(1u64) }
+    if name.ends_with("_leggings") { return .Some(2u64) }
+    if name.ends_with("_boots") { return .Some(3u64) }
+    .None
+}
+
+/// Defence points and toughness of one piece; nothing for what is not armour.
+///
+/// @derived net/minecraft/world/item/ArmorMaterials
+priv fn defence_of(item_id: i32) -> (i32, i32) {
+    let .Some(at) = armor_slot(item_id) else { return (0, 0) }
+    let name: str = item_name_1211(item_id)
+    if name == "elytra" { return (0, 0) }
+    let points: [i32; 4] = if name.starts_with("leather_") {
+        [1, 3, 2, 1]
+    } else if name.starts_with("chainmail_") {
+        [2, 5, 4, 1]
+    } else if name.starts_with("golden_") {
+        [2, 5, 3, 1]
+    } else if name.starts_with("diamond_") || name.starts_with("netherite_") {
+        [3, 8, 6, 3]
+    } else {
+        [2, 6, 5, 2]
+    }
+    let toughness: i32 = if name.starts_with("diamond_") { 2 } else if name.starts_with("netherite_") { 3 } else { 0 }
+    (points[at], toughness)
+}
+
+/// What is left of `damage` after the worn pieces and their Protection.
+///
+/// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
+pub fn armor_absorb(conn: ConnState, damage: f32, source: i32) -> f32 {
+    if source == DAMAGE_TYPE_GENERIC_KILL || source == DAMAGE_TYPE_STARVE { return damage }
+    let armor: i32 = 0
+    let toughness: i32 = 0
+    let protection: i32 = 0
+    for piece in conn.armor.view_of() {
+        if piece.is_empty() { continue }
+        let (points, tough) = defence_of(piece.item_id)
+        armor += points
+        toughness += tough
+        protection += enchant_level(piece.data, ENCHANT_PROTECTION)
+    }
+    let after: f32 = damage
+    // `/damage`'s default kind goes through armour as if it were not there.
+    if source != DAMAGE_TYPE_GENERIC {
+        let cut: f32 = armor.to_f32() - damage / (2.0f32 + toughness.to_f32() / 4.0f32)
+        let least: f32 = armor.to_f32() * 0.2f32
+        if cut < least { cut = least }
+        if cut > 20.0f32 { cut = 20.0f32 }
+        after = damage * (1.0f32 - cut / 25.0f32)
+    }
+    after * (1.0f32 - std.num.min(protection, 20).to_f32() / 25.0f32)
+}
+
+/// Each armour piece loses a quarter of the hit, at least one point; Unbreaking spares some.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.doHurtEquipment
+pub fn wear_armor(mut conn: ConnState, damage: f32, source: i32) {
+    if source == DAMAGE_TYPE_GENERIC_KILL || source == DAMAGE_TYPE_STARVE || source == DAMAGE_TYPE_GENERIC { return }
+    let points: i32 = std.num.max(1, floor_f64_i32((damage / 4.0f32).to_f64()))
+    let r = JavaRandom.new(conn.entity_id * 31 + conn.inv_state_id)
+    for i in 0u64..ARMOR_SLOTS {
+        let piece: ItemStack = conn.armor[i]
+        let (defence, _) = defence_of(piece.item_id)
+        let max: i32 = max_damage(piece.item_id)
+        if piece.is_empty() || defence == 0 || max == 0 { continue }
+        let unbreaking: i32 = enchant_level(piece.data, ENCHANT_UNBREAKING)
+        let lost: i32 = points
+        if unbreaking > 0 {
+            for _ in 0i32..points {
+                if java_next_int(mut r, 5 * unbreaking + 5) < 2 * unbreaking { lost -= 1 }
+            }
+        }
+        piece.data.damage += lost
+        conn.armor[i] = if piece.data.damage >= max { ItemStack.empty() } else { piece }
+    }
+}
+
+/// Using a piece in hand puts it on, taking off what was there.
+///
+/// @derived net/minecraft/world/item/Equipable.swapWithEquipmentSlot
+pub fn equip_held(mut conn: ConnState, books: BookStore) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
+    let .Some(slot) = armor_slot(conn.hotbar[at].item_id) else { return false }
+    let worn: ItemStack = conn.armor[slot]
+    conn.armor[slot] = conn.hotbar[at]
+    conn.hotbar[at] = worn
+    sync_hotbar_slot(mut conn, at, books)
+    true
+}
+
+/// The clicks of the player's own window that concern armour or move a stack across it: its four
+/// slots, and shift-click, which wears a piece or swaps a stack between the hotbar and the rows.
+///
+/// @derived net/minecraft/world/inventory/InventoryMenu.quickMoveStack
+pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
+    if pkt.slot >= 5i16 && pkt.slot <= 8i16 {
+        let at: u64 = pkt.slot.to_u64() - 5u64
+        let worn: ItemStack = conn.armor[at]
+        if pkt.mode == 0 {
+            let held: ItemStack = conn.carried
+            if held.is_empty() || held.count == 1 && armor_slot(held.item_id) == .Some(at) {
+                conn.armor[at] = held
+                conn.carried = worn
+            }
+        } else if pkt.mode == 1 && !worn.is_empty() {
+            let (added, _) = hotbar_add_stack(mut conn.hotbar, worn)
+            if added > 0 { conn.armor[at] = ItemStack.empty() }
+        } else if pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 {
+            let key: u64 = pkt.button.to_u64()
+            let other: ItemStack = conn.hotbar[key]
+            if other.is_empty() || other.count == 1 && armor_slot(other.item_id) == .Some(at) {
+                conn.armor[at] = other
+                conn.hotbar[key] = worn
+            }
+        }
+        return true
+    }
+    if pkt.mode != 1 || pkt.slot < 9i16 || pkt.slot > 44i16 { return false }
+    let from: u64 = if pkt.slot >= 36i16 { pkt.slot.to_u64() - 36u64 } else { pkt.slot.to_u64() }
+    let moving: ItemStack = conn.hotbar[from]
+    if moving.is_empty() { return true }
+    if armor_slot(moving.item_id) is .Some(to) && conn.armor[to].is_empty() {
+        conn.armor[to] = moving
+        conn.hotbar[from] = ItemStack.empty()
+        return true
+    }
+    // Hotbar to the main rows, the main rows to the hotbar: like stacks first, then room.
+    let (first, last): (u64, u64) = if from < 9u64 { (9u64, 36u64) } else { (0u64, 9u64) }
+    for empties in 0u64..2u64 {
+        for i in first..last {
+            if moving.count <= 0 { break }
+            let there: ItemStack = conn.hotbar[i]
+            if empties == 0u64 {
+                if there.is_empty() || there.item_id != moving.item_id || there.data != moving.data { continue }
+                let n: i32 = std.num.min(item_max_stack(moving.item_id) - there.count, moving.count)
+                if n <= 0 { continue }
+                conn.hotbar[i].count += n
+                moving.count -= n
+            } else if there.is_empty() {
+                conn.hotbar[i] = moving
+                moving.count = 0
+            }
+        }
+    }
+    conn.hotbar[from] = if moving.count <= 0 { ItemStack.empty() } else { moving }
+    true
+}
+
+/// `/damage <player> <amount> [type]`; only `minecraft:mob_attack` is told apart from the default.
+///
+/// @derived net/minecraft/server/commands/DamageCommand.damage
+pub fn damage_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+    if tokens.len() < 3u64 { return "Usage: /damage <player> <amount> [type]" }
+    let .Some(target) = find_player_slot_by_name(slots.view_of(), tokens[1]) else { return "No entity was found" }
+    let amount: f64 = std.num.parse_f64(tokens[2]) catch {
+        std.Malformed { .. } => return "Expected a number",
+    }
+    let kind: i32 = if tokens.len() >= 4u64 && tokens[3] == "minecraft:mob_attack" { DAMAGE_TYPE_MOB_ATTACK } else { DAMAGE_TYPE_GENERIC }
+    if apply_damage_to_player(mut slots, target, amount.to_f32(), kind, 0, "died") { "Killed the player" } else { "Damaged the player" }
+}
