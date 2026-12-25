@@ -1,0 +1,239 @@
+/// Inlining in the register compiler: a small callee with no calls of its own is compiled into its caller's code at
+/// the call, behind a check of the receiver's class (for a virtual or interface call) and of room for its frame. Its
+/// stack continues the caller's registers, a parameter it never stores to stays in the register the argument was
+/// in, and its returns hand the value to the caller's next slot. Where it would leave, it first becomes a frame of
+/// its own (`jr_leave`), so the interpreter, or the callee's own compiled code, carries on in it.
+namespace jvm
+
+/// Bytecode bytes a callee may have to be inlined.
+const JIT_INLINE_BYTES: u64 = 48u64
+
+/// Emit every reachable instruction of the scope being emitted. Returns the instructions emitted, and which of them
+/// the interpreter may enter at.
+/// @derived JVMS §6.5 instructions
+priv fn jr_body(mut g: JitRegs, code: [u8], sites: [JitSite], locals: u64) -> (Vec<u64>, Vec<bool>) {
+    let n = code.len()
+    let ml = g.s.flow.max_locals
+    let wanted: Vec<bool> = []
+    for _ in 0u64..n {
+        g.s.labels.push(JIT_NOT_NATIVE)
+        g.s.skip.push(false)
+        wanted.push(false)
+    }
+    let starts: Vec<u64> = []
+    let pc: u64 = 0u64
+    let next_site: u64 = 0u64
+    while pc < n {
+        let len = jit_insn_len(code, pc)
+        if len == 0u64 || pc + len > n { return ([], []) }
+        while next_site < sites.len() && sites[next_site].pc < pc { next_site += 1u64 }
+        if g.s.flow.depth.view_of()[pc] != JT_UNREACHED && !g.s.skip.view_of()[pc] {
+            g.s.labels[pc] = g.out.len().to_u32()
+            starts.push(pc)
+            if g.s.flow.join.view_of()[pc] {
+                for i in 0u64..ml { g.s.clean[i] = false }
+            }
+            let has_site = next_site < sites.len() && sites[next_site].pc == pc
+            let site = if has_site { sites[next_site] } else { JitSite { pc, kind: 0u8, cell: 0u64, argc: 0u64, wide: 0u64, tag: 0i32, bits: 0u64 } }
+            wanted[pc] = jr_insn(mut g, code, pc, len, site, has_site, locals)
+        }
+        pc += len
+    }
+    (starts, wanted)
+}
+
+/// Point the scope's branches at their targets; false when one has no code.
+/// @derived Intel SDM vol. 2 (Jcc)
+priv fn jr_patch_fixes(mut g: JitRegs) -> bool {
+    let fixes = std.mem.take(mut g.s.fixes)
+    for f in fixes.view_of() {
+        let label = g.s.labels.view_of()[f.target]
+        if label == JIT_NOT_NATIVE { return false }
+        patch_rel(mut g.out, f.at, label.to_u64())
+    }
+    true
+}
+
+/// The callee to inline at `pc`, as an index in `g.inlines`; past the end when there is none.
+/// @derived JVMS §6.5 invoke
+priv fn jr_inline_at(g: JitRegs, pc: u64) -> u64 {
+    for k in 0u64..g.inlines.len() {
+        if g.inlines.view_of()[k].pc == pc && !g.inlines.view_of()[k].code.is_empty() { return k }
+    }
+    g.inlines.len()
+}
+
+/// Homes for the callee's locals. A parameter it never stores to keeps the register its argument is in; other
+/// locals of one type take registers neither the caller nor the stack uses, the most used first.
+/// @derived JVMS §2.6.1 local variables; Intel SDM vol. 1 (registers)
+priv fn jr_inline_homes(g: JitRegs, code: [u8], f: JitFlow, pc: u64, argc: u64, wide: u64) -> Vec<u8> {
+    let ml = f.max_locals
+    let n = code.len()
+    let homes: Vec<u8> = []
+    let types: Vec<u8> = []
+    let stored: Vec<bool> = []
+    let uses: Vec<u64> = []
+    for _ in 0u64..ml {
+        homes.push(JR_MEMORY)
+        types.push(0xfeu8)
+        stored.push(false)
+        uses.push(0u64)
+    }
+    let pc_at: u64 = 0u64
+    while pc_at < n {
+        let len = jit_insn_len(code, pc_at)
+        if f.depth.view_of()[pc_at] != JT_UNREACHED {
+            for i in 0u64..ml {
+                let t = f.locals.view_of()[pc_at * ml + i]
+                if t != JT_TOP {
+                    let held = types.view_of()[i]
+                    if held == 0xfeu8 { types[i] = t } else if held != t { types[i] = 0xfdu8 }
+                }
+            }
+            let at = jr_local_index(code, pc_at)
+            if at < ml {
+                uses[at] = uses.view_of()[at] + 1u64
+                let op = code[pc_at]
+                let inner = if op == 0xc4u8 { code[pc_at + 1u64] } else { op }
+                if (inner >= 0x36u8 && inner <= 0x4eu8) || inner == 0x84u8 { stored[at] = true }
+            }
+        }
+        pc_at += if len == 0u64 { 1u64 } else { len }
+    }
+    let taken: Vec<u8> = []
+    let d = jr_depth(g, pc)
+    let slot: u64 = 0u64
+    for a in 0u64..argc {
+        let arg = jr_stack(g, pc, d - argc + a, 0i32)
+        if slot < ml && !stored.view_of()[slot] && types.view_of()[slot] == arg.t && arg.home != JR_MEMORY {
+            homes[slot] = arg.home
+            taken.push(arg.home)
+        }
+        slot += if (wide >> a) & 1u64 == 1u64 { 2u64 } else { 1u64 }
+    }
+    // Registers nothing else holds while the callee runs.
+    let free: Vec<u8> = []
+    let gpool: [u8; 6] = [8u8, 9u8, 10u8, 11u8, 13u8, 5u8]
+    for r in 0u64..20u64 {
+        let home = if r < 6u64 { gpool[r] } else { JR_XMM + 2u8 + (r - 6u64).to_u8() }
+        if !g.s.homes.contains(home) && !g.gstack.contains(home) && !g.xstack.contains(home) && !taken.contains(home) { free.push(home) }
+    }
+    for _ in 0u64..ml {
+        let best: u64 = std.u64.MAX
+        let best_uses: u64 = 0u64
+        for i in 0u64..ml {
+            if homes.view_of()[i] == JR_MEMORY && types.view_of()[i] < JT_TOP && uses.view_of()[i] > best_uses {
+                best = i
+                best_uses = uses.view_of()[i]
+            }
+        }
+        if best == std.u64.MAX { break }
+        let x = jr_is_x(types.view_of()[best])
+        let pick: u64 = std.u64.MAX
+        for k in 0u64..free.len() {
+            if pick == std.u64.MAX && jr_in_xmm(free.view_of()[k]) == x { pick = k }
+        }
+        // Without a register it stays in its slot; mark it seen so the search moves on.
+        uses[best] = 0u64
+        if pick != std.u64.MAX {
+            homes[best] = free.view_of()[pick]
+            free[pick] = JR_MEMORY
+        }
+    }
+    homes
+}
+
+/// The call at `pc` with the callee `g.inlines[k]` compiled in its place. A receiver of another class, or too
+/// little room for the callee's frame should it need one, takes the call as usual.
+/// @derived JVMS §6.5 invoke, §2.6 frames; Intel SDM vol. 2
+priv fn jr_inline(mut g: JitRegs, k: u64, op: u8, site: JitSite, pc: u64, next: u64, locals: u64) {
+    let d = jr_depth(g, pc)
+    let argc = site.argc
+    let code = std.mem.take(mut g.inlines[k].code)
+    let empty = jr_no_scope()
+    let flow = std.mem.replace(mut g.inlines[k].flow, move empty.flow)
+    let sites = std.mem.take(mut g.inlines[k].sites)
+    let method = g.inlines.view_of()[k].method
+    let expect = g.inlines.view_of()[k].expect
+    let cml = flow.max_locals
+    let cms = flow.max_stack
+    let slow: Vec<u64> = []
+    if expect != JIT_NOT_NATIVE {
+        // The receiver's class: a reference the table lacks leaves to be entered, as any lookup does.
+        let over = jmp_fwd(mut g.out)
+        let stub = g.out.len()
+        jr_exit(mut g, pc)
+        let here = g.out.len()
+        patch_rel(mut g.out, over, here)
+        let receiver = jr_stack(g, pc, d - argc, 0i32)
+        jr_to_gpr(mut g.out, RAX, receiver)
+        emit(mut g.out, [0x89u8, 0xc0u8]) // mov eax, eax
+        jit_lookup(mut g.out, JIT_FIELDS, CC_E, pc, stub)
+        emit(mut g.out, [0x81u8, 0x79u8, 0x18u8]) // cmp dword [rcx + 24], expect
+        emit_u32(mut g.out, expect)
+        slow.push(jcc_fwd(mut g.out, CC_NE))
+    }
+    if op == 0xb7u8 {
+        // A private or super call on null throws at the call, which the usual way does.
+        let receiver = jr_stack(g, pc, d - argc, 0i32)
+        if jr_in_gpr(receiver.home) {
+            rr(mut g.out, 0u8, false, false, 0x85u8, receiver.home, receiver.home) // test r32, r32
+        } else {
+            mem(mut g.out, 0u8, false, false, 0x83u8, 7u8, receiver.base, receiver.disp + 8i32) // cmp dword, 0
+            g.out.push(0u8)
+        }
+        slow.push(jcc_fwd(mut g.out, CC_E))
+    }
+    // Room for one more frame record and the callee's locals and stack, with the interpreter's margins.
+    load64(mut g.out, RAX, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_ROOM * 8u64).to_i32())
+    slow.push(jcc_fwd(mut g.out, CC_AE))
+    mem(mut g.out, 0u8, true, false, 0x8du8, RAX, LOCALS, ((locals + cml) * 16u64 + 4096u64).to_i32())
+    mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_LOCALS_END * 8u64).to_i32())
+    slow.push(jcc_fwd(mut g.out, CC_A))
+    mem(mut g.out, 0u8, true, false, 0x8du8, RAX, TOP, ((g.s.stack_base + d - argc + cms) * 16u64 + 128u64).to_i32())
+    mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_STACK_END * 8u64).to_i32())
+    slow.push(jcc_fwd(mut g.out, CC_A))
+    let clean_before = g.s.clean.clone()
+    // Where the value goes, and where the arguments are, in the caller's layout.
+    if jr_depth(g, next) > d - argc { g.ret = jr_stack(g, next, d - argc, 0i32) }
+    let args: Vec<JitLoc> = []
+    for a in 0u64..argc { args.push(jr_stack(g, pc, d - argc + a, 0i32)) }
+    let homes = jr_inline_homes(g, code.view_of(), flow, pc, argc, site.wide)
+    let gbase: u64 = 0u64
+    let xbase: u64 = 0u64
+    let ms = g.s.flow.max_stack
+    for j in 0u64..d {
+        if jr_is_x(g.s.flow.stack.view_of()[pc * ms + j]) { xbase += 1u64 } else { gbase += 1u64 }
+    }
+    let clean: Vec<bool> = []
+    for _ in 0u64..cml { clean.push(false) }
+    let scope = JitScope { flow: move flow, homes: move homes, labels: [], fixes: [], clean: move clean, skip: [], local_base: g.s.local_base + locals, stack_base: g.s.stack_base + d - argc, gbase: g.s.gbase + gbase, xbase: g.s.xbase + xbase, method, call_pc: pc, call_args: argc, ret_pc: next }
+    let caller = std.mem.replace(mut g.s, move scope)
+    g.outer.push(move caller)
+    let ret_jumps = std.mem.take(mut g.ret_jumps)
+    let slot: u64 = 0u64
+    for a in 0u64..argc {
+        let from = args.view_of()[a]
+        let to = jr_local(g, slot, from.t)
+        jr_move(mut g.out, from, to)
+        slot += if (site.wide >> a) & 1u64 == 1u64 { 2u64 } else { 1u64 }
+    }
+    let (starts, _) = jr_body(mut g, code.view_of(), sites.view_of(), cml)
+    let patched = jr_patch_fixes(mut g)
+    let back = g.outer.pop() ?? jr_no_scope()
+    g.s = move back
+    let here = g.out.len()
+    let returns = std.mem.replace(mut g.ret_jumps, move ret_jumps)
+    for at in returns.view_of() { patch_rel(mut g.out, at, here) }
+    let done = jmp_fwd(mut g.out)
+    let call = g.out.len()
+    for at in slow.view_of() { patch_rel(mut g.out, at, call) }
+    jr_call(mut g, op, site, pc, next, locals)
+    // The two ways meet with the locals as clean as before the call: the inlined body leaves the caller's alone.
+    g.s.clean = clean_before
+    let end = g.out.len()
+    patch_rel(mut g.out, done, end)
+    // A body that could not be emitted fails the method, which the baseline then compiles.
+    if starts.is_empty() || !patched { g.failed = true }
+}

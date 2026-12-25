@@ -126,6 +126,8 @@ Register compiler, first wave (2026-12-25, OVH 8-core, load 8-12 with other jobs
 | `Bench` field / static field / array | 9-13 / 6-7 / 13 | 5-8 / 5 / 5-9 |
 | `Blocks.rebuildCache` (real 1.21.1 server jar, after `Bootstrap.bootStrap`), seconds per pass, one run each side by side | 41.4 / 37.2 / 45.2 | 43.6 / 43.4 / 46.8 |
 
+Second wave, inlining (same day, load 15-22): small hot callees with no calls of their own are compiled into their callers, and a method compiled before its callees were hot is compiled again. Three alternating rounds against the same trunk build: double-math loop 118-153 → 22-29 ns per iteration; `Bench` static call 22-25 → 3-6 ns, virtual 20-44 → 6-9 ns; interface calls through a lambda are not inlined (27-37 ns); field, static field and array as in the first wave. 14/14 conformance runs and 23/23 unit tests with compiling forced on the first call.
+
 HotSpot runs the same `rebuildCache` in 0.43-0.74 s per pass. That routine is not bound by arithmetic: the register compiler does not speed it up. 13/13 conformance programs (14 runs, a new case over NaN compares, long and double stack shuffles, saturating casts and division edges) and 23/23 unit tests match with compiling forced on the first call.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)

@@ -17,7 +17,13 @@ pub struct JitMethod {
     pub max_stack: u64
     /// Its constant-pool instructions, in order, with the cells each reads.
     pub sites: Vec<JitSite>
+    /// The calls its code has the callee compiled into, and how many times the method was compiled before.
+    pub inlined: Vec<u64>
+    pub generation: u32
 }
+
+/// Times a method is compiled again to take in callees that became hot after it was compiled.
+const JIT_GENERATIONS: u32 = 2u32
 
 /// A frame's way into its compiled code: the handle (0 when interpreted) and where its values are. A frame stays on
 /// one green thread, so the addresses hold for as long as it runs.
@@ -101,6 +107,60 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
     sites
 }
 
+/// Whether method `midx` of `cidx` may be compiled into its callers: small, hot, no handlers, and no calls but the
+/// `Math` ones compiled code runs in place (so inlining never recurses).
+/// @derived JVMS §4.7.3 Code, §6.5 invoke
+priv fn jit_inlinable(vm: Vm, cidx: u64, midx: u64) -> bool {
+    if !runs_inline(vm, cidx.to_u32(), midx) { return false }
+    if vm.classes.view_of()[cidx].methods.view_of()[midx].calls < vm.state.jit_after { return false }
+    if !vm.classes.view_of()[cidx].methods.view_of()[midx].exception_table.is_empty() { return false }
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
+    if code.is_empty() || code.len() > JIT_INLINE_BYTES { return false }
+    let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        let len = jit_insn_len(code, pc)
+        if len == 0u64 { return false }
+        let op = code[pc]
+        if op >= 0xb6u8 && op <= 0xbau8 {
+            if op != 0xb8u8 { return false }
+            let idx = read_be_u16(code, pc + 1u64)
+            if idx >= pool.len() { return false }
+            let .MemberRef { owner, name, descriptor, .. } = pool[idx] else { return false }
+            if jit_math_kind(owner, name, descriptor) == 0i32 { return false }
+        }
+        pc += len
+    }
+    true
+}
+
+/// The calls of a method about to be compiled whose callee goes into its code: each one's target as the
+/// interpreter has resolved it, compiled on its own first (its frame is where inlined code goes on when it leaves).
+/// @derived JVMS §5.4.3 resolution, §5.4.6 method selection
+priv fn jit_inlines(mut vm: Vm, cidx: u64, midx: u64, sites: [JitSite]) -> Vec<JitInline> needs { AotBridgeC } {
+    let found: Vec<JitInline> = []
+    for s in sites {
+        if s.kind != SITE_CALL { continue }
+        let op = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[s.pc]
+        let idx = read_be_u16(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), s.pc + 1u64)
+        let cache = site_get(vm.state, cidx, idx)
+        let direct = op == 0xb8u8 || op == 0xb7u8
+        if direct && cache.key != 1u32 { continue }
+        if !direct && (cache.key < 2u32 || cache.key == LEAF_SITE || cache.key == POLY_SITE || cache.key == OBJECT_INIT_SITE) { continue }
+        let callee = cache.cid.to_u64()
+        let slot = cache.slot.to_u64()
+        if callee == cidx && slot == midx { continue }
+        if !jit_inlinable(vm, callee, slot) { continue }
+        let number = jit_force(mut vm, callee, slot)
+        if number == 0u64 { continue }
+        let .Some(flow) = jit_flow(vm, callee, slot) else { continue }
+        let code = vm.classes.view_of()[callee].methods.view_of()[slot].bytecode.clone()
+        let callee_sites = vm.state.jit_methods.view_of()[number - 1u64].sites.clone()
+        found.push(JitInline { pc: s.pc, method: number - 1u64, expect: if direct { JIT_NOT_NATIVE } else { cache.key - 2u32 }, code: move code, sites: move callee_sites, flow: move flow })
+    }
+    found
+}
+
 /// Compile the method now if it has not been tried: 1 + its index in `jit_methods`, or 0.
 /// @derived JVMS §2.6 frames
 priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
@@ -111,17 +171,28 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
     let sites = jit_sites(mut vm, cidx, midx)
+    let inlined: Vec<u64> = []
     // The register compiler first; the baseline takes the methods it leaves.
     let handle = match jit_flow(vm, cidx, midx) {
-        .Some(flow) => jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow)
+        .Some(flow) => {
+            let inlines = jit_inlines(mut vm, cidx, midx, sites.view_of())
+            for inl in inlines.view_of() { inlined.push(inl.pc) }
+            jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow, move inlines)
+        }
         .None => 0u32
+    }
+    if handle != 0u32 {
+        vm.state.jit_registers += 1u64
+        vm.state.jit_inlined += inlined.len()
+    } else {
+        inlined.clear()
     }
     if handle == 0u32 { handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), max_locals) }
     if handle == 0u32 {
         vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
         return 0u64
     }
-    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites })
+    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32 })
     let number = vm.state.jit_methods.len()
     vm.classes[cidx].methods[midx].jit = number.to_u32()
     number
@@ -240,6 +311,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     if vm.classes.view_of()[callee].methods.view_of()[target.1].calls < vm.state.jit_after { return false }
     let compiled = jit_force(mut vm, callee, target.1)
     if compiled == 0u64 { return false }
+    if !vm.state.jit_methods.view_of()[number].inlined.contains(pc) && jit_inlinable(vm, callee, target.1) { jit_recompile(mut vm, number) }
     let handle = vm.state.jit_methods.view_of()[compiled - 1u64].handle
     let max_locals = vm.state.jit_methods.view_of()[compiled - 1u64].max_locals
     let max_stack = vm.state.jit_methods.view_of()[compiled - 1u64].max_stack
@@ -249,10 +321,41 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     true
 }
 
+/// Compile method `number` again, now that a callee of one of its calls can be compiled into it. Its old code stays
+/// valid for the frames and callers that have it; new entries take the new code.
+/// @derived JVMS §2.6 frames
+priv fn jit_recompile(mut vm: Vm, number: u64) needs { AotBridgeC } {
+    let generation = vm.state.jit_methods.view_of()[number].generation
+    if generation >= JIT_GENERATIONS { return }
+    let cidx = vm.state.jit_methods.view_of()[number].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[number].midx
+    vm.classes[cidx].methods[midx].jit = 0u32
+    let fresh = jit_force(mut vm, cidx, midx)
+    if fresh == 0u64 {
+        vm.classes[cidx].methods[midx].jit = (number + 1u64).to_u32()
+        return
+    }
+    vm.state.jit_methods[fresh - 1u64].generation = generation + 1u32
+    vm.state.jit_recompiled += 1u64
+}
+
+/// A frame's way in, moved to the method's newest code when it was compiled again.
+/// @derived JVMS §2.6 frames
+priv fn jit_newest(vm: Vm, jit: JitFrame) -> JitFrame {
+    let m = jit.method
+    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[m].midx
+    let known = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
+    if known == 0u32 || known == JIT_NOT_NATIVE || (known - 1u32).to_u64() == m { return jit }
+    let newer = (known - 1u32).to_u64()
+    JitFrame { handle: vm.state.jit_methods.view_of()[newer].handle, method: newer, locals: jit.locals, stack: jit.stack }
+}
+
 /// Run compiled code from `pc` until the next instruction the interpreter must run. True when that instruction is
 /// in a frame compiled code pushed: `jit_unwind` has to run before anything else.
 /// @derived JVMS §2.6 frames
-priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) -> bool needs { AotBridgeC } fails { JvmError } {
+priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) -> bool needs { AotBridgeC } fails { JvmError } {
+    let jit = jit_newest(vm, frame)
     let locals_start = AotBridgeC.jit_addr(vm.state.locals_buf.view_of())
     vm.state.jit_context[CTX_METHOD] = jit.method
     vm.state.jit_context[CTX_LOCALS] = jit.locals

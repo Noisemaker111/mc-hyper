@@ -48,7 +48,7 @@ priv fn jr_divide(mut g: JitRegs, pc: u64, next: u64, wide: bool, remainder: boo
     if wide { g.out.push(0x48u8) }
     emit(mut g.out, [0x85u8, 0xc9u8]) // test rcx, rcx
     let nonzero = jcc_fwd(mut g.out, CC_NE)
-    jr_exit(mut g, pc, true)
+    jr_exit(mut g, pc)
     let here = g.out.len()
     patch_rel(mut g.out, nonzero, here)
     jr_to_gpr(mut g.out, RAX, a)
@@ -126,7 +126,7 @@ priv fn jr_truncate(mut g: JitRegs, pc: u64, next: u64, double: bool, wide: bool
         emit_u32(mut g.out, 0x80000000u32)
     }
     let fine = jcc_fwd(mut g.out, CC_NE)
-    jr_exit(mut g, pc, true)
+    jr_exit(mut g, pc)
     let here = g.out.len()
     patch_rel(mut g.out, fine, here)
     if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
@@ -291,9 +291,9 @@ priv fn jr_switch(mut g: JitRegs, code: [u8], pc: u64) -> bool {
 /// @derived JVMS §6.5.dup_x2; Intel SDM vol. 2 (MOV, MOVQ)
 priv fn jr_shuffle(mut g: JitRegs, pc: u64, next: u64, op: u8) {
     let d = jr_depth(g, pc)
-    let ms = g.flow.max_stack
+    let ms = g.s.flow.max_stack
     let types: Vec<u8> = []
-    for j in 0u64..d { types.push(g.flow.stack.view_of()[pc * ms + j]) }
+    for j in 0u64..d { types.push(g.s.flow.stack.view_of()[pc * ms + j]) }
     let (k, back) = jt_shuffle(op, types.view_of())
     let scratch: [u8; 4] = [RAX, RCX, RDX, RSI]
     let moves: Vec<bool> = []
@@ -365,6 +365,17 @@ priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
 /// @derived JVMS §6.5.return; Intel SDM vol. 2
 priv fn jr_return(mut g: JitRegs, pc: u64, value: bool) {
     let d = jr_depth(g, pc)
+    if !g.outer.is_empty() {
+        // An inlined body hands its value to the caller's next stack slot and goes on after the call.
+        if value {
+            let v = jr_stack(g, pc, d - 1u64, 0i32)
+            let to = g.ret
+            jr_move(mut g.out, v, to)
+        }
+        let at = jmp_fwd(mut g.out)
+        g.ret_jumps.push(at)
+        return
+    }
     mem(mut g.out, 0u8, true, false, 0x83u8, 7u8, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
     g.out.push(0u8)
     let deeper = jcc_fwd(mut g.out, CC_NE)
@@ -401,16 +412,14 @@ priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, s
     let op = code[pc]
     let d = jr_depth(g, pc)
     let after = jr_depth(g, next)
+    let top = g.s.stack_base + d
     let over = jmp_fwd(mut g.out)
     let stub = g.out.len()
-    jr_spill(mut g, pc, 0u64, d - pops, (d * 16u64).to_i32(), true, true)
-    let leave = jmp_fwd(mut g.out)
-    let to = g.epilogue
-    patch_rel(mut g.out, leave, to)
+    jr_leave(mut g, pc, d - pops, (top * 16u64).to_i32())
     let here = g.out.len()
     patch_rel(mut g.out, over, here)
     jr_spill(mut g, pc, d - pops, d, 0i32, false, false)
-    if d != 0u64 { bump(mut g.out, d.to_i32()) }
+    if top != 0u64 { bump(mut g.out, top.to_i32()) }
     if which == 0u8 {
         if op == 0xbeu8 { jit_array_length(mut g.out, pc, stub) } else if op <= 0x35u8 { jit_array_load(mut g.out, op, pc, stub) } else { jit_array_store(mut g.out, op, pc, stub) }
     } else if which == 1u8 {
@@ -420,7 +429,7 @@ priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, s
     } else {
         jit_type(mut g.out, op == 0xc1u8, site, stub)
     }
-    if after != 0u64 { bump(mut g.out, 0i32 - after.to_i32()) }
+    if g.s.stack_base + after != 0u64 { bump(mut g.out, 0i32 - (g.s.stack_base + after).to_i32()) }
     jr_fill(mut g, next, d - pops, after)
 }
 
@@ -445,7 +454,7 @@ priv fn jr_iinc(mut g: JitRegs, idx: u64, by: i32) {
     let at = jr_local(g, idx, JT_INT)
     if jr_in_gpr(at.home) {
         rr(mut g.out, 0u8, false, false, 0x81u8, 0u8, at.home)
-        g.clean[idx] = false
+        g.s.clean[idx] = false
     } else {
         mem(mut g.out, 0u8, false, false, 0x81u8, 0u8, LOCALS, at.disp + 8i32)
     }
@@ -460,7 +469,7 @@ priv fn jr_local_op(mut g: JitRegs, pc: u64, next: u64, idx: u64, store: bool) {
         let src = jr_stack(g, pc, d - 1u64, 0i32)
         let dst = jr_local(g, idx, src.t)
         jr_move(mut g.out, src, dst)
-        if dst.home != JR_MEMORY { g.clean[idx] = false }
+        if dst.home != JR_MEMORY { g.s.clean[idx] = false }
     } else {
         let dst = jr_stack(g, next, d, 0i32)
         let src = jr_local(g, idx, dst.t)
@@ -527,9 +536,9 @@ priv fn jr_native(mut g: JitRegs, code: [u8], pc: u64, next: u64) -> bool {
         return true
     }
     if op >= 0x94u8 && op <= 0x98u8 {
-        let fuse = next < code.len() && code[next] >= 0x99u8 && code[next] <= 0x9eu8 && !g.flow.join.view_of()[next] && g.flow.depth.view_of()[next] != JT_UNREACHED
+        let fuse = next < code.len() && code[next] >= 0x99u8 && code[next] <= 0x9eu8 && !g.s.flow.join.view_of()[next] && g.s.flow.depth.view_of()[next] != JT_UNREACHED
         if fuse {
-            g.skip[next] = true
+            g.s.skip[next] = true
             jr_fused_compare(mut g, code, pc, next)
         } else {
             jr_compare(mut g, pc, next, op)
@@ -597,7 +606,12 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
         } else if site.kind == SITE_MATH {
             jr_math(mut g, pc, next, site.tag)
         } else if site.kind == SITE_CALL {
-            jr_call(mut g, op, site, pc, next, locals)
+            if !g.outer.is_empty() {
+                jr_exit(mut g, pc)
+                return false
+            }
+            let k = jr_inline_at(g, pc)
+            if k < g.inlines.len() { jr_inline(mut g, k, op, site, pc, next, locals) } else { jr_call(mut g, op, site, pc, next, locals) }
         } else if site.kind == SITE_FIELD {
             jr_template(mut g, code, pc, next, if op == 0xb5u8 { 2u64 } else { 1u64 }, site, 1u8)
         } else if site.kind == SITE_STATIC {
@@ -613,7 +627,7 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
         jr_template(mut g, code, pc, next, pops, site, 0u8)
         return true
     }
-    jr_exit(mut g, pc, false)
+    jr_exit(mut g, pc)
     false
 }
 
@@ -626,67 +640,43 @@ priv fn jr_entry_stub(mut g: JitRegs, pc: u64) {
     emit(mut g.out, [0x48u8, 0x8du8, 0x15u8]) // lea rdx, [rip + code]
     let at = g.out.len()
     emit_u32(mut g.out, 0u32)
-    let label = g.labels.view_of()[pc].to_u64()
+    let label = g.s.labels.view_of()[pc].to_u64()
     patch_rel(mut g.out, at, label)
     let leave = jmp_fwd(mut g.out)
     let to = g.reload
     patch_rel(mut g.out, leave, to)
 }
 
-/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it.
+/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it. `inlines`
+/// are the callees to compile into its calls.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow) -> u32 needs { AotBridgeC } {
+fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>) -> u32 needs { AotBridgeC } {
     let n = code.len()
     let ml = flow.max_locals
-    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), flow: move flow, homes: [], gstack: [], xstack: [], labels: [], fixes: [], clean: [], epilogue: 0u64, reload: 0u64, skip: [] }
+    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, reload: 0u64, inlines: move inlines, ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
+    g.s.flow = move flow
     jr_allocate(code, mut g)
     emit_prologue(mut g.out)
     g.epilogue = g.out.len()
     emit_epilogue(mut g.out)
     g.reload = g.out.len()
     for i in 0u64..ml {
-        let home = g.homes.view_of()[i]
+        let home = g.s.homes.view_of()[i]
         if home != JR_MEMORY {
             let at = jr_local(g, i, if jr_in_xmm(home) { JT_DOUBLE } else { JT_LONG })
             jr_fill_one(mut g.out, at)
         }
     }
     emit(mut g.out, [0xffu8, 0xe2u8]) // jmp rdx
-    let entries: Vec<u32> = []
-    let wanted: Vec<bool> = []
-    for _ in 0u64..n {
-        g.labels.push(JIT_NOT_NATIVE)
-        g.skip.push(false)
-        entries.push(JIT_NOT_NATIVE)
-        wanted.push(false)
-    }
-    let starts: Vec<u64> = []
-    let pc: u64 = 0u64
-    let next_site: u64 = 0u64
-    while pc < n {
-        let len = jit_insn_len(code, pc)
-        if len == 0u64 || pc + len > n { return 0u32 }
-        while next_site < sites.len() && sites[next_site].pc < pc { next_site += 1u64 }
-        if g.flow.depth.view_of()[pc] != JT_UNREACHED && !g.skip.view_of()[pc] {
-            g.labels[pc] = g.out.len().to_u32()
-            starts.push(pc)
-            if g.flow.join.view_of()[pc] {
-                for i in 0u64..ml { g.clean[i] = false }
-            }
-            let has_site = next_site < sites.len() && sites[next_site].pc == pc
-            let site = if has_site { sites[next_site] } else { JitSite { pc, kind: 0u8, cell: 0u64, argc: 0u64, wide: 0u64, tag: 0i32, bits: 0u64 } }
-            wanted[pc] = jr_insn(mut g, code, pc, len, site, has_site, ml)
-        }
-        pc += len
-    }
+    let (starts, wanted) = jr_body(mut g, code, sites, ml)
+    if starts.is_empty() || g.failed { return 0u32 }
     let to = g.epilogue
     emit_exit(mut g.out, n, to)
-    let fixes = std.mem.take(mut g.fixes)
-    for f in fixes.view_of() {
-        let label = g.labels.view_of()[f.target]
-        if label == JIT_NOT_NATIVE { return 0u32 }
-        patch_rel(mut g.out, f.at, label.to_u64())
-    }
+    if !jr_patch_fixes(mut g) { return 0u32 }
+    // Where an inlined call returns is an entry too.
+    for f in g.landings.view_of() { wanted[f.target] = true }
+    let entries: Vec<u32> = []
+    for _ in 0u64..n { entries.push(JIT_NOT_NATIVE) }
     for s in starts.view_of() {
         if wanted.view_of()[s] {
             entries[s] = g.out.len().to_u32()
@@ -695,6 +685,12 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow) -> u3
     }
     let call_entry = if entries.view_of()[0u64] != JIT_NOT_NATIVE { entries.view_of()[0u64] } else { g.out.len().to_u32() }
     if entries.view_of()[0u64] == JIT_NOT_NATIVE { jr_entry_stub(mut g, 0u64) }
+    let landings = std.mem.take(mut g.landings)
+    for f in landings.view_of() {
+        let stub = entries.view_of()[f.target]
+        if stub == JIT_NOT_NATIVE { return 0u32 }
+        patch_rel(mut g.out, f.at, stub.to_u64())
+    }
     jit_drop_short_entries(starts.view_of(), mut entries)
     AotBridgeC.jit_install(g.out.view_of(), entries.view_of(), call_entry)
 }
