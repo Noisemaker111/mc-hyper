@@ -1199,9 +1199,9 @@ priv fn Land.touch(mut l: Land, x: i32, y: i32, z: i32, way: u64) {
     let here = l.block(x, y, z)
     let there = l.block(bx, by, bz)
     let one = l.reshape(here, x, y, z, way, there)
-    if one != here { l.put(x, y, z, one) }
+    if one != here { l.put_shape((x, y, z), one) }
     let two = l.reshape(there, bx, by, bz, way ^ 1u64, one)
-    if two != there { l.put(bx, by, bz, two) }
+    if two != there { l.put_shape((bx, by, bz), two) }
 }
 
 /// The shape a block takes from the one beside it, of the blocks that can be about when trees are planted. Some ask to be looked at
@@ -1240,7 +1240,7 @@ pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, t
         let bare: u16 = if l.is(state, SET_BARE) { state } else { state + 1u16 }
         return if l.is(there, SET_SNOWS) { bare - 1u16 } else { bare }
     }
-    if l.is(state, SET_FALLS) {
+    if l.is(state, SET_FALLS) || is_brushed(state) {
         l.look_again(x, y, z, state)
         return state
     }
@@ -1276,15 +1276,14 @@ pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, t
         return if way == side && !l.is(there, SET_LOG) { 0u16 } else { state }
     }
     if l.is(state, SET_WATERED) { l.run_fluid(x, y, z) }
-    for i in 0u64..FENCES.len() {
-        if way < 2u64 || state < FENCES[i] || state >= FENCES[i] + 32u16 { continue }
-        // The arms of a fence: north, south, west, east, a set bit for one it does not have.
-        let bit: u16 = [8u16, 4u16, 1u16, 16u16][way - 2u64]
-        let bare: u16 = (state - FENCES[i]) | bit
-        return FENCES[i] + (if l.is(there, SET_FENCE_JOINS[way]) { bare - bit } else { bare })
-    }
-    state
+    l.reshape_built(state, x, y, z, way, there)
 }
+
+/// Whether a block is suspicious sand or gravel.
+///
+/// @derived net/minecraft/world/level/block/BrushableBlock.updateShape
+@inline(always)
+pub fn is_brushed(state: u16) -> bool { state >= WELL[3] && state <= WELL[3] + 3u16 || state >= SUSPICIOUS_GRAVEL && state <= SUSPICIOUS_GRAVEL + 3u16 }
 
 /// A vine with the sides it can still hold on by.
 ///

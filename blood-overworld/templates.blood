@@ -29,6 +29,8 @@ pub struct Template {
     packed: Vec<u8>
     raw: Vec<u8>
     pub size: (i32, i32, i32)
+    /// Who is in it: the block they are in, where in it, and where their data is in `raw`.
+    mobs: Vec<((i32, i32, i32), (f64, f64, f64), u64)>
     /// Its blocks, once for each set of materials it comes in, in the order they are put down.
     palettes: Vec<Vec<Cell>>
 }
@@ -43,7 +45,40 @@ pub struct Setting {
     pub pivot: (i32, i32, i32)
     pub box: Box
     pub steps: u64
+    /// What happens to its blocks on the way: 0 those steps; 1 structure blocks stay out, 2 air too; 3 a warm ruin, 4 a cold one; 5 a portal, 6 one without its air.
+    how: u8
+    /// How much of a ruin is left, or how mossy a portal is.
+    wear: f32
+    look: Look
+    /// Whether its blocks hold the water they come to be in.
+    soaks: bool
 }
+
+/// Where a portal stands, and whether it has gone cold.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$Properties
+@derive(Copy)
+struct Look {
+    stand: i32
+    cold: bool
+}
+
+/// A block of a template on its way into the world: where, its state, its data, and what it is filled from and the seed of that.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate$StructureBlockInfo
+@derive(Copy)
+struct Laid {
+    at: (i32, i32, i32)
+    state: u16
+    data: u64
+    loot: Option<u64>
+    seed: i64
+}
+
+/// The folders of templates that are used.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
+const FOLDERS: [str; 5] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/"]
 
 /// Takes the templates out of a server jar.
 ///
@@ -52,9 +87,12 @@ pub fn Land.learn(mut l: Land, jar: worldgen.JarArchive) {
     l.templates.clear()
     for i in 0u64..jar.names.len() {
         let name = jar.names[i]
-        if !name.starts_with("data/minecraft/structure/fossil/") || !name.ends_with(".nbt") { continue }
+        if !name.starts_with("data/minecraft/structure/") || !name.ends_with(".nbt") { continue }
+        let used = false
+        for k in 0u64..FOLDERS.len() { if name[25u64..name.len()].starts_with(FOLDERS[k]) { used = true } }
+        if !used { continue }
         let packed = jar.read_entry(name) catch { _ => continue }
-        l.templates.push(Template { id: name[25u64..name.len() - 4u64].clone(), packed: move packed, raw: [], size: (0i32, 0i32, 0i32), palettes: [] })
+        l.templates.push(Template { id: name[25u64..name.len() - 4u64].clone(), packed: move packed, raw: [], size: (0i32, 0i32, 0i32), mobs: [], palettes: [] })
     }
 }
 
@@ -73,6 +111,26 @@ fn Land.template(mut l: Land, id: str) -> Option<u64> {
 /// @derived net/minecraft/nbt/IntTag
 @inline(always)
 priv fn int_at(raw: [u8], at: u64) -> i32 { std.bytes.load_u32_be(raw, at).cast_signed() }
+
+/// @derived net/minecraft/nbt/DoubleTag
+priv fn real_at(raw: [u8], at: u64) -> f64 { std.f64.from_bits((std.bytes.load_u32_be(raw, at).to_u64() << 32u32) | std.bytes.load_u32_be(raw, at + 4u64).to_u64()) }
+
+/// The text a compound of a template has under a name.
+///
+/// @derived net/minecraft/nbt/CompoundTag.getString
+fn Template.text(t: Template, compound: u64, name: str) -> str {
+    let at = field(t.raw.view_of(), compound, name)
+    if at == 0u64 { "" } else { text_at(t.raw.view_of(), at) }
+}
+
+/// A compound of a template by itself, with a root of no name.
+///
+/// @derived net/minecraft/nbt/NbtIo.write
+priv fn Template.cut(t: Template, compound: u64) -> Vec<u8> {
+    let out: Vec<u8> = [10u8, 0u8, 0u8]
+    for i in compound..past(t.raw.view_of(), 10u8, compound) { out.push(t.raw[i]) }
+    out
+}
 
 /// The text at a place, after its length.
 ///
@@ -173,6 +231,17 @@ priv fn Land.unpack(mut l: Land, which: u64) {
             at = past(raw, 9u8, at)
         }
     }
+    let mobs = field(raw, root, "entities")
+    if mobs != 0u64 {
+        let at: u64 = mobs + 5u64
+        for _ in 0i32..int_at(raw, mobs + 1u64) {
+            let block: u64 = field(raw, at, "blockPos") + 5u64
+            let pos: u64 = field(raw, at, "pos") + 5u64
+            let place: (f64, f64, f64) = (real_at(raw, pos), real_at(raw, pos + 8u64), real_at(raw, pos + 16u64))
+            l.templates[which].mobs.push(((int_at(raw, block), int_at(raw, block + 4u64), int_at(raw, block + 8u64)), place, field(raw, at, "nbt")))
+            at = past(raw, 10u8, at)
+        }
+    }
     let read: Vec<(Cell, u64)> = []
     let at: u64 = blocks + 5u64
     for _ in 0i32..int_at(raw, blocks + 1u64) {
@@ -248,41 +317,254 @@ priv fn Land.treated(mut l: Land, steps: u64, from: u16, at: (i32, i32, i32)) ->
     .Some(state)
 }
 
-/// Puts a template down. Every block goes through the steps before the first is put, those outside the box too.
+/// The random the game makes for a place alone.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings.getRandom
+fn place_random(at: (i32, i32, i32)) -> worldgen.LegacyRandomSource { worldgen.LegacyRandomSource.from_seed(worldgen.mth_get_seed(at.0, at.1, at.2)) }
+
+/// Which of its sets of materials a template of a structure is made of at a place.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings.getRandomPalette
+fn Land.palette_of(l: Land, which: u64, at: (i32, i32, i32)) -> u64 {
+    let r = place_random(at)
+    r.next_int_bound(l.templates[which].palettes.len().to_u32()).to_u64()
+}
+
+/// What a block of a structure's template becomes on its way to a place; `.None` when it is left out.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockIgnoreProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockRotProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/ProtectedBlockProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/LavaSubmergedBlockProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.makeSettings
+priv fn Land.weathered(l: Land, s: Setting, from: u16, at: (i32, i32, i32)) -> Option<u16> {
+    if s.how == 3u8 || s.how == 4u8 {
+        let r = place_random(at)
+        if r.next_float() > s.wear { return .None }
+    }
+    if from >= STRUCTURE_BLOCK && from <= STRUCTURE_BLOCK + 3u16 || from == 0u16 && s.how != 1u8 && s.how != 5u8 { return .None }
+    if s.how < 5u8 { return .Some(from) }
+    let state = from
+    let r = place_random(at)
+    let lava: u16 = GROUND_STATES[8]
+    if state == GOLD_BLOCK { if r.next_float() < 0.3f32 { state = 0u16 } } else if state >= lava && state <= lava + 15u16 {
+        if s.look.stand == PORTAL_SEA { state = MAGMA } else if s.look.cold { state = NETHERRACK } else if r.next_float() < 0.2f32 { state = MAGMA }
+    } else if state == NETHERRACK && !s.look.cold && r.next_float() < 0.07f32 { state = MAGMA }
+    state = l.aged(state, s.wear, at)
+    let here = l.block(at.0, at.1, at.2)
+    if l.is(here, SET_KEPT) { return .None }
+    .Some(if here >= lava && here <= lava + 15u16 && !l.is(state, SET_FULL_SHAPE) { lava } else { state })
+}
+
+/// A block of stone after a long time: whole, cracked, mossy, or worn to stairs or a slab.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockAgeProcessor.processBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockAgeProcessor.maybeReplaceFullStoneBlock
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockAgeProcessor.maybeReplaceStairs
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockAgeProcessor.getRandomFacingStairs
+priv fn Land.aged(l: Land, state: u16, moss: f32, at: (i32, i32, i32)) -> u16 {
+    let age: u32 = (l.marks[state.to_u64()] >> MARK_AGE) & 7u32
+    if age == 0u32 { return state }
+    let r = place_random(at)
+    if age == 3u32 { return if r.next_float() < moss { MOSSY_SLAB } else { state } }
+    if age == 4u32 { return if r.next_float() < moss { MOSSY_WALL } else { state } }
+    if age == 5u32 { return if r.next_float() < 0.15f32 { CRYING_OBSIDIAN } else { state } }
+    if r.next_float() >= 0.5f32 { return state }
+    if age == 2u32 {
+        let first: u64 = built(state) ?? 0u64
+        // As it faces and stands, straight and dry.
+        let as_it_is: u16 = (state - BUILT[first]) / 10u16 * 10u16 + 1u16
+        let mossy: bool = r.next_float() < moss
+        let one: bool = r.next_int_bound(2u32) == 0u32
+        return if mossy { if one { MOSSY_STAIRS + as_it_is } else { MOSSY_SLAB } } else if one { STONE_SLAB } else { BRICK_SLAB }
+    }
+    let steps: [u16; 2] = [0u16, 0u16]
+    for i in 0u64..2u64 {
+        let way: u16 = FACINGS[r.next_int_bound(4u32).to_u64()].to_u16() - 2u16
+        steps[i] = way * 20u16 + r.next_int_bound(2u32).to_u16() * 10u16 + 1u16
+    }
+    let mossy: bool = r.next_float() < moss
+    let one: bool = r.next_int_bound(2u32) == 0u32
+    if mossy { if one { MOSSY_BRICKS } else { MOSSY_STAIRS + steps[1] } } else if one { CRACKED_BRICKS } else { BRICK_STAIRS + steps[0] }
+}
+
+/// Hides something in five blocks of a ruin's sand or gravel.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/CappedProcessor.finalizeProcessing
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/rule/blockentity/AppendLoot.apply
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces.archyRuleProcessor
+priv fn Land.hide_five(l: Land, mut laid: Vec<Laid>, at: (i32, i32, i32), warm: bool) {
+    let r = l.placed_random(at)
+    let order: Vec<u64> = []
+    for i in 0u64..laid.len() { order.push(i) }
+    let i: u64 = order.len()
+    while i > 1u64 {
+        let j: u64 = r.next_int_bound(i.to_u32()).to_u64()
+        let kept = order[i - 1u64]
+        order[i - 1u64] = order[j]
+        order[j] = kept
+        i -= 1u64
+    }
+    let left: i32 = 5
+    for k in 0u64..order.len() {
+        if left == 0 { return }
+        let c = laid[order[k]]
+        if c.state != (if warm { WELL[2] } else { GRAVEL }) { continue }
+        let own = place_random(c.at)
+        c.state = if warm { WELL[3] } else { SUSPICIOUS_GRAVEL }
+        c.loot = .Some(if warm { LOOT_ARCHAEOLOGY_OCEAN_RUIN_WARM } else { LOOT_ARCHAEOLOGY_OCEAN_RUIN_COLD })
+        c.seed = own.next_long()
+        laid[order[k]] = c
+        left -= 1
+    }
+}
+
+/// Puts a template down. Every block goes through its steps before the first is put, those outside the box too.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeInWorld
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.processBlockInfos
 /// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
 fn Land.put_template(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
-    let palette: u64 = l.dice.under(l.templates[which].palettes.len().to_i64().to_i32()).to_i64().to_u64()
-    let ready: Vec<((i32, i32, i32), u16)> = []
-    let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
-    let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
+    let palette: u64 = if s.how == 0u8 { l.dice.under(l.templates[which].palettes.len().to_i64().to_i32()).to_i64().to_u64() } else { l.palette_of(which, at) }
+    let laid: Vec<Laid> = []
     for i in 0u64..l.templates[which].palettes[palette].len() {
         let c = l.templates[which].palettes[palette][i]
         let p = s.turned(c.at)
         let to: (i32, i32, i32) = (at.0 + p.0, at.1 + p.1, at.2 + p.2)
-        let .Some(state) = l.treated(s.steps, c.state, to) else { continue }
+        let .Some(state) = (if s.how == 0u8 { l.treated(s.steps, c.state, to) } else { l.weathered(s, c.state, to) }) else { continue }
+        laid.push(Laid { at: to, state, data: c.data, loot: .None, seed: 0i64 })
+    }
+    if s.how == 3u8 || s.how == 4u8 { l.hide_five(mut laid, at, s.how == 3u8) }
+    let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
+    let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
+    let ready: Vec<Laid> = []
+    let full_of: Vec<(i32, i32, i32)> = []
+    let dry: Vec<(i32, i32, i32)> = []
+    for i in 0u64..laid.len() {
+        let c = laid[i]
+        let to = c.at
         if !(Box { x0: to.0, y0: to.1, z0: to.2, x1: to.0, y1: to.1, z1: to.2 }).meets(s.box) { continue }
         low = (std.num.min(low.0, to.0), std.num.min(low.1, to.1), std.num.min(low.2, to.2))
         high = (std.num.max(high.0, to.0), std.num.max(high.1, to.1), std.num.max(high.2, to.2))
-        ready.push((to, worldgen.rotate_mirror_state_1211(state, s.turn, s.flip)))
-    }
-    if ready.len() == 0u64 { return }
-    let full = Shape.new(low, high)
-    for i in 0u64..ready.len() {
-        let (p, state) = ready[i]
-        l.put(p.0, p.1, p.2, state)
-        full.fill(p)
-    }
-    l.settle_edges(full)
-    for i in 0u64..ready.len() {
-        let p = ready[i].0
-        for way in [4u64, 5u64, 2u64, 3u64, 0u64, 1u64] {
-            let was = l.block(p.0, p.1, p.2)
-            let now = l.reshape(was, p.0, p.1, p.2, way, l.block(p.0 + WAYS[way].0, p.1 + WAYS[way].1, p.2 + WAYS[way].2))
-            if now != was { l.put(p.0, p.1, p.2, now) }
+        c.state = worldgen.rotate_mirror_state_1211(c.state, s.turn, s.flip)
+        ready.push(c)
+        let was = l.block(to.0, to.1, to.2)
+        l.put(to.0, to.1, to.2, c.state)
+        l.fit(which, c)
+        if !s.soaks { continue }
+        if l.is(c.state, SET_SOURCE) { full_of.push(to) } else if holds_fluid(c.state) {
+            if l.is(was, SET_SOURCE) { l.soak(to, was) } else { dry.push(to) }
         }
+    }
+    l.let_water_in(mut dry, full_of)
+    if ready.len() > 0u64 {
+        let full = Shape.new(low, high)
+        for i in 0u64..ready.len() { full.fill(ready[i].at) }
+        l.settle_edges(full)
+        for i in 0u64..ready.len() {
+            let p = ready[i].at
+            for way in [4u64, 5u64, 2u64, 3u64, 0u64, 1u64] {
+                let was = l.block(p.0, p.1, p.2)
+                let now = l.reshape(was, p.0, p.1, p.2, way, l.block(p.0 + WAYS[way].0, p.1 + WAYS[way].1, p.2 + WAYS[way].2))
+                if now != was { l.put_shape(p, now) }
+            }
+        }
+    }
+    l.let_in(which, at, s)
+}
+
+/// Gives a block its new shape without losing what was in it.
+///
+/// @derived net/minecraft/world/level/chunk/ProtoChunk.setBlockState
+fn Land.put_shape(mut l: Land, p: (i32, i32, i32), state: u16) {
+    let .Some(s) = l.spot(p.0, p.2) else { return }
+    if state == 0u16 || l.protos[s].keepers.len() == 0u64 && l.protos[s].fittings.len() == 0u64 { return l.put(p.0, p.1, p.2, state) }
+    let place: u32 = block_place(column_of(p.0, p.2), p.1).to_u32()
+    let kept: Vec<Keeper> = []
+    for i in 0u64..l.protos[s].keepers.len() { if l.protos[s].keepers[i].place == place { kept.push(l.protos[s].keepers[i]) } }
+    let fitted: Vec<Fitting> = []
+    for i in 0u64..l.protos[s].fittings.len() { if l.protos[s].fittings[i].place == place { fitted.push(Fitting { place, data: l.protos[s].fittings[i].data.clone() }) } }
+    l.put(p.0, p.1, p.2, state)
+    for i in 0u64..kept.len() { l.protos[s].keepers.push(kept[i]) }
+    for i in 0u64..fitted.len() { l.protos[s].fittings.push(Fitting { place, data: fitted[i].data.clone() }) }
+}
+
+/// Keeps what a template says is in a block: loot, for which a seed is drawn, or data of its own.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeInWorld
+priv fn Land.fit(mut l: Land, which: u64, c: Laid) {
+    let (x, y, z) = c.at
+    if c.loot is .Some(loot) { return l.keep(x, y, z, loot, c.seed) }
+    if c.data == 0u64 { return }
+    if l.is(c.state, SET_CHEST) {
+        let seed = l.dice.long()
+        let table = l.templates[which].text(c.data, "LootTable")
+        for i in 0u64..LOOTS.len() { if LOOTS[i] == table { l.keep(x, y, z, i, seed) } }
+        return
+    }
+    let .Some(s) = l.spot(x, z) else { return }
+    if c.state >= JIGSAW && c.state <= JIGSAW + 11u16 { return }
+    l.protos[s].fittings.push(Fitting { place: block_place(column_of(x, z), y).to_u32(), data: l.templates[which].cut(c.data) })
+}
+
+/// Puts a block in the water that was at its place.
+///
+/// @derived net/minecraft/world/level/block/SimpleWaterloggedBlock.placeLiquid
+priv fn Land.soak(mut l: Land, at: (i32, i32, i32), fluid: u16) {
+    if l.is(fluid, SET_LAVA) { return }
+    let .Some(wet) = l.soaked(l.block(at.0, at.1, at.2)) else { return }
+    l.put_shape(at, wet)
+    l.run_fluid(at.0, at.1, at.2)
+}
+
+/// Lets the water beside a template's dry blocks into them, from one to the next.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeInWorld
+priv fn Land.let_water_in(mut l: Land, mut dry: Vec<(i32, i32, i32)>, full_of: Vec<(i32, i32, i32)>) {
+    let more = true
+    while more && dry.len() > 0u64 {
+        more = false
+        let left: Vec<(i32, i32, i32)> = []
+        for i in 0u64..dry.len() {
+            let p = dry[i]
+            let from = l.block(p.0, p.1, p.2)
+            for way in [1u64, 2u64, 5u64, 3u64, 4u64] {
+                if l.is(from, SET_SOURCE) { break }
+                let q: (i32, i32, i32) = (p.0 + WAYS[way].0, p.1 + WAYS[way].1, p.2 + WAYS[way].2)
+                let there = l.block(q.0, q.1, q.2)
+                if !l.is(there, SET_SOURCE) { continue }
+                let its = false
+                for k in 0u64..full_of.len() { if full_of[k] == q { its = true } }
+                if !its { from = there }
+            }
+            if l.is(from, SET_SOURCE) {
+                l.soak(p, from)
+                more = true
+            } else { left.push(p) }
+        }
+        dry = move left
+    }
+}
+
+/// Lets in who a template says is there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
+priv fn Land.let_in(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
+    for i in 0u64..l.templates[which].mobs.len() {
+        let (block, place, data) = l.templates[which].mobs[i]
+        let p = s.turned(block)
+        let to: (i32, i32, i32) = (at.0 + p.0, at.1 + p.1, at.2 + p.2)
+        if !(Box { x0: to.0, y0: to.1, z0: to.2, x1: to.0, y1: to.1, z1: to.2 }).meets(s.box) { continue }
+        let .Some(spot) = l.spot(to.0, to.2) else { continue }
+        let (px, pz): (f64, f64) = (s.pivot.0.to_f64(), s.pivot.2.to_f64())
+        let (x, z, turn): (f64, f64, f32) = match s.turn {
+            .None => (place.0, place.2, 0.0f32),
+            .Cw90 => (px + pz + 1.0 - place.2, pz - px + place.0, 90.0f32),
+            .Cw180 => (px + px + 1.0 - place.0, pz + pz + 1.0 - place.2, 180.0f32),
+            .Ccw90 => (px - pz + place.2, px + pz + 1.0 - place.0, 270.0f32),
+        }
+        let body = l.templates[which].cut(data)
+        l.protos[spot].dwellers.push(Dweller { kind: l.templates[which].text(data, "id"), x: x + at.0.to_f64(), y: place.1 + at.1.to_f64(), z: z + at.2.to_f64(), turn, data: move body })
     }
 }
 
@@ -315,7 +597,7 @@ pub fn Land.fossil(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
     }
     let cx: i32 = (x >> 4) * 16
     let cz: i32 = (z >> 4) * 16
-    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64) }
+    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64), how: 0u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true }
     let room = s.room(from, size)
     let open: i32 = 0
     for bx in [room.x0, room.x1] {

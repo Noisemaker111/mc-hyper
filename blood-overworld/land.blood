@@ -55,11 +55,23 @@ pub struct Cart {
 /// A mob a structure is home to.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate$StructureEntityInfo
 pub struct Dweller {
     pub kind: str
-    pub x: i32
-    pub y: i32
-    pub z: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// How far its template was turned, and what it says of the mob: NBT with a root of no name, empty for one that is made anew.
+    pub turn: f32
+    pub data: Vec<u8>
+}
+
+/// What a template says of a block with data that is no loot: its place among the chunk's blocks, and NBT with a root of no name.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate$StructureBlockInfo
+pub struct Fitting {
+    pub place: u32
+    pub data: Vec<u8>
 }
 
 /// One chunk being made.
@@ -82,6 +94,7 @@ pub struct Proto {
     pub keepers: Vec<Keeper>
     pub carts: Vec<Cart>
     pub dwellers: Vec<Dweller>
+    pub fittings: Vec<Fitting>
     /// Whether its own features are in, and whether it was handed out.
     grown: bool
     given: bool
@@ -100,6 +113,8 @@ pub struct Land {
     searched: Vec<i64>
     /// The sets of blocks each state is in, two words a state.
     pub kinds: Vec<u64>
+    /// What built blocks ask of each state, as `MARK_RUNS`.
+    marks: Vec<u32>
     pub dice: Dice
     /// The random of the chunk being decorated that no feature is given.
     loose: worldgen.Xoroshiro128PlusPlus
@@ -139,6 +154,7 @@ pub fn Land.new(seed: i64) -> Land {
         starts: [],
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
         kinds,
+        marks: marks(),
         dice: Dice.new(),
         loose: worldgen.Xoroshiro128PlusPlus.from_seed(0i64),
         geode_noise: PickNoise.new(seed, -4),
@@ -221,7 +237,7 @@ fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
             for x in 1u64..5u64 { present |= 1u64 << field.cells[y * 36u64 + z * 6u64 + x].to_u32() }
         }
     }
-    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], asked: [], keepers: [], carts: [], dwellers: [], grown: false, given: false })
+    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], asked: [], keepers: [], carts: [], dwellers: [], fittings: [], grown: false, given: false })
     l.protos.len() - 1u64
 }
 
@@ -363,6 +379,12 @@ pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
         let i: u64 = 0u64
         while i < l.protos[s].keepers.len() {
             if l.protos[s].keepers[i].place.to_u64() == place { let _ = try l.protos[s].keepers.swap_remove(i) } else { i += 1u64 }
+        }
+    }
+    if l.protos[s].fittings.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < l.protos[s].fittings.len() {
+            if l.protos[s].fittings[i].place.to_u64() == place { let _ = try l.protos[s].fittings.swap_remove(i) } else { i += 1u64 }
         }
     }
     if l.is(state, SET_SETTLES) { l.protos[s].unsettled.push(place.to_u32()) }

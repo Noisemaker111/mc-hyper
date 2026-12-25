@@ -1,0 +1,429 @@
+/// Structures put together from the game's templates: igloos, shipwrecks, ocean ruins and ruined portals.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const IGLOO: u64 = 6
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const SHIP: u64 = 7
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const RUIN: u64 = 8
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const PORTAL: u64 = 9
+
+/// The parts of an igloo: its name, what it is turned about, and where it is from the corner.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/IglooPieces.<clinit>
+const IGLOO_PARTS: [(str, (i32, i32, i32), (i32, i32, i32)); 3] = [("igloo/top", (3, 5, 5), (0, 0, 0)), ("igloo/middle", (1, 3, 1), (2, -3, 4)), ("igloo/bottom", (3, 6, 7), (0, -3, -2))]
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckPieces.<clinit>
+const BEACHED: [str; 11] = ["with_mast", "sideways_full", "sideways_fronthalf", "sideways_backhalf", "rightsideup_full", "rightsideup_fronthalf", "rightsideup_backhalf", "with_mast_degraded",
+    "rightsideup_full_degraded", "rightsideup_fronthalf_degraded", "rightsideup_backhalf_degraded"]
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckPieces.<clinit>
+const SUNKEN: [str; 20] = ["with_mast", "upsidedown_full", "upsidedown_fronthalf", "upsidedown_backhalf", "sideways_full", "sideways_fronthalf", "sideways_backhalf", "rightsideup_full",
+    "rightsideup_fronthalf", "rightsideup_backhalf", "with_mast_degraded", "upsidedown_full_degraded", "upsidedown_fronthalf_degraded", "upsidedown_backhalf_degraded", "sideways_full_degraded",
+    "sideways_fronthalf_degraded", "sideways_backhalf_degraded", "rightsideup_full_degraded", "rightsideup_fronthalf_degraded", "rightsideup_backhalf_degraded"]
+
+/// Where a portal stands, in the game's order: on land, partly buried, on the sea floor, in a mountain, underground.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
+const PORTAL_BURIED: i32 = 1
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
+const PORTAL_SEA: i32 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
+const PORTAL_MOUNTAIN: i32 = 3
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
+const PORTAL_UNDER: i32 = 4
+
+/// One template of a structure: which, where its corner is, how it is put down, and whether it is one of the large ruins.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece
+@derive(Copy)
+pub struct Cast {
+    template: u64
+    at: (i32, i32, i32)
+    s: Setting
+    large: bool
+    /// Where the numbers of its kind of portal are in `SETUPS`.
+    setup: u64
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings.<init>
+priv fn Setting.of(turn: worldgen.StructureRotation, pivot: (i32, i32, i32), how: u8) -> Setting {
+    Setting { turn, flip: .None, pivot, box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true }
+}
+
+/// @derived net/minecraft/world/level/block/Rotation.getRandom
+priv fn any_turn(mut r: worldgen.LegacyRandomSource) -> worldgen.StructureRotation { TURNS[r.next_int_bound(4u32).to_u64()] }
+
+/// @derived net/minecraft/util/Mth.nextInt
+priv fn from_to(mut r: worldgen.LegacyRandomSource, least: i32, most: i32) -> i32 { least + r.next_int_bound((most - least + 1).to_i64().to_u32()).to_i64().to_i32() }
+
+/// Adds a template to a structure.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece.<init>
+priv fn Land.cast(mut l: Land, mut s: Start, name: str, c: Cast) {
+    let .Some(template) = l.template(name) else { return }
+    let mine = c
+    mine.template = template
+    s.pieces.push(Piece.new(0u8, mine.s.room(mine.at, l.templates[template].size), 2u64))
+    s.casts.push(mine)
+}
+
+/// Lays out a structure made of templates, if the ground and the biome have it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/IglooStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/IglooPieces.addPieces
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckPieces.addRandomPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinStructure.findGenerationPoint
+fn Land.lay_cast(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    if l.templates.len() == 0u64 { return .None }
+    let kind = STRUCTURE_KINDS[which]
+    if kind == PORTAL { return l.lay_portal(which, cx, cz) }
+    let x: i32 = cx * 16
+    let z: i32 = cz * 16
+    let first = SETUP_AT[which]
+    let beached: bool = kind == SHIP && SETUPS[first] == 1.0
+    let y = l.occupied(x + 8, z + 8, kind != IGLOO && !beached)
+    if !l.welcomes(which, x + 8, y, z + 8) { return .None }
+    let r = large_feature_random(l.seed, cx, cz)
+    let s = Start { which, cx, cz, box: Box { x0: x, y0: 90, z0: z, x1: x, y1: 90, z1: z }, pieces: [], doors: [], casts: [] }
+    let turn = any_turn(mut r)
+    if kind == IGLOO {
+        let deep: Vec<(u64, i32)> = []
+        if r.next_double() < 0.5 {
+            let n = from_to(mut r, 4, 11)
+            deep.push((2u64, n * 3))
+            for i in 0..n - 1 { deep.push((1u64, i * 3)) }
+        }
+        deep.push((0u64, 0i32))
+        for i in 0u64..deep.len() {
+            let (name, pivot, off) = IGLOO_PARTS[deep[i].0]
+            let how = Setting.of(turn, pivot, 1u8)
+            how.soaks = false
+            l.cast(mut s, name, Cast { template: 0u64, at: (x + off.0, 90 + off.1 - deep[i].1, z + off.2), s: how, large: false, setup: deep[i].0 })
+        }
+    } else if kind == SHIP {
+        let name = if beached { BEACHED[r.next_int_bound(11u32).to_u64()] } else { SUNKEN[r.next_int_bound(20u32).to_u64()] }
+        l.cast(mut s, "shipwreck/${name}", Cast { template: 0u64, at: (x, 90, z), s: Setting.of(turn, (4, 0, 15), 2u8), large: false, setup: 0u64 })
+    } else {
+        let large: bool = r.next_float() <= SETUPS[first + 1u64].to_f32()
+        l.cast_ruin(mut s, mut r, (x, 90, z), turn, large, if large { 0.9f32 } else { 0.8f32 })
+        if large && r.next_float() <= SETUPS[first + 2u64].to_f32() { l.cast_ruins_round(mut s, mut r, (x, 90, z), turn) }
+    }
+    if s.pieces.len() == 0u64 { return .None }
+    s.measure()
+    .Some(move s)
+}
+
+/// Adds one ruin: of sandstone in warm water, else of bricks, with cracked and mossy ones over it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces.addPiece
+priv fn Land.cast_ruin(mut l: Land, mut s: Start, mut r: worldgen.LegacyRandomSource, at: (i32, i32, i32), turn: worldgen.StructureRotation, large: bool, wear: f32) {
+    let warm: bool = SETUPS[SETUP_AT[s.which]] == 1.0
+    let c = Cast { template: 0u64, at, s: Setting.of(turn, (0, 0, 0), if warm { 3u8 } else { 4u8 }), large, setup: 0u64 }
+    c.s.wear = wear
+    let big: str = if large { "big_" } else { "" }
+    if warm {
+        let n: u32 = if large { 4u32 + r.next_int_bound(4u32) } else { 1u32 + r.next_int_bound(8u32) }
+        l.cast(mut s, "underwater_ruin/${big}warm_${n}", c)
+        return
+    }
+    let n: u32 = 1u32 + r.next_int_bound(if large { 4u32 } else { 8u32 })
+    if large && n == 4u32 { n = 8u32 }
+    l.cast(mut s, "underwater_ruin/${big}brick_${n}", c)
+    c.s.wear = 0.7f32
+    l.cast(mut s, "underwater_ruin/${big}cracked_${n}", c)
+    c.s.wear = 0.5f32
+    l.cast(mut s, "underwater_ruin/${big}mossy_${n}", c)
+}
+
+/// Puts small ruins round a large one.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces.addClusterRuins
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces.allPositions
+priv fn Land.cast_ruins_round(mut l: Land, mut s: Start, mut r: worldgen.LegacyRandomSource, at: (i32, i32, i32), turn: worldgen.StructureRotation) {
+    let own = Setting.of(turn, (0, 0, 0), 0u8).room(at, (16, 1, 16))
+    let places: Vec<(i32, i32)> = []
+    // Where across and along: from where, and the least and most to add.
+    for (x, x0, x1, z, z0, z1) in [(-16i32, 1i32, 8i32, 16i32, 1i32, 7i32), (-16, 1, 8, 0, 1, 7), (-16, 1, 8, -16, 4, 8), (0, 1, 7, 16, 1, 7), (0, 1, 7, -16, 4, 6), (16, 1, 7, 16, 3, 8), (16, 1, 7, 0, 1, 7), (16, 1, 7, -16, 4, 8)] {
+        let px: i32 = own.x0 + x + from_to(mut r, x0, x1)
+        places.push((px, own.z0 + z + from_to(mut r, z0, z1)))
+    }
+    for _ in 0..from_to(mut r, 4, 8) {
+        if places.len() == 0u64 { continue }
+        let i: u64 = r.next_int_bound(places.len().to_u32()).to_u64()
+        let (x, z) = places[i]
+        let _ = try places.remove(i)
+        let way = any_turn(mut r)
+        if !Setting.of(way, (0, 0, 0), 0u8).room((x, 90, z), (6, 1, 7)).meets(own) { l.cast_ruin(mut s, mut r, (x, 90, z), way, false, 0.8f32) }
+    }
+}
+
+/// Lays out a ruined portal.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalStructure.findSuitableY
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalStructure.getRandomWithinInterval
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalStructure.isCold
+priv fn Land.lay_portal(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let r = large_feature_random(l.seed, cx, cz)
+    let setup = SETUP_AT[which]
+    let count: u64 = (SETUP_AT[which + 1u64] - setup) / 7u64
+    if count > 1u64 {
+        let all: f32 = 0.0f32
+        for i in 0u64..count { all += SETUPS[setup + i * 7u64 + 6u64].to_f32() }
+        let roll = r.next_float()
+        for i in 0u64..count {
+            roll -= SETUPS[setup + i * 7u64 + 6u64].to_f32() / all
+            if roll < 0.0f32 {
+                setup += i * 7u64
+                break
+            }
+        }
+    }
+    let stand: i32 = SETUPS[setup].to_i32()
+    let pocket: f32 = SETUPS[setup + 1u64].to_f32()
+    let airy: bool = pocket != 0.0f32 && (pocket == 1.0f32 || r.next_float() < pocket)
+    let name: str = if r.next_float() < 0.05f32 { "giant_portal_${r.next_int_bound(3u32) + 1u32}" } else { "portal_${r.next_int_bound(10u32) + 1u32}" }
+    let .Some(template) = l.template("ruined_portal/${name}") else { return .None }
+    let size = l.templates[template].size
+    let s = Setting.of(any_turn(mut r), (size.0 / 2, 0, size.2 / 2), if airy { 5u8 } else { 6u8 })
+    if r.next_float() >= 0.5f32 { s.flip = .FrontBack }
+    s.wear = SETUPS[setup + 2u64].to_f32()
+    let (x, z): (i32, i32) = (cx * 16, cz * 16)
+    let box = s.room((x, 0, z), size)
+    let sea: bool = stand == PORTAL_SEA
+    let top = l.occupied(box.x0 + (box.x1 - box.x0 + 1) / 2, box.z0 + (box.z1 - box.z0 + 1) / 2, sea)
+    let under: i32 = top - size.1
+    let y: i32 = top
+    if stand == PORTAL_MOUNTAIN || stand == PORTAL_UNDER {
+        let least: i32 = if stand == PORTAL_MOUNTAIN { 70 } else { -49 }
+        y = if least < under { from_to(mut r, least, under) } else { under }
+    } else if stand == PORTAL_BURIED { y = under + from_to(mut r, 2, 8) }
+    // Down to where three of its corners are on something.
+    let corners: Vec<u16> = Vec.with_capacity<u16>(1536u64)
+    for (px, pz) in [(box.x0, box.z0), (box.x1, box.z0), (box.x0, box.z1), (box.x1, box.z1)] {
+        let _ = l.base_height(px, pz)
+        for up in 0u64..384u64 { corners.push(l.ground.blocks[up * 256u64 + column_of(px, pz)]) }
+    }
+    while y > -49 {
+        let held: i32 = 0
+        for i in 0u64..4u64 {
+            let here: u16 = if y > 319 { 0u16 } else { corners[i * 384u64 + (y + 64).to_i64().to_u64()] }
+            if (if sea { l.is(here, SET_MOTION) } else { !l.is(here, SET_AIR) }) { held += 1 }
+        }
+        if held >= 3 { break }
+        y -= 1
+    }
+    if !l.welcomes(which, x, y, z) { return .None }
+    s.look = Look { stand, cold: SETUPS[setup + 5u64] == 1.0 && l.ground.warmth.at(l.climate.at_block(x, y, z), x, y, z) < 0.15f32 }
+    let at: (i32, i32, i32) = (x, y, z)
+    let room = s.room(at, size)
+    .Some(Start { which, cx, cz, box: room, pieces: [Piece.new(0u8, room, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup }] })
+}
+
+/// Puts this chunk's part of a template of a structure down, at the height the ground gives it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/IglooPieces$IglooPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckPieces$ShipwreckPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces$OceanRuinPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece.postProcess
+fn Land.cast_piece(mut l: Land, start: u64, piece: u64, here: Box) {
+    let kind = STRUCTURE_KINDS[l.starts[start].which]
+    if kind == PORTAL { return l.portal(start, here) }
+    let c = l.starts[start].casts[piece]
+    let size = l.templates[c.template].size
+    c.s.box = here
+    if kind == IGLOO {
+        let off = IGLOO_PARTS[c.setup].2
+        let by = c.s.turned((3 - off.0, 0i32, -off.2))
+        c.at.1 += l.height(SURFACE_BEFORE, c.at.0 + by.0, c.at.2 + by.2) - 91
+    } else if kind == SHIP {
+        let beached: bool = SETUPS[SETUP_AT[l.starts[start].which]] == 1.0
+        let sum: i32 = 0
+        let least: i32 = 320
+        for z in c.at.2..c.at.2 + size.2 {
+            for x in c.at.0..c.at.0 + size.0 {
+                let y = l.height(if beached { SURFACE_BEFORE } else { FLOOR_BEFORE }, x, z)
+                sum += y
+                least = std.num.min(least, y)
+            }
+        }
+        c.at.1 = if beached { least - size.1 / 2 - l.dice.under(3) } else { sum / (size.0 * size.2) }
+    } else {
+        let far = Setting.of(c.s.turn, (0, 0, 0), 0u8).turned((size.0 - 1, 0i32, size.2 - 1))
+        c.at.1 = l.height(FLOOR_BEFORE, c.at.0, c.at.2)
+        c.at.1 = l.ruin_floor(c.at, c.at.0 + far.0, c.at.2 + far.2)
+    }
+    // An igloo finds its height anew for every chunk, from where it was laid out.
+    if kind != IGLOO { l.starts[start].casts[piece].at = c.at }
+    l.starts[start].pieces[piece].box = c.s.room(c.at, size)
+    l.put_template(c.template, c.at, c.s)
+    l.read_markers(c, kind)
+    if kind != IGLOO || c.setup != 0u64 { return }
+    // The way down is closed when there is no cellar.
+    let by = c.s.turned((3i32, 0i32, 5i32))
+    let (x, y, z): (i32, i32, i32) = (c.at.0 + by.0, c.at.1, c.at.2 + by.2)
+    let under = l.block(x, y - 1, z)
+    if !l.is(under, SET_AIR) && (under < LADDER || under >= LADDER + 8u16) { l.put(x, y, z, SNOW_BLOCK) }
+}
+
+/// The height a ruin stands at: on the floor under it, or lower where most of that falls away.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces$OceanRuinPiece.getHeight
+priv fn Land.ruin_floor(l: Land, at: (i32, i32, i32), x1: i32, z1: i32) -> i32 {
+    let least: i32 = 512
+    let low: i32 = 0
+    for z in std.num.min(at.2, z1)..std.num.max(at.2, z1) + 1 {
+        for x in std.num.min(at.0, x1)..std.num.max(at.0, x1) + 1 {
+            let y: i32 = at.1 - 1
+            while y > -63 {
+                let here = l.block(x, y, z)
+                if !l.is(here, SET_AIR) && !l.wet(x, y, z) && here != PACKED_ICE && here != BLUE_ICE && (here < ICE || here > ICE) && (here < FROSTED_ICE || here > FROSTED_ICE + 3u16) { break }
+                y -= 1
+            }
+            least = std.num.min(least, y)
+            if y < at.1 - 3 { low += 1 }
+        }
+    }
+    if at.1 - 1 - least > 2 && low > std.i32.abs(at.0 - x1) - 2 { least + 1 } else { at.1 }
+}
+
+/// Whether there is water at a place, by itself or round a plant or a block.
+///
+/// @derived net/minecraft/world/level/material/FluidState.is
+priv fn Land.wet(l: Land, x: i32, y: i32, z: i32) -> bool { l.has(x, y, z, SET_WATER) || l.has(x, y, z, SET_SOURCE) && !l.has(x, y, z, SET_LAVA) }
+
+/// Does what the markers in a template say, and puts what is under its jigsaws there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/IglooPieces$IglooPiece.handleDataMarker
+/// @derived net/minecraft/world/level/levelgen/structure/structures/ShipwreckPieces$ShipwreckPiece.handleDataMarker
+/// @derived net/minecraft/world/level/levelgen/structure/structures/OceanRuinPieces$OceanRuinPiece.handleDataMarker
+priv fn Land.read_markers(mut l: Land, c: Cast, kind: u64) {
+    let palette = l.palette_of(c.template, c.at)
+    for i in 0u64..l.templates[c.template].palettes[palette].len() {
+        let cell = l.templates[c.template].palettes[palette][i]
+        if cell.data == 0u64 || cell.state < STRUCTURE_BLOCK || cell.state > STRUCTURE_BLOCK + 3u16 { continue }
+        let p = c.s.turned(cell.at)
+        let (x, y, z): (i32, i32, i32) = (c.at.0 + p.0, c.at.1 + p.1, c.at.2 + p.2)
+        if !(Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z }).meets(c.s.box) { continue }
+        let says = l.templates[c.template].text(cell.data, "metadata")
+        if kind == IGLOO {
+            l.put(x, y, z, 0u16)
+            if l.has(x, y - 1, z, SET_CHEST) { l.fill_chest(x, y - 1, z, LOOT_IGLOO_CHEST) }
+        } else if kind == SHIP {
+            let loot: u64 = match says {
+                "map_chest" => LOOT_SHIPWRECK_MAP,
+                "treasure_chest" => LOOT_SHIPWRECK_TREASURE,
+                _ => LOOT_SHIPWRECK_SUPPLY,
+            }
+            if l.has(x, y - 1, z, SET_CHEST) { l.fill_chest(x, y - 1, z, loot) }
+        } else if says == "chest" {
+            l.put(x, y, z, if l.wet(x, y, z) { CHESTS[0] - 1u16 } else { CHESTS[0] })
+            l.fill_chest(x, y, z, if c.large { LOOT_UNDERWATER_RUIN_BIG } else { LOOT_UNDERWATER_RUIN_SMALL })
+        } else if says == "drowned" {
+            l.house((x, y, z), "minecraft:drowned")
+            l.put(x, y, z, if y > 63 { 0u16 } else { GROUND_STATES[9] })
+        }
+    }
+}
+
+/// Has a chest filled from a loot table, with a seed drawn for it.
+///
+/// @derived net/minecraft/world/RandomizableContainer.setBlockEntityLootTable
+priv fn Land.fill_chest(mut l: Land, x: i32, y: i32, z: i32, loot: u64) {
+    let seed = l.dice.long()
+    l.keep(x, y, z, loot, seed)
+}
+
+/// Puts a ruined portal down whole, from the chunk its middle is in, with netherrack round and under it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.addNetherrackDripColumnsBelowPortal
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.maybeAddVines
+priv fn Land.portal(mut l: Land, start: u64, here: Box) {
+    let c = l.starts[start].casts[0]
+    let b = l.starts[start].pieces[0].box
+    let (mx, my, mz): (i32, i32, i32) = (b.x0 + (b.x1 - b.x0 + 1) / 2, b.y0 + (b.y1 - b.y0 + 1) / 2, b.z0 + (b.z1 - b.z0 + 1) / 2)
+    if !(Box { x0: mx, y0: my, z0: mz, x1: mx, y1: my, z1: mz }).meets(here) { return }
+    c.s.box = here.with(b)
+    l.put_template(c.template, c.at, c.s)
+    for i in 0u64..l.templates[c.template].palettes[0].len() {
+        let cell = l.templates[c.template].palettes[0][i]
+        if cell.data == 0u64 || cell.state < JIGSAW || cell.state > JIGSAW + 11u16 { continue }
+        let p = c.s.turned(cell.at)
+        // Those of portals name a block without properties.
+        l.put(c.at.0 + p.0, c.at.1 + p.1, c.at.2 + p.2, worldgen.resolve_block_state_1211(l.templates[c.template].text(cell.data, "final_state"), []))
+    }
+    let grown: bool = SETUPS[c.setup + 3u64] == 1.0
+    let vines: bool = SETUPS[c.setup + 4u64] == 1.0
+    l.spread_netherrack(b, c.s.look, grown, mx, mz)
+    for x in b.x0 + 1..b.x1 { for z in b.z0 + 1..b.z1 { if l.block(x, b.y0, z) == NETHERRACK { l.drip_netherrack(c.s.look, x, b.y0 - 1, z) } } }
+    if !vines && !grown { return }
+    for z in b.z0..b.z1 + 1 {
+        for y in b.y0..b.y1 + 1 {
+            for x in b.x0..b.x1 + 1 {
+                let state = l.block(x, y, z)
+                if vines && !l.is(state, SET_AIR) && !l.is(state, SET_VINE) {
+                    let way = FACINGS[l.dice.under(4).to_i64().to_u64()]
+                    let (vx, vz): (i32, i32) = (x + WAYS[way].0, z + WAYS[way].2)
+                    // The vine holds on by the side it came from: north, south, west or east.
+                    let bit: u16 = [4u16, 8u16, 16u16, 1u16][way - 2u64]
+                    if l.has(vx, y, vz, SET_AIR) && l.marked(state, MARK_SIDE + way.to_u32() - 2u32) { l.put(vx, y, vz, VINE + 31u16 - bit) }
+                }
+                if grown { l.leave_leaves(x, y, z) }
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.maybeAddLeavesAbove
+priv fn Land.leave_leaves(mut l: Land, x: i32, y: i32, z: i32) {
+    if l.dice.float() < 0.5f32 && l.block(x, y, z) == NETHERRACK && l.has(x, y + 1, z, SET_AIR) { l.put(x, y + 1, z, LASTING_LEAVES) }
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.placeNetherrackOrMagma
+priv fn Land.put_netherrack(mut l: Land, look: Look, x: i32, y: i32, z: i32) { l.put(x, y, z, if !look.cold && l.dice.float() < 0.07f32 { MAGMA } else { NETHERRACK }) }
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.addNetherrackDripColumn
+priv fn Land.drip_netherrack(mut l: Land, look: Look, x: i32, y: i32, z: i32) {
+    l.put_netherrack(look, x, y, z)
+    let left: i32 = 8
+    let to: i32 = y
+    while left > 0 && l.dice.float() < 0.5f32 {
+        to -= 1
+        left -= 1
+        l.put_netherrack(look, x, to, z)
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.spreadNetherrack
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece.canBlockBeReplacedByNetherrackOrMagma
+priv fn Land.spread_netherrack(mut l: Land, b: Box, look: Look, grown: bool, mx: i32, mz: i32) {
+    let odds: [f32; 14] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.9f32, 0.9f32, 0.8f32, 0.7f32, 0.6f32, 0.4f32, 0.2f32]
+    let on_top: bool = look.stand == 0 || look.stand == PORTAL_SEA
+    let wide: i32 = (b.x1 - b.x0 + 1 + b.z1 - b.z0 + 1) / 2
+    let less = l.dice.under(std.num.max(1, 8 - wide / 2))
+    for x in mx - 14..mx + 15 {
+        for z in mz - 14..mz + 15 {
+            let far: i32 = std.i32.abs(x - mx) + std.i32.abs(z - mz) + less
+            if far >= 14 || l.dice.double() >= odds[far.to_i64().to_u64()].to_f64() { continue }
+            let top: i32 = l.height(if look.stand == PORTAL_SEA { FLOOR_BEFORE } else { SURFACE_BEFORE }, x, z) - 1
+            let y: i32 = if on_top { top } else { std.num.min(b.y0, top) }
+            let here = l.block(x, y, z)
+            if std.i32.abs(y - b.y0) > 3 || here == 0u16 || here == OBSIDIAN || l.is(here, SET_KEPT) || here >= GROUND_STATES[8] && here <= GROUND_STATES[8] + 15u16 { continue }
+            l.put_netherrack(look, x, y, z)
+            if grown { l.leave_leaves(x, y, z) }
+            l.drip_netherrack(look, x, y - 1, z)
+        }
+    }
+}

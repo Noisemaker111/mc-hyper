@@ -31,7 +31,7 @@ public final class StructureTables {
     }
     static int id(BlockState s) { return Block.getId(s); }
 
-    public static void main(String[] a) throws Exception {
+    @SuppressWarnings("unchecked") public static void main(String[] a) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var all = VanillaRegistries.createLookup();
@@ -88,10 +88,10 @@ public final class StructureTables {
         }
         ClimateTables.array("SHAFT_TURNED", "u16", "For a corridor to the north, south, west, east: rails along and across it, a torch on its near and far side, and the fences on its left and right, common then badlands.", turned);
         // What each is a kind of; those of kind 0 are not ported.
-        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure"), kind = new ArrayList<>();
+        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure"), kind = new ArrayList<>();
         for (String n : said) kind.add("" + Math.max(0, kinds.indexOf(byFile.get(n.replace("\"", "") + ".json").getClass().getSimpleName())));
         ClimateTables.source = "levelgen/structure/StructureType";
-        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure.", kind);
+        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal.", kind);
 
         Map<net.minecraft.world.level.levelgen.structure.StructureSet, String> named = new IdentityHashMap<>();
         TreeMap<String, net.minecraft.world.level.levelgen.structure.StructureSet> sets = new TreeMap<>();
@@ -124,11 +124,13 @@ public final class StructureTables {
         ClimateTables.array("PYRAMID_SAND", "i32", "Where its sand may be suspicious: x, y, z.", PieceSteps.sand);
         ClimateTables.source = "levelgen/structure/structures/JungleTemplePiece.postProcess";
         ClimateTables.array("TEMPLE_STEPS", "i32", "How a jungle temple is built.", PieceSteps.of(2));
+        for (String s : new String[]{"IGLOO_CHEST", "SHIPWRECK_MAP", "SHIPWRECK_TREASURE", "SHIPWRECK_SUPPLY", "UNDERWATER_RUIN_BIG", "UNDERWATER_RUIN_SMALL", "OCEAN_RUIN_WARM_ARCHAEOLOGY", "OCEAN_RUIN_COLD_ARCHAEOLOGY", "RUINED_PORTAL"}) PieceSteps.loot((net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) net.minecraft.world.level.storage.loot.BuiltInLootTables.class.getField(s).get(null));
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
         ClimateTables.source = "storage/loot/BuiltInLootTables";
         ClimateTables.array("LOOTS", "str", "What chests and their like are filled from.", PieceSteps.loot.stream().map(s -> "\"minecraft:" + s + '"').toList());
         for (String s : PieceSteps.loot) GroundTables.one("LOOT_" + s.replaceAll("^chests/", "").replace('/', '_').toUpperCase(), "u64", "Its place among them.", PieceSteps.loot.indexOf(s));
 
+        ShapeTables.write(said, byFile);
         ClimateTables.source = "block/Blocks.<clinit>";
         FeatureTables.state("CHAIN", "An upright chain.", Blocks.CHAIN.defaultBlockState());
         FeatureTables.state("COBWEB", "A cobweb.", Blocks.COBWEB.defaultBlockState());

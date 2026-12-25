@@ -170,11 +170,9 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
 /// Each kind of structure this server places from a grid, with how many chunks it can reach.
 ///
 /// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-const PLACED: [(i32, i32, i64, i32); 8] = [
+const PLACED: [(i32, i32, i64, i32); 6] = [
     (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 6),
-    (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 2),
     (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 5),
-    (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 2),
     (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
     (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
     (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, 8),
@@ -250,7 +248,8 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     let out: Vec<DiskBlockEntity> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        if k.spawner || k.bees != 0u32 || p.blocks[k.place.to_u64()] == overworld.WELL[3] { continue }
+        let here: u16 = p.blocks[k.place.to_u64()]
+        if k.spawner || k.bees != 0u32 || overworld.is_brushed(here) { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
             id: worldgen.state_id_to_block_name_1211(p.blocks[k.place.to_u64()]).clone(),
@@ -272,7 +271,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
 }
 
 /// Puts the spawners of a chunk in its NBT, each with the mob it was given, the bee nests with their bees, and
-/// suspicious sand with its loot.
+/// suspicious sand and gravel with their loot; and what a template says of its furnace, beds and the like.
 ///
 /// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.saveAdditional
@@ -281,7 +280,8 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
     let found: Vec<anvil.NbtTag> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        let sand: bool = p.blocks[k.place.to_u64()] == overworld.WELL[3]
+        let here: u16 = p.blocks[k.place.to_u64()]
+        let sand: bool = overworld.is_brushed(here)
         if !k.spawner && k.bees == 0u32 && !sand { continue }
         let place: i32 = k.place.to_i64().to_i32()
         let c = anvil.NbtCompound.with_capacity(13u64)
@@ -323,6 +323,15 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         data.push("entity", anvil.NbtTag.Compound { compound: move entity })
         c.push("SpawnData", anvil.NbtTag.Compound { compound: move data })
         c.push("SpawnPotentials", anvil.NbtTag.List { list: anvil.NbtList.empty(anvil.TAG_END) })
+        found.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    for i in 0u64..p.fittings.len() {
+        let .Ok(given) = try anvil.decode_nbt(p.fittings[i].data.view_of()) else { continue }
+        let place: i32 = p.fittings[i].place.to_i64().to_i32()
+        let c = move given.value
+        c.set("x", anvil.NbtTag.Int { v: p.cx * 16 + (place & 15) })
+        c.set("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
+        c.set("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
         found.push(anvil.NbtTag.Compound { compound: move c })
     }
     if found.len() == 0u64 { return }
@@ -718,13 +727,11 @@ pub fn OverworldGenEngine.locate_structure(
 
     let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
         "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68, 8i32),
-        "ruined_portal" => (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 66, 8i32),
         "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68, 8i32),
         "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
         "ancient_city" => (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, -51, 20i32),
         "trial_chamber" | "trial_chambers" => (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, -26, 8i32),
         "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
-        "igloo" => (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 68, 16i32),
         "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
         "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
         _ => return .None,
@@ -759,10 +766,6 @@ pub fn OverworldGenEngine.locate_structure(
                     at_24 != worldgen.BIOME_DEEP_DARK
                 } else if kind == "woodland_mansion" || kind == "mansion" {
                     bio == worldgen.BIOME_DARK_FOREST
-                } else if kind == "igloo" {
-                    bio == worldgen.BIOME_SNOWY_PLAINS
-                        || bio == worldgen.BIOME_SNOWY_TAIGA
-                        || bio == worldgen.BIOME_SNOWY_SLOPES
                 } else if kind == "village" || kind == "village_plains" {
                     !worldgen.is_ocean_biome(bio)
                 } else {
@@ -1179,7 +1182,17 @@ priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: w
     }
     for i in 0u64..proto.dwellers.len() {
         let d = proto.dwellers[i]
-        let (x, y, z): (f64, f64, f64) = (d.x.to_f64() + 0.5, d.y.to_f64(), d.z.to_f64() + 0.5)
+        let (x, y, z): (f64, f64, f64) = (d.x, d.y, d.z)
+        if d.data.len() > 0u64 {
+            let .Ok(root) = try anvil.decode_nbt(d.data.view_of()) else { continue }
+            let c = move root.value
+            let (yaw, pitch) = read_float_pair(c, "Rotation")
+            c.set("Pos", double_triple_tag(x, y, z))
+            c.set("Rotation", float_pair_tag(yaw + d.turn, pitch))
+            c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y, z) })
+            items.push(anvil.NbtTag.Compound { compound: move c })
+            continue
+        }
         let c = anvil.NbtCompound.with_capacity(6u64)
         c.push("id", anvil.NbtTag.String { v: d.kind.clone() })
         c.push("Pos", double_triple_tag(x, y, z))

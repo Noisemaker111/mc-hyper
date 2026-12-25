@@ -14,6 +14,7 @@ import net.minecraft.resources.*;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.*;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
@@ -33,7 +34,14 @@ import net.minecraft.world.level.material.*;
  * and writes the middle one: blocks, what is to settle, the ticks asked for, and what is filled from which loot.
  */
 public class FeatureCheck {
-    static final class Made { ProtoChunk c; boolean grown; final List<int[]> ticks = new ArrayList<>(); final Set<Long> asked = new HashSet<>(); }
+    static final class Made { ProtoChunk c; boolean grown; final List<int[]> ticks = new ArrayList<>(); final Set<Long> asked = new HashSet<>(); final List<Object[]> mobs = new ArrayList<>(); }
+    /** Mobs that only say what they are and where they were put; a real one needs a running level. */
+    interface Shy { String kind(); }
+    static final ThreadLocal<double[]> LAST = new ThreadLocal<>();
+    static RegistryAccess blocks;
+    static final class ShyWitch extends net.minecraft.world.entity.monster.Witch implements Shy { ShyWitch() { super(null, null); } public String kind() { return "minecraft:witch"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyCat extends net.minecraft.world.entity.animal.Cat implements Shy { ShyCat() { super(null, null); } public String kind() { return "minecraft:cat"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyDrowned extends net.minecraft.world.entity.monster.Drowned implements Shy { ShyDrowned() { super(null, null); } public String kind() { return "minecraft:drowned"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
 
     static HolderLookup.Provider all; static long seed; static RandomState rs; static Holder<NoiseGeneratorSettings> settings; static NoiseBasedChunkGenerator gen; static BiomeSource src;
     static MappedRegistry<Biome> reg; static LevelHeightAccessor h = LevelHeightAccessor.create(-64, 384); static BiomeManager zoom;
@@ -132,9 +140,6 @@ public class FeatureCheck {
             ProtoChunk c = new ProtoChunk(q, UpgradeData.EMPTY, h, reg, null);
             gen.createStructures(access, places, manager, c, templates.getServer().getStructureManager());
             List<StructureStart> l = c.getAllStarts().values().stream().filter(StructureStart::isValid).toList();
-            // mobs need a whole level
-            for (StructureStart s : l) for (StructurePiece e : s.getPieces()) if (e instanceof net.minecraft.world.level.levelgen.structure.structures.SwampHutPiece) for (String f : new String[]{"spawnedWitch", "spawnedCat"})
-                try { Field g = e.getClass().getDeclaredField(f); g.setAccessible(true); g.set(e, true); } catch (ReflectiveOperationException x) { throw new RuntimeException(x); }
             return l;
         });
     }
@@ -153,7 +158,7 @@ public class FeatureCheck {
                 case "setBlock": {
                     if (!writes(mid, at)) return false;
                     ProtoChunk c = near(mid, at).c; BlockState s = (BlockState) v[1], old = c.setBlockState(at, s, false);
-                    if (s.hasBlockEntity()) c.setBlockEntity(((EntityBlock) s.getBlock()).newBlockEntity(at.immutable(), s)); else if (old != null && old.hasBlockEntity()) c.removeBlockEntity(at);
+                    if (s.hasBlockEntity()) { if (c.getBlockEntity(at) == null || !c.getBlockEntity(at).getType().isValid(s)) c.setBlockEntity(((EntityBlock) s.getBlock()).newBlockEntity(at.immutable(), s)); } else if (old != null && old.hasBlockEntity()) c.removeBlockEntity(at);
                     if (s.hasPostProcess((BlockGetter) me, at)) c.markPosForPostprocessing(at);
                     return true;
                 }
@@ -175,6 +180,10 @@ public class FeatureCheck {
                 case "getRawBrightness": return 15;
                 case "levelEvent", "gameEvent", "playSound": return null;
                 case "addFreshEntity": return true;
+                case "addFreshEntityWithPassengers": { Entity e = (Entity) v[0]; double[] to = e instanceof Shy ? LAST.get() : new double[]{e.getX(), e.getY(), e.getZ()}; near(mid, BlockPos.containing(to[0], to[1], to[2])).mobs.add(new Object[]{e instanceof Shy s ? s.kind() : EntityType.getKey(e.getType()).toString(), to}); return null; }
+                case "registryAccess": return blocks;
+                case "enabledFeatures": return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
+                case "getCurrentDifficultyAt": return null;
                 case "getEntities", "getEntitiesOfClass": return List.of();
                 case "isClientSide": return false;
                 case "dimensionType": return all.lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD).value();
@@ -202,8 +211,22 @@ public class FeatureCheck {
         put(unsafe, manager, manager.getClass(), "structureRepository", known);
         var server = unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
         put(unsafe, server, net.minecraft.server.MinecraftServer.class, "structureTemplateManager", manager);
+        for (var e : List.of(Map.entry(EntityType.WITCH, ShyWitch.class), Map.entry(EntityType.CAT, ShyCat.class), Map.entry(EntityType.DROWNED, ShyDrowned.class))) {
+            Class<?> c = e.getValue(); EntityType.EntityFactory<?> make = (t, l) -> { try { return (Entity) unsafe.allocateInstance(c); } catch (InstantiationException x) { throw new RuntimeException(x); } };
+            put(unsafe, e.getKey(), EntityType.class, "factory", make);
+        }
+        blocks = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        put(unsafe, server, net.minecraft.server.MinecraftServer.class, "worldData", Proxy.newProxyInstance(FeatureCheck.class.getClassLoader(), new Class<?>[]{net.minecraft.world.level.storage.WorldData.class}, (me, m, v) -> switch (m.getName()) {
+            case "worldGenOptions" -> new WorldOptions(seed, true, false);
+            case "enabledFeatures" -> net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
+            default -> throw new IllegalStateException(m.toString());
+        }));
         templates = (net.minecraft.server.level.ServerLevel) unsafe.allocateInstance(net.minecraft.server.level.ServerLevel.class);
         put(unsafe, templates, net.minecraft.server.level.ServerLevel.class, "server", server);
+        put(unsafe, templates, Level.class, "registryAccess", blocks);
+        put(unsafe, templates, Level.class, "levelData", Proxy.newProxyInstance(FeatureCheck.class.getClassLoader(), new Class<?>[]{net.minecraft.world.level.storage.WritableLevelData.class}, (me, m, v) -> {
+            if (m.getReturnType() == long.class) return 0L; throw new IllegalStateException(m.toString());
+        }));
     }
     @SuppressWarnings("deprecation")
     static void put(sun.misc.Unsafe u, Object o, Class<?> c, String f, Object v) throws Exception { u.putObject(o, u.objectFieldOffset(c.getDeclaredField(f)), v); }
@@ -276,6 +299,7 @@ public class FeatureCheck {
             if (loot != null) fill.add(new Object[]{q.getY() + 64 << 8 | (q.getZ() & 15) << 4 | q.getX() & 15, ((ResourceKey<?>) loot).location().toString(), s});
         }
         o.writeInt(fill.size()); for (Object[] f : fill) { o.writeInt((Integer) f[0]); o.writeLong((Long) f[2]); byte[] s = ((String) f[1]).getBytes(); o.writeInt(s.length); o.write(s); }
+        o.writeInt(m.mobs.size()); for (Object[] f : m.mobs) { for (double d : (double[]) f[1]) o.writeDouble(d); byte[] s = ((String) f[0]).getBytes(); o.writeInt(s.length); o.write(s); }
         return kept.toByteArray();
     }
     static String[] list(String table, String name) {

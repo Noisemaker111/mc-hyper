@@ -651,12 +651,6 @@ public final class FeatureTables {
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);
         ClimateTables.array("SET_STURDY", "u64", "Blocks something can stand on, for each of their faces.", firm);
-        ClimateTables.source = "block/FenceBlock.connectsTo";
-        List<String> joins = new ArrayList<>(), fences = new ArrayList<>();
-        for (Direction d : Direction.values()) joins.add("" + set(s -> d.getAxis().isHorizontal() && ((FenceBlock) Blocks.OAK_FENCE).connectsTo(s, s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d.getOpposite()), d.getOpposite())));
-        for (Block b : BuiltInRegistries.BLOCK) if (b instanceof FenceBlock && b != Blocks.NETHER_BRICK_FENCE) fences.add("" + Block.getId(b.getStateDefinition().getPossibleStates().get(0)));
-        ClimateTables.array("SET_FENCE_JOINS", "u64", "What a wooden fence reaches out to on each side of it: down, up, north, south, west, east.", joins);
-        ClimateTables.array("FENCES", "u16", "The first of the 32 states of every wooden fence.", fences);
         ClimateTables.source = "block/Blocks.<clinit>";
         state("VOID_AIR", "What is over and under the world.", Blocks.VOID_AIR.defaultBlockState());
         state("CAVE_AIR", "The air of dungeons and lakes.", Blocks.CAVE_AIR.defaultBlockState());

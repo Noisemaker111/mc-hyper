@@ -1,0 +1,206 @@
+/// How built blocks take their shape from those beside them, and hold the water they were put in. Tables: `oracle/ShapeTables.java`.
+namespace overworld
+
+/// What a block is asked by built ones, as in `MARK_RUNS`.
+///
+/// @derived net/minecraft/world/level/block/WallBlock.shouldRaisePost
+const MARK_POST: u32 = 4
+
+/// @derived net/minecraft/world/level/block/Block.isFaceFull
+const MARK_SIDE: u32 = 5
+
+/// @derived net/minecraft/world/level/block/Block.isExceptionForConnection
+const MARK_ALONE: u32 = 9
+
+/// @derived net/minecraft/world/level/block/FenceGateBlock.connectsToDirection
+const MARK_GATE: u32 = 10
+
+/// @derived net/minecraft/world/level/block/Block.canSupportCenter
+const MARK_TORCH: u32 = 12
+
+/// @derived net/minecraft/world/level/block/SlabBlock.placeLiquid
+const MARK_DOUBLE: u32 = 13
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlockAgeProcessor.processBlock
+const MARK_AGE: u32 = 14
+
+/// Reads `MARK_RUNS`: a number for every state.
+///
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+fn marks() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(STATES)
+    for i in 0u64..MARK_RUNS.len() / 2u64 { for _ in 0u32..MARK_RUNS[i * 2u64] { out.push(MARK_RUNS[i * 2u64 + 1u64]) } }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+@inline(always)
+fn Land.marked(l: Land, state: u16, mark: u32) -> bool { (l.marks[state.to_u64()] >> mark) & 1u32 == 1u32 }
+
+/// Where a state's block is in `BUILT`, if it is there.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getBlock
+fn built(state: u16) -> Option<u64> {
+    let low: u64 = 0u64
+    let high: u64 = BUILT.len() / 4u64
+    while low < high {
+        let mid: u64 = (low + high) / 2u64
+        if BUILT[mid * 4u64 + 1u64] < state { low = mid + 1u64 } else { high = mid }
+    }
+    if low < BUILT.len() / 4u64 && BUILT[low * 4u64] <= state { .Some(low * 4u64) } else { .None }
+}
+
+/// How a state's block takes its shape, 0 for one that has none, and where its states begin.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getBlock
+priv fn built_as(state: u16) -> (u16, u16) {
+    let .Some(i) = built(state) else { return (0u16, 0u16) }
+    (BUILT[i + 2u64], BUILT[i])
+}
+
+/// A block with the water it stands in, or `.None` if it takes none.
+///
+/// @derived net/minecraft/world/level/block/SimpleWaterloggedBlock.placeLiquid
+fn Land.soaked(l: Land, state: u16) -> Option<u16> {
+    let .Some(i) = built(state) else { return .None }
+    let under = BUILT[i + 3u64]
+    if under == 0u16 || l.is(state, SET_WATERED) || l.marked(state, MARK_DOUBLE) { return .None }
+    .Some(state - under)
+}
+
+/// Whether a block can hold a fluid at all.
+///
+/// @derived net/minecraft/world/level/block/LiquidBlockContainer
+fn holds_fluid(state: u16) -> bool { if built(state) is .Some(i) { BUILT[i + 3u64] != 0u16 } else { false } }
+
+/// Whether an arm of a fence, of bars or of a wall reaches out to a block on its `way` side.
+///
+/// @derived net/minecraft/world/level/block/FenceBlock.connectsTo
+/// @derived net/minecraft/world/level/block/IronBarsBlock.attachsTo
+/// @derived net/minecraft/world/level/block/WallBlock.connectsTo
+priv fn Land.arm(l: Land, kind: u16, way: u64, there: u16) -> bool {
+    if l.is(there, SET_STURDY[way ^ 1u64]) && !l.marked(there, MARK_ALONE) { return true }
+    let (other, _) = built_as(there)
+    if kind >= 12u16 && other == kind || kind <= 3u16 && (other == 2u16 || other == 3u16) { return true }
+    kind != 2u16 && l.marked(there, MARK_GATE + (way >> 1u32).to_u32() - 1u32)
+}
+
+/// The way a stairs, ladder or the like faces, by its place in the block's states.
+///
+/// @derived net/minecraft/world/level/block/state/properties/BlockStateProperties.<clinit>
+@inline(always)
+priv fn faces(at: u16, each: u16) -> u64 { 2u64 + (at / each).to_u64() }
+
+/// To the left and right of a way, seen from over it.
+///
+/// @derived net/minecraft/core/Direction.getCounterClockWise
+const LEFT_OF: [u64; 6] = [0, 0, 4, 5, 3, 2]
+
+/// The shape stairs take: straight, or a corner to the left or right, inner or outer.
+///
+/// @derived net/minecraft/world/level/block/StairBlock.getStairsShape
+/// @derived net/minecraft/world/level/block/StairBlock.canTakeShape
+priv fn Land.stairs_shape(l: Land, at: u16, x: i32, y: i32, z: i32) -> u16 {
+    let way = faces(at, 20u16)
+    let half: u16 = at / 10u16 & 1u16
+    for back in 0u64..2u64 {
+        let to = way ^ back
+        let (kind, first) = built_as(l.block(x + WAYS[to].0, y, z + WAYS[to].2))
+        if kind != 1u16 { continue }
+        let there: u16 = l.block(x + WAYS[to].0, y, z + WAYS[to].2) - first
+        let its = faces(there, 20u16)
+        if there / 10u16 & 1u16 != half || its >> 1u32 == way >> 1u32 { continue }
+        // The one on that side must not run on in line.
+        let side: u64 = if back == 0u64 { its ^ 1u64 } else { its }
+        let by = l.block(x + WAYS[side].0, y, z + WAYS[side].2)
+        let (by_kind, by_first) = built_as(by)
+        if by_kind == 1u16 && faces(by - by_first, 20u16) == way && (by - by_first) / 10u16 & 1u16 == half { continue }
+        let right: u16 = if its == LEFT_OF[way] { 0u16 } else { 1u16 }
+        return (if back == 0u64 { 3u16 } else { 1u16 }) + right
+    }
+    0u16
+}
+
+/// The shape a wall takes with these sides: how high each stands under what is over it, and whether its post is up.
+///
+/// @derived net/minecraft/world/level/block/WallBlock.updateShape
+/// @derived net/minecraft/world/level/block/WallBlock.updateSides
+/// @derived net/minecraft/world/level/block/WallBlock.shouldRaisePost
+priv fn Land.wall_shape(l: Land, at: u16, way: u64, there: u16, x: i32, y: i32, z: i32) -> u16 {
+    let over = l.block(x, y + 1, z)
+    // East, north, south and west: none, low or tall.
+    let sides: [u16; 4] = [at / 108u16, at / 36u16 % 3u16, at / 12u16 % 3u16, at % 3u16]
+    let ways: [u64; 4] = [5u64, 2u64, 3u64, 4u64]
+    for i in 0u64..4u64 {
+        let joined: bool = if ways[i] == way { l.arm(3u16, way, there) } else { sides[i] != 0u16 }
+        sides[i] = if !joined { 0u16 } else if l.marked(over, (ways[i] - 2u64).to_u32()) { 2u16 } else { 1u16 }
+    }
+    let (kind, first) = built_as(over)
+    let (east, north, south, west) = (sides[0], sides[1], sides[2], sides[3])
+    let none: bool = east == 0u16 && north == 0u16 && south == 0u16 && west == 0u16
+    let up: bool = kind == 3u16 && (over - first) / 6u16 & 1u16 == 0u16
+        || none || (north == 0u16) != (south == 0u16) || (west == 0u16) != (east == 0u16)
+        || !(north == 2u16 && south == 2u16 || east == 2u16 && west == 2u16) && l.marked(over, MARK_POST)
+    ((east * 3u16 + north) * 3u16 + south) * 12u16 + (if up { 0u16 } else { 6u16 }) + at / 3u16 % 2u16 * 3u16 + west
+}
+
+/// The shape a built block takes from the one on its `way` side.
+///
+/// @derived net/minecraft/world/level/block/StairBlock.updateShape
+/// @derived net/minecraft/world/level/block/CrossCollisionBlock.updateShape
+/// @derived net/minecraft/world/level/block/WallBlock.updateShape
+/// @derived net/minecraft/world/level/block/DoorBlock.updateShape
+/// @derived net/minecraft/world/level/block/BedBlock.updateShape
+/// @derived net/minecraft/world/level/block/ChestBlock.updateShape
+/// @derived net/minecraft/world/level/block/LadderBlock.updateShape
+/// @derived net/minecraft/world/level/block/WallTorchBlock.updateShape
+/// @derived net/minecraft/world/level/block/BaseTorchBlock.updateShape
+/// @derived net/minecraft/world/level/block/WallSignBlock.updateShape
+/// @derived net/minecraft/world/level/block/MagmaBlock.updateShape
+fn Land.reshape_built(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, there: u16) -> u16 {
+    let .Some(i) = built(state) else { return state }
+    let first = BUILT[i]
+    let kind = BUILT[i + 2u64]
+    let at: u16 = state - first
+    if kind == 0u16 { return state }
+    if kind == 1u16 { return if way < 2u64 { state } else { state - at / 2u16 % 5u16 * 2u16 + l.stairs_shape(at, x, y, z) * 2u16 } }
+    if kind == 2u16 || kind >= 12u16 {
+        if way < 2u64 { return state }
+        // The arms: north, south, west, east, a set bit for one it does not have.
+        let bit: u16 = [8u16, 4u16, 1u16, 16u16][way - 2u64]
+        let bare: u16 = at | bit
+        return first + (if l.arm(kind, way, there) { bare - bit } else { bare })
+    }
+    if kind == 3u16 { return if way == 0u64 { state } else { first + l.wall_shape(at, way, there, x, y, z) } }
+    if kind == 4u16 {
+        let lower: bool = at / 8u16 & 1u16 == 1u16
+        if way > 1u64 || lower != (way == 1u64) { return if lower && way == 0u64 && !l.is(there, SET_STURDY[1]) { 0u16 } else { state } }
+        let (other, base) = built_as(there)
+        if other != 4u16 || ((there - base) / 8u16 & 1u16 == 1u16) == lower { return 0u16 }
+        return if lower { there + 8u16 } else { there - 8u16 }
+    }
+    if kind == 5u16 {
+        let foot: bool = at & 1u16 == 1u16
+        if way != faces(at, 4u16) ^ (if foot { 0u64 } else { 1u64 }) { return state }
+        return if there >= first && there <= BUILT[i + 1u64] && there & 1u16 != state & 1u16 { state } else { 0u16 }
+    }
+    if kind == 6u16 {
+        let its: u16 = at / 2u16 % 3u16
+        let facing = faces(at, 6u16)
+        if there >= first && there <= BUILT[i + 1u64] && way > 1u64 {
+            let other: u16 = (there - first) / 2u16 % 3u16
+            let its_way: u64 = if other == 1u16 { LEFT_OF[facing] ^ 1u64 } else { LEFT_OF[facing] }
+            if its == 0u16 && other != 0u16 && faces(there - first, 6u16) == facing && its_way == way ^ 1u64 { return state + (3u16 - other) * 2u16 }
+        } else if way == (if its == 1u16 { LEFT_OF[facing] ^ 1u64 } else { LEFT_OF[facing] }) { return state - its * 2u16 }
+        return state
+    }
+    if kind == 9u16 { return if way == 0u64 && !l.marked(there, MARK_TORCH) { 0u16 } else { state } }
+    if kind == 11u16 {
+        if way == 1u64 && l.is(there, SET_WATER) { l.look_again(x, y, z, state) }
+        return state
+    }
+    // A ladder, a torch or a sign on a wall.
+    let facing = faces(at, (BUILT[i + 1u64] - first + 1u16) / 4u16)
+    if way != facing ^ 1u64 { return state }
+    if (if kind == 10u16 { l.is(there, SET_SOLID) } else { l.is(there, SET_STURDY[facing]) }) { state } else { 0u16 }
+}
