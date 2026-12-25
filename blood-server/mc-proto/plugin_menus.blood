@@ -226,6 +226,10 @@ fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, wh
         plugin_data(mut host, mut slots, uuid.view_of(), bytes_of_hex(words[2u64]))
         return
     }
+    if words.len() == 6u64 && words[0u64] == "be" {
+        plugin_load_block_entity(mut host, mut slots, words.view_of())
+        return
+    }
     let found: u64 = for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.username == name { break i }
     } else { slots.len() }
@@ -442,4 +446,28 @@ fn plugin_window_closed(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_
     if !ran.1.is_empty() {
         host.plugin_log.push("plugin close event failed: ${ran.1}")
     }
+}
+
+/// `be <dim> <x> <y> <z> <nbt hex>`: a block entity a plugin wrote, or `-` to empty the one there.
+///
+/// @derived org/bukkit/craftbukkit/block/CraftBlockEntityState.update
+priv fn plugin_load_block_entity(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: [str]) needs { std.sys.Fs } {
+    let dim: u8 = plugin_number(words[1u64]).to_u8()
+    let pos = mc_world.BlockPos { x: plugin_number(words[2u64]), y: plugin_number(words[3u64]), z: plugin_number(words[4u64]) }
+    let _idx = host.ensure_chunk_loaded_in_dim(dim, pos.chunk_pos())
+    host.swap_dim(dim)
+    if words[5u64] == "-" {
+        host.block_entities.empty_at(pos)
+    } else {
+        let raw = bytes_of_hex(words[5u64])
+        if !host.block_entities.load_at(pos, raw.view_of(), mut host.books) {
+            host.plugin_log.push("a plugin wrote a block entity of a kind this server does not have; it was not kept")
+        } else if host.block_entities.get_index(pos) is .Some(i) && host.block_entities.entries[i].kind == BlockEntityKind.Sign {
+            let sign = encode_sign_front_nbt(host.block_entities.entries[i].front_lines.view_of())
+            let update = encode_block_entity_data(pos, BLOCK_ENTITY_TYPE_SIGN, sign.view_of())
+            broadcast_to_all_play(mut slots, S2C_BLOCK_ENTITY_DATA, update.view_of())
+        }
+    }
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    host.swap_dim(dim)
 }

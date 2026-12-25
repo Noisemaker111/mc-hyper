@@ -47,6 +47,9 @@ public final class Menus {
         Log.log("\u0002" + player.getName() + "\u0001" + what);
     }
 
+    /** A change to the world itself, applied when the server is next asked to act. */
+    static void world(String what) { Log.log("\u0002\u0001" + what); }
+
     private static RegistryFriendlyByteBuf buffer() {
         return new RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry());
     }

@@ -647,3 +647,42 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
     }
     active_count
 }
+
+/// The saved form of the block entity at `pos`; empty when there is none.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+pub fn BlockEntityStore.nbt_at(store: BlockEntityStore, pos: mc_world.BlockPos, books: BookStore) -> Vec<u8> {
+    let .Some(i) = store.get_index(pos) else { return [] }
+    if store.entries[i].removed { return [] }
+    mc_world.encode_block_entity_nbt(disk_record(store.entries[i], books))
+}
+
+/// Puts a saved block entity at `pos`, in place of what was there, as pasting a build does. False when
+/// the server has no block entity of that kind.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadStatic
+pub fn BlockEntityStore.load_at(mut store: BlockEntityStore, pos: mc_world.BlockPos, raw: [u8], mut books: BookStore) -> bool {
+    let .Ok(records) = try mc_world.decode_block_entity_nbt(raw) else { return false }
+    if records.len() != 1u64 { return false }
+    records[0u64].x = pos.x
+    records[0u64].y = pos.y
+    records[0u64].z = pos.z
+    let _held = store.remove_at(pos)
+    if store.hydrate_from_disk(records.view_of(), mut books) == 0u64 { return false }
+    let .Some(i) = store.get_index(pos) else { return false }
+    store.entries[i].loaded_as = ""
+    store.entries[i].dirty_save = true
+    true
+}
+
+/// Empties the block entity at `pos`, if there is one.
+///
+/// @derived net/minecraft/world/Clearable.clearContent
+pub fn BlockEntityStore.empty_at(mut store: BlockEntityStore, pos: mc_world.BlockPos) {
+    let .Some(i) = store.get_index(pos) else { return }
+    if store.entries[i].removed { return }
+    for s in 0u64..store.entries[i].slots.len() {
+        store.entries[i].slots[s] = ItemStack.empty()
+    }
+    store.entries[i].dirty_save = true
+}

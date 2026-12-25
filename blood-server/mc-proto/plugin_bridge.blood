@@ -18,6 +18,7 @@ priv const ASK_WORLD: i32 = 7i32
 priv const ASK_SLOT: i32 = 8i32
 priv const ASK_ACT: i32 = 9i32
 priv const ASK_MOB: i32 = 10i32
+priv const ASK_BLOCK_ENTITY: i32 = 11i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -107,6 +108,7 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         }
         return 0i64
     }
+    if q.op == ASK_BLOCK_ENTITY { return plugin_block_entity(mut host, q) }
     if q.op == ASK_MOB { return plugin_mob(mut host, mut slots, q) }
     if q.op == ASK_ACT {
         // Plugin code wants what it asked of players done before it goes on.
@@ -276,6 +278,29 @@ priv fn plugin_set_block(
     host.swap_dim(dim)
     settle_and_announce(mut slots, mut host, dim, [pos])
     0i64
+}
+
+/// The block entity at `(q.b, q.c, q.d)` of dimension `q.a / 2` as binary NBT: its length, then (`q.a`
+/// odd) seven bytes of it from offset `q.e`.
+///
+/// @derived org/bukkit/craftbukkit/block/CraftBlockEntityState.getSnapshotNBT
+priv fn plugin_block_entity(mut host: WorldHost, q: jvm.HostRequest) -> i64 needs { std.sys.Fs } {
+    if (q.a & 1i32) == 0i32 {
+        let dim: u8 = (q.a / 2i32).to_u8()
+        let pos = mc_world.BlockPos { x: q.b, y: q.c, z: q.d }
+        let _idx = host.ensure_chunk_loaded_in_dim(dim, pos.chunk_pos())
+        host.swap_dim(dim)
+        host.plugin_vm.block_entity = host.block_entities.nbt_at(pos, host.books)
+        host.swap_dim(dim)
+        return host.plugin_vm.block_entity.len().to_i64()
+    }
+    let chunk: i64 = 0i64
+    for i in 0u64..7u64 {
+        let at: u64 = q.e.to_u64() + i
+        let byte: i64 = if at < host.plugin_vm.block_entity.len() { host.plugin_vm.block_entity[at].to_i64() } else { 0i64 }
+        chunk = chunk * 256i64 + byte
+    }
+    chunk
 }
 
 /// One static call into the VM, answering what it asks until it returns.

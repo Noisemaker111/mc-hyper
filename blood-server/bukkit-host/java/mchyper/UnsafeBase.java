@@ -23,7 +23,10 @@ public abstract class UnsafeBase implements UnsafeValues {
         // The predicate names the compatibility modes the server has switched on: none.
         if (commodore == null) commodore = new Commodore(java.util.Set.<String>of()::contains);
         try {
-            return commodore.convert(data, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), java.util.Set.of());
+            byte[] converted = commodore.convert(data, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), java.util.Set.of());
+            // WorldEdit has no adapter for this server; ours goes where it looks for one.
+            return pdf.getName().equals("WorldEdit") && path.endsWith("bukkit/WorldEditPlugin.class")
+                    ? WorldEditAdapter.hook(converted) : converted;
         } catch (Exception failed) {
             // As CraftMagicNumbers: the class loads as compiled (a multi-release jar's newer classes are never used).
             org.bukkit.Bukkit.getLogger().log(java.util.logging.Level.SEVERE, "Fatal error trying to convert " + pdf.getFullName() + ":" + path, failed);

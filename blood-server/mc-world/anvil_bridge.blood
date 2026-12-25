@@ -1203,6 +1203,26 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move c }
 }
 
+/// One block entity as binary NBT, the compound a chunk holds for it.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+pub fn encode_block_entity_nbt(be: DiskBlockEntity) -> Vec<u8> {
+    let .Compound { compound } = build_block_entity_nbt_tag(be) else { return [] }
+    anvil.encode_nbt(anvil.NbtRoot { name: "", value: move compound })
+}
+
+/// The block entity in one such compound, read as a chunk's list of one; empty when this server has no
+/// block entity of its kind.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadStatic
+pub fn decode_block_entity_nbt(raw: [u8]) -> Vec<DiskBlockEntity> fails { anvil.NbtError } {
+    let root = anvil.decode_nbt(raw)?
+    let one: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: root.value.clone() }]
+    let chunk = anvil.NbtCompound.with_capacity(1u64)
+    chunk.push("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move one) })
+    decode_chunk_block_entities_nbt(anvil.encode_nbt(anvil.NbtRoot { name: "", value: move chunk }).view_of())?
+}
+
 /// Applies block entity updates/insertions/removals onto an existing chunk `anvil.NbtRoot`,
 /// preserving all untouched or modded block entities at other coordinates.
 pub fn apply_block_entities_to_nbt(
