@@ -145,7 +145,7 @@ public final class Host {
             }
             PluginDescriptionFile description = new PluginDescriptionFile(jar.getInputStream(jar.getJarEntry("plugin.yml")));
             PluginClassLoader loader = new PluginClassLoader(Host.class.getClassLoader(), description,
-                    new File(pluginsDir, description.getName()), file, null, jar, new Dependencies());
+                    new File(pluginsDir, description.getName()), file, libraries(description), jar, new Dependencies());
             Field made = PluginClassLoader.class.getDeclaredField("plugin");
             made.setAccessible(true);
             JavaPlugin plugin = (JavaPlugin) made.get(loader);
@@ -154,6 +154,18 @@ public final class Host {
         } catch (Throwable t) {
             return report(t);
         }
+    }
+
+    private static org.bukkit.plugin.java.LibraryLoader libraries;
+
+    /**
+     * The loader for what {@code plugin.yml} lists under {@code libraries}, resolved as Paper resolves it:
+     * from the server's {@code libraries} folder, and Maven Central for what is not there yet.
+     */
+    private static ClassLoader libraries(PluginDescriptionFile description) {
+        if (description.getLibraries().isEmpty()) return null;
+        if (libraries == null) libraries = new org.bukkit.plugin.java.LibraryLoader(org.bukkit.Bukkit.getLogger());
+        return libraries.createLoader(description);
     }
 
     private static void loaded(JavaPlugin plugin, String name, List<Permission> permissions) {

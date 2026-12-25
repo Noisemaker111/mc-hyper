@@ -21,6 +21,24 @@ public abstract class WorldBase implements World {
 
     /** No spawn chunks are kept ticking. */
     public boolean getKeepSpawnInMemory() { return false; }
+
+    private boolean spawnWarned;
+
+    /** Chunks are loaded for the players near them; no spawn area is held. */
+    public void setKeepSpawnInMemory(boolean keep) {
+        if (keep && !spawnWarned) {
+            spawnWarned = true;
+            Log.log("[warning/MC Hyper] " + name + ": a spawn area kept loaded is not built; chunks load around players");
+        }
+    }
+
+    public boolean getPVP() { return Bridge.world(Bridge.PVP, dim, -1, 0) != 0; }
+    public void setPVP(boolean on) { Bridge.world(Bridge.PVP, dim, on ? 1 : 0, 0); }
+    public boolean isClearWeather() { return !hasStorm() && !isThundering(); }
+
+    public boolean isAutoSave() { return Bridge.world(Bridge.AUTOSAVE, dim, -1, 0) != 0; }
+    public void setAutoSave(boolean on) { Bridge.world(Bridge.AUTOSAVE, dim, on ? 1 : 0, 0); }
+    public void setDifficulty(org.bukkit.Difficulty difficulty) { Bridge.world(Bridge.SET_DIFFICULTY, dim, difficulty.getValue(), 0); }
     public boolean hasSkyLight() { return getEnvironment() == org.bukkit.World.Environment.NORMAL; }
     public double getCoordinateScale() { return getEnvironment() == org.bukkit.World.Environment.NETHER ? 8 : 1; }
 
@@ -106,10 +124,6 @@ public abstract class WorldBase implements World {
     public boolean isChunkLoaded(int x, int z) { return Bridge.world(Bridge.CHUNK_LOADED, dim, x, z) != 0; }
     public void save() { Bridge.world(Bridge.SAVE, dim, 0, 0); }
     public void save(boolean flush) { save(); }
-
-    public boolean getPVP() {
-        return Boolean.parseBoolean(((ServerBase) org.bukkit.Bukkit.getServer()).property("pvp", "true").trim());
-    }
 
     /** The chunks the server holds in memory now. */
     public org.bukkit.Chunk[] getLoadedChunks() {
@@ -203,7 +217,19 @@ public abstract class WorldBase implements World {
         throw Log.missing("World.spawn " + type.getSimpleName());
     }
 
+    /** A spawn a plugin gave the Nether or the End, which the game itself never uses. */
+    private Location otherSpawn;
+
+    public boolean setSpawnLocation(int x, int y, int z) {
+        if (dim == 0) Bridge.ask(Bridge.SPAWN, 3, x, y, z, 0);
+        else otherSpawn = new Location(this, x, y, z);
+        return true;
+    }
+    public boolean setSpawnLocation(int x, int y, int z, float angle) { return setSpawnLocation(x, y, z); }
+    public boolean setSpawnLocation(Location at) { return setSpawnLocation(at.getBlockX(), at.getBlockY(), at.getBlockZ()); }
+
     public Location getSpawnLocation() {
+        if (otherSpawn != null) return otherSpawn.clone();
         return new Location(this, Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 0, 0, 0, 0, 0)),
                 Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 1, 0, 0, 0, 0)),
                 Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 2, 0, 0, 0, 0)));

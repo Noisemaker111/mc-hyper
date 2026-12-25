@@ -207,6 +207,32 @@ public abstract class ServerBase implements Server {
 
     /** As CraftServer.getTag, over the tags {@link Game} bound. */
     @SuppressWarnings("unchecked")
+    // Profiles (player heads and their textures) are CraftBukkit's own.
+    public com.destroystokyo.paper.profile.PlayerProfile createProfile(java.util.UUID id) { return createProfile(id, null); }
+    public com.destroystokyo.paper.profile.PlayerProfile createProfile(String name) { return createProfile(null, name); }
+    public com.destroystokyo.paper.profile.PlayerProfile createProfileExact(java.util.UUID id, String name) { return createProfile(id, name); }
+
+    /**
+     * The vanilla feature set is what this server runs, so a type is enabled when the game's registry says
+     * vanilla's flags allow it. The data packs themselves are not listed.
+     */
+    public org.bukkit.packs.DataPackManager getDataPackManager() {
+        var flags = net.minecraft.world.flag.FeatureFlags.VANILLA_SET;
+        return (org.bukkit.packs.DataPackManager) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {org.bukkit.packs.DataPackManager.class}, (self, method, args) -> {
+                    if (method.getName().equals("isEnabledByFeature")) {
+                        var key = net.minecraft.resources.ResourceLocation.parse(((org.bukkit.Keyed) args[0]).getKey().toString());
+                        if (args[0] instanceof org.bukkit.entity.EntityType) {
+                            return net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.get(key).isEnabled(flags);
+                        }
+                        return ((org.bukkit.Material) args[0]).isBlock()
+                                ? net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(key).isEnabled(flags)
+                                : net.minecraft.core.registries.BuiltInRegistries.ITEM.get(key).isEnabled(flags);
+                    }
+                    throw Log.missing("DataPackManager." + method.getName());
+                });
+    }
+
     public <T extends org.bukkit.Keyed> org.bukkit.Tag<T> getTag(String registry, org.bukkit.NamespacedKey tag, Class<T> type) {
         var id = org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(tag);
         var found = switch (registry) {

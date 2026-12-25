@@ -115,6 +115,17 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         plugin_deliver(mut host, mut slots)
         return 0i64
     }
+    if q.op == ASK_SPAWN && q.a == 3i32 {
+        // Kept until restart: `level.dat` is not written.
+        host.spawn_x = q.b.to_f64() + 0.5
+        host.spawn_y = q.c.to_f64()
+        host.spawn_z = q.d.to_f64() + 0.5
+        let packet = std.bytes.Bytes.with_capacity(16u64)
+        packet.push_u64_be(pack_block_pos_1211(q.b, q.c, q.d))
+        write_f32_be(mut packet, 0.0f32)
+        broadcast_to_all_play(mut slots, S2C_SET_DEFAULT_SPAWN, packet.view_of())
+        return 0i64
+    }
     if q.op == ASK_SPAWN {
         return double_reply(match q.a { 0 => host.spawn_x, 1 => host.spawn_y, _ => host.spawn_z })
     }
@@ -189,6 +200,25 @@ priv fn plugin_world(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: i32
     if what == 12i32 { return TickMetrics.tps_x10(host.metrics).to_i64() }
     if what == 13i32 { return TickMetrics.avg_mspt_us(host.metrics).to_i64() }
     if what == 14i32 { return host.rules.difficulty.to_i64() }
+    if what == 15i32 {
+        let bit: u8 = 1u8 << dim
+        if a == 0i32 { host.autosave_off |= bit } else if a == 1i32 { host.autosave_off &= 255u8 - bit }
+        return if (host.autosave_off & bit) == 0u8 { 1i64 } else { 0i64 }
+    }
+    if what == 17i32 {
+        let bit: u8 = 1u8 << dim
+        if a == 0i32 { host.pvp_off |= bit } else if a == 1i32 { host.pvp_off &= 255u8 - bit }
+        for i in 0u64..slots.len() {
+            slots[i].conn.pvp_off = (host.pvp_off & (1u8 << slots[i].conn.dimension)) != 0u8
+        }
+        return if (host.pvp_off & bit) == 0u8 { 1i64 } else { 0i64 }
+    }
+    if what == 16i32 {
+        let level: str = if a == 0i32 { "peaceful" } else if a == 1i32 { "easy" } else if a == 2i32 { "normal" } else { "hard" }
+        let words: Vec<str> = ["difficulty", level]
+        let _said = rule_command(.None, words.view_of(), mut slots, mut host)
+        return 0i64
+    }
     host.plugin_log.push("plugin asked the server an unknown world question ${what}")
     -1i64
 }

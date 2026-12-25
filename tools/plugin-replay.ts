@@ -120,7 +120,8 @@ function folder(p: Plugin) {
 function judge(p: Plugin, log: string, up: boolean, started: number): Result {
   writeFileSync(join(out, p.file.replace(/\.jar$/, ".log")), log);
   const seconds = Math.round((performance.now() - started) / 1000);
-  const enabled = new RegExp(`plugin ${p.name.replace(/[^\w]/g, ".")} v\\S+: enabled`).test(log);
+  // A version may hold spaces (`1.7.2 [build 152]`).
+  const enabled = new RegExp(`plugin ${p.name.replace(/[^\w]/g, ".")} v[^\\n]*?: enabled`).test(log);
   const stop = log.indexOf(`Disabling ${p.name}`);
   // A plugin that reports its own errors, or gives up and disables itself, did not enable cleanly.
   const booted = log.slice(0, stop < 0 ? log.length : stop);
