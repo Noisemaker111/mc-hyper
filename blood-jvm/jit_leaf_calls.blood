@@ -54,6 +54,29 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
 /// box's value.
 const JIT_VALUE_WAY: u64 = 2u64
 
+/// A call way whose entry is this plus one of the string calls below answers from an ASCII string's directory
+/// entry (`jit_string_way`, `jit_calls.blood`).
+const JIT_STRING_WAY: u64 = 2u64
+const STRING_LENGTH: i32 = 1i32
+const STRING_CHAR_AT: i32 = 2i32
+const STRING_IS_EMPTY: i32 = 3i32
+const STRING_HASH: i32 = 4i32
+
+/// The string call `key` may be, one of the numbers above, or 0.
+/// @derived java/lang/String, java/lang/CharSequence
+priv fn jit_string_call(key: str) -> i32 {
+    if key == "length()I" { return STRING_LENGTH }
+    if key == "charAt(I)C" { return STRING_CHAR_AT }
+    if key == "isEmpty()Z" { return STRING_IS_EMPTY }
+    if key == "hashCode()I" { return STRING_HASH }
+    0i32
+}
+
+/// What a virtual call site's code checks its ways for (`JitSite.tag`): `jit_value_call` and, above bit 8,
+/// `jit_string_call`.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_vm_calls(key: str) -> i32 { jit_value_call(key) | (jit_string_call(key) << 8i32) }
+
 /// A call whose answer for a box receiver is its value: 1 + the value's tag (`int`, `short`, `byte`, `char` and
 /// `boolean` 1, `long` 2, `float` 3, `double` 4), 0 for others. `jit_link_value` checks the receiver's class.
 /// @derived java/lang/Integer, java/lang/Short, java/lang/Byte, java/lang/Character, java/lang/Boolean, java/lang/Long
@@ -65,7 +88,7 @@ priv fn jit_value_call(key: str) -> i32 {
     0i32
 }
 
-/// The call at `site` on box `id` answers with the box's value (`Integer.intValue`/`hashCode`, `Short`, `Byte` and
+/// The call at `site` on string `id` answers from its text (`jit_string_call`), or on box `id` answers with the box's value (`Integer.intValue`/`hashCode`, `Short`, `Byte` and
 /// `Character` alike, `Boolean.booleanValue`, `Long.longValue`, `Float.floatValue`, `Double.doubleValue`): link a value way for its class. False for any
 /// other receiver or method.
 /// @derived java/lang/Integer.hashCode, java/lang/Short.hashCode, java/lang/Byte.hashCode, java/lang/Character.hashCode
@@ -73,6 +96,14 @@ priv fn jit_link_value(vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> b
     let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
     let key = "$name$descriptor"
     let cls = jit_object_class(vm.state.heap, id)
+    if cls == JIT_VM_STRING {
+        let call = jit_string_call(key)
+        if call == 0i32 { return false }
+        let way = jit_free_way(site.cell, 0xb6u8, cls)
+        if way > CALL_WAYS { return false }
+        jit_put_way(vm, site.cell, way, JIT_STRING_WAY + call.to_u32().to_u64(), cls.to_u64(), 0u64)
+        return true
+    }
     let ok = if cls == JIT_BOX_INT {
         key == "intValue()I" || key == "hashCode()I"
     } else if cls == JIT_BOX_SHORT {

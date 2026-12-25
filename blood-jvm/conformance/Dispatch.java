@@ -113,6 +113,28 @@ public class Dispatch {
         for (Object o : hashed) out.append(' ').append(java.util.Objects.hashCode(o));
         for (int i = 0; i < 4; i++) out.append(' ').append(bytes.get(i)).append('/').append(bytes.getShort(i & 2))
             .append('/').append(Short.reverseBytes((short) (0x01f0 + i))).append(new Pair(i));
+        out.append(' ').append(texts());
         throw new RuntimeException(out.toString());
+    }
+    // One warm site each for `length`, `charAt`, `isEmpty` and `hashCode`, seeing strings of every kind, strings
+    // made in place by their constructors, another CharSequence, boxes, and indexes `charAt` rejects.
+    static long look(CharSequence s, Object o, int at) {
+        long sum = s.length() * 31L + o.hashCode();
+        if (s instanceof String t) sum = sum * 31 + t.length() + (t.isEmpty() ? 1 : 0);
+        try { return sum * 31 + s.charAt(at); } catch (IndexOutOfBoundsException e) { return -sum; }
+    }
+    static String texts() {
+        String accented = "h\u00e9llo\u4e16\ud83d\ude00";
+        CharSequence[] all = { "", "a", "minecraft:stone", accented, "\u007f\u0001", new String("copied"),
+            new String(new char[] { 'c', 'h', 'a', 'r' }), new String(new byte[] { 65, 66, 67 }), new String(),
+            new String(new StringBuilder("built")), new StringBuilder("builder"), "x".repeat(300), "sub string".substring(4) };
+        long sum = 0;
+        for (int round = 0; round < 300; round++) {
+            CharSequence s = all[round % all.length];
+            Object o = round % 7 == 0 ? Integer.valueOf(round) : s.toString();
+            sum = sum * 1000003 + look(s, o, round % 11 - 1);
+            if (round % 50 == 0) System.gc();
+        }
+        return Long.toString(sum);
     }
 }

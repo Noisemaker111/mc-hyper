@@ -42,9 +42,9 @@ that walks reference maps instead of tags; and heap reads that stay valid across
    id over the whole id space, with entries cleared when the collector frees their ids instead of the whole table at
    every collection. Payloads still live in Blood containers, which do not move while their object lives.
 2. **Strings and boxes in the directory**: their Java class and a box's value, so `checkcast`/`instanceof` and
-   `Integer.intValue`-style calls on boxes stay in compiled code (landed). Strings carry no text yet: `String.<init>`
-   and the VM's other string writers rewrite a string in place (`set_string`), so `String.length`/`charAt` need those
-   writers to clear the entry first.
+   `Integer.intValue`-style calls on boxes stay in compiled code (landed). ASCII strings carry a copy of their bytes,
+   dropped when `String.<init>` or a field store rewrites the string, so `length`, `charAt`, `isEmpty` and `hashCode`
+   on them stay too (landed). The copy goes when strings become blocks (slice 5).
 3. **Compiled `new` from pools** (landed first, before blocks): each `new` site compiled code runs has a pool of
    blank objects the VM fills when it runs dry; compiled code takes the next one without leaving. Unclaimed pool
    objects are roots. Blocks (below) replace the pools' payloads, not the way compiled code takes them.

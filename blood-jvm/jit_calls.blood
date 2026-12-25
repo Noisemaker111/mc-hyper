@@ -120,7 +120,7 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     jit_require(mut out, CC_B, pc, epilogue)
     if op == 0xb6u8 || op == 0xb9u8 {
         load32(mut out, RAX, TOP, 8i32 - receiver)
-        jit_lookup(mut out, JIT_FIELDS, CC_E, pc, epilogue)
+        jit_lookup_object(mut out, pc, epilogue)
         jit_entry_class(mut out) // the receiver's class
         let hits: Vec<u64> = []
         for way in 0u64..CALL_WAYS {
@@ -159,7 +159,8 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     done.push(jmp_fwd(mut out))
     patch_rel(mut out, ordinary, out.len())
     // A value way (`jit_link_value`): a box's value from its directory entry, in the receiver's place.
-    if site.tag != 0i32 && site.argc == 1u64 {
+    let value = site.tag & 0xffi32
+    if value != 0i32 && site.argc == 1u64 {
         mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, 0i32) // cmp qword entry, JIT_VALUE_WAY
         out.push(JIT_VALUE_WAY.to_u8())
         let other = jcc_fwd(mut out, CC_NE)
@@ -167,10 +168,11 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
         emit(mut out, [0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // mov ecx, eax; shl rcx, 4
         emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8, 0x48u8, 0x8bu8, 0x01u8]) // add rcx, [r15 + 16]; mov rax, [rcx]
         store64(mut out, RAX, TOP, 8i32 - receiver)
-        store_imm(mut out, true, TOP, 0i32 - receiver, site.tag - 1i32)
+        store_imm(mut out, true, TOP, 0i32 - receiver, value - 1i32)
         done.push(jmp_fwd(mut out))
         patch_rel(mut out, other, out.len())
     }
+    if (site.tag >> 8i32) != 0i32 { jit_string_way(mut out, site, mut done, epilogue) }
     // Room in both arenas, with the interpreter's own margins.
     load32(mut out, RAX, RDX, 16i32)
     emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4
@@ -209,6 +211,54 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     emit(mut out, [0xffu8, 0x22u8]) // jmp [rdx]
     patch_rel(mut out, back, out.len())
     for at in done.view_of() { patch_rel(mut out, at, out.len()) }
+}
+
+/// A string way (`jit_link_value`): `length`, `charAt`, `isEmpty` or `hashCode` of an ASCII string from its
+/// directory entry, in the receiver's place. A string without its text there, and an index `charAt` rejects,
+/// leave at the call.
+/// @derived java/lang/String.length, java/lang/String.charAt, java/lang/String.hashCode; Intel SDM vol. 2
+priv fn jit_string_way(mut out: Vec<u8>, site: JitSite, mut done: Vec<u64>, epilogue: u64) {
+    let call = site.tag >> 8i32
+    let receiver = (site.argc * 16u64).to_i32()
+    mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, 0i32) // cmp qword entry, the call's way
+    out.push((JIT_STRING_WAY + call.to_u32().to_u64()).to_u8())
+    let other = jcc_fwd(mut out, CC_NE)
+    load32(mut out, RAX, TOP, 8i32 - receiver)
+    emit(mut out, [0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // mov ecx, eax; shl rcx, 4
+    emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]
+    emit(mut out, [0x80u8, 0x79u8, 0x0fu8, JIT_TEXT.to_u8()]) // cmp byte [rcx + 15], JIT_TEXT
+    jit_require(mut out, CC_E, site.pc, epilogue)
+    if call == STRING_LENGTH {
+        emit(mut out, [0x8bu8, 0x41u8, 0x08u8]) // mov eax, [rcx + 8]
+    } else if call == STRING_CHAR_AT {
+        load32(mut out, RAX, TOP, -8i32)
+        emit(mut out, [0x3bu8, 0x41u8, 0x08u8]) // cmp eax, [rcx + 8]
+        jit_require(mut out, CC_B, site.pc, epilogue) // unsigned: a negative index is too large
+        emit(mut out, [0x48u8, 0x8bu8, 0x31u8]) // mov rsi, [rcx]
+        emit(mut out, [0x0fu8, 0xb6u8, 0x04u8, 0x06u8]) // movzx eax, byte [rsi + rax]
+        bump(mut out, -1i32)
+    } else if call == STRING_IS_EMPTY {
+        emit(mut out, [0x31u8, 0xc0u8, 0x83u8, 0x79u8, 0x08u8, 0x00u8, 0x0fu8, 0x94u8, 0xc0u8]) // xor eax; cmp len, 0; sete al
+    } else {
+        emit(mut out, [0x48u8, 0x8bu8, 0x31u8]) // mov rsi, [rcx]
+        emit(mut out, [0x8bu8, 0x79u8, 0x08u8, 0x48u8, 0x01u8, 0xf7u8]) // mov edi, [rcx + 8]; add rdi, rsi
+        emit(mut out, [0x31u8, 0xc0u8]) // xor eax, eax
+        let top = out.len()
+        emit(mut out, [0x48u8, 0x39u8, 0xfeu8]) // cmp rsi, rdi
+        let end = jcc_fwd(mut out, CC_AE)
+        emit(mut out, [0x6bu8, 0xc0u8, 0x1fu8]) // imul eax, eax, 31
+        emit(mut out, [0x0fu8, 0xb6u8, 0x0eu8, 0x01u8, 0xc8u8]) // movzx ecx, byte [rsi]; add eax, ecx
+        emit(mut out, [0x48u8, 0xffu8, 0xc6u8]) // inc rsi
+        let back = jmp_fwd(mut out)
+        patch_rel(mut out, back, top)
+        patch_rel(mut out, end, out.len())
+    }
+    // `charAt` has dropped its index: the receiver's slot is the top one now.
+    let at = if call == STRING_CHAR_AT { 8i32 - 16i32 } else { 8i32 - receiver }
+    store64(mut out, RAX, TOP, at)
+    store_imm(mut out, true, TOP, at - 8i32, 0i32)
+    done.push(jmp_fwd(mut out))
+    patch_rel(mut out, other, out.len())
 }
 
 /// `esi` = the class of the directory entry at `rcx` (`jit_access.blood`).
@@ -342,7 +392,7 @@ priv fn jit_type(mut out: Vec<u8>, is_test: bool, site: JitSite, epilogue: u64) 
     load32(mut out, RAX, TOP, -8i32)
     emit(mut out, [0x85u8, 0xc0u8]) // test eax, eax
     let null = jcc_fwd(mut out, CC_E) // passes a cast, and is 0 already
-    jit_lookup(mut out, JIT_FIELDS, CC_E, pc, epilogue)
+    jit_lookup_object(mut out, pc, epilogue)
     jit_entry_class(mut out)
     emit(mut out, [0xffu8, 0xc6u8]) // inc esi
     mov_imm64(mut out, RDX, site.cell)

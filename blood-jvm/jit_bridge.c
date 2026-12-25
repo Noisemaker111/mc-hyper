@@ -87,10 +87,19 @@ uint64_t jvm_jit_table(void) {
 }
 
 /* The collector freed these ids (`gc.blood`): their entries go, so a reused id misses first. */
+/* An ASCII string's entry (`jit_access.blood`, kind JIT_TEXT) points at its own copy of the bytes, freed with it. */
+#define JIT_TEXT 0x81u
+static void drop_text(jit_ref *r) {
+    if (r->kind_cls >> 24 == JIT_TEXT) free((void *)r->data);
+}
+
 void jvm_jit_forget(uint64_t table, const uint32_t *ids, size_t count) {
     jit_table *t = (jit_table *)(uintptr_t)table;
     for (size_t i = 0; i < count; i++)
-        if ((uint64_t)ids[i] * sizeof(jit_ref) < t->committed) t->dir[ids[i]] = (jit_ref){NULL, 0, 0};
+        if ((uint64_t)ids[i] * sizeof(jit_ref) < t->committed) {
+            drop_text(&t->dir[ids[i]]);
+            t->dir[ids[i]] = (jit_ref){NULL, 0, 0};
+        }
 }
 
 /* `count` zeroed link cells for one method's call, field and static sites. */
@@ -104,7 +113,15 @@ static void refer(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, cons
     jit_table *t = (jit_table *)(uintptr_t)table;
     if (len > 0xffffffffu || cls > 0xffffffu) return; /* stays a miss */
     dir_commit(t, (uint64_t)id + 1);
+    drop_text(&t->dir[id]);
     t->dir[id] = (jit_ref){data, (uint32_t)len, kind << 24 | cls};
+}
+
+void jvm_jit_ref_text(uint64_t table, uint32_t id, uint32_t cls, const void *data, size_t len) {
+    void *copy = malloc(len ? len : 1);
+    if (!copy) return; /* stays a miss */
+    memcpy(copy, data, len);
+    refer(table, id, JIT_TEXT, cls, copy, len);
 }
 
 /* The slot `jit_calls.blood` computes for a site's cells and a receiver class. */
