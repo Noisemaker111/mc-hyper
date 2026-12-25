@@ -388,11 +388,7 @@ priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, s
     patch_rel(mut g.out, over, here)
     jr_spill(mut g, pc, d - pops, d, 0i32, false, false)
     if top != 0u64 { bump(mut g.out, top.to_i32()) }
-    if which == 0u8 {
-        if op == 0xbeu8 { jit_array_length(mut g.out, pc, stub) } else if op <= 0x35u8 { jit_array_load(mut g.out, op, pc, stub) } else { jit_array_store(mut g.out, op, pc, stub) }
-    } else if which == 1u8 {
-        jit_field(mut g.out, op == 0xb5u8, site, stub)
-    } else if which == 2u8 {
+    if which == 2u8 {
         jit_static(mut g.out, op == 0xb3u8, site, stub)
     } else if which == 4u8 {
         jit_new(mut g.out, site, stub)
@@ -575,7 +571,7 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
                 return false
             }
         } else if site.kind == SITE_FIELD {
-            jr_template(mut g, code, pc, next, if op == 0xb5u8 { 2u64 } else { 1u64 }, site, 1u8)
+            jr_field(mut g, pc, next, op == 0xb5u8, site)
         } else if site.kind == SITE_STATIC {
             jr_template(mut g, code, pc, next, if op == 0xb3u8 { 1u64 } else { 0u64 }, site, 2u8)
         } else if site.kind == SITE_NEW {
@@ -591,8 +587,7 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
     }
     if jr_native(mut g, code, pc, next) { return true }
     if (op >= 0x2eu8 && op <= 0x35u8) || (op >= 0x4fu8 && op <= 0x56u8) || op == 0xbeu8 {
-        let pops: u64 = if op == 0xbeu8 { 1u64 } else if op <= 0x35u8 { 2u64 } else { 3u64 }
-        jr_template(mut g, code, pc, next, pops, site, 0u8)
+        if op == 0xbeu8 { jr_array_length(mut g, pc, next) } else if op <= 0x35u8 { jr_array_load(mut g, pc, next, op) } else { jr_array_store(mut g, pc, op) }
         return true
     }
     jr_exit(mut g, pc)

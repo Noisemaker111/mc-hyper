@@ -162,6 +162,10 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: field and array access on registers (2026-12-25, OVH 8-core, load 3-6)
+
+First step of the object layout ([docs/object-layout.md](docs/object-layout.md)): `getfield`, `putfield`, array loads, stores and `arraylength` no longer go through the interpreter's slots. Two alternating rounds of `bench/operations.sh`, ns, before / after: field read 3.87, 3.50 / 2.07, 2.05 (HotSpot 0.65); field write 2.24, 2.65 / 1.46, 1.43; array read 4.30, 4.25 / 2.18, 2.19. The Blocks probe, one round with both builds at once: 37.3 / 33.8 CPU s to the end, 1,047 / 1,032 MB. 14/14 conformance compiling on the first call, 23/23 unit tests.
+
 ## Blood JVM: native calls with arguments in registers (2026-12-25, OVH 8-core, load 6-8)
 
 Compiled code spent 57% of its time in the calls it could not inline (36.8 ns each, 457 million on the probe). They are now real `call`/`ret` with arguments in registers ([docs/compiled-calls.md](docs/compiled-calls.md), with the per-operation costs measured before choosing). Trunk `28273af` against this change, both at once on the `Blocks` probe:

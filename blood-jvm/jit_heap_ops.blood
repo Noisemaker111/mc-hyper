@@ -1,0 +1,182 @@
+/// Fields and arrays in the register compiler: the reference, the index and the value stay in their registers, and
+/// one check of the object's entry (its kind; for an array its length) guards the access. What the check refuses (a
+/// null, a bad index, one of the VM's own objects) leaves at the instruction for the interpreter to run.
+namespace jvm
+
+/// `lea`/`mov`-style access to `[rcx + index * 2^scale + disp]`, `index` any register but `rsp`.
+/// @derived Intel SDM vol. 2 (SIB byte)
+priv fn mem_at(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg: u8, index: u8, scale: u8, disp: u8) {
+    if prefix != 0u8 { out.push(prefix) }
+    let rex = (if wide { 8u8 } else { 0u8 }) | (if reg >= 8u8 { 4u8 } else { 0u8 }) | (if index >= 8u8 { 2u8 } else { 0u8 })
+    if rex != 0u8 { out.push(0x40u8 | rex) }
+    if two { out.push(0x0fu8) }
+    out.push(opcode)
+    out.push(0x44u8 | ((reg & 7u8) * 8u8))
+    out.push((scale * 64u8) | ((index & 7u8) * 8u8) | RCX)
+    out.push(disp)
+}
+
+/// The way out of a heap access at `pc`, ahead of the access itself: `miss` first names the reference (in `eax`) it
+/// found no entry for, `leave` does not.
+priv struct JitHeapExit {
+    over: u64
+    miss: u64
+    leave: u64
+}
+
+/// @derived JVMS §2.6 frames
+priv fn jr_heap_exit(mut g: JitRegs, pc: u64) -> JitHeapExit {
+    let over = jmp_fwd(mut g.out)
+    let miss = g.out.len()
+    emit(mut g.out, [0x49u8, 0x89u8, 0x47u8, 0x08u8]) // mov [r15 + 8], rax
+    let leave = g.out.len()
+    jr_exit(mut g, pc)
+    let here = g.out.len()
+    patch_rel(mut g.out, over, here)
+    JitHeapExit { over, miss, leave }
+}
+
+/// Jump back to `to` when `cc` holds.
+/// @derived Intel SDM vol. 2 (Jcc)
+priv fn jr_back(mut out: Vec<u8>, cc: u8, to: u64) {
+    let at = jcc_fwd(mut out, cc)
+    patch_rel(mut out, at, to)
+}
+
+/// `rcx` = the entry of the reference `src`, its kind checked against `kind` (`cc` passes it).
+/// @derived Intel SDM vol. 2
+priv fn jr_entry(mut g: JitRegs, src: JitLoc, kind: u32, cc: u8, exit: JitHeapExit) {
+    if src.home == JR_MEMORY { load32(mut g.out, RAX, src.base, src.disp + 8i32) } else { rr(mut g.out, 0u8, false, false, 0x8bu8, RAX, src.home) }
+    rr(mut g.out, 0u8, false, false, 0x8bu8, RCX, RAX)
+    emit(mut g.out, [0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // shl rcx, 4
+    emit(mut g.out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]
+    emit(mut g.out, [0x80u8, 0x79u8, 0x0fu8, kind.to_u8()]) // cmp byte [rcx + 15], kind
+    jr_back(mut g.out, if cc == CC_E { CC_NE } else { CC_L }, exit.miss)
+}
+
+/// `getfield`/`putfield`. The slot is a constant when the interpreter had resolved it by the time of compiling
+/// (`bits`, one more than it), else it is in the site's cell.
+/// @derived JVMS §6.5.getfield, §6.5.putfield; Intel SDM vol. 2
+priv fn jr_field(mut g: JitRegs, pc: u64, next: u64, put: bool, site: JitSite) {
+    let d = jr_depth(g, pc)
+    let exit = jr_heap_exit(mut g, pc)
+    if site.bits == 0u64 {
+        mov_imm64(mut g.out, RDX, site.cell)
+        load64(mut g.out, RSI, RDX, 0i32)
+        emit(mut g.out, [0x48u8, 0x85u8, 0xf6u8]) // test rsi, rsi
+        let linked = jcc_fwd(mut g.out, CC_NE)
+        store_imm(mut g.out, true, CONTEXT, (CTX_LINK * 8u64).to_i32(), 1i32)
+        let away = jmp_fwd(mut g.out)
+        patch_rel(mut g.out, away, exit.leave)
+        let here = g.out.len()
+        patch_rel(mut g.out, linked, here)
+    }
+    let object = jr_stack(g, pc, if put { d - 2u64 } else { d - 1u64 }, 0i32)
+    jr_entry(mut g, object, JIT_FIELDS, CC_E, exit)
+    if site.bits == 0u64 {
+        mem(mut g.out, 0u8, false, false, 0x39u8, RSI, RCX, 8i32) // cmp [rcx + 8], esi
+    } else {
+        mem(mut g.out, 0u8, false, false, 0x81u8, 7u8, RCX, 8i32) // cmp dword [rcx + 8], slot + 1
+        emit_u32(mut g.out, site.bits.to_u32())
+    }
+    jr_back(mut g.out, CC_B, exit.miss)
+    emit(mut g.out, [0x48u8, 0x8bu8, 0x09u8]) // mov rcx, [rcx]
+    let disp = -8i32
+    if site.bits == 0u64 {
+        emit(mut g.out, [0x48u8, 0xc1u8, 0xe6u8, 0x04u8, 0x48u8, 0x01u8, 0xf1u8]) // shl rsi, 4; add rcx, rsi
+    } else {
+        disp = (site.bits * 16u64).to_i32() - 8i32
+    }
+    if put {
+        let v = jr_stack(g, pc, d - 1u64, 0i32)
+        if jr_in_xmm(v.home) {
+            mem(mut g.out, 0x66u8, false, true, 0xd6u8, jr_num(v.home), RCX, disp) // movq
+        } else {
+            let r = if jr_in_gpr(v.home) { v.home } else { RAX }
+            jr_to_gpr(mut g.out, r, v)
+            store64(mut g.out, r, RCX, disp)
+        }
+    } else {
+        let dst = jr_stack(g, next, d - 1u64, 0i32)
+        if jr_in_xmm(dst.home) {
+            mem(mut g.out, 0xf3u8, false, true, 0x7eu8, jr_num(dst.home), RCX, disp) // movq
+        } else {
+            let r = jr_gpr_for(dst)
+            mem(mut g.out, 0u8, dst.t == JT_LONG || dst.t == JT_DOUBLE, false, 0x8bu8, r, RCX, disp)
+            if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+        }
+    }
+}
+
+/// `rcx` = the elements of the array at stack place `at` and the register returned = the index above it, in bounds.
+/// @derived JVMS §6.5.iaload; Intel SDM vol. 2
+priv fn jr_element(mut g: JitRegs, pc: u64, at: u64, kind: u32) -> u8 {
+    let exit = jr_heap_exit(mut g, pc)
+    let array = jr_stack(g, pc, at, 0i32)
+    jr_entry(mut g, array, kind, CC_E, exit)
+    let index = jr_stack(g, pc, at + 1u64, 0i32)
+    let r = if jr_in_gpr(index.home) { index.home } else { RDX }
+    // The upper half is cleared: the index goes into an address.
+    if index.home == JR_MEMORY { load32(mut g.out, RDX, index.base, index.disp + 8i32) } else { rr(mut g.out, 0u8, false, false, 0x8bu8, RDX, r) }
+    emit(mut g.out, [0x3bu8, 0x51u8, 0x08u8]) // cmp edx, [rcx + 8]
+    jr_back(mut g.out, CC_AE, exit.leave) // unsigned: a negative index is too large
+    emit(mut g.out, [0x48u8, 0x8bu8, 0x09u8]) // mov rcx, [rcx]
+    RDX
+}
+
+/// `iaload` .. `saload`.
+/// @derived JVMS §6.5.iaload; Intel SDM vol. 2 (MOVSX, MOVZX)
+priv fn jr_array_load(mut g: JitRegs, pc: u64, next: u64, op: u8) {
+    let d = jr_depth(g, pc)
+    let kinds: [u32; 8] = [JIT_INTS, JIT_LONGS, JIT_FLOATS, JIT_DOUBLES, JIT_REFS, JIT_BYTES, JIT_CHARS, JIT_SHORTS]
+    let index = jr_element(mut g, pc, d - 2u64, kinds[(op - 0x2eu8).to_u64()])
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    if op == 0x30u8 || op == 0x31u8 {
+        let x = jr_xmm_for(dst)
+        let double = op == 0x31u8
+        mem_at(mut g.out, if double { 0xf2u8 } else { 0xf3u8 }, false, true, 0x10u8, x, index, if double { 3u8 } else { 2u8 }, 0u8)
+        if x == 0u8 { jr_from_xmm(mut g.out, 0u8, dst) }
+        return
+    }
+    let r = jr_gpr_for(dst)
+    if op == 0x33u8 {
+        mem_at(mut g.out, 0u8, false, true, 0xbeu8, r, index, 0u8, 0u8)
+    } else if op == 0x34u8 {
+        mem_at(mut g.out, 0u8, false, true, 0xb7u8, r, index, 1u8, 0u8)
+    } else if op == 0x35u8 {
+        mem_at(mut g.out, 0u8, false, true, 0xbfu8, r, index, 1u8, 0u8)
+    } else {
+        mem_at(mut g.out, 0u8, op == 0x2fu8, false, 0x8bu8, r, index, if op == 0x2fu8 { 3u8 } else { 2u8 }, 0u8)
+    }
+    if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+}
+
+/// `iastore` .. `sastore`.
+/// @derived JVMS §6.5.iastore; Intel SDM vol. 2 (MOV)
+priv fn jr_array_store(mut g: JitRegs, pc: u64, op: u8) {
+    let d = jr_depth(g, pc)
+    let kinds: [u32; 8] = [JIT_INTS, JIT_LONGS, JIT_FLOATS, JIT_DOUBLES, JIT_REFS, JIT_BYTES, JIT_CHARS, JIT_SHORTS]
+    let index = jr_element(mut g, pc, d - 3u64, kinds[(op - 0x4fu8).to_u64()])
+    let v = jr_stack(g, pc, d - 1u64, 0i32)
+    jr_to_gpr(mut g.out, RAX, v)
+    if op == 0x54u8 {
+        mem_at(mut g.out, 0u8, false, false, 0x88u8, RAX, index, 0u8, 0u8)
+    } else if op == 0x55u8 || op == 0x56u8 {
+        mem_at(mut g.out, 0x66u8, false, false, 0x89u8, RAX, index, 1u8, 0u8)
+    } else {
+        let wide = op == 0x50u8 || op == 0x52u8
+        mem_at(mut g.out, 0u8, wide, false, 0x89u8, RAX, index, if wide { 3u8 } else { 2u8 }, 0u8)
+    }
+}
+
+/// @derived JVMS §6.5.arraylength
+priv fn jr_array_length(mut g: JitRegs, pc: u64, next: u64) {
+    let d = jr_depth(g, pc)
+    let exit = jr_heap_exit(mut g, pc)
+    let array = jr_stack(g, pc, d - 1u64, 0i32)
+    jr_entry(mut g, array, JIT_INTS, CC_GE, exit)
+    let dst = jr_stack(g, next, d - 1u64, 0i32)
+    let r = jr_gpr_for(dst)
+    load32(mut g.out, r, RCX, 8i32)
+    if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+}
