@@ -15,6 +15,14 @@ import org.bukkit.entity.Player;
 
 /** One dimension of the served world; {@code CraftWorld} stubs the rest of {@code World}. */
 public abstract class WorldBase implements World {
+    /** The server keeps stock's default, whatever server.properties says. */
+    public org.bukkit.Difficulty getDifficulty() { return org.bukkit.Difficulty.EASY; }
+
+    /** No spawn chunks are kept ticking. */
+    public boolean getKeepSpawnInMemory() { return false; }
+    public boolean hasSkyLight() { return getEnvironment() == org.bukkit.World.Environment.NORMAL; }
+    public double getCoordinateScale() { return getEnvironment() == org.bukkit.World.Environment.NETHER ? 8 : 1; }
+
     org.bukkit.WorldBorder border;
 
     public org.bukkit.WorldBorder getWorldBorder() { return border; }

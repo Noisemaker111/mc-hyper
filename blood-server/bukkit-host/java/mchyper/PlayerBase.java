@@ -29,6 +29,11 @@ public abstract class PlayerBase implements Player {
     public boolean hasPlayedBefore() { return playedBefore; }
     /** The {@code BukkitValues} the server held when the player joined; they are gone from it once they leave. */
     byte[] stored;
+    /** The scoreboard shown when it is not the main one. */
+    Object board;
+
+    public org.bukkit.scoreboard.Scoreboard getScoreboard() { return Boards.of(this); }
+    public void setScoreboard(org.bukkit.scoreboard.Scoreboard board) { Boards.show(this, board); }
 
     public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() { return Data.of(this); }
     public org.bukkit.entity.EntityType getType() { return org.bukkit.entity.EntityType.PLAYER; }

@@ -295,6 +295,12 @@ public abstract class ServerBase implements Server {
         return all.toArray(new org.bukkit.OfflinePlayer[0]);
     }
 
+    public org.bukkit.scoreboard.ScoreboardManager getScoreboardManager() { return Boards.manager; }
+
+    public org.bukkit.scoreboard.Criteria getScoreboardCriteria(String name) {
+        return org.bukkit.craftbukkit.scoreboard.CraftCriteria.getFromBukkit(name);
+    }
+
     public org.bukkit.boss.BossBar createBossBar(String title, org.bukkit.boss.BarColor color, org.bukkit.boss.BarStyle style,
             org.bukkit.boss.BarFlag... flags) {
         return Bars.create(title, color, style, flags);

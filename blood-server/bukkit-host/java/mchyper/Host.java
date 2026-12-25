@@ -237,6 +237,7 @@ public final class Host {
         event(login);
         if (login.getResult() != PlayerLoginEvent.Result.ALLOWED) return login.getKickMessage();
         server.online.add(player);
+        if (Game.booted) Boards.join((PlayerBase) player);
         event(new PlayerJoinEvent(player, Component.translatable("multiplayer.player.joined", NamedTextColor.YELLOW, player.name())));
         return "";
     }
@@ -264,6 +265,7 @@ public final class Host {
         if (Game.booted) {
             Menus.forget((PlayerBase) player);
             Bars.forget((PlayerBase) player);
+            Boards.forget((PlayerBase) player);
         }
         Data.forget((PlayerBase) player);
         server.online.remove(player);
