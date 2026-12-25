@@ -95,12 +95,22 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             site.kind = SITE_ARRAY
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
-            if known != POLY_SITE {
+            if known != POLY_SITE || jit_polymorphic_call(pool[idx]) {
                 if pool[idx] is .MemberRef { owner, name, descriptor, .. } {
                     let math: i32 = if op == 0xb8u8 { jit_math_kind(owner, name, descriptor) } else { 0i32 }
                     let receivers: u64 = if op == 0xb8u8 { 0u64 } else { 1u64 }
                     let argc = count_method_args(descriptor) + receivers
-                    if math != 0i32 {
+                    let polymorphic = polymorphic_kind(owner, name)
+                    if owner == "java/lang/Class" && name == "cast" && op == 0xb6u8 {
+                        site.kind = SITE_CAST
+                    } else if (polymorphic == POLY_ACCESS && op == 0xb6u8) || (polymorphic == POLY_LINK_STATIC && op == 0xb8u8) {
+                        if argc <= 60u64 {
+                            site.kind = SITE_CALL
+                            site.argc = argc
+                            site.wide = jit_wide_mask(descriptor, receivers)
+                            site.bits = if polymorphic == POLY_ACCESS { LINK_ACCESS } else { LINK_STATIC }
+                        }
+                    } else if math != 0i32 {
                         site.kind = SITE_MATH
                         site.tag = math
                     } else if (known != LEAF_SITE || jit_leaf_calls(site_get(vm.state, cidx, idx).cid) || (receivers == 1u64 && jit_vm_calls("$name$descriptor") != 0i32)) && argc <= 60u64 {
@@ -122,6 +132,14 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
         if sites.view_of()[i].kind == SITE_NEW || sites.view_of()[i].kind == SITE_ARRAY { sites[i] = jit_pool_site(mut vm.state, sites.view_of()[i]) }
     }
     sites
+}
+
+/// Whether a call instruction naming `member` is a signature polymorphic one compiled code links.
+/// @derived JVMS §2.9.3
+priv fn jit_polymorphic_call(member: ResolvedCp) -> bool {
+    let .MemberRef { owner, name, .. } = member else { return false }
+    let kind = polymorphic_kind(owner, name)
+    kind == POLY_ACCESS || kind == POLY_LINK_STATIC
 }
 
 /// Give an allocation site an empty pool: its cell is the pool's address, `bits` its index in `jit_pools`. Pool values
@@ -356,6 +374,9 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
             if id != 0u32 && jit_link_value(vm, site, cidx, idx, id) { return true }
         }
     }
+    if site.kind == SITE_CAST { return jit_link_cast(mut vm, sp) }
+    if site.kind == SITE_CALL && site.bits == LINK_ACCESS { return jit_link_access(mut vm, site, cidx, idx) }
+    if site.kind == SITE_CALL && site.bits == LINK_STATIC { return jit_link_linker(mut vm, site, sp) }
     let cache = site_get(vm.state, cidx, idx)
     if cache.key == 0u32 { return false }
     if site.kind == SITE_FIELD { return jit_set_cell(site.cell, 0u64, cache.slot.to_u64() + 1u64) }

@@ -129,3 +129,61 @@ priv fn jit_link_value(vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> b
     jit_put_way(vm, site.cell, way, JIT_VALUE_WAY, cls.to_u64(), 0u64)
     true
 }
+
+/// Compiled `Class.cast` found no record of the pair below `sp` passing: record it when it does, keyed by the
+/// mirror (mirrors are never collected) and the object's class. An object of the VM's without a class of its own in
+/// the directory stays with the interpreter.
+/// @derived java/lang/Class.cast
+priv fn jit_link_cast(mut vm: Vm, sp: u64) -> bool needs { AotBridgeC } {
+    if sp < 2u64 { return false }
+    let .Ref { id: mirror } = vm.state.eval_stack.view_of()[sp - 2u64] else { return false }
+    let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+    if mirror == 0u32 || id == 0u32 { return false }
+    let cls = jit_object_class(vm.state.heap, id)
+    if cls == JIT_VM_CLASS { return false }
+    let .ClassObj { idx } = vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] else { return false }
+    let name = vm.state.heap.class_objs.view_of()[idx.to_u64()].clone()
+    if !heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, id, name) { return false }
+    AotBridgeC.jit_cast(vm.state.jit_table, (mirror.to_u64() << 32u64) | cls.to_u64()) != 0u32
+}
+
+/// The compiled method (1 + its index) a linked site may call: a static one of an initialized class that
+/// compiled code can enter.
+/// @derived JVMS §5.5 initialization
+priv fn jit_linked_entry(mut vm: Vm, cid: u32, midx: u64) -> u64 needs { AotBridgeC } {
+    if !(vm.state.class_init_state.view_of()[cid.to_u64()] == .Initialized) || !runs_inline(vm, cid, midx) { return 0u64 }
+    jit_force(mut vm, cid.to_u64(), midx)
+}
+
+/// A `VarHandle` access site the interpreter has linked: the method its access mode resolved to and the
+/// descriptor it passes after the operands. Both are pinned for good with the site.
+/// @derived java/lang/invoke/VarHandle access modes, java/lang/invoke/MethodHandleNatives.linkMethod
+priv fn jit_link_access(mut vm: Vm, site: JitSite, cidx: u64, idx: u64) -> bool needs { AotBridgeC } {
+    let .Some(linked) = vm.state.linked_sites.lookup((cidx << 32u64) | idx) else { return false }
+    if linked.appendix == 0u32 || AotBridgeC.jit_peek(site.cell) != 0u64 { return false }
+    let compiled = jit_linked_entry(mut vm, linked.cid, linked.midx.to_u64())
+    if compiled == 0u64 { return false }
+    AotBridgeC.jit_poke(site.cell + CELL_APPENDIX * 8u64, linked.appendix.to_u64())
+    jit_put_compiled_way(vm, site.cell, 0u64, 0u32, compiled - 1u64)
+    true
+}
+
+/// A `linkToStatic` whose `MemberName`, on top of the stack, the interpreter has run: a way to the method it
+/// names, keyed by the name, which is pinned so no other object takes its id.
+/// @derived java/lang/invoke/MethodHandle.linkToStatic
+priv fn jit_link_linker(mut vm: Vm, site: JitSite, sp: u64) -> bool needs { AotBridgeC } {
+    if sp == 0u64 { return false }
+    let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+    if id == 0u32 { return false }
+    let none: u64 = 0xffffffffffffffffu64
+    let entry = member_index(vm, id) ?? none
+    if entry == none { return false }
+    let .Some(known) = vm.state.member_dispatch.lookup((entry << 40u64) | (POLY_LINK_STATIC.to_u64() << 32u64)) else { return false }
+    let way = jit_free_way(site.cell, 0xb6u8, id)
+    if way > CALL_WAYS { return false }
+    let compiled = jit_linked_entry(mut vm, known.0, known.1.to_u64())
+    if compiled == 0u64 { return false }
+    vm.pin(id)
+    jit_put_compiled_way(vm, site.cell, way, id, compiled - 1u64)
+    true
+}

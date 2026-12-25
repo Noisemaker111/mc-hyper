@@ -22,6 +22,8 @@ priv const JIT_WORD: u32 = 0x80u32
 /// Classes of the VM's own objects in the directory, above any loaded class: boxes (their value the entry's word)
 /// and strings (`JIT_TEXT`; what rewrites a string in place forgets its entry, `jit_string_rewritten`).
 priv const JIT_VM_CLASS: u32 = 0xffff00u32
+/// The class of a reference array: this plus its index in `array_class_names`, above any loaded class.
+priv const JIT_ARRAY_CLASS: u32 = 0x800000u32
 priv const JIT_BOX_INT: u32 = 0xffff01u32
 priv const JIT_BOX_SHORT: u32 = 0xffff02u32
 priv const JIT_BOX_BYTE: u32 = 0xffff03u32
@@ -46,7 +48,8 @@ priv fn jit_lookup(mut out: Vec<u8>, kind: u32, cc: u8, pc: u64, epilogue: u64) 
     patch_rel(mut out, found, out.len())
 }
 
-/// `jit_lookup` for calls and type tests, which take an object with fields or an ASCII string alike.
+/// `jit_lookup` for calls and type tests, which take an object with fields, an ASCII string or a reference array
+/// alike.
 /// @derived Intel SDM vol. 2
 priv fn jit_lookup_object(mut out: Vec<u8>, pc: u64, epilogue: u64) {
     emit(mut out, [0x89u8, 0xc1u8]) // mov ecx, eax
@@ -56,10 +59,13 @@ priv fn jit_lookup_object(mut out: Vec<u8>, pc: u64, epilogue: u64) {
     let object = jcc_fwd(mut out, CC_E)
     emit(mut out, [0x80u8, 0x79u8, 0x0fu8, JIT_TEXT.to_u8()]) // cmp byte [rcx + 15], JIT_TEXT
     let text = jcc_fwd(mut out, CC_E)
+    emit(mut out, [0x80u8, 0x79u8, 0x0fu8, JIT_REFS.to_u8()]) // cmp byte [rcx + 15], JIT_REFS
+    let array = jcc_fwd(mut out, CC_E)
     emit(mut out, [0x49u8, 0x89u8, 0x47u8, 0x08u8]) // mov [r15 + 8], rax
     emit_exit(mut out, pc, epilogue)
     patch_rel(mut out, object, out.len())
     patch_rel(mut out, text, out.len())
+    patch_rel(mut out, array, out.len())
 }
 
 /// The VM rewrote string `id` in place: compiled code forgets its text before it next runs.
@@ -175,7 +181,10 @@ priv fn jit_register(mut vm: Vm, table: u64, id: u32) -> bool needs { AotBridgeC
         .ByteArray { idx } => { AotBridgeC.jit_ref_i8(table, id, JIT_BYTES, vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()) }
         .CharArray { idx } => { AotBridgeC.jit_ref_u16(table, id, JIT_CHARS, vm.state.heap.char_arrays.view_of()[idx.to_u64()].view_of()) }
         .ShortArray { idx } => { AotBridgeC.jit_ref_i16(table, id, JIT_SHORTS, vm.state.heap.short_arrays.view_of()[idx.to_u64()].view_of()) }
-        .RefArray { idx } => { AotBridgeC.jit_ref_u32(table, id, JIT_REFS, vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()) }
+        .RefArray { idx } => {
+            let cls = JIT_ARRAY_CLASS + vm.state.heap.ref_array_classes.view_of()[idx.to_u64()]
+            AotBridgeC.jit_ref_u32(table, id, JIT_REFS | (cls << 8u32), vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of())
+        }
         .BoxedInt { value } => { jit_register_word(table, id, JIT_BOX_INT, std.i32.cast_unsigned(value).to_u64()) }
         .BoxedShort { value } => { jit_register_word(table, id, JIT_BOX_SHORT, std.i32.cast_unsigned(value.to_i32()).to_u64()) }
         .BoxedByte { value } => { jit_register_word(table, id, JIT_BOX_BYTE, std.i32.cast_unsigned(value.to_i32()).to_u64()) }
@@ -220,6 +229,7 @@ priv fn jit_object_class(heap: JvmHeap, id: u32) -> u32 {
         .StringObj { .. } => JIT_VM_STRING
         .BoxedFloat { .. } => JIT_BOX_FLOAT
         .BoxedDouble { .. } => JIT_BOX_DOUBLE
+        .RefArray { idx } => JIT_ARRAY_CLASS + heap.ref_array_classes.view_of()[idx.to_u64()]
         _ => JIT_VM_CLASS
     }
 }

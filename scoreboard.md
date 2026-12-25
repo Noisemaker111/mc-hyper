@@ -162,6 +162,19 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: VarHandle access, `linkToStatic` and `Class.cast` in compiled code (2026-12-25, OVH 8-core, load 9-12)
+
+A linked `VarHandle` access site calls its guard method straight from compiled code, `linkToStatic` has a way per `MemberName`, `Class.cast` answers from a shared table of pairs that passed, and reference arrays have their array class in the object directory. The exit census on the full `Blocks` probe fell from 56.7 to under 40 million exits and no `linkToStatic` or `VarHandle` call site is left among the busiest. One round side by side, the build before this wave (`55a6586`) against it:
+
+| CPU seconds | `55a6586` | Now | HotSpot |
+|---|---:|---:|---:|
+| `Blocks` init, all 26,684 states cached | 50.8 | 41.8 | 17 |
+| states 3k-11k | 11.4 | 9.0 | 4 |
+| states 11k-15k | 3.9 | 2.7 | 0.7-1.1 |
+| states 15k-21k | 6.3 | 4.4 | 0.7-1.1 |
+
+14/14 conformance runs (`Handles` now drives warm `VarHandle` sites over several handles and `Class.cast` over every kind of object, passing and failing) and 23/23 unit tests with `JIT_AFTER_CALLS` at 1.
+
 ## Blood JVM: compiled array allocation from per-site pools (2026-12-25, OVH 8-core, load 7-12)
 
 `newarray` and `anewarray` take a blank array from their site's pool when it asks for the same length again, as `new` does. No measurable speed change: one round side by side against the build before the string text change, CPU seconds to all 26,684 cached states 46.0 (before) vs 46.2 (both changes), `Blocks` init 48.8 vs 49.2 s. 14/14 conformance runs (`Gc` now allocates every array kind at warm sites, steady and changing lengths, negative ones, through forced collections) and 23/23 unit tests with `JIT_AFTER_CALLS` at 1.

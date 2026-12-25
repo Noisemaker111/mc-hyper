@@ -418,7 +418,7 @@ priv fn jr_return(mut g: JitRegs, pc: u64, value: bool) {
 
 /// A baseline template that leaves the registers alone (arrays, fields, statics, type checks): its `pops`
 /// operands go to their slots, its exits first write everything else, and its results come back into registers.
-/// `which` is 0 for an array instruction, 1 a field, 2 a static, 3 a type check, 4 a `new`, 5 an array allocation.
+/// `which` is 0 for an array instruction, 1 a field, 2 a static, 3 a type check, 4 a `new`, 5 an array allocation, 6 `Class.cast`.
 /// @derived JVMS §6.5 getfield, iaload, checkcast
 priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, site: JitSite, which: u8) {
     let op = code[pc]
@@ -442,6 +442,8 @@ priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, s
         jit_new(mut g.out, site, stub)
     } else if which == 5u8 {
         jit_new_array(mut g.out, site, stub)
+    } else if which == 6u8 {
+        jit_cast(mut g.out, site, stub)
     } else {
         jit_type(mut g.out, op == 0xc1u8, site, stub)
     }
@@ -639,6 +641,8 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
             jr_template(mut g, code, pc, next, 0u64, site, 4u8)
         } else if site.kind == SITE_ARRAY {
             jr_template(mut g, code, pc, next, 1u64, site, 5u8)
+        } else if site.kind == SITE_CAST {
+            jr_template(mut g, code, pc, next, 2u64, site, 6u8)
         } else {
             jr_template(mut g, code, pc, next, 1u64, site, 3u8)
         }

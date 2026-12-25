@@ -34,6 +34,9 @@ typedef struct {
 /* Ways for sites that have seen more receiver classes than their own four, shared by every site and kept across
  * collections (they hold no references). Compiled code finds them at context word 11. */
 #define MEGA 16384u
+/* `Class.cast` pairs that pass, `mirror << 32 | class`, one per slot: compiled code reads the table right after
+ * the shared ways (`jit_cast`, `jit_calls.blood`), so its size and place are fixed. */
+#define CASTS 4096u
 
 /* Every id a `u32` can name, 16 bytes each: reserved address space, committed as ids are handed out
  * (`docs/object-layout.md`). It never moves, so compiled code keeps its address. */
@@ -45,7 +48,10 @@ typedef struct {
     jit_ref *dir;
     uint64_t committed; /* bytes of `dir` that may be read */
     jit_way mega[MEGA];
+    uint64_t casts[CASTS];
 } jit_table;
+
+_Static_assert(offsetof(jit_table, casts) - offsetof(jit_table, mega) == 524288, "jit_calls.blood finds the casts");
 
 _Static_assert(sizeof(jit_ref) == 16, "jit_access.blood indexes the directory by id * 16");
 
@@ -127,6 +133,14 @@ void jvm_jit_ref_text(uint64_t table, uint32_t id, uint32_t cls, const void *dat
 /* The slot `jit_calls.blood` computes for a site's cells and a receiver class. */
 static uint32_t mega_slot(uint64_t cell, uint32_t cls) { return ((uint32_t)(cell >> 3) ^ (cls * 0x9e3779b1u)) & (MEGA - 1u); }
 
+uint32_t jvm_jit_cast(uint64_t table, uint64_t key) {
+    jit_table *t = (jit_table *)(uintptr_t)table;
+    uint32_t slot = ((uint32_t)(key >> 32) * 0x9e3779b1u ^ (uint32_t)key) & (CASTS - 1u);
+    if (t->casts[slot] == key) return 0; /* there already: compiled code missed for another reason */
+    t->casts[slot] = key;
+    return 1;
+}
+
 void jvm_jit_mega(uint64_t table, uint64_t cell, uint32_t cls, uint64_t entry, uint64_t who, uint64_t room) {
     ((jit_table *)(uintptr_t)table)->mega[mega_slot(cell, cls)] = (jit_way){entry, who, room, cell};
 }
@@ -137,7 +151,7 @@ void jvm_jit_ref_values(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls
 
 #define REF(name) \
     void jvm_jit_ref_##name(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) { \
-        refer(table, id, kind, 0, data, len); \
+        refer(table, id, kind & 0xffu, kind >> 8, data, len); \
     }
 REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(f32) REF(f64)
 

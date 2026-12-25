@@ -113,7 +113,46 @@ public class Handles {
         out.append(' ').append(members.size());
         java.lang.reflect.Member made = Box.class.getDeclaredConstructor(int.class);
         out.append(' ').append(made.getName());
+        out.append(' ').append(warm()).append(warm());
         throw new RuntimeException(out.toString());
+    }
+
+    // Warm `VarHandle` sites of many handles, coordinates and value types through one method each, and `Class.cast`
+    // of many mirrors over every kind of object, passing and failing.
+    static final class Slot { volatile Object ref; volatile Object other; int n; static volatile Object shared; }
+    static Object swap(VarHandle h, Slot on, Object to) { Object was = (Object) h.getVolatile(on); h.compareAndSet(on, was, to); return was; }
+    static void put(VarHandle h, Slot on, Object to) { h.set(on, to); }
+    static Object at(VarHandle h, Object[] in, int i) { return (Object) h.getVolatile(in, i); }
+    static <T> String cast(Class<T> c, Object o) {
+        try { T t = c.cast(o); return t == null ? "0" : "+"; } catch (ClassCastException e) { return "-"; }
+    }
+    static String warm() throws Throwable {
+        MethodHandles.Lookup l = MethodHandles.lookup();
+        VarHandle[] fields = { l.findVarHandle(Slot.class, "ref", Object.class), l.findVarHandle(Slot.class, "other", Object.class) };
+        VarHandle shared = l.findStaticVarHandle(Slot.class, "shared", Object.class);
+        VarHandle strings = MethodHandles.arrayElementVarHandle(String[].class);
+        VarHandle objects = MethodHandles.arrayElementVarHandle(Object[].class);
+        Slot slot = new Slot();
+        Object[] values = { "s", 1, 2L, new Box(3), null, new int[1], new String[0], Thread.State.NEW, Handles.class };
+        Class<?>[] types = { Object.class, String.class, Integer.class, Comparable.class, Number.class, Box.class, CharSequence.class, int[].class, Object[].class, Enum.class, Class.class };
+        String[] some = { "x", "y", null };
+        StringBuilder casts = new StringBuilder();
+        long sum = 0;
+        for (int i = 0; i < 600; i++) {
+            Object v = values[i % values.length];
+            Object was = swap(fields[i % 2], slot, v);
+            put(fields[(i + 1) % 2], slot, was);
+            shared.set(v);
+            sum = sum * 31 + String.valueOf(was == null || was.getClass().isArray() ? was == null : was).hashCode();
+            sum = sum * 31 + String.valueOf(at(strings, some, i % 3)).length() + (at(objects, values, i % 4) == values[i % 4] ? 1 : 0);
+            sum += (Object) shared.get() == v ? 1 : 0;
+            if (i % 5 == 0) casts.append(cast(types[i / 5 % types.length], values[i / 7 % values.length]));
+            if (i % 100 == 0) System.gc();
+        }
+        try { swap(fields[0], null, "n"); } catch (NullPointerException e) { casts.append("npe"); }
+        try { put(null, slot, "n"); } catch (NullPointerException e) { casts.append("npe"); }
+        try { at(strings, some, 5); } catch (IndexOutOfBoundsException e) { casts.append("oob"); }
+        return sum + casts.toString();
     }
 
     static boolean even(int v) { return v % 2 == 0; }
