@@ -619,23 +619,32 @@ priv fn Land.monster_room(mut l: Land, x: i32, y: i32, z: i32) -> bool {
             let state = l.chest_facing(cx, y, cz)
             l.put_safe(cx, y, cz, state)
             let seed = l.dice.long()
-            l.keep(cx, y, cz, false, seed, 0u32)
+            l.keep(cx, y, cz, LOOT_SIMPLE_DUNGEON, seed)
             break
         }
     }
     l.put_safe(x, y, z, SPAWNER)
     let mob: u32 = l.dice.under(4).to_i64().to_u32()
-    l.keep(x, y, z, true, 0i64, mob)
+    l.keep_spawner(x, y, z, mob)
     true
 }
 
-/// Remembers what a chest or spawner just put down holds.
+/// Remembers what a chest or the like just put down is filled from.
 ///
 /// @derived net/minecraft/world/RandomizableContainer.setBlockEntityLootTable
-fn Land.keep(mut l: Land, x: i32, y: i32, z: i32, spawner: bool, seed: i64, mob: u32) {
+fn Land.keep(mut l: Land, x: i32, y: i32, z: i32, loot: u64, seed: i64) {
     let .Some(s) = l.spot(x, z) else { return }
-    if spawner != (l.block(x, y, z) == SPAWNER) { return }
-    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner, seed, mob, bees: 0u32 })
+    if l.block(x, y, z) == SPAWNER { return }
+    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: false, loot, seed, mob: 0u32, bees: 0u32 })
+}
+
+/// Remembers the mob of a spawner just put down.
+///
+/// @derived net/minecraft/world/level/block/entity/SpawnerBlockEntity.setEntityId
+fn Land.keep_spawner(mut l: Land, x: i32, y: i32, z: i32, mob: u32) {
+    let .Some(s) = l.spot(x, z) else { return }
+    if l.block(x, y, z) != SPAWNER { return }
+    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: true, loot: 0u64, seed: 0i64, mob, bees: 0u32 })
 }
 
 /// Remembers the bees of a nest just hung up.
@@ -644,13 +653,13 @@ fn Land.keep(mut l: Land, x: i32, y: i32, z: i32, spawner: bool, seed: i64, mob:
 fn Land.keep_bees(mut l: Land, x: i32, y: i32, z: i32, bees: u32) {
     let .Some(s) = l.spot(x, z) else { return }
     if l.block(x, y, z) != BEE_NEST { return }
-    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: false, seed: 0i64, mob: 0u32, bees })
+    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: false, loot: 0u64, seed: 0i64, mob: 0u32, bees })
 }
 
 /// A chest with its back to the one wall beside it.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.reorient
-priv fn Land.chest_facing(l: Land, x: i32, y: i32, z: i32) -> u16 {
+fn Land.chest_facing(l: Land, x: i32, y: i32, z: i32) -> u16 {
     let wall: Option<u64> = .None
     for i in 0u64..4u64 {
         let there = l.block(x + ROUND[i].0, y, z + ROUND[i].1)

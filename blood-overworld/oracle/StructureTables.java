@@ -87,6 +87,48 @@ public final class StructureTables {
                 turned.add("" + id(s.mirror(m).rotate(r)));
         }
         ClimateTables.array("SHAFT_TURNED", "u16", "For a corridor to the north, south, west, east: rails along and across it, a torch on its near and far side, and the fences on its left and right, common then badlands.", turned);
+        // What each is a kind of; those of kind 0 are not ported.
+        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure"), kind = new ArrayList<>();
+        for (String n : said) kind.add("" + Math.max(0, kinds.indexOf(byFile.get(n.replace("\"", "") + ".json").getClass().getSimpleName())));
+        ClimateTables.source = "levelgen/structure/StructureType";
+        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure.", kind);
+
+        Map<net.minecraft.world.level.levelgen.structure.StructureSet, String> named = new IdentityHashMap<>();
+        TreeMap<String, net.minecraft.world.level.levelgen.structure.StructureSet> sets = new TreeMap<>();
+        all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().forEach(h -> sets.put(h.key().location().getPath() + ".json", h.value()));
+        List<String> rows = new ArrayList<>(), odds = new ArrayList<>(), members = new ArrayList<>(), firsts = new ArrayList<>(), kept = new ArrayList<>();
+        for (var e : sets.entrySet()) {
+            boolean here = false;
+            for (var m : e.getValue().structures()) here |= said.contains('"' + m.structure().unwrapKey().get().location().getPath() + '"');
+            if (!here || !(e.getValue().placement() instanceof net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement p)) continue;
+            kept.add(e.getKey()); firsts.add("" + members.size() / 2);
+            for (var m : e.getValue().structures()) { members.add("" + said.indexOf('"' + m.structure().unwrapKey().get().location().getPath() + '"')); members.add("" + m.weight()); }
+            var zone = (Optional<?>) TerrainGraph.get(p, "exclusionZone");
+            String other = zone.isEmpty() ? "" : ((Holder<?>) TerrainGraph.get(zone.get(), "otherSet")).unwrapKey().get().location().getPath() + ".json";
+            for (int v : new int[]{p.spacing(), p.separation(), (Integer) TerrainGraph.get(p, "salt"), p.spreadType().ordinal(), ((Enum<?>) TerrainGraph.get(p, "frequencyReductionMethod")).ordinal(), zone.isEmpty() ? -1 : new ArrayList<>(sets.keySet()).indexOf(other), zone.isEmpty() ? 0 : (Integer) TerrainGraph.get(zone.get(), "chunkCount")}) rows.add("" + v);
+            odds.add(ClimateTables.real((Float) TerrainGraph.get(p, "frequency")));
+        }
+        firsts.add("" + members.size() / 2);
+        for (int i = 5; i < rows.size(); i += 7) if (!rows.get(i).equals("-1")) rows.set(i, "" + kept.indexOf(new ArrayList<>(sets.keySet()).get(Integer.parseInt(rows.get(i)))));
+        ClimateTables.source = "levelgen/structure/placement/RandomSpreadStructurePlacement";
+        ClimateTables.array("SETS", "i32", "Structures that share a grid, seven numbers a set: spacing, separation, salt, 1 for a triangular spread, how its frequency is drawn, the set it keeps off or -1, and by how many chunks.", rows);
+        ClimateTables.array("SET_ODDS", "f64", "How often a set's place is used.", odds);
+        ClimateTables.array("SET_FIRST", "u64", "Where the members of each set begin.", firsts);
+        ClimateTables.array("SET_MEMBERS", "i32", "The structures of the sets, -1 for one of another dimension, each with its weight.", members);
+
+        ClimateTables.source = "levelgen/structure/structures/SwampHutPiece.postProcess";
+        ClimateTables.array("HUT_STEPS", "i32", "How a swamp hut is built, nine numbers a step (layout: `oracle/PieceSteps.java`).", PieceSteps.of(0));
+        ClimateTables.source = "levelgen/structure/structures/DesertPyramidPiece.postProcess";
+        ClimateTables.array("PYRAMID_STEPS", "i32", "How a desert pyramid is built.", PieceSteps.of(1));
+        ClimateTables.source = "levelgen/structure/structures/DesertPyramidPiece.getPotentialSuspiciousSandWorldPositions";
+        ClimateTables.array("PYRAMID_SAND", "i32", "Where its sand may be suspicious: x, y, z.", PieceSteps.sand);
+        ClimateTables.source = "levelgen/structure/structures/JungleTemplePiece.postProcess";
+        ClimateTables.array("TEMPLE_STEPS", "i32", "How a jungle temple is built.", PieceSteps.of(2));
+        PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
+        ClimateTables.source = "storage/loot/BuiltInLootTables";
+        ClimateTables.array("LOOTS", "str", "What chests and their like are filled from.", PieceSteps.loot.stream().map(s -> "\"minecraft:" + s + '"').toList());
+        for (String s : PieceSteps.loot) GroundTables.one("LOOT_" + s.replaceAll("^chests/", "").replace('/', '_').toUpperCase(), "u64", "Its place among them.", PieceSteps.loot.indexOf(s));
+
         ClimateTables.source = "block/Blocks.<clinit>";
         FeatureTables.state("CHAIN", "An upright chain.", Blocks.CHAIN.defaultBlockState());
         FeatureTables.state("COBWEB", "A cobweb.", Blocks.COBWEB.defaultBlockState());

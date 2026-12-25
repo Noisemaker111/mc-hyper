@@ -41,6 +41,7 @@ public final class FeatureTables {
     static final List<Integer> noises = new ArrayList<>();
 
     static Object get(Object o, String f) { return TerrainGraph.get(o, f); }
+    static Object shared(Class<?> c, String f) { try { var g = c.getDeclaredField(f); g.setAccessible(true); return g.get(null); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); } }
     static int num(Object o, String f) { return (Integer) get(o, f); }
     static int id(BlockState s) { return Block.getId(s); }
     static int real(double v) { int i = reals.indexOf(v); if (i < 0) { i = reals.size(); reals.add(v); } return i; }
@@ -591,6 +592,9 @@ public final class FeatureTables {
         set("SET_CHEST", "Chests.", set(s -> s.is(Blocks.CHEST)));
         Set<Block> loose = tag(net.minecraft.tags.BlockTags.UNSTABLE_BOTTOM_CENTER);
         set("SET_HANGS", "What a chain can hang from.", set(s -> !loose.contains(s.getBlock()) && !(s.getBlock() instanceof FallingBlock) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
+        set("SET_STILL", "Water and lava at rest.", set(s -> s == Blocks.WATER.defaultBlockState() || s == Blocks.LAVA.defaultBlockState()));
+        Set<?> round = (Set<?>) shared(net.minecraft.world.level.levelgen.structure.StructurePiece.class, "SHAPE_CHECK_BLOCKS");
+        set("SET_LOOKS_ROUND", "What of a hand-built piece takes its shape from its neighbours once its chunk is first used.", set(s -> round.contains(s.getBlock())));
         set("SET_GIVES_WAY", "What the posts of structures pass through.", set(s -> s.isAir() || s.liquid() || s.is(Blocks.GLOW_LICHEN) || s.is(Blocks.SEAGRASS) || s.is(Blocks.TALL_SEAGRASS)));
         Set<Block> room = tag(net.minecraft.tags.BlockTags.REPLACEABLE_BY_TREES), logs = tag(net.minecraft.tags.BlockTags.LOGS), dry = tag(net.minecraft.tags.BlockTags.DEAD_BUSH_MAY_PLACE_ON), shoots = tag(net.minecraft.tags.BlockTags.BAMBOO_PLANTABLE_ON);
         set("SET_TREE_ROOM", "What a tree grows through.", set(s -> s.isAir() || room.contains(s.getBlock())));
@@ -647,6 +651,12 @@ public final class FeatureTables {
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);
         ClimateTables.array("SET_STURDY", "u64", "Blocks something can stand on, for each of their faces.", firm);
+        ClimateTables.source = "block/FenceBlock.connectsTo";
+        List<String> joins = new ArrayList<>(), fences = new ArrayList<>();
+        for (Direction d : Direction.values()) joins.add("" + set(s -> d.getAxis().isHorizontal() && ((FenceBlock) Blocks.OAK_FENCE).connectsTo(s, s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d.getOpposite()), d.getOpposite())));
+        for (Block b : BuiltInRegistries.BLOCK) if (b instanceof FenceBlock && b != Blocks.NETHER_BRICK_FENCE) fences.add("" + Block.getId(b.getStateDefinition().getPossibleStates().get(0)));
+        ClimateTables.array("SET_FENCE_JOINS", "u64", "What a wooden fence reaches out to on each side of it: down, up, north, south, west, east.", joins);
+        ClimateTables.array("FENCES", "u16", "The first of the 32 states of every wooden fence.", fences);
         ClimateTables.source = "block/Blocks.<clinit>";
         state("VOID_AIR", "What is over and under the world.", Blocks.VOID_AIR.defaultBlockState());
         state("CAVE_AIR", "The air of dungeons and lakes.", Blocks.CAVE_AIR.defaultBlockState());

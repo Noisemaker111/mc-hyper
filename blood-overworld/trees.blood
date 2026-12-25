@@ -9,18 +9,34 @@ struct Spots {
     heads: Vec<u32>
     next: Vec<u32>
     left: u64
+    knots: Vec<Knot>
+}
+
+/// Where a place hangs in the tree the game makes of a crowded bucket, places counted from one.
+///
+/// @derived java/util/HashMap$TreeNode
+@derive(Copy)
+struct Knot {
+    up: u32
+    left: u32
+    right: u32
+    red: bool
+    tied: bool
 }
 
 /// @derived java/util/HashMap.<init>
-fn Spots.new() -> Spots { Spots { at: [], heads: Vec.filled<u32>(16u64, 0u32), next: [], left: 0u64 } }
+fn Spots.new() -> Spots { Spots { at: [], heads: Vec.filled<u32>(16u64, 0u32), next: [], left: 0u64, knots: [] } }
 
 /// @derived net/minecraft/core/Vec3i.hashCode
 /// @derived java/util/HashMap.hash
 @overflow(wrap)
-priv fn bucket_of(p: (i32, i32, i32), buckets: u64) -> u64 {
+priv fn hash_of(p: (i32, i32, i32)) -> i32 {
     let h: u32 = ((p.1 + p.2 * 31) * 31 + p.0).cast_unsigned()
-    (h ^ (h >> 16u32)).to_u64() & (buckets - 1u64)
+    (h ^ (h >> 16u32)).cast_signed()
 }
+
+/// @derived java/util/HashMap.getNode
+priv fn bucket_of(p: (i32, i32, i32), buckets: u64) -> u64 { hash_of(p).cast_unsigned().to_u64() & (buckets - 1u64) }
 
 /// @derived java/util/HashMap.getNode
 fn Spots.has(s: Spots, x: i32, y: i32, z: i32) -> bool {
@@ -32,16 +48,22 @@ fn Spots.has(s: Spots, x: i32, y: i32, z: i32) -> bool {
     false
 }
 
-/// Puts a place in, unless it is there. A bucket the game would make a tree of keeps its order here.
+/// Puts a place in, unless it is there.
 ///
 /// @derived java/util/HashMap.putVal
 fn Spots.add(mut s: Spots, x: i32, y: i32, z: i32) {
     if s.has(x, y, z) { return }
     s.at.push((x, y, z))
     s.next.push(0u32)
+    s.knots.push(Knot { up: 0u32, left: 0u32, right: 0u32, red: false, tied: false })
     s.left += 1u64
-    let long = s.hang(s.at.len() - 1u64)
-    if s.left > s.heads.len() / 4u64 * 3u64 || long > 8u64 && s.heads.len() < 64u64 { s.widen() }
+    let me: u32 = s.at.len().to_u32()
+    let b = bucket_of((x, y, z), s.heads.len())
+    let first = s.heads[b]
+    if first != 0u32 && s.knots[first.to_u64() - 1u64].tied { s.tie_in(b, me) } else if s.hang(me.to_u64() - 1u64) > 8u64 {
+        if s.heads.len() < 64u64 { s.widen() } else { s.tie(b) }
+    }
+    if s.left > s.heads.len() / 4u64 * 3u64 { s.widen() }
 }
 
 /// Hangs a place at the end of its bucket, and says how many are in it.
@@ -66,20 +88,161 @@ priv fn Spots.hang(mut s: Spots, i: u64) -> u64 {
 }
 
 /// @derived java/util/HashMap.resize
+/// @derived java/util/HashMap$TreeNode.split
 priv fn Spots.widen(mut s: Spots) {
-    let order: Vec<u64> = []
+    let order: Vec<(u64, bool)> = []
     for b in 0u64..s.heads.len() {
         let i: u32 = s.heads[b]
         while i != 0u32 {
-            order.push(i.to_u64() - 1u64)
+            order.push((i.to_u64() - 1u64, s.knots[i.to_u64() - 1u64].tied))
             i = s.next[i.to_u64() - 1u64]
         }
     }
-    s.heads = Vec.filled<u32>(s.heads.len() * 2u64, 0u32)
-    for k in 0u64..order.len() { let _ = s.hang(order[k]) }
+    let half: u64 = s.heads.len()
+    s.heads = Vec.filled<u32>(half * 2u64, 0u32)
+    let held: Vec<u64> = Vec.filled<u64>(half * 2u64, 0u64)
+    for k in 0u64..order.len() { held[bucket_of(s.at[order[k].0], half * 2u64)] = s.hang(order[k].0) }
+    // What was a tree stays one if it kept all its places, is made again if it has enough of them, or is a list from now on.
+    for b in 0u64..half * 2u64 {
+        if held[b] == 0u64 || !s.knots[s.heads[b].to_u64() - 1u64].tied { continue }
+        if held[b] <= 6u64 { s.untie(b) } else if held[b ^ half] != 0u64 { s.tie(b) }
+    }
 }
 
-/// Takes the first place out.
+/// Makes a bucket a plain list.
+///
+/// @derived java/util/HashMap$TreeNode.untreeify
+priv fn Spots.untie(mut s: Spots, b: u64) {
+    let i: u32 = s.heads[b]
+    while i != 0u32 {
+        s.knots[i.to_u64() - 1u64].tied = false
+        i = s.next[i.to_u64() - 1u64]
+    }
+}
+
+/// Makes a crowded bucket a red-black tree. It is still gone through as a list, but the tree's root comes first in it.
+///
+/// @derived java/util/HashMap.treeifyBin
+/// @derived java/util/HashMap$TreeNode.treeify
+priv fn Spots.tie(mut s: Spots, b: u64) {
+    let root: u32 = 0u32
+    let i: u32 = s.heads[b]
+    while i != 0u32 {
+        s.knots[i.to_u64() - 1u64] = Knot { up: 0u32, left: 0u32, right: 0u32, red: false, tied: true }
+        if root == 0u32 { root = i } else {
+            let _ = s.grow_leaf(root, i)
+            root = s.balance(root, i)
+        }
+        i = s.next[i.to_u64() - 1u64]
+    }
+    s.lead(b, root)
+}
+
+/// Puts a place in a bucket that is a tree: in the list it comes right after the one it hangs on.
+///
+/// @derived java/util/HashMap$TreeNode.putTreeVal
+priv fn Spots.tie_in(mut s: Spots, b: u64, me: u32) {
+    let root: u32 = s.heads[b]
+    while s.knots[root.to_u64() - 1u64].up != 0u32 { root = s.knots[root.to_u64() - 1u64].up }
+    s.knots[me.to_u64() - 1u64].tied = true
+    let on: u64 = s.grow_leaf(root, me).to_u64() - 1u64
+    s.next[me.to_u64() - 1u64] = s.next[on]
+    s.next[on] = me
+    let top = s.balance(root, me)
+    s.lead(b, top)
+}
+
+/// Hangs a place in the tree under `root`, and says on which.
+///
+/// @derived java/util/HashMap$TreeNode.putTreeVal
+priv fn Spots.grow_leaf(mut s: Spots, root: u32, me: u32) -> u32 {
+    let h = hash_of(s.at[me.to_u64() - 1u64])
+    let p: u32 = root
+    loop {
+        let k: u64 = p.to_u64() - 1u64
+        let lower: bool = hash_of(s.at[k]) >= h
+        let to: u32 = if lower { s.knots[k].left } else { s.knots[k].right }
+        if to == 0u32 {
+            s.knots[me.to_u64() - 1u64].up = p
+            if lower { s.knots[k].left = me } else { s.knots[k].right = me }
+            return p
+        }
+        p = to
+    }
+}
+
+/// Moves a tree's root to the front of its bucket's list.
+///
+/// @derived java/util/HashMap$TreeNode.moveRootToFront
+priv fn Spots.lead(mut s: Spots, b: u64, root: u32) {
+    let first = s.heads[b]
+    if first == root { return }
+    let i: u32 = first
+    while s.next[i.to_u64() - 1u64] != root { i = s.next[i.to_u64() - 1u64] }
+    s.next[i.to_u64() - 1u64] = s.next[root.to_u64() - 1u64]
+    s.next[root.to_u64() - 1u64] = first
+    s.heads[b] = root
+}
+
+/// Evens a tree out after `me` was hung in it, and says what its root is.
+///
+/// @derived java/util/HashMap$TreeNode.balanceInsertion
+priv fn Spots.balance(mut s: Spots, was: u32, me: u32) -> u32 {
+    let root: u32 = was
+    let x: u32 = me
+    s.knots[x.to_u64() - 1u64].red = true
+    loop {
+        let p: u32 = s.knots[x.to_u64() - 1u64].up
+        if p == 0u32 {
+            s.knots[x.to_u64() - 1u64].red = false
+            return x
+        }
+        let pp: u32 = s.knots[p.to_u64() - 1u64].up
+        if !s.knots[p.to_u64() - 1u64].red || pp == 0u32 { return root }
+        let on_left: bool = s.knots[pp.to_u64() - 1u64].left == p
+        let other: u32 = if on_left { s.knots[pp.to_u64() - 1u64].right } else { s.knots[pp.to_u64() - 1u64].left }
+        if other != 0u32 && s.knots[other.to_u64() - 1u64].red {
+            s.knots[other.to_u64() - 1u64].red = false
+            s.knots[p.to_u64() - 1u64].red = false
+            s.knots[pp.to_u64() - 1u64].red = true
+            x = pp
+            continue
+        }
+        if x == (if on_left { s.knots[p.to_u64() - 1u64].right } else { s.knots[p.to_u64() - 1u64].left }) {
+            x = p
+            root = s.turn(root, x, on_left)
+            p = s.knots[x.to_u64() - 1u64].up
+        }
+        s.knots[p.to_u64() - 1u64].red = false
+        s.knots[pp.to_u64() - 1u64].red = true
+        root = s.turn(root, pp, !on_left)
+    }
+}
+
+/// Turns a tree about `p`, to its left or its right, and says what the root is.
+///
+/// @derived java/util/HashMap$TreeNode.rotateLeft
+/// @derived java/util/HashMap$TreeNode.rotateRight
+priv fn Spots.turn(mut s: Spots, root: u32, p: u32, left: bool) -> u32 {
+    let k: u64 = p.to_u64() - 1u64
+    let r: u32 = if left { s.knots[k].right } else { s.knots[k].left }
+    let q: u64 = r.to_u64() - 1u64
+    let inner: u32 = if left { s.knots[q].left } else { s.knots[q].right }
+    if left { s.knots[k].right = inner } else { s.knots[k].left = inner }
+    if inner != 0u32 { s.knots[inner.to_u64() - 1u64].up = p }
+    let up = s.knots[k].up
+    s.knots[q].up = up
+    if left { s.knots[q].left = p } else { s.knots[q].right = p }
+    s.knots[k].up = r
+    if up == 0u32 {
+        s.knots[q].red = false
+        return r
+    }
+    if s.knots[up.to_u64() - 1u64].left == p { s.knots[up.to_u64() - 1u64].left = r } else { s.knots[up.to_u64() - 1u64].right = r }
+    root
+}
+
+/// Takes the first place out. A bucket that was a tree is a list from then on, where the game would even it out.
 ///
 /// @derived java/util/HashMap$HashIterator.remove
 priv fn Spots.take(mut s: Spots) -> Option<(i32, i32, i32)> {
@@ -87,6 +250,7 @@ priv fn Spots.take(mut s: Spots) -> Option<(i32, i32, i32)> {
     for b in 0u64..s.heads.len() {
         if s.heads[b] == 0u32 { continue }
         let i: u64 = s.heads[b].to_u64() - 1u64
+        if s.knots[i].tied { s.untie(b) }
         s.heads[b] = s.next[i]
         s.left -= 1u64
         return .Some(s.at[i])
@@ -1112,6 +1276,13 @@ pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, t
         return if way == side && !l.is(there, SET_LOG) { 0u16 } else { state }
     }
     if l.is(state, SET_WATERED) { l.run_fluid(x, y, z) }
+    for i in 0u64..FENCES.len() {
+        if way < 2u64 || state < FENCES[i] || state >= FENCES[i] + 32u16 { continue }
+        // The arms of a fence: north, south, west, east, a set bit for one it does not have.
+        let bit: u16 = [8u16, 4u16, 1u16, 16u16][way - 2u64]
+        let bare: u16 = (state - FENCES[i]) | bit
+        return FENCES[i] + (if l.is(there, SET_FENCE_JOINS[way]) { bare - bit } else { bare })
+    }
     state
 }
 

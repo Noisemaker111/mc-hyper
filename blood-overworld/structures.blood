@@ -52,6 +52,20 @@ pub struct Piece {
     pub spiders: bool
     /// The chunk its spawner went into, which is the only one that gets it.
     pub spawner_in: Option<i64>
+    /// Whether it was moved to the ground it stands on yet.
+    pub grounded: bool
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.<init>
+fn Piece.new(kind: u8, box: Box, way: u64) -> Piece { Piece { kind, box, way, depth: 0, rails: false, spiders: false, spawner_in: .None, grounded: false } }
+
+/// How a hand-built piece turns its blocks to go its way.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.setOrientation
+fn Piece.turning(p: Piece) -> (worldgen.StructureRotation, worldgen.StructureMirror) {
+    let turn: worldgen.StructureRotation = if p.way < 4u64 { .None } else { .Cw90 }
+    let flip: worldgen.StructureMirror = if p.way == 3u64 || p.way == 4u64 { .LeftRight } else { .None }
+    (turn, flip)
 }
 
 /// A structure that begins in a chunk.
@@ -114,7 +128,7 @@ fn Land.search(mut l: Land, cx: i32, cz: i32) {
             let known = false
             for i in 0u64..l.starts.len() { if l.starts[i].cx == x && l.starts[i].cz == z { known = true } }
             if known { continue }
-            if l.begin_shaft(x, z) is .Some(s) { l.starts.push(move s) }
+            l.begin_structures(x, z)
         }
     }
 }
@@ -162,8 +176,10 @@ fn Land.raise(mut l: Land, step: u64, seed: i64) {
         for back in 0u64..33u64 {
             let .Some(i) = table[32u64 - back] else { continue }
             for p in 0u64..l.starts[i].pieces.len() {
-                if l.starts[i].pieces[p].box.meets(here) { l.shaft_piece(i, p) }
+                if !l.starts[i].pieces[p].box.meets(here) { continue }
+                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else { l.single_piece(i) }
             }
+            if STRUCTURE_KINDS[which] == PYRAMID { l.fill_cellar(i) }
         }
     }
 }

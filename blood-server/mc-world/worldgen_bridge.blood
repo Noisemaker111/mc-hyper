@@ -170,15 +170,13 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
 /// Each kind of structure this server places from a grid, with how many chunks it can reach.
 ///
 /// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-const PLACED: [(i32, i32, i64, i32); 10] = [
+const PLACED: [(i32, i32, i64, i32); 8] = [
     (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 6),
     (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 2),
     (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 5),
     (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 2),
-    (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 1),
     (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
     (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
-    (worldgen.SWAMP_HUT_SPACING, worldgen.SWAMP_HUT_SEPARATION, worldgen.SWAMP_HUT_SALT, 1),
     (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, 8),
     (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, 8),
 ]
@@ -244,8 +242,9 @@ priv fn OverworldGenEngine.shape_chunk(mut eng: OverworldGenEngine, pos: ChunkPo
     at
 }
 
-/// The chests features left in a chunk.
+/// The chests and dispensers features and hand-built structures left in a chunk.
 ///
+/// @derived net/minecraft/world/RandomizableContainer.setBlockEntityLootTable
 /// @derived net/minecraft/world/level/levelgen/feature/MonsterRoomFeature.place
 priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     let out: Vec<DiskBlockEntity> = []
@@ -254,7 +253,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
         if k.spawner || k.bees != 0u32 || p.blocks[k.place.to_u64()] == overworld.WELL[3] { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
-            id: "minecraft:chest",
+            id: worldgen.state_id_to_block_name_1211(p.blocks[k.place.to_u64()]).clone(),
             x: p.cx * 16 + (place & 15),
             y: (place >> 8) - 64,
             z: p.cz * 16 + ((place >> 4) & 15),
@@ -263,7 +262,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
             cook_time: 0i16,
             cook_time_total: 200i16,
             transfer_cooldown: 0,
-            loot_table: "minecraft:chests/simple_dungeon",
+            loot_table: overworld.LOOTS[k.loot].clone(),
             loot_table_seed: k.seed,
             front_lines: ["", "", "", ""],
             removed: false,
@@ -273,7 +272,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
 }
 
 /// Puts the spawners of a chunk in its NBT, each with the mob it was given, the bee nests with their bees, and
-/// the suspicious sand of desert wells with its loot.
+/// suspicious sand with its loot.
 ///
 /// @derived net/minecraft/world/level/block/entity/BrushableBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.saveAdditional
@@ -291,7 +290,7 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         c.push("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
         c.push("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
         if sand {
-            c.push("LootTable", anvil.NbtTag.String { v: "minecraft:archaeology/desert_well" })
+            c.push("LootTable", anvil.NbtTag.String { v: overworld.LOOTS[k.loot].clone() })
             c.push("LootTableSeed", anvil.NbtTag.Long { v: k.seed })
             found.push(anvil.NbtTag.Compound { compound: move c })
             continue
@@ -364,7 +363,7 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     let at = eng.shape_chunk(pos)
     let biomes = eng.land.climate.chunk_biomes(pos.x, pos.z)
     worldgen.generate_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
-    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed, eng.land.protos[at].carts)
+    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed, eng.land.protos[at])
     let dt: u64 = std.perf.now_ns() - t0
     eng.chunks_generated += 1u64
     eng.total_gen_ns += dt
@@ -636,6 +635,18 @@ pub fn OverworldGenEngine.locate_structure(
     } else {
         raw_kind.clone()
     }
+    let named: str = match kind {
+        "desert_temple" => "desert_pyramid",
+        "witch_hut" => "swamp_hut",
+        "jungle_temple" => "jungle_pyramid",
+        "abandoned_mineshaft" => "mineshaft",
+        _ => kind.clone(),
+    }
+    for i in 0u64..overworld.STRUCTURE_NAMES.len() {
+        if overworld.STRUCTURE_NAMES[i] != named || overworld.STRUCTURE_KINDS[i] == 0u64 { continue }
+        let .Some((x, z)) = eng.land.nearest(i, floor_div_16(origin_x), floor_div_16(origin_z), 100) else { return .None }
+        return .Some((x, eng.anchor_height(x, z), z))
+    }
     if kind == "stronghold" {
         let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
         let best_x: i32 = 0
@@ -708,18 +719,14 @@ pub fn OverworldGenEngine.locate_structure(
     let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
         "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68, 8i32),
         "ruined_portal" => (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 66, 8i32),
-        "desert_pyramid" | "desert_temple" => (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 66, 12i32),
         "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68, 8i32),
-        "mineshaft" | "abandoned_mineshaft" => (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 24, 6i32),
         "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
         "ancient_city" => (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, -51, 20i32),
         "trial_chamber" | "trial_chambers" => (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, -26, 8i32),
         "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
         "igloo" => (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 68, 16i32),
-        "swamp_hut" | "witch_hut" => (worldgen.SWAMP_HUT_SPACING, worldgen.SWAMP_HUT_SEPARATION, worldgen.SWAMP_HUT_SALT, 66, 16i32),
         "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
         "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
-        "jungle_pyramid" | "jungle_temple" => (32i32, 8i32, 14357619i64, 68, 12i32),
         _ => return .None,
     }
 
@@ -756,13 +763,6 @@ pub fn OverworldGenEngine.locate_structure(
                     bio == worldgen.BIOME_SNOWY_PLAINS
                         || bio == worldgen.BIOME_SNOWY_TAIGA
                         || bio == worldgen.BIOME_SNOWY_SLOPES
-                } else if kind == "swamp_hut" || kind == "witch_hut" {
-                    bio == worldgen.BIOME_SWAMP || bio == worldgen.BIOME_MANGROVE_SWAMP
-                } else if kind == "desert_pyramid" || kind == "desert_temple" {
-                    worldgen.biome_name(bio) == "minecraft:desert"
-                } else if kind == "jungle_pyramid" || kind == "jungle_temple" {
-                    let bn = worldgen.biome_name(bio)
-                    bn == "minecraft:jungle" || bn == "minecraft:bamboo_jungle" || bn == "minecraft:sparse_jungle"
                 } else if kind == "village" || kind == "village_plains" {
                     !worldgen.is_ocean_biome(bio)
                 } else {
@@ -784,8 +784,6 @@ pub fn OverworldGenEngine.locate_structure(
                     } else if kind == "trial_chamber" || kind == "trial_chambers" {
                         let th: u64 = worldgen.pos_hash_10(world_seed, wx, -24i32, wz)
                         -28i32 + (th % 4u64).to_i32()
-                    } else if kind == "mineshaft" || kind == "abandoned_mineshaft" {
-                        24i32
                     } else {
                         eng.anchor_height(wx, wz)
                     }
@@ -1161,11 +1159,13 @@ pub fn generate_end_chunk(pos: ChunkPos, seed: u64) -> Chunk {
     }
 }
 
-/// The template entities placed in a chunk, moved to where they stand, each with an id of its own.
+/// The minecarts, a hut's witch and cat, and the template entities placed in a chunk, moved to where they stand, each with an id of its own.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
-priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64, carts: Vec<overworld.Cart>) -> Vec<u8> {
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
+priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64, proto: overworld.Proto) -> Vec<u8> {
     let items: Vec<anvil.NbtTag> = []
+    let carts = proto.carts
     for i in 0u64..carts.len() {
         let (x, y, z): (f64, f64, f64) = (carts[i].x.to_f64() + 0.5, carts[i].y.to_f64() + 0.5, carts[i].z.to_f64() + 0.5)
         let c = anvil.NbtCompound.with_capacity(6u64)
@@ -1175,6 +1175,19 @@ priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: w
         c.push("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y, z) })
         c.push("LootTable", anvil.NbtTag.String { v: "minecraft:chests/abandoned_mineshaft" })
         c.push("LootTableSeed", anvil.NbtTag.Long { v: carts[i].seed })
+        items.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    for i in 0u64..proto.dwellers.len() {
+        let d = proto.dwellers[i]
+        let (x, y, z): (f64, f64, f64) = (d.x.to_f64() + 0.5, d.y.to_f64(), d.z.to_f64() + 0.5)
+        let c = anvil.NbtCompound.with_capacity(6u64)
+        c.push("id", anvil.NbtTag.String { v: d.kind.clone() })
+        c.push("Pos", double_triple_tag(x, y, z))
+        c.push("Rotation", float_pair_tag(0.0f32, 0.0f32))
+        // The two of a hut are told apart by more than their place.
+        c.push("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y + (i + 1u64).to_f64(), z) })
+        c.push("PersistenceRequired", anvil.NbtTag.Byte { v: 1i8 })
+        if d.kind == "minecraft:cat" { c.push("variant", anvil.NbtTag.String { v: "minecraft:all_black" }) }
         items.push(anvil.NbtTag.Compound { compound: move c })
     }
     for i in 0u64..scratch.jigsaw.placed.len() {

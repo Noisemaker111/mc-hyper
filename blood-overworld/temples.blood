@@ -1,0 +1,273 @@
+/// Structures of one piece the game builds by hand: swamp huts, desert pyramids, jungle temples and buried treasure.
+/// Their steps are in `structures_1211.blood`, written down by `oracle/PieceSteps.java`.
+namespace overworld
+
+/// The ways a hand-built piece can face, in the order the game draws from: north, east, south, west, as in `WAYS`.
+///
+/// @derived net/minecraft/core/Direction$Plane.getRandomDirection
+const FACINGS: [u64; 4] = [2, 5, 3, 4]
+
+/// How wide, high and deep a hut, a pyramid and a temple are.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.<init>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.<init>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/JungleTemplePiece.<init>
+const SINGLE_SIZES: [(i32, i32, i32); 3] = [(7, 7, 9), (21, 15, 21), (12, 10, 15)]
+
+/// What a treasure's chest is buried in: sandstone, stone, andesite, granite and diorite.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/BuriedTreasurePieces$BuriedTreasurePiece.postProcess
+priv fn Land.holds_treasure(l: Land, state: u16) -> bool { state == WELL[0] || state >= 1u16 && state <= 6u16 && state & 1u16 == 0u16 || state == 1u16 }
+
+/// Lays out a structure of one piece, if the ground and the biome have it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/SinglePieceStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/BuriedTreasureStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.makeBoundingBox
+fn Land.lay_single(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let kind = STRUCTURE_KINDS[which]
+    let x: i32 = cx * 16
+    let z: i32 = cz * 16
+    if kind == PYRAMID || kind == TEMPLE {
+        let (wide, _, deep) = SINGLE_SIZES[kind - HUT]
+        if l.lowest_corner(x, z, wide, deep) < 63 { return .None }
+    }
+    let y = l.occupied(x + 8, z + 8, kind == TREASURE)
+    if !l.welcomes(which, x + 8, y, z + 8) { return .None }
+    let r = large_feature_random(l.seed, cx, cz)
+    let way: u64 = 0u64
+    let box = Box { x0: x + 9, y0: 90, z0: z + 9, x1: x + 9, y1: 90, z1: z + 9 }
+    if kind != TREASURE {
+        way = FACINGS[r.next_int_bound(4u32).to_u64()]
+        let (wide, high, deep) = SINGLE_SIZES[kind - HUT]
+        let (dx, dz) = if way < 4u64 { (wide, deep) } else { (deep, wide) }
+        box = Box { x0: x, y0: 64, z0: z, x1: x + dx - 1, y1: 64 + high - 1, z1: z + dz - 1 }
+    }
+    .Some(Start { which, cx, cz, box, pieces: [Piece.new(0u8, box, way)], doors: [] })
+}
+
+/// Moves a piece to the ground when the first chunk that has part of it builds it: a pyramid to its lowest, the others to its middle.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/ScatteredFeaturePiece.updateAverageGroundHeight
+/// @derived net/minecraft/world/level/levelgen/structure/ScatteredFeaturePiece.updateHeightPositionToLowestGroundHeight
+priv fn Land.ground_piece(mut l: Land, start: u64, lowest: bool, by: i32) {
+    let p = l.starts[start].pieces[0u64]
+    if p.grounded { return }
+    let b = p.box
+    let sum: i32 = 0
+    let n: i32 = 0
+    let least: i32 = 320
+    for z in b.z0..b.z1 + 1 {
+        for x in b.x0..b.x1 + 1 {
+            if lowest { least = std.num.min(least, l.height(3u64, x, z)) } else if x >> 4 == l.cx && z >> 4 == l.cz {
+                sum += l.height(3u64, x, z)
+                n += 1
+            }
+        }
+    }
+    p.grounded = true
+    p.box = b.moved(0, (if lowest { least } else { sum / n }) - b.y0 + by, 0)
+    l.starts[start].pieces[0u64] = p
+}
+
+/// Builds this chunk's part of a structure of one piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/JungleTemplePiece.postProcess
+fn Land.single_piece(mut l: Land, start: u64) {
+    let kind = STRUCTURE_KINDS[l.starts[start].which]
+    if kind == TREASURE { return l.bury_treasure(start) }
+    let by: i32 = if kind == PYRAMID { -l.dice.under(3) } else { 0 }
+    l.ground_piece(start, kind == PYRAMID, by)
+    let p = l.starts[start].pieces[0u64]
+    if kind == HUT {
+        l.follow(p, HUT_STEPS)
+        l.house(p.at(2, 2, 5), "minecraft:witch")
+        l.house(p.at(2, 2, 5), "minecraft:cat")
+    } else if kind == PYRAMID { l.follow(p, PYRAMID_STEPS) } else { l.follow(p, TEMPLE_STEPS) }
+}
+
+/// Has a mob live in what was built, once: in the chunk its place is in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.spawnCat
+priv fn Land.house(mut l: Land, at: (i32, i32, i32), kind: str) {
+    if !l.own(at) { return }
+    let .Some(s) = l.spot(at.0, at.2) else { return }
+    l.protos[s].dwellers.push(Dweller { kind: kind.clone(), x: at.0, y: at.1, z: at.2 })
+}
+
+/// Does what a list of steps says, one after the other.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateBox
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.createDispenser
+/// @derived net/minecraft/world/level/levelgen/structure/structures/JungleTemplePiece$MossStoneSelector.next
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.placeCollapsedRoofPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.addCellarStairs
+priv fn Land.follow(mut l: Land, p: Piece, steps: [i32]) {
+    let (turn, flip) = p.turning()
+    let coin = false
+    for i in 0u64..steps.len() / 9u64 {
+        let k: u64 = i * 9u64
+        let kind = steps[k]
+        let (x0, y0, z0): (i32, i32, i32) = (steps[k + 1u64], steps[k + 2u64], steps[k + 3u64])
+        let (x1, y1, z1): (i32, i32, i32) = (steps[k + 4u64], steps[k + 5u64], steps[k + 6u64])
+        let first: u16 = steps[k + 7u64].to_i64().to_u16()
+        let last = steps[k + 8u64]
+        let at = p.at(x0, y0, z0)
+        if kind == 4 {
+            l.stow(at, last.to_i64().to_u64())
+            continue
+        }
+        if kind == 6 {
+            coin = l.loose.next_bool()
+            continue
+        }
+        let a = worldgen.rotate_mirror_state_1211(first, turn, flip)
+        if kind == 2 {
+            l.stand(at, a)
+        } else if kind == 5 {
+            if !l.own(at) { continue }
+            l.set_piece(at, a)
+            let seed = l.dice.long()
+            l.keep(at.0, at.1, at.2, last.to_i64().to_u64(), seed)
+        } else {
+            let b = worldgen.rotate_mirror_state_1211(last.to_i64().to_u16(), turn, flip)
+            if kind == 7 || kind == 8 {
+                let yes: bool = if kind == 7 { coin } else { l.loose.next_float() < 0.33f32 }
+                l.set_piece(at, if yes { a } else { b })
+                continue
+            }
+            for y in y0..y1 + 1 {
+                for x in x0..x1 + 1 {
+                    for z in z0..z1 + 1 {
+                        let to = p.at(x, y, z)
+                        if kind == 1 && l.is(l.own_block(to), SET_AIR) { continue }
+                        let shell: bool = if kind == 3 { l.dice.float() < 0.4f32 } else { y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1 }
+                        l.set_piece(to, if shell { a } else { b })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Puts a block of a hand-built piece down.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.placeBlock
+fn Land.set_piece(mut l: Land, at: (i32, i32, i32), state: u16) {
+    if !l.own(at) { return }
+    l.put(at.0, at.1, at.2, state)
+    if l.is(state, SET_FLUID) { l.run_fluid(at.0, at.1, at.2) }
+    if l.is(state, SET_LOOKS_ROUND) { l.settle(at.0, at.1, at.2) }
+}
+
+/// Stands a block on a column of its own down to the ground.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.fillColumnDown
+fn Land.stand(mut l: Land, at: (i32, i32, i32), state: u16) {
+    if !l.own(at) { return }
+    let y: i32 = at.1
+    while y > -63 && l.has(at.0, y, at.2, SET_GIVES_WAY) {
+        l.put(at.0, y, at.2, state)
+        y -= 1
+    }
+}
+
+/// Puts a chest down with its back to a wall, to be filled from a loot table.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.createChest
+fn Land.stow(mut l: Land, at: (i32, i32, i32), loot: u64) {
+    if !l.own(at) || l.has(at.0, at.1, at.2, SET_CHEST) { return }
+    let state = l.chest_facing(at.0, at.1, at.2)
+    l.put(at.0, at.1, at.2, state)
+    let seed = l.dice.long()
+    l.keep(at.0, at.1, at.2, loot, seed)
+}
+
+/// Buries a chest on the first rock under the sand, with something on every side of it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/BuriedTreasurePieces$BuriedTreasurePiece.postProcess
+priv fn Land.bury_treasure(mut l: Land, start: u64) {
+    let b = l.starts[start].pieces[0u64].box
+    let (x, z): (i32, i32) = (b.x0, b.z0)
+    let y = l.height(FLOOR_BEFORE, x, z)
+    while y > -64 {
+        let under = l.block(x, y - 1, z)
+        if l.holds_treasure(under) {
+            let here = l.block(x, y, z)
+            let cover: u16 = if l.is(here, SET_AIR) || l.is(here, SET_STILL) { WELL[2] } else { here }
+            for way in 0u64..6u64 {
+                let to: (i32, i32, i32) = (x + WAYS[way].0, y + WAYS[way].1, z + WAYS[way].2)
+                if !l.open_to(to) { continue }
+                let state: u16 = if l.open_to((to.0, to.1 - 1, to.2)) && way != 1u64 { under } else { cover }
+                l.put(to.0, to.1, to.2, state)
+            }
+            l.starts[start].pieces[0u64].box = Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z }
+            return l.stow((x, y, z), LOOT_BURIED_TREASURE)
+        }
+        y -= 1
+    }
+}
+
+/// Whether air, or water or lava at rest, is at a place.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/BuriedTreasurePieces$BuriedTreasurePiece.isLiquid
+priv fn Land.open_to(l: Land, at: (i32, i32, i32)) -> bool { l.has(at.0, at.1, at.2, SET_AIR) || l.has(at.0, at.1, at.2, SET_STILL) }
+
+/// Fills a pyramid's cellar with sand, a few blocks of it suspicious, once its other blocks are in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidStructure.afterPlace
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidStructure.placeSuspiciousSand
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.placeCollapsedRoof
+/// @derived net/minecraft/Util.shuffle
+@overflow(wrap)
+fn Land.fill_cellar(mut l: Land, start: u64) {
+    let p = l.starts[start].pieces[0u64]
+    // Where the roof fell in, one block of what fell is suspicious.
+    let from = p.at(14, 0, 11)
+    let r = l.placed_random(from)
+    let across: i32 = 14 + r.next_int_bound(5u32).to_i64().to_i32()
+    let along: i32 = 11 + r.next_int_bound(5u32).to_i64().to_i32()
+    l.hide(p.at(across, 0, along))
+    let order: Vec<(i32, i32, i32)> = []
+    for i in 0u64..PYRAMID_SAND.len() / 3u64 {
+        let (x, y, z) = p.at(PYRAMID_SAND[i * 3u64], PYRAMID_SAND[i * 3u64 + 1u64], PYRAMID_SAND[i * 3u64 + 2u64])
+        order.push((y, z, x))
+    }
+    order.sort()
+    let b = p.box
+    let q = l.placed_random((b.x0 + (b.x1 - b.x0 + 1) / 2, b.y0 + (b.y1 - b.y0 + 1) / 2, b.z0 + (b.z1 - b.z0 + 1) / 2))
+    let i: u64 = order.len()
+    while i > 1u64 {
+        let j: u64 = q.next_int_bound(i.to_u32()).to_u64()
+        let kept = order[i - 1u64]
+        order[i - 1u64] = order[j]
+        order[j] = kept
+        i -= 1u64
+    }
+    let left: i32 = 5 + q.next_int_bound(3u32).to_i64().to_i32()
+    for k in 0u64..order.len() {
+        let at: (i32, i32, i32) = (order[k].2, order[k].0, order[k].1)
+        if left > 0 { l.hide(at) } else if l.own(at) { l.put(at.0, at.1, at.2, WELL[2]) }
+        left -= 1
+    }
+}
+
+/// Puts suspicious sand down.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidStructure.placeSuspiciousSand
+priv fn Land.hide(mut l: Land, at: (i32, i32, i32)) {
+    if !l.own(at) { return }
+    l.put(at.0, at.1, at.2, WELL[3])
+    l.keep(at.0, at.1, at.2, LOOT_ARCHAEOLOGY_DESERT_PYRAMID, packed(at.0, at.1, at.2))
+}
+
+/// The random a place has of the world's seed alone.
+///
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory.at
+fn Land.placed_random(l: Land, at: (i32, i32, i32)) -> worldgen.LegacyRandomSource {
+    let r = worldgen.LegacyRandomSource.from_seed(l.seed)
+    worldgen.LegacyRandomSource.from_seed(worldgen.mth_get_seed(at.0, at.1, at.2) ^ r.next_long())
+}

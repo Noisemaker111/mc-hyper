@@ -19,26 +19,12 @@ const STAIRS: u8 = 3
 @inline(always)
 priv fn draw(mut r: worldgen.LegacyRandomSource, bound: i32) -> i32 { r.next_int_bound(bound.to_i64().to_u32()).to_i64().to_i32() }
 
-/// The mineshaft that begins in a chunk, if one does.
-///
-/// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyProbabilityReducerWithDouble
-/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
-fn Land.begin_shaft(mut l: Land, cx: i32, cz: i32) -> Option<Start> {
-    let chance = large_feature_random(l.seed, cx, cz)
-    if chance.next_double() >= 0.004f32.to_f64() { return .None }
-    let choice = large_feature_random(l.seed, cx, cz)
-    let first: u64 = draw(mut choice, 2).to_i64().to_u64()
-    if l.lay_out(MINESHAFT + first, cx, cz) is .Some(s) { return .Some(move s) }
-    l.lay_out(MINESHAFT + 1u64 - first, cx, cz)
-}
-
 /// Lays out one kind of mineshaft, if the biome where it ends up has it.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftStructure.findGenerationPoint
 /// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftStructure.generatePiecesAndAdjust
 /// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePiecesBuilder.moveBelowSeaLevel
-priv fn Land.lay_out(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+fn Land.lay_shaft(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let r = large_feature_random(l.seed, cx, cz)
     let _ = r.next_double()
     let x0: i32 = cx * 16 + 2
@@ -47,7 +33,7 @@ priv fn Land.lay_out(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start>
     let y1: i32 = 54 + draw(mut r, 6)
     let z1: i32 = z0 + 7 + draw(mut r, 6)
     let box = Box { x0, y0: 50, z0, x1, y1, z1 }
-    let s = Start { which, cx, cz, box, pieces: [Piece { kind: ROOM, box, way: 0u64, depth: 0, rails: false, spiders: false, spawner_in: .None }], doors: [] }
+    let s = Start { which, cx, cz, box, pieces: [Piece.new(ROOM, box, 0u64)], doors: [] }
     s.room_ways(mut r)
     s.measure()
     let b = s.box
@@ -109,7 +95,10 @@ priv fn Start.spread(mut s: Start, mut r: worldgen.LegacyRandomSource, x: i32, y
     let .Some(box) = s.room_for(mut r, kind, x, y, z, way) else { return .None }
     let rails: bool = kind == CORRIDOR && draw(mut r, 3) == 0
     let spiders: bool = kind == CORRIDOR && !rails && draw(mut r, 23) == 0
-    let p = Piece { kind, box, way, depth: depth + 1, rails, spiders, spawner_in: .None }
+    let p = Piece.new(kind, box, way)
+    p.depth = depth + 1
+    p.rails = rails
+    p.spiders = spiders
     s.pieces.push(p)
     if kind == CORRIDOR {
         s.corridor_ways(mut r, p)
@@ -408,7 +397,7 @@ priv fn Land.shaft_corridor(mut l: Land, mesa: u64, start: u64, piece: u64, p: P
                 wanted = false
                 l.starts[start].pieces[piece].spawner_in = .Some(here)
                 l.put(at.0, at.1, at.2, SPAWNER)
-                l.keep(at.0, at.1, at.2, true, 0i64, 4u32)
+                l.keep_spawner(at.0, at.1, at.2, 4u32)
             }
         }
         z += 5

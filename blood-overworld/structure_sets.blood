@@ -1,0 +1,167 @@
+/// Which chunks structures begin in: the grids they share, and which of a set's structures gets a place.
+namespace overworld
+
+/// The kinds of structure, as in `STRUCTURE_KINDS`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const SHAFT: u64 = 1
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const HUT: u64 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const PYRAMID: u64 = 3
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const TEMPLE: u64 = 4
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const TREASURE: u64 = 5
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setLargeFeatureWithSalt
+@overflow(wrap)
+priv fn salted(seed: i64, x: i32, z: i32, salt: i32) -> worldgen.LegacyRandomSource {
+    worldgen.LegacyRandomSource.from_seed(x.to_i64() * 341873128712i64 + z.to_i64() * 132897987541i64 + seed + salt.to_i64())
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType.evaluate
+priv fn spread(mut r: worldgen.LegacyRandomSource, bound: i32, triangular: bool) -> i32 {
+    let b: u32 = bound.to_i64().to_u32()
+    let a: i32 = r.next_int_bound(b).to_i64().to_i32()
+    if triangular { (a + r.next_int_bound(b).to_i64().to_i32()) / 2 } else { a }
+}
+
+/// The chunk a set uses of the cell of its grid that a chunk is in.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.getPotentialStructureChunk
+pub fn Land.set_place(l: Land, set: u64, cx: i32, cz: i32) -> (i32, i32) {
+    let k: u64 = set * 7u64
+    let spacing = SETS[k]
+    let gx = std.f64.floor(cx.to_f64() / spacing.to_f64()).to_i32()
+    let gz = std.f64.floor(cz.to_f64() / spacing.to_f64()).to_i32()
+    let r = salted(l.seed, gx, gz, SETS[k + 2u64])
+    let bound: i32 = spacing - SETS[k + 1u64]
+    let x = spread(mut r, bound, SETS[k + 3u64] == 1)
+    let z = spread(mut r, bound, SETS[k + 3u64] == 1)
+    (gx * spacing + x, gz * spacing + z)
+}
+
+/// Whether a set has a structure try to begin in a chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.isStructureChunk
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyArbitrarySaltProbabilityReducer
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyProbabilityReducerWithDouble
+pub fn Land.set_begins(l: Land, set: u64, cx: i32, cz: i32) -> bool {
+    let k: u64 = set * 7u64
+    if SETS[k] > 1 && l.set_place(set, cx, cz) != (cx, cz) { return false }
+    let odds = SET_ODDS[set]
+    if odds >= 1.0 { return true }
+    if SETS[k + 4u64] == 3 {
+        let r = large_feature_random(l.seed, cx, cz)
+        return r.next_double() < odds
+    }
+    let r = salted(l.seed, cx, cz, 10387320)
+    r.next_float() < odds.to_f32()
+}
+
+/// Begins every structure a chunk is the first of.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
+fn Land.begin_structures(mut l: Land, cx: i32, cz: i32) {
+    for set in 0u64..SET_ODDS.len() {
+        // A set is of one kind, of this world, but for the portals of another.
+        if STRUCTURE_KINDS[SET_MEMBERS[SET_FIRST[set] * 2u64].to_i64().to_u64()] == 0u64 || !l.set_begins(set, cx, cz) { continue }
+        l.begin_set(set, cx, cz)
+    }
+}
+
+/// Begins one of a set's structures in a chunk that is the set's: any of them by its weight, then another if that one cannot be there.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.tryGenerateStructure
+priv fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
+    let first = SET_FIRST[set]
+    let count: u64 = SET_FIRST[set + 1u64] - first
+    if count == 1u64 {
+        if l.lay(SET_MEMBERS[first * 2u64], cx, cz) is .Some(s) { l.starts.push(move s) }
+        return
+    }
+    let left: Vec<u64> = []
+    let weight: i32 = 0
+    for i in first..first + count {
+        left.push(i)
+        weight += SET_MEMBERS[i * 2u64 + 1u64]
+    }
+    let r = large_feature_random(l.seed, cx, cz)
+    while left.len() > 0u64 {
+        let roll: i32 = r.next_int_bound(weight.to_i64().to_u32()).to_i64().to_i32()
+        let i: u64 = 0u64
+        loop {
+            roll -= SET_MEMBERS[left[i] * 2u64 + 1u64]
+            if roll < 0 { break }
+            i += 1u64
+        }
+        let member = left[i]
+        if l.lay(SET_MEMBERS[member * 2u64], cx, cz) is .Some(s) {
+            l.starts.push(move s)
+            return
+        }
+        weight -= SET_MEMBERS[member * 2u64 + 1u64]
+        let _ = try left.remove(i)
+    }
+}
+
+/// Where the nearest structure of a kind begins, up to so many cells of its grid away: the nearest ring's first, as the game finds it.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.findNearestMapStructure
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.getNearestGeneratedStructure
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.getLocatePos
+pub fn Land.nearest(mut l: Land, which: u64, cx: i32, cz: i32, reach: i32) -> Option<(i32, i32)> {
+    let set: u64 = for i in 0u64..SET_ODDS.len() {
+        let has = false
+        for m in SET_FIRST[i]..SET_FIRST[i + 1u64] { if SET_MEMBERS[m * 2u64] == which.cast_signed().to_i32() { has = true } }
+        if has { break i }
+    } else { return .None }
+    let spacing = SETS[set * 7u64]
+    let known: u64 = l.starts.len()
+    for ring in 0..reach + 1 {
+        for dx in -ring..ring + 1 {
+            for dz in -ring..ring + 1 {
+                if dx != -ring && dx != ring && dz != -ring && dz != ring { continue }
+                let (x, z) = l.set_place(set, cx + spacing * dx, cz + spacing * dz)
+                if !l.set_begins(set, x, z) { continue }
+                l.begin_set(set, x, z)
+                let hit: bool = l.starts.len() > known && l.starts[known].which == which
+                while l.starts.len() > known { let _ = try l.starts.pop() }
+                if !hit { continue }
+                let off: i32 = if STRUCTURE_KINDS[which] == TREASURE { 9 } else { 0 }
+                return .Some((x * 16 + off, z * 16 + off))
+            }
+        }
+    }
+    .None
+}
+
+/// Lays out one structure in a chunk, if it can be there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.generate
+priv fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
+    if which < 0 { return .None }
+    let w: u64 = which.to_i64().to_u64()
+    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else { l.lay_single(w, cx, cz) }
+}
+
+/// The highest block of a column of ground before surface and caves: of its water too, or only of what blocks the way.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.getFirstOccupiedHeight
+fn Land.occupied(mut l: Land, x: i32, z: i32, floor: bool) -> i32 {
+    let y: i32 = l.base_height(x, z) - 1
+    if !floor { return y }
+    top_of(l.ground.blocks, l.kinds, FLOOR, column_of(x, z), y) - 1
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.getLowestY
+fn Land.lowest_corner(mut l: Land, x: i32, z: i32, wide: i32, deep: i32) -> i32 {
+    let a = std.num.min(l.occupied(x, z, false), l.occupied(x, z + deep, false))
+    std.num.min(a, std.num.min(l.occupied(x + wide, z, false), l.occupied(x + wide, z + deep, false)))
+}

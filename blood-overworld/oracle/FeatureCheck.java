@@ -23,12 +23,14 @@ import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.structure.*;
 import net.minecraft.world.level.material.*;
 
 /**
- * Chunks with the game's own features in them, written to a file. No server and no structures. Arguments: file, seed, features_1211.blood,
- * chunks a biome, and perhaps the only biomes to look for. Of each biome it takes that many chunks, gives each and its eight neighbours the features the table has ported, x then z,
- * and writes the middle one: blocks, what is to settle, and the ticks asked for.
+ * Chunks with the game's own features and structures in them, written to a file. No server. Arguments: file, seed, features_1211.blood,
+ * structures_1211.blood, chunks a biome, and perhaps the only biomes to look for, or `+` and the only structures: then it takes the chunks of
+ * that many of each. Of each biome it takes that many chunks, gives each and its eight neighbours the features the table has ported, x then z,
+ * and writes the middle one: blocks, what is to settle, the ticks asked for, and what is filled from which loot.
  */
 public class FeatureCheck {
     static final class Made { ProtoChunk c; boolean grown; final List<int[]> ticks = new ArrayList<>(); final Set<Long> asked = new HashSet<>(); }
@@ -36,6 +38,7 @@ public class FeatureCheck {
     static HolderLookup.Provider all; static long seed; static RandomState rs; static Holder<NoiseGeneratorSettings> settings; static NoiseBasedChunkGenerator gen; static BiomeSource src;
     static MappedRegistry<Biome> reg; static LevelHeightAccessor h = LevelHeightAccessor.create(-64, 384); static BiomeManager zoom;
     /** The chunks of the sample a thread is at. */
+    static final ThreadLocal<Map<ChunkPos, List<StructureStart>>> starts = ThreadLocal.withInitial(HashMap::new);
     static final ThreadLocal<Map<ChunkPos, Made>> made = ThreadLocal.withInitial(HashMap::new); static final ThreadLocal<Set<ChunkPos>> done = ThreadLocal.withInitial(HashSet::new);
     static final List<net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver<?>> carvers = new ArrayList<>(); static Method fill; static Field pick;
 
@@ -86,9 +89,59 @@ public class FeatureCheck {
         return m;
     }
 
+    /** The structures ported so far by their step, and in the order the game numbers them in it. */
+    static final List<List<Structure>> raised = new ArrayList<>(); static final Map<Structure, String> called = new IdentityHashMap<>(); static final Map<Structure, Integer> order = new IdentityHashMap<>();
+    static ChunkGeneratorStructureState places; static StructureManager manager; static RegistryAccess access;
+    static <T> void tag(HolderSet<Biome> s, Map<String, Holder.Reference<Biome>> by, Map<Holder.Reference<Biome>, Set<TagKey<Biome>>> tags) throws Exception {
+        if (s.unwrapKey().isEmpty()) return;
+        TagKey<Biome> k = s.unwrapKey().get(); Set<String> in = new LinkedHashSet<>(); biomes(k.location().getPath(), in);
+        List<Holder<Biome>> l = new ArrayList<>(); for (String n : in) { l.add(by.get(n)); tags.computeIfAbsent(by.get(n), x -> new HashSet<>()).add(k); }
+        Method b = HolderSet.Named.class.getDeclaredMethod("bind", List.class); b.setAccessible(true); b.invoke(s, l);
+    }
+    static void biomes(String tag, Set<String> into) throws Exception {
+        try (var in = Block.class.getResourceAsStream("/data/minecraft/tags/worldgen/biome/" + tag + ".json")) {
+            for (var v : com.google.gson.JsonParser.parseReader(new InputStreamReader(in)).getAsJsonObject().getAsJsonArray("values")) { String s = v.getAsString(); if (s.startsWith("#")) biomes(s.substring(s.indexOf(':') + 1), into); else into.add(s); }
+        }
+    }
+    static void plan(String table) throws Exception {
+        String[] names = list(table, "STRUCTURE_NAMES"), kinds = list(table, "STRUCTURE_KINDS"); Set<String> has = new HashSet<>();
+        for (int i = 0; i < names.length; i++) if (!kinds[i].equals("0")) has.add(names[i].replace("\"", ""));
+        for (var s : GenerationStep.Decoration.values()) raised.add(new ArrayList<>());
+        TreeMap<String, Structure> byFile = new TreeMap<>();
+        all.lookupOrThrow(Registries.STRUCTURE).listElements().forEach(x -> byFile.put(x.key().location().getPath() + ".json", x.value()));
+        Map<String, Holder.Reference<Biome>> by = new HashMap<>(); Map<Holder.Reference<Biome>, Set<TagKey<Biome>>> tags = new IdentityHashMap<>();
+        all.lookupOrThrow(Registries.BIOME).listElements().forEach(x -> by.put(x.key().location().toString(), x));
+        Map<Integer, Integer> count = new HashMap<>();
+        for (var e : byFile.entrySet()) {
+            Structure s = e.getValue(); String n = e.getKey().replace(".json", "");
+            order.put(s, count.merge(s.step().ordinal(), 1, Integer::sum) - 1); called.put(s, n); tag(s.biomes(), by, tags);
+            if (has.contains(n)) raised.get(s.step().ordinal()).add(s);
+        }
+        biomes("mineshaft_blocking", new HashSet<>());
+        Set<String> no = new HashSet<>(); biomes("mineshaft_blocking", no); for (String n : no) tags.computeIfAbsent(by.get(n), x -> new HashSet<>()).add(net.minecraft.tags.BiomeTags.MINESHAFT_BLOCKING);
+        Method b = Holder.Reference.class.getDeclaredMethod("bindTags", Collection.class); b.setAccessible(true); for (var e : tags.entrySet()) b.invoke(e.getKey(), e.getValue());
+        List<Holder<StructureSet>> sets = new ArrayList<>();
+        all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().forEach(x -> { if (has.contains(called.get(x.value().structures().get(0).structure().value()))) sets.add(x); });
+        Constructor<?> c = ChunkGeneratorStructureState.class.getDeclaredConstructor(RandomState.class, BiomeSource.class, long.class, long.class, List.class); c.setAccessible(true);
+        places = (ChunkGeneratorStructureState) c.newInstance(rs, src, seed, 0L, sets);
+        manager = new StructureManager(null, new WorldOptions(seed, true, false), null); access = new RegistryAccess.ImmutableRegistryAccess(List.of(reg));
+    }
+    /** What the game begins in a chunk. */
+    static List<StructureStart> begun(ChunkPos p) {
+        return starts.get().computeIfAbsent(p, q -> {
+            ProtoChunk c = new ProtoChunk(q, UpgradeData.EMPTY, h, reg, null);
+            gen.createStructures(access, places, manager, c, templates.getServer().getStructureManager());
+            List<StructureStart> l = c.getAllStarts().values().stream().filter(StructureStart::isValid).toList();
+            // mobs need a whole level
+            for (StructureStart s : l) for (StructurePiece e : s.getPieces()) if (e instanceof net.minecraft.world.level.levelgen.structure.structures.SwampHutPiece) for (String f : new String[]{"spawnedWitch", "spawnedCat"})
+                try { Field g = e.getClass().getDeclaredField(f); g.setAccessible(true); g.set(e, true); } catch (ReflectiveOperationException x) { throw new RuntimeException(x); }
+            return l;
+        });
+    }
+
     /** What the game's region of chunks does for the one at `mid`. */
     static WorldGenLevel level(ChunkPos mid) {
-        RandomSource loose = RandomSource.create(0L);
+        RandomSource loose = rs.getOrCreateRandomFactory(ResourceLocation.withDefaultNamespace("worldgen_region_random")).at(mid.getWorldPosition());
         InvocationHandler on = (me, m, v) -> {
             BlockPos at = v != null && v.length > 0 && v[0] instanceof BlockPos b ? b : null;
             switch (m.getName()) {
@@ -121,6 +174,7 @@ public class FeatureCheck {
                 case "getBrightness": return v[0] == LightLayer.SKY ? 15 : 0;
                 case "getRawBrightness": return 15;
                 case "levelEvent", "gameEvent", "playSound": return null;
+                case "addFreshEntity": return true;
                 case "getEntities", "getEntitiesOfClass": return List.of();
                 case "isClientSide": return false;
                 case "dimensionType": return all.lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(net.minecraft.world.level.dimension.BuiltinDimensionTypes.OVERWORLD).value();
@@ -179,7 +233,7 @@ public class FeatureCheck {
         for (var k : List.of(net.minecraft.data.worldgen.Carvers.CAVE, net.minecraft.data.worldgen.Carvers.CAVE_EXTRA_UNDERGROUND, net.minecraft.data.worldgen.Carvers.CANYON)) carvers.add(all.lookupOrThrow(Registries.CONFIGURED_CARVER).getOrThrow(k).value());
         zoom = new BiomeManager((x, y, z) -> carved(new ChunkPos(x >> 2, z >> 2)).c.getNoiseBiome(x, y, z), BiomeManager.obfuscateSeed(seed));
 
-        String table = Files.readString(Path.of(a[2])); int each = Integer.parseInt(a[3]); Set<String> only = a.length > 4 ? Set.of(a[4].split(",")) : null;
+        String table = Files.readString(Path.of(a[2])); int each = Integer.parseInt(a[4]); boolean built = a.length > 5 && a[5].startsWith("+"); Set<String> only = a.length > 5 ? Set.of(a[5].replace("+", "").split(",")) : null; plan(Files.readString(Path.of(a[3])));
         String[] names = list(table, "FEATURE_NAMES"), at = list(table, "FEATURE_AT");
         Set<PlacedFeature> ported = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int i = 0; i < names.length; i++) if (!at[i].equals("0")) ported.add(all.lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(ResourceKey.create(Registries.PLACED_FEATURE, ResourceLocation.parse(names[i].replace("\"", "")))).value());
@@ -187,7 +241,12 @@ public class FeatureCheck {
 
         Map<String, List<ChunkPos>> want = new LinkedHashMap<>();
         int kinds = only == null ? src.possibleBiomes().size() : only.size(); long began = System.nanoTime();
-        for (int r = 0; r < 260 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() == each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r)
+        if (built) { for (int r = 0; r < 500 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() >= each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r) {
+            ChunkPos q = new ChunkPos(x, z); boolean any = false;
+            for (var s : places.possibleStructureSets()) any |= only.stream().anyMatch(n -> s.value().structures().stream().anyMatch(e -> n.equals(called.get(e.structure().value()))) && want.getOrDefault(n, List.of()).size() < each) && s.value().placement().isStructureChunk(places, x, z);
+            if (any) for (StructureStart s : begun(q)) { String n = called.get(s.getStructure()); if (!only.contains(n)) continue; var l = want.computeIfAbsent(n, k -> new ArrayList<>()); if (l.size() >= each) continue;
+                var b = s.getBoundingBox(); for (ChunkPos to : new LinkedHashSet<>(List.of(new ChunkPos(b.minX() >> 4, b.minZ() >> 4), new ChunkPos(b.maxX() >> 4, b.maxZ() >> 4), new ChunkPos(b.maxX() >> 4, b.minZ() >> 4)))) if (l.size() < each) l.add(to); }
+        } } else for (int r = 0; r < 260 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() == each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r)
             for (int y : new int[]{16, 0, -12}) { int bx = x * 20, bz = z * 20; String b = src.getNoiseBiome(bx + 2, y, bz + 2, rs.sampler()).unwrapKey().get().location().getPath(); if (only != null && !only.contains(b)) continue; var l = want.computeIfAbsent(b, k -> new ArrayList<>()); if (l.size() < each) l.add(new ChunkPos(bx >> 2, bz >> 2)); }
         long found = System.nanoTime();
         record One(String biome, ChunkPos at) { }
@@ -200,7 +259,7 @@ public class FeatureCheck {
         System.exit(0);
     }
     static byte[] sample(String biome, ChunkPos p, List<FeatureSorter.StepFeatureData> steps, Set<PlacedFeature> ported) throws IOException {
-        made.get().clear(); done.get().clear();
+        made.get().clear(); done.get().clear(); starts.get().clear();
         for (int x = p.x - 1; x <= p.x + 1; x++) for (int z = p.z - 1; z <= p.z + 1; z++) grow(new ChunkPos(x, z), steps, ported);
         Made m = ground(p); ProtoChunk c = m.c; var kept = new ByteArrayOutputStream(); var o = new DataOutputStream(kept);
         byte[] n = biome.getBytes(); o.writeInt(n.length); o.write(n); o.writeInt(p.x); o.writeInt(p.z);
@@ -209,6 +268,14 @@ public class FeatureCheck {
         for (int s = 0; s < 24; s++) if (c.getPostProcessing()[s] != null) for (short q : c.getPostProcessing()[s]) u.add(s << 12 | (q >> 4 & 15) << 8 | (q >> 8 & 15) << 4 | q & 15);
         o.writeInt(u.size()); for (int i : u) o.writeInt(i);
         o.writeInt(m.ticks.size()); for (int[] t : m.ticks) { o.writeInt(t[0]); o.writeInt(t[1]); }
+        List<Object[]> fill = new ArrayList<>();
+        for (var e : c.getBlockEntities().entrySet()) {
+            BlockPos q = e.getKey(); Object loot = null; long s = 0;
+            if (e.getValue() instanceof net.minecraft.world.RandomizableContainer b) { loot = b.getLootTable(); s = b.getLootTableSeed(); }
+            else if (e.getValue() instanceof net.minecraft.world.level.block.entity.BrushableBlockEntity b) try { Field f = b.getClass().getDeclaredField("lootTable"), g = b.getClass().getDeclaredField("lootTableSeed"); f.setAccessible(true); g.setAccessible(true); loot = f.get(b); s = g.getLong(b); } catch (Exception x) { throw new RuntimeException(x); }
+            if (loot != null) fill.add(new Object[]{q.getY() + 64 << 8 | (q.getZ() & 15) << 4 | q.getX() & 15, ((ResourceKey<?>) loot).location().toString(), s});
+        }
+        o.writeInt(fill.size()); for (Object[] f : fill) { o.writeInt((Integer) f[0]); o.writeLong((Long) f[2]); byte[] s = ((String) f[1]).getBytes(); o.writeInt(s.length); o.write(s); }
         return kept.toByteArray();
     }
     static String[] list(String table, String name) {
@@ -217,16 +284,22 @@ public class FeatureCheck {
         return Arrays.stream(m.group(1).split(",")).map(String::trim).filter(s -> !s.isEmpty()).toArray(String[]::new);
     }
 
-    /** `ChunkGenerator.applyBiomeDecoration` without its structures, for the features in `ported`. */
+    /** `ChunkGenerator.applyBiomeDecoration`, for the features in `ported` and the structures in `raised`. */
     static void grow(ChunkPos p, List<FeatureSorter.StepFeatureData> steps, Set<PlacedFeature> ported) {
         WorldGenLevel level = level(p); BlockPos corner = new BlockPos(p.getMinBlockX(), -64, p.getMinBlockZ());
         Set<Holder<Biome>> has = new LinkedHashSet<>();
         for (int x = p.x - 1; x <= p.x + 1; x++) for (int z = p.z - 1; z <= p.z + 1; z++) for (LevelChunkSection s : ground(new ChunkPos(x, z)).c.getSections()) s.getBiomes().getAll(has::add);
         WorldgenRandom r = new WorldgenRandom(new XoroshiroRandomSource(0L));
         long own = r.setDecorationSeed(seed, corner.getX(), corner.getZ());
-        for (int step = 0; step < steps.size(); step++) {
+        for (int step = 0; step < Math.max(raised.size(), steps.size()); step++) {
+            for (Structure s : step < raised.size() ? raised.get(step) : List.<Structure>of()) {
+                r.setFeatureSeed(own, order.get(s), step);
+                var table = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(); Map<Long, StructureStart> by = new HashMap<>();
+                for (int x = p.x - 8; x <= p.x + 8; x++) for (int z = p.z - 8; z <= p.z + 8; z++) for (StructureStart t : begun(new ChunkPos(x, z))) if (t.getStructure() == s && t.getBoundingBox().intersects(p.getMinBlockX(), p.getMinBlockZ(), p.getMaxBlockX(), p.getMaxBlockZ())) { table.add(ChunkPos.asLong(x, z)); by.put(ChunkPos.asLong(x, z), t); }
+                for (long k : table) by.get(k).placeInChunk(level, manager, gen, r, new BoundingBox(p.getMinBlockX(), -63, p.getMinBlockZ(), p.getMaxBlockX(), 319, p.getMaxBlockZ()), p);
+            }
             Set<Integer> in = new TreeSet<>();
-            for (var b : has) { var f = b.value().getGenerationSettings().features(); if (step < f.size()) for (var x : f.get(step)) in.add(steps.get(step).indexMapping().applyAsInt(x.value())); }
+            if (step < steps.size()) for (var b : has) { var f = b.value().getGenerationSettings().features(); if (step < f.size()) for (var x : f.get(step)) in.add(steps.get(step).indexMapping().applyAsInt(x.value())); }
             for (int i : in) { PlacedFeature f = steps.get(step).features().get(i); if (!ported.contains(f)) continue; r.setFeatureSeed(own, i, step); f.placeWithBiomeCheck(level, gen, r, corner); }
         }
     }
