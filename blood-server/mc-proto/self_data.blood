@@ -12,6 +12,8 @@ pub struct ToldSelf {
     pub hands: u8 = 0u8
     /// The held item's change to attack speed; 0 is none.
     pub attack_speed: f32 = 0.0f32
+    /// Whether this player has held a weapon/tool that instantiated attack attributes.
+    pub armed: bool = false
 }
 
 /// The shared-flags byte of a player.
@@ -77,12 +79,14 @@ pub fn step_self_data(mut slots: Vec<SessionSlot>) {
 fn tell_self(mut conn: ConnState) {
     let was: ToldSelf = conn.told
     let using: bool = conn.draw_ticks >= 0
+    let now_spd: f32 = held_attack_speed(conn)
     let now = ToldSelf {
         flags: shared_flags(conn),
         pose: if conn.gliding { 1 } else if conn.sneaking { 5 } else { 0 },
         // The hand bit stays as it was once the item is let go.
         hands: if using { if conn.using_offhand { 3u8 } else { 1u8 } } else { was.hands & 2u8 },
-        attack_speed: held_attack_speed(conn),
+        attack_speed: now_spd,
+        armed: was.armed || now_spd != 0.0f32,
     }
     let out = std.bytes.Bytes.with_capacity(48u64)
     write_varint(mut out, conn.entity_id)
