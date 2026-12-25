@@ -30,9 +30,9 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 
 ## Where the VM's own time goes
 
-Build with symbols (`blood build jvm_cli.main --release --symbols -o <bin>`) and run with `BLOOD_JVM_PROFILE=<file>`: `sampler.c` samples every millisecond of CPU (the interrupted instruction and up to 15 frame-pointer callers) and on exit or `SIGTERM` writes `<file>`, the memory map (`<file>.maps`) and the compiled methods (`<file>.jit`). `bun tools/jvm-profile.ts <bin> <file> [top] [regex]` prints time per VM function (self and on the frame chain), the caller chains of the functions a regex names, and time per compiled Java method; with `JVM_PROFILE_DISASM=<n>` it also disassembles the `n` hottest compiled methods from `<file>.code` with samples per instruction. With the variable set the VM also counts every exit from compiled code (which itself costs about 5% of the run) by what happened next and by instruction (`jit_census.blood`) and prints the busiest as `PACK_JIT_EXITS` on stderr every 10 million exits and at the end; without it neither runs. A run of the Blocks probe (`bench/blocks-cache.sh`) cut off by `timeout` still writes its samples.
+Build with symbols (`blood build jvm_cli.main --release --opt 1 --symbols -o <bin>`) and run with `BLOOD_JVM_PROFILE=<file>`: `sampler.c` samples every millisecond of CPU (the interrupted instruction and up to 15 frame-pointer callers) and on exit or `SIGTERM` writes `<file>`, the memory map (`<file>.maps`) and the compiled methods (`<file>.jit`). `bun tools/jvm-profile.ts <bin> <file> [top] [regex]` prints time per VM function (self and on the frame chain), the caller chains of the functions a regex names, and time per compiled Java method; with `JVM_PROFILE_DISASM=<n>` it also disassembles the `n` hottest compiled methods from `<file>.code` with samples per instruction. With the variable set the VM also counts every exit from compiled code (which itself costs about 5% of the run) by what happened next and by instruction (`jit_census.blood`) and prints the busiest as `PACK_JIT_EXITS` on stderr every 10 million exits and at the end; without it neither runs. A run of the Blocks probe (`bench/blocks-cache.sh`) cut off by `timeout` still writes its samples.
 
-A change to a struct every file uses (`VmState` in `vm.blood`, an `extern service` signature) rechecks the whole package: a release build then takes 40-100 s on a loaded 8-core host. A change inside function bodies rebuilds in 4-8 s, and a change to C sources alone relinks in about 2 s.
+Build the VM with `--release --opt 1`: a change to a struct every file uses (`VmState` in `vm.blood`, an `extern service` signature) recompiles nearly every unit, which takes 51 s that way and 110 s at the default `-O3` (which passes 2 minutes on a busier host), for code within 3% as fast. A change inside function bodies rebuilds in 4-8 s, and a change to C sources alone relinks in about 2 s.
 
 ## Booting real server packs (`run-pack`)
 
@@ -164,7 +164,7 @@ Loaded straight from `minecraft-extracted_server.jar` + nested `joml-1.10.9.jar`
 blood check --all-errors
 blood lint classfile.blood jar.blood aot.blood interp.blood shims.blood main.blood jvm_tests.blood
 BLOOD_RT_SCRUB=1 blood test --release
-blood build jvm_cli.main --release -o blood-jvm
+blood build jvm_cli.main --release --opt 1 -o blood-jvm
 ./blood-jvm scan path/to/mod.jar
 ./blood-jvm run-jar path/to/app.jar pkg/Class method "(I)Ljava/lang/String;" 7 [--aot-cache .aot-cache]
 ./blood-jvm run-woven --target-jar path/to/mc.jar --mixin-jar mod1.jar [--mixin-jar mod2.jar]... --aot-cache .aot-cache pkg/Class method "(I)I" 7

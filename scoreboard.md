@@ -162,6 +162,10 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: release builds at `--opt 1` (2026-12-25, OVH 8-core, load 9-10)
+
+A release build after adding a `VmState` field, which recompiles nearly every unit: 110 s at the default `-O3`, 51 s at `--opt 1` (check 21 s of it), one build each. The two binaries side by side on the `Blocks` probe: 33.3 (`-O3`) vs 34.3 (`--opt 1`) CPU seconds to all cached states. 14/14 conformance runs on the `--opt 1` binary. blood-jvm is built with `--release --opt 1`.
+
 ## Blood JVM: VarHandle access, `linkToStatic` and `Class.cast` in compiled code (2026-12-25, OVH 8-core, load 9-12)
 
 A linked `VarHandle` access site calls its guard method straight from compiled code, `linkToStatic` has a way per `MemberName`, `Class.cast` answers from a shared table of pairs that passed, and reference arrays have their array class in the object directory. The exit census on the full `Blocks` probe fell from 56.7 to under 40 million exits and no `linkToStatic` or `VarHandle` call site is left among the busiest. One round side by side, the build before this wave (`55a6586`) against it:
