@@ -1867,6 +1867,85 @@ public class StockClient {
     }
 
     /** A chest, a sign, the crafting table and the furnace. */
+    static void set(BlockPos at, String state) throws Exception {
+        command("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " minecraft:" + state);
+    }
+
+    /** The strength in the wire at {@code at}, noted for the comparison. */
+    static void wire(String row, BlockPos at, int want) throws Exception {
+        var state = block(at);
+        int got = state.is(Blocks.REDSTONE_WIRE) ? state.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER) : -1;
+        dumpLines.add("comparator " + row + " " + got);
+        check(got == want, row + " puts " + want + " into its wire: " + got);
+    }
+
+    /** Comparators reading blocks and a chest, a subtraction, and which way a placed repeater sends. */
+    static void comparatorSession() throws Exception {
+        BlockPos o = stage(false);
+        command("gamerule randomTickSpeed 0");
+        String[][] rows = {{"composter[level=5]", "composter", "5"}, {"cake[bites=2]", "cake", "10"}};
+        for (int r = 0; r < rows.length; r++) {
+            BlockPos at = o.offset(3, 0, -6 + 2 * r);
+            set(at, rows[r][0]);
+            set(at.east(), "comparator[facing=west]");
+            set(at.east(2), "redstone_wire");
+        }
+        BlockPos through = o.offset(3, 0, -2);
+        set(through, "composter[level=3]");
+        set(through.east(), "stone");
+        set(through.east(2), "comparator[facing=west]");
+        set(through.east(3), "redstone_wire");
+
+        BlockPos back = o.offset(3, 0, 6);
+        set(back.east().north(3), "composter[level=5]");
+        set(back.east().north(2), "comparator[facing=north]");
+        set(back.east().north(), "redstone_wire");
+        set(back, "redstone_block");
+        set(back.east(), "comparator[facing=west]");
+        set(back.east(2), "redstone_wire");
+        pump(1500);
+        wire("composter", o.offset(5, 0, -6), 5);
+        wire("cake", o.offset(5, 0, -4), 10);
+        wire("through-stone", through.east(3), 3);
+        wire("compare", back.east(2), 15);
+        command("clear " + NAME);
+        pump(300);
+        walkTo(back.getX() + 1.5, back.getZ() + 2.5, 0.2158, 120);
+        hold(8);
+        useOn(back.east(), Direction.UP);
+        pump(800);
+        wire("subtract", back.east(2), 10);
+
+        BlockPos chest = o.offset(3, 0, 2);
+        set(chest, "chest");
+        set(chest.east(), "comparator[facing=west]");
+        set(chest.east(2), "redstone_wire");
+        pump(800);
+        wire("empty-chest", chest.east(2), 0);
+        command("give " + NAME + " minecraft:cobblestone 256");
+        pump(500);
+        beside(chest);
+        if (open(chest, MenuType.GENERIC_9x3)) {
+            for (int i = 0; i < 4; i++) move(Items.COBBLESTONE, i);
+            closeWindow();
+        }
+        pump(800);
+        wire("four-stacks", chest.east(2), 3);
+
+        // A repeater a player places sends away from them.
+        command("give " + NAME + " minecraft:repeater 1");
+        pump(500);
+        BlockPos spot = o.offset(8, 0, 2);
+        walkTo(spot.getX() + 0.5, spot.getZ() + 2.5, 0.2158, 160);
+        look(180, 45);
+        if (place(Items.REPEATER, spot.below())) {
+            set(spot.north(), "redstone_wire");
+            set(spot.south(), "redstone_block");
+            pump(800);
+            wire("repeater", spot.north(), 15);
+        }
+    }
+
     static void craftSession() throws Exception {
         BlockPos origin = stage(false);
         for (String give : new String[] {"chest 1", "crafting_table 1", "furnace 1", "oak_planks 32", "raw_iron 1", "coal 2", "cobblestone 32"}) {
@@ -2617,6 +2696,7 @@ public class StockClient {
                 case "linger" -> lingerSession();
                 case "crossbow" -> crossbowSession();
                 case "trident" -> tridentSession();
+                case "comparator" -> comparatorSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);
