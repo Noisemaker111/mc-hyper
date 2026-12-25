@@ -112,3 +112,34 @@ test "saving_a_changed_chest_or_sign_keeps_the_tags_the_server_does_not_model" {
     }
     }
 }
+
+test "items_that_do_not_fit_stay_in_the_world" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let stone: i32 = parse_item_name_1211("stone") ?? 0
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn = new_conn_state(1u64, 1, 2.5, 66.0, 2.5)
+        slots[0].conn.phase = ConnPhase.Play
+        for i in 0u64..slots[0].conn.hotbar.len() {
+            slots[0].conn.hotbar[i] = ItemStack { item_id: ITEM_DIRT, count: 64 }
+        }
+        slots[0].conn.hotbar[0] = ItemStack { item_id: stone, count: 63 }
+        let _drop = host.drops.spawn(stone, 64, 2.5, 66.0, 2.5)
+        host.drops.items[0].pickup_delay = 0u16
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        let taken: i32 = slots[0].conn.hotbar[0].count
+        let left: i32 = if host.drops.items.len() == 1u64 { host.drops.items[0].count } else { 0 }
+        // Closing a window with a stack on the cursor and no room for it.
+        slots[0].conn.carried = ItemStack { item_id: ITEM_ENDER_EYE, count: 5 }
+        close_window(mut slots[0].conn, 0u8, host.books)
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        let eyes: i32 = 0
+        for i in 0u64..host.drops.items.len() {
+            if host.drops.items[i].item_id == ITEM_ENDER_EYE { eyes += host.drops.items[i].count }
+        }
+        host.release()
+        assert(taken == 64 && left == 63)
+        assert(eyes == 5)
+    }
+}

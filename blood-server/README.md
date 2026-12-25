@@ -25,6 +25,8 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 Saving a changed chest, furnace, other container, lectern or sign writes over the stored record: custom names, locks, a sign's back text, wax and dye, item components and unreadable items stay. A block broken and replaced starts clean. A stack carried from one block to another still keeps only the components the server models.
 
+A pickup that only partly fits leaves the rest on the ground, and what a closing window or a trade cannot put back in a full inventory drops at the player's feet.
+
 ### Unreadable chunks
 
 A stored chunk or entity record that cannot be read (damaged, or a format not read yet such as LZ4) is generated again, as stock does. Before the save writes over it, its stored bytes are copied to `c.<x>.<z>.unreadable-<n>` beside the region file (with its `.mcc` file, if it has one) and the server logs where. Stock keeps no such copy.

@@ -89,6 +89,18 @@ pub fn take_carried(mut conn: ConnState) -> Vec<ItemStack> {
     out
 }
 
+/// Puts `stack` in the inventory; what does not fit drops at the player's feet.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.placeItemBackInInventory
+pub fn give_back(mut conn: ConnState, stack: ItemStack) {
+    let (added, _) = hotbar_add_stack(mut conn.hotbar, stack)
+    if added < stack.count {
+        let rest: ItemStack = stack
+        rest.count -= added
+        conn.overflow.push(rest)
+    }
+}
+
 /// Drops `stacks` where a dead player lies and shows the player the emptied inventory.
 ///
 /// @derived net/minecraft/world/entity/player/Player.drop
@@ -122,6 +134,11 @@ priv fn burns_up(mut host: WorldHost, drop: DroppedItem) -> bool {
 /// @derived net/minecraft/world/entity/item/ItemEntity.tick
 priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     drop_the_dead(mut slots, mut host)
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.overflow.is_empty() { continue }
+        let stacks = std.mem.replace(mut slots[si].conn.overflow, [])
+        drop_at_death(mut slots, mut host, si, stacks.view_of())
+    }
     if host.drops.items.len() == 0u64 {
         return
     }
@@ -172,7 +189,10 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                     if added > 0 {
                         show_pickup(mut slots, si, drop.entity_id, added)
                         sync_inventory(mut slots[si].conn, host)
-                        remove_drop = true
+                        // What did not fit stays on the ground.
+                        drop.count -= added
+                        remove_drop = drop.count <= 0
+                        host.entities_dirty = true
                         break
                     }
                 }
