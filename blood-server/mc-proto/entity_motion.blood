@@ -146,7 +146,8 @@ pub fn box_at(x: f64, y: f64, z: f64, half: f64, tall: f64) -> Box {
 /// How much of its speed the ground under something leaves it.
 ///
 /// @derived net/minecraft/world/level/block/Block.getFriction
-pub fn ground_friction(state: u16) -> f64 {
+pub fn ground_friction(host: WorldHost, state: u16) -> f64 {
+    if host.books.pack.facts.of(state) is .Some(f) { return f.friction.to_f64() }
     match worldgen.state_id_to_block_name_1211(state) {
         "minecraft:ice" | "minecraft:packed_ice" | "minecraft:frosted_ice" => 0.98,
         "minecraft:blue_ice" => 0.989,
@@ -186,7 +187,7 @@ pub fn move_drop(host: WorldHost, mut d: DroppedItem) {
         if abs_f64(got[2u64] - way[2u64]) > 1.0e-5 { d.vz = 0.0 }
         if got[1u64] != way[1u64] { d.vy = 0.0 }
         let under: u16 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y - 0.500001, d.z)) catch { _ => mc_world.AIR_STATE }
-        let keep: f64 = if d.grounded { ground_friction(under) * 0.98 } else { 0.98 }
+        let keep: f64 = if d.grounded { ground_friction(host, under) * 0.98 } else { 0.98 }
         d.vx *= keep
         d.vy *= 0.98
         d.vz *= keep
@@ -220,7 +221,7 @@ priv fn push_out(host: WorldHost, mut d: DroppedItem) {
     let least: f64 = 1.0e9
     for s in sides.view_of() {
         let there: u16 = host.get_block_in_dim(d.dimension, mc_world.BlockPos { x: at.x + s.0, y: at.y + s.1, z: at.z + s.2 }) catch { _ => continue }
-        let whole: bool = for side in 0u64..6u64 { if !sturdy(there, side) { break false } } else { true }
+        let whole: bool = for side in 0u64..6u64 { if !sturdy(host, there, side) { break false } } else { true }
         if whole { continue }
         let part: f64 = if s.0 != 0 { inner[0u64] } else if s.1 != 0 { inner[1u64] } else { inner[2u64] }
         let far: f64 = if s.0 + s.1 + s.2 > 0 { 1.0 - part } else { part }

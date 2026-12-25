@@ -37,7 +37,7 @@ The Blood world holds the mods' blocks and items: they are placed, given, named,
 
 1. **Time does not pass for the mods.** No tick or random tick reaches them, so a mod that changes what the game does by itself (Clumps, Let Me Despawn) does nothing.
 2. **Mobs, dropped items, orbs and other players of the Blood world are not in the layer**, so a mod does not find them.
-3. **To the Blood engine every mod's block has one shape and hardness**, the last vanilla block's; how it burns, pushes or holds water is not read from the mod.
+3. **Fire and flowing water do not know a mod's block.** Its boxes, hardness, tools, blast resistance, friction, water, and what connects to it, stands on it or pushes it are read from the mod (`blood-server/mc-proto/mod_facts.blood`), but water does not flow out of it and fire takes it for a block that does not burn.
 4. **A mod's block does not hear that a vanilla block beside it changed**, and what it adds to a player is not saved.
 5. **Recipes of a kind only a mod's code can work do not craft.** All others do: the mods' recipes are read once at start, and the Blood server crafts, cooks, cuts and smiths by them and sends them. A command only a mod knows goes to the mod.
 6. **At most 32,768 block states work.** Chunks are sent with fifteen bits a block; above 65,536, which ATM10 is expected to pass, a pack is refused at start because the world keeps sixteen.

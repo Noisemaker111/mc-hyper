@@ -62,7 +62,7 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
             let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
             let speed: f64 = walking_speed(mut host, mi)
             let pace: f64 = std.f64.sqrt(way_x * way_x + way_z * way_z)
-            let slick: f64 = ground_friction(under)
+            let slick: f64 = ground_friction(host, under)
             let grip: f64 = if grounded && !wet { speed * pace * (0.21600002 / (slick * slick * slick)) } else { OFF_GROUND_GRIP }
             v[0u64] += way_x * speed * WILL * grip
             v[2u64] += way_z * speed * WILL * grip
@@ -87,7 +87,7 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
         if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
         if got[1u64] != way[1u64] { v[1u64] = if lands { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
         let inside: u16 = peek(host, DIM_OVERWORLD, feet)
-        let keep: f64 = if wet { 0.800000011920929 } else if mc_world.is_lava_state(inside) { 0.5 } else if grounded { ground_friction(under) * 0.91 } else { 0.91 }
+        let keep: f64 = if wet { 0.800000011920929 } else if mc_world.is_lava_state(inside) { 0.5 } else if grounded { ground_friction(host, under) * 0.91 } else { 0.91 }
         v[0u64] *= keep
         v[2u64] *= keep
         v[1u64] = if wet { v[1u64] * 0.800000011920929 - 0.005 } else if mc_world.is_lava_state(inside) { v[1u64] * 0.5 - 0.02 } else { (v[1u64] - 0.08) * 0.9800000190734863 }
@@ -133,9 +133,9 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
 priv fn water_about(host: WorldHost, x: f64, y: f64, z: f64) -> u8 {
     let feet: mc_world.BlockPos = falling_place(x, y, z)
     let state: u16 = peek(host, DIM_OVERWORLD, feet)
-    if environment_facts_1211(state) & FACT_WATER == 0u16 { return 0u8 }
+    if state_around(host.books.pack.facts, state) & FACT_WATER == 0u16 { return 0u8 }
     let above: u16 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x: feet.x, y: feet.y + 1, z: feet.z })
-    let deep: bool = y - feet.y.to_f64() < 0.48 || environment_facts_1211(above) & FACT_WATER != 0u16
+    let deep: bool = y - feet.y.to_f64() < 0.48 || state_around(host.books.pack.facts, above) & FACT_WATER != 0u16
     mc_tick.WALL_FLAG_IN_WATER | (if deep { mc_tick.WALL_FLAG_FLOATS } else { 0u8 })
 }
 

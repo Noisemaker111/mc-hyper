@@ -74,13 +74,13 @@ pub fn update_facts(state: u16) -> u16 {
 /// Which of the classes above `state` is, 0 for a block that answers nothing.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getBlock
-pub fn update_kind(state: u16) -> u16 { update_facts(state) & 63u16 }
+pub fn update_kind(state: u16) -> u16 { if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { update_facts(state) & 63u16 } else { 0u16 } }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.hasAnalogOutputSignal
-priv fn read_by_comparators(state: u16) -> bool { update_facts(state) & 2048u16 != 0u16 }
+priv fn read_by_comparators(host: WorldHost, state: u16) -> bool { state_acts(host.books.pack.facts, state) & 2048u16 != 0u16 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
-priv fn gives_place(state: u16) -> bool { update_facts(state) & 4096u16 != 0u16 }
+priv fn gives_place(host: WorldHost, state: u16) -> bool { state_acts(host.books.pack.facts, state) & 4096u16 != 0u16 }
 
 /// The sounds a door, trapdoor, gate, button or plate makes going on and off.
 ///
@@ -193,7 +193,7 @@ priv fn signal_from(host: WorldHost, pos: mc_world.BlockPos, way: u64, wires: bo
     let state: u16 = get_block_or_air(host, pos)
     if mc_world.is_air_state(state) { return 0 }
     let own: i32 = weak_signal(host, pos, state, way, wires)
-    if own < 15 && conducts(state) { std.num.max(own, strong_signal_into(host, pos, wires)) } else { own }
+    if own < 15 && conducts(host, state) { std.num.max(own, strong_signal_into(host, pos, wires)) } else { own }
 }
 
 /// @derived net/minecraft/world/level/SignalGetter.getBestNeighborSignal
@@ -256,12 +256,12 @@ priv fn wire_target(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
     let given: i32 = best_signal(host, pos, false)
     if given >= 15 { return 15 }
     let along: i32 = 0
-    let roofed: bool = conducts(get_block_or_air(host, step(pos, UP)))
+    let roofed: bool = conducts(host, get_block_or_air(host, step(pos, UP)))
     for way in NORTH..(EAST + 1u64) {
         let at: mc_world.BlockPos = step(pos, way)
         let beside: u16 = get_block_or_air(host, at)
         along = std.num.max(along, wire_level(beside))
-        if conducts(beside) {
+        if conducts(host, beside) {
             if !roofed { along = std.num.max(along, wire_level(get_block_or_air(host, step(at, UP)))) }
         } else {
             along = std.num.max(along, wire_level(get_block_or_air(host, step(at, DOWN))))

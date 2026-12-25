@@ -274,7 +274,8 @@ pub fn block_state_to_drop_item(state_id: u16) -> Option<i32> {
 }
 
 /// Vanilla 1.21.1 block hardness in seconds-base (`-1.0` = unbreakable, `0.0` = instant break).
-pub fn block_hardness(state_id: u16) -> f64 {
+pub fn block_hardness(mods: ModFacts, state_id: u16) -> f64 {
+    if mods.of(state_id) is .Some(f) { return f.hardness.to_f64() }
     if state_id == mc_world.BEDROCK_1211_STATE || state_id == mc_world.BEDROCK_STATE {
         return -1.0
     }
@@ -368,7 +369,8 @@ priv fn tool_class_and_tier(item_id: i32) -> (u8, u8, f64) {
 
 /// Returns `(preferred_tool_class, min_tier_required_for_drop)` for `state_id`.
 /// `min_tier_required_for_drop == 0` means breakable & droppable by bare hand.
-priv fn block_tool_requirement(state_id: u16) -> (u8, u8) {
+priv fn block_tool_requirement(mods: ModFacts, state_id: u16) -> (u8, u8) {
+    if mods.of(state_id) is .Some(f) { return (f.tool, f.tier) }
     if mc_world.is_chest_state(state_id) || mc_world.is_oak_door_state(state_id) || mc_world.is_sign_state(state_id) {
         return (2u8, 0u8)
     }
@@ -412,8 +414,8 @@ priv fn block_tool_requirement(state_id: u16) -> (u8, u8) {
 }
 
 /// Whether `held_item_id` satisfies Vanilla harvest tier requirements to drop loot from `state_id`.
-pub fn can_harvest_block(state_id: u16, held_item_id: i32) -> bool {
-    let (req_class, req_tier) = block_tool_requirement(state_id)
+pub fn can_harvest_block(mods: ModFacts, state_id: u16, held_item_id: i32) -> bool {
+    let (req_class, req_tier) = block_tool_requirement(mods, state_id)
     if req_tier == 0u8 {
         return true
     }
@@ -423,15 +425,15 @@ pub fn can_harvest_block(state_id: u16, held_item_id: i32) -> bool {
 
 /// Computes exact Vanilla 1.21.1 survival break time in server ticks (20 TPS) for breaking
 /// `state_id` while holding `held_item_id`. Returns `-1` for unbreakable blocks, `0` for instant.
-pub fn vanilla_break_ticks(state_id: u16, held_item_id: i32) -> i64 {
-    let h: f64 = block_hardness(state_id)
+pub fn vanilla_break_ticks(mods: ModFacts, state_id: u16, held_item_id: i32) -> i64 {
+    let h: f64 = block_hardness(mods, state_id)
     if h < 0.0 {
         return -1i64
     }
     if h == 0.0 {
         return 0i64
     }
-    let (req_class, req_tier) = block_tool_requirement(state_id)
+    let (req_class, req_tier) = block_tool_requirement(mods, state_id)
     let (tool_class, tool_tier, tool_speed) = tool_class_and_tier(held_item_id)
     let right_tool: bool = req_class != 0u8 && tool_class == req_class
     let speed: f64 = if right_tool { tool_speed } else { 1.0 }

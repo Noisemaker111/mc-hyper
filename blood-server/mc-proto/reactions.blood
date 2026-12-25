@@ -53,7 +53,7 @@ priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, new:
     let kind: u16 = update_kind(state)
     let gone: bool = !same_kind(state, new)
     // A container that went no longer fills a comparator.
-    if gone && update_facts(state) & 3072u16 == 3072u16 { update_readers(mut host, pos, state) }
+    if gone && state_acts(host.books.pack.facts, state) & 3072u16 == 3072u16 { update_readers(mut host, pos, state) }
     if kind == 0u16 { return }
     if (kind == ACTS_TORCH || kind == ACTS_WALL_TORCH) && !moved {
         for way in DOWN..(EAST + 1u64) { update_neighbors_at(mut host, step(pos, way), state, NO_SIDE) }
@@ -320,7 +320,7 @@ priv fn update_far_wires(mut host: WorldHost, pos: mc_world.BlockPos, state: u16
     for side in LEVEL_ORDER { wake_wire(mut host, step(pos, side), state) }
     for side in LEVEL_ORDER {
         let at: mc_world.BlockPos = step(pos, side)
-        wake_wire(mut host, step(at, if conducts(get_block_or_air(host, at)) { UP } else { DOWN }), state)
+        wake_wire(mut host, step(at, if conducts(host, get_block_or_air(host, at)) { UP } else { DOWN }), state)
     }
 }
 
@@ -526,12 +526,12 @@ priv fn comparator_reads(host: WorldHost, pos: mc_world.BlockPos, state: u16) ->
     let back: i32 = diode_back(host, pos, state)
     let behind: mc_world.BlockPos = step(pos, facing)
     let there: u16 = get_block_or_air(host, behind)
-    if read_by_comparators(there) {
+    if read_by_comparators(host, there) {
         back = analog_signal(host, behind, there)
-    } else if back < 15 && conducts(there) {
+    } else if back < 15 && conducts(host, there) {
         let past: mc_world.BlockPos = step(behind, facing)
         let beyond: u16 = get_block_or_air(host, past)
-        if read_by_comparators(beyond) { back = analog_signal(host, past, beyond) }
+        if read_by_comparators(host, beyond) { back = analog_signal(host, past, beyond) }
     }
     if back == 0 { return (0, false) }
     let side: i32 = diode_sides(host, pos, state)
@@ -567,8 +567,8 @@ priv fn watch_containers(mut host: WorldHost) {
         if update_kind(state) != ACTS_COMPARATOR { continue }
         let behind: mc_world.BlockPos = step(pos, facing_of(state))
         let near: u16 = get_block_or_air(host, behind)
-        let read: u16 = if conducts(near) && !read_by_comparators(near) { get_block_or_air(host, step(behind, facing_of(state))) } else { near }
-        if update_facts(read) & 3072u16 == 3072u16 { check_diode(mut host, pos, state) }
+        let read: u16 = if conducts(host, near) && !read_by_comparators(host, near) { get_block_or_air(host, step(behind, facing_of(state))) } else { near }
+        if state_acts(host.books.pack.facts, read) & 3072u16 == 3072u16 { check_diode(mut host, pos, state) }
     }
 }
 
