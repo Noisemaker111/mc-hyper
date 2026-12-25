@@ -650,7 +650,7 @@ priv fn run_phase4_protocol_and_survival(
         }
         if cfg_frames[i].packet_id == 0x0d {
             let (tregs, _) = read_varint(cfg_frames[i].payload.view_of(), 0u64)?
-            if tregs == 3 { saw_tags = true }
+            if tregs > 3 { saw_tags = true }
         }
         if cfg_frames[i].packet_id == 0x03 { saw_finish = true }
     }
@@ -2033,7 +2033,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
 test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summon /stop), and CommandsS2C (0x11)" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Verify Protocol 767 CommandsS2C (0x11) Brigadier tree encodes cleanly
-        let cmd_bytes = encode_commands_packet()
+        let cmd_bytes = encode_commands_packet(true, [])
         let (node_cnt, _) = read_varint(cmd_bytes.view_of(), 0u64)?
         assert node_cnt >= 35
 
@@ -2139,7 +2139,7 @@ test "Phase 10 composite BLAKE3 modpack cache key, /mods Brigadier + RCON + chat
         assert h_a != h_ver_changed
 
         // 2. Verify `/mods` + subcommands are present in Protocol 767 Brigadier CommandsS2C (0x11)
-        let cmd_bytes = encode_commands_packet()
+        let cmd_bytes = encode_commands_packet(true, [])
         let (node_cnt, _) = read_varint(cmd_bytes.view_of(), 0u64)?
         assert node_cnt >= 58
 
@@ -2364,7 +2364,7 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
         let _s1 = rt.fire_server_started()
         assert rt.api.phase == ServerLifecyclePhase.Started
         let cmds_vec = rt.api.collect_commands()
-        let tree = encode_commands_packet_with_mods(cmds_vec.view_of())
+        let tree = encode_commands_packet(true, cmds_vec.view_of())
         let (node_cnt, _) = read_varint(tree.view_of(), 0u64)?
         assert node_cnt >= 70
 
@@ -2607,15 +2607,11 @@ priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
 
 test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Chamber/Mansion/Igloo LootTables" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
-        // 1. Verify Brigadier CommandsS2C wire payload exposes enderman + all 4 Phase 6 structures
-        let cmd_tree = encode_commands_packet()
+        // 1. Verify Brigadier CommandsS2C wire payload is stock's operator tree
+        let cmd_tree = encode_commands_packet(true, [])
         let (node_cnt, _) = read_varint(cmd_tree.view_of(), 0u64)?
         assert node_cnt >= 80
-        assert bytes_contains_ascii(cmd_tree.view_of(), "enderman")
-        assert bytes_contains_ascii(cmd_tree.view_of(), "trial_chamber")
-        assert bytes_contains_ascii(cmd_tree.view_of(), "woodland_mansion")
-        assert bytes_contains_ascii(cmd_tree.view_of(), "igloo")
-        assert bytes_contains_ascii(cmd_tree.view_of(), "swamp_hut")
+        assert bytes_contains_ascii(cmd_tree.view_of(), "locate")
 
         // 2. Verify deterministic Vanilla 1.21.1 loot resolution for all 3 new Phase 6 loot tables
         let p0 = mc_world.BlockPos { x: 16, y: -26, z: -12 }

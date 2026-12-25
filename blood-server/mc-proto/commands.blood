@@ -4,331 +4,67 @@
 /// `/craft`, `/spawnmob`).
 namespace mc_proto
 
-// Exact Vanilla 1.21.1 Brigadier CommandNode flags
-priv const CMD_NODE_ROOT: u8 = 0x00u8
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket
 priv const CMD_NODE_LITERAL: u8 = 0x01u8
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket
 priv const CMD_NODE_ARGUMENT: u8 = 0x02u8
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket
 priv const CMD_FLAG_EXECUTABLE: u8 = 0x04u8
-
-// Exact Vanilla 1.21.1 `minecraft:command_argument_type` protocol IDs
-priv const ARG_INTEGER: i32 = 3
+/// @derived net/minecraft/commands/synchronization/ArgumentTypeInfos.bootstrap
 priv const ARG_STRING: i32 = 5
-priv const ARG_ENTITY: i32 = 6
-priv const ARG_VEC3: i32 = 10
-priv const ARG_ITEM_STACK: i32 = 14
-priv const ARG_RESOURCE_LOCATION: i32 = 35
-priv const ARG_GAMEMODE: i32 = 41
-priv const ARG_TIME: i32 = 42
 
-priv struct CmdNodeSpec {
-    priv flags: u8
-    priv children: Vec<i32>
-    priv name: str
-    priv parser_id: i32
-    priv str_behavior: i32
-    priv entity_flags: u8
-    priv has_int_props: bool
-    priv has_time_props: bool
+/// @derived net/minecraft/network/protocol/game/ClientboundCommandsPacket.createEntry
+priv fn write_command_node(mut out: std.bytes.Bytes, flags: u8, children: [i32], name: str) {
+    out.push_byte(flags)
+    write_varint(mut out, children.len().to_i32())
+    for child in children { write_varint(mut out, child) }
+    write_string(mut out, name)
 }
 
-priv fn add_literal_node(mut nodes: Vec<CmdNodeSpec>, name: str, executable: bool) -> i32 {
-    let idx: i32 = nodes.len().to_i32()
-    let fl: u8 = CMD_NODE_LITERAL | (if executable { CMD_FLAG_EXECUTABLE } else { 0u8 })
-    nodes.push(CmdNodeSpec {
-        flags: fl,
-        children: [],
-        name: name.clone(),
-        parser_id: -1,
-        str_behavior: 0,
-        entity_flags: 0u8,
-        has_int_props: false,
-        has_time_props: false,
-    })
-    idx
-}
-
-priv fn add_arg_node(
-    mut nodes: Vec<CmdNodeSpec>,
-    name: str,
-    parser_id: i32,
-    executable: bool,
-    str_behavior: i32,
-    entity_flags: u8,
-) -> i32 {
-    let idx: i32 = nodes.len().to_i32()
-    let fl: u8 = CMD_NODE_ARGUMENT | (if executable { CMD_FLAG_EXECUTABLE } else { 0u8 })
-    nodes.push(CmdNodeSpec {
-        flags: fl,
-        children: [],
-        name: name.clone(),
-        parser_id,
-        str_behavior,
-        entity_flags,
-        has_int_props: parser_id == ARG_INTEGER,
-        has_time_props: parser_id == ARG_TIME,
-    })
-    idx
-}
-
-priv fn root_has_literal(nodes: Vec<CmdNodeSpec>, name: str) -> bool {
-    for i in 0u64..nodes[0].children.len() {
-        if nodes[nodes[0].children[i].to_u64()].name == name {
-            return true
-        }
+/// Stock's command tree, for an operator or for everybody else, with the mods' and plugins'
+/// commands added at its root. A name stock has already is not added again: a second literal of one
+/// name makes the client refuse the tree.
+///
+/// @derived net/minecraft/commands/Commands.sendCommands
+pub fn encode_commands_packet(operator: bool, mod_cmds: [ModRegisteredCommand]) -> Vec<u8> {
+    let stock = hex_bytes(if operator { OPERATOR_COMMANDS_HEX_1211 } else { COMMANDS_HEX_1211 })
+    if mod_cmds.is_empty() { return move stock }
+    let tree = stock.view_of()
+    // Node 0 is the root: the node count, its flags, its children, then every other node.
+    let .Ok((nodes, flags_at)) = (try read_varint(tree, 0u64)) else { return stock.clone() }
+    let .Ok((held, first)) = (try read_varint(tree, flags_at + 1u64)) else { return stock.clone() }
+    let children: Vec<i32> = []
+    let at: u64 = first
+    for _ in 0i32..held {
+        let .Ok((child, next)) = (try read_varint(tree, at)) else { return stock.clone() }
+        children.push(child)
+        at = next
     }
-    false
-}
-
-priv fn link_child(mut nodes: Vec<CmdNodeSpec>, parent: i32, child: i32) {
-    let pu: u64 = parent.to_u64()
-    if pu < nodes.len() {
-        nodes[pu].children.push(child)
+    let added = std.bytes.Bytes.with_capacity(mod_cmds.len() * 40u64)
+    let count: i32 = nodes
+    let names = (if operator { OPERATOR_COMMAND_NAMES_1211 } else { COMMAND_NAMES_1211 }).split(" ")
+    let none: Vec<i32> = []
+    for i in 0u64..mod_cmds.len() {
+        let name = mod_cmds[i].literal
+        if name.is_empty() || names.contains(name) { continue }
+        names.push(name.clone())
+        children.push(count)
+        let argument: Vec<i32> = [count + 1]
+        write_command_node(mut added, CMD_NODE_LITERAL | CMD_FLAG_EXECUTABLE, argument.view_of(), name)
+        write_command_node(mut added, CMD_NODE_ARGUMENT | CMD_FLAG_EXECUTABLE, none.view_of(), "args")
+        write_varint(mut added, ARG_STRING)
+        write_varint(mut added, 2) // the rest of the line
+        count += 2
     }
-}
-
-/// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
-/// with no extra mod commands (for unit tests and unmodded boots).
-pub fn encode_commands_packet() -> Vec<u8> {
-    let empty: Vec<ModRegisteredCommand> = []
-    encode_commands_packet_with_mods(empty.view_of())
-}
-
-/// Builds the exact Vanilla 1.21.1 `CommandsS2C` (`0x11`) Brigadier command tree payload
-/// including Phase 5 & Phase 6 structure literals (`fortress`, `bastion_remnant`, `monument`,
-/// `ancient_city`, `trial_chamber`, `woodland_mansion`, `igloo`, `swamp_hut`) under
-/// `/locate structure`, live mob completions (incl. `enderman`) under `/summon`, and any
-/// live mod-registered commands.
-pub fn encode_commands_packet_with_mods(mod_cmds: [ModRegisteredCommand]) -> Vec<u8> {
-    let nodes: Vec<CmdNodeSpec> = Vec.with_capacity<CmdNodeSpec>(112u64)
-    // Node 0: root
-    nodes.push(CmdNodeSpec {
-        flags: CMD_NODE_ROOT,
-        children: [],
-        name: "",
-        parser_id: -1,
-        str_behavior: 0,
-        entity_flags: 0u8,
-        has_int_props: false,
-        has_time_props: false,
-    })
-
-    // /tp (<location> | <target> [<destination>|<location>])
-    let n_tp = add_literal_node(mut nodes, "tp", false)
-    let n_tp_loc = add_arg_node(mut nodes, "location", ARG_VEC3, true, 0, 0u8)
-    let n_tp_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, true, 0, 0x01u8)
-    let n_tp_dest = add_arg_node(mut nodes, "destination", ARG_VEC3, true, 0, 0u8)
-    link_child(mut nodes, 0, n_tp)
-    link_child(mut nodes, n_tp, n_tp_loc)
-    link_child(mut nodes, n_tp, n_tp_target)
-    link_child(mut nodes, n_tp_target, n_tp_dest)
-
-    // /gamemode <gamemode> [<target>]
-    let n_gm = add_literal_node(mut nodes, "gamemode", false)
-    let n_gm_mode = add_arg_node(mut nodes, "gamemode", ARG_GAMEMODE, true, 0, 0u8)
-    let n_gm_target = add_arg_node(mut nodes, "target", ARG_ENTITY, true, 0, 0x02u8)
-    link_child(mut nodes, 0, n_gm)
-    link_child(mut nodes, n_gm, n_gm_mode)
-    link_child(mut nodes, n_gm_mode, n_gm_target)
-
-    // /clear [<targets>]
-    let n_clear_cmd = add_literal_node(mut nodes, "clear", true)
-    let n_clear_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, true, 0, 0x02u8)
-    link_child(mut nodes, 0, n_clear_cmd)
-    link_child(mut nodes, n_clear_cmd, n_clear_target)
-
-    // /give <targets> <item> [<count>]
-    let n_give = add_literal_node(mut nodes, "give", false)
-    let n_give_target = add_arg_node(mut nodes, "targets", ARG_ENTITY, false, 0, 0x02u8)
-    let n_give_item = add_arg_node(mut nodes, "item", ARG_ITEM_STACK, true, 0, 0u8)
-    let n_give_cnt = add_arg_node(mut nodes, "count", ARG_INTEGER, true, 0, 0u8)
-    link_child(mut nodes, 0, n_give)
-    link_child(mut nodes, n_give, n_give_target)
-    link_child(mut nodes, n_give_target, n_give_item)
-    link_child(mut nodes, n_give_item, n_give_cnt)
-
-    // /summon <entity|enderman|...> [<pos>]
-    let n_sum = add_literal_node(mut nodes, "summon", false)
-    let n_sum_ent = add_arg_node(mut nodes, "entity", ARG_RESOURCE_LOCATION, true, 0, 0u8)
-    let n_sum_pos = add_arg_node(mut nodes, "pos", ARG_VEC3, true, 0, 0u8)
-    link_child(mut nodes, 0, n_sum)
-    link_child(mut nodes, n_sum, n_sum_ent)
-    link_child(mut nodes, n_sum_ent, n_sum_pos)
-    let summon_lits: [str; 8] = [
-        "enderman",
-        "zombie",
-        "skeleton",
-        "creeper",
-        "cow",
-        "sheep",
-        "pig",
-        "villager",
-    ]
-    for smi in 0u64..8u64 {
-        let n_sl = add_literal_node(mut nodes, summon_lits[smi], true)
-        link_child(mut nodes, n_sum, n_sl)
-        link_child(mut nodes, n_sl, n_sum_pos)
-    }
-
-    // /time (set <time>|day|noon|night|midnight | add <time> | query [daytime|gametime|day])
-    let n_time = add_literal_node(mut nodes, "time", false)
-    let n_time_set = add_literal_node(mut nodes, "set", false)
-    let n_time_set_v = add_arg_node(mut nodes, "time", ARG_TIME, true, 0, 0u8)
-    let n_time_day = add_literal_node(mut nodes, "day", true)
-    let n_time_noon = add_literal_node(mut nodes, "noon", true)
-    let n_time_night = add_literal_node(mut nodes, "night", true)
-    let n_time_mid = add_literal_node(mut nodes, "midnight", true)
-    let n_time_add = add_literal_node(mut nodes, "add", false)
-    let n_time_add_v = add_arg_node(mut nodes, "time", ARG_TIME, true, 0, 0u8)
-    let n_time_q = add_literal_node(mut nodes, "query", true)
-    link_child(mut nodes, 0, n_time)
-    link_child(mut nodes, n_time, n_time_set)
-    link_child(mut nodes, n_time_set, n_time_set_v)
-    link_child(mut nodes, n_time_set, n_time_day)
-    link_child(mut nodes, n_time_set, n_time_noon)
-    link_child(mut nodes, n_time_set, n_time_night)
-    link_child(mut nodes, n_time_set, n_time_mid)
-    link_child(mut nodes, n_time, n_time_add)
-    link_child(mut nodes, n_time_add, n_time_add_v)
-    link_child(mut nodes, n_time, n_time_q)
-
-    // /weather (clear|rain|thunder) [<duration>]
-    let n_weath = add_literal_node(mut nodes, "weather", false)
-    let n_w_clear = add_literal_node(mut nodes, "clear", true)
-    let n_w_rain = add_literal_node(mut nodes, "rain", true)
-    let n_w_thunder = add_literal_node(mut nodes, "thunder", true)
-    let n_w_dur = add_arg_node(mut nodes, "duration", ARG_INTEGER, true, 0, 0u8)
-    link_child(mut nodes, 0, n_weath)
-    link_child(mut nodes, n_weath, n_w_clear)
-    link_child(mut nodes, n_weath, n_w_rain)
-    link_child(mut nodes, n_weath, n_w_thunder)
-    link_child(mut nodes, n_w_clear, n_w_dur)
-    link_child(mut nodes, n_w_rain, n_w_dur)
-    link_child(mut nodes, n_w_thunder, n_w_dur)
-
-    // /seed, /list, /save-all, /stop, /tps
-    link_child(mut nodes, 0, add_literal_node(mut nodes, "seed", true))
-    link_child(mut nodes, 0, add_literal_node(mut nodes, "list", true))
-    link_child(mut nodes, 0, add_literal_node(mut nodes, "save-all", true))
-    link_child(mut nodes, 0, add_literal_node(mut nodes, "stop", true))
-    link_child(mut nodes, 0, add_literal_node(mut nodes, "tps", true))
-
-    // /mods [api | hooks | call <class> <method> <desc> [args...]]
-    let n_mods = add_literal_node(mut nodes, "mods", true)
-    let n_mods_api = add_literal_node(mut nodes, "api", true)
-    let n_mods_hooks = add_literal_node(mut nodes, "hooks", true)
-    let n_mods_call = add_literal_node(mut nodes, "call", false)
-    let n_mods_cls = add_arg_node(mut nodes, "class", ARG_STRING, false, 0, 0u8)
-    let n_mods_mth = add_arg_node(mut nodes, "method", ARG_STRING, false, 0, 0u8)
-    let n_mods_dsc = add_arg_node(mut nodes, "desc", ARG_STRING, true, 0, 0u8)
-    let n_mods_args = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
-    link_child(mut nodes, 0, n_mods)
-    link_child(mut nodes, n_mods, n_mods_api)
-    link_child(mut nodes, n_mods, n_mods_hooks)
-    link_child(mut nodes, n_mods, n_mods_call)
-    link_child(mut nodes, n_mods_call, n_mods_cls)
-    link_child(mut nodes, n_mods_cls, n_mods_mth)
-    link_child(mut nodes, n_mods_mth, n_mods_dsc)
-    link_child(mut nodes, n_mods_dsc, n_mods_args)
-
-    // /locate (structure <id|trial_chamber|woodland_mansion|igloo|swamp_hut|fortress|...> | biome <id>)
-    let n_loc = add_literal_node(mut nodes, "locate", false)
-    let n_loc_s = add_literal_node(mut nodes, "structure", false)
-    let n_loc_s_id = add_arg_node(mut nodes, "structure", ARG_RESOURCE_LOCATION, true, 0, 0u8)
-    let n_loc_b = add_literal_node(mut nodes, "biome", false)
-    let n_loc_b_id = add_arg_node(mut nodes, "biome", ARG_RESOURCE_LOCATION, true, 0, 0u8)
-    link_child(mut nodes, 0, n_loc)
-    link_child(mut nodes, n_loc, n_loc_s)
-    link_child(mut nodes, n_loc_s, n_loc_s_id)
-    let struct_lits: [str; 15] = [
-        "trial_chamber",
-        "woodland_mansion",
-        "igloo",
-        "swamp_hut",
-        "fortress",
-        "bastion_remnant",
-        "monument",
-        "ancient_city",
-        "village",
-        "stronghold",
-        "mineshaft",
-        "ruined_portal",
-        "desert_pyramid",
-        "pillager_outpost",
-        "end_city",
-    ]
-    for si in 0u64..15u64 {
-        link_child(mut nodes, n_loc_s, add_literal_node(mut nodes, struct_lits[si], true))
-    }
-    link_child(mut nodes, n_loc, n_loc_b)
-    link_child(mut nodes, n_loc_b, n_loc_b_id)
-
-    // /dim <overworld|nether|end>
-    let n_dim = add_literal_node(mut nodes, "dim", true)
-    link_child(mut nodes, 0, n_dim)
-    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "overworld", true))
-    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "nether", true))
-    link_child(mut nodes, n_dim, add_literal_node(mut nodes, "end", true))
-
-    // /gamerule randomTickSpeed [<value>]
-    let n_gr = add_literal_node(mut nodes, "gamerule", false)
-    let n_gr_rts = add_literal_node(mut nodes, "randomTickSpeed", true)
-    let n_gr_val = add_arg_node(mut nodes, "value", ARG_INTEGER, true, 0, 0u8)
-    link_child(mut nodes, 0, n_gr)
-    link_child(mut nodes, n_gr, n_gr_rts)
-    link_child(mut nodes, n_gr_rts, n_gr_val)
-
-    // /spawnmob <type> [<count>] & /craft <recipe>
-    let n_sm = add_literal_node(mut nodes, "spawnmob", false)
-    let n_sm_t = add_arg_node(mut nodes, "type", ARG_STRING, true, 0, 0u8)
-    let n_sm_c = add_arg_node(mut nodes, "count", ARG_INTEGER, true, 0, 0u8)
-    link_child(mut nodes, 0, n_sm)
-    link_child(mut nodes, n_sm, n_sm_t)
-    link_child(mut nodes, n_sm_t, n_sm_c)
-
-    let n_cr = add_literal_node(mut nodes, "craft", false)
-    let n_cr_r = add_arg_node(mut nodes, "recipe", ARG_STRING, true, 0, 0u8)
-    link_child(mut nodes, 0, n_cr)
-    link_child(mut nodes, n_cr, n_cr_r)
-
-    // Live mod-registered commands from `CommandRegistrationCallback` / `ModApiHost`
-    for mi in 0u64..mod_cmds.len() {
-        let lit = mod_cmds[mi].literal
-        // A second literal with the same name makes the stock client reject the tree.
-        if lit.is_empty() || root_has_literal(nodes, lit) { continue }
-        let n_mc = add_literal_node(mut nodes, lit, true)
-        let n_mc_arg = add_arg_node(mut nodes, "args", ARG_STRING, true, 2, 0u8)
-        link_child(mut nodes, 0, n_mc)
-        link_child(mut nodes, n_mc, n_mc_arg)
-    }
-
-    // Serialize Protocol 767 CommandsS2C wire bytes
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    write_varint(mut out, nodes.len().to_i32())
-    for i in 0u64..nodes.len() {
-        let nd = nodes[i]
-        out.push_byte(nd.flags)
-        write_varint(mut out, nd.children.len().to_i32())
-        for ci in 0u64..nd.children.len() {
-            write_varint(mut out, nd.children[ci])
-        }
-        let ntype: u8 = nd.flags & 0x03u8
-        if ntype == CMD_NODE_LITERAL || ntype == CMD_NODE_ARGUMENT {
-            write_string(mut out, nd.name)
-        }
-        if ntype == CMD_NODE_ARGUMENT {
-            write_varint(mut out, nd.parser_id)
-            if nd.parser_id == ARG_STRING {
-                write_varint(mut out, nd.str_behavior)
-            } else if nd.parser_id == ARG_ENTITY {
-                out.push_byte(nd.entity_flags)
-            } else if nd.has_int_props {
-                out.push_byte(0u8) // no min/max bounds
-            } else if nd.has_time_props {
-                write_i32_be(mut out, 0) // min = 0
-            }
-        }
-    }
-    write_varint(mut out, 0) // root_index = 0
+    let out = std.bytes.Bytes.with_capacity(tree.len() + added.len() + children.len() + 8u64)
+    write_varint(mut out, count)
+    out.push_byte(tree[flags_at])
+    write_varint(mut out, children.len().to_i32())
+    for child in children.view_of() { write_varint(mut out, child) }
+    // The last byte is the root's index, which stays 0.
+    out.push_bytes(tree[at..tree.len() - 1u64])
+    out.push_bytes(added.view_of())
+    write_varint(mut out, 0)
     std.bytes.Bytes.into_vec(move out)
 }
 

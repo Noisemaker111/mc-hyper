@@ -303,16 +303,6 @@ out += array("MENU_OF", "u8", ranges.map((r) => r[2]), provider);
 const halves = "net/minecraft/world/level/block/ChestBlock.combine";
 out += array("CHEST_STATE", "u16", chests.map((c) => c[0]), halves) + array("CHEST_HALF", "u8", chests.map((c) => c[1]), halves);
 out += array("CHEST_FACING", "u8", chests.map((c) => c[2]), halves);
-const hex = body.toString("hex").match(/.{1,30000}/g)!;
-out += hex.map((h, i) => `priv const RECIPE_PACKET_${i}: str = "${h}"\n`).join("\n");
-out += `
-/// The body of \`ClientboundUpdateRecipesPacket\` (${wire.length} recipes), in hex.
-///
-/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.write
-pub fn recipe_packet_hex_1211() -> Vec<str> {
-    [${hex.map((_, i) => `RECIPE_PACKET_${i}.clone()`).join(", ")}]
-}
-`;
 writeFileSync(join(import.meta.dir, "../mc-proto/recipes_1211.blood"), out);
 console.log(`recipes_1211.blood: ${wire.length} recipes match the stock packet; ${unmade.length} need components; ${out.split("\n").length} lines`);
 

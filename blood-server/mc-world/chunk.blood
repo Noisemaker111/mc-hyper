@@ -96,7 +96,7 @@ pub fn ChunkSection.new_air(section_y: i8) -> ChunkSection {
         blocks: BlockPalette.new_single(AIR_STATE),
         non_air_count: 0u16,
         dirty_mesh: false,
-        biome_id: 0u16,
+        biome_id: WIRE_BIOME_PLAINS,
         biome_cells: [],
     }
 }
@@ -108,7 +108,7 @@ pub fn ChunkSection.new_filled(section_y: i8, state_id: u16) -> ChunkSection {
         blocks: BlockPalette.new_single(state_id),
         non_air_count: non_air,
         dirty_mesh: non_air > 0u16,
-        biome_id: 0u16,
+        biome_id: WIRE_BIOME_PLAINS,
         biome_cells: [],
     }
 }
@@ -125,7 +125,7 @@ pub fn ChunkSection.from_states(section_y: i8, states: [u16]) -> ChunkSection re
         blocks: BlockPalette.from_states(states),
         non_air_count: non_air.to_u16(),
         dirty_mesh: non_air > 0u64,
-        biome_id: 0u16,
+        biome_id: WIRE_BIOME_PLAINS,
         biome_cells: [],
     }
 }
@@ -459,36 +459,69 @@ pub fn Chunk.surface_y_in_range(c: Chunk, lx: u8, lz: u8, min_y: i32, max_y: i32
     if min_y == CHUNK_MIN_Y { CHUNK_MIN_Y } else { min_y - 1i32 }
 }
 
-/// Computes the exact Vanilla 1.21.1 `MOTION_BLOCKING` heightmap for this chunk:
-/// 256 columns packed at 9 bits/entry (non-spanning, 7 entries per u64 = 37 longs).
-/// Entry value is `top_y - CHUNK_MIN_Y + 1` (0 if column is entirely air).
+/// The two heightmaps a client is sent, each 256 columns of 9 bits, seven to a long. A column's
+/// entry is one above its highest counted block, from the bottom of the dimension; 0 for none.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+pub struct Heightmaps {
+    /// What stops an entity, or holds a fluid.
+    pub motion_blocking: Vec<u64>
+    /// Anything but air.
+    pub world_surface: Vec<u64>
+}
+
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types.MOTION_BLOCKING
+priv fn counts_as_motion_blocking(state_id: u16) -> bool {
+    blocks_motion(state_id) || is_fluid_state(state_id) || stands_in_water(state_id)
+}
+
+/// The `MOTION_BLOCKING` heightmap of an overworld chunk.
 pub fn Chunk.compute_motion_blocking_heightmap(c: Chunk) -> Vec<u64> {
     c.compute_motion_blocking_heightmap_from(CHUNK_MIN_Y, CHUNK_MAX_Y)
 }
 
-/// Computes a dimension-aware `MOTION_BLOCKING` heightmap relative to `[min_y, max_y]`
-/// (e.g. `min_y = 0, max_y = 255` for Nether `DIM-1` and The End `DIM1`).
+/// The `MOTION_BLOCKING` heightmap within `[min_y, max_y]` (`0..=255` for the Nether and the End).
 pub fn Chunk.compute_motion_blocking_heightmap_from(c: Chunk, min_y: i32, max_y: i32) -> Vec<u64> {
-    let longs: Vec<u64> = Vec.with_capacity<u64>(37u64)
-    for _ in 0u64..37u64 {
-        longs.push(0u64)
-    }
-    let lmut = longs.slice_mut(0u64, 37u64)
-    for lz in 0u64..SECTION_DIM {
-        for lx in 0u64..SECTION_DIM {
-            let top_y: i32 = c.surface_y_in_range(lx.to_u8(), lz.to_u8(), min_y, max_y)
-            let h_val: u64 = if top_y < min_y || (min_y == CHUNK_MIN_Y && top_y <= CHUNK_MIN_Y) {
-                0u64
-            } else {
-                ((top_y - min_y + 1i32).to_u64()) & 0x1FFu64
+    c.heightmaps(min_y, max_y).motion_blocking
+}
+
+/// Both heightmaps within `[min_y, max_y]`.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap.primeHeightmaps
+pub fn Chunk.heightmaps(c: Chunk, min_y: i32, max_y: i32) -> Heightmaps {
+    let motion: Vec<u64> = Vec.filled<u64>(37u64, 0u64)
+    let surface: Vec<u64> = Vec.filled<u64>(37u64, 0u64)
+    let low: u64 = ((min_y - CHUNK_MIN_Y) / 16i32).to_u64()
+    let high: u64 = ((max_y - CHUNK_MIN_Y) / 16i32 + 1i32).to_u64()
+    if high > c.sections.len() { high = c.sections.len() }
+    for column in 0u64..256u64 {
+        let word: u64 = column / 7u64
+        let shift: u64 = column % 7u64 * 9u64
+        let seen = false
+        let done = false
+        let si: u64 = high
+        while si > low && !done {
+            si -= 1u64
+            if c.sections[si].is_empty_air() { continue }
+            let y: u64 = 16u64
+            while y > 0u64 {
+                y -= 1u64
+                let state: u16 = c.sections[si].blocks.get((y << 8u64) | column)
+                if is_air_state(state) { continue }
+                let height: u64 = (si - low) * 16u64 + y + 1u64
+                if !seen {
+                    surface[word] = surface[word] | (height << shift)
+                    seen = true
+                }
+                if counts_as_motion_blocking(state) {
+                    motion[word] = motion[word] | (height << shift)
+                    done = true
+                    break
+                }
             }
-            let col_idx: u64 = (lz << 4u64) | lx
-            let word_idx: u64 = col_idx / 7u64
-            let slot: u64 = col_idx % 7u64
-            lmut[word_idx] |= h_val << (slot * 9u64)
         }
     }
-    longs
+    Heightmaps { motion_blocking: move motion, world_surface: move surface }
 }
 
 @inline(always)
