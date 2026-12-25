@@ -101,14 +101,17 @@ pub fn add_exhaustion(mut conn: ConnState, amount: f32) {
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
 /// @derived net/minecraft/server/level/ServerPlayer.checkMovementStatistics
 pub fn move_player(mut conn: ConnState, x: f64, y: f64, z: f64, on_ground: bool) {
+    let dx: f64 = x - conn.x
+    let dz: f64 = z - conn.z
+    let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
     if conn.on_ground && !on_ground && y > conn.y {
         add_exhaustion(mut conn, if conn.sprinting { 0.2f32 } else { 0.05f32 })
     } else if on_ground && conn.sprinting {
-        let dx: f64 = x - conn.x
-        let dz: f64 = z - conn.z
-        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
         // A teleport is not a run.
         if flat < 10.0 { add_exhaustion(mut conn, flat.to_f32() * 0.1f32) }
+    }
+    if on_ground && !conn.sneaking && flat < 10.0 {
+        conn.walk_dist += flat * 0.6
     }
     track_fall(mut conn, y - conn.y, on_ground)
     conn.x = x

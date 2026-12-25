@@ -94,6 +94,46 @@ pub fn block_place_sound(state: u16) -> i32 {
     sound_id("block.stone.place")
 }
 
+/// Step sound for the block underfoot, heard by nearby players other than the walker.
+///
+/// @derived net/minecraft/world/level/block/SoundType.getStepSound
+pub fn block_step_sound(state: u16) -> i32 {
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    if name.contains("wood") || name.contains("plank") || name.contains("log") || name.contains("chest")
+        || name.contains("barrel") || name.contains("bookshelf") || name.contains("crafting_table")
+        || name.contains("fence") || name.contains("sign") || name.contains("lectern") || name.contains("door") && !name.contains("iron") {
+        return sound_id("block.wood.step")
+    }
+    if name.contains("grass") || name.contains("dirt") || name.contains("podzol") || name.contains("mycelium") || name.contains("farmland") {
+        return sound_id("block.grass.step")
+    }
+    if name.contains("sand") && !name.contains("sandstone") { return sound_id("block.sand.step") }
+    if name.contains("gravel") { return sound_id("block.gravel.step") }
+    if name.contains("glass") { return sound_id("block.glass.step") }
+    if name.contains("wool") || name.contains("carpet") { return sound_id("block.wool.step") }
+    if name.contains("iron_") || name.contains("gold_") || name.contains("copper") || name.contains("anvil") {
+        return sound_id("block.metal.step")
+    }
+    sound_id("block.stone.step")
+}
+
+/// Emits footstep sounds to nearby peers when a walking player crosses their next step threshold.
+///
+/// @derived net/minecraft/world/entity/Entity.playStepSound
+pub fn step_footsteps(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.game_mode == 3 { continue }
+        if slots[i].conn.walk_dist <= slots[i].conn.next_step { continue }
+        slots[i].conn.next_step = slots[i].conn.walk_dist.to_i64().to_f64() + 1.0
+        let (dim, x, y, z): (u8, f64, f64, f64) = (slots[i].conn.dimension, slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
+        let under = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }
+        let st: u16 = host.get_block_in_dim(dim, under) catch { _ => mc_world.AIR_STATE }
+        if !mc_world.is_air_state(st) && !mc_world.is_fluid_state(st) {
+            play_sound_except(mut slots, i, dim, block_step_sound(st), SOURCE_PLAYERS, x, y, z, 0.15f32, 1.0f32)
+        }
+    }
+}
+
 /// The item flying into whoever took it; their client makes the pop.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.take

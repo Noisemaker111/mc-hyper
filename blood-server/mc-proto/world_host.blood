@@ -994,7 +994,14 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
     cp: mc_world.ChunkPos,
 ) -> u64 needs { std.sys.Fs } {
     if dim == DIM_NETHER {
+        let had: bool = host.nether.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
+        if !had && !used_wg && idx < host.nether.chunk_cache.len() && host.nether.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
+            let saved_dim: u8 = host.tick_sched.dim
+            host.tick_sched.dim = DIM_NETHER
+            schedule_saved_fluids(mut host.tick_sched, host.nether.chunk_cache[idx].base_nbt_bytes.view_of(), host.world_age)
+            host.tick_sched.dim = saved_dim
+        }
         if used_wg {
             host.worldgen_chunks_generated += 1u64
             host.nether_worldgen_chunks_generated += 1u64
@@ -1003,7 +1010,14 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
         return idx
     }
     if dim == DIM_END {
+        let had: bool = host.the_end.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
+        if !had && !used_wg && idx < host.the_end.chunk_cache.len() && host.the_end.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
+            let saved_dim: u8 = host.tick_sched.dim
+            host.tick_sched.dim = DIM_END
+            schedule_saved_fluids(mut host.tick_sched, host.the_end.chunk_cache[idx].base_nbt_bytes.view_of(), host.world_age)
+            host.tick_sched.dim = saved_dim
+        }
         if used_wg {
             host.worldgen_chunks_generated += 1u64
             host.end_worldgen_chunks_generated += 1u64
