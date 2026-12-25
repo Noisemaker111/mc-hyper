@@ -5,15 +5,18 @@
 // No game, no client and no Java runs. Built servers are kept by the hash of their sources.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { score, Timeline, whole, type Result } from "./compare.ts";
 import { observe, saved, type Fact, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, frames, lines, load, placeWorld, recorded, stockFolder, type Recorded } from "./pack.ts";
 import { PROPERTIES, ROUNDS } from "./rounds.ts";
 
 const ROOT = resolve(HERE, "../..");
+// Each round writes its own world; in memory where there is any, for the disk is shared.
+const SCRATCH = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p), createHash("sha1")).digest("hex").slice(0, 16);
 
 function run(cmd: string[], cwd: string, env: Record<string, string> = {}): Promise<{ code: number | null; text: string }> {
@@ -56,7 +59,7 @@ function worlds(): string {
 
 async function play(round: string, binary: string, stock: string, from: string, names: Names, shown: number): Promise<Result[]> {
   const def = ROUNDS[round], pack = load<Recorded>(`round-${round}`);
-  const dir = mkdtempSync(join(tmpdir(), `truth-${round}-`));
+  const dir = mkdtempSync(join(SCRATCH, `truth-${round}-`));
   try {
     placeWorld(from, def.world, join(dir, "world"));
     for (const name of ["libraries", "versions"]) symlinkSync(join(stock, name), join(dir, name));
@@ -106,11 +109,17 @@ async function play(round: string, binary: string, stock: string, from: string, 
 
 async function results(root: string, rounds: string[], shown: number): Promise<Result[]> {
   const [{ binary }, stock] = await Promise.all([build(root), stockFolder()]);
-  const from = worlds(), names = load<Names>("names");
-  const queue = [...rounds], out = new Map<string, Result[]>();
-  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 12) }, async () => {
-    for (let r = queue.shift(); r; r = queue.shift()) out.set(r, await play(r, binary, stock, from, names, shown));
-  }));
+  const from = worlds(), out = new Map<string, Result[]>();
+  // Each core plays and compares a round at a time, the longest first.
+  const size = (r: string) => statSync(join(PACK, `round-${r}.json.gz`)).size;
+  const queue = [...rounds].sort((a, b) => size(b) - size(a));
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 12, rounds.length) }, () => new Promise<void>((done, fail) => {
+    const worker = new Worker(new URL(import.meta.url));
+    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown]); else worker.terminate().then(() => done()); };
+    worker.on("error", fail);
+    worker.on("message", ([r, got]: [string, Result[]]) => { out.set(r, got); next(); });
+    next();
+  })));
   return rounds.flatMap((r) => out.get(r)!);
 }
 
@@ -137,29 +146,37 @@ async function matchedAt(commit: string): Promise<Set<string>> {
   }
 }
 
-const args = process.argv.slice(2);
-const at = args.indexOf("--against");
-const against = at >= 0 ? args.splice(at, 2)[1] : null;
-const one = args[0];
-mkdirSync(CACHE, { recursive: true });
-const rounds = recorded().filter((r) => !one || r === one.split("/")[0].replace(/(-reopened|-other)+$/, ""));
-if (!rounds.length) throw new Error(`no recorded round ${one}; recorded: ${recorded().join(" ")}`);
-const all = await results(ROOT, rounds, one ? 1000 : 6);
-const shown = one?.includes("/") ? all.filter((r) => r.feature === one) : all;
-if (one) for (const r of shown) console.log(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
-else {
-  const by = new Map<string, [number, number]>();
-  for (const r of all) { const k = r.feature.split("/")[0].replace(/(-reopened|-other)+$/, ""), n = by.get(k) ?? [0, 0]; by.set(k, [n[0] + Number(r.matched), n[1] + 1]); }
-  console.log([...by].map(([k, [n, m]]) => `${k} ${n}/${m}`).join("  "));
-}
-console.log(`Hyper MC server: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match`);
-if (against) {
-  const before = await matchedAt(against), now = new Map(all.map((r) => [r.feature, r]));
-  const lost = [...before].filter((f) => !now.get(f)?.matched);
-  for (const f of lost) console.log(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
-  if (lost.length) {
-    console.log(`REFUSED: ${lost.length} feature(s) matched at ${against.slice(0, 9)} and no longer do. The score cannot drop.`);
-    process.exit(1);
+async function main() {
+  const args = process.argv.slice(2);
+  const at = args.indexOf("--against");
+  const against = at >= 0 ? args.splice(at, 2)[1] : null;
+  const one = args[0];
+  mkdirSync(CACHE, { recursive: true });
+  const rounds = recorded().filter((r) => !one || r === one.split("/")[0].replace(/(-reopened|-other)+$/, ""));
+  if (!rounds.length) throw new Error(`no recorded round ${one}; recorded: ${recorded().join(" ")}`);
+  const all = await results(ROOT, rounds, one ? 1000 : 6);
+  const shown = one?.includes("/") ? all.filter((r) => r.feature === one) : all;
+  if (one) for (const r of shown) console.log(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
+  else {
+    const by = new Map<string, [number, number]>();
+    for (const r of all) { const k = r.feature.split("/")[0].replace(/(-reopened|-other)+$/, ""), n = by.get(k) ?? [0, 0]; by.set(k, [n[0] + Number(r.matched), n[1] + 1]); }
+    console.log([...by].map(([k, [n, m]]) => `${k} ${n}/${m}`).join("  "));
   }
-  console.log(`none of the ${before.size} features matched at ${against.slice(0, 9)} was lost`);
+  console.log(`Hyper MC server: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match`);
+  if (against) {
+    const before = await matchedAt(against), now = new Map(all.map((r) => [r.feature, r]));
+    const lost = [...before].filter((f) => !now.get(f)?.matched);
+    for (const f of lost) console.log(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
+    if (lost.length) {
+      console.log(`REFUSED: ${lost.length} feature(s) matched at ${against.slice(0, 9)} and no longer do. The score cannot drop.`);
+      process.exit(1);
+    }
+    console.log(`none of the ${before.size} features matched at ${against.slice(0, 9)} was lost`);
+  }
+}
+
+if (isMainThread) await main();
+else {
+  const names = load<Names>("names");
+  parentPort!.on("message", async ([r, binary, stock, from, shown]) => parentPort!.postMessage([r, await play(r, binary, stock, from, names, shown)]));
 }
