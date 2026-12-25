@@ -610,10 +610,10 @@ priv fn jr_entry_stub(mut g: JitRegs, pc: u64) {
     patch_rel(mut g.out, leave, to)
 }
 
-/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it. `number` is its
-/// index in `jit_methods`, `inlines` the callees to compile into its calls.
+/// Compile a method on registers, or `.None` when the baseline must compile it. `number` is its index in
+/// `jit_methods`, `inlines` the callees to compile into its calls.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>, number: u64) -> u32 needs { AotBridgeC } {
+fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>, number: u64) -> Option<JitCode> {
     let n = code.len()
     let ml = flow.max_locals
     let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, named_exit: 0u64, number, returns: [], cold: [], reload: 0u64, busy: [], ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
@@ -633,10 +633,10 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
     }
     emit(mut g.out, [0xffu8, 0xe2u8]) // jmp rdx
     let (starts, wanted) = jr_body(mut g, code, sites, ml)
-    if starts.is_empty() || g.failed { return 0u32 }
+    if starts.is_empty() || g.failed { return .None }
     let to = g.epilogue
     emit_exit(mut g.out, n, to)
-    if !jr_patch_fixes(mut g) { return 0u32 }
+    if !jr_patch_fixes(mut g) { return .None }
     jr_cold_calls(mut g, ml)
     let call_entry = g.out.len().to_u32()
     jr_call_entry(mut g)
@@ -657,7 +657,7 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
     let landings = std.mem.take(mut g.landings)
     for f in landings.view_of() {
         let stub = entries.view_of()[f.target]
-        if stub == JIT_NOT_NATIVE { return 0u32 }
+        if stub == JIT_NOT_NATIVE { return .None }
         patch_rel(mut g.out, f.at, (stub & 0x7fffffffu32).to_u64())
     }
     jit_drop_short_entries(starts.view_of(), mut entries)
@@ -670,5 +670,5 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
     }
     for _ in 0u64..n { entries.push(JIT_NOT_NATIVE) }
     for r in g.returns.view_of() { entries[n + r.target] = r.at.to_u32() }
-    AotBridgeC.jit_install(g.out.view_of(), entries.view_of(), call_entry)
+    .Some(JitCode { code: std.mem.take(mut g.out), entries: move entries, call_entry })
 }

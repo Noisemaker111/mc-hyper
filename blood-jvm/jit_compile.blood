@@ -7,6 +7,13 @@ namespace jvm
 
 priv const JIT_NOT_NATIVE: u32 = 0xffffffffu32
 
+/// A method's machine code before it is installed: `entries` and `call_entry` as `jvm_jit_install` takes them.
+struct JitCode {
+    code: Vec<u8>
+    entries: Vec<u32>
+    call_entry: u32
+}
+
 priv struct JitFix {
     at: u64
     target: u64
@@ -479,12 +486,12 @@ priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
     }
 }
 
-/// Compile a method and install it: its handle, or 0 when it cannot be. `sites` are its constant-pool
+/// Compile a method, or `.None` when it cannot be. `sites` are its constant-pool
 /// instructions in order, `number` its index in `jit_methods`.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
-fn jit_compile(code: [u8], sites: [JitSite], number: u64) -> u32 needs { AotBridgeC } {
+fn jit_compile(code: [u8], sites: [JitSite], number: u64) -> Option<JitCode> {
     let code_len = code.len()
-    if code_len == 0u64 || code_len > 16000u64 { return 0u32 }
+    if code_len == 0u64 || code_len > 16000u64 { return .None }
     let out: Vec<u8> = Vec.with_capacity(code_len * 24u64 + 64u64)
     emit_prologue(mut out)
     let epilogue = out.len()
@@ -502,7 +509,7 @@ fn jit_compile(code: [u8], sites: [JitSite], number: u64) -> u32 needs { AotBrid
     let next_site: u64 = 0u64
     while pc < code_len {
         let len = jit_insn_len(code, pc)
-        if len == 0u64 || pc + len > code_len { return 0u32 }
+        if len == 0u64 || pc + len > code_len { return .None }
         let at = out.len()
         labels[pc] = at.to_u32()
         starts.push(pc)
@@ -529,10 +536,10 @@ fn jit_compile(code: [u8], sites: [JitSite], number: u64) -> u32 needs { AotBrid
     emit_exit(mut out, code_len, epilogue)
     for f in fixes.view_of() {
         let to = labels.view_of()[f.target]
-        if to == JIT_NOT_NATIVE { return 0u32 }
+        if to == JIT_NOT_NATIVE { return .None }
         patch_rel(mut out, f.at, to.to_u64())
     }
     // Compiled callers never enter here, and no call in it returns here.
     for _ in 0u64..code_len { entries.push(JIT_NOT_NATIVE) }
-    AotBridgeC.jit_install(out.view_of(), entries.view_of(), 0u32)
+    .Some(JitCode { code: move out, entries: move entries, call_entry: 0u32 })
 }

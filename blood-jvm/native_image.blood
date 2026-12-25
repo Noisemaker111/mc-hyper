@@ -1,0 +1,292 @@
+/// The pack image's machine code: every method of the image's classes compiled once, at install, by the same
+/// compilers that serve a hot method at run time (`jit_regs.blood`, `jit_compile.blood`). They are given markers for
+/// what only a running VM knows (the addresses of a method's site cells and its number), so the code can be stored
+/// and those places filled in when the method is first called. A method the image holds runs natively from its first
+/// call; the interpreter never sees it unless its code leaves for it.
+namespace jvm
+
+/// Stand for a method's number, and for the high half of a site's cell address (the low half is the site's index).
+const NUMBER_MARK: u32 = 0x5b1a7e35u32
+const CELL_MARK: u32 = 0x5b1a7e36u32
+
+/// Classes one scratch VM compiles before it is dropped.
+const NATIVE_BATCH: u64 = 512u64
+
+/// Words of a stored method before its sites, and of a stored site.
+const NATIVE_HEAD: u64 = 9u64
+const NATIVE_SITE: u64 = 8u64
+
+pub struct NativeImage {
+    /// Where each class's code is in `native.bin`: offset and length.
+    places: Map<str, (u64, u64)>
+    /// The code of the classes loaded so far, by class id.
+    loaded: Map<u32, Vec<u8>>
+}
+
+/// @derived none
+pub fn NativeImage.off() -> NativeImage { NativeImage { places: Map.new(), loaded: Map.new() } }
+
+/// @derived none
+priv fn put_word(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push((v >> 24u32).to_u8())
+}
+
+/// @derived none
+priv fn word_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+/// @derived none
+priv fn long_at(bytes: [u8], at: u64) -> u64 { word_at(bytes, at).to_u64() | (word_at(bytes, at + 4u64).to_u64() << 32u64) }
+
+/// Compile method `midx` of `cidx` with markers and append it to `out`. False when no compiler takes it, or when a
+/// constant of its own could be taken for a marker.
+/// @derived JVMS §4.7.3 Code
+priv fn store_method(vm: Vm, cidx: u64, midx: u64, mut out: Vec<u8>) -> bool {
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
+    if code.is_empty() { return false }
+    for i in 0u64..code.len() {
+        if i + 4u64 <= code.len() && code[i] == 0x5bu8 && code[i + 1u64] == 0x1au8 && code[i + 2u64] == 0x7eu8 { return false }
+    }
+    let sites = jit_read_sites(vm, cidx, midx)
+    for i in 0u64..sites.len() {
+        let kind = sites.view_of()[i].kind
+        if kind == SITE_CONST {
+            let low = (sites.view_of()[i].bits & 0xffffffffu64).to_u32()
+            let high = (sites.view_of()[i].bits >> 32u64).to_u32()
+            if low == NUMBER_MARK || low == CELL_MARK || high == NUMBER_MARK || high == CELL_MARK { return false }
+        } else if kind != SITE_MATH {
+            sites[i].cell = (CELL_MARK.to_u64() << 32u64) | i
+        }
+    }
+    let number = NUMBER_MARK.to_u64()
+    let made: Option<JitCode> = match jit_flow(vm, cidx, midx) {
+        .Some(flow) => jit_compile_registers(code, sites.view_of(), move flow, [], number)
+        .None => .None
+    }
+    let registers = made is .Some(_)
+    if !registers { made = jit_compile(code, sites.view_of(), number) }
+    let .Some(built) = made else { return false }
+    let text = built.code.view_of()
+    let numbers: Vec<u32> = []
+    let cells: Vec<(u32, u32)> = []
+    let at: u64 = 0u64
+    while at + 4u64 <= text.len() {
+        if text[at + 3u64] == 0x5bu8 {
+            let word = word_at(text, at)
+            if word == NUMBER_MARK {
+                numbers.push(at.to_u32())
+            } else if word == CELL_MARK && at >= 4u64 {
+                cells.push(((at - 4u64).to_u32(), word_at(text, at - 4u64)))
+            }
+        }
+        at += 1u64
+    }
+    let entered: u32 = 0u32
+    for e in built.entries.view_of() { if e != JIT_NOT_NATIVE { entered += 1u32 } }
+    let head: [u32; 9] = [midx.to_u32(), if registers { 1u32 } else { 0u32 }, built.call_entry, text.len().to_u32(), built.entries.len().to_u32(), sites.len().to_u32(), entered, numbers.len().to_u32(), cells.len().to_u32()]
+    for w in head { put_word(mut out, w) }
+    for s in sites.view_of() {
+        let words: [u32; 8] = [s.pc.to_u32(), s.kind.to_u32(), s.argc.to_u32(), std.i32.cast_unsigned(s.tag), (s.wide & 0xffffffffu64).to_u32(), (s.wide >> 32u64).to_u32(), (s.bits & 0xffffffffu64).to_u32(), (s.bits >> 32u64).to_u32()]
+        for w in words { put_word(mut out, w) }
+    }
+    for i in 0u64..built.entries.len() {
+        let e = built.entries.view_of()[i]
+        if e == JIT_NOT_NATIVE { continue }
+        put_word(mut out, i.to_u32())
+        put_word(mut out, e)
+    }
+    for n in numbers.view_of() { put_word(mut out, n) }
+    for c in cells.view_of() {
+        put_word(mut out, c.0)
+        put_word(mut out, c.1)
+    }
+    emit(mut out, text)
+    true
+}
+
+/// Compile every class of the image beside it: `native.bin`, and `native.idx` with a line per class.
+/// @derived none
+priv fn build_native(vm: Vm, dir: str) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
+    let t0 = std.perf.now_ns()
+    let blob = std.bytes.Bytes.with_capacity(268_435_456u64)
+    let index = std.bytes.Bytes.new()
+    let scratch = Vm.new()
+    let compiled: u64 = 0u64
+    let left: u64 = 0u64
+    let names: Vec<str> = []
+    for name in vm.state.image.classes.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names.view_of() {
+        let .Some(place) = vm.state.image.classes.lookup(name) else { continue }
+        if scratch.classes.len() >= NATIVE_BATCH { scratch = Vm.new() }
+        let bytes = vm.state.image.bytes.slice(place.at, place.at + place.len)
+        let cf = try { parse_class(bytes)? } catch { err => fail .ClassFormat { err } }
+        let cidx = scratch.load_class(cf)?.to_u64()
+        let methods: Vec<u8> = []
+        let table: Vec<(u32, u32)> = []
+        for midx in 0u64..scratch.classes.view_of()[cidx].methods.len() {
+            if !scratch.classes.view_of()[cidx].methods.view_of()[midx].has_code { continue }
+            let at = methods.len().to_u32()
+            if store_method(scratch, cidx, midx, mut methods) {
+                table.push((midx.to_u32(), at))
+                compiled += 1u64
+            } else { left += 1u64 }
+        }
+        if table.is_empty() { continue }
+        let start = blob.len()
+        let head: Vec<u8> = []
+        let hash = std.hash.blake3(bytes)
+        for b in hash { head.push(b) }
+        put_word(mut head, table.len().to_u32())
+        for t in table.view_of() {
+            put_word(mut head, t.0)
+            put_word(mut head, t.1)
+        }
+        blob.push_bytes(head.view_of())
+        blob.push_bytes(methods.view_of())
+        index.push_str("$name\t$start\t${blob.len() - start}\n")
+    }
+    std.sys.Fs.write_atomic("$dir/native.bin", blob.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $dir/native.bin") }
+    std.sys.Fs.write_atomic("$dir/native.idx", index.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $dir/native.idx") }
+    say("PACK_NATIVE status=COMPILED methods=$compiled left=$left bytes=${blob.len()} | ${(std.perf.now_ns() - t0) / 1_000_000u64} ms")
+}
+
+/// @derived none
+priv fn load_native(mut vm: Vm, dir: str) needs { std.sys.Fs } fails { JvmError } {
+    let index = std.sys.Fs.read_text("$dir/native.idx") catch { _ => fail image_error("cannot read $dir/native.idx") }
+    for line in index.split("\n").view_of() {
+        let f = line.split("\t")
+        if f.len() != 3u64 { continue }
+        let at = std.num.parse_u64(f.view_of()[1u64]) catch { _ => fail image_error("bad native index line") }
+        let len = std.num.parse_u64(f.view_of()[2u64]) catch { _ => fail image_error("bad native index line") }
+        vm.state.image.native.places.insert(f.view_of()[0u64].clone(), (at, len))
+    }
+}
+
+/// Class `cid` was just defined from `bytes`: give it its native code when the image compiled these very bytes, and
+/// have its methods run in it from their first call.
+/// @derived none
+priv fn bind_native_class(mut vm: Vm, cid: u32, name: str, bytes: [u8]) needs { std.sys.Fs } fails { JvmError } {
+    if vm.state.jit_after == 0u32 { return }
+    let .Some(place) = vm.state.image.native.places.lookup(name) else { return }
+    let path = "${vm.state.image.dir}/native.bin"
+    let blob = std.bytes.Bytes.with_capacity(place.1)
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move file) catch { _ => {} }
+        let _got = std.sys.Fs.read_at(file, place.0, place.1, mut blob)?
+    } catch { std.sys.IoError { .. } => fail image_error("cannot read $path") }
+    if blob.len() != place.1 { fail image_error("$path is cut short") }
+    let hash = std.hash.blake3(bytes)
+    for i in 0u64..32u64 { if hash[i] != blob.view_of()[i] { return } }
+    let c = cid.to_u64()
+    let count = word_at(blob.view_of(), 32u64).to_u64()
+    for k in 0u64..count {
+        let midx = word_at(blob.view_of(), 36u64 + k * 8u64).to_u64()
+        vm.classes[c].methods[midx].calls = vm.state.jit_after
+    }
+    let kept: Vec<u8> = Vec.with_capacity(blob.len())
+    emit(mut kept, blob.view_of())
+    vm.state.image.native.loaded.insert(cid, move kept)
+}
+
+/// The image's code for a method, installed: 1 + its index in `jit_methods`, or 0 when the image has none.
+/// @derived JVMS §2.6 frames
+priv fn native_method(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
+    let cid = cidx.to_u32()
+    let .Some(blob) = vm.state.image.native.loaded.get_view(cid) else { return 0u64 }
+    let count = word_at(blob.view_of(), 32u64).to_u64()
+    let base = 36u64 + count * 8u64
+    let at: u64 = 0u64
+    for k in 0u64..count {
+        if word_at(blob.view_of(), 36u64 + k * 8u64).to_u64() == midx { at = base + word_at(blob.view_of(), 40u64 + k * 8u64).to_u64() }
+    }
+    if at == 0u64 { return 0u64 }
+    let registers = word_at(blob.view_of(), at + 4u64) == 1u32
+    let call_entry = word_at(blob.view_of(), at + 8u64)
+    let size = word_at(blob.view_of(), at + 12u64).to_u64()
+    let entry_count = word_at(blob.view_of(), at + 16u64).to_u64()
+    let site_count = word_at(blob.view_of(), at + 20u64).to_u64()
+    let entered = word_at(blob.view_of(), at + 24u64).to_u64()
+    let number_count = word_at(blob.view_of(), at + 28u64).to_u64()
+    let cell_count = word_at(blob.view_of(), at + 32u64).to_u64()
+    at += NATIVE_HEAD * 4u64
+    let sites: Vec<JitSite> = Vec.with_capacity(site_count)
+    for _ in 0u64..site_count {
+        let b = blob.view_of()
+        sites.push(JitSite { pc: word_at(b, at).to_u64(), kind: word_at(b, at + 4u64).to_u8(), cell: 0u64, argc: word_at(b, at + 8u64).to_u64(), wide: long_at(b, at + 16u64), tag: std.u32.cast_signed(word_at(b, at + 12u64)), bits: long_at(b, at + 24u64) })
+        at += NATIVE_SITE * 4u64
+    }
+    let entries: Vec<u32> = Vec.with_capacity(entry_count)
+    for _ in 0u64..entry_count { entries.push(JIT_NOT_NATIVE) }
+    for _ in 0u64..entered {
+        entries[word_at(blob.view_of(), at).to_u64()] = word_at(blob.view_of(), at + 4u64)
+        at += 8u64
+    }
+    let numbers = at
+    let cells = numbers + number_count * 4u64
+    let text = cells + cell_count * 8u64
+    let code: Vec<u8> = Vec.with_capacity(size)
+    emit(mut code, blob.slice(text, text + size))
+    let number_at: Vec<u64> = []
+    for k in 0u64..number_count { number_at.push(word_at(blob.view_of(), numbers + k * 4u64).to_u64()) }
+    let cell_at: Vec<(u64, u64)> = []
+    for k in 0u64..cell_count { cell_at.push((word_at(blob.view_of(), cells + k * 8u64).to_u64(), word_at(blob.view_of(), cells + k * 8u64 + 4u64).to_u64())) }
+
+    jit_give_cells(mut vm, cidx, midx, mut sites)
+    let index = vm.state.jit_methods.len()
+    for n in number_at.view_of() { patch_u32(mut code, n, index.to_u32()) }
+    for c in cell_at.view_of() {
+        let cell = sites.view_of()[c.1].cell
+        patch_u32(mut code, c.0, (cell & 0xffffffffu64).to_u32())
+        patch_u32(mut code, c.0 + 4u64, (cell >> 32u64).to_u32())
+    }
+    let handle = AotBridgeC.jit_install(code.view_of(), entries.view_of(), call_entry)
+    if handle == 0u32 { return 0u64 }
+    let m = vm.classes.view_of()[cidx].methods.view_of()[midx]
+    AotBridgeC.jit_name(handle, std.bytes.of_str(m.full_key).view_of())
+    let max_locals = m.max_locals.to_u64()
+    let max_stack = m.max_stack.to_u64()
+    vm.state.jit_methods.push(JitMethod { cid, midx, handle, max_locals, max_stack, sites: move sites, inlined: [], generation: 0u32, deopts: 0u32, registers, from_image: true })
+    vm.classes[cidx].methods[midx].jit = (index + 1u64).to_u32()
+    index + 1u64
+}
+
+/// What ran, once the server has stopped: a line per method that ran in the image's machine code goes to `ran.txt`
+/// beside it, `woven` before those of classes a mixin changed, and the counts to the log. `later` counts the methods
+/// compiled while it ran (the JDK's, and the image's compiled again with callees taken in), `interpreted` the image's
+/// methods that started without machine code.
+/// @derived none
+pub fn report_native(vm: Vm) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if vm.state.image.native.places.is_empty() { return }
+    let lines: Vec<str> = []
+    let woven: u64 = 0u64
+    let handlers: u64 = 0u64
+    let interpreted: u64 = 0u64
+    for m in vm.state.jit_methods.view_of() {
+        if !m.from_image { continue }
+        let c = vm.classes.view_of()[m.cid.to_u64()]
+        let changed = if vm.state.image.classes.lookup(c.name) is .Some(place) { place.flags == IMAGE_WOVEN } else { false }
+        if changed { woven += 1u64 }
+        let method = c.methods.view_of()[m.midx]
+        if method.name.starts_with("blood_mixin$$") { handlers += 1u64 }
+        lines.push("${if changed { "woven" } else { "plain" }}\t${method.full_key}")
+    }
+    let classes: u64 = 0u64
+    let woven_classes: u64 = 0u64
+    for c in vm.classes.view_of() {
+        if vm.state.image.classes.lookup(c.name) is .Some(place) {
+            classes += 1u64
+            if place.flags == IMAGE_WOVEN { woven_classes += 1u64 }
+            for m in c.methods.view_of() { if m.has_code && m.calls > 0u32 && (m.jit == 0u32 && m.calls < vm.state.jit_after || m.jit == JIT_NOT_NATIVE) { interpreted += 1u64 } }
+        }
+    }
+    let native = lines.len()
+    lines.sort()
+    std.sys.Fs.write_atomic("${vm.state.image.dir}/ran.txt", std.bytes.of_str(std.text.join(lines, "\n")).view_of())?
+    write_line("PACK_NATIVE_RUN classes=$classes woven_classes=$woven_classes methods=$native woven=$woven mixin_handlers=$handlers interpreted=$interpreted later=${vm.state.jit_methods.len() - native} list=${vm.state.image.dir}/ran.txt")?
+}

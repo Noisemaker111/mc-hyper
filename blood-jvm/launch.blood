@@ -25,7 +25,8 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     // 1. Optional composite-hash Mixin/AW/AT weaving onto pack's real server JAR(s). NeoForge defines the game's
     // classes through its own loader and weaves them with its own Mixin, so nothing woven here would ever load.
     let woven_dir: str = ""
-    if opts.do_weave && !(spec.loader is .NeoForge) && !spec.mod_jars.is_empty() && (!spec.server_base_jars.is_empty() || !spec.server_patch_jars.is_empty()) {
+    let image = opts.do_weave && spec.loader is .Fabric && !spec.mod_jars.is_empty()
+    if opts.do_weave && !image && !(spec.loader is .NeoForge) && !spec.mod_jars.is_empty() && (!spec.server_base_jars.is_empty() || !spec.server_patch_jars.is_empty()) {
         let wres = weave_pack_cached(spec, opts.aot_cache, jvm_cache_root())
         let wms = wres.elapsed_ns.to_f64() / 1_000_000.0f64
         let whit = if wres.cache_hit { "CACHE_HIT" } else { "WOVEN" }
@@ -61,6 +62,12 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     }
     vm.state.heap.gc.stress = opts.gc_stress
     vm.set_pack_root(pack_dir)
+    if image {
+        // Fabric chooses and remaps its own class path, so the image is woven behind its loader (`pack_image.blood`).
+        vm.state.image.on = true
+        vm.state.image.cache_root = if opts.aot_cache.starts_with("/") { opts.aot_cache.clone() } else { jvm_cache_root() }
+        vm.state.image.loader = spec.loader_detail.clone()
+    }
     for sp in spec.sys_props.view_of() {
         vm.set_sys_prop(sp.0, sp.1)
     }
@@ -103,6 +110,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let gc = vm.state.heap.gc
     write_line("PACK_JIT methods=${vm.state.jit_methods.len()} registers=${vm.state.jit_registers} inlined_calls=${vm.state.jit_inlined} recompiled=${vm.state.jit_recompiled}")?
     jit_census_report(vm)
+    report_native(vm)?
     write_line("PACK_GC collections=${gc.collections} freed=${gc.freed_objects} live=${gc.live_objects} pause_total=${gc.pause_ns / 1000000u64} ms pause_max=${gc.max_pause_ns / 1000000u64} ms")?
     if !vm.state.clinit_order.is_empty() {
         let cl_chain = std.text.join(vm.state.clinit_order, " -> ")

@@ -23,7 +23,7 @@ And for all of it:
 Mods are Java. There is one Blood engine, and mods reach it two ways. Both are built now; neither is parked and neither waits on the other.
 
 - **Door one, the drop-in.** The pack keeps real Java, so every mod keeps working. The drop-in swaps Minecraft's heavy systems for the Blood engine.
-- **Door two, no Java at all.** The pack's Java is converted to native code once at install, mixins are woven beforehand, and the result is linked onto the same engine. Pieces of this are built but not connected or proven.
+- **Door two, no Java at all.** The pack's Java is converted to native code once at install, mixins are woven beforehand, and the result is linked onto the same engine. Early, but it runs: a seven-mod Fabric 1.21.1 server starts with no Java and answers a recorded player as Java does ([how it was checked](scoreboard.md#door-two-a-fabric-pack-with-no-java-2026-12-25)). It runs the pack's own Minecraft server code, not yet the systems written in `blood-server/`.
 
 The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed work goes into it.
 

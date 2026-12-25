@@ -24,6 +24,8 @@ pub struct JitMethod {
     pub deopts: u32
     /// Compiled by the register compiler, so compiled code may call it (`jit_native.blood`).
     pub registers: bool
+    /// Made at install (`native_image.blood`).
+    pub from_image: bool
 }
 
 /// Times a method is compiled again to take in callees that became hot after it was compiled.
@@ -65,6 +67,34 @@ priv fn jit_wide_mask(desc: str, skip: u64) -> u64 {
 /// What the compiler needs from the constant pool; instructions left out stay interpreted.
 /// @derived JVMS §4.4, §6.5
 priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotBridgeC } {
+    let sites = jit_read_sites(vm, cidx, midx)
+    jit_give_cells(mut vm, cidx, midx, mut sites)
+    sites
+}
+
+/// Give each site what its code reads: cells, or a pool for one that allocates.
+/// @derived JVMS §5.4.3 resolution
+priv fn jit_give_cells(mut vm: Vm, cidx: u64, midx: u64, mut sites: Vec<JitSite>) needs { AotBridgeC } {
+    for i in 0u64..sites.len() {
+        let site = sites.view_of()[i]
+        if site.kind == SITE_CONST || site.kind == SITE_MATH { continue }
+        if site.kind == SITE_NEW || site.kind == SITE_ARRAY {
+            sites[i] = jit_pool_site(mut vm.state, site)
+            continue
+        }
+        site.cell = AotBridgeC.jit_cells(JIT_CELLS)
+        // A call with one way goes to the stub that asks for it; no object has the key of a keyed one's first.
+        if site.kind == SITE_CALL {
+            let op = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[site.pc]
+            if jit_keyed(op, site) { AotBridgeC.jit_poke(site.cell + 8u64, 0xffffffffu64) } else { AotBridgeC.jit_poke(site.cell, jit_stub(vm, STUB_LINK)) }
+        }
+        sites[i] = site
+    }
+}
+
+/// A method's constant-pool instructions compiled code runs, in order, their cells still to be given.
+/// @derived JVMS §4.4, §6.5
+priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
     let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.clone()
     let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
     let sites: Vec<JitSite> = []
@@ -85,6 +115,8 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
                     // A string or class literal the class has resolved is one object for good (a root, `gc.blood`).
                     let id = jit_literal_id(vm.state, cidx, idx)
                     if id != 0u32 { site.kind = SITE_CONST; site.tag = 4i32; site.bits = id.to_u64() }
+                    // One it has not is read like a static, from the site's own cells once it is.
+                    if id == 0u32 && (pool[idx] is .StringLit { .. } || pool[idx] is .ClassRef { .. }) { site.kind = SITE_STATIC }
                 }
             }
         } else if op >= 0xb2u8 && op <= 0xb5u8 {
@@ -126,16 +158,8 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
                 }
             }
         }
-        if site.kind != 0u8 {
-            if site.kind != SITE_CONST && site.kind != SITE_MATH && site.kind != SITE_NEW && site.kind != SITE_ARRAY { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
-            // A call with one way goes to the stub that asks for it; no object has the key of a keyed one's first.
-            if site.kind == SITE_CALL { if jit_keyed(op, site) { AotBridgeC.jit_poke(site.cell + 8u64, 0xffffffffu64) } else { AotBridgeC.jit_poke(site.cell, jit_stub(vm, STUB_LINK)) } }
-            sites.push(site)
-        }
+        if site.kind != 0u8 { sites.push(site) }
         pc += len
-    }
-    for i in 0u64..sites.len() {
-        if sites.view_of()[i].kind == SITE_NEW || sites.view_of()[i].kind == SITE_ARRAY { sites[i] = jit_pool_site(mut vm.state, sites.view_of()[i]) }
     }
     sites
 }
@@ -250,7 +274,8 @@ priv fn jit_inlines(mut vm: Vm, cidx: u64, midx: u64, sites: [JitSite], depth: u
         if number == 0u64 { continue }
         let .Some(flow) = jit_flow(vm, callee, slot) else { continue }
         let code = vm.classes.view_of()[callee].methods.view_of()[slot].bytecode.clone()
-        let callee_sites = vm.state.jit_methods.view_of()[number - 1u64].sites.clone()
+        // Code from the pack image was made before any literal was resolved; inlined code must not leave at one.
+        let callee_sites = if vm.state.jit_methods.view_of()[number - 1u64].from_image { jit_sites(mut vm, callee, slot) } else { vm.state.jit_methods.view_of()[number - 1u64].sites.clone() }
         // Every call of an inlined callee is inlined too: one left as a call would leave compiled code each time.
         let inner: Vec<JitInline> = if depth + 1u64 < JIT_INLINE_DEPTH { jit_inlines(mut vm, callee, slot, callee_sites.view_of(), depth + 1u64) } else { [] }
         if inner.len() != jit_real_calls(callee_sites.view_of()) { continue }
@@ -263,6 +288,18 @@ priv fn jit_inlines(mut vm: Vm, cidx: u64, midx: u64, sites: [JitSite], depth: u
 /// @derived JVMS §2.6 frames
 priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
     if vm.state.jit_after == 0u32 || vm.state.profile_ops { return 0u64 }
+    if vm.classes.view_of()[cidx].methods.view_of()[midx].jit == 0u32 {
+        jit_ready(mut vm)
+        let number = native_method(mut vm, cidx, midx)
+        if number != 0u64 { return number }
+    }
+    jit_compile_now(mut vm, cidx, midx)
+}
+
+/// `jit_force` past the code the pack image has for the method.
+/// @derived JVMS §2.6 frames
+priv fn jit_compile_now(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } {
+    if vm.state.jit_after == 0u32 || vm.state.profile_ops { return 0u64 }
     let known = vm.classes.view_of()[cidx].methods.view_of()[midx].jit
     if known == JIT_NOT_NATIVE || known == JIT_COMPILING { return 0u64 }
     if known != 0u32 { return known.to_u64() }
@@ -274,7 +311,7 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
     let inlined: Vec<u64> = []
     let index: u64 = 0u64
     // The register compiler first; the baseline takes the methods it leaves.
-    let handle = match jit_flow(vm, cidx, midx) {
+    let made: Option<JitCode> = match jit_flow(vm, cidx, midx) {
         .Some(flow) => {
             let inlines = jit_inlines(mut vm, cidx, midx, sites.view_of(), 0u64)
             for inl in inlines.view_of() { inlined.push(inl.pc) }
@@ -282,22 +319,23 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
             index = vm.state.jit_methods.len()
             jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow, move inlines, index)
         }
-        .None => 0u32
+        .None => .None
     }
-    let registers = handle != 0u32
+    let registers = made is .Some(_)
     if registers {
         vm.state.jit_registers += 1u64
         vm.state.jit_inlined += inlined.len()
     } else {
         inlined.clear()
     }
-    if handle == 0u32 { handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), vm.state.jit_methods.len()) }
+    if !registers { made = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), vm.state.jit_methods.len()) }
+    let handle = if made is .Some(c) { AotBridgeC.jit_install(c.code.view_of(), c.entries.view_of(), c.call_entry) } else { 0u32 }
     if handle == 0u32 {
         vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
         return 0u64
     }
     AotBridgeC.jit_name(handle, std.bytes.of_str(vm.classes.view_of()[cidx].methods.view_of()[midx].full_key).view_of())
-    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers })
+    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers, from_image: false })
     let number = vm.state.jit_methods.len()
     vm.classes[cidx].methods[midx].jit = number.to_u32()
     number
@@ -371,6 +409,13 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     let hi = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 1u64].to_u64()
     let lo = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 2u64].to_u64()
     let idx = (hi << 8u64) | lo
+    if site.kind == SITE_STATIC && op < 0xb2u8 {
+        let id = jit_literal_id(vm.state, cidx, if op == 0x12u8 { hi } else { idx })
+        if id == 0u32 { return false }
+        AotBridgeC.jit_poke(site.cell + 16u64, 4u64)
+        AotBridgeC.jit_poke(site.cell + 24u64, id.to_u64())
+        return jit_set_cell(site.cell, 0u64, site.cell + 16u64)
+    }
     if site.kind == SITE_TYPE {
         let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
         return id != 0u32 && jit_link_type(vm.state, site.cell, op == 0xc1u8, cidx, idx, id)
@@ -481,7 +526,7 @@ priv fn jit_recompile(mut vm: Vm, number: u64) needs { AotBridgeC } {
     let cidx = vm.state.jit_methods.view_of()[number].cid.to_u64()
     let midx = vm.state.jit_methods.view_of()[number].midx
     vm.classes[cidx].methods[midx].jit = 0u32
-    let fresh = jit_force(mut vm, cidx, midx)
+    let fresh = jit_compile_now(mut vm, cidx, midx)
     if fresh == 0u64 {
         vm.classes[cidx].methods[midx].jit = (number + 1u64).to_u32()
         return
