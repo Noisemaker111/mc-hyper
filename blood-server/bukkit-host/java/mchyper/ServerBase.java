@@ -137,6 +137,44 @@ public abstract class ServerBase implements Server {
         if (made.getMaterial() != type) throw new IllegalArgumentException(data + " is not a state of " + type);
         return made;
     }
+    public io.papermc.paper.threadedregions.scheduler.RegionScheduler getRegionScheduler() {
+        return new Regions.Region((Regions.Global) globalScheduler);
+    }
+    // One region, ticked by the server thread, owns everything.
+    public boolean isGlobalTickThread() { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(World world, io.papermc.paper.math.Position at) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(World world, io.papermc.paper.math.Position at, int radius) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(org.bukkit.Location at) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(org.bukkit.Location at, int radius) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(World world, int x, int z) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(World world, int x, int z, int radius) { return isPrimaryThread(); }
+    public boolean isOwnedByCurrentRegion(org.bukkit.entity.Entity entity) { return isPrimaryThread(); }
+
+    private int number(String key, int fallback) { return Integer.parseInt(property(key, "" + fallback).trim()); }
+    private boolean flag(String key, boolean fallback) { return Boolean.parseBoolean(property(key, "" + fallback).trim()); }
+
+    public String getIp() { return property("server-ip", ""); }
+    public int getPort() { return number("server-port", 25565); }
+    public int getMaxPlayers() { return number("max-players", 20); }
+    public int getViewDistance() { return number("view-distance", 10); }
+    public int getSimulationDistance() { return number("simulation-distance", 10); }
+    public int getMaxWorldSize() { return number("max-world-size", 29999984); }
+    public int getSpawnRadius() { return number("spawn-protection", 16); }
+    public boolean getAllowFlight() { return flag("allow-flight", false); }
+    public boolean getAllowNether() { return flag("allow-nether", true); }
+    public boolean getAllowEnd() { return yaml("bukkit.yml").getBoolean("settings.allow-end", true); }
+    public boolean getGenerateStructures() { return flag("generate-structures", true); }
+    public boolean isHardcore() { return flag("hardcore", false); }
+    public boolean hasWhitelist() { return flag("white-list", false); }
+    public String getWorldType() { return property("level-type", "minecraft:normal").toUpperCase(java.util.Locale.ROOT); }
+    public String getMotd() { return property("motd", "A Minecraft Server"); }
+    public Component motd() { return net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(getMotd()); }
+    public org.bukkit.GameMode getDefaultGameMode() {
+        return org.bukkit.GameMode.valueOf(property("gamemode", "survival").trim().toUpperCase(java.util.Locale.ROOT));
+    }
+    /** The folder holding the world folders: the server's own. */
+    public File getWorldContainer() { return pluginsDir.getAbsoluteFile().getParentFile(); }
+
     public AsyncScheduler getAsyncScheduler() { return asyncScheduler; }
     public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }
     public Server.Spigot spigot() { return spigot; }

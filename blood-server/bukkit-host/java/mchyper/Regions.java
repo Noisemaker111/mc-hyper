@@ -105,4 +105,57 @@ final class Regions {
         }
         public void cancelTasks(Plugin plugin) { cancel(tasks, plugin); }
     }
+
+    /** With one region, a region's tasks are the server thread's. */
+    static final class Region implements io.papermc.paper.threadedregions.scheduler.RegionScheduler {
+        private final Global global;
+
+        Region(Global global) { this.global = global; }
+
+        public void execute(Plugin plugin, org.bukkit.World world, int x, int z, Runnable body) { global.execute(plugin, body); }
+        public ScheduledTask run(Plugin plugin, org.bukkit.World world, int x, int z, Consumer<ScheduledTask> body) {
+            return global.run(plugin, body);
+        }
+        public ScheduledTask runDelayed(Plugin plugin, org.bukkit.World world, int x, int z, Consumer<ScheduledTask> body, long delay) {
+            return global.runDelayed(plugin, body, delay);
+        }
+        public ScheduledTask runAtFixedRate(Plugin plugin, org.bukkit.World world, int x, int z, Consumer<ScheduledTask> body, long delay, long period) {
+            return global.runAtFixedRate(plugin, body, delay, period);
+        }
+    }
+
+    /** An entity's tasks run on the server thread while it is in the world, else its `retired` callback does. */
+    static final class OfEntity implements io.papermc.paper.threadedregions.scheduler.EntityScheduler {
+        private final Global global;
+        private final java.util.function.BooleanSupplier there;
+
+        OfEntity(Global global, java.util.function.BooleanSupplier there) {
+            this.global = global;
+            this.there = there;
+        }
+
+        private Consumer<ScheduledTask> guard(Consumer<ScheduledTask> body, Runnable retired) {
+            return task -> {
+                if (there.getAsBoolean()) {
+                    body.accept(task);
+                } else {
+                    task.cancel();
+                    if (retired != null) retired.run();
+                }
+            };
+        }
+
+        public boolean execute(Plugin plugin, Runnable body, Runnable retired, long delay) {
+            return runDelayed(plugin, task -> body.run(), retired, Math.max(delay, 1)) != null;
+        }
+        public ScheduledTask run(Plugin plugin, Consumer<ScheduledTask> body, Runnable retired) {
+            return there.getAsBoolean() ? global.run(plugin, guard(body, retired)) : null;
+        }
+        public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> body, Runnable retired, long delay) {
+            return there.getAsBoolean() ? global.runDelayed(plugin, guard(body, retired), delay) : null;
+        }
+        public ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> body, Runnable retired, long delay, long period) {
+            return there.getAsBoolean() ? global.runAtFixedRate(plugin, guard(body, retired), delay, period) : null;
+        }
+    }
 }

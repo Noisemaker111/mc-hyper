@@ -10,7 +10,7 @@ public final class Bridge {
     static final int HIGHEST = 3;
     static final int PLAYER = 4;
     static final int SPAWN = 5;
-    static final int CHUNK = 6;
+    static final int CHUNK = 6, WORLD = 7;
 
     public static native long ask(int op, int a, int b, int c, int d, int e);
 
@@ -19,6 +19,12 @@ public final class Bridge {
         if (state < 0) throw new IllegalStateException("MC Hyper could not load the chunk at " + x + ", " + z);
         return (int) state;
     }
+
+    /** World state the server holds; the second argument of {@link #world}. */
+    static final int GAME_TIME = 0, TIME = 1, STORM = 2, THUNDER = 3, ENTITIES = 4, CHUNK_LOADED = 5, SAVE = 6,
+            SET_TIME = 7, SET_STORM = 8, SET_THUNDER = 9;
+
+    static long world(int what, int dim, int a, int b) { return ask(WORLD, what, dim, a, b, 0); }
 
     /** Whether the chunk has been generated, generating it first when asked. */
     static boolean chunk(int dim, int x, int z, boolean generate) {

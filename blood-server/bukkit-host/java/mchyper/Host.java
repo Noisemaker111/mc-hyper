@@ -2,7 +2,14 @@ package mchyper;
 
 import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.entrypoint.DependencyContext;
+import io.papermc.paper.plugin.bootstrap.PluginBootstrapContextImpl;
+import io.papermc.paper.plugin.provider.configuration.PaperPluginMeta;
+import io.papermc.paper.plugin.provider.type.paper.PaperPluginParent;
 import java.io.File;
+import java.lang.reflect.Constructor;
+import java.util.List;
+import java.util.jar.JarEntry;
+import org.bukkit.permissions.Permission;
 import java.net.InetAddress;
 import java.lang.reflect.Field;
 import java.util.HashMap;
@@ -50,6 +57,7 @@ public final class Host {
     public static void start(String pluginsFolder, String level, long seed) throws ReflectiveOperationException {
         Log.install();
         pluginsDir = new File(pluginsFolder);
+        initializer(pluginsDir);
         server = new CraftServer(pluginsDir);
         // Bukkit.setServer also asks the server jar to describe its build; MC Hyper is not that build.
         Field field = Bukkit.class.getDeclaredField("server");
@@ -79,6 +87,20 @@ public final class Host {
         }
     }
 
+    /**
+     * What Paper's plugin loading asks for the plugin folder, set up as `PluginInitializerManager.load` does.
+     * Spigot-named plugins are not remapped yet, so its remapper stays off.
+     */
+    private static void initializer(File plugins) throws ReflectiveOperationException {
+        System.setProperty("paper.disablePluginRemapping", "true");
+        Class<?> type = Class.forName("io.papermc.paper.plugin.PluginInitializerManager");
+        Constructor<?> make = type.getDeclaredConstructor(java.nio.file.Path.class, java.nio.file.Path.class);
+        make.setAccessible(true);
+        Field impl = type.getDeclaredField("impl");
+        impl.setAccessible(true);
+        impl.set(null, make.newInstance(plugins.toPath(), plugins.toPath().resolve("update")));
+    }
+
     public static void op(String name) { Log.ops.add(name); }
 
     /** Constructs the plugin with Paper's class loader and runs onLoad. "" or why not. */
@@ -86,20 +108,51 @@ public final class Host {
         try {
             File file = new File(jarPath);
             JarFile jar = new JarFile(file);
+            // As Paper: a jar with both files is a Paper plugin.
+            JarEntry own = jar.getJarEntry("paper-plugin.yml");
+            if (own != null) {
+                JavaPlugin plugin = paper(file, jar, own);
+                loaded(plugin, plugin.getPluginMeta().getName(), plugin.getPluginMeta().getPermissions());
+                return "";
+            }
             PluginDescriptionFile description = new PluginDescriptionFile(jar.getInputStream(jar.getJarEntry("plugin.yml")));
             PluginClassLoader loader = new PluginClassLoader(Host.class.getClassLoader(), description,
                     new File(pluginsDir, description.getName()), file, null, jar, new Dependencies());
             Field made = PluginClassLoader.class.getDeclaredField("plugin");
             made.setAccessible(true);
             JavaPlugin plugin = (JavaPlugin) made.get(loader);
-            manager.loaded.put(description.getName().toLowerCase(Locale.ENGLISH), plugin);
-            manager.addPermissions(description.getPermissions());
-            plugin.getLogger().info("Loading server plugin " + description.getFullName());
-            plugin.onLoad();
+            loaded(plugin, description.getName(), description.getPermissions());
             return "";
         } catch (Throwable t) {
             return report(t);
         }
+    }
+
+    private static void loaded(JavaPlugin plugin, String name, List<Permission> permissions) {
+        manager.loaded.put(name.toLowerCase(Locale.ENGLISH), plugin);
+        manager.addPermissions(permissions);
+        plugin.getLogger().info("Loading server plugin " + plugin.getPluginMeta().getDisplayName());
+        plugin.onLoad();
+    }
+
+    /** A Paper plugin (`paper-plugin.yml`): Paper's own provider makes its class loader, bootstrapper and instance. */
+    private static JavaPlugin paper(File file, JarFile jar, JarEntry entry) throws Exception {
+        Class<?> type = Class.forName("io.papermc.paper.plugin.provider.type.paper.PaperPluginProviderFactory");
+        Constructor<?> make = type.getDeclaredConstructor();
+        make.setAccessible(true);
+        Object factory = make.newInstance();
+        java.lang.reflect.Method create = type.getMethod("create", JarFile.class, JarEntry.class);
+        create.setAccessible(true);
+        PaperPluginMeta meta = (PaperPluginMeta) create.invoke(factory, jar, entry);
+        java.lang.reflect.Method build = type.getMethod("build", JarFile.class, PaperPluginMeta.class, java.nio.file.Path.class);
+        build.setAccessible(true);
+        PaperPluginParent parent = (PaperPluginParent) build.invoke(factory, jar, meta, file.toPath());
+        PaperPluginParent.PaperBootstrapProvider boot = null;
+        if (parent.shouldCreateBootstrap()) {
+            boot = parent.createBootstrapProvider();
+            boot.createInstance().bootstrap(PluginBootstrapContextImpl.create(boot, pluginsDir.toPath()));
+        }
+        return parent.createPluginProvider(boot).createInstance();
     }
 
     /**

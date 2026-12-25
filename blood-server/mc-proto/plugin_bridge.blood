@@ -14,6 +14,7 @@ priv const ASK_HIGHEST: i32 = 3i32
 priv const ASK_PLAYER: i32 = 4i32
 priv const ASK_SPAWN: i32 = 5i32
 priv const ASK_CHUNK: i32 = 6i32
+priv const ASK_WORLD: i32 = 7i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -72,6 +73,9 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         }
         return plugin_chunk_generated(mut host, dim, cp)
     }
+    if q.op == ASK_WORLD {
+        return plugin_world(mut host, mut slots, q.a, q.b.to_u8(), q.c, q.d)
+    }
     if q.op == ASK_PLAYER {
         for i in 0u64..slots.len() {
             if !slots[i].active || slots[i].conn.entity_id != q.a { continue }
@@ -91,6 +95,52 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         return double_reply(match q.a { 0 => host.spawn_x, 1 => host.spawn_y, _ => host.spawn_z })
     }
     host.plugin_log.push("plugin asked the server an unknown question ${q.op}")
+    -1i64
+}
+
+/// World state a plugin reads or sets; `what` is numbered as `mchyper/Bridge` numbers it.
+///
+/// @derived org/bukkit/craftbukkit/CraftWorld.getFullTime
+priv fn plugin_world(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: i32, dim: u8, a: i32, b: i32) -> i64 needs { std.sys.Fs } {
+    if what == 0i32 { return host.world_age }
+    if what == 1i32 { return host.day_time }
+    if what == 2i32 { return if host.weather_rain { 1i64 } else { 0i64 } }
+    if what == 3i32 { return if host.weather_thunder { 1i64 } else { 0i64 } }
+    // The server's mobs and drops live in the overworld.
+    if what == 4i32 { return if dim == DIM_OVERWORLD { (host.mobs.mobs.len() + host.drops.items.len()).to_i64() } else { 0i64 } }
+    if what == 5i32 {
+        let cp = mc_world.ChunkPos { x: a, z: b }
+        let loaded: bool = if dim == DIM_NETHER {
+            host.nether.chunk_index.contains(cp)
+        } else if dim == DIM_END {
+            host.the_end.chunk_index.contains(cp)
+        } else {
+            host.chunk_index.contains(cp)
+        }
+        return if loaded { 1i64 } else { 0i64 }
+    }
+    if what == 6i32 {
+        // Written after this call returns, with everything else the server holds unsaved.
+        host.plugin_vm.unsaved = PLUGIN_UNSAVED_CHUNKS
+        return 0i64
+    }
+    if what == 7i32 {
+        host.day_time = a.to_i64()
+        let packet = host.time_packet()
+        broadcast_to_all_play(mut slots, S2C_SET_TIME, packet.view_of())
+        return 0i64
+    }
+    if what == 8i32 || what == 9i32 {
+        let rain: bool = if what == 8i32 { a != 0i32 } else { host.weather_rain || a != 0i32 }
+        let thunder: bool = if what == 9i32 { a != 0i32 } else { host.weather_thunder && a != 0i32 }
+        let kind: WeatherKind = if thunder { .Thunder } else if rain { .Rain } else { .Clear }
+        host.weather_rain = rain
+        host.weather_thunder = thunder
+        host.random_ticks.set_weather_manual(kind, 6000)
+        broadcast_weather_state(mut slots, kind)
+        return 0i64
+    }
+    host.plugin_log.push("plugin asked the server an unknown world question ${what}")
     -1i64
 }
 

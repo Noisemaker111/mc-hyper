@@ -87,6 +87,81 @@ public abstract class WorldBase implements World {
                 !generate && !isChunkGenerated(x, z) ? null : getChunkAt(x, z, generate));
     }
 
+    public long getGameTime() { return Bridge.world(Bridge.GAME_TIME, dim, 0, 0); }
+    public long getTime() { return Bridge.world(Bridge.TIME, dim, 0, 0); }
+    public void setTime(long time) { Bridge.world(Bridge.SET_TIME, dim, Math.floorMod(time, 24000), 0); }
+    public boolean hasStorm() { return Bridge.world(Bridge.STORM, dim, 0, 0) != 0; }
+    public void setStorm(boolean storm) { Bridge.world(Bridge.SET_STORM, dim, storm ? 1 : 0, 0); }
+    public boolean isThundering() { return Bridge.world(Bridge.THUNDER, dim, 0, 0) != 0; }
+    public void setThundering(boolean thunder) { Bridge.world(Bridge.SET_THUNDER, dim, thunder ? 1 : 0, 0); }
+    public boolean isChunkLoaded(int x, int z) { return Bridge.world(Bridge.CHUNK_LOADED, dim, x, z) != 0; }
+    public void save() { Bridge.world(Bridge.SAVE, dim, 0, 0); }
+    public void save(boolean flush) { save(); }
+
+    /** Tickets as the plugins hold them: a ticketed chunk is loaded when taken, and again on any later access. */
+    private final java.util.Map<Long, java.util.Set<org.bukkit.plugin.Plugin>> tickets = new java.util.HashMap<>();
+    private static long at(int x, int z) { return (long) x << 32 | z & 0xFFFFFFFFL; }
+
+    public boolean addPluginChunkTicket(int x, int z, org.bukkit.plugin.Plugin plugin) {
+        getChunkAt(x, z, true);
+        return tickets.computeIfAbsent(at(x, z), k -> new java.util.HashSet<>()).add(plugin);
+    }
+
+    public boolean removePluginChunkTicket(int x, int z, org.bukkit.plugin.Plugin plugin) {
+        java.util.Set<org.bukkit.plugin.Plugin> held = tickets.get(at(x, z));
+        boolean removed = held != null && held.remove(plugin);
+        if (held != null && held.isEmpty()) tickets.remove(at(x, z));
+        return removed;
+    }
+
+    public void removePluginChunkTickets(org.bukkit.plugin.Plugin plugin) {
+        tickets.values().forEach(held -> held.remove(plugin));
+        tickets.values().removeIf(java.util.Set::isEmpty);
+    }
+
+    public java.util.Collection<org.bukkit.plugin.Plugin> getPluginChunkTickets(int x, int z) {
+        return java.util.List.copyOf(tickets.getOrDefault(at(x, z), java.util.Set.of()));
+    }
+
+    public java.util.Map<org.bukkit.plugin.Plugin, java.util.Collection<org.bukkit.Chunk>> getPluginChunkTickets() {
+        java.util.Map<org.bukkit.plugin.Plugin, java.util.Collection<org.bukkit.Chunk>> all = new java.util.HashMap<>();
+        tickets.forEach((key, held) -> {
+            org.bukkit.Chunk chunk = Blocks.chunks.apply(this, new int[] {(int) (key >> 32), key.intValue()});
+            for (org.bukkit.plugin.Plugin plugin : held) all.computeIfAbsent(plugin, k -> new ArrayList<>()).add(chunk);
+        });
+        return all;
+    }
+
+    /**
+     * Plugins see players. The server's mobs and dropped items are not handed to them, so while it has any, a
+     * query they could answer fails instead of leaving them out.
+     */
+    private <T> List<T> entities(java.util.function.Predicate<Class<?>> wanted) {
+        List<T> found = new ArrayList<>();
+        for (Player p : getPlayers()) {
+            if (wanted.test(p.getClass())) {
+                @SuppressWarnings("unchecked") T one = (T) p;
+                found.add(one);
+            }
+        }
+        if (Bridge.world(Bridge.ENTITIES, dim, 0, 0) != 0) throw Log.missing("World.getEntities over mobs and items");
+        return found;
+    }
+
+    public List<org.bukkit.entity.Entity> getEntities() { return entities(c -> true); }
+    public List<org.bukkit.entity.LivingEntity> getLivingEntities() { return entities(c -> true); }
+
+    public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T> type) {
+        if (org.bukkit.entity.Player.class.isAssignableFrom(type)) {
+            return getPlayers().stream().filter(type::isInstance).map(type::cast).toList();
+        }
+        return entities(type::isAssignableFrom);
+    }
+
+    public java.util.Collection<org.bukkit.entity.Entity> getEntitiesByClasses(Class<?>... types) {
+        return entities(c -> java.util.Arrays.stream(types).anyMatch(t -> t.isAssignableFrom(c)));
+    }
+
     public Location getSpawnLocation() {
         return new Location(this, Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 0, 0, 0, 0, 0)),
                 Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 1, 0, 0, 0, 0)),

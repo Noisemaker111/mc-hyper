@@ -30,6 +30,10 @@ public abstract class PlayerBase implements Player {
     @SuppressWarnings("deprecation")
     public GameMode getGameMode() { return GameMode.getByValue((int) Bridge.ask(Bridge.PLAYER, entity, 6, 0, 0, 0)); }
 
+    public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() {
+        return new Regions.OfEntity((Regions.Global) Bukkit.getGlobalRegionScheduler(), () -> Bukkit.getOnlinePlayers().contains(this));
+    }
+
     /** The command tree this server sends does not depend on permissions, so there is nothing to resend. */
     public void updateCommands() { }
 

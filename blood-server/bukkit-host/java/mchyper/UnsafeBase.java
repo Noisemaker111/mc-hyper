@@ -22,8 +22,17 @@ public abstract class UnsafeBase implements UnsafeValues {
     public byte[] processClass(PluginDescriptionFile pdf, String path, byte[] data) {
         // The predicate names the compatibility modes the server has switched on: none.
         if (commodore == null) commodore = new Commodore(java.util.Set.<String>of()::contains);
-        return commodore.convert(data, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), java.util.Set.of());
+        try {
+            return commodore.convert(data, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), java.util.Set.of());
+        } catch (Exception failed) {
+            // As CraftMagicNumbers: the class loads as compiled (a multi-release jar's newer classes are never used).
+            org.bukkit.Bukkit.getLogger().log(java.util.logging.Level.SEVERE, "Fatal error trying to convert " + pdf.getFullName() + ":" + path, failed);
+            return data;
+        }
     }
 
     public void checkSupported(PluginDescriptionFile pdf) {}
+
+    public int getDataVersion() { return 3955; }
+    public int getProtocolVersion() { return 767; }
 }
