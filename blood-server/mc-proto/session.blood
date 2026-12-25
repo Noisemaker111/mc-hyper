@@ -279,21 +279,19 @@ priv fn check_chunk_crossing(conn: ConnState, mut actions: Vec<ClientAction>) {
 }
 
 /// A move sent before the client heard of a teleport says where the player was, not where they are.
+/// One that names the very place the teleport led to shows they have heard.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
 priv fn moved_before_teleport(mut conn: ConnState, x: f64, y: f64, z: f64) -> bool {
     if conn.teleport_id <= 1 || conn.confirmed_teleport == conn.teleport_id { return false }
-    let dx: f64 = x - conn.x
-    let dy: f64 = y - conn.y
-    let dz: f64 = z - conn.z
-    if dx * dx + dy * dy + dz * dz <= 4.0 {
+    if x == conn.x && y == conn.y && z == conn.z {
         conn.confirmed_teleport = conn.teleport_id
         return false
     }
     true
 }
 
-priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut books: BookStore) fails { WireError } {
+priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut host: WorldHost) fails { WireError } {
     if packet_id == C2S_CONFIRM_TELEPORT {
         let (tid, _end) = read_varint(payload, 0u64)?
         conn.confirmed_teleport = tid
@@ -330,13 +328,16 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let offhand = false
         if payload.len() > 0u64 {
             let (hand, p1) = read_varint(payload, 0u64)?
-            let (_seq, p2) = read_varint(payload, p1)?
+            let (sequence, p2) = read_varint(payload, p1)?
             offhand = hand == 1
-            // The use carries where the player looks as they make it.
-            let (yaw, p3) = read_f32_be(payload, p2)?
-            let (pitch, _end) = read_f32_be(payload, p3)?
-            conn.yaw = yaw
-            conn.pitch = pitch
+            send_packet(mut conn, S2C_ACK_BLOCK_CHANGE, encode_ack_block_change(sequence).view_of())
+            if payload.len() >= p2 + 8u64 {
+                let (yaw, p3) = read_f32_be(payload, p2)?
+                let (pitch, _end) = read_f32_be(payload, p3)?
+                if yaw != conn.yaw || pitch != conn.pitch { conn.pos_dirty = true }
+                conn.yaw = yaw
+                conn.pitch = pitch
+            }
         }
         actions.push(ClientAction.UseHeldItem { offhand })
     } else if packet_id == C2S_KEEP_ALIVE {
@@ -363,9 +364,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        if moved_before_teleport(mut conn, x, y, z) { return }
-        move_player(mut conn, x, y, z, on_ground)
-        conn.pos_dirty = true
+        if moved_before_teleport(mut conn, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_POS_ROT {
@@ -375,11 +374,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
-        if moved_before_teleport(mut conn, x, y, z) { return }
-        move_player(mut conn, x, y, z, on_ground)
-        conn.yaw = yaw
-        conn.pitch = pitch
-        conn.pos_dirty = true
+        if moved_before_teleport(mut conn, x, y, z) || !take_move(mut conn, host, (x, y, z), (yaw, pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_ROT {
@@ -399,7 +394,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (name, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.RenameItem { name })
     } else if packet_id == C2S_EDIT_BOOK {
-        handle_edit_book(mut conn, payload, mut books)?
+        handle_edit_book(mut conn, payload, mut host.books)?
     } else if packet_id == C2S_SELECT_TRADE {
         let (slot, _end) = read_varint(payload, 0u64)?
         actions.push(ClientAction.SelectTrade { slot })
@@ -410,7 +405,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
-        let (slot, stack) = decode_set_creative_mode_slot(payload, mut books)?
+        let (slot, stack) = decode_set_creative_mode_slot(payload, mut host.books)?
         // Stock drops a stack larger than its item holds.
         if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
             let su: u64 = slot.to_u64()
@@ -509,7 +504,7 @@ pub fn process_conn_rx(
                 ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared)?,
                 ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
-                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host.books)?,
+                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)?,
                 ConnPhase.Closed => { conn.should_close = true },
             }
             true
@@ -547,6 +542,7 @@ priv fn reads_held_or_view(action: ClientAction) -> bool {
         .FinishDig { .. } => true,
         .DropHeldItem { .. } => true,
         .ReleaseUseItem => true,
+        .UseHeldItem { .. } => true,
         _ => false,
     }
 }
@@ -935,8 +931,7 @@ pub fn dispatch_client_actions(
                     continue
                 }
                 slots[actor_idx].conn.using_offhand = offhand
-                if use_bucket(mut slots, actor_idx, mut host) { continue }
-                if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !use_crossbow(mut slots, actor_idx, mut host) && !start_trident(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
+                if !use_bucket(mut slots, actor_idx, mut host) && !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !use_crossbow(mut slots, actor_idx, mut host) && !start_trident(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
                     if !start_consume(mut slots[actor_idx].conn) {
                         let _ = throw_potion(mut slots, actor_idx, mut host)
                     }

@@ -97,7 +97,7 @@ public abstract class Backend {
         }
 
         private static long result(long n, int inLen) {
-            if (n > 0) return ((long) inLen << 32) | n;      // 0: empty data or a trap in Blood; the JDK decides
+            if (n >= 0) return ((long) inLen << 32) | n;
             return n == Native.ERR_SHORT_OUTPUT ? TOO_SMALL : BAD_DATA;
         }
 
@@ -129,7 +129,7 @@ public abstract class Backend {
             put(s.in, in, 0, len);
             while (true) {
                 long n = Native.decompress(Native.FORMAT_ZLIB, s.inAt, len, s.outAt, s.out.capacity());
-                if (n > 0) {
+                if (n >= 0) {
                     if (out[0].length < n) out[0] = new byte[Scratch.grow((int) n)];
                     get(s.out, out[0], 0, (int) n);
                     return (int) n;

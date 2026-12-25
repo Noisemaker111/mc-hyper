@@ -77,7 +77,7 @@ public final class ClimateTree {
         }
         long leaf = ClimateTreeNative.search(flat.boundsAt, flat.nodes.length * 16L, flat.nextAt, flat.nodes.length,
             q[0], q[1], q[2], q[3], q[4], q[5], q[6], at);
-        if (leaf <= 0) return null;     // 0 is the root, never a leaf to answer with, and what a trap in Blood returns
+        if (leaf < 0) return null;
         return flat.nodes[fault ? flat.otherLeaf : (int) leaf];
     }
 

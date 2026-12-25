@@ -1,0 +1,334 @@
+/// The boxes of blocks: the ray a player looks along, and how far something may move among them.
+/// `block_boxes_1211.blood` holds the boxes themselves.
+///
+/// @derived net/minecraft/world/phys/shapes/VoxelShape
+namespace mc_proto
+
+/// @derived net/minecraft/world/phys/AABB
+@derive(Copy, Eq, Show)
+pub struct Box {
+    lo: [f64; 3]
+    hi: [f64; 3]
+}
+
+/// What a ray met: the block, the side of it, and whether that was its water or lava.
+///
+/// @derived net/minecraft/world/phys/BlockHitResult
+@derive(Copy, Eq, Show)
+pub struct RayHit {
+    pub pos: mc_world.BlockPos
+    pub side: u64
+}
+
+/// @derived net/minecraft/world/phys/shapes/Shapes.EPSILON
+priv const HAIR: f64 = 0.0000001
+
+/// The word of a state: its aimed shape, bit 15 for one off the middle, its solid shape from bit 16.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getShape
+priv fn shape_word(state: u16) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = SHAPE_BLOCK_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        if SHAPE_BLOCK_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    SHAPE_WORDS[SHAPE_BLOCK_WORDS[lo].to_u64() + (state - SHAPE_BLOCK_START[lo]).to_u64()]
+}
+
+/// How far flowers and the like stand from the middle of their place, east and south.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType
+priv fn off_middle(state: u16, pos: mc_world.BlockPos) -> (f64, f64) {
+    let low: i64 = pos.x.to_i64() * 3129871i64
+    let x: i64 = ((low & 4294967295i64) ^ 2147483648i64) - 2147483648i64
+    let mixed: i64 = x ^ pos.z.to_i64().wrapping_mul(116129781i64)
+    let seed: i64 = mixed.wrapping_mul(mixed).wrapping_mul(42317861i64).wrapping_add(mixed.wrapping_mul(11i64)) >> 16i64
+    let most: f64 = if worldgen.state_id_to_block_name_1211(state) == "minecraft:pointed_dripstone" { 0.125 } else { 0.25 }
+    let east: f64 = ((seed & 15i64).to_f64() / 15.0 - 0.5) * 0.5
+    let south: f64 = ((seed >> 8i64 & 15i64).to_f64() / 15.0 - 0.5) * 0.5
+    (std.f64.max(-most, std.f64.min(east, most)), std.f64.max(-most, std.f64.min(south, most)))
+}
+
+/// Adds the boxes of `state` at `pos` to `out`: those a player aims at, or those that stop them.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getCollisionShape
+priv fn push_boxes(mut out: Vec<Box>, state: u16, pos: mc_world.BlockPos, aimed: bool) {
+    let word: u32 = shape_word(state)
+    let shape: u64 = (if aimed { word & 32767u32 } else { word >> 16u32 }).to_u64()
+    let first: u64 = SHAPE_FIRST_BOX[shape].to_u64()
+    let end: u64 = SHAPE_FIRST_BOX[shape + 1u64].to_u64()
+    if first == end { return }
+    let off: (f64, f64) = if word & 32768u32 != 0u32 { off_middle(state, pos) } else { (0.0, 0.0) }
+    let at: [f64; 3] = [pos.x.to_f64() + off.0, pos.y.to_f64(), pos.z.to_f64() + off.1]
+    for i in first..end {
+        let b = Box { lo: at, hi: at }
+        for axis in 0u64..3u64 {
+            b.lo[axis] += ((SHAPE_BOXES[i] >> axis * 10u64 & 1023u64).to_i64() - 256i64).to_f64() / 64.0
+            b.hi[axis] += ((SHAPE_BOXES[i] >> axis * 10u64 + 30u64 & 1023u64).to_i64() - 256i64).to_f64() / 64.0
+        }
+        out.push(b)
+    }
+}
+
+/// Where along `from`..`from + way` (0 to 1) the ray first enters one of `boxes`, and by which side.
+///
+/// @derived net/minecraft/world/phys/AABB.clip
+priv fn clip_boxes(boxes: [Box], from: [f64; 3], way: [f64; 3]) -> Option<(f64, u64)> {
+    let best: f64 = 1.0
+    let side: Option<u64> = .None
+    // The sides in the order the directions are numbered: down and up, north and south, west and east.
+    let first_side: [u64; 3] = [WEST, DOWN, NORTH]
+    for b in boxes {
+        for axis in 0u64..3u64 {
+            if std.f64.abs(way[axis]) <= HAIR { continue }
+            let forward: bool = way[axis] > 0.0
+            let t: f64 = ((if forward { b.lo[axis] } else { b.hi[axis] }) - from[axis]) / way[axis]
+            if t <= 0.0 || t >= best { continue }
+            let met = true
+            for other in 0u64..3u64 {
+                if other == axis { continue }
+                let v: f64 = from[other] + t * way[other]
+                if v <= b.lo[other] - HAIR || v >= b.hi[other] + HAIR { met = false }
+            }
+            if !met { continue }
+            best = t
+            side = .Some(first_side[axis] + (if forward { 0u64 } else { 1u64 }))
+        }
+    }
+    if side is .Some(s) { .Some((best, s)) } else { .None }
+}
+
+/// The first block met from `from` along `way`; with `sources`, still water and lava count too.
+///
+/// @derived net/minecraft/world/level/BlockGetter.clip
+pub fn first_block_met(host: WorldHost, dim: u8, from: [f64; 3], way: [f64; 3], sources: bool) -> Option<RayHit> {
+    let cell: [i32; 3] = [floor_f64_i32(from[0u64]), floor_f64_i32(from[1u64]), floor_f64_i32(from[2u64])]
+    let next: [f64; 3] = [2.0; 3]
+    for axis in 0u64..3u64 {
+        if way[axis] == 0.0 { continue }
+        let edge: f64 = cell[axis].to_f64() + (if way[axis] > 0.0 { 1.0 } else { 0.0 })
+        next[axis] = (edge - from[axis]) / way[axis]
+    }
+    loop {
+        let pos = mc_world.BlockPos { x: cell[0u64], y: cell[1u64], z: cell[2u64] }
+        let state: u16 = peek(host, dim, pos)
+        let boxes: Vec<Box> = []
+        push_boxes(mut boxes, state, pos, true)
+        let inside: [f64; 3] = [from[0u64] + way[0u64] * 0.001, from[1u64] + way[1u64] * 0.001, from[2u64] + way[2u64] * 0.001]
+        // From within a block the ray meets it at once, on the side it comes from.
+        for b in boxes.view_of() {
+            if holds_point(b, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)) }) }
+        }
+        if sources && fluid_of(state).source {
+            let top: f64 = if fluid_of(peek(host, dim, step(pos, UP))).kind == fluid_of(state).kind { 1.0 } else { 8.0 / 9.0 }
+            let base: [f64; 3] = [pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()]
+            let water = Box { lo: base, hi: [base[0u64] + 1.0, base[1u64] + top, base[2u64] + 1.0] }
+            if holds_point(water, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)) }) }
+            boxes.push(water)
+        }
+        if clip_boxes(boxes.view_of(), from, way) is .Some((_, side)) { return .Some(RayHit { pos, side }) }
+        let axis: u64 = if next[0u64] < next[1u64] {
+            if next[0u64] < next[2u64] { 0u64 } else { 2u64 }
+        } else if next[1u64] < next[2u64] {
+            1u64
+        } else {
+            2u64
+        }
+        if next[axis] > 1.0 { return .None }
+        cell[axis] += if way[axis] > 0.0 { 1 } else { -1 }
+        next[axis] += std.f64.abs(1.0 / way[axis])
+    }
+}
+
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.isFullWide
+priv fn holds_point(b: Box, p: [f64; 3]) -> bool {
+    p[0u64] >= b.lo[0u64] && p[0u64] < b.hi[0u64] && p[1u64] >= b.lo[1u64] && p[1u64] < b.hi[1u64] && p[2u64] >= b.lo[2u64] && p[2u64] < b.hi[2u64]
+}
+
+/// The side a direction points most toward.
+///
+/// @derived net/minecraft/core/Direction.getNearest
+priv fn looks_toward(way: [f64; 3]) -> u64 {
+    let (x, y, z) = (std.f64.abs(way[0u64]), std.f64.abs(way[1u64]), std.f64.abs(way[2u64]))
+    if y >= x && y >= z { return if way[1u64] > 0.0 { UP } else { DOWN } }
+    if z >= x { return if way[2u64] > 0.0 { SOUTH } else { NORTH } }
+    if way[0u64] > 0.0 { EAST } else { WEST }
+}
+
+// ---- moving ----
+
+/// @derived net/minecraft/world/phys/AABB.intersects
+priv fn overlaps(a: Box, b: Box) -> bool {
+    a.lo[0u64] < b.hi[0u64] && a.hi[0u64] > b.lo[0u64] && a.lo[1u64] < b.hi[1u64] && a.hi[1u64] > b.lo[1u64] && a.lo[2u64] < b.hi[2u64] && a.hi[2u64] > b.lo[2u64]
+}
+
+/// @derived net/minecraft/world/phys/AABB.expandTowards
+priv fn stretched(b: Box, by: [f64; 3]) -> Box {
+    let out: Box = b
+    for axis in 0u64..3u64 {
+        if by[axis] < 0.0 { out.lo[axis] += by[axis] } else { out.hi[axis] += by[axis] }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/phys/AABB.move
+priv fn shifted(b: Box, by: [f64; 3]) -> Box {
+    let out: Box = b
+    for axis in 0u64..3u64 {
+        out.lo[axis] += by[axis]
+        out.hi[axis] += by[axis]
+    }
+    out
+}
+
+/// The solid boxes `area` touches. What changes with who stands there (scaffolding, powder snow)
+/// and what is itself on the move stops nobody here.
+///
+/// @derived net/minecraft/world/level/CollisionGetter.getBlockCollisions
+priv fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
+    let near: Vec<Box> = []
+    for x in floor_f64_i32(area.lo[0u64])..(floor_f64_i32(area.hi[0u64]) + 1) {
+        for z in floor_f64_i32(area.lo[2u64])..(floor_f64_i32(area.hi[2u64]) + 1) {
+            // A fence or wall reaches half a block into the place above it.
+            for y in (floor_f64_i32(area.lo[1u64]) - 1)..(floor_f64_i32(area.hi[1u64]) + 1) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state: u16 = peek(host, dim, pos)
+                if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING { continue }
+                if shape_word(state) >> 16u32 == 0u32 { continue }
+                let name: str = worldgen.state_id_to_block_name_1211(state)
+                if name == "minecraft:scaffolding" || name == "minecraft:powder_snow" || name.ends_with("shulker_box") { continue }
+                push_boxes(mut near, state, pos, false)
+            }
+        }
+    }
+    let out: Vec<Box> = []
+    for b in near.view_of() { if overlaps(area, b) { out.push(b) } }
+    out
+}
+
+/// How much of `by` along one axis `body` can go before a solid box stops it.
+///
+/// @derived net/minecraft/world/phys/shapes/Shapes.collide
+priv fn slide(solids: [Box], body: Box, axis: u64, by: f64) -> f64 {
+    let left: f64 = by
+    for b in solids {
+        if std.f64.abs(left) < HAIR { return 0.0 }
+        let beside = false
+        for other in 0u64..3u64 {
+            if other != axis && (body.lo[other] + HAIR >= b.hi[other] || body.hi[other] - HAIR <= b.lo[other]) { beside = true }
+        }
+        if beside { continue }
+        if left > 0.0 {
+            let gap: f64 = b.lo[axis] - body.hi[axis]
+            if gap >= -HAIR && gap < left { left = gap }
+        } else {
+            let gap: f64 = b.hi[axis] - body.lo[axis]
+            if gap <= HAIR && gap > left { left = gap }
+        }
+    }
+    left
+}
+
+/// Up or down first, then along the longer way, then the shorter.
+///
+/// @derived net/minecraft/world/entity/Entity.collideWithShapes
+priv fn slide_all(solids: [Box], body: Box, by: [f64; 3]) -> [f64; 3] {
+    let gone: [f64; 3] = [0.0; 3]
+    let z_first: bool = std.f64.abs(by[0u64]) < std.f64.abs(by[2u64])
+    for axis in [1u64, if z_first { 2u64 } else { 0u64 }, if z_first { 0u64 } else { 2u64 }] {
+        if by[axis] != 0.0 { gone[axis] = slide(solids, shifted(body, gone), axis, by[axis]) }
+    }
+    gone
+}
+
+/// How far a body gets of the move `by`, stepping up as much as 0.6 when it stands on something.
+///
+/// @derived net/minecraft/world/entity/Entity.collide
+priv fn moved_among(host: WorldHost, dim: u8, body: Box, by: [f64; 3], grounded: bool) -> [f64; 3] {
+    let up: f64 = 0.6
+    let solids: Vec<Box> = solids_in(host, dim, stretched(body, by))
+    let gone: [f64; 3] = slide_all(solids.view_of(), body, by)
+    let landed: bool = by[1u64] < 0.0 && gone[1u64] != by[1u64]
+    if gone[0u64] == by[0u64] && gone[2u64] == by[2u64] || !grounded && !landed { return gone }
+    let from: Box = if landed { shifted(body, [0.0, gone[1u64], 0.0]) } else { body }
+    let reach: Box = stretched(from, [by[0u64], up, by[2u64]])
+    if !landed { reach.lo[1u64] -= 0.00001 }
+    let steps: Vec<Box> = solids_in(host, dim, reach)
+    let heights: Vec<f64> = []
+    for b in steps.view_of() {
+        for edge in [b.lo[1u64], b.hi[1u64]] {
+            let h: f64 = edge - from.lo[1u64]
+            if h >= 0.0 && h <= up && h != gone[1u64] { heights.push(h) }
+        }
+    }
+    heights.sort()
+    for h in heights.view_of() {
+        let over: [f64; 3] = slide_all(steps.view_of(), from, [by[0u64], h, by[2u64]])
+        if over[0u64] * over[0u64] + over[2u64] * over[2u64] > gone[0u64] * gone[0u64] + gone[2u64] * gone[2u64] {
+            return [over[0u64], over[1u64] + from.lo[1u64] - body.lo[1u64], over[2u64]]
+        }
+    }
+    gone
+}
+
+/// @derived net/minecraft/world/entity/EntityDimensions.makeBoundingBox
+priv fn player_box(conn: ConnState) -> Box {
+    let tall: f64 = if conn.gliding { 0.6 } else if conn.sneaking { 1.5 } else { 1.8 }
+    Box { lo: [conn.x - 0.3, conn.y, conn.z - 0.3], hi: [conn.x + 0.3, conn.y + tall, conn.z + 0.3] }
+}
+
+/// @derived net/minecraft/world/phys/AABB.deflate
+priv fn shrunk(b: Box) -> Box {
+    Box { lo: [b.lo[0u64] + 0.00001, b.lo[1u64] + 0.00001, b.lo[2u64] + 0.00001], hi: [b.hi[0u64] - 0.00001, b.hi[1u64] - 0.00001, b.hi[2u64] - 0.00001] }
+}
+
+/// Whether a player may be where their client says: not if blocks would have stopped them more than
+/// a quarter of a block short, nor inside a block they were not in before.
+/// Not built: stock's limit on how fast a player may go.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
+priv fn may_move_to(conn: ConnState, host: WorldHost, x: f64, y: f64, z: f64) -> bool {
+    if conn.sleeping || conn.game_mode == 3 { return true }
+    let old: Box = player_box(conn)
+    let by: [f64; 3] = [x - conn.x, y - conn.y, z - conn.z]
+    if by[0u64] == 0.0 && by[1u64] == 0.0 && by[2u64] == 0.0 { return true }
+    // Far moves are the client's word against a road of blocks nobody wants to look up.
+    if std.f64.abs(by[0u64]) + std.f64.abs(by[1u64]) + std.f64.abs(by[2u64]) > 20.0 { return true }
+    let gone: [f64; 3] = moved_among(host, conn.dimension, old, by, conn.on_ground)
+    let (dx, dz) = (by[0u64] - gone[0u64], by[2u64] - gone[2u64])
+    let was: Vec<Box> = solids_in(host, conn.dimension, old)
+    if conn.game_mode != 1 && dx * dx + dz * dz > 0.0625 && was.is_empty() { return false }
+    for b in solids_in(host, conn.dimension, shrunk(shifted(old, by))).view_of() {
+        if !overlaps(b, shrunk(old)) { return false }
+    }
+    true
+}
+
+/// Takes a player's move, or sends them back to where they were. False when it was not taken.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
+pub fn take_move(mut conn: ConnState, host: WorldHost, to: (f64, f64, f64), look: (f32, f32), on_ground: bool) -> bool {
+    let (x, y, z) = to
+    let (yaw, pitch) = look
+    if may_move_to(conn, host, x, y, z) {
+        move_player(mut conn, x, y, z, on_ground)
+        conn.yaw = yaw
+        conn.pitch = pitch
+        conn.pos_dirty = true
+        return true
+    }
+    conn.yaw = yaw
+    conn.pitch = pitch
+    conn.teleport_id += 1
+    let back = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut back, conn.x)
+    write_f64_be(mut back, conn.y)
+    write_f64_be(mut back, conn.z)
+    write_f32_be(mut back, yaw)
+    write_f32_be(mut back, pitch)
+    back.push_byte(0u8)
+    write_varint(mut back, conn.teleport_id)
+    send_packet(mut conn, S2C_SYNC_PLAYER_POS, back.view_of())
+    false
+}

@@ -4,26 +4,14 @@ The library is Blood ([`blood-dropin/`](../blood-dropin/README.md)); the Java si
 
 - **Loading:** the library ships inside the jar for Linux (`libmchyper.so`) and Windows (`mchyper.dll`) x86-64-v3 and is written to a temporary file. The CPU is checked first (Linux: `/proc/cpuinfo`; Windows: HotSpot's `UseAVX`, `UseFMA`, `UseBMI2Instructions`). `Native.abiVersion()` must equal `Native.ABI` (2). Any other machine, an older CPU or a mismatch leaves the game stock and says so on the console.
 - **Memory:** every buffer crosses as an address and an element count, which Blood sees as a bounds-checked slice. No Java object crosses and Blood never calls back into the JVM. Addresses are trusted: Java passes only direct buffers it holds. Heap arrays are copied through one direct buffer per thread.
-- **Traps:** a trap in Blood (an index out of bounds, say) does not stop the JVM: the call ends where it was, its buffers half written, and Java gets 0. So no call may use 0 for success: it answers a count that cannot be 0, or adds to it, and Java treats 0 as "stock does this one".
 - **State:** the library keeps none, so there are no handles and any thread may call anything.
 
 | Function | What it returns | Used by the game today |
 | --- | --- | --- |
 | `compress`, `decompress`, `compressBound` | zlib (1) or raw deflate (0) on whole buffers; `-1` bad data, `-2` output too small. Compressed bytes differ from the JDK's, decompressed bytes do not | the packet codecs, when a rule finds them |
-| `trackRow` | one more than the number of hits of one player's range test over n entities, ORed into a bitmap; stock's exact double arithmetic | the per-player tracking sweep |
+| `trackRow` | one player's range test over n entities, ORed into a bitmap; stock's exact double arithmetic | the per-player tracking sweep |
 | `ClimateTreeNative.search` | the leaf `Climate.RTree.search` returns for one point, from a flat preorder copy of the tree (16 doubles per node, a skip index per node) and the last leaf as hint; exact for values below 2^24 | the biome search |
-| `TerrainNative.*` | every block of one chunk's terrain, from the tables below | the noise generator's fill loop |
 | `octaves` | `PerlinNoise.getValue` at n points, bit for bit | nothing yet |
-
-## Terrain tables
-
-`bridge/TerrainGraph` turns a world's density functions into flat tables once, on its first chunk; `terrain.blood` runs them. Before use every node is computed at 512 points on both sides and every bit must agree.
-
-- **Program:** 8 ints an instruction (operation, target register, three operands, constant, two extras). Registers are columns of doubles, one per point of the batch. A region is one run of instructions for one set of points: flat caches, cell corners, block density, each vein function, the aquifer barrier, and each side of a range choice.
-- **`density`:** the corner values of the chunk, then the density of every block in the order the game's loop visits them. Where the corners alone settle a cell it is only marked: 1 no solid block, 2 all solid.
-- **`wants`:** marks the aquifer grid cells whose fluid level a block can ask for. Java then calls the game's own `getAquiferStatus` for each, so the level is the game's.
-- **`surface`:** preliminary surface heights for a batch of columns. Java puts them in the chunk's own cache before it asks for the fluid levels.
-- **`blocks`:** one byte per block: 0 air, 1 the generator's default block, 2 to 7 ore vein blocks, from 8 a fluid state; bit 7 is the fluid update flag.
 
 ## Rust-era reference (ABI 1)
 

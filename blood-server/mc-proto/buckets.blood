@@ -1,122 +1,135 @@
-/// Buckets used on what the player looks at: filled from a source or a waterlogged block, emptied
-/// onto the face clicked. The client sends only "use item"; the server finds the block itself.
+/// Empty, water and lava buckets used where the player looks.
+/// Not built: buckets of powder snow, fish, axolotls and tadpoles, and an adventure player's
+/// `can_place_on`.
+///
+/// @derived net/minecraft/world/item/BucketItem
 namespace mc_proto
 
-/// Where a player's look first meets a block, and the cell before it.
-///
-/// @derived net/minecraft/world/level/ClipContext
-@derive(Copy)
-priv struct Looked {
-    priv at: mc_world.BlockPos
-    priv before: mc_world.BlockPos
-}
-
-/// Walks the line of sight cell by cell to the first block that stops it: anything but air and
-/// flowing fluid, and source fluid too when `sources` asks.
+/// The block a player looks at within reach, and with `sources` still water and lava too.
 ///
 /// @derived net/minecraft/world/item/Item.getPlayerPOVHitResult
-priv fn looked_at(conn: ConnState, host: WorldHost, dim: u8, sources: bool) -> Option<Looked> {
+pub fn looked_at(conn: ConnState, host: WorldHost, sources: bool) -> Option<RayHit> {
+    let yaw: f64 = conn.yaw.to_f64() * 3.141592653589793 / 180.0
+    let pitch: f64 = conn.pitch.to_f64() * 3.141592653589793 / 180.0
     let reach: f64 = if conn.game_mode == 1 { 5.0 } else { 4.5 }
-    let eye: f64 = conn.y + if conn.sneaking { 1.27 } else { 1.62 }
-    let yaw: f64 = conn.yaw.to_f64() * 0.017453292519943295
-    let pitch: f64 = conn.pitch.to_f64() * 0.017453292519943295
-    let level: f64 = std.f64.cos(pitch)
-    let (dx, dy, dz): (f64, f64, f64) = (0.0 - std.f64.sin(yaw) * level, 0.0 - std.f64.sin(pitch), std.f64.cos(yaw) * level)
-    let before = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(eye), z: floor_f64_i32(conn.z) }
-    // Short steps: a corner cut finer than this is not a cell anyone aims at.
-    let gone: f64 = 0.0
-    while gone <= reach {
-        let at = mc_world.BlockPos { x: floor_f64_i32(conn.x + dx * gone), y: floor_f64_i32(eye + dy * gone), z: floor_f64_i32(conn.z + dz * gone) }
-        let state: u16 = block_or_air_in(host, dim, at)
-        let stops: bool = if mc_world.is_fluid_state(state) { sources && is_source(state) } else { !mc_world.is_air_state(state) }
-        if stops { return .Some(Looked { at, before }) }
-        if at != before {
-            // A diagonal step goes through a face: the cell before shares one with the hit.
-            before = at
-        }
-        gone += 0.01
-    }
-    .None
+    let flat: f64 = std.f64.cos(pitch) * reach
+    let eye: f64 = if conn.sneaking { 1.27 } else { 1.62 }
+    first_block_met(host, conn.dimension, [conn.x, conn.y + eye, conn.z], [-std.f64.sin(yaw) * flat, -std.f64.sin(pitch) * reach, std.f64.cos(yaw) * flat], sources)
 }
 
-/// @derived net/minecraft/world/level/BlockGetter.getBlockState
-priv fn block_or_air_in(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
-    if (try host.get_block_in_dim(dim, pos)) is .Ok(state) { state } else { mc_world.AIR_STATE }
-}
-
-/// @derived net/minecraft/world/level/material/FluidState.isSource
-priv fn is_source(state: u16) -> bool {
-    state == mc_world.WATER_STATE || state == mc_world.LAVA_STATE
-}
-
-/// Puts `state` at `pos` for everyone and wakes what is around it.
-///
-/// @derived net/minecraft/world/level/Level.setBlock
-priv fn change_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
-    let .Ok(old) = try host.set_block_in_dim(dim, pos, state) else { return false }
-    broadcast_block_update_in_dim(mut slots, dim, pos, state)
-    settle_change(mut host, dim, pos, old, state)
-    true
-}
-
-/// Swaps the bucket in hand for `made`, keeping the rest of a stack of empty ones.
-///
-/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
-priv fn fill_hand(mut slots: Vec<SessionSlot>, who: u64, at: u64, made: i32, mut host: WorldHost) {
-    if slots[who].conn.game_mode == 1 { return }
-    if slots[who].conn.hotbar[at].count > 1 {
-        slots[who].conn.hotbar[at].count -= 1
-        let _ = hotbar_add_stack(mut slots[who].conn.hotbar, ItemStack { item_id: made, count: 1 })
-        sync_inventory(mut slots[who].conn, host)
-    } else {
-        slots[who].conn.hotbar[at] = ItemStack { item_id: made, count: 1 }
-        sync_hotbar_slot(mut slots[who].conn, at, host.books)
-    }
-}
-
-/// Uses the bucket in hand on what the player looks at; false when the hand holds none.
+/// Uses the bucket in the held slot. False if what is held is no bucket.
 ///
 /// @derived net/minecraft/world/item/BucketItem.use
-pub fn use_bucket(mut slots: Vec<SessionSlot>, who: u64, mut host: WorldHost) -> bool {
-    let at: u64 = slots[who].conn.held_slot.to_u64()
-    if at >= slots[who].conn.hotbar.len() || slots[who].conn.game_mode == 3 || slots[who].conn.hotbar[at].is_empty() { return false }
-    let held: i32 = slots[who].conn.hotbar[at].item_id
-    if held != ITEM_BUCKET && held != ITEM_WATER_BUCKET && held != ITEM_LAVA_BUCKET { return false }
-    let dim: u8 = slots[who].conn.dimension
-    let .Some(hit) = looked_at(slots[who].conn, host, dim, held == ITEM_BUCKET) else { return true }
-    let state: u16 = block_or_air_in(host, dim, hit.at)
-    let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
-    if held == ITEM_BUCKET {
-        if is_source(state) {
-            let made: i32 = if state == mc_world.WATER_STATE { ITEM_WATER_BUCKET } else { ITEM_LAVA_BUCKET }
-            if change_block(mut slots, mut host, dim, hit.at, mc_world.AIR_STATE) { fill_hand(mut slots, who, at, made, mut host) }
-        } else if wet {
-            let dried: u16 = worldgen.state_with_prop_1211(state, "waterlogged", "false")
-            if change_block(mut slots, mut host, dim, hit.at, dried) { fill_hand(mut slots, who, at, ITEM_WATER_BUCKET, mut host) }
-        }
+pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() { return false }
+    let item: i32 = slots[actor_idx].conn.hotbar[at].item_id
+    if item != ITEM_BUCKET && item != ITEM_WATER_BUCKET && item != ITEM_LAVA_BUCKET { return false }
+    let mode: i32 = slots[actor_idx].conn.game_mode
+    if mode == 2 || mode == 3 { return true }
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let hit: Option<RayHit> = looked_at(slots[actor_idx].conn, host, item == ITEM_BUCKET)
+    let .Some(met) = hit else { return true }
+    let who: i32 = slots[actor_idx].conn.entity_id
+    host.swap_dim(dim)
+    let got: i32 = if item == ITEM_BUCKET {
+        scoop(mut host, met.pos, (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z), who)
+    } else if empty_bucket(mut host, met, item == ITEM_WATER_BUCKET, dim == DIM_NETHER, who) {
+        ITEM_BUCKET
+    } else {
+        0
+    }
+    host.swap_dim(dim)
+    if got != 0 { swap_filled(mut slots, actor_idx, at, got, mut host) }
+    true
+}
+
+/// Takes the water or lava at `pos` and says which bucket that fills; 0 for none.
+///
+/// @derived net/minecraft/world/level/block/BucketPickup.pickupBlock
+priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64), who: i32) -> i32 {
+    let state: u16 = get_block_or_air(host, pos)
+    let held: Fluid = fluid_of(state)
+    if !held.source { return 0 }
+    if shape_prop(state, "waterlogged") == "true" {
+        let dry: u16 = with_flag(state, "waterlogged", false)
+        let _ = put_state(mut host, pos, dry, 3u32)
+        if !supported_at(host, DIM_OVERWORLD, pos, dry) { break_block(mut host, pos, dry, true) }
+    } else if mc_world.is_fluid_state(state) || worldgen.state_id_to_block_name_1211(state) == "minecraft:bubble_column" {
+        let _ = put_state(mut host, pos, mc_world.AIR_STATE, 11u32)
+    } else {
+        // Kelp and seagrass keep theirs.
+        return 0
+    }
+    let dim: u8 = host.tick_sched.dim
+    let lava: bool = held.kind == FLUID_LAVA
+    note_sound(mut host, dim, feet, sound_id(if lava { "item.bucket.fill_lava" } else { "item.bucket.fill" }), SOURCE_PLAYERS, (1.0f32, 1.0f32), who)
+    if lava { ITEM_LAVA_BUCKET } else { ITEM_WATER_BUCKET }
+}
+
+/// Whether water can be put into the block at hand: it can be waterlogged, or grows under water.
+///
+/// @derived net/minecraft/world/level/block/LiquidBlockContainer
+priv fn takes_water(state: u16) -> bool {
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    shape_prop(state, "waterlogged") != "" || name == "minecraft:kelp" || name == "minecraft:kelp_plant" || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.canBeReplaced
+priv fn drowned_by(state: u16) -> bool {
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    gives_place(state) || !mc_world.blocks_motion(state) && name != "minecraft:cobweb" && name != "minecraft:bamboo_sapling"
+}
+
+/// Pours a bucket into the block met if that takes water, else against it.
+///
+/// @derived net/minecraft/world/item/BucketItem.emptyContents
+priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, who: i32) -> bool {
+    let against: mc_world.BlockPos = step(met.pos, met.side)
+    let pos: mc_world.BlockPos = if water && takes_water(get_block_or_air(host, met.pos)) { met.pos } else { against }
+    let there: u16 = get_block_or_air(host, pos)
+    let gives: bool = drowned_by(there)
+    let holds: bool = water && takes_water(there)
+    if !mc_world.is_air_state(there) && !gives && !holds {
+        return false
+    }
+    if hot && water {
+        let pitch: f32 = 2.6f32 + (note_roll(mut host) - note_roll(mut host)) * 0.8f32
+        block_sound(mut host, pos, sound_id("block.fire.extinguish"), 0.5f32, pitch, who)
         return true
     }
-    let water: bool = held == ITEM_WATER_BUCKET
-    // Water soaks into a block that can hold it; otherwise it goes where the face clicked looks.
-    let soaks: bool = water && worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "false"
-    let target: mc_world.BlockPos = if soaks || is_replaceable_state(state) { hit.at } else { hit.before }
-    let there: u16 = block_or_air_in(host, dim, target)
-    let made: u16 = if soaks {
-        worldgen.state_with_prop_1211(state, "waterlogged", "true")
-    } else if water && dim == DIM_NETHER {
-        mc_world.AIR_STATE // water boils away
-    } else if water {
-        mc_world.WATER_STATE
+    if holds {
+        if shape_prop(there, "waterlogged") == "false" {
+            let _ = put_state(mut host, pos, with_flag(there, "waterlogged", true), 3u32)
+            tick_fluid_later(mut host, pos, mc_world.WATER_STATE)
+        }
     } else {
-        mc_world.LAVA_STATE
+        if gives && !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) { break_block(mut host, pos, there, true) }
+        let poured: u16 = if water { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
+        if !put_state(mut host, pos, poured, 11u32) && !fluid_of(there).source { return false }
     }
-    if !soaks && !is_replaceable_state(there) { return true }
-    // A plant or the like in the way breaks and drops first.
-    if !soaks && !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) {
-        host.swap_dim(dim)
-        break_block(mut host, target, there, true)
-        host.swap_dim(dim)
-    }
-    if change_block(mut slots, mut host, dim, target, made) { fill_hand(mut slots, who, at, ITEM_BUCKET, mut host) }
+    block_sound(mut host, pos, sound_id(if water { "item.bucket.empty" } else { "item.bucket.empty_lava" }), 1.0f32, 1.0f32, who)
     true
+}
+
+/// One bucket becomes `got`: in the hand if it was the last, else wherever there is room. A
+/// creative player keeps theirs, and is given a filled one they do not have yet.
+///
+/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
+priv fn swap_filled(mut slots: Vec<SessionSlot>, actor_idx: u64, at: u64, got: i32, mut host: WorldHost) {
+    let filled = ItemStack { item_id: got, count: 1 }
+    if slots[actor_idx].conn.game_mode == 1 {
+        if got == ITEM_BUCKET { return }
+        for st in slots[actor_idx].conn.hotbar.view_of() { if !st.is_empty() && st.item_id == got { return } }
+        give_item_to_slot(mut slots, actor_idx, filled, mut host)
+        return
+    }
+    slots[actor_idx].conn.hotbar[at].count -= 1
+    if slots[actor_idx].conn.hotbar[at].count <= 0 {
+        slots[actor_idx].conn.hotbar[at] = filled
+        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    } else {
+        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+        give_item_to_slot(mut slots, actor_idx, filled, mut host)
+    }
 }

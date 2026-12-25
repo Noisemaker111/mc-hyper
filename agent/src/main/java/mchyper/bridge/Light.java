@@ -244,8 +244,7 @@ public final class Light {
             long r = LightNative.increases(Native.address(s.p), 10, Native.address(s.queue), QUEUE,
                 Native.address(s.state), n, Native.address(s.cells), n * 4096L, Native.address(s.light), n * 2048L,
                 Native.address(s.opacity), CLASSES, Native.address(s.shape), CLASSES, Native.address(s.occludes), SHAPES * SHAPES * 6L, SHAPES,
-                Native.address(s.changed), n, Native.address(s.order), n, Native.address(s.seen), seenKeys, Native.address(s.affected), seenKeys) - 3;
-            if (r == -3) return stock("Blood stopped inside the call");
+                Native.address(s.changed), n, Native.address(s.order), n, Native.address(s.seen), seenKeys, Native.address(s.affected), seenKeys);
             if (r == -1) break;
             if (r == -2) return stock("queue full");
             int i = (int) r, sx = x0 + i % nx, sy = y0 + i / (nx * nz), sz = z0 + i / nx % nz;
@@ -391,16 +390,16 @@ public final class Light {
         for (int id = 0; id < 1 << width; id++) s.palette.put(id, (byte) (id < states ? classOf(s, valueFor.invoke(palette, id), level) : 0));
         LongBuffer to = s.raw.asLongBuffer();
         to.put(raw);
-        if (LightNative.unpack(Native.address(s.raw), raw.length, width, Native.address(s.palette), 1 << width, Native.address(s.cells) + at, 4096) < 1) throw new Unsupported("Blood stopped inside the call");
+        LightNative.unpack(Native.address(s.raw), raw.length, width, Native.address(s.palette), 1 << width, Native.address(s.cells) + at, 4096);
     }
 
     private static int classOf(Scratch s, Object state, Object level) throws Exception {
         Integer known = s.classes.get(state);
         if (known != null) return known;
-        Object zero = field(method(state.getClass(), "getLightBlock", 2).getParameterTypes()[1], "ZERO").get(null);
-        int opacity = Math.max(1, (Integer) call(state, "getLightBlock", level, zero));     // first: ModernFix fills the cache when a state is first asked
         // without a cache the game asks the block, which may answer differently by position
         if (get(state, "cache") == null) throw new Unsupported("a block with a position-dependent shape: " + state);
+        Object zero = field(method(state.getClass(), "getLightBlock", 2).getParameterTypes()[1], "ZERO").get(null);
+        int opacity = Math.max(1, (Integer) call(state, "getLightBlock", level, zero));
         if (opacity > 15) throw new Unsupported("light block " + opacity);
         int c = opacity;
         if ((Boolean) call(state, "canOcclude") && (Boolean) call(state, "useShapeForLightOcclusion")) c = shaped(s, state, level, zero, opacity);
