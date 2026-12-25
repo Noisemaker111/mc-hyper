@@ -378,19 +378,35 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
-/// An item argument's name and the potion its `potion_contents` component holds, 0 without one.
+/// An item argument's name and what its `potion_contents` or `enchantments` component holds.
 ///
 /// @derived net/minecraft/commands/arguments/item/ItemParser
-priv fn item_argument(token: str) -> (str, i32) {
+priv fn item_argument(token: str) -> (str, ItemData) {
     let parts = token.split("[")
-    if parts.len() < 2u64 { return (token.clone(), 0) }
+    let data = ItemData {}
+    if parts.len() < 2u64 { return (token.clone(), data) }
     let quoted = parts[1].split("\"")
-    let potion: i32 = if parts[1].starts_with("minecraft:potion_contents") || parts[1].starts_with("potion_contents") {
-        if quoted.len() >= 2u64 { potion_by_name(quoted[1]) } else { 0 }
-    } else {
-        0
+    if parts[1].starts_with("minecraft:potion_contents") || parts[1].starts_with("potion_contents") {
+        if quoted.len() >= 2u64 { data.potion = potion_by_name(quoted[1]) }
+    } else if parts[1].starts_with("minecraft:enchantments") || parts[1].starts_with("enchantments") {
+        // `{levels:{"minecraft:loyalty":3}}`: each quoted name is followed by its level.
+        let enchants: Vec<ItemEnchantment> = []
+        let i: u64 = 1u64
+        while i + 1u64 < quoted.len() {
+            let after = quoted[i + 1u64].split(":")
+            if enchantment_name_to_id(quoted[i]) is .Some(id) && after.len() >= 2u64 {
+                let digits: str = after[1].split("}")[0].split(",")[0].clone()
+                let level: i64 = std.num.parse_i64(digits) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 255i64,
+                }
+                if level > 0i64 && level <= 255i64 { enchants.push(ItemEnchantment { id, level: level.to_i32() }) }
+            }
+            i += 2u64
+        }
+        set_enchants(mut data, enchants.view_of())
     }
-    (parts[0].clone(), potion)
+    (parts[0].clone(), data)
 }
 
 /// `/give [player] <item> [count]`.
@@ -400,7 +416,7 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
     if tokens.len() < 2u64 { return "Usage: /give <player> <item> [count]" }
     let target: Option<u64> = actor_idx_opt
     let count_at: u64 = 2u64
-    let (name, potion) = item_argument(tokens[1])
+    let (name, data) = item_argument(tokens[1])
     let item: Option<i32> = parse_item_name_1211(name)
     let modded: Option<ModRegisteredItem> = if item.is_none() { host.mods.api.lookup_item(name) } else { .None }
     if item.is_none() && modded.is_none() && tokens.len() >= 3u64 {
@@ -408,7 +424,7 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
         count_at = 3u64
         let (second, held) = item_argument(tokens[2])
         name = second
-        potion = held
+        data = held
         item = parse_item_name_1211(name)
         if item.is_none() { modded = host.mods.api.lookup_item(name) }
     }
@@ -428,7 +444,7 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
     }
     let count: i32 = if asked < 1i64 { 1 } else if asked > most.to_i64() { most } else { asked.to_i32() }
     if item is .Some(item_id) {
-        return give_item_to_slot(mut slots, tidx, ItemStack { item_id, count, data: ItemData { potion } }, mut host)
+        return give_item_to_slot(mut slots, tidx, ItemStack { item_id, count, data }, mut host)
     }
     let .Some(mi) = modded else { return "Unknown item '${name}'" }
     let _given = give_item_to_slot(mut slots, tidx, ItemStack { item_id: mi.base_item_id, count }, mut host)

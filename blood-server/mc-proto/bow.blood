@@ -6,6 +6,9 @@ namespace mc_proto
 priv const ENCHANT_INFINITY: i32 = 16
 priv const ENCHANT_QUICK_CHARGE: i32 = 29
 priv const ENCHANT_POWER: i32 = 25
+priv const ENCHANT_LOYALTY: i32 = 19
+priv const ENTITY_TYPE_TRIDENT: i32 = 109
+priv const ARROW_PICKUP_CREATIVE: u8 = 2u8
 priv const DAMAGE_TYPE_ARROW: i32 = 0
 /// An arrow in the air or the ground is gone after a minute.
 priv const ARROW_LIFE_TICKS: u16 = 1200u16
@@ -59,6 +62,10 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
     if is_crossbow(bow) {
         load_crossbow(mut slots, actor_idx, drawn, mut host)
+        return
+    }
+    if is_trident(bow) {
+        throw_trident(mut slots, actor_idx, drawn, mut host)
         return
     }
     if bow.item_id != ITEM_BOW { return }
@@ -119,6 +126,92 @@ priv fn spend_arrow(mut conn: ConnState, ammo: Option<u64>, books: BookStore) {
 /// @derived net/minecraft/world/item/CrossbowItem
 priv fn is_crossbow(st: ItemStack) -> bool {
     !st.is_empty() && item_name_1211(st.item_id) == "crossbow"
+}
+
+/// @derived net/minecraft/world/item/TridentItem
+priv fn is_trident(st: ItemStack) -> bool {
+    !st.is_empty() && item_name_1211(st.item_id) == "trident"
+}
+
+/// Using a trident draws it back, unless it is about to break; true when one is in hand.
+///
+/// @derived net/minecraft/world/item/TridentItem.use
+pub fn start_trident(mut conn: ConnState) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || !is_trident(conn.hotbar[at]) { return false }
+    if conn.hotbar[at].data.damage < max_damage(conn.hotbar[at].item_id) - 1 { conn.draw_ticks = 0 }
+    true
+}
+
+/// Letting go of a trident held for half a second throws it.
+///
+/// @derived net/minecraft/world/item/TridentItem.releaseUsing
+priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, mut host: WorldHost) {
+    if drawn < 10 { return }
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    let stack: ItemStack = slots[actor_idx].conn.hotbar[at]
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    let owner: i32 = slots[actor_idx].conn.entity_id
+    let thrown: ItemStack = stack
+    if !creative {
+        let wear = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+        thrown = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
+        slots[actor_idx].conn.hotbar[at] = ItemStack.empty()
+        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    }
+    let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
+    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
+    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 2.5
+    let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 2.5
+    let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 2.5
+    let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0,
+        x: slots[actor_idx].conn.x,
+        y: slots[actor_idx].conn.y + eye - 0.1,
+        z: slots[actor_idx].conn.z,
+        vx,
+        vy,
+        vz,
+        age_ticks: 0u16,
+        active: true,
+        dim: slots[actor_idx].conn.dimension,
+        owner,
+        base: 8.0,
+        pickup: if creative { ARROW_PICKUP_CREATIVE } else { ARROW_PICKUP_ALLOWED },
+        trident: true,
+        item_id: stack.item_id,
+        held: thrown.data,
+    })
+}
+
+/// A trident with Loyalty flies back through anything to its thrower's eyes; true once it is in
+/// their hands again.
+///
+/// @derived net/minecraft/world/entity/projectile/ThrownTrident.tick
+priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, si: u64) -> bool {
+    a.stuck = false
+    a.dealt = true
+    let level: f64 = enchant_level(a.held, ENCHANT_LOYALTY).to_f64()
+    let dx: f64 = slots[si].conn.x - a.x
+    let dy: f64 = slots[si].conn.y + (if slots[si].conn.sneaking { 1.27 } else { 1.62 }) - a.y
+    let dz: f64 = slots[si].conn.z - a.z
+    let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let pull: f64 = if long > 0.0001 { 0.05 * level / long } else { 0.0 }
+    a.y += dy * 0.015 * level
+    a.vx = a.vx * 0.95 + dx * pull
+    a.vy = a.vy * 0.95 + dy * pull
+    a.vz = a.vz * 0.95 + dz * pull
+    a.x += a.vx
+    a.y += a.vy
+    a.z += a.vz
+    a.vx *= 0.99
+    a.vy *= 0.99
+    a.vz *= 0.99
+    let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, a.yaw, a.pitch, false)
+    send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
+    take_arrow(mut slots, mut host, a)
 }
 
 /// Using a crossbow looses what it holds at once, or else starts winding it; true when one is in
@@ -197,7 +290,7 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
     arrow.entity_id = host.mech.next_entity_id
     host.mech.next_entity_id += 1
     host.mech.arrows.push(arrow)
-    let kind: i32 = if arrow.potion > 0 { ENTITY_TYPE_THROWN_POTION } else { ENTITY_TYPE_ARROW }
+    let kind: i32 = if arrow.potion > 0 { ENTITY_TYPE_THROWN_POTION } else if arrow.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
     encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, kind, arrow.x, arrow.y, arrow.z, 0.0f32, 0.0f32, arrow.owner)
     send_in_dim(mut slots, arrow.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
     if arrow.potion > 0 {
@@ -207,6 +300,17 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
         out.push_byte(8u8)
         write_varint(mut out, 7)
         write_wire_slot(mut out, ItemStack { item_id: arrow.item_id, count: 1, data: ItemData { potion: arrow.potion } }, host.books)
+        out.push_byte(0xffu8)
+        send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    }
+    let loyalty: i32 = if arrow.trident { enchant_level(arrow.held, ENCHANT_LOYALTY) } else { 0 }
+    if loyalty > 0 {
+        // Index 10, `BYTE`: clients fly it home themselves.
+        let out = std.bytes.Bytes.with_capacity(12u64)
+        write_varint(mut out, arrow.entity_id)
+        out.push_byte(10u8)
+        write_varint(mut out, 0)
+        out.push_byte(loyalty.to_u8())
         out.push_byte(0xffu8)
         send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
     }
@@ -221,7 +325,8 @@ priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.Ch
     for i in 0u64..host.mech.arrows.len() {
         let a: ArrowEntity = host.mech.arrows[i]
         if a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
-        encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, ENTITY_TYPE_ARROW, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
+        let kind: i32 = if a.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
+        encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, kind, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
         send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
     }
 }
@@ -229,7 +334,7 @@ priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.Ch
 /// What `entities/r.x.z.mca` holds for an arrow besides where it is.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.addAdditionalSaveData
-priv fn arrow_tags(a: ArrowEntity) -> anvil.NbtCompound {
+priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     let out = anvil.NbtCompound.with_capacity(8u64)
     out.push("life", anvil.NbtTag.Short { v: if a.stuck { a.age_ticks.to_i16() } else { 0i16 } })
     out.push("shake", anvil.NbtTag.Byte { v: 0i8 })
@@ -239,8 +344,16 @@ priv fn arrow_tags(a: ArrowEntity) -> anvil.NbtCompound {
     out.push("crit", anvil.NbtTag.Byte { v: if a.crit { 1i8 } else { 0i8 } })
     out.push("PierceLevel", anvil.NbtTag.Byte { v: 0i8 })
     let item = anvil.NbtCompound.with_capacity(2u64)
-    item.push("id", anvil.NbtTag.String { v: "minecraft:arrow" })
+    item.push("id", anvil.NbtTag.String { v: if a.trident { "minecraft:trident" } else { "minecraft:arrow" } })
     item.push("count", anvil.NbtTag.Int { v: 1 })
+    if a.trident {
+        out.push("DealtDamage", anvil.NbtTag.Byte { v: if a.dealt { 1i8 } else { 0i8 } })
+        if a.held != (ItemData {}) {
+            let comps = anvil.NbtCompound.with_capacity(2u64)
+            push_item_data(mut comps, ItemStack { item_id: a.item_id, count: 1, data: a.held }, books)
+            item.push("components", anvil.NbtTag.Compound { compound: move comps })
+        }
+    }
     out.push("item", anvil.NbtTag.Compound { compound: move item })
     out
 }
@@ -248,9 +361,15 @@ priv fn arrow_tags(a: ArrowEntity) -> anvil.NbtCompound {
 /// An arrow read back from disk; the block it rests in is just ahead of it.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.readAdditionalSaveData
-priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8) -> ArrowEntity {
+priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8, mut books: BookStore) -> ArrowEntity {
     let yaw: f64 = e.yaw.to_f64() * DEG
     let pitch: f64 = e.pitch.to_f64() * DEG
+    let trident: bool = e.entity_id_str == "minecraft:trident"
+    let held = ItemData {}
+    if trident && tags.find_index("item") is .Some(ii) && tags.entries[ii].tag is .Compound { compound: item }
+        && item.find_index("components") is .Some(ci) && item.entries[ci].tag is .Compound { compound: comps } {
+        held = read_item_data(comps, mut books)
+    }
     ArrowEntity {
         entity_id: id,
         x: e.x,
@@ -266,6 +385,10 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         crit: (pd_int(tags, "crit") ?? 0i64) != 0i64,
         pickup: (pd_int(tags, "pickup") ?? 0i64).to_u32().to_u8(),
         stuck: (pd_int(tags, "inGround") ?? 0i64) != 0i64,
+        trident,
+        item_id: if trident { parse_item_name_1211("trident") ?? 0 } else { 0 },
+        held,
+        dealt: (pd_int(tags, "DealtDamage") ?? 0i64) != 0i64,
         yaw: e.yaw,
         pitch: e.pitch,
         in_x: floor_f64_i32(e.x + std.f64.sin(yaw) * std.f64.cos(pitch) * 0.1),
@@ -294,6 +417,8 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         let r = JavaRandom.new(a.entity_id)
         points += java_next_int(mut r, points / 2 + 2)
     }
+    // A trident strikes for eight however fast it flies.
+    if a.trident { points = 8 }
     let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
     let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
 
@@ -351,18 +476,31 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
     false
 }
 
+/// @derived net/minecraft/server/players/PlayerList.getPlayer
+priv fn slot_of(slots: Vec<SessionSlot>, entity_id: i32) -> Option<u64> {
+    for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.entity_id == entity_id { return .Some(si) }
+    }
+    .None
+}
+
 /// A survival or creative player standing on a settled arrow takes it.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.playerTouch
 priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) -> bool {
-    if a.pickup == ARROW_PICKUP_NONE || a.age_ticks < ARROW_SHAKE_TICKS { return false }
+    // One flying home has no quiver to sit out.
+    if a.pickup == ARROW_PICKUP_NONE || (a.age_ticks < ARROW_SHAKE_TICKS && !(a.trident && a.dealt && !a.stuck)) { return false }
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != a.dim { continue }
         if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
         if std.f64.abs(slots[si].conn.x - a.x) > 1.3 || std.f64.abs(slots[si].conn.z - a.z) > 1.3 { continue }
         if a.y < slots[si].conn.y - 0.6 || a.y > slots[si].conn.y + 2.3 { continue }
+        if a.pickup == ARROW_PICKUP_CREATIVE && slots[si].conn.game_mode != 1 { continue }
+        // A trident is its thrower's while they are here.
+        if a.trident && slots[si].conn.entity_id != a.owner && slot_of(slots, a.owner) is .Some(_) { continue }
         if slots[si].conn.game_mode != 1 {
-            let (added, _) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: ITEM_ARROW, count: 1 })
+            let back: ItemStack = if a.trident { ItemStack { item_id: a.item_id, count: 1, data: a.held } } else { ItemStack { item_id: ITEM_ARROW, count: 1 } }
+            let (added, _) = hotbar_add_stack(mut slots[si].conn.hotbar, back)
             if added == 0 { continue }
             sync_inventory(mut slots[si].conn, host)
         }
@@ -376,7 +514,14 @@ priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
 priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity) -> bool {
     a.age_ticks += 1u16
+    // A trident someone may collect waits for them.
+    if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
     if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
+    if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchant_level(a.held, ENCHANT_LOYALTY) > 0 {
+        if slot_of(slots, a.owner) is .Some(si) && !slots[si].conn.is_dead && slots[si].conn.dimension == a.dim {
+            return return_trident(mut slots, mut host, mut a, si)
+        }
+    }
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
@@ -431,7 +576,18 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         a.x = nx
         a.y = ny
         a.z = nz
-        if hit_living(mut slots, mut host, a, from) { return true }
+        if !a.trident {
+            if hit_living(mut slots, mut host, a, from) { return true }
+        } else if !a.dealt && hit_living(mut slots, mut host, a, from) {
+            // It bounces off what it struck and falls.
+            a.dealt = true
+            a.vx *= -0.01
+            a.vy *= -0.1
+            a.vz *= -0.01
+            let back = encode_set_entity_motion(a.entity_id, a.vx, a.vy, a.vz)
+            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, back.view_of())
+            return false
+        }
     }
     let drag: f64 = 0.99
     a.vx *= drag

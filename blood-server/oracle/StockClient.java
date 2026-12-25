@@ -1385,6 +1385,64 @@ public class StockClient {
         command("difficulty peaceful");
     }
 
+    static void aimAt(int entity) throws Exception {
+        double[] at = entities.get(entity).at;
+        double aimX = at[0] - x, aimY = at[1] + 0.8 - (y + 1.52), aimZ = at[2] - z;
+        look((float) -Math.toDegrees(Math.atan2(aimX, aimZ)), (float) -Math.toDegrees(Math.atan2(aimY, Math.hypot(aimX, aimZ))));
+    }
+
+    /** A thrown trident: it strikes, is picked up again, and with Loyalty flies home. */
+    static void tridentSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        heal();
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        command("clear " + NAME);
+        pump(300);
+        command("give " + NAME + " minecraft:trident 1");
+        check(until(3000, () -> hotbarWith(Items.TRIDENT) >= 0), "given a trident");
+        int slot = hotbarWith(Items.TRIDENT);
+        if (slot < 0) return;
+        hold(slot);
+        look(180, 90);
+        useMain();
+        pump(200);
+        release();
+        pump(500);
+        check(hotbarWith(Items.TRIDENT) >= 0, "let go at once, it stays in hand");
+        dumpLines.add("trident early " + (hotbarWith(Items.TRIDENT) >= 0));
+        useMain();
+        pump(800);
+        release();
+        check(until(3000, () -> hotbarWith(Items.TRIDENT) < 0), "thrown, it leaves the hand");
+        check(until(5000, () -> hotbarWith(Items.TRIDENT) >= 0), "and at our feet is picked up again");
+        pump(300);
+        dumpLines.add("trident back " + describe(inventory[36 + Math.max(0, hotbarWith(Items.TRIDENT))]));
+
+        int cow = summon(EntityType.COW, px + 0.5, py, pz - 2.5);
+        if (cow < 0) return;
+        command("clear " + NAME);
+        pump(300);
+        command("give " + NAME + " minecraft:trident[minecraft:enchantments={levels:{\"minecraft:loyalty\":3}}] 1");
+        check(until(3000, () -> hotbarWith(Items.TRIDENT) >= 0), "given a loyal trident");
+        int loyal = hotbarWith(Items.TRIDENT);
+        if (loyal < 0) return;
+        hold(loyal);
+        pump(500);
+        useMain();
+        pump(800);
+        aimAt(cow);
+        release();
+        check(until(3000, () -> damaged.contains(cow)), "it strikes the cow");
+        check(until(1000, () -> healths.getOrDefault(cow, 10f) < 10), "for eight: " + healths.get(cow));
+        dumpLines.add("trident struck " + damaged.contains(cow) + " " + healths.getOrDefault(cow, 10f));
+        check(until(8000, () -> hotbarWith(Items.TRIDENT) >= 0), "and flies home");
+        pump(300);
+        dumpLines.add("trident loyal " + describe(inventory[36 + Math.max(0, hotbarWith(Items.TRIDENT))]));
+        command("difficulty peaceful");
+    }
+
     /** The swap-hands key, until the other hand holds what `item` names. */
     static void swapHands(net.minecraft.world.item.Item item) throws Exception {
         play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN));
@@ -1688,9 +1746,9 @@ public class StockClient {
 
     static void dumpContainers(BlockPos origin) throws Exception {
         for (var e : entities.values()) {
-            if (e.type() != EntityType.ARROW) continue;
+            if (e.type() != EntityType.ARROW && e.type() != EntityType.TRIDENT) continue;
             var at = e.at();
-            dumpLines.add(String.format(Locale.ROOT, "arrow %.1f %.1f %.1f", at[0] - origin.getX(), at[1] - origin.getY(), at[2] - origin.getZ()));
+            dumpLines.add(String.format(Locale.ROOT, (e.type() == EntityType.ARROW ? "arrow" : "trident") + " %.1f %.1f %.1f", at[0] - origin.getX(), at[1] - origin.getY(), at[2] - origin.getZ()));
         }
         for (var e : entities.entrySet()) {
             if (e.getValue().type() == EntityType.COW && swirls.getOrDefault(e.getKey(), 0) > 0) dumpLines.add("cow weakened " + swirls.get(e.getKey()));
@@ -1940,6 +1998,16 @@ public class StockClient {
         draw();
         release();
         check(until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.ARROW)), "the arrow flies");
+        pump(1500);
+        // And a trident beside it, likewise out of the way.
+        command("give " + NAME + " minecraft:trident 1");
+        check(until(3000, () -> hotbarWith(Items.TRIDENT) >= 0), "given a trident");
+        hold(Math.max(0, hotbarWith(Items.TRIDENT)));
+        look(60, 20);
+        useMain();
+        pump(800);
+        release();
+        check(until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.TRIDENT)), "the trident flies");
         pump(1500);
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
         command("give " + NAME + " minecraft:lectern 1");
@@ -2515,6 +2583,7 @@ public class StockClient {
                 case "hands" -> handsSession();
                 case "linger" -> lingerSession();
                 case "crossbow" -> crossbowSession();
+                case "trident" -> tridentSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);

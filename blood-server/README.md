@@ -31,7 +31,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `move` | Joins, compares every streamed section of the untouched world, then teleports, walks, sprints and jumps without a correction |
 | `craft` | Uses a chest, sign, crafting table and furnace, then the same restart and reopen |
 | `smith` | Renames and enchants a sword, drops and picks it up and stores it in a chest, then the same restart and reopen |
-| `books` | Shoots an arrow into the floor, reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
+| `books` | Shoots an arrow and throws a trident into the floor, reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
 | `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
 | `mobs` | Splashes a penned cow with poison until it is down to half a heart, then with regeneration, on both servers |
 | `blows` | Takes a zombie's blow plain, strengthened and also weakened, and checks poison does nothing to it, on both servers |
@@ -39,6 +39,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `hands` | From the other hand: places a torch, lets go of a bite early and then eats it, throws a splash potion, drinks milk and shoots a bow, on both servers |
 | `linger` | Throws lingering poison beside a penned cow: the cloud reaches both, for a quarter of the bottle's time, and goes once used up; then lingering harming, on both servers |
 | `crossbow` | Lets go of a crossbow half wound, winds it, and looses the arrow it holds at a cow on the next use, on both servers |
+| `trident` | Lets a trident go too early, throws it and picks it up, then strikes a cow with a Loyalty trident and takes it back out of the air, on both servers |
 | `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
 | `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
@@ -64,7 +65,7 @@ bun oracle/replay.ts mobs ./mchyper-blood       # MC Hyper's answers to that fea
 
 The `mobs` round (796 ticks, 40 s of play) replays in 0.5 s, about 2.4 s with the server's start, on the Linux build host. It compares what the player was shown about itself, what the feature summoned and the blocks around it, ignoring ids and timing. A replayed client cannot react to MC Hyper, and health between two beats can differ by a tick, so it is the loop to edit against; the live round still decides.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks; a lingering potion's cloud is not saved; a crossbow takes only plain arrows, with Quick Charge but no Multishot, Piercing or rockets.
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks; a lingering potion's cloud is not saved; a crossbow takes only plain arrows, with Quick Charge but no Multishot, Piercing or rockets; a trident has Loyalty but no Riptide, Channeling or Impaling.
 
 ### Books
 
@@ -137,7 +138,7 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `bow.blood` — drawing a bow, the arrow's flight in any dimension, what it hurts, sticking in blocks and picking it back up; dispensers shoot the same arrow. Arrows in flight and in blocks are saved in `entities/r.x.z.mca` in stock's form and are shown to whoever comes near.
   - `hunger.blood` — the difficulty from `server.properties` and `/difficulty` (sent to clients, saved in `level.dat`; monsters hit harder or softer by it, peaceful removes them), food spent by sprinting, jumping, mining, fighting, taking hits and the hunger effect, healing and starving as stock's `FoodData` does, and `/effect give|clear`.
   - `burning.blood` — fire, soul fire and lava hurt and set a player alight as in stock, the flames are shown to everyone, water puts them out, and fire resistance and `fireDamage` stop the damage.
-  - `effects.blood`, `potions.blood` — status effects (their timers, healing and harm, strength, weakness and resistance, saved with the player), splash potions thrown and burst, lingering ones leaving a shrinking cloud, potions and milk drunk and food eaten after the 1.6 s stock takes; `/give` takes a potion in `potion_contents`.
+  - `effects.blood`, `potions.blood` — status effects (their timers, healing and harm, strength, weakness and resistance, saved with the player), splash potions thrown and burst, lingering ones leaving a shrinking cloud, potions and milk drunk and food eaten after the 1.6 s stock takes; `/give` takes a potion in `potion_contents`, or `enchantments`.
   - `mob_effects.blood` — what a burst leaves on a mob: poison, wither and regeneration on their beats, resistance, strength and weakness in zombie and enderman blows, speed and slowness in the walk, the undead shrugging off poison and regeneration and being harmed by healing, the health and swirls watchers see, and `active_effects` saved with the mob.
   - `login.blood`, `conn_state.blood` — the phases before play, and what is held for each connection.
   - `replay.blood` — `--replay <trace> --replay-out <file>`: feeds a recorded client's packets and commands to the server in memory and writes what it answers; teleport and entity ids are swapped for this server's, keep-alives are answered as they come, nothing is saved.

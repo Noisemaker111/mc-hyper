@@ -40,11 +40,11 @@ priv fn hydrate_disk_entities_into(
                 preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
             }
             items_loaded += 1u64
-        } else if e.entity_id_str == "minecraft:arrow" {
+        } else if e.entity_id_str == "minecraft:arrow" || e.entity_id_str == "minecraft:trident" {
             let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
             let id: i32 = mech.next_entity_id
             mech.next_entity_id += 1
-            mech.arrows.push(arrow_from_disk(e, root.value, id, dim))
+            mech.arrows.push(arrow_from_disk(e, root.value, id, dim, mut books))
             preserved_nbt.insert(id, e.raw_compound_nbt.clone())
         } else if dim == DIM_OVERWORLD && mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
             let eid: i32 = mobs.spawn_full(
@@ -258,7 +258,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             pres.push_bytes(pb.view_of())
         }
         recs.push(mc_world.SaveEntityRecord {
-            entity_id_str: "minecraft:arrow",
+            entity_id_str: if a.trident { "minecraft:trident" } else { "minecraft:arrow" },
             entity_num: a.entity_id,
             x: a.x,
             y: a.y,
@@ -272,7 +272,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             on_ground: a.stuck,
             item_id_str: "",
             item_count: 0,
-            extra: arrow_tags(a),
+            extra: arrow_tags(a, host.books),
             preserved_nbt: move pres,
         })
     }
