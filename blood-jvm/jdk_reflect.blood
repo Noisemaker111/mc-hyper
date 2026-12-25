@@ -375,8 +375,16 @@ pub fn try_jdk_reflect_class_ext(
         return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_return(desc), move empty) }))
     }
     if name == "getNestMembers" && desc == "()[Ljava/lang/Class;" {
-        let self_ref: Vec<u32> = [jval_as_ref(args[0u64])?]
-        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Class;", move self_ref) }))
+        // The host, then the members its `NestMembers` names; a member answers with its host's list.
+        let refs: Vec<u32> = [jval_as_ref(args[0u64])?]
+        let host = nest_top(cname.clone())
+        if find_loaded_class_idx(state.class_map, host) is .Some(cid) && classes[cid].reflect.nest_members.len() != 0u64 {
+            refs = [state.heap.alloc_class_obj(classes[cid].handle.clone())]
+            for member in classes[cid].reflect.nest_members.view_of() {
+                refs.push(state.heap.alloc_class_obj(loaded_handle(state, state.handle_loader.lookup(cname) ?? 0u32, member.clone())))
+            }
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }))
     }
     if name == "getProtectionDomain" && desc == "()Ljava/security/ProtectionDomain;" {
         return .Some(.Some(jval_null()))
@@ -648,4 +656,12 @@ priv fn hidden_nest_host(cname: str, classes: [LoadedClass], index: Map<str, u32
     let .Some(cid) = find_loaded_class_idx(index, cname) else { return .None }
     let .Some(host) = state.nest_hosts.lookup(cid.to_u32()) else { return .None }
     .Some(classes[host.to_u64()].name.clone())
+}
+
+/// The outermost class a binary name is nested in: javac hosts a nest there.
+/// @derived java/lang/Class.getNestHost
+pub fn nest_top(cname: str) -> str {
+    let top = cname.clone()
+    while reflect_enclosing_binary_name(top.clone()) is .Some(outer) { top = outer }
+    top
 }

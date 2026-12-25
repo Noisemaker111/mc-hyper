@@ -277,7 +277,7 @@ public class JdkDiffGen {
                     public synchronized String many(int a, String... rest) { return a + " " + rest.length; }
                 }
                 public static class H {
-                    public int n = 5; public long l; public volatile int v; public boolean z; public Object o = "o";
+                    public int n = 5; public long l; public volatile int v; public volatile Object vo; public boolean z; public Object o = "o";
                     public static int s = 9; private String secret = "s";
                     public H() {}
                 }

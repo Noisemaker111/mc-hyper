@@ -748,6 +748,15 @@ priv fn try_callback_host_native_e(
                 let _loaded = vm.try_ensure_class_loaded(cname)?
                 // Member methods come from every supertype, loaded or not yet.
                 if mname == "getMethod" || mname == "getMethods" || mname == "getField" { load_supertypes(mut vm, cname)? }
+                // HotSpot loads a nest's members to answer for them.
+                if mname == "getNestMembers" {
+                    let host = nest_top(cname.clone())
+                    if vm.try_ensure_class_loaded(host)? is .Some(cid) {
+                        let members: Vec<str> = []
+                        for m in vm.classes.view_of()[cid.to_u64()].reflect.nest_members.view_of() { members.push(m.clone()) }
+                        for m in members.view_of() { let _member = vm.try_ensure_class_loaded(m.clone())? }
+                    }
+                }
             }
         }
     }
