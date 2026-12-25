@@ -396,6 +396,7 @@ namespace mc_proto
 made += array("WEAR_ITEM", "u16", wearRows.map((x) => x[0]), hurt) + array("WEAR_MAX", "u16", wearRows.map((x) => x[1]), hurt);
 made += array("WEAR_MINE", "u8", wearRows.map((x) => x[2]), "net/minecraft/world/item/Item.mineBlock");
 made += array("WEAR_ATTACK", "u8", wearRows.map((x) => x[3]), "net/minecraft/world/item/Item.postHurtEnemy");
+made += array("WEAR_SPEED", "u8", wearRows.map((x) => x[4]), "net/minecraft/world/item/Item.BASE_ATTACK_SPEED_ID");
 made += array("REPAIR_ITEM", "u16", repairs.map((x) => x[0]), anvilMenu) + array("REPAIR_WITH", "u16", repairs.map((x) => x[1]), anvilMenu);
 for (const [name, mixes] of [["POTION", potionMixes], ["CONTAINER", containerMixes]] as const) {
   made += array(`${name}_MIX_FROM`, "u16", mixes.map((x) => x[0]), brewing) + array(`${name}_MIX_WITH`, "u16", mixes.map((x) => x[1]), brewing);

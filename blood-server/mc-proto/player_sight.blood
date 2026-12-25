@@ -53,20 +53,16 @@ priv fn held_stack(conn: ConnState) -> ItemStack {
     if hs < conn.hotbar.len() { conn.hotbar[hs] } else { ItemStack.empty() }
 }
 
-/// What `conn` holds and wears, as the players watching it are told: both hands, then feet to head.
+/// Encodes `SetEquipmentS2C` (`0x5b`) with only the specified `(slot, stack)` pairs.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket.write
-priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
+priv fn encode_equipment_pairs(eid: i32, slot_ids: [u8], stacks: [ItemStack], books: BookStore) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
-    write_varint(mut out, conn.entity_id)
-    out.push_byte(0x80u8)
-    write_wire_slot(mut out, held_stack(conn), books)
-    out.push_byte(0x81u8)
-    write_wire_slot(mut out, conn.offhand, books)
-    for i in 0u64..ARMOR_SLOTS {
-        let slot: u8 = (2u64 + i).to_u8()
-        out.push_byte(if i + 1u64 < ARMOR_SLOTS { slot | 0x80u8 } else { slot })
-        write_wire_slot(mut out, conn.armor[ARMOR_SLOTS - 1u64 - i], books)
+    write_varint(mut out, eid)
+    for idx in 0u64..slot_ids.len() {
+        let s: u8 = slot_ids[idx]
+        out.push_byte(if idx + 1u64 < slot_ids.len() { s | 0x80u8 } else { s })
+        write_wire_slot(mut out, stacks[idx], books)
     }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -172,7 +168,38 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
         let eid: i32 = slots[i].conn.entity_id
         let held: ItemStack = held_stack(slots[i].conn)
-        let dressed = false
+        let eq_slots: Vec<u8> = []
+        let eq_stacks: Vec<ItemStack> = []
+        let old_held: ItemStack = slots[i].conn.shown_held
+        if held != old_held {
+            slots[i].conn.shown_held = held
+            eq_slots.push(0u8)
+            eq_stacks.push(held)
+            let old_spd: Option<f32> = item_attack_speed_mod(old_held.item_id)
+            let new_spd: Option<f32> = item_attack_speed_mod(held.item_id)
+            if old_spd != new_spd {
+                let (has_mod, mod_val): (bool, f64) = match new_spd {
+                    .Some(v) => (true, v.to_f64()),
+                    .None => (false, 0.0),
+                }
+                let attr_pkt = encode_update_attribute_single(
+                    eid,
+                    4,
+                    4.0,
+                    has_mod,
+                    "minecraft:base_attack_speed",
+                    mod_val,
+                    0u8,
+                )
+                send_packet(mut slots[i].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
+                send_to_watchers(mut slots, eid, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
+            }
+        }
+        if slots[i].conn.offhand != slots[i].conn.shown_offhand {
+            slots[i].conn.shown_offhand = slots[i].conn.offhand
+            eq_slots.push(1u8)
+            eq_stacks.push(slots[i].conn.offhand)
+        }
         for a in 0u64..ARMOR_SLOTS {
             if slots[i].conn.armor[a] == slots[i].conn.shown_armor[a] { continue }
             slots[i].conn.shown_armor[a] = slots[i].conn.armor[a]
@@ -180,12 +207,12 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
             let sid: i32 = slots[i].conn.inv_state_id
             let own = encode_container_set_slot_stack(0u8, sid, 5i16 + a.to_i16(), slots[i].conn.armor[a], books)
             send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, own.view_of())
-            dressed = true
+            let wire_slot: u8 = (5u64 - a).to_u8()
+            eq_slots.push(wire_slot)
+            eq_stacks.push(slots[i].conn.armor[a])
         }
-        if held != slots[i].conn.shown_held || slots[i].conn.offhand != slots[i].conn.shown_offhand || dressed {
-            slots[i].conn.shown_held = held
-            slots[i].conn.shown_offhand = slots[i].conn.offhand
-            let pkt = equipment_packet(slots[i].conn, books)
+        if !eq_slots.is_empty() {
+            let pkt = encode_equipment_pairs(eid, eq_slots.view_of(), eq_stacks.view_of(), books)
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
         }
         let sneaking: bool = slots[i].conn.sneaking
@@ -216,10 +243,10 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
                 pose,
             )
             send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
-            // A player draws their own flames and sprint state from the shared flags byte.
-            if burn_changed || sprint_changed {
-                let own_flags = dirty_entity_data_packet(eid, true, flags, false, 0u8, false, 0)
-                send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, own_flags.view_of())
+            // A player draws their own flames, sprint, and sneak pose from the same entity data.
+            if burn_changed || sprint_changed || sneak_changed {
+                let own_data = dirty_entity_data_packet(eid, true, flags, false, 0u8, sneak_changed, pose)
+                send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, own_data.view_of())
             }
             if sprint_changed {
                 let attr_pkt = encode_update_attribute_single(
@@ -242,12 +269,39 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, books: BookStore) {
-    let worn: bool = for a in 0u64..ARMOR_SLOTS {
-        if !slots[target].conn.armor[a].is_empty() { break true }
-    } else { false }
-    if worn || !held_stack(slots[target].conn).is_empty() || !slots[target].conn.offhand.is_empty() {
-        let pkt = equipment_packet(slots[target].conn, books)
+    let eq_slots: Vec<u8> = []
+    let eq_stacks: Vec<ItemStack> = []
+    let held: ItemStack = held_stack(slots[target].conn)
+    if !held.is_empty() {
+        eq_slots.push(0u8)
+        eq_stacks.push(held)
+    }
+    if !slots[target].conn.offhand.is_empty() {
+        eq_slots.push(1u8)
+        eq_stacks.push(slots[target].conn.offhand)
+    }
+    for a in 0u64..ARMOR_SLOTS {
+        let piece: ItemStack = slots[target].conn.armor[ARMOR_SLOTS - 1u64 - a]
+        if !piece.is_empty() {
+            eq_slots.push((2u64 + a).to_u8())
+            eq_stacks.push(piece)
+        }
+    }
+    if !eq_slots.is_empty() {
+        let pkt = encode_equipment_pairs(slots[target].conn.entity_id, eq_slots.view_of(), eq_stacks.view_of(), books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
+    }
+    if item_attack_speed_mod(held.item_id) is .Some(v) {
+        let attr_pkt = encode_update_attribute_single(
+            slots[target].conn.entity_id,
+            4,
+            4.0,
+            true,
+            "minecraft:base_attack_speed",
+            v.to_f64(),
+            0u8,
+        )
+        send_packet(mut slots[viewer].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
     }
     if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_sprinting || slots[target].conn.shown_using != 0u8 {
         let flags: u8 = (if slots[target].conn.shown_burning { 1u8 } else { 0u8 })

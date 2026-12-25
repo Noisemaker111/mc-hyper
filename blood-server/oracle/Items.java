@@ -84,7 +84,16 @@ public class Items {
             if (!stack.isDamageableItem()) continue;
             var tool = item.components().get(DataComponents.TOOL);
             int attack = item instanceof DiggerItem ? 2 : item instanceof SwordItem || item instanceof TridentItem || item instanceof MaceItem ? 1 : 0;
-            System.out.println("wear " + id(item) + " " + stack.getMaxDamage() + " " + (tool == null ? 0 : tool.damagePerBlock()) + " " + attack);
+            int speedCode = 255;
+            var attrs = item.components().get(DataComponents.ATTRIBUTE_MODIFIERS);
+            if (attrs != null) {
+                for (var entry : attrs.modifiers()) {
+                    if (entry.modifier().id().equals(Item.BASE_ATTACK_SPEED_ID)) {
+                        speedCode = (int) Math.round(-entry.modifier().amount() * 10.0);
+                    }
+                }
+            }
+            System.out.println("wear " + id(item) + " " + stack.getMaxDamage() + " " + (tool == null ? 0 : tool.damagePerBlock()) + " " + attack + " " + speedCode);
             for (Item with : BuiltInRegistries.ITEM) {
                 if (item.isValidRepairItem(stack, new ItemStack(with))) System.out.println("repair " + id(item) + " " + id(with));
             }
