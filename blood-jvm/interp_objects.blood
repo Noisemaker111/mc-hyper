@@ -30,7 +30,7 @@ priv fn exec_ldc(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64)
             .Ref { id }
         }
         .ClassRef { name } => {
-            let cname = handle_for(mut vm, name.clone())?
+            let cname = resolve_ldc_class(mut vm, name.clone())?
             let id = vm.state.heap.alloc_class_obj(move cname)
             remember_literal(mut vm.state, cidx, idx, id)
             .Ref { id }
@@ -39,6 +39,28 @@ priv fn exec_ldc(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64)
         _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
     }
     vm.state.eval_stack[sp] = v
+}
+
+/// `ldc` resolves the class it names (JVMS §5.4.3.1): code probing for an optional one catches
+/// `NoClassDefFoundError` here, also when a class loader reports it as `ClassNotFoundException`.
+/// @derived JVMS §5.3
+@inline(never)
+priv fn resolve_ldc_class(mut vm: Vm, name: str) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let found = try {
+        let cname = handle_for(mut vm, name.clone())?
+        let there = cname.starts_with("[") || is_host_class(vm.state, cname) || vm.try_ensure_class_loaded(cname)? is .Some(_)
+        (cname, there)
+    } catch {
+        JvmError.UncaughtException { ref_id, pc } => {
+            if !exception_ref_matches(vm.classes.view_of(), vm.state.class_map, vm.state.heap, ref_id, "java/lang/ClassNotFoundException") {
+                fail .UncaughtException { ref_id, pc }
+            }
+            fail .ClassNotFound { name: name.clone() }
+        }
+        err => fail err
+    }
+    if !found.1 { fail .ClassNotFound { name: name.clone() } }
+    found.0
 }
 
 /// @derived JVMS §6.5.newarray

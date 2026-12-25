@@ -11,6 +11,7 @@ check() { # <class> <label> [run-pack flags]
     class=$1 label=$2 work=$work/$3; shift 3
     mkdir -p "$work/classes" "$work/pack"
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
+    rm -f "$work/classes/$class"'$Gone.class' # a class named `Gone` is one the program probes for and lacks
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
     (cd "$work" && typed | "$jdk/bin/java" -Dstdout.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>/dev/null) | head -n 1 > "$work/expected" || true

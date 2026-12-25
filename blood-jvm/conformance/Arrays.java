@@ -248,6 +248,8 @@ public class Arrays {
         try { java.util.Arrays.copyOf(chars, -2); } catch (NegativeArraySizeException e) { note("negative"); }
     }
 
+    static class Gone {}
+
     public static void main(String[] args) throws Exception {
         typeSites();
         leaves();
@@ -304,6 +306,8 @@ public class Arrays {
         @SuppressWarnings("deprecation")
         String all = new String(ascii, 0), part = new String(ascii, 0, 1, 3), wide = new String(ascii, 1, 0, 2);
         note(all + part + wide.length() + " " + (int) wide.charAt(0));
+        // `ldc` of an absent class throws where it runs
+        try { OUT.append(Gone.class); } catch (NoClassDefFoundError e) { OUT.append(" gone ").append(e.getMessage()); }
         throw new RuntimeException("R:" + OUT);
     }
 }
