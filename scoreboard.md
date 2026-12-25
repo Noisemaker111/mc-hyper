@@ -162,6 +162,24 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: where the gap to HotSpot is (2026-12-25, OVH 8-core, load 6-10)
+
+Second side-by-side round of the whole wave (`55a6586` against trunk `94107d6` at `--opt 1`): all 26,684 block states cached by 51.6 → 38.4 CPU s (`Blocks` init 60.2 → 42.6 s wall), HotSpot 6.8 s wall. One `rebuildCache` pass stays 14-28 s across rounds under this load (HotSpot 0.5 s), far from the 1-2 s target.
+
+One profile of that build over the probe (50,185 samples, exit census on, which adds about 5%), each sample charged to the innermost frame a group names:
+
+| Share | Where |
+|---:|---|
+| 53% | compiled Java code (no method above 1%) |
+| 12% | handling exits from compiled code (31.6 million exits in the last census) |
+| 10% | host natives and leaf methods |
+| 8% | interpreter (method lookup by name among it) |
+| 8% | allocation and directory entries |
+| 7% | GC |
+| 2% | class loading, the JIT compiler and the rest |
+
+Compiled code alone (about 19 of 38 CPU s) is more than HotSpot's whole run, so exits are no longer the main gap: the code shape is. From the emitters (not measured apart): every call that is not inlined spills all registers, writes a frame record, copies its arguments and checks budget, depth and both arenas; every field and array access looks its object up in the directory; values live in 16-byte tagged slots.
+
 ## Blood JVM: release builds at `--opt 1` (2026-12-25, OVH 8-core, load 9-10)
 
 A release build after adding a `VmState` field, which recompiles nearly every unit: 110 s at the default `-O3`, 51 s at `--opt 1` (check 21 s of it), one build each. The two binaries side by side on the `Blocks` probe: 33.3 (`-O3`) vs 34.3 (`--opt 1`) CPU seconds to all cached states. 14/14 conformance runs on the `--opt 1` binary. blood-jvm is built with `--release --opt 1`.
