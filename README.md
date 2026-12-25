@@ -56,7 +56,7 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |
 | [`blood-anvil/`](blood-anvil/README.md) | `.mca` and NBT storage |
 | [`blood-worldgen/`](blood-worldgen/README.md) | World generation from Mojang data |
-| [`blood-overworld/`](blood-overworld/README.md) | The overworld exactly as 1.21.1 generates it: biomes, ground, surface and caves; ores, plants and structures next |
+| [`blood-overworld/`](blood-overworld/README.md) | The overworld exactly as 1.21.1 generates it: biomes, ground, surface, caves, ores, most small plants, springs, lakes, geodes and dungeons; trees and structures next |
 | [`blood-refract/`](blood-refract/README.md) | Other client versions on the same port |
 | [`agent/`](agent/README.md) + [`blood-dropin/`](blood-dropin/README.md) | The drop-in: one jar for an existing Java modpack that hands hot spots to Blood. Early: in replays of the game's own code on fixed inputs, new terrain takes 2.7x less CPU time, lighting 1.5x, chunk load and save 2.1x and 3.0x, packet compression 3.7x, with identical results (`bun agent/build.ts families`); a recorded player session on a 66-mod server gives the same 115,227 packets and 3,068 saved records with it, with 11 to 13% less server-thread time; the whole Java process breaks even in those first two minutes (`bun agent/session.ts score`, [the session](agent/session/README.md)); no client and no FPS measured |
 | `crates/`, `native/`, `blood-spikes/`, `blood-mc-proto/` | Stopped or reference only. Add no features here |

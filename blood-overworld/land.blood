@@ -1,0 +1,353 @@
+/// Chunks on their way to being finished. Features reach into the chunks beside them, so a chunk is done once it and its eight
+/// neighbours have had theirs, and each of those needs the ground of its own neighbours first.
+namespace overworld
+
+/// The height maps of a chunk, in this order: the first free place over what they count. The last two stay as they were before features.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+pub const FLOOR: u64 = 0
+
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+pub const SURFACE: u64 = 1
+
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+pub const BLOCKING: u64 = 2
+
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types
+pub const FLOOR_BEFORE: u64 = 4
+
+/// How many unfinished chunks are kept before all are let go and made again when asked for.
+///
+/// @derived net/minecraft/server/level/ChunkMap.processUnloads
+const MOST_CHUNKS: u64 = 384
+
+/// A chest or a spawner a feature left.
+///
+/// @derived net/minecraft/world/level/chunk/ProtoChunk.setBlockEntity
+@derive(Copy)
+pub struct Keeper {
+    /// Its place among the chunk's blocks.
+    pub place: u32
+    pub spawner: bool
+    /// A chest's loot seed.
+    pub seed: i64
+    /// A spawner's mob, by its place in `ROOM_MOBS`.
+    pub mob: u32
+}
+
+/// One chunk being made.
+pub struct Proto {
+    pub cx: i32
+    pub cz: i32
+    /// Block states, `y` then `z` then `x`, from y -64.
+    pub blocks: Vec<u16>
+    /// Six height maps of 256 columns, `z` then `x`.
+    pub maps: Vec<i32>
+    field: BiomeField
+    /// The biomes it has, a bit each.
+    present: u64
+    /// Places that settle when the chunk is first used.
+    pub unsettled: Vec<u32>
+    /// Fluids that run then: places, and whether it is lava.
+    pub ticks: Vec<(u32, bool)>
+    pub keepers: Vec<Keeper>
+    /// Whether its own features are in, and whether it was handed out.
+    grown: bool
+    given: bool
+}
+
+/// One world's land.
+pub struct Land {
+    pub seed: i64
+    pub climate: Climate
+    pub ground: Ground
+    pub protos: Vec<Proto>
+    /// Chunks handed out and let go since the last clearing.
+    gone: Vec<i64>
+    /// The sets of blocks each state is in.
+    pub kinds: Vec<u64>
+    pub dice: Dice
+    geode_noise: GeodeNoise
+    /// The chunk whose features are being placed, where it and its neighbours are in `protos`, and the feature.
+    cx: i32
+    cz: i32
+    near: [u64; 9]
+    feature: u64
+    /// Work space of ores.
+    balls: Vec<f64>
+    tried: Vec<u64>
+}
+
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.<init>
+pub fn Land.new(seed: i64) -> Land {
+    let kinds: Vec<u64> = Vec.with_capacity<u64>(STATES)
+    for i in 0u64..STATE_RUNS.len() / 2u64 {
+        for _ in 0u16..STATE_RUNS[i * 2u64] { kinds.push(STATE_KINDS[STATE_RUNS[i * 2u64 + 1u64].to_u64()]) }
+    }
+    Land {
+        seed,
+        climate: Climate.new(seed),
+        ground: Ground.new(seed),
+        protos: [],
+        gone: [],
+        kinds,
+        dice: Dice.new(),
+        geode_noise: GeodeNoise.new(seed),
+        cx: 0,
+        cz: 0,
+        near: [0u64; 9],
+        feature: 0u64,
+        balls: [],
+        tried: Vec.filled<u64>(512u64, 0u64),
+    }
+}
+
+/// @derived net/minecraft/world/level/ChunkPos.asLong
+@inline(always)
+priv fn chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xffffffffi64) }
+
+/// Whether a state is in a set.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+@inline(always)
+pub fn Land.is(l: Land, state: u16, set: u64) -> bool { (l.kinds[state.to_u64()] >> set.to_u32()) & 1u64 == 1u64 }
+
+/// Whether a height map counts a block, given the sets it is in.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types.isOpaque
+@inline(always)
+priv fn counts(map: u64, kinds: u64) -> bool {
+    let motion: bool = (kinds >> SET_MOTION.to_u32()) & 1u64 == 1u64
+    if map == FLOOR { return motion }
+    if map == SURFACE { return (kinds >> SET_AIR.to_u32()) & 1u64 == 0u64 }
+    let blocking: bool = motion || (kinds >> SET_FLUID.to_u32()) & 1u64 == 1u64
+    blocking && (map == BLOCKING || (kinds >> SET_LEAVES.to_u32()) & 1u64 == 0u64)
+}
+
+/// The next place at or under `y` a height map counts, plus one.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap.primeHeightmaps
+priv fn top_of(blocks: Vec<u16>, kinds: Vec<u64>, map: u64, at: u64, y: i32) -> i32 {
+    let top: i32 = y
+    while top >= -64 && !counts(map, kinds[blocks[block_place(at, top)].to_u64()]) { top -= 1 }
+    top + 1
+}
+
+/// Where a chunk is in `protos`, if it is there.
+///
+/// @derived net/minecraft/server/level/ChunkMap.getVisibleChunkIfPresent
+priv fn Land.find(l: Land, cx: i32, cz: i32) -> Option<u64> {
+    for i in 0u64..l.protos.len() {
+        if l.protos[i].cx == cx && l.protos[i].cz == cz { return .Some(i) }
+    }
+    .None
+}
+
+/// Makes a chunk's ground, with its surface, caves and ravines, unless it is there already.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
+priv fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
+    if l.find(cx, cz) is .Some(at) { return at }
+    let field = l.climate.field(cx, cz)
+    l.ground.fill(mut l.climate, cx, cz)
+    l.ground.build_surface(field)
+    l.ground.carve(mut l.climate, field)
+    let maps: Vec<i32> = Vec.filled<i32>(1536u64, -64)
+    for i in 0u64..256u64 {
+        let top: i32 = l.ground.heights[i]
+        let blocking: i32 = top_of(l.ground.blocks, l.kinds, BLOCKING, i, top - 1)
+        let floor: i32 = top_of(l.ground.blocks, l.kinds, FLOOR, i, blocking - 1)
+        maps[i] = floor
+        maps[256u64 + i] = top
+        maps[512u64 + i] = blocking
+        maps[768u64 + i] = blocking
+        maps[1024u64 + i] = floor
+        maps[1280u64 + i] = top
+    }
+    let present: u64 = 0u64
+    for y in 0u64..96u64 {
+        for z in 1u64..5u64 {
+            for x in 1u64..5u64 { present |= 1u64 << field.cells[y * 36u64 + z * 6u64 + x].to_u32() }
+        }
+    }
+    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], keepers: [], grown: false, given: false })
+    l.protos.len() - 1u64
+}
+
+/// Gives a chunk and the eight round it their features, where they have none yet.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateFeatures
+/// @derived net/minecraft/server/level/ChunkGenerationTask.scheduleLayer
+priv fn Land.surround(mut l: Land, cx: i32, cz: i32) {
+    for x in cx - 1..cx + 2 {
+        for z in cz - 1..cz + 2 {
+            // One that was let go had its features, and so had all round it.
+            let gone = false
+            for k in 0u64..l.gone.len() { if l.gone[k] == chunk_key(x, z) { gone = true } }
+            if gone { continue }
+            let at = l.ground_of(x, z)
+            if l.protos[at].grown { continue }
+            l.cx = x
+            l.cz = z
+            let near: [u64; 9] = [0u64; 9]
+            for dx in 0i32..3 {
+                for dz in 0i32..3 { near[(dx * 3 + dz).to_i64().to_u64()] = l.ground_of(x + dx - 1, z + dz - 1) }
+            }
+            l.near = near
+            l.grow()
+            l.protos[at].grown = true
+        }
+    }
+}
+
+/// Begins a world: gives the land round its first chunk its features, ring by ring outwards. Where two chunks reach for the
+/// same place the later one has it, so the order shows. Chunks asked for afterwards come in the order they are asked for.
+///
+/// @derived net/minecraft/server/MinecraftServer.prepareLevels
+/// @derived net/minecraft/server/level/ChunkTaskPriorityQueue
+pub fn Land.begin(mut l: Land, cx: i32, cz: i32, rings: i32) {
+    for ring in 0..rings + 1 {
+        for dx in -ring..ring + 1 {
+            for dz in -ring..ring + 1 {
+                if std.num.max(std.i32.abs(dx), std.i32.abs(dz)) == ring { l.surround(cx + dx, cz + dz) }
+            }
+        }
+    }
+}
+
+/// Finishes a chunk and says where it is in `protos`; it stays there until the next one is asked for.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkPyramid.GENERATION_PYRAMID
+pub fn Land.finish(mut l: Land, cx: i32, cz: i32) -> u64 {
+    let i: u64 = 0u64
+    while i < l.protos.len() {
+        if l.protos[i].given {
+            l.gone.push(chunk_key(l.protos[i].cx, l.protos[i].cz))
+            let _ = try l.protos.swap_remove(i)
+        } else { i += 1u64 }
+    }
+    let again = false
+    for k in 0u64..l.gone.len() { if l.gone[k] == chunk_key(cx, cz) { again = true } }
+    if again || l.protos.len() > MOST_CHUNKS || l.gone.len() > 8192u64 {
+        l.protos.clear()
+        l.gone.clear()
+    }
+    l.surround(cx, cz)
+    let at = l.ground_of(cx, cz)
+    l.protos[at].given = true
+    at
+}
+
+/// Which of `protos` a column is in, while features are placed; `.None` for one out of their reach.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.ensureCanWrite
+@inline(always)
+fn Land.spot(l: Land, x: i32, z: i32) -> Option<u64> {
+    let dx: i32 = (x >> 4) - l.cx + 1
+    let dz: i32 = (z >> 4) - l.cz + 1
+    if dx < 0 || dx > 2 || dz < 0 || dz > 2 { return .None }
+    .Some(l.near[(dx * 3 + dz).to_i64().to_u64()])
+}
+
+/// A column's place among its chunk's 256.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap.getIndex
+@inline(always)
+fn column_of(x: i32, z: i32) -> u64 { ((z & 15) * 16 + (x & 15)).to_i64().to_u64() }
+
+/// @derived net/minecraft/server/level/WorldGenRegion.getBlockState
+@inline(always)
+pub fn Land.block(l: Land, x: i32, y: i32, z: i32) -> u16 {
+    if y < -64 || y > 319 { return VOID_AIR }
+    let .Some(s) = l.spot(x, z) else { return VOID_AIR }
+    l.protos[s].blocks[block_place(column_of(x, z), y)]
+}
+
+/// Whether the block at a place is in a set.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+@inline(always)
+pub fn Land.has(l: Land, x: i32, y: i32, z: i32, set: u64) -> bool { l.is(l.block(x, y, z), set) }
+
+/// @derived net/minecraft/server/level/WorldGenRegion.getHeight
+@inline(always)
+pub fn Land.height(l: Land, map: u64, x: i32, z: i32) -> i32 {
+    let .Some(s) = l.spot(x, z) else { return -64 }
+    l.protos[s].maps[map * 256u64 + column_of(x, z)]
+}
+
+/// The biome of a block, as a place in `BIOME_NAMES`.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+pub fn Land.biome(l: Land, x: i32, y: i32, z: i32) -> u8 {
+    let .Some(s) = l.spot(x, z) else { return 0u8 }
+    l.ground.biome(l.protos[s].field, x, y, z)
+}
+
+/// Puts a block down and keeps the height maps right.
+///
+/// @derived net/minecraft/server/level/WorldGenRegion.setBlock
+/// @derived net/minecraft/world/level/chunk/ProtoChunk.setBlockState
+/// @derived net/minecraft/world/level/levelgen/Heightmap.update
+pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
+    let .Some(s) = l.spot(x, z) else { return }
+    if y < -64 || y > 319 { return }
+    let column = column_of(x, z)
+    let place = block_place(column, y)
+    let old: u16 = l.protos[s].blocks[place]
+    l.protos[s].blocks[place] = state
+    let kinds: u64 = l.kinds[state.to_u64()]
+    for map in 0u64..4u64 {
+        let top: i32 = l.protos[s].maps[map * 256u64 + column]
+        if y <= top - 2 { continue }
+        if counts(map, kinds) {
+            if y >= top { l.protos[s].maps[map * 256u64 + column] = y + 1 }
+        } else if y == top - 1 {
+            let lower = top_of(l.protos[s].blocks, l.kinds, map, column, y - 1)
+            l.protos[s].maps[map * 256u64 + column] = lower
+        }
+    }
+    if l.is(old, SET_CHEST) || old == SPAWNER {
+        let i: u64 = 0u64
+        while i < l.protos[s].keepers.len() {
+            if l.protos[s].keepers[i].place.to_u64() == place { let _ = try l.protos[s].keepers.swap_remove(i) } else { i += 1u64 }
+        }
+    }
+    if (kinds >> SET_SETTLES.to_u32()) & 1u64 == 1u64 { l.protos[s].unsettled.push(place.to_u32()) }
+}
+
+/// Puts a block in place of one features may replace.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/Feature.safeSetBlock
+pub fn Land.put_safe(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
+    if !l.has(x, y, z, SET_KEPT) { l.put(x, y, z, state) }
+}
+
+/// Lets a place settle when its chunk is first used.
+///
+/// @derived net/minecraft/world/level/chunk/ProtoChunk.markPosForPostprocessing
+pub fn Land.settle(mut l: Land, x: i32, y: i32, z: i32) {
+    let .Some(s) = l.spot(x, z) else { return }
+    if y < -64 || y > 319 { return }
+    l.protos[s].unsettled.push(block_place(column_of(x, z), y).to_u32())
+}
+
+/// Lets what is over a changed block settle, up to the first air.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/Feature.markAboveForPostProcessing
+pub fn Land.settle_above(mut l: Land, x: i32, y: i32, z: i32) {
+    for up in y + 1..y + 3 {
+        if l.has(x, up, z, SET_AIR) { return }
+        l.settle(x, up, z)
+    }
+}
+
+/// Has the fluid at a place run when the chunk is first used.
+///
+/// @derived net/minecraft/world/ticks/WorldGenTickAccess.schedule
+pub fn Land.run_fluid(mut l: Land, x: i32, y: i32, z: i32) {
+    let .Some(s) = l.spot(x, z) else { return }
+    if y < -64 || y > 319 { return }
+    let lava: bool = !l.has(x, y, z, SET_CANE_DRINK)
+    l.protos[s].ticks.push((block_place(column_of(x, z), y).to_u32(), lava))
+}

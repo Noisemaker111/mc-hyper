@@ -1,0 +1,330 @@
+/// Which features a chunk gets, in the game's order and with its randoms, and where: the reader of `FEATURES`.
+///
+/// A placed feature is its feature's place, a count of rules, and five numbers a rule. A feature, a number, a test and a block are
+/// each a kind and its operands; an operand that is one of those itself is its place in `FEATURES`, a fraction its place in `FEATURE_REALS`.
+namespace overworld
+
+/// The random features draw from: the newer generator behind the older one's way of cutting its bits up.
+///
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom
+pub struct Dice {
+    source: worldgen.Xoroshiro128PlusPlus
+    /// The second of a pair of normal numbers. The game does not forget it between features.
+    spare: Option<f64>
+}
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.<init>
+pub fn Dice.new() -> Dice { Dice { source: worldgen.Xoroshiro128PlusPlus.from_seed(0i64), spare: .None } }
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setSeed
+pub fn Dice.set(mut d: Dice, seed: i64) { d.source = worldgen.Xoroshiro128PlusPlus.from_seed(seed) }
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.next
+@inline(always)
+priv fn Dice.bits(mut d: Dice, n: u32) -> i64 { (d.source.next_long() >> (64u32 - n)).cast_signed() }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextInt
+pub fn Dice.under(mut d: Dice, bound: i32) -> i32 {
+    let b: i64 = bound.to_i64()
+    if b & (b - 1i64) == 0i64 { return ((b * d.bits(31u32)) >> 31).to_i32() }
+    while true {
+        let u = d.bits(31u32)
+        let r: i64 = u % b
+        if u - r + (b - 1i64) <= 2147483647i64 { return r.to_i32() }
+    }
+    0
+}
+
+/// @derived net/minecraft/util/Mth.randomBetweenInclusive
+@inline(always)
+pub fn Dice.between(mut d: Dice, least: i32, most: i32) -> i32 { d.under(most - least + 1) + least }
+
+/// @derived net/minecraft/util/Mth.nextInt
+@inline(always)
+priv fn Dice.from_to(mut d: Dice, least: i32, most: i32) -> i32 { if least >= most { least } else { d.between(least, most) } }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextLong
+@overflow(wrap)
+pub fn Dice.long(mut d: Dice) -> i64 {
+    let high: i64 = (d.bits(32u32) << 32) >> 32
+    let low: i64 = (d.bits(32u32) << 32) >> 32
+    (high << 32) + low
+}
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextFloat
+pub fn Dice.float(mut d: Dice) -> f32 { d.bits(24u32).to_f32() * 5.9604645e-8f32 }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextDouble
+pub fn Dice.double(mut d: Dice) -> f64 {
+    let high = d.bits(26u32)
+    let low = d.bits(27u32)
+    ((high << 27) + low).to_f64() * 1.1102230246251565e-16
+}
+
+/// @derived net/minecraft/world/level/levelgen/MarsagliaPolarGaussian.nextGaussian
+pub fn Dice.normal(mut d: Dice) -> f64 {
+    if d.spare is .Some(kept) {
+        d.spare = .None
+        return kept
+    }
+    while true {
+        let a: f64 = 2.0 * d.double() - 1.0
+        let b: f64 = 2.0 * d.double() - 1.0
+        let r: f64 = a * a + b * b
+        if r >= 1.0 || r == 0.0 { continue }
+        let m: f64 = std.f64.sqrt(-2.0 * std.f64.ln(r) / r)
+        d.spare = .Some(b * m)
+        return a * m
+    }
+    0.0
+}
+
+/// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setDecorationSeed
+@overflow(wrap)
+pub fn Dice.decoration_seed(mut d: Dice, seed: i64, x: i32, z: i32) -> i64 {
+    d.set(seed)
+    let a: i64 = d.long() | 1i64
+    let b: i64 = d.long() | 1i64
+    (x.to_i64() * a + z.to_i64() * b) ^ seed
+}
+
+/// A number of `FEATURES`, one that is a place, and a fraction.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature
+@inline(always)
+pub fn f_num(at: u64) -> i32 { FEATURES[at] }
+
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature
+@inline(always)
+pub fn f_at(at: u64) -> u64 { FEATURES[at].to_i64().to_u64() }
+
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature
+@inline(always)
+pub fn f_real(at: u64) -> f64 { FEATURE_REALS[f_at(at)] }
+
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature
+@inline(always)
+pub fn f_state(at: u64) -> u16 { FEATURES[at].to_i64().to_u16() }
+
+/// Draws a number.
+///
+/// @derived net/minecraft/util/valueproviders/IntProvider.sample
+/// @derived net/minecraft/world/level/levelgen/heightproviders/HeightProvider.sample
+pub fn Dice.number(mut d: Dice, at: u64) -> i32 {
+    let kind = f_num(at)
+    let a = f_num(at + 1u64)
+    if kind == 0 { return a }
+    let b = f_num(at + 2u64)
+    if kind == 1 { return if a > b { a } else { d.between(a, b) } }
+    if kind == 2 {
+        let most = d.under(b - a + 1) + 1
+        return a + d.under(most)
+    }
+    if kind == 3 {
+        let v = d.number(f_at(at + 3u64))
+        return if v < a { a } else if v > b { b } else { v }
+    }
+    if kind == 4 {
+        let left = d.under(a)
+        for i in 0u64..f_at(at + 2u64) {
+            left -= f_num(at + 3u64 + i * 2u64)
+            if left < 0 { return d.number(f_at(at + 4u64 + i * 2u64)) }
+        }
+        return 0
+    }
+    if kind == 5 {
+        let v: f32 = f_real(at + 3u64).to_f32() + d.normal().to_f32() * f_real(at + 4u64).to_f32()
+        return (if v < a.to_f32() { a.to_f32() } else if v > b.to_f32() { b.to_f32() } else { v }).to_i32()
+    }
+    let c = f_num(at + 3u64)
+    if kind == 6 {
+        if b - a - c + 1 <= 0 { return a }
+        let most = d.under(b - a - c + 1)
+        return d.under(most + c) + a
+    }
+    if kind == 7 {
+        if b - a - c + 1 <= 0 { return a }
+        let high = d.from_to(a + c, b)
+        let mid = d.from_to(a, high - 1)
+        return d.from_to(a, mid - 1 + c)
+    }
+    if a > b { return a }
+    let span: i32 = b - a
+    if c >= span { return d.between(a, b) }
+    let low: i32 = (span - c) / 2
+    let first = d.between(0, span - low)
+    a + first + d.between(0, low)
+}
+
+/// Whether a test holds at a place.
+///
+/// @derived net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate
+pub fn Land.test(l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let kind = f_num(at)
+    if kind == 0 { return true }
+    if kind == 1 { return l.has(x + f_num(at + 1u64), y + f_num(at + 2u64), z + f_num(at + 3u64), f_at(at + 4u64)) }
+    if kind == 2 || kind == 3 {
+        for i in 0u64..f_at(at + 1u64) {
+            if l.test(f_at(at + 2u64 + i), x, y, z) == (kind == 2) { return kind == 2 }
+        }
+        return kind == 3
+    }
+    if kind == 4 { return !l.test(f_at(at + 1u64), x, y, z) }
+    if kind == 5 {
+        let to: i32 = y + f_num(at + 2u64)
+        return to >= -64 && to <= 319
+    }
+    l.survives(f_state(at + 4u64), x + f_num(at + 1u64), y + f_num(at + 2u64), z + f_num(at + 3u64))
+}
+
+/// The block a provider gives for a place.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/stateproviders/BlockStateProvider.getState
+/// @derived net/minecraft/world/level/levelgen/feature/stateproviders/RuleBasedBlockStateProvider.getState
+pub fn Land.pick(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> u16 {
+    let kind = f_num(at)
+    if kind == 0 { return f_state(at + 1u64) }
+    if kind == 1 {
+        let left = l.dice.under(f_num(at + 1u64))
+        for i in 0u64..f_at(at + 2u64) {
+            left -= f_num(at + 3u64 + i * 2u64)
+            if left < 0 { return f_state(at + 4u64 + i * 2u64) }
+        }
+        return 0u16
+    }
+    for i in 0u64..f_at(at + 2u64) {
+        if l.test(f_at(at + 3u64 + i * 2u64), x, y, z) { return l.pick(f_at(at + 4u64 + i * 2u64), x, y, z) }
+    }
+    l.pick(f_at(at + 1u64), x, y, z)
+}
+
+/// Whether a block can stand at a place.
+///
+/// @derived net/minecraft/world/level/block/BushBlock.canSurvive
+/// @derived net/minecraft/world/level/block/SeagrassBlock.mayPlaceOn
+/// @derived net/minecraft/world/level/block/TallSeagrassBlock.canSurvive
+/// @derived net/minecraft/world/level/block/MushroomBlock.canSurvive
+/// @derived net/minecraft/world/level/block/SugarCaneBlock.canSurvive
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock.canSurvive
+pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
+    let under = l.block(x, y - 1, z)
+    if l.is(state, SET_PLANT) { return l.is(under, SET_SOIL) }
+    if l.is(state, SET_SEAGRASS) { return l.is(under, SET_STURDY[1]) && under != MAGMA }
+    if state == TALL_SEAGRASS { return l.is(under, SET_STURDY[1]) && under != MAGMA && l.has(x, y, z, SET_WATER_FULL) }
+    if l.is(state, SET_KELP) { return under != MAGMA && (l.is(under, SET_KELP) || l.is(under, SET_STURDY[1])) }
+    // Before a chunk has its light all of it reads as day, so only the soil that needs no dark will do.
+    if l.is(state, SET_MUSHROOM) { return l.is(under, SET_MUSHROOM_SOIL) }
+    if l.is(state, SET_CANE) {
+        if l.is(under, SET_CANE) { return true }
+        return l.is(under, SET_CANE_SOIL) && (l.has(x, y - 1, z - 1, SET_CANE_DRINK) || l.has(x + 1, y - 1, z, SET_CANE_DRINK) || l.has(x, y - 1, z + 1, SET_CANE_DRINK) || l.has(x - 1, y - 1, z, SET_CANE_DRINK))
+    }
+    true
+}
+
+/// Follows a placed feature's rules from the `rule`th on, and puts the feature wherever they lead.
+///
+/// The game's streams take one place through every rule and the feature itself before the next is drawn, and so does this.
+///
+/// @derived net/minecraft/world/level/levelgen/placement/PlacedFeature.placeWithContext
+/// @derived net/minecraft/world/level/levelgen/placement/PlacementModifier.getPositions
+pub fn Land.place(mut l: Land, at: u64, rule: u64, x: i32, y: i32, z: i32) -> bool {
+    if rule == f_at(at + 1u64) {
+        // @derived net/minecraft/world/level/levelgen/feature/Feature.place
+        return l.spot(x, z).is_some() && l.build(f_at(at), x, y, z)
+    }
+    let r: u64 = at + 2u64 + rule * 5u64
+    let a = f_num(r + 1u64)
+    let next: u64 = rule + 1u64
+    match f_num(r) {
+        0 => l.repeat(at, next, l.dice.number(f_at(r + 1u64)), x, y, z),
+        1 => l.dice.float() < 1.0f32 / a.to_f32() && l.place(at, next, x, y, z),
+        2 => {
+            let to_x: i32 = l.dice.under(16) + x
+            let to_z: i32 = l.dice.under(16) + z
+            l.place(at, next, to_x, y, to_z)
+        },
+        3 => {
+            let to = l.dice.number(f_at(r + 1u64))
+            l.place(at, next, x, to, z)
+        },
+        4 => {
+            let to = l.height(f_at(r + 1u64), x, z)
+            to > -64 && l.place(at, next, x, to, z)
+        },
+        5 => {
+            let b: u64 = l.biome(x, y, z).to_u64()
+            (BIOME_FEATURES[b * FEATURE_WORDS + (l.feature >> 6u32)] >> (l.feature & 63u64).to_u32()) & 1u64 == 1u64 && l.place(at, next, x, y, z)
+        },
+        6 => l.test(f_at(r + 1u64), x, y, z) && l.place(at, next, x, y, z),
+        7 => {
+            let by = f_real(r + 2u64)
+            let v = l.ground.patchiness(x.to_f64() / by, z.to_f64() / by)
+            l.repeat(at, next, std.f64.ceil((v + f_real(r + 3u64)) * a.to_f64()).to_i32(), x, y, z)
+        },
+        8 => {
+            let v = l.ground.patchiness(x.to_f64() / 200.0, z.to_f64() / 200.0)
+            l.repeat(at, next, if v < f_real(r + 1u64) { f_num(r + 2u64) } else { f_num(r + 3u64) }, x, y, z)
+        },
+        9 => {
+            let h: i64 = l.height(f_at(r + 1u64), x, z).to_i64()
+            h + f_num(r + 2u64).to_i64() <= y.to_i64() && y.to_i64() <= h + f_num(r + 3u64).to_i64() && l.place(at, next, x, y, z)
+        },
+        10 => l.height(SURFACE, x, z) - l.height(FLOOR, x, z) <= a && l.place(at, next, x, y, z),
+        11 => {
+            let target = f_at(r + 2u64)
+            let allowed = f_at(r + 3u64)
+            if !l.test(allowed, x, y, z) { return false }
+            let to: i32 = y
+            for _ in 0..f_num(r + 4u64) {
+                if l.test(target, x, to, z) { return l.place(at, next, x, to, z) }
+                to += a
+                if to < -64 || to > 319 { return false }
+                if !l.test(allowed, x, to, z) { break }
+            }
+            l.test(target, x, to, z) && l.place(at, next, x, to, z)
+        },
+        12 => {
+            let to_x: i32 = x + l.dice.number(f_at(r + 1u64))
+            let to_y: i32 = y + l.dice.number(f_at(r + 2u64))
+            let to_z: i32 = z + l.dice.number(f_at(r + 1u64))
+            l.place(at, next, to_x, to_y, to_z)
+        },
+        // The mask of water carvers, which the game no longer has: it is always empty.
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/placement/RepeatingPlacement.getPositions
+priv fn Land.repeat(mut l: Land, at: u64, next: u64, times: i32, x: i32, y: i32, z: i32) -> bool {
+    let any = false
+    for _ in 0..times {
+        if l.place(at, next, x, y, z) { any = true }
+    }
+    any
+}
+
+/// Gives the chunk at `cx`, `cz` its features.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.applyBiomeDecoration
+@overflow(wrap)
+fn Land.grow(mut l: Land) {
+    let present: u64 = 0u64
+    for i in 0u64..9u64 { present |= l.protos[l.near[i]].present }
+    let wanted: [u64; 4] = [0u64; 4]
+    for b in 0u64..BIOME_NAMES.len() {
+        if (present >> b.to_u32()) & 1u64 == 1u64 {
+            for w in 0u64..FEATURE_WORDS { wanted[w] |= BIOME_FEATURES[b * FEATURE_WORDS + w] }
+        }
+    }
+    let x: i32 = l.cx * 16
+    let z: i32 = l.cz * 16
+    let seed = l.dice.decoration_seed(l.seed, x, z)
+    for step in 0u64..FEATURE_STEPS.len() - 1u64 {
+        for i in FEATURE_STEPS[step]..FEATURE_STEPS[step + 1u64] {
+            if (wanted[i >> 6u32] >> (i & 63u64).to_u32()) & 1u64 == 0u64 || FEATURE_AT[i] == 0u64 { continue }
+            l.dice.set(seed + (i - FEATURE_STEPS[step]).cast_signed() + 10000i64 * step.cast_signed())
+            l.feature = i
+            let _ = l.place(FEATURE_AT[i], 0u64, x, -64, z)
+        }
+    }
+}

@@ -629,6 +629,7 @@ pub fn WorldHost.load_or_generate(
                     flat_chunk(cp, rules.layers.view_of())
                 } else if has_level_dat {
                     // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
+                    if wg_generated == 0u64 && disk_loaded == 0u64 { overworld_gen.land.begin(center_cx, center_cz, std.num.min(chunk_radius, 5) + 1) }
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
                     if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                         let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
@@ -638,6 +639,7 @@ pub fn WorldHost.load_or_generate(
                     }
                     wg_generated += 1u64
                     generated = true
+                    keep_saved_ticks(mut tick_sched, DIM_OVERWORLD, cp, wg_nbt.view_of())
                     disk_nbt = move wg_nbt
                     move wg_chunk
                 } else {
@@ -861,6 +863,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                 if (try mc_world.decode_entities_chunk_nbt(host.overworld_gen.placed_entities.view_of())) is .Ok(ents) {
                     host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
                 }
+                keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, wg_nbt.view_of())
                 disk_nbt = move wg_nbt
                 move wg_chunk
             }

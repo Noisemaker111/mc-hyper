@@ -1546,16 +1546,16 @@ pub fn generate_chunk_into(
     }
     let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
 
-    // 5. Authentic 1.21.1 Ore Veins (Deterministic per-chunk Xoroshiro128++).
-    let ore_rng = router.random_factory.at(base_wx, 17i32, base_wz)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_COAL_ORE, BLOCK_DEEPSLATE_COAL_ORE, 0i32, 192i32, 14u64, 18u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_COPPER_ORE, BLOCK_DEEPSLATE_COPPER_ORE, -16i32, 112i32, 10u64, 14u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, -24i32, 56i32, 9u64, 12u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, 64i32, 232i32, 9u64, 8u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_GOLD_ORE, BLOCK_DEEPSLATE_GOLD_ORE, -63i32, 32i32, 8u64, 5u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_LAPIS_ORE, BLOCK_DEEPSLATE_LAPIS_ORE, -63i32, 64i32, 7u64, 4u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_REDSTONE_ORE, BLOCK_DEEPSLATE_REDSTONE_ORE, -63i32, 15i32, 8u64, 8u64)
-    place_ore_vein(mut blocks, mut ore_rng, BLOCK_DIAMOND_ORE, BLOCK_DEEPSLATE_DIAMOND_ORE, -63i32, 16i32, 6u64, 7u64)
+    // 5. This package's own ore veins: stone and deepslate ore, lowest and highest y, blocks a vein, veins.
+    if !scratch.ground_given {
+        let ore_rng = router.random_factory.at(base_wx, 17i32, base_wz)
+        for (ore, deep, low, high, size, veins) in [
+            (BLOCK_COAL_ORE, BLOCK_DEEPSLATE_COAL_ORE, 0i32, 192i32, 14u64, 18u64), (BLOCK_COPPER_ORE, BLOCK_DEEPSLATE_COPPER_ORE, -16i32, 112i32, 10u64, 14u64),
+            (BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, -24i32, 56i32, 9u64, 12u64), (BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, 64i32, 232i32, 9u64, 8u64),
+            (BLOCK_GOLD_ORE, BLOCK_DEEPSLATE_GOLD_ORE, -63i32, 32i32, 8u64, 5u64), (BLOCK_LAPIS_ORE, BLOCK_DEEPSLATE_LAPIS_ORE, -63i32, 64i32, 7u64, 4u64),
+            (BLOCK_REDSTONE_ORE, BLOCK_DEEPSLATE_REDSTONE_ORE, -63i32, 15i32, 8u64, 8u64), (BLOCK_DIAMOND_ORE, BLOCK_DEEPSLATE_DIAMOND_ORE, -63i32, 16i32, 6u64, 7u64),
+        ] { place_ore_vein(mut blocks, mut ore_rng, ore, deep, low, high, size, veins) }
+    }
 
     // 6. Subterranean Biomes & Cave Features (Dripstone, Lush, Deep Dark, Geodes, Springs).
     decorate_subterranean_caves(router, chunk_x, chunk_z, mut scratch)
@@ -1772,7 +1772,7 @@ pub fn generate_chunk_into(
         12i32
     }
     let flora_count: u64 = (flora_base + flora_extra).to_u64()
-    if flora_density > 0.05 {
+    if flora_density > 0.05 && !scratch.ground_given {
         for _ in 0u64..flora_count {
             let lx: u64 = flora_rng.next_int_bound(16u32).to_u64()
             let lz: u64 = flora_rng.next_int_bound(16u32).to_u64()
