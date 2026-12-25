@@ -344,4 +344,4 @@ Two more from running published plugins the same day. `HashSet` and `HashMap` ke
 
 ### Forge 1.20.1 reaches level preparation (2026-12-25)
 
-With the method handle and member hashing fixes, the same 31-mod Forge 47.4.28 server ran past the common setup stop, loaded recipes and data packs, started the server thread and reached `Preparing level "world"` at about 1,466 s and 18 billion bytecode steps (12-core build host, one run, cut off by its 1,500 s limit). `Done` has not been seen. HotSpot on JDK 17 boots the same folder to `Done` in 37 s and logs the same four recipe parse errors.
+With the method handle and member hashing fixes, the same 31-mod Forge 47.4.28 server ran past the common setup stop, loaded recipes and data packs, started the server thread and reached `Preparing level "world"` at about 1,466 s and 18 billion bytecode steps (12-core build host, one run, cut off by its 1,500 s limit). A second run was stopped at about 2,600 s, still inside world preparation (biome climate and terrain noise math, one thread), so `Done` has not been seen. HotSpot on JDK 17 boots the same folder to `Done` in 37 s and logs the same four recipe parse errors.
