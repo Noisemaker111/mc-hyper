@@ -204,6 +204,9 @@ pub fn call_splice_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { 
         for site in allocations.view_of() { out.push(site.new_pc) }
         return out
     }
+    if at.value == "CONSTANT" { return constant_pcs(cf, bc, at)? }
+    if at.value == "JUMP" { return jump_pcs(bc, at)? }
+    if at.value == "INVOKE_STRING" { return invoke_string_pcs(cf, bc, at)? }
     let calls = find_invoke_sites(cf, bc, at)?
     for site in calls.view_of() {
         let after = site.pc + site.ilen
@@ -252,24 +255,7 @@ pub fn relocate_local_table(raw: [u8], pc_map: [u64]) -> Vec<u8> {
 /// A target without the client entry point is a dedicated server: its configs' `client` mixins do not apply.
 /// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.prepare
 pub fn target_side(jar: [u8]) -> MixinSide {
-    let name = std.bytes.of_str("net/minecraft/client/main/Main.class")
-    let want = name.view_of()
-    let n = jar.len()
-    // The central directory, at the end of the jar, names every entry.
-    let at = n
-    while at >= want.len() {
-        at -= 1u64
-        if at + want.len() > n || jar[at] != want[0u64] { continue }
-        let same = true
-        for k in 1u64..want.len() {
-            if jar[at + k] != want[k] {
-                same = false
-                break
-            }
-        }
-        if same { return .Client }
-    }
-    .Server
+    if names_entry(jar, "net/minecraft/client/main/Main.class") { .Client } else { .Server }
 }
 
 /// A handler that takes MixinExtras' `LocalRef` family, which needs a generated holder to write the local back.
@@ -291,4 +277,156 @@ pub fn callback_fits(handler: MethodSig, target: MethodSig) -> bool {
         if is_callback_info_type(p) { return target.ret is .Void }
     }
     true
+}
+
+/// A Fabric target is named in intermediary (`net/minecraft/class_310`).
+/// @derived net/fabricmc/loader/impl/launch/MappingConfiguration
+pub fn is_intermediary(jar: [u8]) -> bool { names_entry(jar, "net/minecraft/class_") }
+
+/// @derived java/util/zip/ZipFile.getEntry
+priv fn names_entry(jar: [u8], entry: str) -> bool {
+    let name = std.bytes.of_str(entry)
+    let want = name.view_of()
+    let n = jar.len()
+    // The central directory, at the end of the jar, names every entry.
+    let at = n
+    while at >= want.len() {
+        at -= 1u64
+        if at + want.len() > n || jar[at] != want[0u64] { continue }
+        let same = true
+        for k in 1u64..want.len() {
+            if jar[at + k] != want[k] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Mixin reads injection point names without regard to case.
+/// @derived org/spongepowered/asm/mixin/injection/InjectionPoint
+pub fn injection_point(value: str) -> str {
+    if value == "Head" || value == "head" { return "HEAD" }
+    if value == "Tail" || value == "tail" { return "TAIL" }
+    if value == "Return" || value == "return" { return "RETURN" }
+    value.clone()
+}
+
+/// `@At("CONSTANT")`: before the instructions loading the constant its `args` describe.
+/// @derived org/spongepowered/asm/mixin/injection/points/BeforeConstant
+priv fn constant_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let c = parse_at_constant_args(at)
+    let ty: JvmType = if c.has_int { .Int }
+        else if c.has_long { .Long }
+        else if c.has_float { .Float }
+        else if c.has_double { .Double }
+        else if c.has_string { .Ref { desc: "Ljava/lang/String;" } }
+        else if c.has_class { .Ref { desc: "Ljava/lang/Class;" } }
+        else if c.null_value { .Ref { desc: "Ljava/lang/Object;" } }
+        else { .Void }
+    let out: Vec<u64> = []
+    let found = find_constant_sites(cf, bc, c, ty)?
+    for site in found.view_of() { out.push(site.pc) }
+    out
+}
+
+/// `@At("JUMP")`: before conditional jumps and `goto`, narrowed by `opcode` and `ordinal`.
+/// @derived org/spongepowered/asm/mixin/injection/points/JumpInsnPoint
+priv fn jump_pcs(bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let out: Vec<u64> = []
+    let pc = 0u64
+    let seen = 0i32
+    while pc < bc.len() {
+        let op = bc[pc]
+        if ((op >= 0x99u8 && op <= 0xa8u8) || op == 0xc6u8 || op == 0xc7u8) && (at.opcode <= 0i32 || at.opcode.to_u8() == op) {
+            if at.ordinal < 0i32 || at.ordinal == seen { out.push(pc) }
+            seen += 1i32
+        }
+        pc += instr_len(bc, pc)?
+    }
+    out
+}
+
+/// `@At("INVOKE_STRING")`: the calls of `target` whose argument, pushed just before, is the string `args` names.
+/// @derived org/spongepowered/asm/mixin/injection/points/BeforeStringInvoke
+priv fn invoke_string_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let want = ""
+    for arg in at.args.view_of() {
+        if arg.starts_with("ldc=") { want = arg[4u64..arg.len()].clone() }
+    }
+    let every = AtSpec { value: "INVOKE", target: at.target.clone(), ordinal: -1i32, shift: "", opcode: at.opcode, args: [] }
+    let calls = find_invoke_sites(cf, bc, every)?
+    let constant = ConstantSpec {
+        has_int: false, int_value: 0i32, has_float: false, float_bits: 0u32, has_long: false, long_value: 0i64,
+        has_double: false, double_bits: 0u64, has_string: true, string_value: move want,
+        has_class: false, class_desc: "", null_value: false, ordinal: -1i32,
+    }
+    let strings = find_constant_sites(cf, bc, constant, .Ref { desc: "Ljava/lang/String;" })?
+    let out: Vec<u64> = []
+    let seen = 0i32
+    for call in calls.view_of() {
+        for s in strings.view_of() {
+            if s.pc + s.ilen != call.pc { continue }
+            if at.ordinal < 0i32 || at.ordinal == seen { out.push(call.pc) }
+            seen += 1i32
+        }
+    }
+    out
+}
+
+/// Where `@ModifyVariable` splices for a point other than `STORE` and `LOAD`.
+/// @derived org/spongepowered/asm/mixin/injection/modify/ModifyVariableInjector
+pub fn variable_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let out: Vec<u64> = []
+    if at.value == "HEAD" || at.value.is_empty() {
+        out.push(0u64)
+    } else if at.value == "RETURN" || at.value == "TAIL" {
+        let returns = find_return_pcs(bc)?
+        for i in 0u64..returns.len() {
+            let wanted = if at.value == "TAIL" { i + 1u64 == returns.len() } else { at.ordinal < 0i32 || at.ordinal.to_u64() == i }
+            if wanted { out.push(returns.view_of()[i]) }
+        }
+    } else if at.value == "FIELD" {
+        let sites = find_field_sites(cf, bc, at)?
+        for site in sites.view_of() { out.push(if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }) }
+    } else {
+        return call_splice_pcs(cf, bc, at)?
+    }
+    out
+}
+
+/// The slot of the local `@ModifyVariable` means at `pc`: its `index`, else the `ordinal`th local of the type, else
+/// the only one.
+/// @derived org/spongepowered/asm/mixin/injection/modify/LocalVariableDiscriminator
+pub fn variable_at(
+    lvt: [LvtEntry], is_static: bool, sig: MethodSig, ty: JvmType, pc: u64, index: i32, ordinal: i32, args_only: bool,
+) -> Option<u16> fails { WeaveError } {
+    if index >= 0i32 {
+        // A slot the table names, but not yet here, holds nothing: an earlier injector's stub sits before the store.
+        let named = false
+        for e in lvt {
+            if e.slot != index.to_u16() { continue }
+            if pc >= e.start_pc && pc < e.end_pc { return .Some(e.slot) }
+            named = true
+        }
+        return if named { .None } else { .Some(index.to_u16()) }
+    }
+    if args_only || lvt.is_empty() { return find_param_slot_of_type(is_static, sig, ty, ordinal) }
+    let slots: Vec<u16> = []
+    let top = 0u16
+    for e in lvt { if e.slot > top { top = e.slot } }
+    for slot in 0u16..top + 1u16 {
+        for e in lvt {
+            if e.slot == slot && pc >= e.start_pc && pc < e.end_pc && jvm_types_equal(parse_field_type(e.desc)?, ty) {
+                slots.push(slot)
+                break
+            }
+        }
+    }
+    if ordinal >= 0i32 {
+        return if ordinal.to_u64() < slots.len() { .Some(slots.view_of()[ordinal.to_u64()]) } else { .None }
+    }
+    if slots.len() == 1u64 { .Some(slots.view_of()[0u64]) } else { .None }
 }

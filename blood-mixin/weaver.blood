@@ -1936,10 +1936,12 @@ priv fn emit_extra_handler_params(
                 names: [],
             }
             for nm in lp.names.view_of() { lp_copy.names.push(nm.clone()) }
+            if takes_local_ref(hsig) { stats.missed.push("@Local ref passed as null") }
             if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(move lp_copy), 0i32)? is .Some(slot) {
                 emit_load(mut bc, hp, slot)
                 stats.locals_captured += 1u64
             } else {
+                stats.missed.push("@Local not found, default passed")
                 emit_default_val(mut bc, hp)
             }
         } else if t_cursor < target_sig.params.len() {
@@ -2452,7 +2454,7 @@ priv fn build_inject_stub(
     (move bc, extra_stack, next_local)
 }
 
-priv fn find_return_pcs(bc: [u8]) -> Vec<u64> fails { WeaveError } {
+pub fn find_return_pcs(bc: [u8]) -> Vec<u64> fails { WeaveError } {
     let out: Vec<u64> = []
     let pc: u64 = 0u64
     while pc < bc.len() {
@@ -2474,7 +2476,7 @@ priv fn weave_inject(
 ) -> bool fails { WeaveError } {
     let has_supported_at = false
     for at in spec.at_points.view_of() {
-        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" || at.value == "INVOKE" || at.value == "FIELD" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" {
+        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" || at.value == "INVOKE" || at.value == "FIELD" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" || at.value == "CONSTANT" || at.value == "JUMP" || at.value == "INVOKE_STRING" {
             has_supported_at = true
         } else {
             stats.missed.push("inject @At ${at.value}")
@@ -2644,7 +2646,7 @@ priv fn weave_inject(
                         })
                     }
                     stats.injects_return_woven += 1u64
-                } else if at.value == "INVOKE" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" {
+                } else if at.value == "INVOKE" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" || at.value == "CONSTANT" || at.value == "JUMP" || at.value == "INVOKE_STRING" {
                     let splices = call_splice_pcs(target_cf, cur_code.bytecode.view_of(), at)?
                     for splice_at in splices.view_of() {
                         let splice_pc: u64 = splice_at
@@ -2818,7 +2820,7 @@ priv fn weave_redirect(
     handler_seq: u64,
     mut stats: WeaveStats,
 ) -> bool fails { WeaveError } {
-    if spec.at.value != "INVOKE" && spec.at.value != "FIELD" {
+    if spec.at.value != "INVOKE" && spec.at.value != "FIELD" && spec.at.value != "NEW" {
         stats.missed.push("redirect @At ${spec.at.value}")
         stats.phase2_redirect += 1u64
         return false
@@ -2912,6 +2914,36 @@ priv fn weave_redirect(
                         replace_len: site.ilen,
                         stub: move built.0,
                     })
+                    stats.redirects_woven += 1u64
+                }
+            } else if spec.at.value == "NEW" {
+                let sites = find_new_init_sites_full(target_cf, cur_code.bytecode.view_of(), spec.at, -1i32)?
+                for site in sites.view_of() {
+                    let csig = parse_method_descriptor(site.desc)?
+                    let stack_args: Vec<JvmType> = []
+                    for p in csig.params.view_of() { stack_args.push(clone_jvm_type(p)) }
+                    let hsig = parse_method_descriptor(handler_desc)?
+                    if hsig.params.len() < stack_args.len() || !(hsig.ret is .Ref { .. }) { continue }
+                    if takes_local_ref(hsig) {
+                        stats.missed.push("redirect @Local ref")
+                        continue
+                    }
+                    if !handler_added {
+                        let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hflags, synthetic_name, handler_desc, move remapped_handler)?
+                        handler_added = true
+                    }
+                    let built = build_redirect_stub(
+                        mut target_cf, tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                        stack_args.view_of(), cur_code.max_locals, cur_code, lvt.view_of(), spec.local_params.view_of(), site.init_pc, mut stats,
+                    )?
+                    let stub = built.0
+                    if !site.has_dup { stub.push(0x57u8) }
+                    if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                    if built.2 > max_min_locals { max_min_locals = built.2 }
+                    patches.push(BytecodePatch { pc: site.new_pc, replace_len: if site.has_dup { 4u64 } else { 3u64 }, stub: [0x00u8] })
+                    patches.push(BytecodePatch { pc: site.init_pc, replace_len: site.init_ilen, stub: move stub })
                     stats.redirects_woven += 1u64
                 }
             } else {
@@ -3238,7 +3270,7 @@ priv fn decode_local_load_slot(bc: [u8], pc: u64, ty: JvmType) -> Option<u16> {
     }
 }
 
-priv fn find_param_slot_of_type(target_is_static: bool, target_sig: MethodSig, want_ty: JvmType, ordinal: i32) -> Option<u16> {
+pub fn find_param_slot_of_type(target_is_static: bool, target_sig: MethodSig, want_ty: JvmType, ordinal: i32) -> Option<u16> {
     let slot: u16 = if target_is_static { 0u16 } else { 1u16 }
     let match_idx: i32 = 0i32
     let want_ord = if ordinal < 0i32 { 0i32 } else { ordinal }
@@ -3373,44 +3405,16 @@ priv fn weave_modify_variable(
                     pc += ilen
                 }
             } else {
-                // Determine local slot from explicit `index` or matching parameter
-                let chosen_slot: Option<u16> = if spec.index >= 0i32 {
-                    .Some(spec.index.to_u16())
-                } else {
-                    find_param_slot_of_type(tm_is_static, target_sig, var_ty, spec.ordinal)
-                }
-                if chosen_slot is .Some(slot) {
-                    if spec.at.value == "HEAD" || spec.at.value.is_empty() {
-                        splice_targets.push((0u64, slot))
-                    } else if spec.at.value == "INVOKE" {
-                        let sites = find_invoke_sites(target_cf, bc_v, spec.at)?
-                        for site in sites.view_of() {
-                            let spc = if spec.at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
-                            if spc < bc_v.len() { splice_targets.push((spc, slot)) }
-                        }
-                    } else if spec.at.value == "FIELD" {
-                        let sites = find_field_sites(target_cf, bc_v, spec.at)?
-                        for site in sites.view_of() {
-                            let spc = if spec.at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
-                            if spc < bc_v.len() { splice_targets.push((spc, slot)) }
-                        }
-                    } else if spec.at.value == "RETURN" || spec.at.value == "TAIL" {
-                        let rpcs = find_return_pcs(bc_v)?
-                        if !rpcs.is_empty() {
-                            if spec.at.value == "TAIL" {
-                                splice_targets.push((rpcs.view_of()[rpcs.len() - 1u64], slot))
-                            } else {
-                                for ri in 0u64..rpcs.len() {
-                                    if spec.at.ordinal < 0i32 || spec.at.ordinal.to_u64() == ri {
-                                        splice_targets.push((rpcs.view_of()[ri], slot))
-                                    }
-                                }
-                            }
-                        }
+                // Any other point: the variable of the handler's type that is live there.
+                for spc in variable_pcs(target_cf, bc_v, spec.at)?.view_of() {
+                    if spc >= bc_v.len() { continue }
+                    if variable_at(lvt.view_of(), tm_is_static, target_sig, var_ty, spc, spec.index, spec.ordinal, spec.args_only)? is .Some(slot) {
+                        splice_targets.push((spc, slot))
                     }
                 }
             }
 
+            if splice_targets.is_empty() { stats.missed.push("modify_variable: no local of the type at ${spec.at.value}") }
             let patches: Vec<BytecodePatch> = []
             let max_extra_stack: u16 = 0u16
             for st in splice_targets.view_of() {
@@ -3617,14 +3621,14 @@ priv fn weave_modify_return_value(
 
 // ── Constant, InstanceOf, and New-Init site finders ─────────────────────────
 
-priv struct SimpleSite {
+pub struct SimpleSite {
     pc: u64
     ilen: u64
     opcode: u8
     desc: str
 }
 
-priv fn parse_at_constant_args(at: AtSpec) -> ConstantSpec {
+pub fn parse_at_constant_args(at: AtSpec) -> ConstantSpec {
     let c = ConstantSpec {
         has_int: false,
         int_value: 0i32,
@@ -3678,7 +3682,7 @@ priv fn parse_at_constant_args(at: AtSpec) -> ConstantSpec {
     c
 }
 
-priv fn find_constant_sites(
+pub fn find_constant_sites(
     cf: ClassFile,
     bc: [u8],
     cspec: ConstantSpec,
@@ -3826,7 +3830,7 @@ priv fn find_instanceof_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<Simple
     out
 }
 
-priv struct NewInitSite {
+pub struct NewInitSite {
     new_pc: u64
     has_dup: bool
     init_pc: u64
@@ -3904,7 +3908,7 @@ priv fn smt_references_uninit_pc(code: CodeAttr, new_pc: u64) -> bool {
 
 /// Find matched `(new C, invokespecial C.<init>)` pairs using a proper nesting stack
 /// so nested constructors like `new Outer(new Inner(...), ...)` resolve accurately.
-priv fn find_new_init_sites_full(
+pub fn find_new_init_sites_full(
     cf: ClassFile,
     bc: [u8],
     at: AtSpec,
@@ -6095,7 +6099,7 @@ pub fn weave_jar_bytes_in_memory(
 
     for mi in 0u64..mixin_jar_bytes_list.len() {
         let label = if mi < mixin_labels.len() { mixin_labels[mi].clone() } else { "mod_$mi" }
-        let bundle = load_mod_jar_bundle(mixin_jar_bytes_list[mi].view_of(), label, target_side(target_jar_bytes)) catch {
+        let bundle = load_mod_jar_bundle(mixin_jar_bytes_list[mi].view_of(), label, target_side(target_jar_bytes), is_intermediary(target_jar_bytes)) catch {
             MetaError.Zip { .. } => {
                 errors.push("zip error loading mixin jar $label")
                 continue

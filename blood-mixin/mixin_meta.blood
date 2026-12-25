@@ -482,7 +482,7 @@ priv fn clone_constant_spec(c: ConstantSpec) -> ConstantSpec {
 }
 
 priv fn parse_at_pairs(pairs: [AnnPair]) -> AtSpec {
-    let value = ann_str(pairs, "value", "")
+    let value = injection_point(ann_str(pairs, "value", ""))
     let target = ann_str(pairs, "target", "")
     let ordinal = ann_int(pairs, "ordinal", -1i32)
     let opcode = ann_int(pairs, "opcode", -1i32)
@@ -2300,9 +2300,27 @@ priv fn is_root_mixin_json(path: str) -> bool {
     path.ends_with(".mixins.json") || path.ends_with(".mixin.json") || path == "mixins.json"
 }
 
+/// `MixinConfigs:` of a jar manifest, whose long lines continue after a leading space.
+/// @derived org/spongepowered/asm/launch/platform/MixinPlatformAgentDefault
+priv fn extract_manifest_mixins(raw: [u8], mut mixin_paths: Vec<str>) {
+    let bytes: Vec<u8> = []
+    for b in raw { bytes.push(b) }
+    let text = std.text.from_utf8(bytes) catch { _ => return }
+    let joined = text.replace("\r\n ", "").replace("\n ", "")
+    for line in joined.split("\n").view_of() {
+        let l = line.trim()
+        if !l.starts_with("MixinConfigs:") { continue }
+        for part in l[13u64..l.len()].clone().split(",").view_of() {
+            let name = part.trim()
+            if !name.is_empty() && !mixin_paths.contains(name) { mixin_paths.push(name.clone()) }
+        }
+    }
+}
+
 priv fn load_mod_jar_depth(
     data: [u8],
     side: MixinSide,
+    fabric: bool,
     depth: u32,
     max_depth: u32,
     mut out: ModWeaveBundle,
@@ -2317,7 +2335,12 @@ priv fn load_mod_jar_depth(
         path_to_idx.insert(archive.entry_path(i), i)
     }
 
-    let mixin_paths: Vec<str> = []
+    // Configs by who declares them: this jar's own root, its Forge-family metadata, its Fabric-family metadata.
+    let root_paths: Vec<str> = []
+    let toml_paths: Vec<str> = []
+    let fabric_paths: Vec<str> = []
+    let has_toml = false
+    let has_fabric = false
     let refmap_paths: Vec<str> = []
     let aw_paths: Vec<str> = []
     let at_paths: Vec<str> = []
@@ -2330,18 +2353,25 @@ priv fn load_mod_jar_depth(
         if p == "fabric.mod.json" {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
-            extract_fabric_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut aw_paths)
+            has_fabric = true
+            extract_fabric_refs(buf.view_of(), mut out.mod_ids, mut fabric_paths, mut aw_paths)
         } else if p == "quilt.mod.json" {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
-            extract_quilt_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut aw_paths)
+            has_fabric = true
+            extract_quilt_refs(buf.view_of(), mut out.mod_ids, mut fabric_paths, mut aw_paths)
         } else if p == "META-INF/neoforge.mods.toml" || p == "META-INF/mods.toml" {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
-            extract_toml_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut at_paths)
+            has_toml = true
+            extract_toml_refs(buf.view_of(), mut out.mod_ids, mut toml_paths, mut at_paths)
+        } else if p == "META-INF/MANIFEST.MF" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            extract_manifest_mixins(buf.view_of(), mut toml_paths)
         } else if is_root_mixin_json(p) {
-            if !mixin_paths.contains(p) {
-                mixin_paths.push(p.clone())
+            if !root_paths.contains(p) {
+                root_paths.push(p.clone())
             }
         } else if (p.ends_with(".refmap.json") || p.ends_with("-refmap.json")) && !p.contains("/") {
             if !refmap_paths.contains(p) {
@@ -2355,6 +2385,21 @@ priv fn load_mod_jar_depth(
             if !at_paths.contains(p) {
                 at_paths.push(p.clone())
             }
+        }
+    }
+
+    // Mixin reads the configs the running loader declares, not whatever else the jar carries. A jar without that
+    // loader's metadata (a bare library) keeps every config found.
+    let mixin_paths: Vec<str> = []
+    let own = if fabric { has_fabric } else { has_toml }
+    let groups: Vec<Vec<str>> = if own {
+        [if fabric { fabric_paths } else { toml_paths }]
+    } else {
+        [toml_paths, fabric_paths, root_paths]
+    }
+    for group in groups.view_of() {
+        for path in group.view_of() {
+            if !mixin_paths.contains(path) { mixin_paths.push(path.clone()) }
         }
     }
 
@@ -2438,7 +2483,7 @@ priv fn load_mod_jar_depth(
                 buf.clear()
                 let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
                 let nested_bytes = buf.slice(0u64, buf.len())
-                load_mod_jar_depth(nested_bytes.view_of(), side, depth + 1u32, max_depth, mut out)?
+                load_mod_jar_depth(nested_bytes.view_of(), side, fabric, depth + 1u32, max_depth, mut out)?
             }
         }
     }
@@ -2446,7 +2491,7 @@ priv fn load_mod_jar_depth(
 
 /// Load all Mixin configs, Mixin class specs, Access Wideners, and Access Transformers
 /// from a real mod `.jar` (including nested `META-INF/jars/*.jar`).
-pub fn load_mod_jar_bundle(data: [u8], label: str, side: MixinSide) -> ModWeaveBundle fails { MetaError } {
+pub fn load_mod_jar_bundle(data: [u8], label: str, side: MixinSide, fabric: bool) -> ModWeaveBundle fails { MetaError } {
     let out = ModWeaveBundle {
         label: label.clone(),
         mod_ids: [],
@@ -2457,7 +2502,7 @@ pub fn load_mod_jar_bundle(data: [u8], label: str, side: MixinSide) -> ModWeaveB
         missing_mixin_classes: 0u64,
         nested_jar_count: 0u64,
     }
-    load_mod_jar_depth(data, side, 0u32, 4u32, mut out)?
+    load_mod_jar_depth(data, side, fabric, 0u32, 4u32, mut out)?
     out
 }
 
@@ -2535,9 +2580,9 @@ pub fn resolve_bundle_refmaps(mut bundle: ModWeaveBundle, env: str) -> u64 {
 }
 
 /// Read a mod `.jar` from disk and extract its weave bundle.
-pub fn load_mod_jar_file(path: str, side: MixinSide) -> ModWeaveBundle needs { std.sys.Fs } fails { MetaError } {
+pub fn load_mod_jar_file(path: str, side: MixinSide, fabric: bool) -> ModWeaveBundle needs { std.sys.Fs } fails { MetaError } {
     let raw = try { std.sys.Fs.read(path)? } catch {
         err => fail .Io { err }
     }
-    load_mod_jar_bundle(raw.view_of(), path, side)?
+    load_mod_jar_bundle(raw.view_of(), path, side, fabric)?
 }

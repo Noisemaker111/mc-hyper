@@ -96,6 +96,7 @@ async function main() {
       for (const [, key, n] of (out.match(/^WEAVE_PHASE2_QUEUE (.*)$/m)?.[1] ?? "").matchAll(/(\w+)=(\d+)/g)) {
         if (Number(n) > 0) note(`queued ${key}`, mod, Number(n));
       }
+      for (const [, missed] of out.matchAll(/^WEAVE_MISS (@Local.*|redirect @Local ref|modify_variable:.*)$/gm)) note(missed, mod);
       for (const line of out.split("\n")) {
         const failed = line.match(/^(WEAVE_ERR|EMIT_ERR|REPARSE_ERR|MOD_LOAD_WARN|TARGET_\w+)[^:]*: (.*)$/);
         // Names of one mod's classes and members do not group; the message's shape does.
