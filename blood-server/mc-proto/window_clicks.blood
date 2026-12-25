@@ -1,0 +1,86 @@
+/// Clicks in the player's own window and the crafting table beyond a plain or shift click: number
+/// keys, dragging, double clicks, and everything thrown out of a window.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+namespace mc_proto
+
+/// Puts a stack into the world in front of the player, as thrown.
+///
+/// @derived net/minecraft/world/entity/player/Player.drop
+pub fn throw_item(mut slots: Vec<SessionSlot>, actor_idx: u64, st: ItemStack, from: u64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    host.drops.spawn_stack(st, slots[actor_idx].conn.x + 1.5, slots[actor_idx].conn.y + 1.0, slots[actor_idx].conn.z)
+    host.entities_dirty = true
+    let made = host.drops.last_in(slots[actor_idx].conn.dimension)
+    if plugins_hear(host, PLUGIN_EVENT_DROP) {
+        plugin_player_drop(mut host, mut slots, actor_idx, made.entity_id, from, st)
+    } else {
+        broadcast_item_drop_spawn(mut slots, made, mut host.mob_pkt_scratch, host.books)
+    }
+}
+
+/// What a drop click takes out: the cursor when clicked outside the window, else from the slot
+/// under it. Empty for any other click.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+pub fn take_thrown(mut cells: Vec<ItemStack>, mut cursor: ItemStack, pkt: ClickContainerPacket) -> ItemStack {
+    if pkt.button != 0i8 && pkt.button != 1i8 { return ItemStack.empty() }
+    if pkt.mode == 0 && pkt.slot == 0i16 - 999i16 && !cursor.is_empty() {
+        let out: ItemStack = cursor
+        out.count = if pkt.button == 0i8 { cursor.count } else { 1 }
+        cursor.count -= out.count
+        if cursor.count <= 0 { cursor = ItemStack.empty() }
+        return out
+    }
+    if pkt.mode != 4 || !cursor.is_empty() || pkt.slot < 0i16 || pkt.slot.to_u64() >= cells.len() { return ItemStack.empty() }
+    let at: u64 = pkt.slot.to_u64()
+    if cells[at].is_empty() { return ItemStack.empty() }
+    let out: ItemStack = cells[at]
+    out.count = if pkt.button == 0i8 { 1 } else { cells[at].count }
+    cells[at].count -= out.count
+    if cells[at].count <= 0 { cells[at] = ItemStack.empty() }
+    out
+}
+
+/// One click in window 0 or a crafting table's window.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
+pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let outside: bool = pkt.slot == 0i16 - 999i16 && pkt.mode == 0
+    let dragged: bool = pkt.mode == 5
+    let keyed: bool = pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 && pkt.slot > 0i16 && !(pkt.window_id == 0u8 && (pkt.slot >= 5i16 && pkt.slot <= 8i16 || pkt.slot == 45i16))
+    if !outside && !dragged && !keyed && pkt.mode != 4 && pkt.mode != 6 {
+        apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
+        return
+    }
+    // The window's slots as the client numbers them; the result slot is never one to move.
+    let grid: u64 = if pkt.window_id == 0u8 { 4u64 } else { 9u64 }
+    let worn: u64 = if pkt.window_id == 0u8 { ARMOR_SLOTS } else { 0u64 }
+    let size: u64 = 1u64 + grid + worn
+    let cells: Vec<ItemStack> = [ItemStack.empty()]
+    for i in 0u64..grid { cells.push(slots[actor_idx].conn.craft_grid[i]) }
+    for i in 0u64..worn { cells.push(slots[actor_idx].conn.armor[i]) }
+    for i in HOTBAR_SLOTS..PLAYER_INV_SLOTS { cells.push(slots[actor_idx].conn.hotbar[i]) }
+    for i in 0u64..HOTBAR_SLOTS { cells.push(slots[actor_idx].conn.hotbar[i]) }
+    if pkt.window_id == 0u8 { cells.push(slots[actor_idx].conn.offhand) }
+    let cursor: ItemStack = slots[actor_idx].conn.carried
+    let thrown: ItemStack = take_thrown(mut cells, mut cursor, pkt)
+    if thrown.is_empty() {
+        // A drag passes over neither the result nor the armour.
+        let barred: bool = dragged && (pkt.slot == 0i16 || pkt.window_id == 0u8 && pkt.slot >= 5i16 && pkt.slot <= 8i16)
+        if !barred && !outside && pkt.mode != 4 {
+            let creative: bool = slots[actor_idx].conn.game_mode == 1
+            storage_click(size, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative)
+        }
+    }
+    for i in 0u64..grid { slots[actor_idx].conn.craft_grid[i] = cells[1u64 + i] }
+    for i in 0u64..worn { slots[actor_idx].conn.armor[i] = cells[1u64 + grid + i] }
+    for i in HOTBAR_SLOTS..PLAYER_INV_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[size + i - HOTBAR_SLOTS] }
+    for i in 0u64..HOTBAR_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[size + PLAYER_INV_SLOTS - HOTBAR_SLOTS + i] }
+    if pkt.window_id == 0u8 { slots[actor_idx].conn.offhand = cells[size + PLAYER_INV_SLOTS] }
+    slots[actor_idx].conn.carried = cursor
+    sync_container_window(mut slots[actor_idx].conn, pkt.window_id, host.books)
+    if !thrown.is_empty() {
+        let from: u64 = if pkt.slot >= 36i16 && pkt.slot <= 44i16 { pkt.slot.to_u64() - 36u64 } else { slots[actor_idx].conn.held_slot.to_u64() }
+        throw_item(mut slots, actor_idx, thrown, from, mut host)
+    }
+}

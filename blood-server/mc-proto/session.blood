@@ -404,10 +404,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
         let (slot, stack) = decode_set_creative_mode_slot(payload, mut host.books)?
         // Stock drops a stack larger than its item holds.
-        if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
+        let fits: bool = stack.is_empty() || stack.count <= item_max_stack(stack.item_id)
+        if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && fits {
             let su: u64 = slot.to_u64()
             let at: u64 = if su >= 36u64 { su - 36u64 } else { su }
             conn.hotbar[at] = stack
+        } else if conn.game_mode == 1 && slot < 0i16 && fits && !stack.is_empty() {
+            actions.push(ClientAction.CreativeDrop { stack })
         }
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
@@ -796,20 +799,12 @@ pub fn dispatch_client_actions(
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
                     sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
-                    host.drops.spawn_stack(
-                        ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data },
-                        slots[actor_idx].conn.x + 1.5,
-                        slots[actor_idx].conn.y + 1.0,
-                        slots[actor_idx].conn.z,
-                    )
-                    host.entities_dirty = true
-                    let made = host.drops.last_in(slots[actor_idx].conn.dimension)
-                    if plugins_hear(host, PLUGIN_EVENT_DROP) {
-                        plugin_player_drop(mut host, mut slots, actor_idx, made.entity_id, hs, st)
-                    } else {
-                        broadcast_item_drop_spawn(mut slots, made, mut host.mob_pkt_scratch, host.books)
-                    }
+                    throw_item(mut slots, actor_idx, ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data }, hs, mut host)
                 }
+            },
+            ClientAction.CreativeDrop { stack } => {
+                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                throw_item(mut slots, actor_idx, stack, hs, mut host)
             },
             ClientAction.PlaceBlock { clicked, face, cursor, sequence, offhand } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
@@ -869,11 +864,11 @@ pub fn dispatch_client_actions(
             },
             ClientAction.ContainerClick { pkt } => {
                 if pkt.window_id == 0u8 {
-                    apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
+                    inventory_click(mut slots, actor_idx, pkt, mut host)
                 } else if pkt.window_id == slots[actor_idx].conn.open_window_id {
                     let ckind: u8 = slots[actor_idx].conn.open_container_kind
                     if ckind == CONTAINER_CRAFTING_TABLE {
-                        apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
+                        inventory_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_STORAGE || ckind == CONTAINER_FURNACE || ckind == CONTAINER_BREWING_STAND || ckind == CONTAINER_STATION {
                         menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
