@@ -46,6 +46,12 @@ priv fn hydrate_disk_entities_into(
             mech.next_entity_id += 1
             mech.arrows.push(arrow_from_disk(e, root.value, id, dim, mut books))
             preserved_nbt.insert(id, e.raw_compound_nbt.clone())
+        } else if e.entity_id_str == "minecraft:experience_orb" {
+            let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
+            let id: i32 = mech.next_entity_id
+            mech.next_entity_id += 1
+            mech.orbs.push(orb_from_disk(e, root.value, id, dim))
+            preserved_nbt.insert(id, e.raw_compound_nbt.clone())
         } else if dim == DIM_OVERWORLD && mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
             let eid: i32 = mobs.spawn_full(
                 kind,
@@ -62,13 +68,7 @@ priv fn hydrate_disk_entities_into(
                 mc_tick.MobSpawnOrigin.FromDisk,
             )
             if (try anvil.decode_nbt(e.raw_compound_nbt.view_of())) is .Ok(root) {
-                let carried: Vec<ActiveEffect> = []
-                read_effects(root.value, mut carried)
-                for c in carried.view_of() { mech.mob_effects.push(MobEffect { mob_id: eid, e: c }) }
-                if mobs.find_index_by_id(eid) is .Some(mi) {
-                    let mv = mobs.mobs.view_of_mut()
-                    mv.speed_scale[mi] = mob_speed_scale(mech.mob_effects.view_of(), eid)
-                }
+                read_mob_nature(root.value, eid, mut mobs, mut mech, mut books)
             }
             if e.raw_compound_nbt.len() > 0u64 {
                 preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
@@ -127,7 +127,7 @@ pub fn WorldHost.save_entities_mca(
     if host.world_dir == "" {
         return 0u64
     }
-    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 {
+    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 && host.mech.orbs.len() == 0u64 {
         return 0u64
     }
     let saved: u64 = save_entities_in(mut host, DIM_OVERWORLD)?
@@ -176,6 +176,12 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
         let cp = entity_chunk(a.x, a.z)
         if seen.insert(cp) { touched.push(cp) }
     }
+    for i in 0u64..host.mech.orbs.len() {
+        let o: ExperienceOrb = host.mech.orbs[i]
+        if o.dim != dim { continue }
+        let cp = entity_chunk(o.x, o.z)
+        if seen.insert(cp) { touched.push(cp) }
+    }
     touched
 }
 
@@ -201,6 +207,8 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             let extra = anvil.NbtCompound.new()
             let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
             if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of())) }
+            if mv.no_ai[mi] != 0u8 { extra.push("NoAI", anvil.NbtTag.Byte { v: 1i8 }) }
+            if host.mech.villagers.get_view(eid) is .Some(v) { push_villager_tags(mut extra, v, host.books) }
             recs.push(mc_world.SaveEntityRecord {
                 extra: move extra,
                 entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
@@ -273,6 +281,30 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             item_id_str: "",
             item_count: 0,
             extra: arrow_tags(a, host.books),
+            preserved_nbt: move pres,
+        })
+    }
+    for oi in 0u64..host.mech.orbs.len() {
+        let o: ExperienceOrb = host.mech.orbs[oi]
+        if o.dim != dim || entity_chunk(o.x, o.z) != cp { continue }
+        let pres: Vec<u8> = []
+        if host.preserved_entity_nbt.get_view(o.entity_id) is .Some(pb) { pres.push_bytes(pb.view_of()) }
+        recs.push(mc_world.SaveEntityRecord {
+            entity_id_str: "minecraft:experience_orb",
+            entity_num: o.entity_id,
+            x: o.x,
+            y: o.y,
+            z: o.z,
+            vx: o.vx,
+            vy: o.vy,
+            vz: o.vz,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 0.0f32,
+            on_ground: o.vy == 0.0,
+            item_id_str: "",
+            item_count: 0,
+            extra: orb_tags(o),
             preserved_nbt: move pres,
         })
     }

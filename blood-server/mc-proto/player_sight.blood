@@ -229,9 +229,12 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
         }
         if slots[i].conn.health != slots[i].conn.shown_health {
+            let back: bool = slots[i].conn.shown_health < 0.0f32
             slots[i].conn.shown_health = slots[i].conn.health
             let pkt = health_packet(eid, slots[i].conn.health)
             send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
+            // Whoever is hurt hears of it at once; this is for one who has come back.
+            if back { send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of()) }
         }
         let sneaking: bool = slots[i].conn.sneaking
         let burning: bool = slots[i].conn.fire_ticks > 0
@@ -381,17 +384,18 @@ pub fn encode_player_left_chat(player_name: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Vanilla 1.21.1 base `minecraft:generic.movement_speed` for hostile mobs whose speed is synced on spawn.
+/// How fast each mob walks, which every client is told when it sees one.
 ///
-/// @derived net/minecraft/world/entity/monster/Zombie.createAttributes
+/// @derived net/minecraft/world/entity/ai/attributes/DefaultAttributes.SUPPLIERS
 pub fn mob_base_speed(kind: u8) -> f64 {
-    if kind == mc_tick.MOB_KIND_ZOMBIE {
-        0.23
-    } else if kind == mc_tick.MOB_KIND_SKELETON || kind == mc_tick.MOB_KIND_CREEPER {
-        0.25
-    } else if kind == mc_tick.MOB_KIND_ENDERMAN {
-        0.3
-    } else {
-        0.0
+    match mc_tick.mob_kind_name(kind) {
+        "zombie" | "sheep" => 0.23,
+        "skeleton" | "creeper" | "pig" | "chicken" | "turtle" | "iron_golem" => 0.25,
+        "cow" | "parrot" => 0.2,
+        "enderman" | "wolf" | "rabbit" | "cat" => 0.3,
+        "horse" => 0.225,
+        "armadillo" => 0.14,
+        "villager" => 0.5,
+        _ => 0.0,
     }
 }

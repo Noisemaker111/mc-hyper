@@ -347,6 +347,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
         broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
         clear_mob_bit_for_all_players(mut slots, mi)
+        let _ = host.mech.villagers.remove(target_eid)
         if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
 
         // Spawn Vanilla death loot drops + award XP
@@ -360,7 +361,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
             let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
             broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
         }
-        if killer is .Some(who) { award_player_xp(mut slots[who].conn, xp) }
+        if killer is .Some(_) && host.rules.is_on("doMobLoot") { award_orbs(mut host.mech, DIM_OVERWORLD, mx, my, mz, xp) }
     } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
         // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
         let mv_ro = host.mobs.mobs.view_of()
@@ -610,7 +611,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     }
     for mi in 0u64..n_mobs {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 || mv.attack_cooldown[mi] > 0u8 {
+        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 || mv.no_ai[mi] != 0u8 || mv.attack_cooldown[mi] > 0u8 {
             continue
         }
         let mx: f64 = mv.x[mi]

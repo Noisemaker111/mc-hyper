@@ -1,0 +1,232 @@
+/// Experience orbs: dropped by what dies and by villagers, drawn to the nearest player, and kept with
+/// the other entities.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb
+namespace mc_proto
+
+priv const ORB_LIFE_TICKS: i32 = 6000
+priv const MAX_ORBS: u64 = 2048u64
+
+/// @derived net/minecraft/world/entity/ExperienceOrb
+@derive(Copy, Eq, Show)
+pub struct ExperienceOrb {
+    pub entity_id: i32
+    pub dim: u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub value: i32
+    /// How many of that value have flowed into this one.
+    pub count: i32 = 1
+    pub age: i32 = 0
+    /// Clients have been told of it.
+    pub shown: bool = false
+}
+
+/// @derived net/minecraft/util/RandomSource.nextDouble
+priv fn orb_roll(mut mech: MechanicalState) -> f64 { (mech_next_u64(mut mech) >> 12u64).to_i64().to_f64() / 4503599627370496.0 }
+
+/// One orb, thrown up a little.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.<init>
+pub fn drop_orb(mut mech: MechanicalState, dim: u8, x: f64, y: f64, z: f64, value: i32) {
+    if value <= 0 || mech.orbs.len() >= MAX_ORBS { return }
+    let id: i32 = mech.next_entity_id
+    mech.next_entity_id += 1
+    let vx: f64 = orb_roll(mut mech) * 0.4 - 0.2
+    let vy: f64 = orb_roll(mut mech) * 0.4
+    let vz: f64 = orb_roll(mut mech) * 0.4 - 0.2
+    mech.orbs.push(ExperienceOrb { entity_id: id, dim, x, y, z, vx, vy, vz, value })
+}
+
+/// `amount` of experience in as few orbs as stock's eleven sizes make of it.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.award
+pub fn award_orbs(mut mech: MechanicalState, dim: u8, x: f64, y: f64, z: f64, amount: i32) {
+    let left: i32 = amount
+    for size in [2477i32, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1] {
+        while left >= size {
+            left -= size
+            drop_orb(mut mech, dim, x, y, z, size)
+        }
+    }
+}
+
+/// Mends things worn or held that ask for it, two points for each of experience, and returns the
+/// experience left.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.repairPlayerItems
+priv fn mend(mut conn: ConnState, mut mech: MechanicalState, value: i32) -> i32 {
+    let mending: i32 = enchantment_name_to_id("minecraft:mending") ?? -1
+    let held: u64 = conn.held_slot.to_u64()
+    let left: i32 = value
+    while left > 0 {
+        let hurt: Vec<u64> = []
+        if held < conn.hotbar.len() && conn.hotbar[held].data.damage > 0 && enchant_level(conn.hotbar[held].data, mending) > 0 { hurt.push(0u64) }
+        if conn.offhand.data.damage > 0 && enchant_level(conn.offhand.data, mending) > 0 { hurt.push(1u64) }
+        for i in 0u64..ARMOR_SLOTS {
+            if conn.armor[i].data.damage > 0 && enchant_level(conn.armor[i].data, mending) > 0 { hurt.push(i + 2u64) }
+        }
+        if hurt.is_empty() { return left }
+        let pick: u64 = hurt[mech_next_u64(mut mech) % hurt.len()]
+        let worn: i32 = if pick == 0u64 { conn.hotbar[held].data.damage } else if pick == 1u64 { conn.offhand.data.damage } else { conn.armor[pick - 2u64].data.damage }
+        let mended: i32 = std.num.min(left * 2, worn)
+        if pick == 0u64 {
+            conn.hotbar[held].data.damage -= mended
+        } else if pick == 1u64 {
+            conn.offhand.data.damage -= mended
+        } else {
+            conn.armor[pick - 2u64].data.damage -= mended
+        }
+        left -= mended / 2
+    }
+    left
+}
+
+/// Every orb flies, falls, is drawn to a player within eight blocks and is taken by one it touches.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.tick
+pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.orb_wait > 0u8 { slots[i].conn.orb_wait -= 1u8 }
+    }
+    let oi: u64 = host.mech.orbs.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let o: ExperienceOrb = host.mech.orbs[oi]
+        let dim: u8 = o.dim
+        if !o.shown {
+            o.shown = true
+            show_orb(mut slots, o)
+        }
+        host.swap_dim(dim)
+        move_orb(slots, host, mut o)
+        host.swap_dim(dim)
+        o.age += 1
+        if o.age % 20 == 0 {
+            let motion = encode_set_entity_motion(o.entity_id, o.vx, o.vy, o.vz)
+            send_in_dim(mut slots, dim, S2C_SET_ENTITY_MOTION, motion.view_of())
+            let place = encode_teleport_entity(o.entity_id, o.x, o.y, o.z, 0.0f32, 0.0f32, o.vy == 0.0)
+            send_in_dim(mut slots, dim, S2C_TELEPORT_ENTITY, place.view_of())
+        }
+        if touch_orb(mut slots, mut host, o) { o.count -= 1 }
+        if o.count > 0 && o.age < ORB_LIFE_TICKS && o.y > -128.0 {
+            host.mech.orbs[oi] = o
+            continue
+        }
+        let gone = encode_remove_entity(o.entity_id)
+        send_in_dim(mut slots, dim, S2C_REMOVE_ENTITIES, gone.view_of())
+        let last: u64 = host.mech.orbs.len() - 1u64
+        if oi != last { host.mech.orbs[oi] = host.mech.orbs[last] }
+        let _ = try host.mech.orbs.pop()
+    }
+}
+
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+priv fn show_orb(mut slots: Vec<SessionSlot>, o: ExperienceOrb) {
+    let add = encode_add_experience_orb(o.entity_id, o.x, o.y, o.z, o.value.to_i16())
+    send_in_dim(mut slots, o.dim, S2C_ADD_EXPERIENCE_ORB, add.view_of())
+    let motion = encode_set_entity_motion(o.entity_id, o.vx, o.vy, o.vz)
+    send_in_dim(mut slots, o.dim, S2C_SET_ENTITY_MOTION, motion.view_of())
+}
+
+/// The orbs already lying in chunk `cp` of the dimension this client has just been sent.
+///
+/// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
+priv fn send_orbs_in(mut conn: ConnState, host: WorldHost, cp: mc_world.ChunkPos) {
+    for i in 0u64..host.mech.orbs.len() {
+        let o: ExperienceOrb = host.mech.orbs[i]
+        if !o.shown || o.dim != conn.dimension || entity_chunk(o.x, o.z) != cp { continue }
+        let add = encode_add_experience_orb(o.entity_id, o.x, o.y, o.z, o.value.to_i16())
+        send_packet(mut conn, S2C_ADD_EXPERIENCE_ORB, add.view_of())
+    }
+}
+
+/// @derived net/minecraft/world/entity/ExperienceOrb.tick
+priv fn move_orb(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb) {
+    o.vy -= 0.03
+    let near: f64 = 64.0
+    let pull: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != o.dim { continue }
+        if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
+        let dx: f64 = slots[si].conn.x - o.x
+        let dy: f64 = slots[si].conn.y + 0.81 - o.y
+        let dz: f64 = slots[si].conn.z - o.z
+        let far: f64 = dx * dx + dy * dy + dz * dz
+        if far >= near || far < 0.000001 { continue }
+        near = far
+        let long: f64 = std.f64.sqrt(far)
+        let tug: f64 = (1.0 - long / 8.0) * (1.0 - long / 8.0) * 0.1 / long
+        pull = (dx * tug, dy * tug, dz * tug)
+    }
+    let (px, py, pz): (f64, f64, f64) = pull
+    o.vx += px
+    o.vy += py
+    o.vz += pz
+    if open_air(host, o.x + o.vx, o.y + 0.1, o.z) { o.x += o.vx } else { o.vx = 0.0 }
+    if open_air(host, o.x, o.y + 0.1, o.z + o.vz) { o.z += o.vz } else { o.vz = 0.0 }
+    let grip: f64 = 0.98
+    if open_air(host, o.x, o.y + o.vy, o.z) {
+        o.y += o.vy
+    } else if o.vy < 0.0 {
+        // It comes to rest on the block below, bouncing a little.
+        o.y = floor_f64_i32(o.y + o.vy).to_f64() + 1.0
+        grip = 0.588
+        o.vy = if o.vy < -0.06 { o.vy * -0.9 } else { 0.0 }
+    } else {
+        o.vy = 0.0
+    }
+    o.vx *= grip
+    o.vy *= 0.98
+    o.vz *= grip
+}
+
+/// A player touching an orb takes one of its count, at most every other tick.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.playerTouch
+priv fn touch_orb(mut slots: Vec<SessionSlot>, mut host: WorldHost, o: ExperienceOrb) -> bool {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != o.dim { continue }
+        if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 || slots[si].conn.orb_wait > 0u8 { continue }
+        if std.f64.abs(slots[si].conn.x - o.x) >= 1.55 || std.f64.abs(slots[si].conn.z - o.z) >= 1.55 { continue }
+        if o.y <= slots[si].conn.y - 1.0 || o.y >= slots[si].conn.y + 2.3 { continue }
+        slots[si].conn.orb_wait = 2u8
+        show_pickup(mut slots, si, o.entity_id, 1)
+        let left: i32 = mend(mut slots[si].conn, mut host.mech, o.value)
+        if left != o.value { sync_inventory(mut slots[si].conn, host) }
+        award_player_xp(mut slots[si].conn, left)
+        return true
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ExperienceOrb.addAdditionalSaveData
+priv fn orb_tags(o: ExperienceOrb) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.with_capacity(4u64)
+    out.push("Health", anvil.NbtTag.Short { v: 5i16 })
+    out.push("Age", anvil.NbtTag.Short { v: o.age.to_i16() })
+    out.push("Value", anvil.NbtTag.Short { v: o.value.to_i16() })
+    out.push("Count", anvil.NbtTag.Int { v: o.count })
+    out
+}
+
+/// @derived net/minecraft/world/entity/ExperienceOrb.readAdditionalSaveData
+priv fn orb_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8) -> ExperienceOrb {
+    ExperienceOrb {
+        entity_id: id,
+        dim,
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        vx: e.vx,
+        vy: e.vy,
+        vz: e.vz,
+        value: (pd_int(tags, "Value") ?? 0i64).to_i32(),
+        count: std.num.max((pd_int(tags, "Count") ?? 1i64).to_i32(), 1),
+        age: (pd_int(tags, "Age") ?? 0i64).to_i32(),
+    }
+}

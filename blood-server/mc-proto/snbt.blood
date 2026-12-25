@@ -1,0 +1,165 @@
+/// The text form of tags that commands take: `{NoAI:1b,Pos:[0.0,64.0,0.0]}`.
+///
+/// @derived net/minecraft/nbt/TagParser
+namespace mc_proto
+
+priv const SNBT_DEPTH: u64 = 64u64
+
+/// The compound `text` spells, or nothing when it is not one from end to end.
+///
+/// @derived net/minecraft/nbt/TagParser.parseTag
+pub fn read_snbt(text: str) -> Option<anvil.NbtCompound> {
+    let at: u64 = 0u64
+    let found: Option<anvil.NbtTag> = snbt_value(text, mut at, 0u64)
+    snbt_gap(text, mut at)
+    if at != text.len() { return .None }
+    if found is .Some(tag) && tag is .Compound { compound } { return .Some(compound.clone()) }
+    .None
+}
+
+/// @derived com/mojang/brigadier/StringReader.skipWhitespace
+priv fn snbt_gap(text: str, mut at: u64) {
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\n') { at += 1u64 }
+}
+
+/// Steps over `want` if it comes next.
+///
+/// @derived com/mojang/brigadier/StringReader.expect
+priv fn snbt_take(text: str, mut at: u64, want: u8) -> bool {
+    snbt_gap(text, mut at)
+    if at >= text.len() || text.byte(at) != want { return false }
+    at += 1u64
+    true
+}
+
+/// @derived net/minecraft/nbt/TagParser.readValue
+priv fn snbt_value(text: str, mut at: u64, depth: u64) -> Option<anvil.NbtTag> {
+    if depth > SNBT_DEPTH { return .None }
+    if snbt_take(text, mut at, '{') { return snbt_compound(text, mut at, depth) }
+    if snbt_take(text, mut at, '[') { return snbt_list(text, mut at, depth) }
+    if at >= text.len() { return .None }
+    let quoted: bool = text.byte(at) == '"' || text.byte(at) == '\''
+    let .Some(word) = snbt_word(text, mut at) else { return .None }
+    if quoted { return .Some(anvil.NbtTag.String { v: word }) }
+    .Some(snbt_plain(word))
+}
+
+/// @derived net/minecraft/nbt/TagParser.readStruct
+priv fn snbt_compound(text: str, mut at: u64, depth: u64) -> Option<anvil.NbtTag> {
+    let out = anvil.NbtCompound.new()
+    let open: bool = !snbt_take(text, mut at, '}')
+    while open {
+        snbt_gap(text, mut at)
+        let .Some(key) = snbt_word(text, mut at) else { return .None }
+        if key.is_empty() || !snbt_take(text, mut at, ':') { return .None }
+        let .Some(value) = snbt_value(text, mut at, depth + 1u64) else { return .None }
+        out.set(key, value.clone())
+        if snbt_take(text, mut at, '}') { open = false } else if !snbt_take(text, mut at, ',') { return .None }
+    }
+    .Some(anvil.NbtTag.Compound { compound: move out })
+}
+
+/// A list, or with `B;`, `I;` or `L;` in front an array of numbers.
+///
+/// @derived net/minecraft/nbt/TagParser.readListTag
+priv fn snbt_list(text: str, mut at: u64, depth: u64) -> Option<anvil.NbtTag> {
+    snbt_gap(text, mut at)
+    let array: u8 = if at + 1u64 < text.len() && text.byte(at + 1u64) == ';' { text.byte(at) } else { 0u8 }
+    if array != 0u8 { at += 2u64 }
+    let items: Vec<anvil.NbtTag> = []
+    let kind: u8 = 0u8
+    let open: bool = !snbt_take(text, mut at, ']')
+    while open {
+        let .Some(value) = snbt_value(text, mut at, depth + 1u64) else { return .None }
+        if !items.is_empty() && value.id() != kind { return .None }
+        kind = value.id()
+        items.push(value.clone())
+        if snbt_take(text, mut at, ']') { open = false } else if !snbt_take(text, mut at, ',') { return .None }
+    }
+    if array == 0u8 { return .Some(anvil.NbtTag.List { list: anvil.NbtList.new(kind, move items) }) }
+    let numbers: Vec<i64> = []
+    for t in items.view_of() {
+        match t {
+            .Byte { v } => numbers.push(v.to_i64()),
+            .Int { v } => numbers.push(v.to_i64()),
+            .Long { v } => numbers.push(v),
+            _ => return .None,
+        }
+    }
+    if array == 'I' {
+        let ints: Vec<i32> = []
+        for n in numbers.view_of() { ints.push(n.to_i32()) }
+        return .Some(anvil.NbtTag.IntArray { items: move ints })
+    }
+    if array == 'L' { return .Some(anvil.NbtTag.LongArray { items: move numbers }) }
+    if array != 'B' { return .None }
+    let bytes: Vec<i8> = []
+    for n in numbers.view_of() {
+        if n < -128i64 || n > 127i64 { return .None }
+        bytes.push(n.to_i8())
+    }
+    .Some(anvil.NbtTag.ByteArray { items: move bytes })
+}
+
+/// A quoted string, or a run of the characters stock leaves unquoted.
+///
+/// @derived com/mojang/brigadier/StringReader.readString
+priv fn snbt_word(text: str, mut at: u64) -> Option<str> {
+    if at >= text.len() { return .None }
+    let first: u8 = text.byte(at)
+    if first == '"' || first == '\'' {
+        at += 1u64
+        let out = std.bytes.Bytes.new()
+        while at < text.len() && text.byte(at) != first {
+            if text.byte(at) == '\\' {
+                at += 1u64
+                if at >= text.len() { return .None }
+            }
+            out.push_byte(text.byte(at))
+            at += 1u64
+        }
+        if at >= text.len() { return .None }
+        at += 1u64
+        let word: Option<str> = try out.to_str()
+        return word
+    }
+    let from: u64 = at
+    while at < text.len() && snbt_unquoted(text.byte(at)) { at += 1u64 }
+    if at == from { return .None }
+    .Some(text[from..at].clone())
+}
+
+/// @derived com/mojang/brigadier/StringReader.isAllowedInUnquotedString
+priv fn snbt_unquoted(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == '+'
+}
+
+/// What an unquoted word means: a number by its suffix, true or false, or else a string.
+///
+/// @derived net/minecraft/nbt/TagParser.type
+priv fn snbt_plain(word: str) -> anvil.NbtTag {
+    if word == "true" { return anvil.NbtTag.Byte { v: 1i8 } }
+    if word == "false" { return anvil.NbtTag.Byte { v: 0i8 } }
+    let bare: str = if word.starts_with("+") { word[1u64..word.len()].clone() } else { word.clone() }
+    if bare.is_empty() { return anvil.NbtTag.String { v: word.clone() } }
+    let last: u8 = bare.byte(bare.len() - 1u64) | 32u8
+    let body: str = bare[0u64..bare.len() - 1u64].clone()
+    let whole: Option<i64> = try std.num.parse_i64(bare)
+    if whole is .Some(n) && n >= -2147483648i64 && n <= 2147483647i64 { return anvil.NbtTag.Int { v: n.to_i32() } }
+    let cut: Option<i64> = try std.num.parse_i64(body)
+    if cut is .Some(n) {
+        if last == 'b' && n >= -128i64 && n <= 127i64 { return anvil.NbtTag.Byte { v: n.to_i8() } }
+        if last == 's' && n >= -32768i64 && n <= 32767i64 { return anvil.NbtTag.Short { v: n.to_i16() } }
+        if last == 'l' { return anvil.NbtTag.Long { v: n } }
+    }
+    // Letters sort after the digits, the sign and the point.
+    if bare.byte(0u64) > '9' { return anvil.NbtTag.String { v: word.clone() } }
+    let part: Option<f64> = try std.num.parse_f64(body)
+    if part is .Some(n) {
+        if last == 'f' { return anvil.NbtTag.Float { v: n.to_f32() } }
+        if last == 'd' { return anvil.NbtTag.Double { v: n } }
+    }
+    let real: Option<f64> = try std.num.parse_f64(bare)
+    if real is .Some(n) && bare.contains(".") { return anvil.NbtTag.Double { v: n } }
+    anvil.NbtTag.String { v: word.clone() }
+}

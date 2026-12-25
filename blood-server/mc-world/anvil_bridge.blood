@@ -734,6 +734,7 @@ pub fn is_managed_entity_id_str(id: str) -> bool {
         | "minecraft:cat"
         | "minecraft:arrow"
         | "minecraft:trident"
+        | "minecraft:experience_orb"
         | "minecraft:item" => true,
         _ => false,
     }
@@ -754,6 +755,11 @@ priv fn float_pair_tag(a: f32, b: f32) -> anvil.NbtTag {
     anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move items) }
 }
 
+/// Shots and orbs, whose own tags say everything: `Health` is not a float on them, if there at all.
+///
+/// @derived net/minecraft/world/entity/Entity.addAdditionalSaveData
+priv fn has_no_life(id: str) -> bool { id == "minecraft:arrow" || id == "minecraft:trident" || id == "minecraft:experience_orb" }
+
 priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
     if rec.preserved_nbt.len() > 0u64 {
         if (try anvil.decode_nbt(rec.preserved_nbt.view_of())) is .Ok(root) {
@@ -765,7 +771,7 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
             for i in 0u64..rec.extra.entries.len() {
                 c.set(rec.extra.entries[i].name.clone(), rec.extra.entries[i].tag.clone())
             }
-            if rec.entity_id_str == "minecraft:arrow" || rec.entity_id_str == "minecraft:trident" {
+            if has_no_life(rec.entity_id_str) {
             } else if rec.entity_id_str != "minecraft:item" {
                 c.set("Health", anvil.NbtTag.Float { v: rec.health })
                 // Effects that have run out must not come back from what was read.
@@ -810,7 +816,7 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
         c.push("Item", anvil.NbtTag.Compound { compound: move it })
         c.push("Age", anvil.NbtTag.Short { v: 0i16 })
         c.push("PickupDelay", anvil.NbtTag.Short { v: 10i16 })
-    } else if rec.entity_id_str != "minecraft:arrow" && rec.entity_id_str != "minecraft:trident" {
+    } else if !has_no_life(rec.entity_id_str) {
         c.push("Health", anvil.NbtTag.Float { v: rec.health })
     }
     for i in 0u64..rec.extra.entries.len() {
@@ -844,7 +850,7 @@ pub fn patch_entities_chunk_nbt(
                         let keep = false
                         if ent_list.items[i] is .Compound { compound: ec } {
                             let id_str: str = compound_str_or(ec, "id", "")
-                            if id_str != "" && (if only_items { id_str != "minecraft:item" && id_str != "minecraft:arrow" && id_str != "minecraft:trident" } else { !is_managed_entity_id_str(id_str) }) {
+                            if id_str != "" && (if only_items { id_str != "minecraft:item" && !has_no_life(id_str) } else { !is_managed_entity_id_str(id_str) }) {
                                 keep = true
                             }
                         }

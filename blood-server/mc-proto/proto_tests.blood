@@ -1076,6 +1076,7 @@ priv fn run_phase5_block_entities_and_combat(
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
     assert host.mobs.find_index_by_id(cow_eid).is_none()
     assert host.drops.items.len() >= drops_before + 2u64
+    for _ in 0u64..40u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert slots[0].conn.xp_total >= 3
 
     // 4. Food eating (UseItem 0x39) & survival hunger regen
@@ -1465,6 +1466,10 @@ priv fn run_phase7_survival_features(
 
     // 3. Protocol-767 Villager Trading: Interact(0) -> OpenScreen(type=19) + MerchantOffers(0x2D) + SelectTrade(0x2D) + Trade click!
     let vil_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_VILLAGER, slots[0].conn.x + 2.0, slots[0].conn.y, slots[0].conn.z)
+    let farmer = VillagerTradeState.new()
+    farmer.job = 5
+    farmer.trades.push(MerchantTrade { cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 }, cost_b: ItemStack.empty(), output: ItemStack { item_id: ITEM_BREAD, count: 6 }, uses: 0, max_uses: 16, xp: 1, price_multiplier: 0.05f32 })
+    host.mech.villagers.insert(vil_eid, move farmer)
     let cow_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_COW, slots[0].conn.x + 3.0, slots[0].conn.y, slots[0].conn.z)
     if host.mobs.find_index_by_id(cow_eid) is .Some(cmi) {
         let _ = host.mobs.damage_mob(cmi, 4.0f32, 0.0, 0.0, 0.0) // 10 -> 6 HP
@@ -1489,11 +1494,7 @@ priv fn run_phase7_survival_features(
     let saw_m_open = false
     let saw_m_offers = false
     for i in 0u64..mframes.len() {
-        if mframes[i].packet_id == S2C_OPEN_SCREEN {
-            let (_w, p1) = read_varint(mframes[i].payload.view_of(), 0u64)?
-            let (wtype, _) = read_varint(mframes[i].payload.view_of(), p1)?
-            if wtype == WINDOW_TYPE_MERCHANT { saw_m_open = true }
-        }
+        if mframes[i].packet_id == S2C_OPEN_SCREEN { saw_m_open = mframes[i].payload[1] == 19u8 }
         if mframes[i].packet_id == S2C_MERCHANT_OFFERS { saw_m_offers = true }
     }
     assert saw_m_open && saw_m_offers
@@ -1510,8 +1511,7 @@ priv fn run_phase7_survival_features(
     actions.clear()
     process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
-    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_BREAD) == 6
-    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_EMERALD) == 3
+    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_BREAD) == 6 && hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_EMERALD) == 3
 
     // 4. Protocol-767 Anvil Rename & Repair (`OpenScreen type=8` + `RenameItem 0x2A`)
     let anvil_p = mc_world.BlockPos { x: 2, y: 65, z: 0 }
@@ -1576,7 +1576,7 @@ test "Phase 7 entities/r.*.mca persistence, random ticks & weather cycle, blood-
         let found_hurt_cow = false
         for i in 0u64..host2.mobs.len() {
             if mv.alive[i] == 0u8 { continue }
-            if mv.kind[i] == mc_tick.MOB_KIND_VILLAGER { found_vil = true }
+            if host2.mech.villagers.get_view(mv.id[i]) is .Some(v) && v.job == 5 && v.trades.len() == 1u64 && v.trades[0].uses == 1 { found_vil = true }
             if mv.kind[i] == mc_tick.MOB_KIND_COW && mv.health[i] == 6.0f32 { found_hurt_cow = true }
         }
         host2.release()

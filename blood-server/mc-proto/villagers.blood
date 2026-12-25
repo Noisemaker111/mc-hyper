@@ -1,0 +1,453 @@
+/// Villagers: what each does for a living, what it offers for that, how it rises, and how all of it
+/// is stored and shown.
+///
+/// @derived net/minecraft/world/entity/npc/Villager
+namespace mc_proto
+
+priv const MOB_FLAG_NO_AI: u8 = 1u8
+/// How far an unemployed villager looks for a workstation, and how often one of them does.
+priv const JOB_REACH: i32 = 16
+priv const JOB_REACH_UP: i32 = 4
+priv const JOB_EVERY_TICKS: i64 = 100i64
+priv const RISE_TICKS: i32 = 40
+
+/// @derived net/minecraft/world/item/trading/MerchantOffer
+@derive(Copy, Eq, Show)
+pub struct MerchantTrade {
+    pub cost_a: ItemStack
+    pub cost_b: ItemStack
+    pub output: ItemStack
+    pub uses: i32
+    pub max_uses: i32
+    pub xp: i32
+    pub price_multiplier: f32
+}
+
+/// @derived net/minecraft/world/entity/npc/VillagerData
+pub struct VillagerTradeState {
+    /// Its place in `VILLAGER_JOBS_1211`; 0 has none.
+    pub job: i32
+    /// Its place in `VILLAGER_TYPES_1211`.
+    pub kind: i32
+    pub level: i32
+    pub xp: i32
+    pub trades: Vec<MerchantTrade>
+    /// Ticks until it takes the level it has earned.
+    pub rising: i32 = 0
+    /// Somebody has just traded with it.
+    pub thanks: bool = false
+    /// The workstation it took its job from, while the server runs.
+    pub site: Option<mc_world.BlockPos> = .None
+}
+
+/// A villager of the plains without a job.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.<init>
+pub fn VillagerTradeState.new() -> VillagerTradeState {
+    VillagerTradeState { job: 0, kind: 2, level: 1, xp: 0, trades: [] }
+}
+
+/// @derived net/minecraft/core/Registry.getKey
+priv fn registry_word(words: str, at: i32) -> str {
+    let all = words.split(" ")
+    if at < 0 || at.to_u64() >= all.len() { return all[0].clone() }
+    all[at.to_u64()].clone()
+}
+
+/// @derived net/minecraft/core/Registry.getId
+priv fn place_of(words: str, name: str) -> i32 {
+    let short: str = name.replace("minecraft:", "")
+    let at: i32 = 0
+    for w in words.split(" ") {
+        if w == short { return at }
+        at += 1
+    }
+    0
+}
+
+/// @derived net/minecraft/world/entity/npc/VillagerProfession.name
+pub fn villager_job_name(job: i32) -> str { registry_word(VILLAGER_JOBS_1211, job) }
+
+/// @derived java/lang/Integer.parseInt
+priv fn table_number(text: str) -> i32 {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    (n ?? 0i64).to_i32()
+}
+
+/// `item,count` of a row of the trades table; nothing for an empty one.
+///
+/// @derived net/minecraft/world/item/trading/ItemCost
+priv fn table_stack(text: str) -> ItemStack {
+    let parts = text.split(",")
+    if parts.len() != 2u64 { return ItemStack.empty() }
+    ItemStack { item_id: table_number(parts[0]), count: table_number(parts[1]) }
+}
+
+/// Two more offers of the villager's own level, drawn without repeats.
+///
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.addOffersFromItemListings
+priv fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
+    let rows: Vec<str> = []
+    for line in VILLAGER_TRADES_1211.split("\n") {
+        if line.starts_with("${v.job}|${v.level}|") { rows.push(line.clone()) }
+    }
+    let added: i32 = 0
+    while added < 2 && !rows.is_empty() {
+        let at: u64 = java_next_int(mut r, rows.len().to_i64().to_i32()).to_u64()
+        let row = rows[at].split("|")
+        rows[at] = rows[rows.len() - 1u64].clone()
+        let _ = try rows.pop()
+        let price: ItemStack = table_stack(row[2])
+        let sold: ItemStack = table_stack(row[4])
+        if row[8] == "1" {
+            let strength: i32 = 5 + java_next_int(mut r, 15)
+            set_enchants(mut sold.data, table_enchantments(mut r, sold.item_id, strength).view_of())
+            price.count = std.num.min(price.count + strength, 64)
+        }
+        let steep: f64 = std.num.parse_f64(row[7]) catch { std.Malformed { .. } => 0.05 }
+        v.trades.push(MerchantTrade {
+            cost_a: price,
+            cost_b: table_stack(row[3]),
+            output: sold,
+            uses: 0,
+            max_uses: table_number(row[5]),
+            xp: table_number(row[6]),
+            price_multiplier: steep.to_f32(),
+        })
+        added += 1
+    }
+}
+
+/// @derived net/minecraft/world/entity/Entity.random
+priv fn villager_random(mut host: WorldHost) -> JavaRandom {
+    JavaRandom.new((mech_next_u64(mut host.mech) >> 33u64).to_i64().to_i32())
+}
+
+/// Draws a villager's first offers the first time they are asked for; false when it has nothing to
+/// offer.
+///
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.getOffers
+pub fn ready_offers(mut host: WorldHost, villager_eid: i32) -> bool {
+    let v: VillagerTradeState = host.mech.villagers.remove(villager_eid) ?? VillagerTradeState.new()
+    if v.trades.is_empty() {
+        let r = villager_random(mut host)
+        add_offers(mut v, mut r)
+    }
+    let any: bool = !v.trades.is_empty()
+    host.mech.villagers.insert(villager_eid, move v)
+    any
+}
+
+/// The experience a villager needs to leave `level`.
+///
+/// @derived net/minecraft/world/entity/npc/VillagerData.getMaxXpPerLevel
+priv fn level_ends_at(level: i32) -> i32 {
+    match level {
+        1 => 10,
+        2 => 70,
+        3 => 150,
+        4 => 250,
+        _ => 2147483647,
+    }
+}
+
+/// What a trade earns: the villager its experience, and the player an orb of three to six, five more
+/// when the villager is about to rise.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.rewardTradeXp
+pub fn reward_trade(mut host: WorldHost, villager_eid: i32, mut v: VillagerTradeState, earned: i32) {
+    v.xp += earned
+    v.thanks = true
+    let value: i32 = 3 + (mech_next_u64(mut host.mech) >> 62u64).to_u32().to_i32()
+    if v.xp >= level_ends_at(v.level) {
+        v.rising = RISE_TICKS
+        value += 5
+    }
+    if host.mobs.find_index_by_id(villager_eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        drop_orb(mut host.mech, DIM_OVERWORLD, x, y + 0.5, z, value)
+    }
+}
+
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.isTrading
+priv fn is_trading(slots: Vec<SessionSlot>, villager_eid: i32) -> bool {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.open_container_kind == CONTAINER_MERCHANT && slots[i].conn.open_merchant_eid == villager_eid { return true }
+    }
+    false
+}
+
+/// Which job the workstation `name` gives, 0 for any other block.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiTypes.bootstrap
+priv fn job_of_block(name: str) -> i32 {
+    let job: str = match name {
+        "minecraft:blast_furnace" => "armorer",
+        "minecraft:smoker" => "butcher",
+        "minecraft:cartography_table" => "cartographer",
+        "minecraft:brewing_stand" => "cleric",
+        "minecraft:composter" => "farmer",
+        "minecraft:barrel" => "fisherman",
+        "minecraft:fletching_table" => "fletcher",
+        "minecraft:cauldron" | "minecraft:water_cauldron" | "minecraft:lava_cauldron" | "minecraft:powder_snow_cauldron" => "leatherworker",
+        "minecraft:lectern" => "librarian",
+        "minecraft:stonecutter" => "mason",
+        "minecraft:loom" => "shepherd",
+        "minecraft:smithing_table" => "toolsmith",
+        "minecraft:grindstone" => "weaponsmith",
+        _ => return 0,
+    }
+    place_of(VILLAGER_JOBS_1211, job)
+}
+
+/// The nearest workstation around a villager that no other has.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/AcquirePoi.create
+priv fn find_job(host: WorldHost, x: f64, y: f64, z: f64, taken: Set<mc_world.BlockPos>) -> Option<(i32, mc_world.BlockPos)> {
+    let (cx, cy, cz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z))
+    let best: Option<(i32, mc_world.BlockPos)> = .None
+    let near: i32 = 2147483647
+    for dy in -JOB_REACH_UP..=JOB_REACH_UP {
+        for dz in -JOB_REACH..=JOB_REACH {
+            for dx in -JOB_REACH..=JOB_REACH {
+                let far: i32 = dx * dx + dy * dy + dz * dz
+                if far >= near { continue }
+                let pos = mc_world.BlockPos { x: cx + dx, y: cy + dy, z: cz + dz }
+                let state: u16 = get_block_or_air(host, pos)
+                if state == mc_world.AIR_STATE { continue }
+                let job: i32 = job_of_block(worldgen.state_id_to_block_name_1211(state))
+                if job == 0 || taken.contains(pos) { continue }
+                near = far
+                best = .Some((job, pos))
+            }
+        }
+    }
+    best
+}
+
+/// Unemployed villagers take the jobs of the workstations around them, as those a village is built
+/// with do in stock. Stock lets one look 48 blocks and walk there first.
+///
+/// @derived net/minecraft/world/entity/ai/behavior/AssignProfessionFromJobSite.create
+priv fn give_jobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let idle: Vec<i32> = []
+    let taken: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] == 0u8 || mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER { continue }
+        let job: i32 = 0
+        if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) {
+            job = v.job
+            if v.site is .Some(p) { let _ = taken.insert(p) }
+        }
+        if job == 0 && mv.no_ai[mi] == 0u8 { idle.push(mv.id[mi]) }
+    }
+    if idle.is_empty() { return }
+    // One a turn: a look around is ten thousand blocks.
+    let eid: i32 = idle[(host.world_age / JOB_EVERY_TICKS).to_u64() % idle.len()]
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    let at = host.mobs.mobs.view_of()
+    let .Some((job, site)) = find_job(host, at.x[mi], at.y[mi], at.z[mi], taken) else { return }
+    let v: VillagerTradeState = host.mech.villagers.remove(eid) ?? VillagerTradeState.new()
+    v.job = job
+    v.site = .Some(site)
+    v.trades.clear()
+    host.mech.villagers.insert(eid, move v)
+    host.entities_dirty = true
+    show_villager(mut slots, host, mi)
+    let event = encode_entity_event(eid, 14u8)
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, event.view_of())
+}
+
+/// Thanks after a trade, and the level a villager has earned once nobody is trading with it.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.customServerAiStep
+pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.world_age % JOB_EVERY_TICKS == 0i64 { give_jobs(mut slots, mut host) }
+    for i in 0u64..slots.len() {
+        let eid: i32 = slots[i].conn.last_merchant
+        if !slots[i].active || eid == 0 { continue }
+        let .Some(mi) = host.mobs.find_index_by_id(eid) else {
+            slots[i].conn.last_merchant = 0
+            continue
+        }
+        if host.mobs.mobs.view_of().no_ai[mi] != 0u8 { continue }
+        let trading: bool = is_trading(slots, eid)
+        let .Some(v) = host.mech.villagers.remove(eid) else { continue }
+        let thanks: bool = v.thanks
+        v.thanks = false
+        let risen: bool = v.rising == 1 && !trading
+        if v.rising > 0 && !trading { v.rising -= 1 }
+        if risen {
+            v.level += 1
+            let r = villager_random(mut host)
+            add_offers(mut v, mut r)
+        }
+        if v.rising == 0 && !trading { slots[i].conn.last_merchant = 0 }
+        host.mech.villagers.insert(eid, move v)
+        if thanks {
+            let event = encode_entity_event(eid, 14u8)
+            broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, event.view_of())
+        }
+        if risen {
+            host.entities_dirty = true
+            show_villager(mut slots, host, mi)
+            add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: EFFECT_REGENERATION, amplifier: 0, ticks: 200 })
+        }
+    }
+}
+
+/// A mob that never acts (index 15, `BYTE`) and a villager's clothes (index 18, `VILLAGER_DATA`);
+/// empty when there is nothing to say.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.defineSynchedData
+pub fn mob_nature_packet(host: WorldHost, mi: u64) -> Vec<u8> {
+    let mv = host.mobs.mobs.view_of()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let said = false
+    write_varint(mut out, mv.id[mi])
+    if mv.no_ai[mi] != 0u8 {
+        out.push_byte(15u8)
+        write_varint(mut out, 0)
+        out.push_byte(MOB_FLAG_NO_AI)
+        said = true
+    }
+    if mv.kind[mi] == mc_tick.MOB_KIND_VILLAGER && host.mech.villagers.get_view(mv.id[mi]) is .Some(v) {
+        if v.job != 0 || v.kind != 2 || v.level != 1 {
+            out.push_byte(18u8)
+            write_varint(mut out, 19)
+            write_varint(mut out, v.kind)
+            write_varint(mut out, v.job)
+            write_varint(mut out, v.level)
+            said = true
+        }
+    }
+    if !said { return [] }
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.setVillagerData
+priv fn show_villager(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let pkt = mob_nature_packet(host, mi)
+    if !pkt.is_empty() { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of()) }
+}
+
+// ---- storage ----
+
+/// @derived net/minecraft/nbt/CompoundTag.getCompound
+priv fn tag_compound(c: anvil.NbtCompound, key: str) -> anvil.NbtCompound {
+    if c.find_index(key) is .Some(i) && c.entries[i].tag is .Compound { compound } { return compound.clone() }
+    anvil.NbtCompound.new()
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.readAdditionalSaveData
+pub fn villager_from_tags(tags: anvil.NbtCompound, mut books: BookStore) -> VillagerTradeState {
+    let v = VillagerTradeState.new()
+    let data = tag_compound(tags, "VillagerData")
+    if !data.is_empty() {
+        v.job = place_of(VILLAGER_JOBS_1211, pd_str(data, "profession"))
+        if data.contains("type") { v.kind = place_of(VILLAGER_TYPES_1211, pd_str(data, "type")) }
+        v.level = std.num.clamp((pd_int(data, "level") ?? 1i64).to_i32(), 1, 5)
+    }
+    v.xp = (pd_int(tags, "Xp") ?? 0i64).to_i32()
+    let offers = tag_compound(tags, "Offers")
+    let .Some(at) = offers.find_index("Recipes") else { return v }
+    let .List { list } = offers.entries[at].tag else { return v }
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        let sold: ItemStack = read_slot(tag_compound(c, "sell"), mut books)
+        let price: ItemStack = read_slot(tag_compound(c, "buy"), mut books)
+        if sold.is_empty() || price.is_empty() { continue }
+        v.trades.push(MerchantTrade {
+            cost_a: price,
+            cost_b: read_slot(tag_compound(c, "buyB"), mut books),
+            output: sold,
+            uses: (pd_int(c, "uses") ?? 0i64).to_i32(),
+            max_uses: (pd_int(c, "maxUses") ?? 4i64).to_i32(),
+            xp: (pd_int(c, "xp") ?? 1i64).to_i32(),
+            price_multiplier: (pd_float(c, "priceMultiplier") ?? 0.0).to_f32(),
+        })
+    }
+    v
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+priv fn stack_tag(item: ItemStack, books: BookStore) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(3u64)
+    c.push("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(item.item_id)}" })
+    c.push("count", anvil.NbtTag.Int { v: item.count })
+    if item.data != (ItemData {}) {
+        let comps = anvil.NbtCompound.with_capacity(2u64)
+        push_item_data(mut comps, item, books)
+        c.push("components", anvil.NbtTag.Compound { compound: move comps })
+    }
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.addAdditionalSaveData
+pub fn push_villager_tags(mut out: anvil.NbtCompound, v: VillagerTradeState, books: BookStore) {
+    let data = anvil.NbtCompound.with_capacity(3u64)
+    data.push("type", anvil.NbtTag.String { v: "minecraft:${registry_word(VILLAGER_TYPES_1211, v.kind)}" })
+    data.push("profession", anvil.NbtTag.String { v: "minecraft:${villager_job_name(v.job)}" })
+    data.push("level", anvil.NbtTag.Int { v: v.level })
+    out.push("VillagerData", anvil.NbtTag.Compound { compound: move data })
+    out.push("Xp", anvil.NbtTag.Int { v: v.xp })
+    if v.trades.is_empty() { return }
+    let rows: Vec<anvil.NbtTag> = []
+    for i in 0u64..v.trades.len() {
+        let t: MerchantTrade = v.trades[i]
+        let c = anvil.NbtCompound.with_capacity(10u64)
+        c.push("buy", stack_tag(t.cost_a, books))
+        if !t.cost_b.is_empty() { c.push("buyB", stack_tag(t.cost_b, books)) }
+        c.push("sell", stack_tag(t.output, books))
+        c.push("uses", anvil.NbtTag.Int { v: t.uses })
+        c.push("maxUses", anvil.NbtTag.Int { v: t.max_uses })
+        c.push("rewardExp", anvil.NbtTag.Byte { v: 1i8 })
+        c.push("xp", anvil.NbtTag.Int { v: t.xp })
+        c.push("priceMultiplier", anvil.NbtTag.Float { v: t.price_multiplier })
+        c.push("specialPrice", anvil.NbtTag.Int { v: 0 })
+        c.push("demand", anvil.NbtTag.Int { v: 0 })
+        rows.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    let offers = anvil.NbtCompound.with_capacity(1u64)
+    offers.push("Recipes", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move rows) })
+    out.push("Offers", anvil.NbtTag.Compound { compound: move offers })
+}
+
+/// What a mob's own tags say of it beyond where it stands: whether it acts, what it carries, and a
+/// villager's trade.
+///
+/// @derived net/minecraft/world/entity/Mob.readAdditionalSaveData
+pub fn read_mob_nature(tags: anvil.NbtCompound, eid: i32, mut mobs: mc_tick.MobPool, mut mech: MechanicalState, mut books: BookStore) {
+    let .Some(mi) = mobs.find_index_by_id(eid) else { return }
+    let carried: Vec<ActiveEffect> = []
+    read_effects(tags, mut carried)
+    for c in carried.view_of() { mech.mob_effects.push(MobEffect { mob_id: eid, e: c }) }
+    if mobs.mobs.view_of().kind[mi] == mc_tick.MOB_KIND_VILLAGER { mech.villagers.insert(eid, villager_from_tags(tags, mut books)) }
+    let scale: f32 = mob_speed_scale(mech.mob_effects.view_of(), eid)
+    let mv = mobs.mobs.view_of_mut()
+    mv.speed_scale[mi] = scale
+    mv.no_ai[mi] = if (pd_int(tags, "NoAI") ?? 0i64) != 0i64 { 1u8 } else { 0u8 }
+}
+
+/// A `/summon` with tags: the mob takes them, and keeps the ones this server does not know for when
+/// it is saved.
+///
+/// @derived net/minecraft/server/commands/SummonCommand.createEntity
+pub fn dress_summoned(mut host: WorldHost, eid: i32, kind: str, command: str) {
+    let at: u64 = command.find("{") catch { NotFound => return }
+    let .Some(tags) = read_snbt(command[at..command.len()].clone()) else { return }
+    tags.set("id", anvil.NbtTag.String { v: "minecraft:$kind" })
+    if !tags.contains("UUID") {
+        let own: Vec<i32> = [0x4D43_4859, 0x4000_1211, eid, eid ^ 0x5A5A_1357]
+        tags.push("UUID", anvil.NbtTag.IntArray { items: move own })
+    }
+    read_mob_nature(tags, eid, mut host.mobs, mut host.mech, mut host.books)
+    if pd_float(tags, "Health") is .Some(h) && h > 0.0 && host.mobs.find_index_by_id(eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.health[mi] = h.to_f32()
+    }
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move tags }))
+}

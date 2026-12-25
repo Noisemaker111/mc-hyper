@@ -4,130 +4,6 @@ namespace mc_proto
 
 pub const STATION_SLOT_COUNT: u64 = 3u64 // slots 0, 1 (inputs) + slot 2 (output)
 
-@derive(Copy, Eq, Show)
-pub struct MerchantTrade {
-    pub cost_a: ItemStack
-    pub cost_b: ItemStack
-    pub output: ItemStack
-    pub uses: i32
-    pub max_uses: i32
-    pub xp: i32
-    pub price_multiplier: f32
-}
-
-pub struct VillagerTradeState {
-    pub profession_name: str
-    pub level: i32
-    pub xp: i32
-    pub trades: Vec<MerchantTrade>
-}
-
-/// Builds deterministic Vanilla survival trades for a villager `entity_id`.
-pub fn build_default_villager_trades(entity_id: i32) -> VillagerTradeState {
-    let prof_idx: i32 = (if entity_id < 0 { -entity_id } else { entity_id }) % 4
-    let trades = Vec.with_capacity<MerchantTrade>(4u64)
-
-    // Trade 0: universal Emerald -> Bread trade (alive in every Vanilla village!)
-    trades.push(MerchantTrade {
-        cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-        cost_b: ItemStack.empty(),
-        output: ItemStack { item_id: ITEM_BREAD, count: 6 },
-        uses: 0,
-        max_uses: 16,
-        xp: 2,
-        price_multiplier: 0.05f32,
-    })
-
-    let prof_name: str = if prof_idx == 0 {
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_WHEAT, count: 20 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-            uses: 0,
-            max_uses: 16,
-            xp: 2,
-            price_multiplier: 0.05f32,
-        })
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_APPLE, count: 4 },
-            uses: 0,
-            max_uses: 16,
-            xp: 1,
-            price_multiplier: 0.05f32,
-        })
-        "Farmer"
-    } else if prof_idx == 1 {
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_COAL, count: 15 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-            uses: 0,
-            max_uses: 16,
-            xp: 2,
-            price_multiplier: 0.05f32,
-        })
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 3 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_IRON_PICKAXE, count: 1 },
-            uses: 0,
-            max_uses: 12,
-            xp: 5,
-            price_multiplier: 0.2f32,
-        })
-        "Toolsmith"
-    } else if prof_idx == 2 {
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_IRON_INGOT, count: 4 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-            uses: 0,
-            max_uses: 12,
-            xp: 5,
-            price_multiplier: 0.05f32,
-        })
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 2 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_IRON_SWORD, count: 1 },
-            uses: 0,
-            max_uses: 12,
-            xp: 5,
-            price_multiplier: 0.2f32,
-        })
-        "Weaponsmith"
-    } else {
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_TORCH, count: 4 },
-            uses: 0,
-            max_uses: 16,
-            xp: 2,
-            price_multiplier: 0.05f32,
-        })
-        trades.push(MerchantTrade {
-            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 4 },
-            cost_b: ItemStack.empty(),
-            output: ItemStack { item_id: ITEM_ENDER_EYE, count: 1 },
-            uses: 0,
-            max_uses: 12,
-            xp: 10,
-            price_multiplier: 0.2f32,
-        })
-        "Villager"
-    }
-
-    VillagerTradeState {
-        profession_name: move prof_name,
-        level: 1,
-        xp: 0,
-        trades: move trades,
-    }
-}
-
 /// Writes one Protocol-767 `ItemCost` (`VarInt item_id`, `VarInt count`, `VarInt 0` predicates).
 priv fn write_item_cost_1211(mut out: std.bytes.Bytes, st: ItemStack) {
     write_varint(mut out, st.item_id)
@@ -183,13 +59,6 @@ pub fn build_station_window_slots(station_slots: [ItemStack], inv: [ItemStack]) 
     out
 }
 
-/// Ensures villager `entity_id` has a live `VillagerTradeState` in `host.villager_trades`.
-pub fn ensure_villager_trades(mut host: WorldHost, villager_eid: i32) {
-    if !host.villager_trades.contains(villager_eid) {
-        host.villager_trades.insert(villager_eid, build_default_villager_trades(villager_eid))
-    }
-}
-
 priv fn sync_merchant_window(mut conn: ConnState, window_id: u8, books: BookStore) {
     conn.inv_state_id += 1
     let wslots = build_station_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
@@ -218,8 +87,12 @@ pub fn open_villager_trading(
         return false
     }
 
-    ensure_villager_trades(mut host, villager_eid)
-    let .Some(vt) = host.villager_trades.get_view(villager_eid) else {
+    if !ready_offers(mut host, villager_eid) {
+        // Without a job it only shakes its head.
+        note_sound(mut host, DIM_OVERWORLD, (mv.x[midx], mv.y[midx], mv.z[midx]), sound_id("entity.villager.no"), SOURCE_NEUTRAL, (1.0f32, 1.0f32), 0)
+        return false
+    }
+    let .Some(vt) = host.mech.villagers.get_view(villager_eid) else {
         return false
     }
 
@@ -233,7 +106,7 @@ pub fn open_villager_trading(
         slots[actor_idx].conn.station_slots[si] = ItemStack.empty()
     }
 
-    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_MERCHANT, "entity.minecraft.villager.${ascii_lower(vt.profession_name)}")
+    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_MERCHANT, "entity.minecraft.villager.${villager_job_name(vt.job)}")
     send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
     let offers_pkt = encode_merchant_offers(wid.to_i32(), vt, host.books)
     send_packet(mut slots[actor_idx].conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
@@ -243,7 +116,7 @@ pub fn open_villager_trading(
 
 priv fn refresh_merchant_output(mut conn: ConnState, host: WorldHost) {
     conn.station_slots[2] = ItemStack.empty()
-    let .Some(vt) = host.villager_trades.get_view(conn.open_merchant_eid) else {
+    let .Some(vt) = host.mech.villagers.get_view(conn.open_merchant_eid) else {
         return
     }
     if conn.selected_trade_index < 0 || conn.selected_trade_index.to_u64() >= vt.trades.len() {
@@ -278,7 +151,7 @@ pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHos
     }
     conn.station_slots[2] = ItemStack.empty()
 
-    let .Some(vt) = host.villager_trades.get_view(conn.open_merchant_eid) else {
+    let .Some(vt) = host.mech.villagers.get_view(conn.open_merchant_eid) else {
         sync_merchant_window(mut conn, conn.open_window_id, host.books)
         return
     }
@@ -334,13 +207,12 @@ pub fn handle_merchant_container_click(
         }
         let eid: i32 = conn.open_merchant_eid
         let tidx_i: i32 = conn.selected_trade_index
-        let .Some(vt) = host.villager_trades.remove(eid) else {
+        let .Some(vt) = host.mech.villagers.remove(eid) else {
             sync_merchant_window(mut conn, pkt.window_id, host.books)
             return
         }
         let tidx: u64 = tidx_i.to_u64()
         let traded = false
-        let xp_gain: i32 = 0
         if tidx < vt.trades.len() {
             let tr = vt.trades[tidx]
             let can_take: bool = if pkt.mode == 1 {
@@ -370,18 +242,15 @@ pub fn handle_merchant_container_click(
                     conn.carried.count += out_st.count
                 }
                 vt.trades[tidx].uses += 1
-                vt.xp += tr.xp
-                if vt.xp >= 10 && vt.level < 2 { vt.level = 2 }
-                if vt.xp >= 70 && vt.level < 3 { vt.level = 3 }
-                xp_gain = if tr.xp > 0 { tr.xp } else { 1 }
+                reward_trade(mut host, eid, mut vt, tr.xp)
+                conn.last_merchant = eid
                 traded = true
             }
         }
         let offers_pkt = encode_merchant_offers(pkt.window_id.to_i32(), vt, host.books)
-        host.villager_trades.insert(eid, move vt)
+        host.mech.villagers.insert(eid, move vt)
         if traded {
             did(mut conn, "villager_trade", "")
-            award_player_xp(mut conn, xp_gain)
             send_packet(mut conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
         }
         refresh_merchant_output(mut conn, host)
