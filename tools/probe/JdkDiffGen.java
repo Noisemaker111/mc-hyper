@@ -109,6 +109,43 @@ public class JdkDiffGen {
         pool(java.nio.file.attribute.FileAttribute[].class, "new java.nio.file.attribute.FileAttribute<?>[0]");
         pool(java.io.InputStream.class, "new java.io.ByteArrayInputStream(new byte[] {1, 2, 3})");
         pool(java.io.OutputStream.class, "new java.io.ByteArrayOutputStream()");
+        pool(IllegalArgumentException.class, "new IllegalArgumentException(\"m\")");
+        pool(IllegalStateException.class, "new IllegalStateException(\"m\")");
+        pool(AssertionError.class, "new AssertionError(\"m\")");
+        pool(ClassNotFoundException.class, "new ClassNotFoundException(\"m\")");
+        pool(NullPointerException.class, "new NullPointerException(\"m\")");
+        pool(Error.class, "new Error(\"m\")");
+        pool(UnsupportedOperationException.class, "new UnsupportedOperationException(\"m\")");
+        pool(NoSuchMethodException.class, "new NoSuchMethodException(\"m\")");
+        pool(NoSuchFieldException.class, "new NoSuchFieldException(\"m\")");
+        pool(IllegalAccessException.class, "new IllegalAccessException(\"m\")");
+        pool(ClassCastException.class, "new ClassCastException(\"m\")");
+        pool(NumberFormatException.class, "new NumberFormatException(\"m\")");
+        pool(IndexOutOfBoundsException.class, "new IndexOutOfBoundsException(\"m\")");
+        pool(ArithmeticException.class, "new ArithmeticException(\"m\")");
+        pool(ArrayIndexOutOfBoundsException.class, "new ArrayIndexOutOfBoundsException(\"m\")");
+        pool(java.util.NoSuchElementException.class, "new java.util.NoSuchElementException(\"m\")");
+        pool(java.io.FileNotFoundException.class, "new java.io.FileNotFoundException(\"m\")");
+        pool(java.nio.file.NoSuchFileException.class, "new java.nio.file.NoSuchFileException(\"m\")");
+        pool(boolean[].class, "new boolean[] {true, false}");
+        pool(short[].class, "new short[] {2, 1}");
+        pool(float[].class, "new float[] {2, 1}");
+        pool(Class[].class, "new Class<?>[] {String.class}");
+        pool(Parameter.class, "method(\"many\").getParameters()[0]");
+        pool(java.lang.reflect.RecordComponent.class, "Nest.Pair.class.getRecordComponents()[0]");
+        pool(java.lang.reflect.AnnotatedType.class, "method(\"text\").getAnnotatedReturnType()");
+        pool(java.lang.reflect.TypeVariable.class, "method(\"text\").getTypeParameters()[0]");
+        pool(Package.class, "String.class.getPackage()");
+        pool(java.util.Locale.class, "java.util.Locale.ROOT");
+        pool(java.nio.ByteOrder.class, "java.nio.ByteOrder.BIG_ENDIAN");
+        pool(java.nio.CharBuffer.class, "java.nio.CharBuffer.wrap(\"abc\")");
+        pool(java.util.StringJoiner.class, "new java.util.StringJoiner(\",\")");
+        pool(java.util.AbstractMap.SimpleEntry.class, "new java.util.AbstractMap.SimpleEntry<>(\"a\", 1)");
+        pool(java.util.concurrent.ConcurrentSkipListMap.class, "new java.util.concurrent.ConcurrentSkipListMap<>(java.util.Map.of(\"b\", 2, \"a\", 1))");
+        pool(java.util.concurrent.atomic.AtomicIntegerArray.class, "new java.util.concurrent.atomic.AtomicIntegerArray(new int[] {1, 2})");
+        pool(java.util.concurrent.atomic.AtomicLongArray.class, "new java.util.concurrent.atomic.AtomicLongArray(new long[] {1, 2})");
+        pool(java.util.jar.Attributes.class, "new java.util.jar.Attributes()");
+        pool(java.util.logging.LogRecord.class, "new java.util.logging.LogRecord(java.util.logging.Level.INFO, \"m\")");
     }
 
     static Class<?> Function() { return java.util.function.Function.class; }
@@ -133,6 +170,13 @@ public class JdkDiffGen {
                 return Class.forName(name, false, null);
         }
     }
+
+    /** Sample types that would let more methods be generated, printed with `JDKDIFF_LACKS=1`. */
+    static final Map<String, Integer> LACKING = new HashMap<>();
+
+    static void lacks(Class<?> type) { lacks(type.getTypeName()); }
+
+    static void lacks(String why) { LACKING.merge(why, 1, Integer::sum); }
 
     static List<String> samples(Class<?> type) {
         List<String> found = POOL.get(type);
@@ -159,7 +203,7 @@ public class JdkDiffGen {
                 // HotSpot orders the immutable sets and maps differently on every run.
                 if (name.matches("of|copyOf|ofEntries") && (owner == Set.class || owner == Map.class)) { skipped++; continue; }
                 if (SKIP.contains(name) || !Modifier.isPublic(owner.getModifiers()) || owner.getPackageName().startsWith("jdk.internal")
-                        || owner.getPackageName().startsWith("sun.")) { skipped++; continue; }
+                        || owner.getPackageName().startsWith("sun.")) { lacks("(skipped by name, or not public API)"); skipped++; continue; }
                 int[] at = {1};
                 List<Class<?>> params = new ArrayList<>();
                 while (desc.charAt(at[0]) != ')') params.add(parse(desc, at));
@@ -173,14 +217,14 @@ public class JdkDiffGen {
                 } else {
                     for (Method m : owner.getMethods())
                         if (m.getName().equals(name) && Arrays.equals(m.getParameterTypes(), types) && m.getReturnType() == returns) target = m;
-                    if (target == null) { skipped++; continue; }
+                    if (target == null) { lacks("(no public method of that signature)"); skipped++; continue; }
                 }
                 boolean needsReceiver = target instanceof Method m && !Modifier.isStatic(m.getModifiers());
                 List<String> receivers = needsReceiver ? samples(owner) : List.of("");
-                if (receivers == null) { skipped++; continue; }
+                if (receivers == null) { lacks(owner); skipped++; continue; }
                 List<List<String>> choices = new ArrayList<>();
                 for (Class<?> p : params) choices.add(samples(p));
-                if (choices.contains(null)) { skipped++; continue; }
+                if (choices.contains(null)) { for (int i = 0; i < types.length; i++) if (choices.get(i) == null) lacks(types[i]); skipped++; continue; }
                 int variants = receivers.size();
                 for (var c : choices) variants = Math.max(variants, c.size());
                 for (int v = 0; v < variants; v++) {
@@ -200,7 +244,7 @@ public class JdkDiffGen {
                     calls.add(body);
                     names.add(line + " #" + v);
                 }
-            } catch (ReflectiveOperationException | LinkageError e) { skipped++; }
+            } catch (ReflectiveOperationException | LinkageError e) { lacks("(" + e.getClass().getSimpleName() + ")"); skipped++; }
         }
         // Written cases: `owner name ;; statements`.
         for (String line : Files.readAllLines(Path.of(args[3]))) {
@@ -211,6 +255,8 @@ public class JdkDiffGen {
         }
         write(args[1], calls);
         Files.write(Path.of(args[2]), names);
+        if (System.getenv("JDKDIFF_LACKS") != null)
+            LACKING.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(70).forEach(e -> System.out.println(e.getValue() + " " + e.getKey()));
         System.out.println(calls.size() + " calls, " + skipped + " methods not generated");
     }
 
