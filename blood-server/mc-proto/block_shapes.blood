@@ -182,23 +182,55 @@ priv fn shifted(b: Box, by: [f64; 3]) -> Box {
     out
 }
 
+/// Whether a block's own shape depends on who stands there, or is itself on the move.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
+priv fn shape_varies(state: u16) -> bool {
+    let block: i32 = block_number(state)
+    block == BLOCK_ID_SCAFFOLDING || block == BLOCK_ID_POWDER_SNOW || block >= BLOCK_ID_SHULKER_BOX && block <= BLOCK_ID_BLACK_SHULKER_BOX
+}
+
+/// @derived net/minecraft/world/level/block/Blocks
+priv const BLOCK_ID_SCAFFOLDING: i32 = 772
+priv const BLOCK_ID_POWDER_SNOW: i32 = 925
+priv const BLOCK_ID_BLACK_SHULKER_BOX: i32 = 629
+
+/// The blocks from `lo` to `hi`, by x, then z, then y, with one look into their region.
+///
+/// @derived net/minecraft/world/level/BlockCollisions.getChunk
+priv fn states_in(host: WorldHost, dim: u8, lo: mc_world.BlockPos, hi: mc_world.BlockPos) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1)).to_u64())
+    if dim == DIM_OVERWORLD && lo.region_pos() == hi.region_pos() {
+        if host.regions.share_bucket(lo.region_pos()) is .Some(bucket) {
+            Shared.with_mutex(bucket.handle) { mut r =>
+                for x in lo.x..=hi.x { for z in lo.z..=hi.z { for y in lo.y..=hi.y { out.push(r.get_block(mc_world.BlockPos { x, y, z }) catch { _ => mc_world.AIR_STATE }) } } }
+            }
+            bucket.release()
+            return out
+        }
+    }
+    for x in lo.x..=hi.x { for z in lo.z..=hi.z { for y in lo.y..=hi.y { out.push(peek(host, dim, mc_world.BlockPos { x, y, z })) } } }
+    out
+}
+
 /// The solid boxes `area` touches. What changes with who stands there (scaffolding, powder snow)
 /// and what is itself on the move stops nobody here.
 ///
 /// @derived net/minecraft/world/level/CollisionGetter.getBlockCollisions
 priv fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
     let near: Vec<Box> = []
-    for x in floor_f64_i32(area.lo[0u64])..(floor_f64_i32(area.hi[0u64]) + 1) {
-        for z in floor_f64_i32(area.lo[2u64])..(floor_f64_i32(area.hi[2u64]) + 1) {
-            // A fence or wall reaches half a block into the place above it.
-            for y in (floor_f64_i32(area.lo[1u64]) - 1)..(floor_f64_i32(area.hi[1u64]) + 1) {
-                let pos = mc_world.BlockPos { x, y, z }
-                let state: u16 = peek(host, dim, pos)
-                if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING { continue }
-                if shape_word(state) >> 16u32 == 0u32 { continue }
-                let name: str = worldgen.state_id_to_block_name_1211(state)
-                if name == "minecraft:scaffolding" || name == "minecraft:powder_snow" || name.ends_with("shulker_box") { continue }
-                push_boxes(mut near, state, pos, false)
+    // A fence or wall reaches half a block into the place above it.
+    let lo = mc_world.BlockPos { x: floor_f64_i32(area.lo[0u64]), y: floor_f64_i32(area.lo[1u64]) - 1, z: floor_f64_i32(area.lo[2u64]) }
+    let hi = mc_world.BlockPos { x: floor_f64_i32(area.hi[0u64]), y: floor_f64_i32(area.hi[1u64]), z: floor_f64_i32(area.hi[2u64]) }
+    let states: Vec<u16> = states_in(host, dim, lo, hi)
+    let at: u64 = 0u64
+    for x in lo.x..=hi.x {
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                let state: u16 = states[at]
+                at += 1u64
+                if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING || shape_word(state) >> 16u32 == 0u32 || shape_varies(state) { continue }
+                push_boxes(mut near, state, mc_world.BlockPos { x, y, z }, false)
             }
         }
     }
@@ -247,7 +279,10 @@ priv fn slide_all(solids: [Box], body: Box, by: [f64; 3]) -> [f64; 3] {
 /// @derived net/minecraft/world/entity/Entity.collide
 priv fn moved_among(host: WorldHost, dim: u8, body: Box, by: [f64; 3], grounded: bool) -> [f64; 3] {
     let up: f64 = 0.6
-    let solids: Vec<Box> = solids_in(host, dim, stretched(body, by))
+    let path: Box = stretched(body, by)
+    // Straight down, only what is underfoot can stop it.
+    if by[0u64] == 0.0 && by[2u64] == 0.0 && by[1u64] < 0.0 { path.hi[1u64] = body.lo[1u64] + 0.00001 }
+    let solids: Vec<Box> = solids_in(host, dim, path)
     let gone: [f64; 3] = slide_all(solids.view_of(), body, by)
     let landed: bool = by[1u64] < 0.0 && gone[1u64] != by[1u64]
     if gone[0u64] == by[0u64] && gone[2u64] == by[2u64] || !grounded && !landed { return gone }

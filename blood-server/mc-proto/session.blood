@@ -1082,6 +1082,43 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
     visible_pairs
 }
 
+/// What every mob makes up its mind to and where that takes it, once clients have been told how it was.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
+priv fn think_and_move(slots: [SessionSlot], mut host: WorldHost) {
+    // Stock mobs never target a creative, spectating or dead player.
+    let tx: Vec<f64> = []
+    let ty: Vec<f64> = []
+    let tz: Vec<f64> = []
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 1 || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
+        tx.push(slots[i].conn.x)
+        ty.push(slots[i].conn.y)
+        tz.push(slots[i].conn.z)
+    }
+    let tm0: u64 = std.perf.now_ns()
+    let moved_n: u64 = if host.ticking {
+        let _ = host.mobs.tick_zero_alloc(
+            tx.view_of(),
+            ty.view_of(),
+            tz.view_of(),
+            host.seed,
+            true,
+        )
+        let moved: u64 = move_mobs(mut host)
+        start_strolls(mut host)
+        step_gazes(slots, mut host)
+        moved
+    } else {
+        0u64
+    }
+    if moved_n > 0u64 {
+        host.entities_dirty = true
+    }
+    host.metrics.last_mob_tick_ns = std.perf.now_ns() - tm0
+    host.mobs.commit_sent_positions()
+}
+
 /// Steps all `@derive(std.SoA)` mobs via `@budget(max_heap_allocs: 0)` `MobPool.tick_zero_alloc`,
 /// runs AVX2 `std.simd.f64x4` spatial AOI culling (`sweep_track_xz_simd`), and broadcasts
 /// `AddEntity` (0x01), pre-encoded `MoveEntityPosRot` (0x2F), and batched `RemoveEntities` (0x42)
@@ -1109,47 +1146,13 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     }
     let n_play: u64 = play_indices.len()
 
-    // 1. Probe real loaded `.mca` chunk blocks for floor/wall/water collision, then tick
-    //    zero-alloc SoA mob AI (wander, gravity, 1-block step-up, wall avoidance, hostile aggro)
-    // Stock mobs never target a creative, spectating or dead player.
-    let tx: Vec<f64> = []
-    let ty: Vec<f64> = []
-    let tz: Vec<f64> = []
-    for k in 0u64..n_play {
-        let i: u64 = play_indices[k]
-        if slots[i].conn.game_mode == 1 || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
-        tx.push(slots[i].conn.x)
-        ty.push(slots[i].conn.y)
-        tz.push(slots[i].conn.z)
-    }
-    let tm0: u64 = std.perf.now_ns()
-    let moved_n: u64 = if host.ticking {
-        host.probe_mob_terrain()
-        let moved: u64 = host.mobs.tick_zero_alloc(
-            tx.view_of(),
-            ty.view_of(),
-            tz.view_of(),
-            host.seed,
-            true,
-        )
-        start_strolls(mut host)
-        step_gazes(slots.view_of(), mut host)
-        moved
-    } else {
-        0u64
-    }
-    if moved_n > 0u64 {
-        host.entities_dirty = true
-    }
-    host.metrics.last_mob_tick_ns = std.perf.now_ns() - tm0
-
     if n_play == 0u64 {
-        host.mobs.commit_sent_positions()
+        think_and_move(slots.view_of(), mut host)
         host.metrics.last_mob_visible_pairs = 0u64
         return 0u64
     }
 
-    // 2. AVX2 SIMD spatial AOI sweep (n_play x n_mobs)
+    // 1. AVX2 SIMD spatial AOI sweep (n_play x n_mobs)
     let players_soa = mc_tick.Player.SoA.with_capacity(n_play)
     for k in 0u64..n_play {
         let si: u64 = play_indices[k]
@@ -1178,7 +1181,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     )
     host.metrics.last_mob_visible_pairs = vis_pairs
 
-    // 3. Compute union mask of all mobs visible to at least one player
+    // 2. Compute union mask of all mobs visible to at least one player
     host.mob_any_vis.clear()
     for w in 0u64..words {
         let u: u64 = 0u64
@@ -1188,7 +1191,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         host.mob_any_vis.push(u)
     }
 
-    // 4. Pre-encode ONE MoveEntityPosRot (0x2F) frame per visible moved mob (shared across all viewers!)
+    // 3. Pre-encode what each visible mob's look calls for, once (shared across all viewers!)
     //    (Using the first Play player's compression threshold — uniform across server connections)
     let shared_thresh: i32 = slots[play_indices[0]].conn.compression_threshold
     host.mob_move_frames.clear()
@@ -1213,7 +1216,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         }
     }
 
-    // 5. Reconcile each viewer's `known_mobs` bitset via O(1) word XOR diffing
+    // 4. Reconcile each viewer's `known_mobs` bitset via O(1) word XOR diffing
     let arena_view = host.mob_move_frames.view_of()
     let mv = host.mobs.mobs.view_of()
     for vi in 0u64..n_play {
@@ -1257,6 +1260,11 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 show_look(mut slots[viewer_slot].conn, host, mi)
                 let nature = mob_nature_packet(host, mi)
                 if !nature.is_empty() { send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, nature.view_of()) }
+                // Someone new to an old mob has its place already; a new mob's first look is for everyone.
+                if host.mech.mob_seen[mi].ticks == 1 && host.mob_move_len[mi] > 0u64 {
+                    slots[viewer_slot].conn.tx.push_bytes(arena_view[host.mob_move_off[mi]..host.mob_move_off[mi] + host.mob_move_len[mi]])
+                    slots[viewer_slot].conn.packets_out += 1u64
+                }
                 if mv.lived[mi] >= MOB_SPEED_TOLD_AT && mv.kind[mi] < mc_tick.MOB_KIND_OTHERS { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
@@ -1298,7 +1306,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         }
     }
 
-    host.mobs.commit_sent_positions()
+    think_and_move(slots.view_of(), mut host)
     vis_pairs
 }
 

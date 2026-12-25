@@ -30,6 +30,8 @@ pub struct Tracked {
     pub interval: i32 = 3
     /// Something struck or shoved it: the next look does not wait.
     pub impulse: bool = false
+    /// It was hurt: its speed is told whatever it is.
+    pub hurt: bool = false
 }
 
 /// How an entity is at this moment.
@@ -239,11 +241,11 @@ priv fn push_out(host: WorldHost, mut d: DroppedItem) {
 priv fn mob_now(host: WorldHost, mi: u64) -> Moving {
     let mv = host.mobs.mobs.view_of()
     let grounded: bool = mv.on_ground[mi] != 0u8
-    let still: bool = mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8
-    let keep: f64 = if grounded { 0.546 } else { 0.91 }
+    // One that walks is told of after the ground has had its part.
+    let keep: f64 = if mv.wall_flags[mi] & mc_tick.WALL_FLAG_STEERS == 0u8 { 1.0 } else if grounded { 0.546 } else { 0.91 }
     Moving {
         x: mv.x[mi], y: mv.y[mi], z: mv.z[mi],
-        vx: mv.vx[mi] * keep, vy: if grounded && !still && mv.vy[mi] == 0.0 { -0.0784000015258789 } else { mv.vy[mi] }, vz: mv.vz[mi] * keep,
+        vx: mv.vx[mi] * keep, vy: mv.vy[mi], vz: mv.vz[mi] * keep,
         yaw: mv.yaw[mi], pitch: mv.pitch[mi], grounded,
         tells_speed: mv.kind[mi] < mc_tick.MOB_KIND_OTHERS || tells_its_speed(mc_tick.mob_kind_name(mv.kind[mi])),
     }
@@ -274,13 +276,6 @@ pub fn look_at_mob(mut host: WorldHost, mi: u64, threshold: i32) {
         let kind: u8 = host.mobs.mobs.view_of().kind[mi]
         let every: i32 = if kind < mc_tick.MOB_KIND_OTHERS { 3 } else { row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 5u64)).to_i64().to_i32() }
         t = Tracked.of(id, now, std.num.max(every, 1))
-        // It has lived a tick already, and had no speed to begin with.
-        t.ticks = 1
-        t.vx = 0.0
-        t.vy = 0.0
-        t.vz = 0.0
-        host.mech.mob_seen[mi] = t
-        return
     }
     let told: Vec<(i32, Vec<u8>)> = []
     let looks: bool = t.ticks % t.interval == 0 || t.impulse
@@ -290,6 +285,10 @@ pub fn look_at_mob(mut host: WorldHost, mi: u64, threshold: i32) {
     if looks && head != t.head {
         t.head = head
         told.push((S2C_ROTATE_HEAD, encode_rotate_head(id, way)))
+    }
+    if t.hurt {
+        t.hurt = false
+        told.push((S2C_SET_ENTITY_MOTION, encode_set_entity_motion(id, now.vx, now.vy, now.vz)))
     }
     host.mech.mob_seen[mi] = t
     for (kind, words) in told.view_of() { encode_frame(mut host.mob_move_frames, kind, words.view_of(), threshold) }

@@ -1,6 +1,6 @@
 /// The speed the server keeps for a player. Clients move themselves; the server lets the same speed
 /// fall, slide and fade beside them, and tells it only when something hurt or shoved them.
-/// Not built: the pull of flowing water, and mobs jostling a player.
+/// Not built: the pull of flowing water.
 namespace mc_proto
 
 /// @derived net/minecraft/world/entity/player/Player.DEFAULT_BASE_GRAVITY
@@ -23,6 +23,13 @@ pub fn shove(mut conn: ConnState, strength: f64, dx: f64, dz: f64) {
         conn.speed[2u64] / 2.0 + dz / flat * hard,
     ]
     conn.seen.impulse = true
+}
+
+/// Which way a view tilts for a blow that goes along `dx`, `dz`.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.indicateDamage
+pub fn struck_along(mut conn: ConnState, dx: f64, dz: f64) {
+    conn.struck_way = (std.f64.atan2(0.0 - dz, 0.0 - dx) * (180.0 / std.f64.PI)).to_f32() - conn.yaw
 }
 
 /// The speed a jump gives.
@@ -80,8 +87,8 @@ pub fn look_at_players(mut slots: Vec<SessionSlot>) {
             slots[si].conn.seen.head = head
             told.push((S2C_ROTATE_HEAD, encode_rotate_head(id, now.yaw)))
         }
-        if slots[si].conn.hurt_marked {
-            slots[si].conn.hurt_marked = false
+        if slots[si].conn.seen.hurt {
+            slots[si].conn.seen.hurt = false
             let speed = encode_set_entity_motion(id, now.vx, now.vy, now.vz)
             send_packet(mut slots[si].conn, S2C_SET_ENTITY_MOTION, speed.view_of())
             told.push((S2C_SET_ENTITY_MOTION, move speed))
@@ -118,7 +125,7 @@ priv fn travel(mut conn: ConnState, host: WorldHost) {
     let gravity: f64 = if v[1u64] <= 0.0 && floats { 0.01 } else { PLAYER_GRAVITY }
     let before: f64 = v[1u64]
     if conn.gliding && !wet && !burns { v = glide(conn, v, gravity) }
-    let climbs: bool = climbable(inside) && !flies
+    let climbs: bool = environment_facts_1211(inside) & FACT_CLIMBABLE != 0u16 && !flies
     if climbs && !wet && !burns {
         v = on_ladder(v, conn.sneaking)
     }
@@ -192,15 +199,6 @@ priv fn on_ladder(v: [f64; 3], sneaks: bool) -> [f64; 3] {
     let down: f64 = if sneaks { 0.0 } else { 0.0 - LADDER_SLIDE }
     // @derived net/minecraft/world/entity/LivingEntity.handleOnClimbable
     [std.num.clamp(v[0u64], 0.0 - LADDER_SLIDE, LADDER_SLIDE), std.num.max(v[1u64], down), std.num.clamp(v[2u64], 0.0 - LADDER_SLIDE, LADDER_SLIDE)]
-}
-
-/// @derived net/minecraft/world/entity/LivingEntity.onClimbable
-priv fn climbable(state: u16) -> bool {
-    match worldgen.state_id_to_block_name_1211(state) {
-        "minecraft:ladder" | "minecraft:vine" | "minecraft:scaffolding" | "minecraft:weeping_vines" | "minecraft:weeping_vines_plant"
-            | "minecraft:twisting_vines" | "minecraft:twisting_vines_plant" | "minecraft:cave_vines" | "minecraft:cave_vines_plant" => true,
-        _ => false,
-    }
 }
 
 /// How much of a landing a block throws back.

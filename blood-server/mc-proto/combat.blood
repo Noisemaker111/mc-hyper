@@ -114,7 +114,9 @@ pub fn apply_damage_to_player(
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn strike_and_shove(mut slots: Vec<SessionSlot>, si: u64, damage: f32, kind: i32, attacker: i32, death: str, dx: f64, dz: f64) {
     let fresh: bool = slots[si].conn.hurt_cooldown == 0u8
+    struck_along(mut slots[si].conn, dx, dz)
     let _died: bool = apply_damage_to_player(mut slots, si, damage, kind, attacker, death)
+    slots[si].conn.struck_way = 0.0f32
     if fresh && slots[si].conn.hurt_cooldown > 0u8 { shove(mut slots[si].conn, 0.4000000059604645, dx, dz) }
 }
 
@@ -154,11 +156,11 @@ pub fn take_damage(
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
     if taken > 0.0f32 { record_damage(mut slots[target_idx].conn, attacker_eid != 0) }
     if !glancing {
-        if source_type_id != DAMAGE_TYPE_DROWN { slots[target_idx].conn.hurt_marked = true }
+        if source_type_id != DAMAGE_TYPE_DROWN { slots[target_idx].conn.seen.hurt = true }
         broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
         if (NO_KNOCKBACK_1211 >> source_type_id.to_u64()) & 1u64 == 0u64 {
             // Only the one hurt sees their view tilt.
-            let hurt = encode_hurt_animation(target_eid, 0.0f32)
+            let hurt = encode_hurt_animation(target_eid, slots[target_idx].conn.struck_way)
             send_packet(mut slots[target_idx].conn, S2C_HURT_ANIMATION, hurt.view_of())
         }
         player_cries(mut slots, target_idx, source_type_id, next_hp <= 0.0f32)
@@ -260,15 +262,22 @@ pub fn hurt_mob(
     let _died = strike_mob(mut slots, mut host, mi, MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid }, killer, true)
 }
 
+/// A mob's speed after a hit: a blast adds to it, a blow halves it and knocks.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+priv fn speed_after(host: WorldHost, mi: u64, hit: MobHit) -> [f64; 3] {
+    let now: Moving = mob_now(host, mi)
+    if (NO_KNOCKBACK_1211 >> hit.source.to_u64()) & 1u64 != 0u64 || hit.kb_y == 0.0 { return [now.vx + hit.kb_x, now.vy + hit.kb_y, now.vz + hit.kb_z] }
+    [now.vx / 2.0 + hit.kb_x, if now.grounded { std.num.min(0.4, now.vy / 2.0 + hit.kb_y) } else { now.vy }, now.vz / 2.0 + hit.kb_z]
+}
+
 /// The flash, the knockback and, when the mob dies, its drops and the killer's experience (the caller's
 /// business when `own_loot` is false). Whether it died.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> bool {
     let target_eid: i32 = hit.target_eid
-    let kb_x: f64 = hit.kb_x
     let kb_y: f64 = hit.kb_y
-    let kb_z: f64 = hit.kb_z
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
         return break_thing(mut slots, mut host, mi, hit, killer)
     }
@@ -278,7 +287,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
     let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
     let glancing: bool = host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
-    let .Some(killed) = host.mobs.damage_mob(mi, left, kb_x, kb_y, kb_z) else {
+    let after: [f64; 3] = speed_after(host, mi, hit)
+    let .Some(killed) = host.mobs.damage_mob(mi, left, after[0u64], after[1u64], after[2u64]) else {
         return false
     }
     host.entities_dirty = true
@@ -350,9 +360,10 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         )
         broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, tp_pkt.view_of())
     } else {
-        let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
-        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
-        if mi < host.mech.mob_seen.len() { host.mech.mob_seen[mi].impulse = true }
+        if mi < host.mech.mob_seen.len() {
+            host.mech.mob_seen[mi].hurt = hit.source != DAMAGE_TYPE_DROWN
+            if kb_y != 0.0 { host.mech.mob_seen[mi].impulse = true }
+        }
     }
     killed
 }

@@ -158,7 +158,7 @@ test "MobPool ticks 1,000 SoA mobs with 0 heap allocations, gravity, wander, and
     assert mv.on_ground[c_idx] == 1u8
 }
 
-test "MobPool Phase 4 real block collision, 1-block step-up, water buoyancy, and creeper aggro" {
+test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggro" {
     let pool = MobPool.new(8u64, 77u64)
     // Verify exact Vanilla 1.21.1 entity_type IDs for expanded Overworld entities
     assert mob_kind_entity_type(MOB_KIND_CREEPER) == 23
@@ -169,24 +169,19 @@ test "MobPool Phase 4 real block collision, 1-block step-up, water buoyancy, and
     assert parse_mob_kind("minecraft:creeper") == .Some(MOB_KIND_CREEPER)
     assert parse_mob_kind("minecraft:villager") == .Some(MOB_KIND_VILLAGER)
 
-    // 0: Cow blocked by a 2-high solid wall on X
+    // 0: Cow the mover found at a wall
     let _ = pool.spawn_full(MOB_KIND_COW, 10.5, 65.0, 10.5, 0.08, 0.0, 0.0, 0.0f32, 0.0f32, 10.0f32, true, MobSpawnOrigin.FromDisk)
-    // 1: Pig stepping up a 1-block ledge on X
+    // 1: Pig with a clear way
     let _ = pool.spawn_full(MOB_KIND_PIG, 20.5, 65.0, 20.5, 0.08, 0.0, 0.0, 0.0f32, 0.0f32, 10.0f32, true, MobSpawnOrigin.FromDisk)
     // 2: Creeper 2 blocks from player -> must swell fuse_ticks
     let _ = pool.spawn_full(MOB_KIND_CREEPER, 2.0, 65.0, 0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, 20.0f32, true, MobSpawnOrigin.Live)
 
     let mv = pool.mobs.view_of_mut()
-    mv.ground_y[0] = 65.0
-    mv.wall_flags[0] = WALL_FLAG_HAS_GROUND | WALL_FLAG_BLOCK_X
+    mv.wall_flags[0] = WALL_FLAG_BLOCK_X
     mv.ai_timer[0] = 50u16
 
-    mv.ground_y[1] = 65.0
-    mv.wall_flags[1] = WALL_FLAG_HAS_GROUND | WALL_FLAG_STEP_X
     mv.ai_timer[1] = 50u16
 
-    mv.ground_y[2] = 65.0
-    mv.wall_flags[2] = WALL_FLAG_HAS_GROUND
     mv.engaged[2] = MOB_HUNTING
 
     let px: Vec<f64> = [0.0]
@@ -199,10 +194,9 @@ test "MobPool Phase 4 real block collision, 1-block step-up, water buoyancy, and
     assert a1 == a0
 
     let mv2 = pool.mobs.view_of()
-    // Cow stopped at wall (x unchanged)
-    assert mv2.x[0] == 10.5
-    // Pig stepped up onto 1-block ledge (y == 66.0)
-    assert mv2.y[1] == 66.0
+    // The cow gives up its walk; the pig goes on with its own, for the host to carry it
+    assert mv2.vx[0] == 0.0 && mv2.wall_flags[0] & WALL_FLAG_STEERS == 0u8
+    assert mv2.vx[1] == 0.08 && mv2.wall_flags[1] & WALL_FLAG_STEERS != 0u8
     // Creeper fuse started swelling
     assert mv2.fuse_ticks[2] >= 1u16
     assert pool.disk_entities_loaded == 2u64
@@ -238,8 +232,7 @@ test "MobPool Phase 13 Enderman entity_type 33, 40 HP, hit-teleport+aggro, and z
     let x_before_water: f64 = mv_hit.x[idx]
     let mv_mut = pool.mobs.view_of_mut()
     mv_mut.hurt_cooldown[idx] = 0u8
-    mv_mut.wall_flags[idx] = WALL_FLAG_HAS_GROUND | WALL_FLAG_IN_WATER
-    mv_mut.ground_y[idx] = 63.0
+    mv_mut.wall_flags[idx] = WALL_FLAG_IN_WATER
 
     let px: Vec<f64> = [0.0]
     let py: Vec<f64> = [65.0]

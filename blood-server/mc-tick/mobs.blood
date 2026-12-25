@@ -44,13 +44,13 @@ pub const MOB_ENTITY_TYPE_VILLAGER: i32 = 113
 pub const MOB_ENTITY_TYPE_WOLF: i32 = 122
 pub const MOB_ENTITY_TYPE_ZOMBIE: i32 = 124
 
-// Collision probe flags filled from real loaded chunks before zero-alloc SoA ticking
+/// What the mover last found around a mob, for its mind to act on: a wall that ends its walk, and
+/// water; and what the mind says back: that it is on its way, so the ground does not slow it.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
 pub const WALL_FLAG_BLOCK_X: u8 = 0x01u8
-pub const WALL_FLAG_BLOCK_Z: u8 = 0x02u8
-pub const WALL_FLAG_STEP_X: u8 = 0x04u8
-pub const WALL_FLAG_STEP_Z: u8 = 0x08u8
+pub const WALL_FLAG_STEERS: u8 = 0x02u8
 pub const WALL_FLAG_IN_WATER: u8 = 0x10u8
-pub const WALL_FLAG_HAS_GROUND: u8 = 0x20u8
 /// The water comes further up the mob than it lets it before it swims.
 ///
 /// @derived net/minecraft/world/entity/ai/goal/FloatGoal.canUse
@@ -63,6 +63,10 @@ pub const ZOMBIE_AGGRO_RANGE_SQ: f64 = 1225.0 // 35 blocks
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.travel
 priv const GROUND_DRAG: f64 = 0.546
+/// How much of its pace a mob gains in a tick off the ground.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getFrictionInfluencedSpeed
+priv const AIR_GRIP: f64 = 0.0395
 /// A zombie's walk to a player ends this close, along each axis, to the middle of their block.
 ///
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.followThePath
@@ -238,7 +242,6 @@ pub struct Mob {
     pub last_sent_x: f64
     pub last_sent_y: f64
     pub last_sent_z: f64
-    pub ground_y: f64
     pub yaw: f32
     pub pitch: f32
     pub health: f32
@@ -438,7 +441,6 @@ pub fn MobPool.damage_mob(
     mv.vx[idx] = kb_x
     mv.vy[idx] = kb_y
     mv.vz[idx] = kb_z
-    mv.on_ground[idx] = 0u8
     .Some(false)
 }
 
@@ -594,7 +596,6 @@ pub fn MobPool.spawn_full(
         mv.last_sent_x[reuse_idx] = x
         mv.last_sent_y[reuse_idx] = y
         mv.last_sent_z[reuse_idx] = z
-        mv.ground_y[reuse_idx] = y
         mv.yaw[reuse_idx] = yaw
         mv.pitch[reuse_idx] = pitch
         mv.health[reuse_idx] = health
@@ -655,7 +656,6 @@ pub fn MobPool.spawn_full(
             last_sent_x: x,
             last_sent_y: y,
             last_sent_z: z,
-            ground_y: y,
             yaw,
             pitch,
             health,
@@ -756,11 +756,9 @@ pub fn MobPool.spawn_mixed_around(
 
 /// Zero-allocation `@budget(max_heap_allocs: 0)` 20 TPS SoA mob AI & physics tick:
 /// - Hostile mobs (`zombie`, `skeleton`, `creeper`) aggro & pursue the nearest player within 16 blocks.
-/// - Passive mobs & villagers wander, graze, and turn cleanly away from solid walls (`wall_flags`).
-/// - Real block-backed gravity (`-0.08/tick`), 1-block step-up (`WALL_FLAG_STEP_X/Z`),
-///   solid-wall collision (`WALL_FLAG_BLOCK_X/Z`), water buoyancy (`WALL_FLAG_IN_WATER`),
-///   and floor clamping against probed real chunk terrain (`ground_y`) when `use_probed_terrain`
-///   is set (falling back to `rich_surface_height` for unloaded/benchmark chunks).
+/// - Passive mobs & villagers wander and graze.
+/// - With `use_probed_terrain` it only decides, and the host moves every mob among its real blocks;
+///   without, it falls onto `rich_surface_height` (benchmarks and tests).
 /// - Mirrors updated `(x, y, z)` into `pool.entities` for zero-alloc SIMD `sweep_track_xz_simd`.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
@@ -864,11 +862,10 @@ pub fn MobPool.tick_zero_alloc(
         let chased = false
         let chased_py: f64 = y
         let swims: bool = use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8
-        if in_knockback {
-            let drag: f64 = if swims { 0.8 } else { 0.72 }
-            vx *= drag
-            vz *= drag
-            timer = 0u16
+        // A blow ends a stroll.
+        if in_knockback { timer = 0u16 }
+        if dying {
+            mv.engaged[i] = 0u8
         } else if hostile != 0u8 && np > 0u64 {
             let best_d2: f64 = if kind == MOB_KIND_ZOMBIE { ZOMBIE_AGGRO_RANGE_SQ } else { MOB_AGGRO_RANGE_SQ }
             let best_dx: f64 = 0.0
@@ -909,6 +906,8 @@ pub fn MobPool.tick_zero_alloc(
                     if kind == MOB_KIND_ZOMBIE { mv.attack_cooldown[i] = 0u8 }
                 }
             }
+            // What the last tick left of its pace: the mover has slowed one that was not on its way.
+            let left: f64 = if (wflags & WALL_FLAG_STEERS) == 0u8 { 1.0 } else if mv.on_ground[i] != 0u8 { GROUND_DRAG } else { 0.91 }
             if found && mv.engaged[i] == MOB_HUNTING {
                 chased = true
                 // Going for someone ends a stroll.
@@ -932,15 +931,17 @@ pub fn MobPool.tick_zero_alloc(
                     } else {
                         0.105
                     }
+                    // In the air it can hardly steer.
+                    let grip: f64 = if mv.on_ground[i] != 0u8 { 1.0 - GROUND_DRAG } else { AIR_GRIP }
                     let inv: f64 = speed * mv.speed_scale[i].to_f64() / dist
-                    vx = vx * GROUND_DRAG + best_dx * inv * (1.0 - GROUND_DRAG)
-                    vz = vz * GROUND_DRAG + best_dz * inv * (1.0 - GROUND_DRAG)
+                    vx = vx * left + best_dx * inv * grip
+                    vz = vz * left + best_dz * inv * grip
                     if kind == MOB_KIND_CREEPER && fuse > 0u16 {
                         fuse -= 1u16
                     }
                 } else {
-                    vx *= GROUND_DRAG
-                    vz *= GROUND_DRAG
+                    vx *= left
+                    vz *= left
                     if kind == MOB_KIND_CREEPER && fuse < 30u16 {
                         fuse += 1u16
                     }
@@ -953,19 +954,16 @@ pub fn MobPool.tick_zero_alloc(
 
         if !chased && !in_knockback {
             // If blocked by a solid wall during wandering, pick a fresh heading next tick
-            let hit_wall: bool = (wflags & (WALL_FLAG_BLOCK_X | WALL_FLAG_BLOCK_Z)) != 0u8
+            let hit_wall: bool = (wflags & WALL_FLAG_BLOCK_X) != 0u8
             if timer > 0u16 && !hit_wall {
                 timer -= 1u16
             } else {
-                // Standing: what is left of a push dies away, and about every six seconds it strolls.
-                timer = 0u16
-                let drag: f64 = if swims { 0.8 } else { GROUND_DRAG }
-                vx *= drag
-                vz *= drag
-                if abs_f64_mob(vx) + abs_f64_mob(vz) < 0.003 {
+                // Standing, about every six seconds it strolls.
+                if timer > 0u16 {
                     vx = 0.0
                     vz = 0.0
                 }
+                timer = 0u16
                 if thinks {
                     s ^= s << 13u64
                     s ^= s >> 7u64
@@ -993,52 +991,27 @@ pub fn MobPool.tick_zero_alloc(
             }
         }
 
-        // Apply real block collision on X and Z axes (stop at solid walls, step up 1-block ledges)
-        let nx: f64 = x
-        let nz: f64 = z
-        let stepped = false
         if use_probed_terrain {
-            if (wflags & WALL_FLAG_BLOCK_X) != 0u8 {
-                vx = 0.0
-            } else {
-                nx = x + vx
-                if (wflags & WALL_FLAG_STEP_X) != 0u8 {
-                    stepped = true
-                }
-            }
-            if (wflags & WALL_FLAG_BLOCK_Z) != 0u8 {
-                vz = 0.0
-            } else {
-                nz = z + vz
-                if (wflags & WALL_FLAG_STEP_Z) != 0u8 {
-                    stepped = true
-                }
-            }
-        } else {
-            nx = x + vx
-            nz = z + vz
+            // Among real blocks the host carries it (`move_mobs`).
+            // It kicks four ticks in five while it is deep enough, and sinks a little all the while.
+            let kicks: bool = swims && (wflags & WALL_FLAG_FLOATS) != 0u8 && !dying && ((s ^ lived.to_u64() * 0x9E37_79B9_7F4A_7C15u64) >> 32u64) % 5u64 != 0u64
+            mv.vx[i] = vx
+            mv.vy[i] = if kicks { vy + 0.04 } else { vy }
+            mv.vz[i] = vz
+            mv.yaw[i] = yaw
+            mv.wall_flags[i] = (wflags & (WALL_FLAG_IN_WATER | WALL_FLAG_FLOATS)) | (if chased || timer > 0u16 { WALL_FLAG_STEERS } else { 0u8 })
+            mv.fuse_ticks[i] = fuse
+            mv.ai_timer[i] = timer
+            mv.ai_seed[i] = s
+            continue
         }
-
-        // Vertical physics: gravity, water buoyancy, 1-block step-up, and real terrain floor clamping
+        let nx: f64 = x + vx
+        let nz: f64 = z + vz
         let nvy: f64 = (vy - MOB_GRAVITY) * MOB_DRAG_Y
         let ny: f64 = y + nvy
-        if swims {
-            // It kicks four ticks in five while it is deep enough, and sinks a little all the while.
-            let kicks: bool = (wflags & WALL_FLAG_FLOATS) != 0u8 && !dying && ((s ^ lived.to_u64() * 0x9E37_79B9_7F4A_7C15u64) >> 32u64) % 5u64 != 0u64
-            let up: f64 = if kicks { vy + 0.04 } else { vy }
-            ny = y + up
-            nvy = up * 0.8 - 0.005
-        }
-        if stepped { ny = y + 1.0 }
-
-        let ground_y: f64 = if use_probed_terrain && (wflags & WALL_FLAG_HAS_GROUND) != 0u8 {
-            mv.ground_y[i]
-        } else {
-            let h_surf: i32 = mc_world.rich_surface_height(floor_f64_to_i64(nx), floor_f64_to_i64(nz), world_seed)
-            let ground_i: i32 = if h_surf < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_surf }
-            (ground_i + 1i32).to_f64()
-        }
-
+        let h_surf: i32 = mc_world.rich_surface_height(floor_f64_to_i64(nx), floor_f64_to_i64(nz), world_seed)
+        let ground_i: i32 = if h_surf < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_surf }
+        let ground_y: f64 = (ground_i + 1i32).to_f64()
         let on_g: u8 = 0u8
         if ny <= ground_y {
             ny = ground_y
@@ -1062,7 +1035,7 @@ pub fn MobPool.tick_zero_alloc(
             0u8
         }
 
-        if on_g != 0u8 || swims { mv.walked[i] += (0.6 * fast_sqrt((nx - x) * (nx - x) + (nz - z) * (nz - z))).to_f32() }
+        if on_g != 0u8 { mv.walked[i] += (0.6 * fast_sqrt((nx - x) * (nx - x) + (nz - z) * (nz - z))).to_f32() }
         mv.x[i] = nx
         mv.y[i] = ny
         mv.z[i] = nz

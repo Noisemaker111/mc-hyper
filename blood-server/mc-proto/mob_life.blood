@@ -163,33 +163,6 @@ priv fn show_aggressive(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, on: bool
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
-/// A mob whose body overlaps a player's is pushed away once a tick.
-/// What it stores is let down once before it moves (`0.546`), so the push is that much larger. One on a stroll walks on.
-///
-/// @derived net/minecraft/world/entity/Entity.push
-priv fn players_push(slots: Vec<SessionSlot>, mut host: WorldHost) {
-    for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
-        let px: f64 = slots[i].conn.x
-        let py: f64 = slots[i].conn.y
-        let pz: f64 = slots[i].conn.z
-        let tall: f64 = if slots[i].conn.sneaking { 1.5 } else { 1.8 }
-        let n: u64 = host.mobs.len()
-        let mv = host.mobs.mobs.view_of_mut()
-        for mi in 0u64..n {
-            let dx: f64 = mv.x[mi] - px
-            let dz: f64 = mv.z[mi] - pz
-            let far: f64 = std.num.max(abs_f64(dx), abs_f64(dz))
-            if far >= 1.0 || far < 0.01 || mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] != 0u8 || mv.ai_timer[mi] > 0u16 { continue }
-            if far >= mob_width(mv.kind[mi]) / 2.0 + 0.3 || mv.y[mi] >= py + tall || py >= mv.y[mi] + mob_height(mv.kind[mi]) { continue }
-            // Under a block apart the square root divides out once.
-            let push: f64 = 0.05 / std.f64.sqrt(far) / 0.546
-            mv.vx[mi] += dx * push
-            mv.vz[mi] += dz * push
-        }
-    }
-}
-
 /// One tick of what clients hear and see of every mob.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tick
@@ -203,7 +176,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         mv.vz[mi] = 0.0
         mv.ai_timer[mi] = 0u16
     }
-    players_push(slots, mut host)
+    jostle(mut slots, mut host)
     step_animals(mut slots, mut host)
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of_mut()

@@ -137,7 +137,7 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     let own: i32 = slots[actor_idx].conn.entity_id
     if lands {
         let (kx, kz) = push_from(slots[actor_idx].conn, x, z, blow.shove)
-        hurt_mob(mut slots, mut host, mi, target_eid, blow.damage, kx, 0.36, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
+        hurt_mob(mut slots, mut host, mi, target_eid, blow.damage, kx, HIT_LIFT, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
     }
     let lost: f32 = before - host.mobs.mobs.view_of().health[mi]
     if lands && blow.sweeping { sweep(mut slots, actor_idx, target_eid, x, y, z, mut host) }
@@ -164,7 +164,9 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
     let name: str = slots[actor_idx].conn.username.clone()
     let own: i32 = slots[actor_idx].conn.entity_id
+    struck_along(mut slots[ti].conn, slots[ti].conn.x - ax, slots[ti].conn.z - az)
     let _ = apply_damage_to_player(mut slots, ti, blow.damage, DAMAGE_TYPE_PLAYER_ATTACK, own, "was slain by ${name}")
+    slots[ti].conn.struck_way = 0.0f32
     let lands: bool = slots[ti].conn.health < before || !slots[ti].conn.held_damage.is_empty()
     // A held hit pushes back only once its event has let it through.
     if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard { knock_back(mut slots, ti, actor_idx, blow.shove) }
@@ -173,6 +175,11 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
     spend_weapon(mut slots[actor_idx].conn, target_eid, host.books)
 }
+
+/// How a blow lifts what stands on the ground: half its fall is gone, and the knock added.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub const HIT_LIFT: f64 = 0.4000000059604645
 
 /// How a blow pushes what stands at `x`, `z`: away from the striker, and with a shove along their gaze.
 ///
@@ -200,7 +207,7 @@ pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, h
     let speed: [f64; 3] = slots[target_idx].conn.speed
     let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, speed[0u64], speed[1u64], speed[2u64])
     send_packet(mut slots[target_idx].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
-    slots[target_idx].conn.hurt_marked = false
+    slots[target_idx].conn.seen.hurt = false
     slots[target_idx].conn.speed = was
 }
 
@@ -219,7 +226,7 @@ priv fn sweep(mut slots: Vec<SessionSlot>, actor_idx: u64, struck: i32, x: f64, 
         if dx * dx + dy * dy + dz * dz >= 9.0 { continue }
         let id: i32 = mv.id[mi]
         let (kx, kz) = push_from(slots[actor_idx].conn, mv.x[mi], mv.z[mi], 0)
-        hurt_mob(mut slots, mut host, mi, id, 1.0f32, kx, 0.36, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
+        hurt_mob(mut slots, mut host, mi, id, 1.0f32, kx, HIT_LIFT, kz, DAMAGE_TYPE_PLAYER_ATTACK, own, own, .Some(actor_idx))
     }
 }
 

@@ -129,7 +129,7 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
                 if ticks > 20 { add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
                 continue
             }
-            instant_on_mob(mut slots, mut host, mi, e, near, a.owner, a.entity_id)
+            instant_on_mob(mut slots, mut host, mi, e, near, a.owner, a.entity_id, a.x, a.z)
         }
     }
 }
@@ -150,13 +150,15 @@ priv fn instant_on_player(mut slots: Vec<SessionSlot>, ti: u64, e: ActiveEffect,
 /// The same for a mob: healing harms the undead, and harming heals them.
 ///
 /// @derived net/minecraft/world/effect/HealOrHarmMobEffect
-priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect, near: f64, owner: i32, source: i32) {
+priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect, near: f64, owner: i32, source: i32, x: f64, z: f64) {
     let target: i32 = host.mobs.mobs.view_of().id[mi]
     let heals: bool = (e.id == EFFECT_HEAL) != mob_is_undead(host.mobs.mobs.view_of().kind[mi])
     let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
     let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
     if !heals {
-        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_INDIRECT_MAGIC, owner, source, .None)
+        let (dx, dz): (f64, f64) = (host.mobs.mobs.view_of().x[mi] - x, host.mobs.mobs.view_of().z[mi] - z)
+        let push: f64 = 0.4 / std.num.max(std.f64.sqrt(dx * dx + dz * dz), 0.0001)
+        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), dx * push, HIT_LIFT, dz * push, DAMAGE_TYPE_INDIRECT_MAGIC, owner, source, .None)
         return
     }
     let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
@@ -398,7 +400,7 @@ priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: A
         if !cloud_takes(mut host, c, mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], 1.4) { continue }
         for e in effects.view_of() {
             if e.ticks == 1 {
-                instant_on_mob(mut slots, mut host, mi, e, 0.5, c.owner, c.entity_id)
+                instant_on_mob(mut slots, mut host, mi, e, 0.5, c.owner, c.entity_id, c.x, c.z)
             } else {
                 add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
             }
