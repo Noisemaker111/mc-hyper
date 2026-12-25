@@ -23,6 +23,9 @@ pub fn send_plugin_window(mut conn: ConnState, books: BookStore) {
     }
     write_wire_slot(mut out, conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, out.view_of())
+    for i in 0u64..PLAYER_INV_SLOTS { slot_known(mut conn, i) }
+    conn.told.cursor = conn.carried
+    conn.told.stale = false
 }
 
 /// Keeps a window's stacks as the VM sent them: hex, each ended by a dot.
@@ -132,7 +135,7 @@ priv fn plugin_set_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, at: u6
     }
     // The client shows what the server holds, also when the stack was refused.
     if slots[at].conn.open_window_id == 0u8 {
-        sync_container_window(mut slots[at].conn, 0u8, host.books)
+        sync_container_window(mut slots[at].conn, 0u8, true, host.books)
     } else {
         sync_inventory(mut slots[at].conn, host)
     }
@@ -293,7 +296,7 @@ fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, wh
         slots[found].conn.open_window_id = 0u8
         slots[found].conn.open_container_kind = CONTAINER_NONE
         plugin_cursor_back(mut slots[found].conn)
-        sync_container_window(mut slots[found].conn, 0u8, host.books)
+        sync_container_window(mut slots[found].conn, 0u8, true, host.books)
     }
 }
 

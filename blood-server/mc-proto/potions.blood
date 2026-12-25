@@ -249,6 +249,10 @@ pub struct AreaCloud {
     pub colour: i32
     pub owner: i32
     pub seen: Tracked = Tracked {}
+    /// It has yet to form, and what clients were last told of that and of its radius.
+    pub waits: bool = false
+    pub told_waits: bool = false
+    pub told_radius: f32 = 3.0f32
 }
 
 /// Who a cloud has just reached, and the cloud's age from which it may again.
@@ -259,22 +263,29 @@ pub struct CloudVictim {
     pub until: i32
 }
 
-/// Radius (index 8, `FLOAT`), still forming (9, `BOOLEAN`) and what it is made of (10, `PARTICLE`).
+/// Radius (index 8, `FLOAT`), still forming (9, `BOOLEAN`) and what it is made of (10, `PARTICLE`),
+/// where they are not what `radius` and `waits` say the client already has.
 ///
-/// @derived net/minecraft/world/entity/AreaEffectCloud.defineSynchedData
-priv fn cloud_data(c: AreaCloud) -> Vec<u8> {
+/// @derived net/minecraft/network/syncher/SynchedEntityData.packDirty
+priv fn cloud_data(c: AreaCloud, radius: f32, waits: bool, colour: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, c.entity_id)
-    out.push_byte(8u8)
-    write_varint(mut out, 3)
-    write_f32_be(mut out, c.radius)
-    out.push_byte(9u8)
-    write_varint(mut out, 8)
-    out.push_byte(if c.age < CLOUD_WAIT_TICKS { 1u8 } else { 0u8 })
-    out.push_byte(10u8)
-    write_varint(mut out, 17)
-    write_varint(mut out, 20) // minecraft:entity_effect
-    write_i32_be(mut out, c.colour - 16777216)
+    if c.radius != radius {
+        out.push_byte(8u8)
+        write_varint(mut out, 3)
+        write_f32_be(mut out, c.radius)
+    }
+    if c.waits != waits {
+        out.push_byte(9u8)
+        write_varint(mut out, 8)
+        out.push_byte(if c.waits { 1u8 } else { 0u8 })
+    }
+    if colour {
+        out.push_byte(10u8)
+        write_varint(mut out, 17)
+        write_varint(mut out, 20) // minecraft:entity_effect
+        write_i32_be(mut out, c.colour - 16777216)
+    }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -299,7 +310,7 @@ priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
     host.mech.clouds.push(c)
     encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
     send_in_dim(mut slots, c.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-    send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c).view_of())
+    send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c, CLOUD_RADIUS, false, true).view_of())
     send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(c.entity_id, 0.0, 0.0, 0.0).view_of())
 }
 
@@ -315,7 +326,7 @@ priv fn send_clouds_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.Ch
         if c.dim != conn.dimension || entity_chunk(c.x, c.z) != cp { continue }
         encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
         send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-        send_packet(mut conn, S2C_SET_ENTITY_DATA, cloud_data(c).view_of())
+        send_packet(mut conn, S2C_SET_ENTITY_DATA, cloud_data(c, CLOUD_RADIUS, false, true).view_of())
     }
 }
 
@@ -328,7 +339,13 @@ pub fn step_clouds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         ci -= 1u64
         let c: AreaCloud = host.mech.clouds[ci]
         look_and_tell(mut slots, c.dim, mut c.seen, cloud_now(c))
+        if c.age == 0 || c.radius != c.told_radius || c.waits != c.told_waits {
+            send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c, c.told_radius, c.told_waits, c.age == 0).view_of())
+            c.told_radius = c.radius
+            c.told_waits = c.waits
+        }
         c.age += 1
+        c.waits = c.age < CLOUD_WAIT_TICKS
         let gone: bool = c.age >= CLOUD_WAIT_TICKS + CLOUD_TICKS
         if !gone && c.age >= CLOUD_WAIT_TICKS {
             c.radius -= CLOUD_RADIUS / CLOUD_TICKS.to_f32()
@@ -337,7 +354,6 @@ pub fn step_clouds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         if !gone {
             host.mech.clouds[ci] = c
-            if c.age >= CLOUD_WAIT_TICKS { send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c).view_of()) }
             continue
         }
         let rem = encode_remove_entity(c.entity_id)

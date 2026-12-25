@@ -122,7 +122,7 @@ pub fn send_mob_data(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
     broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 
-/// The walking speed and the swirls, after what the mob carries has changed.
+/// The walking speed at once and the swirls on its next tick, after what the mob carries has changed.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.onEffectUpdated
 priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
@@ -131,11 +131,7 @@ priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let faster: bool = mv.speed_scale[mi] != scale
     mv.speed_scale[mi] = scale
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    write_varint(mut out, eid)
-    write_swirls(mut out, mob_effect_list(host.mech.mob_effects.view_of(), eid).view_of())
-    out.push_byte(0xffu8)
-    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    if !host.mech.swirls_due.contains(eid) { host.mech.swirls_due.push(eid) }
     if faster && host.mobs.mobs.view_of().lived[mi] >= MOB_SPEED_TOLD_AT {
         let speed = mob_attributes_packet(eid, host.mobs.mobs.view_of().kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
         broadcast_to_all_play(mut slots, S2C_UPDATE_ATTRIBUTES, speed.view_of())
@@ -168,6 +164,14 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
 ///
 /// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
 pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let due = std.mem.replace(mut host.mech.swirls_due, [])
+    for eid in due.view_of() {
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        write_varint(mut out, eid)
+        write_swirls(mut out, mob_effect_list(host.mech.mob_effects.view_of(), eid).view_of())
+        out.push_byte(0xffu8)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    }
     let i: u64 = host.mech.mob_effects.len()
     while i > 0u64 {
         i -= 1u64

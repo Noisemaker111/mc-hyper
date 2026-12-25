@@ -818,16 +818,15 @@ fn open_parts(conn: ConnState, host: WorldHost) -> Vec<mc_world.BlockPos> {
     menu_parts(host, conn.dimension, pos, block_at(host, conn.dimension, pos))
 }
 
-/// Sends every slot of the open window, and its progress bars.
+/// Tells the client what has changed in the open window, or all of it as it opens, and its progress
+/// bars.
 ///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
 pub fn send_window(mut conn: ConnState, host: WorldHost) {
     let parts = open_parts(conn, host)
     let cells = window_cells(conn, host, parts.view_of())
-    conn.inv_state_id += 1
     let wid: u8 = conn.open_window_id
-    let pkt = encode_container_set_content(wid, conn.inv_state_id, cells.view_of(), conn.carried, host.books)
-    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+    tell_window(mut conn, wid, cells.clone(), false, host.books)
     let block: u8 = conn.menu.block
     if block == BLOCK_MENU_STONECUTTER {
         let data = encode_container_set_data(wid, 0i16, conn.menu.pick.to_i16())
@@ -1010,7 +1009,7 @@ pub fn open_block_menu(
         for i in 0u64..slots[actor_idx].conn.craft_grid.len() {
             slots[actor_idx].conn.craft_grid[i] = ItemStack.empty()
         }
-        sync_container_window(mut slots[actor_idx].conn, wid, host.books)
+        sync_container_window(mut slots[actor_idx].conn, wid, true, host.books)
         return true
     }
     send_window(mut slots[actor_idx].conn, host)
@@ -1028,16 +1027,10 @@ pub fn sync_inventory(mut conn: ConnState, host: WorldHost) {
         send_plugin_window(mut conn, host.books)
     } else if conn.open_container_kind == CONTAINER_CRAFTING_TABLE {
         let wid: u8 = conn.open_window_id
-        sync_container_window(mut conn, wid, host.books)
+        sync_container_window(mut conn, wid, false, host.books)
     } else if conn.open_container_kind == CONTAINER_MERCHANT {
-        // Merchant slots 0..2 are the trade; main storage follows at 3, then the hotbar.
-        for i in 0u64..PLAYER_INV_SLOTS {
-            conn.inv_state_id += 1
-            let at: i16 = if i < HOTBAR_SLOTS { 30i16 + i.to_i16() } else { i.to_i16() - 6i16 }
-            let wid: u8 = conn.open_window_id
-            let pkt = encode_container_set_slot_stack(wid, conn.inv_state_id, at, conn.hotbar[i], host.books)
-            send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
-        }
+        let wid: u8 = conn.open_window_id
+        sync_merchant_window(mut conn, wid, host.books)
     } else {
         send_window(mut conn, host)
     }
@@ -1153,7 +1146,7 @@ pub fn close_window(mut conn: ConnState, window_id: u8, books: BookStore) {
             conn.open_window_id = 0u8
             conn.open_container_kind = CONTAINER_NONE
         }
-        sync_container_window(mut conn, 0u8, books)
+        sync_container_window(mut conn, 0u8, false, books)
     }
 }
 

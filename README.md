@@ -32,7 +32,7 @@ The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed w
 A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score.
 
 - **Hyper MC drop-in:** no verified score yet
-- **Hyper MC server:** 881 of 931 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds). The same server scored 1418 of 1424 before the [truth pack](truth-pack/README.md) was made exact and rid of padding. This line is vanilla 1.21.1 only, and the pack is [still too small](truth-pack/README.md#what-is-missing)
+- **Hyper MC server:** 891 of 931 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds). The same server scored 1418 of 1424 before the [truth pack](truth-pack/README.md) was made exact and rid of padding. This line is vanilla 1.21.1 only, and the pack is [still too small](truth-pack/README.md#what-is-missing)
 - **Hyper MC server, new in the pack:** clients of other releases 33 of 210, servers of other releases 14 of 459, Paper with plugins 3 of 52. These are starting points of [families just recorded](truth-pack/README.md#what-is-in-it), not a loss
 - **Hyper MC door two:** no score yet. The locked scorer is in (`bun truth-pack/server/score.ts --door-two`), but on the busy build machine no run on the current server has got through a pack yet: NeoForge packs are refused, a larger Fabric pack does not start, and a small one takes over four minutes to install and start ([door-two](door-two/README.md))
 - **Hyper MC client:** no verified score yet

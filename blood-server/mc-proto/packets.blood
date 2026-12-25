@@ -1059,7 +1059,7 @@ pub struct ClickContainerPacket {
 }
 
 /// Strictly decodes `ClickContainerC2S` (`0x0E`) following the exact 1.21.1 wire layout.
-pub fn decode_click_container(payload: [u8]) -> ClickContainerPacket fails { WireError } {
+pub fn decode_click_container(payload: [u8], mut books: BookStore) -> (ClickContainerPacket, ClickClaim) fails { WireError } {
     let (window_id, p1) = read_u8(payload, 0u64)?
     let (state_id, p2) = read_varint(payload, p1)?
     let (slot, p3) = read_i16_be(payload, p2)?
@@ -1072,20 +1072,24 @@ pub fn decode_click_container(payload: [u8]) -> ClickContainerPacket fails { Wir
     if changed_count < 0 || changed_count > 128 {
         fail WireError.InvalidLength
     }
+    let claim = ClickClaim { state: state_id, slots: [], stacks: [], cursor: ItemStack.empty() }
     for _ in 0i32..changed_count {
-        let (_cslot, np1) = read_i16_be(payload, pos)?
-        let (_cst, np2) = read_wire_slot(payload, np1)?
+        let (cslot, np1) = read_i16_be(payload, pos)?
+        let (cst, np2) = read_wire_slot_full(payload, np1, mut books)?
+        claim.slots.push(cslot)
+        claim.stacks.push(cst)
         pos = np2
     }
     // Carried cursor item stack
-    let (_carried, _end) = read_wire_slot(payload, pos)?
-    ClickContainerPacket {
+    let (carried, _end) = read_wire_slot_full(payload, pos, mut books)?
+    claim.cursor = carried
+    (ClickContainerPacket {
         window_id,
         state_id,
         slot,
         button: btn_u8.to_i8(),
         mode,
-    }
+    }, claim)
 }
 
 /// Strictly decodes `SetCreativeModeSlotC2S` (`0x32`).

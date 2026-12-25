@@ -136,15 +136,11 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     }
     send_scoreboard(mut conn, host.scores)
 
-    // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
+    // 3. SetHeldItemS2C (0x53) + the whole inventory (0x13) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)
     held.push_byte(conn.held_slot.to_u8())
     send_packet(mut conn, S2C_SET_HELD_ITEM, held.view_of())
-    if host.playerdata_dir.is_empty() {
-        sync_all_hotbar_slots(mut conn, host.books)
-    } else {
-        sync_container_window(mut conn, 0u8, host.books)
-    }
+    sync_container_window(mut conn, 0u8, true, host.books)
     let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
 
@@ -331,7 +327,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (bid, _end) = read_u8(payload, p1)?
         actions.push(ClientAction.ContainerButtonClick { window_id: wid, button_id: bid })
     } else if packet_id == C2S_CONTAINER_CLICK {
-        let pkt = decode_click_container(payload)?
+        let (pkt, claim) = decode_click_container(payload, mut host.books)?
+        conn.told.claims.push(move claim)
         actions.push(ClientAction.ContainerClick { pkt })
     } else if packet_id == C2S_CONTAINER_CLOSE {
         let (wid, _end) = read_u8(payload, 0u64)?
@@ -782,7 +779,7 @@ pub fn dispatch_client_actions(
                     if slots[actor_idx].conn.hotbar[hs].count <= 0 {
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
-                    sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+                    slot_known(mut slots[actor_idx].conn, hs)
                     throw_item(mut slots, actor_idx, ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data }, hs, mut host)
                 }
             },
@@ -848,6 +845,7 @@ pub fn dispatch_client_actions(
                 place_held_block(mut slots, actor_idx, clicked, face, cursor, sequence, existing_res, mut host)
             },
             ClientAction.ContainerClick { pkt } => {
+                settle_claims(mut slots[actor_idx].conn, pkt.window_id)
                 if pkt.window_id == 0u8 {
                     inventory_click(mut slots, actor_idx, pkt, mut host)
                 } else if pkt.window_id == slots[actor_idx].conn.open_window_id {
@@ -902,7 +900,7 @@ pub fn dispatch_client_actions(
                 let nowhere = mc_world.BlockPos { x: 0, y: 0, z: 0 }
                 if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 2i32, nowhere, 1i32) & PLUGIN_DENY_ITEM) != 0i32 {
                     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
-                    if at < slots[actor_idx].conn.hotbar.len() { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
+                    correct_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
                     continue
                 }
                 // Crossed, the other hand's item is the held one.
@@ -1335,6 +1333,8 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     }
     step_falling_blocks(mut host)
     step_moving_pieces(mut host)
+    // A mob feels what a bottle or a cloud did to it on its own next tick.
+    step_mob_effects(mut slots, mut host)
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
     step_hurt_cooldowns(mut slots)

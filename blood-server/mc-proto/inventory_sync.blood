@@ -3,40 +3,152 @@
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
 namespace mc_proto
 
+/// What a client was last told its windows hold, so that only what differs is sent.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.synchronizeSlotToRemote
+@derive(Eq)
+pub struct Told {
+    /// Its own window, as the client numbers it; empty until it has been sent whole.
+    pub own: Vec<ItemStack> = []
+    /// The other window that is open.
+    pub window: u8 = 0u8
+    pub open: Vec<ItemStack> = []
+    pub cursor: ItemStack = ItemStack { item_id: 0, count: 0 }
+    /// What each click still to be answered says the client already shows.
+    pub claims: Vec<ClickClaim> = []
+    /// The click being answered saw an old state of the window, so all of it is owed.
+    pub stale: bool = false
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundContainerClickPacket
+@derive(Eq)
+pub struct ClickClaim {
+    pub state: i32
+    pub slots: Vec<i16>
+    pub stacks: Vec<ItemStack>
+    pub cursor: ItemStack
+}
+
+/// Takes in what a click says its client shows, before the click is done.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
+pub fn settle_claims(mut conn: ConnState, window: u8) {
+    let .Some(claim) = conn.told.claims.try_remove(0u64) else { return }
+    conn.told.stale = claim.state != conn.inv_state_id
+    if conn.told.stale { return }
+    for i in 0u64..claim.slots.len() {
+        if claim.slots[i] < 0i16 { continue }
+        let at: u64 = claim.slots[i].to_u64()
+        if window == 0u8 {
+            if at < conn.told.own.len() { conn.told.own[at] = claim.stacks[i] }
+        } else if at < conn.told.open.len() {
+            conn.told.open[at] = claim.stacks[i]
+        }
+    }
+    conn.told.cursor = claim.cursor
+}
+
+/// Tells the client what a window holds: all of it when `whole`, or when it was never told or its
+/// click was behind; otherwise what has changed since it was last told.
+///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
-pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
+pub fn tell_window(mut conn: ConnState, window: u8, cells: Vec<ItemStack>, whole: bool, books: BookStore) {
+    let known: u64 = if window == 0u8 { conn.told.own.len() } else if conn.told.window == window { conn.told.open.len() } else { 0u64 }
+    if whole || conn.told.stale || known != cells.len() {
+        conn.inv_state_id = (conn.inv_state_id + 1) & 32767
+        let all = encode_container_set_content(window, conn.inv_state_id, cells.view_of(), conn.carried, books)
+        send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, all.view_of())
+        conn.told.stale = false
+        conn.told.cursor = conn.carried
+        if window == 0u8 {
+            conn.told.own = cells.clone()
+        } else {
+            conn.told.window = window
+            conn.told.open = cells.clone()
+        }
+    } else {
+        for i in 0u64..cells.len() { tell_cell(mut conn, window, i, cells[i], books) }
+        if conn.told.cursor != conn.carried {
+            conn.told.cursor = conn.carried
+            conn.inv_state_id = (conn.inv_state_id + 1) & 32767
+            let held = encode_container_set_slot_stack(255u8, conn.inv_state_id, 0i16 - 1i16, conn.carried, books)
+            send_packet(mut conn, S2C_CONTAINER_SET_SLOT, held.view_of())
+        }
+    }
+    // The player's own slots end every bigger window, and the client keeps them when it closes.
+    if window == 0u8 || cells.len() < PLAYER_INV_SLOTS || conn.told.own.is_empty() { return }
+    let first: u64 = cells.len() - PLAYER_INV_SLOTS
+    for i in 0u64..PLAYER_INV_SLOTS { conn.told.own[HOTBAR_SLOTS + i] = cells[first + i] }
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.synchronizeSlotToRemote
+priv fn tell_cell(mut conn: ConnState, window: u8, at: u64, now: ItemStack, books: BookStore) {
+    let was: ItemStack = if window == 0u8 { conn.told.own[at] } else { conn.told.open[at] }
+    if was == now { return }
     // Crossed hands are told of once they are settled.
-    if slot_idx >= conn.hotbar.len() || conn.crossed is .Some(_) && slot_idx == conn.held_slot.to_u64() { return }
-    // The inventory window numbers the hotbar 36..44 and main storage 9..35.
-    let window_slot: i16 = if slot_idx < HOTBAR_SLOTS { PLAYER_INV_HOTBAR_BASE + slot_idx.to_i16() } else { slot_idx.to_i16() }
-    conn.inv_state_id += 1
-    let pkt = encode_container_set_slot_stack(0u8, conn.inv_state_id, window_slot, conn.hotbar[slot_idx], books)
+    if window == 0u8 && conn.crossed is .Some(_) && (at == OFFHAND_CELL || at == PLAYER_INV_SLOTS + conn.held_slot.to_u64()) { return }
+    if window == 0u8 { conn.told.own[at] = now } else { conn.told.open[at] = now }
+    conn.inv_state_id = (conn.inv_state_id + 1) & 32767
+    let pkt = encode_container_set_slot_stack(window, conn.inv_state_id, at.to_i64().to_i16(), now, books)
     send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
 }
 
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastFullState
-fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) {
-    for i in 0u64..PLAYER_INV_SLOTS {
-        sync_hotbar_slot(mut conn, i, books)
+/// Where the player's own window keeps the off hand.
+///
+/// @derived net/minecraft/world/inventory/InventoryMenu.<init>
+priv const OFFHAND_CELL: u64 = 45u64
+
+/// The slot of the player's own window that shows place `at` of their inventory.
+///
+/// @derived net/minecraft/world/inventory/InventoryMenu.<init>
+priv fn own_cell(at: u64) -> u64 { if at < HOTBAR_SLOTS { PLAYER_INV_SLOTS + at } else { at } }
+
+/// @derived net/minecraft/world/inventory/InventoryMenu.<init>
+priv fn own_cells(conn: ConnState) -> Vec<ItemStack> {
+    let cells = build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), 0u8)
+    for i in 0u64..ARMOR_SLOTS { cells[5u64 + i] = conn.armor[i] }
+    cells[OFFHAND_CELL] = conn.offhand
+    cells
+}
+
+/// Tells the client one place of its inventory, if it shows something else there.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
+    if slot_idx >= conn.hotbar.len() { return }
+    if conn.told.own.is_empty() {
+        tell_window(mut conn, 0u8, own_cells(conn), true, books)
+    } else {
+        tell_cell(mut conn, 0u8, own_cell(slot_idx), conn.hotbar[slot_idx], books)
     }
 }
 
+/// Tells the client one place of its inventory whatever it was told: it has shown its own guess of
+/// something that did not happen.
+///
+/// @derived org/bukkit/craftbukkit/event/CraftEventFactory.callPlayerInteractEvent
+pub fn correct_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
+    if slot_idx < conn.hotbar.len() && !conn.told.own.is_empty() { conn.told.own[own_cell(slot_idx)] = ItemStack { item_id: -1, count: -1 } }
+    sync_hotbar_slot(mut conn, slot_idx, books)
+}
+
+/// The client itself has taken what it dropped out of its slot.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.drop
+pub fn slot_known(mut conn: ConnState, slot_idx: u64) {
+    if slot_idx < conn.hotbar.len() && !conn.told.own.is_empty() { conn.told.own[own_cell(slot_idx)] = conn.hotbar[slot_idx] }
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) { tell_window(mut conn, 0u8, own_cells(conn), false, books) }
+
+/// The player's own window or a crafting table's: `whole` as it opens, else what has changed.
+///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
-pub fn sync_container_window(mut conn: ConnState, window_id: u8, books: BookStore) {
-    conn.inv_state_id += 1
-    let wslots = build_container_window_slots(
-        conn.hotbar.view_of(),
-        conn.craft_grid.view_of(),
-        window_id,
-    )
-    if window_id == 0u8 {
-        for i in 0u64..ARMOR_SLOTS {
-            wslots[5u64 + i] = conn.armor[i]
-        }
-        wslots[45u64] = conn.offhand
-    }
-    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried, books)
-    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+pub fn sync_container_window(mut conn: ConnState, window_id: u8, whole: bool, books: BookStore) {
+    let cells = if window_id == 0u8 { own_cells(conn) } else { build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), window_id) }
+    tell_window(mut conn, window_id, cells, whole, books)
 }
 
 /// A click in the player's own inventory window, then what the client should show.
@@ -44,7 +156,7 @@ pub fn sync_container_window(mut conn: ConnState, window_id: u8, books: BookStor
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
 fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, books: BookStore) {
     if pkt.window_id == 0u8 && armor_click(mut conn, pkt) {
-        sync_container_window(mut conn, 0u8, books)
+        sync_container_window(mut conn, 0u8, false, books)
         return
     }
     let prev_carried = conn.carried
@@ -58,5 +170,5 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, bo
         pkt.mode,
     )
     conn.carried = new_carried
-    sync_container_window(mut conn, pkt.window_id, books)
+    sync_container_window(mut conn, pkt.window_id, false, books)
 }

@@ -77,10 +77,8 @@ priv fn send_lectern(mut conn: ConnState, mut host: WorldHost) {
         page = host.block_entities.entries[at].page
     }
     host.swap_dim(dim)
-    conn.inv_state_id += 1
     let wid: u8 = conn.open_window_id
-    let pkt = encode_container_set_content(wid, conn.inv_state_id, [book], conn.carried, host.books)
-    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+    tell_window(mut conn, wid, [book], false, host.books)
     let data = encode_container_set_data(wid, 0i16, page.to_i16())
     send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
 }
@@ -147,17 +145,13 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
     // Everyone reading it sees the turned page; a lectern with no book closes on them.
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.open_container_kind != CONTAINER_LECTERN || slots[i].conn.dimension != dim || slots[i].conn.open_container_pos != pos { continue }
-        if taken.is_empty() {
-            send_lectern(mut slots[i].conn, mut host)
-        } else {
-            slots[i].conn.inv_state_id += 1
-            let bare = encode_container_set_slot_stack(slots[i].conn.open_window_id, slots[i].conn.inv_state_id, 0i16, ItemStack.empty(), host.books)
-            send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, bare.view_of())
+        send_lectern(mut slots[i].conn, mut host)
+        if !taken.is_empty() {
             let shut: Vec<u8> = [slots[i].conn.open_window_id]
             send_packet(mut slots[i].conn, S2C_CONTAINER_CLOSE, shut.view_of())
             slots[i].conn.open_window_id = 0u8
             slots[i].conn.open_container_kind = CONTAINER_NONE
-            sync_container_window(mut slots[i].conn, 0u8, host.books)
+            sync_container_window(mut slots[i].conn, 0u8, false, host.books)
         }
     }
 }
