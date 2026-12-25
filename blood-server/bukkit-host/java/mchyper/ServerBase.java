@@ -88,6 +88,10 @@ public abstract class ServerBase implements Server {
     /** Plugin channels register as on CraftBukkit; no client payload is sent on them yet. */
     public org.bukkit.plugin.messaging.Messenger getMessenger() { return messenger; }
 
+    public com.destroystokyo.paper.profile.PlayerProfile createProfile(java.util.UUID id, String name) {
+        return new com.destroystokyo.paper.profile.CraftPlayerProfile(id, name);
+    }
+
     public boolean getOnlineMode() { return !property("online-mode", "true").equals("false"); }
     public String getVersion() { return "MC Hyper (MC: 1.21.1)"; }
     public String getBukkitVersion() { return "1.21.1-R0.1-SNAPSHOT"; }

@@ -96,6 +96,8 @@ pub struct Green {
     /// The question the VM has stopped for, until `green_resume` answers it.
     pub request: Option<HostRequest>
     pub reply: i64
+    /// Set until the thread that asked has read `reply`; no other thread may ask before that.
+    pub answering: bool
     /// The collector scope of the call that is stopped.
     pub scope: Option<GcScope>
 }
@@ -110,7 +112,7 @@ pub fn Green.new() -> Green {
         embedded: false,
         linger_until: 0u64,
         request: .None,
-        reply: 0i64,
+        reply: 0i64, answering: false,
         scope: .None,
     }
 }
@@ -415,6 +417,7 @@ pub fn green_resume(mut vm: Vm, reply: i64) -> Option<JvmVal> needs { std.sys.Fs
     if vm.state.green.request is .None { fail .TypeMismatch { detail: "resume of a VM that asked nothing" } }
     vm.state.green.request = .None
     vm.state.green.reply = reply
+    vm.state.green.answering = true
     vm.state.green.scheduling = true
     AotBridgeC.green_base(mut vm.state.green.epoch, vm.state.green.space)
     // Only started threads remain to resume; new ones carry their own entry.
@@ -664,13 +667,14 @@ pub fn try_green_native(
             fail .TypeMismatch { detail: "mchyper.Bridge.ask with no host to answer it" }
         }
         // One question at a time: another thread's is answered first.
-        while vm.state.green.request is .Some(_) { green_block(mut vm, .Ready, sp, locals_top) }
+        while vm.state.green.request is .Some(_) || vm.state.green.answering { green_block(mut vm, .Ready, sp, locals_top) }
         let request = HostRequest {
             op: jval_as_int(args[0u64])?, a: jval_as_int(args[1u64])?, b: jval_as_int(args[2u64])?,
             c: jval_as_int(args[3u64])?, d: jval_as_int(args[4u64])?, e: jval_as_int(args[5u64])?,
         }
         vm.state.green.request = .Some(request)
         green_block(mut vm, .Host, sp, locals_top)
+        vm.state.green.answering = false
         return .Some(.Some(jval_long(vm.state.green.reply)))
     }
     // The collector clears no references, so the list `ReferenceHandler` waits for never gets an entry.

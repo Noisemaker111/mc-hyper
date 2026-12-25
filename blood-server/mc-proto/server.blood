@@ -176,7 +176,8 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
             if !slots[i].conn.should_close && slots[i].relay.mode != refract.M_PASSTHROUGH && slots[i].conn.tx.len() > 0u64 {
                 let _ = drive_connection(lib, mut slots, i, cfg, shared, mut host, false, mut actions)
             }
-            let drop_conn = slots[i].conn.should_close || !poll_flush_tx(mut slots[i])
+            // Flushed first, so a disconnect reason reaches the client before the socket closes.
+            let drop_conn = !poll_flush_tx(mut slots[i]) || slots[i].conn.should_close
             if drop_conn {
                 poll_close_slot(mut poller, mut slots, i, mut host.books)
             } else {
@@ -201,7 +202,7 @@ pub fn begin_save_all(mut host: WorldHost) needs { std.sys.Fs } {
 }
 
 /// Flushes all dirty chunks & entities to disk via `blood-anvil`, reporting errors cleanly to stderr.
-priv fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     save_maps(mut host, reason)
     if host.world_dir == "" || (host.dirty_chunk_count() == 0u64 && !host.entities_dirty) {
         return

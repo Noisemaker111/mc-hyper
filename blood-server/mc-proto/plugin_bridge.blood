@@ -13,6 +13,10 @@ priv const ASK_SET_BLOCK: i32 = 2i32
 priv const ASK_HIGHEST: i32 = 3i32
 priv const ASK_PLAYER: i32 = 4i32
 priv const ASK_SPAWN: i32 = 5i32
+priv const ASK_CHUNK: i32 = 6i32
+
+/// Chunks plugins may have generated before the server saves and unloads them.
+priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
 
 // `mchyper.Events.listening()`'s bits.
 const PLUGIN_EVENT_CHAT: i32 = 1i32
@@ -59,6 +63,15 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         }
         return plugin_set_block(mut host, mut slots, dim, pos, q.e.to_u16())
     }
+    if q.op == ASK_CHUNK {
+        let dim: u8 = q.a.to_u8()
+        let cp = mc_world.ChunkPos { x: q.b, z: q.c }
+        if q.d != 0i32 {
+            plugin_generate_chunk(mut host, dim, cp)
+            return 1i64
+        }
+        return plugin_chunk_generated(mut host, dim, cp)
+    }
     if q.op == ASK_PLAYER {
         for i in 0u64..slots.len() {
             if !slots[i].active || slots[i].conn.entity_id != q.a { continue }
@@ -68,6 +81,7 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 2 => double_reply(slots[i].conn.z),
                 3 => double_reply(slots[i].conn.yaw.to_f64()),
                 4 => double_reply(slots[i].conn.pitch.to_f64()),
+                6 => slots[i].conn.game_mode.to_i64(),
                 _ => slots[i].conn.dimension.to_i64(),
             }
         }
@@ -78,6 +92,71 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
     }
     host.plugin_log.push("plugin asked the server an unknown question ${q.op}")
     -1i64
+}
+
+/// Loads or generates the chunk; a generated one is saved as vanilla saves every chunk it makes.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk
+priv fn plugin_generate_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
+    let idx = host.ensure_chunk_loaded_in_dim(dim, cp)
+    let from_disk: bool = if dim == DIM_NETHER {
+        host.nether.chunk_cache[idx].from_disk
+    } else if dim == DIM_END {
+        host.the_end.chunk_cache[idx].from_disk
+    } else {
+        host.chunk_cache[idx].from_disk
+    }
+    if !from_disk {
+        host.mark_chunk_dirty_save_in_dim(dim, cp)
+        host.plugin_vm.unsaved += 1u64
+    }
+}
+
+/// 1 when the chunk is in memory or in its region file, 0 when not generated, -1 when the file cannot be read.
+///
+/// @derived net/minecraft/world/level/chunk/storage/RegionFile.hasChunk
+priv fn plugin_chunk_generated(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> i64 needs { std.sys.Fs } {
+    let cached: bool = if dim == DIM_NETHER {
+        host.nether.chunk_index.contains(cp)
+    } else if dim == DIM_END {
+        host.the_end.chunk_index.contains(cp)
+    } else {
+        host.chunk_index.contains(cp)
+    }
+    if cached { return 1i64 }
+    if host.world_dir == "" { return 0i64 }
+    let rp = cp.region_pos()
+    let path: str = if dim == DIM_OVERWORLD { region_file_path(host.world_dir, rp) } else { dim_region_file_path(host.world_dir, dim, rp) }
+    // Chunky asks for every chunk of a square in turn, so the last region's table is kept.
+    if path != host.plugin_vm.region_path {
+        let present: Vec<bool> = []
+        let there = try std.sys.Fs.exists(path)
+        let .Ok(exists) = there else { return -1i64 }
+        if exists {
+            let read = try std.sys.Fs.read(path)
+            let .Ok(bytes) = read else { return -1i64 }
+            let parsed = try anvil.parse_region_header(bytes.view_of())
+            let .Ok(header) = parsed else { return -1i64 }
+            for slot in 0u64..1024u64 {
+                present.push(!header.locations[slot].is_empty())
+            }
+        }
+        host.plugin_vm.region_path = path.clone()
+        host.plugin_vm.region_chunks = move present
+    }
+    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+    if slot < host.plugin_vm.region_chunks.len() && host.plugin_vm.region_chunks[slot] { 1i64 } else { 0i64 }
+}
+
+/// Saves what plugins generated once enough has piled up, and lets the unviewed chunks go.
+///
+/// @derived net/minecraft/server/level/ChunkMap.processUnloads
+priv fn plugin_save_chunks(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if host.plugin_vm.unsaved < PLUGIN_UNSAVED_CHUNKS { return }
+    host.plugin_vm.unsaved = 0u64
+    flush_dirty_world_logged(mut host, "plugin chunk generation")
+    let _gone = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)
+    host.plugin_vm.region_path = ""
 }
 
 /// @derived org/bukkit/craftbukkit/block/CraftBlock.setTypeAndData
@@ -252,6 +331,7 @@ priv fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) nee
         names.push(player.0.clone())
     }
     let known = std.mem.replace(mut host.plugin_vm.online, [])
+    let refused: Vec<str> = []
     for name in known.view_of() {
         if !names.contains(name.clone()) {
             let left: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name.clone())]
@@ -265,23 +345,78 @@ priv fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) nee
         if !known.contains(player.0.clone()) {
             let high = java_long(player.1.view_of(), 0u64)
             let low = java_long(player.1.view_of(), 8u64)
-            let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, player.0), jvm.jval_long(high), jvm.jval_long(low), jvm.jval_int(player.2)]
-            // Known before the event runs, so a listener's own questions find the player.
+            let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, player.0), jvm.jval_long(high), jvm.jval_long(low), jvm.jval_int(player.2), jvm_heap_string(mut host.plugin_vm, player.3)]
+            // Known before the events run, so a listener's own questions find the player.
             host.plugin_vm.online.push(player.0.clone())
-            let joined = plugin_call(mut host, mut slots, "mchyper/Host", "join", "(Ljava/lang/String;JJI)V", args.view_of(), PLUGIN_COMMAND_OPS)
+            let joined = plugin_call(mut host, mut slots, "mchyper/Host", "join", "(Ljava/lang/String;JJILjava/lang/String;)Ljava/lang/String;", args.view_of(), PLUGIN_ENABLE_OPS)
             if !joined.1.is_empty() {
                 host.plugin_log.push("plugin join event for ${player.0} failed: ${joined.1}")
             }
+            if joined.0 is .Some(.Ref { id }) && id != 0u32 {
+                let reason: str = heap_string_or_empty(host.plugin_vm, id)
+                if !reason.is_empty() {
+                    refuse_login(mut slots, player.2, reason)
+                    refused.push(player.0.clone())
+                }
+            }
         }
     }
-    host.plugin_vm.online = move names
+    // A refused player never joined, so no quit follows.
+    host.plugin_vm.online = []
+    for name in names.view_of() {
+        if !refused.contains(name.clone()) {
+            host.plugin_vm.online.push(name.clone())
+        }
+    }
+}
+
+/// Disconnects a player a plugin's login listener turned away, telling them why.
+///
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.disconnect
+priv fn refuse_login(mut slots: Vec<SessionSlot>, entity_id: i32, reason: str) {
+    let chat = encode_system_chat(reason)
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.entity_id == entity_id {
+            // A disconnect is the text component alone, without chat's overlay flag.
+            send_packet(mut slots[i].conn, S2C_DISCONNECT, chat.view_of()[0u64..chat.len() - 1u64])
+            slots[i].conn.should_close = true
+        }
+    }
+}
+
+/// The commands `execute_admin_command` answers itself; plugins' commands check their own permissions.
+///
+/// @derived net/minecraft/commands/Commands.<init>
+priv fn is_server_command(head: str) -> bool {
+    let own: Vec<str> = ["tps", "mods", "plugins", "pl", "seed", "list", "stop", "save-all", "locate", "setblock", "fill", "summon", "tp",
+        "gamemode", "time", "weather", "xp", "experience", "gamerule", "clear", "kill", "give", "dim", "dimension", "craft", "spawnmob", "execute"]
+    own.contains(head)
+}
+
+/// Whether the permissions plugins hold for this player keep one of the server's own commands from them.
+///
+/// @derived org/bukkit/craftbukkit/command/VanillaCommandWrapper.testPermission
+priv fn plugin_forbids(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, line: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return false }
+    let words = split_cmd_tokens(without_slash(line.trim()))
+    if words.is_empty() || !is_server_command(words[0u64]) { return false }
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username), jvm_heap_string(mut host.plugin_vm, words[0u64])]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "may", "(Ljava/lang/String;Ljava/lang/String;)Z", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() {
+        host.plugin_log.push("permission check for /${words[0u64]} failed: ${ran.1}")
+    }
+    // A check that fails refuses the command.
+    !(ran.0 is .Some(.Int { v }) && v != 0i32)
 }
 
 /// One server tick of the plugin scheduler.
 ///
 /// @derived org/bukkit/craftbukkit/scheduler/CraftScheduler.mainThreadHeartbeat
-pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if !host.plugin_vm.started { return }
+    plugin_save_chunks(mut host, mut slots)
     plugin_sync_online(mut host, mut slots)
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
     if ran.0 is .Some(.Int { v }) {
@@ -561,6 +696,11 @@ fn handle_slash_command(
         let sender: str = slots[actor_idx].conn.username.clone()
         let .Some(said) = plugin_command_line(mut host, mut slots, sender, cmd) else { return false }
         line = said
+    }
+    if plugin_forbids(mut host, mut slots, actor_idx, line) {
+        let pkt = encode_system_chat("Unknown or incomplete command")
+        send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+        return false
     }
     let (reply, need_vis) = execute_admin_command(.Some(actor_idx), line, cfg, mut slots, mut host)
     if reply != "" {

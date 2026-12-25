@@ -71,6 +71,22 @@ public abstract class WorldBase implements World {
     public Block getHighestBlockAt(int x, int z) { return getBlockAt(x, getHighestBlockYAt(x, z), z); }
     public Block getHighestBlockAt(Location at) { return getHighestBlockAt(at.getBlockX(), at.getBlockZ()); }
 
+    public boolean isChunkGenerated(int x, int z) { return Bridge.chunk(dim, x, z, false); }
+    public org.bukkit.Chunk getChunkAt(int x, int z) { return getChunkAt(x, z, true); }
+    public org.bukkit.Chunk getChunkAt(Location at) { return getChunkAt(at.getBlockX() >> 4, at.getBlockZ() >> 4); }
+    public org.bukkit.Chunk getChunkAt(Block block) { return getChunkAt(block.getX() >> 4, block.getZ() >> 4); }
+
+    public org.bukkit.Chunk getChunkAt(int x, int z, boolean generate) {
+        if (generate) Bridge.chunk(dim, x, z, true);
+        return Blocks.chunks.apply(this, new int[] {x, z});
+    }
+
+    /** Done when asked: the server generates the chunk before the plugin's call returns. */
+    public java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(int x, int z, boolean generate, boolean urgent) {
+        return java.util.concurrent.CompletableFuture.completedFuture(
+                !generate && !isChunkGenerated(x, z) ? null : getChunkAt(x, z, generate));
+    }
+
     public Location getSpawnLocation() {
         return new Location(this, Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 0, 0, 0, 0, 0)),
                 Double.longBitsToDouble(Bridge.ask(Bridge.SPAWN, 1, 0, 0, 0, 0)),

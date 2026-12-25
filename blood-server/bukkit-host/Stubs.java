@@ -27,8 +27,10 @@ public final class Stubs {
         write(out, "org.bukkit.craftbukkit.block.CraftBlockState", "StateBase", "mchyper.BlockBase block, Integer state",
                 "block, state", "BlockState", null);
         write(out, "org.bukkit.craftbukkit.block.data.CraftBlockData", "DataBase", "Integer state", "state", "BlockData", null);
+        write(out, "org.bukkit.craftbukkit.CraftChunk", "ChunkBase", "mchyper.WorldBase world, int x, int z", "world, x, z", "Chunk", null);
         write(out, "org.bukkit.craftbukkit.CraftWorldBorder", "BorderBase", "org.bukkit.World world", "world", "WorldBorder", null);
-        write(out, "HostPlayer", "PlayerBase", "String name, java.util.UUID id, Integer entity", "name, id, entity", "Player", null);
+        write(out, "HostPlayer", "org.bukkit.craftbukkit.entity.CraftHumanEntity", "String name, java.util.UUID id, Integer entity",
+                "name, id, entity", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
         write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", null);
@@ -37,7 +39,7 @@ public final class Stubs {
     }
 
     static void write(Path out, String name, String base, String params, String pass, String api, String forward) throws Exception {
-        Class<?> parent = Class.forName("mchyper." + base);
+        Class<?> parent = Class.forName(base.contains(".") ? base : "mchyper." + base);
         Map<String, Method> open = new LinkedHashMap<>();
         List<Method> methods = new ArrayList<>(List.of(parent.getMethods()));
         methods.sort(Comparator.comparing(Method::toString));
@@ -50,7 +52,7 @@ public final class Stubs {
         }
         String pkg = name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : "mchyper";
         String simple = name.substring(name.lastIndexOf('.') + 1);
-        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic final class " + simple + " extends mchyper." + base + " {\n");
+        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic final class " + simple + " extends " + parent.getCanonicalName() + " {\n");
         src.append("    public ").append(simple).append('(').append(params).append(") { super(").append(pass).append("); }\n");
         // Plugins look methods up with `getDeclaredMethod` on the implementation, which CraftBukkit's classes
         // declare themselves, so the ones written in the base are redeclared here.

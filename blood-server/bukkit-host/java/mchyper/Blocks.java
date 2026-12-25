@@ -8,6 +8,7 @@ import org.bukkit.block.data.BlockData;
 public final class Blocks {
     static BiFunction<Integer, int[], org.bukkit.block.Block> blocks;
     static java.util.function.IntFunction<BlockData> data;
+    static BiFunction<WorldBase, int[], org.bukkit.Chunk> chunks;
     static BiFunction<BlockBase, Integer, org.bukkit.block.BlockState> snapshots;
 
     static org.bukkit.block.Block at(WorldBase world, int x, int y, int z) {

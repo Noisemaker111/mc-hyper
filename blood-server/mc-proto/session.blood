@@ -54,6 +54,7 @@ pub struct ConnState {
     pub compression_threshold: i32
     pub client_has_core_pack: bool
     pub username: str
+    pub locale: str = "en_us"
     pub uuid: Vec<u8>
     pub dimension: u8
     pub portal_cooldown_ticks: u16
@@ -138,14 +139,6 @@ pub struct SessionSlot {
     pub raw_fd: i32
     pub want_write: bool
     pub conn: ConnState
-}
-
-priv fn default_uuid_bytes() -> Vec<u8> {
-    let u: Vec<u8> = Vec.with_capacity<u8>(16u64)
-    for _ in 0u64..16u64 {
-        u.push(0u8)
-    }
-    u
 }
 
 @inline(always)
@@ -460,9 +453,11 @@ priv fn handle_config(
                 reply.push_bytes(payload[rest..payload.len()])
                 send_packet(mut conn, 0x01, reply.view_of())
             }
+        } else if packet_id == 0x00 {
+            conn.locale = read_string(payload, 0u64)?.0
         }
-        // Benign Configuration C2S packets (0x00 ClientInformation, 0x01 CookieResponse,
-        // 0x04 KeepAlive, 0x05 Pong, 0x06 ResourcePackResponse) are accepted cleanly.
+        // Benign Configuration C2S packets (0x01 CookieResponse, 0x04 KeepAlive, 0x05 Pong,
+        // 0x06 ResourcePackResponse) are accepted cleanly.
     } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
         if packet_id == 0x03 {
             conn.phase = ConnPhase.Play

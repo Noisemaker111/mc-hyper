@@ -3,6 +3,7 @@ package mchyper;
 import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.entrypoint.DependencyContext;
 import java.io.File;
+import java.net.InetAddress;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Locale;
@@ -24,7 +25,9 @@ import org.bukkit.command.SimpleCommandMap;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
@@ -65,6 +68,7 @@ public final class Host {
         server.console = new HostConsole();
         Blocks.blocks = (dim, at) -> new CraftBlock((WorldBase) server.worlds.get(dim), at[0], at[1], at[2]);
         Blocks.data = CraftBlockData::new;
+        Blocks.chunks = (world, at) -> new org.bukkit.craftbukkit.CraftChunk(world, at[0], at[1]);
         Blocks.snapshots = CraftBlockState::new;
         File folder = pluginsDir.getAbsoluteFile().getParentFile();
         String[] names = {level, level + "_nether", level + "_the_end"};
@@ -127,10 +131,44 @@ public final class Host {
         return HandlerList.getRegisteredListeners(manager.getPlugin(name)).size();
     }
 
-    public static void join(String name, long high, long low, int entity) {
-        HostPlayer player = new HostPlayer(name, new UUID(high, low), entity);
+    /**
+     * The login events in CraftBukkit's order, then the join. Permission plugins load the user in the first
+     * and replace the player's permissions in the second. "" or why a plugin refused the login.
+     */
+    public static String join(String name, long high, long low, int entity, String locale) throws Exception {
+        UUID id = new UUID(high, low);
+        // The server does not hand plugins the peer's address: 0.0.0.0 stands for "not known".
+        InetAddress unknown = InetAddress.getByAddress(new byte[4]);
+        AsyncPlayerPreLoginEvent early = Events.async.submit(() -> {
+            AsyncPlayerPreLoginEvent e = new AsyncPlayerPreLoginEvent(name, unknown, id);
+            event(e);
+            return e;
+        }).get();
+        if (early.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) return early.getKickMessage();
+        HostPlayer player = new HostPlayer(name, id, entity);
+        ((PlayerBase) player).locale = locale;
+        PlayerLoginEvent login = new PlayerLoginEvent(player, "", unknown);
+        event(login);
+        if (login.getResult() != PlayerLoginEvent.Result.ALLOWED) return login.getKickMessage();
         server.online.add(player);
         event(new PlayerJoinEvent(player, Component.translatable("multiplayer.player.joined", NamedTextColor.YELLOW, player.name())));
+        return "";
+    }
+
+    /**
+     * Whether this player may run one of the server's own commands, by the permissions CraftBukkit gives
+     * vanilla's: operators have them all, and anyone {@code list} and {@code plugins}.
+     */
+    public static boolean may(String name, String label) {
+        Player player = server.getPlayerExact(name);
+        String node = switch (label) {
+            case "tps", "plugins" -> "bukkit.command." + label;
+            case "pl" -> "bukkit.command.plugins";
+            case "xp" -> "minecraft.command.experience";
+            default -> "minecraft.command." + label;
+        };
+        boolean everyone = label.equals("list") || label.equals("plugins") || label.equals("pl");
+        return everyone && !player.isPermissionSet(node) || player.hasPermission(node);
     }
 
     public static void quit(String name) {

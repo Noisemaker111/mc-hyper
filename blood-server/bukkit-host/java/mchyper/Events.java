@@ -31,8 +31,8 @@ import org.bukkit.inventory.ItemStack;
 /** The game events the server raises. Only those someone listens to are asked for ({@link #listening()}). */
 public final class Events {
     private static final String CHAT_FORMAT = "<%1$s> %2$s";
-    private static final ExecutorService chatThreads = Executors.newCachedThreadPool(run -> {
-        Thread thread = new Thread(run, "Async Chat Thread");
+    static final ExecutorService async = Executors.newCachedThreadPool(run -> {
+        Thread thread = new Thread(run, "Async Event Thread");
         thread.setDaemon(true);
         return thread;
     });
@@ -75,7 +75,7 @@ public final class Events {
      */
     public static void chat(String name, String message) throws Exception {
         Player from = player(name);
-        chatThreads.submit(() -> say(from, message)).get();
+        async.submit(() -> say(from, message)).get();
     }
 
     private static void say(Player from, String message) {
