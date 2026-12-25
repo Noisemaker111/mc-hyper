@@ -22,6 +22,7 @@ public class Dispatch {
     }
     static class Member { class Deeper {} }
     record Pair(int a) {}
+    static final class Seven { @Override public int hashCode() { return 7; } }
     enum Color { RED { int x() { return 1; } } }
     static class Price$List {}
 
@@ -83,6 +84,12 @@ public class Dispatch {
         out.append(new Pair(3));
         record Inside(int b) {}
         out.append(new Inside(4));
+        // Calls bound at their site after the first run: each must still answer every operand the site sees.
+        Object[] hashed = { null, "ab", 5, new Seven(), new Pair(9), null, new Seven(), "cd" };
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(new byte[] { 1, -2, 3, -4 });
+        for (Object o : hashed) out.append(' ').append(java.util.Objects.hashCode(o));
+        for (int i = 0; i < 4; i++) out.append(' ').append(bytes.get(i)).append('/').append(bytes.getShort(i & 2))
+            .append('/').append(Short.reverseBytes((short) (0x01f0 + i))).append(new Pair(i));
         throw new RuntimeException(out.toString());
     }
 }

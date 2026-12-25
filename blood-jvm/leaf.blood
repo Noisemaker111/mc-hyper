@@ -37,6 +37,8 @@ pub const LEAF_SUBSTRING: u32 = 27u32
 pub const LEAF_COMPARE_TO: u32 = 28u32
 pub const LEAF_BYTES_HASH: u32 = 29u32
 pub const LEAF_SUBSTRING_FROM: u32 = 30u32
+pub const LEAF_SHORT_REVERSE: u32 = 31u32
+pub const LEAF_OBJECTS_HASH: u32 = 32u32
 
 priv const LEAF_MISS: u32 = 0u32
 priv const LEAF_VALUE: u32 = 1u32
@@ -84,6 +86,7 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
     if owner == "java/util/Objects" {
         if name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" { return LEAF_OBJECTS_EQUALS }
         if name == "requireNonNull" { return LEAF_REQUIRE_NON_NULL }
+        if name == "hashCode" && desc == "(Ljava/lang/Object;)I" { return LEAF_OBJECTS_HASH }
         return LEAF_NONE
     }
     if owner == "java/lang/System" {
@@ -98,6 +101,7 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
         return LEAF_NONE
     }
     if owner == "java/lang/Byte" && name == "toUnsignedInt" && desc == "(B)I" { return LEAF_BYTE_UNSIGNED }
+    if owner == "java/lang/Short" && name == "reverseBytes" && desc == "(S)S" { return LEAF_SHORT_REVERSE }
     if owner == "java/lang/Math" {
         if name == "min" && desc == "(II)I" { return LEAF_MIN_INT }
         if name == "max" && desc == "(II)I" { return LEAF_MAX_INT }
@@ -189,6 +193,13 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
         return LEAF_VALUE
     }
     if id == LEAF_REQUIRE_NON_NULL { return if leaf_ref(a0) == 0u32 { LEAF_MISS } else { LEAF_VALUE } }
+    if id == LEAF_OBJECTS_HASH {
+        let r = leaf_ref(a0)
+        // An override runs in a frame: the ordinary call makes it.
+        if r != 0u32 && overrides_object(mut vm, r, true)? { return LEAF_MISS }
+        vm.state.eval_stack[at] = jval_int(jval_hashcode(a0, vm.state.heap))
+        return LEAF_VALUE
+    }
     if id == LEAF_IDENTITY_HASH {
         let .Ref { id: r } = a0 else { return LEAF_MISS }
         vm.state.eval_stack[at] = jval_int(identity_hash(r))
@@ -214,6 +225,10 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
     let .Int { v: x } = a0 else { return LEAF_MISS }
     if id == LEAF_INT_VALUE_OF {
         vm.state.eval_stack[at] = .Ref { id: vm.state.heap.alloc_boxed_int(x) }
+        return LEAF_VALUE
+    }
+    if id == LEAF_SHORT_REVERSE {
+        vm.state.eval_stack[at] = jval_int((((x & 0xffi32) << 8i32) | ((x >> 8i32) & 0xffi32)).to_i16().to_i32())
         return LEAF_VALUE
     }
     if id == LEAF_BYTE_UNSIGNED {
