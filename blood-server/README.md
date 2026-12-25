@@ -81,6 +81,8 @@ Enchantments, potion effects, attributes, tags, `Registry` and Paper's `Registry
 
 Plugins can kick players, change their game mode (heard and refusable, `/gamemode` included), give and read potion effects, set saturation, run commands as them (the server's own commands a tick later), and send titles, sounds, particles, tab header, block previews and pushes. Bed spawn points do not exist here, so those calls answer nothing.
 
+Flight and walk speed, fire, experience, damage, looked-at blocks and compass targets work; falls and drowning do not hurt here, so those calls change nothing, and a player's address is not known. The published EssentialsX 2.22.1 runs its home, warp, heal, fly, speed, experience, message and kit commands.
+
 The published Vault 1.7.3 enables and `vault-info` answers as on Paper, and the published Simple Welcome Message greets a joining player. LuckPerms 5.5.95 enables, and `lp info`, `lp creategroup` and `lp listgroups` answer over RCON; a non-op is refused `gamemode` until `lp` grants it and refused again once it is taken away. TAB 6.3.0 enables from the command line. SkinsRestorer 15.12.7 enables on the built server, but its commands need NMS. LuckPerms also disables cleanly at stop. Chunky 1.4.40 generates a selected square of 441 chunks far from spawn, and all 441 are in the region files after stop. WorldEdit 7.3.9 and WorldGuard 7.0.12 enable; see above for what their editing and protection need. Check the first two against the built server:
 
 ```sh

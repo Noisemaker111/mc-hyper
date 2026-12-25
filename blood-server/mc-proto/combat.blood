@@ -78,32 +78,29 @@ priv fn fast_sqrt_combat(x: f64) -> f64 {
     g
 }
 
+/// The points that fill one level.
+///
+/// @derived net/minecraft/world/entity/player/Player.getXpNeededForNextLevel
+priv fn xp_for_level(level: i32) -> i32 {
+    if level >= 30 { 112 + (level - 30) * 9 } else if level >= 15 { 37 + (level - 15) * 5 } else { 7 + level * 2 }
+}
+
 /// Awards `amount` XP points to `conn`, updating level & progress bar and sending `SetExperienceS2C (0x5C)`.
 pub fn award_player_xp(mut conn: ConnState, amount: i32) {
     if amount <= 0 {
         return
     }
     conn.xp_total += amount
-    // Standard Minecraft XP per level (levels 0..15 require 2*lvl + 7 XP)
-    let rem: i32 = conn.xp_total
-    let lvl: i32 = 0
-    loop {
-        let need: i32 = if lvl <= 15 {
-            2 * lvl + 7
-        } else if lvl <= 30 {
-            5 * lvl - 38
-        } else {
-            9 * lvl - 158
-        }
-        if rem >= need {
-            rem -= need
-            lvl += 1
-        } else {
-            conn.xp_level = lvl
-            conn.xp_progress = if need > 0 { rem.to_f32() / need.to_f32() } else { 0.0f32 }
-            break
-        }
+    // Progress fills level by level, so a level set by command or plugin stays.
+    let level: i32 = conn.xp_level
+    let progress: f32 = conn.xp_progress + amount.to_f32() / xp_for_level(level).to_f32()
+    while progress >= 1.0f32 {
+        let over: f32 = (progress - 1.0f32) * xp_for_level(level).to_f32()
+        level += 1
+        progress = over / xp_for_level(level).to_f32()
     }
+    conn.xp_level = level
+    conn.xp_progress = progress
     let pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
     send_packet(mut conn, S2C_SET_EXPERIENCE, pkt.view_of())
 }

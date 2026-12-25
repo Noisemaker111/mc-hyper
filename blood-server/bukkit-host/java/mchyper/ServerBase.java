@@ -114,6 +114,14 @@ public abstract class ServerBase implements Server {
     public BukkitScheduler getScheduler() { return scheduler; }
     public ConsoleCommandSender getConsoleSender() { return console; }
     public SimpleCommandMap getCommandMap() { return commandMap; }
+
+    public java.util.List<Player> matchPlayer(String part) {
+        var exact = getPlayerExact(part);
+        if (exact != null) return java.util.List.of(exact);
+        String wanted = part.toLowerCase(java.util.Locale.ENGLISH);
+        return getOnlinePlayers().stream().filter(p -> p.getName().toLowerCase(java.util.Locale.ENGLISH).contains(wanted))
+                .map(p -> (Player) p).toList();
+    }
     public Collection<? extends Player> getOnlinePlayers() { return online; }
     public List<World> getWorlds() { return new ArrayList<>(worlds); }
 

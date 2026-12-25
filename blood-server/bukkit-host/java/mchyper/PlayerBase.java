@@ -72,7 +72,9 @@ public abstract class PlayerBase implements Player {
     }
 
     public String getName() { return name; }
-    public String getDisplayName() { return name; }
+    private String shownName;
+    public String getDisplayName() { return shownName == null ? name : shownName; }
+    public void setDisplayName(String to) { shownName = to; }
     public java.util.Locale locale() { return java.util.Locale.forLanguageTag(locale.replace('_', '-')); }
     @SuppressWarnings("deprecation")
     public String getLocale() { return locale; }
@@ -423,4 +425,106 @@ public abstract class PlayerBase implements Player {
         Component part = net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(java.util.Objects.requireNonNullElse(foot ? bottom : top, ""));
         sendPlayerListHeaderAndFooter(foot ? header : part, foot ? part : footer);
     }
+
+    // ---- passengers, fire, falls, experience --------------------------------------------
+
+    /** Nothing can ride a player here. */
+    public boolean isEmpty() { return true; }
+    public java.util.List<org.bukkit.entity.Entity> getPassengers() { return java.util.List.of(); }
+    public boolean eject() { return false; }
+    /** The server does not damage falls, so there is no fall to carry. */
+    public float getFallDistance() { return 0; }
+    public void setFallDistance(float distance) {}
+    public int getMaximumAir() { return 300; }
+    /** Nobody drowns here, so a player's air is always full. */
+    public int getRemainingAir() { return 300; }
+    public void setRemainingAir(int ticks) {}
+    /** No night is slept through, so this only remembers what a plugin said. */
+    private boolean sleepIgnored;
+    public boolean isSleepingIgnored() { return sleepIgnored; }
+    public void setSleepingIgnored(boolean ignored) { sleepIgnored = ignored; }
+    public int getMaxFreezeTicks() { return 140; }
+    public int getFreezeTicks() { return 0; }
+    public boolean isInWater() { return getLocation().getBlock().getType() == org.bukkit.Material.WATER; }
+
+    public int getFireTicks() { return (int) Bridge.ask(Bridge.PLAYER, entity, 18, 0, 0, 0); }
+    public void setFireTicks(int ticks) { act("fire " + ticks); }
+    public void damage(double amount) { act("damage " + (float) amount); }
+
+    public float getExp() { return (float) reply(19); }
+    public int getTotalExperience() { return (int) Bridge.ask(Bridge.PLAYER, entity, 20, 0, 0, 0); }
+    private void xp(int level, float progress, int total) { act("xp " + level + " " + progress + " " + total); }
+    public void setLevel(int level) { xp(level, getExp(), getTotalExperience()); }
+    public void setExp(float progress) {
+        if (progress < 0 || progress > 1) throw new IllegalArgumentException("Experience progress must be between 0.0 and 1.0: " + progress);
+        xp(getLevel(), progress, getTotalExperience());
+    }
+    public void setTotalExperience(int total) { xp(getLevel(), getExp(), total); }
+    public void giveExp(int amount) { act("givexp " + amount); }
+    public void giveExp(int amount, boolean mending) { giveExp(amount); }
+    public void giveExpLevels(int levels) { setLevel(Math.max(0, getLevel() + levels)); }
+
+    // ---- flight -----------------------------------------------------------------------
+
+    private boolean mayFly;
+    private float flySpeed = 0.1f, walkSpeed = 0.2f;
+
+    private boolean creative() { var mode = getGameMode(); return mode == org.bukkit.GameMode.CREATIVE || mode == org.bukkit.GameMode.SPECTATOR; }
+    private void abilities(boolean flying) {
+        var all = new net.minecraft.world.entity.player.Abilities();
+        all.mayfly = getAllowFlight();
+        all.flying = flying;
+        all.instabuild = getGameMode() == org.bukkit.GameMode.CREATIVE;
+        all.invulnerable = creative();
+        all.setFlyingSpeed(flySpeed / 2);
+        all.setWalkingSpeed(walkSpeed / 2);
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundPlayerAbilitiesPacket(all));
+    }
+    public boolean getAllowFlight() { return mayFly || creative(); }
+    public void setAllowFlight(boolean allow) {
+        mayFly = allow;
+        boolean flying = isFlying() && getAllowFlight();
+        if (!flying) act("flying 0");
+        abilities(flying);
+    }
+    public boolean isFlying() { return Bridge.ask(Bridge.PLAYER, entity, 17, 0, 0, 0) != 0; }
+    public void setFlying(boolean fly) {
+        if (fly && !getAllowFlight()) throw new IllegalArgumentException("Player is not allowed to fly (check #getAllowFlight())");
+        act("flying " + (fly ? 1 : 0));
+        abilities(fly);
+    }
+    private static float speed(float value) {
+        if (value < -1 || value > 1) throw new IllegalArgumentException("Speed must be between -1 and 1: " + value);
+        return value;
+    }
+    public float getFlySpeed() { return flySpeed; }
+    public float getWalkSpeed() { return walkSpeed; }
+    public void setFlySpeed(float value) { flySpeed = speed(value); abilities(isFlying()); }
+    public void setWalkSpeed(float value) { walkSpeed = speed(value); abilities(isFlying()); }
+
+    // ---- looking around -----------------------------------------------------------------
+
+    /** The first block along the look, within {@code reach}, that is not air (or not one of {@code through}). */
+    private org.bukkit.block.Block looking(double reach, java.util.Set<org.bukkit.Material> through) {
+        var ray = new org.bukkit.util.BlockIterator(getEyeLocation(), 0, (int) Math.ceil(reach));
+        org.bukkit.block.Block last = null;
+        while (ray.hasNext()) {
+            last = ray.next();
+            if (through == null ? !last.getType().isAir() : !through.contains(last.getType())) return last;
+        }
+        return last;
+    }
+    public org.bukkit.block.Block getTargetBlock(java.util.Set<org.bukkit.Material> through, int reach) { return looking(reach, through); }
+    public org.bukkit.block.Block getTargetBlockExact(int reach) {
+        var found = looking(reach, null);
+        return found == null || found.getType().isAir() ? null : found;
+    }
+
+    public void setCompassTarget(Location at) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSetDefaultSpawnPositionPacket(
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), at.getYaw()));
+    }
+
+    /** The server does not keep connections' addresses, so plugins see none. */
+    public java.net.InetSocketAddress getAddress() { return null; }
 }

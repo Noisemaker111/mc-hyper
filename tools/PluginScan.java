@@ -329,7 +329,7 @@ public class PluginScan {
             for (var name : all) implementers.computeIfAbsent(name, k -> new ArrayList<>()).add(t);
         }
 
-        var corpus = home.resolve(".cache/mc-hyper/corpus");
+        var corpus = Path.of(System.getenv().getOrDefault("MC_PLUGIN_CORPUS", home.resolve(".cache/mc-hyper/corpus").toString()));
         List<Path> plugins;
         try (var list = Files.list(corpus)) {
             plugins = list.filter(p -> p.toString().endsWith(".jar")).sorted().toList();
