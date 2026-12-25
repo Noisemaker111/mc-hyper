@@ -8,13 +8,20 @@ priv const PLUGIN_EVENT_DAMAGE: i32 = 64i32
 priv const PLUGIN_EVENT_HELD: i32 = 128i32
 priv const PLUGIN_EVENT_RESPAWN: i32 = 256i32
 
+/// Whether a hit on a player has to wait for a listener.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+fn plugin_watches_damage(host: WorldHost) -> bool {
+    plugins_hear(host, PLUGIN_EVENT_DAMAGE)
+}
+
 /// `EntityDamageEvent` for held hits, `PlayerItemHeldEvent` and `PlayerRespawnEvent`.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCarriedItem
 fn plugin_player_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     for i in 0u64..slots.len() {
         if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
-        slots[i].conn.damage_heard = plugins_hear(host, PLUGIN_EVENT_DAMAGE)
+        slots[i].conn.damage_heard = plugin_watches_damage(host)
         plugin_held_damage(mut host, mut slots, i)
         plugin_held_slot(mut host, mut slots, i)
         let entity: i32 = slots[i].conn.entity_id
