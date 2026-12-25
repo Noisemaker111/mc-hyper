@@ -29,10 +29,8 @@ pub fn difficulty_by_name(name: str) -> Option<u8> {
 
 /// @derived net/minecraft/world/Difficulty.getDisplayName
 priv fn difficulty_title(difficulty: u8) -> str {
-    if difficulty == DIFFICULTY_PEACEFUL { "Peaceful" }
-    else if difficulty == DIFFICULTY_EASY { "Easy" }
-    else if difficulty == DIFFICULTY_NORMAL { "Normal" }
-    else { "Hard" }
+    let name: str = if difficulty == DIFFICULTY_PEACEFUL { "Peaceful" } else if difficulty == DIFFICULTY_EASY { "Easy" } else if difficulty == DIFFICULTY_NORMAL { "Normal" } else { "Hard" }
+    keyed("options.difficulty.${ascii_lower(name)}", name)
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundChangeDifficultyPacket
@@ -54,15 +52,15 @@ pub fn rule_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<Se
 ///
 /// @derived net/minecraft/server/commands/DifficultyCommand
 priv fn difficulty_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
-    if tokens.len() < 2u64 { return "The difficulty is ${difficulty_title(host.rules.difficulty)}" }
+    if tokens.len() < 2u64 { return worded("commands.difficulty.query", [difficulty_title(host.rules.difficulty)]) }
     let .Some(wanted) = difficulty_by_name(tokens[1]) else { return "Unknown difficulty '${tokens[1]}'" }
-    if wanted == host.rules.difficulty { return "The difficulty did not change; it is already set to ${tokens[1]}" }
+    if wanted == host.rules.difficulty { return refused("commands.difficulty.failure", [tokens[1].clone()]) }
     host.rules.difficulty = wanted
     for si in 0u64..slots.len() {
         if slots[si].active && slots[si].conn.phase == ConnPhase.Play { send_difficulty(mut slots[si].conn, wanted) }
     }
     let _saved: bool = save_game_rules(host.rules, host.world_dir)
-    "The difficulty has been set to ${difficulty_title(wanted)}"
+    worded("commands.difficulty.success", [difficulty_title(wanted)])
 }
 
 /// What a hit from a monster, or an explosion, does to a player at this difficulty.

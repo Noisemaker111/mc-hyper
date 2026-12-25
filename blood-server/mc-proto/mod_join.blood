@@ -42,7 +42,7 @@ priv enum PackFault { Stopped { why: str } }
 pub fn PackJoins.empty() -> PackJoins { PackJoins { asked: [], inbound: [], active: [] } }
 
 /// @derived JVMS §6.5 invokevirtual
-priv fn ModPack.must(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.must(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack.error = ""
     let said = pack.ask(obj, method, descriptor, args)
     if !pack.error.is_empty() { fail .Stopped { why: pack.error.clone() } }
@@ -51,12 +51,12 @@ priv fn ModPack.must(mut pack: ModPack, obj: u32, method: str, descriptor: str, 
 }
 
 /// @derived JVMS §6.5 invokevirtual
-priv fn ModPack.object(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.object(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if pack.must(obj, method, descriptor, args)? is .Some(.Ref { id }) { id } else { 0u32 }
 }
 
 /// @derived JVMS §6.5 invokestatic
-priv fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let t0 = std.perf.now_ns()
     let said = try pack.vm[0u64].invoke_static(class_name, method, descriptor, args)
     pack.layer_ns += std.perf.now_ns() - t0
@@ -70,7 +70,8 @@ priv fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, des
 /// A class of the game, through the pack's own class loader, so it is the one the mods changed.
 ///
 /// @derived java/lang/ClassLoader.loadClass
-priv fn ModPack.game_class(mut pack: ModPack, name: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.game_class(mut pack: ModPack, name: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.known.contains(name) { return }
     let launcher = pack.static_call(FABRIC_LAUNCHER, "getLauncher", "()Lnet/fabricmc/loader/impl/launch/FabricLauncher;", [])?
     let .Some(.Ref { id: running }) = launcher else { fail .Stopped { why: "no Fabric launcher" } }
     let loader = pack.object(running, "getTargetClassLoader", "()Ljava/lang/ClassLoader;", [])?
@@ -78,10 +79,11 @@ priv fn ModPack.game_class(mut pack: ModPack, name: str) needs { std.sys.Fs, jvm
     let _class = pack.must(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: text }])?
     let ready = try pack.vm[0u64].init_class(name)
     if ready is .Err(e) { fail .Stopped { why: "$name: ${pack.vm.view_of()[0u64].failure(e)}" } }
+    let _new = pack.known.insert(name.clone())
 }
 
 /// @derived JVMS §6.5 new, invokespecial
-priv fn ModPack.make(mut pack: ModPack, mut pinned: Vec<u32>, class_name: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.make(mut pack: ModPack, mut pinned: Vec<u32>, class_name: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack.game_class(class_name)?
     let t0 = std.perf.now_ns()
     let made = try pack.vm[0u64].new_instance(class_name, descriptor, args)
@@ -107,7 +109,7 @@ priv fn uuid_half(uuid: [u8], at: u64) -> i64 {
 /// of the login. The Blood server has let the player in already, so the login's answer is not sent again.
 ///
 /// @derived net/minecraft/server/network/ServerConnectionListener$1.initChannel, ServerLoginPacketListenerImpl.finishLoginAndWaitForClient
-priv fn ModPack.connect(mut pack: ModPack, ask: JoinAsk) -> ModJoin needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.connect(mut pack: ModPack, ask: JoinAsk) -> ModJoin needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let pinned: Vec<u32> = []
     let server: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].state.image.server }
     let none: jvm.JvmVal = .Ref { id: 0u32 }
@@ -150,21 +152,36 @@ priv fn ModPack.connect(mut pack: ModPack, ask: JoinAsk) -> ModJoin needs { std.
     join
 }
 
+/// A packet as the bytes that would come from a client, ready for a channel.
+///
 /// @derived io/netty/channel/embedded/EmbeddedChannel.writeInbound
-priv fn ModPack.feed(mut pack: ModPack, join: ModJoin, packet_id: i32, payload: [u8]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.framed(mut pack: ModPack, packet_id: i32, payload: [u8]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let frame = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
     encode_frame(mut frame, packet_id, payload, -1)
     let bytes = pack.vm[0u64].byte_array(frame.view_of())
     let buffer = pack.static_call("io/netty/buffer/Unpooled", "wrappedBuffer", "([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: bytes }])?
     let .Some(.Ref { id }) = buffer else { fail .Stopped { why: "no buffer" } }
-    let messages = pack.vm[0u64].state.heap.alloc_ref_array("[Ljava/lang/Object;", [id])
+    pack.vm[0u64].state.heap.alloc_ref_array("[Ljava/lang/Object;", [id])
+}
+
+/// @derived io/netty/channel/embedded/EmbeddedChannel.writeInbound
+pub fn ModPack.feed(mut pack: ModPack, join: ModJoin, packet_id: i32, payload: [u8]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let messages = pack.framed(packet_id, payload)?
     let _in = pack.must(join.channel, "writeInbound", "([Ljava/lang/Object;)Z", [.Ref { id: messages }])?
+}
+
+/// The connection of a client the pack knows.
+///
+/// @derived none
+pub fn ModPack.join_of(pack: ModPack, conn_id: u64) -> Option<ModJoin> {
+    for j in pack.joins.active.view_of() { if j.conn_id == conn_id { return .Some(ModJoin { conn_id: j.conn_id, connection: j.connection, channel: j.channel, pinned: [] }) } }
+    .None
 }
 
 /// What the game has written for this client.
 ///
 /// @derived io/netty/channel/embedded/EmbeddedChannel.readOutbound
-priv fn ModPack.drain(mut pack: ModPack, join: ModJoin) -> Vec<PackPacket> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.drain(mut pack: ModPack, join: ModJoin) -> Vec<PackPacket> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let raw: Vec<u8> = []
     loop {
         let buffer = pack.object(join.channel, "readOutbound", "()Ljava/lang/Object;", [])?
@@ -195,7 +212,7 @@ priv fn ModPack.drain(mut pack: ModPack, join: ModJoin) -> Vec<PackPacket> needs
 /// The game's reason when it has hung up.
 ///
 /// @derived net/minecraft/network/Connection.getDisconnectionDetails
-priv fn ModPack.hung_up(mut pack: ModPack, join: ModJoin) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.hung_up(mut pack: ModPack, join: ModJoin) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if pack.must(join.connection, "method_10758", "()Z", [])? is .Some(.Int { v }) && v != 0i32 { return "" }
     let details = pack.object(join.connection, "method_60926", "()Lnet/minecraft/class_9812;", [])?
     if details == 0u32 { return "disconnected" }
@@ -205,7 +222,7 @@ priv fn ModPack.hung_up(mut pack: ModPack, join: ModJoin) -> str needs { std.sys
 }
 
 /// @derived none
-priv fn ModPack.forget(mut pack: ModPack, conn_id: u64) needs { jvm.AotBridgeC } {
+pub fn ModPack.forget(mut pack: ModPack, conn_id: u64) needs { jvm.AotBridgeC } {
     let at = for i in 0u64..pack.joins.active.len() { if pack.joins.active.view_of()[i].conn_id == conn_id { break i } } else { return }
     let .Ok(join) = try pack.joins.active.remove(at) else { return }
     for id in join.pinned.view_of() { pack.vm[0u64].unpin(id) }
@@ -214,13 +231,13 @@ priv fn ModPack.forget(mut pack: ModPack, conn_id: u64) needs { jvm.AotBridgeC }
 /// One client's turn: its join or its packets, then what the game answers.
 ///
 /// @derived net/minecraft/network/Connection.tick
-priv fn ModPack.serve(mut pack: ModPack, mut conn: ConnState) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.serve(mut pack: ModPack, mut conn: ConnState) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     for ask in pack.joins.asked.view_of() {
         if ask.conn_id != conn.id { continue }
         let join = pack.connect(ask)?
         pack.joins.active.push(join)
     }
-    let mine = for j in pack.joins.active.view_of() { if j.conn_id == conn.id { break ModJoin { conn_id: j.conn_id, connection: j.connection, channel: j.channel, pinned: [] } } } else { return }
+    let .Some(mine) = pack.join_of(conn.id) else { return }
     for p in pack.joins.inbound.view_of() { if p.conn_id == conn.id { pack.feed(mine, p.packet_id, p.payload.view_of())? } }
     let _tick = pack.must(mine.connection, "method_10754", "()V", [])?
     for p in pack.drain(mine)?.view_of() { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
@@ -233,10 +250,12 @@ priv fn ModPack.serve(mut pack: ModPack, mut conn: ConnState) needs { std.sys.Fs
 /// @derived net/minecraft/server/network/ServerConnectionListener.tick
 pub fn pack_joins_turn(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if host.pack.joins.asked.is_empty() && host.pack.joins.active.is_empty() { return false }
+    let busy: bool = !host.pack.joins.asked.is_empty() || !host.pack.joins.inbound.is_empty()
     let seen: Set<u64> = Set.new()
     for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.ConfigByPack { continue }
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.ConfigByPack && slots[i].conn.phase != ConnPhase.Play { continue }
         seen.insert(slots[i].conn.id)
+        if slots[i].conn.phase == ConnPhase.Play { continue }
         let served = try host.pack.serve(mut slots[i].conn)
         if served is .Err(.Stopped { why }) {
             std.sys.Stdio.eprintln("mchyper-blood: ${slots[i].conn.username} could not join the pack: $why")
@@ -249,8 +268,11 @@ pub fn pack_joins_turn(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool
     host.pack.joins.inbound.clear()
     let over: Vec<u64> = []
     for j in host.pack.joins.active.view_of() { if !seen.contains(j.conn_id) { over.push(j.conn_id) } }
-    for id in over { host.pack.forget(id) }
-    true
+    for id in over {
+        pack_leave(id, mut host)
+        host.pack.forget(id)
+    }
+    busy || seen.len() > host.pack.side.players.len()
 }
 
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleLoginAcknowledgement

@@ -1,0 +1,809 @@
+/// What the mods do in the Blood world. The chunks their code asks for are made from the Blood server's blocks, a click
+/// or a broken block of theirs runs in the compatibility layer, and everything it changed there (blocks, block entities,
+/// drops, the player's things and place, the window it opened) is taken over by the Blood server, which shows and saves it.
+namespace mc_proto
+
+/// A window a mod opened: its clicks go to the mod.
+pub const CONTAINER_PACK: u8 = 15u8
+
+const LEVEL: str = "net/minecraft/class_1937"
+const STATE_AT: str = "(Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;"
+const TILE_AT: str = "(Lnet/minecraft/class_2338;)Lnet/minecraft/class_2586;"
+const REGISTRIES: str = "Lnet/minecraft/class_7225$$class_7874;"
+/// The slots of a player both sides know: 36 carried, 4 worn from the feet up, 1 in the other hand.
+const SHARED_SLOTS: u64 = 41u64
+
+/// A player's double in the layer, and what it was last told of the player.
+priv struct PackPlayer {
+    conn_id: u64
+    player: u32
+    held: Vec<ItemStack>
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+}
+
+/// A block of a mod's the Blood server wants changed, which only the mod's own code can do.
+@derive(Copy)
+priv struct PackSet {
+    dim: u8
+    pos: mc_world.BlockPos
+    state: u16
+    flags: u32
+}
+
+/// A chunk's blocks as the layer has them.
+priv struct PackCopy {
+    revision: u64
+    states: Vec<u16>
+}
+
+pub struct PackSide {
+    levels: Vec<u32> = []
+    players: Vec<PackPlayer> = []
+    sets: Vec<PackSet> = []
+    copies: Map<jvm.PackPlace, PackCopy> = Map.new()
+    /// The Blood server is taking over what the layer did.
+    taking: bool = false
+    /// Kinds of entity a mod put in the world that the Blood server cannot take over, each said once.
+    refused: Set<str> = Set.new()
+}
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn pack_answer(mut host: WorldHost, q: jvm.HostRequest) -> i64 needs { std.sys.Fs } {
+    if q.op != jvm.HOST_CHUNK { return 0i64 }
+    let dim: u8 = q.a.to_i64().to_u64().to_u8()
+    let cp = mc_world.ChunkPos { x: q.b, z: q.c }
+    let loaded: bool = (if dim == DIM_NETHER { host.nether.chunk_index.lookup(cp) } else if dim == DIM_END { host.the_end.chunk_index.lookup(cp) } else { host.chunk_index.lookup(cp) }).is_some()
+    if !loaded && q.d == 0i32 { return 0i64 }
+    let idx: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
+    host.swap_dim(dim)
+    let sent = pack_chunk_bytes(host, idx, cp, dim == DIM_OVERWORLD)
+    host.swap_dim(dim)
+    let .Some((bytes, copy)) = sent else { return 0i64 }
+    host.pack.vm[0u64].state.image.world.answer = move bytes
+    host.pack.side.copies.insert(jvm.PackPlace { dim: q.a, x: q.b, y: 0i32, z: q.c }, move copy)
+    1i64
+}
+
+/// Binary NBT with a name as the game's packets write it, without one.
+///
+/// @derived net/minecraft/network/FriendlyByteBuf.writeNbt
+priv fn network_nbt(value: anvil.NbtCompound, mut out: std.bytes.Bytes) {
+    let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: value.clone() })
+    out.push_byte(raw[0u64])
+    out.push_bytes(raw.view_of()[3u64..raw.len()])
+}
+
+/// A loaded chunk of the present dimension as the layer reads it: its sections, then its block entities.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData
+priv fn pack_chunk_bytes(host: WorldHost, idx: u64, cp: mc_world.ChunkPos, tall: bool) -> Option<(Vec<u8>, PackCopy)> {
+    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { return .None }
+    let (from, count): (u64, u64) = if tall { (0u64, 24u64) } else { (4u64, 16u64) }
+    let wire: Option<(Vec<u8>, mc_world.Heightmaps)> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.encode_chunk_wire_for_dim(cp, if tall { mc_world.CHUNK_MIN_Y } else { 0i32 }, if tall { mc_world.CHUNK_MAX_Y } else { 255i32 }, from, count)
+    }
+    let states: Option<(u64, Vec<u16>)> = Shared.with_mutex(bucket.handle) { mut r => r.chunk_states(cp, from, count) }
+    bucket.release()
+    let .Some((sections, _heights)) = wire else { return .None }
+    let .Some((revision, all)) = states else { return .None }
+    let tags: Vec<anvil.NbtCompound> = []
+    let live = host.block_entities.collect_for_chunk(cp, false, host.books)
+    for be in live.view_of() {
+        if be.removed { continue }
+        if (try anvil.decode_nbt(mc_world.encode_block_entity_nbt(be).view_of())) is .Ok(root) { tags.push(root.value.clone()) }
+    }
+    if host.chunk_cache[idx].base_nbt_bytes.len() > 0u64 && (try anvil.decode_nbt(host.chunk_cache[idx].base_nbt_bytes.view_of())) is .Ok(root) {
+        if root.value.find_index("block_entities") is .Some(at) && root.value.entries[at].tag is .List { list } {
+            for t in list.items.view_of() {
+                if t is .Compound { compound: c } && block_entity_kind_from_id_str(mc_world.compound_str_or(c, "id", "")).is_none() { tags.push(c.clone()) }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(sections.len() + 1024u64)
+    out.push_bytes(sections.view_of())
+    write_varint(mut out, tags.len().to_i64().to_i32())
+    for c in tags.view_of() { network_nbt(c, mut out) }
+    .Some((std.bytes.Bytes.into_vec(move out), PackCopy { revision, states: move all }))
+}
+
+/// Calls into the layer with the Blood world behind it.
+///
+/// @derived JVMS §6.5 invokevirtual
+priv fn pack_call(mut host: WorldHost, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if obj == 0u32 { fail .Stopped { why: "$method: called on nothing" } }
+    let t0 = std.perf.now_ns()
+    let said = try host.pack.vm[0u64].invoke_instance(obj, method, descriptor, args)
+    host.pack.layer_ns += std.perf.now_ns() - t0
+    while host.pack.vm.view_of()[0u64].state.green.request is .Some(q) {
+        let reply = pack_answer(mut host, q)
+        let t1 = std.perf.now_ns()
+        said = try host.pack.vm[0u64].resume(reply)
+        host.pack.layer_ns += std.perf.now_ns() - t1
+    }
+    host.pack.layer_calls += 1u64
+    match said {
+        .Ok(v) => v
+        .Err(e) => fail .Stopped { why: "$method: ${host.pack.vm.view_of()[0u64].failure(e)}" }
+    }
+}
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn pack_object(mut host: WorldHost, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack_call(mut host, obj, method, descriptor, args)? is .Some(.Ref { id }) { id } else { 0u32 }
+}
+
+/// @derived net/minecraft/core/BlockPos
+priv fn pack_pos(mut host: WorldHost, pos: mc_world.BlockPos) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    host.pack.temporary("net/minecraft/class_2338", "(III)V", [.Int { v: pos.x }, .Int { v: pos.y }, .Int { v: pos.z }])?
+}
+
+/// An object the layer needs until the next `let_go`.
+///
+/// @derived JVMS §6.5 new, invokespecial
+pub fn ModPack.temporary(mut pack: ModPack, class_name: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let made: Vec<u32> = []
+    let id = pack.make(mut made, class_name, descriptor, args)?
+    pack.held_now.push(id)
+    id
+}
+
+/// @derived JNI DeleteLocalRef
+pub fn ModPack.let_go(mut pack: ModPack) {
+    for id in std.mem.replace(mut pack.held_now, []) { pack.vm[0u64].unpin(id) }
+}
+
+/// Keeps what a call gave until the next `let_go`.
+///
+/// @derived JNI NewLocalRef
+pub fn ModPack.hold(mut pack: ModPack, id: u32) -> u32 {
+    pack.vm[0u64].pin(id)
+    pack.held_now.push(id)
+    id
+}
+
+/// @derived net/minecraft/network/FriendlyByteBuf
+pub fn ModPack.buffer(mut pack: ModPack, bytes: [u8]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let array = pack.hold(pack.vm[0u64].byte_array(bytes))
+    let made = if bytes.is_empty() { pack.static_call("io/netty/buffer/Unpooled", "buffer", "()Lio/netty/buffer/ByteBuf;", [])? } else { pack.static_call("io/netty/buffer/Unpooled", "wrappedBuffer", "([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: array }])? }
+    let .Some(.Ref { id: raw }) = made else { fail .Stopped { why: "no buffer" } }
+    let _kept = pack.hold(raw)
+    let server = pack.vm.view_of()[0u64].state.image.server
+    let registries = pack.object(server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+    pack.temporary("net/minecraft/class_9129", "(Lio/netty/buffer/ByteBuf;Lnet/minecraft/class_5455;)V", [.Ref { id: raw }, .Ref { id: registries }])?
+}
+
+/// What has been written to a buffer.
+///
+/// @derived io/netty/buffer/ByteBuf.readBytes
+pub fn ModPack.written(mut pack: ModPack, buffer: u32) -> Vec<u8> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let size = pack.number(buffer, "readableBytes", "()I", [])?
+    let room: Vec<u8> = Vec.filled<u8>(size.to_i64().to_u64(), 0u8)
+    let bytes = pack.hold(pack.vm[0u64].byte_array(room.view_of()))
+    let _read = pack.must(buffer, "readBytes", "([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: bytes }])?
+    pack.vm.view_of()[0u64].bytes_of(bytes)
+}
+
+/// Makes the levels the mods work in, on the Blood world, and tells the mods the server has started.
+///
+/// @derived net/minecraft/server/dedicated/DedicatedServer.initServer, net/minecraft/server/MinecraftServer.loadLevel
+priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    for name in ["net/minecraft/class_3218", "net/minecraft/class_3215", "net/minecraft/class_2818", "net/minecraft/class_1923", "net/minecraft/class_2540", "net/minecraft/class_2902", "net/minecraft/class_2586", "net/minecraft/class_2338", "net/minecraft/class_7869", "io/netty/buffer/Unpooled"] { host.pack.game_class(name)? }
+    host.books.pack.tags = host.pack.read_tags()?
+    host.pack.let_go()
+    pack_event(mut host, "SERVER_STARTING", "onServerStarting", server)?
+    let registries = host.pack.vm.view_of()[0u64].object_field(server, "field_25132")
+    let files = host.pack.vm.view_of()[0u64].object_field(server, "field_24371")
+    let list = host.pack.temporary("net/minecraft/class_3174", "(Lnet/minecraft/class_3176;Lnet/minecraft/class_7780;Lnet/minecraft/class_29;)V", [.Ref { id: server }, .Ref { id: registries }, .Ref { id: files }])?
+    let _listed = pack_call(mut host, server, "method_3846", "(Lnet/minecraft/class_3324;)V", [.Ref { id: list }])?
+    // The Blood server has placed the spawn.
+    let data = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(server, "field_24372"), "method_27859", "()Lnet/minecraft/class_5268;", [])?
+    let _placed = pack_call(mut host, data, "method_223", "(Z)V", [.Int { v: 1i32 }])?
+    let factory = host.pack.vm.view_of()[0u64].object_field(server, "field_17439")
+    let progress = host.pack.hold(pack_object(mut host, factory, "create", "(I)Lnet/minecraft/class_3949;", [.Int { v: 11i32 }])?)
+    let _made = pack_call(mut host, server, "method_3786", "(Lnet/minecraft/class_3949;)V", [.Ref { id: progress }])?
+    for key in ["field_25179", "field_25180", "field_25181"] {
+        let named = host.pack.vm.view_of()[0u64].static_object(LEVEL, key)
+        let level = pack_object(mut host, server, "method_3847", "(Lnet/minecraft/class_5321;)Lnet/minecraft/class_3218;", [.Ref { id: named }])?
+        host.pack.vm[0u64].pin(level)
+        host.pack.side.levels.push(level)
+        host.pack.vm[0u64].state.image.world.levels.push(level)
+    }
+    pack_event(mut host, "SERVER_STARTED", "onServerStarted", server)?
+}
+
+/// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents
+priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let owner: str = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents"
+    if (try host.pack.game_class(owner)) is .Err(_) { return }
+    let all = pack_object(mut host, host.pack.vm.view_of()[0u64].static_object(owner, event), "invoker", "()Ljava/lang/Object;", [])?
+    let _told = pack_call(mut host, all, method, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+}
+
+/// Starts the mods' side of the world. "" or what stopped it.
+///
+/// @derived net/minecraft/server/MinecraftServer.loadLevel
+pub fn pack_open_world(mut host: WorldHost) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let made = try pack_levels(mut host)
+    host.pack.let_go()
+    if made is .Err(.Stopped { why }) { return why.clone() }
+    host.pack.boot_ns += host.pack.layer_ns
+    host.pack.layer_ns = 0u64
+    host.pack.layer_calls = 0u64
+    ""
+}
+
+/// Gives the layer a packet of this client.
+///
+/// @derived io/netty/channel/embedded/EmbeddedChannel.writeInbound
+priv fn pack_feed(mut host: WorldHost, conn_id: u64, packet_id: i32, payload: [u8]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let .Some(join) = host.pack.join_of(conn_id) else { fail .Stopped { why: "the pack does not know this client" } }
+    let messages = host.pack.framed(packet_id, payload)?
+    let _in = pack_call(mut host, join.channel, "writeInbound", "([Ljava/lang/Object;)Z", [.Ref { id: messages }])?
+    let gone = host.pack.hung_up(join)?
+    if !gone.is_empty() { fail .Stopped { why: gone } }
+}
+
+/// Packets the layer writes that are the Blood server's to send: it answers for the player's state itself.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+priv fn passes_at_join(packet_id: i32) -> bool { packet_id == S2C_CUSTOM_PAYLOAD || packet_id == 0x41 || packet_id == 0x4b }
+
+/// Puts the player's double into the layer's world: the client has finished configuring.
+///
+/// @derived net/minecraft/server/network/ServerConfigurationPacketListenerImpl.handleConfigurationFinished
+priv fn pack_enter(mut conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let conn_id: u64 = conn.id
+    // The double goes by the number clients know the player by.
+    host.pack.game_class("net/minecraft/class_1297")?
+    let numbers = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1297", "field_5978")
+    let last = host.pack.number(numbers, "get", "()I", [])?
+    let _set = pack_call(mut host, numbers, "set", "(I)V", [.Int { v: conn.entity_id - 1 }])?
+    pack_feed(mut host, conn_id, 0x03, [])?
+    let _back = pack_call(mut host, numbers, "set", "(I)V", [.Int { v: std.num.max(last, conn.entity_id) }])?
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let list = host.pack.vm.view_of()[0u64].object_field(server, "field_4550")
+    let id = host.pack.temporary("java/util/UUID", "(JJ)V", [.Long { v: uuid_half(conn.uuid.view_of(), 0u64) }, .Long { v: uuid_half(conn.uuid.view_of(), 8u64) }])?
+    let player = pack_object(mut host, list, "method_14602", "(Ljava/util/UUID;)Lnet/minecraft/class_3222;", [.Ref { id }])?
+    if player == 0u32 { fail .Stopped { why: "the pack did not let the player in" } }
+    host.pack.vm[0u64].pin(player)
+    host.pack.side.players.push(PackPlayer { conn_id, player, held: Vec.filled<ItemStack>(SHARED_SLOTS, ItemStack.empty()) })
+    let .Some(join) = host.pack.join_of(conn_id) else { return }
+    for p in host.pack.drain(join)?.view_of() {
+        if p.packet_id == S2C_SYNC_PLAYER_POS { pack_confirm(mut host, conn_id, p.payload.view_of())? }
+        if passes_at_join(p.packet_id) { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
+    }
+}
+
+/// Tells the layer its client has gone where it was sent.
+///
+/// @derived net/minecraft/network/protocol/game/ServerboundAcceptTeleportationPacket
+priv fn pack_confirm(mut host: WorldHost, conn_id: u64, sent: [u8]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    // Three doubles, two floats and the flags come before the number.
+    let read = try read_varint(sent, 33u64)
+    let .Ok((id, _end)) = read else { return }
+    let answer = std.bytes.Bytes.with_capacity(5u64)
+    write_varint(mut answer, id)
+    pack_feed(mut host, conn_id, C2S_CONFIRM_TELEPORT, answer.view_of())?
+}
+
+/// The layer's stack of an item, through the game's own packet form.
+///
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+priv fn pack_stack(mut host: WorldHost, st: ItemStack) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let wire = std.bytes.Bytes.with_capacity(32u64)
+    write_wire_slot(mut wire, st, host.books)
+    let buffer = host.pack.buffer(wire.view_of())?
+    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
+    host.pack.hold(host.pack.object(codec, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: buffer }])?)
+}
+
+/// The shared slots of a player as the Blood server has them.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.getItem
+priv fn shared_slot(conn: ConnState, i: u64) -> ItemStack {
+    if i < 36u64 { return if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() } }
+    if i < 40u64 { conn.armor[39u64 - i] } else { conn.offhand }
+}
+
+/// @derived net/minecraft/world/entity/player/Inventory.setItem
+priv fn set_shared_slot(mut conn: ConnState, i: u64, st: ItemStack) {
+    if i < 36u64 { conn.hotbar[i] = st } else if i < 40u64 { conn.armor[39u64 - i] = st } else { conn.offhand = st }
+}
+
+/// @derived none
+priv fn pack_player_at(host: WorldHost, conn_id: u64) -> Option<u64> {
+    for i in 0u64..host.pack.side.players.len() { if host.pack.side.players[i].conn_id == conn_id { return .Some(i) } }
+    .None
+}
+
+/// Tells the layer what has changed since it last ran: the blocks of its chunks, and this player's place and things.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
+priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_blocks(mut host)?
+    let .Some(at) = pack_player_at(host, conn.id) else { fail .Stopped { why: "${conn.username} is not in the pack's world" } }
+    let player: u32 = host.pack.side.players[at].player
+    let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])?
+    let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
+    let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
+    let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
+    for i in 0u64..SHARED_SLOTS {
+        let st = shared_slot(conn, i)
+        if host.pack.side.players[at].held[i] == st { continue }
+        host.pack.side.players[at].held[i] = st
+        let made = pack_stack(mut host, st)?
+        let _put = pack_call(mut host, inventory, "method_5447", "(ILnet/minecraft/class_1799;)V", [.Int { v: i.to_i64().to_i32() }, .Ref { id: made }])?
+    }
+    host.pack.vm[0u64].set_number_field(inventory, "field_7545", conn.held_slot.to_i64().to_i32())
+    host.pack.side.players[at].x = conn.x
+    host.pack.side.players[at].y = conn.y
+    host.pack.side.players[at].z = conn.z
+    // What the game told its client meanwhile, the client has from the Blood server.
+    if host.pack.join_of(conn.id) is .Some(join) { let _said = host.pack.drain(join)? }
+}
+
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
+priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let places: Vec<jvm.PackPlace> = []
+    for place in host.pack.side.copies.keys_view() { places.push(place) }
+    for place in places.view_of() {
+        let dim: u8 = place.dim.to_i64().to_u64().to_u8()
+        let tall: bool = dim == DIM_OVERWORLD
+        let cp = mc_world.ChunkPos { x: place.x, z: place.z }
+        host.swap_dim(dim)
+        let now: Option<(u64, Vec<u16>)> = if host.regions.share_bucket(cp.region_pos()) is .Some(bucket) {
+            let known: u64 = if host.pack.side.copies.get_view(place) is .Some(c) { c.revision } else { 0u64 }
+            let read: Option<(u64, Vec<u16>)> = Shared.with_mutex(bucket.handle) { mut r => r.chunk_states_since(cp, if tall { 0u64 } else { 4u64 }, if tall { 24u64 } else { 16u64 }, known) }
+            bucket.release()
+            read
+        } else { .None }
+        host.swap_dim(dim)
+        let chunk: u32 = host.pack.vm.view_of()[0u64].state.image.world.chunks.lookup(place) ?? 0u32
+        let .Some((revision, states)) = now else {
+            // The Blood server has let the chunk go.
+            let _gone = host.pack.side.copies.remove(place)
+            let _left = host.pack.vm[0u64].state.image.world.chunks.remove(place)
+            if chunk != 0u32 { host.pack.vm[0u64].unpin(chunk) }
+            continue
+        }
+        if states.is_empty() || chunk == 0u32 { continue }
+        let differs: Vec<u64> = []
+        if host.pack.side.copies.get_view(place) is .Some(c) { for i in 0u64..states.len() { if c.states[i] != states[i] { differs.push(i) } } }
+        for i in differs.view_of() {
+            let section = pack_object(mut host, chunk, "method_38259", "(I)Lnet/minecraft/class_2826;", [.Int { v: (i / 4096u64).to_i64().to_i32() }])?
+            let state = host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: states[i].to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+            let (x, y, z): (i32, i32, i32) = ((i % 16u64).to_i64().to_i32(), ((i / 256u64) % 16u64).to_i64().to_i32(), ((i / 16u64) % 16u64).to_i64().to_i32())
+            let _set = pack_call(mut host, section, "method_12256", "(IIILnet/minecraft/class_2680;Z)Lnet/minecraft/class_2680;", [.Int { v: x }, .Int { v: y }, .Int { v: z }, state, .Int { v: 0i32 }])?
+            let pos = pack_pos(mut host, mc_world.BlockPos { x: place.x * 16i32 + x, y: (i / 256u64).to_i64().to_i32() + (if tall { mc_world.CHUNK_MIN_Y } else { 0i32 }), z: place.z * 16i32 + z })?
+            let _tile = pack_call(mut host, chunk, "method_12041", "(Lnet/minecraft/class_2338;)V", [.Ref { id: pos }])?
+        }
+        host.pack.side.copies.insert(place, PackCopy { revision, states })
+    }
+}
+
+/// Every place once, in the order first named.
+///
+/// @derived none
+priv fn once(places: [jvm.PackPlace]) -> Vec<jvm.PackPlace> {
+    let seen: Set<jvm.PackPlace> = Set.new()
+    let out: Vec<jvm.PackPlace> = []
+    for p in places { if seen.insert(p) { out.push(p) } }
+    out
+}
+
+/// Takes over what the layer changed in the world.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.blockChanged, ServerLevel.addFreshEntity
+priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let changed = std.mem.replace(mut host.pack.vm[0u64].state.image.world.changed, [])
+    let shown = std.mem.replace(mut host.pack.vm[0u64].state.image.world.shown, [])
+    let touched = std.mem.replace(mut host.pack.vm[0u64].state.image.world.touched, [])
+    let spawned = std.mem.replace(mut host.pack.vm[0u64].state.image.world.spawned, [])
+    for p in once(changed.view_of()).view_of() {
+        let dim: u8 = p.dim.to_i64().to_u64().to_u8()
+        let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
+        let level: u32 = host.pack.side.levels[p.dim.to_i64().to_u64()]
+        let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
+        let id: u16 = host.pack.state_number(state)?.to_i64().to_u64().to_u16()
+        host.swap_dim(dim)
+        host.pack.side.taking = true
+        let _set = put_state(mut host, pos, id, SET_CLIENTS)
+        host.pack.side.taking = false
+        host.swap_dim(dim)
+        // The layer has this one already.
+        let at = pos.chunk_pos()
+        if host.pack.side.copies.remove(jvm.PackPlace { dim: p.dim, x: at.x, y: 0i32, z: at.z }) is .Some(copy) {
+            let low: i32 = if dim == DIM_OVERWORLD { mc_world.CHUNK_MIN_Y } else { 0i32 }
+            let cell: u64 = (pos.y - low).to_i64().to_u64() * 256u64 + mc_world.floor_mod_16(pos.z).to_u64() * 16u64 + mc_world.floor_mod_16(pos.x).to_u64()
+            if cell < copy.states.len() { copy.states[cell] = id }
+            host.pack.side.copies.insert(jvm.PackPlace { dim: p.dim, x: at.x, y: 0i32, z: at.z }, move copy)
+        }
+    }
+    let tiles: Vec<jvm.PackPlace> = []
+    for p in changed.view_of() { tiles.push(p) }
+    for p in shown.view_of() { tiles.push(p) }
+    let looks: u64 = once(tiles.view_of()).len()
+    for p in touched.view_of() { tiles.push(p) }
+    let all = once(tiles.view_of())
+    for i in 0u64..all.len() { pack_take_tile(mut slots, all[i], i < looks, mut host)? }
+    for (dim, entity) in spawned.view_of() {
+        let taken = try pack_take_entity(dim.to_i64().to_u64().to_u8(), entity, mut host)
+        host.pack.vm[0u64].unpin(entity)
+        taken?
+    }
+}
+
+/// A mod's block entity: kept in the chunk as the mod saves it, and shown to who stands near.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntity
+priv fn pack_take_tile(mut slots: Vec<SessionSlot>, p: jvm.PackPlace, looks: bool, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let level: u32 = host.pack.side.levels[p.dim.to_i64().to_u64()]
+    let dim: u8 = p.dim.to_i64().to_u64().to_u8()
+    let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
+    let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
+    let record: Option<anvil.NbtCompound> = .None
+    if tile != 0u32 {
+        let _held = host.pack.hold(tile)
+        let server = host.pack.vm.view_of()[0u64].state.image.server
+        let registries = pack_object(mut host, server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+        let tag = host.pack.hold(pack_object(mut host, tile, "method_38242", "($REGISTRIES)Lnet/minecraft/class_2487;", [.Ref { id: registries }])?)
+        let buffer = host.pack.buffer([])?
+        let _wrote = host.pack.must(buffer, "method_10794", "(Lnet/minecraft/class_2520;)Lnet/minecraft/class_2540;", [.Ref { id: tag }])?
+        let raw = host.pack.written(buffer)?
+        // Named again, as a file has it.
+        let named = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+        named.push_byte(raw[0u64])
+        named.push_u16_be(0u16)
+        named.push_bytes(raw.view_of()[1u64..raw.len()])
+        let .Ok(root) = try anvil.decode_nbt(named.view_of()) else { fail .Stopped { why: "a block entity's data cannot be read" } }
+        // A chest or a sign is the Blood server's own.
+        if block_entity_kind_from_id_str(mc_world.compound_str_or(root.value, "id", "")).is_some() { return }
+        record = .Some(root.value.clone())
+        if looks {
+            let packet = host.pack.hold(pack_object(mut host, tile, "method_38235", "()Lnet/minecraft/class_2596;", [])?)
+            if packet != 0u32 { pack_send_near(slots, dim, pos, packet, mut host)? }
+        }
+    }
+    host.swap_dim(dim)
+    keep_pack_tile(mut host, pos, record)
+    host.swap_dim(dim)
+}
+
+/// Writes a mod's block entity into its chunk's saved form, or takes it out.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+priv fn keep_pack_tile(mut host: WorldHost, pos: mc_world.BlockPos, record: Option<anvil.NbtCompound>) {
+    let cp = pos.chunk_pos()
+    let .Some(idx) = host.chunk_index.lookup(cp) else { return }
+    let root: anvil.NbtRoot = if host.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
+        let .Ok(have) = try anvil.decode_nbt(host.chunk_cache[idx].base_nbt_bytes.view_of()) else { return }
+        have
+    } else {
+        if record.is_none() { return }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { return }
+        let tall: bool = host.tick_sched.dim == DIM_OVERWORLD
+        let made: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
+            if tall { r.encode_chunk_anvil_nbt(cp, host.world_age, host.books.pack.blocks) } else { r.encode_chunk_anvil_nbt_for_dim(cp, 0i32, 255i32, 4u64, 16u64, host.world_age, host.books.pack.blocks) }
+        }
+        bucket.release()
+        let .Some(have) = made else { return }
+        have
+    }
+    let kept: Vec<anvil.NbtTag> = []
+    let had: bool = false
+    if root.value.find_index("block_entities") is .Some(at) && root.value.entries[at].tag is .List { list } {
+        for t in list.items.view_of() {
+            if t is .Compound { compound: c } && mc_world.compound_int_or(c, "x", 0) == pos.x && mc_world.compound_int_or(c, "y", 0) == pos.y && mc_world.compound_int_or(c, "z", 0) == pos.z { had = true } else { kept.push(t.clone()) }
+        }
+    }
+    if record is .Some(c) { kept.push(.Compound { compound: c.clone() }) } else if !had { return }
+    root.value.set("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move kept) })
+    host.chunk_cache[idx].base_nbt_bytes = anvil.encode_nbt(root)
+    host.chunk_cache[idx].dirty = true
+    host.chunk_cache[idx].dirty_save = true
+}
+
+/// Sends a packet of the game's through the layer to every player near a block.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcast
+priv fn pack_send_near(slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, packet: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let cp = pos.chunk_pos()
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim || !vec_contains_chunk(slots[i].conn.sent_chunks.view_of(), cp) { continue }
+        let .Some(join) = host.pack.join_of(slots[i].conn.id) else { continue }
+        let _sent = pack_call(mut host, join.connection, "method_10743", "(Lnet/minecraft/class_2596;)V", [.Ref { id: packet }])?
+    }
+}
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn pack_double(mut host: WorldHost, obj: u32, method: str) -> f64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack_call(mut host, obj, method, "()D", [])? is .Some(.Double { bits }) { std.f64.from_bits(bits) } else { 0.0 }
+}
+
+/// An entity a mod put in the world: an item or an orb becomes the Blood server's own.
+///
+/// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
+priv fn pack_take_entity(dim: u8, entity: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let kind = pack_object(mut host, entity, "method_5864", "()Lnet/minecraft/class_1299;", [])?
+    let key = host.pack.static_call("net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
+    let .Some(.Ref { id: named }) = key else { return }
+    let name = host.pack.text(named, "toString")?
+    let x = pack_double(mut host, entity, "method_23317")?
+    let y = pack_double(mut host, entity, "method_23318")?
+    let z = pack_double(mut host, entity, "method_23321")?
+    if name == "minecraft:item" {
+        let stack = pack_object(mut host, entity, "method_6983", "()Lnet/minecraft/class_1799;", [])?
+        let lies = pack_read_stack(mut host, stack)?
+        host.swap_dim(dim)
+        note_drop(mut host, lies, x, y, z)
+        host.swap_dim(dim)
+        return
+    }
+    if name == "minecraft:experience_orb" {
+        drop_orb(mut host.mech, mut host.mobs.next_entity_id, dim, x, y, z, host.pack.vm.view_of()[0u64].number_of(entity, "field_6159"))
+        return
+    }
+    if host.pack.side.refused.insert(name.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod put $name in the world, which the Blood server cannot take over yet") }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+priv fn pack_read_stack(mut host: WorldHost, stack: u32) -> ItemStack needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let _held = host.pack.hold(stack)
+    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
+    let buffer = host.pack.buffer([])?
+    let _wrote = host.pack.must(codec, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: buffer }, .Ref { id: stack }])?
+    let raw = host.pack.written(buffer)?
+    let .Ok((st, end)) = try read_wire_slot_full(raw.view_of(), 0u64, mut host.books) else { fail .Stopped { why: "a stack the Blood server cannot hold" } }
+    if end != raw.len() { fail .Stopped { why: "a stack with data the Blood server does not hold" } }
+    st
+}
+
+/// Takes over what the layer did to one player: their things, where they are and the window they have open.
+///
+/// @derived net/minecraft/server/level/ServerPlayer
+priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let conn_id: u64 = slots[idx].conn.id
+    let .Some(at) = pack_player_at(host, conn_id) else { return }
+    let player: u32 = host.pack.side.players[at].player
+    let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
+    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49269")
+    let slot: u64 = 0u64
+    for list in ["field_7547", "field_7548", "field_7544"] {
+        let stacks = host.pack.vm.view_of()[0u64].object_field(inventory, list)
+        let buffer = host.pack.buffer([])?
+        let _wrote = host.pack.must(codec, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: buffer }, .Ref { id: stacks }])?
+        let raw = host.pack.written(buffer)?
+        let .Ok((count, p)) = try read_varint(raw.view_of(), 0u64) else { fail .Stopped { why: "an inventory that cannot be read" } }
+        for _i in 0i32..count {
+            let .Ok((st, end)) = try read_wire_slot_full(raw.view_of(), p, mut host.books) else { fail .Stopped { why: "slot $slot holds something the Blood server cannot hold" } }
+            p = end
+            if slot < SHARED_SLOTS && host.pack.side.players[at].held[slot] != st {
+                host.pack.side.players[at].held[slot] = st
+                set_shared_slot(mut slots[idx].conn, slot, st)
+                if slot < 36u64 && slots[idx].conn.open_window_id == 0u8 { sync_hotbar_slot(mut slots[idx].conn, slot, host.books) }
+            }
+            slot += 1u64
+        }
+        if p != raw.len() { fail .Stopped { why: "an inventory with data the Blood server does not hold" } }
+    }
+    let (x, y, z): (f64, f64, f64) = (pack_double(mut host, player, "method_23317")?, pack_double(mut host, player, "method_23318")?, pack_double(mut host, player, "method_23321")?)
+    if x != host.pack.side.players[at].x || y != host.pack.side.players[at].y || z != host.pack.side.players[at].z {
+        host.pack.side.players[at].x = x
+        host.pack.side.players[at].y = y
+        host.pack.side.players[at].z = z
+        teleport_player_slot(mut slots, idx, x, y, z, mut host)
+    }
+    let menu = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
+    let own = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
+    if menu != own {
+        slots[idx].conn.open_window_id = host.pack.vm.view_of()[0u64].number_of(menu, "field_7763").to_i64().to_u64().to_u8()
+        slots[idx].conn.open_container_kind = CONTAINER_PACK
+    } else if slots[idx].conn.open_container_kind == CONTAINER_PACK {
+        slots[idx].conn.open_window_id = 0u8
+        slots[idx].conn.open_container_kind = CONTAINER_NONE
+    }
+}
+
+/// Passes on what the layer has written for every player.
+///
+/// @derived net/minecraft/network/Connection.flushChannel
+priv fn pack_pass_packets(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || pack_player_at(host, slots[i].conn.id).is_none() { continue }
+        let .Some(join) = host.pack.join_of(slots[i].conn.id) else { continue }
+        for p in host.pack.drain(join)?.view_of() {
+            if p.packet_id == S2C_SYNC_PLAYER_POS { pack_confirm(mut host, slots[i].conn.id, p.payload.view_of())? } else { send_packet(mut slots[i].conn, p.packet_id, p.payload.view_of()) }
+        }
+    }
+}
+
+/// @derived none
+pub fn is_pack_state(host: WorldHost, state: u16) -> bool { host.pack.runs() && host.books.pack.blocks.at(state).is_some() }
+
+/// @derived none
+priv fn is_pack_item(host: WorldHost, st: ItemStack) -> bool { host.pack.runs() && !st.is_empty() && host.books.pack.at(st.item_id).is_some() }
+
+/// What a player does in the pack's world.
+priv enum PackDeed {
+    Packet { id: i32, payload: Vec<u8> },
+    Break { pos: mc_world.BlockPos },
+}
+
+/// @derived none
+priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync(slots[idx].conn, mut host)?
+    match deed {
+        .Packet { id, payload } => pack_feed(mut host, slots[idx].conn.id, id, payload.view_of())?
+        .Break { pos } => {
+            let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
+            let rules = host.pack.vm.view_of()[0u64].object_field(host.pack.side.players[at].player, "field_13974")
+            let where_at = pack_pos(mut host, pos)?
+            let _broke = pack_call(mut host, rules, "method_14266", "(Lnet/minecraft/class_2338;)Z", [.Ref { id: where_at }])?
+        }
+    }
+    pack_take_world(mut slots, mut host)?
+    pack_take_player(mut slots, idx, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+}
+
+/// @derived none
+priv fn pack_deed(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let done = try pack_do(mut slots, idx, deed, mut host)
+    host.pack.let_go()
+    if done is .Err(.Stopped { why }) {
+        host.pack.error = why.clone()
+        std.sys.Stdio.eprintln("mchyper-blood: the pack could not do what ${slots[idx].conn.username} asked: $why")
+    }
+}
+
+/// A click with a mod's item or on a mod's block. False when neither is a mod's.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+pub fn pack_click(mut slots: Vec<SessionSlot>, idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, offhand: bool, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() { return false }
+    let there: u16 = (try host.get_block_in_dim(slots[idx].conn.dimension, clicked)) .unwrap_or(mc_world.AIR_STATE)
+    if !is_pack_state(host, there) && !is_pack_item(host, held_stack(slots[idx].conn)) { return false }
+    let packet = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut packet, if offhand { 1i32 } else { 0i32 })
+    packet.push_u64_be(pack_block_pos_1211(clicked.x, clicked.y, clicked.z))
+    write_varint(mut packet, face)
+    write_f32_be(mut packet, cursor.0)
+    write_f32_be(mut packet, cursor.1)
+    write_f32_be(mut packet, cursor.2)
+    packet.push_byte(0u8)
+    write_varint(mut packet, sequence)
+    pack_deed(mut slots, idx, .Packet { id: C2S_USE_ITEM_ON, payload: std.bytes.Bytes.into_vec(move packet) }, mut host)
+    send_packet(mut slots[idx].conn, S2C_ACK_BLOCK_CHANGE, encode_ack_block_change(sequence).view_of())
+    true
+}
+
+/// A mod's item used on nothing. False when it is not a mod's.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItem
+pub fn pack_use(mut slots: Vec<SessionSlot>, idx: u64, offhand: bool, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !is_pack_item(host, held_stack(slots[idx].conn)) { return false }
+    let packet = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut packet, if offhand { 1i32 } else { 0i32 })
+    write_varint(mut packet, 0i32)
+    write_f32_be(mut packet, slots[idx].conn.yaw)
+    write_f32_be(mut packet, slots[idx].conn.pitch)
+    pack_deed(mut slots, idx, .Packet { id: C2S_USE_ITEM, payload: std.bytes.Bytes.into_vec(move packet) }, mut host)
+    true
+}
+
+/// A mod's block a player has broken. False when it is not a mod's.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+pub fn pack_break(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let there: u16 = (try host.get_block_in_dim(slots[idx].conn.dimension, pos)) .unwrap_or(mc_world.AIR_STATE)
+    if !is_pack_state(host, there) { return false }
+    pack_deed(mut slots, idx, .Break { pos }, mut host)
+    let now: u16 = (try host.get_block_in_dim(slots[idx].conn.dimension, pos)) .unwrap_or(mc_world.AIR_STATE)
+    broadcast_block_update(mut slots, idx, pos, now, sequence)
+    true
+}
+
+/// A packet that is the mods' alone: their own channels, and clicks in their windows.
+///
+/// @derived net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket
+pub fn pack_packet(mut slots: Vec<SessionSlot>, idx: u64, packet_id: i32, payload: [u8], mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack_player_at(host, slots[idx].conn.id).is_none() { return }
+    pack_deed(mut slots, idx, .Packet { id: packet_id, payload: payload.to_vec() }, mut host)
+}
+
+/// The client has finished configuring: its double enters the mods' world.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+pub fn pack_join(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() { return }
+    let entered = try pack_enter(mut slots[idx].conn, mut host)
+    host.pack.let_go()
+    if entered is .Err(.Stopped { why }) {
+        host.pack.error = why.clone()
+        std.sys.Stdio.eprintln("mchyper-blood: ${slots[idx].conn.username} could not enter the pack's world: $why")
+        slots[idx].conn.should_close = true
+    }
+}
+
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn pack_set_blocks(mut slots: Vec<SessionSlot>, sets: [PackSet], mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_blocks(mut host)?
+    for s in sets {
+        let level: u32 = host.pack.side.levels[s.dim.to_u64()]
+        let state = host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: s.state.to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let pos = pack_pos(mut host, s.pos)?
+        let _set = pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])?
+    }
+    pack_take_world(mut slots, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+}
+
+/// Changes of mods' blocks the Blood server asked for since the last time, made by the mods' own code.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn pack_settle(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.side.sets.is_empty() { return }
+    let sets = std.mem.replace(mut host.pack.side.sets, [])
+    let done = try pack_set_blocks(mut slots, sets.view_of(), mut host)
+    host.pack.let_go()
+    if done is .Err(.Stopped { why }) {
+        host.pack.error = why.clone()
+        std.sys.Stdio.eprintln("mchyper-blood: a mod's block could not be changed: $why")
+    }
+}
+
+/// Leaves a change of a mod's block to the mod. True when it was one.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn leave_to_pack(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags: u32) -> bool {
+    if host.pack.side.levels.is_empty() || host.pack.side.taking { return false }
+    if !is_pack_state(host, state) && !is_pack_state(host, get_block_or_air(host, pos)) { return false }
+    host.pack.side.sets.push(PackSet { dim: host.tick_sched.dim, pos, state, flags })
+    true
+}
+
+/// The clients that have left: their doubles leave the mods' world.
+///
+/// @derived net/minecraft/server/players/PlayerList.remove
+pub fn pack_leave(conn_id: u64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(at) = pack_player_at(host, conn_id) else { return }
+    let .Ok(gone) = try host.pack.side.players.remove(at) else { return }
+    let list = host.pack.vm.view_of()[0u64].object_field(host.pack.vm.view_of()[0u64].state.image.server, "field_4550")
+    let left = try pack_call(mut host, list, "method_14611", "(Lnet/minecraft/class_3222;)V", [.Ref { id: gone.player }])
+    if left is .Err(.Stopped { why }) { host.pack.error = why.clone() }
+    host.pack.vm[0u64].unpin(gone.player)
+}
+
+/// @derived net/minecraft/server/MinecraftServer.stopServer
+priv fn pack_save_data(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for level in host.pack.side.levels.clone() {
+        let kept = pack_object(mut host, level, "method_17983", "()Lnet/minecraft/class_26;", [])?
+        let _saved = pack_call(mut host, kept, "method_125", "()V", [])?
+    }
+}
+
+/// Has the mods write what they keep about the world.
+///
+/// @derived net/minecraft/world/level/storage/DimensionDataStorage.save
+pub fn pack_save(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.side.levels.is_empty() || host.world_read_only { return }
+    if (try pack_save_data(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods could not save what they keep: $why") }
+}
+
+/// Ends the mods' side of the world: its players leave, the mods hear the server stop and save what they keep.
+///
+/// @derived net/minecraft/server/MinecraftServer.stopServer
+pub fn pack_stop(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.side.levels.is_empty() { return }
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let left: Vec<u64> = []
+    for p in host.pack.side.players.view_of() { left.push(p.conn_id) }
+    for id in left { pack_leave(id, mut host) }
+    if (try pack_event(mut host, "SERVER_STOPPING", "onServerStopping", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed as the server stopped: $why") }
+    pack_save(mut host)
+    if (try pack_event(mut host, "SERVER_STOPPED", "onServerStopped", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed after the server stopped: $why") }
+}

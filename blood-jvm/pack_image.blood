@@ -35,6 +35,7 @@ pub struct PackImage {
     pub hands_over: bool
     /// That server.
     pub server: u32
+    pub world: PackWorld
     pub cache_root: str
     /// Names the loader build in the image's key.
     pub loader: str
@@ -51,7 +52,7 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
+        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
 }
@@ -82,10 +83,11 @@ priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNO
 priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
     let owner = vm.classes.view_of()[c].name.clone()
-    if !image_owner(owner) || (owner == GAME_SERVER && !vm.state.image.hands_over) { return }
+    let world = world_owner(owner)
+    if !world && !image_owner(owner) || ((world || owner == GAME_SERVER) && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
-        if !image_answers(owner, "${m.name}${m.descriptor}") { continue }
+        if !(if world { world_answers(owner, m.name) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
         let flags = m.access_flags
         vm.classes[c].methods[i].access_flags = flags | ACC_NATIVE
         vm.classes[c].methods[i].has_code = false

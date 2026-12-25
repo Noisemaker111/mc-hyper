@@ -1,19 +1,51 @@
 /// `/kill`, and the entities a command's `targets` names.
 namespace mc_proto
 
-priv enum Among { Players, Mobs, Drops, Arrows, Orbs, Tnt, Minecarts }
+enum Among { Players, Mobs, Drops, Arrows, Orbs, Tnt, Minecarts }
 
 /// One entity a selector may pick.
-priv struct Picked {
+pub struct Picked {
     among: Among
     /// Its entity number, or its slot for a player.
     id: i32
     kind: str
+    /// Its name as a command's answer has it (`command_words.blood`).
     name: str
+    dim: u8
     x: f64
     y: f64
     z: f64
 }
+
+/// The slot of a player.
+///
+/// @derived net/minecraft/server/level/ServerPlayer
+pub fn Picked.player_slot(p: Picked) -> Option<u64> { if p.among is .Players { .Some(p.id.to_i64().to_u64()) } else { .None } }
+
+/// Who a command runs as, and where.
+///
+/// @derived net/minecraft/commands/CommandSourceStack
+pub struct Asker {
+    /// The player's slot; none for the console and for any other entity.
+    pub who: Option<u64> = .None
+    /// The entity `execute as` chose, when it is not a player.
+    pub entity: Option<Picked> = .None
+    pub dim: u8 = 0u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// A player asks from where they stand, the console from the world's spawn.
+///
+/// @derived net/minecraft/world/entity/Entity.createCommandSourceStack
+pub fn asker_of(slots: Vec<SessionSlot>, actor: Option<u64>, host: WorldHost) -> Asker {
+    let .Some(who) = actor else { return Asker { x: host.spawn_x.floor(), y: host.spawn_y.floor(), z: host.spawn_z.floor(), dim: DIM_OVERWORLD } }
+    Asker { who: actor, dim: slots[who].conn.dimension, x: slots[who].conn.x, y: slots[who].conn.y, z: slots[who].conn.z }
+}
+
+/// @derived net/minecraft/world/entity/EntityType.getDescription
+priv fn kind_words(kind: str) -> str { keyed("entity.minecraft.$kind", if kind == "tnt" { "Primed TNT" } else if kind == "minecart_tnt" { "Minecart with TNT" } else { title_case(kind) }) }
 
 /// Everything in the world a selector looks through.
 ///
@@ -21,95 +53,227 @@ priv struct Picked {
 priv fn everything(slots: Vec<SessionSlot>, host: WorldHost) -> Vec<Picked> {
     let out: Vec<Picked> = []
     for i in players_in_play(slots).view_of() {
-        out.push(Picked { among: .Players, id: i.to_i64().to_i32(), kind: "player", name: slots[i].conn.username.clone(), x: slots[i].conn.x, y: slots[i].conn.y, z: slots[i].conn.z })
+        out.push(Picked { among: .Players, id: i.to_i64().to_i32(), kind: "player", name: slots[i].conn.username.clone(), dim: slots[i].conn.dimension, x: slots[i].conn.x, y: slots[i].conn.y, z: slots[i].conn.z })
     }
     let mv = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
         if mv.alive[i] != mc_tick.MOB_LIVING { continue }
         let kind: str = mc_tick.mob_kind_name(mv.kind[i])
-        out.push(Picked { among: .Mobs, id: mv.id[i], name: title_case(kind), kind, x: mv.x[i], y: mv.y[i], z: mv.z[i] })
+        out.push(Picked { among: .Mobs, id: mv.id[i], name: kind_words(kind), kind, dim: DIM_OVERWORLD, x: mv.x[i], y: mv.y[i], z: mv.z[i] })
     }
     for d in host.drops.items.view_of() {
-        out.push(Picked { among: .Drops, id: d.entity_id, kind: "item", name: title_case(item_name_1211(d.item_id)), x: d.x, y: d.y, z: d.z })
+        out.push(Picked { among: .Drops, id: d.entity_id, kind: "item", name: host.books.item_words(ItemStack { item_id: d.item_id, count: d.count, data: d.data }), dim: d.dimension, x: d.x, y: d.y, z: d.z })
     }
     for a in host.mech.arrows.view_of() {
         let kind: str = if a.trident { "trident" } else { "arrow" }
-        out.push(Picked { among: .Arrows, id: a.entity_id, name: title_case(kind), kind, x: a.x, y: a.y, z: a.z })
+        out.push(Picked { among: .Arrows, id: a.entity_id, name: kind_words(kind), kind, dim: a.dim, x: a.x, y: a.y, z: a.z })
     }
-    for o in host.mech.orbs.view_of() { out.push(Picked { among: .Orbs, id: o.entity_id, kind: "experience_orb", name: "Experience Orb", x: o.x, y: o.y, z: o.z }) }
-    for t in host.mech.primed_tnt.view_of() { out.push(Picked { among: .Tnt, id: t.entity_id, kind: "tnt", name: "Primed TNT", x: t.x, y: t.y, z: t.z }) }
-    for m in host.mech.minecarts.view_of() { out.push(Picked { among: .Minecarts, id: m.entity_id, kind: "minecart", name: "Minecart", x: m.x, y: m.y, z: m.z }) }
+    for o in host.mech.orbs.view_of() { out.push(Picked { among: .Orbs, id: o.entity_id, kind: "experience_orb", name: kind_words("experience_orb"), dim: o.dim, x: o.x, y: o.y, z: o.z }) }
+    for t in host.mech.primed_tnt.view_of() { out.push(Picked { among: .Tnt, id: t.entity_id, kind: "tnt", name: kind_words("tnt"), dim: DIM_OVERWORLD, x: t.x, y: t.y, z: t.z }) }
+    for m in host.mech.minecarts.view_of() { out.push(Picked { among: .Minecarts, id: m.entity_id, kind: "minecart", name: kind_words("minecart"), dim: DIM_OVERWORLD, x: m.x, y: m.y, z: m.z }) }
     out
 }
 
-/// The entities `token` names: a name, a UUID, `@a`, `@p`, `@r`, `@s`, or `@e`, whose `type`, `name`,
-/// `distance` and `limit` narrow it. The failure is what the one who asked is told.
+/// An entity's own UUID, as `/data` and a selector write it: the one it was read or summoned with, or the one it
+/// is saved under.
+///
+/// @derived net/minecraft/world/entity/Entity.getStringUUID
+priv fn picked_uuid(p: Picked, slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    if p.among is .Players { return dashed_uuid(slots[p.id.to_i64().to_u64()].conn.uuid.view_of()) }
+    let words: [i32; 4] = [0x4D43_4859, 0x4000_1211, p.id, p.id ^ 0x5A5A_1357]
+    if host.preserved_entity_nbt.get_view(p.id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) && root.value.find_index("UUID") is .Some(at) && root.value.entries[at].tag is .IntArray { items } && items.len() == 4u64 {
+        for i in 0u64..4u64 { words[i] = items[i] }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(16u64)
+    for w in words { write_i32_be(mut bytes, w) }
+    dashed_uuid(bytes.view_of())
+}
+
+/// `text` cut at each `mark` that no bracket or quote holds.
+///
+/// @derived com/mojang/brigadier/StringReader.readStringUntil
+pub fn split_outside(text: str, mark: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0u64
+    let depth: i64 = 0i64
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if quote != 0u8 {
+            if c == '\\' { i += 1u64 } else if c == quote { quote = 0u8 }
+        } else if (c == '"' || c == '\'') && depth > 0i64 {
+            quote = c
+        } else if c == '{' || c == '[' {
+            depth += 1i64
+        } else if c == '}' || c == ']' {
+            depth -= 1i64
+        } else if c == mark && depth <= 0i64 {
+            out.push(text[from..i].clone())
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+/// The numbers `1..3`, `4..`, `..5` or `6` takes in.
+///
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds.Doubles.fromReader
+priv fn range_of(text: str) -> Option<(f64, f64)> {
+    let ends = text.split("..")
+    if ends.len() > 2u64 || text == ".." || text.is_empty() { return .None }
+    let near: f64 = if ends[0].is_empty() { -1.0e300 } else { std.num.parse_f64(ends[0]) catch { std.Malformed { .. } => return .None } }
+    if ends.len() == 1u64 { return .Some((near, near)) }
+    let far: f64 = if ends[1].is_empty() { 1.0e300 } else { std.num.parse_f64(ends[1]) catch { std.Malformed { .. } => return .None } }
+    .Some((near, far))
+}
+
+/// @derived net/minecraft/world/phys/Vec3.distanceToSqr
+priv fn away_squared(p: Picked, x: f64, y: f64, z: f64) -> f64 { (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) + (p.z - z) * (p.z - z) }
+
+/// The entities `token` names: a name, a UUID, or `@a`, `@e`, `@n`, `@p`, `@r` and `@s` with what narrows them.
+/// The failure is what the one who asked is told.
 ///
 /// @derived net/minecraft/commands/arguments/selector/EntitySelectorParser.parse
-priv fn entities_named(slots: Vec<SessionSlot>, token: str, actor: Option<u64>, host: WorldHost) -> Result<Vec<Picked>, str> {
+pub fn entities_named(slots: Vec<SessionSlot>, token: str, asker: Asker, host: WorldHost) -> Result<Vec<Picked>, str> {
     let all = everything(slots, host)
-    if !token.starts_with("@e") {
-        let who = match players_named(slots, token, actor, host) { .Ok(w) => w, .Err(why) => return .Err(if why == "No player was found" { "No entity was found" } else { why }) }
-        let out: Vec<Picked> = []
-        for p in all { if p.among is .Players && who.contains(p.id.to_i64().to_u64()) { out.push(p.clone()) } }
-        return .Ok(move out)
+    let left: Vec<Picked> = []
+    if !token.starts_with("@") {
+        for p in all { if p.among is .Players && ascii_lower(p.name) == ascii_lower(token) || picked_uuid(p, slots, host) == ascii_lower(token) { left.push(p.clone()) } }
+        return if left.is_empty() { .Err(refused("argument.entity.notfound.entity", [])) } else { .Ok(move left) }
     }
-    let (x, y, z): (f64, f64, f64) = match actor {
-        .Some(who) => (slots[who].conn.x, slots[who].conn.y, slots[who].conn.z),
-        .None => (host.spawn_x, host.spawn_y, host.spawn_z),
+    let base: str = if token.len() >= 2u64 { token[0u64..2u64].clone() } else { token.clone() }
+    let limit: u64 = if base == "@p" || base == "@r" || base == "@n" { 1u64 } else { std.u64.MAX }
+    let sort: str = if base == "@p" || base == "@n" { "nearest" } else if base == "@r" { "random" } else { "arbitrary" }
+    match base {
+        "@e" | "@n" => { left = move all },
+        "@a" | "@p" | "@r" => { for p in all { if p.among is .Players { left.push(p.clone()) } } },
+        "@s" => { for p in all { if asker.who is .Some(me) && p.among is .Players && p.id.to_i64().to_u64() == me || asker.entity is .Some(own) && own.kind == p.kind && own.id == p.id { left.push(p.clone()) } } },
+        _ => return .Err(refused("argument.entity.selector.unknown", [base.clone()])),
     }
-    let limit: u64 = std.u64.MAX
+    let from: (f64, f64, f64) = (asker.x, asker.y, asker.z)
     let asked: str = token[2u64..token.len()].clone()
     if !asked.is_empty() {
-        if !asked.starts_with("[") || !asked.ends_with("]") { return .Err("Expected end of options") }
-        let options: Vec<str> = asked[1u64..asked.len() - 1u64].clone().split(",")
-        for oi in 0u64..options.len() {
-            let one: str = options[oi].clone()
+        if !asked.starts_with("[") || !asked.ends_with("]") { return .Err(refused("argument.entity.options.unterminated", [])) }
+        let (x, y, z): (f64, f64, f64) = (asker.x, asker.y, asker.z)
+        let reach: [f64; 3] = [0.0; 3]
+        let boxed = false
+        let pairs: Vec<(str, str)> = []
+        for one in split_outside(asked[1u64..asked.len() - 1u64].clone(), ',') {
             if one.trim().is_empty() { continue }
-            let at: u64 = one.find("=") catch { NotFound => return .Err("Expected value for option '$one'") }
+            let at: u64 = one.find("=") catch { NotFound => return .Err(refused("argument.entity.options.valueless", [one.trim()])) }
             let key: str = one[0u64..at].trim()
             let value: str = one[at + 1u64..one.len()].trim()
+            if key == "x" || key == "y" || key == "z" || key == "dx" || key == "dy" || key == "dz" {
+                let n: f64 = std.num.parse_f64(value) catch { std.Malformed { .. } => return .Err(refused("parsing.float.expected", [])) }
+                match key {
+                    "x" => { x = n },
+                    "y" => { y = n },
+                    "z" => { z = n },
+                    "dx" => { reach[0] = n },
+                    "dy" => { reach[1] = n },
+                    _ => { reach[2] = n },
+                }
+                if key.len() == 2u64 { boxed = true }
+            } else {
+                pairs.push((key.clone(), value.clone()))
+            }
+        }
+        for pair in pairs.view_of() {
+            let (key, value) = pair
             let not: bool = value.starts_with("!")
             let wanted: str = if not { value[1u64..value.len()].clone() } else { value.clone() }
-            let left: Vec<Picked> = []
+            let range = range_of(value)
+            let bare: str = if wanted.starts_with("minecraft:") { wanted[10u64..wanted.len()].clone() } else { wanted.replace("\"", "") }
             match key {
-                "type" => {
-                    let bare: str = if wanted.starts_with("minecraft:") { wanted[10u64..wanted.len()].clone() } else { wanted.clone() }
-                    if mc_world.entity_number(bare).is_none() { return .Err("Invalid or unknown entity type '$wanted'") }
-                    for p in all { if (p.kind == bare) != not { left.push(p.clone()) } }
-                },
-                "name" => { for p in all { if (p.name == wanted.replace("\"", "")) != not { left.push(p.clone()) } } },
+                "type" => if mc_world.entity_number(bare).is_none() { return .Err(refused("argument.entity.options.type.invalid", [wanted.clone()])) },
+                "gamemode" => if parse_game_mode(wanted).is_none() { return .Err(refused("argument.entity.options.mode.invalid", [wanted.clone()])) },
+                "name" => (),
+                "distance" | "level" => if range.is_none() { return .Err(refused("parsing.float.expected", [])) },
                 "limit" => {
-                    limit = std.num.parse_u64(value) catch { std.Malformed { .. } => return .Err("Expected integer"), std.Overflow { .. } => return .Err("Expected integer") }
-                    if limit == 0u64 { return .Err("Limit must be at least 1") }
-                    left = move all
+                    limit = std.num.parse_u64(value) catch { std.Malformed { .. } => return .Err(refused("parsing.int.expected", [])), std.Overflow { .. } => return .Err(refused("parsing.int.invalid", [value.clone()])) }
+                    if limit == 0u64 { return .Err(refused("argument.entity.options.limit.toosmall", [])) }
+                    continue
                 },
-                "distance" => {
-                    let ends = value.split("..")
-                    let near: f64 = if ends[0].is_empty() { 0.0 } else { std.num.parse_f64(ends[0]) catch { std.Malformed { .. } => return .Err("Expected float") } }
-                    let last: str = ends[ends.len() - 1u64].clone()
-                    let far: f64 = if last.is_empty() { 1.0e300 } else { std.num.parse_f64(last) catch { std.Malformed { .. } => return .Err("Expected float") } }
-                    for p in all {
-                        let away: f64 = std.f64.sqrt((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) + (p.z - z) * (p.z - z))
-                        if away >= near && away <= far { left.push(p.clone()) }
-                    }
+                "sort" => {
+                    if value != "nearest" && value != "furthest" && value != "random" && value != "arbitrary" { return .Err(refused("argument.entity.options.sort.irreversible", [value.clone()])) }
+                    sort = value.clone()
+                    continue
                 },
-                _ => return .Err("This server cannot narrow @e by '$key' yet"),
+                "tag" | "team" | "scores" | "nbt" | "predicate" | "advancements" | "x_rotation" | "y_rotation" => return .Err(cannot("This server cannot narrow $base by '$key' yet")),
+                _ => return .Err(refused("argument.entity.options.unknown", [key.clone()])),
             }
-            all = move left
+            let (near, far) = range ?? (0.0, 0.0)
+            let kept: Vec<Picked> = []
+            for p in left {
+                let fits: bool = match key {
+                    "type" => (p.kind == bare) != not,
+                    "name" => (reply_in_english(p.name) == bare) != not,
+                    "gamemode" => p.among is .Players && (parse_game_mode(wanted) == .Some(slots[p.id.to_i64().to_u64()].conn.game_mode)) != not,
+                    "level" => p.among is .Players && slots[p.id.to_i64().to_u64()].conn.xp_level.to_f64() >= near && slots[p.id.to_i64().to_u64()].conn.xp_level.to_f64() <= far,
+                    _ => {
+                        let away: f64 = std.f64.sqrt(away_squared(p, x, y, z))
+                        p.dim == asker.dim && away >= near && away <= far
+                    },
+                }
+                if fits { kept.push(p.clone()) }
+            }
+            left = move kept
         }
+        if boxed {
+            let kept: Vec<Picked> = []
+            for p in left {
+                let inside: bool = p.dim == asker.dim && p.x >= std.num.min(x, x + reach[0]) && p.x < std.num.max(x, x + reach[0]) + 1.0 && p.y >= std.num.min(y, y + reach[1]) && p.y < std.num.max(y, y + reach[1]) + 1.0 && p.z >= std.num.min(z, z + reach[2]) && p.z < std.num.max(z, z + reach[2]) + 1.0
+                if inside { kept.push(p.clone()) }
+            }
+            left = move kept
+        }
+        from = (x, y, z)
     }
     let out: Vec<Picked> = []
-    for p in all { if out.len() < limit { out.push(p.clone()) } }
-    if out.is_empty() { return .Err("No entity was found") }
+    while !left.is_empty() && out.len() < limit {
+        let best: u64 = 0u64
+        if sort == "random" { best = std.perf.now_ns() % left.len() } else if sort != "arbitrary" {
+            for i in 1u64..left.len() {
+                let (a, b): (f64, f64) = (away_squared(left[i], from.0, from.1, from.2), away_squared(left[best], from.0, from.1, from.2))
+                if (if sort == "nearest" { a < b } else { a > b }) { best = i }
+            }
+        }
+        out.push(left[best].clone())
+        let _gone = try left.remove(best)
+    }
+    if out.is_empty() { return .Err(refused("argument.entity.notfound.entity", [])) }
     .Ok(move out)
+}
+
+/// The slots of the players `token` names.
+///
+/// @derived net/minecraft/commands/arguments/EntityArgument.getPlayers
+pub fn players_picked(slots: Vec<SessionSlot>, token: str, asker: Asker, host: WorldHost) -> Result<Vec<u64>, str> {
+    let nobody: str = refused("argument.entity.notfound.player", [])
+    let found = match entities_named(slots, token, asker, host) { .Ok(f) => f, .Err(why) => return .Err(if why == refused("argument.entity.notfound.entity", []) { nobody } else { why }) }
+    let out: Vec<u64> = []
+    for p in found.view_of() { if p.among is .Players { out.push(p.id.to_i64().to_u64()) } }
+    if out.is_empty() { .Err(nobody) } else { .Ok(move out) }
+}
+
+/// `one`'s answer about a single player, with their name for `%`, or `many`'s with how many there are.
+///
+/// @derived net/minecraft/commands/CommandSourceStack.sendSuccess
+pub fn told_each(slots: Vec<SessionSlot>, targets: [u64], key: str, args: [str]) -> str {
+    let filled: Vec<str> = []
+    let named: str = if targets.len() == 1u64 { slots[targets[0]].conn.username.clone() } else { "${targets.len()}" }
+    for a in args { filled.push(if a == "%" { named.clone() } else { a.clone() }) }
+    worded(if targets.len() == 1u64 { "$key.single" } else { "$key.multiple" }, filled.view_of())
 }
 
 /// `/kill [targets]`: the living die and leave what they leave, the rest is gone.
 ///
 /// @derived net/minecraft/server/commands/KillCommand.kill
-pub fn kill_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, actor, host) { .Ok(f) => f, .Err(why) => return why }
+pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, asker, host) { .Ok(f) => f, .Err(why) => return why }
     for p in found.view_of() {
         match p.among {
             .Players => kill_player(mut slots, p.id.to_i64().to_u64()),
@@ -128,7 +292,7 @@ pub fn kill_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlo
         }
     }
     host.entities_dirty = true
-    if found.len() == 1u64 { "Killed ${found[0].name}" } else { "Killed ${found.len()} entities" }
+    if found.len() == 1u64 { worded("commands.kill.success.single", [found[0].name.clone()]) } else { worded("commands.kill.success.multiple", ["${found.len()}"]) }
 }
 
 /// Takes the entity numbered `id` out of `pool` and out of sight.

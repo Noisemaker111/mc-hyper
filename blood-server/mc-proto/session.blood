@@ -128,10 +128,12 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
             })
         }
     }
-    let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
-    send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
-
-    send_recipes(mut conn)
+    // A pack's own lists hold what its mods add (`pack_enter`).
+    if !host.pack.runs() {
+        let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
+        send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
+        send_recipes(mut conn)
+    }
     send_scoreboard(mut conn, host.scores)
 
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
@@ -274,7 +276,10 @@ priv fn moved_before_teleport(mut conn: ConnState, x: f64, y: f64, z: f64) -> bo
 }
 
 priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut host: WorldHost) fails { WireError } {
-    if packet_id == C2S_CONFIRM_TELEPORT {
+    let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
+    if host.pack.runs() && (packet_id == C2S_CUSTOM_PAYLOAD || windowed && conn.open_container_kind == CONTAINER_PACK) {
+        actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
+    } else if packet_id == C2S_CONFIRM_TELEPORT {
         let (tid, _end) = read_varint(payload, 0u64)?
         conn.confirmed_teleport = tid
         conn.teleports_confirmed += 1u64
@@ -384,7 +389,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
         let (slot, stack) = decode_set_creative_mode_slot(payload, mut host.books)?
         // Stock drops a stack larger than its item holds.
-        let fits: bool = stack.is_empty() || stack.count <= item_max_stack(stack.item_id)
+        let fits: bool = stack.is_empty() || stack.count <= stack.limit()
         if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && fits {
             let su: u64 = slot.to_u64()
             let at: u64 = if su >= 36u64 { su - 36u64 } else { su }
@@ -621,7 +626,9 @@ pub fn dispatch_client_actions(
         crossed = uses_other_hand(slots[actor_idx].conn, actions[ai])
         if crossed { cross_hands(mut slots[actor_idx].conn) }
         match actions[ai] {
+            ClientAction.PackPacket { packet_id, payload } => pack_packet(mut slots, actor_idx, packet_id, payload.view_of(), mut host),
             ClientAction.EnteredPlay => {
+                pack_join(mut slots, actor_idx, mut host)
                 announce_player_join(mut slots, actor_idx)
                 let _mod_join = host.mods.fire_player_join(
                     slots[actor_idx].conn.entity_id,
@@ -784,6 +791,7 @@ pub fn dispatch_client_actions(
                 throw_item(mut slots, actor_idx, stack, hs, mut host)
             },
             ClientAction.PlaceBlock { clicked, face, cursor, sequence, offhand } => {
+                if pack_click(mut slots, actor_idx, clicked, face, cursor, sequence, offhand, mut host) { continue }
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let dim: u8 = slots[actor_idx].conn.dimension
                 let existing_res = try host.get_block_in_dim(dim, clicked)
@@ -890,6 +898,7 @@ pub fn dispatch_client_actions(
                 handle_select_trade(mut slots[actor_idx].conn, slot, mut host)
             },
             ClientAction.UseHeldItem { offhand } => {
+                if pack_use(mut slots, actor_idx, offhand, mut host) { continue }
                 let nowhere = mc_world.BlockPos { x: 0, y: 0, z: 0 }
                 if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 2i32, nowhere, 1i32) & PLUGIN_DENY_ITEM) != 0i32 {
                     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()

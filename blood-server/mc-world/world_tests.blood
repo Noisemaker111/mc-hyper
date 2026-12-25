@@ -157,7 +157,7 @@ test "Vanilla 1.21.1 block state table round-trips all key blocks and unknown mo
 
 test "blood-anvil bridge preserves full NBT properties, modded blocks, and block_entities across edits" {
     let chunk = Chunk.generate_overworld_rich(ChunkPos { x: 0i32, z: 0i32 }, 42u64)
-    let root = chunk_to_anvil_nbt(chunk, 100i64)
+    let root = chunk_to_anvil_nbt(chunk, 100i64, ModBlocks {})
 
     // Inject a custom block entity and a modded chunk tag to prove full NBT preservation
     let be = anvil.NbtCompound.with_capacity(4u64)
@@ -178,11 +178,11 @@ test "blood-anvil bridge preserves full NBT properties, modded blocks, and block
         ChunkBlockEdit { x: 2u8, y: 64i32, z: 2u8, state_id: AIR_STATE },
         ChunkBlockEdit { x: 3u8, y: 65i32, z: 3u8, state_id: OAK_PLANKS_STATE },
     ]
-    apply_block_edits_to_nbt(mut root, edits.view_of(), hm.view_of(), 200i64)?
+    apply_block_edits_to_nbt(mut root, edits.view_of(), hm.view_of(), 200i64, ModBlocks {})?
 
     // Round-trip through full binary NBT + blood-anvil streaming decoder
     let encoded = anvil.encode_nbt(root)
-    let reloaded = chunk_from_anvil_bytes(encoded.view_of())?
+    let reloaded = chunk_from_anvil_bytes(encoded.view_of(), ModBlocks {})?
     assert reloaded.get_block(2u8, 64i32, 2u8)? == AIR_STATE
     assert reloaded.get_block(3u8, 65i32, 3u8)? == OAK_PLANKS_STATE
     assert reloaded.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
@@ -204,7 +204,7 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     assert wg_chunk.non_air_count() > 20_000u64
     assert wg_chunk.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
     assert wg_nbt.len() > 256u64
-    let decoded_wg = chunk_from_anvil_bytes(wg_nbt.view_of())?
+    let decoded_wg = chunk_from_anvil_bytes(wg_nbt.view_of(), ModBlocks {})?
     for si in 0u64..SECTIONS_PER_CHUNK {
         assert decoded_wg.sections[si].biome_id == wg_chunk.sections[si].biome_id
         assert decoded_wg.sections[si].biome_cells == wg_chunk.sections[si].biome_cells
@@ -219,9 +219,9 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let _ = n_chunk.set_block(4u8, 64i32, 4u8, NETHER_PORTAL_Z_STATE)?
     let n_wire = n_chunk.encode_wire_data_range(4u64, 16u64)
     assert n_wire.len() > 16u64 * 8u64
-    let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, 10i64)
+    let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, 10i64, ModBlocks {})
     let n_encoded = anvil.encode_nbt(n_root)
-    let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of())?
+    let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of(), ModBlocks {})?
     assert n_reloaded.get_block(4u8, 64i32, 4u8)? == NETHER_PORTAL_Z_STATE
 
     // 3. The End (DIM1) 16-section chunk + obsidian platform at (100, 48, 0) + end_portal_frame eye=true
@@ -230,8 +230,8 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let eye_state: u16 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
     assert end_portal_frame_has_eye(eye_state)
     let _ = e_chunk.set_block(4u8, 49i32, 0u8, eye_state)?
-    let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, 10i64)
-    let e_reloaded = chunk_from_anvil_bytes(anvil.encode_nbt(e_root).view_of())?
+    let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, 10i64, ModBlocks {})
+    let e_reloaded = chunk_from_anvil_bytes(anvil.encode_nbt(e_root).view_of(), ModBlocks {})?
     assert e_reloaded.get_block(4u8, 49i32, 0u8)? == eye_state
 }
 
@@ -244,7 +244,7 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
     assert n_chunk.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
     assert n_chunk.non_air_count() > 10_000u64
     assert n_nbt.len() > 256u64
-    let n_decoded = chunk_from_anvil_bytes(n_nbt.view_of())?
+    let n_decoded = chunk_from_anvil_bytes(n_nbt.view_of(), ModBlocks {})?
     assert n_decoded.pos == ChunkPos { x: 2i32, z: -3i32 }
     assert n_decoded.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
     assert n_decoded.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
@@ -375,7 +375,7 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
     assert eeng.chunks_generated == 1u64
     assert center_chunk.non_air_count() > 5_000u64
     assert center_nbt.len() > 256u64
-    let center_dec = chunk_from_anvil_bytes(center_nbt.view_of())?
+    let center_dec = chunk_from_anvil_bytes(center_nbt.view_of(), ModBlocks {})?
     assert center_dec.pos == ChunkPos { x: 0i32, z: 0i32 }
     assert center_dec.get_block(0u8, 62i32, 0u8)? == BEDROCK_1211_STATE
 
@@ -395,7 +395,7 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
 
     // 2. Enchanted item inside a chest block entity round-trips losslessly through 1.21.1 NBT!
     let base_chunk = Chunk.new_empty(ChunkPos { x: 0i32, z: 0i32 })
-    let root = chunk_to_anvil_nbt(base_chunk, 100i64)
+    let root = chunk_to_anvil_nbt(base_chunk, 100i64, ModBlocks {})
     let levels = anvil.NbtCompound.with_capacity(1u64)
     levels.push("minecraft:sharpness", anvil.NbtTag.Int { v: 4 })
     let ench = anvil.NbtCompound.with_capacity(1u64)
@@ -438,7 +438,7 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     let _ = chunk.set_block(3u8, 65, 1u8, dispenser_state(2u8, false))?
     let _ = chunk.set_block(4u8, 65, 1u8, powered_rail_state_from(1u8, true))?
     let _ = chunk.set_block(5u8, 65, 1u8, regular_rail_state_from(6u8))?
-    let root = chunk_to_anvil_nbt(chunk, 10i64)
+    let root = chunk_to_anvil_nbt(chunk, 10i64, ModBlocks {})
     let bes: Vec<DiskBlockEntity> = [
         DiskBlockEntity {
             id: "minecraft:chest",
@@ -473,7 +473,7 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     ]
     apply_block_entities_to_nbt(mut root, bes.view_of())
     let raw = anvil.encode_nbt(root)
-    let dec_chunk = chunk_from_anvil_bytes(raw.view_of())?
+    let dec_chunk = chunk_from_anvil_bytes(raw.view_of(), ModBlocks {})?
     assert dec_chunk.get_block(1u8, 65, 1u8)? == hopper_state_from(true, 4u8)
     assert dec_chunk.get_block(2u8, 65, 1u8)? == sticky_piston_state(1u8, false)
     assert dec_chunk.get_block(3u8, 65, 1u8)? == dispenser_state(2u8, false)

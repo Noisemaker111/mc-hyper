@@ -460,7 +460,7 @@ priv fn grind(a: ItemStack, b: ItemStack) -> ItemStack {
     if a.count > 1 || b.count > 1 { return nothing }
     let both: bool = !a.is_empty() && !b.is_empty()
     let wears: bool = max_damage(a.item_id) > 0
-    if both && (a.item_id != b.item_id || !wears && item_max_stack(a.item_id) != 1) { return nothing }
+    if both && (a.item_id != b.item_id || !wears && a.limit() != 1) { return nothing }
     let from: ItemStack = if a.is_empty() { b } else { a }
     if from.is_empty() { return nothing }
     let have = enchant_list(from.data)
@@ -545,7 +545,7 @@ priv fn move_into(block: u8, size: u64, mut cells: Vec<ItemStack>, from: u64, ta
         for t in targets {
             if moving.is_empty() { break }
             if t == from || (t < size && !shift_takes(block, t, moving)) { continue }
-            let limit: i32 = if t < size { slot_limit(block, t, moving.item_id) } else { item_max_stack(moving.item_id) }
+            let limit: i32 = if t < size { slot_limit(block, t, moving.item_id) } else { moving.limit() }
             if empties == 0u64 {
                 if cells[t].is_empty() || !same_item(cells[t], moving) { continue }
                 let n: i32 = std.num.min(limit - cells[t].count, moving.count)
@@ -617,13 +617,13 @@ priv fn pick_or_place(block: u8, size: u64, mut cells: Vec<ItemStack>, mut curso
     }
     if !accepts {
         // A slot that only gives hands its stack to a like cursor.
-        if same_item(cells[at], cursor) && cursor.count + cells[at].count <= item_max_stack(cursor.item_id) {
+        if same_item(cells[at], cursor) && cursor.count + cells[at].count <= cursor.limit() {
             cursor.count += cells[at].count
             cells[at] = ItemStack.empty()
         }
         return
     }
-    let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { item_max_stack(cursor.item_id) }
+    let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { cursor.limit() }
     if cells[at].is_empty() || same_item(cells[at], cursor) {
         let have: i32 = if cells[at].is_empty() { 0 } else { cells[at].count }
         let n: i32 = std.num.min(limit - have, if button == 0i8 { cursor.count } else { 1 })
@@ -647,7 +647,7 @@ priv fn pick_or_place(block: u8, size: u64, mut cells: Vec<ItemStack>, mut curso
 priv fn drags_into(block: u8, size: u64, cells: [ItemStack], cursor: ItemStack, at: u64) -> bool {
     if block == BLOCK_MENU_CRAFTER && at == size + 36u64 { return false }
     if at < size && !takes(block, at, cursor) { return false }
-    cells[at].is_empty() || same_item(cells[at], cursor) && cells[at].count <= item_max_stack(cursor.item_id)
+    cells[at].is_empty() || same_item(cells[at], cursor) && cells[at].count <= cursor.limit()
 }
 
 /// Dragging the cursor over slots: `button` holds the stage (start, add, end) and the kind (split
@@ -684,10 +684,10 @@ priv fn drag_click(block: u8, size: u64, mut cells: Vec<ItemStack>, mut cursor: 
     }
     let held: i32 = cursor.count
     let left: i32 = held
-    let share: i32 = if kind == 0 { held / over.len().to_u32().to_i32() } else if kind == 1 { 1 } else { item_max_stack(cursor.item_id) }
+    let share: i32 = if kind == 0 { held / over.len().to_u32().to_i32() } else if kind == 1 { 1 } else { cursor.limit() }
     for at in over.view_of() {
         if !drags_into(block, size, cells.view_of(), cursor, at) { continue }
-        let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { item_max_stack(cursor.item_id) }
+        let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { cursor.limit() }
         let have: i32 = if cells[at].is_empty() { 0 } else { cells[at].count }
         let total: i32 = std.num.min(share + have, limit)
         cells[at] = cursor
@@ -718,7 +718,7 @@ priv fn click(block: u8, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemS
     } else if mode == 6 {
         // Double click gathers like stacks onto the cursor.
         if cursor.is_empty() { return }
-        let limit: i32 = item_max_stack(cursor.item_id)
+        let limit: i32 = cursor.limit()
         for i in 0u64..cells.len() {
             if result_slot(block) is .Some(out) && i == out { continue }
             if cells[i].is_empty() || !same_item(cells[i], cursor) { continue }
@@ -778,7 +778,7 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<It
     if mode == 0 {
         if cursor.is_empty() {
             cursor = cells[out]
-        } else if same_item(cursor, cells[out]) && cursor.count + cells[out].count <= item_max_stack(cursor.item_id) {
+        } else if same_item(cursor, cells[out]) && cursor.count + cells[out].count <= cursor.limit() {
             cursor.count += cells[out].count
         } else {
             return

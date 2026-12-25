@@ -5,6 +5,28 @@ namespace mc_proto
 
 priv const SNBT_DEPTH: u64 = 64u64
 
+/// `[damage=7,custom_name='"x"']`, the components after an item's name, as the compound a saved stack holds.
+///
+/// @derived net/minecraft/commands/arguments/item/ItemParser.State.readComponents
+pub fn read_components(text: str) -> Option<anvil.NbtCompound> {
+    let out = anvil.NbtCompound.with_capacity(2u64)
+    let at: u64 = 0u64
+    if !snbt_take(text, mut at, '[') { return .None }
+    let open: bool = !snbt_take(text, mut at, ']')
+    while open {
+        snbt_gap(text, mut at)
+        let from: u64 = at
+        while at < text.len() && (snbt_unquoted(text.byte(at)) || text.byte(at) == ':' || text.byte(at) == '/') { at += 1u64 }
+        let key: str = text[from..at].clone()
+        if key.is_empty() || !snbt_take(text, mut at, '=') { return .None }
+        let .Some(value) = snbt_value(text, mut at, 0u64) else { return .None }
+        out.set(if key.contains(":") { key } else { "minecraft:$key" }, value.clone())
+        if snbt_take(text, mut at, ']') { open = false } else if !snbt_take(text, mut at, ',') { return .None }
+    }
+    if at != text.len() { return .None }
+    .Some(move out)
+}
+
 /// The compound `text` spells, or nothing when it is not one from end to end.
 ///
 /// @derived net/minecraft/nbt/TagParser.parseTag
@@ -130,7 +152,7 @@ priv fn snbt_word(text: str, mut at: u64) -> Option<str> {
 }
 
 /// @derived com/mojang/brigadier/StringReader.isAllowedInUnquotedString
-priv fn snbt_unquoted(c: u8) -> bool {
+fn snbt_unquoted(c: u8) -> bool {
     c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == '+'
 }
 

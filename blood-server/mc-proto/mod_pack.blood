@@ -42,11 +42,18 @@ pub struct ModPack {
     pub layer_calls: u64
     pub error: str
     joins: PackJoins
+    side: PackSide
+    /// Objects of the layer kept only until the present deed is done.
+    held_now: Vec<u32>
+    /// Classes of the game this file has asked its loader for.
+    known: Set<str>
+    /// Its blocks and items, until the world takes them.
+    pub content: PackContent
 }
 
 /// @derived none
 pub fn ModPack.empty() -> ModPack {
-    ModPack { vm: [], mods: 0u64, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty() }
+    ModPack { vm: [], mods: 0u64, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty(), content: PackContent {}, side: PackSide {}, held_now: [], known: Set.new() }
 }
 
 /// @derived none
@@ -57,6 +64,8 @@ pub fn ModPack.ask(mut pack: ModPack, obj: u32, method: str, descriptor: str, ar
     if pack.vm.is_empty() || obj == 0u32 { return .None }
     let t0 = std.perf.now_ns()
     let said = try pack.vm[0u64].invoke_instance(obj, method, descriptor, args)
+    // No world is behind this call: whatever the layer asks for is not there.
+    while pack.vm.view_of()[0u64].state.green.request is .Some(_) { said = try pack.vm[0u64].resume(0i64) }
     pack.layer_ns += std.perf.now_ns() - t0
     pack.layer_calls += 1u64
     match said {
@@ -69,14 +78,14 @@ pub fn ModPack.ask(mut pack: ModPack, obj: u32, method: str, descriptor: str, ar
 }
 
 /// @derived net/minecraft/core/IdMap.size
-priv fn ModPack.size(mut pack: ModPack, class_name: str, field: str, method: str) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn ModPack.size(mut pack: ModPack, class_name: str, field: str, method: str) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if pack.vm.is_empty() { return 0i32 }
     let of = pack.vm.view_of()[0u64].static_object(class_name, field)
     if pack.ask(of, method, "()I", []) is .Some(.Int { v }) { v } else { 0i32 }
 }
 
 /// @derived java/util/Collection.size
-priv fn ModPack.count(mut pack: ModPack, collection: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn ModPack.count(mut pack: ModPack, collection: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if pack.ask(collection, "size", "()I", []) is .Some(.Int { v }) { v.to_u64() } else { 0u64 }
 }
 
@@ -108,6 +117,12 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
     pack.blocks = pack.size(names.registries, names.blocks, names.size)
     pack.items = pack.size(names.registries, names.items, names.size)
     pack.states = pack.size(names.block, names.states, names.size)
+    let read = try pack.read_content()
+    if read is .Err(.Stopped { why }) {
+        pack.error = why.clone()
+        return "its blocks and items: $why"
+    }
+    pack.boot_ns = std.perf.now_ns() - t0
     pack.layer_ns = 0u64
     pack.layer_calls = 0u64
     ""

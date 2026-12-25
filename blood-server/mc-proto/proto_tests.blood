@@ -314,7 +314,7 @@ test "multiplayer join, mc_tick SIMD movement sync, block break/place in WorldRe
 
 priv fn exercise_world_persistence(world_dir: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } fails { mc_world.WorldError, WorldSaveError, std.sys.IoError } {
     // 1. Boot fresh world, break a surface block and place cobblestone + oak_planks, then save atomically to .mca
-    let host1 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+    let host1 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
     let break_pos = mc_world.BlockPos { x: 2, y: 64, z: 2 }
     let place_pos = mc_world.BlockPos { x: 3, y: 65, z: 2 }
     let neg_pos = mc_world.BlockPos { x: -4, y: 65, z: -4 }
@@ -341,7 +341,7 @@ priv fn exercise_world_persistence(world_dir: str) needs { std.sys.Stdio, std.sy
     assert std.sys.Fs.exists("${world_dir}/region/r.-1.-1.mca")?
 
     // 2. Reload from disk and verify exact edited blocks + procedural fallback for untouched chunks
-    let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+    let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
     let disk_n: u64 = host2.disk_chunks_loaded
     let gen_n: u64 = host2.gen_chunks_loaded
     let b1 = try host2.get_block(break_pos)
@@ -538,12 +538,12 @@ test "Phase 3 dynamic streaming across regions, gameplay loop, hotbar/craft/drop
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-blood-p3")?
         let world_dir: str = tmp.path().clone()
-        let host = WorldHost.load_or_generate(world_dir, 2, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 2, 42u64, PackContent {})
         let outcome: Option<()> = try run_phase3_streaming_gameplay_mobs(mut host)
         host.release()
 
         // Restart fresh WorldHost on the same world_dir and dynamically load chunk (33, 0) from r.1.0.mca!
-        let host2 = WorldHost.load_or_generate(world_dir, 2, 42u64)
+        let host2 = WorldHost.load_or_generate(world_dir, 2, 42u64, PackContent {})
         let _ci = host2.ensure_chunk_loaded(mc_world.ChunkPos { x: 33, z: 0 })
         let persisted = try host2.get_block(mc_world.BlockPos { x: 532, y: 70, z: 8 })
         host2.release()
@@ -1115,13 +1115,13 @@ test "Phase 5 .mca block entities (chest/furnace/sign), smelting, melee combat, 
         cfg.world_dir = world_dir.clone()
         let shared = build_shared_payloads()
 
-        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let res: Option<()> = try run_phase5_block_entities_and_combat(mut host, cfg, shared)
         host.release()
         assert res.is_some()
 
         // Reload fresh WorldHost from disk .mca and prove chest items, smelted iron_ingot, and sign text persisted!
-        let reloaded = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let reloaded = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let c_pos = mc_world.BlockPos { x: 2, y: 65, z: 2 }
         let f_pos = mc_world.BlockPos { x: 3, y: 65, z: 2 }
         let s_pos = mc_world.BlockPos { x: 4, y: 65, z: 2 }
@@ -1326,7 +1326,7 @@ test "Phase 6 multi-dimension portals (Nether 1:8 + End 12-frame), blood-worldge
         cfg.world_dir = world_dir.clone()
         let shared = build_shared_payloads()
 
-        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let res: Option<()> = try run_phase6_dimensions_and_worldgen(mut host, cfg, shared)
         host.release()
         assert res.is_some()
@@ -1337,7 +1337,7 @@ test "Phase 6 multi-dimension portals (Nether 1:8 + End 12-frame), blood-worldge
         let f_en: bool = std.sys.Fs.exists("${world_dir}/DIM1/region/r.0.0.mca") catch { std.sys.IoError { .. } => false }
 
         // Reload fresh WorldHost from disk and verify every dimension & newly explored region persisted!
-        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let _ = host2.ensure_chunk_loaded(mc_world.ChunkPos { x: 100, z: 100 })
         let _ = host2.ensure_chunk_loaded_in_dim(DIM_NETHER, mc_world.ChunkPos { x: 0, z: 0 })
         let _ = host2.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: 6, z: 0 })
@@ -1547,14 +1547,14 @@ test "Phase 7 entities/r.*.mca persistence, random ticks & weather cycle, blood-
         cfg.world_dir = world_dir.clone()
         let shared = build_shared_payloads()
 
-        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let res: Option<()> = try run_phase7_survival_features(mut host, cfg, shared)
         host.release()
         assert res.is_some()
 
         // Verify entities/r.0.0.mca was created atomically and reload preserves villager + 6-HP cow!
         let has_ent_mca: bool = std.sys.Fs.exists("${world_dir}/entities/r.0.0.mca") catch { std.sys.IoError { .. } => false }
-        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let mv = host2.mobs.mobs.view_of()
         let found_vil = false
         let found_hurt_cow = false
@@ -1773,13 +1773,13 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
         cfg.world_dir = world_dir.clone()
         let shared = build_shared_payloads()
 
-        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let res: Option<()> = try run_phase8_end_dragon_and_enchanting(mut host, cfg, shared)
         host.release()
         assert res.is_some()
 
         // Reload fresh WorldHost from disk: verify DIM1 Dragon Egg (keeping dragon defeated!) + enchanted sword in chest!
-        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         ensure_end_dragon_fight_initialized(mut host2)
         let egg_st = try host2.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 0, y: host2.end_gen.router.fountain_y + 4i32, z: 0 })
         let portal_st = try host2.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 1, y: host2.end_gen.router.fountain_y, z: 0 })
@@ -1854,7 +1854,7 @@ test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .m
         }
 
         // 2. Open an unopened desert_pyramid LootTable chest -> populates Items, clears LootTable, persists to .mca!
-        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 2.5, 66.0, 2.5)
@@ -1889,7 +1889,7 @@ test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .m
         assert saved >= 1u64
 
         // 3. Reload from .mca: LootTable stays empty and exact rolled items survive atomically!
-        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64, PackContent {})
         let reloaded_ok = false
         if host2.block_entities.get_index(cp) is .Some(bi2) {
             if host2.block_entities.entries[bi2].loot_table == "" {
@@ -2353,7 +2353,7 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
 
         let (ping_reply, _) = execute_admin_command(.Some(0u64), "/waystone_ping", cfg, mut slots, mut host)
         assert ping_reply == "Waystones OK (Zero-JVM)"
-        let (give_reply, _) = execute_admin_command(.Some(0u64), "/give hypermod:hyper_ruby 3", cfg, mut slots, mut host)
+        let (give_reply, _) = execute_admin_command(.Some(0u64), "/give @s hypermod:hyper_ruby 3", cfg, mut slots, mut host)
         assert give_reply.contains("hypermod:hyper_ruby")
         let (api_reply, _) = execute_admin_command(.Some(0u64), "/mods api", cfg, mut slots, mut host)
         assert api_reply.contains("phase=STARTED") && api_reply.contains("hypermod:hyper_ruby") && api_reply.contains("waystone_ping")
@@ -2593,7 +2593,7 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         drive_client_to_play(mut slots, 0u64, "EndHunter", 96u8, cfg, shared, mut host)
 
         let (sum_rep, _) = execute_admin_command(.Some(0u64), "/summon minecraft:enderman 2.5 66.0 0.5", cfg, mut slots, mut host)
-        assert sum_rep.contains("Summoned new Enderman")
+        assert reply_in_english(sum_rep).contains("Summoned new Enderman")
         assert host.mobs.len() == 1u64
         let em_eid: i32 = host.mobs.mobs.view_of().id[0]
         assert host.mobs.mobs.view_of().kind[0] == mc_tick.MOB_KIND_ENDERMAN

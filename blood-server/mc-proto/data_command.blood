@@ -1,0 +1,392 @@
+/// `/data get`: what a block's or an entity's saved form holds, and the paths that pick a part of it.
+namespace mc_proto
+
+/// One step of a path such as `Items[0].id`.
+///
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.Node
+priv enum PathStep {
+    Key { name: str }
+    /// The compound under a name, when it holds all of `like`.
+    KeyLike { name: str, like: anvil.NbtCompound }
+    Index { at: i64 }
+    Every
+    EveryLike { like: anvil.NbtCompound }
+    RootLike { like: anvil.NbtCompound }
+}
+
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.parse
+priv fn read_path(text: str) -> Option<Vec<PathStep>> {
+    let steps: Vec<PathStep> = []
+    let at: u64 = 0u64
+    while at < text.len() {
+        let c: u8 = text.byte(at)
+        if c == '[' {
+            let from: u64 = at + 1u64
+            let shut: u64 = closing(text, at)
+            if shut >= text.len() { return .None }
+            let inner: str = text[from..shut].clone()
+            if inner.is_empty() { steps.push(.Every) } else if inner.starts_with("{") {
+                let .Some(like) = read_snbt(inner) else { return .None }
+                steps.push(.EveryLike { like })
+            } else {
+                let n: i64 = std.num.parse_i64(inner) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                steps.push(.Index { at: n })
+            }
+            at = shut + 1u64
+        } else if c == '{' {
+            if at != 0u64 { return .None }
+            let shut: u64 = closing(text, at)
+            if shut >= text.len() { return .None }
+            let .Some(like) = read_snbt(text[at..shut + 1u64].clone()) else { return .None }
+            steps.push(.RootLike { like })
+            at = shut + 1u64
+        } else {
+            let name: str = ""
+            if c == '"' {
+                let end: u64 = at + 1u64
+                while end < text.len() && text.byte(end) != '"' { end += 1u64 }
+                if end >= text.len() { return .None }
+                name = text[at + 1u64..end].clone()
+                at = end + 1u64
+            } else {
+                let end: u64 = at
+                while end < text.len() && text.byte(end) != '.' && text.byte(end) != '[' && text.byte(end) != '{' && text.byte(end) != ']' && text.byte(end) != '}' && text.byte(end) != '"' { end += 1u64 }
+                name = text[at..end].clone()
+                at = end
+            }
+            if name.is_empty() { return .None }
+            if at < text.len() && text.byte(at) == '{' {
+                let shut: u64 = closing(text, at)
+                if shut >= text.len() { return .None }
+                let .Some(like) = read_snbt(text[at..shut + 1u64].clone()) else { return .None }
+                steps.push(.KeyLike { name, like })
+                at = shut + 1u64
+            } else {
+                steps.push(.Key { name })
+            }
+        }
+        if at < text.len() && text.byte(at) == '.' {
+            at += 1u64
+            if at == text.len() { return .None }
+        } else if at < text.len() && text.byte(at) != '[' { return .None }
+    }
+    if steps.is_empty() { .None } else { .Some(move steps) }
+}
+
+/// Where the bracket at `at` closes; the text's length when it does not.
+///
+/// @derived com/mojang/brigadier/StringReader.expect
+priv fn closing(text: str, at: u64) -> u64 {
+    let depth: u64 = 0u64
+    let quote: u8 = 0u8
+    let i: u64 = at
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if quote != 0u8 {
+            if c == '\\' { i += 1u64 } else if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '{' || c == '[' {
+            depth += 1u64
+        } else if c == '}' || c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return i }
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+/// Whether `tag` holds everything `like` does.
+///
+/// @derived net/minecraft/nbt/NbtUtils.compareNbt
+priv fn tag_holds(tag: anvil.NbtTag, like: anvil.NbtTag) -> bool {
+    match (tag, like) {
+        (.Compound { compound: whole }, .Compound { compound: part }) => {
+            for e in part.entries.view_of() {
+                if !(whole.find_index(e.name) is .Some(i) && tag_holds(whole.entries[i].tag, e.tag)) { return false }
+            }
+            true
+        },
+        (.List { list: whole }, .List { list: part }) => {
+            for want in part.items.view_of() {
+                let there: bool = for have in whole.items.view_of() { if tag_holds(have, want) { break true } } else { false }
+                if !there { return false }
+            }
+            !part.items.is_empty() || whole.items.is_empty()
+        },
+        _ => tag == like,
+    }
+}
+
+/// @derived net/minecraft/nbt/NbtUtils.compareNbt
+pub fn nbt_holds(data: anvil.NbtCompound, like: anvil.NbtCompound) -> bool { tag_holds(anvil.NbtTag.Compound { compound: data.clone() }, anvil.NbtTag.Compound { compound: like.clone() }) }
+
+/// The items of a list or an array of numbers.
+///
+/// @derived net/minecraft/nbt/CollectionTag
+priv fn items_of(tag: anvil.NbtTag) -> Vec<anvil.NbtTag> {
+    let out: Vec<anvil.NbtTag> = []
+    match tag {
+        .List { list } => { for t in list.items.view_of() { out.push(t.clone()) } },
+        .IntArray { items } => { for v in items.view_of() { out.push(.Int { v }) } },
+        .LongArray { items } => { for v in items.view_of() { out.push(.Long { v }) } },
+        .ByteArray { items } => { for v in items.view_of() { out.push(.Byte { v }) } },
+        _ => (),
+    }
+    out
+}
+
+/// Every tag a path leads to.
+///
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.NbtPath.get
+priv fn follow(root: anvil.NbtCompound, steps: [PathStep]) -> Vec<anvil.NbtTag> {
+    let now: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: root.clone() }]
+    for step in steps {
+        let next: Vec<anvil.NbtTag> = []
+        for tag in now.view_of() {
+            match step {
+                .Key { name } => if tag is .Compound { compound: c } && c.find_index(name) is .Some(i) { next.push(c.entries[i].tag.clone()) },
+                .KeyLike { name, like } => if tag is .Compound { compound: c } && c.find_index(name) is .Some(i) && tag_holds(c.entries[i].tag, anvil.NbtTag.Compound { compound: like.clone() }) { next.push(c.entries[i].tag.clone()) },
+                .RootLike { like } => if tag_holds(tag, anvil.NbtTag.Compound { compound: like.clone() }) { next.push(tag.clone()) },
+                .Index { at } => {
+                    let all = items_of(tag)
+                    let i: i64 = if at < 0i64 { all.len().to_i64() + at } else { at }
+                    if i >= 0i64 && i < all.len().to_i64() { next.push(all[i.to_u64()].clone()) }
+                },
+                .Every => { for t in items_of(tag) { next.push(t.clone()) } },
+                .EveryLike { like } => { for t in items_of(tag) { if tag_holds(t, anvil.NbtTag.Compound { compound: like.clone() }) { next.push(t.clone()) } } },
+            }
+        }
+        now = move next
+    }
+    now
+}
+
+/// A double as Java writes it: the shortest digits that read back the same, with a point.
+///
+/// @derived java/lang/Double.toString
+priv fn java_double(v: f64) -> str {
+    let size: f64 = if v < 0.0 { 0.0 - v } else { v }
+    if size == 0.0 || size >= 0.001 && size < 10000000.0 { return java_float(v) }
+    let power: i64 = 0i64
+    let m: f64 = size
+    while m >= 10.0 {
+        m = m / 10.0
+        power += 1i64
+    }
+    while m < 1.0 {
+        m = m * 10.0
+        power -= 1i64
+    }
+    "${if v < 0.0 { "-" } else { "" }}${java_float(m)}E$power"
+}
+
+/// @derived net/minecraft/nbt/StringTag.quoteAndEscape
+priv fn quoted(text: str) -> str {
+    let mark: str = if text.contains("\"") && !text.contains("'") { "'" } else { "\"" }
+    "$mark${text.replace("\\", "\\\\").replace(mark, "\\$mark")}$mark"
+}
+
+/// @derived java/lang/String.hashCode, java/util/HashMap.hash
+priv fn java_bucket(key: str, buckets: u64) -> u64 {
+    let hash: u64 = 0u64
+    for i in 0u64..key.len() { hash = (hash * 31u64 + key.byte(i).to_u64()) & 0xFFFF_FFFFu64 }
+    (hash ^ (hash >> 16u64)) & (buckets - 1u64)
+}
+
+/// A compound's entries in the order Java's hash map hands them out, which is the order a player reads.
+///
+/// @derived java/util/HashMap.keySet
+priv fn java_order(c: anvil.NbtCompound) -> Vec<u64> {
+    let buckets: u64 = 16u64
+    while c.entries.len() * 4u64 > buckets * 3u64 { buckets *= 2u64 }
+    let out: Vec<u64> = []
+    for b in 0u64..buckets {
+        for i in 0u64..c.entries.len() { if java_bucket(c.entries[i].name, buckets) == b { out.push(i) } }
+    }
+    out
+}
+
+/// A tag as a command's answer shows it.
+///
+/// @derived net/minecraft/nbt/TextComponentTagVisitor
+pub fn tag_words(tag: anvil.NbtTag) -> str {
+    match tag {
+        .Byte { v } => "${v}b",
+        .Short { v } => "${v}s",
+        .Int { v } => "$v",
+        .Long { v } => "${v}L",
+        .Float { v } => "${java_float32(v)}f",
+        .Double { v } => "${java_double(v)}d",
+        .String { v } => quoted(v),
+        .Compound { compound: c } => {
+            let parts: Vec<str> = []
+            for i in java_order(c) {
+                let name: str = c.entries[i].name.clone()
+                let plain: bool = !name.is_empty() && for k in 0u64..name.len() { if !snbt_unquoted(name.byte(k)) { break false } } else { true }
+                parts.push("${if plain { name } else { quoted(name) }}: ${tag_words(c.entries[i].tag)}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        .List { .. } => {
+            let parts: Vec<str> = []
+            for t in items_of(tag) { parts.push(tag_words(t)) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .ByteArray { items } => {
+            let parts: Vec<str> = []
+            for v in items.view_of() { parts.push("${v}B") }
+            "[B; ${std.text.join(parts, ", ")}]"
+        },
+        .IntArray { items } => {
+            let parts: Vec<str> = []
+            for v in items.view_of() { parts.push("$v") }
+            "[I; ${std.text.join(parts, ", ")}]"
+        },
+        .LongArray { items } => {
+            let parts: Vec<str> = []
+            for v in items.view_of() { parts.push("${v}L") }
+            "[L; ${std.text.join(parts, ", ")}]"
+        },
+        .End => "",
+    }
+}
+
+/// @derived java/lang/Float.toString
+priv fn java_float32(v: f32) -> str {
+    let text: str = "$v"
+    if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+}
+
+/// A block entity's saved form: the Blood server's own, or a mod's, kept in its chunk.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option<anvil.NbtCompound> {
+    host.swap_dim(dim)
+    let raw: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
+    let saved: Vec<u8> = if raw.is_empty() && host.chunk_index.lookup(pos.chunk_pos()) is .Some(ci) { host.chunk_cache[ci].base_nbt_bytes.clone() } else { [] }
+    let bare: bool = block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(_)
+    host.swap_dim(dim)
+    if !raw.is_empty() { return if (try anvil.decode_nbt(raw.view_of())) is .Ok(root) { .Some(root.value.clone()) } else { .None } }
+    if !saved.is_empty() && (try anvil.decode_nbt(saved.view_of())) is .Ok(root) && root.value.find_index("block_entities") is .Some(at) && root.value.entries[at].tag is .List { list } {
+        for t in list.items.view_of() {
+            if t is .Compound { compound: c } && mc_world.compound_int_or(c, "x", 0) == pos.x && mc_world.compound_int_or(c, "y", 0) == pos.y && mc_world.compound_int_or(c, "z", 0) == pos.z { return .Some(c.clone()) }
+        }
+    }
+    if !bare { return .None }
+    // Placed and never touched: it is made on first use.
+    host.swap_dim(dim)
+    if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(kind) { let _at = host.block_entities.ensure_at(pos, kind) }
+    let made: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
+    host.swap_dim(dim)
+    if (try anvil.decode_nbt(made.view_of())) is .Ok(root) { .Some(root.value.clone()) } else { .None }
+}
+
+/// An entity's saved form.
+///
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<anvil.NbtCompound> {
+    if p.among is .Players { return .Some(player_tags(slots[p.id.to_i64().to_u64()].conn, anvil.NbtCompound.with_capacity(48u64), mut host.books)) }
+    for r in entity_records(host, p.dim, entity_chunk(p.x, p.z)) {
+        if r.entity_num == p.id && mc_world.save_entity_tag(r) is .Compound { compound: c } {
+            let own = c.clone()
+            // Stock keeps the kind apart from the data it shows.
+            if own.find_index("id") is .Some(at) { let _ = try own.entries.remove(at) }
+            return .Some(move own)
+        }
+    }
+    .None
+}
+
+/// @derived net/minecraft/nbt/NumericTag.getAsDouble
+priv fn number_in(tag: anvil.NbtTag) -> Option<f64> {
+    match tag {
+        .Byte { v } => .Some(v.to_i64().to_f64()),
+        .Short { v } => .Some(v.to_i64().to_f64()),
+        .Int { v } => .Some(v.to_f64()),
+        .Long { v } => .Some(v.to_f64()),
+        .Float { v } => .Some(v.to_f64()),
+        .Double { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+/// What a `block <x y z>` or an `entity <target>` holds, how a command names it, and how many words that took.
+///
+/// @derived net/minecraft/server/commands/data/DataCommands.TARGET_PROVIDERS
+pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(anvil.NbtCompound, Vec<str>, u64), str> {
+    if tokens[0] == "block" {
+        if tokens.len() < 4u64 { return .Err(refused("argument.pos3d.incomplete", [])) }
+        let .Some(pos) = block_argument(tokens[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
+        let .Some(data) = tile_data(asker.dim, pos, mut host) else { return .Err(refused("commands.data.block.invalid", [])) }
+        return .Ok((data, ["${pos.x}", "${pos.y}", "${pos.z}"], 4u64))
+    }
+    if tokens[0] != "entity" || tokens.len() < 2u64 { return .Err(if tokens[0] == "storage" { cannot("This server keeps no command storage yet") } else { refused("command.unknown.argument", []) }) }
+    let found = match entities_named(slots, tokens[1], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
+    if found.len() > 1u64 { return .Err(refused("argument.entity.toomany", [])) }
+    let .Some(data) = entity_data(found[0], slots, mut host) else { return .Err(cannot("This server cannot show that entity's data yet")) }
+    .Ok((data, [found[0].name.clone()], 2u64))
+}
+
+/// How many tags of a block or an entity a path finds.
+///
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkMatchingData
+pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(u64, u64), str> {
+    let (data, _, used) = match data_source(asker, tokens, slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
+    if tokens.len() <= used { return .Err(refused("command.unknown.argument", [])) }
+    let .Some(steps) = read_path(tokens[used]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
+    .Ok((follow(data, steps.view_of()).len(), used + 1u64))
+}
+
+/// `/data get <block|entity> <target> [<path> [<scale>]]`.
+///
+/// @derived net/minecraft/server/commands/data/DataCommands.getData
+pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    if tokens.len() < 3u64 { return refused("command.unknown.command", []) }
+    if tokens[1] != "get" { return cannot("This server can only `/data get` so far") }
+    let (data, named, used) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }
+    let key: str = "commands.data.${tokens[2]}"
+    let args: Vec<str> = named.clone()
+    let at: u64 = used + 2u64
+    if tokens.len() == at {
+        args.push(tag_words(.Compound { compound: data }))
+        return worded("$key.query", args.view_of())
+    }
+    let path: str = tokens[at].clone()
+    let .Some(steps) = read_path(path) else { return refused("arguments.nbtpath.node.invalid", []) }
+    let found = follow(data, steps.view_of())
+    if found.is_empty() { return refused("arguments.nbtpath.nothing_found", [path.clone()]) }
+    if found.len() > 1u64 { return refused("commands.data.get.multiple", []) }
+    if tokens.len() == at + 1u64 {
+        args.push(tag_words(found[0u64]))
+        return worded("$key.query", args.view_of())
+    }
+    let scale: f64 = std.num.parse_f64(tokens[at + 1u64]) catch { std.Malformed { .. } => return refused("command.unknown.argument", []) }
+    let .Some(n) = number_in(found[0u64]) else { return refused("commands.data.get.invalid", [path.clone()]) }
+    let whole: Vec<str> = [path]
+    for one in named.view_of() { whole.push(one.clone()) }
+    let cents: str = six_places(scale)
+    whole.push(cents[0u64..cents.len() - 4u64].clone())
+    whole.push("${(n * scale).floor().to_i64()}")
+    worded("$key.get", whole.view_of())
+}
+
+/// What `path` finds in `data`, joined.
+///
+/// @derived none
+priv fn shown_at(data: str, path: str) -> str {
+    let .Some(root) = read_snbt(data) else { return "bad data" }
+    if path.is_empty() { return tag_words(.Compound { compound: root }) }
+    let .Some(steps) = read_path(path) else { return "bad path" }
+    let out: Vec<str> = []
+    for t in follow(root, steps.view_of()) { out.push(tag_words(t)) }
+    std.text.join(out, " ")
+}
+
+test "a path finds its tags, shown in the order Java's map has them" {
+    let chest: str = "{Items:[{Slot:4b,id:\"waystones:waystone\",count:2}],x:1}"
+    assert shown_at(chest, "Items[0]") == "{count: 2, Slot: 4b, id: \"waystones:waystone\"}"
+    assert shown_at(chest, "Items[{Slot:4b}].id") == "\"waystones:waystone\""
+    assert shown_at("{7:1,3:1,17:1,37:1}", "") == "{3: 1, 37: 1, 17: 1, 7: 1}"
+}

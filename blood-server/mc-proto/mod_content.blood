@@ -1,0 +1,169 @@
+/// The blocks and items a pack adds, read once from its registries when it has started, so the Blood world stores,
+/// shows, gives and saves them by itself.
+namespace mc_proto
+
+/// Block states a chunk can hold: they are kept as sixteen-bit numbers.
+priv const MOST_STATES: i32 = 65536
+priv const VANILLA_ITEMS: i32 = 1333
+priv const VANILLA_BLOCKS: i32 = 1060
+
+pub struct PackItem {
+    pub name: str
+    /// The key of its name.
+    pub key: str
+    /// As the server's own language file words it.
+    pub shown: str
+    pub most: i32
+}
+
+pub struct PackContent {
+    pub blocks: mc_world.ModBlocks = mc_world.ModBlocks {}
+    /// By item id, from the first a mod added.
+    pub items: Vec<PackItem> = []
+    /// Every tag of the pack, as its server sends them to a client.
+    pub tags: Vec<u8> = []
+}
+
+/// @derived net/minecraft/core/Registry.byId
+pub fn PackContent.at(pack: PackContent, id: i32) -> Option<u64> {
+    if id < VANILLA_ITEMS || (id - VANILLA_ITEMS).to_i64().to_u64() >= pack.items.len() { return .None }
+    .Some((id - VANILLA_ITEMS).to_i64().to_u64())
+}
+
+/// The full name of any item, the game's or a mod's.
+///
+/// @derived net/minecraft/core/Registry.getKey
+pub fn PackContent.item_name(pack: PackContent, id: i32) -> str {
+    if pack.at(id) is .Some(i) { return pack.items[i].name.clone() }
+    "minecraft:${item_name_1211(id)}"
+}
+
+/// @derived net/minecraft/core/Registry.getId
+pub fn PackContent.item_named(pack: PackContent, name: str) -> Option<i32> {
+    if parse_item_name_1211(name) is .Some(id) { return .Some(id) }
+    for i in 0u64..pack.items.len() { if pack.items[i].name == name { return .Some(VANILLA_ITEMS + i.to_i64().to_i32()) } }
+    .None
+}
+
+/// A stack of `id` with what a pack's item needs to know of itself.
+///
+/// @derived net/minecraft/world/item/ItemStack.getMaxStackSize
+pub fn PackContent.stack(pack: PackContent, id: i32, count: i32, data: ItemData) -> ItemStack {
+    let held: ItemData = data
+    if pack.at(id) is .Some(i) && pack.items[i].most != MAX_STACK_COUNT { held.most = pack.items[i].most }
+    ItemStack { item_id: id, count, data: held }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.getMaxStackSize
+pub fn ItemStack.limit(st: ItemStack) -> i32 { if st.data.most > 0 { st.data.most } else { item_max_stack(st.item_id) } }
+
+/// The English name a command reply puts in brackets.
+///
+/// @derived net/minecraft/world/item/ItemStack.getDisplayName
+pub fn PackContent.shown(pack: PackContent, st: ItemStack) -> str {
+    if pack.at(st.item_id) is .Some(i) { return pack.items[i].shown.clone() }
+    item_display_name(st.item_id, st.data)
+}
+
+/// `[Block{a:b}[x=y,z=w], Block{a:b}[x=y,z=v]]`, how Java prints a block's states, as `x=y,z=w` each.
+///
+/// @derived net/minecraft/world/level/block/state/StateHolder.toString
+priv fn printed_states(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("Block{") {
+        let end: u64 = part.find("}") catch { NotFound => continue }
+        let from: u64 = part.find("}[") catch { NotFound => part.len() }
+        if from != end {
+            out.push("")
+            continue
+        }
+        let rest: str = part[end + 2u64..part.len()].clone()
+        let to: u64 = rest.find("]") catch { NotFound => rest.len() }
+        out.push(rest[0u64..to].clone())
+    }
+    out
+}
+
+/// @derived JVMS §6.5 invokevirtual
+pub fn ModPack.number(mut pack: ModPack, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.must(obj, method, descriptor, args)? is .Some(.Int { v }) { v } else { 0i32 }
+}
+
+/// @derived java/lang/Object.toString
+pub fn ModPack.text(mut pack: ModPack, obj: u32, method: str) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let said = pack.object(obj, method, "()Ljava/lang/String;", [])?
+    pack.vm.view_of()[0u64].text_of(said)
+}
+
+/// @derived net/minecraft/world/level/block/Block.getId
+pub fn ModPack.state_number(mut pack: ModPack, state: u32) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.static_call("net/minecraft/class_2248", "method_9507", "(Lnet/minecraft/class_2680;)I", [.Ref { id: state }])? is .Some(.Int { v }) { v } else { 0i32 }
+}
+
+/// Every block and item after the game's own.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
+pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack.states > MOST_STATES { fail .Stopped { why: "the pack has ${pack.states} block states and a Blood world holds $MOST_STATES" } }
+    let out = PackContent {}
+    let names = intermediary_names()
+    let blocks = pack.vm.view_of()[0u64].static_object(names.registries, names.blocks)
+    let items = pack.vm.view_of()[0u64].static_object(names.registries, names.items)
+    pack.game_class("net/minecraft/class_2682")?
+    let nowhere: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2682", "field_12294") }
+    let origin: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2338", "field_10980") }
+    let next: i32 = worldgen.VANILLA_1211_STATE_COUNT.to_i64().to_i32()
+    for id in VANILLA_BLOCKS..pack.blocks {
+        let block = pack.object(blocks, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+        let key = pack.object(blocks, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: block }])?
+        let name = pack.text(key, "toString")?
+        let all = pack.object(pack.object(block, "method_9595", "()Lnet/minecraft/class_2689;", [])?, "method_11662", "()Lcom/google/common/collect/ImmutableList;", [])?
+        let states = printed_states(pack.text(all, "toString")?)
+        let plain = pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?
+        for i in 0u64..states.len() {
+            let state = pack.object(all, "get", "(I)Ljava/lang/Object;", [.Int { v: i.to_i64().to_i32() }])?
+            if i == 0u64 && pack.state_number(state)? != next { fail .Stopped { why: "$name does not start at state $next: a mod gave one of the game's own blocks more states" } }
+            let gives = pack.number(state, "method_26213", "()I", [])?
+            let stops = pack.number(state, "method_26193", "(Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;)I", [nowhere, origin])?
+            out.blocks.light.push((gives & 15i32).to_i64().to_u64() | ((stops & 15i32).to_i64().to_u64() << 4u64))
+        }
+        let first = next
+        next += states.len().to_i64().to_i32()
+        if plain < first || plain >= next { fail .Stopped { why: "$name: its own state $plain is not one of $first to $next" } }
+        out.blocks.blocks.push(mc_world.ModBlock { name, first: first.to_i64().to_u64().to_u16(), plain: (plain - first).to_i64().to_u64(), states: move states })
+    }
+    for id in VANILLA_ITEMS..pack.items {
+        let item = pack.object(items, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+        let key = pack.object(items, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: item }])?
+        let name = pack.text(key, "toString")?
+        let shown = pack.text(pack.object(item, "method_7848", "()Lnet/minecraft/class_2561;", [])?, "getString")?
+        let called = pack.text(item, "method_7876")?
+        let most = pack.number(item, "method_7882", "()I", [])?
+        out.items.push(PackItem { name, key: called, shown, most })
+    }
+    pack.content = move out
+}
+
+test "Java's list of a block's states is read apart" {
+    let states = printed_states("[Block{waystones:waystone}[facing=north,half=upper], Block{waystones:waystone}[facing=north,half=lower]]")
+    assert states.len() == 2u64
+    assert states[1u64] == "facing=north,half=lower"
+    assert printed_states("[Block{a:plain}]").len() == 1u64
+}
+
+/// Every tag of the pack, as its server sends them to a client.
+///
+/// @derived net/minecraft/server/network/config/SynchronizeRegistriesTask.sendRegistries
+pub fn ModPack.read_tags(mut pack: ModPack) -> Vec<u8> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack.game_class("net/minecraft/class_2790")?
+    pack.game_class("net/minecraft/class_6864")?
+    let server = pack.vm.view_of()[0u64].state.image.server
+    let layers = pack.vm.view_of()[0u64].object_field(server, "field_25132")
+    let listed = pack.static_call("net/minecraft/class_6864", "method_40105", "(Lnet/minecraft/class_7780;)Ljava/util/Map;", [.Ref { id: layers }])?
+    let .Some(.Ref { id: map }) = listed else { fail .Stopped { why: "no tags" } }
+    let _held = pack.hold(map)
+    let told = pack.temporary("net/minecraft/class_2790", "(Ljava/util/Map;)V", [.Ref { id: map }])?
+    let room = pack.buffer([])?
+    let _put = pack.must(told, "method_56471", "(Lnet/minecraft/class_2540;)V", [.Ref { id: room }])?
+    pack.written(room)?
+}

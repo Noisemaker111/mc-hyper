@@ -181,6 +181,30 @@ pub fn Region.block_entity_cells(r: Region, pos: ChunkPos) -> Vec<BlockEntityCel
     r.chunks[idx.to_u64()].block_entity_cells()
 }
 
+/// A chunk's revision and every block of its sections from `from`, lowest first; none when it is not here.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
+pub fn Region.chunk_states(r: Region, pos: ChunkPos, from: u64, count: u64) -> Option<(u64, Vec<u16>)> {
+    if pos.region_pos() != r.pos { return .None }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 { return .None }
+    let at: u64 = idx.to_u64()
+    let out: Vec<u16> = Vec.filled<u16>(count * SECTION_VOLUME, AIR_STATE)
+    for i in 0u64..count { r.chunks[at].sections[from + i].blocks.unpack_into(mut out.slice_mut(i * SECTION_VOLUME, (i + 1u64) * SECTION_VOLUME)) }
+    .Some((r.chunks[at].revision, move out))
+}
+
+/// `chunk_states`, with no blocks when the chunk is still at the revision `known`.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
+pub fn Region.chunk_states_since(r: Region, pos: ChunkPos, from: u64, count: u64, known: u64) -> Option<(u64, Vec<u16>)> {
+    if pos.region_pos() != r.pos { return .None }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 { return .None }
+    if r.chunks[idx.to_u64()].revision == known { return .Some((known, [])) }
+    r.chunk_states(pos, from, count)
+}
+
 /// One section holding blocks, as the light engine reads it.
 pub struct LightSection {
     pub y: i32
@@ -260,8 +284,8 @@ pub fn Region.compute_chunk_heightmap_for_dim(
 }
 
 /// Encodes chunk `pos` into a complete standard 1.21.1 Overworld `anvil.NbtRoot` for `.mca` persistence.
-pub fn Region.encode_chunk_anvil_nbt(r: Region, pos: ChunkPos, last_update: i64) -> Option<anvil.NbtRoot> {
-    r.encode_chunk_anvil_nbt_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK, last_update)
+pub fn Region.encode_chunk_anvil_nbt(r: Region, pos: ChunkPos, last_update: i64, names: ModBlocks) -> Option<anvil.NbtRoot> {
+    r.encode_chunk_anvil_nbt_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK, last_update, names)
 }
 
 /// Encodes chunk `pos` into a dimension-accurate standard 1.21.1 `anvil.NbtRoot` for `.mca` persistence.
@@ -273,6 +297,7 @@ pub fn Region.encode_chunk_anvil_nbt_for_dim(
     start_si: u64,
     section_count: u64,
     last_update: i64,
+    names: ModBlocks,
 ) -> Option<anvil.NbtRoot> {
     if pos.region_pos() != r.pos {
         return .None
@@ -288,6 +313,7 @@ pub fn Region.encode_chunk_anvil_nbt_for_dim(
         start_si,
         section_count,
         last_update,
+        names,
     ))
 }
 

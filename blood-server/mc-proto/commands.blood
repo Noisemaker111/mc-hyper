@@ -115,8 +115,6 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
-/// An item argument's name and what its `potion_contents` or `enchantments` component holds.
-///
 /// `/gamemode <mode> [player]`, which plugins hear and may refuse.
 ///
 /// @derived net/minecraft/server/commands/GameModeCommand.setMode
@@ -125,16 +123,22 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
     let .Some(gm) = parse_game_mode(tokens[1u64]) else {
         return "Unknown game mode '${tokens[1u64]}'. Use survival, creative, adventure, or spectator."
     }
-    let target: Option<u64> = if tokens.len() >= 3u64 { find_player_slot_by_name(slots.view_of(), tokens[2u64]) } else { actor_idx_opt }
-    let .Some(who) = target else { return "Player not found (usage: /gamemode <mode> <player>)" }
-    // Stock says nothing about a mode the player is already in.
-    if slots[who].conn.game_mode == gm { return "" }
-    if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, who, gm) { return "" }
-    set_game_mode(mut slots, who, gm)
-    let mode: str = "${title_case(game_mode_name(gm))} Mode"
-    if actor_idx_opt is .Some(actor) && actor == who { return "Set own game mode to $mode" }
-    send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, encode_game_mode_changed(gm).view_of())
-    "Set ${slots[who].conn.username}'s game mode to $mode"
+    let targets = match players_named(slots, if tokens.len() >= 3u64 { tokens[2u64] } else { "@s" }, actor_idx_opt, host) { .Ok(w) => w, .Err(why) => return why }
+    let mode: str = keyed("gameMode.${game_mode_name(gm)}", "${title_case(game_mode_name(gm))} Mode")
+    let reply: str = ""
+    for who in targets.view_of() {
+        // Stock says nothing about a mode the player is already in.
+        if slots[who].conn.game_mode == gm { continue }
+        if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, who, gm) { continue }
+        set_game_mode(mut slots, who, gm)
+        if actor_idx_opt is .Some(actor) && actor == who {
+            reply = also(reply, worded("commands.gamemode.success.self", [mode.clone()]))
+            continue
+        }
+        send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, encode_game_mode_changed(gm).view_of())
+        reply = also(reply, worded("commands.gamemode.success.other", [slots[who].conn.username.clone(), mode.clone()]))
+    }
+    reply
 }
 
 /// Puts a player in a game mode and tells every client.
@@ -152,84 +156,54 @@ fn set_game_mode(mut slots: Vec<SessionSlot>, who: u64, gm: i32) {
     send_own_abilities(mut slots[who].conn)
 }
 
+/// An item argument's name and what its components hold.
+///
 /// @derived net/minecraft/commands/arguments/item/ItemParser
-priv fn item_argument(token: str) -> (str, ItemData) {
-    let parts = token.split("[")
-    let data = ItemData {}
-    if parts.len() < 2u64 { return (token.clone(), data) }
-    let quoted = parts[1].split("\"")
-    if parts[1].starts_with("minecraft:potion_contents") || parts[1].starts_with("potion_contents") {
-        if quoted.len() >= 2u64 { data.potion = potion_by_name(quoted[1]) }
-    } else if parts[1].starts_with("minecraft:enchantments") || parts[1].starts_with("enchantments") {
-        // `{levels:{"minecraft:loyalty":3}}`: each quoted name is followed by its level.
-        let enchants: Vec<ItemEnchantment> = []
-        let i: u64 = 1u64
-        while i + 1u64 < quoted.len() {
-            let after = quoted[i + 1u64].split(":")
-            if enchantment_name_to_id(quoted[i]) is .Some(id) && after.len() >= 2u64 {
-                let digits: str = after[1].split("}")[0].split(",")[0].clone()
-                let level: i64 = std.num.parse_i64(digits) catch {
-                    std.Malformed { .. } => 0i64,
-                    std.Overflow { .. } => 255i64,
-                }
-                if level > 0i64 && level <= 255i64 { enchants.push(ItemEnchantment { id, level: level.to_i32() }) }
-            }
-            i += 2u64
-        }
-        set_enchants(mut data, enchants.view_of())
-    }
-    (parts[0].clone(), data)
+fn item_argument(token: str, mut books: BookStore) -> Result<(str, ItemData), str> {
+    let at: u64 = token.find("[") catch { NotFound => return .Ok((token.clone(), ItemData {})) }
+    let written: str = token[at..token.len()].clone()
+    let .Some(comps) = read_components(written) else { return .Err(refused("arguments.item.component.malformed", [token[0u64..at].clone(), written.clone()])) }
+    .Ok((token[0u64..at].clone(), read_item_data(comps, mut books)))
 }
 
 /// `/give [player] <item> [count]`.
 ///
 /// @derived net/minecraft/server/commands/GiveCommand.giveItem
-priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    if tokens.len() < 2u64 { return "Usage: /give <player> <item> [count]" }
-    let target: Option<u64> = actor_idx_opt
-    let count_at: u64 = 2u64
-    let (name, data) = item_argument(tokens[1])
-    let item: Option<i32> = parse_item_name_1211(name)
-    let modded: Option<ModRegisteredItem> = if item.is_none() { host.mods.api.lookup_item(name) } else { .None }
-    if item.is_none() && modded.is_none() && tokens.len() >= 3u64 {
-        target = find_player_slot_by_name(slots.view_of(), tokens[1])
-        count_at = 3u64
-        let (second, held) = item_argument(tokens[2])
-        name = second
-        data = held
-        item = parse_item_name_1211(name)
-        if item.is_none() { modded = host.mods.api.lookup_item(name) }
-    }
-    if item.is_none() && modded.is_none() { return "Unknown item '${name}'" }
-    let .Some(tidx) = target else { return "Target player not found (usage: /give <player> <item> [count])" }
-    let asked: i64 = if count_at < tokens.len() {
-        std.num.parse_i64(tokens[count_at]) catch {
-            std.Malformed { .. } => 1i64,
-            std.Overflow { .. } => 64i64,
+priv fn give_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let line: str = std.text.join(tokens.to_vec(), " ")
+    if tokens.len() < 2u64 { return unknown_command(line) }
+    // Without a player it is for the one who asks, a short way of this server's own.
+    let bare: str = tokens[1].split("[")[0].clone()
+    let own: bool = host.books.pack.item_named(bare) is .Some(_)
+    let item_at: u64 = if own { 1u64 } else { 2u64 }
+    if tokens.len() <= item_at { return unknown_command(line) }
+    let targets = match players_picked(slots, if own { "@s" } else { tokens[1] }, asker, host) { .Ok(w) => w, .Err(why) => return why }
+    let (name, data) = match item_argument(tokens[item_at], mut host.books) { .Ok(i) => i, .Err(why) => return why }
+    let .Some(item_id) = host.books.pack.item_named(name) else { return refused("argument.item.id.invalid", [name.clone()]) }
+    let asked: i64 = if tokens.len() > item_at + 1u64 {
+        std.num.parse_i64(tokens[item_at + 1u64]) catch {
+            std.Malformed { .. } => return refused("parsing.int.expected", []),
+            std.Overflow { .. } => return refused("parsing.int.invalid", [tokens[item_at + 1u64].clone()]),
         }
     } else {
         1i64
     }
-    let most: i32 = match modded {
-        .Some(mi) => mi.max_stack,
-        .None => item_max_stack(item ?? 0),
-    }
+    if asked < 1i64 { return refused("argument.integer.low", ["1", "$asked"]) }
+    let given = host.books.pack.stack(item_id, 1i32, data)
+    let most: i32 = given.limit()
     // A hundred stacks at once is stock's limit.
     let limit: i64 = most.to_i64() * 100i64
-    if asked > limit { return "Can't give more than $limit of $name" }
-    let count: i32 = if asked < 1i64 { 1 } else { asked.to_i32() }
-    if item is .Some(item_id) {
-        let left: i32 = count
+    let words: str = host.books.stack_words(given)
+    if asked > limit { return refused("commands.give.failed.toomanyitems", ["$limit", words.clone()]) }
+    for who in targets.view_of() {
+        let left: i32 = asked.to_i32()
         while left > 0 {
-            let part: i32 = if left > most && most > 0 { most } else { left }
-            give_item_to_slot(mut slots, tidx, ItemStack { item_id, count: part, data }, mut host)
-            left -= part
+            given.count = std.num.min(left, most)
+            give_item_to_slot(mut slots, who, given, mut host)
+            left -= given.count
         }
-        return "Gave $count [${item_display_name(item_id, data)}] to ${slots[tidx].conn.username}"
     }
-    let .Some(mi) = modded else { return "Unknown item '${name}'" }
-    give_item_to_slot(mut slots, tidx, ItemStack { item_id: mi.base_item_id, count }, mut host)
-    "Gave ${count}x ${mi.id} (mod_item#${mi.numeric_id}) to ${slots[tidx].conn.username}"
+    told_each(slots, targets.view_of(), "commands.give.success", ["$asked", words, "%"])
 }
 
 /// @derived net/minecraft/server/commands/GiveCommand.giveItem
@@ -302,31 +276,26 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
 /// `/setblock <x y z> <block>` and `/fill <x y z> <x y z> <block>`, absolute coordinates.
 ///
 /// @derived net/minecraft/server/commands/FillCommand.fillBlocks
-priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    let usage: str = if fill { "Usage: /fill <x y z> <x y z> <block>" } else { "Usage: /setblock <x y z> <block>" }
+priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let dim: u8 = asker.dim
+    let line: str = std.text.join(tokens.to_vec(), " ")
     let corners: u64 = if fill { 2u64 } else { 1u64 }
     let spec_at: u64 = 1u64 + corners * 3u64
-    // A block's data, `{...}`, may hold spaces.
-    if tokens.len() <= spec_at || tokens.len() > spec_at + 1u64 && !tokens[spec_at].contains("{") { return usage }
-    let at: Vec<i32> = []
-    for i in 1u64..(1u64 + corners * 3u64) {
-        let v: i64 = std.num.parse_i64(tokens[i]) catch {
-            std.Malformed { .. } => 2000000000i64,
-            std.Overflow { .. } => 2000000000i64,
-        }
-        if v == 2000000000i64 { return usage }
-        at.push(v.to_i32())
+    if tokens.len() <= spec_at { return unknown_command(line) }
+    let how: str = if tokens.len() > spec_at + 1u64 { tokens[spec_at + 1u64] } else { "replace" }
+    if tokens.len() > spec_at + 2u64 || how == "destroy" || how == "hollow" || how == "outline" { return cannot("This server cannot fill that way yet") }
+    if how != "replace" && how != "keep" { return unknown_command(line) }
+    let .Some(first) = block_argument(tokens[1u64..4u64], asker) else { return refused("argument.pos.missing.int", []) }
+    let last = first
+    if fill {
+        let .Some(other) = block_argument(tokens[4u64..7u64], asker) else { return refused("argument.pos.missing.int", []) }
+        last = other
     }
-    if !fill {
-        for i in 0u64..3u64 { at.push(at[i]) }
-    }
+    let at: [i32; 6] = [first.x, first.y, first.z, last.x, last.y, last.z]
     let spec: str = tokens[spec_at].clone()
-    for i in spec_at + 1u64..tokens.len() { spec.push(tokens[i]) }
     let data_at: u64 = spec.find("{") catch { NotFound => spec.len() }
     let block: str = spec[0u64..data_at].clone()
-    let cut: u64 = block.find("[") catch { NotFound => block.len() }
-    if worldgen.block_default_state_1211(block[0u64..cut].clone()) is .None { return "Unknown block '${spec}'" }
-    let state: u16 = worldgen.parse_block_state_str_1211(block)
+    let .Some(state) = host.books.pack.blocks.state_written(block) else { return refused("argument.block.id.invalid", [block.clone()]) }
     let lo_x: i32 = if at[0u64] < at[3u64] { at[0u64] } else { at[3u64] }
     let lo_y: i32 = if at[1u64] < at[4u64] { at[1u64] } else { at[4u64] }
     let lo_z: i32 = if at[2u64] < at[5u64] { at[2u64] } else { at[5u64] }
@@ -334,16 +303,20 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
     let hi_y: i32 = if at[1u64] < at[4u64] { at[4u64] } else { at[1u64] }
     let hi_z: i32 = if at[2u64] < at[5u64] { at[5u64] } else { at[2u64] }
     let volume: i64 = (hi_x - lo_x + 1).to_i64() * (hi_y - lo_y + 1).to_i64() * (hi_z - lo_z + 1).to_i64()
-    if volume > 32768i64 { return "Too many blocks in the specified area (maximum 32768, specified $volume)" }
+    if volume > 32768i64 { return refused("commands.fill.toobig", ["32768", "$volume"]) }
     let changed: i64 = 0i64
     let origins: Vec<mc_world.BlockPos> = []
     for x in lo_x..(hi_x + 1) {
         for y in lo_y..(hi_y + 1) {
             for z in lo_z..(hi_z + 1) {
                 let pos = mc_world.BlockPos { x, y, z }
-                if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return "That position is not loaded" }
+                if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
                 host.swap_dim(dim)
                 let old: u16 = get_block_or_air(host, pos)
+                if how == "keep" && !mc_world.is_air_state(old) {
+                    host.swap_dim(dim)
+                    continue
+                }
                 let shaped: u16 = shaped_by_neighbors(mut host, pos, state)
                 if mc_world.is_air_state(shaped) { shaped = state }
                 // A replaced container takes its contents with it.
@@ -361,112 +334,64 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
     host.swap_dim(dim)
     for pos in origins.view_of() { update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE) }
     host.swap_dim(dim)
-    if changed == 0i64 { return if fill { "No blocks were filled" } else { "Could not set the block" } }
-    if fill { "Successfully filled $changed block(s)" } else { "Changed the block at ${at[0u64]}, ${at[1u64]}, ${at[2u64]}" }
+    if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
+    if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
 }
 
-/// Puts the items a `/setblock` or `/fill` names into the container just placed.
+/// Gives the block just placed what a `/setblock` or `/fill` wrote in `{...}`.
 ///
 /// @derived net/minecraft/commands/arguments/blocks/BlockInput.place
 priv fn put_block_data(spec: str, state: u16, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool {
-    if !spec.contains("Items:[") { return false }
+    let at: u64 = spec.find("{") catch { NotFound => return false }
     let .Some(kind) = block_entity_kind_for_state(state) else { return false }
-    if dim == DIM_NETHER { return put_into(mut host.nether.block_entities, spec, pos, kind) }
-    if dim == DIM_END { return put_into(mut host.the_end.block_entities, spec, pos, kind) }
-    put_into(mut host.block_entities, spec, pos, kind)
-}
-
-/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadWithComponents
-priv fn put_into(mut store: BlockEntityStore, spec: str, pos: mc_world.BlockPos, kind: BlockEntityKind) -> bool {
-    let at: u64 = store.ensure_at(pos, kind)
-    store.entries[at].dirty_save = true
-    put_command_items(spec, mut store.entries[at].slots)
-}
-
-/// `/tp ... <yaw> <pitch>`: faces the target that way, and leaves the position arguments.
-///
-/// @derived net/minecraft/server/commands/TeleportCommand.teleportToPos
-priv fn turn_for_tp(move tokens: Vec<str>, actor_idx_opt: Option<u64>, mut slots: Vec<SessionSlot>) -> Vec<str> {
-    if tokens.len() < 6u64 || tokens.len() > 7u64 || tokens[0] != "tp" { return move tokens }
-    let target: Option<u64> = if tokens.len() == 7u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
-    let .Some(who) = target else { return move tokens }
-    let yaw = try std.num.parse_f64(tokens[tokens.len() - 2u64])
-    let pitch = try std.num.parse_f64(tokens[tokens.len() - 1u64])
-    let .Ok(turn) = yaw else { return move tokens }
-    let .Ok(tilt) = pitch else { return move tokens }
-    slots[who].conn.yaw = turn.to_f32()
-    slots[who].conn.pitch = tilt.to_f32()
-    let position: Vec<str> = []
-    for i in 0u64..tokens.len() - 2u64 { position.push(tokens[i].clone()) }
-    move position
+    let .Some(tags) = read_snbt(spec[at..spec.len()].clone()) else { return false }
+    tags.set("id", anvil.NbtTag.String { v: block_entity_kind_id_str(kind) })
+    tags.set("x", anvil.NbtTag.Int { v: pos.x })
+    tags.set("y", anvil.NbtTag.Int { v: pos.y })
+    tags.set("z", anvil.NbtTag.Int { v: pos.z })
+    host.swap_dim(dim)
+    let put: bool = host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)).view_of(), mut host.books)
+    host.swap_dim(dim)
+    put
 }
 
 /// @derived net/minecraft/server/commands/KillCommand.register
-priv fn clear_or_damage(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, books: BookStore) -> str {
+priv fn clear_or_damage(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
     if tokens[0] == "damage" { return damage_command(tokens, mut slots) }
-    clear_command(actor_idx_opt, tokens, mut slots, books)
+    clear_command(asker, tokens, mut slots, host)
 }
 
-/// `/clear [player]`: empties a player's inventory.
+/// `/clear [<targets> [<item> [<most>]]]`: takes a player's things, or with none to take only counts them.
 ///
-/// @derived net/minecraft/server/commands/ClearInventoryCommands.register
-priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, books: BookStore) -> str {
-    let target: Option<u64> = if tokens.len() >= 2u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
-    let .Some(tidx) = target else { return "No player was found" }
-    let removed: i32 = 0
-    for i in 0u64..slots[tidx].conn.hotbar.len() {
-        if !slots[tidx].conn.hotbar[i].is_empty() { removed += slots[tidx].conn.hotbar[i].count }
-        slots[tidx].conn.hotbar[i] = ItemStack.empty()
+/// @derived net/minecraft/server/commands/ClearInventoryCommands.clearInventory
+priv fn clear_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    let targets = match players_picked(slots, if tokens.len() >= 2u64 { tokens[1] } else { "@s" }, asker, host) { .Ok(w) => w, .Err(why) => return why }
+    let wanted = match items_wanted(host.books, if tokens.len() >= 3u64 { tokens[2] } else { "*" }) { .Ok(w) => w, .Err(why) => return why }
+    let most: i64 = if tokens.len() >= 4u64 { std.num.parse_i64(tokens[3]) catch { std.Malformed { .. } => return refused("parsing.int.expected", []), std.Overflow { .. } => return refused("parsing.int.invalid", [tokens[3].clone()]) } } else { -1i64 }
+    let total: i64 = 0i64
+    for who in targets.view_of() {
+        let left: i64 = if most < 0i64 { 9223372036854775807i64 } else { most }
+        for i in 0u64..slots[who].conn.hotbar.len() { total += take_wanted(mut slots[who].conn.hotbar[i], wanted.view_of(), mut left, most == 0i64) }
+        for i in 0u64..ARMOR_SLOTS { total += take_wanted(mut slots[who].conn.armor[i], wanted.view_of(), mut left, most == 0i64) }
+        total += take_wanted(mut slots[who].conn.offhand, wanted.view_of(), mut left, most == 0i64)
+        if most != 0i64 { stop_using(mut slots[who].conn) }
+        sync_container_window(mut slots[who].conn, 0u8, host.books)
     }
-    for i in 0u64..ARMOR_SLOTS {
-        if !slots[tidx].conn.armor[i].is_empty() { removed += 1 }
-        slots[tidx].conn.armor[i] = ItemStack.empty()
-    }
-    if !slots[tidx].conn.offhand.is_empty() { removed += slots[tidx].conn.offhand.count }
-    slots[tidx].conn.offhand = ItemStack.empty()
-    stop_using(mut slots[tidx].conn)
-    sync_container_window(mut slots[tidx].conn, 0u8, books)
-    let name = slots[tidx].conn.username.clone()
-    if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
+    if total == 0i64 { return if targets.len() == 1u64 { refused("clear.failed.single", [slots[targets[0]].conn.username.clone()]) } else { refused("clear.failed.multiple", ["${targets.len()}"]) } }
+    told_each(slots, targets.view_of(), if most == 0i64 { "commands.clear.test" } else { "commands.clear.success" }, ["$total", "%"])
 }
 
-/// `commands.teleport.success.location.single`.
+/// Takes up to `left` from one stack when it is wanted, and gives how many that was.
 ///
-/// @derived net/minecraft/server/commands/TeleportCommand.teleportToPos
-priv fn teleported(name: str, x: f64, y: f64, z: f64) -> str {
-    "Teleported $name to ${six_places(x)}, ${six_places(y)}, ${six_places(z)}"
-}
-
-/// `/execute in <dimension> run`, for the commands that take a place: `tp <player> <x> <y> <z>`
-/// moves the player into that dimension, `setblock` and `fill` change blocks there.
-///
-/// @derived net/minecraft/server/commands/ExecuteCommand.register
-priv fn execute_in_dimension(command: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
-    let .Some(dim) = parse_dimension_name(command[2]) else { return ("Unknown dimension '${command[2]}'", false) }
-    let rest: Vec<str> = []
-    for i in 4u64..command.len() { rest.push(command[i].clone()) }
-    let tokens = rest.view_of()
-    if tokens[0] == "setblock" || tokens[0] == "fill" {
-        return (set_blocks_command(tokens, tokens[0] == "fill", dim, mut slots, mut host), false)
-    }
-    if tokens[0] != "tp" || tokens.len() != 5u64 { return ("Only tp <player> <x> <y> <z>, setblock and fill run in another dimension", false) }
-    let .Some(who) = find_player_slot_by_name(slots.view_of(), tokens[1]) else { return ("Player '${tokens[1]}' not found", false) }
-    let rx = try std.num.parse_f64(tokens[2])
-    let ry = try std.num.parse_f64(tokens[3])
-    let rz = try std.num.parse_f64(tokens[4])
-    match (rx, ry, rz) {
-        (.Ok(east), .Ok(y), .Ok(south)) => {
-            let x: f64 = centered(tokens[2], east)
-            let z: f64 = centered(tokens[4], south)
-            if slots[who].conn.dimension == dim {
-                teleport_player_slot(mut slots, who, x, y, z, mut host)
-            } else {
-                transition_player_dimension(mut slots, who, dim, x, y, z, mut host)
-            }
-            (teleported(slots[who].conn.username, x, y, z), true)
-        },
-        _ => ("Usage: /tp <player> <x> <y> <z>", false),
-    }
+/// @derived net/minecraft/world/ContainerHelper.clearOrCountMatchingItems
+priv fn take_wanted(mut st: ItemStack, wanted: [i32], mut left: i64, only_count: bool) -> i64 {
+    if !is_wanted(st, wanted) { return 0i64 }
+    if only_count { return st.count.to_i64() }
+    let took: i64 = std.num.min(left, st.count.to_i64())
+    left -= took
+    st.count -= took.to_i32()
+    if st.count <= 0 { st = ItemStack.empty() }
+    took
 }
 
 /// @derived net/minecraft/commands/Commands.performPrefixedCommand
@@ -484,14 +409,31 @@ pub fn execute_admin_command(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
 ) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let (reply, need_vis) = run_command(asker_of(slots, actor_idx_opt, host), raw_cmd, cfg, mut slots, mut host)
+    // Only a client can word a reply itself; the console is told in English.
+    if actor_idx_opt.is_none() { return (reply_in_english(reply), need_vis) }
+    (reply, need_vis)
+}
+
+/// One command, as `asker` and from where they stand.
+///
+/// @derived net/minecraft/commands/Commands.performCommand
+pub fn run_command(
+    asker: Asker,
+    raw_cmd: str,
+    cfg: ServerConfig,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let actor_idx_opt: Option<u64> = asker.who
     let clean: str = without_slash(raw_cmd.trim())
-    let tokens = turn_for_tp(split_cmd_tokens(clean), actor_idx_opt, mut slots)
+    let tokens: Vec<str> = []
+    for one in split_outside(clean, ' ') { if !one.is_empty() { tokens.push(one.clone()) } }
     if tokens.len() == 0u64 {
         return ("", false)
     }
-    if tokens.len() >= 5u64 && tokens[0] == "execute" && tokens[1] == "in" && tokens[3] == "run" {
-        return execute_in_dimension(tokens.view_of(), mut slots, mut host)
-    }
+    if tokens[0] == "execute" { return execute_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
+    if tokens[0] == "tp" || tokens[0] == "teleport" { return tp_command(asker, tokens.view_of(), mut slots, mut host) }
     let head = tokens[0]
     let online: i32 = count_online_players(slots.view_of())
     let need_vis = false
@@ -538,7 +480,7 @@ pub fn execute_admin_command(
     } else if (head == "plugins" || head == "pl") && !host.plugins.plugins.is_empty() {
         reply = host.plugins.format_list()
     } else if head == "seed" {
-        reply = "Seed: [${host.seed.to_i64()}]"
+        reply = worded("commands.seed.success", [worded("chat.square_brackets", ["${host.seed.to_i64()}"])])
     } else if head == "list" {
         let names: Vec<str> = []
         for i in 0u64..slots.len() {
@@ -550,7 +492,7 @@ pub fn execute_admin_command(
         reply = "There are ${online} of a max of ${cfg.max_players} players online: ${joined}"
     } else if head == "stop" {
         host.stop_requested = true
-        reply = "Stopping the server"
+        reply = worded("commands.stop.stopping", [])
     } else if head == "save-all" {
         host.save_players_requested = true
         if host.world_read_only {
@@ -579,137 +521,12 @@ pub fn execute_admin_command(
     } else if head == "locate" {
         reply = locate_command(tokens.view_of(), actor_idx_opt, slots.view_of(), mut host)
     } else if head == "setblock" || head == "fill" {
-        let dim: u8 = match actor_idx_opt {
-            .Some(ai) => slots[ai].conn.dimension,
-            .None => DIM_OVERWORLD,
-        }
-        reply = set_blocks_command(tokens.view_of(), head == "fill", dim, mut slots, mut host)
+        reply = set_blocks_command(asker, tokens.view_of(), head == "fill", mut slots, mut host)
+        pack_settle(mut slots, mut host)
     } else if head == "summon" {
-        if tokens.len() >= 2u64 {
-            let raw_ent = tokens[1]
-            let ent_name: str = if raw_ent.starts_with("minecraft:") {
-                raw_ent[10u64..raw_ent.len()].clone()
-            } else {
-                raw_ent.clone()
-            }
-            let (def_x, def_y, def_z): (f64, f64, f64) = match actor_idx_opt {
-                .Some(ai) => (slots[ai].conn.x + 2.0, slots[ai].conn.y, slots[ai].conn.z),
-                .None => (host.spawn_x, host.spawn_y, host.spawn_z),
-            }
-            let (sx, sy, sz): (f64, f64, f64) = if tokens.len() >= 5u64 {
-                let px: f64 = std.num.parse_f64(tokens[2]) catch { std.Malformed { .. } => def_x }
-                let py: f64 = std.num.parse_f64(tokens[3]) catch { std.Malformed { .. } => def_y }
-                let pz: f64 = std.num.parse_f64(tokens[4]) catch { std.Malformed { .. } => def_z }
-                (px, py, pz)
-            } else {
-                (def_x, def_y, def_z)
-            }
-            if ent_name == "minecart" {
-                if spawn_minecart_at(mut slots, mut host, sx, sy, sz, 0.0, 0.0) is .Some(eid) {
-                    reply = "Summoned new Minecart"
-                } else {
-                    reply = "Unable to summon entity"
-                }
-            } else if ent_name == "tnt" {
-                let tid: i32 = host.mobs.next_entity_id
-                host.mobs.next_entity_id += 1
-                if host.mech.primed_tnt.len() < MAX_PRIMED_TNT {
-                    host.mech.primed_tnt.push(PrimedTntEntity {
-                        entity_id: tid,
-                        x: sx,
-                        y: sy,
-                        z: sz,
-                        vx: 0.0,
-                        vy: 0.2,
-                        vz: 0.0,
-                        fuse_ticks: 80i16,
-                        active: true,
-                    })
-                    encode_add_entity_into(mut host.mob_pkt_scratch, tid, ENTITY_TYPE_TNT, sx, sy, sz, 0.0f32, 0.0f32, 0)
-                    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-                    reply = "Summoned new Primed TNT"
-                } else {
-                    reply = "Unable to summon entity"
-                }
-            } else if mc_tick.parse_mob_kind(ent_name) is .Some(kind) {
-                let born: i32 = host.spawn_mob(kind, sx, sy, sz, 1)
-                dress_summoned(mut host, born, mc_tick.mob_kind_name(kind), clean)
-                host.entities_dirty = true
-                reply = "Summoned new ${summoned_name(mc_tick.mob_kind_name(kind), clean)}"
-            } else {
-                reply = "Unknown entity '${raw_ent}'"
-            }
-        } else {
-            reply = "Usage: /summon <entity> [x y z]"
-        }
-    } else if head == "tp" {
-        if tokens.len() >= 5u64 {
-            if find_player_slot_by_name(slots.view_of(), tokens[1]) is .Some(tidx) {
-                let rx = try std.num.parse_f64(tokens[2])
-                let ry = try std.num.parse_f64(tokens[3])
-                let rz = try std.num.parse_f64(tokens[4])
-                match (rx, ry, rz) {
-                    (.Ok(east), .Ok(ty), .Ok(south)) => {
-                        let tx: f64 = centered(tokens[2], east)
-                        let tz: f64 = centered(tokens[4], south)
-                        teleport_player_slot(mut slots, tidx, tx, ty, tz, mut host)
-                        need_vis = true
-                        reply = teleported(slots[tidx].conn.username, tx, ty, tz)
-                    },
-                    _ => { reply = "Usage: /tp <player> <x> <y> <z>" },
-                }
-            } else {
-                reply = "Player '${tokens[1]}' not found"
-            }
-        } else if tokens.len() == 4u64 {
-            if actor_idx_opt is .Some(ai) {
-                let rx = try std.num.parse_f64(tokens[1])
-                let ry = try std.num.parse_f64(tokens[2])
-                let rz = try std.num.parse_f64(tokens[3])
-                match (rx, ry, rz) {
-                    (.Ok(east), .Ok(ty), .Ok(south)) => {
-                        let tx: f64 = centered(tokens[1], east)
-                        let tz: f64 = centered(tokens[3], south)
-                        teleport_player_slot(mut slots, ai, tx, ty, tz, mut host)
-                        need_vis = true
-                        reply = teleported(slots[ai].conn.username, tx, ty, tz)
-                    },
-                    _ => { reply = "Usage: /tp <x> <y> <z> or /tp <player> <x> <y> <z>" },
-                }
-            } else {
-                reply = "RCON requires target player: /tp <player> <x> <y> <z>"
-            }
-        } else if tokens.len() == 3u64 {
-            // /tp <playerA> <playerB>
-            match (find_player_slot_by_name(slots.view_of(), tokens[1]), find_player_slot_by_name(slots.view_of(), tokens[2])) {
-                (.Some(aidx), .Some(bidx)) => {
-                    let tx: f64 = slots[bidx].conn.x
-                    let ty: f64 = slots[bidx].conn.y
-                    let tz: f64 = slots[bidx].conn.z
-                    teleport_player_slot(mut slots, aidx, tx, ty, tz, mut host)
-                    need_vis = true
-                    reply = "Teleported ${slots[aidx].conn.username} to ${slots[bidx].conn.username}"
-                },
-                _ => { reply = "Player not found" },
-            }
-        } else if tokens.len() == 2u64 {
-            if actor_idx_opt is .Some(ai) {
-                if find_player_slot_by_name(slots.view_of(), tokens[1]) is .Some(bidx) {
-                    let tx: f64 = slots[bidx].conn.x
-                    let ty: f64 = slots[bidx].conn.y
-                    let tz: f64 = slots[bidx].conn.z
-                    teleport_player_slot(mut slots, ai, tx, ty, tz, mut host)
-                    need_vis = true
-                    reply = "Teleported ${slots[ai].conn.username} to ${slots[bidx].conn.username}"
-                } else {
-                    reply = "Player '${tokens[1]}' not found"
-                }
-            } else {
-                reply = "Usage: /tp <player> <x> <y> <z> or /tp <player> <target>"
-            }
-        } else {
-            reply = "Usage: /tp <x> <y> <z> or /tp <player> <x> <y> <z>"
-        }
+        reply = summon_command(asker, tokens.view_of(), mut slots, mut host)
+    } else if head == "data" {
+        reply = data_command(asker, tokens.view_of(), slots, mut host)
     } else if head == "gamemode" {
         reply = gamemode_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
     } else if head == "time" {
@@ -717,43 +534,17 @@ pub fn execute_admin_command(
     } else if head == "tick" {
         reply = tick_command(tokens.view_of(), mut slots, mut host)
     } else if head == "weather" {
-        if tokens.len() >= 2u64 {
-            let w = tokens[1]
-            let dur_ticks: i32 = if tokens.len() >= 3u64 { weather_duration(tokens[2]) } else { 6000 }
-            if w == "clear" {
-                host.weather_rain = false
-                host.weather_thunder = false
-                host.random_ticks.set_weather_manual(WeatherKind.Clear, dur_ticks)
-                broadcast_weather_state(mut slots, WeatherKind.Clear)
-                reply = "Set the weather to clear"
-            } else if w == "rain" {
-                host.weather_rain = true
-                host.weather_thunder = false
-                host.random_ticks.set_weather_manual(WeatherKind.Rain, dur_ticks)
-                broadcast_weather_state(mut slots, WeatherKind.Rain)
-                reply = "Set the weather to rain"
-            } else if w == "thunder" {
-                host.weather_rain = true
-                host.weather_thunder = true
-                host.random_ticks.set_weather_manual(WeatherKind.Thunder, dur_ticks)
-                broadcast_weather_state(mut slots, WeatherKind.Thunder)
-                reply = "Set the weather to rain & thunder"
-            } else {
-                reply = "Usage: /weather <clear|rain|thunder> [seconds]"
-            }
-        } else {
-            reply = "Usage: /weather <clear|rain|thunder> [seconds]"
-        }
+        reply = weather_command(tokens.view_of(), mut slots, mut host)
     } else if head == "xp" || head == "experience" {
-        reply = experience_command(tokens.view_of(), mut slots)
+        reply = experience_command(asker, tokens.view_of(), mut slots, host)
     } else if head == "gamerule" || head == "difficulty" || head == "effect" {
         reply = rule_command(actor_idx_opt, tokens.view_of(), mut slots, mut host)
     } else if head == "kill" {
-        reply = kill_command(actor_idx_opt, tokens.view_of(), mut slots, mut host)
+        reply = kill_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "clear" || head == "damage" {
-        reply = clear_or_damage(actor_idx_opt, tokens.view_of(), mut slots, host.books)
+        reply = clear_or_damage(asker, tokens.view_of(), mut slots, host)
     } else if head == "give" {
-        reply = give_command(actor_idx_opt, tokens.view_of(), mut slots, mut host)
+        reply = give_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "dim" || head == "dimension" {
         if actor_idx_opt is .Some(ai) {
             if tokens.len() >= 2u64 {
@@ -850,11 +641,9 @@ pub fn execute_admin_command(
         let mod_res = execute_mod_registered_command(mut host.mods.vm, mut host.mods.api, head, rest_args, mut host.mods.hook_errors)
         reply = mod_res ?? "Executed /${head}"
     } else {
-        reply = "Unknown or incomplete command: /$clean"
+        reply = unknown_command(clean)
     }
 
-    // Only a client can word a reply itself; the console is told in English.
-    if actor_idx_opt.is_none() { return (reply_in_english(reply), need_vis) }
     (move reply, need_vis)
 }
 
@@ -943,28 +732,4 @@ pub fn deliver_plugin_messages(messages: [PluginMessage], mut slots: Vec<Session
         }
     }
     console
-}
-
-/// `/xp set|add <player> <levels> levels`.
-///
-/// @derived net/minecraft/server/commands/ExperienceCommand.register
-priv fn experience_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
-    let usage: str = "Usage: /xp <set|add> <player> <amount> levels"
-    if tokens.len() != 5u64 || tokens[4] != "levels" || tokens[1] != "set" && tokens[1] != "add" { return usage }
-    let .Some(at) = find_player_slot_by_name(slots.view_of(), tokens[2]) else { return "Player '${tokens[2]}' not found" }
-    let amount: i64 = std.num.parse_i64(tokens[3]) catch {
-        std.Malformed { .. } => return usage,
-        std.Overflow { .. } => return usage,
-    }
-    let prev_level: i32 = slots[at].conn.xp_level
-    let held: i64 = if tokens[1] == "add" { prev_level.to_i64() } else { 0i64 }
-    let level: i64 = std.num.max(0i64, std.num.min(held + std.num.max(-1000000i64, std.num.min(amount, 1000000i64)), 1000000i64))
-    slots[at].conn.xp_level = level.to_i32()
-    let xp = encode_set_experience(slots[at].conn.xp_progress, slots[at].conn.xp_level, slots[at].conn.xp_total)
-    send_packet(mut slots[at].conn, S2C_SET_EXPERIENCE, xp.view_of())
-    if tokens[1] == "add" && slots[at].conn.xp_level > prev_level && slots[at].conn.xp_level % 5 == 0 {
-        play_sound(mut slots, slots[at].conn.dimension, SOUND_ENTITY_PLAYER_LEVELUP, SOURCE_PLAYERS, slots[at].conn.x, slots[at].conn.y, slots[at].conn.z, 0.75f32, 1.0f32)
-    }
-    let name: str = slots[at].conn.username.clone()
-    if tokens[1] == "add" { "Gave $amount experience levels to $name" } else { "Set $amount experience levels on $name" }
 }

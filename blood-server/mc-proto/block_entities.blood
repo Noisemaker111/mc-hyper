@@ -287,8 +287,9 @@ pub fn BlockEntityStore.hydrate_from_disk(
             let it = dbe.items[j]
             let sidx: u64 = it.slot.to_u64()
             if sidx < be.slots.len() {
-                if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
-                    be.slots[sidx] = ItemStack { item_id, count: it.count, data: read_item_data(it.data, mut books) }
+                if books.pack.item_named(it.item_id_str) is .Some(item_id) {
+                    let data = read_item_data(it.data, mut books)
+                    be.slots[sidx] = books.pack.stack(item_id, it.count, data)
                 }
             }
         }
@@ -324,13 +325,13 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
     for s in 0u64..be.slots.len() {
         let st = be.slots[s]
         if !st.is_empty() {
-            let nm: str = item_name_1211(st.item_id)
-            if nm != "air" {
+            let nm: str = books.pack.item_name(st.item_id)
+            if nm != "minecraft:air" {
                 let held = anvil.NbtCompound.with_capacity(2u64)
                 push_item_data(mut held, st, books)
                 items.push(mc_world.DiskSlotItem {
                     slot: s.to_u8(),
-                    item_id_str: "minecraft:${nm}",
+                    item_id_str: nm,
                     count: st.count,
                     data: move held,
                     print: std.text.show(st.data),

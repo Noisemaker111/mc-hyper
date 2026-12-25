@@ -1,0 +1,461 @@
+/// `/execute`, and the commands that work from where the one who asked stands: `/tp`, `/summon`, `/experience`,
+/// `/weather`.
+namespace mc_proto
+
+/// A block position: each number may be `~` and how far from who asked.
+///
+/// @derived net/minecraft/commands/arguments/coordinates/BlockPosArgument.getBlockPos
+pub fn block_argument(tokens: [str], asker: Asker) -> Option<mc_world.BlockPos> {
+    let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[0], asker.x.floor(), false), coordinate(tokens[1], asker.y.floor(), false), coordinate(tokens[2], asker.z.floor(), false)) else { return .None }
+    .Some(mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })
+}
+
+/// @derived net/minecraft/commands/arguments/coordinates/Vec3Argument.getVec3
+priv fn place_argument(tokens: [str], asker: Asker) -> Option<(f64, f64, f64)> {
+    let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[0], asker.x, true), coordinate(tokens[1], asker.y, false), coordinate(tokens[2], asker.z, true)) else { return .None }
+    .Some((x, y, z))
+}
+
+/// The items in a tag, out of the tags the pack's mods made or else the game's own.
+///
+/// @derived net/minecraft/tags/TagNetworkSerialization.deserializeTagsFromNetwork
+priv fn tagged_items(books: BookStore, name: str) -> Option<Vec<i32>> {
+    let raw: Vec<u8> = if books.pack.tags.is_empty() { hex_bytes(TAGS_HEX_1211) } else { books.pack.tags.clone() }
+    let wanted: str = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+    let found: Option<Vec<i32>> = try read_tag(raw.view_of(), wanted)
+    found
+}
+
+/// @derived net/minecraft/tags/TagNetworkSerialization.NetworkPayload.read
+priv fn read_tag(raw: [u8], wanted: str) -> Vec<i32> fails { WireError } {
+    let (kinds, at) = read_varint(raw, 0u64)?
+    for _ in 0i32..kinds {
+        let (kind, after_kind) = read_string(raw, at)?
+        let (tags, after_count) = read_varint(raw, after_kind)?
+        at = after_count
+        for _ in 0i32..tags {
+            let (tag, after_tag) = read_string(raw, at)?
+            let (many, after_many) = read_varint(raw, after_tag)?
+            at = after_many
+            let ids: Vec<i32> = []
+            for _ in 0i32..many {
+                let (id, next) = read_varint(raw, at)?
+                at = next
+                ids.push(id)
+            }
+            if kind == "minecraft:item" && tag == wanted { return ids }
+        }
+    }
+    fail .Truncated
+}
+
+/// Which items `*`, `#tag` or a name takes in; none for no such item.
+///
+/// @derived net/minecraft/commands/arguments/item/ItemPredicateArgument
+pub fn items_wanted(books: BookStore, text: str) -> Result<Vec<i32>, str> {
+    if text.contains("[") { return .Err(cannot("This server cannot match an item by its components yet")) }
+    if text == "*" { return .Ok([]) }
+    if text.starts_with("#") {
+        let name: str = text[1u64..text.len()].clone()
+        return if tagged_items(books, name) is .Some(ids) { .Ok(if ids.is_empty() { [-1] } else { ids.clone() }) } else { .Err(refused("arguments.item.tag.unknown", [name.clone()])) }
+    }
+    if books.pack.item_named(text) is .Some(id) { .Ok([id]) } else { .Err(refused("argument.item.id.invalid", [text.clone()])) }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.is
+pub fn is_wanted(st: ItemStack, wanted: [i32]) -> bool { !st.is_empty() && (wanted.is_empty() || for id in wanted { if id == st.item_id { break true } } else { false }) }
+
+/// The stacks a player holds in the slots `container.*`, `hotbar.0` and the like name.
+///
+/// @derived net/minecraft/world/inventory/SlotRanges.nameToIds
+priv fn held_in(conn: ConnState, slot: str) -> Option<Vec<ItemStack>> {
+    let out: Vec<ItemStack> = []
+    match slot {
+        "container.*" => { for i in 0u64..36u64 { out.push(conn.hotbar[i]) } },
+        "hotbar.*" => { for i in 0u64..9u64 { out.push(conn.hotbar[i]) } },
+        "inventory.*" => { for i in 9u64..36u64 { out.push(conn.hotbar[i]) } },
+        "enderchest.*" => { for st in conn.menu.ender.view_of() { out.push(st) } },
+        "weapon.*" => {
+            out.push(conn.hotbar[conn.held_slot.to_u64()])
+            out.push(conn.offhand)
+        },
+        "weapon" | "weapon.mainhand" => out.push(conn.hotbar[conn.held_slot.to_u64()]),
+        "weapon.offhand" => out.push(conn.offhand),
+        "armor.*" => { for i in 0u64..4u64 { out.push(conn.armor[i]) } },
+        "armor.head" => out.push(conn.armor[0]),
+        "armor.chest" => out.push(conn.armor[1]),
+        "armor.legs" => out.push(conn.armor[2]),
+        "armor.feet" => out.push(conn.armor[3]),
+        _ => {
+            if slot_in(slot, "container.", 36u64) is .Some(n) { out.push(conn.hotbar[n]) } else if slot_in(slot, "hotbar.", 9u64) is .Some(n) { out.push(conn.hotbar[n]) } else if slot_in(slot, "inventory.", 27u64) is .Some(n) { out.push(conn.hotbar[n + 9u64]) } else { return .None }
+        },
+    }
+    .Some(move out)
+}
+
+/// What one `if` or `unless` found.
+priv struct Found {
+    /// How many, for the kinds that count.
+    many: Option<u64>
+    yes: bool
+    /// The words it took.
+    used: u64
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.addConditionals
+priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Found, str> {
+    let cut: str = refused("command.unknown.command", [])
+    match words[0] {
+        "block" => {
+            if words.len() < 5u64 { return .Err(cut) }
+            let .Some(pos) = block_argument(words[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
+            let here = try host.get_block_in_dim(asker.dim, pos)
+            let .Ok(state) = here else { return .Err(refused("argument.pos.unloaded", [])) }
+            let spec: str = words[4]
+            if spec.starts_with("#") { return .Err(cannot("This server cannot look for a block by its tag yet")) }
+            let brace: u64 = spec.find("{") catch { NotFound => spec.len() }
+            let block: str = spec[0u64..brace].clone()
+            let .Some(want) = host.books.pack.blocks.state_written(block) else { return .Err(refused("argument.block.id.invalid", [block.clone()])) }
+            let same: bool = host.books.pack.blocks.name_of(state) == host.books.pack.blocks.name_of(want)
+            if same && block.contains("[") {
+                // Only what is written has to match.
+                let have = host.books.pack.blocks.props_of(state)
+                let open: u64 = block.find("[") catch { NotFound => 0u64 }
+                let asked: str = block[open + 1u64..block.len()].clone().replace("]", "")
+                for one in asked.split(",") {
+                    let hit: bool = for p in have.view_of() { if one.trim() == "${p.key}=${p.value}" { break true } } else { one.trim().is_empty() }
+                    if !hit { same = false }
+                }
+            }
+            if same && brace < spec.len() {
+                let .Some(like) = read_snbt(spec[brace..spec.len()].clone()) else { return .Err(refused("argument.nbt.expected.value", [])) }
+                same = tile_data(asker.dim, pos, mut host) is .Some(data) && nbt_holds(data, like)
+            }
+            .Ok(Found { many: .None, yes: same, used: 5u64 })
+        },
+        "loaded" => {
+            if words.len() < 4u64 { return .Err(cut) }
+            let .Some(pos) = block_argument(words[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
+            let there = try host.get_block_in_dim(asker.dim, pos)
+            .Ok(Found { many: .None, yes: there.is_ok(), used: 4u64 })
+        },
+        "dimension" => {
+            if words.len() < 2u64 { return .Err(cut) }
+            let .Some(dim) = parse_dimension_name(words[1]) else { return .Err(refused("argument.dimension.invalid", [words[1].clone()])) }
+            .Ok(Found { many: .None, yes: dim == asker.dim, used: 2u64 })
+        },
+        "entity" => {
+            if words.len() < 2u64 { return .Err(cut) }
+            let many: u64 = match entities_named(slots, words[1], asker, host) {
+                .Ok(f) => f.len(),
+                .Err(why) => if why == refused("argument.entity.notfound.entity", []) { 0u64 } else { return .Err(why) },
+            }
+            .Ok(Found { many: .Some(many), yes: many > 0u64, used: 2u64 })
+        },
+        "data" => {
+            if words.len() < 3u64 { return .Err(cut) }
+            let (many, used) = match count_data(asker, words[1u64..words.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
+            .Ok(Found { many: .Some(many), yes: many > 0u64, used: used + 1u64 })
+        },
+        "items" => {
+            if words.len() < 5u64 { return .Err(cut) }
+            if words[1] != "entity" { return .Err(cannot("This server cannot count the items in a block yet")) }
+            let wanted = match items_wanted(host.books, words[4]) { .Ok(w) => w, .Err(why) => return .Err(why) }
+            let who = match entities_named(slots, words[2], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
+            let many: u64 = 0u64
+            for p in who.view_of() {
+                let .Some(si) = p.player_slot() else { continue }
+                let .Some(held) = held_in(slots[si].conn, words[3]) else { return .Err(refused("slot.unknown", [words[3].clone()])) }
+                for st in held.view_of() { if is_wanted(st, wanted.view_of()) { many += st.count.to_i64().to_u64() } }
+            }
+            .Ok(Found { many: .Some(many), yes: many > 0u64, used: 5u64 })
+        },
+        "blocks" | "score" | "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
+        _ => .Err(refused("command.unknown.argument", [])),
+    }
+}
+
+/// `/execute`: who and where a command runs as, and whether it runs at all.
+///
+/// @derived net/minecraft/server/commands/ExecuteCommand.register
+pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let line: str = std.text.join(tokens.to_vec(), " ")
+    let now: Vec<Asker> = [asker.clone()]
+    let forked = false
+    let at: u64 = 1u64
+    while at < tokens.len() {
+        let word: str = tokens[at]
+        let rest = tokens[at + 1u64..tokens.len()]
+        let next: Vec<Asker> = []
+        if rest.is_empty() { return (unknown_command(line), false) }
+        match word {
+            "run" => {
+                let reply: str = ""
+                let seen = false
+                for one in now.view_of() {
+                    let (said, vis) = run_command(one, std.text.join(rest.to_vec(), " "), cfg, mut slots, mut host)
+                    seen = seen || vis
+                    // Of many, those it fails for say nothing.
+                    if !forked || !is_refused(said) { reply = also(reply, said) }
+                }
+                return (reply, seen)
+            },
+            "as" | "at" => {
+                forked = true
+                for one in now.view_of() {
+                    let found = match entities_named(slots, rest[0], one, host) { .Ok(f) => f, .Err(_) => continue }
+                    for p in found.view_of() {
+                        next.push(if word == "at" { Asker { who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
+                    }
+                }
+                at += 2u64
+            },
+            "in" => {
+                let .Some(dim) = parse_dimension_name(rest[0]) else { return (refused("argument.dimension.invalid", [rest[0].clone()]), false) }
+                for one in now.view_of() {
+                    // A block in the nether is eight anywhere else.
+                    let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
+                    next.push(Asker { who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
+                }
+                at += 2u64
+            },
+            "positioned" => {
+                if rest[0] == "over" { return (cannot("This server cannot `/execute positioned over` yet"), false) }
+                let by_entity: bool = rest[0] == "as"
+                if rest.len() < (if by_entity { 2u64 } else { 3u64 }) { return (unknown_command(line), false) }
+                for one in now.view_of() {
+                    if by_entity {
+                        let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
+                        for p in found.view_of() { next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
+                    } else {
+                        let .Some(place) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
+                        next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
+                    }
+                }
+                if by_entity { forked = true }
+                at += if by_entity { 3u64 } else { 4u64 }
+            },
+            "align" => {
+                for one in now.view_of() {
+                    next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
+                }
+                at += 2u64
+            },
+            "if" | "unless" => {
+                let used: u64 = 1u64
+                let reply: str = ""
+                for one in now.view_of() {
+                    let found = match look(one, rest, slots, mut host) { .Ok(f) => f, .Err(why) => return (if why == refused("command.unknown.command", []) { unknown_command(line) } else { why }, false) }
+                    used = found.used
+                    let yes: bool = found.yes == (word == "if")
+                    if yes { next.push(one.clone()) }
+                    if at + 1u64 + used < tokens.len() { continue }
+                    reply = also(reply, match found.many {
+                        .Some(many) => if word == "if" {
+                            if yes { worded("commands.execute.conditional.pass_count", ["$many"]) } else { refused("commands.execute.conditional.fail", []) }
+                        } else if yes { worded("commands.execute.conditional.pass", []) } else { refused("commands.execute.conditional.fail_count", ["$many"]) },
+                        .None => if yes { worded("commands.execute.conditional.pass", []) } else { refused("commands.execute.conditional.fail", []) },
+                    })
+                }
+                at += 1u64 + used
+                if at >= tokens.len() { return (reply, false) }
+            },
+            "anchored" | "facing" | "rotated" | "on" | "store" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
+            _ => return (unknown_command(line), false),
+        }
+        now = move next
+    }
+    (unknown_command(line), false)
+}
+
+/// `/tp [<targets>] <destination|x y z> [<yaw> <pitch>]`.
+///
+/// @derived net/minecraft/server/commands/TeleportCommand.register
+pub fn tp_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
+    let many: u64 = tokens.len()
+    if many < 2u64 || many == 6u64 || many > 7u64 { return (unknown_command(std.text.join(tokens.to_vec(), " ")), false) }
+    let place_at: Option<u64> = if many == 4u64 { .Some(1u64) } else if many >= 5u64 { .Some(2u64) } else { .None }
+    let movers: str = if many == 2u64 || many == 4u64 { "@s" } else { tokens[1] }
+    let picked = match entities_named(slots, movers, asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
+    let going: Vec<u64> = []
+    for p in picked.view_of() { if p.player_slot() is .Some(si) { going.push(si) } }
+    if going.len() != picked.len() { return (cannot("This server can only move players"), false) }
+    let (dim, x, y, z): (u8, f64, f64, f64) = (asker.dim, asker.x, asker.y, asker.z)
+    let beside: str = ""
+    if place_at is .Some(from) {
+        let .Some(place) = place_argument(tokens[from..from + 3u64], asker) else { return (refused("argument.pos.missing.double", []), false) }
+        x = place.0
+        y = place.1
+        z = place.2
+    } else {
+        let to = match entities_named(slots, tokens[many - 1u64], asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
+        if to.len() > 1u64 { return (refused("argument.entity.toomany", []), false) }
+        dim = to[0].dim
+        x = to[0].x
+        y = to[0].y
+        z = to[0].z
+        beside = to[0].name.clone()
+    }
+    for who in going.view_of() {
+        if many == 7u64 {
+            let (.Some(yaw), .Some(pitch)) = (coordinate(tokens[5], slots[who].conn.yaw.to_f64(), false), coordinate(tokens[6], slots[who].conn.pitch.to_f64(), false)) else { return (refused("argument.rotation.incomplete", []), false) }
+            slots[who].conn.yaw = yaw.to_f32()
+            slots[who].conn.pitch = pitch.to_f32()
+        }
+        if slots[who].conn.dimension == dim { teleport_player_slot(mut slots, who, x, y, z, mut host) } else { transition_player_dimension(mut slots, who, dim, x, y, z, mut host) }
+    }
+    if place_at.is_none() { return (told_each(slots, going.view_of(), "commands.teleport.success.entity", ["%", beside]), true) }
+    (told_each(slots, going.view_of(), "commands.teleport.success.location", ["%", six_places(x), six_places(y), six_places(z)]), true)
+}
+
+/// `/experience add|set <targets> <amount> [levels|points]` and `/experience query <player> levels|points`.
+///
+/// @derived net/minecraft/server/commands/ExperienceCommand.register
+pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+    let line: str = std.text.join(tokens.to_vec(), " ")
+    if tokens.len() < 4u64 || tokens.len() > 5u64 { return unknown_command(line) }
+    let who = match players_picked(slots, tokens[2], asker, host) { .Ok(w) => w, .Err(why) => return why }
+    let does: str = tokens[1]
+    let unit: str = if does == "query" { tokens[3] } else if tokens.len() == 5u64 { tokens[4] } else { "points" }
+    if unit != "levels" && unit != "points" { return unknown_command(line) }
+    if does == "query" {
+        if who.len() > 1u64 { return refused("argument.player.toomany", []) }
+        let level: i32 = slots[who[0]].conn.xp_level
+        let points: i64 = (slots[who[0]].conn.xp_progress * xp_for_level(level).to_f32()).to_f64().floor().to_i64()
+        return worded("commands.experience.query.$unit", [slots[who[0]].conn.username.clone(), if unit == "levels" { "$level" } else { "$points" }])
+    }
+    let amount: i64 = std.num.parse_i64(tokens[3]) catch { std.Malformed { .. } => return refused("parsing.int.expected", []), std.Overflow { .. } => return refused("parsing.int.invalid", [tokens[3].clone()]) }
+    if does != "add" && does != "set" || amount > 2147483647i64 || amount < -2147483648i64 || does == "set" && amount < 0i64 { return refused("command.unknown.argument", []) }
+    let done = false
+    for si in who.view_of() {
+        let level: i32 = slots[si].conn.xp_level
+        let dim: u8 = slots[si].conn.dimension
+        if unit == "points" && does == "set" {
+            let full: i64 = xp_for_level(level).to_i64()
+            if amount >= full { continue }
+            slots[si].conn.xp_progress = amount.to_f32() / full.to_f32()
+        } else if unit == "points" {
+            give_points(mut slots[si].conn, amount.to_i32())
+        } else {
+            slots[si].conn.xp_level = std.num.max(0i64, std.num.min((if does == "add" { level.to_i64() } else { 0i64 }) + amount, 2147483647i64)).to_i32()
+        }
+        done = true
+        let told = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
+        send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, told.view_of())
+        if does == "add" && unit == "levels" && slots[si].conn.xp_level > level && slots[si].conn.xp_level % 5 == 0 {
+            play_sound(mut slots, dim, SOUND_ENTITY_PLAYER_LEVELUP, SOURCE_PLAYERS, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.75f32, 1.0f32)
+        }
+    }
+    if !done { return refused("commands.experience.set.points.invalid", []) }
+    told_each(slots, who.view_of(), "commands.experience.$does.$unit.success", ["$amount", "%"])
+}
+
+/// Points given or taken, a level at a time.
+///
+/// @derived net/minecraft/world/entity/player/Player.giveExperiencePoints
+priv fn give_points(mut conn: ConnState, amount: i32) {
+    let progress: f32 = conn.xp_progress + amount.to_f32() / xp_for_level(conn.xp_level).to_f32()
+    conn.xp_total = std.num.max(0i64, std.num.min(conn.xp_total.to_i64() + amount.to_i64(), 2147483647i64)).to_i32()
+    while progress < 0.0f32 {
+        let owed: f32 = progress * xp_for_level(conn.xp_level).to_f32()
+        if conn.xp_level == 0 {
+            progress = 0.0f32
+        } else {
+            conn.xp_level -= 1
+            progress = 1.0f32 + owed / xp_for_level(conn.xp_level).to_f32()
+        }
+    }
+    while progress >= 1.0f32 {
+        let over: f32 = (progress - 1.0f32) * xp_for_level(conn.xp_level).to_f32()
+        conn.xp_level += 1
+        progress = over / xp_for_level(conn.xp_level).to_f32()
+    }
+    conn.xp_progress = progress
+}
+
+/// `/weather clear|rain|thunder [<length>]`.
+///
+/// @derived net/minecraft/server/commands/WeatherCommand.register
+pub fn weather_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let asked: str = if tokens.len() > 1u64 { tokens[1] } else { "" }
+    let kind: WeatherKind = match asked {
+        "clear" => WeatherKind.Clear,
+        "rain" => WeatherKind.Rain,
+        "thunder" => WeatherKind.Thunder,
+        _ => return unknown_command(std.text.join(tokens.to_vec(), " ")),
+    }
+    host.weather_rain = asked != "clear"
+    host.weather_thunder = asked == "thunder"
+    host.random_ticks.set_weather_manual(kind, if tokens.len() >= 3u64 { weather_duration(tokens[2]) } else { 6000 })
+    broadcast_weather_state(mut slots, kind)
+    worded("commands.weather.set.$asked", [])
+}
+
+/// `/summon <entity> [<x y z> [<data>]]`.
+///
+/// @derived net/minecraft/server/commands/SummonCommand.createEntity
+pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    if tokens.len() < 2u64 || tokens.len() == 3u64 || tokens.len() == 4u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
+    let kind: str = if tokens[1].starts_with("minecraft:") { tokens[1][10u64..tokens[1].len()].clone() } else { tokens[1].clone() }
+    let (x, y, z): (f64, f64, f64) = (asker.x, asker.y, asker.z)
+    if tokens.len() >= 5u64 {
+        let .Some(place) = place_argument(tokens[2u64..5u64], asker) else { return refused("argument.pos.missing.double", []) }
+        x = place.0
+        y = place.1
+        z = place.2
+    }
+    let written: str = if tokens.len() > 5u64 { std.text.join(tokens[5u64..tokens.len()].to_vec(), " ") } else { "" }
+    let tags: anvil.NbtCompound = if written.is_empty() { anvil.NbtCompound.with_capacity(0u64) } else {
+        let .Some(read) = read_snbt(written) else { return refused("argument.nbt.expected.value", []) }
+        read
+    }
+    let named: str = keyed("entity.minecraft.$kind", if kind == "tnt" { "Primed TNT" } else { title_case(kind) })
+    if kind == "minecart" {
+        if spawn_minecart_at(mut slots, mut host, x, y, z, 0.0, 0.0).is_none() { return refused("commands.summon.failed", []) }
+    } else if kind == "tnt" {
+        if host.mech.primed_tnt.len() >= MAX_PRIMED_TNT { return refused("commands.summon.failed", []) }
+        let id: i32 = host.mobs.next_entity_id
+        host.mobs.next_entity_id += 1
+        host.mech.primed_tnt.push(PrimedTntEntity { entity_id: id, x, y, z, vx: 0.0, vy: 0.2, vz: 0.0, fuse_ticks: 80i16, active: true })
+        encode_add_entity_into(mut host.mob_pkt_scratch, id, ENTITY_TYPE_TNT, x, y, z, 0.0f32, 0.0f32, 0)
+        broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    } else if kind == "experience_orb" {
+        let id: i32 = host.mobs.next_entity_id
+        host.mobs.next_entity_id += 1
+        host.mech.orbs.push(ExperienceOrb { entity_id: id, dim: asker.dim, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, value: mc_world.compound_int_or(tags, "Value", 0), count: std.num.max(mc_world.compound_int_or(tags, "Count", 1), 1), age: mc_world.compound_int_or(tags, "Age", 0) })
+        keep_summoned(mut host, id, kind, tags)
+    } else if kind == "item" {
+        let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { read_slot(held, mut host.books) } else { ItemStack.empty() }
+        if stack.is_empty() { return refused("commands.summon.failed", []) }
+        let _drop = host.drops.spawn_stack(mut host.mobs.next_entity_id, stack, x, y, z)
+        let last: u64 = host.drops.items.len() - 1u64
+        host.drops.items[last].dimension = asker.dim
+        host.drops.items[last].vy = 0.0
+        host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
+        keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
+        named = host.books.item_words(stack)
+    } else if mc_tick.parse_mob_kind(kind) is .Some(mob) {
+        if asker.dim != DIM_OVERWORLD { return cannot("This server cannot summon a mob in that dimension yet") }
+        let born: i32 = host.spawn_mob(mob, x, y, z, 1)
+        dress_summoned(mut host, born, mc_tick.mob_kind_name(mob), written)
+        if kind == "villager" {
+            let job: str = summoned_name(kind, written)
+            named = keyed("entity.minecraft.villager.${if job == "Villager" { "none" } else { ascii_lower(job) }}", job)
+        }
+    } else {
+        return refused("argument.entity.options.type.invalid", [tokens[1].clone()])
+    }
+    host.entities_dirty = true
+    worded("commands.summon.success", [named.clone()])
+}
+
+/// Keeps what a summoned thing was given beyond what this server plays by, its UUID above all.
+///
+/// @derived net/minecraft/world/entity/EntityType.loadEntityRecursive
+priv fn keep_summoned(mut host: WorldHost, id: i32, kind: str, tags: anvil.NbtCompound) {
+    if !tags.contains("UUID") { return }
+    let whole = tags.clone()
+    whole.set("id", anvil.NbtTag.String { v: "minecraft:$kind" })
+    host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move whole)))
+}

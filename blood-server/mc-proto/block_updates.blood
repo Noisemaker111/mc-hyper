@@ -224,6 +224,7 @@ pub fn update_readers(mut host: WorldHost, pos: mc_world.BlockPos, block: u16) {
 ///
 /// @derived net/minecraft/world/level/Level.setBlock
 pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags: u32) -> bool {
+    if leave_to_pack(mut host, pos, state, flags) { return get_block_or_air(host, pos) != state }
     let .Ok(old) = try host.set_block(pos, state) else { return false }
     if old == state { return false }
     if update_facts(old) & 1024u16 != 0u16 && !same_kind(old, state) {
@@ -236,7 +237,11 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags:
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
-priv fn same_kind(a: u16, b: u16) -> bool { worldgen.state_id_to_block_idx_1211(a) == worldgen.state_id_to_block_idx_1211(b) }
+priv fn same_kind(a: u16, b: u16) -> bool {
+    // A mod's block has none of the game's own rules, so any other state of it is a new block here.
+    if std.num.max(a, b).to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return a == b }
+    worldgen.state_id_to_block_idx_1211(a) == worldgen.state_id_to_block_idx_1211(b)
+}
 
 /// All that `put_state` does once the block is in the world.
 ///

@@ -570,6 +570,7 @@ pub fn serve_live_20tps_with_rcon(
             host.wall_s = std.time.wall_ns() / 1_000_000_000i64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
             plugins_tick(mut host, mut slots)
+            pack_settle(mut slots, mut host)
             send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64 && host.autosave_off == 0u8
@@ -582,6 +583,7 @@ pub fn serve_live_20tps_with_rcon(
             }
             host.plugin_log.clear()
             if autosave || host.save_players_requested {
+                pack_save(mut host)
                 host.save_players_requested = false
                 for s in 0u64..slots.len() {
                     if slots[s].active {
@@ -612,6 +614,7 @@ pub fn serve_live_20tps_with_rcon(
     for rj in 0u64..rslots.len() {
         poll_close_rcon_slot(mut poller, mut rslots, rj)
     }
+    pack_stop(mut host)
     let _mod_stopping: u64 = host.mods.fire_server_stopping()
     flush_dirty_world_logged(mut host, "shutdown")
     let _mod_stopped: u64 = host.mods.fire_server_stopped()
@@ -843,7 +846,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
             return 1u8
         }
     }
-    let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
+    let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed, std.mem.replace(mut mod_pack.content, PackContent {}))
     host.rules.difficulty = cfg.difficulty
     host.max_players = cfg.max_players
     host.pvp_off = if cfg.pvp { 0u8 } else { 7u8 }
@@ -851,6 +854,16 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     host.block_entities.maps.load(cfg.world_dir)
     host.plugins = move plugins
     host.pack = move mod_pack
+    if host.pack.runs() {
+        let why = pack_open_world(mut host)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("mchyper-blood: the mods could not open the world: $why")
+            host.pack.close()
+            host.release()
+            std.sys.Net.close_quiet(move listener)
+            return 1u8
+        }
+    }
     if !pack_dir.is_empty() {
         for line in plugins_start(mut host, absolute_dir(pack_dir)).view_of() {
             std.sys.Stdio.eprintln("mchyper-blood: ${line}")

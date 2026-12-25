@@ -1,0 +1,190 @@
+/// The world behind an embedded pack's levels belongs to the program around the VM: a chunk the game's code asks for is
+/// made from that program's blocks (`HostRequest`), and what the code changes is noted for the program to take over.
+/// Mojang's chunk loading, saving and generating never start.
+namespace jvm
+
+/// What the program is asked, as `HostRequest.op`: the chunk at `b`, `c` of dimension `a` (`d` when it must be there).
+/// The answer is 0 for none, else its bytes are in `PackWorld.answer`.
+pub const HOST_CHUNK: i32 = 101i32
+
+const CHUNK_SOURCE: str = "net/minecraft/class_3215"
+const SERVER_LEVEL: str = "net/minecraft/class_3218"
+const ANY_LEVEL: str = "net/minecraft/class_1937"
+const LEVEL_CHUNK: str = "net/minecraft/class_2818"
+const PLAYER_LIST: str = "net/minecraft/class_3324"
+const STRUCTURE_STATE: str = "net/minecraft/class_7869"
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PackPlace {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub struct PackWorld {
+    /// The levels made for the pack, by the program's own dimension numbers.
+    pub levels: Vec<u32>
+    /// The chunks made so far; `y` is 0.
+    pub chunks: Map<PackPlace, u32>
+    pub answer: Vec<u8>
+    /// Blocks set, blocks whose looks changed, and block entities whose data changed, in the order it happened.
+    pub changed: Vec<PackPlace>
+    pub shown: Vec<PackPlace>
+    pub touched: Vec<PackPlace>
+    /// Entities put into a level, pinned until the program has taken them.
+    pub spawned: Vec<(i32, u32)>
+}
+
+/// @derived none
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [] } }
+
+/// The level methods the program answers.
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk
+priv fn world_answers(owner: str, name: str) -> bool {
+    if owner == CHUNK_SOURCE { return name == "method_12121" || name == "method_21730" || name == "method_12123" || name == "method_14128" }
+    if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" }
+    if owner == ANY_LEVEL { return name == "method_8524" }
+    if owner == PLAYER_LIST { return name == "method_14577" }
+    owner == STRUCTURE_STATE && name == "method_46712"
+}
+
+/// @derived none
+priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE }
+
+/// Stop for the program's answer.
+/// @derived mchyper/Bridge.ask
+priv fn ask_program(mut vm: Vm, request: HostRequest, sp: u64, locals_top: u64) -> i64 needs { AotBridgeC } fails { JvmError } {
+    if !vm.state.green.embedded || vm.state.green.current == 0u32 { fail image_error("a chunk was asked for where the server cannot answer") }
+    while vm.state.green.request is .Some(_) || vm.state.green.answering { green_block(mut vm, .Ready, sp, locals_top) }
+    vm.state.green.request = .Some(request)
+    green_block(mut vm, .Host, sp, locals_top)
+    vm.state.green.answering = false
+    vm.state.green.reply
+}
+
+/// @derived JVMS §6.5 invokestatic
+priv fn call_static(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(cid) = vm.state.class_map.lookup(class_name) else { fail image_error("$class_name is not loaded") }
+    ensure_class_init(mut vm, cid, sp, base)?
+    let .Some(at) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else { fail image_error("$class_name has no $key") }
+    let slot = base
+    for a in args {
+        vm.state.locals_buf[slot] = a
+        slot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+    if exec_frame(mut vm, cid, at, sp, base)? is .Some(.Ref { id }) {
+        vm.state.heap.gc.roots.push(id)
+        return id
+    }
+    0u32
+}
+
+/// @derived JVMS §6.5 invokevirtual
+priv fn call_on(mut vm: Vm, obj: u32, name: str, desc: str, args: [JvmVal], sp: u64, base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let all: Vec<JvmVal> = [.Ref { id: obj }]
+    for a in args { all.push(a) }
+    let said = invoke_receiver_dispatch(mut vm, name, desc, all.view_of(), sp, base)? ?? jval_null()
+    if said is .Ref { id } && id != 0u32 { vm.state.heap.gc.roots.push(id) }
+    said
+}
+
+/// @derived JVMS §6.5 new, invokespecial
+priv fn make_loaded(mut vm: Vm, class_name: str, desc: str, args: [JvmVal], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(cid) = vm.state.class_map.lookup(class_name) else { fail image_error("$class_name is not loaded") }
+    construct(mut vm, cid, desc, args, sp, base)?
+}
+
+/// @derived JVMS §6.5 getfield
+priv fn number_field(vm: Vm, obj: u32, name: str) -> i32 {
+    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, name) else { return 0i32 }
+    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Int { v } { v } else { 0i32 }
+}
+
+/// The dimension a level stands for.
+/// @derived net/minecraft/world/level/Level.dimension
+priv fn level_number(vm: Vm, level: u32) -> i32 fails { JvmError } {
+    for i in 0u64..vm.state.image.world.levels.len() { if vm.state.image.world.levels.view_of()[i] == level { return i.to_i64().to_i32() } }
+    fail image_error("a mod uses a level the Blood server does not have")
+}
+
+/// @derived net/minecraft/core/BlockPos
+priv fn place_of(vm: Vm, level: u32, pos: u32) -> PackPlace fails { JvmError } {
+    PackPlace { dim: level_number(vm, level)?, x: number_field(vm, pos, "field_11175"), y: number_field(vm, pos, "field_11174"), z: number_field(vm, pos, "field_11173") }
+}
+
+/// The chunk at `x`, `z`, made from the program's blocks the first time; 0 when it has none there.
+/// @derived net/minecraft/world/level/chunk/LevelChunk.replaceWithPacketData
+priv fn mirrored_chunk(mut vm: Vm, level: u32, x: i32, z: i32, required: bool, sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let at = PackPlace { dim: level_number(vm, level)?, x, y: 0i32, z }
+    if vm.state.image.world.chunks.lookup(at) is .Some(have) { return have }
+    let known = ask_program(mut vm, HostRequest { op: HOST_CHUNK, a: at.dim, b: x, c: z, d: if required { 1i32 } else { 0i32 }, e: 0i32 }, sp, base)?
+    // Another thread may have asked for it too.
+    if vm.state.image.world.chunks.lookup(at) is .Some(have) { return have }
+    if known == 0i64 {
+        if required { fail image_error("the server has no chunk $x $z in dimension ${at.dim}") }
+        return 0u32
+    }
+    let bytes = std.mem.replace(mut vm.state.image.world.answer, [])
+    let array = new_bytes(mut vm, bytes.view_of())
+    vm.state.heap.gc.roots.push(array)
+    let pos = make_loaded(mut vm, "net/minecraft/class_1923", "(II)V", [jval_int(x), jval_int(z)], sp, base)?
+    let chunk = make_loaded(mut vm, LEVEL_CHUNK, "(Lnet/minecraft/class_1937;Lnet/minecraft/class_1923;)V", [.Ref { id: level }, .Ref { id: pos }], sp, base)?
+    let raw = call_static(mut vm, "io/netty/buffer/Unpooled", "wrappedBuffer([B)Lio/netty/buffer/ByteBuf;", [.Ref { id: array }], sp, base)?
+    let buffer = make_loaded(mut vm, "net/minecraft/class_2540", "(Lio/netty/buffer/ByteBuf;)V", [.Ref { id: raw }], sp, base)?
+    let sections = jval_as_ref(call_on(mut vm, chunk, "method_12006", "()[Lnet/minecraft/class_2826;", [], sp, base)?)?
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[sections.to_u64() - 1u64] else { fail image_error("a chunk without sections") }
+    for i in 0u64..vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len() {
+        let section = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[i]
+        let _read = call_on(mut vm, section, "method_12258", "(Lnet/minecraft/class_2540;)V", [.Ref { id: buffer }], sp, base)?
+    }
+    let status = call_on(mut vm, chunk, "method_12009", "()Lnet/minecraft/class_2806;", [], sp, base)?
+    let kinds = call_on(mut vm, jval_as_ref(status)?, "method_12160", "()Ljava/util/EnumSet;", [], sp, base)?
+    let _heights = call_static(mut vm, "net/minecraft/class_2902", "method_16684(Lnet/minecraft/class_2791;Ljava/util/Set;)V", [.Ref { id: chunk }, kinds], sp, base)?
+    let _loaded = call_on(mut vm, chunk, "method_12226", "(Z)V", [jval_int(1i32)], sp, base)?
+    // A block entity may look around as it is made.
+    vm.pin(chunk)
+    vm.state.image.world.chunks.insert(at, chunk)
+    let registries = call_on(mut vm, level, "method_30349", "()Lnet/minecraft/class_5455;", [], sp, base)?
+    let entities = jval_as_int(call_on(mut vm, buffer, "method_10816", "()I", [], sp, base)?)?
+    for _i in 0i32..entities {
+        let tag = call_on(mut vm, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [], sp, base)?
+        let where_at = call_static(mut vm, "net/minecraft/class_2586", "method_38239(Lnet/minecraft/class_2487;)Lnet/minecraft/class_2338;", [tag], sp, base)?
+        let state = call_on(mut vm, chunk, "method_8320", "(Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [.Ref { id: where_at }], sp, base)?
+        let entity = call_static(mut vm, "net/minecraft/class_2586", "method_11005(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;Lnet/minecraft/class_2487;Lnet/minecraft/class_7225$$class_7874;)Lnet/minecraft/class_2586;", [.Ref { id: where_at }, state, tag, registries], sp, base)?
+        if entity != 0u32 { let _in = call_on(mut vm, chunk, "method_12216", "(Lnet/minecraft/class_2586;)V", [.Ref { id: entity }], sp, base)? }
+    }
+    chunk
+}
+
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk, ServerLevel.onBlockStateChange, ServerLevel.addEntity
+priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.state.image.hands_over || !world_owner(owner) || !world_answers(owner, name) { return .None }
+    // Strongholds stand where the Blood server's own ground puts them, and it writes the players' files.
+    if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
+    let this = jval_as_ref(args[0u64])?
+    if owner == CHUNK_SOURCE {
+        let level = ref_field(vm, this, "field_13945")
+        if name == "method_14128" {
+            let at = place_of(vm, level, jval_as_ref(args[1u64])?)?
+            vm.state.image.world.shown.push(at)
+            return .Some(.None)
+        }
+        let scope = gc_enter(mut vm.state.heap, args)
+        let required = name == "method_12121" && jval_as_int(args[4u64])? != 0i32
+        let made = try mirrored_chunk(mut vm, level, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, required, sp, base)
+        gc_leave(mut vm.state.heap, scope)
+        let chunk = made?
+        return .Some(.Some(if name == "method_12123" { jval_int(if chunk == 0u32 { 0i32 } else { 1i32 }) } else { .Ref { id: chunk } }))
+    }
+    if name == "method_14175" {
+        let entity = jval_as_ref(args[1u64])?
+        vm.pin(entity)
+        let dim = level_number(vm, this)?
+        vm.state.image.world.spawned.push((dim, entity))
+        return .Some(.Some(jval_int(1i32)))
+    }
+    let at = place_of(vm, this, jval_as_ref(args[1u64])?)?
+    if name == "method_8524" { vm.state.image.world.touched.push(at) } else { vm.state.image.world.changed.push(at) }
+    .Some(.None)
+}

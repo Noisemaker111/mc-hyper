@@ -31,11 +31,12 @@ priv fn hydrate_disk_entities_into(
     for i in 0u64..entities.len() {
         let e = entities[i]
         if e.entity_id_str == "minecraft:item" {
-            let item_id: i32 = parse_item_name_1211(e.item_id_str) ?? ITEM_COBBLESTONE
+            let item_id: i32 = books.pack.item_named(e.item_id_str) ?? ITEM_COBBLESTONE
             let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
             let spawned = drops.spawn(mut mobs.next_entity_id, item_id, cnt, e.x, e.y, e.z)
             drops.items[drops.items.len() - 1u64].dimension = dim
-            drops.items[drops.items.len() - 1u64].data = read_item_data(e.item_components, mut books)
+            let data = read_item_data(e.item_components, mut books)
+            drops.items[drops.items.len() - 1u64].data = books.pack.stack(item_id, cnt, data).data
             if e.raw_compound_nbt.len() > 0u64 {
                 preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
             }
@@ -186,14 +187,14 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
 }
 
 /// @derived net/minecraft/world/level/entity/EntitySection
-priv fn entity_chunk(x: f64, z: f64) -> mc_world.ChunkPos {
+fn entity_chunk(x: f64, z: f64) -> mc_world.ChunkPos {
     mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32_wh(x)), z: mc_world.floor_div_16(floor_f64_i32_wh(z)) }
 }
 
 /// What lives in chunk `cp` of `dim` now, as records to write.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
-priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_world.SaveEntityRecord> {
+fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_world.SaveEntityRecord> {
     let recs: Vec<mc_world.SaveEntityRecord> = []
     if dim == DIM_OVERWORLD {
         let mv = host.mobs.mobs.view_of()
@@ -239,7 +240,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
         if host.preserved_entity_nbt.get_view(d.entity_id) is .Some(pb) {
             pres.push_bytes(pb.view_of())
         }
-        let iname: str = item_name_1211(d.item_id)
+        let iname: str = host.books.pack.item_name(d.item_id)
         let held = anvil.NbtCompound.with_capacity(2u64)
         push_item_data(mut held, ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books)
         recs.push(mc_world.SaveEntityRecord {
@@ -255,7 +256,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             pitch: 0.0f32,
             health: 5.0f32,
             on_ground: true,
-            item_id_str: "minecraft:${iname}",
+            item_id_str: iname,
             item_count: d.count,
             item_components: move held,
             preserved_nbt: move pres,

@@ -454,10 +454,16 @@ pub fn WorldHost.load_or_generate(
     world_dir: str,
     chunk_radius: i32,
     seed: u64,
+    move pack: PackContent,
 ) -> WorldHost needs { std.sys.Fs } {
     if world_dir == "" {
-        return WorldHost.generate(chunk_radius, seed)
+        let made = WorldHost.generate(chunk_radius, seed)
+        made.light_props.add_mods(pack.blocks)
+        made.books.pack = move pack
+        return made
     }
+    let light_props = mc_world.LightProps.new()
+    light_props.add_mods(pack.blocks)
 
     // Read real Vanilla `level.dat` when present for authentic spawn point & world time.
     let spawn_block_x: i32 = 0
@@ -566,7 +572,7 @@ pub fn WorldHost.load_or_generate(
     let mobs = mc_tick.MobPool.new(1024u64, seed)
     let drops = ItemDropPool.new()
     let block_entities = BlockEntityStore.new()
-    let books = BookStore {}
+    let books = BookStore { pack: move pack }
     let disk_loaded: u64 = 0u64
     let gen_loaded: u64 = 0u64
     let disk_items_loaded: u64 = 0u64
@@ -596,7 +602,7 @@ pub fn WorldHost.load_or_generate(
                     mut raw_buf,
                 )
                 if dec_res is .Ok(_) {
-                    let parsed_chunk: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of())
+                    let parsed_chunk: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
                     if parsed_chunk is .Some(c) {
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
@@ -716,7 +722,7 @@ pub fn WorldHost.load_or_generate(
     }
 
     WorldHost {
-        light_props: mc_world.LightProps.new(),
+        light_props: move light_props,
         regions,
         chunk_cache,
         chunk_index,
@@ -838,7 +844,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                             mut raw_buf,
                         )
                         if dec_res is .Ok(_) {
-                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of())
+                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), host.books.pack.blocks)
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
@@ -1353,6 +1359,7 @@ pub fn WorldHost.save_dirty_chunks(
                         host.chunk_cache[ci].pending_edits.view_of(),
                         hm_longs.view_of(),
                         last_update,
+                        host.books.pack.blocks,
                     )
                     let .Ok(_) = patch_res else { fail .Chunk }
                     mc_world.sync_block_entity_records(mut root, be_cells.view_of())
@@ -1362,7 +1369,7 @@ pub fn WorldHost.save_dirty_chunks(
                     anvil.encode_nbt(root)
                 } else {
                     let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.encode_chunk_anvil_nbt(cp, last_update)
+                        r.encode_chunk_anvil_nbt(cp, last_update, host.books.pack.blocks)
                     }
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
                         r.block_entity_cells(cp)

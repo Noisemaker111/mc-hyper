@@ -1,0 +1,108 @@
+/// The blocks a pack adds, as its registries number them: after the game's own, each block's states together. The
+/// tables of `blockstates_1211.blood` hold the game's blocks; these hold the rest of the world a pack plays in.
+namespace mc_world
+
+pub struct ModBlock {
+    pub name: str
+    /// Its first state's id, and which of its states a plain name means.
+    pub first: u16
+    pub plain: u64
+    /// Every state's properties as the game writes them (`facing=north,half=lower`), in id order.
+    pub states: Vec<str>
+}
+
+pub struct ModBlocks {
+    pub blocks: Vec<ModBlock> = []
+    /// Light emission and opacity by state, `emission | opacity << 4`, from the first state a mod added.
+    pub light: Vec<u64> = []
+}
+
+/// The block a state belongs to.
+///
+/// @derived net/minecraft/world/level/block/Block.stateById
+pub fn ModBlocks.at(names: ModBlocks, state: u16) -> Option<u64> {
+    if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = names.blocks.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if names.blocks[mid].first <= state { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .None }
+    let b: u64 = lo - 1u64
+    if (state - names.blocks[b].first).to_u64() < names.blocks[b].states.len() { .Some(b) } else { .None }
+}
+
+/// The full name of any block, the game's or a mod's.
+///
+/// @derived net/minecraft/core/Registry.getKey
+pub fn ModBlocks.name_of(names: ModBlocks, state: u16) -> str {
+    if names.at(state) is .Some(b) { return names.blocks[b].name.clone() }
+    worldgen.state_id_to_block_name_1211(state)
+}
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValues
+priv fn listed_props(text: str) -> Vec<worldgen.BlockPropKV> {
+    let out: Vec<worldgen.BlockPropKV> = []
+    for part in text.split(",") {
+        let eq: u64 = part.find("=") catch { NotFound => continue }
+        out.push(worldgen.BlockPropKV { key: part[0u64..eq].trim().clone(), value: part[eq + 1u64..part.len()].trim().clone() })
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValues
+pub fn ModBlocks.props_of(names: ModBlocks, state: u16) -> Vec<worldgen.BlockPropKV> {
+    if names.at(state) is .Some(b) { return listed_props(names.blocks[b].states[(state - names.blocks[b].first).to_u64()]) }
+    worldgen.state_props_1211(state)
+}
+
+/// The state a name and properties mean, a property left out or unknown keeping the block's own; `.None` for a block
+/// neither the game nor the pack has.
+///
+/// @derived net/minecraft/nbt/NbtUtils.readBlockState
+pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.BlockPropKV]) -> Option<u16> {
+    if worldgen.block_default_state_1211(name) is .Some(_) { return .Some(worldgen.resolve_block_state_1211(name, props)) }
+    let b: u64 = for i in 0u64..names.blocks.len() { if names.blocks[i].name == name { break i } } else { return .None }
+    let plain: u64 = names.blocks[b].plain
+    if props.is_empty() { return .Some(names.blocks[b].first + plain.to_u16()) }
+    let want: Vec<worldgen.BlockPropKV> = listed_props(names.blocks[b].states[plain])
+    for p in props {
+        for i in 0u64..want.len() { if want[i].key == p.key { want[i].value = p.value.clone() } }
+    }
+    let text: str = ""
+    for i in 0u64..want.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("${want[i].key}=${want[i].value}")
+    }
+    let at: u64 = for i in 0u64..names.blocks[b].states.len() { if names.blocks[b].states[i] == text { break i } } else { plain }
+    .Some(names.blocks[b].first + at.to_u16())
+}
+
+/// `name[key=value,...]` as a state.
+///
+/// @derived net/minecraft/commands/arguments/blocks/BlockStateParser.parseForBlock
+pub fn ModBlocks.state_written(names: ModBlocks, spec: str) -> Option<u16> {
+    let cut: u64 = spec.find("[") catch { NotFound => spec.len() }
+    let end: u64 = spec.find("]") catch { NotFound => spec.len() }
+    let props = if cut + 1u64 < end { listed_props(spec[cut + 1u64..end].clone()) } else { [] }
+    names.state_named(spec[0u64..cut].trim().clone(), props.view_of())
+}
+
+/// The pack's blocks give and stop light as they say themselves.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
+pub fn LightProps.add_mods(mut p: LightProps, names: ModBlocks) {
+    for i in 0u64..names.light.len() { p.table[worldgen.VANILLA_1211_STATE_COUNT + i] = names.light[i] }
+}
+
+test "a pack's blocks are named, stored and read back like the game's" {
+    let names = ModBlocks { blocks: [ModBlock { name: "waystones:waystone", first: 26684u16, plain: 1u64, states: ["facing=north,half=upper", "facing=north,half=lower", "facing=south,half=upper", "facing=south,half=lower"] }] }
+    assert names.state_written("waystones:waystone") == .Some(26685u16)
+    assert names.state_written("waystones:waystone[facing=south]") == .Some(26687u16)
+    assert names.state_written("minecraft:stone") == .Some(1u16)
+    assert names.state_written("waystones:nothing") == .None
+    assert names.name_of(26687u16) == "waystones:waystone"
+    assert names.at(26688u16) == .None
+    assert names.props_of(26686u16).len() == 2u64
+}

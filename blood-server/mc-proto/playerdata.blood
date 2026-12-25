@@ -175,19 +175,19 @@ priv fn read_enchants(comps: anvil.NbtCompound, key: str, mut out: Vec<ItemEncha
 /// @derived net/minecraft/world/item/ItemStack.parse
 fn read_slot(c: anvil.NbtCompound, mut books: BookStore) -> ItemStack {
     let count: i64 = pd_int(c, "count") ?? 1i64
-    let .Some(item_id) = parse_item_name_1211(pd_str(c, "id")) else { return ItemStack.empty() }
-    let out: ItemStack = ItemStack { item_id, count: count.to_i32() }
+    let .Some(item_id) = books.pack.item_named(pd_str(c, "id")) else { return ItemStack.empty() }
+    let out: ItemStack = books.pack.stack(item_id, count.to_i32(), ItemData {})
     let .Some(ci) = c.find_index("components") else { return out }
     let .Compound { compound: comps } = c.entries[ci].tag else { return out }
-    out.data = read_item_data(comps, mut books)
-    out
+    let data = read_item_data(comps, mut books)
+    books.pack.stack(item_id, count.to_i32(), data)
 }
 
 /// @derived net/minecraft/world/item/ItemStack.save
 priv fn slot_tag(slot: u64, item: ItemStack, books: BookStore) -> anvil.NbtTag {
     let c = anvil.NbtCompound.with_capacity(4u64)
     c.push("Slot", anvil.NbtTag.Byte { v: slot.to_i8() })
-    c.push("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(item.item_id)}" })
+    c.push("id", anvil.NbtTag.String { v: books.pack.item_name(item.item_id) })
     c.push("count", anvil.NbtTag.Int { v: item.count })
     if item.data != (ItemData {}) {
         let comps = anvil.NbtCompound.with_capacity(2u64)
@@ -512,6 +512,50 @@ priv fn armor_entry(tag: anvil.NbtTag) -> Option<u64> {
     .Some((103i64 - slot).to_u64())
 }
 
+/// A player's saved form, over what their file held.
+///
+/// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
+pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: BookStore) -> anvil.NbtCompound {
+    let items = merge_inventory(conn, inventory_list(data).view_of(), mut books)
+    if !conn.bukkit_values.is_empty() { set_bukkit_values(mut data, conn.bukkit_values.view_of()) }
+
+    data.set("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
+    let held = merge_slots(conn.menu.ender.view_of(), ender_list(data).view_of(), mut books)
+    // Stock writes the list even when it is empty.
+    data.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
+    data.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
+    data.set("Health", anvil.NbtTag.Float { v: conn.health })
+    data.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
+    data.set("active_effects", effects_tag(conn.effects.view_of()))
+    data.set("foodSaturationLevel", anvil.NbtTag.Float { v: conn.saturation })
+    data.set("foodExhaustionLevel", anvil.NbtTag.Float { v: conn.exhaustion })
+    data.set("foodTickTimer", anvil.NbtTag.Int { v: conn.food_ticks.to_i32() })
+    data.set("Fire", anvil.NbtTag.Short { v: conn.fire_ticks.to_i16() })
+    data.set("Air", anvil.NbtTag.Short { v: conn.air.to_i16() })
+    data.set("FallDistance", anvil.NbtTag.Float { v: conn.fall_distance })
+    data.set("playerGameType", anvil.NbtTag.Int { v: conn.game_mode })
+    data.set("XpLevel", anvil.NbtTag.Int { v: conn.xp_level })
+    data.set("XpTotal", anvil.NbtTag.Int { v: conn.xp_total })
+    data.set("XpP", anvil.NbtTag.Float { v: conn.xp_progress })
+    data.set("XpSeed", anvil.NbtTag.Int { v: conn.enchant_seed })
+    let dim: str = if conn.dimension == DIM_NETHER {
+        "minecraft:the_nether"
+    } else if conn.dimension == DIM_END {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+    data.set("Dimension", anvil.NbtTag.String { v: move dim })
+    data.set("Pos", double_list([conn.x, conn.y, conn.z]))
+    let rot: Vec<anvil.NbtTag> = []
+    rot.push(anvil.NbtTag.Float { v: conn.yaw })
+    rot.push(anvil.NbtTag.Float { v: conn.pitch })
+    data.set("Rotation", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move rot) })
+
+    stamp_stock_tags(mut data, conn)
+    move data
+}
+
 /// Writes `conn` back into its playerdata file, keeping the previous one as `.dat_old`.
 /// Does nothing unless the player was loaded from a writable drop-in folder.
 ///
@@ -532,43 +576,7 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
         anvil.NbtRoot { name: "", value: move fresh }
     }
 
-    let items = merge_inventory(conn, inventory_list(root.value).view_of(), mut books)
-    if !conn.bukkit_values.is_empty() { set_bukkit_values(mut root.value, conn.bukkit_values.view_of()) }
-
-    root.value.set("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
-    let held = merge_slots(conn.menu.ender.view_of(), ender_list(root.value).view_of(), mut books)
-    // Stock writes the list even when it is empty.
-    root.value.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
-    root.value.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
-    root.value.set("Health", anvil.NbtTag.Float { v: conn.health })
-    root.value.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
-    root.value.set("active_effects", effects_tag(conn.effects.view_of()))
-    root.value.set("foodSaturationLevel", anvil.NbtTag.Float { v: conn.saturation })
-    root.value.set("foodExhaustionLevel", anvil.NbtTag.Float { v: conn.exhaustion })
-    root.value.set("foodTickTimer", anvil.NbtTag.Int { v: conn.food_ticks.to_i32() })
-    root.value.set("Fire", anvil.NbtTag.Short { v: conn.fire_ticks.to_i16() })
-    root.value.set("Air", anvil.NbtTag.Short { v: conn.air.to_i16() })
-    root.value.set("FallDistance", anvil.NbtTag.Float { v: conn.fall_distance })
-    root.value.set("playerGameType", anvil.NbtTag.Int { v: conn.game_mode })
-    root.value.set("XpLevel", anvil.NbtTag.Int { v: conn.xp_level })
-    root.value.set("XpTotal", anvil.NbtTag.Int { v: conn.xp_total })
-    root.value.set("XpP", anvil.NbtTag.Float { v: conn.xp_progress })
-    root.value.set("XpSeed", anvil.NbtTag.Int { v: conn.enchant_seed })
-    let dim: str = if conn.dimension == DIM_NETHER {
-        "minecraft:the_nether"
-    } else if conn.dimension == DIM_END {
-        "minecraft:the_end"
-    } else {
-        "minecraft:overworld"
-    }
-    root.value.set("Dimension", anvil.NbtTag.String { v: move dim })
-    root.value.set("Pos", double_list([conn.x, conn.y, conn.z]))
-    let rot: Vec<anvil.NbtTag> = []
-    rot.push(anvil.NbtTag.Float { v: conn.yaw })
-    rot.push(anvil.NbtTag.Float { v: conn.pitch })
-    root.value.set("Rotation", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move rot) })
-
-    stamp_stock_tags(mut root.value, conn)
+    root.value = player_tags(conn, move root.value, mut books)
 
     let raw = anvil.encode_nbt(root)
     let packed = std.compress.gzip.compress(raw.view_of())

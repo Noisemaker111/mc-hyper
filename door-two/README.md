@@ -1,6 +1,6 @@
 # Door two's score
 
-Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. **Today that is 23 of 140, all on the Fabric pack: its mods start and its recorded player joins and plays the session through, but no mod does anything in the world yet.**
+Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. **It is not locked, so its number is a builder's own check ([scoreboard](../scoreboard.md)), not a score.** On the Fabric pack the mods start, and the recorded player joins, places, opens, uses and removes a Waystone. NeoForge packs are refused.
 
 ```
 bun door-two/score.ts            # every recorded pack: N of M recorded features match
@@ -17,8 +17,8 @@ The mods talk to Minecraft's own classes, extend them and rewrite them, so those
 
 Every score prints how much ran where, so Mojang's code cannot pass as ours. On the Fabric pack, 2026-12-25:
 
-- **Starting:** 81 processor seconds (Java: 81), nearly all in the layer.
-- **Playing:** 21% of 4.0 processor seconds on the Blood engine; 3.2 s in the layer, all of it one player's join (185 calls).
+- **Starting:** 77 processor seconds (Java: 81), nearly all in the layer.
+- **Playing:** 11 to 30% of about 9 processor seconds on the Blood engine, by how busy the machine was; 6 to 8 s in the layer (598 calls), for one player's join and four deeds with a mod's block. Most of what runs for a modded pack is still compiled Mojang code.
 
 The share is the process's own processor time against the time the server spent inside the layer. The layer's figure is wall time, so on a busy machine it makes our share look smaller, never larger. The layer is to shrink, family by family, as the Blood engine takes over.
 
@@ -31,12 +31,16 @@ The share is the process's own processor time against the time the server spent 
 | Registered | 44 blocks, 55 items, 3,608 block states of their own |
 | Joining | the mods' own code answers: registry sync, channels, tags, every registry |
 
-1. **The mods' blocks and items are not in the Blood world.** They are registered in the layer and the client is told of them, but the Blood server cannot give, place or save one. A modded world is therefore served read-only unless `--write-world` is given.
-2. **Nothing that happens in the world reaches the mods.** No tick, use, break or spawn is passed on, so a woven method runs only when the layer is called.
-3. **The recipe list, the command list and the packets mods send in play are still vanilla's.**
-4. **Many of the session's commands are missing or worded wrongly on the Blood server** (`execute if`, `data get`, `@s`), which is vanilla work.
-5. **NeoForge packs are refused**, so that pack scores 0 of 69. (The 5 it had before were an empty server starting and stopping.)
-6. **The installed image is 210 MB**, over the 200 MB limit.
+The Blood world holds the mods' blocks and items: they are placed, given, named, sent and saved by their own ids. A click with or on one, a break and a mod's own menu go to the mod, which reads the world through the Blood server's chunks; what it changes, sends or spawns comes back into the Blood world.
+
+1. **Time does not pass for the mods.** No tick or random tick reaches them, so a mod that changes what the game does by itself (Clumps, Let Me Despawn) does nothing.
+2. **Mobs, dropped items, orbs and other players of the Blood world are not in the layer**, so a mod does not find them.
+3. **To the Blood engine every mod's block has one shape and hardness**, the last vanilla block's; how it burns, pushes or holds water is not read from the mod.
+4. **A mod's block does not hear that a vanilla block beside it changed**, and what it adds to a player is not saved.
+5. **The recipe list and the command list are still vanilla's.**
+6. **At most 32,768 block states work.** Chunks are sent with fifteen bits a block; above 65,536, which ATM10 is expected to pass, a pack is refused at start because the world keeps sixteen.
+7. **NeoForge packs are refused.**
+8. **The installed image is 210 MB**, over the 200 MB limit.
 
 ## What a feature is
 

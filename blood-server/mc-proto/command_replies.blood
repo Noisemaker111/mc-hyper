@@ -30,7 +30,7 @@ pub fn title_case(id: str) -> str {
 /// `key=value` out of a `|`-separated table.
 ///
 /// @derived net/minecraft/locale/Language.getOrDefault
-priv fn table_value(table: str, key: str) -> Option<str> {
+fn table_value(table: str, key: str) -> Option<str> {
     for row in table.split("|") {
         let cut: u64 = row.find("=") catch { NotFound => continue }
         if row[0u64..cut] == key { return .Some(row[cut + 1u64..row.len()].clone()) }
@@ -126,42 +126,4 @@ pub fn encode_game_mode_changed(mode: i32) -> Vec<u8> {
     nbt_end_compound(mut out)
     write_bool(mut out, false)
     std.bytes.Bytes.into_vec(move out)
-}
-
-/// The blocks' contents a `/setblock` gives: `{Items:[{Slot:0b,id:"minecraft:stone",count:64}]}`.
-///
-/// @derived net/minecraft/world/ContainerHelper.loadAllItems
-pub fn put_command_items(spec: str, mut slots: Vec<ItemStack>) -> bool {
-    let at: u64 = spec.find("Items:[") catch { NotFound => return false }
-    let rest: str = spec[at + 7u64..spec.len()].clone()
-    let entries = rest.split("{")
-    let put = false
-    for i in 1u64..entries.len() {
-        let entry: str = entries[i].split("}")[0].clone()
-        let slot: i64 = -1i64
-        let count: i64 = 1i64
-        let item: str = ""
-        for field in entry.split(",") {
-            let cut: u64 = field.find(":") catch { NotFound => continue }
-            let key: str = field[0u64..cut].trim().clone()
-            let value: str = field[cut + 1u64..field.len()].trim().replace("\"", "")
-            if key == "id" {
-                item = move value
-                continue
-            }
-            let digits: str = value.replace("b", "")
-            let number: i64 = std.num.parse_i64(digits) catch {
-                std.Malformed { .. } => -1i64,
-                std.Overflow { .. } => -1i64,
-            }
-            if key == "Slot" { slot = number }
-            if key == "count" || key == "Count" { count = number }
-        }
-        if slot < 0i64 || slot.to_u64() >= slots.len() || count < 1i64 || count > 99i64 { continue }
-        if parse_item_name_1211(item) is .Some(id) {
-            slots[slot.to_u64()] = ItemStack { item_id: id, count: count.to_i32() }
-            put = true
-        }
-    }
-    put
 }
