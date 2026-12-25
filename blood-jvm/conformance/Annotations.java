@@ -96,6 +96,9 @@ public class Annotations {
         add(typed.getAnnotatedReturnType().getAnnotation(Use.class).value());
         add(typed.getAnnotatedParameterTypes()[0].getAnnotation(Use.class).value());
         add(typed.getAnnotatedExceptionTypes()[0].getAnnotation(Use.class).value());
+        // ByteBuddy asks through reflection, on a static nested class's constructor among others.
+        add(ctor.getAnnotatedReceiverType()); add(typed.getAnnotatedReceiverType() != null);
+        add(java.lang.reflect.Executable.class.getMethod("getAnnotatedReceiverType").invoke(ctor));
 
         // Nashorn's own pattern: an enum of the annotation read off a class in a static initializer.
         Function<Class<?>, Object> read = c -> c.getAnnotation(Kept.class);

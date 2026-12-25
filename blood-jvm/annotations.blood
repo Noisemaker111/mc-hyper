@@ -329,7 +329,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getTypeAnnotationBytes" || mname == "getConstantPool" || mname == "getDeclaredAnnotationMap"
         || mname == "getAnnotationType" || mname == "casAnnotationType"
         || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
-        || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass"
+        || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass" || mname == "getAnnotatedReceiverType"
         || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters"
         || mname == "getClasses" || mname == "getDeclaredClasses"
 }
@@ -603,6 +603,9 @@ priv fn annotated_types_body(
         }
         return .None
     }
+    if mname == "getAnnotatedReceiverType" && target.is_method {
+        return annotated_receiver(raw, pool, mirror, call_args[0u64], mut vm, sp, base)?
+    }
     let generic = if mname == "getAnnotatedType" && !target.is_method {
         ("getGenericType", "()Ljava/lang/reflect/Type;", "FIELD", false)
     } else if mname == "getAnnotatedReturnType" && target.is_method {
@@ -625,6 +628,34 @@ priv fn annotated_types_body(
         "${head}Ljava/lang/reflect/AnnotatedElement;Ljava/lang/Class;Ljava/lang/reflect/Type;Lsun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget;)Ljava/lang/reflect/AnnotatedType;"
     }
     .Some(.Some(static_call(mut vm, type_parser_class(), method, shape, args.view_of(), sp, base)?))
+}
+
+/// The receiver a static method or a top-level or static nested class's constructor has not: null. An instance
+/// method's is its class. `.None` for an inner class's constructor, whose outer instance is not built here.
+/// @derived java/lang/reflect/Executable.getAnnotatedReceiverType, java/lang/reflect/Constructor.getAnnotatedReceiverType
+priv fn annotated_receiver(
+    raw: JvmVal,
+    pool: JvmVal,
+    mirror: JvmVal,
+    element: JvmVal,
+    mut vm: Vm,
+    sp: u64,
+    base: u64,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let at = jval_as_ref(element)?.to_u64() - 1u64
+    let .ReflectMethodObj { idx } = vm.state.heap.kinds.view_of()[at] else { return .None }
+    let name: str = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].name.clone()
+    let owner: str = vm.state.heap.reflect_methods.view_of()[idx.to_u64()].owner.clone()
+    if name == "<init>" {
+        let cid = vm.ensure_class_loaded(owner)?.to_u64()
+        let static_nested: bool = ((vm.classes.view_of()[cid].reflect.member_flags ?? 0u16) & 8u16) != 0u16
+        return if vm.classes.view_of()[cid].reflect.inner.is_none() || static_nested { .Some(.Some(jval_null())) } else { .None }
+    }
+    if vm.state.heap.reflect_methods.view_of()[idx.to_u64()].is_static { return .Some(.Some(jval_null())) }
+    let where_ = type_target(mut vm, "METHOD_RECEIVER", sp, base)?
+    let args: Vec<JvmVal> = [raw, pool, element, mirror, mirror, where_]
+    .Some(.Some(static_call(mut vm, type_parser_class(), "buildAnnotatedType",
+        "([BLjdk/internal/reflect/ConstantPool;Ljava/lang/reflect/AnnotatedElement;Ljava/lang/Class;Ljava/lang/reflect/Type;Lsun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget;)Ljava/lang/reflect/AnnotatedType;", args.view_of(), sp, base)?))
 }
 
 /// Not `Object`, an interface, an array or a primitive.

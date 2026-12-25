@@ -674,7 +674,10 @@ priv fn try_callback_host_native_e(
                 full_args.push(adapt_jval_for_desc(passed.view_of()[i], "Ljava/lang/Object;", pdescs.view_of()[i], mut vm.state.heap))
             }
 
-            let raw_ret: Option<JvmVal> = if try_host_native(rm_owner, rm_name, rm_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(nret) {
+            // As a direct call: the natives that run Java (annotations, among them) first.
+            let raw_ret: Option<JvmVal> = if try_callback_host_native(rm_owner, rm_name, rm_desc, !rm_static, full_args.view_of(), mut vm, sp, next_local_base)? is .Some(found) {
+                found
+            } else if try_host_native(rm_owner, rm_name, rm_desc, full_args.view_of(), vm.classes.view_of(), mut vm.state)? is .Some(nret) {
                 nret
             } else {
                 let target_cid: u32 = if rm_static {
@@ -686,7 +689,7 @@ priv fn try_callback_host_native_e(
                     match vm.state.heap.kinds.view_of()[tr.to_u64() - 1u64] {
                         .Instance { idx: iidx } => vm.state.heap.instances.view_of()[iidx.to_u64()].class_id
                         // Host values run the JDK's bytecode for what has no native, as a direct call does.
-                        .ClassObj { .. } | .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .ReflectMethodObj { .. } | .ReflectFieldObj { .. } => {
+                        .ClassObj { .. } | .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => {
                             vm.ensure_class_loaded(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), tr))?
                         }
                         _ => fail .TypeMismatch { detail: "Method.invoke of $rm_owner.$rm_name on a ${heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), tr)} object" }
