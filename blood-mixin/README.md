@@ -37,5 +37,6 @@ As recorded in [`scoreboard.md`](../scoreboard.md); update both together after a
 
 ## Remaining Queue
 
-- Rare `@At` targets on non-MixinExtras injectors: on ATM10, `inject_other_at=24` and `redirect=11` are still queued.
+- `bun tools/mixin-scan.ts <binary>` ranks what is not woven across 618 NeoForge 1.21.1 mods ([docs/mixin-scan.md](../docs/mixin-scan.md)): injectors whose target method or field is not found (41 mods), `@Redirect` of `NEW` (10) and a few `@At` values (3).
+- Stack map frames are not computed by data flow. On the same mods, Java's verifier rejects 96 of the 404 woven classes it could load (121 of 430 before 2026-12-25), mostly `top` locals at frames around stacked and mid-expression injections. `blood-jvm` does not verify, so this has not stopped a boot there.
 - Quilt support is covered by unit tests only; no live Quilt pack has been verified end-to-end.

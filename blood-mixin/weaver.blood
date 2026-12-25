@@ -29,6 +29,8 @@ pub struct WeaveStats {
     pub fields_widened: u64
     pub methods_widened: u64
     pub mixins_applied: u64
+    /// One line per injector that was not woven: its kind, and what it asked for.
+    pub missed: Vec<str>
     pub accessors_woven: u64
     pub invokers_woven: u64
     pub overwrites_woven: u64
@@ -70,6 +72,7 @@ pub fn empty_weave_stats() -> WeaveStats {
         fields_widened: 0u64,
         methods_widened: 0u64,
         mixins_applied: 0u64,
+        missed: [],
         accessors_woven: 0u64,
         invokers_woven: 0u64,
         overwrites_woven: 0u64,
@@ -1638,9 +1641,16 @@ priv fn apply_bytecode_patches(
             if spec.mode == 0u8 {
                 flocals = clone_verif_vec(init_locals.view_of())
             } else if spec.mode == 1u8 {
+                // The code skipped to still reads `this` and the parameters; the handler's value sits above them.
+                flocals = clone_verif_vec(init_locals.view_of())
+                // `super(...)` has run by the time a constructor returns.
+                if is_init && !flocals.is_empty() { flocals[0u64] = VerifType { tag: 7u8, arg: target_cf.this_class } }
                 if spec.has_ret_val {
-                    for _ in 0u16..spec.ret_slot {
+                    let slots: u16 = 0u16
+                    for local in flocals.view_of() { slots += if local.tag == 3u8 || local.tag == 4u8 { 2u16 } else { 1u16 } }
+                    while slots < spec.ret_slot {
                         flocals.push(VerifType { tag: 0u8, arg: 0u16 }) // ITEM_Top (1 slot each)
+                        slots += 1u16
                     }
                     flocals.push(jvm_type_to_verif(mut target_cf, spec.ret_type)?)
                 }
@@ -2269,6 +2279,7 @@ priv fn weave_accessor(
     mut stats: WeaveStats,
 ) -> bool fails { WeaveError } {
     let .Some(fi) = find_field_index(target_cf, spec.target_field, "") else {
+        stats.missed.push("accessor field ${spec.target_field}")
         stats.targets_not_found += 1u64
         return false
     }
@@ -2369,6 +2380,7 @@ priv fn weave_invoker(
         }
     }
     let .Some(ti) = target_idx else {
+        stats.missed.push("invoker ${spec.target_method}${spec.descriptor}")
         stats.targets_not_found += 1u64
         return false
     }
@@ -2484,6 +2496,7 @@ priv fn weave_overwrite(
         }
     }
     let .Some(ti) = dst_mi else {
+        stats.missed.push("overwrite ${spec.method_name}${spec.descriptor}")
         stats.targets_not_found += 1u64
         return false
     }
@@ -2526,11 +2539,14 @@ priv fn parse_method_selector(sel: str) -> (str, str) {
         s
     }
     let p_opt: Option<u64> = try { .Some(clean.find("(")?) } catch { NotFound => .None }
-    if p_opt is .Some(pi) {
+    let (name, desc) = if p_opt is .Some(pi) {
         (clean[0u64..pi].clone(), clean[pi..clean.len()].clone())
     } else {
         (clean, "")
     }
+    // `name*` (and `name+`) is Mixin's quantifier for every member of that name, not a name prefix.
+    if name.len() > 1u64 && (name.ends_with("*") || name.ends_with("+")) { return (name[0u64..name.len() - 1u64].clone(), desc) }
+    (name, desc)
 }
 
 priv fn find_matching_target_methods(cf: ClassFile, selector: str) -> Vec<u64> {
@@ -2538,7 +2554,7 @@ priv fn find_matching_target_methods(cf: ClassFile, selector: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let ms = cf.methods.view_of()
     for i in 0u64..ms.len() {
-        if ms[i].name == parsed.0 && (parsed.1.is_empty() || ms[i].descriptor == parsed.1) {
+        if (ms[i].name == parsed.0 || parsed.0 == "*") && (parsed.1.is_empty() || ms[i].descriptor == parsed.1) {
             out.push(i)
         }
     }
@@ -2959,6 +2975,30 @@ priv fn find_return_pcs(bc: [u8]) -> Vec<u64> fails { WeaveError } {
     out
 }
 
+/// Where an `@Inject` around a call or an allocation goes: before the `invoke` (after it with `shift = AFTER`),
+/// after the store that takes an `INVOKE_ASSIGN` call's result, or before the `new` of `@At("NEW")`.
+/// @derived org/spongepowered/asm/mixin/injection/points/AfterInvoke
+priv fn call_splice_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let out: Vec<u64> = []
+    if at.value == "NEW" {
+        let allocations = find_new_init_sites_full(cf, bc, at, -1i32)?
+        for site in allocations.view_of() { out.push(site.new_pc) }
+        return out
+    }
+    let calls = find_invoke_sites(cf, bc, at)?
+    for site in calls.view_of() {
+        let after = site.pc + site.ilen
+        if at.value == "INVOKE" {
+            out.push(if at.shift == "AFTER" { after } else { site.pc })
+            continue
+        }
+        // `istore`..`astore` and their one-byte forms; a result left on the stack is used directly.
+        let store = if after < bc.len() { bc[after] } else { 0u8 }
+        out.push(if (store >= 0x36u8 && store <= 0x3au8) || (store >= 0x3bu8 && store <= 0x4eu8) { after + instr_len(bc, after)? } else { after })
+    }
+    out
+}
+
 priv fn weave_inject(
     mixin_cf: ClassFile,
     mut target_cf: ClassFile,
@@ -2968,9 +3008,10 @@ priv fn weave_inject(
 ) -> bool fails { WeaveError } {
     let has_supported_at = false
     for at in spec.at_points.view_of() {
-        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" || at.value == "INVOKE" || at.value == "FIELD" {
+        if at.value == "HEAD" || at.value == "RETURN" || at.value == "TAIL" || at.value == "INVOKE" || at.value == "FIELD" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" {
             has_supported_at = true
         } else {
+            stats.missed.push("inject @At ${at.value}")
             stats.injects_other_at_queued += 1u64
         }
     }
@@ -3138,10 +3179,10 @@ priv fn weave_inject(
                         })
                     }
                     stats.injects_return_woven += 1u64
-                } else if at.value == "INVOKE" {
-                    let sites = find_invoke_sites(target_cf, cur_code.bytecode.view_of(), at)?
-                    for site in sites.view_of() {
-                        let splice_pc = if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                } else if at.value == "INVOKE" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" {
+                    let splices = call_splice_pcs(target_cf, cur_code.bytecode.view_of(), at)?
+                    for splice_at in splices.view_of() {
+                        let splice_pc: u64 = splice_at
                         if splice_pc < cur_code.bytecode.len() {
                             let built = build_inject_stub(
                                 mut target_cf,
@@ -3230,6 +3271,7 @@ priv fn weave_inject(
         }
     }
     if seen_methods.is_empty() {
+        stats.missed.push("inject method ${std.text.join(spec.target_methods, ",")}")
         stats.targets_not_found += 1u64
     }
     woven_any
@@ -3315,6 +3357,7 @@ priv fn weave_redirect(
     mut stats: WeaveStats,
 ) -> bool fails { WeaveError } {
     if spec.at.value != "INVOKE" && spec.at.value != "FIELD" {
+        stats.missed.push("redirect @At ${spec.at.value}")
         stats.phase2_redirect += 1u64
         return false
     }
