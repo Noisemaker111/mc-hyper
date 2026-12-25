@@ -32,6 +32,7 @@ public final class Tests {
         run("inflate: errors match stock exactly", Tests::inflateErrors);
         run("inflate: short output buffer falls back and matches stock", Tests::inflateShort);
         run("inflate: ByteBuffer API (Java 11+)", Tests::inflateByteBuffer);
+        run("chunk streams: content, truncated and corrupt input, and failing sources match stock", Tests::chunkStreams);
         run("shadow: a corrupting deflate backend is caught and disabled", Tests::shadowDeflate);
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
@@ -341,6 +342,59 @@ public final class Tests {
             return b.toByteArray();
         } finally {
             in.close();
+        }
+    }
+
+    static void chunkStreams() throws Exception {
+        Random r = new Random(5);
+        for (int i = 0; i < 300; i++) {
+            byte[] raw = sample(r, i == 0 ? 0 : r.nextInt(i % 50 == 1 ? 3000000 : 60000));
+            ByteArrayOutputStream z = new ByteArrayOutputStream();
+            OutputStream o = new mchyper.bridge.HyperDeflaterOutputStream(z);
+            for (int at = 0; at < raw.length; ) {
+                int n = Math.min(raw.length - at, 1 + r.nextInt(9000));
+                if (n == 1) o.write(raw[at]); else o.write(raw, at, n);
+                at += n;
+            }
+            o.close();
+            o.close();
+            check(Arrays.equals(readAll(new InflaterInputStream(new ByteArrayInputStream(z.toByteArray())))[0], raw), "stock reads what we wrote");
+            byte[] src = z.toByteArray();
+            int kind = i % 4;
+            if (kind == 1) src = Arrays.copyOf(src, r.nextInt(src.length + 1));
+            if (kind == 2) src[r.nextInt(src.length)] ^= 1 << r.nextInt(8);
+            if (kind == 3) src = Arrays.copyOf(src, src.length + r.nextInt(2000));
+            final byte[] bytes = src;
+            final boolean fails = i % 7 == 0;
+            byte[][] want = readAll(new InflaterInputStream(source(bytes, fails))), got = readAll(new mchyper.bridge.HyperInflaterInputStream(source(bytes, fails)));
+            check(Arrays.equals(want[0], got[0]), "content of case " + i);
+            check(Arrays.equals(want[1], got[1]), "ending of case " + i + ": " + new String(want[1]) + " vs " + new String(got[1]));
+        }
+        check(Shadow.get("chunk-load").mismatches() == 0 && Shadow.get("chunk-save").mismatches() == 0, "no shadow mismatch");
+    }
+
+    static InputStream source(final byte[] b, final boolean fails) {
+        return new ByteArrayInputStream(b) {
+            @Override public synchronized int read(byte[] d, int off, int len) {
+                int n = super.read(d, off, len);
+                if (n < 0 && fails) Tests.<RuntimeException>sneak(new IOException("disk gone"));
+                return n;
+            }
+        };
+    }
+
+    @SuppressWarnings("unchecked") static <T extends Throwable> void sneak(Throwable t) throws T { throw (T) t; }
+
+    /** What a stream gives before it ends, and how it ended. */
+    static byte[][] readAll(InputStream in) {
+        ByteArrayOutputStream got = new ByteArrayOutputStream();
+        try {
+            byte[] b = new byte[777];
+            for (int n; (n = in.read(b, 0, b.length)) >= 0; ) got.write(b, 0, n);
+            in.close();
+            return new byte[][] {got.toByteArray(), "end".getBytes()};
+        } catch (IOException e) {
+            return new byte[][] {got.toByteArray(), String.valueOf(e).getBytes()};
         }
     }
 

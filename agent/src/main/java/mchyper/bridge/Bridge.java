@@ -45,7 +45,7 @@ public final class Bridge {
 
     // ---- the classes patched game code references ----
 
-    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.TrackOps", "mchyper.bridge.TrackStore", "mchyper.bridge.Track", "mchyper.bridge.IndexedArrayList", "mchyper.bridge.IndexedLinkedList"};
+    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.HyperInflaterInputStream", "mchyper.bridge.HyperDeflaterOutputStream", "mchyper.bridge.TrackOps", "mchyper.bridge.TrackStore", "mchyper.bridge.Track", "mchyper.bridge.IndexedArrayList", "mchyper.bridge.IndexedLinkedList"};
     private static final Class<?>[] defined = new Class<?>[HIDDEN.length];
     private static volatile String hiddenStatus = "not defined";
 

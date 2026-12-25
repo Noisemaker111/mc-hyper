@@ -10,6 +10,7 @@ import org.objectweb.asm.commons.*;
 public final class Pack {
     static final String FROM = "org/objectweb/asm/", TO = "mchyper/shaded/asm/";
     static final Set<String> HIDDEN = new HashSet<>(Arrays.asList("mchyper/bridge/HyperDeflater.class", "mchyper/bridge/HyperInflater.class",
+        "mchyper/bridge/HyperInflaterInputStream.class", "mchyper/bridge/HyperDeflaterOutputStream.class",
         "mchyper/bridge/TrackOps.class", "mchyper/bridge/TrackStore.class", "mchyper/bridge/Track.class",
         "mchyper/bridge/IndexedArrayList.class", "mchyper/bridge/IndexedLinkedList.class"));
 

@@ -22,6 +22,24 @@ public abstract class Backend {
     /** Same as {@link #decompress} on direct-buffer addresses; UNSUPPORTED when the backend has no address form. */
     public long decompressAddress(long in, int inLen, long out, int outCap) { return UNSUPPORTED; }
 
+    /** The whole content of the zlib stream in in[0, len), or null when stock must take it (bad data, or more than 64 MB). */
+    public byte[] inflateAll(byte[] in, int len) {
+        for (long cap = Math.max(1L << 16, len * 8L); cap <= 1L << 26; cap *= 4) {
+            byte[] out = new byte[(int) cap];
+            long r = decompress(in, 0, len, out, 0, out.length);
+            if (r >= 0) return java.util.Arrays.copyOf(out, (int) r);
+            if (r != TOO_SMALL) return null;
+        }
+        return null;
+    }
+
+    /** in[0, len) as one zlib stream at the JDK's default level, or null. */
+    public byte[] deflateAll(byte[] in, int len) {
+        byte[] out = new byte[compressBound(len)];
+        int n = compress(in, 0, len, out, 0, out.length, 6);
+        return n > 0 ? java.util.Arrays.copyOf(out, n) : null;
+    }
+
     public static final long BAD_DATA = -1, TOO_SMALL = -2, TRUNCATED = -3, UNSUPPORTED = -4;
 
     /**
@@ -98,6 +116,36 @@ public abstract class Backend {
                 if ((int) a.getValue() != trailer(in, inOff + inLen)) return BAD_DATA;
             }
             return result(n, inLen);
+        }
+
+        // Straight from the direct buffer into an array of the right size.
+        @Override public byte[] inflateAll(byte[] in, int len) {
+            if (len < 6) return null;
+            Scratch s = scratch.get();
+            s.fit(len, (int) Math.min(1L << 26, Math.max(1L << 16, len * 8L)));
+            put(s.in, in, 0, len);
+            while (true) {
+                long n = Native.decompress(Native.FORMAT_ZLIB, s.inAt, len, s.outAt, s.out.capacity());
+                if (n >= 0) {
+                    byte[] out = new byte[(int) n];
+                    get(s.out, out, 0, out.length);
+                    return out;
+                }
+                if (n != Native.ERR_SHORT_OUTPUT || s.out.capacity() >= 1 << 26) return null;
+                s.fit(len, s.out.capacity() * 2 + 1 > 1 << 26 ? 1 << 26 : s.out.capacity() * 2 + 1);
+            }
+        }
+
+        @Override public byte[] deflateAll(byte[] in, int len) {
+            Scratch s = scratch.get();
+            int cap = compressBound(len);
+            s.fit(len, cap);
+            put(s.in, in, 0, len);
+            long n = Native.compress(Native.FORMAT_ZLIB, 6, s.inAt, len, s.outAt, cap);
+            if (n <= 0) return null;
+            byte[] out = new byte[(int) n];
+            get(s.out, out, 0, out.length);
+            return out;
         }
 
         @Override public long decompressAddress(long in, int inLen, long out, int outCap) {

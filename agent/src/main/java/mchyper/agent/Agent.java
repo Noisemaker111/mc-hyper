@@ -201,13 +201,15 @@ public final class Agent {
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
             if (!patching) return null;
             for (Discovery.Match m : matches) {
-                if (!"zip-swap".equals(m.rule.patch)) continue;
+                boolean streams = "stream-swap".equals(m.rule.patch);
+                if (!streams && !"zip-swap".equals(m.rule.patch)) continue;
                 String cls = name.replace('/', '.');
                 if (!Bridge.active()) { patch(m.rule.id, cls, "skipped", "compression backend unavailable (" + Bridge.status() + ")"); continue; }
                 if (discovery.matchedSoFar(m.rule.id) > m.rule.max) { patch(m.rule.id, cls, "skipped", "more classes match than the rule allows (" + m.rule.max + ")"); continue; }
                 if (!reads.ensure()) { patch(m.rule.id, cls, "skipped", "its module cannot read the bridge"); continue; }
                 if (!visible(loader)) { patch(m.rule.id, cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); continue; }
-                ZipSwap.Result r = ZipSwap.apply(result != null ? result : bytes);
+                byte[] now = result != null ? result : bytes;
+                ZipSwap.Result r = streams ? mchyper.patch.StreamSwap.apply(now) : ZipSwap.apply(now);
                 if (r.bytes == null) { patch(m.rule.id, cls, "skipped", r.detail); continue; }
                 result = r.bytes;
                 patch(m.rule.id, cls, "applied", r.detail + "; shadow-verified at run time");
