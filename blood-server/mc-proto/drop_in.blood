@@ -209,12 +209,13 @@ priv fn world_refusal(world_dir: str) -> str needs { std.sys.Fs } {
 }
 
 /// The folder as an absolute path, as the plugins' Java must have its `user.dir`: started inside the
-/// folder, `given` is ".".
+/// folder, `given` is ".". Windows' `C:\x`, `C:/x` and `\\host\x` are absolute too.
 ///
 /// @derived java/io/UnixFileSystem.resolve
 pub fn absolute_dir(given: str) -> str needs { std.sys.FsSys } {
     let here: str = std.sys.cwd() catch { std.sys.IoError { .. } => "" }
-    if here.is_empty() || given.starts_with("/") { given.clone() } else { std.path.normalize(std.path.join(here, given)) }
+    let drive = given.len() > 2u64 && given.byte(1u64) == 58u8 && (given.byte(2u64) == 92u8 || given.byte(2u64) == 47u8)
+    if here.is_empty() || drive || given.starts_with("/") || given.starts_with("\\\\") { given.clone() } else { std.path.normalize(std.path.join(here, given)) }
 }
 
 /// Fills `cfg` from the folder's `server.properties` and reports what is in it.
