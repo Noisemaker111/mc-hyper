@@ -46,6 +46,35 @@ public class Gc {
     for (Cell c = prev; c != null; c = (Cell) c.c) { depth++; sum += c.a + c.b + (long) c.d + (c.e ? 1 : 0); }
     return depth + ":" + sum;
   }
+  /** Arrays of every kind from one site each, of a steady length and of changing ones, through collections: each
+   *  starts zeroed, is its own, and keeps what it was given. */
+  static String arrays() {
+    ArrayList<Object[]> kept = new ArrayList<>();
+    long sum = 0;
+    for (int i = 0; i < 3000; i++) {
+      int n = i % 500 < 400 ? 3 : i % 7;
+      boolean[] z = new boolean[n]; byte[] b = new byte[n]; char[] c = new char[n]; short[] h = new short[n];
+      int[] a = new int[n]; long[] l = new long[n]; float[] f = new float[n]; double[] d = new double[n];
+      String[] o = new String[n]; int[][] deep = new int[n][];
+      for (int k = 0; k < n; k++) {
+        if (z[k] || b[k] != 0 || c[k] != 0 || h[k] != 0 || a[k] != 0 || l[k] != 0 || f[k] != 0 || d[k] != 0 || o[k] != null || deep[k] != null) return "dirty at " + i;
+        z[k] = true; b[k] = (byte) i; c[k] = (char) i; h[k] = (short) i; a[k] = i; l[k] = i; f[k] = i; d[k] = i; o[k] = "s"; deep[k] = a;
+      }
+      if (i % 10 == 0) kept.add(new Object[] {a, l, o, deep, b.length + c.length + h.length + z.length + f.length + d.length});
+      if ((i & 255) == 0) garbage(i);
+    }
+    for (Object[] row : kept) {
+      int[] a = (int[]) row[0];
+      for (int k = 0; k < a.length; k++) sum = sum * 31 + a[k] + ((long[]) row[1])[k] + (((int[][]) row[3])[k] == a ? 1 : 0);
+      sum += (Integer) row[4] + Arrays.toString((String[]) row[2]).length();
+    }
+    String thrown = "";
+    for (int i = 0; i < 100; i++) {
+      try { int[] a = new int[i == 90 ? -1 : 2]; sum += a.length; } catch (NegativeArraySizeException e) { thrown += e.getMessage(); }
+      try { String[] o = new String[i > 97 ? -i : 2]; sum += o.length; } catch (NegativeArraySizeException e) { thrown += e.getMessage(); }
+    }
+    return new int[0].getClass().getName() + new String[0].getClass().getName() + sum + thrown;
+  }
   static int chain(Node n) {
     int sum = 0;
     for (; n != null; n = n.next) sum = sum * 31 + n.id + n.data[1] + n.label.length();
@@ -132,6 +161,7 @@ public class Gc {
     for (int i = 0; i < 30; i++) garbage(i);
     r.append(new Constant().name).append('|');
     r.append(cells()).append(cells()).append('|');
+    r.append(arrays()).append(arrays()).append('|');
     r.append(chain(head));
     throw new RuntimeException(r.toString());
   }

@@ -55,18 +55,16 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         if sp == 0u64 { return false }
         let .Int { v: count } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
         if count < 0i32 { return false }
-        let id = if op == 0xbcu8 {
-            new_primitive_array(mut vm.state.heap, b1, count.to_u64())
-        } else {
-            let array_class = anewarray_class(mut vm, cidx, idx) ?? ""
+        let array_class: str = ""
+        if op == 0xbdu8 {
+            array_class = anewarray_class(mut vm, cidx, idx) ?? ""
             if array_class.is_empty() { return false }
-            let data: Vec<u32> = Vec.with_capacity(count.to_u64())
-            for _ in 0u64..count.to_u64() { data.push(0u32) }
-            vm.state.heap.alloc_ref_array(array_class, move data)
         }
+        let id = jit_blank_array(mut vm.state.heap, b1, array_class.clone(), count.to_u64())
         if id == 0u32 { return false }
         vm.state.eval_stack[sp - 1u64] = .Ref { id }
         jit_register(mut vm, vm.state.jit_table, id)
+        jit_array_pool_refill(mut vm, m, pc, b1, array_class, count)
         pc += if op == 0xbcu8 { 2u64 } else { 3u64 }
         return true
     }
@@ -256,6 +254,50 @@ priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridge
     for i in 0u64..n {
         let fields = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.clone()
         let id = vm.state.heap.alloc_instance(cid, move fields)
+        jit_register(mut vm, vm.state.jit_table, id)
+        vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
+    }
+    vm.state.jit_pools[k][1u64] = .Int { v: std.num.min(n * 2u64, JIT_POOL_MAX).to_i32() }
+    vm.state.jit_pools[k][0u64] = .Int { v: n.to_i32() }
+}
+
+/// An array of `n` zeros: of class `array_class` for references, else of the `newarray` type `atype`.
+/// @derived JVMS §6.5.newarray, §6.5.anewarray, §2.4 default values
+priv fn jit_blank_array(mut heap: JvmHeap, atype: u8, move array_class: str, n: u64) -> u32 {
+    if array_class.is_empty() { return new_primitive_array(mut heap, atype, n) }
+    let data: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { data.push(0u32) }
+    heap.alloc_ref_array(array_class, move data)
+}
+
+/// Elements a pool's arrays hold between them at most, so long arrays are not made ahead in bulk.
+const JIT_POOL_ELEMENTS: u64 = 4096u64
+
+/// Compiled code left at the array allocation at `pc` of method `m`, which has just been given `count` elements.
+/// When the site asked for that length last time too, its pool is filled with blank arrays of it, twice as many
+/// each time; after another length the pool only remembers the new one, so a site of varying lengths makes none
+/// ahead.
+/// @derived JVMS §6.5.newarray, §2.5.3 heap
+priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, move array_class: str, count: i32) needs { AotBridgeC } {
+    let k: u64 = 0xffffffffffffffffu64
+    for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
+        if s.pc == pc && s.kind == SITE_ARRAY { k = s.bits }
+    }
+    if k >= vm.state.jit_pools.len() { return }
+    let .Int { v: left } = vm.state.jit_pools.view_of()[k].view_of()[0u64] else { return }
+    let .Int { v: size } = vm.state.jit_pools.view_of()[k].view_of()[1u64] else { return }
+    let .Int { v: length } = vm.state.jit_pools.view_of()[k].view_of()[JIT_POOL_LENGTH] else { return }
+    if length != count {
+        vm.state.jit_pools[k][0u64] = .Int { v: 0i32 }
+        vm.state.jit_pools[k][1u64] = .Int { v: 4i32 }
+        vm.state.jit_pools[k][JIT_POOL_LENGTH] = .Int { v: count }
+        return
+    }
+    if left != 0i32 { return }
+    let n = std.num.min(std.num.min(size.to_u64(), JIT_POOL_MAX), JIT_POOL_ELEMENTS / (count.to_u64() + 1u64))
+    for i in 0u64..n {
+        let id = jit_blank_array(mut vm.state.heap, atype, array_class.clone(), count.to_u64())
+        if id == 0u32 { return }
         jit_register(mut vm, vm.state.jit_table, id)
         vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
     }

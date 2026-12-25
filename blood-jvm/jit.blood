@@ -91,6 +91,8 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             site.kind = SITE_TYPE
         } else if op == 0xbbu8 {
             site.kind = SITE_NEW
+        } else if op == 0xbcu8 || op == 0xbdu8 {
+            site.kind = SITE_ARRAY
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
             if known != POLY_SITE {
@@ -111,24 +113,25 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             }
         }
         if site.kind != 0u8 {
-            if site.kind != SITE_CONST && site.kind != SITE_MATH && site.kind != SITE_NEW { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
+            if site.kind != SITE_CONST && site.kind != SITE_MATH && site.kind != SITE_NEW && site.kind != SITE_ARRAY { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
             sites.push(site)
         }
         pc += len
     }
     for i in 0u64..sites.len() {
-        if sites.view_of()[i].kind == SITE_NEW { sites[i] = jit_pool_site(mut vm.state, sites.view_of()[i]) }
+        if sites.view_of()[i].kind == SITE_NEW || sites.view_of()[i].kind == SITE_ARRAY { sites[i] = jit_pool_site(mut vm.state, sites.view_of()[i]) }
     }
     sites
 }
 
-/// Give a `new` site an empty pool: its cell is the pool's address, `bits` its index in `jit_pools`. Pool values
+/// Give an allocation site an empty pool: its cell is the pool's address, `bits` its index in `jit_pools`. Pool values
 /// stay where they are, since a pool never grows.
 /// @derived JVMS §6.5.new
 priv fn jit_pool_site(mut state: VmState, site: JitSite) -> JitSite needs { AotBridgeC } {
     let values: Vec<JvmVal> = Vec.with_capacity(JIT_POOL_IDS + JIT_POOL_MAX)
     values.push(.Int { v: 0i32 })
     values.push(.Int { v: 4i32 })
+    values.push(.Int { v: -1i32 })
     for _ in 0u64..JIT_POOL_MAX { values.push(.Ref { id: 0u32 }) }
     let made = site
     made.bits = state.jit_pools.len()

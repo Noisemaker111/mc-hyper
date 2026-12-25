@@ -162,6 +162,10 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: compiled array allocation from per-site pools (2026-12-25, OVH 8-core, load 7-12)
+
+`newarray` and `anewarray` take a blank array from their site's pool when it asks for the same length again, as `new` does. No measurable speed change: one round side by side against the build before the string text change, CPU seconds to all 26,684 cached states 46.0 (before) vs 46.2 (both changes), `Blocks` init 48.8 vs 49.2 s. 14/14 conformance runs (`Gc` now allocates every array kind at warm sites, steady and changing lengths, negative ones, through forced collections) and 23/23 unit tests with `JIT_AFTER_CALLS` at 1.
+
 ## Blood JVM: ASCII string text in compiled code (2026-12-25, OVH 8-core, load 7-14)
 
 ASCII strings' directory entries now hold their bytes, and `length`, `charAt`, `isEmpty` and `hashCode` on them answer without leaving compiled code. The `String.length`/`charAt` sites (about 3 of 57 million exits on the full `Blocks` census) are gone from it. No measurable speed change: one round side by side, both builds cached all 26,684 states by 48.4 CPU s. 14/14 conformance runs (a new `Dispatch` case runs one warm site over ASCII, non-ASCII and freshly constructed strings, another `CharSequence`, boxes and rejected indexes) and 23/23 unit tests with `JIT_AFTER_CALLS` at 1.

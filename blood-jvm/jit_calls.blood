@@ -43,8 +43,12 @@ const SITE_TYPE: u8 = 5u8
 const SITE_MATH: u8 = 6u8
 /// A `new`: the cell is its pool (`jit_new`).
 const SITE_NEW: u8 = 7u8
-/// A pool's values: the count of blank objects left, the next refill, then their references.
-const JIT_POOL_IDS: u64 = 2u64
+/// `newarray` and `anewarray`: a pool too, of arrays of one length.
+const SITE_ARRAY: u8 = 8u8
+/// A pool's values: the count of blank objects left, the next refill, the length its arrays have (-1 before the
+/// first), then their references.
+const JIT_POOL_LENGTH: u64 = 2u64
+const JIT_POOL_IDS: u64 = 3u64
 const JIT_POOL_MAX: u64 = 64u64
 /// Receiver classes one `checkcast`/`instanceof` site answers without the interpreter.
 const TYPE_WAYS: u64 = 8u64
@@ -534,14 +538,33 @@ priv fn jit_math_call(mut out: Vec<u8>, kind: i32) {
 /// @derived JVMS §6.5.new; Intel SDM vol. 2
 priv fn jit_new(mut out: Vec<u8>, site: JitSite, epilogue: u64) {
     mov_imm64(mut out, RDX, site.cell)
-    emit(mut out, [0x8bu8, 0x42u8, 0x08u8, 0x85u8, 0xc0u8]) // mov eax, [rdx + 8]: the count; test eax, eax
-    jit_require(mut out, CC_NE, site.pc, epilogue)
-    emit(mut out, [0xffu8, 0xc8u8, 0x89u8, 0x42u8, 0x08u8]) // dec eax; mov [rdx + 8], eax
-    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4
-    emit(mut out, [0x8bu8, 0x44u8, 0x02u8, (JIT_POOL_IDS * 16u64 + 8u64).to_u8()]) // mov eax, [rdx + rax + ids]
+    jit_pool_take(mut out, site.pc, epilogue)
     store_imm(mut out, true, TOP, 0i32, 4i32)
     store64(mut out, RAX, TOP, 8i32)
     bump(mut out, 1i32)
+}
+
+/// `newarray`/`anewarray` from the site's pool (`jit_array_pool_refill`), in the length's place: leaving when the
+/// pool is empty or holds arrays of another length. A negative length is never one a pool holds.
+/// @derived JVMS §6.5.newarray, §6.5.anewarray; Intel SDM vol. 2
+priv fn jit_new_array(mut out: Vec<u8>, site: JitSite, epilogue: u64) {
+    mov_imm64(mut out, RDX, site.cell)
+    load32(mut out, RAX, TOP, -8i32)
+    emit(mut out, [0x3bu8, 0x42u8, (JIT_POOL_LENGTH * 16u64 + 8u64).to_u8()]) // cmp eax, [rdx + length]
+    jit_require(mut out, CC_E, site.pc, epilogue)
+    jit_pool_take(mut out, site.pc, epilogue)
+    store_imm(mut out, true, TOP, -16i32, 4i32)
+    store64(mut out, RAX, TOP, -8i32)
+}
+
+/// `eax` = the next reference of the pool at `rdx`; leave at `pc` when it has none.
+/// @derived Intel SDM vol. 2
+priv fn jit_pool_take(mut out: Vec<u8>, pc: u64, epilogue: u64) {
+    emit(mut out, [0x8bu8, 0x42u8, 0x08u8, 0x85u8, 0xc0u8]) // mov eax, [rdx + 8]: the count; test eax, eax
+    jit_require(mut out, CC_NE, pc, epilogue)
+    emit(mut out, [0xffu8, 0xc8u8, 0x89u8, 0x42u8, 0x08u8]) // dec eax; mov [rdx + 8], eax
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4
+    emit(mut out, [0x8bu8, 0x44u8, 0x02u8, (JIT_POOL_IDS * 16u64 + 8u64).to_u8()]) // mov eax, [rdx + rax + ids]
 }
 
 /// The instruction at `site.pc`, which reads the constant pool.
@@ -559,6 +582,8 @@ priv fn jit_site_op(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilog
         jit_type(mut out, op == 0xc1u8, site, epilogue)
     } else if site.kind == SITE_NEW {
         jit_new(mut out, site, epilogue)
+    } else if site.kind == SITE_ARRAY {
+        jit_new_array(mut out, site, epilogue)
     } else {
         store_imm(mut out, true, TOP, 0i32, site.tag)
         mov_imm64(mut out, RAX, site.bits)

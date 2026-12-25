@@ -47,7 +47,8 @@ that walks reference maps instead of tags; and heap reads that stay valid across
    on them stay too (landed). The copy goes when strings become blocks (slice 5).
 3. **Compiled `new` from pools** (landed first, before blocks): each `new` site compiled code runs has a pool of
    blank objects the VM fills when it runs dry; compiled code takes the next one without leaving. Unclaimed pool
-   objects are roots. Blocks (below) replace the pools' payloads, not the way compiled code takes them.
+   objects are roots. `newarray`/`anewarray` sites pool arrays of the length they last saw, the same way (landed).
+   Blocks (below) replace the pools' payloads, not the way compiled code takes them.
 4. **Instances in blocks**: field access behind accessors (every `.fields` use), payload allocated from VM pages with
    the header and directory entry written at allocation; compiled `new` bumps the current page and leaves only when
    it is full.
