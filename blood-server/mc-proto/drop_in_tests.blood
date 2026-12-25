@@ -116,6 +116,21 @@ test "drop_in_join_starts_with_an_empty_inventory" {
             assert(slots[0].conn.hotbar[i].is_empty())
         }
         assert(slots[0].conn.playerdata_dir.is_empty())
+
+        slots[0].conn.game_mode = 0
+        // Not in ops.json: no command of the server's own runs, by any spelling.
+        for line in ["gamemode creative", "/gamemode creative", " gamemode creative"] {
+            let _vis = handle_slash_command(mut slots, 0u64, line, mut host)
+            assert(slots[0].conn.game_mode != 1)
+        }
+        let _stop = handle_slash_command(mut slots, 0u64, "stop", mut host)
+        assert(!host.stop_requested)
+        // An operator of level 2 has the game's commands, not the server's.
+        host.operators = [Operator { name: "Alice", uuid: dashed_uuid(slots[0].conn.uuid.view_of()), level: 2u8 }]
+        let _ran = handle_slash_command(mut slots, 0u64, "gamemode creative", mut host)
+        assert(slots[0].conn.game_mode == 1)
+        let _still = handle_slash_command(mut slots, 0u64, "stop", mut host)
+        assert(!host.stop_requested)
         host.release()
     }
 }

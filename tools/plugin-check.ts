@@ -63,10 +63,11 @@ try {
   if (!about.includes("1.7.3-b131") || !about.includes("Vault is a Permissions")) throw new Error(`version Vault said ${JSON.stringify(about)}`);
   // Two commands: the welcome can arrive while the first one's reply is awaited.
   const joined = await runProbe(parseArgs(["--host", "127.0.0.1", "--port", String(port), "--mode", "play",
-    "--protocol", "767", "--cmd", "vault-info", "--cmd", "vault-info", "--timeout-ms", "30000"]));
+    "--protocol", "767", "--cmd", "vault-info", "--cmd", "effect give @s speed", "--cmd", "vault-info", "--timeout-ms", "30000"]));
   const chat = (joined.systemChat ?? []).join("\n");
   if (!chat.includes("Welcome to the server ")) throw new Error(`the join event sent no welcome: ${JSON.stringify(chat)}`);
   if (!chat.includes("do not have permission")) throw new Error(`a non-op player's vault-info said ${JSON.stringify(chat)}`);
+  if (/Applied effect/i.test(chat)) throw new Error(`a non-op player ran the server's /effect: ${JSON.stringify(chat)}`);
   // The tick after the player leaves delivers the quit event.
   for (let i = 0; i < 200 && !(await rcon.cmd("list")).startsWith("There are 0"); i++);
   await rcon.cmd("list");
@@ -77,7 +78,7 @@ try {
   if (!log.includes("[info/Vault] Disabling Vault v1.7.3-b131")) throw new Error("Vault was not disabled at stop");
   const failed = log.split("\n").find((line) => /plugin (join|quit) event for .* failed|Could not pass event|disabling plugins failed/.test(line));
   if (failed) throw new Error(failed);
-  console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op got Welcome Message's greeting and was refused (server ready in ${readyS} s)`);
+  console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op got Welcome Message's greeting and was refused it and /effect (server ready in ${readyS} s)`);
 } catch (error) {
   console.error(log.slice(-4000));
   throw error;

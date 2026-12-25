@@ -1,0 +1,138 @@
+/// Who may run which command: the operators of `ops.json` and stock's permission levels.
+namespace mc_proto
+
+/// One entry of `ops.json`.
+///
+/// @derived net/minecraft/server/players/ServerOpListEntry
+pub struct Operator {
+    pub name: str
+    pub uuid: str
+    pub level: u8
+}
+
+/// The commands that need an operator, by the level each asks for. `tps`, `mods`, `dim`, `craft` and
+/// `spawnmob` are this server's own.
+///
+/// @derived net/minecraft/commands/Commands.<init>
+priv const LEVEL_2_COMMANDS: str = "advancement attribute execute bossbar clear clone damage data datapack defaultgamemode difficulty effect enchant experience xp fill fillbiome forceload function gamemode gamerule give item kill locate loot particle place playsound recipe reload return ride say schedule scoreboard seed setblock spawnpoint setworldspawn spectate spreadplayers stopsound summon tag team teleport tp tellraw time title weather worldborder tps dim dimension craft spawnmob"
+/// @derived net/minecraft/commands/Commands.<init>
+priv const LEVEL_3_COMMANDS: str = "debug kick tick ban-ip banlist ban deop op pardon pardon-ip setidletimeout transfer whitelist"
+/// @derived net/minecraft/commands/Commands.<init>
+priv const LEVEL_4_COMMANDS: str = "jfr perf publish save-all save-off save-on stop mods"
+
+/// The level one of the server's own commands asks for; `.None` when it is not one, so a plugin's or a
+/// mod's, or nobody's.
+///
+/// @derived net/minecraft/commands/CommandSourceStack.hasPermission
+pub fn command_level(head: str) -> Option<u8> {
+    if COMMAND_NAMES_1211.split(" ").contains(head) || head == "plugins" || head == "pl" { return .Some(0u8) }
+    if LEVEL_2_COMMANDS.split(" ").contains(head) { return .Some(2u8) }
+    if LEVEL_3_COMMANDS.split(" ").contains(head) { return .Some(3u8) }
+    if LEVEL_4_COMMANDS.split(" ").contains(head) { return .Some(4u8) }
+    .None
+}
+
+/// The operators in a server folder's `ops.json`.
+///
+/// @derived net/minecraft/server/players/ServerOpList
+fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
+    let found: Vec<Operator> = []
+    let read = try std.sys.Fs.read(std.path.join(server_dir, "ops.json"))
+    let .Ok(raw) = read else { return move found }
+    let arr = std.json.Cursor.new(raw.view_of())
+    loop {
+        let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(entry) = elem else { break }
+        let name: str = entry.str_or("name", "") catch { std.json.Bad { .. } => "" }
+        let uuid: str = entry.str_or("uuid", "") catch { std.json.Bad { .. } => "" }
+        let level: i64 = entry.i64_or("level", 0i64) catch { std.json.Bad { .. } => 0i64 }
+        if uuid.is_empty() || level < 1i64 { continue }
+        found.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.min(level, 4i64).to_u64().to_u8() })
+    }
+    move found
+}
+
+/// A profile's id as `ops.json` writes it.
+///
+/// @derived net/minecraft/server/players/ServerOpList.getKeyForUser
+fn dashed_uuid(uuid: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..uuid.len() {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push_byte(45u8) }
+        out.push_byte(digits.byte((uuid[i] >> 4u8).to_u64()))
+        out.push_byte(digits.byte((uuid[i] & 15u8).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// This player's permission level, 0 to 4. The level 4 everybody has on a server started without a
+/// server folder and heard only on this machine is the one a single-player world's owner has.
+///
+/// @derived net/minecraft/server/MinecraftServer.getProfilePermissions
+pub fn WorldHost.permission_level(host: WorldHost, conn: ConnState) -> u8 {
+    if host.local_only { return 4u8 }
+    let id: str = dashed_uuid(conn.uuid.view_of())
+    for op in host.operators.view_of() {
+        if op.uuid == id { return op.level }
+    }
+    0u8
+}
+
+/// @derived net/minecraft/server/players/PlayerList.isOp
+fn WorldHost.is_operator(host: WorldHost, conn: ConnState) -> bool {
+    host.permission_level(conn) > 0u8
+}
+
+/// A red `{text: "", extra: [...]}`, with its list opened for `parts` entries.
+///
+/// @derived net/minecraft/commands/CommandSourceStack.sendFailure
+priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
+    nbt_start_root(mut out)
+    nbt_str(mut out, "text", "")
+    nbt_str(mut out, "color", "red")
+    nbt_write_key(mut out, 9u8, "extra")
+    out.push_byte(10u8)
+    write_i32_be(mut out, parts)
+}
+
+/// Tells a player the server knows no such command, with the line underlined for them to mend. A
+/// command they may not run is told no differently.
+///
+/// @derived net/minecraft/commands/Commands.finishParsing
+pub fn tell_unknown_command(mut conn: ConnState, line: str) {
+    let first = std.bytes.Bytes.with_capacity(64u64)
+    start_failure(mut first, 1)
+    nbt_str(mut first, "translate", "command.unknown.command")
+    nbt_end_compound(mut first)
+    nbt_end_compound(mut first)
+    write_bool(mut first, false)
+    send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
+
+    let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 192u64)
+    start_failure(mut second, 1)
+    nbt_str(mut second, "text", "")
+    nbt_str(mut second, "color", "gray")
+    nbt_start_compound(mut second, "clickEvent")
+    nbt_str(mut second, "action", "suggest_command")
+    nbt_str(mut second, "value", "/$line")
+    nbt_end_compound(mut second)
+    nbt_write_key(mut second, 9u8, "extra")
+    second.push_byte(10u8)
+    write_i32_be(mut second, 3)
+    // Nothing of the line was understood: an empty text, which a list of compounds holds under no name.
+    nbt_str(mut second, "", "")
+    nbt_end_compound(mut second)
+    nbt_str(mut second, "text", line)
+    nbt_str(mut second, "color", "red")
+    nbt_bool(mut second, "underlined", true)
+    nbt_end_compound(mut second)
+    nbt_str(mut second, "translate", "command.context.here")
+    nbt_str(mut second, "color", "red")
+    nbt_bool(mut second, "italic", true)
+    nbt_end_compound(mut second)
+    nbt_end_compound(mut second)
+    nbt_end_compound(mut second)
+    write_bool(mut second, false)
+    send_packet(mut conn, S2C_SYSTEM_CHAT, second.view_of())
+}

@@ -506,7 +506,9 @@ pub fn execute_admin_command(
     let online: i32 = count_online_players(slots.view_of())
     let need_vis = false
     let reply: str = ""
-    if head == "tps" {
+    if plugins_claim(mut host, mut slots, head) {
+        reply = run_any_plugin_command(head, clean, actor_idx_opt, mut slots, mut host) ?? ""
+    } else if head == "tps" {
         let base_tps = host.metrics.format_tps_report(
             online,
             host.chunk_cache.len() + host.nether.chunk_cache.len() + host.the_end.chunk_cache.len(),
@@ -948,24 +950,19 @@ pub fn plugin_online(slots: Vec<SessionSlot>) -> Vec<(str, Vec<u8>, i32, str)> {
 /// Sends plugin messages to their players and returns the lines for `sender`.
 ///
 /// @derived org/bukkit/command/CommandSender.sendMessage
-pub fn deliver_plugin_messages(messages: [PluginMessage], sender: str, mut slots: Vec<SessionSlot>) -> Vec<str> {
-    let reply: Vec<str> = []
+pub fn deliver_plugin_messages(messages: [PluginMessage], mut slots: Vec<SessionSlot>) -> Vec<str> {
+    let console: Vec<str> = []
     for m in messages {
-        if m.target == sender && m.target != "*" {
-            reply.push(m.text.clone())
-            continue
-        }
+        if m.target == "" || m.target == "*" { console.push(m.text.clone()) }
+        if m.target == "" { continue }
         let pkt = encode_system_chat(m.text)
         for i in 0u64..slots.len() {
             if slots[i].active && slots[i].conn.phase == ConnPhase.Play && (m.target == "*" || m.target == slots[i].conn.username) {
                 send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, pkt.view_of())
             }
         }
-        if m.target == "*" && sender.is_empty() {
-            reply.push(m.text.clone())
-        }
     }
-    reply
+    console
 }
 
 /// `/xp set|add <player> <levels> levels`.

@@ -333,27 +333,10 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
 ///
 /// @derived org/bukkit/permissions/PermissibleBase.hasPermission
 pub fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    for name in read_operators(server_dir).view_of() {
-        let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, name)]
+    for op in read_operators(server_dir).view_of() {
+        let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, op.name)]
         let _e = rt.call("mchyper/Host", "op", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
     }
-}
-
-/// The names in a server folder's `ops.json`.
-///
-/// @derived net/minecraft/server/players/ServerOpList
-fn read_operators(server_dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let names: Vec<str> = []
-    let read = try std.sys.Fs.read(std.path.join(server_dir, "ops.json"))
-    let .Ok(raw) = read else { return move names }
-    let arr = std.json.Cursor.new(raw.view_of())
-    loop {
-        let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
-        let .Some(entry) = elem else { break }
-        let name: str = entry.str_or("name", "") catch { std.json.Bad { .. } => "" }
-        if !name.is_empty() { names.push(name) }
-    }
-    move names
 }
 
 /// Prints what the VM logged since the last call, then `last`.

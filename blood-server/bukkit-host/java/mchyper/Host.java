@@ -254,21 +254,8 @@ public final class Host {
         return "";
     }
 
-    /**
-     * Whether this player may run one of the server's own commands, by the permissions CraftBukkit gives
-     * vanilla's: operators have them all, and anyone {@code list} and {@code plugins}.
-     */
-    public static boolean may(String name, String label) {
-        Player player = server.getPlayerExact(name);
-        String node = switch (label) {
-            case "tps", "plugins" -> "bukkit.command." + label;
-            case "pl" -> "bukkit.command.plugins";
-            case "xp" -> "minecraft.command.experience";
-            default -> "minecraft.command." + label;
-        };
-        boolean everyone = label.equals("list") || label.equals("plugins") || label.equals("pl");
-        return everyone && !player.isPermissionSet(node) || player.hasPermission(node);
-    }
+    /** Whether this player may run one of the server's own commands. */
+    public static boolean may(String name, String label) { return ((PlayerBase) server.getPlayerExact(name)).may(label); }
 
     public static void quit(String name) {
         Player player = server.getPlayerExact(name);

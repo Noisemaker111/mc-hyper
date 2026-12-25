@@ -311,8 +311,35 @@ public abstract class PlayerBase implements Player {
     }
 
     /** A plugin's or Bukkit's command runs now; one of the server's own runs on the next tick. */
+    /**
+     * Whether this player may run one of the server's own commands, by the permissions CraftBukkit gives
+     * vanilla's: operators have them all, and anyone those that ask for no level. An alias asks for the
+     * permission of the command it stands for.
+     */
+    boolean may(String label) {
+        String command = switch (label) {
+            case "pl" -> "plugins";
+            case "xp" -> "experience";
+            case "tp" -> "teleport";
+            case "tell", "w" -> "msg";
+            case "tm" -> "teammsg";
+            default -> label;
+        };
+        String node = (command.equals("tps") || command.equals("plugins") ? "bukkit.command." : "minecraft.command.") + command;
+        boolean everyone = switch (command) {
+            case "plugins", "list", "help", "me", "msg", "random", "teammsg", "trigger" -> true;
+            default -> false;
+        };
+        return everyone && !isPermissionSet(node) || hasPermission(node);
+    }
+
     public boolean performCommand(String line) {
         if (getServer().getCommandMap().getCommand(line.split(" ", 2)[0].toLowerCase(java.util.Locale.ENGLISH)) != null) return getServer().dispatchCommand(this, line);
+        // Asked now, not when the server runs it: a plugin may lend a player `op` for this one call.
+        if (!may(line.split(" ", 2)[0].toLowerCase(java.util.Locale.ENGLISH))) {
+            sendMessage("Unknown or incomplete command, see below for error");
+            return false;
+        }
         act("command " + hex(line));
         return true;
     }

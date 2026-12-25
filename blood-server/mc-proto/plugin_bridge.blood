@@ -377,25 +377,40 @@ fn plugin_call(
 ///
 /// @derived org/bukkit/command/CommandSender.sendMessage
 fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_settle(mut host, mut slots)
+    plugin_deliver(mut host, mut slots)
+}
+
+/// Has the VM send what its inventories changed.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+priv fn plugin_settle(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let settled = plugin_call(mut host, mut slots, "mchyper/Host", "flush", "()V", [], PLUGIN_COMMAND_OPS)
     if !settled.1.is_empty() {
         host.plugin_log.push("sending plugins' inventory changes failed: ${settled.1}")
     }
-    plugin_deliver(mut host, mut slots)
 }
 
 /// Delivers what the VM has logged, without calling into it.
 ///
 /// @derived org/bukkit/command/CommandSender.sendMessage
 priv fn plugin_deliver(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs } {
-    let said = host.plugin_vm.drain()
-    for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
+    for text in plugin_heard(mut host, mut slots).view_of() {
         host.plugin_log.push(text.clone())
     }
+}
+
+/// Delivers what the VM has logged and returns the lines meant for the console.
+///
+/// @derived org/bukkit/command/CommandSender.sendMessage
+priv fn plugin_heard(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str> needs { std.sys.Fs } {
+    let said = host.plugin_vm.drain()
+    let console = deliver_plugin_messages(said.0.view_of(), mut slots)
     for log in said.1.view_of() {
         host.plugin_log.push(log.clone())
     }
     plugin_act(mut host, mut slots)
+    console
 }
 
 /// @derived net/minecraft/server/level/ServerPlayer.openMenu
@@ -619,22 +634,16 @@ priv fn refuse_login(mut slots: Vec<SessionSlot>, entity_id: i32, reason: str) {
     }
 }
 
-/// The commands `execute_admin_command` answers itself; plugins' commands check their own permissions.
-///
-/// @derived net/minecraft/commands/Commands.<init>
-priv fn is_server_command(head: str) -> bool {
-    let own: Vec<str> = ["tps", "mods", "plugins", "pl", "seed", "list", "stop", "save-all", "locate", "setblock", "fill", "summon", "tp",
-        "gamemode", "time", "weather", "xp", "experience", "gamerule", "clear", "kill", "give", "dim", "dimension", "craft", "spawnmob", "execute"]
-    own.contains(head)
-}
-
-/// Whether the permissions plugins hold for this player keep one of the server's own commands from them.
+/// Whether this player may not run one of the server's own commands: by their level, or by the
+/// permissions plugins hold once any is enabled. Plugins' own commands check their own.
 ///
 /// @derived org/bukkit/craftbukkit/command/VanillaCommandWrapper.testPermission
-priv fn plugin_forbids(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, line: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    if host.plugin_vm.enabled.is_empty() { return false }
-    let words = split_cmd_tokens(line.trim())
-    if words.is_empty() || !is_server_command(words[0u64]) { return false }
+priv fn forbids_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, line: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let words = split_cmd_tokens(without_slash(line.trim()))
+    if words.is_empty() { return false }
+    let .Some(asked) = command_level(words[0u64]) else { return false }
+    if host.plugin_vm.enabled.is_empty() { return host.permission_level(slots[actor_idx].conn) < asked }
+    if plugins_claim(mut host, mut slots, words[0u64]) { return false }
     plugin_sync_online(mut host, mut slots)
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username), jvm_heap_string(mut host.plugin_vm, words[0u64])]
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "may", "(Ljava/lang/String;Ljava/lang/String;)Z", args.view_of(), PLUGIN_COMMAND_OPS)
@@ -684,24 +693,26 @@ priv fn plugin_changed_worlds(mut host: WorldHost, mut slots: Vec<SessionSlot>) 
     }
 }
 
-/// Runs one command line through Bukkit's command map and returns the lines for `sender`, which is `""`
-/// for the console.
+/// Runs one command line through Bukkit's command map for `sender`, `""` for the console, and returns
+/// what is still to tell them.
 ///
 /// @derived org/bukkit/command/PluginCommand.execute
 pub fn plugins_dispatch(mut host: WorldHost, mut slots: Vec<SessionSlot>, sender: str, line: str) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     plugin_sync_online(mut host, mut slots)
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, sender), jvm_heap_string(mut host.plugin_vm, line)]
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "dispatch", "(Ljava/lang/String;Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
-    plugin_flush(mut host, mut slots)
-    let drained = host.plugin_vm.drain()
+    plugin_settle(mut host, mut slots)
+    // A player has each line by now; the console's are the answer RCON waits for.
+    let console = plugin_heard(mut host, mut slots)
+    let reply: Vec<str> = if sender.is_empty() { console } else {
+        for text in console.view_of() { host.plugin_log.push(text.clone()) }
+        []
+    }
     if !ran.1.is_empty() {
-        drained.0.push(PluginMessage { target: sender.clone(), text: "An internal error occurred while attempting to perform this command" })
-        drained.1.push("plugin command /${line} failed: ${ran.1}")
+        reply.push("An internal error occurred while attempting to perform this command")
+        host.plugin_log.push("plugin command /${line} failed: ${ran.1}")
     }
-    for log in drained.1.view_of() {
-        host.plugin_log.push(log.clone())
-    }
-    deliver_plugin_messages(drained.0.view_of(), sender, mut slots)
+    reply
 }
 
 /// Whether an enabled plugin's VM answers to this command label: `plugin.yml` commands, ones a plugin
@@ -715,6 +726,16 @@ pub fn plugins_have_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, la
         .Some(.Int { v }) => v != 0i32
         _ => false
     }
+}
+
+/// Whether a plugin's command takes this label from the server's own, as in Bukkit's command map, where
+/// the server's are only added once the plugins' are there.
+///
+/// @derived org/bukkit/craftbukkit/CraftServer.setVanillaCommands
+pub fn plugins_claim(mut host: WorldHost, mut slots: Vec<SessionSlot>, label: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return false }
+    let bukkits: Vec<str> = ["plugins", "pl", "tps"]
+    !bukkits.contains(label) && (host.plugins.find_command(label).is_some() || plugins_have_command(mut host, mut slots, label))
 }
 
 /// Raises one `mchyper/Events` call and delivers what the listeners said. `.None` when it failed, which
@@ -954,9 +975,8 @@ fn handle_slash_command(
         let .Some(said) = plugin_command_line(mut host, mut slots, sender, cmd) else { return false }
         line = said
     }
-    if plugin_forbids(mut host, mut slots, actor_idx, line) {
-        let pkt = encode_system_chat("Unknown or incomplete command")
-        send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+    if forbids_command(mut host, mut slots, actor_idx, line) {
+        tell_unknown_command(mut slots[actor_idx].conn, line)
         return false
     }
     let (reply, need_vis) = execute_admin_command(.Some(actor_idx), "/$line", cfg, mut slots, mut host)
