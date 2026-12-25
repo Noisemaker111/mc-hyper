@@ -796,8 +796,7 @@ pub fn scale_nether_portal_coords(from_dim: u8, x: f64, y: f64, z: f64) -> (u8, 
         // 1:8 Overworld -> Nether scaling (arithmetic floor div 8)
         let nx: i32 = if bx >= 0 { bx / 8 } else { (bx - 7) / 8 }
         let nz: i32 = if bz >= 0 { bz / 8 } else { (bz - 7) / 8 }
-        let ny: i32 = if by < 40 { 48 } else if by > 110 { 96 } else { by }
-        (DIM_NETHER, nx, ny, nz)
+        (DIM_NETHER, nx, by, nz)
     } else {
         // 8:1 Nether -> Overworld scaling
         let ox: i32 = bx * 8
@@ -817,9 +816,9 @@ pub fn ensure_arrival_nether_portal(
     bz: i32,
 ) -> (f64, f64, f64) needs { std.sys.Fs } {
     let center_cp = mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }
-    // Ensure center + immediate neighbor chunks are loaded so portal placement never spans unloaded chunk edges
-    for dz in -1i32..=1i32 {
-        for dx in -1i32..=1i32 {
+    // Ensure center + 2-chunk ring are loaded so 16-block portal search never hits unloaded edges
+    for dz in -2i32..=2i32 {
+        for dx in -2i32..=2i32 {
             let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: center_cp.x + dx, z: center_cp.z + dz })
         }
     }
@@ -833,43 +832,136 @@ pub fn ensure_arrival_nether_portal(
         clamped
     }
 
-    // Search +/- 8 blocks for an existing Nether Portal block first
-    for dy in -8i32..=8i32 {
-        let py: i32 = base_y + dy
-        if py < dim_min_y(dim) + 2 || py > dim_max_y(dim) - 4 { continue }
-        for dz in -8i32..=8i32 {
-            for dx in -8i32..=8i32 {
+    // Search radius 16 horizontally across the dimension's vertical portal range for the closest
+    // existing Nether Portal (`PortalForcer.findClosestPortalPosition`), landing at the frame's bottom.
+    let y_lo: i32 = if dim == DIM_NETHER { 1 } else { dim_min_y(dim) + 2 }
+    let y_hi: i32 = if dim == DIM_NETHER { 126 } else { dim_max_y(dim) - 4 }
+    let found = false
+    let best_d2: i64 = 999999999i64
+    let best_x: i32 = bx
+    let best_y: i32 = base_y
+    let best_z: i32 = bz
+    for dz in -16i32..=16i32 {
+        for dx in -16i32..=16i32 {
+            let d2: i64 = dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64()
+            if d2 > best_d2 { continue }
+            for py in y_lo..=y_hi {
                 let cand = mc_world.BlockPos { x: bx + dx, y: py, z: bz + dz }
                 if (try host.get_block_in_dim(dim, cand)) is .Ok(st) && mc_world.is_nether_portal_state(st) {
-                    return (cand.x.to_f64() + 0.5, cand.y.to_f64(), cand.z.to_f64() + 0.5)
+                    if !found || d2 < best_d2 || (d2 == best_d2 && py < best_y) {
+                        found = true
+                        best_d2 = d2
+                        best_x = cand.x
+                        best_y = py
+                        best_z = cand.z
+                    }
+                    break
                 }
             }
         }
     }
+    if found {
+        return (best_x.to_f64() + 0.5, best_y.to_f64(), best_z.to_f64() + 0.5)
+    }
 
-    // Build a clean 4x5 Obsidian Nether Portal along X (`x in bx-1..=bx+2`, `y in base_y-1..=base_y+3`, `z = bz`)
-    // plus a 3-deep obsidian landing shelf (`z in bz-1..=bz+1`) and clear headroom (`y in base_y..=base_y+2`)
-    for lx in (bx - 1)..=(bx + 2) {
-        for lz in (bz - 1)..=(bz + 1) {
-            set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: base_y - 1, z: lz }, mc_world.OBSIDIAN_1211_STATE)
-            for ly in base_y..=(base_y + 2) {
+    // Vanilla `PortalForcer.createPortal`: find the closest valid terrain spot within radius 16.
+    let max_y: i32 = if dim == DIM_NETHER { 127 } else { dim_max_y(dim) - 1 }
+    let min_y: i32 = dim_min_y(dim)
+    let best3_d2: i64 = 999999999i64
+    let best3_ok = false
+    let best3_x: i32 = bx
+    let best3_y: i32 = base_y
+    let best3_z: i32 = bz
+    let best1_d2: i64 = 999999999i64
+    let best1_ok = false
+    let best1_x: i32 = bx
+    let best1_y: i32 = base_y
+    let best1_z: i32 = bz
+    for dz in -16i32..=16i32 {
+        for dx in -16i32..=16i32 {
+            let cx: i32 = bx + dx
+            let cz: i32 = bz + dz
+            let cy: i32 = max_y - 1
+            while cy >= min_y {
+                let st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: cx, y: cy, z: cz }, mc_world.STONE_STATE)
+                if !mc_world.is_air_state(st) {
+                    cy -= 1
+                    continue
+                }
+                while cy > min_y && mc_world.is_air_state(get_block_dim_or(host, dim, mc_world.BlockPos { x: cx, y: cy - 1, z: cz }, mc_world.STONE_STATE)) {
+                    cy -= 1
+                }
+                if cy + 4 <= max_y {
+                    let dy: i64 = (cy - by).to_i64()
+                    let d2: i64 = dx.to_i64() * dx.to_i64() + dy * dy + dz.to_i64() * dz.to_i64()
+                    if d2 < best3_d2 && portal_can_host_frame(host, dim, cx, cy, cz, 1) {
+                        best3_d2 = d2
+                        best3_ok = true
+                        best3_x = cx
+                        best3_y = cy
+                        best3_z = cz
+                    } else if !best3_ok && d2 < best1_d2 && portal_can_host_frame(host, dim, cx, cy, cz, 0) {
+                        best1_d2 = d2
+                        best1_ok = true
+                        best1_x = cx
+                        best1_y = cy
+                        best1_z = cz
+                    }
+                }
+                cy -= 1
+            }
+        }
+    }
+    let (px, py, pz): (i32, i32, i32) = if best3_ok {
+        (best3_x, best3_y, best3_z)
+    } else if best1_ok {
+        (best1_x, best1_y, best1_z)
+    } else {
+        (bx, base_y, bz)
+    }
+
+    // Build a clean 4x5 Obsidian Nether Portal along X (`x in px-1..=px+2`, `y in py-1..=py+3`, `z = pz`)
+    // plus obsidian landing shelf (`z in pz-1..=pz+1`) when floating and clear headroom (`y in py..=py+2`)
+    for lx in (px - 1)..=(px + 2) {
+        for lz in (pz - 1)..=(pz + 1) {
+            if !best3_ok || lz == pz {
+                set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: py - 1, z: lz }, mc_world.OBSIDIAN_1211_STATE)
+            }
+            for ly in py..=(py + 2) {
                 set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: ly, z: lz }, mc_world.AIR_STATE)
             }
         }
     }
     // Frame sides & top bar
-    for ly in (base_y - 1)..=(base_y + 3) {
-        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: bx - 1, y: ly, z: bz }, mc_world.OBSIDIAN_1211_STATE)
-        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: bx + 2, y: ly, z: bz }, mc_world.OBSIDIAN_1211_STATE)
+    for ly in (py - 1)..=(py + 3) {
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: px - 1, y: ly, z: pz }, mc_world.OBSIDIAN_1211_STATE)
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: px + 2, y: ly, z: pz }, mc_world.OBSIDIAN_1211_STATE)
     }
-    for lx in bx..=(bx + 1) {
-        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: base_y + 3, z: bz }, mc_world.OBSIDIAN_1211_STATE)
-        for ly in base_y..=(base_y + 2) {
-            set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: ly, z: bz }, mc_world.NETHER_PORTAL_X_STATE)
+    for lx in px..=(px + 1) {
+        set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: py + 3, z: pz }, mc_world.OBSIDIAN_1211_STATE)
+        for ly in py..=(py + 2) {
+            set_block_dim_best_effort(mut host, dim, mc_world.BlockPos { x: lx, y: ly, z: pz }, mc_world.NETHER_PORTAL_X_STATE)
         }
     }
 
-    (bx.to_f64() + 0.5, base_y.to_f64(), bz.to_f64() + 0.5)
+    (px.to_f64() + 0.5, py.to_f64(), pz.to_f64() + 0.5)
+}
+
+/// Checks whether a 4x5 portal frame (width `2*margin+1` perpendicular to X) fits on solid ground.
+///
+/// @derived net/minecraft/world/level/portal/PortalForcer.canHostFrame
+priv fn portal_can_host_frame(host: WorldHost, dim: u8, px: i32, py: i32, pz: i32, margin: i32) -> bool {
+    for k in -1i32..=2i32 {
+        for m in (0 - margin)..=margin {
+            let floor_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py - 1, z: pz + m }, mc_world.AIR_STATE)
+            if mc_world.is_passable_state(floor_st) { return false }
+            for l in 0i32..=3i32 {
+                let st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py + l, z: pz + m }, mc_world.STONE_STATE)
+                if !mc_world.is_air_state(st) { return false }
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
