@@ -205,6 +205,13 @@ public final class Events {
             case "magic" -> DamageCause.MAGIC;
             case "wither" -> DamageCause.WITHER;
             case "generic_kill" -> DamageCause.KILL;
+            case "fall" -> DamageCause.FALL;
+            case "drown" -> DamageCause.DROWNING;
+            case "in_wall" -> DamageCause.SUFFOCATION;
+            case "out_of_world" -> DamageCause.VOID;
+            case "cactus", "sweet_berry_bush" -> DamageCause.CONTACT;
+            case "hot_floor" -> DamageCause.HOT_FLOOR;
+            case "campfire" -> DamageCause.CAMPFIRE;
             default -> DamageCause.CUSTOM;
         };
     }

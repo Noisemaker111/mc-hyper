@@ -118,7 +118,10 @@ pub fn apply_damage_to_player(
     if target_idx >= slots.len() || !slots[target_idx].active || slots[target_idx].conn.phase != ConnPhase.Play {
         return false
     }
-    if slots[target_idx].conn.game_mode != 0 || slots[target_idx].conn.is_dead || damage <= 0.0f32 {
+    // The void and `/kill` reach even a creative player.
+    let spared: bool = slots[target_idx].conn.game_mode == 3
+        || slots[target_idx].conn.game_mode == 1 && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD && source_type_id != DAMAGE_TYPE_GENERIC_KILL
+    if spared || slots[target_idx].conn.is_dead || damage <= 0.0f32 {
         return false
     }
     if slots[target_idx].conn.hurt_cooldown > 0u8 {
@@ -145,7 +148,7 @@ pub fn apply_damage_to_player(
 /// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
 pub fn damage_taken(conn: ConnState, damage: f32, source_type_id: i32) -> f32 {
     let resisted: i32 = std.num.min(effect_level(conn, EFFECT_RESISTANCE), 5)
-    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
+    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE || source_type_id == DAMAGE_TYPE_OUT_OF_WORLD { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
     armor_absorb(conn, after, source_type_id)
 }
 
@@ -556,6 +559,9 @@ pub fn handle_player_perform_respawn(
     slots[actor_idx].conn.hurt_cooldown = 20u8
     slots[actor_idx].conn.food_ticks = 0u16
     slots[actor_idx].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+    slots[actor_idx].conn.air = MAX_AIR
+    slots[actor_idx].conn.fall_distance = 0.0f32
+    slots[actor_idx].conn.landed_fall = 0.0f32
     slots[actor_idx].conn.exhaustion = 0.0f32
     slots[actor_idx].conn.yaw = 0.0f32
     slots[actor_idx].conn.pitch = 0.0f32
@@ -626,6 +632,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     }
     step_hunger(mut slots, host)
     step_burning(mut slots, host)
+    step_environment(mut slots, host)
     if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
     step_mob_effects(mut slots, mut host)
 
@@ -662,7 +669,8 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             if !slots[si].active
                 || slots[si].conn.phase != ConnPhase.Play
                 || slots[si].conn.dimension != DIM_OVERWORLD
-                || slots[si].conn.game_mode != 0
+                || slots[si].conn.game_mode == 1
+                || slots[si].conn.game_mode == 3
                 || slots[si].conn.is_dead
                 || slots[si].conn.hurt_cooldown > 0u8
             {

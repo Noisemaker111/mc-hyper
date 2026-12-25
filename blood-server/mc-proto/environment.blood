@@ -1,0 +1,259 @@
+/// What the world around a player does to them: falling, drowning, suffocating, the void, and the
+/// blocks that hurt to touch. Fire and lava are `burning.blood`'s.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+namespace mc_proto
+
+/// @derived net/minecraft/world/damagesource/DamageTypes
+pub const DAMAGE_TYPE_CACTUS: i32 = 2
+pub const DAMAGE_TYPE_CAMPFIRE: i32 = 3
+pub const DAMAGE_TYPE_DROWN: i32 = 6
+pub const DAMAGE_TYPE_FALL: i32 = 9
+pub const DAMAGE_TYPE_HOT_FLOOR: i32 = 19
+pub const DAMAGE_TYPE_IN_WALL: i32 = 21
+pub const DAMAGE_TYPE_OUT_OF_WORLD: i32 = 30
+pub const DAMAGE_TYPE_SWEET_BERRY: i32 = 39
+
+/// @derived net/minecraft/world/entity/LivingEntity.getMaxAirSupply
+pub const MAX_AIR: i32 = 300
+
+/// The bits of `environment_facts_1211`, above the four that hold a water level.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
+priv const FACT_WATER: u16 = 15u16
+priv const FACT_SUFFOCATES: u16 = 16u16
+priv const FACT_CLIMBABLE: u16 = 32u16
+priv const FACT_COBWEB: u16 = 64u16
+priv const FACT_SOFT: u16 = 128u16
+priv const FACT_BED: u16 = 256u16
+priv const FACT_SLIME: u16 = 512u16
+priv const FACT_CACTUS: u16 = 1024u16
+priv const FACT_MAGMA: u16 = 2048u16
+priv const FACT_BERRIES: u16 = 4096u16
+priv const FACT_CAMPFIRE: u16 = 8192u16
+priv const FACT_SOUL_CAMPFIRE: u16 = 16384u16
+priv const FACT_BUBBLES: u16 = 32768u16
+
+priv const EFFECT_JUMP_BOOST: i32 = 7
+priv const EFFECT_WATER_BREATHING: i32 = 12
+priv const EFFECT_LEVITATION: i32 = 24
+priv const EFFECT_SLOW_FALLING: i32 = 27
+priv const EFFECT_CONDUIT_POWER: i32 = 28
+priv const ENCHANT_FROST_WALKER: i32 = 14
+priv const ENCHANT_RESPIRATION: i32 = 30
+
+/// Follows the fall a movement packet reports. Landing keeps the distance for the next tick to judge
+/// against the block underfoot.
+///
+/// @derived net/minecraft/world/entity/Entity.checkFallDamage
+pub fn track_fall(mut conn: ConnState, dy: f64, on_ground: bool) {
+    if on_ground {
+        if conn.fall_distance > conn.landed_fall { conn.landed_fall = conn.fall_distance }
+        conn.fall_distance = 0.0f32
+        conn.gliding = false
+    } else if dy < 0.0 {
+        conn.fall_distance += (0.0 - dy).to_f32()
+        // A gliding player who is not diving steeply has barely begun to fall.
+        if conn.gliding && dy > -0.5 && conn.fall_distance > 1.0f32 { conn.fall_distance = 1.0f32 }
+    }
+}
+
+priv fn facts_at(host: WorldHost, dim: u8, x: f64, y: f64, z: f64) -> u16 {
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    let state: u16 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+    environment_facts_1211(state)
+}
+
+/// Everything the cells the player's box overlaps hold.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+priv fn inside(host: WorldHost, conn: ConnState) -> u16 {
+    let height: f64 = if conn.sneaking { 1.5 } else { 1.8 }
+    let found: u16 = 0u16
+    for bx in floor_f64_i32(conn.x - 0.2999)..(floor_f64_i32(conn.x + 0.2999) + 1) {
+        for by in floor_f64_i32(conn.y + 0.001)..(floor_f64_i32(conn.y + height - 0.001) + 1) {
+            for bz in floor_f64_i32(conn.z - 0.2999)..(floor_f64_i32(conn.z + 0.2999) + 1) {
+                found = found | facts_at(host, conn.dimension, bx.to_f64(), by.to_f64(), bz.to_f64())
+            }
+        }
+    }
+    found
+}
+
+/// The block a standing player rests on: under their middle, or under a corner at an edge.
+///
+/// @derived net/minecraft/world/entity/Entity.getOnPos
+priv fn underfoot(host: WorldHost, conn: ConnState) -> u16 {
+    let y: f64 = conn.y - 0.2
+    let offsets: [(f64, f64); 5] = [(0.0, 0.0), (-0.29, -0.29), (-0.29, 0.29), (0.29, -0.29), (0.29, 0.29)]
+    for i in 0u64..5u64 {
+        let (dx, dz) = offsets[i]
+        let at = mc_world.BlockPos { x: floor_f64_i32(conn.x + dx), y: floor_f64_i32(y), z: floor_f64_i32(conn.z + dz) }
+        let state: u16 = host.get_block_in_dim(conn.dimension, at) catch { _ => mc_world.AIR_STATE }
+        if state != mc_world.AIR_STATE { return environment_facts_1211(state) }
+    }
+    0u16
+}
+
+priv fn frost_walker(conn: ConnState) -> bool {
+    !conn.armor[3].is_empty() && enchant_level(conn.armor[3].data, ENCHANT_FROST_WALKER) > 0
+}
+
+/// Three blocks fall free, one more for each level of jump boost; hay, honey and beds soften it, and
+/// slime takes it all from a player who is not sneaking.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
+priv fn fall_damage(conn: ConnState, distance: f32, ground: u16) -> i32 {
+    let softness: f32 = if (ground & FACT_SLIME) != 0u16 && !conn.sneaking {
+        0.0f32
+    } else if (ground & FACT_SOFT) != 0u16 {
+        0.2f32
+    } else {
+        1.0f32
+    }
+    let fallen: f32 = if (ground & FACT_BED) != 0u16 { distance * 0.5f32 } else { distance }
+    let past: f32 = (fallen - 3.0f32 - effect_level(conn, EFFECT_JUMP_BOOST).to_f32()) * softness
+    if past <= 0.0f32 { return 0 }
+    let whole: i32 = floor_f64_i32(past.to_f64())
+    if whole.to_f32() < past { whole + 1 } else { whole }
+}
+
+/// Whether the player's eyes are under water; a half-filled cell covers only its lower part.
+///
+/// @derived net/minecraft/world/entity/Entity.updateFluidOnEyes
+priv fn eyes_in_water(host: WorldHost, conn: ConnState, eye_y: f64) -> bool {
+    let facts: u16 = facts_at(host, conn.dimension, conn.x, eye_y, conn.z)
+    let level: u16 = facts & FACT_WATER
+    if level == 0u16 || (facts & FACT_BUBBLES) != 0u16 { return false }
+    if (facts_at(host, conn.dimension, conn.x, eye_y + 1.0, conn.z) & FACT_WATER) != 0u16 { return true }
+    eye_y - floor_f64_i32(eye_y).to_f64() < level.to_f64() / 9.0
+}
+
+/// Whether the player's head is inside a block that fills its cell.
+///
+/// @derived net/minecraft/world/entity/Entity.isInWall
+priv fn head_in_wall(host: WorldHost, conn: ConnState, eye_y: f64) -> bool {
+    let corners: [(f64, f64); 4] = [(-0.24, -0.24), (-0.24, 0.24), (0.24, -0.24), (0.24, 0.24)]
+    for i in 0u64..4u64 {
+        let (dx, dz) = corners[i]
+        if (facts_at(host, conn.dimension, conn.x + dx, eye_y, conn.z + dz) & FACT_SUFFOCATES) != 0u16 { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/network/syncher/SynchedEntityData$DataValue.write
+priv fn show_air(mut conn: ConnState, air: i32) {
+    if conn.air == air { return }
+    conn.air = air
+    let pkt = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut pkt, conn.entity_id)
+    pkt.push_byte(1u8)
+    write_varint(mut pkt, 1)
+    write_varint(mut pkt, air)
+    pkt.push_byte(0xffu8)
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, pkt.view_of())
+}
+
+/// Breath runs out under water, faster without Respiration, and drowning hurts each second after.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.decreaseAirSupply
+priv fn breathe(mut slots: Vec<SessionSlot>, si: u64, under: bool, drowning: bool) {
+    let air: i32 = slots[si].conn.air
+    let helped: bool = effect_level(slots[si].conn, EFFECT_WATER_BREATHING) > 0 || effect_level(slots[si].conn, EFFECT_CONDUIT_POWER) > 0
+    if !under || helped {
+        if air < MAX_AIR { show_air(mut slots[si].conn, std.num.min(air + 4, MAX_AIR)) }
+        return
+    }
+    let spared = false
+    let helmet: ItemStack = slots[si].conn.armor[0]
+    let level: i32 = if helmet.is_empty() { 0 } else { enchant_level(helmet.data, ENCHANT_RESPIRATION) }
+    if level > 0 {
+        let r = JavaRandom.new(slots[si].conn.entity_id * 31 + slots[si].conn.packets_in.to_u32().to_i32())
+        spared = java_next_int(mut r, level + 1) > 0
+    }
+    if !spared { air -= 1 }
+    if air <= -20 {
+        air = 0
+        if drowning { let _died: bool = apply_damage_to_player(mut slots, si, 2.0f32, DAMAGE_TYPE_DROWN, 0, "drowned") }
+    }
+    show_air(mut slots[si].conn, air)
+}
+
+/// @derived net/minecraft/world/entity/Entity.checkBelowWorld
+priv fn void_floor(dim: u8) -> f64 {
+    if dim == DIM_OVERWORLD { -128.0 } else { -64.0 }
+}
+
+priv fn harm(mut slots: Vec<SessionSlot>, si: u64, amount: f32, kind: i32, death: str) {
+    let _died: bool = apply_damage_to_player(mut slots, si, amount, kind, 0, death)
+}
+
+/// One tick of the world acting on every player.
+///
+/// @derived net/minecraft/world/entity/Entity.baseTick
+pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    let falls: bool = host.rules.is_on("fallDamage")
+    let drowning: bool = host.rules.is_on("drowningDamage")
+    let fire: bool = host.rules.is_on("fireDamage")
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
+        // A teleport ends a fall.
+        if slots[si].conn.teleport_id != slots[si].conn.fall_teleport {
+            slots[si].conn.fall_teleport = slots[si].conn.teleport_id
+            slots[si].conn.fall_distance = 0.0f32
+            slots[si].conn.landed_fall = 0.0f32
+        }
+        let landed: f32 = slots[si].conn.landed_fall
+        slots[si].conn.landed_fall = 0.0f32
+        let mode: i32 = slots[si].conn.game_mode
+        if mode != 3 && slots[si].conn.y < void_floor(slots[si].conn.dimension) {
+            harm(mut slots, si, 4.0f32, DAMAGE_TYPE_OUT_OF_WORLD, "fell out of the world")
+        }
+        if mode == 1 || mode == 3 {
+            slots[si].conn.fall_distance = 0.0f32
+            show_air(mut slots[si].conn, MAX_AIR)
+            continue
+        }
+        let body: u16 = inside(host, slots[si].conn)
+        let feet: u16 = facts_at(host, slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y + 0.001, slots[si].conn.z)
+        let cushioned: bool = (body & (FACT_WATER | FACT_COBWEB)) != 0u16 || (feet & FACT_CLIMBABLE) != 0u16
+            || slots[si].conn.flying || effect_level(slots[si].conn, EFFECT_SLOW_FALLING) > 0
+            || effect_level(slots[si].conn, EFFECT_LEVITATION) > 0
+        if cushioned {
+            slots[si].conn.fall_distance = 0.0f32
+            if (body & FACT_WATER) != 0u16 { slots[si].conn.gliding = false }
+        } else if landed > 0.0f32 && falls {
+            let lost: i32 = fall_damage(slots[si].conn, landed, underfoot(host, slots[si].conn))
+            if lost > 0 {
+                let how: str = if landed > 5.0f32 { "fell from a high place" } else { "hit the ground too hard" }
+                harm(mut slots, si, lost.to_f32(), DAMAGE_TYPE_FALL, how)
+            }
+        }
+
+        let swimming: bool = slots[si].conn.sprinting && (feet & FACT_WATER) != 0u16
+        let eye_y: f64 = slots[si].conn.y + (if swimming { 0.4 } else if slots[si].conn.sneaking { 1.27 } else { 1.62 })
+        let under: bool = eyes_in_water(host, slots[si].conn, eye_y)
+        breathe(mut slots, si, under, drowning)
+        if head_in_wall(host, slots[si].conn, eye_y) { harm(mut slots, si, 1.0f32, DAMAGE_TYPE_IN_WALL, "suffocated in a wall") }
+
+        if (body & FACT_CACTUS) != 0u16 { harm(mut slots, si, 1.0f32, DAMAGE_TYPE_CACTUS, "was pricked to death") }
+        // Berry thorns only catch someone moving through them.
+        let dx: f64 = slots[si].conn.x - slots[si].conn.env_x
+        let dz: f64 = slots[si].conn.z - slots[si].conn.env_z
+        slots[si].conn.env_x = slots[si].conn.x
+        slots[si].conn.env_z = slots[si].conn.z
+        if (body & FACT_BERRIES) != 0u16 && (dx * dx >= 0.000009 || dz * dz >= 0.000009) {
+            harm(mut slots, si, 1.0f32, DAMAGE_TYPE_SWEET_BERRY, "was poked to death by a sweet berry bush")
+        }
+        let heatproof: bool = !fire || effect_level(slots[si].conn, EFFECT_FIRE_RESISTANCE) > 0
+        if heatproof { continue }
+        if (body & (FACT_CAMPFIRE | FACT_SOUL_CAMPFIRE)) != 0u16 {
+            let heat: f32 = if (body & FACT_SOUL_CAMPFIRE) != 0u16 { 2.0f32 } else { 1.0f32 }
+            harm(mut slots, si, heat, DAMAGE_TYPE_CAMPFIRE, "went up in flames")
+        }
+        if slots[si].conn.on_ground && !slots[si].conn.sneaking && !frost_walker(slots[si].conn)
+            && (underfoot(host, slots[si].conn) & FACT_MAGMA) != 0u16 {
+            harm(mut slots, si, 1.0f32, DAMAGE_TYPE_HOT_FLOOR, "discovered the floor was lava")
+        }
+    }
+}
