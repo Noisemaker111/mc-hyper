@@ -31,6 +31,7 @@ export interface BotOptions {
   onConfiguration?: (name: string, payload: Buffer) => void;
   chunksPerTick: number; // what this client reports in chunk_batch_received (1.20.2+)
   log?: (msg: string) => void;
+  connect?: () => Socket; // a stand-in for the TCP socket (the drop-in's recorded session steps the wire itself)
 }
 
 export interface BotStats {
@@ -110,7 +111,7 @@ export class Bot {
 
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sock = connect({ host: this.o.host, port: this.o.port, noDelay: true });
+      this.sock = this.o.connect?.() ?? connect({ host: this.o.host, port: this.o.port, noDelay: true });
       this.sock.on("connect", () => {
         const host = this.o.forge ? `${this.o.host}\0FML3\0` : this.o.host;
         this.send("set_protocol", new Writer().varInt(this.table.protocol).str(host).u16(this.o.port).varInt(2), "handshaking");

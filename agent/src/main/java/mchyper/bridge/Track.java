@@ -39,8 +39,11 @@ public final class Track {
 
     /** Set by the agent when libmchyper.so loaded (or by tests); null leaves every sweep stock. */
     public static volatile Kernel kernel;
-    /** Sweeps over fewer entries stay stock: below Track 2's measured break-even the native call costs more than it saves. */
-    public static volatile int minEntries = 128;
+    /**
+     * Sweeps over fewer entries stay stock. Below this a sweep saves a few microseconds at best, while arming costs Java a second
+     * compilation of everything that touches an entity's position (measured in the recorded session, agent/session).
+     */
+    public static volatile int minEntries = 512;
     /** After this many masked sweeps a site whose loop called the update for fewer than 1/SPARSE_RATIO of its entries goes stock. */
     static final long SPARSE_AFTER = 64, SPARSE_RATIO = 8;
     /** Fault injection: shrink the bound to a quarter, a deliberately wrong mask the shadow must catch. */
@@ -50,6 +53,31 @@ public final class Track {
         TrackOps arm(Site s, Class<?> tracker, Object lookup, boolean forwardOnly) throws Exception;
         /** Arms pass 2 (TrackStore) for an armed site: watcher sets wrapped, position barrier in place. Returns what it hooked. */
         String arm2(Site s, Object firstEntry, Object player) throws Exception;
+        /** Does the slow part of both ahead of time, so arming itself takes no noticeable part of a tick. Runs on a thread of its own. */
+        void prepare(Site s, Class<?> tracker, Object lookup, Object firstEntry) throws Exception;
+    }
+    /** Prepare each site on a spare thread, once its sweeps reach half of minEntries; they run stock until that is done. Off in tests, which arm on the spot. */
+    public static volatile boolean ahead;
+
+    private static boolean prepared(final Site s, final Object first) {
+        if (s.ready) return true;
+        if (!s.preparing) {
+            s.preparing = true;
+            Thread t = new Thread("mc-hyper tracking set-up") {
+                @Override public void run() {
+                    try {
+                        armer.prepare(s, trackerClass(s, first), s.lookup, first);
+                    } catch (Throwable e) {
+                        Log.info("entity tracking: preparing " + s.outer + " ended early, arming will say why: " + e); // arm() meets the same reason
+                    } finally {
+                        s.ready = true;
+                    }
+                }
+            };
+            t.setDaemon(true);
+            t.start();
+        }
+        return false;
     }
     /** Pass 2 wanted (option trackPass=2, the default): positions and watcher bits kept by TrackStore instead of gathered per sweep. */
     public static volatile boolean pass2 = true;
@@ -60,6 +88,8 @@ public final class Track {
         public final String outer, t, u, udesc;
         volatile TrackOps ops;
         volatile boolean masked;            // ops include the mask accessors (the shape was proved on the loaded class)
+        boolean preparing;
+        volatile boolean ready;             // the slow part of arming is done
         volatile boolean tried;             // arming ran (masked says whether it worked)
         volatile String state = "waiting for the first sweep", detail;
         Class<?> tracker;
@@ -153,6 +183,7 @@ public final class Track {
         }
         if (filled > count) Arrays.fill(a, count, filled, null); // drop references a longer earlier sweep left
         filled = count;
+        if (ahead && !s.tried && count >= minEntries / 2 && !prepared(s, a[0])) { s.small++; return; }
         if (count < minEntries) { s.small++; return; }
         if (!s.tried) {
             if (!arm(s, a[0])) return;

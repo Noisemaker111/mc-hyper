@@ -322,7 +322,20 @@ public final class TrackSweep implements Opcodes {
     public static final Track.Armer ARMER = new Track.Armer() {
         @Override public String arm2(Track.Site s, Object first, Object player) throws Exception { return TrackSweep.arm2(s, first, player); }
 
+        private final Map<Integer, TrackOps> ahead = new ConcurrentHashMap<Integer, TrackOps>();
+
+        @Override public void prepare(Track.Site s, Class<?> tracker, Object lookup, Object first) throws Exception {
+            TrackOps ops = arm(s, tracker, lookup, false);
+            ahead.put(s.id, ops);
+            TrackShape.Spec spec = armed.get(s.id);
+            Object entity = ops.entity(first);
+            if (!Track.pass2 || spec.p2fail != null || entity == null || TrackPass2.inst == null) return;
+            barriers(spec, tracker.getClassLoader(), entity.getClass());
+        }
+
         @Override public TrackOps arm(Track.Site s, Class<?> tracker, Object lookup, boolean forwardOnly) throws Exception {
+            TrackOps done = forwardOnly ? null : ahead.remove(s.id);
+            if (done != null) return done;
             TrackShape.Spec spec = null;
             if (!forwardOnly) {
                 byte[] b = captured(tracker.getClassLoader(), s.t);
@@ -380,18 +393,8 @@ public final class TrackSweep implements Opcodes {
             if (pos != null && (Double.doubleToRawLongBits(ops.vx(pos)) != Double.doubleToRawLongBits(ops.ex(first))
                 || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
                 throw new Exception("the position accessors disagree on the first entry");
-            // the barrier sees writes of the entity's position reference; when the coordinates inside the position object are
-            // not final as defined (a mod's accessor strips final), their in-place writes need a barrier of their own
-            Class<?> posClass = Class.forName(spec.fxOwner.replace('/', '.'), false, s.tracker().getClassLoader());
-            String inPlace = null;
-            if (!finalField(posClass, spec.fx) || !finalField(posClass, spec.fz)) {
-                try {
-                    inPlace = TrackPass2.inPlace(spec, posClass);
-                } catch (Exception e) {
-                    throw new Exception(spec.fxOwner.replace('/', '.') + "'s coordinates are not final as defined, and their in-place writes cannot all be seen: " + e.getMessage());
-                }
-            }
-            String[] b = TrackPass2.barrier(spec, ent.getClass());
+            String[] b = barriers(spec, s.tracker().getClassLoader(), ent.getClass());
+            String inPlace = b[3];
             boolean ownerFixed = spec.owner == null || finalField(classes(s.tracker().getClassLoader()), spec.owner.owner, spec.owner.name, spec.owner.desc);
             mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1], ownerFixed);
             if (inPlace != null) {
@@ -404,6 +407,24 @@ public final class TrackSweep implements Opcodes {
             return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + (inPlace != null ? "; coordinates not final: " + inPlace : "")
                 + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
+    }
+
+    /** Puts the write barriers in place, or finds them there: TrackPass2.barrier's answer, then what was hooked in the position class or null. */
+    private static String[] barriers(TrackShape.Spec spec, ClassLoader loader, Class<?> entity) throws Exception {
+        // the barrier sees writes of the entity's position reference; when the coordinates inside the position object are
+        // not final as defined (a mod's accessor strips final), their in-place writes need a barrier of their own
+        Class<?> posClass = Class.forName(spec.fxOwner.replace('/', '.'), false, loader);
+        String inPlace = null;
+        if (!finalField(posClass, spec.fx) || !finalField(posClass, spec.fz)) {
+            try {
+                inPlace = TrackPass2.inPlace(spec, posClass);
+            } catch (Exception e) {
+                throw new Exception(spec.fxOwner.replace('/', '.') + "'s coordinates are not final as defined, and their in-place writes cannot all be seen: " + e.getMessage());
+            }
+        }
+        String[] b = Arrays.copyOf(TrackPass2.barrier(spec, entity), 4);
+        b[3] = inPlace;
+        return b;
     }
 
     static boolean declares(Class<?> c, String method) {

@@ -28,7 +28,7 @@ public final class Agent {
     static ServerMap serverMap;
     static String serverMapStatus = "off (no map= option)";
     static File out = new File("mc-hyper");
-    static long warmup = 1000, every = 64;
+    static long warmup = 16, every = 64;
     static boolean track = true;
     static int trackMin = -1;
     static int trackPass = 2;
@@ -87,6 +87,7 @@ public final class Agent {
             if (Bridge.defineHidden()) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
             Log.info("bridge classes: " + Bridge.hiddenStatus());
             if (!Bridge.active() && !backend.equals("off")) Log.say("ENGINE OFF, the game runs at stock speed: " + Bridge.status() + "; bridge classes " + Bridge.hiddenStatus());
+            if (Bridge.active() && fault == null) mchyper.bridge.Warm.start();
             if (!track) trackStatus = "off (track=off)";
             else if (!TrackSweep.supported()) trackStatus = "off: needs Java 15+ hidden classes, this is " + System.getProperty("java.version");
             else if (!Bridge.visibleFrom(null)) trackStatus = "off: bridge classes not defined (" + Bridge.hiddenStatus() + ")";
@@ -94,6 +95,7 @@ public final class Agent {
             else {
                 Track.useNative();
                 Track.armer = TrackSweep.ARMER;
+                Track.ahead = true;
                 Track.fault = fault != null && fault.contains("track");
                 if (trackMin >= 0) Track.minEntries = trackMin;
                 Track.pass2 = trackPass >= 2;

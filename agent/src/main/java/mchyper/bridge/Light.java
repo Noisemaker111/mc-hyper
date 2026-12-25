@@ -17,7 +17,7 @@ public final class Light {
 
     /** Queues shorter than this stay stock: loading a section costs more than propagating a few entries. */
     static final int MIN_ENTRIES = 64;
-    static final int MAX_SECTIONS = 4096, QUEUE = 1 << 20, SHAPES = 128, CLASSES = 256;
+    static final int MAX_SECTIONS = 4096, QUEUE = 1 << 20, SHAPES = 128, CLASSES = 256, BY_POSITION = 255;
     private static final Shadow SHADOW = Shadow.of("lighting.increase");
     /** Classes whose light code the patch proved unchanged, by binary name. */
     private static final Set<String> PROVED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -121,6 +121,7 @@ public final class Light {
         /** States whose faces have the same boxes occlude alike, so they share a shape index, and a class at equal opacity. */
         final Map<String, Integer> geometry = new HashMap<String, Integer>(), shapedClasses = new HashMap<String, Integer>();
         int nextClass = 16;
+        java.lang.reflect.Constructor<?> pos;
         final long[] drained = new long[2 * QUEUE / 4];
         final byte[] air = new byte[4096];
 
@@ -379,7 +380,9 @@ public final class Light {
         Method valueFor = method(palette.getClass(), "valueFor", 1);
         String layout = bits.getClass().getName();
         if (layout.equals("net.minecraft.util.ZeroBitStorage")) {
-            fill(s.cells, at, s.air, classOf(s, valueFor.invoke(palette, 0), level));
+            int only = classOf(s, valueFor.invoke(palette, 0), level);
+            if (only == BY_POSITION) throw new Unsupported("a section of nothing but blocks whose shape depends on their place");
+            fill(s.cells, at, s.air, only);
             return;
         }
         if (!layout.equals("net.minecraft.util.SimpleBitStorage")) throw new Unsupported("block storage " + layout);
@@ -392,6 +395,22 @@ public final class Light {
         LongBuffer to = s.raw.asLongBuffer();
         to.put(raw);
         if (LightNative.unpack(Native.address(s.raw), raw.length, width, Native.address(s.palette), 1 << width, Native.address(s.cells) + at, 4096) < 1) throw new Unsupported("Blood stopped inside the call");
+        boolean byPosition = false;
+        for (int id = 0; id < states; id++) byPosition |= s.palette.get(id) == (byte) BY_POSITION;
+        if (byPosition) positioned(s, at, x, index + (Integer) call(level, "getMinSection"), z, raw, width, palette, valueFor, level);
+    }
+
+    /** Blocks without a light cache (pointed dripstone, whose shape shifts from place to place) are asked where they stand, as the game asks them. */
+    private static void positioned(Scratch s, int at, int x, int y, int z, long[] raw, int width, Object palette, Method valueFor, Object level) throws Exception {
+        int perLong = 64 / width;
+        for (int i = 0; i < 4096; i++) {
+            if (s.cells.get(at + i) != (byte) BY_POSITION) continue;
+            Object state = valueFor.invoke(palette, (int) (raw[i / perLong] >>> i % perLong * width & (1L << width) - 1));
+            Object pos = s.pos.newInstance(x * 16 + (i & 15), y * 16 + (i >> 8), z * 16 + (i >> 4 & 15));
+            int opacity = Math.max(1, (Integer) call(state, "getLightBlock", level, pos));
+            if (opacity > 15) throw new Unsupported("light block " + opacity);
+            s.cells.put(at + i, (byte) opacity);
+        }
     }
 
     private static int classOf(Scratch s, Object state, Object level) throws Exception {
@@ -400,7 +419,13 @@ public final class Light {
         Object zero = field(method(state.getClass(), "getLightBlock", 2).getParameterTypes()[1], "ZERO").get(null);
         int opacity = Math.max(1, (Integer) call(state, "getLightBlock", level, zero));     // first: ModernFix fills the cache when a state is first asked
         // without a cache the game asks the block, which may answer differently by position
-        if (get(state, "cache") == null) throw new Unsupported("a block with a position-dependent shape: " + state);
+        if (get(state, "cache") == null) {
+            if ((Boolean) call(state, "canOcclude") && (Boolean) call(state, "useShapeForLightOcclusion")) throw new Unsupported("a block whose light-blocking faces depend on its place: " + state);
+            if ((Boolean) call(state, "hasBlockEntity")) throw new Unsupported("a block whose shape depends on what is stored in it: " + state);
+            if (s.pos == null) s.pos = zero.getClass().getConstructor(int.class, int.class, int.class);
+            s.classes.put(state, BY_POSITION);
+            return BY_POSITION;
+        }
         if (opacity > 15) throw new Unsupported("light block " + opacity);
         int c = opacity;
         if ((Boolean) call(state, "canOcclude") && (Boolean) call(state, "useShapeForLightOcclusion")) c = shaped(s, state, level, zero, opacity);
@@ -431,7 +456,7 @@ public final class Light {
         if (same != null) return same;
         Integer index = s.geometry.get(shapeKey);
         int c = s.nextClass;
-        if (c >= CLASSES || index == null && s.faces.size() >= SHAPES) {
+        if (c >= BY_POSITION || index == null && s.faces.size() >= SHAPES) {
             s.forget(); // the tables start over on the next call
             throw new Unsupported("more distinct occlusion shapes in one region than the tables hold");
         }

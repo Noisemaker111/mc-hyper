@@ -10,7 +10,7 @@ import mchyper.agent.Log;
 public final class Shadow {
     private static final Map<String, Shadow> ALL = new ConcurrentHashMap<String, Shadow>();
     /** Every call is verified until this many calls, then one in {@link #every}. */
-    static volatile long warmup = 1000, every = 64;
+    static volatile long warmup = 16, every = 64;
 
     public final String id;
     private volatile boolean disabled;

@@ -1,0 +1,453 @@
+// The drop-in's exit check: one recorded player session on a real 66-mod NeoForge server, replayed on plain Java and with the drop-in.
+//   bun agent/session.ts score [--json] [--fresh]   replays it on both sides at once and compares outcome and time per family;
+//                                         a result is kept by the hash of everything it depends on, --fresh measures again
+//   bun agent/session.ts control          plain Java alone against the recording (`dropin`: the drop-in alone)
+//   bun agent/session.ts record           plays the scripted player once on plain Java and writes agent/session/recording
+// What the server receives is byte for byte the recording; what it sends and saves is hashed and compared. See agent/session/README.md.
+import { $ } from "bun";
+import { createHash } from "node:crypto";
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { createServer, connect, type Socket } from "node:net";
+import { cpus, homedir, loadavg } from "node:os";
+import { basename, join, relative, resolve } from "node:path";
+import { gunzipSync, gzipSync, inflateSync } from "node:zlib";
+import { Bot, discoverServerNeoforgeChannels } from "../tools/bot/bot.ts";
+import { harvestModsDir } from "../tools/bot/harvest.ts";
+import { deserializeNfChannels, serializeNfChannels } from "../tools/bot/neoforge.ts";
+import packetTable from "../tools/bot/packets.json";
+import { offlineUuid, Reader } from "../tools/bot/proto.ts";
+import { jdk } from "../tools/lib/fetch.ts";
+import { script } from "./session/script.ts";
+
+const ROOT = resolve(import.meta.dir, ".."), HERE = join(import.meta.dir, "session"), RECORDING = join(HERE, "recording");
+const CACHE = join(homedir(), ".cache", "mc-hyper", "dropin-session"), BUILD = join(ROOT, "build", "session");
+const PLAYER = "SessionPlayer", VERSION = "1.21.1";
+const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex").slice(0, 16);
+const say = (m: string) => console.error(m);
+
+type Input = [tick: number, frames: string[]][];
+type Family = { id: string; calls: number; ms: number };
+interface Result {
+  packets: Record<string, { n: number; hash: string }>; // by packet type, in the order the client received them
+  ticks: string[]; // everything received, tick by tick: where two runs part
+  saved: Record<string, { n: number; hash: string }>; // by kind of saved data
+  savedEach: Record<string, string>;
+  families: Family[];
+  session: { ticks: number; serverMs: number; networkMs: number; wallMs: number; processMs: number; bytes: number };
+  tickMs: number[];
+}
+
+// ---- the server ---------------------------------------------------------------------------------------------------------------------------
+interface Pack { neoforge: string; mods: Record<string, string> }
+const pack = (): Pack => JSON.parse(readFileSync(join(HERE, "pack.json"), "utf8"));
+
+/** The pack's own files, found on this machine and checked by hash (once per file version). */
+function modFolder(): string {
+  const dir = process.env.MCHYPER_SESSION_MODS ?? join(homedir(), ".mmt", "packs", "atm10-8.7", "server", "mods");
+  const seenFile = join(CACHE, "mods-checked.json"), seen: Record<string, string> = existsSync(seenFile) ? JSON.parse(readFileSync(seenFile, "utf8")) : {};
+  const bad: string[] = [];
+  for (const [name, want] of Object.entries(pack().mods)) {
+    const file = join(dir, name);
+    if (!existsSync(file)) { bad.push(`${name}: missing`); continue; }
+    const s = statSync(file), stamp = `${file}:${s.size}:${s.mtimeMs}`;
+    const got = seen[stamp] ??= createHash("sha256").update(readFileSync(file)).digest("hex");
+    if (got !== want) bad.push(`${name}: not the recorded version`);
+  }
+  mkdirSync(CACHE, { recursive: true });
+  writeFileSync(seenFile, JSON.stringify(seen));
+  if (bad.length) throw new Error(`the session needs the ATM10 8.7 server's mods in ${dir} (or MCHYPER_SESSION_MODS):\n  ${bad.slice(0, 8).join("\n  ")}`);
+  return dir;
+}
+
+function serverFolder(side: string): string {
+  const dir = join(CACHE, side), mods = modFolder(), libraries = join(mods, "..", "libraries");
+  if (!existsSync(join(libraries, "net/neoforged/neoforge", pack().neoforge))) throw new Error(`no NeoForge ${pack().neoforge} in ${libraries}`);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  symlinkSync(resolve(libraries), join(dir, "libraries"));
+  for (const name of Object.keys(pack().mods)) symlinkSync(resolve(mods, name), join(dir, "mods", name));
+  const id = offlineUuid(PLAYER).toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
+  mkdirSync(join(dir, "config"));
+  writeFileSync(join(dir, "config", "fml.toml"), "maxThreads = 1\n"); // mods load one after the other: their registration order is part of the outcome
+  writeFileSync(join(dir, "eula.txt"), "eula=true\n");
+  writeFileSync(join(dir, "ops.json"), JSON.stringify([{ uuid: id, name: PLAYER, level: 4, bypassesPlayerLimit: false }]));
+  return dir;
+}
+
+const PROPERTIES = (port: number) => Object.entries({
+  "server-port": port, "server-ip": "127.0.0.1", "online-mode": false, "level-seed": 12345, "view-distance": 4, "simulation-distance": 4, gamemode: "creative", difficulty: "normal",
+  "allow-flight": true, "spawn-protection": 0, "network-compression-threshold": 256, "max-tick-time": -1, "region-file-compression": "deflate", "enforce-secure-profile": false, "sync-chunk-writes": false,
+}).map(([k, v]) => `${k}=${v}\n`).join("");
+
+/** The deterministic core (inside java.base) and its agent, for the JDK that runs both sides. */
+async function harness(): Promise<{ base: string; agent: string; java: string }> {
+  const java = jdk(21), bin = join(java, ".."), libs = join(modFolder(), "..", "libraries", "org/ow2/asm");
+  const asm = ["asm", "asm-tree", "asm-commons", "asm-analysis"].map((a) => { const v = readdirSync(join(libs, a)).sort((x, y) => x.localeCompare(y, "en", { numeric: true })).at(-1)!; return join(libs, a, v, `${a}-${v}.jar`); }).join(":");
+  const src = ["java/PatchBase.java", "java/SessionAgent.java", "base/java/util/SessionCore.java", "base/java/util/SessionHash.java"].map((f) => join(HERE, f));
+  const dir = join(BUILD, sha(src.map((f) => readFileSync(f, "utf8")).join("\0") + java + asm)), base = join(dir, "base"), agent = join(dir, "agent.jar");
+  if (!existsSync(agent)) {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(join(dir, "classes"), { recursive: true });
+    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${join(HERE, "base")} -d ${base} ${src.slice(2)}`.quiet();
+    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${base} -cp ${asm} -d ${join(dir, "classes")} ${src[0]} ${src[1]}`.quiet();
+    await $`${java} -cp ${join(dir, "classes")}:${asm} PatchBase ${base}`.quiet();
+    writeFileSync(join(dir, "mf"), "Premain-Class: SessionAgent\nCan-Retransform-Classes: true\n");
+    await $`${join(bin, "jar")} cfm ${agent} ${join(dir, "mf")} -C ${join(dir, "classes")} .`.quiet();
+  }
+  return { base, agent, java };
+}
+
+const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
+
+// ---- one replay ---------------------------------------------------------------------------------------------------------------------------
+/** Whole frames (length prefix included) out of a byte stream. */
+class Frames {
+  private pending = Buffer.alloc(0);
+  bytes = 0;
+  readonly all: Buffer[] = [];
+  feed(d: Buffer) {
+    this.bytes += d.length;
+    let buf = this.pending.length ? Buffer.concat([this.pending, d]) : d;
+    for (;;) {
+      let len = 0, p = 0, done = false;
+      while (p < buf.length && !done) { len |= (buf[p] & 0x7f) << (7 * p); done = !(buf[p++] & 0x80); }
+      if (!done || buf.length < p + len) break;
+      this.all.push(Buffer.from(buf.subarray(0, p + len)));
+      buf = buf.subarray(p + len);
+    }
+    this.pending = Buffer.from(buf);
+  }
+}
+
+class Digest {
+  private state = "login";
+  private threshold = -1;
+  private types = new Map<string, { n: number; h: ReturnType<typeof createHash> }>();
+  private names: Record<string, Record<number, string>> = {};
+  private tick = createHash("sha256");
+  ticks: string[] = [];
+  constructor(private log?: number, private bodies?: number) {
+    for (const [s, dirs] of Object.entries<any>((packetTable as any)[VERSION].states)) this.names[s] = Object.fromEntries(Object.entries(dirs.toClient ?? {}).map(([n, id]) => [id as number, n]));
+  }
+  private at = 0;
+  packet(tick: number, frame: Buffer) {
+    const r = new Reader(frame);
+    r.varInt();
+    let body = frame.subarray(r.off);
+    if (this.threshold >= 0) { const n = r.varInt(); body = n ? inflateSync(frame.subarray(r.off)) : frame.subarray(r.off); if (n && body.length !== n) throw new Error("a packet inflates to the wrong length"); }
+    const p = new Reader(body);
+    const name = this.names[this.state]?.[p.varInt()] ?? "unknown";
+    let id = `${this.state}.${name}`;
+    if (name === "custom_payload") id += `.${p.str()}`;
+    if (name === "compress") this.threshold = p.varInt();
+    if (name === "success") this.state = "configuration";
+    if (this.state === "configuration" && name === "finish_configuration") this.state = "play";
+    if (name === "start_configuration") this.state = "configuration";
+    const h = sha(body);
+    let t = this.types.get(id);
+    if (!t) this.types.set(id, (t = { n: 0, h: createHash("sha256") }));
+    t.n++;
+    t.h.update(h);
+    this.tick.update(h);
+    if (this.log !== undefined) { writeSync(this.log, `${tick} ${id} ${body.length} ${h} ${this.at}\n`); writeSync(this.bodies!, body); this.at += body.length; }
+  }
+  endTick() { this.ticks.push(this.tick.digest("hex").slice(0, 8)); this.tick = createHash("sha256"); }
+  packets() { return Object.fromEntries([...this.types].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, t]) => [k, { n: t.n, hash: t.h.copy().digest("hex").slice(0, 16) }])); }
+}
+
+/** Boots the server, steps it tick by tick against the recorded input (or the scripted player), stops it and reads what it saved. */
+async function run(side: string, dropin: string | undefined, input: Input | undefined): Promise<Result & { input: Input }> {
+  const h = await harness(), dir = serverFolder(side), port = await freePort();
+  writeFileSync(join(dir, "server.properties"), PROPERTIES(port));
+  const log = openSync(join(dir, "packets.log"), "w"), bodies = openSync(join(dir, "packets.bin"), "w");
+  const digest = new Digest(log, bodies), frames = new Frames(), families: Family[] = [], tickMs: number[] = [], recorded: Input = [];
+  const given = new Map(input ?? []), last = input?.at(-1)?.[0]; // the last entry is the empty tick on which the player leaves
+  let session: Result["session"] | undefined, game: Socket | undefined, sent = 0, seen = 0, leftAt: number | undefined, wake: (() => void) | undefined, closed = "";
+
+  // The scripted player only runs while recording: it answers what the server says and adds its own moves.
+  let out: Buffer[] = [];
+  const heard: Record<string, () => void> = {};
+  const fake = { on(e: string, f: () => void) { heard[e] = f; return fake; }, write(b: Buffer) { out.push(Buffer.from(b)); }, destroy() {} } as unknown as Socket;
+  const bot = input ? undefined : new Bot({
+    host: "127.0.0.1", port: 25565, name: PLAYER, version: VERSION, viewDistance: 4, chunksPerTick: 25, connect: () => fake,
+    neoforge: deserializeNfChannels(JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")).channels), adhocChannels: JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")).adhoc,
+  });
+  if (bot) bot.onClose = (why) => { closed = why; };
+  const START = 20;
+  let step = 0;
+
+  const until = async (n: number) => { while (frames.all.length < n && !closed) await new Promise<void>((go) => { wake = go; }); };
+  const t0 = performance.now();
+  const link = createServer();
+  const done = new Promise<void>((finish, fail) => {
+    link.on("connection", (c) => {
+      let text = "";
+      const lines: string[] = [];
+      let busy = false;
+      c.on("error", () => {});
+      c.on("data", (d) => { text += d; const l = text.split("\n"); text = l.pop()!; lines.push(...l); if (!busy) { busy = true; pump().then(() => { busy = false; }, fail); } });
+      const pump = async () => { for (let l; (l = lines.shift()) !== undefined; ) await line(l); };
+      const line = async (l: string) => {
+        const p = l.split(" ");
+        if (p[0] === "N") return say(`  ${side}: ${l.slice(2)} (${((performance.now() - t0) / 1000).toFixed(0)} s)`);
+        if (p[0] === "F") return void families.push({ id: p[1], calls: +p[2], ms: +p[3] / 1e6 });
+        if (p[0] === "E") {
+          session = { ticks: tickMs.length, serverMs: +p[1] / 1e6, networkMs: +p[2] / 1e6, wallMs: +p[3] / 1e6, processMs: +p[4] / 1e6, bytes: frames.bytes };
+          c.write("\n");
+          return finish();
+        }
+        const tick = +p[1];
+        if (leftAt === undefined) await until(+p[2] - seen);
+        if (closed && leftAt === undefined) throw new Error(`${side}: the server closed the player's connection at tick ${tick}: ${closed}`);
+        if (game) tickMs.push(+p[3] / 1e6);
+        const fresh = frames.all.splice(0);
+        seen += fresh.length;
+        for (const f of fresh) digest.packet(tick, f);
+        digest.endTick();
+        let answer: Buffer[] = [], stop = false;
+        if (input) { answer = (given.get(tick) ?? []).map((b) => Buffer.from(b, "base64")); stop = tick === last; }
+        else if (tick >= START && leftAt === undefined) {
+          if (tick === START) { const up = bot!.start(); heard.connect(); await up; }
+          for (const f of fresh) bot!.framer.feed(f);
+          if (closed) throw new Error(`the player left at tick ${tick}: ${closed}`);
+          if (bot!.spawned) stop = script(bot!, step++) === "stop";
+          answer = out;
+          out = [];
+          if (answer.length && !stop) recorded.push([tick, answer.map((b) => b.toString("base64"))]);
+        }
+        if (leftAt !== undefined) return void c.write(tick >= leftAt + 5 ? "S\n" : `G ${sent}\n`);
+        if (stop) {
+          if (!input) recorded.push([tick, []]);
+          leftAt = tick;
+          game!.destroy();
+          return void c.write(`G ${sent} left\n`);
+        }
+        if (answer.length && !game) {
+          game = connect({ host: "127.0.0.1", port, noDelay: true });
+          game.on("data", (d) => { frames.feed(d); wake?.(); });
+          game.on("error", (e) => { closed ||= e.message; wake?.(); });
+          game.on("close", () => { closed ||= "closed"; wake?.(); });
+          await new Promise<void>((go) => game!.once("connect", go));
+        }
+        for (const b of answer) game!.write(b);
+        sent += answer.length;
+        c.write(`G ${sent}\n`);
+      };
+    });
+  });
+  const control = await new Promise<number>((go) => link.listen(0, "127.0.0.1", () => go((link.address() as any).port)));
+  const args = [
+    "-Xms5G", "-Xmx5G", `--patch-module=java.base=${h.base}`, "-Xshare:auto", `-Dsession.port=${control}`, "-Djava.util.concurrent.ForkJoinPool.common.parallelism=0",
+    "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=9", // no mod fetches anything
+    ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
+    ...(dropin ? [`-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
+    `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",
+  ];
+  const console_ = openSync(join(dir, "server.log"), "w");
+  const server = Bun.spawn([h.java, ...args], { cwd: dir, stdin: "pipe", stdout: console_, stderr: console_ });
+  const died = server.exited.then((code) => { if (!session) throw new Error(`${side}: the server exited (${code}) before the session ended; see ${join(dir, "server.log")}\n${readFileSync(join(dir, "server.log"), "utf8").split("\n").slice(-12).join("\n")}`); });
+  try { await Promise.race([done, died]); await server.exited; } catch (e) { server.kill("SIGKILL"); throw e; } finally { game?.destroy(); link.close(); closeSync(console_); closeSync(log); closeSync(bodies); }
+  const s = readSaved(join(dir, "world"));
+  return { packets: digest.packets(), ticks: digest.ticks, ...s, families, session: session!, tickMs, input: input ?? recorded };
+}
+
+// ---- what was saved ------------------------------------------------------------------------------------------------------------------------
+/** NBT with every compound's names in order: two saves of the same data are the same bytes. */
+function canonical(raw: Buffer): Buffer {
+  let o = 0;
+  const SIZE = [0, 1, 2, 4, 8, 4, 8];
+  const value = (t: number): Buffer => {
+    const s = o;
+    if (t <= 6) { o += SIZE[t]; return raw.subarray(s, o); }
+    if (t === 8) { o += 2 + raw.readUInt16BE(o); return raw.subarray(s, o); }
+    if (t === 7 || t === 11 || t === 12) { o += 4 + raw.readInt32BE(o) * (t === 7 ? 1 : t === 11 ? 4 : 8); return raw.subarray(s, o); }
+    if (t === 9) {
+      const et = raw[o], n = raw.readInt32BE(o + 1);
+      o += 5;
+      const parts = [raw.subarray(s, o)];
+      for (let i = 0; i < n; i++) parts.push(value(et));
+      return Buffer.concat(parts);
+    }
+    if (t !== 10) throw new Error(`bad NBT tag ${t}`);
+    const all: [string, Buffer][] = [];
+    for (;;) {
+      const ct = raw[o], from = o++;
+      if (ct === 0) break;
+      o += 2 + raw.readUInt16BE(o);
+      const name = raw.subarray(from, o);
+      all.push([name.toString("latin1", 3), Buffer.concat([name, value(ct)])]);
+    }
+    all.sort(([a], [b]) => (a < b ? -1 : 1));
+    return Buffer.concat([...all.map(([, b]) => b), Buffer.of(0)]);
+  };
+  const root = raw[o++];
+  o += 2 + raw.readUInt16BE(o);
+  return value(root);
+}
+
+function readSaved(world: string): Pick<Result, "saved" | "savedEach"> {
+  const each: Record<string, string> = {}, kinds: Record<string, string[]> = {};
+  const put = (kind: string, id: string, b: Buffer) => { const h = sha(b); each[`${kind} ${id}`] = h; (kinds[kind] ??= []).push(`${id} ${h}`); };
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const file = join(dir, e.name), rel = relative(world, file);
+      if (e.isDirectory()) { walk(file); continue; }
+      if (e.name === "session.lock" || e.name.endsWith("_old") || e.name.endsWith(".mcc")) continue;
+      if (e.name.endsWith(".mca")) {
+        const b = readFileSync(file), [, rx, rz] = e.name.split(".").map(Number), kind = relative(world, dir).replaceAll("/", ".");
+        for (let i = 0; b.length >= 8192 && i < 1024; i++) {
+          const at = (b.readUInt32BE(i * 4) >>> 8) * 4096;
+          if (!at) continue;
+          if (b[at + 4] !== 2) throw new Error(`${rel}: chunk stored as ${b[at + 4]}, expected zlib`);
+          put(kind, `${rx * 32 + (i & 31)},${rz * 32 + (i >> 5)}`, canonical(inflateSync(b.subarray(at + 5, at + 4 + b.readUInt32BE(at)))));
+        }
+      } else if (/\.dat$|\.nbt$/.test(e.name)) {
+        const b = readFileSync(file);
+        put(rel.includes("playerdata") ? "player" : rel === "level.dat" ? "level" : "data", rel, canonical(b[0] === 0x1f ? gunzipSync(b) : b));
+      } else put("files", rel, readFileSync(file));
+    }
+  };
+  walk(world);
+  return { savedEach: each, saved: Object.fromEntries(Object.entries(kinds).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, { n: v.length, hash: sha(v.sort().join("\n")) }])) };
+}
+
+// ---- commands -----------------------------------------------------------------------------------------------------------------------------
+function differences(a: Outcome, b: Outcome): string[] {
+  const out: string[] = [];
+  const part = a.ticks.findIndex((t, i) => t !== b.ticks[i]);
+  if (part >= 0 || a.ticks.length !== b.ticks.length) out.push(`first different tick: ${part} of ${a.ticks.length} and ${b.ticks.length}`);
+  for (const what of ["packets", "saved"] as const) for (const k of new Set([...Object.keys(a[what]), ...Object.keys(b[what])]))
+    if (a[what][k]?.hash !== b[what][k]?.hash) {
+      const parts = what === "saved" ? Object.keys({ ...a.savedEach, ...b.savedEach }).filter((e) => e.startsWith(k + " ") && a.savedEach[e] !== b.savedEach[e]) : [];
+      out.push(`${what} ${k}: ${a[what][k]?.n ?? 0} and ${b[what][k]?.n ?? 0}${parts.length ? `, ${parts.length} differ: ${parts.slice(0, 3).map((e) => e.slice(k.length + 1)).join(" ")}` : ""}`);
+    }
+  return out;
+}
+
+const table = (a: Result, b: Result, an: string, bn: string) => {
+  const row = (id: string, calls: string, x: number, y: number) => console.log(`${id.padEnd(20)} ${calls.padStart(9)} ${x.toFixed(1).padStart(11)} ${y.toFixed(1).padStart(11)} ${(x / y).toFixed(2).padStart(8)}x`);
+  console.log(`${"CPU ms".padEnd(20)} ${"calls".padStart(9)} ${an.padStart(11)} ${bn.padStart(11)} ${"speed-up".padStart(9)}`);
+  for (const f of a.families) row(f.id, String(f.calls), f.ms, b.families.find((g) => g.id === f.id)?.ms ?? NaN);
+  row("server thread", `${a.session.ticks} t`, a.session.serverMs, b.session.serverMs);
+  row("network threads", "", a.session.networkMs, b.session.networkMs);
+  row("whole process", "", a.session.processMs, b.session.processMs); // with garbage collection, compiling and the drop-in's own threads
+  row("wall clock", "", a.session.wallMs, b.session.wallMs);
+};
+
+const load = (): Input => JSON.parse(gunzipSync(readFileSync(join(RECORDING, "input.json.gz"))).toString());
+type Outcome = Pick<Result, "packets" | "ticks" | "saved" | "savedEach">;
+const outcome = (): Outcome => JSON.parse(gunzipSync(readFileSync(join(RECORDING, "outcome.json.gz"))).toString());
+
+/** What the drop-in says it did: a session that matches because the engine was off proves nothing. */
+interface Engine { id: string; state: string; calls: number; verified: number; mismatches: number; stockFallbacks: number }
+const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(CACHE, side, "mc-hyper", "manifest.json"), "utf8")).shadow;
+
+/** Named here, not read from the run: an engine that never started, or a family nobody timed, must count as failed. */
+const ENGINES = ["chunk-load", "chunk-save", "deflate", "entity-tracking", "inflate", "lighting.increase", "nbt-load", "nbt-save", "worldgen-chunks.climate-search", "worldgen-chunks.terrain"];
+const FAMILIES = ["packet-compress", "packet-decompress", "entity-tracking", "chunk-load", "chunk-save", "lighting", "terrain", "biomes"];
+
+interface Score { at: string; load: number; plain: Result; dropin: Result; engines: Engine[]; plainDiffers: string[]; dropinDiffers: string[] }
+
+/** Everything a score depends on, except the clock. */
+function scoreKey(): string {
+  const files = Bun.spawnSync(["git", "ls-files", "-co", "--exclude-standard", "--", "agent", "blood-dropin", "tools/bot"], { cwd: ROOT }).stdout.toString().split("\n")
+    .filter((f) => f && !f.endsWith(".md") && !f.startsWith("agent/bench/") && !f.startsWith("agent/src/test/") && existsSync(join(ROOT, f))).sort();
+  return sha(files.map((f) => `${f} ${sha(readFileSync(join(ROOT, f)))}`).join("\n") + ["MCHYPER_JAR", "MCHYPER_SESSION_OPTIONS", "MCHYPER_SESSION_JAVA"].map((v) => process.env[v] ?? "").join("\0"));
+}
+
+function features(s: Score): { id: string; pass: boolean }[] {
+  const want = outcome(), out: { id: string; pass: boolean }[] = [{ id: "control.plain-java-repeats-the-recording", pass: s.plainDiffers.length === 0 }];
+  for (const [k, p] of Object.entries(want.packets)) out.push({ id: `packets.${k}`, pass: s.dropin.packets[k]?.hash === p.hash });
+  for (const [k, p] of Object.entries(want.saved)) out.push({ id: `saved.${k}`, pass: s.dropin.saved[k]?.hash === p.hash });
+  out.push({ id: "outcome.nothing-else-differs", pass: s.dropinDiffers.length === 0 });
+  for (const id of ENGINES) out.push({ id: `engine.${id}`, pass: s.engines.some((e) => e.id === id && e.state === "active" && e.calls > 0 && e.mismatches === 0) });
+  const ms = (r: Result, id: string) => r.families.find((f) => f.id === id)?.ms ?? 0;
+  const faster = (id: string, plain: number, dropin: number) => out.push({ id: `faster.${id}`, pass: dropin > 0 && dropin < plain });
+  for (const id of FAMILIES) faster(id, ms(s.plain, id), ms(s.dropin, id));
+  faster("server-thread", s.plain.session.serverMs, s.dropin.session.serverMs);
+  faster("network-threads", s.plain.session.networkMs, s.dropin.session.networkMs);
+  faster("whole-process", s.plain.session.processMs, s.dropin.session.processMs);
+  return out;
+}
+
+/** The jar under test: built from this checkout, unless MCHYPER_JAR names another. */
+async function dropinJar(): Promise<string> {
+  if (process.env.MCHYPER_JAR) return resolve(process.env.MCHYPER_JAR);
+  await $`${process.execPath} ${join(import.meta.dir, "build.ts")} build`.quiet();
+  return join(ROOT, "build", "mc-hyper.jar");
+}
+
+const cmd = process.argv[2];
+if (cmd === "record") {
+  const r = await run("record", undefined, undefined);
+  mkdirSync(RECORDING, { recursive: true });
+  writeFileSync(join(RECORDING, "input.json.gz"), gzipSync(JSON.stringify(r.input), { level: 9 }));
+  const { packets, ticks, saved, savedEach } = r;
+  writeFileSync(join(RECORDING, "outcome.json.gz"), gzipSync(JSON.stringify({ packets, ticks, saved, savedEach }), { level: 9 }));
+  console.log(`recorded ${r.session.ticks} ticks, ${r.input.reduce((n, [, f]) => n + f.length, 0)} packets in, ${Object.values(r.packets).reduce((n, p) => n + p.n, 0)} out, ${(r.session.wallMs / 1000).toFixed(1)} s; load ${loadavg()[0].toFixed(1)}`);
+  table(r, r, "plain", "plain");
+} else if (cmd === "control" || cmd === "dropin") {
+  const { input: _, ...r } = await run(cmd, cmd === "dropin" ? await dropinJar() : undefined, load());
+  console.log(differences(outcome(), r).join("\n") || `${cmd === "dropin" ? "the drop-in" : "plain Java"} repeats the recording exactly`);
+  if (cmd === "dropin") for (const e of engines(cmd)) if (e.mismatches || e.state !== "active") console.log(`${e.id}: ${e.state}, ${e.mismatches} wrong`);
+  table(r, r, cmd, cmd);
+} else if (cmd === "score") {
+  const json = process.argv.includes("--json"), kept = join(CACHE, "scores", `${scoreKey()}.json`);
+  let s: Score;
+  if (existsSync(kept) && !process.argv.includes("--fresh")) s = JSON.parse(readFileSync(kept, "utf8"));
+  else {
+    const jar = await dropinJar(), input = load(), busy = loadavg()[0];
+    // A side that derails (its answers no longer fit what the recorded player sent) or crashes has an outcome too: a wrong one.
+    let broke = false;
+    const side = async (name: string, jar?: string): Promise<[Result, string[]]> => {
+      try {
+        const { input: _, ...r } = await run(name, jar, input);
+        return [r, differences(outcome(), r)];
+      } catch (e: any) {
+        broke = true;
+        return [{ packets: {}, ticks: [], saved: {}, savedEach: {}, families: [], tickMs: [], session: { ticks: 0, serverMs: 0, networkMs: 0, wallMs: 0, processMs: 0, bytes: 0 } }, [`did not finish: ${e.message}`]];
+      }
+    };
+    const [[plain, plainDiffers], [dropin, dropinDiffers]] = await Promise.all([side("plain"), side("dropin", jar)]);
+    s = { at: new Date().toISOString(), load: busy, plain, dropin, engines: existsSync(join(CACHE, "dropin", "mc-hyper", "manifest.json")) ? engines("dropin") : [], plainDiffers, dropinDiffers };
+    mkdirSync(join(CACHE, "scores"), { recursive: true });
+    if (!broke) writeFileSync(kept, JSON.stringify(s)); // a crash may be the machine's: measure again next time
+  }
+  const all = features(s), matched = all.filter((f) => f.pass).length;
+  say(`measured ${s.at} on ${cpus().length} threads at load ${s.load.toFixed(1)}, both sides at the same time`);
+  if (json) console.log(JSON.stringify({ product: "Hyper MC drop-in", matched, total: all.length, features: all }));
+  else {
+    const n = (r: Result) => Object.values(r.packets).reduce((k, p) => k + p.n, 0);
+    console.log(`plain Java against the recording: ${s.plainDiffers.join("; ") || `identical, ${n(s.plain)} packets and ${Object.keys(s.plain.savedEach).length} saved records`}`);
+    console.log(`drop-in against the recording:    ${s.dropinDiffers.join("; ") || `identical, ${n(s.dropin)} packets and ${Object.keys(s.dropin.savedEach).length} saved records`}\n`);
+    table(s.plain, s.dropin, "plain Java", "drop-in");
+    console.log(`\n${"engine".padEnd(34)} ${"calls".padStart(9)} ${"compared".padStart(9)} ${"wrong".padStart(6)} ${"left to the game".padStart(17)}`);
+    for (const e of s.engines) console.log(`${e.id.padEnd(34)} ${String(e.calls).padStart(9)} ${String(e.verified).padStart(9)} ${String(e.mismatches).padStart(6)} ${String(e.stockFallbacks).padStart(17)}`);
+    console.log(`\n${matched} of ${all.length} features pass${matched < all.length ? `; not: ${all.filter((f) => !f.pass).map((f) => f.id).join(", ")}` : ""}`);
+  }
+  if (!json && matched < all.length) process.exitCode = 1;
+} else if (cmd === "channels") {
+  // Which network channels a real client of this pack would declare: asked once of the running server, kept in channels.json.
+  const dir = serverFolder("channels"), port = await freePort(), log = openSync(join(dir, "server.log"), "w"), text = () => readFileSync(join(dir, "server.log"), "utf8");
+  writeFileSync(join(dir, "server.properties"), PROPERTIES(port));
+  const server = Bun.spawn([jdk(21), "-Xmx5G", `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui"], { cwd: dir, stdin: "pipe", stdout: log, stderr: log });
+  try {
+    while (!text().includes("Done (")) { if (server.exitCode !== null) throw new Error("the server died"); await Bun.sleep(500); }
+    say("server up");
+    const channels = await discoverServerNeoforgeChannels("127.0.0.1", port, VERSION, say, harvestModsDir(join(dir, "mods"))), adhoc: string[] = [];
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const bot = new Bot({ host: "127.0.0.1", port, name: PLAYER, version: VERSION, viewDistance: 4, chunksPerTick: 25, neoforge: channels, adhocChannels: adhoc, log: say });
+      const from = text().length;
+      await bot.start();
+      const t0 = Date.now();
+      let blocked: string | undefined;
+      while (!bot.spawned && !bot.closed && !blocked && Date.now() - t0 < 30_000) { await Bun.sleep(200); blocked = text().slice(from).match(/Payload ([a-z0-9_.:/-]+) may not be sent to the client/)?.[1]; }
+      say(`attempt ${attempt}: ${bot.spawned ? "joined" : blocked ? `needs ${blocked}` : bot.closeReason || "no answer"}`);
+      bot.close("done");
+      if (!blocked) { if (!bot.spawned) throw new Error("the player could not join"); break; }
+      adhoc.push(blocked);
+      await Bun.sleep(500);
+    }
+    writeFileSync(join(HERE, "channels.json"), JSON.stringify({ channels: serializeNfChannels(channels), adhoc }));
+  } finally { server.kill("SIGKILL"); }
+} else throw new Error("say record, control or score");
