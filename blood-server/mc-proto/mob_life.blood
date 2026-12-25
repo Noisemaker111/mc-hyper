@@ -33,6 +33,7 @@ priv fn mob_sound_source(kind: u8) -> i32 {
 /// @derived net/minecraft/world/entity/LivingEntity.playHurtSound
 pub fn mob_cries(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, what: str) {
     let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
     let kind: u8 = mv.kind[mi]
     let loud: f32 = if kind == mc_tick.MOB_KIND_COW || kind == mc_tick.MOB_KIND_WOLF { 0.4f32 } else { 1.0f32 }
     play_named(mut slots, DIM_OVERWORLD, "entity.${mc_tick.mob_kind_name(kind)}.$what", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, 1.0f32, 0)
@@ -163,6 +164,31 @@ priv fn show_aggressive(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, on: bool
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv const FIRST_TICK_TOLD_AT: u32 = 2u32
+
+/// What some kinds change of themselves on their first tick: an allay may have a double, a bat lets go
+/// of the ceiling, and a fireball burns.
+///
+/// @derived net/minecraft/world/entity/animal/allay/Allay.updateDuplicationCooldown
+/// @derived net/minecraft/world/entity/ambient/Bat.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
+priv fn tell_first_tick(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, name: str) {
+    let (index, serializer, value): (u8, i32, u8) = match name {
+        "allay" => (17u8, 8, 1u8),
+        "bat" => (16u8, 0, 0u8),
+        "fireball" | "small_fireball" => (0u8, 0, 1u8),
+        _ => return,
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(index)
+    write_varint(mut out, serializer)
+    out.push_byte(value)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
 /// One tick of what clients hear and see of every mob.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tick
@@ -190,14 +216,16 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             remove_mob_at(mut slots, mut host, mi)
             continue
         }
+        if mv.lived[mi] == FIRST_TICK_TOLD_AT { tell_first_tick(mut slots, mi, eid, mc_tick.mob_kind_name(kind)) }
         if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
-            // A bolt and a set of fangs are over by themselves.
-            if mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
+            // A bolt and a set of fangs are over by themselves; a spawner given nothing to leave is done at once.
+            if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" || mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
             continue
         }
         let x: f64 = mv.x[mi]
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
+        let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
         let steps: bool = mv.walked[mi] > mv.next_step[mi]
         let afloat: bool = mv.on_ground[mi] == 0u8
         if steps { mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
@@ -223,7 +251,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }
         if up != shown || starts { show_aggressive(mut slots, mi, eid, up) }
-        if !steps { continue }
+        if !steps || quiet { continue }
         if afloat {
             if mob_is_wet(host, mi) { play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0) }
             continue

@@ -127,6 +127,7 @@ priv fn send_note(mut slots: Vec<SessionSlot>, n: WorldNote, packet_id: i32, pay
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
 pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if !host.updates.spawners.is_empty() { tell_new_spawners(mut slots, mut host) }
     if host.updates.changed.is_empty() && host.updates.notes.is_empty() && host.updates.packets.is_empty() { return }
     let changed: Vec<(u8, mc_world.BlockPos)> = std.mem.replace(mut host.updates.changed, [])
     let told: Set<(u8, mc_world.BlockPos)> = Set.new<(u8, mc_world.BlockPos)>()
@@ -134,6 +135,7 @@ pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if !told.insert(cell) { continue }
         let (dim, pos) = cell
         broadcast_block_update_in_dim(mut slots, dim, pos, peek(host, dim, pos))
+        tell_block_entity(mut slots, mut host, dim, pos)
     }
     let packets: Vec<(u8, mc_world.ChunkPos, i32, Vec<u8>)> = std.mem.replace(mut host.updates.packets, [])
     for i in 0u64..packets.len() {

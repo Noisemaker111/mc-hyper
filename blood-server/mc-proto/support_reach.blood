@@ -11,6 +11,7 @@ priv const REACH_CHORUS_PLANT: u8 = 2
 priv const REACH_CHORUS_FLOWER: u8 = 3
 priv const REACH_DRIPSTONE: u8 = 4
 priv const REACH_SCAFFOLDING: u8 = 5
+priv const REACH_STEM: u8 = 6
 
 /// @derived net/minecraft/world/level/block/Blocks
 priv fn reach_name(state: u16) -> str { worldgen.state_id_to_block_name_1211(state) }
@@ -28,6 +29,7 @@ pub fn reach_kind(state: u16) -> u8 {
     if name == "minecraft:chorus_flower" { return REACH_CHORUS_FLOWER }
     if name == "minecraft:pointed_dripstone" { return REACH_DRIPSTONE }
     if name == "minecraft:scaffolding" { return REACH_SCAFFOLDING }
+    if name == "minecraft:big_dripleaf_stem" { return REACH_STEM }
     REACH_NONE
 }
 
@@ -63,6 +65,20 @@ priv fn cane_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool 
         if holds_water(peek(host, dim, step(under, side))) { return true }
     }
     false
+}
+
+/// A big dripleaf's stem stands on soil or more stem, under more stem or the leaf.
+///
+/// @derived net/minecraft/world/level/block/BigDripleafStemBlock.canSurvive
+priv fn stem_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
+    let below: str = reach_name(peek(host, dim, step(pos, 0u64)))
+    let above: str = reach_name(peek(host, dim, step(pos, 1u64)))
+    if above != "minecraft:big_dripleaf_stem" && above != "minecraft:big_dripleaf" { return false }
+    match below {
+        "minecraft:big_dripleaf_stem" | "minecraft:clay" | "minecraft:moss_block" | "minecraft:farmland" | "minecraft:dirt" | "minecraft:grass_block"
+        | "minecraft:podzol" | "minecraft:coarse_dirt" | "minecraft:mycelium" | "minecraft:rooted_dirt" | "minecraft:mud" | "minecraft:muddy_mangrove_roots" => true,
+        _ => false,
+    }
 }
 
 /// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
@@ -164,6 +180,35 @@ priv fn scaffold_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u
     worldgen.state_with_prop_1211(far, "bottom", if bottom { "true" } else { "false" })
 }
 
+/// Scaffolding measures how far it is from what holds it: too far, it falls apart, and what was
+/// always too far falls.
+///
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.tick
+pub fn settle_scaffolding(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let far: u64 = scaffold_distance(host, DIM_OVERWORLD, pos)
+    let next: u16 = scaffold_form(host, DIM_OVERWORLD, pos, state, far)
+    if far == 7u64 {
+        if reach_prop(state, "distance") == "7" { let_fall(mut host, pos, next) } else { break_block(mut host, pos, next, true) }
+    } else if next != state {
+        let _ = put_state(mut host, pos, next, 3u32)
+    }
+}
+
+/// A stalactite whose root is gone falls, from there down to its tip.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.spawnFallingStalactite
+pub fn drop_stalactite(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let at: mc_world.BlockPos = pos
+    loop {
+        let state: u16 = get_block_or_air(host, at)
+        if !drips(state, "down") { return }
+        let_fall(mut host, at, state)
+        let thick: str = reach_prop(state, "thickness")
+        if thick == "tip" || thick == "tip_merge" { return }
+        at = step(at, 0u64)
+    }
+}
+
 /// Whether `state` can stay at `pos`, for the blocks above; `.None` for every other block.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
@@ -178,6 +223,8 @@ pub fn reach_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u
         chorus_flower_survives(host, dim, pos)
     } else if kind == REACH_DRIPSTONE {
         dripstone_survives(host, dim, pos, reach_prop(state, "vertical_direction"))
+    } else if kind == REACH_STEM {
+        stem_survives(host, dim, pos)
     } else {
         scaffold_distance(host, dim, pos) < 7u64
     })

@@ -42,6 +42,8 @@ pub struct LootContext {
     /// The `functions` of what is being rolled, outermost first.
     pub scopes: Vec<Vec<u8>> = []
     pub unbuilt: Vec<str> = []
+    /// Nobody did it: a block that fell apart by itself.
+    pub nobody: bool = false
 }
 
 /// One entry a pool may pick.
@@ -360,6 +362,7 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             }
         },
         "entity_properties" => {
+            if ctx.nobody && c.str_or("entity", "this")? == "this" && c.opt_field("predicate")?.is_some() { return false }
             match c.opt_field("predicate")? {
                 .Some(want) => entity_fits(data, c.str_or("entity", "this")?, want, mut ctx)?,
                 .None => true,
@@ -752,7 +755,7 @@ pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContex
 /// item the block leaves most often.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
-pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32) -> Vec<ItemStack> {
+pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
     if host.loot.files.is_empty() {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }
@@ -765,7 +768,7 @@ pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: Ite
         if !host.loot.files.contains(table_file(table)) { return [] }
     }
     let ctx = LootContext {
-        rng: loot_random(mut host), block: state, above: around.0, below: around.1, tool, explosion,
+        rng: loot_random(mut host), block: state, above: around.0, below: around.1, tool, explosion, nobody,
     }
     host.loot.roll(table, 0i64, mut ctx)
 }

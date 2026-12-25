@@ -9,16 +9,71 @@ namespace mc_proto
 priv const SIGN_KEYS: str = "front_text back_text is_waxed"
 priv const BANNER_KEYS: str = "patterns CustomName"
 priv const SKULL_KEYS: str = "profile note_block_sound custom_name"
-/// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot
-priv const WHOLE: str = "9 14 20 21 25 31 32 39 40"
+/// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot, trial spawner
+priv const WHOLE: str = "9 14 20 21 25 31 32 39 40 42"
 
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdateTag
 priv fn client_sees(type_id: u8, key: str) -> bool {
     if type_id == 7u8 || type_id == 8u8 { return SIGN_KEYS.split(" ").contains(key) }
     if type_id == 19u8 { return BANNER_KEYS.split(" ").contains(key) }
     if type_id == 15u8 { return SKULL_KEYS.split(" ").contains(key) }
+    if type_id == 43u8 { return key == "shared_data" }
     if !WHOLE.split(" ").contains("${type_id}") { return false }
     key != "id" && key != "x" && key != "y" && key != "z" && key != "keepPacked" && key != "SpawnPotentials"
+}
+
+/// What a block entity of this type tells clients before anybody has touched it; none for one that
+/// tells them nothing.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdatePacket
+priv fn untouched_tag(type_id: u8) -> Option<anvil.NbtCompound> {
+    let start: str = "$type_id "
+    for row in BLOCK_ENTITY_TAGS_1211.split("|") {
+        if !row.starts_with(start) { continue }
+        let .Ok(root) = try anvil.decode_nbt(bytes_of_hex(row[start.len()..row.len()].clone()).view_of()) else { return .None }
+        return .Some(root.value.clone())
+    }
+    .None
+}
+
+/// Whoever is told of a changed block is told right after of its block entity, if that has anything to say.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
+pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    let .Some(type_id) = mc_world.block_entity_type_1211(peek(host, dim, pos)) else { return }
+    let .Some(tag) = untouched_tag(type_id) else { return }
+    if tile_data(dim, pos, mut host) is .Some(kept) {
+        for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
+    }
+    // A trial spawner nobody set up makes up its mind on its first tick and says so.
+    if type_id == 42u8 && tag.is_empty() { host.updates.spawners.push((dim, pos)) }
+    send_block_entity(mut slots, dim, pos, type_id, move tag)
+}
+
+/// What the spawners put down last tick would call up: nothing in particular.
+///
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerData.getOrCreateNextSpawnData
+pub fn tell_new_spawners(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for (dim, pos) in std.mem.replace(mut host.updates.spawners, []).view_of() {
+        if mc_world.block_entity_type_1211(peek(host, dim, pos)) is .Some(42u8) {
+            let spawn = anvil.NbtCompound.with_capacity(1u64)
+            spawn.push("entity", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
+            let tag = anvil.NbtCompound.with_capacity(1u64)
+            tag.push("spawn_data", anvil.NbtTag.Compound { compound: move spawn })
+            send_block_entity(mut slots, dim, pos, 42u8, move tag)
+        }
+    }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.write
+pub fn send_block_entity(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, type_id: u8, move tag: anvil.NbtCompound) {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    network_compound(move tag, mut body)
+    let pkt = encode_block_entity_data(pos, type_id.to_i32(), body.view_of())
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
+        if vec_contains_chunk(slots[i].conn.sent_chunks.view_of(), chunk_of(pos)) { send_packet(mut slots[i].conn, S2C_BLOCK_ENTITY_DATA, pkt.view_of()) }
+    }
 }
 
 /// The chunk's NBT as the server last read or wrote it; empty for a chunk that has none.
@@ -79,7 +134,7 @@ priv fn encode_block_entities(
         out.push_byte(cell.x * 16u8 + cell.z)
         out.push_u16_be(cell.y.to_i16().to_u16())
         write_varint(mut out, cell.type_id.to_i32())
-        let kept = anvil.NbtCompound.with_capacity(4u64)
+        let kept = untouched_tag(cell.type_id) ?? anvil.NbtCompound.with_capacity(4u64)
         if by_cell.lookup(cell_key(cell.x, cell.y, cell.z)) is .Some(at) {
             let tag = saved.replace(at, .End) catch { std.NotFound { .. } => .End }
             if tag is .Compound { compound: c } {
@@ -88,7 +143,7 @@ priv fn encode_block_entities(
                     let entry = c.entries.replace(e, anvil.NbtEntry { name: "", tag: .End }) catch {
                         std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
                     }
-                    kept.entries.push(move entry)
+                    kept.set(entry.name.clone(), move entry.tag)
                 }
             }
         }

@@ -278,7 +278,7 @@ pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             slots[i].conn.last_merchant = 0
             continue
         }
-        if host.mobs.mobs.view_of().no_ai[mi] != 0u8 { continue }
+        if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_AT_ALL != 0u8 { continue }
         let trading: bool = is_trading(slots, eid)
         let .Some(v) = host.mech.villagers.remove(eid) else { continue }
         let thanks: bool = v.thanks
@@ -434,6 +434,7 @@ pub fn read_mob_nature(tags: anvil.NbtCompound, eid: i32, mut mobs: mc_tick.MobP
     mv.no_ai[mi] = mc_tick.mob_kind_stillness(kind)
         | (if tag_is_on(tags, "NoAI") && (kind < mc_tick.MOB_KIND_OTHERS || mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "m")) { mc_tick.STILL_TOLD } else { 0u8 })
         | (if tag_is_on(tags, "NoGravity") && kind >= mc_tick.MOB_KIND_OTHERS { mc_tick.STILL_FIXED } else { 0u8 })
+        | (if tag_is_on(tags, "Silent") { mc_tick.STILL_SILENT } else { 0u8 })
     mech.looks.insert(eid, look_from_tags(kind, tags, mut books))
 }
 
@@ -453,6 +454,9 @@ pub fn dress_summoned(mut host: WorldHost, eid: i32, kind: str, command: str) {
     if pd_float(tags, "Health") is .Some(h) && h > 0.0 && host.mobs.find_index_by_id(eid) is .Some(mi) {
         let mv = host.mobs.mobs.view_of_mut()
         mv.health[mi] = h.to_f32()
+    } else if host.mobs.find_index_by_id(eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.health[mi] = mc_tick.mob_told_health(mv.kind[mi], std.num.clamp((pd_int(tags, "Size") ?? 0i64).to_i32(), 0, 126) + 1, mv.health[mi])
     }
     host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move tags }))
 }

@@ -49,17 +49,7 @@ pub fn award_player_xp(mut conn: ConnState, amount: i32) {
     if amount <= 0 {
         return
     }
-    conn.xp_total += amount
-    // Progress fills level by level, so a level set by command or plugin stays.
-    let level: i32 = conn.xp_level
-    let progress: f32 = conn.xp_progress + amount.to_f32() / xp_for_level(level).to_f32()
-    while progress >= 1.0f32 {
-        let over: f32 = (progress - 1.0f32) * xp_for_level(level).to_f32()
-        level += 1
-        progress = over / xp_for_level(level).to_f32()
-    }
-    conn.xp_level = level
-    conn.xp_progress = progress
+    give_points(mut conn, amount)
     let pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
     send_packet(mut conn, S2C_SET_EXPERIENCE, pkt.view_of())
 }
@@ -190,6 +180,25 @@ priv fn clear_hostile_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == mc_tick.MOB_GONE || mv.hostile[mi] == 0u8 { continue }
         remove_mob_at(mut slots, mut host, mi)
+    }
+}
+
+/// Whether a server told to have no animals, or no villagers, keeps none of `kind`.
+///
+/// @derived net/minecraft/server/level/ServerLevel.shouldDiscardEntity
+priv fn is_barred(rules: GameRules, kind: u8) -> bool {
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    !rules.animals && mc_world.entity_is(id, "a") || !rules.npcs && mc_world.entity_is(id, "n")
+}
+
+/// Whoever is not let in goes on their first tick, however they came.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tick
+priv fn turn_out_barred(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.rules.animals && host.rules.npcs { return }
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_GONE && is_barred(host.rules, mv.kind[mi]) { remove_mob_at(mut slots, mut host, mi) }
     }
 }
 
@@ -445,6 +454,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     step_burning(mut slots, host)
     step_environment(mut slots, host)
     if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
+    turn_out_barred(mut slots, mut host)
     step_mob_environment(mut slots, mut host)
     step_mob_life(mut slots, mut host)
 }
@@ -616,7 +626,7 @@ pub fn step_night_hostile_spawning(slots: [SessionSlot], mut host: WorldHost) ->
         return 0u64
     }
     if overworld_sky_light_for_time(host.day_time) > 7u8 || !host.rules.is_on("doMobSpawning")
-        || host.rules.difficulty == DIFFICULTY_PEACEFUL {
+        || host.rules.difficulty == DIFFICULTY_PEACEFUL || !host.rules.monsters {
         return 0u64
     }
     if host.mobs.hostile_count() >= MAX_HOSTILE_MOBS {

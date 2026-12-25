@@ -111,6 +111,12 @@ pub const STILL_TOLD: u8 = 1u8
 pub const STILL_MINDLESS: u8 = 2u8
 pub const STILL_FIXED: u8 = 4u8
 pub const STILL_LIFELESS: u8 = 8u8
+/// Any of these.
+pub const STILL_AT_ALL: u8 = 15u8
+/// Beside them, one told to make no sound: it acts as it likes.
+///
+/// @derived net/minecraft/world/entity/Entity.isSilent
+pub const STILL_SILENT: u8 = 16u8
 
 /// How still `kind` is before anyone says a word to it.
 ///
@@ -143,6 +149,17 @@ priv fn told_health(id: i32) -> f32 {
 @inline
 pub fn mob_kind_is_hostile(kind: u8) -> bool {
     kind == MOB_KIND_ZOMBIE || kind == MOB_KIND_SKELETON || kind == MOB_KIND_CREEPER
+}
+
+/// The health of a `kind` that comes with tags of its own but none for its health: a horse as strong
+/// as its class makes it before chance has had a say, and a slime of `size` as strong as that is big.
+///
+/// @derived net/minecraft/world/entity/monster/Slime.setSize
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.createBaseHorseAttributes
+pub fn mob_told_health(kind: u8, size: i32, now: f32) -> f32 {
+    let name: str = mob_kind_name(kind)
+    if name == "slime" || name == "magma_cube" { return std.num.min(now, (size * size).to_f32()) }
+    if kind == MOB_KIND_HORSE { told_health(mob_kind_entity_type(kind)) } else { now }
 }
 
 /// Default Vanilla max health for `MOB_KIND_*`.
@@ -812,7 +829,7 @@ pub fn MobPool.tick_zero_alloc(
             continue
         }
         // Stock runs a mob's goals every other tick.
-        let thinks: bool = mv.no_ai[i] == 0u8 && (lived + mv.id[i].to_u32()) % 2u32 == 0u32
+        let thinks: bool = mv.no_ai[i] & STILL_AT_ALL == 0u8 && (lived + mv.id[i].to_u32()) % 2u32 == 0u32
         let in_knockback: bool = hc > 6u8 || dying
         let x: f64 = mv.x[i]
         let y: f64 = mv.y[i]
