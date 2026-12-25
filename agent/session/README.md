@@ -73,13 +73,16 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | 9 | 6.40 -> 7.81 | 319 -> 233 (1.37x) | 143 -> 118 | 30.3 -> 3.3 (9.3x) | 44 -> 47 s |
 | 10 | 4.83 -> 4.88 | 270 -> 258 (1.05x) | 126 -> 120 | 28.5 -> 5.2 (5.5x) | 80 -> 82 s |
 
-**The fair comparison: both sides now do the same work** (pairs 12 and 13). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
+**The fair comparison: both sides now do the same work** (pairs 12 to 14). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
 
 | pair | load | chunks sent | packets sent | whole server CPU, ms | time for the 300 ticks | main thread, ms a tick | network threads, ms a tick | start-up |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 11, before `net-protocol.wake`; packets 3.4% apart | 30 | 5,083 / 5,129 | 3.71 / 3.83 M | 68,385 -> 59,432 (1.15x) | 62.3 -> 60.7 s (1.03x) | 124.8 -> 122.4 | | |
-| **12, current version** | 20 | 5,060 / 5,083 | 3.75 / 3.73 M | 65,179 -> 40,901 (**1.59x**) | 38.7 -> 29.9 s (**1.30x**) | 115.8 -> 88.0 | 45.1 -> 12.0 | 87 -> 94 s |
-| **13, current version** | 22 | 5,100 / 5,060 | 3.99 / 3.86 M | 78,842 -> 51,742 (**1.52x**) | 58.1 -> 49.2 s (**1.18x**) | 137.3 -> 112.1 | 56.9 -> 16.0 | 95 -> 96 s |
+| **12, with the wake-up fix** | 20 | 5,060 / 5,083 | 3.75 / 3.73 M | 65,179 -> 40,901 (**1.59x**) | 38.7 -> 29.9 s (**1.30x**) | 115.8 -> 88.0 | 45.1 -> 12.0 | 87 -> 94 s |
+| **13, the same** | 22 | 5,100 / 5,060 | 3.99 / 3.86 M | 78,842 -> 51,742 (**1.52x**) | 58.1 -> 49.2 s (**1.18x**) | 137.3 -> 112.1 | 56.9 -> 16.0 | 95 -> 96 s |
+| **14, with movement in Blood** | 13 | 5,106 / 5,106 | 3.73 / 3.76 M | 74,077 -> 48,289 (**1.53x**) | 49.0 -> 38.3 s (**1.28x**) | 129.1 -> 98.1 | 53.5 -> 16.3 | 52 -> 56 s |
+
+**Pair 14 has movement in Blood** (`entity-tick.movement`): `Entity.move` fell from 20.3% of plain Java's main-thread samples to 15.0% of a smaller total, 1.76x less time over the same 300 ticks. The whole server's gain is within what pairs 12 and 13 already gave, so no extra whole-server gain from movement is shown. What is left of `Entity.move` is mostly not collision: a mod's fluid check, the fire and lava check, and asking the game again about shapes because a mod changes them. A 15th pair is not counted: its drop-in side sent 2.3% more chunks, over the 2% limit (it read 1.54x and 1.31x). Three pairs before 14 gave no result: the bot that keeps the servers' clock could be dropped while joining, and one side then waited for ever; fixed, and a run with a bot missing now stops at once.
 
 Pair 13's drop-in side sent 3% fewer packets, so take about 0.03 off its 1.52x at most. Between 11 and 12 the change is one fault of ours: with packets batched, the network thread went to sleep between them and the main thread paid to wake it for nearly every one (2.5% of its time in plain Java, 9.6% with batches). Packets sent without a flush now wait in the same queue for the flush that follows. The time for the ticks depends on the machine's load; nothing here is a frame rate or a promise for another pack. The locked replay with this version: outcome identical, 5 of 5, whole process 1.02x (one player, one thread).
 
