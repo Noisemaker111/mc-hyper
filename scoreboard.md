@@ -1,6 +1,6 @@
 # MC Hyper scoreboard
 
-The single place for live progress and gaps. Update the affected row after each measured step. Player acceptance gates are in the [README](README.md#player-acceptance).
+Builders' notes on progress and gaps, **not checked**. The score is in the [README](README.md#score): no verified score yet. Update the affected row after each measured step. Player acceptance gates are in the [README](README.md#player-acceptance).
 
 ## Summary
 

@@ -1,6 +1,6 @@
 # MC Hyper
 
-Drop-in pure-Blood Minecraft server (`hyper-v1` trunk: `blood-jvm/`, `blood-mixin/`, `blood-mod-aot/`, `blood-worldgen/`, `blood-server/`, `blood-anvil/`, `blood-refract/`). Point it at an existing server or modpack folder to run any mod, plugin, loader (NeoForge, Fabric, Forge, Quilt, Paper/Spigot), and version faster by executing real game and mod bytecode directly in Blood, keeping worlds compatible with stock Minecraft.
+MC Hyper (`hyper-v1` trunk: `blood-jvm/`, `blood-mixin/`, `blood-mod-aot/`, `blood-worldgen/`, `blood-server/`, `blood-anvil/`, `blood-refract/`): a drop-in for existing modpacks, a Blood server and a Blood client on one Blood engine. Mods reach it two ways, both built now: the drop-in keeps real Java; door two converts the pack to native code once at install. The `blood-jvm` interpreter is a fallback only, with no more speed work. Goals: [README](README.md#goals).
 
 ## Working in this repo
 

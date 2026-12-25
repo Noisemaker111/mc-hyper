@@ -1,34 +1,56 @@
 # MC Hyper
 
-MC Hyper is a Minecraft: Java Edition **server** written in [Blood](https://github.com/anomalyco/blood). The goal is to drop it onto an existing Vanilla, modded or plugin server folder, run the same unmodified JARs, configs and worlds faster with no JVM, and leave the world readable by stock Minecraft.
+MC Hyper makes Minecraft: Java Edition run much faster with [Blood](https://github.com/anomalyco/blood): a drop-in for existing modpacks, a Blood server and a Blood client, copied from the real game's files.
 
 > [!IMPORTANT]
-> **Early work. No modpack or plugin server is playable yet, and nobody has played it through a graphical Minecraft client.**
+> **Early work. No modpack or plugin server is playable yet.**
+
+## Goals
+
+- **Drop-in speed.** Put one thing into any existing modpack, client or server, any loader, any version, and it runs much faster because of Blood. Nothing else changes for the player. This is one of Jon's core ideas.
+- **A Blood server.** Any mod, plugin, loader and version, and any client version can join it.
+- **A Blood client.** Looks exactly like real Minecraft and beats Java on real FPS.
+- Minecraft Modding Tools is the home of the mod-loader tooling. Client and server live in one MC Hyper repo.
+
+And for all of it:
+
+- Copied from the real game's files, never invented.
+- All Blood, with no hidden C or Rust.
+- Speed only counts when the comparison is fair.
+
+## One engine, two doors for mods
+
+Mods are Java. There is one Blood engine, and mods reach it two ways. Both are built now; neither is parked and neither waits on the other.
+
+- **Door one, the drop-in.** The pack keeps real Java, so every mod keeps working. The drop-in swaps Minecraft's heavy systems for the Blood engine.
+- **Door two, no Java at all.** The pack's Java is converted to native code once at install, mixins are woven beforehand, and the result is linked onto the same engine. Pieces of this are built but not connected or proven.
+
+The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed work goes into it.
+
+## Score
+
+A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score.
+
+- **Hyper MC drop-in:** no verified score yet
+- **Hyper MC server:** no verified score yet
+- **Hyper MC client:** no verified score yet
+
+Builders' notes on what works and what is missing (not checked) are in [scoreboard.md](scoreboard.md).
 
 ## The repositories
 
 | Repository | What it is |
 | --- | --- |
-| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The server, and the Java runtime in Blood (`blood-jvm/`) that the client also uses (public, MIT) |
-| [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper) | The client: runs the unmodified `client.jar` on the same runtime |
-| [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): a tool for mod authors and pack owners, and the shared version knowledge and Java comparison suite |
-
-## Where it stands (2026-12-24)
-
-Live progress and every open gap are in **[scoreboard.md](scoreboard.md)**, the one file to update.
-
-| For a player | State |
-| --- | --- |
-| **Works with a stock client** | On screen: an unmodified 1.21.1 client on Java 21 joined and drew the world (2026-12-25, one short session, no play; before real lighting). A headless client built from the 1.21.1 game's own network and world classes plays everyday survival, goes to the Nether and the End, wears armour, uses a lectern, shoots a bow and throws and drinks potions, plays alongside a second client, survives a server restart, and stock's server reopens the saved world; lighting matches stock section for section; a server folder's new ground gets villages from its own jar's templates, which stock reopens block for block ([how](blood-server/README.md#stock-code-client)) |
-| **Works in headless tests only** | A NeoForge 1.21.1 server with up to 43 of ATM10's mod jars on `blood-jvm`: starts in 4 to 14 minutes, ticks at 20 TPS idle and stops cleanly; a protocol bot stays joined up to 16 mods and times out at 43; Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots, trading with villagers ([blood-refract](blood-refract/README.md)); the published Vault plugin enabling and answering `vault-info` like Paper, LuckPerms enabling, answering group commands and deciding which commands a player may run; and Chunky pre-generating chunks; 31 of the 80 most downloaded Paper plugins enabling cleanly. The unmodified 1.21.1 `server.jar` on `blood-jvm` opens its port and starts loading its world, but has never printed `Done` or answered a ping |
-| **Not working or not built** | A full modpack (ATM10 cut to 43 mod jars ticks in a headless run; all 468 mods get as far as mod construction and registration, not a world; no Fabric or Forge pack reaches a server tick); JDK calls that answer differently from Java ([3 of about 3,300 compared](docs/jdk-diff.md)), most plugin events and API (login, chat, command, block, interact, move, teleport, inventory click, player damage, death, respawn, sign, chunk and dropped item events work, as do plugin scoreboards; plugin menus, titles and sounds reach the player and items move in and out of menus, except ones with lore or custom model data; plugins can spawn mobs and hear them spawn, get hurt, die and be right-clicked, but cannot save data on them or control their AI; WorldEdit keeps chest contents through edits, but copies no entities), villagers and other mobs in generated structures, terrain and structure places that match stock's, stock-client parity, any gameplay speed comparison |
+| **[mc-hyper](https://github.com/Noisemaker111/mc-hyper)** (this one, branch `hyper-v1`) | The home of MC Hyper, client and server (public, MIT) |
+| [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper) | The pure-Blood client. It belongs in this repository and has not been moved yet |
+| [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): the home of the mod-loader tooling |
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
 | [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server |
-| [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter, x86-64 compiler for hot methods (values kept in registers, with a one-template-per-instruction fallback) and the calls between them, garbage collector and JDK boundary, shared with the client |
+| [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter (fallback only), x86-64 compiler for hot methods, garbage collector and JDK boundary |
 | [`blood-mixin/`](blood-mixin/README.md) | Mixin, MixinExtras, access widener and access transformer weaver |
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |
 | [`blood-anvil/`](blood-anvil/README.md) | `.mca` and NBT storage |
@@ -48,12 +70,12 @@ Every benchmark, render, and [scoreboard](scoreboard.md) row must name the **exa
 
 Use the same launcher profile, unmodified mod/plugin JARs, and server folder a player already uses. Prove play on an isolated disposable copy and verify the original installation stays intact.
 
-1. Point MC Hyper (`--pack` / drop-in server folder) at an existing Vanilla, modded, or plugin server folder and unmodified `.jar` files. Preserve mods, plugins, configs, playerdata, and untouched `.mca` chunks. Fail explicitly on unsupported inputs before writing anything.
-2. Verify both directions independently: `blood-client-runtime/` joining stock Minecraft and a stock unmodified Minecraft desktop client joining `mchyper-blood`, then `blood-client-runtime/` joining `mchyper-blood`. Exercise real block break/place, inventory/container state, and live updates across two clients.
+1. Point MC Hyper at an existing Vanilla, modded, or plugin server or client folder with unmodified `.jar` files. Preserve mods, plugins, configs, playerdata, and untouched `.mca` chunks. Fail explicitly on unsupported inputs before writing anything.
+2. Verify both directions independently: the Blood client joining stock Minecraft, a stock unmodified Minecraft desktop client joining `mchyper-blood`, then the Blood client joining `mchyper-blood`. Exercise real block break/place, inventory/container state, and live updates across two clients.
 3. Restart from the same world folder, reconnect, and verify block state, position, and inventory. Reopen a copy of the saved world in stock Minecraft to confirm bit-exact Anvil/NBT compatibility.
 4. Measure startup, join time, steady-state MSPT (p50/p95), and peak RSS against stock Minecraft on the same real world, pack, and hardware.
 
-The [scoreboard](scoreboard.md) tracks real progress against these gates.
+The score above is what counts against these gates.
 
 ## Building and testing on Linux
 
