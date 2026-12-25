@@ -1,0 +1,143 @@
+/// Which mixin configs, access wideners and transformers each loader's metadata in a jar declares.
+namespace mixin
+
+/// @derived net/neoforged/fml/loading/moddiscovery/ModFileInfo
+pub fn extract_toml_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut at_paths: Vec<str>,
+) {
+    let doc = toml.parse_bytes(raw) catch { toml.Error { .. } => return }
+    if doc.get_array("mods") is .Some(marr) {
+        for mv in marr.view_of() {
+            if mv.get_str("modId") is .Some(mid) {
+                if !mid.is_empty() && !mod_ids.contains(mid) {
+                    mod_ids.push(move mid)
+                }
+            }
+        }
+    }
+    if doc.get_array("mixins") is .Some(marr) {
+        for mv in marr.view_of() {
+            if mv.get_str("config") is .Some(cfg) {
+                if !cfg.is_empty() && !mixin_paths.contains(cfg) {
+                    mixin_paths.push(move cfg)
+                }
+            }
+        }
+    }
+    if doc.get_array("accessTransformers") is .Some(atarr) {
+        for av in atarr.view_of() {
+            if av.get_str("file") is .Some(f) {
+                if !f.is_empty() && !at_paths.contains(f) {
+                    at_paths.push(move f)
+                }
+            }
+        }
+    }
+}
+
+/// @derived org/quiltmc/loader/impl/metadata/qmj/V1ModMetadataParser
+pub fn extract_quilt_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut aw_paths: Vec<str>,
+) {
+    let root = std.json.Cursor.new(raw)
+    if (root.opt_field("quilt_loader") catch { std.json.Bad { .. } => .None }) is .Some(ql) {
+        if (ql.opt_str("id") catch { std.json.Bad { .. } => .None }) is .Some(mid) {
+            if !mid.is_empty() && !mod_ids.contains(mid) {
+                mod_ids.push(move mid)
+            }
+        }
+    }
+    if (root.opt_str("access_widener") catch { std.json.Bad { .. } => .None }) is .Some(aw) {
+        if !aw.is_empty() && !aw_paths.contains(aw) {
+            aw_paths.push(move aw)
+        }
+    }
+    if (root.opt_field("mixin") catch { std.json.Bad { .. } => .None }) is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Str {
+            let s = mx_cur.as_str() catch { std.json.Bad { .. } => "" }
+            if !s.is_empty() && !mixin_paths.contains(s) {
+                mixin_paths.push(move s)
+            }
+        } else if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !s.is_empty() && !mixin_paths.contains(s) {
+                        mixin_paths.push(move s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// @derived net/fabricmc/loader/impl/metadata/V1ModMetadataParser
+pub fn extract_fabric_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut aw_paths: Vec<str>,
+) {
+    let root = std.json.Cursor.new(raw)
+    let id_opt = root.opt_str("id") catch { std.json.Bad { .. } => .None }
+    if id_opt is .Some(mid) {
+        if !mid.is_empty() && !mod_ids.contains(mid) {
+            mod_ids.push(move mid)
+        }
+    }
+    let aw_opt = root.opt_str("accessWidener") catch { std.json.Bad { .. } => .None }
+    if aw_opt is .Some(aw) {
+        if !aw.is_empty() && !aw_paths.contains(aw) {
+            aw_paths.push(move aw)
+        }
+    }
+    let mx_opt = root.opt_field("mixins") catch { std.json.Bad { .. } => .None }
+    if mx_opt is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !mixin_paths.contains(s) { mixin_paths.push(move s) }
+                } else if ek is .Object {
+                    let cfg = ec.opt_str("config") catch { std.json.Bad { .. } => .None }
+                    if cfg is .Some(cs) {
+                        if !mixin_paths.contains(cs) { mixin_paths.push(move cs) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `MixinConfigs:` of a jar manifest, whose long lines continue after a leading space.
+/// @derived org/spongepowered/asm/launch/platform/MixinPlatformAgentDefault
+pub fn extract_manifest_mixins(raw: [u8], mut mixin_paths: Vec<str>) {
+    let bytes: Vec<u8> = []
+    for b in raw { bytes.push(b) }
+    let text = std.text.from_utf8(bytes) catch { _ => return }
+    let joined = text.replace("\r\n ", "").replace("\n ", "")
+    for line in joined.split("\n").view_of() {
+        let l = line.trim()
+        if !l.starts_with("MixinConfigs:") { continue }
+        for part in l[13u64..l.len()].clone().split(",").view_of() {
+            let name = part.trim()
+            if !name.is_empty() && !mixin_paths.contains(name) { mixin_paths.push(name.clone()) }
+        }
+    }
+}
