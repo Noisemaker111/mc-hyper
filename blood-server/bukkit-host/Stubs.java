@@ -31,6 +31,7 @@ public final class Stubs {
         write(out, "org.bukkit.craftbukkit.CraftWorldBorder", "BorderBase", "org.bukkit.World world", "world", "WorldBorder", null);
         write(out, "HostPlayer", "org.bukkit.craftbukkit.entity.CraftHumanEntity", "String name, java.util.UUID id, Integer entity",
                 "name, id, entity", "Player", null);
+        write(out, "HostArrow", "ArrowBase", "org.bukkit.entity.Player shooter, org.bukkit.Location at", "shooter, at", "Arrow", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostOfflinePlayer", "OfflineBase", "java.util.UUID id, String name", "id, name", "OfflinePlayer", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);

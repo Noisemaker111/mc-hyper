@@ -133,10 +133,20 @@ pub fn apply_damage_to_player(
         slots[target_idx].conn.held_damage.push(HeldDamage { amount: damage, source: source_type_id, attacker: attacker_eid, death_reason: death_reason.clone() })
         return false
     }
-    take_damage(mut slots, target_idx, damage, source_type_id, attacker_eid, death_reason)
+    let taken: f32 = damage_taken(slots[target_idx].conn, damage, source_type_id)
+    take_damage(mut slots, target_idx, damage, source_type_id, attacker_eid, death_reason, taken)
 }
 
-/// The damage itself: armour and resistance, `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`,
+/// What a hit comes to after resistance and armour.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
+pub fn damage_taken(conn: ConnState, damage: f32, source_type_id: i32) -> f32 {
+    let resisted: i32 = std.num.min(effect_level(conn, EFFECT_RESISTANCE), 5)
+    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
+    armor_absorb(conn, after, source_type_id)
+}
+
+/// The damage itself, `taken` being what is left of it: `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`,
 /// `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
@@ -147,11 +157,9 @@ pub fn take_damage(
     source_type_id: i32,
     attacker_eid: i32,
     death_reason: str,
+    taken: f32,
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
-    let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
-    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
-    let taken: f32 = armor_absorb(slots[target_idx].conn, after, source_type_id)
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
     let next_hp: f32 = slots[target_idx].conn.health - taken
     if next_hp < 0.0f32 {
@@ -175,11 +183,12 @@ pub fn take_damage(
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
         let pname: str = slots[target_idx].conn.username.clone()
-        let msg: str = "${pname} ${death_reason}"
+        // A death listener may have worded it, or left it unsaid.
+        let msg: str = std.mem.replace(mut slots[target_idx].conn.death_said, .None) ?? "${pname} ${death_reason}"
         let kill_pkt = encode_player_combat_kill(target_eid, msg)
         send_packet(mut slots[target_idx].conn, S2C_PLAYER_COMBAT_KILL, kill_pkt.view_of())
         let chat_pkt = encode_system_chat(msg)
-        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat_pkt.view_of())
+        if !msg.is_empty() { broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat_pkt.view_of()) }
         return true
     }
     false
@@ -481,6 +490,7 @@ pub fn handle_player_perform_respawn(
         return
     }
     slots[actor_idx].conn.is_dead = false
+    slots[actor_idx].conn.death_keeps = .None
     slots[actor_idx].conn.health = 20.0f32
     slots[actor_idx].conn.food = 20
     slots[actor_idx].conn.saturation = 5.0f32

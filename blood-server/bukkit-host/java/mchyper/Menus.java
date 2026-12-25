@@ -66,6 +66,9 @@ public final class Menus {
         return hex(buf);
     }
 
+    /** A stack as the game puts it on the wire, in hex. */
+    static String wire(ItemStack item) { return hex(org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(item)); }
+
     /** What the server holds for one of a player's slots, or for slot -1 the data plugins keep on them. */
     static byte[] fetch(int entity, int slot) {
         byte[] bytes = new byte[(int) Bridge.ask(Bridge.SLOT, entity, slot, -1, 0, 0)];
@@ -157,7 +160,8 @@ public final class Menus {
 
     private static String encode(List<net.minecraft.world.item.ItemStack> items) {
         StringBuilder out = new StringBuilder();
-        for (net.minecraft.world.item.ItemStack item : items) out.append(hex(item));
+        // Each stack ends with a dot, so the server can tell them apart even when it cannot read one.
+        for (net.minecraft.world.item.ItemStack item : items) out.append(hex(item)).append('.');
         return out.toString();
     }
 
@@ -212,8 +216,6 @@ public final class Menus {
     static int click(PlayerBase player, int slot, int button, int mode, boolean creative) {
         View view = open.get(player);
         if (view == null) return -1;
-        // Drags only spread the cursor, which holds nothing while items cannot leave a window.
-        if (mode == 5) return 1;
         boolean outside = slot < 0;
         ItemStack at = outside ? null : view.getItem(slot);
         boolean empty = at == null || at.getType().isAir();
@@ -223,7 +225,12 @@ public final class Menus {
             case 0 -> {
                 click = button == 0 ? ClickType.LEFT : ClickType.RIGHT;
                 if (slot == -999) click = button == 0 ? ClickType.WINDOW_BORDER_LEFT : ClickType.WINDOW_BORDER_RIGHT;
-                action = empty ? InventoryAction.NOTHING : button == 0 ? InventoryAction.PICKUP_ALL : InventoryAction.PICKUP_HALF;
+                ItemStack cursor = view.getCursor();
+                action = cursor.getType().isAir()
+                        ? empty ? InventoryAction.NOTHING : button == 0 ? InventoryAction.PICKUP_ALL : InventoryAction.PICKUP_HALF
+                        : outside ? button == 0 ? InventoryAction.DROP_ALL_CURSOR : InventoryAction.DROP_ONE_CURSOR
+                        : empty || at.isSimilar(cursor) ? button == 0 ? InventoryAction.PLACE_ALL : InventoryAction.PLACE_ONE
+                        : InventoryAction.SWAP_WITH_CURSOR;
             }
             case 1 -> {
                 click = button == 0 ? ClickType.SHIFT_LEFT : ClickType.SHIFT_RIGHT;
@@ -252,6 +259,51 @@ public final class Menus {
                 : new InventoryClickEvent(view, type, slot, click, action);
         call(event);
         return event.isCancelled() || action == InventoryAction.NOTHING ? 1 : 0;
+    }
+
+    static net.minecraft.world.item.ItemStack read(RegistryFriendlyByteBuf buf) {
+        return net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
+    }
+
+    static RegistryFriendlyByteBuf bytes(String hex) {
+        RegistryFriendlyByteBuf buf = buffer();
+        buf.writeBytes(java.util.HexFormat.of().parseHex(hex));
+        return buf;
+    }
+
+    static ItemStack cursor(PlayerBase player) {
+        byte[] held = fetch(player.getEntityId(), -2);
+        RegistryFriendlyByteBuf buf = buffer();
+        buf.writeBytes(held);
+        return org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftMirror(read(buf));
+    }
+
+    /** What the player moved in the open window, which the plugin's inventory now holds. */
+    static void moved(PlayerBase player, String items) {
+        View view = open.get(player);
+        if (view == null) return;
+        net.minecraft.world.Container held = ((CraftInventory) view.top).getInventory();
+        RegistryFriendlyByteBuf buf = bytes(items.replace(".", ""));
+        for (int i = 0; i < held.getContainerSize(); i++) held.setItem(i, read(buf));
+        view.sent = view.items();
+    }
+
+    /** A drag about to spread the cursor: {@code changes} is {@code slot:stack,} for each slot it would fill. */
+    static boolean drag(PlayerBase player, String changes, String cursor, int button) {
+        View view = open.get(player);
+        if (view == null) return false;
+        Map<Integer, ItemStack> spread = new LinkedHashMap<>();
+        for (String change : changes.split(",")) {
+            if (change.isEmpty()) continue;
+            int colon = change.indexOf(':');
+            spread.put(Integer.parseInt(change.substring(0, colon)),
+                    org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftMirror(read(bytes(change.substring(colon + 1)))));
+        }
+        ItemStack left = org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftMirror(read(bytes(cursor)));
+        org.bukkit.event.inventory.InventoryDragEvent event = new org.bukkit.event.inventory.InventoryDragEvent(view,
+                left.getType().isAir() ? null : left, view.getCursor(), ((button >> 2) & 3) == 1, spread);
+        call(event);
+        return !event.isCancelled();
     }
 
     /** A window: the plugin's inventory on top, the player's main slots and hotbar below. */
@@ -303,8 +355,8 @@ public final class Menus {
             return raw - top.getSize() >= 27 ? InventoryType.SlotType.QUICKBAR : InventoryType.SlotType.CONTAINER;
         }
 
-        public void setCursor(ItemStack item) { throw Log.missing("InventoryView.setCursor"); }
-        public ItemStack getCursor() { return new ItemStack(org.bukkit.Material.AIR); }
+        public void setCursor(ItemStack item) { player.setItemOnCursor(item); }
+        public ItemStack getCursor() { return player.getItemOnCursor(); }
         public void close() { Menus.close(player, InventoryCloseEvent.Reason.PLUGIN); }
         public int countSlots() { return top.getSize() + 36; }
         public boolean setProperty(InventoryView.Property property, int value) { throw Log.missing("InventoryView.setProperty"); }

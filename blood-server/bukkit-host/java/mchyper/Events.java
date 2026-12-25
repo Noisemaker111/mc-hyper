@@ -34,6 +34,16 @@ import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
 import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
+import com.google.common.base.Function;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+import org.bukkit.entity.Entity;
+import org.bukkit.event.entity.EntityDamageEvent.DamageModifier;
+import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
@@ -56,7 +66,8 @@ public final class Events {
                 | (heard(PlayerMoveEvent.getHandlerList()) ? 32 : 0)
                 | (heard(EntityDamageEvent.getHandlerList()) ? 64 : 0)
                 | (heard(PlayerItemHeldEvent.getHandlerList()) ? 128 : 0)
-                | (heard(PlayerRespawnEvent.getHandlerList()) ? 256 : 0);
+                | (heard(PlayerRespawnEvent.getHandlerList()) ? 256 : 0)
+                | (heard(EntityDeathEvent.getHandlerList()) ? 512 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -134,35 +145,81 @@ public final class Events {
     }
 
     /**
-     * What is about to hurt a player, before their armour: {@code type} is the damage type's network id and
-     * {@code attacker} the player who dealt it, if one did. The damage to deal, or -1 when cancelled.
+     * What is about to hurt a player: {@code type} is the damage type's network id and {@code attacker} the
+     * player behind it, if one is. The damage left after armour, or -1 when cancelled.
      */
     public static double damage(String name, int type, String attacker, double amount) {
-        DamageType kind = ((net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry())
-                .registryOrThrow(Registries.DAMAGE_TYPE).getHolder(type).map(holder -> {
-                    var source = new net.minecraft.world.damagesource.DamageSource(holder);
-                    return new DamageType(holder.key().location().getPath(), new CraftDamageSource(source));
-                }).orElseThrow();
-        DamageCause cause = switch (kind.key()) {
+        Player victim = player(name);
+        String kind = kind(type);
+        DamageCause cause = switch (kind) {
             case "player_attack", "mob_attack" -> DamageCause.ENTITY_ATTACK;
             case "arrow" -> DamageCause.PROJECTILE;
             case "explosion" -> DamageCause.ENTITY_EXPLOSION;
             case "lava" -> DamageCause.LAVA;
+            case "in_fire" -> DamageCause.FIRE;
+            case "on_fire" -> DamageCause.FIRE_TICK;
             case "starve" -> DamageCause.STARVATION;
             case "magic" -> DamageCause.MAGIC;
             case "wither" -> DamageCause.WITHER;
             case "generic_kill" -> DamageCause.KILL;
             default -> DamageCause.CUSTOM;
         };
-        // An arrow has no entity here, so its shooter is not named as the damager.
-        EntityDamageEvent event = attacker.isEmpty() || !kind.key().equals("player_attack")
-                ? new EntityDamageEvent(player(name), cause, kind.source(), amount)
-                : new EntityDamageByEntityEvent(player(attacker), player(name), cause, kind.source(), amount);
+        Map<DamageModifier, Double> parts = new EnumMap<>(DamageModifier.class);
+        Map<DamageModifier, Function<? super Double, Double>> how = new EnumMap<>(DamageModifier.class);
+        parts.put(DamageModifier.BASE, amount);
+        how.put(DamageModifier.BASE, f -> -0.0);
+        // Resistance and armour together, as the server works them.
+        Function<Double, Double> armour = f -> Double.longBitsToDouble(
+                Bridge.ask(Bridge.PLAYER, victim.getEntityId(), 11, type, Float.floatToRawIntBits(f.floatValue()), 0)) - f;
+        parts.put(DamageModifier.ARMOR, armour.apply(amount));
+        how.put(DamageModifier.ARMOR, armour);
+        Entity damager = attacker.isEmpty() ? null : switch (kind) {
+            case "player_attack" -> player(attacker);
+            // At the moment it strikes, an arrow is where its victim is.
+            case "arrow" -> new HostArrow(player(attacker), victim.getLocation());
+            default -> null;
+        };
+        EntityDamageEvent event = damager == null
+                ? new EntityDamageEvent(victim, cause, source(type), parts, how)
+                : new EntityDamageByEntityEvent(damager, victim, cause, source(type), parts, how);
         call(event);
-        return event.isCancelled() ? -1 : event.getDamage();
+        return event.isCancelled() ? -1 : event.getFinalDamage();
     }
 
-    private record DamageType(String key, CraftDamageSource source) {}
+    private static net.minecraft.core.Holder.Reference<net.minecraft.world.damagesource.DamageType> holder(int type) {
+        return ((net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry())
+                .registryOrThrow(Registries.DAMAGE_TYPE).getHolder(type).orElseThrow();
+    }
+
+    private static String kind(int type) { return holder(type).key().location().getPath(); }
+
+    private static CraftDamageSource source(int type) {
+        return new CraftDamageSource(new net.minecraft.world.damagesource.DamageSource(holder(type)));
+    }
+
+    /**
+     * A player is about to die. {@code keep}, the message and the drops as the listeners leave them, joined
+     * by U+0001; the drops are {@code -} when untouched, else the stacks that fall instead.
+     */
+    public static String death(String name, int type, String attacker, String message, boolean keep) {
+        Player who = player(name);
+        List<ItemStack> drops = new ArrayList<>();
+        if (!keep) {
+            for (ItemStack item : who.getInventory().getContents()) {
+                if (item != null && item.getType() != Material.AIR) drops.add(item.clone());
+            }
+        }
+        List<ItemStack> before = drops.stream().map(ItemStack::clone).toList();
+        PlayerDeathEvent event = new PlayerDeathEvent(who, source(type), drops, 0,
+                LegacyComponentSerializer.legacySection().deserialize(message));
+        event.setKeepInventory(keep);
+        call(event);
+        String said = event.deathMessage() == null ? "" : LegacyComponentSerializer.legacySection().serialize(event.deathMessage());
+        String falls = event.getDrops().equals(before) ? "-"
+                : event.getDrops().stream().filter(item -> item != null && item.getType() != Material.AIR)
+                        .map(Menus::wire).collect(Collectors.joining(","));
+        return (event.getKeepInventory() ? "1" : "0") + "\u0001" + said + "\u0001" + falls;
+    }
 
     public static boolean held(String name, int from, int to) {
         PlayerItemHeldEvent event = new PlayerItemHeldEvent(player(name), from, to);

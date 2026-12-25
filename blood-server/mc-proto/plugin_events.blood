@@ -7,12 +7,13 @@ namespace mc_proto
 priv const PLUGIN_EVENT_DAMAGE: i32 = 64i32
 priv const PLUGIN_EVENT_HELD: i32 = 128i32
 priv const PLUGIN_EVENT_RESPAWN: i32 = 256i32
+priv const PLUGIN_EVENT_DEATH: i32 = 512i32
 
-/// Whether a hit on a player has to wait for a listener.
+/// Whether a hit on a player has to wait for a listener: to damage, or to the death it might cause.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 fn plugin_watches_damage(host: WorldHost) -> bool {
-    plugins_hear(host, PLUGIN_EVENT_DAMAGE)
+    plugins_hear(host, PLUGIN_EVENT_DAMAGE | PLUGIN_EVENT_DEATH)
 }
 
 /// `EntityDamageEvent` for held hits, `PlayerItemHeldEvent` and `PlayerRespawnEvent`.
@@ -45,21 +46,64 @@ priv fn plugin_held_damage(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: 
             if slots[s].active && slots[s].conn.entity_id == hit.attacker { break s }
         } else { slots.len() }
         let attacker: str = if from == slots.len() { "" } else { slots[from].conn.username.clone() }
-        let args: Vec<jvm.JvmVal> = [
-            jvm_heap_string(mut host.plugin_vm, slots[i].conn.username),
-            jvm.jval_int(hit.source),
-            jvm_heap_string(mut host.plugin_vm, attacker),
-            jvm.jval_double(hit.amount.to_f64()),
-        ]
-        // Negative means a listener cancelled it.
-        let amount: f64 = match plugin_fire(mut host, mut slots, "damage", "(Ljava/lang/String;ILjava/lang/String;D)D", args.view_of()) {
-            .Some(.Double { bits }) => std.f64.from_bits(bits)
-            _ => hit.amount.to_f64()
+        let taken: f32 = if !plugins_hear(host, PLUGIN_EVENT_DAMAGE) {
+            damage_taken(slots[i].conn, hit.amount, hit.source)
+        } else {
+            let args: Vec<jvm.JvmVal> = [
+                jvm_heap_string(mut host.plugin_vm, slots[i].conn.username),
+                jvm.jval_int(hit.source),
+                jvm_heap_string(mut host.plugin_vm, attacker),
+                jvm.jval_double(hit.amount.to_f64()),
+            ]
+            // What is left after armour; negative means a listener cancelled it.
+            match plugin_fire(mut host, mut slots, "damage", "(Ljava/lang/String;ILjava/lang/String;D)D", args.view_of()) {
+                .Some(.Double { bits }) => std.f64.from_bits(bits).to_f32()
+                _ => damage_taken(slots[i].conn, hit.amount, hit.source)
+            }
         }
-        if amount < 0.0 { continue }
-        let _died = take_damage(mut slots, i, amount.to_f32(), hit.source, hit.attacker, hit.death_reason.clone())
+        if taken < 0.0f32 { continue }
+        if slots[i].conn.health - taken <= 0.0f32 && plugins_hear(host, PLUGIN_EVENT_DEATH) {
+            plugin_death(mut host, mut slots, i, hit.source, attacker, "${slots[i].conn.username} ${hit.death_reason}")
+        }
+        let _died = take_damage(mut slots, i, hit.amount, hit.source, hit.attacker, hit.death_reason.clone(), taken)
         if hit.source == DAMAGE_TYPE_PLAYER_ATTACK && from < slots.len() { knock_back(mut slots, i, from) }
     }
+}
+
+/// `PlayerDeathEvent`, before the death: its message, whether the items stay, and what falls instead.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.die
+priv fn plugin_death(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: u64, source: i32, attacker: str, message: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let keeps: bool = host.rules.is_on("keepInventory")
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[i].conn.username),
+        jvm.jval_int(source),
+        jvm_heap_string(mut host.plugin_vm, attacker),
+        jvm_heap_string(mut host.plugin_vm, message),
+        jvm.jval_int(if keeps { 1 } else { 0 }),
+    ]
+    let ran = plugin_fire(mut host, mut slots, "death", "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;", args.view_of())
+    let .Some(.Ref { id }) = ran else { return }
+    if id == 0u32 { return }
+    let reply: str = heap_string_or_empty(host.plugin_vm, id)
+    let parts = reply.split("\u{1}")
+    if parts.len() != 3u64 { return }
+    slots[i].conn.death_keeps = .Some(parts[0u64] == "1")
+    slots[i].conn.death_said = .Some(parts[1u64].clone())
+    if parts[0u64] == "1" || parts[2u64] == "-" { return }
+    // The listeners changed what falls: the inventory empties and exactly their list drops.
+    let _gone = take_carried(mut slots[i].conn)
+    let falls: Vec<ItemStack> = []
+    for stack in parts[2u64].split(",").view_of() {
+        if stack.is_empty() { continue }
+        let data = bytes_of_hex(stack)
+        let .Ok(taken) = try read_wire_slot_full(data.view_of(), 0u64, mut host.books) else {
+            host.plugin_log.push("a death listener dropped an item this server cannot read; it is lost")
+            continue
+        }
+        falls.push(taken.0)
+    }
+    drop_at_death(mut slots, mut host, i, falls.view_of())
 }
 
 /// `PlayerItemHeldEvent`; a cancelled one puts the client back on the slot it left.

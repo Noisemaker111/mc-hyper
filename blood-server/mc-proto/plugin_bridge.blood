@@ -89,6 +89,8 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 4 => double_reply(slots[i].conn.pitch.to_f64()),
                 9 => double_reply(slots[i].conn.health.to_f64()),
                 10 => slots[i].conn.food.to_i64(),
+                // A hit of `d`'s bits and type `c`, after resistance and armour.
+                11 => double_reply(damage_taken(slots[i].conn, std.f32.from_bits(q.d.to_u32()), q.c).to_f64()),
                 6 => slots[i].conn.game_mode.to_i64(),
                 7 => slots[i].conn.held_slot.to_i64(),
                 8 => (if slots[i].conn.sneaking { 1i64 } else { 0i64 }),
@@ -181,6 +183,7 @@ priv fn plugin_world(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: i32
     }
     if what == 12i32 { return TickMetrics.tps_x10(host.metrics).to_i64() }
     if what == 13i32 { return TickMetrics.avg_mspt_us(host.metrics).to_i64() }
+    if what == 14i32 { return host.rules.difficulty.to_i64() }
     host.plugin_log.push("plugin asked the server an unknown world question ${what}")
     -1i64
 }
@@ -427,7 +430,7 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
     host.plugin_vm.enabled.insert(name.clone())
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
     match plugin_call(mut host, mut slots, "mchyper/Host", "listeners", "(Ljava/lang/String;)I", args.view_of(), PLUGIN_COMMAND_OPS).0 {
-        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move, inventory, player damage, respawn and hotbar switch events only",
+        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move, inventory, player damage, death, respawn and hotbar switch events only",
         _ => "enabled",
     }
 }

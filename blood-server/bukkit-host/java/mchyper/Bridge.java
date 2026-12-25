@@ -22,7 +22,7 @@ public final class Bridge {
 
     /** World state the server holds; the second argument of {@link #world}. */
     static final int GAME_TIME = 0, TIME = 1, STORM = 2, THUNDER = 3, ENTITIES = 4, CHUNK_LOADED = 5, SAVE = 6,
-            SET_TIME = 7, SET_STORM = 8, SET_THUNDER = 9, LOADED_COUNT = 10, LOADED_AT = 11, TPS = 12, TICK_TIME = 13;
+            SET_TIME = 7, SET_STORM = 8, SET_THUNDER = 9, LOADED_COUNT = 10, LOADED_AT = 11, TPS = 12, TICK_TIME = 13, DIFFICULTY = 14;
 
     static long world(int what, int dim, int a, int b) { return ask(WORLD, what, dim, a, b, 0); }
 

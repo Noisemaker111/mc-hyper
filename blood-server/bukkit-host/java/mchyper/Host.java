@@ -327,6 +327,14 @@ public final class Host {
         return Menus.click((PlayerBase) server.getPlayerExact(name), slot, button, mode, creative != 0);
     }
 
+    /** A drag in the plugin window; whether it may happen. See {@link Menus#drag}. */
+    public static boolean drag(String name, String changes, String cursor, int button) {
+        return Menus.drag((PlayerBase) server.getPlayerExact(name), changes, cursor, button);
+    }
+
+    /** The player moved items in the plugin window. */
+    public static void moved(String name, String items) { Menus.moved((PlayerBase) server.getPlayerExact(name), items); }
+
     /** The client closed the plugin window it had open. */
     public static void closedWindow(String name) {
         Menus.closed((PlayerBase) server.getPlayerExact(name), org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLAYER);

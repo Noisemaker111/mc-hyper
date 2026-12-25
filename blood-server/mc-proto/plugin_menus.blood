@@ -21,9 +21,47 @@ pub fn send_plugin_window(mut conn: ConnState, books: BookStore) {
     for i in 0u64..PLAYER_INV_SLOTS {
         write_wire_slot(mut out, conn.hotbar[(i + HOTBAR_SLOTS) % PLAYER_INV_SLOTS], books)
     }
-    // Nothing leaves a plugin window onto the cursor yet.
-    write_wire_slot(mut out, ItemStack.empty(), books)
+    write_wire_slot(mut out, conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, out.view_of())
+}
+
+/// Keeps a window's stacks as the VM sent them: hex, each ended by a dot.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.initializeContents
+priv fn plugin_window_items(mut conn: ConnState, said: str) {
+    let data: Vec<u8> = []
+    let ends: Vec<u64> = []
+    for part in said.split(".") {
+        if part.is_empty() { continue }
+        for b in bytes_of_hex(part) {
+            data.push(b)
+        }
+        ends.push(data.len())
+    }
+    conn.menu.plugin_items = move data
+    conn.menu.plugin_ends = move ends
+}
+
+/// The window's stack in slot `i`, and whether the server holds everything it carries. One it cannot
+/// read is stood in for by its item and count under a name no real stack has, so nothing merges with it.
+///
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+priv fn plugin_window_stack(data: [u8], mut books: BookStore) -> (ItemStack, bool) {
+    let .Ok(read) = try read_wire_slot_full(data, 0u64, mut books) else { return (plugin_stand_in(data), false) }
+    let again = std.bytes.Bytes.with_capacity(16u64)
+    write_wire_slot(mut again, read.0, books)
+    (read.0, again.len() == read.1)
+}
+
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+priv fn plugin_stand_in(data: [u8]) -> ItemStack {
+    let stack = ItemStack.empty()
+    stack.data.name = -1
+    let .Ok(count) = try read_varint(data, 0u64) else { return stack }
+    stack.count = count.0
+    let .Ok(id) = try read_varint(data, count.1) else { return stack }
+    stack.item_id = id.0
+    stack
 }
 
 /// Bukkit's player inventory slot: the hotbar and main storage, the armour from the feet up, the off hand.
@@ -44,10 +82,12 @@ priv fn plugin_slot(conn: ConnState, slot: u64) -> ItemStack {
 ///
 /// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
 fn plugin_slot_bytes(conn: ConnState, slot: i32, offset: i32, books: BookStore) -> i64 {
-    if slot < -1i32 || conn.hotbar.len() < PLAYER_INV_SLOTS { return 0i64 }
+    if slot < -2i32 || conn.hotbar.len() < PLAYER_INV_SLOTS { return 0i64 }
     let out = std.bytes.Bytes.with_capacity(16u64)
-    // Slot -1 is the data plugins keep on the player.
-    if slot < 0i32 {
+    // Slot -1 is the data plugins keep on the player, and -2 what their cursor holds.
+    if slot == -2i32 {
+        write_wire_slot(mut out, conn.carried, books)
+    } else if slot < 0i32 {
         out.push_bytes(conn.bukkit_values.view_of())
     } else {
         write_wire_slot(mut out, plugin_slot(conn, slot.to_u64()), books)
@@ -168,7 +208,7 @@ priv fn plugin_vitals(mut slots: Vec<SessionSlot>, at: u64, health: str, food: s
     if slots[at].conn.is_dead { return }
     slots[at].conn.food = level.to_i32()
     if hp <= 0.0 {
-        let _died = take_damage(mut slots, at, 1.0e9f32, DAMAGE_TYPE_GENERIC_KILL, 0, "died")
+        let _died = take_damage(mut slots, at, 1.0e9f32, DAMAGE_TYPE_GENERIC_KILL, 0, "died", 1.0e9f32)
         return
     }
     slots[at].conn.health = hp.to_f32()
@@ -205,17 +245,23 @@ fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, wh
         let size: i32 = plugin_number(words[2u64])
         // A station still open hands its inputs back first.
         close_menu(mut slots[found].conn)
+        plugin_cursor_back(mut slots[found].conn)
         let wid: u8 = next_window(mut slots[found].conn)
         slots[found].conn.open_window_id = wid
         slots[found].conn.open_container_kind = CONTAINER_PLUGIN
         slots[found].conn.menu.plugin_size = size
-        slots[found].conn.menu.plugin_items = bytes_of_hex(words[4u64])
+        plugin_window_items(mut slots[found].conn, words[4u64])
         let open = std.bytes.Bytes.with_capacity(64u64)
         write_varint(mut open, wid.to_i32())
         write_varint(mut open, kind)
         open.push_bytes(bytes_of_hex(words[3u64]).view_of())
         send_packet(mut slots[found].conn, S2C_OPEN_SCREEN, open.view_of())
         send_plugin_window(mut slots[found].conn, host.books)
+    } else if words.len() == 2u64 && words[0u64] == "cursor" {
+        let data = bytes_of_hex(words[1u64])
+        let .Ok(held) = try read_wire_slot_full(data.view_of(), 0u64, mut host.books) else { return }
+        slots[found].conn.carried = held.0
+        if slots[found].conn.open_container_kind == CONTAINER_PLUGIN { send_plugin_window(mut slots[found].conn, host.books) }
     } else if words.len() == 3u64 && words[0u64] == "slot" {
         let data = bytes_of_hex(words[2u64])
         plugin_set_slot(mut host, mut slots, found, plugin_number(words[1u64]).to_u64(), data.view_of())
@@ -223,13 +269,14 @@ fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, wh
         return
     } else if words.len() == 3u64 && words[0u64] == "items" {
         slots[found].conn.menu.plugin_size = plugin_number(words[1u64])
-        slots[found].conn.menu.plugin_items = bytes_of_hex(words[2u64])
+        plugin_window_items(mut slots[found].conn, words[2u64])
         send_plugin_window(mut slots[found].conn, host.books)
     } else if what == "close" {
         let wid: u8 = slots[found].conn.open_window_id
         send_packet(mut slots[found].conn, S2C_CONTAINER_CLOSE, [wid])
         slots[found].conn.open_window_id = 0u8
         slots[found].conn.open_container_kind = CONTAINER_NONE
+        plugin_cursor_back(mut slots[found].conn)
         sync_container_window(mut slots[found].conn, 0u8, host.books)
     }
 }
@@ -240,12 +287,28 @@ priv fn plugin_number(word: str) -> i32 {
     (parsed ?? 0i64).to_i32()
 }
 
-/// A click in a plugin's window. The client has already moved what it shows, so the window is sent again.
+/// A closing window hands what the cursor holds back to the inventory.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.removed
+priv fn plugin_cursor_back(mut conn: ConnState) {
+    if conn.carried.is_empty() { return }
+    let held = conn.carried
+    let _ = hotbar_add_stack(mut conn.hotbar, held)
+    conn.carried = ItemStack.empty()
+}
+
+/// A click in a plugin's window. Unless a listener cancels it, the items move as they would in a chest.
+/// The client has already moved what it shows, so the window is sent again.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
 fn plugin_click(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let wid: u8 = slots[actor_idx].conn.open_window_id
     plugin_sync_online(mut host, mut slots)
+    // The start of a drag and the slots it crosses only gather; its end moves the items.
+    if pkt.mode == 5 && (pkt.button.to_i32() & 3) != 2 {
+        let _gathered = plugin_move_items(mut host, mut slots, actor_idx, pkt)
+        return
+    }
     let args: Vec<jvm.JvmVal> = [
         jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
         jvm.jval_int(pkt.slot.to_i32()),
@@ -253,17 +316,120 @@ fn plugin_click(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64
         jvm.jval_int(pkt.mode),
         jvm.jval_int(if slots[actor_idx].conn.game_mode == 1 { 1i32 } else { 0i32 }),
     ]
-    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "click", "(Ljava/lang/String;IIII)I", args.view_of(), PLUGIN_COMMAND_OPS)
-    plugin_flush(mut host, mut slots)
-    if !ran.1.is_empty() {
-        host.plugin_log.push("plugin click event failed: ${ran.1}")
+    let cancelled: bool = if pkt.mode == 5 {
+        false
+    } else {
+        let ran = plugin_call(mut host, mut slots, "mchyper/Host", "click", "(Ljava/lang/String;IIII)I", args.view_of(), PLUGIN_COMMAND_OPS)
+        plugin_flush(mut host, mut slots)
+        if !ran.1.is_empty() {
+            host.plugin_log.push("plugin click event failed: ${ran.1}")
+        }
+        !(ran.0 is .Some(.Int { v }) && v == 0i32)
     }
     // A listener may have closed the window or opened another one.
     if slots[actor_idx].conn.open_window_id != wid || slots[actor_idx].conn.open_container_kind != CONTAINER_PLUGIN { return }
-    if ran.0 is .Some(.Int { v }) && v == 0i32 {
-        host.plugin_log.push("a click in a plugin window was not cancelled, but moving items out of one is not built yet: it was undone")
+    if !cancelled && plugin_move_items(mut host, mut slots, actor_idx, pkt) {
+        plugin_flush(mut host, mut slots)
     }
+    if slots[actor_idx].conn.open_window_id != wid { return }
     send_plugin_window(mut slots[actor_idx].conn, host.books)
+}
+
+/// Moves items for a click the listeners let through, then shows the plugin's inventory the result.
+/// False when nothing changed, including when the move would lose data the server cannot hold.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+priv fn plugin_move_items(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let size: u64 = slots[actor_idx].conn.menu.plugin_size.to_u64()
+    let cells: Vec<ItemStack> = []
+    // Which of the window's stacks carry more than the server holds: those cannot be moved whole.
+    let lossy: Vec<bool> = []
+    let data = slots[actor_idx].conn.menu.plugin_items.clone()
+    let ends = slots[actor_idx].conn.menu.plugin_ends.clone()
+    if ends.len() != size { return false }
+    let at: u64 = 0u64
+    for i in 0u64..size {
+        let (stack, whole) = plugin_window_stack(data.view_of()[at..ends[i]], mut host.books)
+        lossy.push(!whole)
+        cells.push(stack)
+        at = ends[i]
+    }
+    for i in 0u64..PLAYER_INV_SLOTS {
+        cells.push(slots[actor_idx].conn.hotbar[(i + HOTBAR_SLOTS) % PLAYER_INV_SLOTS])
+    }
+    let before = cells.clone()
+    let cursor: ItemStack = slots[actor_idx].conn.carried
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    // A drag's end is tried on a copy of the slots it gathered, so a refused one leaves no trace.
+    let over = slots[actor_idx].conn.menu.drag.clone()
+    storage_click(size, mut cells, mut cursor, mut over, pkt, creative)
+    slots[actor_idx].conn.menu.drag = move over
+    let changed: Vec<u64> = []
+    for i in 0u64..cells.len() {
+        if cells[i].count != before[i].count || cells[i].item_id != before[i].item_id || cells[i].data != before[i].data {
+            if i < size && lossy[i] {
+                host.plugin_log.push("a player tried to move an item with data this server cannot hold yet (lore, custom model data and the like) out of a plugin window; it was left there")
+                return false
+            }
+            changed.push(i)
+        }
+    }
+    let held: ItemStack = slots[actor_idx].conn.carried
+    let turned: bool = cursor.count != held.count || cursor.item_id != held.item_id || cursor.data != held.data
+    if changed.is_empty() && !turned { return false }
+    if pkt.mode == 5 && !plugin_allows_drag(mut host, mut slots, actor_idx, pkt, cells.view_of(), changed.view_of(), cursor) {
+        return false
+    }
+    slots[actor_idx].conn.carried = cursor
+    for i in 0u64..PLAYER_INV_SLOTS {
+        slots[actor_idx].conn.hotbar[(i + HOTBAR_SLOTS) % PLAYER_INV_SLOTS] = cells[size + i]
+    }
+    // The window keeps the plugin's own bytes for every slot that did not change.
+    let window: bool = changed.len() > 0u64 && changed[0u64] < size
+    if !window { return true }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 64u64)
+    let moved_ends: Vec<u64> = []
+    let from: u64 = 0u64
+    for i in 0u64..size {
+        if changed.contains(i) {
+            write_wire_slot(mut out, cells[i], host.books)
+        } else {
+            out.push_bytes(data.view_of()[from..ends[i]])
+        }
+        moved_ends.push(out.len())
+        from = ends[i]
+    }
+    slots[actor_idx].conn.menu.plugin_ends = move moved_ends
+    slots[actor_idx].conn.menu.plugin_items = std.bytes.Bytes.into_vec(move out)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm_heap_string(mut host.plugin_vm, hex_of_bytes(slots[actor_idx].conn.menu.plugin_items.view_of())),
+    ]
+    let _void = plugin_call(mut host, mut slots, "mchyper/Host", "moved", "(Ljava/lang/String;Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    true
+}
+
+/// `InventoryDragEvent` for a drag's end; false when a listener cancelled it.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+priv fn plugin_allows_drag(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, cells: [ItemStack], changed: [u64], cursor: ItemStack) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let said: str = ""
+    for i in changed {
+        let one = std.bytes.Bytes.with_capacity(16u64)
+        write_wire_slot(mut one, cells[i], host.books)
+        said.push("$i:${hex_of_bytes(one.view_of())},")
+    }
+    let left = std.bytes.Bytes.with_capacity(16u64)
+    write_wire_slot(mut left, cursor, host.books)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm_heap_string(mut host.plugin_vm, said),
+        jvm_heap_string(mut host.plugin_vm, hex_of_bytes(left.view_of())),
+        jvm.jval_int(pkt.button.to_i32()),
+    ]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "drag", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    ran.0 is .Some(.Int { v }) && v != 0i32
 }
 
 /// The client closed its plugin window.

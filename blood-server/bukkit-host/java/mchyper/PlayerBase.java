@@ -129,7 +129,13 @@ public abstract class PlayerBase implements Player {
     public org.bukkit.inventory.ItemStack getItemInHand() { return getInventory().getItemInMainHand(); }
     public void setItemInHand(org.bukkit.inventory.ItemStack item) { getInventory().setItemInMainHand(item); }
     /** Nothing leaves a plugin window onto the cursor yet. */
-    public org.bukkit.inventory.ItemStack getItemOnCursor() { return new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR); }
+    public org.bukkit.inventory.ItemStack getItemOnCursor() {
+        return Menus.cursor(this);
+    }
+    public void setItemOnCursor(org.bukkit.inventory.ItemStack item) {
+        Menus.tell(this, "cursor " + Menus.wire(item == null ? new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR) : item));
+        Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
+    }
     /** The server sends every change a plugin makes. */
     public void updateInventory() { }
 

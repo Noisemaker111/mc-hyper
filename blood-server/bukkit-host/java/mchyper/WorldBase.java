@@ -15,8 +15,9 @@ import org.bukkit.entity.Player;
 
 /** One dimension of the served world; {@code CraftWorld} stubs the rest of {@code World}. */
 public abstract class WorldBase implements World {
-    /** The server keeps stock's default, whatever server.properties says. */
-    public org.bukkit.Difficulty getDifficulty() { return org.bukkit.Difficulty.EASY; }
+    public org.bukkit.Difficulty getDifficulty() {
+        return org.bukkit.Difficulty.values()[(int) Bridge.world(Bridge.DIFFICULTY, dim, 0, 0)];
+    }
 
     /** No spawn chunks are kept ticking. */
     public boolean getKeepSpawnInMemory() { return false; }
