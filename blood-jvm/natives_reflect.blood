@@ -580,7 +580,7 @@ priv fn try_phase3_stream_and_reflect_native_b(
             if name == "getPackageName" && desc == "()Ljava/lang/String;" {
                 let element = cname.clone()
                 while element.starts_with("[") { element = field_desc_to_class_name(element[1u64..element.len()].clone()) }
-                if element != cname && is_primitive_class_name(element) { element = "java/lang/Object" }
+                if is_primitive_class_name(element) { element = "java/lang/Object" }
                 let path = split_hidden(element).0
                 let last_s: Option<u64> = .None
                 for i in 0u64..path.len() {
@@ -1091,7 +1091,10 @@ priv fn try_phase3_stream_and_reflect_native_d(
             let ar = jval_as_ref(args[0u64])?
             let idx = jval_as_int(args[1u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if idx < 0i32 { fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 } }
+            if idx < 0i32 {
+                if array_tag(state.heap.kinds.view_of()[ar.to_u64() - 1u64]) == 0u8 { fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array") }
+                fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 }
+            }
             let iu = idx.to_u64()
             match state.heap.kinds.view_of()[ar.to_u64() - 1u64] {
                 .IntArray { idx: ai } => {
@@ -1141,7 +1144,10 @@ priv fn try_phase3_stream_and_reflect_native_d(
             let ar = jval_as_ref(args[0u64])?
             let idx = jval_as_int(args[1u64])?
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if idx < 0i32 { fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 } }
+            if idx < 0i32 {
+                if array_tag(state.heap.kinds.view_of()[ar.to_u64() - 1u64]) == 0u8 { fail host_throw(mut state.heap, "java/lang/IllegalArgumentException", "Argument is not an array") }
+                fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 }
+            }
             let iu = idx.to_u64()
             match state.heap.kinds.view_of()[ar.to_u64() - 1u64] {
                 .IntArray { idx: ai } => {

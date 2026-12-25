@@ -636,6 +636,23 @@ priv fn compare_str_lex(a: str, b: str) -> i32 {
 
 // ── System.arraycopy (zero-allocation fast typed path, overlap-safe memmove) ──
 
+/// Which array type a heap entry is, and 0 when it is not an array.
+/// @derived JLS §java.lang.System.arraycopy
+pub fn array_tag(kind: HeapKind) -> u8 {
+    match kind {
+        .IntArray { .. } => 1u8
+        .LongArray { .. } => 2u8
+        .FloatArray { .. } => 3u8
+        .DoubleArray { .. } => 4u8
+        .ByteArray { .. } => 5u8
+        .CharArray { .. } => 6u8
+        .ShortArray { .. } => 7u8
+        .RefArray { .. } => 8u8
+        _ => 0u8
+    }
+}
+
+
 priv fn native_arraycopy(
     src_ref: u32,
     src_pos: i32,
@@ -646,6 +663,12 @@ priv fn native_arraycopy(
 ) fails { JvmError } {
     if src_ref == 0u32 || dst_ref == 0u32 {
         fail .NullPointer { pc: 0u64 }
+    }
+    // Java checks the array types before the ranges, and even when nothing is copied.
+    let from_tag = array_tag(heap.kinds.view_of()[src_ref.to_u64() - 1u64])
+    if from_tag == 0u8 || from_tag != array_tag(heap.kinds.view_of()[dst_ref.to_u64() - 1u64]) {
+        let ex = heap.alloc_host_exception("java/lang/ArrayStoreException", "arraycopy: type mismatch")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
     }
     if src_pos < 0i32 || dst_pos < 0i32 || length < 0i32 {
         fail .ArrayIndexOutOfBounds { index: length, len: 0u64 }
