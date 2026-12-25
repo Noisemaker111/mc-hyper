@@ -291,7 +291,7 @@ public class PluginScan {
         for (var lib : libraries.parallelStream().map(p -> {
             try {
                 return jar(p, n -> n.startsWith("org/bukkit/") && !n.startsWith("org/bukkit/craftbukkit/")
-                        || n.startsWith("org/bukkit/craftbukkit/inventory/")
+                        || n.startsWith("org/bukkit/craftbukkit/inventory/") || n.startsWith("org/bukkit/craftbukkit/persistence/")
                         || starts(n, API) && !n.startsWith("org/bukkit/"));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -299,7 +299,7 @@ public class PluginScan {
         }).toList()) lib.forEach(server::putIfAbsent);
         // They run against the server jar itself, so nothing they reach is missing.
         for (var t : server.values()) {
-            if (t.name.startsWith("org/bukkit/craftbukkit/inventory/")) t.methods.values().forEach(m -> broken.put(m, false));
+            if (t.name.startsWith("org/bukkit/craftbukkit/inventory/") || t.name.startsWith("org/bukkit/craftbukkit/persistence/")) t.methods.values().forEach(m -> broken.put(m, false));
         }
         var embedded = Pattern.compile("\\(\"([^\"]+)\", \"([0-9a-f]+)\"\\)");
         var source = Files.readString(Path.of("blood-server/mc-proto/bukkit_host_classes.blood"));

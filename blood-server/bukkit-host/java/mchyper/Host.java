@@ -232,6 +232,7 @@ public final class Host {
         if (early.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) return early.getKickMessage();
         HostPlayer player = new HostPlayer(name, id, entity);
         ((PlayerBase) player).locale = locale;
+        ((PlayerBase) player).stored = Menus.fetch(entity, -1);
         PlayerLoginEvent login = new PlayerLoginEvent(player, "", unknown);
         event(login);
         if (login.getResult() != PlayerLoginEvent.Result.ALLOWED) return login.getKickMessage();
@@ -264,6 +265,7 @@ public final class Host {
             Menus.forget((PlayerBase) player);
             Bars.forget((PlayerBase) player);
         }
+        Data.forget((PlayerBase) player);
         server.online.remove(player);
     }
 
@@ -314,6 +316,7 @@ public final class Host {
 
     /** Runs what is due and answers {@link Events#listening()}, which the server asks events by. */
     public static void flush() {
+        Data.flush();
         if (Game.booted) Menus.flush();
     }
 

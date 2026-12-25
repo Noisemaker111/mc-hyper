@@ -44,9 +44,14 @@ priv fn plugin_slot(conn: ConnState, slot: u64) -> ItemStack {
 ///
 /// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
 fn plugin_slot_bytes(conn: ConnState, slot: i32, offset: i32, books: BookStore) -> i64 {
-    if slot < 0i32 || conn.hotbar.len() < PLAYER_INV_SLOTS { return 0i64 }
+    if slot < -1i32 || conn.hotbar.len() < PLAYER_INV_SLOTS { return 0i64 }
     let out = std.bytes.Bytes.with_capacity(16u64)
-    write_wire_slot(mut out, plugin_slot(conn, slot.to_u64()), books)
+    // Slot -1 is the data plugins keep on the player.
+    if slot < 0i32 {
+        out.push_bytes(conn.bukkit_values.view_of())
+    } else {
+        write_wire_slot(mut out, plugin_slot(conn, slot.to_u64()), books)
+    }
     if offset < 0i32 { return out.len().to_i64() }
     let bytes = out.view_of()
     let packed: i64 = 0i64
@@ -136,15 +141,35 @@ priv fn plugin_teleport(mut host: WorldHost, mut slots: Vec<SessionSlot>, at: u6
     }
 }
 
+/// What plugins keep on a player. One who has left already had their file written, so it is patched.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.getPersistentDataContainer
+priv fn plugin_data(mut host: WorldHost, mut slots: Vec<SessionSlot>, uuid: [u8], move values: Vec<u8>) needs { std.sys.Fs } {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.uuid.view_of() == uuid {
+            slots[i].conn.bukkit_values = move values
+            return
+        }
+    }
+    if !patch_bukkit_values(host.playerdata_dir, uuid, values.view_of()) {
+        host.plugin_log.push("plugin data for a player who left could not be saved: no readable player file")
+    }
+}
+
 /// Does what the VM asked for one player (`mchyper/Menus.tell`).
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.openMenu
 fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str) needs { std.sys.Fs } {
+    let words = what.split(" ")
+    if words.len() == 3u64 && words[0u64] == "data" {
+        let uuid = bytes_of_hex(words[1u64])
+        plugin_data(mut host, mut slots, uuid.view_of(), bytes_of_hex(words[2u64]))
+        return
+    }
     let found: u64 = for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.username == name { break i }
     } else { slots.len() }
     if found == slots.len() { return }
-    let words = what.split(" ")
     if words.len() == 2u64 && words[0u64] == "packet" {
         let data = bytes_of_hex(words[1u64])
         plugin_packet(mut slots[found].conn, data.view_of())

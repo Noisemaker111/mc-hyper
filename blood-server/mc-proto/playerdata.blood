@@ -203,6 +203,36 @@ priv fn inventory_list(c: anvil.NbtCompound) -> Vec<anvil.NbtTag> {
     out
 }
 
+/// The compound plugins keep on a player, encoded with no name.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.readBukkitValues
+priv fn bukkit_values_of(data: anvil.NbtCompound) -> Vec<u8> {
+    let .Some(i) = data.find_index("BukkitValues") else { return [] }
+    let .Compound { compound: c } = data.entries[i].tag else { return [] }
+    anvil.encode_nbt(anvil.NbtRoot { name: "", value: c.clone() })
+}
+
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.storeBukkitValues
+priv fn set_bukkit_values(mut data: anvil.NbtCompound, bytes: [u8]) {
+    let decoded = try anvil.decode_nbt(bytes)
+    let .Ok(root) = decoded else { return }
+    data.set("BukkitValues", anvil.NbtTag.Compound { compound: root.value.clone() })
+}
+
+/// Stores a departed player's plugin data in their file, keeping the rest of it; false when there is no
+/// readable file to store it in.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.storeBukkitValues
+pub fn patch_bukkit_values(dir: str, uuid: [u8], values: [u8]) -> bool needs { std.sys.Fs } {
+    let path = playerdata_path(dir, uuid)
+    let .Some(root) = read_player_nbt(path) else { return false }
+    set_bukkit_values(mut root.value, values)
+    let raw = anvil.encode_nbt(root)
+    let packed = std.compress.gzip.compress(raw.view_of())
+    let wrote = try std.sys.Fs.write_atomic(path, packed.view_of())
+    wrote.is_ok()
+}
+
 /// Puts the saved player into `conn`. Returns `false` when there is no readable file, in which
 /// case the player starts with an empty inventory at the world spawn.
 ///
@@ -217,6 +247,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     }
     let .Some(root) = read_player_nbt(playerdata_path(dir, conn.uuid.view_of())) else { return false }
     let data = root.value
+    conn.bukkit_values = bukkit_values_of(data)
     for t in inventory_list(data).view_of() {
         let .Some(slot) = inventory_slot(t) else { continue }
         let .Compound { compound: c } = t else { continue }
@@ -447,6 +478,7 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
     }
 
     let items = merge_inventory(conn, inventory_list(root.value).view_of(), mut books)
+    if !conn.bukkit_values.is_empty() { set_bukkit_values(mut root.value, conn.bukkit_values.view_of()) }
 
     root.value.set("Inventory", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
     // An untouched ender chest keeps its NBT, components and all.

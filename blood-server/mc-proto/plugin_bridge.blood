@@ -436,6 +436,10 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
 pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if host.plugin_vm.enabled.is_empty() { return [] }
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "stop", "()V", [], PLUGIN_ENABLE_OPS)
+    let settled = plugin_call(mut host, mut slots, "mchyper/Host", "flush", "()V", [], PLUGIN_COMMAND_OPS)
+    if !settled.1.is_empty() {
+        host.plugin_log.push("sending plugins' changes failed: ${settled.1}")
+    }
     let drained = host.plugin_vm.drain()
     for message in drained.0.view_of() {
         drained.1.push(message.text.clone())
@@ -443,6 +447,7 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
     if !ran.1.is_empty() {
         drained.1.push("disabling plugins failed: ${ran.1}")
     }
+    plugin_act(mut host, mut slots)
     host.plugin_vm.enabled.clear()
     host.plugin_vm.events = 0i32
     move drained.1
@@ -454,13 +459,18 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
 fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let online = plugin_online(slots)
     let names: Vec<str> = []
+    // The players already known who are still on the connection they were known by.
+    let same: Vec<str> = []
     for player in online.view_of() {
         names.push(player.0.clone())
+        if host.plugin_vm.online.contains(player.0.clone()) && host.plugin_vm.entity_of.lookup(player.0.clone()) == .Some(player.2) {
+            same.push(player.0.clone())
+        }
     }
     let known = std.mem.replace(mut host.plugin_vm.online, [])
     let refused: Vec<str> = []
     for name in known.view_of() {
-        if !names.contains(name.clone()) {
+        if !same.contains(name.clone()) {
             let left: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name.clone())]
             let quit = plugin_call(mut host, mut slots, "mchyper/Host", "quit", "(Ljava/lang/String;)V", left.view_of(), PLUGIN_COMMAND_OPS)
             if !quit.1.is_empty() {
@@ -468,8 +478,11 @@ fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { 
             }
         }
     }
+    // What quit listeners stored is kept before a rejoin reads it.
+    plugin_deliver(mut host, mut slots)
     for player in online.view_of() {
-        if !known.contains(player.0.clone()) {
+        if !same.contains(player.0.clone()) {
+            host.plugin_vm.entity_of.insert(player.0.clone(), player.2)
             let high = java_long(player.1.view_of(), 0u64)
             let low = java_long(player.1.view_of(), 8u64)
             let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, player.0), jvm.jval_long(high), jvm.jval_long(low), jvm.jval_int(player.2), jvm_heap_string(mut host.plugin_vm, player.3)]

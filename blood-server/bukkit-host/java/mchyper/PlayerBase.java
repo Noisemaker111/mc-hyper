@@ -27,6 +27,10 @@ public abstract class PlayerBase implements Player {
 
     private final boolean playedBefore;
     public boolean hasPlayedBefore() { return playedBefore; }
+    /** The {@code BukkitValues} the server held when the player joined; they are gone from it once they leave. */
+    byte[] stored;
+
+    public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() { return Data.of(this); }
     public org.bukkit.entity.EntityType getType() { return org.bukkit.entity.EntityType.PLAYER; }
     /** No plugin can hide a player here. */
     public boolean canSee(Player other) { return true; }

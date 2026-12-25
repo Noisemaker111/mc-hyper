@@ -66,6 +66,16 @@ public final class Menus {
         return hex(buf);
     }
 
+    /** What the server holds for one of a player's slots, or for slot -1 the data plugins keep on them. */
+    static byte[] fetch(int entity, int slot) {
+        byte[] bytes = new byte[(int) Bridge.ask(Bridge.SLOT, entity, slot, -1, 0, 0)];
+        for (int at = 0; at < bytes.length; at += 7) {
+            long chunk = Bridge.ask(Bridge.SLOT, entity, slot, at, 0, 0);
+            for (int i = 0; i < 7 && at + i < bytes.length; i++) bytes[at + i] = (byte) (chunk >>> (8 * (6 - i)));
+        }
+        return bytes;
+    }
+
     // ---- the player's own items ----------------------------------------------------------
 
     /** Bukkit's view of the player's items, as the server holds them when first read in this call. */
@@ -95,13 +105,10 @@ public final class Menus {
         }
 
         private static net.minecraft.world.item.ItemStack fetch(int entity, int slot) {
-            int length = (int) Bridge.ask(Bridge.SLOT, entity, slot, -1, 0, 0);
-            if (length <= 0) return net.minecraft.world.item.ItemStack.EMPTY;
+            byte[] bytes = Menus.fetch(entity, slot);
+            if (bytes.length == 0) return net.minecraft.world.item.ItemStack.EMPTY;
             RegistryFriendlyByteBuf buf = buffer();
-            for (int at = 0; at < length; at += 7) {
-                long chunk = Bridge.ask(Bridge.SLOT, entity, slot, at, 0, 0);
-                for (int i = 0; i < 7 && at + i < length; i++) buf.writeByte((int) (chunk >>> (8 * (6 - i))));
-            }
+            buf.writeBytes(bytes);
             return net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
         }
 
