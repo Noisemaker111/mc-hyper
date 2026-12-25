@@ -1,0 +1,288 @@
+/// Bows: the draw, the arrow's flight, what it hits, and picking it back up.
+///
+/// @derived net/minecraft/world/item/BowItem.releaseUsing
+namespace mc_proto
+
+priv const ENCHANT_INFINITY: i32 = 16
+priv const ENCHANT_POWER: i32 = 25
+priv const DAMAGE_TYPE_ARROW: i32 = 0
+/// An arrow in the air or the ground is gone after a minute.
+priv const ARROW_LIFE_TICKS: u16 = 1200u16
+/// A stuck arrow quivers this long before anyone can take it.
+priv const ARROW_SHAKE_TICKS: u16 = 7u16
+priv const ARROW_PICKUP_NONE: u8 = 0u8
+priv const ARROW_PICKUP_ALLOWED: u8 = 1u8
+/// The longest stretch of a flight checked at once, so no wall or body is skipped.
+priv const ARROW_STEP: f64 = 0.2
+priv const DEG: f64 = 0.017453292519943295
+
+/// @derived net/minecraft/world/entity/player/Player.getProjectile
+priv fn arrow_slot(conn: ConnState) -> Option<u64> {
+    for i in 0u64..conn.hotbar.len() {
+        if conn.hotbar[i].item_id == ITEM_ARROW && !conn.hotbar[i].is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+/// Using a bow starts drawing it, given an arrow to shoot; true when a bow is in hand.
+///
+/// @derived net/minecraft/world/item/BowItem.use
+pub fn start_draw(mut conn: ConnState) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || conn.hotbar[at].item_id != ITEM_BOW { return false }
+    if conn.game_mode == 1 || arrow_slot(conn) is .Some(_) { conn.draw_ticks = 0 }
+    true
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile.getMovementToShoot
+priv fn spread(mut r: JavaRandom) -> f64 {
+    let a: f64 = java_next_int(mut r, 1000000).to_f64()
+    let b: f64 = java_next_int(mut r, 1000000).to_f64()
+    0.0172275 * (a - b) / 1000000.0
+}
+
+/// Letting go shoots, as hard as the draw has got.
+///
+/// @derived net/minecraft/world/item/BowItem.getPowerForTime
+pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) {
+    let drawn: i32 = slots[actor_idx].conn.draw_ticks
+    slots[actor_idx].conn.draw_ticks = -1
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if drawn < 0 || slots[actor_idx].conn.is_dead || at >= slots[actor_idx].conn.hotbar.len() { return }
+    let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
+    if bow.item_id != ITEM_BOW { return }
+    let t: f64 = drawn.to_f64() / 20.0
+    let power: f64 = (t * t + t * 2.0) / 3.0
+    if power < 0.1 { return }
+    if power > 1.0 { power = 1.0 }
+
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    let ammo: Option<u64> = arrow_slot(slots[actor_idx].conn)
+    if !creative && ammo.is_none() { return }
+    let kept: bool = creative || enchant_level(bow.data, ENCHANT_INFINITY) > 0
+    if !kept {
+        if ammo is .Some(i) {
+            slots[actor_idx].conn.hotbar[i].count -= 1
+            if slots[actor_idx].conn.hotbar[i].count <= 0 { slots[actor_idx].conn.hotbar[i] = ItemStack.empty() }
+            sync_hotbar_slot(mut slots[actor_idx].conn, i, host.books)
+        }
+    }
+
+    let owner: i32 = slots[actor_idx].conn.entity_id
+    let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
+    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
+    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let speed: f64 = power * 3.0
+    let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * speed
+    let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * speed
+    let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * speed
+    let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
+    let level: i32 = enchant_level(bow.data, ENCHANT_POWER)
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0,
+        x: slots[actor_idx].conn.x,
+        y: slots[actor_idx].conn.y + eye - 0.1,
+        z: slots[actor_idx].conn.z,
+        vx,
+        vy,
+        vz,
+        age_ticks: 0u16,
+        active: true,
+        dim: slots[actor_idx].conn.dimension,
+        owner,
+        base: if level > 0 { 2.5 + 0.5 * level.to_f64() } else { 2.0 },
+        crit: power >= 1.0,
+        // An arrow that cost nothing can only be cleared away, not collected.
+        pickup: if kept { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
+    })
+    wear_held(mut slots[actor_idx].conn, 1, owner * 31 + drawn, host.books)
+}
+
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
+priv fn send_in_dim(mut slots: Vec<SessionSlot>, dim: u8, packet_id: i32, payload: [u8]) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == dim {
+            send_packet(mut slots[i].conn, packet_id, payload)
+        }
+    }
+}
+
+/// Puts a new arrow in the air and shows it to everyone in its dimension.
+///
+/// @derived net/minecraft/world/entity/projectile/Projectile.spawnProjectile
+pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: ArrowEntity) {
+    if host.mech.arrows.len() >= MAX_PROJECTILES { return }
+    let arrow: ArrowEntity = shot
+    arrow.entity_id = host.mech.next_entity_id
+    host.mech.next_entity_id += 1
+    host.mech.arrows.push(arrow)
+    encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, ENTITY_TYPE_ARROW, arrow.x, arrow.y, arrow.z, 0.0f32, 0.0f32, arrow.owner)
+    send_in_dim(mut slots, arrow.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    let motion = encode_set_entity_motion(arrow.entity_id, arrow.vx, arrow.vy, arrow.vz)
+    send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_MOTION, motion.view_of())
+}
+
+/// @derived net/minecraft/world/level/ClipContext
+priv fn open_air(host: WorldHost, x: f64, y: f64, z: f64) -> bool {
+    let pos = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    let state: Option<u16> = try host.get_block(pos)
+    mc_world.is_passable_state(state ?? mc_world.AIR_STATE)
+}
+
+/// The arrow's hit on the first mob or player its tip is inside.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
+priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) -> bool {
+    let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
+    let exact: f64 = speed * a.base
+    let points: i32 = exact.to_i64().to_i32()
+    if points.to_f64() < exact { points += 1 }
+    if a.crit {
+        let r = JavaRandom.new(a.entity_id)
+        points += java_next_int(mut r, points / 2 + 2)
+    }
+    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
+    let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
+
+    if a.dim == DIM_OVERWORLD {
+        let found: Option<u64> = .None
+        let mv = host.mobs.mobs.view_of()
+        for mi in 0u64..host.mobs.len() {
+            if mv.alive[mi] == 0u8 { continue }
+            if std.f64.abs(mv.x[mi] - a.x) <= 0.75 && std.f64.abs(mv.z[mi] - a.z) <= 0.75 && a.y >= mv.y[mi] - 0.3 && a.y <= mv.y[mi] + 2.25 {
+                found = .Some(mi)
+                break
+            }
+        }
+        if found is .Some(mi) {
+            let killer: Option<u64> = .None
+            for si in 0u64..slots.len() {
+                if slots[si].active && slots[si].conn.entity_id == a.owner { killer = .Some(si) }
+            }
+            let target: i32 = host.mobs.mobs.view_of().id[mi]
+            hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, 0.36, a.vz * push, DAMAGE_TYPE_ARROW, a.owner, a.entity_id, 0.0f32, killer)
+            return true
+        }
+    }
+
+    let shooter: str = ""
+    for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.entity_id == a.owner { shooter = slots[si].conn.username.clone() }
+    }
+    for ti in 0u64..slots.len() {
+        if !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != a.dim { continue }
+        if slots[ti].conn.is_dead || slots[ti].conn.game_mode != 0 { continue }
+        // The shot cannot strike the hand that just loosed it.
+        if slots[ti].conn.entity_id == a.owner && a.age_ticks <= 5u16 { continue }
+        if std.f64.abs(slots[ti].conn.x - a.x) > 0.6 || std.f64.abs(slots[ti].conn.z - a.z) > 0.6 { continue }
+        if a.y < slots[ti].conn.y - 0.3 || a.y > slots[ti].conn.y + 2.1 { continue }
+        let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
+        let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+        let _ = apply_damage_to_player(mut slots, ti, points.to_f32(), DAMAGE_TYPE_ARROW, a.owner, death)
+        if unhurt {
+            let motion = encode_set_entity_motion(slots[ti].conn.entity_id, a.vx * push, 0.36, a.vz * push)
+            send_packet(mut slots[ti].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
+        }
+        return true
+    }
+    false
+}
+
+/// A survival or creative player standing on a settled arrow takes it.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.playerTouch
+priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) -> bool {
+    if a.pickup == ARROW_PICKUP_NONE || a.age_ticks < ARROW_SHAKE_TICKS { return false }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != a.dim { continue }
+        if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
+        if std.f64.abs(slots[si].conn.x - a.x) > 1.3 || std.f64.abs(slots[si].conn.z - a.z) > 1.3 { continue }
+        if a.y < slots[si].conn.y - 0.6 || a.y > slots[si].conn.y + 2.3 { continue }
+        if slots[si].conn.game_mode != 1 {
+            let (added, _) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: ITEM_ARROW, count: 1 })
+            if added == 0 { continue }
+            sync_inventory(mut slots[si].conn, host)
+        }
+        return true
+    }
+    false
+}
+
+/// One tick of one arrow; true once it is gone.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
+priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity) -> bool {
+    a.age_ticks += 1u16
+    if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
+    if a.stuck {
+        // It falls again when what held it is gone.
+        if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
+            return take_arrow(mut slots, mut host, a)
+        }
+        a.stuck = false
+        a.age_ticks = 0u16
+    }
+    let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
+    let parts: i64 = (speed / ARROW_STEP).to_i64() + 1i64
+    let sx: f64 = a.vx / parts.to_f64()
+    let sy: f64 = a.vy / parts.to_f64()
+    let sz: f64 = a.vz / parts.to_f64()
+    for _ in 0i64..parts {
+        let nx: f64 = a.x + sx
+        let ny: f64 = a.y + sy
+        let nz: f64 = a.z + sz
+        if !open_air(host, nx, ny, nz) {
+            a.stuck = true
+            a.age_ticks = 0u16
+            a.in_x = floor_f64_i32(nx)
+            a.in_y = floor_f64_i32(ny)
+            a.in_z = floor_f64_i32(nz)
+            a.vx = 0.0
+            a.vy = 0.0
+            a.vz = 0.0
+            let stop = encode_set_entity_motion(a.entity_id, 0.0, 0.0, 0.0)
+            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, stop.view_of())
+            let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, 0.0f32, 0.0f32, true)
+            send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
+            return false
+        }
+        a.x = nx
+        a.y = ny
+        a.z = nz
+        if hit_living(mut slots, mut host, a) { return true }
+    }
+    let drag: f64 = 0.99
+    a.vx *= drag
+    a.vy = a.vy * drag - 0.05
+    a.vz *= drag
+    false
+}
+
+/// Draws bows one tick further and flies every arrow in the dimension it is in.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
+pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.draw_ticks >= 0 { slots[i].conn.draw_ticks += 1 }
+    }
+    let ai: u64 = host.mech.arrows.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let a: ArrowEntity = host.mech.arrows[ai]
+        let dim: u8 = a.dim
+        host.swap_dim(dim)
+        let gone: bool = step_arrow(mut slots, mut host, mut a)
+        host.swap_dim(dim)
+        if gone {
+            let rem = encode_remove_entity(a.entity_id)
+            send_in_dim(mut slots, dim, S2C_REMOVE_ENTITIES, rem.view_of())
+            let last: u64 = host.mech.arrows.len() - 1u64
+            if ai != last { host.mech.arrows[ai] = host.mech.arrows[last] }
+            let _popped: ArrowEntity = host.mech.arrows.pop() catch {
+                NotFound { .. } => a,
+            }
+        } else {
+            host.mech.arrows[ai] = a
+        }
+    }
+}

@@ -223,6 +223,7 @@ public class StockClient {
     static final Set<Integer> swung = new HashSet<>(), crouching = new HashSet<>();
     static final Map<Integer, ItemStack> holding = new HashMap<>();
     static final Set<BlockPos> burst = new HashSet<>();
+    static final Set<Integer> damaged = new HashSet<>();
     static boolean flat;
     static long daytime;
     static boolean raining;
@@ -443,6 +444,8 @@ public class StockClient {
                 if (pair.getFirst() == net.minecraft.world.entity.EquipmentSlot.MAINHAND) holding.put(q.getEntity(), pair.getSecond());
         } else if (p instanceof ClientboundLevelEventPacket l && l.getType() == 2001) {
             burst.add(l.getPos());
+        } else if (p instanceof ClientboundDamageEventPacket d) {
+            damaged.add(d.entityId());
         } else if (p instanceof ClientboundAnimatePacket a) {
             swung.add(a.getId());
         } else if (p instanceof ClientboundPlayerChatPacket c) {
@@ -676,6 +679,20 @@ public class StockClient {
             tick(dx / d * s, dz / d * s, false);
         }
         for (int i = 0; i < 20 && !onGround; i++) tick(0, 0, false);
+    }
+
+    static int arrows() {
+        return Arrays.stream(inventory, 9, 45).filter(i -> i.is(Items.ARROW)).mapToInt(ItemStack::getCount).sum();
+    }
+
+    /** Holds the use button for longer than a full draw. */
+    static void draw() throws Exception {
+        play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, (float) pitch));
+        pump(1500);
+    }
+
+    static void release() throws Exception {
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO, Direction.DOWN));
     }
 
     static void look(float newYaw, float newPitch) throws Exception {
@@ -983,6 +1000,73 @@ public class StockClient {
         return s.is(Items.DIAMOND_SWORD) && patch.contains("custom_name") && patch.contains("enchantments");
     }
 
+    /** Armour and a bow, on a stone floor cleared around where the player joined. */
+    static void gearSession() throws Exception {
+        command("gamemode survival " + NAME);
+        command("clear " + NAME);
+        pump(500);
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        command("fill " + (px - 4) + " " + py + " " + (pz - 6) + " " + (px + 4) + " " + (py + 3) + " " + (pz + 3) + " minecraft:air");
+        command("fill " + (px - 4) + " " + (py - 1) + " " + (pz - 6) + " " + (px + 4) + " " + (py - 1) + " " + (pz + 3) + " minecraft:stone");
+        command("tp " + NAME + " " + (px + 0.5) + " " + py + " " + (pz + 0.5));
+        pump(1000);
+        onGround = true;
+        vy = 0;
+        for (int i = 0; i < 10; i++) tick(0, 0, false);
+
+        // Armour goes on by use, takes its share of a hit and wears by a quarter of it.
+        command("give " + NAME + " minecraft:iron_chestplate 1");
+        pump(500);
+        int plate = hotbarWith(Items.IRON_CHESTPLATE);
+        check(plate >= 0, "the chestplate is in the hotbar");
+        if (plate >= 0) {
+            hold(plate);
+            play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, 0));
+            check(until(3000, () -> inventory[6].is(Items.IRON_CHESTPLATE) && inventory[36 + heldSlot].isEmpty()), "using it puts it on");
+            pump(1000);
+            float whole = health;
+            command("damage " + NAME + " 10 minecraft:mob_attack");
+            check(until(3000, () -> health < whole), "the blow lands");
+            check(Math.abs(whole - health - 9.52f) < 0.01f, "the plate takes its share: " + whole + " -> " + health);
+            check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
+        }
+
+        // A drawn bow spends an arrow, which sticks where it lands, comes back to who stands there
+        // and hurts what it strikes.
+        command("give " + NAME + " minecraft:bow 1");
+        command("give " + NAME + " minecraft:arrow 8");
+        pump(500);
+        int bow = hotbarWith(Items.BOW);
+        check(bow >= 0 && arrows() == 8, "a bow and eight arrows: " + arrows());
+        if (bow >= 0) {
+            hold(bow);
+            look((float) yaw, 90);
+            draw();
+            release();
+            check(until(3000, () -> arrows() == 7), "the shot spends an arrow: " + arrows());
+            check(until(3000, () -> arrows() == 8), "the arrow at our feet is picked up again: " + arrows());
+            check(until(3000, () -> inventory[36 + heldSlot].getDamageValue() == 1), "the bow wears: " + describe(inventory[36 + heldSlot]));
+
+            Set<Integer> herd = new HashSet<>(entities.keySet());
+            command("summon minecraft:cow " + x + " " + y + " " + (z - 3));
+            java.util.function.Supplier<Integer> newCow = () -> entities.entrySet().stream()
+                    .filter(e -> e.getValue().type == EntityType.COW && !herd.contains(e.getKey()))
+                    .map(Map.Entry::getKey).findFirst().orElse(-1);
+            check(until(3000, () -> newCow.get() >= 0), "a cow is summoned");
+            int cowId = newCow.get();
+            if (cowId >= 0) {
+                pump(1000);
+                draw();
+                double[] cowAt = entities.get(cowId).at;
+                double aimX = cowAt[0] - x, aimY = cowAt[1] + 0.8 - (y + 1.52), aimZ = cowAt[2] - z;
+                look((float) -Math.toDegrees(Math.atan2(aimX, aimZ)), (float) -Math.toDegrees(Math.atan2(aimY, Math.hypot(aimX, aimZ))));
+                release();
+                check(until(3000, () -> damaged.contains(cowId)), "the arrow hurts the cow");
+                check(arrows() == 7, "an arrow in a cow does not come back: " + arrows());
+            }
+        }
+    }
+
     static void playSession() throws Exception {
         command("gamemode survival " + NAME);
         command("time set 1000");
@@ -1194,23 +1278,6 @@ public class StockClient {
                     closeWindow();
                 }
             }
-        }
-
-        // Armour goes on by use, takes its share of a hit and wears by a quarter of it.
-        command("give " + NAME + " minecraft:iron_chestplate 1");
-        pump(500);
-        int plate = hotbarWith(Items.IRON_CHESTPLATE);
-        check(plate >= 0, "the chestplate is in the hotbar");
-        if (plate >= 0) {
-            hold(plate);
-            play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, 0));
-            check(until(3000, () -> inventory[6].is(Items.IRON_CHESTPLATE) && inventory[36 + heldSlot].isEmpty()), "using it puts it on");
-            pump(1000);
-            float whole = health;
-            command("damage " + NAME + " 10 minecraft:mob_attack");
-            check(until(3000, () -> health < whole), "the blow lands");
-            check(Math.abs(whole - health - 9.52f) < 0.01f, "the plate takes its share: " + whole + " -> " + health);
-            check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
         }
 
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
@@ -1756,6 +1823,7 @@ public class StockClient {
             switch (mode) {
                 case "world" -> dumpWorld();
                 case "play" -> playSession();
+                case "gear" -> gearSession();
                 case "dims" -> dimsSession();
                 case "verify-dims" -> verifyDims(dump);
                 case "rules" -> rulesSession();

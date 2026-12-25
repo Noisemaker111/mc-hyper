@@ -52,6 +52,17 @@ pub struct ArrowEntity {
     pub vz: f64
     pub age_ticks: u16
     pub active: bool
+    pub dim: u8 = 0u8
+    /// The shooter's entity, 0 for a dispenser.
+    pub owner: i32 = 0
+    pub base: f64 = 2.0
+    pub crit: bool = false
+    pub pickup: u8 = 1u8
+    /// Resting in the block at `in_x`, `in_y`, `in_z`.
+    pub stuck: bool = false
+    pub in_x: i32 = 0
+    pub in_y: i32 = 0
+    pub in_z: i32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -599,24 +610,19 @@ pub fn eval_dispenser_redstone_tick(
         }
     } else {
         // Dispenser special behaviors: Arrow, Primed TNT, Water/Lava Bucket, else item drop
-        if item_id == ITEM_ARROW && host.tick_sched.dim == DIM_OVERWORLD {
-            let aid: i32 = host.mech.next_entity_id
-            host.mech.next_entity_id += 1
-            if host.mech.arrows.len() < MAX_PROJECTILES {
-                host.mech.arrows.push(ArrowEntity {
-                    entity_id: aid,
-                    x: fx,
-                    y: fy,
-                    z: fz,
-                    vx: dx.to_f64() * 1.1,
-                    vy: dy.to_f64() * 1.1 + 0.1,
-                    vz: dz.to_f64() * 1.1,
-                    age_ticks: 0u16,
-                    active: true,
-                })
-                encode_add_entity_into(mut host.mob_pkt_scratch, aid, ENTITY_TYPE_ARROW, fx, fy, fz, 0.0f32, 0.0f32, 0)
-                broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-            }
+        if item_id == ITEM_ARROW {
+            shoot_arrow(mut slots, mut host, ArrowEntity {
+                entity_id: 0,
+                x: fx,
+                y: fy,
+                z: fz,
+                vx: dx.to_f64() * 1.1,
+                vy: dy.to_f64() * 1.1 + 0.1,
+                vz: dz.to_f64() * 1.1,
+                age_ticks: 0u16,
+                active: true,
+                dim: host.tick_sched.dim,
+            })
         } else if item_id == ITEM_TNT && host.tick_sched.dim == DIM_OVERWORLD {
             let tid: i32 = host.mech.next_entity_id
             host.mech.next_entity_id += 1
@@ -1059,61 +1065,8 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
         host.mech.minecart_ticks_total += 1u64
     }
 
-    // 2. Dispenser Arrows
-    let ai: u64 = host.mech.arrows.len()
-    while ai > 0u64 {
-        ai -= 1u64
-        let a = host.mech.arrows[ai]
-        a.age_ticks += 1u16
-        a.vy -= 0.05
-        a.x += a.vx
-        a.y += a.vy
-        a.z += a.vz
-
-        let hit = a.age_ticks >= 100u16
-        if !hit {
-            let bpos = mc_world.BlockPos { x: floor_f64_i32_mech(a.x), y: floor_f64_i32_mech(a.y), z: floor_f64_i32_mech(a.z) }
-            if !mc_world.is_passable_state(get_block_or_air_mech(host, bpos)) {
-                hit = true
-            }
-        }
-        if !hit && host.mobs.len() > 0u64 {
-            let mob_n: u64 = host.mobs.len()
-            let hit_mob = false
-            let mv = host.mobs.mobs.view_of_mut()
-            for mi in 0u64..mob_n {
-                if mv.alive[mi] == 0u8 { continue }
-                let dx: f64 = mv.x[mi] - a.x
-                let dy: f64 = (mv.y[mi] + 0.9) - a.y
-                let dz: f64 = mv.z[mi] - a.z
-                if dx * dx + dy * dy + dz * dz <= 1.2 {
-                    mv.health[mi] -= 6.0f32
-                    if mv.health[mi] <= 0.0f32 {
-                        mv.alive[mi] = 0u8
-                    }
-                    hit_mob = true
-                    break
-                }
-            }
-            if hit_mob {
-                host.entities_dirty = true
-                hit = true
-            }
-        }
-        if hit {
-            let rem = encode_remove_entity(a.entity_id)
-            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
-            let last: u64 = host.mech.arrows.len() - 1u64
-            if ai != last {
-                host.mech.arrows[ai] = host.mech.arrows[last]
-            }
-            let _popped_a: ArrowEntity = host.mech.arrows.pop() catch {
-                NotFound { .. } => a,
-            }
-        } else {
-            host.mech.arrows[ai] = a
-        }
-    }
+    // 2. Arrows, from bows and dispensers
+    step_arrows(mut slots, mut host)
 
     // 3. Primed TNT (80-tick fuse -> real block explosion)
     let ti: u64 = host.mech.primed_tnt.len()

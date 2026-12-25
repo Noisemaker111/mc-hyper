@@ -174,6 +174,99 @@ priv fn clear_mob_bit_for_all_players(mut slots: Vec<SessionSlot>, mi: u64) {
     }
 }
 
+/// Hurts the mob in slot `mi`: the flash, the knockback and, when it dies, its drops and the
+/// killer's experience.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+pub fn hurt_mob(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    mi: u64,
+    target_eid: i32,
+    dmg: f32,
+    kb_x: f64,
+    kb_y: f64,
+    kb_z: f64,
+    source: i32,
+    cause_eid: i32,
+    direct_eid: i32,
+    yaw: f32,
+    killer: Option<u64>,
+) {
+    let mob_kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let mx: f64 = host.mobs.mobs.view_of().x[mi]
+    let my: f64 = host.mobs.mobs.view_of().y[mi]
+    let mz: f64 = host.mobs.mobs.view_of().z[mi]
+    let .Some(killed) = host.mobs.damage_mob(mi, dmg, kb_x, kb_y, kb_z) else {
+        return
+    }
+    host.entities_dirty = true
+
+    // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
+    let dmg_ev = encode_damage_event(target_eid, source, cause_eid, direct_eid)
+    let hurt = encode_hurt_animation(target_eid, yaw)
+    let hurt_ev = encode_entity_event(target_eid, 2u8)
+    broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+    broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
+
+    if killed {
+        let death_ev = encode_entity_event(target_eid, 3u8)
+        let rem_pkt = encode_remove_entity(target_eid)
+        broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
+        broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
+        clear_mob_bit_for_all_players(mut slots, mi)
+
+        // Spawn Vanilla death loot drops + award XP
+        let (loot1, loot2, xp) = mob_death_loot(mob_kind)
+        if loot1 > 0 && host.rules.is_on("doMobLoot") {
+            let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
+            broadcast_item_drop_spawn(mut slots, drop1, mut host.mob_pkt_scratch, host.books)
+        }
+        if loot2 > 0 && host.rules.is_on("doMobLoot") {
+            let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
+            broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
+        }
+        if killer is .Some(who) { award_player_xp(mut slots[who].conn, xp) }
+    } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
+        // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
+        let mv_ro = host.mobs.mobs.view_of()
+        let tx: f64 = mv_ro.x[mi]
+        let ty_cur: f64 = mv_ro.y[mi]
+        let tz: f64 = mv_ro.z[mi]
+        let tyaw: f32 = mv_ro.yaw[mi]
+        let tpitch: f32 = mv_ro.pitch[mi]
+        let tcx: i32 = mc_world.floor_div_16(floor_f64_i32(tx))
+        let tcz: i32 = mc_world.floor_div_16(floor_f64_i32(tz))
+        let ty: f64 = if host.chunk_index.lookup(mc_world.ChunkPos { x: tcx, z: tcz }).is_some() {
+            (host.surface_y_at(floor_f64_i32(tx), floor_f64_i32(tz)) + 1).to_f64()
+        } else {
+            ty_cur
+        }
+        let mv_tp = host.mobs.mobs.view_of_mut()
+        mv_tp.y[mi] = ty
+        mv_tp.last_sent_x[mi] = tx
+        mv_tp.last_sent_y[mi] = ty
+        mv_tp.last_sent_z[mi] = tz
+        mv_tp.moved[mi] = 0u8
+        let ev_tp = host.mobs.entities.view_of_mut()
+        ev_tp.y[mi] = ty
+        let tp_pkt = encode_teleport_entity(
+            target_eid,
+            tx,
+            ty,
+            tz,
+            tyaw,
+            tpitch,
+            true,
+        )
+        broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, tp_pkt.view_of())
+    } else {
+        let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
+    }
+}
+
 /// Handles `InteractC2S (0x16)` with `action_type == 1` (melee attack) from `slots[actor_idx]`
 /// against End Crystals / Ender Dragon (`DIM_END`), a mob, or a survival player.
 pub fn handle_player_attack_entity(
@@ -238,74 +331,7 @@ pub fn handle_player_attack_entity(
         }
         let kb_y: f64 = 0.36
 
-        let .Some(killed) = host.mobs.damage_mob(mi, dmg, kb_x, kb_y, kb_z) else {
-            return
-        }
-        host.entities_dirty = true
-
-        // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
-        let dmg_ev = encode_damage_event(target_eid, DAMAGE_TYPE_PLAYER_ATTACK, attacker_eid, attacker_eid)
-        let hurt = encode_hurt_animation(target_eid, slots[actor_idx].conn.yaw)
-        let hurt_ev = encode_entity_event(target_eid, 2u8)
-        broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
-        broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
-        broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
-
-        if killed {
-            let death_ev = encode_entity_event(target_eid, 3u8)
-            let rem_pkt = encode_remove_entity(target_eid)
-            broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
-            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem_pkt.view_of())
-            clear_mob_bit_for_all_players(mut slots, mi)
-
-            // Spawn Vanilla death loot drops + award XP
-            let (loot1, loot2, xp) = mob_death_loot(mob_kind)
-            if loot1 > 0 && host.rules.is_on("doMobLoot") {
-                let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
-                broadcast_item_drop_spawn(mut slots, drop1, mut host.mob_pkt_scratch, host.books)
-            }
-            if loot2 > 0 && host.rules.is_on("doMobLoot") {
-                let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
-                broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
-            }
-            award_player_xp(mut slots[actor_idx].conn, xp)
-        } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
-            // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
-            let mv_ro = host.mobs.mobs.view_of()
-            let tx: f64 = mv_ro.x[mi]
-            let ty_cur: f64 = mv_ro.y[mi]
-            let tz: f64 = mv_ro.z[mi]
-            let tyaw: f32 = mv_ro.yaw[mi]
-            let tpitch: f32 = mv_ro.pitch[mi]
-            let tcx: i32 = mc_world.floor_div_16(floor_f64_i32(tx))
-            let tcz: i32 = mc_world.floor_div_16(floor_f64_i32(tz))
-            let ty: f64 = if host.chunk_index.lookup(mc_world.ChunkPos { x: tcx, z: tcz }).is_some() {
-                (host.surface_y_at(floor_f64_i32(tx), floor_f64_i32(tz)) + 1).to_f64()
-            } else {
-                ty_cur
-            }
-            let mv_tp = host.mobs.mobs.view_of_mut()
-            mv_tp.y[mi] = ty
-            mv_tp.last_sent_x[mi] = tx
-            mv_tp.last_sent_y[mi] = ty
-            mv_tp.last_sent_z[mi] = tz
-            mv_tp.moved[mi] = 0u8
-            let ev_tp = host.mobs.entities.view_of_mut()
-            ev_tp.y[mi] = ty
-            let tp_pkt = encode_teleport_entity(
-                target_eid,
-                tx,
-                ty,
-                tz,
-                tyaw,
-                tpitch,
-                true,
-            )
-            broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, tp_pkt.view_of())
-        } else {
-            let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
-            broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
-        }
+        hurt_mob(mut slots, mut host, mi, target_eid, dmg, kb_x, kb_y, kb_z, DAMAGE_TYPE_PLAYER_ATTACK, attacker_eid, attacker_eid, slots[actor_idx].conn.yaw, .Some(actor_idx))
         return
     }
 

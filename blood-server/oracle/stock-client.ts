@@ -2,7 +2,8 @@
 // restarts MC Hyper, plays it back, then opens the world MC Hyper saved in the stock server and
 // compares what the same client sees on both.
 //   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
-// Suites, each a few minutes: `play` (default) as above; `light` serves copies with `isLightOn`
+// Suites: `gear` wears armour and shoots a bow on both servers at once; `play` (default) as above;
+// `light` serves copies with `isLightOn`
 // cleared, so both servers have to light every chunk themselves, and compares what arrives; `dims`
 // builds in the Nether and the End and lights a portal, then restarts and reopens in stock; `duo`
 // puts two clients on one server at once and has each check what it sees of the other; `rules`
@@ -110,18 +111,15 @@ function report(mode: string, dump: string, code: number | null, text: string, e
   if (!text.includes("RESULT ")) throw new Error(`the client died in ${mode}:\n${(text + err).slice(-3000)}`);
 }
 
-function client(server: Server, mode: string, dump: string) {
-  const run = Bun.spawnSync(clientCmd(server, mode, dump), { cwd: work, timeout: 180_000 });
-  report(mode, dump, run.exitCode, run.stdout.toString(), run.stderr.toString());
+async function client(server: Server, mode: string, dump: string, name?: string) {
+  const proc = Bun.spawn(clientCmd(server, mode, dump, name), { cwd: work, stdout: "pipe", stderr: "pipe", timeout: 100_000 });
+  const out = new Response(proc.stdout).text(), err = new Response(proc.stderr).text();
+  report(mode, dump, await proc.exited, await out, await err);
 }
 
 /** Two clients on one server at the same time: the builder and the watcher. */
 async function pair(server: Server, kind: string) {
-  const runs = [["duo-a", "StockBot"], ["duo-b", "StockPal"]].map(([mode, name]) => {
-    const proc = Bun.spawn(clientCmd(server, mode, `${kind}-${mode}.txt`, name), { cwd: work, stdout: "pipe", stderr: "pipe", timeout: 180_000 });
-    return { mode, proc, out: new Response(proc.stdout).text(), err: new Response(proc.stderr).text() };
-  });
-  for (const r of runs) report(r.mode, `${kind}-${r.mode}.txt`, await r.proc.exited, await r.out, await r.err);
+  await Promise.all([["duo-a", "StockBot"], ["duo-b", "StockPal"]].map(([mode, name]) => client(server, mode, `${kind}-${mode}.txt`, name)));
 }
 
 /** Lines the two dumps disagree on, by the key in front of each value. */
@@ -214,8 +212,8 @@ async function light() {
     unlight(join(dir, "world/region"));
     const server = await start(kind, dir, `unlit-${kind}.log`);
     // Stock lights in the background after the first chunks go out: ask again once it has settled.
-    if (kind === "stock") client(server, "world", "unlit-first.txt");
-    client(server, "world", `unlit-${kind}.txt`);
+    if (kind === "stock") await client(server, "world", "unlit-first.txt");
+    await client(server, "world", `unlit-${kind}.txt`);
     await server.stop();
     dumps.push(`unlit-${kind}.txt`);
   }
@@ -223,59 +221,68 @@ async function light() {
   compare("unlit world, lit by MC Hyper against lit by stock", dumps[1], "unlit-first.txt", sectionKey, true, /^section \S+ \S+ \S+ (sky|block)light /);
 }
 
+// Stock's side and MC Hyper's each have their own servers and world copies, so they run at once.
 async function play() {
-// The untouched world, as each server streams it.
-let server = await start("stock", copy("pristine-stock"), "pristine-stock.log");
-client(server, "world", "world-stock.txt");
-await server.stop();
+  const stock = async () => {
+    // The untouched world, as each server streams it.
+    let server = await start("stock", copy("pristine-stock"), "pristine-stock.log");
+    await client(server, "world", "world-stock.txt");
+    await server.stop();
+    // The same session on stock: what fails there is the client's mistake, not MC Hyper's.
+    server = await start("stock", copy("play-stock"), "play-stock.log");
+    await client(server, "play", "stock-play.txt");
+    await server.stop();
+  };
+  const hyper = async () => {
+    const ours = copy("ours");
+    let server = await start("ours", ours, "ours-1.log");
+    await client(server, "world", "world-ours.txt");
+    await server.stop();
+    server = await start("ours", ours, "ours-2.log");
+    await client(server, "play", "play.txt");
+    await server.stop();
+    server = await start("ours", ours, "ours-3.log");
+    await client(server, "verify", "restart.txt");
+    await server.stop();
+    server = await start("stock", copy("reopen", join(ours, "world")), "reopen.log");
+    await client(server, "verify", "reopen.txt");
+    await server.stop();
+  };
+  await Promise.all([stock(), hyper()]);
+  compare("untouched world, MC Hyper against stock", "world-ours.txt", "world-stock.txt", sectionKey, true);
+  compare("after restarting MC Hyper", unlit("play.txt"), unlit("restart.txt"), stateKey);
+  compare("MC Hyper's saved world in the stock server", unlit("play.txt"), unlit("reopen.txt"), stateKey);
+  compare("light of the built blocks, MC Hyper against stock", "restart.txt", "reopen.txt", stateKey, false, /^light /);
+  complaints("reopen.log");
+}
 
-// The same session on stock: what fails there is the client's mistake, not MC Hyper's.
-server = await start("stock", copy("play-stock"), "play-stock.log");
-client(server, "play", "stock-play.txt");
-await server.stop();
-
-const ours = copy("ours");
-server = await start("ours", ours, "ours-1.log");
-client(server, "world", "world-ours.txt");
-await server.stop();
-compare("untouched world, MC Hyper against stock", "world-ours.txt", "world-stock.txt", sectionKey, true);
-
-server = await start("ours", ours, "ours-2.log");
-client(server, "play", "play.txt");
-await server.stop();
-
-server = await start("ours", ours, "ours-3.log");
-client(server, "verify", "restart.txt");
-await server.stop();
-compare("after restarting MC Hyper", unlit("play.txt"), unlit("restart.txt"), stateKey);
-
-server = await start("stock", copy("reopen", join(ours, "world")), "reopen.log");
-client(server, "verify", "reopen.txt");
-await server.stop();
-compare("MC Hyper's saved world in the stock server", unlit("play.txt"), unlit("reopen.txt"), stateKey);
-compare("light of the built blocks, MC Hyper against stock", "restart.txt", "reopen.txt", stateKey, false, /^light /);
-complaints("reopen.log");
+async function gear() {
+  await Promise.all((["stock", "ours"] as const).map(async (kind) => {
+    const server = await start(kind, copy(`gear-${kind}`), `gear-${kind}.log`);
+    await client(server, "gear", `gear-${kind}.txt`);
+    await server.stop();
+  }));
 }
 
 async function dims() {
   let server = await start("stock", copy("dims-stock"), "dims-stock.log");
-  client(server, "dims", "stock-dims.txt");
+  await client(server, "dims", "stock-dims.txt");
   await server.stop();
 
   const ours = copy("dims-ours");
   server = await start("ours", ours, "dims-ours-1.log");
-  client(server, "dims", "dims.txt");
+  await client(server, "dims", "dims.txt");
   await server.stop();
   // Stock gets the world as the session left it: the restart run below moves the player on.
   const left = copy("dims-reopen", join(ours, "world"));
 
   server = await start("ours", ours, "dims-ours-2.log");
-  client(server, "verify-dims", "dims-restart.txt");
+  await client(server, "verify-dims", "dims-restart.txt");
   await server.stop();
   compare("Nether and End after restarting MC Hyper", unlit("dims.txt"), unlit("dims-restart.txt"), stateKey);
 
   server = await start("stock", left, "dims-reopen.log");
-  client(server, "verify-dims", "dims-reopen.txt");
+  await client(server, "verify-dims", "dims-reopen.txt");
   await server.stop();
   compare("MC Hyper's Nether and End in the stock server", "dims-restart.txt", "dims-reopen.txt", stateKey);
   complaints("dims-reopen.log");
@@ -292,27 +299,27 @@ async function duo() {
 async function rules() {
   const flat = copy("flat-stock", "", { "level-type": "minecraft\\:flat" });
   let server = await start("stock", flat, "flat-stock.log");
-  client(server, "rules", "rules-stock.txt");
+  await client(server, "rules", "rules-stock.txt");
   await server.stop();
   const ours = copy("flat-ours", join(flat, "world"));
   server = await start("ours", ours, "flat-ours.log");
-  client(server, "rules", "rules-ours.txt");
-  client(server, "flat-build", "flat-built.txt");
+  await client(server, "rules", "rules-ours.txt");
+  await client(server, "flat-build", "flat-built.txt");
   await server.stop();
   compare("login to a superflat world, MC Hyper against stock", "rules-ours.txt", "rules-stock.txt", () => 3, false, /^login /);
 
   // Ground neither server had stored, built on by MC Hyper, then opened by both.
   server = await start("ours", ours, "flat-ours-2.log");
-  client(server, "flat", "flat-ours.txt");
+  await client(server, "flat", "flat-ours.txt");
   await server.stop();
   server = await start("stock", copy("flat-reopen", join(ours, "world")), "flat-reopen.log");
-  client(server, "flat", "flat-stock.txt");
+  await client(server, "flat", "flat-stock.txt");
   await server.stop();
   compare("superflat ground beyond the stored chunks", "flat-ours.txt", "flat-stock.txt", () => 2);
   complaints("flat-reopen.log");
 }
 
-const run = { play, light, dims, duo, rules }[suite];
+const run = { play, gear, light, dims, duo, rules }[suite];
 if (!run) throw new Error(`no suite ${suite}`);
 await run();
 console.log(failed ? "\nSTOCK-CLIENT: differences or failures above" : "\nSTOCK-CLIENT: all equal");

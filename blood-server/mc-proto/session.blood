@@ -79,130 +79,6 @@ fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
     }
 }
 
-priv fn handle_handshake(mut conn: ConnState, payload: [u8]) fails { WireError } {
-    let (proto, p1) = read_varint(payload, 0u64)?
-    let (_addr, p2) = read_string(payload, p1)?
-    let (_port, p3) = read_u16_be(payload, p2)?
-    let (next_state, _p4) = read_varint(payload, p3)?
-    conn.protocol_version = proto
-    if next_state == 1 {
-        conn.phase = ConnPhase.Status
-    } else if next_state == 2 {
-        conn.phase = ConnPhase.Login
-    } else {
-        conn.should_close = true
-        conn.phase = ConnPhase.Closed
-    }
-}
-
-priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, online: i32) fails { WireError } {
-    if packet_id == 0x00 {
-        let json = "{\"version\":{\"name\":\"1.21.1\",\"protocol\":767},\"players\":{\"max\":${cfg.max_players},\"online\":${online}},\"description\":{\"text\":\"${cfg.motd}\"}}"
-        let body = std.bytes.Bytes.with_capacity(json.len() + 8u64)
-        write_string(mut body, json)
-        send_packet(mut conn, 0x00, body.view_of())
-    } else if packet_id == 0x01 {
-        let (ping_val, _end) = read_i64_be(payload, 0u64)?
-        let body = std.bytes.Bytes.with_capacity(8u64)
-        write_i64_be(mut body, ping_val)
-        send_packet(mut conn, 0x01, body.view_of())
-    }
-}
-
-priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads) fails { WireError } {
-    if packet_id == 0x00 {
-        let (name, p1) = read_string(payload, 0u64)?
-        if p1 + 16u64 > payload.len() {
-            fail WireError.Truncated
-        }
-        conn.username = name.clone()
-        conn.uuid.clear()
-        if cfg.offline_uuids {
-            conn.uuid = offline_player_uuid(name)
-        } else {
-            for i in 0u64..16u64 {
-                conn.uuid.push(payload[p1 + i])
-            }
-        }
-
-        // Optional SetCompression (0x03) before enabling threshold for LoginSuccess onward
-        if cfg.compression_threshold >= 0 {
-            let comp = std.bytes.Bytes.with_capacity(8u64)
-            write_varint(mut comp, cfg.compression_threshold)
-            send_packet(mut conn, 0x03, comp.view_of())
-            conn.compression_threshold = cfg.compression_threshold
-        }
-
-        // LoginSuccess (0x02): 16-byte UUID + username + 0 properties + strict=false
-        let ls = std.bytes.Bytes.with_capacity(32u64 + name.len())
-        ls.push_bytes(conn.uuid.view_of())
-        write_string(mut ls, name)
-        write_varint(mut ls, 0)
-        write_bool(mut ls, false)
-        send_packet(mut conn, 0x02, ls.view_of())
-    } else if packet_id == 0x03 {
-        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
-        conn.phase = ConnPhase.ConfigWaitKnownPacks
-        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
-    }
-}
-
-priv fn handle_config(
-    mut conn: ConnState,
-    packet_id: i32,
-    payload: [u8],
-    cfg: ServerConfig,
-    shared: SharedPayloads,
-    mut host: WorldHost,
-    mut actions: Vec<ClientAction>,
-) needs { std.sys.Fs } fails { WireError } {
-    if conn.phase == ConnPhase.ConfigWaitKnownPacks {
-        if packet_id == 0x07 {
-            let has_core: bool = client_selected_vanilla_core_pack(payload)?
-            conn.client_has_core_pack = has_core
-            if has_core {
-                for i in 0u64..shared.registries_known_pack.len() {
-                    send_packet(mut conn, 0x07, shared.registries_known_pack[i].view_of())
-                }
-            } else {
-                for i in 0u64..shared.registries.len() {
-                    send_packet(mut conn, 0x07, shared.registries[i].view_of())
-                }
-            }
-            send_packet(mut conn, 0x0d, shared.update_tags.view_of())
-            let empty: [u8] = []
-            send_packet(mut conn, 0x03, empty)
-            conn.phase = ConnPhase.ConfigWaitFinishAck
-        } else if packet_id == 0x02 {
-            let (ch, rest) = read_string(payload, 0u64)?
-            if ch == "minecraft:register" || ch == "neoforge:register" {
-                let reply = std.bytes.Bytes.with_capacity(payload.len())
-                write_string(mut reply, ch)
-                reply.push_bytes(payload[rest..payload.len()])
-                send_packet(mut conn, 0x01, reply.view_of())
-            }
-        } else if packet_id == 0x00 {
-            conn.locale = read_string(payload, 0u64)?.0
-        }
-        // Benign Configuration C2S packets (0x01 CookieResponse, 0x04 KeepAlive, 0x05 Pong,
-        // 0x06 ResourcePackResponse) are accepted cleanly.
-    } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
-        if packet_id == 0x03 {
-            conn.phase = ConnPhase.Play
-            emit_play_join_burst(mut conn, cfg, mut host)
-            actions.push(ClientAction.EnteredPlay)
-        } else if packet_id == 0x02 {
-            let (ch, rest) = read_string(payload, 0u64)?
-            if ch == "minecraft:register" || ch == "neoforge:register" {
-                let reply = std.bytes.Bytes.with_capacity(payload.len())
-                write_string(mut reply, ch)
-                reply.push_bytes(payload[rest..payload.len()])
-                send_packet(mut conn, 0x01, reply.view_of())
-            }
-        }
-    }
-}
-
 /// Emits the full 1.21.1 Play join burst, streaming the `(2*radius + 1)^2` chunk window
 /// around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
 /// 9-slot hotbar, health/food, world time, and weather state.
@@ -498,6 +374,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_SET_HELD_ITEM {
         let (slot, _p1) = read_i16_be(payload, 0u64)?
         if slot >= 0i16 && slot <= 8i16 {
+            if slot != conn.held_slot { conn.draw_ticks = -1 }
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
@@ -523,6 +400,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             actions.push(ClientAction.FinishDig { pos, sequence })
         } else if status == 3 || status == 4 {
             actions.push(ClientAction.DropHeldItem { drop_all: status == 3 })
+        } else if status == 5 {
+            actions.push(ClientAction.ReleaseUseItem)
         }
     } else if packet_id == C2S_USE_ITEM_ON {
         queue_use_item_on(mut conn, payload, mut actions)?
@@ -619,6 +498,7 @@ priv fn reads_held_or_view(action: ClientAction) -> bool {
         .StartDig { .. } => true,
         .FinishDig { .. } => true,
         .DropHeldItem { .. } => true,
+        .ReleaseUseItem => true,
         _ => false,
     }
 }
@@ -1010,10 +890,11 @@ pub fn dispatch_client_actions(
                     if at < slots[actor_idx].conn.hotbar.len() { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
                     continue
                 }
-                if !equip_held(mut slots[actor_idx].conn, host.books) && !open_held_book(mut slots[actor_idx].conn) {
+                if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
                     let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
                 }
             },
+            ClientAction.ReleaseUseItem => release_bow(mut slots, actor_idx, mut host),
             ClientAction.PerformRespawn => {
                 handle_player_perform_respawn(mut slots, actor_idx, mut host)
                 need_vis_sync = true
