@@ -584,7 +584,7 @@ pub fn WorldHost.load_or_generate(
                     if parsed_chunk is .Some(c) {
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
-                        schedule_saved_fluids(mut tick_sched, raw_buf.view_of(), init_world_age)
+                        keep_saved_ticks(mut tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
                         if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                             let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                         }
@@ -827,7 +827,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                                 }
-                                schedule_saved_fluids(mut host.tick_sched, raw_buf.view_of(), host.world_age)
+                                keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
                                 disk_nbt = move raw_buf
                             }
                         }
@@ -997,10 +997,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
         let had: bool = host.nether.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
         if !had && !used_wg && idx < host.nether.chunk_cache.len() && host.nether.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
-            let saved_dim: u8 = host.tick_sched.dim
-            host.tick_sched.dim = DIM_NETHER
-            schedule_saved_fluids(mut host.tick_sched, host.nether.chunk_cache[idx].base_nbt_bytes.view_of(), host.world_age)
-            host.tick_sched.dim = saved_dim
+            keep_saved_ticks(mut host.tick_sched, DIM_NETHER, cp, host.nether.chunk_cache[idx].base_nbt_bytes.view_of())
         }
         if used_wg {
             host.worldgen_chunks_generated += 1u64
@@ -1013,10 +1010,7 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
         let had: bool = host.the_end.chunk_index.lookup(cp).is_some()
         let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen, mut host.books)
         if !had && !used_wg && idx < host.the_end.chunk_cache.len() && host.the_end.chunk_cache[idx].base_nbt_bytes.len() > 0u64 {
-            let saved_dim: u8 = host.tick_sched.dim
-            host.tick_sched.dim = DIM_END
-            schedule_saved_fluids(mut host.tick_sched, host.the_end.chunk_cache[idx].base_nbt_bytes.view_of(), host.world_age)
-            host.tick_sched.dim = saved_dim
+            keep_saved_ticks(mut host.tick_sched, DIM_END, cp, host.the_end.chunk_cache[idx].base_nbt_bytes.view_of())
         }
         if used_wg {
             host.worldgen_chunks_generated += 1u64
@@ -1337,6 +1331,7 @@ pub fn WorldHost.save_dirty_chunks(
                     mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                     host.block_entities.keep_stored_items(mut chunk_bes, root, mut host.books)
                     mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                    if host.ticks_to_save(cp) is .Some(ticks) { mc_world.put_chunk_ticks(mut root, ticks.view_of()) }
                     anvil.encode_nbt(root)
                 } else {
                     let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
@@ -1351,6 +1346,7 @@ pub fn WorldHost.save_dirty_chunks(
                     }
                     mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                     mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                    if host.ticks_to_save(cp) is .Some(ticks) { mc_world.put_chunk_ticks(mut root, ticks.view_of()) }
                     anvil.encode_nbt(root)
                 }
 
@@ -1394,8 +1390,10 @@ pub fn WorldHost.save_dirty_chunks(
     }
 
     // Also flush dirty Nether (`DIM-1/region`) and The End (`DIM1/region`) chunks atomically
-    total_saved += host.nether.save_dirty_chunks(host.world_dir, last_update, mut host.books)?
-    total_saved += host.the_end.save_dirty_chunks(host.world_dir, last_update, mut host.books)?
+    let nether_ticks = host.dim_ticks_to_save(DIM_NETHER)
+    total_saved += host.nether.save_dirty_chunks(host.world_dir, last_update, nether_ticks.view_of(), mut host.books)?
+    let the_end_ticks = host.dim_ticks_to_save(DIM_END)
+    total_saved += host.the_end.save_dirty_chunks(host.world_dir, last_update, the_end_ticks.view_of(), mut host.books)?
 
     // Flush live mobs & dropped items losslessly to `entities/r.<rx>.<rz>.mca`
     let _ent_saved: u64 = host.save_entities_mca()?

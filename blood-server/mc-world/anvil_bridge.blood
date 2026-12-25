@@ -1031,20 +1031,78 @@ priv fn extract_sign_line_text(raw: str) -> str {
     s
 }
 
-/// The fluid updates stock had still to run when it saved a chunk: where, and how many ticks off.
+/// An update a chunk still had to run when it was saved: what asked for it and how many ticks off.
+///
+/// @derived net/minecraft/world/ticks/SavedTick
+pub struct SavedTick {
+    pub pos: BlockPos
+    pub what: str
+    pub fluid: bool
+    pub delay: i32
+    pub priority: i32
+}
+
+/// The block and fluid updates a chunk was saved with, in the order they were asked for.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.read
-pub fn decode_chunk_fluid_ticks_nbt(raw_nbt: [u8]) -> Vec<(BlockPos, i32)> fails { anvil.NbtError } {
-    let root = anvil.decode_nbt(raw_nbt)?
-    let out: Vec<(BlockPos, i32)> = []
-    let .Some(at) = root.value.find_index("fluid_ticks") else { return out }
-    let .List { list } = root.value.entries[at].tag else { return out }
-    for i in 0u64..list.items.len() {
-        let .Compound { compound: t } = list.items[i] else { continue }
-        let pos = BlockPos { x: compound_int_or(t, "x", 0), y: compound_int_or(t, "y", 0), z: compound_int_or(t, "z", 0) }
-        out.push((pos, compound_int_or(t, "t", 0)))
+pub fn chunk_ticks(root: anvil.NbtRoot) -> Vec<SavedTick> {
+    let out: Vec<SavedTick> = []
+    for fluid in [false, true] {
+        let .Some(at) = root.value.find_index(if fluid { "fluid_ticks" } else { "block_ticks" }) else { continue }
+        let .List { list } = root.value.entries[at].tag else { continue }
+        for i in 0u64..list.items.len() {
+            let .Compound { compound: t } = list.items[i] else { continue }
+            let pos = BlockPos { x: compound_int_or(t, "x", 0), y: compound_int_or(t, "y", 0), z: compound_int_or(t, "z", 0) }
+            out.push(SavedTick { pos, what: compound_str_or(t, "i", ""), fluid, delay: compound_int_or(t, "t", 0), priority: compound_int_or(t, "p", 0) })
+        }
     }
     out
+}
+
+/// The blocks generation left to settle once the chunk runs, lowest section first.
+///
+/// @derived net/minecraft/world/level/chunk/ProtoChunk.unpackOffsetCoordinates
+pub fn chunk_unsettled(root: anvil.NbtRoot, cp: ChunkPos, min_y: i32) -> Vec<BlockPos> {
+    let out: Vec<BlockPos> = []
+    let .Some(at) = root.value.find_index("PostProcessing") else { return out }
+    let .List { list: sections } = root.value.entries[at].tag else { return out }
+    for s in 0u64..sections.items.len() {
+        let .List { list } = sections.items[s] else { continue }
+        for i in 0u64..list.items.len() {
+            let .Short { v } = list.items[i] else { continue }
+            let packed: i32 = v.to_i32() & 0xFFFF
+            out.push(BlockPos {
+                x: cp.x * 16 + (packed & 15),
+                y: min_y + s.to_i64().to_i32() * 16 + ((packed / 16) & 15),
+                z: cp.z * 16 + ((packed / 256) & 15),
+            })
+        }
+    }
+    out
+}
+
+/// Puts the ticks a chunk is waiting for in its NBT. Nothing in it is left to settle by then.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.saveTicks
+pub fn put_chunk_ticks(mut root: anvil.NbtRoot, ticks: [SavedTick]) {
+    for fluid in [false, true] {
+        let list = anvil.NbtList.empty(if ticks.is_empty() { anvil.TAG_END } else { anvil.TAG_COMPOUND })
+        for t in ticks {
+            if t.fluid != fluid { continue }
+            let c = anvil.NbtCompound.with_capacity(6u64)
+            c.push("i", anvil.NbtTag.String { v: t.what.clone() })
+            c.push("x", anvil.NbtTag.Int { v: t.pos.x })
+            c.push("y", anvil.NbtTag.Int { v: t.pos.y })
+            c.push("z", anvil.NbtTag.Int { v: t.pos.z })
+            c.push("t", anvil.NbtTag.Int { v: t.delay })
+            c.push("p", anvil.NbtTag.Int { v: t.priority })
+            list.items.push(anvil.NbtTag.Compound { compound: move c })
+        }
+        root.value.set(if fluid { "fluid_ticks" } else { "block_ticks" }, anvil.NbtTag.List { list: move list })
+    }
+    if root.value.find_index("PostProcessing").is_some() {
+        root.value.set("PostProcessing", anvil.NbtTag.List { list: anvil.NbtList.empty(anvil.TAG_END) })
+    }
 }
 
 /// Block entities whose contents MC Hyper reads; every other one stays as its NBT.

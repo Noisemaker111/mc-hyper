@@ -27,6 +27,7 @@ public class Updates {
         CopperBulbBlock.class, BellBlock.class, PressurePlateBlock.class, WeightedPressurePlateBlock.class, TrappedChestBlock.class,
         DaylightDetectorBlock.class, TargetBlock.class, TripWireHookBlock.class, LightningRodBlock.class, CalibratedSculkSensorBlock.class,
         SculkSensorBlock.class, LecternBlock.class, LiquidBlock.class, FallingBlock.class, BaseFireBlock.class,
+        LeavesBlock.class, MagmaBlock.class, SoulSandBlock.class, BubbleColumnBlock.class,
     };
 
     static Object get(Class<?> owner, Object from, Class<?> type) throws Exception {

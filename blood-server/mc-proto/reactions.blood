@@ -38,6 +38,8 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: 
         if moving_at(host, pos) is .None { check_piston(mut host, pos, state) }
     } else if kind == ACTS_TNT || kind == ACTS_HOPPER || kind == ACTS_BULB || kind == ACTS_POWERED_RAIL {
         neighbor_changed(mut host, pos, state, state, pos)
+    } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
+        tick_later(mut host, pos, state, 20i64, 0i8)
     }
 }
 
@@ -203,6 +205,66 @@ priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
         lectern_tick(mut host, pos, state)
     } else if kind == ACTS_FALLING {
         start_fall(mut host, pos, state)
+    } else if kind == ACTS_LEAVES {
+        measure_leaves(mut host, pos, state)
+    } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
+        raise_bubbles(mut host, step(pos, UP), state)
+    } else if kind == ACTS_BUBBLES {
+        raise_bubbles(mut host, pos, get_block_or_air(host, step(pos, DOWN)))
+    }
+}
+
+// ---- leaves and bubble columns ----
+
+/// How far a block is from a log, as the leaves beside it count: 0 for a log, 7 for what is neither.
+///
+/// @derived net/minecraft/world/level/block/LeavesBlock.getDistanceAt
+priv fn log_distance(state: u16) -> i32 {
+    if update_kind(state) == ACTS_LEAVES { return leaf_distance(state) }
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    if name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_stem") && name != "minecraft:mushroom_stem" || name.ends_with("_hyphae") { 0 } else { 7 }
+}
+
+/// @derived net/minecraft/world/level/block/LeavesBlock.DISTANCE
+priv fn leaf_distance(state: u16) -> i32 { shape_prop(state, "distance").byte(0u64).to_i32() - 48 }
+
+/// Leaves take their distance from the nearest log around them. One beside ground that is not
+/// loaded keeps what it has.
+///
+/// @derived net/minecraft/world/level/block/LeavesBlock.tick
+priv fn measure_leaves(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let near: i32 = 7
+    for way in DOWN..(EAST + 1u64) {
+        let .Ok(beside) = try host.get_block(step(pos, way)) else { return }
+        near = std.num.min(near, log_distance(beside) + 1)
+    }
+    if near != leaf_distance(state) { let _ = put_state(mut host, pos, shape_with(state, "distance", "${near}"), 3u32) }
+}
+
+/// Still water, or bubbles already in it.
+///
+/// @derived net/minecraft/world/level/block/BubbleColumnBlock.canExistIn
+priv fn takes_bubbles(state: u16) -> bool { state == mc_world.WATER_STATE || update_kind(state) == ACTS_BUBBLES }
+
+/// The water from `pos` up bubbles as `below` makes it: down over magma, up over soul sand, not at
+/// all over anything else.
+///
+/// @derived net/minecraft/world/level/block/BubbleColumnBlock.updateColumn
+priv fn raise_bubbles(mut host: WorldHost, pos: mc_world.BlockPos, below: u16) {
+    if !takes_bubbles(get_block_or_air(host, pos)) { return }
+    let kind: u16 = update_kind(below)
+    let column: u16 = if kind == ACTS_BUBBLES {
+        below
+    } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
+        with_flag(worldgen.block_default_state_1211("minecraft:bubble_column") ?? mc_world.WATER_STATE, "drag", kind == ACTS_MAGMA)
+    } else {
+        mc_world.WATER_STATE
+    }
+    let _ = put_state(mut host, pos, column, SET_CLIENTS)
+    let at: mc_world.BlockPos = step(pos, UP)
+    while takes_bubbles(get_block_or_air(host, at)) {
+        if !put_state(mut host, at, column, SET_CLIENTS) { return }
+        at = step(at, UP)
     }
 }
 

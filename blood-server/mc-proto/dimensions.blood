@@ -358,6 +358,7 @@ pub fn DimWorld.save_dirty_chunks(
     mut dw: DimWorld,
     world_dir: str,
     last_update: i64,
+    waiting: [(mc_world.ChunkPos, Vec<mc_world.SavedTick>)],
     mut books: BookStore,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { WorldSaveError } {
     if world_dir == "" {
@@ -445,6 +446,9 @@ pub fn DimWorld.save_dirty_chunks(
                 let .Ok(_) = patch_res else { fail .Chunk }
                 dw.block_entities.keep_stored_items(mut chunk_bes, root, mut books)
                 mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                for (at, ticks) in waiting {
+                    if at == cp { mc_world.put_chunk_ticks(mut root, ticks.view_of()) }
+                }
                 anvil.encode_nbt(root)
             } else {
                 let root_opt: Option<anvil.NbtRoot> = Shared.with_mutex(bucket.handle) { mut r =>
@@ -459,6 +463,9 @@ pub fn DimWorld.save_dirty_chunks(
                 }
                 mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                 mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
+                for (at, ticks) in waiting {
+                    if at == cp { mc_world.put_chunk_ticks(mut root, ticks.view_of()) }
+                }
                 anvil.encode_nbt(root)
             }
 

@@ -12,7 +12,6 @@
 /// - Deterministic natural clear <-> rain <-> thunder weather cycle
 namespace mc_proto
 
-pub const DEFAULT_RANDOM_TICK_SPEED: u32 = 3u32
 pub const RANDOM_TICK_SAMPLE_CAP: u64 = 256u64
 pub const RANDOM_TICK_ACTIVE_CHUNK_RADIUS: i32 = 8i32
 
@@ -36,7 +35,6 @@ priv fn weather_from_flags(rain: bool, thunder: bool) -> WeatherKind {
 
 /// Pre-allocated random-tick & weather state embedded in `WorldHost` (0 allocs per steady tick).
 pub struct RandomTickState {
-    pub random_tick_speed: u32
     pub rng_state: u64
     pub clear_weather_ticks: i32
     pub rain_ticks: i32
@@ -69,7 +67,6 @@ pub fn RandomTickState.new(seed: u64) -> RandomTickState {
         samples.push(dummy)
     }
     RandomTickState {
-        random_tick_speed: DEFAULT_RANDOM_TICK_SPEED,
         rng_state: rt_next_u64(s0),
         clear_weather_ticks: clear_ticks,
         rain_ticks: 0,
@@ -521,7 +518,7 @@ pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost)
 ///
 /// @derived net/minecraft/server/level/ServerChunkCache.tickChunks
 priv fn random_ticks_here(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) -> u64 {
-    let speed: u32 = host.random_ticks.random_tick_speed
+    let speed: u32 = std.num.min(host.rules.number("randomTickSpeed"), 4096u64).to_u32()
     if speed == 0u32 || host.chunk_cache.len() == 0u64 {
         return 0u64
     }
