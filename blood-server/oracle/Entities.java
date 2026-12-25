@@ -113,7 +113,7 @@ public class Entities {
                 if (e instanceof LivingEntity l) for (var a : l.getAttributes().getSyncableAttributes()) told += (told.isEmpty() ? "" : ",") + BuiltInRegistries.ATTRIBUTE.getId(a.getAttribute().value()) + ":" + a.getValue();
                 int extra = 0;
                 if (e.getAddEntityPacket(new ServerEntity(level, e, 1, false, p -> {})) instanceof ClientboundAddEntityPacket p) extra = p.getData();
-                String nature = (e instanceof LivingEntity ? "l" : "") + (e instanceof Mob ? "m" : "") + (undead.contains(EntityType.getKey(type).toString()) ? "u" : "") + (e.isNoGravity() ? "f" : "") + (type.fireImmune() ? "i" : "");
+                String nature = (e instanceof LivingEntity ? "l" : "") + (e instanceof Mob ? "m" : "") + (undead.contains(EntityType.getKey(type).toString()) ? "u" : "") + (e instanceof net.minecraft.world.entity.animal.Animal || e instanceof net.minecraft.world.entity.animal.WaterAnimal ? "a" : "") + (e instanceof net.minecraft.world.entity.npc.Npc ? "n" : "") + (e.isNoGravity() ? "f" : "") + (type.fireImmune() ? "i" : "");
                 rows.add(name + " " + (nature.isEmpty() ? "-" : nature) + " " + type.getWidth() + " " + type.getHeight() + " " + type.clientTrackingRange() + " " + type.updateInterval() + " " + extra + " " + (told.isEmpty() ? "-" : told) + " " + (raw.length == 0 ? "-" : HexFormat.of().formatHex(raw)) + " " + type.getDimensions().eyeHeight() + " " + looks(e));
             } catch (Throwable t) {
                 StackTraceElement at = t.getStackTrace().length > 0 ? t.getStackTrace()[0] : null;
@@ -128,7 +128,7 @@ public class Entities {
 
                 /// Every kind of entity in the order of its number: `name nature width height range interval data
                 /// attributes values eyes looks`, or the name alone for one no command makes or no client sees. Nature: `l` living, `m` a mob,
-                /// `u` undead, `f` floats, `i` fire does nothing to it. `attributes` is `number:value,...` and `values` the
+                /// `u` undead, `a` an animal of land or water, `n` a villager or trader, `f` floats, `i` fire does nothing to it. `attributes` is `number:value,...` and `values` the
                 /// entity data a client is told, in hex. `eyes` is how high they are, and `looks` how a mob looks about:
                 /// `reach:chance:rank` of its glance at players, then the rank of its look around, -1 for none.
                 ///

@@ -367,6 +367,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             }
             host.mark_chunk_dirty_save_in_dim(dim, target_pos.chunk_pos())
         }
+        if mc_world.block_entity_type_1211(shaped) is .Some(19u8) { keep_banner(mut host, dim, target_pos, held_stack) }
         // Consume 1 item in Survival mode (or empty a filled bucket) and sync ContainerSetSlotS2C
         if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {
             if held_stack.item_id == ITEM_WATER_BUCKET || held_stack.item_id == ITEM_LAVA_BUCKET {
@@ -383,6 +384,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         let now = try host.get_block_in_dim(dim, target_pos)
         let placed_state: u16 = match now { .Ok(state) => state, .Err(_) => shaped }
         broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence)
+        tell_block_entity(mut slots, mut host, dim, target_pos)
         if !mc_world.is_air_state(placed_state) && !mc_world.is_fluid_state(placed_state) {
             play_sound_except(
                 mut slots,
@@ -412,6 +414,26 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     }
+}
+
+/// A banner keeps the layers and the name its item had.
+///
+/// @derived net/minecraft/world/level/block/entity/BannerBlockEntity.applyImplicitComponents
+priv fn keep_banner(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, from: ItemStack) {
+    let had = anvil.NbtCompound.with_capacity(4u64)
+    push_item_data(mut had, from, host.books)
+    let own = anvil.NbtCompound.with_capacity(6u64)
+    for (component, key) in [("minecraft:banner_patterns", "patterns"), ("minecraft:custom_name", "CustomName")] {
+        if had.find_index(component) is .Some(at) { own.push(key.clone(), had.entries[at].tag.clone()) }
+    }
+    if own.is_empty() { return }
+    own.push("id", anvil.NbtTag.String { v: "minecraft:banner" })
+    own.push("x", anvil.NbtTag.Int { v: pos.x })
+    own.push("y", anvil.NbtTag.Int { v: pos.y })
+    own.push("z", anvil.NbtTag.Int { v: pos.z })
+    host.swap_dim(dim)
+    keep_pack_tile(mut host, pos, .Some(own))
+    host.swap_dim(dim)
 }
 
 /// @derived net/minecraft/world/level/block/DoorBlock.setPlacedBy

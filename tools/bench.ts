@@ -347,6 +347,7 @@ async function runOnce(o: RunOpts) {
       spawnedOk = msg.bots.filter((b: any) => b.ok).length;
       if (spawnedOk < s.bots) log(`only ${spawnedOk}/${s.bots} bots joined: ${msg.bots.filter((b: any) => !b.ok).slice(0, 3).map((b: any) => b.reason).join(" | ")}`);
       if (spawnedOk === 0) throw new Error("no bot could join");
+      if (s.steps && spawnedOk < s.bots) throw new Error("the two sides are compared step by step, so every bot must be in");
       await placeBots(rcon, msg);
       // the base's player: the first bot leaves its circle, stands at the storage controller's face holding an item that
       // fits in no drawer, and right-clicks it when its turn comes

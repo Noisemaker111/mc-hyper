@@ -14,11 +14,11 @@ public final class Collide {
     private Collide() {}
 
     private static final Shadow SHADOW = Shadow.of("entity-tick.block-collision");
-    /** Sections with a map at once; past that, boxes there stay stock. 1,536 bytes each. */
-    static final int SLOTS = 8192, WORDS = 192;
+    /** Sections with a map at once; past that, boxes there stay stock. 2,560 bytes each. */
+    static final int SLOTS = 8192, WORDS = 320;
     private static final Set<String> PROVED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     /** Classes the patch must have proved before anything runs here. */
-    private static final String[] NEEDED = { "BlockCollisions", "Cursor3D", "LevelChunk", "LevelChunkSection", "PalettedContainer" };
+    private static final String[] NEEDED = { "net.minecraft.world.level.BlockCollisions", "net.minecraft.core.Cursor3D", "net.minecraft.world.level.chunk.LevelChunk", "net.minecraft.world.level.chunk.LevelChunkSection", "net.minecraft.world.level.chunk.PalettedContainer" };
     private static volatile String refused;
     private static volatile boolean ready;
     private static Class<?> game;
@@ -49,8 +49,9 @@ public final class Collide {
     /** The game's members as constants the JIT folds. Initialised on the first query, when all of these classes exist. */
     private static final class Ops {
         static final MethodHandle X, Y, Z, W, H, D, INDEX, ADVANCE, STATE, SET_STATE, M0, SET_M0, M1, SET_M1, CHUNK, WORLD, CONTEXT, POS, SET_POS,
-            SECTIONS, MIN_Y, LEVEL, DEBUG, ONLY_AIR, STATES, SLOT, SET_SLOT, AT, AIR, LARGE, BLOCK, SHAPE, EMPTY, BLOCK_STATE;
-        static final Class<?> FULL, PROTO, AIR_BLOCK, REGION;
+            SECTIONS, MIN_Y, LEVEL, DEBUG, ONLY_AIR, STATES, SLOT, SET_SLOT, AT, AIR, LARGE, BLOCK, SHAPE, EMPTY, BLOCK_STATE, SOLID;
+        static final Class<?> FULL, PROTO, AIR_BLOCK, REGION, BEHAVIOUR, LIQUID;
+        static final Class<?>[] SHAPE_ARGS;
         static final Object PISTON;
 
         static {
@@ -98,6 +99,10 @@ public final class Collide {
                 SHAPE = MethodHandles.lookup().unreflect(shape).asType(MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
                 EMPTY = call(shape.getReturnType(), "isEmpty", boolean.class);
                 BLOCK_STATE = MethodHandles.lookup().unreflect(accessible(getter.getMethod("getBlockState", pos))).asType(MethodType.methodType(Object.class, Object.class, Object.class));
+                BEHAVIOUR = Class.forName(w + "block.state.BlockBehaviour", false, l);
+                LIQUID = Class.forName(w + "block.LiquidBlock", false, l);
+                SHAPE_ARGS = new Class<?>[] { Class.forName(w + "block.state.BlockState", false, l), getter, pos, context };
+                SOLID = get(BEHAVIOUR, "hasCollision", boolean.class);
                 PISTON = ((Field) accessible(blocks.getField("MOVING_PISTON"))).get(null);
             } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
         }
@@ -127,16 +132,33 @@ public final class Collide {
         }
     }
 
-    /** Which planes a state is in: bit 0 not air, bit 1 larger than its cell, bit 2 moving piston. */
+    /** What a block's class leaves to the game's own code: 3 its collision shape and its shape (a whole cube), 1 only its collision shape, 4 it is a liquid as the game has it, 0 none of these. */
+    private static final ClassValue<Integer> PLAIN_SHAPE = new ClassValue<Integer>() {
+        @Override protected Integer computeValue(Class<?> c) {
+            try {
+                Class<?> by = from(c, "getCollisionShape");
+                return by == Ops.BEHAVIOUR ? from(c, "getShape") == by ? 3 : 1 : by == Ops.LIQUID && Moves.liquids(by) ? 4 : 0;
+            } catch (Throwable t) { return 0; }
+        }
+        private Class<?> from(Class<?> c, String name) {
+            for (; c != null; c = c.getSuperclass()) for (Method m : c.getDeclaredMethods())
+                if (m.getName().equals(name) && Arrays.equals(m.getParameterTypes(), Ops.SHAPE_ARGS)) return c;
+            return null;
+        }
+    };
+
+    /** Which planes a state is in: bit 0 not air, bit 1 larger than its cell, bit 2 moving piston, bit 3 a whole cube, bit 4 a shape only the game can say. A liquid is in neither of the last two: it stops only what can stand on it, and that is asked of the mover. */
     private static int planes(Object state) throws Throwable {
         Object block = (Object) Ops.BLOCK.invokeExact(state);
-        return ((boolean) Ops.AIR.invokeExact(state) && block.getClass() == Ops.AIR_BLOCK ? 0 : 1) | ((boolean) Ops.LARGE.invokeExact(state) ? 2 : 0) | (block == Ops.PISTON ? 4 : 0);
+        int own = PLAIN_SHAPE.get(block.getClass());
+        boolean solid = own != 0 && own != 4 && (boolean) Ops.SOLID.invokeExact(block);
+        return (own == 0 || solid && own != 3 ? 16 : solid ? 8 : 0) | ((boolean) Ops.AIR.invokeExact(state) && block.getClass() == Ops.AIR_BLOCK ? 0 : 1) | ((boolean) Ops.LARGE.invokeExact(state) ? 2 : 0) | (block == Ops.PISTON ? 4 : 0);
     }
 
     private static void put(int slot, int cell, int planes) {
         int at = (slot - 1) * WORDS + (cell >> 6);
         long bit = 1L << cell;
-        for (int p = 0; p < 3; p++, at += 64) {
+        for (int p = 0; p < 5; p++, at += 64) {
             long was = Maps.AT.get(at);
             Maps.AT.put(at, (planes >> p & 1) != 0 ? was | bit : was & ~bit);
         }
@@ -213,16 +235,39 @@ public final class Collide {
         }
     }
 
-    private static boolean stockAdvance(Object self, Object cursor) {
-        if (refused == null) synchronized (Collide.class) {
+    /** Whether the maps can be used; the first call decides. {@code c} is the game's BlockCollisions. */
+    static boolean start(Class<?> c) {
+        if (!ready && refused == null) synchronized (Collide.class) {
             if (!ready && refused == null) {
-                for (String n : NEEDED) if (!PROVED.contains(n)) refuse(n + " was not proved");
+                for (String n : NEEDED) {
+                    try { Class.forName(n, false, c.getClassLoader()); } catch (ClassNotFoundException e) { }
+                    if (!PROVED.contains(n.substring(n.lastIndexOf('.') + 1))) refuse(n + " was not proved");
+                }
                 if (refused == null) try {
-                    game = self.getClass();
+                    game = c;
                     if (Ops.PISTON == null || Maps.ADDRESS == 0) refuse("no maps"); else ready = true;
                 } catch (Throwable t) { refuse("the game's members: " + (t.getCause() != null ? t.getCause() : t)); }
             }
         }
+        return ready && !SHADOW.disabled();
+    }
+
+    /** Whether this thread is the one that builds and reads the maps; the first to ask, unless that one ended. */
+    static boolean mine() {
+        Thread me = Thread.currentThread(), o = owner;
+        if (o == me) return true;
+        if (o != null && o.isAlive()) return false;
+        owner = me;
+        return true;
+    }
+
+    static long maps() { return Maps.ADDRESS; }
+
+    /** The map of a section that has none yet; 0 when all are taken. */
+    static int build(Object states) { try { return slot(states); } catch (Throwable t) { return 0; } }
+
+    private static boolean stockAdvance(Object self, Object cursor) {
+        start(self.getClass());
         try { return ready ? advance(self, cursor) : (boolean) PLAIN.get(cursor.getClass()).invokeExact(cursor); }
         catch (RuntimeException e) { throw e; } catch (Error e) { throw e; } catch (Throwable t) { throw new IllegalStateException(t); }
     }

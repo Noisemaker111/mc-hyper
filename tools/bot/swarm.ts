@@ -46,6 +46,8 @@ const path = (i: number) => {
   return { g, r, theta0, w: dir * plan.speed / r };
 };
 
+// Set before any bot exists: the server's clock reaches the first bot while the others still join.
+let moving = false, goAt = 0, placed = false, steps = 0;
 let joinErrors = 0;
 // NeoForge servers negotiate channels from the client's own registrations; learn this server's
 // mandatory set with probe connections first, then every bot declares the same list.
@@ -100,9 +102,7 @@ emit({
   }),
 });
 
-let moving = false, goAt = 0, placed = false;
 /** Lock-step (plan.steps): everything the bots received so far, told at the measured part's two ends. */
-let steps = 0;
 const received = () => bots.reduce((t, b) => ({ chunks: t.chunks + b.stats.chunks, packets: t.packets + b.stats.packetsIn }), { chunks: 0, packets: 0 });
 function step() {
   if (!moving || !plan.steps) return;

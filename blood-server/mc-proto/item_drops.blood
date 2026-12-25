@@ -74,11 +74,23 @@ priv fn drop_the_dead(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let rule: bool = host.rules.is_on("keepInventory")
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || !slots[si].conn.is_dead { continue }
-        if slots[si].conn.death_keeps ?? rule { continue }
-        let stacks = take_carried(mut slots[si].conn)
-        if stacks.is_empty() { continue }
-        drop_at_death(mut slots, mut host, si, stacks.view_of())
+        if !(slots[si].conn.death_keeps ?? rule) {
+            let stacks = take_carried(mut slots[si].conn)
+            if !stacks.is_empty() { drop_at_death(mut slots, mut host, si, stacks.view_of()) }
+        }
+        if !rule && slots[si].conn.game_mode != 3 { drop_the_learning(mut slots[si].conn, mut host) }
     }
+}
+
+/// Seven points for each level, a hundred at most, lie where a player died; the rest is lost.
+///
+/// @derived net/minecraft/world/entity/player/Player.getBaseExperienceReward
+priv fn drop_the_learning(mut conn: ConnState, mut host: WorldHost) {
+    let worth: i32 = std.num.min(conn.xp_level * 7, 100)
+    conn.xp_level = 0
+    conn.xp_progress = 0.0f32
+    conn.xp_total = 0
+    if worth > 0 { award_orbs(mut host.mech, mut host.mobs.next_entity_id, conn.dimension, conn.x, conn.y, conn.z, worth) }
 }
 
 /// Empties the hotbar, inventory and armour, returning what was in them.
@@ -119,9 +131,15 @@ pub fn drop_at_death(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     let dim: u8 = slots[si].conn.dimension
     sync_offhand(mut slots[si].conn, host.books)
     for st in stacks {
-        host.drops.spawn_stack(mut host.mobs.next_entity_id, st, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z)
-        // Two seconds before anyone can take it, as `Player.drop` sets.
-        host.drops.items[host.drops.items.len() - 1u64].pickup_delay = 40u16
+        host.drops.spawn_stack(mut host.mobs.next_entity_id, st, slots[si].conn.x, slots[si].conn.y + 1.3200000524520874, slots[si].conn.z)
+        let at: u64 = host.drops.items.len() - 1u64
+        // Thrown any way at all, and two seconds before anyone can take it.
+        let hard: f64 = next_double(mut host.drops.dice) * 0.5
+        let way: f64 = next_double(mut host.drops.dice) * 6.2831854820251465
+        host.drops.items[at].vx = -std.f64.sin(way) * hard
+        host.drops.items[at].vy = 0.20000000298023224
+        host.drops.items[at].vz = std.f64.cos(way) * hard
+        host.drops.items[at].pickup_delay = 40u16
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
     }
     host.entities_dirty = true

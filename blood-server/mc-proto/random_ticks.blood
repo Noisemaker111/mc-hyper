@@ -167,41 +167,65 @@ pub fn RandomTickState.step_weather_zero_alloc(
 ///
 /// @derived net/minecraft/server/players/PlayerList.sendLevelInfo
 priv fn send_weather(mut conn: ConnState, host: WorldHost) {
-    if conn.dimension != DIM_OVERWORLD || !host.weather_rain { return }
+    if conn.dimension != DIM_OVERWORLD || !host.rains() { return }
     send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32).view_of())
-    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_RAIN_LEVEL, 1.0f32).view_of())
-    if host.weather_thunder {
-        send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_THUNDER_LEVEL, 1.0f32).view_of())
+    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_RAIN_LEVEL, host.rain_level).view_of())
+    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_THUNDER_LEVEL, host.thunder_level * host.rain_level).view_of())
+}
+
+/// @derived net/minecraft/server/players/PlayerList.broadcastAll
+priv fn tell_weather(mut slots: Vec<SessionSlot>, event: u8, value: f32, everywhere: bool) {
+    let pkt = encode_game_event(event, value)
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        if everywhere || slots[i].conn.dimension == DIM_OVERWORLD { send_packet(mut slots[i].conn, S2C_GAME_EVENT, pkt.view_of()) }
     }
 }
 
-/// Broadcasts a weather change (`GameEvent 0x22`: begin/end rain + rain/thunder levels)
-/// to all Overworld Play players.
-pub fn broadcast_weather_state(mut slots: Vec<SessionSlot>, kind: WeatherKind) {
-    let rain: bool = kind != .Clear
-    let thunder: bool = kind == .Thunder
-    let e1 = encode_game_event(if rain { GAME_EVENT_BEGIN_RAINING } else { GAME_EVENT_END_RAINING }, 0.0f32)
-    let e2 = encode_game_event(GAME_EVENT_RAIN_LEVEL, if rain { 1.0f32 } else { 0.0f32 })
-    let e3 = encode_game_event(GAME_EVENT_THUNDER_LEVEL, if thunder { 1.0f32 } else { 0.0f32 })
-    for i in 0u64..slots.len() {
-        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_OVERWORLD {
-            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e1.view_of())
-            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e2.view_of())
-            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e3.view_of())
-        }
-    }
+/// Whether it is raining by now: what was only just asked for has yet to gather.
+///
+/// @derived net/minecraft/world/level/Level.isRaining
+pub fn WorldHost.rains(host: WorldHost) -> bool { host.rain_level > 0.2f32 }
+
+/// @derived net/minecraft/world/level/Level.isThundering
+pub fn WorldHost.thunders(host: WorldHost) -> bool { host.thunder_level * host.rain_level > 0.9f32 }
+
+/// @derived net/minecraft/server/level/ServerLevel.advanceWeatherCycle
+priv fn moved_toward(now: f32, on: bool) -> f32 {
+    if on { std.num.min(now + 0.01f32, 1.0f32) } else { std.num.max(now - 0.01f32, 0.0f32) }
+}
+
+/// Rain and thunder come and go a hundredth a tick, and clients are told each step of it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.advanceWeatherCycle
+priv fn step_weather_levels(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let rained: bool = host.rains()
+    let thunder: f32 = moved_toward(host.thunder_level, host.weather_thunder)
+    let rain: f32 = moved_toward(host.rain_level, host.weather_rain)
+    let (more_thunder, more_rain): (bool, bool) = (thunder != host.thunder_level, rain != host.rain_level)
+    host.thunder_level = thunder
+    host.rain_level = rain
+    if more_rain { tell_weather(mut slots, GAME_EVENT_RAIN_LEVEL, rain, false) }
+    if more_thunder { tell_weather(mut slots, GAME_EVENT_THUNDER_LEVEL, thunder, false) }
+    if rained == host.rains() { return }
+    tell_weather(mut slots, if rained { GAME_EVENT_END_RAINING } else { GAME_EVENT_BEGIN_RAINING }, 0.0f32, true)
+    tell_weather(mut slots, GAME_EVENT_RAIN_LEVEL, rain, true)
+    tell_weather(mut slots, GAME_EVENT_THUNDER_LEVEL, thunder, true)
 }
 
 /// Steps the natural Overworld weather cycle once per tick, emitting `GameEvent (0x22)` on transitions.
 pub fn step_weather_cycle(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool {
-    if !host.rules.is_on("doWeatherCycle") { return false }
+    if !host.rules.is_on("doWeatherCycle") {
+        step_weather_levels(mut slots, mut host)
+        return false
+    }
     let cur = weather_from_flags(host.weather_rain, host.weather_thunder)
     let (changed, next_w) = host.random_ticks.step_weather_zero_alloc(cur)
     if changed {
         host.weather_rain = next_w != .Clear
         host.weather_thunder = next_w == .Thunder
-        broadcast_weather_state(mut slots, next_w)
     }
+    step_weather_levels(mut slots, mut host)
     changed
 }
 
@@ -223,7 +247,7 @@ priv fn rt_queue_change(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u
 }
 
 priv fn is_farmland_hydrated_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
-    if host.weather_rain && host.tick_sched.dim == DIM_OVERWORLD {
+    if host.rains() && host.tick_sched.dim == DIM_OVERWORLD {
         return true
     }
     for dy in 0i32..=1i32 {

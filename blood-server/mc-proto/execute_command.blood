@@ -329,7 +329,6 @@ pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlo
     let done = false
     for si in who.view_of() {
         let level: i32 = slots[si].conn.xp_level
-        let dim: u8 = slots[si].conn.dimension
         if unit == "points" && does == "set" {
             let full: i64 = xp_for_level(level).to_i64()
             if amount >= full { continue }
@@ -338,13 +337,11 @@ pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlo
             give_points(mut slots[si].conn, amount.to_i32())
         } else {
             slots[si].conn.xp_level = std.num.max(0i64, std.num.min((if does == "add" { level.to_i64() } else { 0i64 }) + amount, 2147483647i64)).to_i32()
+            if does == "add" && slots[si].conn.xp_level > level { ring_level(mut slots[si].conn) }
         }
         done = true
         let told = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
         send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, told.view_of())
-        if does == "add" && unit == "levels" && slots[si].conn.xp_level > level && slots[si].conn.xp_level % 5 == 0 {
-            play_sound(mut slots, dim, SOUND_ENTITY_PLAYER_LEVELUP, SOURCE_PLAYERS, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.75f32, 1.0f32)
-        }
     }
     if !done { return refused("commands.experience.set.points.invalid", []) }
     told_each(slots, who.view_of(), "commands.experience.$does.$unit.success", ["$amount", "%"])
@@ -353,7 +350,7 @@ pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlo
 /// Points given or taken, a level at a time.
 ///
 /// @derived net/minecraft/world/entity/player/Player.giveExperiencePoints
-priv fn give_points(mut conn: ConnState, amount: i32) {
+pub fn give_points(mut conn: ConnState, amount: i32) {
     let progress: f32 = conn.xp_progress + amount.to_f32() / xp_for_level(conn.xp_level).to_f32()
     conn.xp_total = std.num.max(0i64, std.num.min(conn.xp_total.to_i64() + amount.to_i64(), 2147483647i64)).to_i32()
     while progress < 0.0f32 {
@@ -368,9 +365,31 @@ priv fn give_points(mut conn: ConnState, amount: i32) {
     while progress >= 1.0f32 {
         let over: f32 = (progress - 1.0f32) * xp_for_level(conn.xp_level).to_f32()
         conn.xp_level += 1
+        ring_level(mut conn)
         progress = over / xp_for_level(conn.xp_level).to_f32()
     }
     conn.xp_progress = progress
+}
+
+/// Every fifth level rings, once in five seconds at most.
+///
+/// @derived net/minecraft/world/entity/player/Player.giveExperienceLevels
+priv fn ring_level(mut conn: ConnState) {
+    if conn.xp_level % 5 != 0 || conn.rang_at >= conn.lived - 100i64 { return }
+    conn.rang_at = conn.lived
+    conn.rings = std.num.min(conn.xp_level.to_f32() / 30.0f32, 1.0f32) * 0.75f32
+}
+
+/// What rang since the last time is heard.
+///
+/// @derived net/minecraft/world/entity/player/Player.giveExperienceLevels
+pub fn step_level_rings(mut slots: Vec<SessionSlot>) {
+    for si in 0u64..slots.len() {
+        let loud: f32 = slots[si].conn.rings
+        if !slots[si].active || loud == 0.0f32 { continue }
+        slots[si].conn.rings = 0.0f32
+        sound_at_player(mut slots, si, "entity.player.levelup", SOURCE_PLAYERS, loud, 1.0f32)
+    }
 }
 
 /// `/weather clear|rain|thunder [<length>]`.
@@ -387,7 +406,6 @@ pub fn weather_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wor
     host.weather_rain = asked != "clear"
     host.weather_thunder = asked == "thunder"
     host.random_ticks.set_weather_manual(kind, if tokens.len() >= 3u64 { weather_duration(tokens[2]) } else { 6000 })
-    broadcast_weather_state(mut slots, kind)
     worded("commands.weather.set.$asked", [])
 }
 
@@ -411,7 +429,15 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
     }
     let named: str = keyed("entity.minecraft.$kind", if kind == "tnt" { "Primed TNT" } else { title_case(kind) })
     if kind == "minecart" {
-        if spawn_minecart_at(mut slots, mut host, x, y, z, 0.0, 0.0).is_none() { return refused("commands.summon.failed", []) }
+        let .Some(id) = spawn_minecart_at(mut slots, mut host, x, y, z, 0.0, 0.0) else { return refused("commands.summon.failed", []) }
+        let look = look_from_tags(mc_tick.parse_mob_kind(kind) ?? 0u8, tags, mut host.books)
+        if !look.values.is_empty() {
+            let own = std.bytes.Bytes.with_capacity(look.values.len() + 6u64)
+            write_varint(mut own, id)
+            own.push_bytes(look.values.view_of())
+            own.push_byte(0xffu8)
+            broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, own.view_of())
+        }
     } else if kind == "tnt" {
         if host.mech.primed_tnt.len() >= MAX_PRIMED_TNT { return refused("commands.summon.failed", []) }
         let id: i32 = host.mobs.next_entity_id

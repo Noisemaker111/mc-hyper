@@ -70,6 +70,8 @@ pub struct UpdateState {
     pub changed: Vec<(u8, mc_world.BlockPos)>
     pub notes: Vec<WorldNote>
     pub packets: Vec<(u8, mc_world.ChunkPos, i32, Vec<u8>)>
+    /// Trial spawners put down since the last tick.
+    pub spawners: Vec<(u8, mc_world.BlockPos)>
     pub events: Vec<BlockEvent>
     pub moving: Vec<MovingPiece>
     pub falling: Vec<FallingBlock>
@@ -104,6 +106,7 @@ pub fn UpdateState.new() -> UpdateState {
         changed: [],
         notes: [],
         packets: [],
+        spawners: [],
         events: [],
         moving: [],
         falling: [],
@@ -264,6 +267,8 @@ priv fn same_kind(a: u16, b: u16) -> bool {
 pub fn after_change(mut host: WorldHost, pos: mc_world.BlockPos, old: u16, new: u16, flags: u32) {
     let moved: bool = flags & SET_MOVED != 0u32
     if old != new { on_removed(mut host, pos, old, new, moved) }
+    // Whatever takes a beacon away hears it stop.
+    if !same_kind(old, new) && mc_world.block_entity_type_1211(old) is .Some(14u8) { block_sound(mut host, pos, sound_id("block.beacon.deactivate"), 1.0f32, 1.0f32, 0) }
     if !same_kind(get_block_or_air(host, pos), new) { return }
     on_placed(mut host, pos, new, old, moved)
     if get_block_or_air(host, pos) != new { return }
@@ -328,7 +333,7 @@ pub fn break_block(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, drop
 /// @derived net/minecraft/world/level/block/Block.dropResources
 pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     let around = over_and_under(host, host.tick_sched.dim, pos)
-    let loot = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32)
+    let loot = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32, true)
     if !host.rules.is_on("doTileDrops") { return }
     for st in loot.view_of() {
         pop_out(mut host, pos, st)
@@ -354,7 +359,8 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, side: u
         if fluid_of(state).source || fluid_of(other).source { tick_fluid_later(mut host, pos, state) }
         return state
     }
-    if mc_world.stands_in_water(state) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    // Of all that stands in water only tall seagrass never wakes it.
+    if mc_world.stands_in_water(state) && worldgen.state_id_to_block_name_1211(state) != "minecraft:tall_seagrass" { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
     if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
         return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
     }
@@ -377,11 +383,91 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, side: u
     if kind == ACTS_PISTON_HEAD {
         return if opposite(side) == facing_of(state) && !head_is_held(host, pos, state) { mc_world.AIR_STATE } else { state }
     }
+    if kind == ACTS_NOTE && (side == UP || side == DOWN) { return shape_with(state, "instrument", note_tune(host, pos)) }
+    if kind == ACTS_SCAFFOLDING {
+        tick_later(mut host, pos, state, 1i64, 0i8)
+        return state
+    }
+    if gives_way_later(kind, state, side) {
+        if !supported_at(host, DIM_OVERWORLD, pos, state) {
+            tick_later(mut host, pos, state, if kind == ACTS_DRIPSTONE && shape_prop(state, "vertical_direction") == "down" { 2i64 } else { 1i64 }, 0i8)
+            if kind != ACTS_VINE_HEAD && kind != ACTS_VINE_BODY { return state }
+        }
+    }
+    if kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return vine_shape(mut host, kind, state, side, other) }
     let next: u16 = updated_shape(host, DIM_OVERWORLD, pos, state, side)
     if kind == ACTS_REPEATER && update_kind(next) == ACTS_REPEATER && !same_axis(side, facing_of(next)) {
         return with_flag(next, "locked", diode_sides(host, pos, next) > 0)
     }
     next
+}
+
+/// Whether a block of `kind` asks for a tick, and not to be taken at once, when the neighbour on
+/// `side` leaves it with nothing to hold it.
+///
+/// @derived net/minecraft/world/level/block/CactusBlock.updateShape
+/// @derived net/minecraft/world/level/block/SugarCaneBlock.updateShape
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.updateShape
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.updateShape
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.updateShape
+/// @derived net/minecraft/world/level/block/BigDripleafStemBlock.updateShape
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.updateShape
+/// @derived net/minecraft/world/level/block/FarmBlock.updateShape
+priv fn gives_way_later(kind: u16, state: u16, side: u64) -> bool {
+    if kind < ACTS_BAMBOO { return false }
+    if kind == ACTS_BAMBOO || kind == ACTS_CACTUS || kind == ACTS_CANE || kind == ACTS_CHORUS_PLANT { return true }
+    if kind == ACTS_CHORUS_FLOWER { return side != UP }
+    if kind == ACTS_DRIPLEAF_STEM { return side == UP || side == DOWN }
+    if kind == ACTS_FARMLAND || kind == ACTS_PATH { return side == UP }
+    if kind == ACTS_DRIPSTONE { return side == (if shape_prop(state, "vertical_direction") == "up" { DOWN } else { UP }) }
+    side == opposite(vine_way(state))
+}
+
+/// The way kelp and the hanging and climbing vines grow.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock.growthDirection
+priv fn vine_way(state: u16) -> u64 {
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    if name.starts_with("minecraft:weeping") || name.starts_with("minecraft:cave") { DOWN } else { UP }
+}
+
+/// A growing tip with more of its plant past it is stem, and stem with none past it is a tip again,
+/// as old as chance has it.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
+/// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.updateShape
+priv fn vine_shape(mut host: WorldHost, kind: u16, state: u16, side: u64, other: u16) -> u16 {
+    if side != vine_way(state) { return state }
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let tip: str = if name.ends_with("_plant") { name[0u64..name.len() - 6u64].clone() } else { name.clone() }
+    let past: str = worldgen.state_id_to_block_name_1211(other)
+    let more: bool = past == tip || past == "${tip}_plant"
+    if more == (kind == ACTS_VINE_BODY) { return state }
+    let next: u16 = worldgen.block_default_state_1211(if more { "${tip}_plant" } else { tip }) ?? state
+    if !more { next = shape_with(next, "age", "${java_next_int(mut host.drops.dice, 25)}") }
+    let berries: str = shape_prop(state, "berries")
+    if berries.is_empty() { next } else { shape_with(next, "berries", berries) }
+}
+
+/// What a note block at `pos` plays: the head on it, or else the block under it.
+///
+/// @derived net/minecraft/world/level/block/NoteBlock.setInstrument
+pub fn note_tune(host: WorldHost, pos: mc_world.BlockPos) -> str {
+    let above: str = tune_of(get_block_or_air(host, step(pos, UP)))
+    if above.ends_with("+") { return above[0u64..above.len() - 1u64].clone() }
+    let below: str = tune_of(get_block_or_air(host, step(pos, DOWN)))
+    if below.ends_with("+") { "harp" } else { below }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.instrument
+priv fn tune_of(state: u16) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = NOTE_RUN_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if NOTE_RUN_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    nth_word(NOTE_TUNES_1211, NOTE_RUN_TUNE[lo].to_u64())
 }
 
 /// Schedules a tick for the block at `pos`, unless it already waits for one.

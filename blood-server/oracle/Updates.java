@@ -28,6 +28,9 @@ public class Updates {
         DaylightDetectorBlock.class, TargetBlock.class, TripWireHookBlock.class, LightningRodBlock.class, CalibratedSculkSensorBlock.class,
         SculkSensorBlock.class, LecternBlock.class, LiquidBlock.class, FallingBlock.class, BaseFireBlock.class,
         LeavesBlock.class, MagmaBlock.class, SoulSandBlock.class, BubbleColumnBlock.class,
+        BambooStalkBlock.class, BigDripleafStemBlock.class, CactusBlock.class, ChorusFlowerBlock.class, ChorusPlantBlock.class,
+        GrowingPlantBodyBlock.class, GrowingPlantHeadBlock.class, PointedDripstoneBlock.class, SugarCaneBlock.class,
+        FarmBlock.class, DirtPathBlock.class, ScaffoldingBlock.class,
     };
 
     static Object get(Class<?> owner, Object from, Class<?> type) throws Exception {
@@ -52,7 +55,8 @@ public class Updates {
         Bootstrap.bootStrap();
         var level = EmptyBlockGetter.INSTANCE;
         List<String> starts = new ArrayList<>(), words = new ArrayList<>(), first = new ArrayList<>(), on = new ArrayList<>(), off = new ArrayList<>();
-        int before = -1;
+        List<String> tuneStarts = new ArrayList<>(), tunes = new ArrayList<>();
+        int before = -1, tune = -1;
         for (int id = 0; id < Block.BLOCK_STATE_REGISTRY.size(); id++) {
             BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
             Block b = s.getBlock();
@@ -64,6 +68,7 @@ public class Updates {
             if (s.hasAnalogOutputSignal()) f |= 1 << 11;
             if (s.canBeReplaced()) f |= 1 << 12;
             if (f != before) { starts.add(id + "u16"); words.add(f + "u16"); before = f; }
+            if (s.instrument().ordinal() != tune) { tune = s.instrument().ordinal(); tuneStarts.add(id + "u16"); tunes.add(tune + "u8"); }
         }
         for (Block b : BuiltInRegistries.BLOCK) {
             SoundEvent up, down;
@@ -87,6 +92,11 @@ public class Updates {
         out.append("/// @derived net/minecraft/world/level/block/state/BlockBehaviour.neighborChanged\nnamespace mc_proto\n\n");
         array(out, "UPDATE_RUN_START", "u16", starts);
         array(out, "UPDATE_RUN_FACTS", "u16", words);
+        array(out, "NOTE_RUN_START", "u16", tuneStarts);
+        array(out, "NOTE_RUN_TUNE", "u8", tunes);
+        List<String> names = new ArrayList<>();
+        for (var n : NoteBlockInstrument.values()) names.add(n.getSerializedName() + (n.worksAboveNoteBlock() ? "+" : ""));
+        out.append("/// What a note block plays over or under a block, by number; `+` for a head, which plays from on top.\n///\n/// @derived net/minecraft/world/level/block/state/properties/NoteBlockInstrument\nconst NOTE_TUNES_1211: str = \"").append(String.join(" ", names)).append("\"\n\n");
         array(out, "CLICK_FIRST", "u16", first);
         array(out, "CLICK_ON", "i32", on);
         array(out, "CLICK_OFF", "i32", off);
