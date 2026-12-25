@@ -11,6 +11,7 @@ import net.minecraft.world.level.*;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.*;
+import net.minecraft.world.phys.shapes.*;
 
 public final class HyperMove implements Moves.Solids {
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
@@ -37,9 +38,13 @@ public final class HyperMove implements Moves.Solids {
         } catch (Throwable t) { return false; }
     }
 
-    private static final int FOUND = 576;
-    private static final ByteBuffer AT = Moves.room(44), Q = Moves.room(80), OUT = Moves.room(24), CUBES = Moves.room(FOUND * 4);
+    private static final int FOUND = 1152;
+    private static final ByteBuffer AT = Moves.room(44), Q = Moves.room(80), OUT = Moves.room(40), CUBES = Moves.room(FOUND * 4);
     private static final long ATA = Moves.address(AT), QA = Moves.address(Q), OUTA = Moves.address(OUT), CUBESA = Moves.address(CUBES);
+
+    /** The chunks of the last {@link #sections}, by z, x. */
+    private static final BlockGetter[] CHUNKS = new BlockGetter[4];
+    private static final BlockPos.MutableBlockPos POS = new BlockPos.MutableBlockPos();
 
     /** Run by the patched Entity's class initialiser. */
     static void start() { Moves.solids = new HyperMove(); }
@@ -90,11 +95,13 @@ public final class HyperMove implements Moves.Solids {
         for (int k = 0; k < 2; k++) for (int i = 0; i < 2; i++) {
             LevelChunkSection[] all = null;
             int low = 0;
+            CHUNKS[k * 2 + i] = null;
             if (k <= nz && i <= nx) {
                 Object c = l.getChunkForCollisions(sx + i, sz + k);
                 if (c != null) { // the game skips every block of a chunk that is not loaded
                     if (c.getClass() != LevelChunk.class) return false;
                     LevelChunk chunk = (LevelChunk) c;
+                    CHUNKS[k * 2 + i] = chunk;
                     all = chunk.getSections();
                     low = chunk.getMinBuildHeight() >> 4;
                 }
@@ -110,6 +117,31 @@ public final class HyperMove implements Moves.Solids {
             }
         }
         return true;
+    }
+
+    // ---- with a mod's hand in block shapes ----
+
+    /** The game's shape of a block for this mover; null where no chunk is loaded. */
+    private static VoxelShape shape(Level l, CollisionContext who, int x, int y, int z) {
+        BlockGetter c = CHUNKS[((z >> 4) - AT.getInt(8)) * 2 + (x >> 4) - AT.getInt(0)];
+        if (c == null) return null;
+        POS.set(x, y, z);
+        return c.getBlockState(POS).getCollisionShape(l, POS, who);
+    }
+
+    /** Whether the game, asked for this mover, says the first {@code n} blocks found are whole cubes and the one at this place, if not one of them, stops nothing. */
+    private static boolean agrees(Level l, Entity e, int n, double x, double y, double z) {
+        CollisionContext who = CollisionContext.of(e);
+        int ax = floor(x), ay = floor(y), az = floor(z);
+        boolean solid = false;
+        for (int i = 0; i < n; i++) {
+            int cx = CUBES.getInt(i * 12), cy = CUBES.getInt(i * 12 + 4), cz = CUBES.getInt(i * 12 + 8);
+            if (shape(l, who, cx, cy, cz) != Shapes.block()) return false;
+            solid |= cx == ax && cy == ay && cz == az;
+        }
+        if (solid) return true;
+        VoxelShape s = shape(l, who, ax, ay, az);
+        return s == null || s.isEmpty();
     }
 
     private static void box(AABB b) { Q.putDouble(0, b.minX).putDouble(8, b.minY).putDouble(16, b.minZ).putDouble(24, b.maxX).putDouble(32, b.maxY).putDouble(40, b.maxZ); }
@@ -128,9 +160,10 @@ public final class HyperMove implements Moves.Solids {
             || !clear(e, l, ax - 1e-6, ay - 1e-6, az - 1e-6, bx + 1e-6, by + 1e-6, bz + 1e-6) || !sections(l, ax, ay, az, bx, by, bz)) { Moves.fallback(); return null; }
         box(b);
         Q.putDouble(48, x).putDouble(56, y).putDouble(64, z).putDouble(72, up);
-        long r = MoveNative.step(Moves.maps(), Moves.mapWords(), ATA, 11, QA, 10, e.onGround() ? 1 : 0, OUTA, 3, CUBESA, FOUND);
+        long r = MoveNative.step(Moves.maps(), Moves.mapWords(), ATA, 11, QA, 10, e.onGround() ? 1 : 0, OUTA, 5, CUBESA, FOUND);
         if (r == 1) { Moves.fallback(); return null; }
         if (r != 2 && r != 3) { Moves.mismatch("a movement step stopped in Blood"); return null; }
+        if (Moves.asks && !agrees(l, e, r == 2 ? 0 : (int) (OUT.getDouble(24) + OUT.getDouble(32)), (b.minX + b.maxX) / 2, b.minY + 1e-3, (b.minZ + b.maxZ) / 2)) { Moves.fallback(); return null; }
         Vec3 got = r == 2 ? v : new Vec3(OUT.getDouble(0), OUT.getDouble(8), OUT.getDouble(16));
         if (!Moves.sample()) return got;
         Vec3 want = e.mchyper$collide(v);
@@ -153,6 +186,8 @@ public final class HyperMove implements Moves.Solids {
         long r = MoveNative.standsOn(Moves.maps(), Moves.mapWords(), ATA, 11, QA, 9, CUBESA, FOUND);
         if (r == 1) { Moves.fallback(); return l.findSupportingBlock(e, b); }
         if (r != 2 && r != 3) { Moves.mismatch("a ground check stopped in Blood"); return l.findSupportingBlock(e, b); }
+        // the nearest block is the answer whatever a mod makes of those further away
+        if (Moves.asks && !agrees(l, e, r - 2 > 0 ? 1 : 0, r == 2 ? (b.minX + b.maxX) / 2 : CUBES.getInt(0), r == 2 ? b.minY : CUBES.getInt(4), r == 2 ? (b.minZ + b.maxZ) / 2 : CUBES.getInt(8))) { Moves.fallback(); return l.findSupportingBlock(e, b); }
         Optional<BlockPos> got = r == 2 ? Optional.empty() : Optional.of(new BlockPos(CUBES.getInt(0), CUBES.getInt(4), CUBES.getInt(8)));
         if (!Moves.sample()) return got;
         Optional<BlockPos> want = l.findSupportingBlock(e, b);

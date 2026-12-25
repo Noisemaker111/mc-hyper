@@ -152,7 +152,7 @@ priv fn through(v: Step, from: Bounds, cubes: [i32], n: u64) -> Step {
 }
 
 /// `q`: the entity's box (low x, y, z, high x, y, z), the step it wants (x, y, z), and how high it can step up. Writes how far it gets to
-/// `out`. Answers 0 when nothing is in the way at all, 1 when `out` holds the step, -1 when the game must answer.
+/// `out`, then how many cubes the step met and how many the step up did; those are left in `found`, one list after the other. Answers 0 when nothing is in the way at all, 1 when `out` holds the step, -1 when the game must answer.
 /// @derived net/minecraft/world/entity/Entity.collide
 /// @derived net/minecraft/world/entity/Entity.collectCandidateStepUpHeights
 pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64], mut found: [i32]) -> i64 {
@@ -166,13 +166,19 @@ pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64],
     out[0] = got.x
     out[1] = got.y
     out[2] = got.z
+    out[3] = n.to_f64()
+    out[4] = 0.0
     let landed = v.y != got.y && v.y < 0.0
     if !(up > 0.0) || !(landed || ground) || (v.x == got.x && v.z == got.z) { return 1 }
     let base = if landed { Bounds { ax: box.ax, ay: box.ay + got.y, az: box.az, bx: box.bx, by: box.by + got.y, bz: box.bz } } else { box }
     let reach = expand(base, v.x, up, v.z)
     if !landed { reach = expand(reach, 0.0, 0.0 - 9.999999747378752e-6, 0.0) }
-    let m = cubes(maps, at, reach, mut found)
+    let from = n.to_u64() * 3
+    let end = found.len()
+    let m = cubes(maps, at, reach, mut found[from..end])
+    let more = found[from..end]
     if m < 0 { return -1 }
+    out[4] = m.to_f64()
     let flat = got.x * got.x + got.z * got.z
     let limit = up.to_f32()
     let same = got.y.to_f32()
@@ -184,7 +190,7 @@ pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64],
         let have = false
         for i in 0u64..m.to_u64() {
             for t in 0i32..2i32 {
-                let f = ((found[i * 3 + 1] + t).to_f64() - base.ay).to_f32()
+                let f = ((more[i * 3 + 1] + t).to_f64() - base.ay).to_f32()
                 if f < 0.0 || f == same { continue }
                 if f > limit { break }
                 if (!any || f > last) && (!have || f < best) {
@@ -196,7 +202,7 @@ pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64],
         if !have { return 1 }
         any = true
         last = best
-        let s = through(Step { x: v.x, y: best.to_f64(), z: v.z }, base, found, m.to_u64())
+        let s = through(Step { x: v.x, y: best.to_f64(), z: v.z }, base, more, m.to_u64())
         if s.x * s.x + s.z * s.z > flat {
             out[0] = s.x + 0.0
             out[1] = s.y - (box.ay - base.ay)

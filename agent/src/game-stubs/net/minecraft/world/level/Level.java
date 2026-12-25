@@ -5,7 +5,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 
 /** The mchyper member is added by patch/MovePatch. */
-public abstract class Level {
+public abstract class Level implements BlockGetter {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
     public final boolean isDebug() { return false; }

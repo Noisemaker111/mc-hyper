@@ -10,6 +10,8 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | `tracking.blood` | which entities are in a player's tracking range; through the game's `ChunkMap.move` the whole patch is 1.5x, but the default pass 2 rarely calls this (`bun agent/build.ts families ... TrackingFamily`) |
 | `climate.blood` | the biome search (`Climate.RTree.search`) over a flat copy of the tree, two SIMD box distances per node |
 | `lighting.blood` | the increase half of light propagation (`LightEngine.propagateIncreases`, block and sky) over a box of sections |
+| `collision.blood` | which blocks near a moving box can matter, from bit maps of the game's sections |
+| `movement.blood` | an entity's whole step against whole blocks, stepping up included, and the block it stands on; 3.8x through the game's `Entity.collide` (`bun agent/build.ts families ... MovementFamily`) |
 | `compression.blood` | deflate and inflate on whole buffers |
 | `jni.blood` | the functions Java sees |
 

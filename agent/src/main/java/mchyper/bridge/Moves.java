@@ -17,6 +17,9 @@ public final class Moves {
     private static volatile boolean ready;
     public static volatile int needed = Integer.MAX_VALUE;
 
+    /** A mod answers for block shapes too: the game is asked again, for this mover, about every cube Blood used and one block it took for empty. */
+    public static volatile boolean asks;
+
     /** Told of every entity a level's sections take or give up. */
     public interface Solids {
         void added(Object entity);
