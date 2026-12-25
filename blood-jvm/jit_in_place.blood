@@ -34,6 +34,7 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         vm.state.eval_stack[sp] = .Ref { id }
         // The code goes on to fill it: known to the table now, its first field access does not miss.
         jit_register(mut vm, vm.state.jit_table, id)
+        jit_pool_refill(mut vm, m, pc, site.cid)
         sp += 1u64
         pc += 3u64
         return true
@@ -236,4 +237,28 @@ priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, 
             }
         }
     }
+}
+
+/// Compiled code found the pool of the `new` at `pc` of method `m` empty: fill it with blank objects of class `cid`,
+/// entered in the directory, twice as many as last time up to `JIT_POOL_MAX`. Until compiled code takes them they are
+/// roots (`mark_vm_roots`, `gc.blood`), so a pool's objects are as good as new when they are taken.
+/// @derived JVMS §6.5.new, §2.5.3 heap
+priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridgeC } {
+    let k: u64 = 0xffffffffffffffffu64
+    for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
+        if s.pc == pc && s.kind == SITE_NEW { k = s.bits }
+    }
+    if k >= vm.state.jit_pools.len() { return }
+    let .Int { v: left } = vm.state.jit_pools.view_of()[k].view_of()[0u64] else { return }
+    let .Int { v: size } = vm.state.jit_pools.view_of()[k].view_of()[1u64] else { return }
+    if left != 0i32 { return }
+    let n = std.num.min(size.to_u64(), JIT_POOL_MAX)
+    for i in 0u64..n {
+        let fields = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.clone()
+        let id = vm.state.heap.alloc_instance(cid, move fields)
+        jit_register(mut vm, vm.state.jit_table, id)
+        vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
+    }
+    vm.state.jit_pools[k][1u64] = .Int { v: std.num.min(n * 2u64, JIT_POOL_MAX).to_i32() }
+    vm.state.jit_pools[k][0u64] = .Int { v: n.to_i32() }
 }

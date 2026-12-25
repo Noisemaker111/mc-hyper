@@ -287,6 +287,11 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
     for literals in state.literals.view_of() {
         for id in literals.view_of() { mark_id(mut marks, mut work, id) }
     }
+    // Blank objects compiled `new` has yet to take (`jit_pool_refill`, `jit_in_place.blood`).
+    for pool in state.jit_pools.view_of() {
+        let .Int { v: left } = pool.view_of()[0u64] else { continue }
+        mark_vals(mut marks, mut work, pool.view_of()[JIT_POOL_IDS..JIT_POOL_IDS + left.to_u64()])
+    }
     mark_id(mut marks, mut work, state.main_thread_ref)
     mark_id(mut marks, mut work, state.app_class_loader_ref)
     mark_id(mut marks, mut work, state.unnamed_module_ref)

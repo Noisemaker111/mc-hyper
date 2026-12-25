@@ -43,10 +43,13 @@ that walks reference maps instead of tags; and heap reads that stay valid across
    every collection. Payloads still live in Blood containers, which do not move while their object lives.
 2. **Strings and boxes in the directory**: their Java class and, for ASCII strings, their bytes and length, so
    `checkcast`/`instanceof`, `Integer.intValue` and `String.length`/`charAt` stay in compiled code.
-3. **Instances in blocks**: field access behind accessors (every `.fields` use), payload allocated from VM pages with
+3. **Compiled `new` from pools** (landed first, before blocks): each `new` site compiled code runs has a pool of
+   blank objects the VM fills when it runs dry; compiled code takes the next one without leaving. Unclaimed pool
+   objects are roots. Blocks (below) replace the pools' payloads, not the way compiled code takes them.
+4. **Instances in blocks**: field access behind accessors (every `.fields` use), payload allocated from VM pages with
    the header and directory entry written at allocation; compiled `new` bumps the current page and leaves only when
    it is full.
-4. **Arrays in blocks**, reference arrays with their class in the header: compiled `newarray`/`anewarray`, and
+5. **Arrays in blocks**, reference arrays with their class in the header: compiled `newarray`/`anewarray`, and
    `aastore` raising `ArrayStoreException` as HotSpot does.
-5. **Packed fields** (8 bytes, class reference maps) and the collector on reference maps.
-6. Then the persistent compiled-code cache, and real OS threads on top of the directory and per-thread pages.
+6. **Packed fields** (8 bytes, class reference maps) and the collector on reference maps.
+7. Then the persistent compiled-code cache, and real OS threads on top of the directory and per-thread pages.

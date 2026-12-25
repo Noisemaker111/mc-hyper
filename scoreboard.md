@@ -162,6 +162,20 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: compiled `new` from per-site pools (2026-12-25, OVH 8-core, load 13-24)
+
+`new` no longer leaves compiled code: each site takes a blank object from its own pool, which the VM refills (4, then doubling up to 64) when it runs dry; unclaimed pool objects are collector roots ([docs/object-layout.md](docs/object-layout.md) slice 3). The exit census at the same point (10,368 states cached) fell from 35.5 to 25.6 million exits, plain exits from 20.4 to 10.2 million, and no `new` is left among the busiest sites. Two rounds side by side, `Blocks` probe cut off at 100 s wall (neither build reached all 26,684 states under this load):
+
+| `Blocks` probe, both builds at once | Directory `acad444` | Pools |
+|---|---:|---:|
+| round 1 (load 24): states cached at 54.4 CPU s | 17,939 | 19,275 |
+| round 2 (load 13): CPU s until 21,000 states | 58.3 | 55.2 |
+| round 2: CPU s until the first states (end of `Blocks` init) | 23.0 | 20.2 |
+
+The gain is in `Blocks` init, where most allocation is; the later windows (states 3k-21k) are within noise. HotSpot: about 16 CPU s for all of it. The busiest exits now are box and string receivers (`Integer.intValue`, `hashCode` of box keys, `String.length`/`charAt`, casts to `Integer`/`Comparable`), then array allocation. 14/14 conformance runs (a new `Gc` case allocates thousands of objects at one site through forced collections and checks each starts zeroed) with every method compiled on first call; 23/23 unit tests with `JIT_AFTER_CALLS` at 1.
+
+Build loop: adding the pools to `VmState` made the release build recompile 142 of 145 LLVM units; at load 19-25 the first attempt was killed at 2 minutes and the second finished in 90 s (77 s of it LLVM, the package check cached by the killed run).
+
 ## Blood JVM: object directory (2026-12-25, OVH 8-core, load 11-17)
 
 Compiled code now finds objects in a directory indexed by id (16 bytes an id, never moved, entries cleared as the collector frees ids; [docs/object-layout.md](docs/object-layout.md) slice 1) instead of a 4096-slot table emptied at every collection. One round side by side, `Blocks` init until all 26,684 states are cached: 58.0 CPU s for the build before, 57.0 with the directory; states 15k-21k 8.7 → 8.4 CPU s. The gain is small on its own: misses left are mostly strings and boxes, which the directory does not hold yet. A profile of this build: compiled code 40% (call-heavy: spills, receiver ways, call records and argument copies), the VM handling exits about 15-19%, allocation in `libc` 5%, the collector about 4%. 14/14 conformance runs (89 forced collections under `--gc-stress`) and 23/23 unit tests with `JIT_AFTER_CALLS` at 1.

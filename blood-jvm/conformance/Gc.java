@@ -30,6 +30,22 @@ public class Gc {
     List<Integer> l = new ArrayList<>(); l.add(seed); junk[3] = l;
   }
 
+  static final class Cell { int a; long b; Object c; double d; boolean e; }
+  /** Fresh objects from one allocation site, through collections: each starts zeroed and keeps what it was given. */
+  static String cells() {
+    Cell prev = null;
+    long sum = 0;
+    for (int i = 0; i < 3000; i++) {
+      Cell c = new Cell();
+      if (c.a != 0 || c.b != 0L || c.c != null || c.d != 0.0 || c.e) return "dirty at " + i;
+      c.a = i; c.b = i * 3L; c.c = prev; c.d = i / 2.0; c.e = (i & 1) == 0;
+      if ((i & 255) == 0) garbage(i);
+      prev = c;
+    }
+    int depth = 0;
+    for (Cell c = prev; c != null; c = (Cell) c.c) { depth++; sum += c.a + c.b + (long) c.d + (c.e ? 1 : 0); }
+    return depth + ":" + sum;
+  }
   static int chain(Node n) {
     int sum = 0;
     for (; n != null; n = n.next) sum = sum * 31 + n.id + n.data[1] + n.label.length();
@@ -115,6 +131,7 @@ public class Gc {
     r.append((String) guard.invokeExact("ab")).append((String) guard.invokeExact("abcd")).append('|');
     for (int i = 0; i < 30; i++) garbage(i);
     r.append(new Constant().name).append('|');
+    r.append(cells()).append(cells()).append('|');
     r.append(chain(head));
     throw new RuntimeException(r.toString());
   }
