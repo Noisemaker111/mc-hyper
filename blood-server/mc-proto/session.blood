@@ -1164,12 +1164,23 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
 
     // 1. Probe real loaded `.mca` chunk blocks for floor/wall/water collision, then tick
     //    zero-alloc SoA mob AI (wander, gravity, 1-block step-up, wall avoidance, hostile aggro)
+    // Stock mobs never target a creative, spectating or dead player.
+    let tx: Vec<f64> = []
+    let ty: Vec<f64> = []
+    let tz: Vec<f64> = []
+    for k in 0u64..n_play {
+        let i: u64 = play_indices[k]
+        if slots[i].conn.game_mode == 1 || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
+        tx.push(slots[i].conn.x)
+        ty.push(slots[i].conn.y)
+        tz.push(slots[i].conn.z)
+    }
     let tm0: u64 = std.perf.now_ns()
     host.probe_mob_terrain()
     let moved_n: u64 = host.mobs.tick_zero_alloc(
-        host.player_px_scratch.view_of(),
-        host.player_py_scratch.view_of(),
-        host.player_pz_scratch.view_of(),
+        tx.view_of(),
+        ty.view_of(),
+        tz.view_of(),
         host.seed,
         true,
     )

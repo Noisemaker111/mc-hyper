@@ -1,0 +1,142 @@
+/// What the world around a mob does to it: the undead burning in daylight, fire and lava, water
+/// putting them out, falls, cactus, magma and the void.
+///
+/// @derived net/minecraft/world/entity/Mob.isSunBurnTick
+namespace mc_proto
+
+/// What the world has done to the mob in one slot of the pool.
+///
+/// @derived net/minecraft/world/entity/Entity.baseTick
+@derive(Copy)
+pub struct MobExposure {
+    pub mob_id: i32
+    pub fire_ticks: i32
+    pub fallen: f32
+    pub last_y: f64
+}
+
+/// @derived net/minecraft/world/entity/Entity.checkBelowWorld
+priv const MOB_VOID_FLOOR: f64 = -128.0
+
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn scorch(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, eid: i32, amount: f32, kind: i32) {
+    hurt_mob(mut slots, mut host, mi, eid, amount, 0.0, 0.0, 0.0, kind, 0, 0, 0.0f32, .None)
+}
+
+/// The shared-flags byte of an entity's data, whose first bit draws the flames.
+///
+/// @derived net/minecraft/world/entity/Entity.setSharedFlagOnFire
+priv fn show_flames(mut slots: Vec<SessionSlot>, eid: i32, lit: bool) {
+    let pkt = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut pkt, eid)
+    pkt.push_byte(0u8)
+    write_varint(mut pkt, 0)
+    pkt.push_byte(if lit { 1u8 } else { 0u8 })
+    pkt.push_byte(0xffu8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
+}
+
+/// Zombies and skeletons catch fire under an open day sky that is not raining.
+///
+/// @derived net/minecraft/world/entity/Mob.isSunBurnTick
+priv fn catches_sun(host: WorldHost, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
+    if kind != mc_tick.MOB_KIND_ZOMBIE && kind != mc_tick.MOB_KIND_SKELETON { return false }
+    if host.weather_rain || overworld_sky_light_for_time(host.day_time) < 12u8 { return false }
+    // Stock rolls about one chance in twenty five a tick in full light.
+    if (host.world_age + eid.to_i64()) % 25i64 != 0i64 { return false }
+    floor_f64_i32(y) >= host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z))
+}
+
+/// Blocks fallen beyond what the mob can take: the light and the sure-footed take nothing, horses
+/// half.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.causeFallDamage
+priv fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
+    if kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_CAT || kind == mc_tick.MOB_KIND_PARROT
+        || kind == mc_tick.MOB_KIND_IRON_GOLEM {
+        return 0
+    }
+    let softness: f32 = if (ground & FACT_SLIME) != 0u16 { 0.0f32 } else if (ground & FACT_SOFT) != 0u16 { 0.2f32 } else { 1.0f32 }
+    let felt: f32 = if kind == mc_tick.MOB_KIND_HORSE { fallen * 0.5f32 } else { fallen }
+    let past: f32 = (felt - 3.0f32) * softness
+    if past <= 0.0f32 { return 0 }
+    let whole: i32 = floor_f64_i32(past.to_f64())
+    if whole.to_f32() < past { whole + 1 } else { whole }
+}
+
+/// @derived net/minecraft/world/level/Level.getBlockState
+priv fn mob_block(host: WorldHost, x: f64, y: f64, z: f64) -> u16 {
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    host.get_block_in_dim(DIM_OVERWORLD, at) catch { _ => mc_world.AIR_STATE }
+}
+
+/// One tick of the world acting on every mob.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let n: u64 = host.mobs.len()
+    for mi in 0u64..n {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 { continue }
+        let eid: i32 = mv.id[mi]
+        let kind: u8 = mv.kind[mi]
+        let x: f64 = mv.x[mi]
+        let y: f64 = mv.y[mi]
+        let z: f64 = mv.z[mi]
+        let grounded: bool = mv.on_ground[mi] != 0u8
+        while host.mech.mob_exposure.len() <= mi {
+            host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 })
+        }
+        let held: MobExposure = host.mech.mob_exposure[mi]
+        let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y } }
+        let chunk = mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32(x)), z: mc_world.floor_div_16(floor_f64_i32(z)) }
+        if host.chunk_index.lookup(chunk).is_none() { continue }
+        if y < MOB_VOID_FLOOR {
+            remove_mob(mut slots, mut host, eid)
+            continue
+        }
+
+        let feet: u16 = mob_block(host, x, y + 0.001, z)
+        let head: u16 = mob_block(host, x, y + 1.5, z)
+        let ground: u16 = environment_facts_1211(mob_block(host, x, y - 0.2, z))
+        let facts: u16 = environment_facts_1211(feet) | environment_facts_1211(head)
+        // A swimming mob bobs just clear of the surface between ticks; it is still in the water.
+        let wet: bool = (facts & FACT_WATER) != 0u16
+            || !grounded && (environment_facts_1211(mob_block(host, x, y - 0.4, z)) & FACT_WATER) != 0u16
+        let was_lit: bool = e.fire_ticks > 0
+
+        if wet || (facts & FACT_COBWEB) != 0u16 {
+            e.fallen = 0.0f32
+        } else if y < e.last_y && (!grounded || e.fallen > 0.0f32) {
+            e.fallen += (e.last_y - y).to_f32()
+        }
+        let drop: i32 = if grounded && e.fallen > 0.0f32 { mob_fall_damage(kind, e.fallen, ground) } else { 0 }
+        if grounded { e.fallen = 0.0f32 }
+        e.last_y = y
+
+        let lava: bool = mc_world.is_lava_state(feet) || mc_world.is_lava_state(head)
+        let flame: bool = mc_world.is_fire_state(feet) || mc_world.is_fire_state(head)
+        if wet {
+            e.fire_ticks = 0
+        } else {
+            if lava {
+                e.fire_ticks = 300
+            } else if (flame || catches_sun(host, eid, kind, x, y, z)) && e.fire_ticks < 160 {
+                e.fire_ticks = 160
+            }
+        }
+        let beat: bool = e.fire_ticks > 0 && e.fire_ticks % 20 == 0
+        if e.fire_ticks > 0 { e.fire_ticks -= 1 }
+        host.mech.mob_exposure[mi] = e
+
+        let lit: bool = e.fire_ticks > 0
+        // Said again on each beat, so a player who just came near sees the flames.
+        if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
+        if drop > 0 { scorch(mut slots, mut host, mi, eid, drop.to_f32(), DAMAGE_TYPE_FALL) }
+        if lava { scorch(mut slots, mut host, mi, eid, 4.0f32, DAMAGE_TYPE_LAVA) }
+        if flame && !wet { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_FIRE) }
+        if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
+        if (facts & FACT_CACTUS) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_CACTUS) }
+        if grounded && (ground & FACT_MAGMA) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_HOT_FLOOR) }
+    }
+}
