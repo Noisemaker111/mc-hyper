@@ -222,7 +222,23 @@ priv fn unsafe_write(obj_ref: u32, offset: i64, val: JvmVal, classes: [LoadedCla
         state.statics[at.0][at.1] = val
         return true
     }
+    if unsafe_write_string(obj_ref, offset, val, classes, mut state) { return true }
     unsafe_write_slot(obj_ref, offset, val, mut state.heap)?
+}
+
+/// `Unsafe` writes into a blank `String`'s fields, as Truffle builds one; the host string follows them.
+/// @derived java/lang/String.value, java/lang/String.coder
+priv fn unsafe_write_string(obj_ref: u32, offset: i64, val: JvmVal, classes: [LoadedClass], mut state: VmState) -> bool {
+    if obj_ref == 0u32 || !(state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .StringObj { .. }) { return false }
+    let .Some(cid) = find_loaded_class_idx(state.class_map, "java/lang/String") else { return false }
+    let slot = ((offset / 8i64) - 1i64).to_u64()
+    let slots = classes[cid].instance_field_slots
+    let name = if slots.lookup("value") == .Some(slot) { "value" }
+        else if slots.lookup("coder") == .Some(slot) { "coder" }
+        else if slots.lookup("hash") == .Some(slot) { "hash" }
+        else if slots.lookup("hashIsZero") == .Some(slot) { "hashIsZero" }
+        else { return false }
+    store_string_field(mut state, obj_ref, name, val)
 }
 
 priv fn try_unsafe_native(
@@ -318,6 +334,7 @@ priv fn try_unsafe_native(
         let cr = jval_as_ref(args[1u64])?
         if cr != 0u32 && state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cname = state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            if cname == "java/lang/String" { return .Some(.Some(.Ref { id: state.heap.alloc_string("") })) }
             if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                 let defs = classes[cid].instance_field_defaults.view_of()
                 let fs: Vec<JvmVal> = Vec.with_capacity(defs.len())

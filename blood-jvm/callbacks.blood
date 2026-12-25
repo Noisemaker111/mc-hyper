@@ -313,6 +313,11 @@ priv fn try_callback_host_native_c(
                 vm.state.native_calls += 1u64
                 return .Some(.Some(.Ref { id: mref }))
             }
+            // In no module even on a module path: a Java loader's classes share its unnamed module (`jarjar`ed
+            // libraries compare `lookupClass().getModule()` with their own).
+            if vm.state.handle_loader.lookup(cn) is .Some(loader) && is_custom_loader(vm, loader) {
+                return .Some(invoke_receiver_dispatch(mut vm, "getUnnamedModule", "()Ljava/lang/Module;", [.Ref { id: loader }], sp + call_args.len(), next_local_base)?)
+            }
         }
     }
     .None

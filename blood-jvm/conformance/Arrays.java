@@ -346,6 +346,16 @@ public class Arrays {
         // Member classes, as a mod that names its content after nested interfaces lists them.
         for (Class<?> c : Nest.class.getClasses()) OUT.append(' ').append(c.getSimpleName()).append(c.getFields().length);
         OUT.append(' ').append(Nest.class.getDeclaredClasses().length);
+        // A blank String filled through Unsafe, as Truffle builds one.
+        try {
+            var f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            var u = (sun.misc.Unsafe) f.get(null);
+            String built = (String) u.allocateInstance(String.class);
+            u.putByte(built, u.objectFieldOffset(String.class.getDeclaredField("coder")), (byte) 0);
+            u.putObjectVolatile(built, u.objectFieldOffset(String.class.getDeclaredField("value")), new byte[] {'h', 'i'});
+            OUT.append(' ').append(built).append(built.length()).append(built.equals("hi"));
+        } catch (ReflectiveOperationException e) { OUT.append(e); }
         throw new RuntimeException("R:" + OUT);
     }
 }
