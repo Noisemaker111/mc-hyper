@@ -564,7 +564,11 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
 /// moves the player into that dimension, `setblock` and `fill` change blocks there.
 ///
 /// @derived net/minecraft/server/commands/ExecuteCommand.register
-priv fn execute_in_dimension(dim: u8, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
+priv fn execute_in_dimension(command: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
+    let .Some(dim) = parse_dimension_name(command[2]) else { return ("Unknown dimension '${command[2]}'", false) }
+    let rest: Vec<str> = []
+    for i in 4u64..command.len() { rest.push(command[i].clone()) }
+    let tokens = rest.view_of()
     if tokens[0] == "setblock" || tokens[0] == "fill" {
         return (set_blocks_command(tokens, tokens[0] == "fill", dim, mut slots, mut host), false)
     }
@@ -586,6 +590,11 @@ priv fn execute_in_dimension(dim: u8, tokens: [str], mut slots: Vec<SessionSlot>
     }
 }
 
+/// @derived net/minecraft/commands/Commands.performPrefixedCommand
+priv fn without_slash(line: str) -> str {
+    if line.starts_with("/") { line[1u64..line.len()].clone() } else { line }
+}
+
 /// Unified operator & player slash-command executor shared by in-game `C2S_CHAT_COMMAND`
 /// (`actor_idx_opt = .Some(idx)`) and remote RCON TCP `SERVERDATA_EXECCOMMAND` (`actor_idx_opt = .None`).
 /// Returns `(reply_text, need_visibility_sync)`.
@@ -596,21 +605,13 @@ pub fn execute_admin_command(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
 ) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    let trimmed: str = raw_cmd.trim()
-    let clean: str = if trimmed.starts_with("/") {
-        trimmed[1u64..trimmed.len()].clone()
-    } else {
-        trimmed
-    }
+    let clean: str = without_slash(raw_cmd.trim())
     let tokens = split_cmd_tokens(clean)
     if tokens.len() == 0u64 {
         return ("", false)
     }
     if tokens.len() >= 5u64 && tokens[0] == "execute" && tokens[1] == "in" && tokens[3] == "run" {
-        let .Some(dim) = parse_dimension_name(tokens[2]) else { return ("Unknown dimension '${tokens[2]}'", false) }
-        let rest: Vec<str> = []
-        for i in 4u64..tokens.len() { rest.push(tokens[i].clone()) }
-        return execute_in_dimension(dim, rest.view_of(), mut slots, mut host)
+        return execute_in_dimension(tokens.view_of(), mut slots, mut host)
     }
     let head = tokens[0]
     let online: i32 = count_online_players(slots.view_of())
