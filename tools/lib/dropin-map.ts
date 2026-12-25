@@ -165,6 +165,7 @@ export interface MapAnalysis {
   safepointCount: number;
   safepointTotalMs: number;
   totalActiveSamples: number;
+  idleWaitSamples: number;
   totalServerSamples: number;
   totalClientSamples: number;
   totalWorkerSamples: number;
@@ -174,6 +175,17 @@ export interface MapAnalysis {
   classifiedClientPct: number;
   classifiedAllocPct: number;
   families: FamilyMetrics[];
+}
+
+export const IDLE_WAIT_RE =
+  /(WindowsNativeDispatcher\.GetQueuedCompletionStatus0|sun\.nio\.ch\.WEPoll\.wait|sun\.nio\.ch\.EPoll\.wait|sun\.nio\.ch\.KQueue\.poll|sun\.nio\.ch\.Net\.poll|sun\.nio\.fs\.AbstractWatchService|FileWatcher\$FsWatcher|java\.net\.PlainSocketImpl\.socketAccept|java\.net\.DualStackPlainSocketImpl|sun\.nio\.ch\.ServerSocketChannelImpl\.accept|sun\.nio\.ch\.SocketDispatcher\.read0)/;
+
+export function isIdleOsWait(kind: SampleKind, frames: string[]): boolean {
+  if (kind !== "native" && kind !== "cpu") return false;
+  for (let i = 0; i < Math.min(4, frames.length); i++) {
+    if (IDLE_WAIT_RE.test(frames[i])) return true;
+  }
+  return false;
 }
 
 export function classifyThreadGroup(threadName: string): ThreadGroup {
@@ -219,24 +231,24 @@ const FRAME_RULES: readonly FrameRule[] = [
   { family: "gc-memory", pattern: /^(jdk\.internal\.ref\.|java\.lang\.ref\.|sun\.misc\.Unsafe\.allocate|jdk\.internal\.misc\.Unsafe\.allocate)/i },
 
   // Lighting
-  { family: "lighting", pattern: /(LevelLightEngine|LightEngine|LayerLight|SkyLight|BlockLight|Starlight|LightEventListener|LightSectionStorage|DynamicGraphMinFixedPoint)/ },
+  { family: "lighting", pattern: /(net\.minecraft\.world\.level\.lighting\.|LevelLightEngine|LightEngine|LayerLight|SkyLight|BlockLight|Starlight|LightEventListener|LightSectionStorage|DynamicGraphMinFixedPoint)/ },
 
   // Chunk meshing / client section compilation / baked models
   {
     family: "chunk-meshing",
-    pattern: /(ChunkBuilder|ChunkBuildTask|SectionCompiler|SectionRenderDispatcher|ChunkRenderDispatcher|RenderChunk|RenderSection|MeshBuilder|BlockRenderer|FluidRenderer|ModelBlockRenderer|BakedQuad|BakedModel|QuadLighter|SmoothLightPipeline|FlatLightPipeline|Sodium.*chunk\.compile|caffeinemc\.mods\.sodium\.client\.render\.chunk\.compile|caffeinemc\.mods\.sodium\.client\.render\.chunk\.translucent|caffeinemc\.mods\.sodium\.client\.model|ChunkMesh|VertexBufferWriter|RegionChunkRenderer\.upload|SectionBuilder)/,
+    pattern: /(ChunkBuilder|ChunkBuildTask|SectionCompiler|SectionRenderDispatcher|ChunkRenderDispatcher|RenderChunk|RenderSection|MeshBuilder|BlockRenderer|FluidRenderer|ModelBlockRenderer|BakedQuad|BakedModel|QuadLighter|SmoothLightPipeline|FlatLightPipeline|caffeinemc\.mods\.sodium\.client\.(render\.chunk\.compile|render\.chunk\.translucent|model|world\.cloned)|ChunkMesh|VertexBufferWriter|RegionChunkRenderer\.upload|SectionBuilder|net\.fabricmc\.fabric\.impl\.renderer)/,
   },
 
   // Render & draw calls (OpenGL, LWJGL, Blaze3D, Sodium renderer, Flywheel, ImmediateFast, GUI)
   {
     family: "render-draw",
-    pattern: /(org\.lwjgl\.opengl|org\.lwjgl\.glfw|com\.mojang\.blaze3d|net\.minecraft\.client\.renderer|net\.minecraft\.client\.gui|net\.caffeinemc\.mods\.sodium\.client\.render|net\.caffeinemc\.mods\.sodium\.client\.gl|dev\.engine_room\.flywheel|net\.raphimc\.immediatelyfast|com\.mojang\.math|RenderSystem|GameRenderer|LevelRenderer|EntityRenderDispatcher|BlockEntityRenderDispatcher|ParticleEngine\.render|GuiGraphics|ShaderInstance|BufferUploader|VertexBuffer|GlStateManager|Window\.updateDisplay|GLFW\.glfwSwapBuffers|nvoglv64|opengl32)/,
+    pattern: /(org\.lwjgl\.opengl|org\.lwjgl\.glfw|org\.lwjgl\.system\.JNI|com\.mojang\.blaze3d|net\.minecraft\.client\.renderer|net\.minecraft\.client\.gui|net\.caffeinemc\.mods\.sodium\.client\.render|net\.caffeinemc\.mods\.sodium\.client\.gl|dev\.engine_room\.flywheel|net\.raphimc\.immediatelyfast|com\.mojang\.math|RenderSystem|GameRenderer|LevelRenderer|EntityRenderDispatcher|BlockEntityRenderDispatcher|ParticleEngine\.render|GuiGraphics|ShaderInstance|BufferUploader|VertexBuffer|GlStateManager|Window\.updateDisplay|GLFW\.glfwSwapBuffers|nvoglv64|opengl32)/,
   },
 
   // Worldgen & chunk loading
   {
     family: "worldgen-chunks",
-    pattern: /(net\.minecraft\.world\.level\.levelgen|net\.minecraft\.world\.level\.biome|net\.minecraft\.world\.level\.chunk\.status|net\.minecraft\.server\.level\.ChunkMap|net\.minecraft\.server\.level\.ServerChunkCache|net\.minecraft\.server\.level\.ChunkHolder|net\.minecraft\.server\.level\.DistanceManager|net\.minecraft\.server\.level\.ChunkGenerationTask|net\.minecraft\.world\.level\.chunk\.ProtoChunk|net\.minecraft\.world\.level\.chunk\.PalettedContainer|ChunkGenerator|NoiseChunk|DensityFunction|WorldGenRegion|StructureManager|StructureStart|ConfiguredFeature|PlacedFeature|terrablender|biomeswevegone|ohthetreesyoullgrow|twilightforest\.world)/,
+    pattern: /(net\.minecraft\.world\.level\.levelgen|net\.minecraft\.world\.level\.biome|net\.minecraft\.world\.level\.chunk\.status|net\.minecraft\.server\.level\.(ChunkMap|ServerChunkCache|ChunkHolder|GenerationChunkHolder|DistanceManager|ChunkGenerationTask)|net\.minecraft\.world\.level\.chunk\.(ProtoChunk|PalettedContainer|LevelChunkSection)|org\.embeddedt\.modernfix\.world\.gen|twilightforest\.asmhooks\.WorldgenHooks|ChunkGenerator|NoiseChunk|DensityFunction|WorldGenRegion|StructureManager|StructureStart|ConfiguredFeature|PlacedFeature|terrablender|biomeswevegone|ohthetreesyoullgrow|twilightforest\.world)/,
   },
 
   // World save, NBT & I/O
@@ -260,7 +272,7 @@ const FRAME_RULES: readonly FrameRule[] = [
   // Entity ticking, AI, pathfinding, physics, spawning
   {
     family: "entity-tick",
-    pattern: /(net\.minecraft\.world\.entity|net\.minecraft\.world\.level\.pathfinder|net\.minecraft\.world\.level\.NaturalSpawner|net\.minecraft\.world\.level\.EntityGetter|net\.minecraft\.world\.level\.CollisionGetter|net\.minecraft\.world\.phys\.shapes|net\.minecraft\.world\.phys\.AABB|EntityTickList|PersistentEntitySectionManager|TrackedEntity|Brain\.tick|GoalSelector|PathNavigation|MoveControl|LookControl|Sensing|LivingEntity|Mob\.serverAiStep|ServerPlayer\.doTick)/,
+    pattern: /(net\.minecraft\.world\.entity|net\.minecraft\.world\.level\.entity|net\.minecraft\.world\.level\.pathfinder|net\.minecraft\.world\.level\.NaturalSpawner|net\.minecraft\.world\.level\.EntityGetter|net\.minecraft\.world\.level\.CollisionGetter|net\.minecraft\.world\.phys\.shapes|net\.minecraft\.world\.phys\.AABB|twilightforest\.util\.multiparts|EntityTickList|PersistentEntitySectionManager|TrackedEntity|Brain\.tick|GoalSelector|PathNavigation|MoveControl|LookControl|Sensing|LivingEntity|Mob\.serverAiStep|ServerPlayer\.doTick)/,
   },
 
   // Fluid, random & scheduled block ticks
@@ -296,8 +308,9 @@ const FRAME_RULES: readonly FrameRule[] = [
   },
 ];
 
-// Generic helper frames we skip while searching leaf-to-root unless no domain frame exists.
-const GENERIC_HELPER_RE = /^(java\.(util|lang|math|io|nio\.Buffer|nio\.ByteBuffer|nio\.Heap)|it\.unimi\.dsi\.fastutil|com\.google\.common|org\.apache\.commons|org\.joml\.|org\.slf4j\.|org\.apache\.logging\.)/;
+// Generic helper & value-accessor frames we walk past leaf-to-root so the calling domain subsystem gets attributed.
+const GENERIC_HELPER_RE =
+  /^(java\.(util|lang|math|io|nio\.Buffer|nio\.ByteBuffer|nio\.Heap)|it\.unimi\.dsi\.fastutil|com\.google\.common|org\.apache\.commons|org\.joml\.|org\.slf4j\.|org\.apache\.logging\.|net\.minecraft\.core\.(BlockPos|SectionPos|Vec3i|Direction|Holder|IdMap|Registry|MappedRegistry)|net\.minecraft\.util\.(Mth|RandomSource|BitStorage|SimpleBitStorage|ClassInstanceMultiMap)|net\.minecraft\.world\.level\.ChunkPos|net\.minecraft\.world\.level\.block\.state\.(BlockBehaviour\$BlockStateBase|StateHolder)|net\.minecraft\.world\.level\.Level\.dimensionType|malte0811\.ferritecore\.fastmap\.)/;
 
 export function classifyStack(thread: string, kind: SampleKind, frames: string[]): FamilyId {
   const tg = classifyThreadGroup(thread);
@@ -394,12 +407,17 @@ export function analyzeRecording(rec: DropinTruthRecording): MapAnalysis {
   }
 
   let totalActiveSamples = 0;
+  let idleWaitSamples = 0;
   let totalServerSamples = 0;
   let totalClientSamples = 0;
   let totalWorkerSamples = 0;
   let totalAllocBytes = 0;
 
   for (const s of rec.samples) {
+    if (isIdleOsWait(s.kind, s.frames)) {
+      idleWaitSamples += s.count;
+      continue;
+    }
     const fam = classifyStack(s.thread, s.kind, s.frames);
     const acc = accMap.get(fam)!;
 
@@ -500,6 +518,7 @@ export function analyzeRecording(rec: DropinTruthRecording): MapAnalysis {
     safepointCount: rec.safepointCount,
     safepointTotalMs: rec.safepointTotalUs / 1000,
     totalActiveSamples,
+    idleWaitSamples,
     totalServerSamples,
     totalClientSamples,
     totalWorkerSamples,
@@ -527,7 +546,7 @@ export function formatMapReport(analysis: MapAnalysis, familyFilter?: string): s
     `GC & Safepoints: ${analysis.gcStats.count} GC pauses (total ${analysis.gcStats.totalMs.toFixed(1)}ms = ${analysis.gcPctOfWall.toFixed(2)}% wall, p99 ${analysis.gcStats.p99Ms.toFixed(2)}ms, max ${analysis.gcStats.maxMs.toFixed(2)}ms) | ${analysis.safepointCount} safepoints (${analysis.safepointTotalMs.toFixed(1)}ms)`,
   );
   lines.push(
-    `Coverage: ${analysis.classifiedActivePct.toFixed(2)}% active CPU/native | ${analysis.classifiedServerPct.toFixed(2)}% server | ${analysis.classifiedClientPct.toFixed(2)}% client | ${analysis.classifiedAllocPct.toFixed(2)}% alloc (${analysis.totalActiveSamples.toLocaleString()} samples)`,
+    `Coverage: ${analysis.classifiedActivePct.toFixed(2)}% active CPU/native | ${analysis.classifiedServerPct.toFixed(2)}% server | ${analysis.classifiedClientPct.toFixed(2)}% client | ${analysis.classifiedAllocPct.toFixed(2)}% alloc (${analysis.totalActiveSamples.toLocaleString()} active samples; ${analysis.idleWaitSamples.toLocaleString()} blocked OS idle-wait samples excluded)`,
   );
   lines.push("");
 
