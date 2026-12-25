@@ -273,3 +273,51 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
 pub fn wire_step(from: f64, to: f64) -> i16 {
     (floor_f64_i32(to * 4096.0 + 0.5) - floor_f64_i32(from * 4096.0 + 0.5)).to_i16()
 }
+
+/// Encodes `DisguisedChatS2C` (`0x1e`) for unsigned player chat in Vanilla 1.21.1.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundDisguisedChatPacket.write
+pub fn encode_disguised_chat(sender: str, msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sender.len() + msg.len() + 48u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "text", msg)
+    nbt_end_compound(mut out)
+    write_varint(mut out, 0) // minecraft:chat
+    nbt_start_root(mut out)
+    nbt_str(mut out, "text", sender)
+    nbt_end_compound(mut out)
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SystemChatS2C` (`0x6c`) for `multiplayer.player.left(player_name)`.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.removePlayerFromWorld
+pub fn encode_player_left_chat(player_name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(player_name.len() + 64u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", "multiplayer.player.left")
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(10u8)
+    write_i32_be(mut out, 1)
+    nbt_str(mut out, "text", player_name)
+    nbt_end_compound(mut out)
+    nbt_end_compound(mut out)
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Vanilla 1.21.1 base `minecraft:generic.movement_speed` for hostile mobs whose speed is synced on spawn.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.createAttributes
+pub fn mob_base_speed(kind: u8) -> f64 {
+    if kind == mc_tick.MOB_KIND_ZOMBIE {
+        0.23
+    } else if kind == mc_tick.MOB_KIND_SKELETON || kind == mc_tick.MOB_KIND_CREEPER {
+        0.25
+    } else if kind == mc_tick.MOB_KIND_ENDERMAN {
+        0.3
+    } else {
+        0.0
+    }
+}

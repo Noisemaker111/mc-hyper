@@ -75,10 +75,29 @@ pub fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect]) -> Vec<u8> {
     write_varint(mut out, 3) // FLOAT
     write_f32_be(mut out, health)
     let carried: Vec<ActiveEffect> = mob_effect_list(rows, eid)
+    if !carried.is_empty() {
+        out.push_byte(10u8)
+        write_varint(mut out, 18) // PARTICLES
+        write_varint(mut out, carried.len().to_i64().to_i32())
+        for e in carried.view_of() {
+            write_varint(mut out, 20) // minecraft:entity_effect
+            write_i32_be(mut out, effect_colour(e.id) - 16777216)
+        }
+    }
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetEntityDataS2C` (`0x58`) entry `10` (`DATA_EFFECT_PARTICLES`) for a player's active effects.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateInvisibilityStatus
+pub fn encode_player_effect_particles(eid: i32, effects: [ActiveEffect]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, eid)
     out.push_byte(10u8)
     write_varint(mut out, 18) // PARTICLES
-    write_varint(mut out, carried.len().to_i64().to_i32())
-    for e in carried.view_of() {
+    write_varint(mut out, effects.len().to_i64().to_i32())
+    for e in effects {
         write_varint(mut out, 20) // minecraft:entity_effect
         write_i32_be(mut out, effect_colour(e.id) - 16777216)
     }

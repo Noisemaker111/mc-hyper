@@ -132,6 +132,10 @@ pub fn send_effects(mut conn: ConnState) {
 pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     if e.id == EFFECT_HEAL {
         heal_player(mut slots[target].conn, (4 << e.amplifier).to_f32())
+        let rem = std.bytes.Bytes.with_capacity(8u64)
+        write_varint(mut rem, slots[target].conn.entity_id)
+        write_varint(mut rem, EFFECT_HEAL)
+        send_packet(mut slots[target].conn, S2C_REMOVE_MOB_EFFECT, rem.view_of())
         return
     }
     if e.id == EFFECT_HARM {
@@ -149,6 +153,9 @@ pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     if !found { slots[target].conn.effects.push(e) }
     let pkt = effect_packet(slots[target].conn.entity_id, e)
     send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+    let pdata = encode_player_effect_particles(slots[target].conn.entity_id, slots[target].conn.effects.view_of())
+    send_packet(mut slots[target].conn, S2C_SET_ENTITY_DATA, pdata.view_of())
+    send_to_watchers(mut slots, slots[target].conn.entity_id, S2C_SET_ENTITY_DATA, pdata.view_of())
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.heal
@@ -172,6 +179,8 @@ fn remove_effect(mut conn: ConnState, id: i32) {
         let last: u64 = conn.effects.len() - 1u64
         conn.effects[i] = conn.effects[last]
         let _popped = try conn.effects.pop()
+        let pdata = encode_player_effect_particles(conn.entity_id, conn.effects.view_of())
+        send_packet(mut conn, S2C_SET_ENTITY_DATA, pdata.view_of())
         return
     }
 }
@@ -180,6 +189,7 @@ fn remove_effect(mut conn: ConnState, id: i32) {
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.removeAllEffects
 pub fn clear_effects(mut conn: ConnState) {
+    if conn.effects.is_empty() { return }
     for i in 0u64..conn.effects.len() {
         let out = std.bytes.Bytes.with_capacity(8u64)
         write_varint(mut out, conn.entity_id)
@@ -188,6 +198,8 @@ pub fn clear_effects(mut conn: ConnState) {
         send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
     }
     conn.effects.clear()
+    let pdata = encode_player_effect_particles(conn.entity_id, conn.effects.view_of())
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, pdata.view_of())
 }
 
 /// Counts every effect down, heals and harms on their beats, and drops the ones that run out.

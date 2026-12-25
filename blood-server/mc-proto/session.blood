@@ -667,8 +667,8 @@ pub fn dispatch_client_actions(
                     plugin_chat(mut host, mut slots, sender, msg)
                     continue
                 }
-                let pkt = encode_system_chat("<$sender> $msg")
-                broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, pkt.view_of())
+                let pkt = encode_disguised_chat(sender, msg)
+                broadcast_to_all_play(mut slots, S2C_DISGUISED_CHAT, pkt.view_of())
             },
             ClientAction.StartDig { pos, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
@@ -971,12 +971,15 @@ pub fn announce_player_disconnect(mut slots: Vec<SessionSlot>, closing_idx: u64)
     }
     let gone_eid: i32 = slots[closing_idx].conn.entity_id
     let gone_uuid: Vec<u8> = slots[closing_idx].conn.uuid.clone()
+    let gone_name: str = slots[closing_idx].conn.username.clone()
     let rem_ent = encode_remove_entity(gone_eid)
     let rem_info = encode_player_info_remove(gone_uuid.view_of())
+    let left_msg = encode_player_left_chat(gone_name)
     for i in 0u64..slots.len() {
         if i == closing_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
             continue
         }
+        send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, left_msg.view_of())
         if vec_contains_i32(slots[i].conn.known_peers.view_of(), gone_eid) {
             send_packet(mut slots[i].conn, S2C_REMOVE_ENTITIES, rem_ent.view_of())
             vec_remove_i32(mut slots[i].conn.known_peers, gone_eid)
@@ -1336,6 +1339,11 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
                 let meta = encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of())
                 send_packet(mut slots[viewer_slot].conn, S2C_SET_ENTITY_DATA, meta.view_of())
+                let spd: f64 = mob_base_speed(mv.kind[mi])
+                if spd > 0.0 {
+                    let attr = encode_update_attribute_single(mv.id[mi], 21, spd, false, "", 0.0, 0u8)
+                    send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, attr.view_of())
+                }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly
@@ -1428,6 +1436,7 @@ pub fn step_server_tick(
     }
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
+    let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)
     step_sleep(mut slots, mut host)
     let night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
@@ -1437,7 +1446,6 @@ pub fn step_server_tick(
 
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_player_looks(mut slots, host.books)
-    let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_item_drops(mut slots, mut host)
     step_lids(mut slots, mut host)
 

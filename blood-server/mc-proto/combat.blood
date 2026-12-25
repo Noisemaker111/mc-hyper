@@ -175,9 +175,11 @@ pub fn take_damage(
     if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
-    let hurt = encode_hurt_animation(target_eid, 0.0f32)
     broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
-    broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+    if attacker_eid > 0 {
+        let hurt = encode_hurt_animation(target_eid, 0.0f32)
+        broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+    }
 
     let hp_pkt = encode_set_health(
         slots[target_idx].conn.health,
@@ -188,6 +190,7 @@ pub fn take_damage(
 
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
+        slots[target_idx].conn.in_combat = false
         let pname: str = slots[target_idx].conn.username.clone()
         // A death listener may have worded it, or left it unsaid.
         let msg: str = std.mem.replace(mut slots[target_idx].conn.death_said, .None) ?? "${pname} ${death_reason}"
@@ -704,6 +707,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 40u8
         } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
+            let swing = std.bytes.Bytes.with_capacity(8u64)
+            write_varint(mut swing, meid)
+            swing.push_byte(0u8)
+            send_in_dim(mut slots, slots[best_si].conn.dimension, S2C_ANIMATE, swing.view_of())
             let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 7.0f32)
             if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
                 let _ = apply_damage_to_player(
@@ -718,6 +725,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 20u8
         } else {
+            let swing = std.bytes.Bytes.with_capacity(8u64)
+            write_varint(mut swing, meid)
+            swing.push_byte(0u8)
+            send_in_dim(mut slots, slots[best_si].conn.dimension, S2C_ANIMATE, swing.view_of())
             let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 3.0f32)
             if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
                 let _ = apply_damage_to_player(
