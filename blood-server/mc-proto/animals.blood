@@ -1,0 +1,383 @@
+/// Farm animals: feeding, breeding and growing up, milking, shearing and dyeing, and saddling a pig.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.mobInteract
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/AgeableMob.setBaby
+priv const NEWBORN_AGE: i32 = -24000
+/// Ticks two parents wait before they breed again.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
+priv const PARENT_AGE: i32 = 6000
+/// @derived net/minecraft/world/entity/animal/Animal.setInLove
+priv const LOVE_TICKS: u16 = 600u16
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.tick
+priv const COURTING_TICKS: u8 = 60u8
+/// @derived net/minecraft/world/entity/animal/Animal.handleEntityEvent
+priv const ENTITY_EVENT_HEARTS: u8 = 18u8
+/// `Mob.coat`: the wool's dye in the low four bits, and whether it is shorn.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.isSheared
+priv const COAT_SHORN: u8 = 16u8
+
+/// Whether the animal `kind` breeds when it eats `item`.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.isFood
+priv fn eats(kind: u8, item: str) -> bool {
+    let .Some(row) = attribute_row(ANIMAL_FOODS_1211, mc_tick.mob_kind_name(kind)) else { return false }
+    for food in row.split(" ") {
+        if food == item { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/animal/Animal
+priv fn breeds(kind: u8) -> bool { attribute_row(ANIMAL_FOODS_1211, mc_tick.mob_kind_name(kind)).is_some() }
+
+/// @derived net/minecraft/world/item/DyeColor.byName
+priv fn dye_number(item: str) -> Option<u8> {
+    let n: u8 = 0u8
+    for dye in DYES_1211.split(" ") {
+        if item == "${dye}_dye" { return .Some(n) }
+        n += 1u8
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/DyeColor.byId
+priv fn dye_name(coat: u8) -> str {
+    let names = DYES_1211.split(" ")
+    names[(coat & 15u8).to_u64()].clone()
+}
+
+/// The wool item of a sheep's coat.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.ITEM_BY_DYE
+priv fn wool_of(coat: u8) -> i32 { parse_item_name_1211("${dye_name(coat)}_wool") ?? ITEM_WHITE_WOOL }
+
+/// What only some animals tell clients: being young (16), a sheep's coat (17), a pig's saddle (17).
+///
+/// @derived net/minecraft/world/entity/AgeableMob.defineSynchedData
+pub fn write_animal_data(mut out: std.bytes.Bytes, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.age[mi] < 0 {
+        out.push_byte(16u8)
+        write_varint(mut out, 8)
+        write_bool(mut out, mv.age[mi] < 0)
+    }
+    if mv.kind[mi] == mc_tick.MOB_KIND_SHEEP && mv.coat[mi] != 0u8 {
+        out.push_byte(17u8)
+        write_varint(mut out, 0)
+        out.push_byte(mv.coat[mi])
+    }
+    if mv.kind[mi] == mc_tick.MOB_KIND_PIG && mv.saddled[mi] != 0u8 {
+        out.push_byte(17u8)
+        write_varint(mut out, 8)
+        write_bool(mut out, mv.saddled[mi] != 0u8)
+    }
+}
+
+/// One changed thing about the animal in slot `mi`, for whoever sees it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn show_animal(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, index: u8, kind: i32, value: u8) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    out.push_byte(index)
+    write_varint(mut out, kind)
+    out.push_byte(value)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// @derived net/minecraft/world/entity/animal/Animal.setInLove
+priv fn show_hearts(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
+    let hearts = encode_entity_event(eid, ENTITY_EVENT_HEARTS)
+    send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, hearts.view_of())
+}
+
+/// The arm swings for the player too: this swing is the server's own idea.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn swing_for_all(mut slots: Vec<SessionSlot>, si: u64, offhand: bool) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, slots[si].conn.entity_id)
+    out.push_byte(if offhand { 3u8 } else { 0u8 })
+    send_packet(mut slots[si].conn, S2C_ANIMATE, out.view_of())
+    broadcast_swing(mut slots, si, offhand)
+}
+
+/// A held bucket is filled from a cow.
+///
+/// @derived net/minecraft/world/entity/animal/Cow.mobInteract
+priv fn milk(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    let own: i32 = slots[si].conn.entity_id
+    let (x, y, z): (f64, f64, f64) = (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+    play_named(mut slots, DIM_OVERWORLD, "entity.cow.milk", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
+    let full = ItemStack { item_id: parse_item_name_1211("milk_bucket") ?? 0, count: 1 }
+    let at: u64 = slots[si].conn.held_slot.to_u64()
+    if slots[si].conn.game_mode == 1 {
+        for i in 0u64..slots[si].conn.hotbar.len() {
+            if slots[si].conn.hotbar[i].item_id == full.item_id { return }
+        }
+    } else if slots[si].conn.hotbar[at].count == 1 {
+        slots[si].conn.hotbar[at] = full
+        sync_hotbar_slot(mut slots[si].conn, at, host.books)
+        return
+    } else {
+        slots[si].conn.hotbar[at].count -= 1
+    }
+    give_back(mut slots[si].conn, full)
+    sync_inventory(mut slots[si].conn, host)
+}
+
+/// The wool comes off, one to three pieces of it.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.shear
+priv fn shear(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let wool: i32 = wool_of(mv.coat[mi])
+    mv.coat[mi] |= COAT_SHORN
+    let coat: u8 = mv.coat[mi]
+    play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.sheep.shear", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, 0)
+    for _ in 0i32..1 + world_roll(mut host, 3u64) {
+        let _ = host.drops.spawn(wool, 1, x, y, z)
+        let last: u64 = host.drops.items.len() - 1u64
+        host.drops.items[last].vx = (note_roll(mut host) - note_roll(mut host)).to_f64() * 0.1
+        host.drops.items[last].vz = (note_roll(mut host) - note_roll(mut host)).to_f64() * 0.1
+        host.drops.items[last].pickup_delay = 10u16
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    }
+    show_animal(mut slots, host, mi, 17u8, 0, coat)
+}
+
+/// Uses what is in hand on the animal in slot `mi`; whether it was of use.
+///
+/// @derived net/minecraft/world/entity/player/Player.interactOn
+priv fn use_held_on(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> bool {
+    let at: u64 = slots[si].conn.held_slot.to_u64()
+    if at >= slots[si].conn.hotbar.len() || slots[si].conn.hotbar[at].is_empty() { return false }
+    let item: str = item_name_1211(slots[si].conn.hotbar[at].item_id)
+    let mv = host.mobs.mobs.view_of_mut()
+    let kind: u8 = mv.kind[mi]
+    let eid: i32 = mv.id[mi]
+    let age: i32 = mv.age[mi]
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let own: i32 = slots[si].conn.entity_id
+    if kind == mc_tick.MOB_KIND_COW && item == "bucket" && age >= 0 {
+        milk(mut slots, si, host)
+        return true
+    }
+    if kind == mc_tick.MOB_KIND_SHEEP && item == "shears" {
+        if age < 0 || mv.coat[mi] & COAT_SHORN != 0u8 { return true }
+        shear(mut slots, mut host, mi)
+        wear_held(mut slots[si].conn, 1, world_roll(mut host, 1000000u64), host.books)
+        swing_for_all(mut slots, si, offhand)
+        return true
+    }
+    if eats(kind, item) {
+        if age == 0 && mv.in_love[mi] == 0u16 {
+            mv.in_love[mi] = LOVE_TICKS
+            mv.fed_by[mi] = own
+            spend_held(mut slots[si].conn, host.books)
+            show_hearts(mut slots, mi, eid)
+            swing_for_all(mut slots, si, offhand)
+            return true
+        }
+        if age < 0 {
+            // A tenth of what is left to grow, in whole seconds.
+            mv.age[mi] = std.num.min(age + ((-age / 20).to_f32() * 0.1f32).to_i32() * 20, 0)
+            if mv.age[mi] == 0 { show_animal(mut slots, host, mi, 16u8, 8, 0u8) }
+            spend_held(mut slots[si].conn, host.books)
+            return true
+        }
+    }
+    if kind == mc_tick.MOB_KIND_SHEEP && dye_number(item) is .Some(dye) && mv.coat[mi] & COAT_SHORN == 0u8 && mv.coat[mi] != dye {
+        mv.coat[mi] = dye
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "item.dye.use", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
+        show_animal(mut slots, host, mi, 17u8, 0, dye)
+        spend_held(mut slots[si].conn, host.books)
+        return true
+    }
+    if kind == mc_tick.MOB_KIND_PIG && item == "saddle" && mv.saddled[mi] == 0u8 && age >= 0 {
+        mv.saddled[mi] = 1u8
+        play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.pig.saddle", SOURCE_NEUTRAL, x, y, z, 0.5f32, 1.0f32, 0)
+        show_animal(mut slots, host, mi, 17u8, 8, 1u8)
+        spend_held(mut slots[si].conn, host.books)
+        return true
+    }
+    false
+}
+
+/// A right click on a mob with either hand; whether the item in it was of use.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleInteract
+pub fn use_on_mob(mut slots: Vec<SessionSlot>, si: u64, eid: i32, offhand: bool, mut host: WorldHost) -> bool {
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+    let mv = host.mobs.mobs.view_of()
+    if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 || slots[si].conn.dimension != DIM_OVERWORLD || !in_reach(slots[si].conn, mv.x[mi], mv.y[mi], mv.z[mi]) { return false }
+    if !offhand {
+        let used: bool = use_held_on(mut slots, si, mi, false, mut host)
+        if used { host.entities_dirty = true }
+        return used
+    }
+    cross_hands(mut slots[si].conn)
+    let used: bool = use_held_on(mut slots, si, mi, true, mut host)
+    if !used {
+        cross_hands(mut slots[si].conn)
+        return false
+    }
+    settle_hands(mut slots[si].conn, host.books)
+    host.entities_dirty = true
+    true
+}
+
+/// The nearest other of its kind also in love, within eight blocks.
+///
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.getFreePartner
+priv fn partner_of(host: WorldHost, mi: u64) -> Option<u64> {
+    let mv = host.mobs.mobs.view_of()
+    let best: f64 = 1.0e9
+    let found: Option<u64> = .None
+    let reach: f64 = 8.0 + mob_width(mv.kind[mi])
+    for i in 0u64..host.mobs.len() {
+        if i == mi || mv.alive[i] != mc_tick.MOB_LIVING || mv.kind[i] != mv.kind[mi] || mv.in_love[i] == 0u16 { continue }
+        let dx: f64 = mv.x[i] - mv.x[mi]
+        let dy: f64 = mv.y[i] - mv.y[mi]
+        let dz: f64 = mv.z[i] - mv.z[mi]
+        if abs_f64(dx) >= reach || abs_f64(dz) >= reach || abs_f64(dy) >= 8.0 + mob_height(mv.kind[mi]) { continue }
+        let far: f64 = dx * dx + dy * dy + dz * dz
+        if far >= best { continue }
+        best = far
+        found = .Some(i)
+    }
+    found
+}
+
+/// A lamb's colour: what its parents' dyes make together, or either one's.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.getOffspringColor
+priv fn lamb_coat(mut host: WorldHost, a: u8, b: u8) -> u8 {
+    let grid: Vec<ItemStack> = []
+    for coat in [a, b] { grid.push(ItemStack { item_id: parse_item_name_1211("${dye_name(coat)}_dye") ?? 0, count: 1 }) }
+    for _ in 0u64..2u64 { grid.push(ItemStack.empty()) }
+    if match_crafting(grid.view_of(), 2u64) is .Some(recipe) && dye_number(item_name_1211(crafting_result(recipe).item_id)) is .Some(mixed) { return mixed }
+    (if world_roll(mut host, 2u64) == 0 { a } else { b }) & 15u8
+}
+
+/// The young one is born where the first parent stands, with a little experience.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
+priv fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let kind: u8 = mv.kind[mi]
+    let eid: i32 = mv.id[mi]
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let feeders: [i32; 2] = [mv.fed_by[mi], mv.fed_by[pi]]
+    let (one, other): (u8, u8) = (mv.coat[mi], mv.coat[pi])
+    for i in [mi, pi] {
+        mv.age[i] = PARENT_AGE
+        mv.in_love[i] = 0u16
+        mv.courting[i] = 0u8
+    }
+    for who in feeders {
+        if slot_of(slots, who) is .Some(si) {
+            did(mut slots[si].conn, "bred_animals", mc_tick.mob_kind_name(kind))
+            break
+        }
+    }
+    show_hearts(mut slots, mi, eid)
+    if host.rules.is_on("doMobLoot") {
+        let points: i32 = 1 + world_roll(mut host, 7u64)
+        drop_orb(mut host.mech, DIM_OVERWORLD, x, y, z, points)
+    }
+    let coat: u8 = if kind == mc_tick.MOB_KIND_SHEEP { lamb_coat(mut host, one, other) } else { 0u8 }
+    let child: i32 = host.mobs.spawn(kind, x, y, z)
+    host.entities_dirty = true
+    let .Some(ci) = host.mobs.find_index_by_id(child) else { return }
+    let born = host.mobs.mobs.view_of_mut()
+    born.age[ci] = NEWBORN_AGE
+    born.coat[ci] = coat
+}
+
+/// One tick of every animal growing up, resting from a birth, or walking to the one it is in love with.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.aiStep
+pub fn step_animals(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of_mut()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.age[mi] == 0 && mv.in_love[mi] == 0u16 { continue }
+        if mv.age[mi] != 0 {
+            mv.in_love[mi] = 0u16
+            mv.age[mi] += if mv.age[mi] < 0 { 1 } else { -1 }
+            if mv.age[mi] == 0 { show_animal(mut slots, host, mi, 16u8, 8, 0u8) }
+            continue
+        }
+        mv.in_love[mi] -= 1u16
+        if mv.in_love[mi] == 0u16 || mv.no_ai[mi] != 0u8 { continue }
+        let .Some(pi) = partner_of(host, mi) else {
+            let alone = host.mobs.mobs.view_of_mut()
+            alone.courting[mi] = 0u8
+            continue
+        }
+        let go = host.mobs.mobs.view_of_mut()
+        let dx: f64 = go.x[pi] - go.x[mi]
+        let dy: f64 = go.y[pi] - go.y[mi]
+        let dz: f64 = go.z[pi] - go.z[mi]
+        let far: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let speed: f64 = if far > mob_width(go.kind[mi]) { stroll_speed(go.kind[mi]) * go.speed_scale[mi].to_f64() / far } else { 0.0 }
+        go.vx[mi] = dx * speed
+        go.vz[mi] = dz * speed
+        go.ai_timer[mi] = 2u16
+        if far > 0.01 { go.yaw[mi] = (std.f64.atan2(-dx, dz) * (180.0 / std.f64.PI)).to_f32() }
+        if go.courting[mi] < COURTING_TICKS { go.courting[mi] += 1u8 }
+        if go.courting[mi] >= COURTING_TICKS && dx * dx + dy * dy + dz * dz < 9.0 { breed(mut slots, mut host, mi, pi) }
+    }
+}
+
+/// What the mob in slot `mi` leaves behind, looted or not worth it: none from the young, a sheep's
+/// own colour of wool unless it is shorn.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.getDefaultLootTable
+pub fn mob_loot(host: WorldHost, mi: u64) -> (i32, i32) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.age[mi] < 0 || !host.rules.is_on("doMobLoot") { return (0, 0) }
+    let (first, second) = mob_death_loot(mv.kind[mi])
+    if mv.kind[mi] != mc_tick.MOB_KIND_SHEEP { return (first, second) }
+    (first, if mv.coat[mi] & COAT_SHORN != 0u8 { 0 } else { wool_of(mv.coat[mi]) })
+}
+
+/// @derived net/minecraft/world/entity/animal/Animal.readAdditionalSaveData
+pub fn read_animal(data: anvil.NbtCompound, mut mobs: mc_tick.MobPool, mi: u64) {
+    let mv = mobs.mobs.view_of_mut()
+    mv.age[mi] = (pd_int(data, "Age") ?? 0i64).to_i32()
+    mv.in_love[mi] = std.num.max(pd_int(data, "InLove") ?? 0i64, 0i64).to_u64().to_u16()
+    mv.coat[mi] = ((pd_int(data, "Color") ?? 0i64) & 15i64).to_u64().to_u8() | (if (pd_int(data, "Sheared") ?? 0i64) != 0i64 { COAT_SHORN } else { 0u8 })
+    mv.saddled[mi] = if (pd_int(data, "Saddle") ?? 0i64) != 0i64 { 1u8 } else { 0u8 }
+}
+
+/// @derived net/minecraft/world/entity/animal/Animal.addAdditionalSaveData
+pub fn animal_tags(mut extra: anvil.NbtCompound, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if !breeds(mv.kind[mi]) { return }
+    extra.push("Age", anvil.NbtTag.Int { v: mv.age[mi] })
+    extra.push("InLove", anvil.NbtTag.Int { v: mv.in_love[mi].to_i32() })
+    if mv.kind[mi] == mc_tick.MOB_KIND_SHEEP {
+        extra.push("Color", anvil.NbtTag.Byte { v: (mv.coat[mi] & 15u8).to_i8() })
+        extra.push("Sheared", anvil.NbtTag.Byte { v: if mv.coat[mi] & COAT_SHORN != 0u8 { 1i8 } else { 0i8 } })
+    }
+    if mv.kind[mi] == mc_tick.MOB_KIND_PIG { extra.push("Saddle", anvil.NbtTag.Byte { v: mv.saddled[mi].to_i8() }) }
+}
+
+/// What the mob in slot `mi` is worth to the player who killed it; its young are worth nothing.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getExperienceReward
+pub fn mob_worth(mut host: WorldHost, mi: u64) -> i32 {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    if host.mobs.mobs.view_of().age[mi] < 0 || kind == mc_tick.MOB_KIND_VILLAGER || kind == mc_tick.MOB_KIND_IRON_GOLEM { return 0 }
+    if mc_tick.mob_kind_is_hostile(kind) || kind == mc_tick.MOB_KIND_ENDERMAN { 5 } else { 1 + world_roll(mut host, 3u64) }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+pub fn world_roll(mut host: WorldHost, sides: u64) -> i32 { (mech_next_u64(mut host.mech) % sides).to_i64().to_i32() }

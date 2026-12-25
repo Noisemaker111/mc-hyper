@@ -1291,6 +1291,7 @@ pub fn encode_respawn_for_dim(
 pub struct InteractPacket {
     pub entity_id: i32
     pub action_type: i32
+    pub offhand: bool
     pub sneaking: bool
 }
 
@@ -1299,20 +1300,23 @@ pub fn decode_interact(payload: [u8]) -> InteractPacket fails { WireError } {
     let (entity_id, p1) = read_varint(payload, 0u64)?
     let (action_type, p2) = read_varint(payload, p1)?
     let pos: u64 = p2
+    let offhand = false
     if action_type == 0 {
-        let (_hand, np) = read_varint(payload, pos)?
+        let (hand, np) = read_varint(payload, pos)?
+        offhand = hand == 1
         pos = np
     } else if action_type == 2 {
         let (_tx, np1) = read_f32_be(payload, pos)?
         let (_ty, np2) = read_f32_be(payload, np1)?
         let (_tz, np3) = read_f32_be(payload, np2)?
-        let (_hand, np4) = read_varint(payload, np3)?
+        let (hand, np4) = read_varint(payload, np3)?
+        offhand = hand == 1
         pos = np4
     } else if action_type != 1 {
         fail WireError.InvalidData
     }
     let (sneaking, _end) = read_bool(payload, pos)?
-    InteractPacket { entity_id, action_type, sneaking }
+    InteractPacket { entity_id, action_type, offhand, sneaking }
 }
 
 /// Decoded `SignUpdateC2S` (`0x35`, protocol 767).

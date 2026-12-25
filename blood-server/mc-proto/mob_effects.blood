@@ -69,7 +69,7 @@ pub fn mob_speed_scale(rows: [MobEffect], mob_id: i32) -> f32 {
 /// it carries any.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.defineSynchedData
-priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8) -> Vec<u8> {
+priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8, more: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, eid)
     out.push_byte(9u8)
@@ -82,6 +82,7 @@ priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8) -> 
         write_varint(mut out, 0)
         out.push_byte(flags)
     }
+    out.push_bytes(more)
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -92,7 +93,9 @@ priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8) -> 
 pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     let mv = host.mobs.mobs.view_of()
     let flags: u8 = (if mv.no_ai[mi] != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
-    encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of(), flags)
+    let own = std.bytes.Bytes.with_capacity(8u64)
+    write_animal_data(mut own, host, mi)
+    encode_mob_data(mv.id[mi], mv.health[mi], host.mech.mob_effects.view_of(), flags, own.view_of())
 }
 
 /// Tells everyone what health the mob in slot `mi` has left.
@@ -100,7 +103,7 @@ pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
 /// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
 pub fn send_mob_data(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
-    let pkt = encode_mob_data(eid, host.mobs.mobs.view_of().health[mi], [], 0u8)
+    let pkt = encode_mob_data(eid, host.mobs.mobs.view_of().health[mi], [], 0u8, [])
     broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 

@@ -42,10 +42,10 @@ pub fn play_named(mut slots: Vec<SessionSlot>, dim: u8, name: str, source: i32, 
     }
 }
 
-/// A sound that follows entity `eid`, which stands at `x`, `y`, `z`.
+/// A sound that follows entity `eid`, which stands at `x`, `y`, `z`, for everyone but `except`.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSoundEntityPacket.write
-pub fn play_named_on(mut slots: Vec<SessionSlot>, dim: u8, eid: i32, name: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+pub fn play_named_on(mut slots: Vec<SessionSlot>, dim: u8, eid: i32, name: str, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32, except: i32) {
     let id: i32 = sound_id(name)
     if id < 0 { return }
     let out = std.bytes.Bytes.with_capacity(32u64)
@@ -57,7 +57,7 @@ pub fn play_named_on(mut slots: Vec<SessionSlot>, dim: u8, eid: i32, name: str, 
     write_i64_be(mut out, sound_seed(slots, x))
     let pkt = std.bytes.Bytes.into_vec(move out)
     for i in 0u64..slots.len() {
-        if in_earshot(slots, i, dim, x, y, z, volume) { send_packet(mut slots[i].conn, S2C_SOUND_ENTITY, pkt.view_of()) }
+        if slots[i].conn.entity_id != except && in_earshot(slots, i, dim, x, y, z, volume) { send_packet(mut slots[i].conn, S2C_SOUND_ENTITY, pkt.view_of()) }
     }
 }
 

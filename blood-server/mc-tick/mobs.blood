@@ -230,6 +230,16 @@ pub struct Mob {
     /// `lived` when a monster last weighed going for its player: once a second.
     pub weighed: u32
     pub aggressive: u8
+    /// Ticks until it is grown, below zero, or until it can breed again, above.
+    pub age: i32
+    /// Ticks it stays in love, which player fed it, and ticks spent with a partner.
+    pub in_love: u16
+    pub fed_by: i32
+    pub courting: u8
+    /// A sheep's wool: its dye in the low four bits, sixteen when shorn.
+    pub coat: u8
+    /// Whether a pig wears a saddle.
+    pub saddled: u8
 }
 
 /// `Mob.alive`: gone and its slot free, living, or lying dead for its last second.
@@ -471,6 +481,19 @@ pub enum MobSpawnOrigin {
     FromDisk,
 }
 
+/// The wool of a sheep nobody bred: mostly white, now and then black, grey, brown or pink.
+///
+/// @derived net/minecraft/world/entity/animal/Sheep.getRandomSheepColor
+priv fn wild_coat(seed: u64) -> u8 {
+    let roll: u64 = (seed >> 7u64) % 100u64
+    if roll < 5u64 { 15u8 }
+    else if roll < 10u64 { 7u8 }
+    else if roll < 15u64 { 8u8 }
+    else if roll < 18u64 { 12u8 }
+    else if (seed >> 23u64) % 500u64 == 0u64 { 6u8 }
+    else { 0u8 }
+}
+
 /// Spawns one mob of `kind` with full pose, velocity, health, and on-ground state
 /// (used both for `/spawnmob` and real `entities/r.*.mca` hydration).
 pub fn MobPool.spawn_full(
@@ -496,6 +519,7 @@ pub fn MobPool.spawn_full(
     let ai_seed: u64 = if rseed == 0u64 { 0xCAFE_BABE_1234_5678u64 } else { rseed }
     let hostile: u8 = if mob_kind_is_hostile(kind) { 1u8 } else { 0u8 }
     let etype: i32 = mob_kind_entity_type(kind)
+    let coat: u8 = if kind == MOB_KIND_SHEEP && origin == MobSpawnOrigin.Live { wild_coat(ai_seed) } else { 0u8 }
 
     // Reuse first dead slot if available so long-running night spawning never grows SoA tables unboundedly.
     let n: u64 = pool.mobs.len()
@@ -548,6 +572,12 @@ pub fn MobPool.spawn_full(
         mv.arrow_ticks[reuse_idx] = 0u16
         mv.weighed[reuse_idx] = NEVER_WEIGHED
         mv.aggressive[reuse_idx] = 0u8
+        mv.age[reuse_idx] = 0
+        mv.in_love[reuse_idx] = 0u16
+        mv.fed_by[reuse_idx] = 0
+        mv.courting[reuse_idx] = 0u8
+        mv.coat[reuse_idx] = coat
+        mv.saddled[reuse_idx] = 0u8
 
         let ev = pool.entities.view_of_mut()
         ev.id[reuse_idx] = eid.to_u32()
@@ -602,6 +632,12 @@ pub fn MobPool.spawn_full(
             arrow_ticks: 0u16,
             weighed: NEVER_WEIGHED,
             aggressive: 0u8,
+            age: 0,
+            in_love: 0u16,
+            fed_by: 0,
+            courting: 0u8,
+            coat,
+            saddled: 0u8,
         })
         pool.entities.push(Entity {
             id: eid.to_u32(),

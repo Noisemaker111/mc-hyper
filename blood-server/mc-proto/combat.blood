@@ -5,18 +5,20 @@ namespace mc_proto
 pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
 pub const MAX_HOSTILE_MOBS: u64 = 70u64
 
-/// Vanilla 1.21.1 mob death loot `(primary_item_id, secondary_item_id, xp_points)`.
-pub fn mob_death_loot(kind: u8) -> (i32, i32, i32) {
+/// What each kind drops when it dies, before its young, shorn wool or a rule say otherwise.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+pub fn mob_death_loot(kind: u8) -> (i32, i32) {
     match kind {
-        0u8 => (ITEM_BEEF, ITEM_LEATHER, 3), // cow
-        1u8 => (ITEM_MUTTON, ITEM_WHITE_WOOL, 3), // sheep
-        2u8 => (ITEM_PORKCHOP, 0, 3), // pig
-        3u8 => (ITEM_ROTTEN_FLESH, 0, 5), // zombie
-        4u8 => (ITEM_BONE, ITEM_ARROW, 5), // skeleton
-        5u8 => (ITEM_GUNPOWDER, 0, 5), // creeper
-        6u8 => (ITEM_CHICKEN, ITEM_FEATHER, 2), // chicken
-        15u8 => (ITEM_ENDER_PEARL, 0, 5), // enderman
-        _ => (0, 0, 2),
+        0u8 => (ITEM_BEEF, ITEM_LEATHER), // cow
+        1u8 => (ITEM_MUTTON, ITEM_WHITE_WOOL), // sheep
+        2u8 => (ITEM_PORKCHOP, 0), // pig
+        3u8 => (ITEM_ROTTEN_FLESH, 0), // zombie
+        4u8 => (ITEM_BONE, ITEM_ARROW), // skeleton
+        5u8 => (ITEM_GUNPOWDER, 0), // creeper
+        6u8 => (ITEM_CHICKEN, ITEM_FEATHER), // chicken
+        15u8 => (ITEM_ENDER_PEARL, 0), // enderman
+        _ => (0, 0),
     }
 }
 
@@ -281,6 +283,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         return false
     }
     host.entities_dirty = true
+    let mv_struck = host.mobs.mobs.view_of_mut()
+    mv_struck.in_love[mi] = 0u16
     send_mob_data(mut slots, host, mi)
     if !glancing {
         let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
@@ -295,18 +299,24 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         mob_falls(mut slots, target_eid)
         if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
 
-        // Spawn Vanilla death loot drops + award XP
+        if host.mobs.mobs.view_of().saddled[mi] != 0u8 {
+            let _ = host.drops.spawn(parse_item_name_1211("saddle") ?? 0, 1, mx, my, mz)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+        }
         if !own_loot { return true }
-        let (loot1, loot2, xp) = mob_death_loot(mob_kind)
-        if loot1 > 0 && host.rules.is_on("doMobLoot") {
+        let (loot1, loot2) = mob_loot(host, mi)
+        if loot1 > 0 {
             let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
             broadcast_item_drop_spawn(mut slots, drop1, mut host.mob_pkt_scratch, host.books)
         }
-        if loot2 > 0 && host.rules.is_on("doMobLoot") {
+        if loot2 > 0 {
             let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
             broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
         }
-        if killer is .Some(_) && host.rules.is_on("doMobLoot") { award_orbs(mut host.mech, DIM_OVERWORLD, mx, my, mz, xp) }
+        if killer is .Some(_) && host.rules.is_on("doMobLoot") {
+            let worth: i32 = mob_worth(mut host, mi)
+            award_orbs(mut host.mech, DIM_OVERWORLD, mx, my, mz, worth)
+        }
     } else if glancing {
         return false
     } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
