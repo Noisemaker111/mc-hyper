@@ -81,7 +81,7 @@ The score above is what counts against these gates.
 
 ## Building and testing on Linux
 
-`door` invokes `blood test` directly on changed Blood paths. Refract has its own fast wire and registry suite. The Blood JVM gate runs its classfile and archive tests; the full type and ownership check, JVM suite, and server protocol suite run after landing because cold interpreter compilation can exceed the pre-landing budget. The server entry and session paths also run targeted native integration tests after landing.
+`door` finds and runs every test a change can reach, in every package of the workspace and every tool test file. Nothing is listed or left out in `door.json`.
 
 Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
