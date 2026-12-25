@@ -119,10 +119,11 @@ priv fn jcc_fwd(mut out: Vec<u8>, cc: u8) -> u64 {
     at
 }
 
-/// Save the callee-saved registers, take the arguments, and jump to the entry point in `rsi`.
+/// Save the callee-saved registers, take the arguments, and jump to the entry point in `rsi`. Every compiled method
+/// saves the same ones (the register compiler keeps values in `rbp` and `r13`), since a call between them is a jump.
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn emit_prologue(mut out: Vec<u8>) {
-    emit(mut out, [0x53u8, 0x41u8, 0x54u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8]) // push rbx, r12, r14, r15
+    emit(mut out, [0x53u8, 0x41u8, 0x54u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8, 0x55u8, 0x41u8, 0x55u8]) // push rbx, r12, r14, r15, rbp, r13
     emit(mut out, [0x48u8, 0x89u8, 0xfbu8]) // mov rbx, rdi
     emit(mut out, [0x49u8, 0x89u8, 0xd4u8]) // mov r12, rdx
     emit(mut out, [0x49u8, 0x89u8, 0xceu8]) // mov r14, rcx
@@ -139,7 +140,7 @@ priv fn emit_epilogue(mut out: Vec<u8>) {
     emit(mut out, [0x48u8, 0xc1u8, 0xeau8, 0x04u8]) // shr rdx, 4
     emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x20u8]) // shl rax, 32
     emit(mut out, [0x48u8, 0x09u8, 0xd0u8]) // or rax, rdx
-    emit(mut out, [0x41u8, 0x5fu8, 0x41u8, 0x5eu8, 0x41u8, 0x5cu8, 0x5bu8, 0xc3u8]) // pops, ret
+    emit(mut out, [0x41u8, 0x5du8, 0x5du8, 0x41u8, 0x5fu8, 0x41u8, 0x5eu8, 0x41u8, 0x5cu8, 0x5bu8, 0xc3u8]) // pops, ret
 }
 
 /// Leave compiled code so the interpreter runs the instruction at `pc`.

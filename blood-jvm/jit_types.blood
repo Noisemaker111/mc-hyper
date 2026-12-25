@@ -1,0 +1,421 @@
+/// The type of every operand stack slot and local at each instruction, inferred as the verifier does (JVMS
+/// §4.10.2.2): what the register compiler (`jit_regs.blood`) needs to keep values in registers and still write the
+/// right tag for each one whenever compiled code leaves.
+namespace jvm
+
+/// Type codes are the value tags 0..4; `JT_TOP` is a local that holds nothing usable.
+priv const JT_INT: u8 = 0u8
+priv const JT_LONG: u8 = 1u8
+priv const JT_FLOAT: u8 = 2u8
+priv const JT_DOUBLE: u8 = 3u8
+priv const JT_REF: u8 = 4u8
+priv const JT_TOP: u8 = 5u8
+priv const JT_UNREACHED: u32 = 0xffffffffu32
+
+/// What `jit_flow` found, per instruction start `pc`: `depth[pc]` values on the stack (`JT_UNREACHED` for dead
+/// code), their types at `stack[pc * max_stack + j]` and the locals' at `locals[pc * max_locals + i]`.
+priv struct JitFlow {
+    max_stack: u64
+    max_locals: u64
+    depth: Vec<u32>
+    stack: Vec<u8>
+    locals: Vec<u8>
+    /// How often the instruction runs relative to the others, from how many loops hold it.
+    weight: Vec<u64>
+    /// Instructions a branch, a switch or a handler reaches.
+    join: Vec<bool>
+}
+
+/// @derived JVMS §4.3.2 field descriptors
+priv fn jt_of_char(c: u8) -> u8 {
+    if c == 74u8 { JT_LONG } else if c == 70u8 { JT_FLOAT } else if c == 68u8 { JT_DOUBLE } else if c == 76u8 || c == 91u8 { JT_REF } else if c == 86u8 { JT_TOP } else { JT_INT }
+}
+
+/// The parameter types of a method descriptor, in order, then its return type (`JT_TOP` for `void`).
+/// @derived JVMS §4.3.3 method descriptors
+priv fn jt_signature(desc: str) -> (Vec<u8>, u8) {
+    let n = desc.len()
+    let i: u64 = 1u64
+    let params: Vec<u8> = []
+    while i < n && desc.byte(i) != 41u8 {
+        params.push(jt_of_char(desc.byte(i)))
+        while i < n && desc.byte(i) == 91u8 { i += 1u64 }
+        if i < n && desc.byte(i) == 76u8 {
+            while i < n && desc.byte(i) != 59u8 { i += 1u64 }
+        }
+        i += 1u64
+    }
+    let ret = if i + 1u64 < n { jt_of_char(desc.byte(i + 1u64)) } else { JT_TOP }
+    (params, ret)
+}
+
+/// @derived JVMS §2.11.1 categories
+priv fn jt_wide(t: u8) -> bool { t == JT_LONG || t == JT_DOUBLE }
+
+/// `pop` .. `swap` over the types on the stack: how many values come off the top, and which of them go back, by
+/// their index among those taken (0 the deepest). 0 taken when the stack does not fit the instruction.
+/// @derived JVMS §6.5.dup2_x2
+priv fn jt_shuffle(op: u8, s: [u8]) -> (u64, Vec<u8>) {
+    let n = s.len()
+    let top_wide = n >= 1u64 && jt_wide(s[n - 1u64])
+    let second_wide = n >= 2u64 && jt_wide(s[n - 2u64])
+    let third_wide = n >= 3u64 && jt_wide(s[n - 3u64])
+    let (k, back): (u64, Vec<u8>) = match op {
+        0x57u8 => (1u64, [])
+        0x58u8 => if top_wide { (1u64, []) } else { (2u64, []) }
+        0x59u8 => (1u64, [0u8, 0u8])
+        0x5au8 => (2u64, [1u8, 0u8, 1u8])
+        0x5bu8 => if second_wide { (2u64, [1u8, 0u8, 1u8]) } else { (3u64, [2u8, 0u8, 1u8, 2u8]) }
+        0x5cu8 => if top_wide { (1u64, [0u8, 0u8]) } else { (2u64, [0u8, 1u8, 0u8, 1u8]) }
+        0x5du8 => if top_wide { (2u64, [1u8, 0u8, 1u8]) } else { (3u64, [1u8, 2u8, 0u8, 1u8, 2u8]) }
+        0x5eu8 => {
+            if top_wide && second_wide {
+                (2u64, [1u8, 0u8, 1u8])
+            } else if top_wide {
+                (3u64, [2u8, 0u8, 1u8, 2u8])
+            } else if third_wide {
+                (3u64, [1u8, 2u8, 0u8, 1u8, 2u8])
+            } else {
+                (4u64, [2u8, 3u8, 0u8, 1u8, 2u8, 3u8])
+            }
+        }
+        _ => (2u64, [1u8, 0u8])
+    }
+    if k > n { return (0u64, []) }
+    (k, back)
+}
+
+/// Store a value of type `t` in local `idx`; false when it does not fit.
+/// @derived JVMS §4.10.2.4 (a store of a long or double takes two slots and breaks a pair below it)
+priv fn jt_store(mut l: Vec<u8>, idx: u64, t: u8) -> bool {
+    let wide = jt_wide(t)
+    if idx >= l.len() || (wide && idx + 1u64 >= l.len()) { return false }
+    l[idx] = t
+    if wide { l[idx + 1u64] = JT_TOP }
+    if idx > 0u64 && jt_wide(l.view_of()[idx - 1u64]) { l[idx - 1u64] = JT_TOP }
+    true
+}
+
+/// @derived JVMS §4.10.2.2
+priv fn jt_pop(mut s: Vec<u8>, n: u64) -> bool {
+    if s.len() < n { return false }
+    s.truncate(s.len() - n)
+    true
+}
+
+/// The type a constant-pool entry pushes for `ldc`.
+/// @derived JVMS §6.5.ldc
+priv fn jt_constant(pool: [ResolvedCp], idx: u64) -> u8 {
+    if idx >= pool.len() { return JT_TOP }
+    match pool[idx] {
+        .Int { .. } => JT_INT
+        .Long { .. } => JT_LONG
+        .Float { .. } => JT_FLOAT
+        .Double { .. } => JT_DOUBLE
+        .Dynamic { descriptor, .. } => if descriptor.is_empty() { JT_TOP } else { jt_of_char(descriptor.byte(0u64)) }
+        .None => JT_TOP
+        _ => JT_REF
+    }
+}
+
+/// A field or method descriptor of the member at `idx`; empty when it is none.
+/// @derived JVMS §4.4.2
+priv fn jt_member(pool: [ResolvedCp], idx: u64) -> str {
+    if idx >= pool.len() { return "" }
+    match pool[idx] {
+        .MemberRef { descriptor, .. } => descriptor.clone()
+        .InvokeDynamic { descriptor, .. } => descriptor.clone()
+        _ => ""
+    }
+}
+
+/// The calls, field accesses and constants: what they take and leave. False when the stack does not fit.
+/// @derived JVMS §6.5 invokevirtual, getfield, ldc
+priv fn jt_pool_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>) -> bool {
+    let op = code[pc]
+    let idx = if op == 0x12u8 { code[pc + 1u64].to_u64() } else { read_be_u16(code, pc + 1u64) }
+    if op >= 0x12u8 && op <= 0x14u8 {
+        let t = jt_constant(pool, idx)
+        if t == JT_TOP || (op == 0x14u8) != jt_wide(t) { return false }
+        s.push(t)
+        return true
+    }
+    let desc = jt_member(pool, idx)
+    if desc.is_empty() { return false }
+    if op >= 0xb2u8 && op <= 0xb5u8 {
+        let t = jt_of_char(desc.byte(0u64))
+        if op == 0xb3u8 || op == 0xb5u8 {
+            if !jt_pop(mut s, if op == 0xb5u8 { 2u64 } else { 1u64 }) { return false }
+        } else {
+            if op == 0xb4u8 && !jt_pop(mut s, 1u64) { return false }
+            s.push(t)
+        }
+        return true
+    }
+    let (params, ret) = jt_signature(desc)
+    let receivers: u64 = if op == 0xb8u8 || op == 0xbau8 { 0u64 } else { 1u64 }
+    if !jt_pop(mut s, params.len() + receivers) { return false }
+    if ret != JT_TOP { s.push(ret) }
+    true
+}
+
+/// The stack and locals after the instruction at `pc`. False when it is not one this pass knows (`jsr`, `ret`) or
+/// the types do not fit.
+/// @derived JVMS §4.10.2.2, §6.5 instructions
+priv fn jt_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>, mut l: Vec<u8>) -> bool {
+    let op = code[pc]
+    if op == 0xc4u8 {
+        let inner = code[pc + 1u64]
+        let idx = read_be_u16(code, pc + 2u64)
+        if inner >= 0x15u8 && inner <= 0x19u8 {
+            if idx >= l.len() { return false }
+            s.push(l.view_of()[idx])
+            return true
+        }
+        if inner >= 0x36u8 && inner <= 0x3au8 {
+            let n = s.len()
+            if n == 0u64 { return false }
+            let t = s.view_of()[n - 1u64]
+            s.truncate(n - 1u64)
+            return jt_store(mut l, idx, t)
+        }
+        return inner == 0x84u8 && idx < l.len()
+    }
+    if op <= 0x11u8 {
+        if op == 0x01u8 { s.push(JT_REF) } else if op >= 0x09u8 && op <= 0x0au8 { s.push(JT_LONG) } else if op >= 0x0bu8 && op <= 0x0du8 { s.push(JT_FLOAT) } else if op == 0x0eu8 || op == 0x0fu8 { s.push(JT_DOUBLE) } else if op != 0x00u8 { s.push(JT_INT) }
+        return true
+    }
+    if (op >= 0x12u8 && op <= 0x14u8) || (op >= 0xb2u8 && op <= 0xbau8) { return jt_pool_step(code, pc, pool, mut s) }
+    if op >= 0x15u8 && op <= 0x2du8 {
+        let idx = if op <= 0x19u8 { code[pc + 1u64].to_u64() } else { ((op - 0x1au8) % 4u8).to_u64() }
+        if idx >= l.len() { return false }
+        s.push(l.view_of()[idx])
+        return true
+    }
+    if op >= 0x2eu8 && op <= 0x35u8 {
+        let types: [u8; 8] = [JT_INT, JT_LONG, JT_FLOAT, JT_DOUBLE, JT_REF, JT_INT, JT_INT, JT_INT]
+        if !jt_pop(mut s, 2u64) { return false }
+        s.push(types[(op - 0x2eu8).to_u64()])
+        return true
+    }
+    if op >= 0x36u8 && op <= 0x4eu8 {
+        let idx = if op <= 0x3au8 { code[pc + 1u64].to_u64() } else { ((op - 0x3bu8) % 4u8).to_u64() }
+        let n = s.len()
+        if n == 0u64 { return false }
+        let t = s.view_of()[n - 1u64]
+        s.truncate(n - 1u64)
+        return jt_store(mut l, idx, t)
+    }
+    if op >= 0x4fu8 && op <= 0x56u8 { return jt_pop(mut s, 3u64) }
+    if op >= 0x57u8 && op <= 0x5fu8 {
+        let (k, back) = jt_shuffle(op, s.view_of())
+        if k == 0u64 { return false }
+        let n = s.len()
+        let taken: Vec<u8> = []
+        for j in n - k..n { taken.push(s.view_of()[j]) }
+        s.truncate(n - k)
+        for b in back.view_of() { s.push(taken.view_of()[b.to_u64()]) }
+        return true
+    }
+    if op >= 0x60u8 && op <= 0x73u8 {
+        if !jt_pop(mut s, 2u64) { return false }
+        s.push((op - 0x60u8) % 4u8)
+        return true
+    }
+    if op >= 0x74u8 && op <= 0x77u8 { return s.len() >= 1u64 }
+    if op >= 0x78u8 && op <= 0x83u8 {
+        if !jt_pop(mut s, 2u64) { return false }
+        s.push((op - 0x78u8) % 2u8)
+        return true
+    }
+    if op == 0x84u8 { return code[pc + 1u64].to_u64() < l.len() }
+    if op >= 0x85u8 && op <= 0x93u8 {
+        let results: [u8; 15] = [JT_LONG, JT_FLOAT, JT_DOUBLE, JT_INT, JT_FLOAT, JT_DOUBLE, JT_INT, JT_LONG, JT_DOUBLE, JT_INT, JT_LONG, JT_FLOAT, JT_INT, JT_INT, JT_INT]
+        if !jt_pop(mut s, 1u64) { return false }
+        s.push(results[(op - 0x85u8).to_u64()])
+        return true
+    }
+    if op >= 0x94u8 && op <= 0x98u8 {
+        if !jt_pop(mut s, 2u64) { return false }
+        s.push(JT_INT)
+        return true
+    }
+    if (op >= 0x99u8 && op <= 0x9eu8) || op == 0xc6u8 || op == 0xc7u8 || op == 0xaau8 || op == 0xabu8 || op == 0xc2u8 || op == 0xc3u8 || op == 0xbfu8 { return jt_pop(mut s, 1u64) }
+    if op >= 0x9fu8 && op <= 0xa6u8 { return jt_pop(mut s, 2u64) }
+    if op == 0xa7u8 || op == 0xc8u8 || (op >= 0xacu8 && op <= 0xb1u8) { return true }
+    if op == 0xbbu8 {
+        s.push(JT_REF)
+        return true
+    }
+    if op == 0xbcu8 || op == 0xbdu8 || op == 0xc0u8 {
+        if !jt_pop(mut s, 1u64) { return false }
+        s.push(JT_REF)
+        return true
+    }
+    if op == 0xbeu8 || op == 0xc1u8 {
+        if !jt_pop(mut s, 1u64) { return false }
+        s.push(JT_INT)
+        return true
+    }
+    if op == 0xc5u8 {
+        if !jt_pop(mut s, code[pc + 3u64].to_u64()) { return false }
+        s.push(JT_REF)
+        return true
+    }
+    false
+}
+
+/// Where control goes after the instruction at `pc`, besides the next one, and whether it goes there too. The
+/// targets are `code.len()` when one leaves the method.
+/// @derived JVMS §4.10.2.2
+priv fn jt_targets(code: [u8], pc: u64) -> (Vec<u64>, bool) {
+    let op = code[pc]
+    if (op >= 0x99u8 && op <= 0xa6u8) || op == 0xc6u8 || op == 0xc7u8 { return ([jit_target(code, pc, read_be_i16(code, pc + 1u64))], true) }
+    if op == 0xa7u8 { return ([jit_target(code, pc, read_be_i16(code, pc + 1u64))], false) }
+    if op == 0xc8u8 { return ([jit_target(code, pc, read_be_i32(code, pc + 1u64))], false) }
+    if op == 0xaau8 || op == 0xabu8 {
+        let base = (pc + 4u64) / 4u64 * 4u64
+        let targets: Vec<u64> = [jit_target(code, pc, read_be_i32(code, base))]
+        let table = op == 0xaau8
+        let count = if table { (read_be_i32(code, base + 8u64).to_i64() - read_be_i32(code, base + 4u64).to_i64() + 1i64).to_u64() } else { read_be_i32(code, base + 4u64).to_u64() }
+        for i in 0u64..count {
+            targets.push(jit_target(code, pc, read_be_i32(code, if table { base + 12u64 + i * 4u64 } else { base + 12u64 + i * 8u64 })))
+        }
+        return (targets, false)
+    }
+    ([], !((op >= 0xacu8 && op <= 0xb1u8) || op == 0xbfu8))
+}
+
+/// Merge a state into instruction `t`'s: the stacks must agree, and a local the two disagree on holds nothing.
+/// Returns 0 for no change, 1 when `t` must be looked at again, 2 when the stacks disagree.
+/// @derived JVMS §4.10.2.2 merging
+priv fn jt_merge(mut f: JitFlow, t: u64, s: [u8], l: [u8]) -> u8 {
+    let ms = f.max_stack
+    let ml = f.max_locals
+    if s.len() > ms { return 2u8 }
+    if f.depth.view_of()[t] == JT_UNREACHED {
+        f.depth[t] = s.len().to_u32()
+        for j in 0u64..s.len() { f.stack[t * ms + j] = s[j] }
+        for i in 0u64..ml { f.locals[t * ml + i] = l[i] }
+        return 1u8
+    }
+    if f.depth.view_of()[t].to_u64() != s.len() { return 2u8 }
+    for j in 0u64..s.len() {
+        if f.stack.view_of()[t * ms + j] != s[j] { return 2u8 }
+    }
+    let changed: u8 = 0u8
+    for i in 0u64..ml {
+        let held = f.locals.view_of()[t * ml + i]
+        if held != JT_TOP && held != l[i] {
+            f.locals[t * ml + i] = JT_TOP
+            changed = 1u8
+        }
+    }
+    changed
+}
+
+/// Infer the types at every instruction of a method; `.None` when it uses `jsr`/`ret`, or is too large for the
+/// register compiler.
+/// @derived JVMS §4.10.2.2 type inference
+priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
+    let handlers = vm.classes.view_of()[cidx].methods.view_of()[midx].exception_table.view_of()
+    let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let n = code.len()
+    let ms = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
+    let ml = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
+    if n == 0u64 || n > 16000u64 || ms > 64u64 || ml > 255u64 { return .None }
+    let f = JitFlow { max_stack: ms, max_locals: ml, depth: [], stack: [], locals: [], weight: [], join: [] }
+    for _ in 0u64..n {
+        f.depth.push(JT_UNREACHED)
+        f.weight.push(0u64)
+        f.join.push(false)
+    }
+    for _ in 0u64..n * ms { f.stack.push(JT_INT) }
+    for _ in 0u64..n * ml { f.locals.push(JT_TOP) }
+    // The arguments: `this` first for an instance method, then the parameters.
+    let start: Vec<u8> = []
+    for _ in 0u64..ml { start.push(JT_TOP) }
+    let at: u64 = 0u64
+    if (vm.classes.view_of()[cidx].methods.view_of()[midx].access_flags & 0x0008u16) == 0u16 {
+        if ml == 0u64 { return .None }
+        start[0u64] = JT_REF
+        at = 1u64
+    }
+    let (params, _) = jt_signature(vm.classes.view_of()[cidx].methods.view_of()[midx].descriptor)
+    for p in params.view_of() {
+        if !jt_store(mut start, at, p) { return .None }
+        at += if jt_wide(p) { 2u64 } else { 1u64 }
+    }
+    for h in handlers { f.join[h.handler_pc.to_u64()] = true }
+    let none: Vec<u8> = []
+    jt_merge(mut f, 0u64, none.view_of(), start.view_of())
+    let work: Vec<u64> = [0u64]
+    let queued: Vec<bool> = []
+    for _ in 0u64..n { queued.push(false) }
+    queued[0u64] = true
+    while !work.is_empty() {
+        let pc = work.pop() ?? 0u64
+        queued[pc] = false
+        let op = code[pc]
+        if op == 0xa8u8 || op == 0xa9u8 || op == 0xc9u8 || (op == 0xc4u8 && code[pc + 1u64] == 0xa9u8) { return .None }
+        let len = jit_insn_len(code, pc)
+        if len == 0u64 || pc + len > n { return .None }
+        let d = f.depth.view_of()[pc].to_u64()
+        let s: Vec<u8> = []
+        for j in 0u64..d { s.push(f.stack.view_of()[pc * ms + j]) }
+        let l: Vec<u8> = []
+        for i in 0u64..ml { l.push(f.locals.view_of()[pc * ml + i]) }
+        let caught: Vec<u8> = [JT_REF]
+        for h in handlers {
+            if h.start_pc.to_u64() <= pc && pc < h.end_pc.to_u64() {
+                let hp = h.handler_pc.to_u64()
+                if hp >= n { return .None }
+                let r = jt_merge(mut f, hp, caught.view_of(), l.view_of())
+                if r == 2u8 { return .None }
+                if r == 1u8 && !queued.view_of()[hp] {
+                    queued[hp] = true
+                    work.push(hp)
+                }
+            }
+        }
+        if !jt_step(code, pc, pool, mut s, mut l) { return .None }
+        if s.len() > ms { return .None }
+        let (targets, falls) = jt_targets(code, pc)
+        if falls { targets.push(pc + len) }
+        for t in targets.view_of() {
+            if t >= n { return .None }
+            if t != pc + len || !falls { f.join[t] = true }
+            let r = jt_merge(mut f, t, s.view_of(), l.view_of())
+            if r == 2u8 { return .None }
+            if r == 1u8 && !queued.view_of()[t] {
+                queued[t] = true
+                work.push(t)
+            }
+        }
+    }
+    // A pc inside `k` loops counts 8^k: each back-edge covers its target up to itself.
+    let nest: Vec<i64> = []
+    for _ in 0u64..n + 1u64 { nest.push(0i64) }
+    let pc: u64 = 0u64
+    while pc < n {
+        let len = jit_insn_len(code, pc)
+        if f.depth.view_of()[pc] != JT_UNREACHED {
+            let (targets, _) = jt_targets(code, pc)
+            for t in targets.view_of() {
+                if t <= pc {
+                    nest[t] = nest.view_of()[t] + 1i64
+                    nest[pc + 1u64] = nest.view_of()[pc + 1u64] - 1i64
+                }
+            }
+        }
+        pc += if len == 0u64 { 1u64 } else { len }
+    }
+    let level: i64 = 0i64
+    for i in 0u64..n {
+        level += nest.view_of()[i]
+        let k = std.num.min(std.num.max(level, 0i64), 6i64).to_u64()
+        f.weight[i] = 1u64 << (k * 3u64)
+    }
+    .Some(f)
+}

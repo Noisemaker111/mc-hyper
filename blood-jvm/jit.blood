@@ -111,7 +111,12 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
     let max_locals = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
     let max_stack = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
     let sites = jit_sites(mut vm, cidx, midx)
-    let handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), max_locals)
+    // The register compiler first; the baseline takes the methods it leaves.
+    let handle = match jit_flow(vm, cidx, midx) {
+        .Some(flow) => jit_compile_registers(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), move flow)
+        .None => 0u32
+    }
+    if handle == 0u32 { handle = jit_compile(vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of(), sites.view_of(), max_locals) }
     if handle == 0u32 {
         vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
         return 0u64

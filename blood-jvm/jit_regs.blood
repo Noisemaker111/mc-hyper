@@ -1,0 +1,405 @@
+/// Register compiler, the second tier over the baseline (`jit_compile.blood`), with the same contract: an entry per
+/// instruction, exits that return `pc << 32 | sp` with every value in the interpreter's own locals and operand
+/// stack, and calls through frame records. Between exits, values stay in registers: each operand stack slot has a
+/// register chosen by its depth and kind (`jit_types.blood` knows both at every instruction, so branches need no
+/// moves), and the most used locals of one type have one register for the whole method. Every exit first writes the
+/// values held in registers to their slots, with their tags; every entry reads them back. Instructions it does not
+/// compile itself run the baseline's template on those slots.
+namespace jvm
+
+/// A value kept in its slot, not a register. Homes 0..15 are general registers, `JR_XMM + n` is `xmm` n.
+priv const JR_MEMORY: u8 = 0xffu8
+priv const JR_XMM: u8 = 16u8
+
+/// What one value is and where: `home`, else its 16-byte slot at `[base + disp]`.
+@derive(Copy)
+priv struct JitLoc {
+    home: u8
+    base: u8
+    disp: i32
+    t: u8
+}
+
+/// The compiler's state while it emits one method.
+priv struct JitRegs {
+    out: Vec<u8>
+    flow: JitFlow
+    /// Each local's home.
+    homes: Vec<u8>
+    /// The homes of the stack's general and `xmm` values, by their place among the values of their kind below.
+    gstack: Vec<u8>
+    xstack: Vec<u8>
+    labels: Vec<u32>
+    fixes: Vec<JitFix>
+    /// Locals in registers whose slot holds the same value.
+    clean: Vec<bool>
+    epilogue: u64
+    /// Code that reads every local kept in a register from its slot, then jumps to `rdx`.
+    reload: u64
+    /// Branches fused into the compare before them, which have no code of their own.
+    skip: Vec<bool>
+}
+
+/// @derived JVMS §2.11.1 types
+priv fn jr_is_x(t: u8) -> bool { t == JT_FLOAT || t == JT_DOUBLE }
+
+/// @derived Intel SDM vol. 2 (register numbers)
+priv fn jr_num(home: u8) -> u8 { home & 15u8 }
+
+/// @derived Intel SDM vol. 2 (register numbers)
+priv fn jr_in_gpr(home: u8) -> bool { home < JR_XMM }
+
+/// @derived Intel SDM vol. 2 (register numbers)
+priv fn jr_in_xmm(home: u8) -> bool { home >= JR_XMM && home < JR_MEMORY }
+
+/// Stack depth at `pc`.
+/// @derived JVMS §4.10.2.2
+priv fn jr_depth(g: JitRegs, pc: u64) -> u64 { g.flow.depth.view_of()[pc].to_u64() }
+
+/// Stack slot `j` at `pc`; `bias` is how far `r14` stands above the frame's stack base.
+/// @derived JVMS §4.10.2.2
+priv fn jr_stack(g: JitRegs, pc: u64, j: u64, bias: i32) -> JitLoc {
+    let ms = g.flow.max_stack
+    let t = g.flow.stack.view_of()[pc * ms + j]
+    let x = jr_is_x(t)
+    let k: u64 = 0u64
+    for i in 0u64..j {
+        if jr_is_x(g.flow.stack.view_of()[pc * ms + i]) == x { k += 1u64 }
+    }
+    let pool = if x { g.xstack.view_of() } else { g.gstack.view_of() }
+    let home = if k < pool.len() { pool[k] } else { JR_MEMORY }
+    JitLoc { home, base: TOP, disp: (j * 16u64).to_i32() - bias, t }
+}
+
+/// @derived JVMS §2.6.1 local variables
+priv fn jr_local(g: JitRegs, i: u64, t: u8) -> JitLoc {
+    JitLoc { home: g.homes.view_of()[i], base: LOCALS, disp: (i * 16u64).to_i32(), t }
+}
+
+/// The same value in its slot.
+/// @derived JVMS §2.6 frames
+priv fn jr_slot(at: JitLoc) -> JitLoc { JitLoc { home: JR_MEMORY, base: at.base, disp: at.disp, t: at.t } }
+
+/// `prefix` (0 for none), REX, opcode (`two` adds the 0x0F escape), then the ModRM for register `rm`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
+priv fn rr(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg: u8, rm: u8) {
+    if prefix != 0u8 { out.push(prefix) }
+    let rex = (if wide { 8u8 } else { 0u8 }) | (if reg >= 8u8 { 4u8 } else { 0u8 }) | (if rm >= 8u8 { 1u8 } else { 0u8 })
+    if rex != 0u8 { out.push(0x40u8 | rex) }
+    if two { out.push(0x0fu8) }
+    out.push(opcode)
+    out.push(0xc0u8 | ((reg & 7u8) * 8u8) | (rm & 7u8))
+}
+
+/// An instruction whose ModRM operand is the payload of `src`, in its register or its slot.
+/// @derived Intel SDM vol. 2 (instruction encoding)
+priv fn jr_rm(mut out: Vec<u8>, prefix: u8, wide: bool, two: bool, opcode: u8, reg: u8, src: JitLoc) {
+    if src.home == JR_MEMORY {
+        mem(mut out, prefix, wide, two, opcode, reg, src.base, src.disp + 8i32)
+    } else {
+        rr(mut out, prefix, wide, two, opcode, reg, jr_num(src.home))
+    }
+}
+
+/// The tag of a slot.
+/// @derived JVMS §2.6 frames
+priv fn jr_tag(mut out: Vec<u8>, at: JitLoc) {
+    store_imm(mut out, true, at.base, at.disp, at.t.to_i32())
+}
+
+/// General register `r` = the payload of `src`.
+/// @derived Intel SDM vol. 2 (MOV, MOVQ)
+priv fn jr_to_gpr(mut out: Vec<u8>, r: u8, src: JitLoc) {
+    if src.home == JR_MEMORY {
+        load64(mut out, r, src.base, src.disp + 8i32)
+    } else if jr_in_xmm(src.home) {
+        rr(mut out, 0x66u8, true, true, 0x7eu8, jr_num(src.home), r) // movq r64, xmm
+    } else if src.home != r {
+        rr(mut out, 0u8, true, false, 0x8bu8, r, src.home)
+    }
+}
+
+/// `dst` = general register `r`, with its tag when `dst` is a slot.
+/// @derived Intel SDM vol. 2 (MOV, MOVQ)
+priv fn jr_from_gpr(mut out: Vec<u8>, r: u8, dst: JitLoc) {
+    if dst.home == JR_MEMORY {
+        store64(mut out, r, dst.base, dst.disp + 8i32)
+        jr_tag(mut out, dst)
+    } else if jr_in_xmm(dst.home) {
+        rr(mut out, 0x66u8, true, true, 0x6eu8, jr_num(dst.home), r) // movq xmm, r64
+    } else if dst.home != r {
+        rr(mut out, 0u8, true, false, 0x8bu8, dst.home, r)
+    }
+}
+
+/// `xmm` register `x` = the payload of `src`.
+/// @derived Intel SDM vol. 2 (MOVQ, MOVAPS)
+priv fn jr_to_xmm(mut out: Vec<u8>, x: u8, src: JitLoc) {
+    if src.home == JR_MEMORY {
+        mem(mut out, 0xf3u8, false, true, 0x7eu8, x, src.base, src.disp + 8i32)
+    } else if jr_in_gpr(src.home) {
+        rr(mut out, 0x66u8, true, true, 0x6eu8, x, src.home)
+    } else if jr_num(src.home) != x {
+        rr(mut out, 0u8, false, true, 0x28u8, x, jr_num(src.home))
+    }
+}
+
+/// `dst` = `xmm` register `x`, with its tag when `dst` is a slot.
+/// @derived Intel SDM vol. 2 (MOVQ, MOVAPS)
+priv fn jr_from_xmm(mut out: Vec<u8>, x: u8, dst: JitLoc) {
+    if dst.home == JR_MEMORY {
+        mem(mut out, 0x66u8, false, true, 0xd6u8, x, dst.base, dst.disp + 8i32)
+        jr_tag(mut out, dst)
+    } else if jr_in_gpr(dst.home) {
+        rr(mut out, 0x66u8, true, true, 0x7eu8, x, dst.home)
+    } else if jr_num(dst.home) != x {
+        rr(mut out, 0u8, false, true, 0x28u8, jr_num(dst.home), x)
+    }
+}
+
+/// Copy a value between homes; `dst.t` is its type.
+/// @derived Intel SDM vol. 2 (MOV)
+priv fn jr_move(mut out: Vec<u8>, src: JitLoc, dst: JitLoc) {
+    if src.home != JR_MEMORY && src.home == dst.home { return }
+    if src.home == JR_MEMORY && dst.home == JR_MEMORY && src.base == dst.base && src.disp == dst.disp { return }
+    if jr_in_xmm(src.home) {
+        jr_from_xmm(mut out, jr_num(src.home), dst)
+    } else if jr_in_xmm(dst.home) {
+        jr_to_xmm(mut out, jr_num(dst.home), src)
+    } else if jr_in_gpr(src.home) {
+        jr_from_gpr(mut out, src.home, dst)
+    } else if jr_in_gpr(dst.home) {
+        jr_to_gpr(mut out, dst.home, src)
+    } else {
+        jr_to_gpr(mut out, RAX, src)
+        jr_from_gpr(mut out, RAX, dst)
+    }
+}
+
+/// Write a value kept in a register to its slot.
+/// @derived JVMS §2.6 frames
+priv fn jr_spill_one(mut out: Vec<u8>, at: JitLoc) {
+    if at.home != JR_MEMORY { jr_move(mut out, at, jr_slot(at)) }
+}
+
+/// Read a value kept in a register from its slot.
+/// @derived JVMS §2.6 frames
+priv fn jr_fill_one(mut out: Vec<u8>, at: JitLoc) {
+    if at.home != JR_MEMORY { jr_move(mut out, jr_slot(at), at) }
+}
+
+/// Write what registers hold at `pc` to the slots: the locals with a value there (unless `locals` is false or they
+/// are clean), and stack slots `from..to`. `bias` is how far `r14` is above the frame's stack base. On the main path
+/// (`cold` false) the locals written are clean afterwards.
+/// @derived JVMS §2.6 frames
+priv fn jr_spill(mut g: JitRegs, pc: u64, from: u64, to: u64, bias: i32, cold: bool, locals: bool) {
+    let ml = g.flow.max_locals
+    if locals {
+        for i in 0u64..ml {
+            let t = g.flow.locals.view_of()[pc * ml + i]
+            if t != JT_TOP && g.homes.view_of()[i] != JR_MEMORY && !g.clean.view_of()[i] {
+                let at = jr_local(g, i, t)
+                jr_spill_one(mut g.out, at)
+                if !cold { g.clean[i] = true }
+            }
+        }
+    }
+    for j in from..to {
+        let at = jr_stack(g, pc, j, bias)
+        jr_spill_one(mut g.out, at)
+    }
+}
+
+/// Read stack slots `from..to` at `pc` into their registers.
+/// @derived JVMS §2.6 frames
+priv fn jr_fill(mut g: JitRegs, pc: u64, from: u64, to: u64) {
+    for j in from..to {
+        let at = jr_stack(g, pc, j, 0i32)
+        jr_fill_one(mut g.out, at)
+    }
+}
+
+/// Read every local kept in a register (through `reload`), then go on here.
+/// @derived JVMS §2.6 frames
+priv fn jr_reload_locals(mut g: JitRegs) {
+    emit(mut g.out, [0x48u8, 0x8du8, 0x15u8, 5u8, 0u8, 0u8, 0u8]) // lea rdx, [rip + 5]: past the jump below
+    let at = jmp_fwd(mut g.out)
+    let to = g.reload
+    patch_rel(mut g.out, at, to)
+    for i in 0u64..g.clean.len() { g.clean[i] = true }
+}
+
+/// Leave so the interpreter runs the instruction at `pc`, with every value in its slot.
+/// @derived JVMS §2.6 frames
+priv fn jr_exit(mut g: JitRegs, pc: u64, cold: bool) {
+    let d = jr_depth(g, pc)
+    jr_spill(mut g, pc, 0u64, d, 0i32, cold, true)
+    if d != 0u64 { bump(mut g.out, d.to_i32()) }
+    let to = g.epilogue
+    emit_exit(mut g.out, pc, to)
+}
+
+/// Go to `target` when the flags meet `conds`, each `cc | taken << 8` in order: one not taken falls through
+/// instead (`cc` 0xff always holds). A back-edge spends budget and leaves at `target` when none is left.
+/// @derived JVMS §6.5 if<cond>; Intel SDM vol. 2 (Jcc)
+priv fn jr_branch(mut g: JitRegs, conds: [u16], pc: u64, target: u64) {
+    let falls: Vec<u64> = []
+    if target > pc {
+        for c in conds {
+            let cc = (c & 0xffu16).to_u8()
+            let at = if cc == 0xffu8 { jmp_fwd(mut g.out) } else { jcc_fwd(mut g.out, cc) }
+            if (c >> 8u16) == 1u16 { g.fixes.push(JitFix { at, target }) } else { falls.push(at) }
+        }
+    } else {
+        if !(conds.len() == 1u64 && conds[0u64] == 0x1ffu16) {
+            let takens: Vec<u64> = []
+            for c in conds {
+                let cc = (c & 0xffu16).to_u8()
+                let at = if cc == 0xffu8 { jmp_fwd(mut g.out) } else { jcc_fwd(mut g.out, cc) }
+                if (c >> 8u16) == 1u16 { takens.push(at) } else { falls.push(at) }
+            }
+            falls.push(jmp_fwd(mut g.out))
+            let here = g.out.len()
+            for at in takens.view_of() { patch_rel(mut g.out, at, here) }
+        }
+        mem(mut g.out, 0u8, true, false, 0x83u8, 5u8, CONTEXT, 0i32) // sub qword [budget], 1
+        g.out.push(1u8)
+        let at = jcc_fwd(mut g.out, CC_NE)
+        g.fixes.push(JitFix { at, target })
+        jr_exit(mut g, target, true)
+    }
+    let here = g.out.len()
+    for at in falls.view_of() { patch_rel(mut g.out, at, here) }
+}
+
+/// `r` = `v`, as 32 bits unless `wide`.
+/// @derived Intel SDM vol. 2 (MOV)
+priv fn jr_imm(mut out: Vec<u8>, r: u8, v: u64, wide: bool) {
+    if wide || v > 0xffffffffu64 {
+        out.push(0x48u8 | (if r >= 8u8 { 1u8 } else { 0u8 }))
+        out.push(0xb8u8 + (r & 7u8))
+        emit_u32(mut out, (v & 0xffffffffu64).to_u32())
+        emit_u32(mut out, (v >> 32u64).to_u32())
+    } else {
+        if r >= 8u8 { out.push(0x41u8) }
+        out.push(0xb8u8 + (r & 7u8))
+        emit_u32(mut out, v.to_u32())
+    }
+}
+
+/// Push a constant of type `dst.t` with payload `bits` into `dst`.
+/// @derived JVMS §6.5 iconst, ldc
+priv fn jr_const(mut out: Vec<u8>, dst: JitLoc, bits: u64) {
+    if jr_in_xmm(dst.home) {
+        let x = jr_num(dst.home)
+        if bits == 0u64 {
+            rr(mut out, 0u8, false, true, 0x57u8, x, x) // xorps
+        } else {
+            jr_imm(mut out, RAX, bits, true)
+            rr(mut out, 0x66u8, true, true, 0x6eu8, x, RAX)
+        }
+    } else if jr_in_gpr(dst.home) {
+        jr_imm(mut out, dst.home, bits, dst.t == JT_LONG)
+    } else {
+        if bits <= 0x7fffffffu64 {
+            store_imm(mut out, true, dst.base, dst.disp + 8i32, bits.to_u32().to_i32())
+        } else {
+            jr_imm(mut out, RAX, bits, true)
+            store64(mut out, RAX, dst.base, dst.disp + 8i32)
+        }
+        jr_tag(mut out, dst)
+    }
+}
+
+/// The local index a load, store or `iinc` names, or `std.u64.MAX`.
+/// @derived JVMS §6.5 iload, wide
+priv fn jr_local_index(code: [u8], pc: u64) -> u64 {
+    let op = code[pc]
+    if op == 0xc4u8 { return read_be_u16(code, pc + 2u64) }
+    if (op >= 0x15u8 && op <= 0x19u8) || (op >= 0x36u8 && op <= 0x3au8) || op == 0x84u8 { return code[pc + 1u64].to_u64() }
+    if op >= 0x1au8 && op <= 0x2du8 { return ((op - 0x1au8) % 4u8).to_u64() }
+    if op >= 0x3bu8 && op <= 0x4eu8 { return ((op - 0x3bu8) % 4u8).to_u64() }
+    std.u64.MAX
+}
+
+/// Choose homes: each kind of register goes to the stack places and the locals of one type that run most, weighed
+/// by the loops around them.
+/// @derived JVMS §4.10.2.2; Intel SDM vol. 1 (registers)
+priv fn jr_allocate(code: [u8], mut g: JitRegs) {
+    let ms = g.flow.max_stack
+    let ml = g.flow.max_locals
+    let n = code.len()
+    // 0xfe: no value seen, 0xfd: values of more than one type.
+    let types: Vec<u8> = []
+    let uses: Vec<u64> = []
+    for _ in 0u64..ml {
+        types.push(0xfeu8)
+        uses.push(0u64)
+        g.homes.push(JR_MEMORY)
+        g.clean.push(false)
+    }
+    let gw: Vec<u64> = []
+    let xw: Vec<u64> = []
+    for _ in 0u64..ms {
+        gw.push(0u64)
+        xw.push(0u64)
+    }
+    let pc: u64 = 0u64
+    while pc < n {
+        let len = jit_insn_len(code, pc)
+        if g.flow.depth.view_of()[pc] != JT_UNREACHED {
+            let w = g.flow.weight.view_of()[pc]
+            for i in 0u64..ml {
+                let t = g.flow.locals.view_of()[pc * ml + i]
+                if t != JT_TOP {
+                    let held = types.view_of()[i]
+                    if held == 0xfeu8 { types[i] = t } else if held != t { types[i] = 0xfdu8 }
+                }
+            }
+            let at = jr_local_index(code, pc)
+            if at < ml { uses[at] = uses.view_of()[at] + w }
+            let gs: u64 = 0u64
+            let xs: u64 = 0u64
+            for j in 0u64..g.flow.depth.view_of()[pc].to_u64() {
+                if jr_is_x(g.flow.stack.view_of()[pc * ms + j]) {
+                    xw[xs] = xw.view_of()[xs] + w
+                    xs += 1u64
+                } else {
+                    gw[gs] = gw.view_of()[gs] + w
+                    gs += 1u64
+                }
+            }
+        }
+        pc += if len == 0u64 { 1u64 } else { len }
+    }
+    // A local that holds values of more than one type stays in its slot.
+    let gpool: [u8; 6] = [8u8, 9u8, 10u8, 11u8, 13u8, 5u8]
+    let taken: Vec<bool> = []
+    for _ in 0u64..ml { taken.push(false) }
+    for kind in 0u64..2u64 {
+        let x = kind == 1u64
+        let size: u64 = if x { 14u64 } else { 6u64 }
+        let next_stack: u64 = 0u64
+        for r in 0u64..size {
+            let home = if x { JR_XMM + 2u8 + r.to_u8() } else { gpool[r] }
+            let best: u64 = std.u64.MAX
+            let best_w: u64 = 0u64
+            for i in 0u64..ml {
+                let t = types.view_of()[i]
+                if t < JT_TOP && jr_is_x(t) == x && !taken.view_of()[i] && uses.view_of()[i] > best_w {
+                    best = i
+                    best_w = uses.view_of()[i]
+                }
+            }
+            let stack_w = if next_stack < ms { if x { xw.view_of()[next_stack] } else { gw.view_of()[next_stack] } } else { 0u64 }
+            if stack_w == 0u64 && best == std.u64.MAX { break }
+            if stack_w >= best_w {
+                if x { g.xstack.push(home) } else { g.gstack.push(home) }
+                next_stack += 1u64
+            } else {
+                taken[best] = true
+                g.homes[best] = home
+            }
+        }
+    }
+}

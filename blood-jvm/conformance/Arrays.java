@@ -97,6 +97,7 @@ public class Arrays {
         }
         note(math);
         note(mix());
+        note(registers());
         note(thrown(() -> cast(mixed, 3000)) + thrown(() -> cast(new Object[] {new T1(), null}, 3000)));
     }
 
@@ -112,6 +113,38 @@ public class Arrays {
                 + Float.floatToRawIntBits(w) + Double.doubleToRawLongBits(z) + Double.doubleToRawLongBits(za) + Double.doubleToRawLongBits(zb)
                 + (i + k) * (j - k) + (x + k) + (long) ((p + k) * (u - k));
             i += a ^ k; j -= c; x += g | 1; y ^= m; p = w + k; q = s; u = za + k; v = zb * u;
+        }
+        return out;
+    }
+
+    // What the register compiler does on its own: compares of NaN and -0.0 fused into branches, the stack
+    // shuffles of longs and doubles, saturating casts, division edges, narrowing, and a slot reused by two types.
+    static long registers() {
+        double[] reals = {0.0, -0.0, 2.5, -2.5, 1e300, -1e300, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 3e9, -3e9};
+        int[] ints = {0, 1, -1, 7, -7, Integer.MIN_VALUE, Integer.MAX_VALUE, 40503};
+        long[] longs = new long[8]; double[] ds = new double[8]; int[] is = new int[8];
+        Cell cell = new Cell();
+        long out = 0;
+        for (int k = 0; k < 30000; k++) {
+            double a = reals[k % reals.length], b = reals[(k / 11) % reals.length];
+            float fa = (float) a, fb = (float) b;
+            int bits = (a < b ? 1 : 0) | (a <= b ? 2 : 0) | (a > b ? 4 : 0) | (a >= b ? 8 : 0) | (a == b ? 16 : 0) | (a != b ? 32 : 0)
+                | (fa < fb ? 64 : 0) | (fa <= fb ? 128 : 0) | (fa > fb ? 256 : 0) | (fa >= fb ? 512 : 0) | (fa == fb ? 1024 : 0) | (fa != fb ? 2048 : 0);
+            long la = (long) a, lb = (long) (b * 3);
+            bits |= (la < lb ? 4096 : 0) | (la == lb ? 8192 : 0) | (Long.compare(la, lb) + 1) << 14;
+            int x = ints[k % ints.length], y = ints[(k / 8) % ints.length];
+            int q = y == 0 ? 0 : x / y, r = y == 0 ? 0 : x % y;
+            long lq = y == 0 ? 0 : (long) x * 3 / y, lr = y == 0 ? 0 : ((long) x << 33) % y;
+            out = out * 31 + bits + (int) a + (long) a + (int) fa + (long) fa + q + r + lq + lr + (byte) x + (char) x + (short) x
+                + (x << y) + (x >> y) + (x >>> y) + ((long) x << y) + ((long) x >> y) + ((long) x >>> y) + Double.doubleToRawLongBits(-a) + Float.floatToRawIntBits(-fa);
+            int at = k & 7;
+            long kept = longs[at] += la;
+            double dk = ds[at] = a * 0.5;
+            int ik = is[at] = x;
+            long cl = cell.l = kept ^ k;
+            double cd = cell.d += 1;
+            out += kept + (long) dk + ik + cl + (long) cd;
+            if ((k & 1) == 0) { long slot = k * 3L; out += slot; } else { double slot = k * 0.25; out += (long) slot; }
         }
         return out;
     }

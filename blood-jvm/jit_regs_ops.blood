@@ -1,0 +1,700 @@
+/// The instructions of the register compiler (`jit_regs.blood`), and the method it emits. `pc` is the instruction,
+/// `next` the one after it: stack slots are read in `pc`'s layout and written in `next`'s.
+namespace jvm
+
+/// The general register a result is made in: its home, or `rax` when it lives in its slot.
+/// @derived Intel SDM vol. 1 (registers)
+priv fn jr_gpr_for(dst: JitLoc) -> u8 { if jr_in_gpr(dst.home) { dst.home } else { RAX } }
+
+/// The `xmm` register a result is made in: its home, or `xmm0`.
+/// @derived Intel SDM vol. 1 (registers)
+priv fn jr_xmm_for(dst: JitLoc) -> u8 { if jr_in_xmm(dst.home) { jr_num(dst.home) } else { 0u8 } }
+
+/// `add` `sub` `imul` `and` `or` `xor` of the two top ints or longs.
+/// @derived JVMS §6.5.iadd; Intel SDM vol. 2
+priv fn jr_int_binary(mut g: JitRegs, pc: u64, next: u64, wide: bool, two: bool, opcode: u8) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    let r = jr_gpr_for(dst)
+    jr_to_gpr(mut g.out, r, a)
+    jr_rm(mut g.out, 0u8, wide, two, opcode, r, b)
+    if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+}
+
+/// `fadd` .. `ddiv`.
+/// @derived JVMS §6.5.dadd; Intel SDM vol. 2 (ADDSD)
+priv fn jr_float_binary(mut g: JitRegs, pc: u64, next: u64, double: bool, opcode: u8) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    let x = jr_xmm_for(dst)
+    jr_to_xmm(mut g.out, x, a)
+    jr_rm(mut g.out, if double { 0xf2u8 } else { 0xf3u8 }, false, true, opcode, x, b)
+    if x == 0u8 { jr_from_xmm(mut g.out, 0u8, dst) }
+}
+
+/// `idiv` `irem` `ldiv` `lrem`: a zero divisor leaves for the interpreter to throw, and `-1` avoids the fault x86
+/// raises for `MIN / -1`.
+/// @derived JVMS §6.5.idiv; Intel SDM vol. 2 (IDIV)
+priv fn jr_divide(mut g: JitRegs, pc: u64, next: u64, wide: bool, remainder: bool) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    jr_to_gpr(mut g.out, RCX, b)
+    if wide { g.out.push(0x48u8) }
+    emit(mut g.out, [0x85u8, 0xc9u8]) // test rcx, rcx
+    let nonzero = jcc_fwd(mut g.out, CC_NE)
+    jr_exit(mut g, pc, true)
+    let here = g.out.len()
+    patch_rel(mut g.out, nonzero, here)
+    jr_to_gpr(mut g.out, RAX, a)
+    if wide { g.out.push(0x48u8) }
+    emit(mut g.out, [0x83u8, 0xf9u8, 0xffu8]) // cmp rcx, -1
+    let ordinary = jcc_fwd(mut g.out, CC_NE)
+    if remainder {
+        emit(mut g.out, [0x31u8, 0xd2u8]) // xor edx, edx
+    } else {
+        if wide { g.out.push(0x48u8) }
+        emit(mut g.out, [0xf7u8, 0xd8u8]) // neg rax
+    }
+    let done = jmp_fwd(mut g.out)
+    let at = g.out.len()
+    patch_rel(mut g.out, ordinary, at)
+    if wide { g.out.push(0x48u8) }
+    g.out.push(0x99u8) // cdq / cqo
+    if wide { g.out.push(0x48u8) }
+    emit(mut g.out, [0xf7u8, 0xf9u8]) // idiv rcx
+    let end = g.out.len()
+    patch_rel(mut g.out, done, end)
+    jr_from_gpr(mut g.out, if remainder { RDX } else { RAX }, dst)
+}
+
+/// Shift by the int on top; `ext` picks `shl` (4), `shr` (5) or `sar` (7). x86 masks the count as Java does.
+/// @derived JVMS §6.5.ishl; Intel SDM vol. 2 (SAL/SAR/SHL/SHR)
+priv fn jr_shift(mut g: JitRegs, pc: u64, next: u64, wide: bool, ext: u8) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    jr_to_gpr(mut g.out, RCX, b)
+    let r = jr_gpr_for(dst)
+    jr_to_gpr(mut g.out, r, a)
+    rr(mut g.out, 0u8, wide, false, 0xd3u8, ext, r)
+    if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+}
+
+/// `ineg` .. `dneg`; a float flips its sign bit.
+/// @derived JVMS §6.5.fneg; Intel SDM vol. 2 (NEG, BTC)
+priv fn jr_negate(mut g: JitRegs, pc: u64, next: u64, t: u8) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 1u64, 0i32)
+    if t < JT_FLOAT {
+        let r = jr_gpr_for(dst)
+        jr_to_gpr(mut g.out, r, a)
+        rr(mut g.out, 0u8, t == JT_LONG, false, 0xf7u8, 3u8, r)
+        if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+    } else {
+        jr_to_gpr(mut g.out, RAX, a)
+        if t == JT_FLOAT {
+            emit(mut g.out, [0x35u8, 0u8, 0u8, 0u8, 0x80u8]) // xor eax, 0x80000000
+        } else {
+            emit(mut g.out, [0x48u8, 0x0fu8, 0xbau8, 0xf8u8, 0x3fu8]) // btc rax, 63
+        }
+        jr_from_gpr(mut g.out, RAX, dst)
+    }
+}
+
+/// `f2i` `f2l` `d2i` `d2l`: x86 gives the indefinite value for NaN and overflow, which leaves for the interpreter's
+/// saturated result. The result register is free at `pc`, so the exit sees nothing changed.
+/// @derived JVMS §2.8 floating-point to integer; Intel SDM vol. 2 (CVTTSD2SI)
+priv fn jr_truncate(mut g: JitRegs, pc: u64, next: u64, double: bool, wide: bool) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 1u64, 0i32)
+    let r = jr_gpr_for(dst)
+    jr_rm(mut g.out, if double { 0xf2u8 } else { 0xf3u8 }, wide, true, 0x2cu8, r, a)
+    if wide {
+        jr_imm(mut g.out, RCX, 0x8000000000000000u64, true)
+        rr(mut g.out, 0u8, true, false, 0x39u8, RCX, r) // cmp r, rcx
+    } else {
+        rr(mut g.out, 0u8, false, false, 0x81u8, 7u8, r) // cmp r, MIN
+        emit_u32(mut g.out, 0x80000000u32)
+    }
+    let fine = jcc_fwd(mut g.out, CC_NE)
+    jr_exit(mut g, pc, true)
+    let here = g.out.len()
+    patch_rel(mut g.out, fine, here)
+    if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+}
+
+/// `i2l` .. `i2s`.
+/// @derived JVMS §6.5.i2l; Intel SDM vol. 2 (MOVSXD, CVTSI2SD, CVTSS2SD)
+priv fn jr_convert(mut g: JitRegs, pc: u64, next: u64, op: u8) {
+    if op == 0x8bu8 || op == 0x8cu8 || op == 0x8eu8 || op == 0x8fu8 {
+        jr_truncate(mut g, pc, next, op >= 0x8eu8, op == 0x8cu8 || op == 0x8fu8)
+        return
+    }
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 1u64, 0i32)
+    if op == 0x85u8 || op == 0x88u8 {
+        let r = jr_gpr_for(dst)
+        jr_rm(mut g.out, 0u8, op == 0x85u8, false, if op == 0x85u8 { 0x63u8 } else { 0x8bu8 }, r, a) // movsxd / mov r32
+        if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+    } else if op == 0x86u8 || op == 0x87u8 || op == 0x89u8 || op == 0x8au8 {
+        let x = jr_xmm_for(dst)
+        rr(mut g.out, 0u8, false, true, 0x57u8, x, x) // xorps: no dependence on the old value
+        jr_rm(mut g.out, if op == 0x86u8 || op == 0x89u8 { 0xf3u8 } else { 0xf2u8 }, op >= 0x89u8, true, 0x2au8, x, a)
+        if x == 0u8 { jr_from_xmm(mut g.out, 0u8, dst) }
+    } else if op == 0x8du8 || op == 0x90u8 {
+        let x = jr_xmm_for(dst)
+        jr_rm(mut g.out, if op == 0x8du8 { 0xf3u8 } else { 0xf2u8 }, false, true, 0x5au8, x, a)
+        if x == 0u8 { jr_from_xmm(mut g.out, 0u8, dst) }
+    } else {
+        jr_to_gpr(mut g.out, RAX, a)
+        if op == 0x91u8 {
+            emit(mut g.out, [0x0fu8, 0xbeu8, 0xc0u8]) // movsx eax, al
+        } else if op == 0x92u8 {
+            emit(mut g.out, [0x0fu8, 0xb7u8, 0xc0u8]) // movzx eax, ax
+        } else {
+            emit(mut g.out, [0x0fu8, 0xbfu8, 0xc0u8]) // movsx eax, ax
+        }
+        jr_from_gpr(mut g.out, RAX, dst)
+    }
+}
+
+/// `lcmp` `fcmpl` `fcmpg` `dcmpl` `dcmpg` as a value.
+/// @derived JVMS §6.5.lcmp, fcmp<op>; Intel SDM vol. 2 (UCOMISD, SETcc)
+priv fn jr_compare(mut g: JitRegs, pc: u64, next: u64, op: u8) {
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 2u64, 0i32)
+    if op == 0x94u8 {
+        jr_to_gpr(mut g.out, RAX, a)
+        jr_rm(mut g.out, 0u8, true, false, 0x3bu8, RAX, b)
+        jit_compare_result(mut g.out, CC_G, CC_L)
+    } else {
+        jr_to_xmm(mut g.out, 0u8, a)
+        jr_rm(mut g.out, if op >= 0x97u8 { 0x66u8 } else { 0u8 }, false, true, 0x2eu8, 0u8, b)
+        g.out.push(0xb9u8) // mov ecx, what NaN gives
+        emit_u32(mut g.out, std.i32.cast_unsigned(if op == 0x95u8 || op == 0x97u8 { -1i32 } else { 1i32 }))
+        let nan = jcc_fwd(mut g.out, CC_P)
+        jit_compare_result(mut g.out, CC_A, CC_B)
+        let here = g.out.len()
+        patch_rel(mut g.out, nan, here)
+    }
+    jr_from_gpr(mut g.out, RCX, dst)
+}
+
+/// The jumps for `if<cond>` (0 `eq` .. 5 `le`) after `ucomiss`/`ucomisd`, where NaN compares as `-1` when
+/// `nan_less`, else as `1`: unordered sets ZF, PF and CF.
+/// @derived JVMS §6.5.fcmp<op>; Intel SDM vol. 2 (UCOMISS)
+priv fn jr_float_conds(cond: u8, nan_less: bool) -> Vec<u16> {
+    let taken: u16 = 0x100u16
+    let parity = CC_P.to_u16()
+    match cond {
+        0u8 => [parity, CC_E.to_u16() | taken]
+        1u8 => [parity | taken, CC_NE.to_u16() | taken]
+        2u8 => if nan_less { [CC_B.to_u16() | taken] } else { [parity, CC_B.to_u16() | taken] }
+        3u8 => if nan_less { [CC_AE.to_u16() | taken] } else { [CC_AE.to_u16() | taken, parity | taken] }
+        4u8 => if nan_less { [CC_A.to_u16() | taken] } else { [CC_A.to_u16() | taken, parity | taken] }
+        _ => if nan_less { [CC_BE.to_u16() | taken] } else { [parity, CC_BE.to_u16() | taken] }
+    }
+}
+
+/// A compare at `pc` whose result only the `if<cond>` at `next` reads: one compare and jump.
+/// @derived JVMS §6.5.lcmp, if<cond>; Intel SDM vol. 2 (CMP, UCOMISD, Jcc)
+priv fn jr_fused_compare(mut g: JitRegs, code: [u8], pc: u64, next: u64) {
+    let op = code[pc]
+    let cond = code[next] - 0x99u8
+    let d = jr_depth(g, pc)
+    let a = jr_stack(g, pc, d - 2u64, 0i32)
+    let b = jr_stack(g, pc, d - 1u64, 0i32)
+    let conds: Vec<u16> = []
+    if op == 0x94u8 {
+        let r = if jr_in_gpr(a.home) { a.home } else { RAX }
+        jr_to_gpr(mut g.out, r, a)
+        jr_rm(mut g.out, 0u8, true, false, 0x3bu8, r, b)
+        let ccs: [u8; 6] = [CC_E, CC_NE, CC_L, CC_GE, CC_G, CC_LE]
+        conds.push(ccs[cond.to_u64()].to_u16() | 0x100u16)
+    } else {
+        let x = if jr_in_xmm(a.home) { jr_num(a.home) } else { 0u8 }
+        jr_to_xmm(mut g.out, x, a)
+        jr_rm(mut g.out, if op >= 0x97u8 { 0x66u8 } else { 0u8 }, false, true, 0x2eu8, x, b)
+        conds = jr_float_conds(cond, op == 0x95u8 || op == 0x97u8)
+    }
+    let target = jit_target(code, next, read_be_i16(code, next + 1u64))
+    jr_branch(mut g, conds.view_of(), next, target)
+}
+
+/// `if<cond>`, `if_icmp<cond>`, `if_acmp<cond>`, `ifnull`, `ifnonnull`, `goto`, `goto_w`.
+/// @derived JVMS §6.5.if_icmp<cond>; Intel SDM vol. 2 (TEST, CMP, Jcc)
+priv fn jr_if(mut g: JitRegs, code: [u8], pc: u64) {
+    let op = code[pc]
+    let d = jr_depth(g, pc)
+    let ccs: [u8; 6] = [CC_E, CC_NE, CC_L, CC_GE, CC_G, CC_LE]
+    let cc: u8 = 0xffu8
+    if (op >= 0x99u8 && op <= 0x9eu8) || op == 0xc6u8 || op == 0xc7u8 {
+        let a = jr_stack(g, pc, d - 1u64, 0i32)
+        if jr_in_gpr(a.home) {
+            rr(mut g.out, 0u8, false, false, 0x85u8, a.home, a.home) // test r32, r32
+        } else {
+            mem(mut g.out, 0u8, false, false, 0x83u8, 7u8, a.base, a.disp + 8i32) // cmp dword, 0
+            g.out.push(0u8)
+        }
+        cc = if op == 0xc6u8 { CC_E } else if op == 0xc7u8 { CC_NE } else { ccs[(op - 0x99u8).to_u64()] }
+    } else if op >= 0x9fu8 && op <= 0xa6u8 {
+        let a = jr_stack(g, pc, d - 2u64, 0i32)
+        let b = jr_stack(g, pc, d - 1u64, 0i32)
+        let r = if jr_in_gpr(a.home) { a.home } else { RAX }
+        jr_to_gpr(mut g.out, r, a)
+        jr_rm(mut g.out, 0u8, false, false, 0x3bu8, r, b)
+        cc = if op == 0xa5u8 { CC_E } else if op == 0xa6u8 { CC_NE } else { ccs[(op - 0x9fu8).to_u64()] }
+    }
+    let target = jit_target(code, pc, if op == 0xc8u8 { read_be_i32(code, pc + 1u64) } else { read_be_i16(code, pc + 1u64) })
+    let conds: Vec<u16> = [if cc == 0xffu8 { 0x1ffu16 } else { cc.to_u16() | 0x100u16 }]
+    jr_branch(mut g, conds.view_of(), pc, target)
+}
+
+/// `tableswitch` and `lookupswitch` as compares; false (left to the interpreter) past 64 cases.
+/// @derived JVMS §6.5.tableswitch; Intel SDM vol. 2 (CMP, Jcc)
+priv fn jr_switch(mut g: JitRegs, code: [u8], pc: u64) -> bool {
+    let base = (pc + 4u64) / 4u64 * 4u64
+    let table = code[pc] == 0xaau8
+    let low = if table { read_be_i32(code, base + 4u64) } else { 0i32 }
+    let count = if table { (read_be_i32(code, base + 8u64).to_i64() - low.to_i64() + 1i64).to_u64() } else { read_be_i32(code, base + 4u64).to_u64() }
+    if count > 64u64 { return false }
+    let d = jr_depth(g, pc)
+    let key = jr_stack(g, pc, d - 1u64, 0i32)
+    let r = if jr_in_gpr(key.home) { key.home } else { RAX }
+    jr_to_gpr(mut g.out, r, key)
+    let hit: Vec<u16> = [CC_E.to_u16() | 0x100u16]
+    for i in 0u64..count {
+        let at = if table { base + 12u64 + i * 4u64 } else { base + 12u64 + i * 8u64 }
+        let value = if table { std.i32.wrapping_add(low, i.to_i32()) } else { read_be_i32(code, at - 4u64) }
+        rr(mut g.out, 0u8, false, false, 0x81u8, 7u8, r) // cmp r32, value
+        emit_u32(mut g.out, std.i32.cast_unsigned(value))
+        jr_branch(mut g, hit.view_of(), pc, jit_target(code, pc, read_be_i32(code, at)))
+    }
+    let always: Vec<u16> = [0x1ffu16]
+    jr_branch(mut g, always.view_of(), pc, jit_target(code, pc, read_be_i32(code, base)))
+    true
+}
+
+/// `pop` .. `swap`: the values taken go through scratch registers to where the layout after puts them.
+/// @derived JVMS §6.5.dup_x2; Intel SDM vol. 2 (MOV, MOVQ)
+priv fn jr_shuffle(mut g: JitRegs, pc: u64, next: u64, op: u8) {
+    let d = jr_depth(g, pc)
+    let ms = g.flow.max_stack
+    let types: Vec<u8> = []
+    for j in 0u64..d { types.push(g.flow.stack.view_of()[pc * ms + j]) }
+    let (k, back) = jt_shuffle(op, types.view_of())
+    let scratch: [u8; 4] = [RAX, RCX, RDX, RSI]
+    let moves: Vec<bool> = []
+    let needed: Vec<bool> = [false, false, false, false]
+    for p in 0u64..back.len() {
+        let v = back.view_of()[p].to_u64()
+        let from = jr_stack(g, pc, d - k + v, 0i32)
+        let to = jr_stack(g, next, d - k + p, 0i32)
+        let still = p == v && from.home == to.home
+        moves.push(!still)
+        if !still { needed[v] = true }
+    }
+    for v in 0u64..k {
+        if needed.view_of()[v] {
+            let from = jr_stack(g, pc, d - k + v, 0i32)
+            jr_to_gpr(mut g.out, scratch[v], from)
+        }
+    }
+    for p in 0u64..back.len() {
+        if moves.view_of()[p] {
+            let to = jr_stack(g, next, d - k + p, 0i32)
+            jr_from_gpr(mut g.out, scratch[back.view_of()[p].to_u64()], to)
+        }
+    }
+}
+
+/// `jit_math_kind`'s `Math` methods on registers.
+/// @derived java/lang/Math; Intel SDM vol. 2 (CMOVcc, SQRTSD)
+priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
+    let d = jr_depth(g, pc)
+    if kind <= 4i32 {
+        let wide = kind == 2i32 || kind == 4i32
+        let a = jr_stack(g, pc, d - 2u64, 0i32)
+        let b = jr_stack(g, pc, d - 1u64, 0i32)
+        let dst = jr_stack(g, next, d - 2u64, 0i32)
+        let r = jr_gpr_for(dst)
+        jr_to_gpr(mut g.out, r, a)
+        jr_rm(mut g.out, 0u8, wide, false, 0x3bu8, r, b)
+        jr_rm(mut g.out, 0u8, wide, true, if kind <= 2i32 { 0x4cu8 } else { 0x4fu8 }, r, b) // cmovl / cmovg
+        if r == RAX { jr_from_gpr(mut g.out, RAX, dst) }
+        return
+    }
+    let a = jr_stack(g, pc, d - 1u64, 0i32)
+    let dst = jr_stack(g, next, d - 1u64, 0i32)
+    if kind <= 6i32 {
+        let wide = kind == 6i32
+        jr_to_gpr(mut g.out, RCX, a)
+        rr(mut g.out, 0u8, wide, false, 0x8bu8, RAX, RCX)
+        rr(mut g.out, 0u8, wide, false, 0xf7u8, 3u8, RAX) // neg
+        rr(mut g.out, 0u8, wide, true, 0x48u8, RAX, RCX) // cmovs: the negation is negative
+        jr_from_gpr(mut g.out, RAX, dst)
+    } else if kind <= 8i32 {
+        jr_to_gpr(mut g.out, RAX, a)
+        if kind == 7i32 {
+            emit(mut g.out, [0x25u8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8]) // and eax, 0x7fffffff
+        } else {
+            emit(mut g.out, [0x48u8, 0x0fu8, 0xbau8, 0xf0u8, 0x3fu8]) // btr rax, 63
+        }
+        jr_from_gpr(mut g.out, RAX, dst)
+    } else {
+        let x = jr_xmm_for(dst)
+        jr_rm(mut g.out, 0xf2u8, false, true, 0x51u8, x, a)
+        if x == 0u8 { jr_from_xmm(mut g.out, 0u8, dst) }
+    }
+}
+
+/// `*return`: into the compiled caller's stack, or leave when the interpreter owns the frame below. Nothing reads
+/// the locals of a frame that returns, so only its stack is written.
+/// @derived JVMS §6.5.return; Intel SDM vol. 2
+priv fn jr_return(mut g: JitRegs, pc: u64, value: bool) {
+    let d = jr_depth(g, pc)
+    mem(mut g.out, 0u8, true, false, 0x83u8, 7u8, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    g.out.push(0u8)
+    let deeper = jcc_fwd(mut g.out, CC_NE)
+    jr_spill(mut g, pc, 0u64, d, 0i32, true, false)
+    if d != 0u64 { bump(mut g.out, d.to_i32()) }
+    let to = g.epilogue
+    emit_exit(mut g.out, pc, to)
+    let here = g.out.len()
+    patch_rel(mut g.out, deeper, here)
+    let t: u8 = if value { jr_stack(g, pc, d - 1u64, 0i32).t } else { JT_TOP }
+    if value {
+        let v = jr_stack(g, pc, d - 1u64, 0i32)
+        jr_to_gpr(mut g.out, RSI, v)
+    }
+    ctx_step(mut g.out, CTX_DEPTH, true)
+    jit_record(mut g.out)
+    load64(mut g.out, TOP, RAX, 24i32)
+    if value {
+        store64(mut g.out, RSI, TOP, 8i32)
+        store_imm(mut g.out, true, TOP, 0i32, t.to_i32())
+        bump(mut g.out, 1i32)
+    }
+    load64(mut g.out, LOCALS, RAX, 8i32)
+    load32(mut g.out, RCX, RAX, 16i32)
+    store64(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
+    emit(mut g.out, [0xffu8, 0x20u8]) // jmp [rax]
+}
+
+/// A baseline template that leaves the registers alone (arrays, fields, statics, type checks): its `pops`
+/// operands go to their slots, its exits first write everything else, and its results come back into registers.
+/// `which` is 0 for an array instruction, 1 a field, 2 a static, 3 a type check.
+/// @derived JVMS §6.5 getfield, iaload, checkcast
+priv fn jr_template(mut g: JitRegs, code: [u8], pc: u64, next: u64, pops: u64, site: JitSite, which: u8) {
+    let op = code[pc]
+    let d = jr_depth(g, pc)
+    let after = jr_depth(g, next)
+    let over = jmp_fwd(mut g.out)
+    let stub = g.out.len()
+    jr_spill(mut g, pc, 0u64, d - pops, (d * 16u64).to_i32(), true, true)
+    let leave = jmp_fwd(mut g.out)
+    let to = g.epilogue
+    patch_rel(mut g.out, leave, to)
+    let here = g.out.len()
+    patch_rel(mut g.out, over, here)
+    jr_spill(mut g, pc, d - pops, d, 0i32, false, false)
+    if d != 0u64 { bump(mut g.out, d.to_i32()) }
+    if which == 0u8 {
+        if op == 0xbeu8 { jit_array_length(mut g.out, pc, stub) } else if op <= 0x35u8 { jit_array_load(mut g.out, op, pc, stub) } else { jit_array_store(mut g.out, op, pc, stub) }
+    } else if which == 1u8 {
+        jit_field(mut g.out, op == 0xb5u8, site, stub)
+    } else if which == 2u8 {
+        jit_static(mut g.out, op == 0xb3u8, site, stub)
+    } else {
+        jit_type(mut g.out, op == 0xc1u8, site, stub)
+    }
+    if after != 0u64 { bump(mut g.out, 0i32 - after.to_i32()) }
+    jr_fill(mut g, next, d - pops, after)
+}
+
+/// A call into compiled code through the baseline's template: everything goes to its slot first, and comes back
+/// after, since the callee uses the same registers.
+/// @derived JVMS §6.5 invoke, §2.6 frames
+priv fn jr_call(mut g: JitRegs, op: u8, site: JitSite, pc: u64, next: u64, locals: u64) {
+    let d = jr_depth(g, pc)
+    let after = jr_depth(g, next)
+    jr_spill(mut g, pc, 0u64, d, 0i32, false, true)
+    if d != 0u64 { bump(mut g.out, d.to_i32()) }
+    let to = g.epilogue
+    jit_call(mut g.out, op, site, locals, to)
+    if after != 0u64 { bump(mut g.out, 0i32 - after.to_i32()) }
+    jr_fill(mut g, next, 0u64, after)
+    jr_reload_locals(mut g)
+}
+
+/// `iinc` of local `idx`.
+/// @derived JVMS §6.5.iinc; Intel SDM vol. 2 (ADD)
+priv fn jr_iinc(mut g: JitRegs, idx: u64, by: i32) {
+    let at = jr_local(g, idx, JT_INT)
+    if jr_in_gpr(at.home) {
+        rr(mut g.out, 0u8, false, false, 0x81u8, 0u8, at.home)
+        g.clean[idx] = false
+    } else {
+        mem(mut g.out, 0u8, false, false, 0x81u8, 0u8, LOCALS, at.disp + 8i32)
+    }
+    emit_u32(mut g.out, std.i32.cast_unsigned(by))
+}
+
+/// Load or store local `idx` (`store` false loads).
+/// @derived JVMS §6.5.iload, istore
+priv fn jr_local_op(mut g: JitRegs, pc: u64, next: u64, idx: u64, store: bool) {
+    let d = jr_depth(g, pc)
+    if store {
+        let src = jr_stack(g, pc, d - 1u64, 0i32)
+        let dst = jr_local(g, idx, src.t)
+        jr_move(mut g.out, src, dst)
+        if dst.home != JR_MEMORY { g.clean[idx] = false }
+    } else {
+        let dst = jr_stack(g, next, d, 0i32)
+        let src = jr_local(g, idx, dst.t)
+        jr_move(mut g.out, src, dst)
+    }
+}
+
+/// The payload bits `iconst` .. `sipush` push, or `std.u64.MAX` for any other instruction.
+/// @derived JVMS §6.5.iconst_<i>, fconst_<f>, dconst_<d>
+priv fn jr_constant_bits(code: [u8], pc: u64) -> u64 {
+    let op = code[pc]
+    if op == 0x01u8 || op == 0x09u8 || op == 0x0bu8 || op == 0x0eu8 { return 0u64 }
+    if op >= 0x02u8 && op <= 0x08u8 { return std.i32.cast_unsigned(op.to_i32() - 3i32).to_u64() }
+    if op == 0x0au8 { return 1u64 }
+    if op == 0x0cu8 { return 0x3f800000u64 }
+    if op == 0x0du8 { return 0x40000000u64 }
+    if op == 0x0fu8 { return 0x3ff0000000000000u64 }
+    if op == 0x10u8 { return std.i32.cast_unsigned(code[pc + 1u64].to_i8().to_i32()).to_u64() }
+    if op == 0x11u8 { return std.i32.cast_unsigned(read_be_i16(code, pc + 1u64)).to_u64() }
+    std.u64.MAX
+}
+
+/// The instructions compiled on registers. False when the instruction is not one of them.
+/// @derived JVMS §6.5 instructions
+priv fn jr_native(mut g: JitRegs, code: [u8], pc: u64, next: u64) -> bool {
+    let op = code[pc]
+    if op == 0x00u8 { return true }
+    if op <= 0x11u8 {
+        let dst = jr_stack(g, next, jr_depth(g, pc), 0i32)
+        jr_const(mut g.out, dst, jr_constant_bits(code, pc))
+        return true
+    }
+    let idx = jr_local_index(code, pc)
+    if op == 0xc4u8 {
+        let inner = code[pc + 1u64]
+        if inner == 0x84u8 {
+            jr_iinc(mut g, idx, read_be_i16(code, pc + 4u64))
+        } else if (inner >= 0x15u8 && inner <= 0x19u8) || (inner >= 0x36u8 && inner <= 0x3au8) {
+            jr_local_op(mut g, pc, next, idx, inner >= 0x36u8)
+        } else {
+            return false
+        }
+        return true
+    }
+    if op >= 0x15u8 && op <= 0x2du8 && idx != std.u64.MAX {
+        jr_local_op(mut g, pc, next, idx, false)
+        return true
+    }
+    if op >= 0x36u8 && op <= 0x4eu8 && idx != std.u64.MAX {
+        jr_local_op(mut g, pc, next, idx, true)
+        return true
+    }
+    if op == 0x84u8 {
+        jr_iinc(mut g, idx, code[pc + 2u64].to_i8().to_i32())
+        return true
+    }
+    if op >= 0x57u8 && op <= 0x5fu8 {
+        jr_shuffle(mut g, pc, next, op)
+        return true
+    }
+    if op >= 0x60u8 && op <= 0x83u8 { return jr_arith(mut g, pc, next, op) }
+    if op >= 0x85u8 && op <= 0x93u8 {
+        jr_convert(mut g, pc, next, op)
+        return true
+    }
+    if op >= 0x94u8 && op <= 0x98u8 {
+        let fuse = next < code.len() && code[next] >= 0x99u8 && code[next] <= 0x9eu8 && !g.flow.join.view_of()[next] && g.flow.depth.view_of()[next] != JT_UNREACHED
+        if fuse {
+            g.skip[next] = true
+            jr_fused_compare(mut g, code, pc, next)
+        } else {
+            jr_compare(mut g, pc, next, op)
+        }
+        return true
+    }
+    if (op >= 0x99u8 && op <= 0xa7u8) || (op >= 0xc6u8 && op <= 0xc8u8) {
+        jr_if(mut g, code, pc)
+        return true
+    }
+    if op == 0xaau8 || op == 0xabu8 { return jr_switch(mut g, code, pc) }
+    false
+}
+
+/// `iadd` .. `lxor`. False for `frem`/`drem`.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
+priv fn jr_arith(mut g: JitRegs, pc: u64, next: u64, op: u8) -> bool {
+    let t = (op - 0x60u8) % 4u8
+    let wide = t == JT_LONG
+    if op <= 0x73u8 {
+        let which = (op - 0x60u8) / 4u8 // add sub mul div rem
+        if t >= JT_FLOAT {
+            if which == 4u8 { return false }
+            let opcodes: [u8; 4] = [0x58u8, 0x5cu8, 0x59u8, 0x5eu8]
+            jr_float_binary(mut g, pc, next, t == JT_DOUBLE, opcodes[which.to_u64()])
+        } else if which == 0u8 {
+            jr_int_binary(mut g, pc, next, wide, false, 0x03u8)
+        } else if which == 1u8 {
+            jr_int_binary(mut g, pc, next, wide, false, 0x2bu8)
+        } else if which == 2u8 {
+            jr_int_binary(mut g, pc, next, wide, true, 0xafu8)
+        } else {
+            jr_divide(mut g, pc, next, wide, which == 4u8)
+        }
+        return true
+    }
+    if op <= 0x77u8 {
+        jr_negate(mut g, pc, next, (op - 0x74u8) % 4u8)
+        return true
+    }
+    let long = (op - 0x78u8) % 2u8 == 1u8
+    if op <= 0x7du8 {
+        let exts: [u8; 3] = [4u8, 7u8, 5u8] // shl sar shr
+        jr_shift(mut g, pc, next, long, exts[((op - 0x78u8) / 2u8).to_u64()])
+        return true
+    }
+    let opcodes: [u8; 3] = [0x23u8, 0x0bu8, 0x33u8] // and or xor
+    jr_int_binary(mut g, pc, next, long, false, opcodes[((op - 0x7eu8) / 2u8).to_u64()])
+    true
+}
+
+/// One instruction. True when the interpreter may enter there: false for those that always leave.
+/// @derived JVMS §6.5 instructions
+priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, has_site: bool, locals: u64) -> bool {
+    let op = code[pc]
+    let next = pc + len
+    if op >= 0xacu8 && op <= 0xb1u8 {
+        jr_return(mut g, pc, op != 0xb1u8)
+        return false
+    }
+    if has_site {
+        if site.kind == SITE_CONST {
+            let dst = jr_stack(g, next, jr_depth(g, pc), 0i32)
+            jr_const(mut g.out, dst, site.bits)
+        } else if site.kind == SITE_MATH {
+            jr_math(mut g, pc, next, site.tag)
+        } else if site.kind == SITE_CALL {
+            jr_call(mut g, op, site, pc, next, locals)
+        } else if site.kind == SITE_FIELD {
+            jr_template(mut g, code, pc, next, if op == 0xb5u8 { 2u64 } else { 1u64 }, site, 1u8)
+        } else if site.kind == SITE_STATIC {
+            jr_template(mut g, code, pc, next, if op == 0xb3u8 { 1u64 } else { 0u64 }, site, 2u8)
+        } else {
+            jr_template(mut g, code, pc, next, 1u64, site, 3u8)
+        }
+        return true
+    }
+    if jr_native(mut g, code, pc, next) { return true }
+    if (op >= 0x2eu8 && op <= 0x35u8) || (op >= 0x4fu8 && op <= 0x56u8 && op != 0x53u8) || op == 0xbeu8 {
+        let pops: u64 = if op == 0xbeu8 { 1u64 } else if op <= 0x35u8 { 2u64 } else { 3u64 }
+        jr_template(mut g, code, pc, next, pops, site, 0u8)
+        return true
+    }
+    jr_exit(mut g, pc, false)
+    false
+}
+
+/// The way in at `pc`: values from their slots into registers, then its code.
+/// @derived JVMS §2.6 frames; Intel SDM vol. 2 (LEA)
+priv fn jr_entry_stub(mut g: JitRegs, pc: u64) {
+    let d = jr_depth(g, pc)
+    if d != 0u64 { bump(mut g.out, 0i32 - d.to_i32()) }
+    jr_fill(mut g, pc, 0u64, d)
+    emit(mut g.out, [0x48u8, 0x8du8, 0x15u8]) // lea rdx, [rip + code]
+    let at = g.out.len()
+    emit_u32(mut g.out, 0u32)
+    let label = g.labels.view_of()[pc].to_u64()
+    patch_rel(mut g.out, at, label)
+    let leave = jmp_fwd(mut g.out)
+    let to = g.reload
+    patch_rel(mut g.out, leave, to)
+}
+
+/// Compile a method on registers and install it: its handle, or 0 when the baseline must compile it.
+/// @derived JVMS §6.5 instructions; Intel SDM vol. 2
+fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow) -> u32 needs { AotBridgeC } {
+    let n = code.len()
+    let ml = flow.max_locals
+    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), flow: move flow, homes: [], gstack: [], xstack: [], labels: [], fixes: [], clean: [], epilogue: 0u64, reload: 0u64, skip: [] }
+    jr_allocate(code, mut g)
+    emit_prologue(mut g.out)
+    g.epilogue = g.out.len()
+    emit_epilogue(mut g.out)
+    g.reload = g.out.len()
+    for i in 0u64..ml {
+        let home = g.homes.view_of()[i]
+        if home != JR_MEMORY {
+            let at = jr_local(g, i, if jr_in_xmm(home) { JT_DOUBLE } else { JT_LONG })
+            jr_fill_one(mut g.out, at)
+        }
+    }
+    emit(mut g.out, [0xffu8, 0xe2u8]) // jmp rdx
+    let entries: Vec<u32> = []
+    let wanted: Vec<bool> = []
+    for _ in 0u64..n {
+        g.labels.push(JIT_NOT_NATIVE)
+        g.skip.push(false)
+        entries.push(JIT_NOT_NATIVE)
+        wanted.push(false)
+    }
+    let starts: Vec<u64> = []
+    let pc: u64 = 0u64
+    let next_site: u64 = 0u64
+    while pc < n {
+        let len = jit_insn_len(code, pc)
+        if len == 0u64 || pc + len > n { return 0u32 }
+        while next_site < sites.len() && sites[next_site].pc < pc { next_site += 1u64 }
+        if g.flow.depth.view_of()[pc] != JT_UNREACHED && !g.skip.view_of()[pc] {
+            g.labels[pc] = g.out.len().to_u32()
+            starts.push(pc)
+            if g.flow.join.view_of()[pc] {
+                for i in 0u64..ml { g.clean[i] = false }
+            }
+            let has_site = next_site < sites.len() && sites[next_site].pc == pc
+            let site = if has_site { sites[next_site] } else { JitSite { pc, kind: 0u8, cell: 0u64, argc: 0u64, wide: 0u64, tag: 0i32, bits: 0u64 } }
+            wanted[pc] = jr_insn(mut g, code, pc, len, site, has_site, ml)
+        }
+        pc += len
+    }
+    let to = g.epilogue
+    emit_exit(mut g.out, n, to)
+    let fixes = std.mem.take(mut g.fixes)
+    for f in fixes.view_of() {
+        let label = g.labels.view_of()[f.target]
+        if label == JIT_NOT_NATIVE { return 0u32 }
+        patch_rel(mut g.out, f.at, label.to_u64())
+    }
+    for s in starts.view_of() {
+        if wanted.view_of()[s] {
+            entries[s] = g.out.len().to_u32()
+            jr_entry_stub(mut g, s)
+        }
+    }
+    let call_entry = if entries.view_of()[0u64] != JIT_NOT_NATIVE { entries.view_of()[0u64] } else { g.out.len().to_u32() }
+    if entries.view_of()[0u64] == JIT_NOT_NATIVE { jr_entry_stub(mut g, 0u64) }
+    jit_drop_short_entries(starts.view_of(), mut entries)
+    AotBridgeC.jit_install(g.out.view_of(), entries.view_of(), call_entry)
+}

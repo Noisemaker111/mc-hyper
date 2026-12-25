@@ -116,6 +116,18 @@ Then arithmetic reads locals directly (`load; load; op` no longer copies both on
 
 How far threads alone can go: stock HotSpot on the same server and host (load ~15, one run each) took 49.6 s from launch to `Done` on 8 CPUs (72 CPU s) and 95.9 s pinned to 1 CPU (62.5 CPU s), about 2x from cores. The busy host may understate it.
 
+Register compiler, first wave (2026-12-25, OVH 8-core, load 8-12 with other jobs): hot methods now compile with values kept in registers (`jit_types.blood`, `jit_regs.blood`, `jit_regs_ops.blood`) instead of one template per instruction; calls, fields, arrays and type checks still run the baseline's templates on the interpreter's slots, and every exit writes registers back with their tags. Three alternating rounds against the trunk build before it:
+
+| What | Trunk | Register compiler |
+|---|---|---|
+| double-math loop with small static calls, ns per iteration | 215 / 179 / 109 | 110 / 82 / 65 |
+| `Bench` arith, ns/op | 14 / 12 / 12 | 1 / 2 / 1 |
+| `Bench` static / virtual / interface call | 17-21 / 18-23 / 24-35 | 10-11 / 13-18 / 18-27 |
+| `Bench` field / static field / array | 9-13 / 6-7 / 13 | 5-8 / 5 / 5-9 |
+| `Blocks.rebuildCache` (real 1.21.1 server jar, after `Bootstrap.bootStrap`), seconds per pass, one run each side by side | 41.4 / 37.2 / 45.2 | 43.6 / 43.4 / 46.8 |
+
+HotSpot runs the same `rebuildCache` in 0.43-0.74 s per pass. That routine is not bound by arithmetic: the register compiler does not speed it up. 13/13 conformance programs (14 runs, a new case over NaN compares, long and double stack shuffles, saturating casts and division edges) and 23/23 unit tests match with compiling forced on the first call.
+
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
 | What | Exact input | Before | After |
