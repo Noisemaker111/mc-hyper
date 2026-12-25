@@ -12,6 +12,9 @@ pub enum HostStep {
     Invoke { is_static: bool, class_name: str, method: str, descriptor: str, args: Vec<JvmVal>, saved: Vec<u64> }
     /// Construct an object; `resume` receives its reference.
     Construct { class_name: str, descriptor: str, args: Vec<JvmVal>, saved: Vec<u64> }
+    /// A native about to block for `nanos`: only its Java thread sleeps, so the others keep running, then `resume`.
+    /// Every Java thread shares one OS thread, so blocking inside the library would stop them all.
+    Sleep { nanos: u64, saved: Vec<u64> }
 }
 
 pub service HostLibs default HostLibs.None {
@@ -93,6 +96,14 @@ priv fn run_host_native_body(
                     result = .Some(.Ref { id: host_construct(mut vm, cls, desc, call.view_of(), sp, local_base)? })
                 } catch {
                     err => if thrown is .None { thrown = .Some(move err) }
+                }
+            }
+            .Sleep { nanos, saved: keep } => {
+                for v in keep.view_of() { saved.push(v) }
+                if vm.state.green.current == 0u32 {
+                    AotBridgeC.green_idle_ns(nanos)
+                } else {
+                    green_block(mut vm, .Sleep { until: std.perf.now_ns() + nanos }, sp, local_base)
                 }
             }
         }
