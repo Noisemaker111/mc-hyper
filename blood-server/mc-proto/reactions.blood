@@ -458,11 +458,38 @@ priv fn fullness(host: WorldHost, pos: mc_world.BlockPos) -> (f64, u64) {
     (filled, host.block_entities.entries[at].slots.len())
 }
 
+/// How far through its book a lectern lies open: 1 at the first page, 15 at the last.
+///
+/// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getRedstoneSignal
+priv fn lectern_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    let .Some(at) = host.block_entities.get_index(pos) else { return 0 }
+    let book: ItemStack = host.block_entities.entries[at].slots[0]
+    if book.is_empty() { return 0 }
+    let pages: i32 = page_count(host.books, book)
+    let read: f32 = if pages > 1 { host.block_entities.entries[at].page.to_f32() / (pages.to_f32() - 1.0f32) } else { 1.0f32 }
+    std.f64.floor((read * 14.0f32).to_f64()).to_i32() + 1
+}
+
+/// How many of a crafter's slots hold something. Slots a player has shut would count too, but
+/// the server does not keep which those are yet.
+///
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.getRedstoneSignal
+priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    let .Some(at) = host.block_entities.get_index(pos) else { return 0 }
+    let held: i32 = 0
+    for slot in host.block_entities.entries[at].slots.view_of() {
+        if !slot.is_empty() { held += 1 }
+    }
+    held
+}
+
 /// What a comparator reads off a block that gives it something to read.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getAnalogOutputSignal
 priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i32 {
-    if block_entity_kind_for_state(state) is .Some(_) {
+    if update_kind(state) == ACTS_LECTERN { return lectern_signal(host, pos) }
+    if block_entity_kind_for_state(state) is .Some(kind) {
+        if kind == .Crafter { return crafter_signal(host, pos) }
         let (filled, slots) = fullness(host, pos)
         let half: str = shape_prop(state, "type")
         if half == "left" || half == "right" {

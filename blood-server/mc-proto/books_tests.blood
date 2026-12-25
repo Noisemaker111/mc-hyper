@@ -61,3 +61,22 @@ test "a written book copies twice and stays in the grid" {
     let again = [second, quill(), ItemStack.empty(), ItemStack.empty()]
     assert special_result(again, 2u64).is_none()
 }
+
+test "a comparator reads a lectern by its page and a crafter by its filled slots" {
+    let host = WorldHost.generate(0, 1u64)
+    let pos = mc_world.BlockPos { x: 4, y: 100, z: 4 }
+    let book = host.books.edited(quill(), BookEdit { slot: 0, pages: ["a", "b", "c", "d"], title: .None }, "Steve") ?? ItemStack.empty()
+    let at: u64 = host.block_entities.ensure_at(pos, .Lectern)
+    let read: Vec<i32> = [analog_signal(host, pos, LECTERN_FIRST)]
+    host.block_entities.entries[at].slots[0] = book
+    for page in 0i32..4i32 {
+        host.block_entities.entries[at].page = page
+        read.push(analog_signal(host, pos, LECTERN_FIRST))
+    }
+    let beside = mc_world.BlockPos { x: 6, y: 100, z: 4 }
+    let crafter: u64 = host.block_entities.ensure_at(beside, .Crafter)
+    for slot in 0u64..3u64 { host.block_entities.entries[crafter].slots[slot] = quill() }
+    read.push(crafter_signal(host, beside))
+    host.release()
+    assert read == [0, 1, 5, 10, 15, 3]
+}
