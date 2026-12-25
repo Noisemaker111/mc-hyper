@@ -313,6 +313,18 @@ priv fn play_763_to_762(name: str, mut d: Doc, root: u32) {
     }
 }
 
+/// Whether a chest or shulker box is told to show what it already shows.
+priv fn lid_unchanged(mut s: Session, d: Doc, root: u32) -> bool {
+    let block = d.num(root, "blockId")
+    if block != 177 && block != 344 && block != 411 && !(block >= 613 && block <= 629) { return false }
+    let .Some(at) = d.find(root, "location") else { return false }
+    let place = "${d.num(at, "x")} ${d.num(at, "y")} ${d.num(at, "z")}"
+    let shows = d.num(root, "byte2")
+    let was = s.lids.lookup(place) ?? 0
+    s.lids.insert(place, shows)
+    was == shows
+}
+
 priv fn never_forwarded(name: str) -> bool {
     let list = [
         "statistics",
@@ -378,6 +390,8 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     let d = x.doc
     let root = x.root
+    // Before 1.17 a lid is told only when its viewers change.
+    if low_world(t.proto) && name == "block_action" && lid_unchanged(mut s, d, root) { return }
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
     if book_down(t, mut s, name) {
         s.translated += 1
