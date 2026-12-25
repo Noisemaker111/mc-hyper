@@ -31,6 +31,7 @@ pub enum ClientAction {
     AbortDig { sequence: i32 },
     FinishDig { pos: mc_world.BlockPos, sequence: i32 },
     DropHeldItem { drop_all: bool },
+    SwingArm { offhand: bool },
     PlaceBlock { clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32 },
     ContainerClick { pkt: ClickContainerPacket },
     ContainerButtonClick { window_id: u8, button_id: u8 },
@@ -65,6 +66,9 @@ pub struct ConnState {
     pub pitch: f32
     pub on_ground: bool
     pub sneaking: bool
+    /// What watchers were last told this player holds and whether they sneak.
+    pub shown_held: ItemStack
+    pub shown_sneaking: bool
     pub last_sent_x: f64
     pub last_sent_y: f64
     pub last_sent_z: f64
@@ -211,6 +215,8 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         pitch: 0.0f32,
         on_ground: true,
         sneaking: false,
+        shown_held: ItemStack.empty(),
+        shown_sneaking: false,
         last_sent_x: spawn_x,
         last_sent_y: spawn_y,
         last_sent_z: spawn_z,
@@ -850,9 +856,12 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (_entity, p1) = read_varint(payload, 0u64)?
         let (action, _p2) = read_varint(payload, p1)?
         if action == 0 || action == 1 { conn.sneaking = action == 0 }
+    } else if packet_id == C2S_SWING_ARM {
+        let (hand, _end) = read_varint(payload, 0u64)?
+        actions.push(ClientAction.SwingArm { offhand: hand == 1 })
     }
     // Benign Play C2S packets (0x0A ClientInformation, 0x12 CustomPayload, 0x22 PlayerAbilities,
-    // 0x36 SwingArm, etc.) are accepted cleanly without disconnecting.
+    // etc.) are accepted cleanly without disconnecting.
 }
 
 /// Decodes all buffered frames on `conn.rx` and collects any cross-player `actions`.
@@ -1198,6 +1207,9 @@ pub fn dispatch_client_actions(
                 let enforce_harvest: bool = gm == 0 && (had_start_dig || (held_id >= ITEM_WOODEN_SWORD && held_id <= ITEM_DIAMOND_AXE))
                 complete_block_break(mut slots, actor_idx, pos, sequence, held_id, enforce_harvest, mut host)
             },
+            ClientAction.SwingArm { offhand } => {
+                broadcast_swing(mut slots, actor_idx, offhand)
+            },
             ClientAction.DropHeldItem { drop_all } => {
                 let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
                 if hs < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[hs].is_empty() {
@@ -1515,6 +1527,7 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
                 send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, spawn_pkt.view_of())
                 let head_pkt = encode_rotate_head(target_eid, slots[target_slot].conn.yaw)
                 send_packet(mut slots[viewer_slot].conn, S2C_ROTATE_HEAD, head_pkt.view_of())
+                show_player_look(mut slots, viewer_slot, target_slot, host.books)
                 slots[viewer_slot].conn.known_peers.push(target_eid)
             } else if is_vis && already_known && slots[target_slot].conn.pos_dirty {
                 let dx: f64 = slots[target_slot].conn.x - slots[target_slot].conn.last_sent_x
@@ -1524,9 +1537,9 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
                 let tpitch: f32 = slots[target_slot].conn.pitch
                 let tong: bool = slots[target_slot].conn.on_ground
                 if abs_f64(dx) < 7.9 && abs_f64(dy) < 7.9 && abs_f64(dz) < 7.9 {
-                    let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
-                    let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
-                    let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
+                    let qdx: i16 = wire_step(slots[target_slot].conn.last_sent_x, slots[target_slot].conn.x)
+                    let qdy: i16 = wire_step(slots[target_slot].conn.last_sent_y, slots[target_slot].conn.y)
+                    let qdz: i16 = wire_step(slots[target_slot].conn.last_sent_z, slots[target_slot].conn.z)
                     let mv = encode_move_entity_pos_rot(target_eid, qdx, qdy, qdz, tyaw, tpitch, tong)
                     send_packet(mut slots[viewer_slot].conn, S2C_MOVE_ENTITY_POS_ROT, mv.view_of())
                 } else {
@@ -1676,9 +1689,9 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                 let dz: f64 = mv.z[mi] - mv.last_sent_z[mi]
                 let off: u64 = host.mob_move_frames.len()
                 if abs_f64(dx) < 7.9 && abs_f64(dy) < 7.9 && abs_f64(dz) < 7.9 {
-                    let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
-                    let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
-                    let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
+                    let qdx: i16 = wire_step(mv.last_sent_x[mi], mv.x[mi])
+                    let qdy: i16 = wire_step(mv.last_sent_y[mi], mv.y[mi])
+                    let qdz: i16 = wire_step(mv.last_sent_z[mi], mv.z[mi])
                     encode_move_entity_pos_rot_into(
                         mut host.mob_pkt_scratch,
                         mv.id[mi],
@@ -1769,9 +1782,9 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                         let dx: f64 = mv.x[mi] - mv.last_sent_x[mi]
                         let dy: f64 = mv.y[mi] - mv.last_sent_y[mi]
                         let dz: f64 = mv.z[mi] - mv.last_sent_z[mi]
-                        let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
-                        let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
-                        let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
+                        let qdx: i16 = wire_step(mv.last_sent_x[mi], mv.x[mi])
+                        let qdy: i16 = wire_step(mv.last_sent_y[mi], mv.y[mi])
+                        let qdz: i16 = wire_step(mv.last_sent_z[mi], mv.z[mi])
                         encode_move_entity_pos_rot_into(
                             mut host.mob_pkt_scratch,
                             mv.id[mi],
@@ -1847,6 +1860,7 @@ pub fn step_server_tick(
     }
 
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
+    step_player_looks(mut slots, host.books)
     let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_item_drops(mut slots, mut host)
 

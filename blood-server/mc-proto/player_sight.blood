@@ -1,0 +1,126 @@
+/// What players see of each other beyond where they stand: arm swings, the held item, sneaking,
+/// and the burst of a block someone else breaks.
+namespace mc_proto
+
+pub const S2C_ANIMATE: i32 = 0x03
+pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+
+/// Sends to everyone who has entity `eid` in view. A player is never in their own view.
+///
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
+priv fn send_to_watchers(mut slots: Vec<SessionSlot>, eid: i32, packet_id: i32, payload: [u8]) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && vec_contains_i32(slots[i].conn.known_peers.view_of(), eid) {
+            send_packet(mut slots[i].conn, packet_id, payload)
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+pub fn broadcast_swing(mut slots: Vec<SessionSlot>, actor_idx: u64, offhand: bool) {
+    let eid: i32 = slots[actor_idx].conn.entity_id
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, eid)
+    out.push_byte(if offhand { 3u8 } else { 0u8 })
+    send_to_watchers(mut slots, eid, S2C_ANIMATE, std.bytes.Bytes.into_vec(move out).view_of())
+}
+
+/// The sparks and sound of a broken block, for everyone near it except the one who broke it.
+///
+/// @derived net/minecraft/world/level/block/Block.playerWillDestroy
+pub fn broadcast_block_broken(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16) {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    write_i32_be(mut out, 2001)
+    out.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+    write_i32_be(mut out, state.to_i32())
+    out.push_byte(0u8)
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    for i in 0u64..slots.len() {
+        if i == actor_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim {
+            continue
+        }
+        let dx: f64 = slots[i].conn.x - pos.x.to_f64()
+        let dz: f64 = slots[i].conn.z - pos.z.to_f64()
+        if dx * dx + dz * dz <= 4096.0 { send_packet(mut slots[i].conn, S2C_LEVEL_EVENT, pkt.view_of()) }
+    }
+}
+
+priv fn held_stack(conn: ConnState) -> ItemStack {
+    let hs: u64 = conn.held_slot.to_u64()
+    if hs < conn.hotbar.len() { conn.hotbar[hs] } else { ItemStack.empty() }
+}
+
+/// What `conn` holds in its main hand, as the players watching it are told.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket.write
+priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, conn.entity_id)
+    out.push_byte(0u8)
+    let hs: u64 = conn.held_slot.to_u64()
+    let name: str = if hs < conn.item_custom_names.len() { conn.item_custom_names[hs].clone() } else { "" }
+    let enchants: Vec<ItemEnchantment> = if hs < conn.item_enchants.len() { conn.item_enchants[hs].clone() } else { [] }
+    write_wire_slot_full(mut out, held_stack(conn), name, enchants.view_of(), books)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The shared-flags byte and the pose, both of which sneaking changes.
+///
+/// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
+priv fn pose_packet(eid: i32, sneaking: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, eid)
+    out.push_byte(0u8)
+    write_varint(mut out, 0)
+    out.push_byte(if sneaking { 2u8 } else { 0u8 })
+    out.push_byte(6u8)
+    write_varint(mut out, 21)
+    write_varint(mut out, if sneaking { 5 } else { 0 })
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tells watchers when a player's held item or stance changes.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
+pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let eid: i32 = slots[i].conn.entity_id
+        let held: ItemStack = held_stack(slots[i].conn)
+        if held != slots[i].conn.shown_held {
+            slots[i].conn.shown_held = held
+            let pkt = equipment_packet(slots[i].conn, books)
+            send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
+        }
+        let sneaking: bool = slots[i].conn.sneaking
+        if sneaking != slots[i].conn.shown_sneaking {
+            slots[i].conn.shown_sneaking = sneaking
+            let pkt = pose_packet(eid, sneaking)
+            send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
+        }
+    }
+}
+
+/// A player just come into view arrives with what they hold and how they stand.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, books: BookStore) {
+    if !held_stack(slots[target].conn).is_empty() {
+        let pkt = equipment_packet(slots[target].conn, books)
+        send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
+    }
+    if slots[target].conn.sneaking {
+        let pkt = pose_packet(slots[target].conn.entity_id, true)
+        send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
+    }
+}
+
+/// A position in the wire's own 1/4096 steps, so a watcher's running sum of moves never drifts.
+///
+/// @derived net/minecraft/network/protocol/game/VecDeltaCodec.encode
+pub fn wire_step(from: f64, to: f64) -> i16 {
+    (floor_f64_i32(to * 4096.0 + 0.5) - floor_f64_i32(from * 4096.0 + 0.5)).to_i16()
+}

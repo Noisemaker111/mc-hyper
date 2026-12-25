@@ -219,7 +219,9 @@ public class StockClient {
 
     record Tracked(EntityType<?> type, double[] at) {}
     static final Map<UUID, String> listed = new HashMap<>();
-    static final Set<Integer> swung = new HashSet<>();
+    static final Set<Integer> swung = new HashSet<>(), crouching = new HashSet<>();
+    static final Map<Integer, ItemStack> holding = new HashMap<>();
+    static final Set<BlockPos> burst = new HashSet<>();
 
     static final class Window {
         int id, state;
@@ -424,6 +426,11 @@ public class StockClient {
             for (var entry : u.newEntries()) listed.put(entry.profileId(), entry.profile().getName());
         } else if (p instanceof ClientboundPlayerInfoRemovePacket r) {
             r.profileIds().forEach(listed::remove);
+        } else if (p instanceof ClientboundSetEquipmentPacket q) {
+            for (var pair : q.getSlots())
+                if (pair.getFirst() == net.minecraft.world.entity.EquipmentSlot.MAINHAND) holding.put(q.getEntity(), pair.getSecond());
+        } else if (p instanceof ClientboundLevelEventPacket l && l.getType() == 2001) {
+            burst.add(l.getPos());
         } else if (p instanceof ClientboundAnimatePacket a) {
             swung.add(a.getId());
         } else if (p instanceof ClientboundPlayerChatPacket c) {
@@ -488,6 +495,8 @@ public class StockClient {
         if (type == null) return;
         var known = accessorsOf(type);
         for (var value : d.packedItems()) {
+            if (value.value() == net.minecraft.world.entity.Pose.CROUCHING) crouching.add(d.id());
+            else if (value.value() instanceof net.minecraft.world.entity.Pose) crouching.remove(d.id());
             var expected = known.get(value.id());
             // SynchedEntityData.assignValue throws on either, which drops the real client.
             if (expected == null) fail("entity data index " + value.id() + " does not exist on " + type.getSimpleName());
@@ -1389,6 +1398,14 @@ public class StockClient {
         dig(BUILD, "cobblestone beside the other player");
         say("A dug");
         hear("B saw it go");
+        raw(0x25, playerId, 0, 0); // start sneaking
+        pump(300);
+        say("A crouched");
+        hear("B saw the crouch");
+        raw(0x25, playerId, 1, 0);
+        pump(300);
+        say("A stood");
+        hear("B saw that");
         beside(SHARED);
         if (place(Items.CHEST, SHARED.below()) && open(SHARED, MenuType.GENERIC_9x3)) {
             say("A opened");
@@ -1413,9 +1430,9 @@ public class StockClient {
     /** The one who watches, then takes. */
     static void duoB() throws Exception {
         // The other one may still be joining, so keep saying it until answered.
-        for (int i = 0; i < 20 && chat.stream().noneMatch(line -> line.equals("go")); i++) {
+        for (int i = 0; i < 20 && chat.stream().noneMatch(line -> line.equals("go") || line.endsWith("> go")); i++) {
             say("B is here");
-            until(2000, () -> chat.stream().anyMatch(line -> line.equals("go")));
+            until(2000, () -> chat.stream().anyMatch(line -> line.equals("go") || line.endsWith("> go")));
         }
         hear("go");
         pump(500);
@@ -1433,7 +1450,15 @@ public class StockClient {
         say("B saw the block");
         hear("A dug");
         check(until(3000, () -> block(BUILD).isAir()), "their digging clears it: " + describe(block(BUILD)));
+        check(a != null && until(3000, () -> holding.getOrDefault(a.getKey(), ItemStack.EMPTY).is(Items.IRON_PICKAXE)), "their held pickaxe is seen");
+        check(burst.contains(BUILD), "the block they break bursts");
         say("B saw it go");
+        hear("A crouched");
+        check(a != null && until(3000, () -> crouching.contains(a.getKey())), "their sneaking is seen");
+        say("B saw the crouch");
+        hear("A stood");
+        check(a != null && until(3000, () -> !crouching.contains(a.getKey())), "and their standing up");
+        say("B saw that");
         hear("A opened");
         walkTo(SHARED.getX() + 2.5, SHARED.getZ() + 0.5, 0.2158, 80);
         if (open(SHARED, MenuType.GENERIC_9x3)) {
@@ -1441,11 +1466,12 @@ public class StockClient {
             hear("A stored");
             check(until(3000, () -> window.slots[4].is(Items.GOLD_INGOT)), "what they store shows in my open chest: " + describe(window.slots[4]));
             take(4);
-            say("B took it");
             closeWindow();
         }
-        float before = health;
+        // Stand still before answering, so the punch is aimed at where this player is.
         walkTo(-9.5, 6.5, 0.2158, 80);
+        float before = health;
+        say("B took it");
         hear("A hit you");
         check(until(3000, () -> health < before), "their punch hurts: " + before + " -> " + health);
         say("B felt it");

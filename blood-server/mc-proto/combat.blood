@@ -324,6 +324,7 @@ pub fn handle_player_attack_entity(
         let dz: f64 = slots[ti].conn.z - az
         if dx * dx + dy * dy + dz * dz <= reach_sq {
             let aname: str = slots[actor_idx].conn.username.clone()
+            let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
             let _ = apply_damage_to_player(
                 mut slots,
                 ti,
@@ -332,6 +333,12 @@ pub fn handle_player_attack_entity(
                 attacker_eid,
                 "was slain by ${aname}",
             )
+            if unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
+                let flat: f64 = dx * dx + dz * dz
+                let push: f64 = if flat > 0.0001 { 0.4 / fast_sqrt_combat(flat) } else { 0.0 }
+                let motion = encode_set_entity_motion(target_eid, dx * push, 0.36, dz * push)
+                send_packet(mut slots[ti].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
+            }
         }
         return
     }
