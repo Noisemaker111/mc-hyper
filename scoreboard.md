@@ -69,6 +69,8 @@ Calls and `new` still run in the interpreter; their differences are host noise. 
 
 Vanilla 1.21.1 boot, one run each: compiled loops reached 4,509 loaded classes in 32 CPU seconds; with compiling off the same point is about 40 (interpolated from runs that stopped at 4,406 and 4,588 classes). The boot still does not reach `Done` in minutes.
 
+Vanilla 1.21.1 full boot on `6c7d826` (2026-12-24/25, OVH, load 9-13, one run, world made by stock HotSpot): port open and `Preparing level "world"` 4 min 9 s after launch (before: about 10 minutes). **No `Done`**: stopped at 17 minutes, with worker threads still searching biomes from `MultiNoiseBiomeSource` while the main thread waited in the `ServerLevel` constructor (thread dumps; very likely stronghold placement). That work is deep chains of small interface calls, which compiled loops do not speed up. Stock HotSpot reaches `Done` in 29 s.
+
 Compiling DataFixerUpper with `blood-mod-aot` during boot was tried and is not wired in: 3,739 methods loaded, the same 2,703 classes, and 21.8 CPU seconds against 15.6 without it (one run each). All but 49 of the compiled methods call back into the VM.
 
 Object creation and `Object.<init>` are looked up once per call site (2026-12-24, OVH, load 15, one run each): `new` in a loop 1,558 → 357 ns, first 400M ops of the boot 17.4 → 16.0 CPU seconds.

@@ -24,9 +24,11 @@ Commands are killed at 2 minutes, so a boot (over 10 minutes) has to be started 
 1. Compiled code (`jit*.blood`) covers loop arithmetic, control flow, fields and arrays. Next: calls without
    leaving compiled code (the largest remaining cost), then methods without loops. Compare boots by classes loaded
    and natives run: `ops` counts interpreted instructions only.
-2. With a detached boot: `kill -3 <pid>` at `Preparing level`, then
-   `bun tools/client-probe.ts --mode status|play --port <p> --timeout-ms 90000` (joins a stock 1.21.1 server,
-   checked 2026-12-24).
+2. The Vanilla boot (detached, `6c7d826`) reaches `Preparing level` in about 4 minutes and then spends over 13 in
+   a biome search (`findBiomeHorizontal` under the `ServerLevel` constructor, very likely strongholds) without
+   reaching `Done`. That is call-bound climate sampling: the case for calls in compiled code.
+   `kill -3 <pid>` dumps threads; `bun tools/client-probe.ts --mode status|play --port <p> --timeout-ms 90000`
+   pings and joins once `Done` prints.
 
 ## Speed
 
