@@ -680,7 +680,13 @@ public class StockClient {
         return fell;
     }
 
-    /** Only blows from here on count. */
+    /** Waits until a thrown potion has done its work. What the client does next it does because it saw that. */
+    static void burst(java.util.function.BooleanSupplier done) throws Exception {
+        until(3000, done);
+        trace("B", "burst");
+    }
+
+    /** Only blows and bursts from here on count. */
     static void awaitBlow() {
         lastBlow = 0;
         trace("F", "blow");
@@ -1287,13 +1293,13 @@ public class StockClient {
     /** How hard the next blow lands, healed before and after so that none of them kills. */
     static String nextBlow() throws Exception {
         // Healed right after a blow, a second before the next, so that one is always taken in full health.
-        awaitBlow();
         check(blow(4000, () -> lastBlow > 0), "the zombie is hitting");
         give("instant_health 1 4");
         awaitBlow();
         check(blow(4000, () -> lastBlow > 0), "a blow lands");
         String hard = String.format(Locale.ROOT, "%.1f", lastBlow);
         give("instant_health 1 4");
+        awaitBlow();
         return hard;
     }
 
@@ -1327,24 +1333,32 @@ public class StockClient {
         command("time set 18000");
         int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
         heal();
-        int zombie = summon(EntityType.ZOMBIE, px - 1.5, py, pz + 0.5);
-        if (zombie < 0) return;
+        // It may strike at once, so blows count from before it is there and one step runs from here to the first.
+        awaitBlow();
+        command("summon minecraft:zombie " + (px - 1.5) + " " + (double) py + " " + (pz + 0.5));
         dumpLines.add("mob plain blow " + nextBlow());
+        int zombie = entities.entrySet().stream().filter(e -> e.getValue().type() == EntityType.ZOMBIE).map(Map.Entry::getKey).findFirst().orElse(-1);
+        if (zombie < 0) return;
         // It goes on hitting meanwhile, so each of these waits for its next blow as well.
         awaitBlow();
         splash("strength");
-        check(blow(4000, () -> lastBlow > 0 && swirls.getOrDefault(zombie, 0) == 1), "the zombie is strengthened: " + swirls.get(zombie));
+        burst(() -> swirls.getOrDefault(zombie, 0) == 1);
+        check(blow(4000, () -> lastBlow > 0) && swirls.getOrDefault(zombie, 0) == 1, "the zombie is strengthened: " + swirls.get(zombie));
         command("effect clear " + NAME);
+        awaitBlow();
         dumpLines.add("mob strong blow " + nextBlow());
         awaitBlow();
         splash("weakness");
-        check(blow(4000, () -> lastBlow > 0 && swirls.getOrDefault(zombie, 0) == 2), "and weakened: " + swirls.get(zombie));
+        burst(() -> swirls.getOrDefault(zombie, 0) == 2);
+        check(blow(4000, () -> lastBlow > 0) && swirls.getOrDefault(zombie, 0) == 2, "and weakened: " + swirls.get(zombie));
         command("effect clear " + NAME);
+        awaitBlow();
         dumpLines.add("mob weak blow " + nextBlow());
         give("instant_health 1 4");
         awaitBlow();
         splash("strong_poison");
-        check(blow(4000, () -> lastBlow > 0 && effects.containsKey("minecraft:poison")), "the burst reaches us: " + effects);
+        burst(() -> effects.containsKey("minecraft:poison"));
+        check(blow(4000, () -> lastBlow > 0) && effects.containsKey("minecraft:poison"), "the burst reaches us: " + effects);
         command("effect clear " + NAME);
         awaitBlow();
         pump(1500);
@@ -3107,6 +3121,11 @@ public class StockClient {
         } catch (Throwable e) {
             e.printStackTrace(System.out);
             fail("session ended: " + e);
+        }
+        // Leaving is an act like any other: whoever is still there is told of it.
+        if (socket != null) {
+            trace("Q", "leaves");
+            socket.close();
         }
         Files.write(dump, dumpLines);
         System.out.println("     packets " + seen);

@@ -171,12 +171,15 @@ async function take(round: string, n: number, stock: string, cp: string) {
 function merge(texts: string[]): string {
   const all = texts.map(lines);
   const zero = Math.min(...all.map((l) => Number(l.find((x) => x.kind === "T")!.rest)));
-  const other: Record<string, string> = { C: "D", S: "Z", K: "L", M: "O" };
+  const other: Record<string, string> = { C: "D", S: "Z", K: "L", M: "O", Q: "X" };
   return all.flatMap((list, lane) => {
     const shift = Number(list.find((x) => x.kind === "T")!.rest) - zero;
     return list.filter((l) => l.kind !== "T" && (lane === 0 || l.kind !== "N")).map((l) => ({ ...l, at: l.at + shift, kind: lane ? (other[l.kind] ?? l.kind) : l.kind }));
   }).sort((a, b) => a.at - b.at).map((l) => `${l.at} ${l.kind} ${l.rest}`).join("\n");
 }
+
+/** The level event of a bursting potion, 2002 or, for one that acts at once, 2007. */
+const BURST = /^2800000(7d2|7d7)/;
 
 /** When the first blow after line `from` landed: the health told falls, or the shield takes it (entity event 29). */
 function blowAfter(all: Line[], from: number, end: number): number {
@@ -192,16 +195,22 @@ function blowAfter(all: Line[], from: number, end: number): number {
 }
 
 /** What the replayed client needs: its own packets, the commands, the ids stock dealt out, where it waited for a blow
- * (`F` from when one counted, `G <food>` where it saw its food bar fall and acted on that, `W <the check that ended the wait> <the longest it would have waited>
- * <how long after the blow that check came>`), and how long it stayed to watch at the end. */
+ * (`F` from when one counted, `B <how long before>` where it saw its potion burst and acted on that,
+ * `G <food>` where it saw its food bar fall and acted on that, `W <the check that ended the wait> <the longest it would have waited>
+ * <how long after the blow that check came>`), and how long it stayed to watch at the end. `X` is the second client leaving. */
 function input(all: Line[]): string {
   const configured = { S: false, Z: false };
   const played = all.flatMap((l, i) => {
+    if (l.kind === "B") {
+      const burst = all.slice(0, i).findLast((x) => x.kind === "S" && BURST.test(x.rest));
+      if (!burst) throw new Error(`no potion burst before ${l.at} ms`);
+      return [`${l.at} B ${l.at - burst.at}`];
+    }
     if (l.kind === "W") {
       const end = all.slice(i).find((x) => x.kind === "K")!.at;
       return [`${l.at} W ${end} ${l.rest} ${end - blowAfter(all, all.slice(0, i).findLastIndex((x) => x.kind === "F"), end)}`];
     }
-    if ("CDRFG".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
+    if ("CDRFGX".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
     if (l.kind !== "S" && l.kind !== "Z") return [];
     if (l.rest === "03") configured[l.kind] = true;
     if (!configured[l.kind]) return [];

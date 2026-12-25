@@ -32,6 +32,9 @@ priv struct ReplayClient {
     /// The ticks run so far, and when that blow landed.
     pub played: u64
     pub hurt_at: u64
+    /// Whether a thrown potion has burst since blows began to count, and when.
+    pub burst: bool
+    pub burst_at: u64
     pub food: i32
 }
 
@@ -52,6 +55,11 @@ priv fn replay_ticks(text: str) -> u64 {
         std.Malformed { .. } => 0u64,
         std.Overflow { .. } => 0u64,
     }) / 50u64
+}
+
+/// Level event 2002 or 2007: a potion's bottle breaks.
+priv fn replay_bursts(body: [u8]) -> bool {
+    body.len() >= 4u64 && body[0u64] == 0u8 && body[1u64] == 0u8 && body[2u64] == 7u8 && (body[3u64] == 0xd2u8 || body[3u64] == 0xd7u8)
 }
 
 /// Notes the first blow since blows began to count.
@@ -171,6 +179,10 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
             if health < client.health { replay_hurt(mut client) }
             client.health = health
         }
+        if playing && id == S2C_LEVEL_EVENT && replay_bursts(frame.payload.view_of()) {
+            client.burst = true
+            client.burst_at = client.played
+        }
         // A player is told of a blow its shield took by entity event 29.
         if playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { replay_hurt(mut client) }
         out.push_str(if lane == 0u64 { "S ${tick} " } else { "Z ${tick} " })
@@ -188,7 +200,8 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
 /// the limit the recorded client had is up, then for as long as stock ran on after its own blow, and what follows happens at its recorded moment, `end` on. A
 /// line `G <food>` is where the first client saw its food bar fall that far and acted on it: a tick's
 /// rounding must not put the act first, so it is held back until ours has, by half a second at most. The
-/// last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
+/// line `B <after>` is the same for the burst of a potion it threw, seen `after` milliseconds before. A
+/// line `X` is where the second client left. The last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
 /// end as on a shutdown, so that a second trace can be played on it.
 pub fn run_replay(
     lib: refract.Library,
@@ -236,9 +249,11 @@ pub fn run_replay(
         // Time the recording spent waiting is spent ticking.
         let (end, limit, after) = if kind == 87u8 { replay_wait(rest) } else { (at, 0u64, 0u64) }
         let waited: u64 = 0u64
+        let settled: u64 = if kind == 66u8 { replay_ticks(rest) } else { 0u64 }
         let hungry: i32 = if kind == 71u8 { replay_number(rest) } else { 20 }
         while tick < at || (waited < limit && !clients[0u64].hurt)
-            || (limit > 0u64 && clients[0u64].hurt && played < clients[0u64].hurt_at + after) || (waited < REPLAY_GRACE_TICKS && clients.len() > 0u64 && clients[0u64].food > hungry) {
+            || (limit > 0u64 && clients[0u64].hurt && played < clients[0u64].hurt_at + after) || (kind == 66u8 && waited < REPLAY_GRACE_TICKS && (!clients[0u64].burst || played < clients[0u64].burst_at + settled))
+            || (waited < REPLAY_GRACE_TICKS && clients.len() > 0u64 && clients[0u64].food > hungry) {
             if tick >= at { waited += 1u64 }
             step_server_tick(mut slots, mut host, 50_000_000u64, played % KEEPALIVE_INTERVAL_TICKS == 0u64)
             send_held_maps(mut slots, host.block_entities.maps)
@@ -256,7 +271,7 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, food: 20 })
+            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20 })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
@@ -271,8 +286,11 @@ pub fn run_replay(
             } else if packet.len() > 1u64 && packet[0u64] == 0x33u8 {
                 clients[lane].recorded_windows.push(packet[1u64].to_i32())
             }
+        } else if kind == 88u8 { // X
+            if slots.len() > 1u64 && slots[1u64].active { leave_game(mut slots, 1u64, mut host.books) }
         } else if kind == 70u8 { // F
             clients[lane].hurt = false
+            clients[lane].burst = false
         } else if kind == 82u8 { // R
             let (reply, _) = execute_admin_command(.None, rest, local, mut slots, mut host)
             out.push_str("R ${tick} ${reply}\n")
@@ -284,13 +302,14 @@ pub fn run_replay(
         }
         for s in 0u64..slots.len() {
             if slots[s].conn.should_close && slots[s].active {
-                slots[s].active = false
+                leave_game(mut slots, s, mut host.books)
                 std.sys.Stdio.eprintln("mchyper-blood: replayed client ${s} was disconnected at tick ${tick}")
             }
         }
     }
     if keep {
         for s in 0u64..slots.len() {
+            if !slots[s].active { continue } // saved as it left
             let _ = save_playerdata(slots[s].conn, slots[s].conn.playerdata_dir, mut host.books)
         }
         host.entities_dirty = true

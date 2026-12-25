@@ -101,15 +101,33 @@ priv fn find_free_slot(mut slots: Vec<SessionSlot>) -> u64 {
     idx
 }
 
+/// A player leaves the game: saved, told to the others and forgotten. The replay driver plays a
+/// recorded client's leaving through this too.
+///
 /// @derived net/minecraft/server/players/PlayerList.remove
-priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64, mut books: BookStore) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if !slots[idx].active {
-        return
-    }
+pub fn leave_game(mut slots: Vec<SessionSlot>, idx: u64, mut books: BookStore) needs { std.sys.Fs } {
     let _saved = save_playerdata(slots[idx].conn, slots[idx].conn.playerdata_dir, mut books)
     save_advancements(mut slots[idx].conn)
     slots[idx].conn.loaded_slots.clear()
     announce_player_disconnect(mut slots, idx)
+    slots[idx].active = false
+    slots[idx].want_write = false
+    slots[idx].conn.phase = ConnPhase.Closed
+    slots[idx].conn.rx.clear()
+    slots[idx].conn.tx.clear()
+    slots[idx].relay = refract.Session.new()
+    slots[idx].conn.known_peers.clear()
+    slots[idx].conn.tab_peers.clear()
+    slots[idx].conn.known_mobs.clear()
+    slots[idx].conn.sent_chunks.clear()
+}
+
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.onDisconnect
+priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64, mut books: BookStore) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if !slots[idx].active {
+        return
+    }
+    leave_game(mut slots, idx, mut books)
     if slots[idx].raw_fd >= 0 {
         let _dereg_ok: bool = try {
             std.sys.Poll.deregister(mut poller, slots[idx].raw_fd)?
@@ -121,16 +139,6 @@ priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>,
         std.sys.Net.close_quiet(move fd)
         slots[idx].raw_fd = -1
     }
-    slots[idx].active = false
-    slots[idx].want_write = false
-    slots[idx].conn.phase = ConnPhase.Closed
-    slots[idx].conn.rx.clear()
-    slots[idx].conn.tx.clear()
-    slots[idx].relay = refract.Session.new()
-    slots[idx].conn.known_peers.clear()
-    slots[idx].conn.tab_peers.clear()
-    slots[idx].conn.known_mobs.clear()
-    slots[idx].conn.sent_chunks.clear()
 }
 
 priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, token_id: u64) needs { std.sys.Poll } {
