@@ -811,9 +811,10 @@ priv fn cmd_run_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
 
     // Java's default directory must be absolute, so a relative `--pack` is resolved here.
-    if !pack_dir.starts_with("/") {
-        let cwd: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
-        if cwd is .Some(dir) { pack_dir = if pack_dir == "." { dir.clone() } else { "$dir/$pack_dir" } }
+    if !pack_dir.starts_with("/") && !(pack_dir.len() > 1u64 && pack_dir.byte(1u64) == 58u8) {
+        let full = zeroed(4096u64)
+        let n = AotBridgeC.posix_realpath(std.bytes.of_str(pack_dir[0u64..pack_dir.len()]).view_of(), mut full.items.slice_mut(0u64, 4096u64))
+        if n >= 0i64 { pack_dir = bytes_to_str(full.slice(0u64, n.to_u64()).view_of()).replace("\\", "/") }
     }
 
     let spec = discover_pack(pack_dir, jmods_dir)
