@@ -2,7 +2,8 @@
 // restarts MC Hyper, plays it back, then opens the world MC Hyper saved in the stock server and
 // compares what the same client sees on both.
 //   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
-// Suites: `gear` wears armour and shoots a bow on both servers at once; `play` (default) as above;
+// Suites: `gear` wears armour and shoots a bow on both servers at once; `village` finds and builds
+// one far out and reopens it in stock; `play` (default) as above;
 // `light` serves copies with `isLightOn`
 // cleared, so both servers have to light every chunk themselves, and compares what arrives; `dims`
 // builds in the Nether and the End and lights a portal, then restarts and reopens in stock; `duo`
@@ -265,6 +266,20 @@ async function gear() {
   compare("potion bursts and harm, MC Hyper against stock", "gear-ours.txt", "gear-stock.txt", () => 2, false, /^(burst|harm) /);
 }
 
+// Ground nobody has stored: MC Hyper builds a village there, then stock opens the world it saved.
+// Stock would put its own village elsewhere (the biomes differ), so only the saved one is compared.
+async function village() {
+  const ours = copy("village-ours");
+  let server = await start("ours", ours, "village-ours.log");
+  await client(server, "village", "village-ours.txt");
+  await server.stop();
+  server = await start("stock", copy("village-reopen", join(ours, "world")), "village-reopen.log");
+  await client(server, "village-verify", "village-reopen.txt");
+  await server.stop();
+  complaints("village-reopen.log");
+  compare("MC Hyper's village in the stock server", "village-ours.txt", "village-reopen.txt", (line) => (line.startsWith("village ") ? 1 : 2));
+}
+
 async function dims() {
   let server = await start("stock", copy("dims-stock"), "dims-stock.log");
   await client(server, "dims", "stock-dims.txt");
@@ -320,7 +335,7 @@ async function rules() {
   complaints("flat-reopen.log");
 }
 
-const run = { play, gear, light, dims, duo, rules }[suite];
+const run = { play, gear, village, light, dims, duo, rules }[suite];
 if (!run) throw new Error(`no suite ${suite}`);
 await run();
 console.log(failed ? "\nSTOCK-CLIENT: differences or failures above" : "\nSTOCK-CLIENT: all equal");

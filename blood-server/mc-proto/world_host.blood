@@ -528,6 +528,7 @@ pub fn WorldHost.load_or_generate(
         let _ = entities_loaded_chunks.insert(cp)
 
         let from_disk: bool = disk_chunk.is_some()
+        let generated = false
         let chunk: mc_world.Chunk = match disk_chunk {
             .Some(c) => {
                 disk_loaded += 1u64
@@ -544,6 +545,7 @@ pub fn WorldHost.load_or_generate(
                         let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                     }
                     wg_generated += 1u64
+                    generated = true
                     disk_nbt = move wg_nbt
                     move wg_chunk
                 } else {
@@ -571,7 +573,7 @@ pub fn WorldHost.load_or_generate(
             framed_chunk: [],
             framed_threshold: -2,
             dirty: !stored_light,
-            dirty_save: false,
+            dirty_save: generated,
             stored_light,
             from_disk,
             base_nbt_bytes: move disk_nbt,
@@ -731,6 +733,7 @@ pub fn WorldHost.ensure_chunk_loaded(
     }
 
     let from_disk: bool = disk_chunk.is_some()
+    let generated = false
     let chunk: mc_world.Chunk = match disk_chunk {
         .Some(c) => {
             host.disk_chunks_loaded += 1u64
@@ -745,6 +748,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                 flat_chunk(cp, host.rules.layers.view_of())
             } else {
                 host.worldgen_chunks_generated += 1u64
+                generated = true
                 let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
@@ -783,7 +787,8 @@ pub fn WorldHost.ensure_chunk_loaded(
         framed_chunk: [],
         framed_threshold: -2,
         dirty: !stored_light,
-        dirty_save: false,
+        // New ground is saved like stock's: left out, another server would grow something else there.
+        dirty_save: generated,
         stored_light,
         from_disk,
         base_nbt_bytes: move disk_nbt,
@@ -1137,6 +1142,10 @@ pub fn WorldHost.save_dirty_chunks(
                     let hm_opt: Option<Vec<u64>> = Shared.with_mutex(bucket.handle) { mut r =>
                         r.compute_chunk_heightmap(cp)
                     }
+                    // Generated ground has chests, beds and bells with no record yet.
+                    let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
+                        r.block_entity_cells(cp)
+                    }
                     bucket.release()
                     let hm_longs: Vec<u64> = hm_opt ?? []
                     let root_res = try anvil.decode_nbt(host.chunk_cache[ci].base_nbt_bytes.view_of())
@@ -1148,6 +1157,7 @@ pub fn WorldHost.save_dirty_chunks(
                         last_update,
                     )
                     let .Ok(_) = patch_res else { fail .Chunk }
+                    mc_world.sync_block_entity_records(mut root, be_cells.view_of())
                     mc_world.apply_block_entities_to_nbt(mut root, chunk_bes.view_of())
                     anvil.encode_nbt(root)
                 } else {

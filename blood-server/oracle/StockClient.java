@@ -1120,6 +1120,74 @@ public class StockClient {
         for (String burst : splashes) dumpLines.add("burst " + burst);
     }
 
+    /** Blocks only a village's own templates lay out: its job sites, its beds and its bell. */
+    static final List<String> VILLAGE_BLOCKS = List.of("bell", "composter", "barrel", "smoker", "blast_furnace",
+            "cartography_table", "fletching_table", "grindstone", "loom", "stonecutter", "smithing_table", "lectern",
+            "cauldron", "hay_block", "_bed");
+
+    static Map<String, Integer> villageAround(int vx, int vz) throws Exception {
+        command("gamemode creative " + NAME);
+        command("tp " + NAME + " " + vx + " 150 " + vz);
+        int cx = vx >> 4, cz = vz >> 4;
+        check(until(20000, () -> chunks.containsKey(ChunkPos.asLong(cx - 3, cz - 3)) && chunks.containsKey(ChunkPos.asLong(cx + 3, cz + 3))),
+                "the ground around the village arrives");
+        pump(3000);
+        checkBlockEntities();
+        var found = new TreeMap<String, Integer>();
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                var sections = chunks.get(ChunkPos.asLong(cx + dx, cz + dz));
+                if (sections == null) continue;
+                for (var section : sections) {
+                    for (int i = 0; i < 4096; i++) {
+                        var state = section.getBlockState(i & 15, i >> 8, (i >> 4) & 15);
+                        if (state.isAir()) continue;
+                        String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+                        for (String kind : VILLAGE_BLOCKS) {
+                            if (name.equals(kind) || kind.startsWith("_") && name.endsWith(kind)) found.merge(kind, 1, Integer::sum);
+                        }
+                    }
+                }
+            }
+        }
+        return found;
+    }
+
+    /** Finds a plains village far past the stored chunks, so the server itself builds it. */
+    static void villageSession() throws Exception {
+        command("op " + NAME);
+        command("gamemode creative " + NAME);
+        command("tp " + NAME + " 20000 150 20000");
+        pump(3000);
+        chat.clear();
+        play(new ServerboundChatCommandPacket("locate structure minecraft:village_plains"));
+        check(until(40000, () -> chat.stream().anyMatch(line -> line.contains("village_plains"))), "locate answers: " + chat);
+        var at = java.util.regex.Pattern.compile("\\[(-?\\d+), [^,]+, (-?\\d+)\\]")
+                .matcher(chat.stream().filter(line -> line.contains("village_plains")).findFirst().orElse(""));
+        if (!at.find()) {
+            fail("no village position in " + chat);
+            return;
+        }
+        int vx = Integer.parseInt(at.group(1)), vz = Integer.parseInt(at.group(2));
+        System.out.println("     village at " + vx + " " + vz);
+        dumpLines.add("village " + vx + " " + vz);
+        var found = villageAround(vx, vz);
+        System.out.println("     " + found);
+        check(found.size() >= 4, "the village has its job sites and beds: " + found);
+        found.forEach((name, n) -> dumpLines.add("count " + name + " " + n));
+    }
+
+    /** The same ground again, in whichever server opened the saved world. */
+    static void villageVerify(Path dump) throws Exception {
+        for (String line : Files.readAllLines(dump.resolveSibling("village-ours.txt"))) {
+            if (!line.startsWith("village ")) continue;
+            var p = line.split(" ");
+            var found = villageAround(Integer.parseInt(p[1]), Integer.parseInt(p[2]));
+            dumpLines.add(line);
+            found.forEach((name, n) -> dumpLines.add("count " + name + " " + n));
+        }
+    }
+
     static void playSession() throws Exception {
         command("gamemode survival " + NAME);
         command("time set 1000");
@@ -1877,6 +1945,8 @@ public class StockClient {
                 case "world" -> dumpWorld();
                 case "play" -> playSession();
                 case "gear" -> gearSession();
+                case "village" -> villageSession();
+                case "village-verify" -> villageVerify(dump);
                 case "dims" -> dimsSession();
                 case "verify-dims" -> verifyDims(dump);
                 case "rules" -> rulesSession();

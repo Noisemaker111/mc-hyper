@@ -29,6 +29,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | --- | --- |
 | `play` (default) | Joins, compares every streamed section, walks, sprints and jumps without a correction, breaks, places and picks up, checks reach, uses a chest, sign, crafting table, furnace, anvil, enchanting table and villager, drops and picks up the named, enchanted sword, reads a book on a lectern, restarts the server, and has stock's server reopen the saved world |
 | `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
+| `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
 | `dims` | Builds, digs, picks up, leaves an item lying and fills a chest in the Nether and the End, lights and walks through a real Nether portal, restarts (the player logs back into the Nether, the items, clock and rain are still there), and reopens in stock |
 | `duo` | Two clients at once: player list, walking, placing, digging, arm swing, held item, sneaking, a shared chest, a punch, and leaving |
@@ -36,7 +37,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 The comparisons print every line that differs. Flowing fluids, fire and random ticks make a few world sections differ between any two runs, so read the list rather than the exit code alone.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: standing in fire or lava does not hurt; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; the difficulty setting is ignored (always easy); arrows are not saved when the server stops; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; another player's digging shows no cracks.
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: standing in fire or lava does not hurt; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; the difficulty setting is ignored (always easy); arrows are not saved when the server stops; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks.
 
 ### Books
 
