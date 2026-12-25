@@ -181,17 +181,16 @@ priv fn put_light(d: Doc, light: Option<u32>, fill: u8, mut out: std.bytes.Bytes
     }
 }
 
-/// The 1.12.2 chunk packet for the server's `map_chunk`: 16 sections from client section
-/// `min_section`'s server counterpart up; the rest is not visible.
-pub fn legacy_chunk(t: Tables, mut d: Doc, root: u32, min_section: i64, sky: bool) -> u32 fails { Bad } {
+/// The 1.12.2 chunk packet for the server's `map_chunk`: 16 sections from the server's section
+/// `first` up; the rest is not visible.
+pub fn legacy_chunk(t: Tables, mut d: Doc, root: u32, first: u64, sky: bool) -> u32 fails { Bad } {
     let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
     let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
     let body = std.bytes.Bytes.with_capacity(65536)
     let mask: i64 = 0
     for k in 0..16 {
-        let at = k.to_i64() - min_section
-        if at < 0 || at.to_u64() >= sections.states.len() { continue }
-        let i = at.to_u64()
+        let i: u64 = first + k
+        if i >= sections.states.len() { continue }
         let old: Vec<u64> = Vec.with_capacity<u64>(4096)
         let palette: Vec<u64> = []
         let index: Map<u64, u64> = Map.new()
