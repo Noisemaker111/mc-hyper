@@ -31,7 +31,7 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 ## Graphical client on `blood-jvm` (2026-12-25, shared Linux host, Xvfb, software rendering)
 
-Run by [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper/blob/main/blood-client-runtime/README.md) with the unmodified 1.21.1 and 26.3 `client.jar`. On Windows (RTX 3070) the 1.21.1 client joins `mchyper-blood`, draws the world, walks, places and breaks a block, at about 2 fps against real Java's 60 (2026-12-24). It does not stay joined to the stock server: applying the registries and tags (block-state shape cache, then the creative search index) outlasts stock's 15 s limit after finish-configuration. 26.3 has not stayed joined.
+Run by [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper/blob/main/blood-client-runtime/README.md) with the unmodified 1.21.1 and 26.3 `client.jar`. On Windows (RTX 3070) the 1.21.1 client joins `mchyper-blood`; placing, breaking, walking and the F3 readout match real Java on the same server, at 1-2 fps against 60 and about 3.0 GB of process memory against 1.1 GB (2026-12-24). UDP and multicast work on Windows. It does not stay joined to the stock server, which allows 15 s after finish-configuration: `Blocks.rebuildCache` alone takes about 18 s in the client. 26.3 has not stayed joined.
 
 - **Reached:** the real title screen and Create New World on both, and the integrated server starts. No world was generated: 26.3 was still placing stronghold rings after about 30 minutes; the 1.21.1 run was stopped after about 6.
 - **Boot:** first menu about 700 s (1.21.1) and 376 s (26.3) at `5d5c6e311`, two clients side by side under load. Upper bounds, not a benchmark.
