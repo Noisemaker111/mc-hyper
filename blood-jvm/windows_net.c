@@ -256,8 +256,15 @@ int64_t jvm_net_sendto(int32_t fd, uint64_t buffer, uint64_t len, uint64_t targe
 }
 
 int64_t jvm_net_disconnect(int32_t fd) {
-    struct sockaddr none = {.sa_family = AF_UNSPEC};
-    return rc_of(connect(socket_of(fd), &none, sizeof none));
+    // Winsock takes the socket's own family with an all-zero address to mean "no peer"; `AF_UNSPEC` is invalid.
+    struct sockaddr_storage none;
+    memset(&none, 0, sizeof none);
+    int salen = sizeof none;
+    if (getsockname(socket_of(fd), (struct sockaddr *)&none, &salen) == SOCKET_ERROR) return last_wsa();
+    ADDRESS_FAMILY family = none.ss_family;
+    memset(&none, 0, sizeof none);
+    none.ss_family = family;
+    return rc_of(connect(socket_of(fd), (struct sockaddr *)&none, salen));
 }
 
 int64_t jvm_net_shutdown(int32_t fd, int32_t how) {
