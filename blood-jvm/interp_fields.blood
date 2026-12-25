@@ -19,6 +19,14 @@ priv fn exec_invokedynamic_op(
     gc_safepoint(mut vm.state, sp, next_local_base)
     let idx = read_be_u16(code, pc + 1u64)
     let site_key = (cidx << 32u64) | idx
+    if vm.state.lambda_sites.lookup(site_key) is .Some(lambda) {
+        sp -= lambda.argc
+        let id = make_lambda(mut vm.state, lambda, sp)
+        vm.state.eval_stack[sp] = .Ref { id }
+        sp += 1u64
+        pc += 5u64
+        return
+    }
     let linked: LinkedCall = if vm.state.linked_sites.lookup(site_key) is .Some(known) {
         known
     } else {
@@ -44,6 +52,8 @@ priv fn exec_invokedynamic_op(
         fail .TypeMismatch { detail: "invokedynamic non-InvokeDynamic" }
     }
     let argc = count_method_args(site_desc)
+    let values = argc
+    let at = pc
     sp -= argc
     vm.state.indy_calls += 1u64
     if linked.appendix != 0u32 {
@@ -51,6 +61,7 @@ priv fn exec_invokedynamic_op(
         argc += 1u64
     }
     call_from_stack(mut vm, cidx, method_idx, linked.cid, linked.midx.to_u64(), argc, 5u64, base_sp, next_local_base, mut pc, mut sp, mut local_ops)?
+    if pc == at + 5u64 { learn_lambda_site(mut vm, cidx, idx, values, vm.state.eval_stack.view_of()[sp - 1u64]) }
 }
 
 /// @derived java/lang/invoke/StringConcatFactory, java/lang/runtime/ObjectMethods

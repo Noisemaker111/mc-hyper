@@ -166,18 +166,25 @@ uint64_t jvm_jit_entry(uint32_t handle) {
     return (uint64_t)(uintptr_t)(m->code + m->call_entry);
 }
 
+/* Where code returning to `pc` of `handle` goes on (an entry, resume-only ones included), or 0 when there is none. */
+uint64_t jvm_jit_entry_at(uint32_t handle, uint32_t pc) {
+    jit_method *m = method_of(handle);
+    uint32_t offset = pc < m->count ? m->offsets[pc] : JIT_NONE;
+    return offset == JIT_NONE ? 0 : (uint64_t)(uintptr_t)(m->code + (offset & 0x7fffffffu));
+}
+
 /* Run compiled code from `pc` until it reaches an instruction it leaves to the interpreter, or the budget of
  * back-edges and calls is spent. Returns `pc << 32 | sp`; `context` says which frame that is (`jit.blood`).
- * Values are 16 bytes: a u32 tag, then the payload at offset 8. */
+ * Values are 16 bytes: a u32 tag, then the payload at offset 8. Bit 30 of `pc` enters where compiled callers do. */
 uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, uint64_t table, uint64_t epoch,
                      uint64_t *context, size_t words) {
     (void)words;
     jit_method *m = method_of(handle);
     /* The top bit of an offset marks an entry only a resume takes, which the top bit of `pc` asks for. */
-    uint32_t resume = pc >> 31;
-    pc &= 0x7fffffffu;
-    uint32_t offset = pc < m->count ? m->offsets[pc] : JIT_NONE;
-    if (offset == JIT_NONE || (offset >> 31 && !resume)) return (uint64_t)pc << 32 | sp;
+    uint32_t resume = pc >> 31, call = pc >> 30 & 1u;
+    pc &= 0x3fffffffu;
+    uint32_t offset = call ? m->call_entry : pc < m->count ? m->offsets[pc] : JIT_NONE;
+    if (offset == JIT_NONE || (offset >> 31 && !resume && !call)) return (uint64_t)pc << 32 | sp;
     jit_table *t = (jit_table *)(uintptr_t)table;
     if (t->epoch != epoch) {
         memset(t->refs, 0, sizeof t->refs);
@@ -196,6 +203,11 @@ uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets,
 
 uint64_t jvm_jit_entry(uint32_t handle) {
     (void)handle;
+    return 0;
+}
+
+uint64_t jvm_jit_entry_at(uint32_t handle, uint32_t pc) {
+    (void)handle, (void)pc;
     return 0;
 }
 

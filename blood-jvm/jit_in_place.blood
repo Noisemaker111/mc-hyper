@@ -1,9 +1,10 @@
-/// Instructions the VM runs for compiled code without taking its frames apart: an allocation, a string or class
-/// literal, a cast or `instanceof` its site has answered before, an object array store, or a call the host answers
+/// Instructions the VM runs for compiled code without taking its frames apart: an allocation, a lambda
+/// (`lambda_sites.blood`), a string or class literal, a cast or `instanceof` its site has answered before, an object array store, or a call the host answers
 /// itself (`leaf.blood`). Compiled code still leaves at them, with every value in its slot; `jit_step` runs the one
 /// instruction on the innermost frame's slots and goes back in at the next one, so the frames compiled code made
-/// stay compiled and their returns stay jumps. Anything more (a class to initialize, an exception, a new frame, a
-/// spent budget) leaves as before, and the interpreter runs the instruction from the start.
+/// stay compiled and their returns stay jumps. Any other call, `invokedynamic`, and the slow paths of fields, statics,
+/// allocation, type checks and monitors run there too through the interpreter's own steps (`jit_call_in_place`). A spent budget or a nearly full native stack
+/// leaves as before, and the interpreter runs the instruction from the start.
 namespace jvm
 
 /// The instruction at `pc` of compiled method `m`: its opcode and the two bytes after it.
@@ -81,6 +82,17 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         pc += 1u64
         return true
     }
+    if op == 0xbau8 {
+        let .Some(lambda) = vm.state.lambda_sites.lookup((cidx << 32u64) | idx) else { return false }
+        if lambda.argc > sp { return false }
+        let at = sp - lambda.argc
+        let id = make_lambda(mut vm.state, lambda, at)
+        vm.state.eval_stack[at] = .Ref { id }
+        if lambda.constant == 0u32 { jit_register(mut vm, vm.state.jit_table, id) }
+        sp = at + 1u64
+        pc += 5u64
+        return true
+    }
     if op >= 0xb6u8 && op <= 0xb9u8 {
         let site = site_get(vm.state, cidx, idx)
         if site.key != LEAF_SITE || site.argc.to_u64() > sp { return false }
@@ -93,4 +105,135 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         return true
     }
     false
+}
+
+/// `jit_call_in_place`: the instruction is not one it runs, it ran, or it entered a compiled callee at its call entry.
+const JIT_NOT_RUN: u32 = 0u32
+const JIT_RAN: u32 = 1u32
+const JIT_ENTERED: u32 = 2u32
+/// The bit of the `pc` given to `jvm_jit_run` that enters where compiled callers do (`jit_bridge.c`).
+const JIT_CALL_ENTRY: u32 = 0x40000000u32
+
+/// Run the instruction at `pc` of the innermost compiled frame (a call, or another `jit_runs_in_place` takes) as the
+/// interpreter would, without taking the compiled frames apart. While it runs they are on the Java call stack (so callers, stack traces and the depth
+/// limit see them) and their call records are saved, since the callee may run compiled code of its own; the
+/// collector sees their slots, which lie under the callee's. A compiled bytecode callee is not run there: it gets a
+/// call record, as a compiled call would make, and the code goes on in it (`JIT_ENTERED`, `pc` 0). Otherwise `pc`
+/// and `sp` are where the frame goes on (past the call, or at a handler of its own). What the call throws and the
+/// frame does not catch is raised with `pc` at the call.
+/// @derived JVMS §6.5 invoke, invokedynamic; §2.6 frames
+priv fn jit_call_in_place(mut vm: Vm, outer_base_sp: u64, mut pc: u64, mut sp: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.jit_context.view_of()[CTX_BUDGET] == 0u64 { return JIT_NOT_RUN }
+    let m = vm.state.jit_context.view_of()[CTX_METHOD]
+    let (op, _, _) = jit_insn_at(vm, m, pc)
+    if !jit_runs_in_place(op) || AotBridgeC.posix_stack_room() != 0i32 { return JIT_NOT_RUN }
+    let depth = vm.state.jit_context.view_of()[CTX_DEPTH]
+    let base_sp = if depth == 0u64 { outer_base_sp } else { (vm.state.jit_context.view_of()[CTX_RECORDS + depth * 4u64 - 1u64] - AotBridgeC.jit_addr(vm.state.eval_stack.view_of())) / 16u64 }
+    let base_local = (vm.state.jit_context.view_of()[CTX_LOCALS] - AotBridgeC.jit_addr(vm.state.locals_buf.view_of())) / 16u64
+    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[m].midx
+    let next_local_base = base_local + vm.state.jit_methods.view_of()[m].max_locals
+    let words = CTX_RECORDS + depth * 4u64
+    let saved: Vec<u64> = Vec.with_capacity(words)
+    for w in 0u64..words { saved.push(vm.state.jit_context.view_of()[w]) }
+    let calls = vm.state.call_stack.len()
+    let java_depth = vm.state.call_depth
+    for i in 0u64..depth {
+        let callee = if i + 1u64 < depth { saved.view_of()[CTX_RECORDS + i * 4u64 + 6u64] & 0xffffffffu64 } else { m }
+        vm.state.call_stack.push(.Method { cid: vm.state.jit_methods.view_of()[callee].cid, midx: vm.state.jit_methods.view_of()[callee].midx.to_u32() })
+    }
+    vm.state.call_depth = java_depth + depth.to_u32()
+    let sp_top = vm.state.frame_sp_top
+    let locals_top = vm.state.frame_locals_top
+    vm.state.frame_sp_top = base_sp + vm.state.jit_methods.view_of()[m].max_stack + 8u64
+    vm.state.frame_locals_top = next_local_base
+    let at = pc
+    let code = take_code(mut vm, cidx, midx)
+    let ops: u64 = 0u64
+    let callee: (u32, u64, u64) = (0u32, 0u64, 0u64)
+    let ran = try jit_insn_in_place(mut vm, cidx, midx, code.view_of(), op, base_sp, base_local, mut pc, mut sp, mut ops, mut callee)
+    // A compiled callee with room for its frame is entered as a compiled call would; any other runs here.
+    let number = if ran is .Ok(_) && callee.0 != 0u32 { jit_callee_entry(mut vm, saved.view_of(), m, callee, at, sp, next_local_base) } else { 0u64 }
+    if ran is .Ok(_) && callee.0 != 0u32 && number == 0u64 {
+        ran = try call_from_stack(mut vm, cidx, midx, callee.0 - 1u32, callee.1, 0u64, callee.2, base_sp, next_local_base, mut pc, mut sp, mut ops)
+    }
+    give_code_back(mut vm, cidx, midx, move code)
+    vm.state.ops_executed += ops
+    vm.state.call_stack.truncate(calls)
+    vm.state.call_depth = java_depth
+    vm.state.frame_sp_top = sp_top
+    vm.state.frame_locals_top = locals_top
+    for w in 0u64..words { vm.state.jit_context[w] = saved.view_of()[w] }
+    if ran is .Err(e) {
+        pc = at
+        fail e.clone()
+    }
+    if number == 0u64 { return JIT_RAN }
+    // The call record compiled code would have written: where the caller goes on, its locals, it and the call,
+    // and the callee's stack base.
+    let record = CTX_RECORDS + depth * 4u64
+    vm.state.jit_context[record] = AotBridgeC.jit_entry_at(vm.state.jit_methods.view_of()[m].handle, (at + callee.2).to_u32())
+    vm.state.jit_context[record + 1u64] = saved.view_of()[CTX_LOCALS]
+    vm.state.jit_context[record + 2u64] = m | (at << 32u64)
+    vm.state.jit_context[record + 3u64] = AotBridgeC.jit_addr(vm.state.eval_stack.view_of()) + sp * 16u64
+    vm.state.jit_context[CTX_DEPTH] = depth + 1u64
+    vm.state.jit_context[CTX_METHOD] = number - 1u64
+    vm.state.jit_context[CTX_LOCALS] = AotBridgeC.jit_addr(vm.state.locals_buf.view_of()) + next_local_base * 16u64
+    pc = 0u64
+    JIT_ENTERED
+}
+
+/// The compiled method (1 + its index) a callee the interpreter resolved for compiled code may be entered at, as a
+/// compiled call: hot enough, compiled, with a record and room for its frame left, and the caller with a way back
+/// in after the call. 0 when the callee is to run as a frame of its own.
+/// @derived JVMS §2.6 frames
+priv fn jit_callee_entry(mut vm: Vm, saved: [u64], m: u64, callee: (u32, u64, u64), at: u64, sp: u64, base_local: u64) -> u64 needs { AotBridgeC } {
+    let cid = (callee.0 - 1u32).to_u64()
+    let calls = vm.classes.view_of()[cid].methods.view_of()[callee.1].calls
+    if calls < vm.state.jit_after || saved[CTX_DEPTH] + 1u64 >= saved[CTX_ROOM] { return 0u64 }
+    let number = jit_force(mut vm, cid, callee.1)
+    if number == 0u64 { return 0u64 }
+    let max_locals = vm.state.jit_methods.view_of()[number - 1u64].max_locals
+    let max_stack = vm.state.jit_methods.view_of()[number - 1u64].max_stack
+    if base_local + max_locals + 256u64 > vm.state.locals_buf.len() || sp + max_stack + 8u64 > vm.state.eval_stack.len() { return 0u64 }
+    if AotBridgeC.jit_entry_at(vm.state.jit_methods.view_of()[m].handle, (at + callee.2).to_u32()) == 0u64 { return 0u64 }
+    number
+}
+
+/// Instructions `jit_call_in_place` runs: those whose slow path may load or initialize a class, run Java code or
+/// block (fields and statics, calls, `invokedynamic`, allocation, type checks, monitors).
+/// @derived JVMS §6.5 instructions
+priv fn jit_runs_in_place(op: u8) -> bool {
+    (op >= 0xb2u8 && op <= 0xbdu8) || (op >= 0xc0u8 && op <= 0xc3u8) || op == 0xc5u8
+}
+
+/// The interpreter's own step for the instruction at `pc` on a compiled frame's slots. A bytecode callee is left
+/// to the caller (`callee`: its class id + 1, method and the call's length), its arguments in its locals.
+/// @derived JVMS §6.5 instructions
+priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, base_sp: u64, base_local: u64, mut pc: u64, mut sp: u64, mut ops: u64, mut callee: (u32, u64, u64)) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let next_local_base = base_local + vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
+    let idx = if pc + 2u64 < code.len() { read_be_u16(code, pc + 1u64) } else { 0u64 }
+    match op {
+        0xb2u8 => if quick_getstatic(mut vm.state, cidx, idx, sp) { sp += 1u64; pc += 3u64 } else { exec_getstatic_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xb3u8 => if quick_putstatic(mut vm.state, cidx, idx, sp) { sp -= 1u64; pc += 3u64 } else { exec_putstatic_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xb4u8 => if quick_getfield(mut vm.state, cidx, idx, sp) { pc += 3u64 } else { exec_getfield_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xb5u8 => if quick_putfield(mut vm.state, cidx, idx, sp) { sp -= 2u64; pc += 3u64 } else { exec_putfield_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xbau8 => exec_invokedynamic_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops)?
+        0xbbu8 => exec_new_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)?
+        0xbcu8 => exec_newarray_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)?
+        0xbdu8 => exec_anewarray_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)?
+        0xc0u8 => if quick_checkcast(vm.state, cidx, idx, sp) { pc += 3u64 } else { exec_checkcast_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xc1u8 => if quick_instanceof(mut vm.state, cidx, idx, sp) { pc += 3u64 } else { exec_instanceof_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)? }
+        0xc2u8 | 0xc3u8 => {
+            sp -= 1u64
+            exec_monitor_op(mut vm, op, pc, sp, next_local_base)?
+            pc += 1u64
+        }
+        0xc5u8 => exec_multianewarray_op(mut vm, cidx, midx, code, base_sp, next_local_base, mut pc, mut sp, mut ops)?
+        _ => {
+            if exec_invoke_op(mut vm, cidx, midx, code, op, base_sp, next_local_base, mut pc, mut sp, mut ops, base_local)? is .Some(.Call { cid, midx: slot, step_len }) {
+                callee = (cid + 1u32, slot, step_len)
+            }
+        }
+    }
 }

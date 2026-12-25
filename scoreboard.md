@@ -145,6 +145,23 @@ Third wave, staying in compiled code (load 8-12, one run each side by side, `Blo
 
 HotSpot runs the same `rebuildCache` in 0.43-0.74 s per pass. That routine is not bound by arithmetic: the register compiler does not speed it up. 13/13 conformance programs (14 runs, a new case over NaN compares, long and double stack shuffles, saturating casts and division edges) and 23/23 unit tests match with compiling forced on the first call.
 
+## Blood JVM: compiled frames stay through calls, lambdas made at their sites (2026-12-25, OVH 8-core, load 7-14)
+
+Fourth wave. A call compiled code cannot make itself (a native, a call site the VM resolves, `invokedynamic`, a field, static, allocation or type check that has to load or initialize a class) no longer turns every compiled frame under it back into an interpreted one: the interpreter's own step runs it on the compiled slots, a compiled callee is entered with a call record (its return is a jump back), and the code goes on at the next instruction. A `LambdaMetafactory` site makes its lambda itself after its first run, instead of four method handle frames and `Unsafe.allocateInstance`. `Integer`/`Long` `numberOfTrailingZeros`, `numberOfLeadingZeros` and `bitCount` are single instructions.
+
+The probe is now `blood-jvm/bench/blocks-cache.sh` (real 1.21.1 jar, under two minutes): it initializes only `Blocks`, which registers every block and builds the cache of all 26,684 states (the work `rebuildCache` repeats), and reports CPU seconds per window of states. The old probe ran all of `Bootstrap.bootStrap` first, over two minutes on its own. Both builds ran at once on one host, three rounds, trunk `2ced661` against this wave:
+
+| CPU seconds | Trunk | This wave |
+|---|---:|---:|
+| `Blocks` init, all 26,684 states cached | 79.6 / 82.8 / 78.1 | 64.6 / 66.2 / 63.0 |
+| states 3k-11k | 17.0 / 18.8 / 17.1 | 13.4 / 15.3 / 13.5 |
+| states 11k-15k | 6.7 / 6.6 / 7.4 | 5.8 / 5.3 / 5.2 |
+| states 15k-21k | 11.2 / 10.9 / 11.4 | 8.4 / 9.0 / 8.3 |
+
+HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compiler threads; 7-9 s wall), states 15k-21k in 0.6 CPU s, `rebuildCache` 0.5-1.1 s per pass. One `rebuildCache` pass after `Blocks` on this wave took 30.9 s at load 7 (no trunk pass fitted under two minutes). The first step alone, interpreter steps for every leftover call without entering compiled callees, measured no faster: each call still ended in a frame of its own whose return left compiled code. 14/14 conformance runs (new cases: calls left to the VM three compiled frames deep, with stack traces, caller-sensitive lookups and exceptions caught at each depth; lambdas capturing every kind of value and the one object a lambda without captures is; bit counts at their edges) and 22/23 unit tests with compiling forced on the first call; the one failure, `batch_c_hashmap_virtual_keys_string_ci_and_getbytes`, fails on trunk too.
+
+Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
+
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
 | What | Exact input | Before | After |

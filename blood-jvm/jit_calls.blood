@@ -315,10 +315,16 @@ priv fn jit_type(mut out: Vec<u8>, is_test: bool, site: JitSite, epilogue: u64) 
     }
 }
 
-/// The `java.lang.Math` methods compiled code runs in place, numbered for `jit_math_call`; 0 for the rest.
-/// Without this each one leaves compiled code, taking its compiled callers with it.
-/// @derived java/lang/Math
+/// The `java.lang.Math` methods and `Integer`/`Long` bit counts compiled code runs in place, numbered for
+/// `jit_math_call`; 0 for the rest. Without this each one leaves compiled code.
+/// @derived java/lang/Math, java/lang/Integer, java/lang/Long
 priv fn jit_math_kind(owner: str, name: str, desc: str) -> i32 {
+    if owner == "java/lang/Integer" || owner == "java/lang/Long" {
+        let wide = owner == "java/lang/Long"
+        if desc != (if wide { "(J)I" } else { "(I)I" }) { return 0i32 }
+        let base: i32 = if name == "numberOfTrailingZeros" { 10i32 } else if name == "numberOfLeadingZeros" { 12i32 } else if name == "bitCount" { 14i32 } else { 0i32 }
+        return if base == 0i32 { 0i32 } else if wide { base + 1i32 } else { base }
+    }
     if owner != "java/lang/Math" && owner != "java/lang/StrictMath" { return 0i32 }
     if name == "max" { return if desc == "(II)I" { 1i32 } else if desc == "(JJ)J" { 2i32 } else { 0i32 } }
     if name == "min" { return if desc == "(II)I" { 3i32 } else if desc == "(JJ)J" { 4i32 } else { 0i32 } }
@@ -327,9 +333,40 @@ priv fn jit_math_kind(owner: str, name: str, desc: str) -> i32 {
     0i32
 }
 
+/// `Integer`/`Long` `numberOfTrailingZeros` (kinds 10, 11), `numberOfLeadingZeros` (12, 13) and `bitCount` (14, 15)
+/// of `rcx`, into `eax`.
+/// @derived java/lang/Integer, java/lang/Long; Intel SDM vol. 2 (BSF, BSR, CMOVcc, POPCNT)
+priv fn jit_bits(mut out: Vec<u8>, kind: i32) {
+    let wide = (kind & 1i32) == 1i32
+    let width: u8 = if wide { 64u8 } else { 32u8 }
+    if kind >= 14i32 {
+        out.push(0xf3u8)
+        if wide { out.push(0x48u8) }
+        emit(mut out, [0x0fu8, 0xb8u8, 0xc1u8]) // popcnt eax, ecx
+        return
+    }
+    let trailing = kind <= 11i32
+    // A zero has no set bit: the count is the width.
+    emit(mut out, [0xbau8]) // mov edx, imm32
+    emit_u32(mut out, if trailing { width.to_u32() } else { 0xffffffffu32 })
+    if wide { out.push(0x48u8) }
+    emit(mut out, [0x0fu8, if trailing { 0xbcu8 } else { 0xbdu8 }, 0xc1u8]) // bsf / bsr eax, ecx
+    emit(mut out, [0x0fu8, 0x44u8, 0xc2u8]) // cmovz eax, edx
+    if !trailing {
+        emit(mut out, [0xf7u8, 0xd8u8, 0x83u8, 0xc0u8, width - 1u8]) // neg eax; add eax, width - 1
+    }
+}
+
 /// One of `jit_math_kind`'s methods, on the operands where the call would have taken them.
 /// @derived java/lang/Math; Intel SDM vol. 2
 priv fn jit_math_call(mut out: Vec<u8>, kind: i32) {
+    if kind >= 10i32 {
+        load64(mut out, RCX, TOP, -8i32)
+        jit_bits(mut out, kind)
+        store64(mut out, RAX, TOP, -8i32)
+        store_imm(mut out, true, TOP, -16i32, 0i32)
+        return
+    }
     if kind <= 4i32 {
         let wide = kind == 2i32 || kind == 4i32
         load64(mut out, RAX, TOP, -8i32)

@@ -53,7 +53,20 @@ public class Lambdas {
         Arrays.sort(arr, Comparator.comparingLong(P::b));
         long h = 0;
         for (P p : arr) h = h * 31 + p.a() * 13 + p.b();
-        out.append(h);
+        out.append(h).append(' ');
+        // captured values of every kind at one warm site, and the one object a lambda without captures makes
+        long cap = 0;
+        Object first = null;
+        int same = 0;
+        for (int i = 0; i < 300; i++) {
+            long lv = i * 1_000_000_007L; double dv = i / 3.0; float fv = i * 0.5f; char cv = (char) ('a' + i % 26);
+            boolean bv = (i & 1) == 0; String sv = "s" + (i % 5); byte yv = (byte) i; short hv = (short) (i * 300);
+            LongSupplier all = () -> lv + (long) dv + (long) fv + cv + (bv ? 1 : 0) + sv.length() + yv + hv;
+            cap = cap * 31 + all.getAsLong();
+            Runnable none = () -> {};
+            if (first == null) first = none; else if (first == none) same++;
+        }
+        out.append(cap).append(' ').append(same);
         throw new RuntimeException(out.toString());
     }
 }

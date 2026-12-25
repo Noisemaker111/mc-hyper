@@ -411,10 +411,10 @@ priv fn jit_newest(vm: Vm, jit: JitFrame) -> JitFrame {
 }
 
 /// Run compiled code from `pc` until the next instruction the interpreter must run; one the VM can run on compiled
-/// code's slots (`jit_in_place`) it runs there and goes back in. True when that instruction is in a frame compiled
-/// code pushed: `jit_unwind` has to run before anything else.
+/// code's slots (`jit_in_place`, calls included) it runs there and goes back in. True when that instruction is in a
+/// frame compiled code pushed: `jit_unwind` has to run before anything else. `base_sp` is the frame's stack base.
 /// @derived JVMS §2.6 frames
-priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, locals_top: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp: u64, locals_top: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let jit = jit_newest(vm, frame)
     let locals_start = AotBridgeC.jit_addr(vm.state.locals_buf.view_of())
     vm.state.jit_context[CTX_METHOD] = jit.method
@@ -437,13 +437,27 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, locals_t
         let deopt = vm.state.jit_context.view_of()[CTX_DEOPT]
         if deopt != 0u64 { jit_deopted(mut vm, deopt - 1u64) }
         let miss = vm.state.jit_context.view_of()[CTX_MISS]
-        if miss != 0u64 {
-            // Fill the entry and carry on, once per instruction and reference.
-            let key = (pc << 32u64) | miss
-            if key == missed_at || !jit_register(mut vm, vm.state.jit_table, miss.to_u32()) { break }
-            missed_at = key
-        } else if (vm.state.jit_context.view_of()[CTX_LINK] == 0u64 || !jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) && !jit_in_place(mut vm, mut pc, mut sp) {
-            break
+        // Fill the entry and carry on, once per instruction and reference.
+        let key = (pc << 32u64) | miss
+        let done = if miss != 0u64 { key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32()) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
+        if done {
+            if miss != 0u64 { missed_at = key }
+        } else {
+            let at = pc
+            let ran = try jit_call_in_place(mut vm, base_sp, mut pc, mut sp)
+            let outcome = if ran is .Ok(r) { r } else { JIT_RAN }
+            if outcome == JIT_NOT_RUN { break }
+            if outcome == JIT_ENTERED {
+                handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle
+                resume = JIT_CALL_ENTRY
+                continue
+            }
+            if ran is .Err(e) {
+                pc = at
+                if vm.state.jit_context.view_of()[CTX_DEPTH] == 0u64 { fail e.clone() }
+                vm.state.jit_fault = .Some(e.clone())
+                return true
+            }
         }
         handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle
         resume = JIT_RESUME_ONLY
@@ -465,12 +479,13 @@ priv fn jit_spent(mut vm: Vm, sp: u64, locals_top: u64) needs { AotBridgeC } fai
     }
 }
 
-/// Turn the records of the calls compiled code made into suspended Java frames, leaving `cur` the innermost one.
-/// Nothing may collect until this is done. Returns `cur`'s code.
+/// Turn the records of the calls compiled code made into suspended Java frames, leaving `cur` the innermost one,
+/// then raise what a call run in place for them threw. Nothing may collect until this is done. Returns `cur`'s code.
 /// @derived JVMS §2.6 frames
 priv fn jit_unwind(mut vm: Vm, mut cur: JavaFrame, mut callers: Vec<Suspended>, move code: Vec<u8>, sp: u64) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
     let depth = vm.state.jit_context.view_of()[CTX_DEPTH]
     let stack = AotBridgeC.jit_addr(vm.state.eval_stack.view_of())
+    let fault = std.mem.replace(mut vm.state.jit_fault, .None)
     let running = code
     for i in 0u64..depth {
         let record = CTX_RECORDS + i * 4u64
@@ -487,6 +502,8 @@ priv fn jit_unwind(mut vm: Vm, mut cur: JavaFrame, mut callers: Vec<Suspended>, 
         running = push_frame(mut vm, mut cur, mut callers, cid, midx, step_len, move running, call_pc, base_sp)
     }
     vm.state.jit_context[CTX_DEPTH] = 0u64
+    // A call run in place threw: it is raised at the call, in the innermost frame.
+    if fault is .Some(e) { fail e }
     jit_spent(mut vm, sp, cur.base_local + cur.max_locals)?
     running
 }

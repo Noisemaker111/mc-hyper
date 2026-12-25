@@ -1,0 +1,82 @@
+/// `invokedynamic` sites the JDK's `LambdaMetafactory` linked, once they have run the ordinary way. A lambda that
+/// captures nothing is the one object its constant call site returns each time; one that captures values is a new
+/// instance of the class the factory spun, whose only constructor stores parameter `k` in field `arg$k`, in order
+/// (`InnerClassLambdaMetafactory`). Such a site then makes that object itself: no method handle frames, no
+/// `Unsafe.allocateInstance`, no constructor call.
+namespace jvm
+
+/// What a lambda site makes: `constant` when it is not 0, else an instance of class `cid` whose fields are the
+/// site's `argc` values in order.
+@derive(Copy)
+pub struct LambdaSite {
+    pub cid: u32
+    pub constant: u32
+    pub argc: u64
+}
+
+/// The object for a known lambda site whose values are the `site.argc` operands at `sp`.
+/// @derived java/lang/invoke/InnerClassLambdaMetafactory
+priv fn make_lambda(mut state: VmState, site: LambdaSite, sp: u64) -> u32 {
+    if site.constant != 0u32 { return site.constant }
+    let fields: Vec<JvmVal> = Vec.with_capacity(site.argc)
+    for i in 0u64..site.argc { fields.push(state.eval_stack.view_of()[sp + i]) }
+    state.heap.alloc_instance(site.cid, move fields)
+}
+
+/// The `invokedynamic` at constant `idx` of `cidx` ran the ordinary way on `argc` values and made `made`: remember
+/// the site when `LambdaMetafactory` linked it and `made` is what the factory's class makes.
+/// @derived java/lang/invoke/InnerClassLambdaMetafactory, JVMS §6.5 invokedynamic
+priv fn learn_lambda_site(mut vm: Vm, cidx: u64, idx: u64, argc: u64, made: JvmVal) {
+    let .InvokeDynamic { bsm_idx, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
+    let bi = bsm_idx.to_u64()
+    if bi >= vm.classes.view_of()[cidx].bootstrap_methods.len() || vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner != "java/lang/invoke/LambdaMetafactory" { return }
+    let .Ref { id } = made else { return }
+    if id == 0u32 { return }
+    let .Instance { idx: at } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return }
+    let cid = vm.state.heap.instances.view_of()[at.to_u64()].class_id
+    if !lambda_constructor_stores(vm, cid.to_u64(), argc) { return }
+    // The call site keeps a lambda without values alive; so does this.
+    if argc == 0u64 { vm.pin(id) }
+    vm.state.lambda_sites.insert((cidx << 32u64) | idx, LambdaSite { cid, constant: if argc == 0u64 { id } else { 0u32 }, argc })
+}
+
+/// Whether class `cid` is a lambda class `LambdaMetafactory` spun for `argc` values: a direct subclass of `Object`
+/// with fields `arg$1` .. `arg$argc` only, in that order, and one constructor that stores its parameters in them.
+/// @derived java/lang/invoke/InnerClassLambdaMetafactory.generateConstructor
+priv fn lambda_constructor_stores(vm: Vm, cid: u64, argc: u64) -> bool {
+    let c = vm.classes.view_of()[cid]
+    if !c.name.contains("$$$$Lambda") || c.super_name != "java/lang/Object" || c.instance_field_count != argc { return false }
+    if argc == 0u64 { return true }
+    for k in 0u64..argc {
+        let name = "arg$$${k + 1u64}"
+        if c.instance_field_slots.lookup(name) != .Some(k) { return false }
+    }
+    let found: u64 = 0u64
+    let ctor: u64 = 0u64
+    for m in 0u64..c.methods.len() {
+        if c.methods.view_of()[m].name == "<init>" {
+            found += 1u64
+            ctor = m
+        }
+    }
+    if found != 1u64 { return false }
+    let code = c.methods.view_of()[ctor].bytecode.view_of()
+    let pool = c.cp_resolved.view_of()
+    // aload_0; invokespecial Object.<init>; then per value aload_0, its load, putfield arg$k; return.
+    if code.len() < 5u64 || code[0u64] != 0x2au8 || code[1u64] != 0xb7u8 { return false }
+    let pc: u64 = 4u64
+    for k in 0u64..argc {
+        if pc + 5u64 > code.len() || code[pc] != 0x2au8 { return false }
+        let op = code[pc + 1u64]
+        let len: u64 = if op >= 0x15u8 && op <= 0x19u8 { 2u64 } else if op >= 0x1au8 && op <= 0x2du8 { 1u64 } else { 0u64 }
+        if len == 0u64 { return false }
+        pc += 1u64 + len
+        if pc + 3u64 > code.len() || code[pc] != 0xb5u8 { return false }
+        let at = read_be_u16(code, pc + 1u64)
+        if at >= pool.len() { return false }
+        let .MemberRef { name, .. } = pool[at] else { return false }
+        if name != "arg$$${k + 1u64}" { return false }
+        pc += 3u64
+    }
+    pc + 1u64 == code.len() && code[pc] == 0xb1u8
+}

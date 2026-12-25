@@ -320,7 +320,7 @@ priv fn jr_shuffle(mut g: JitRegs, pc: u64, next: u64, op: u8) {
     }
 }
 
-/// `jit_math_kind`'s `Math` methods on registers.
+/// `jit_math_kind`'s `Math`, `Integer` and `Long` methods on registers.
 /// @derived java/lang/Math; Intel SDM vol. 2 (CMOVcc, SQRTSD)
 priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
     let d = jr_depth(g, pc)
@@ -338,6 +338,12 @@ priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
     }
     let a = jr_stack(g, pc, d - 1u64, 0i32)
     let dst = jr_stack(g, next, d - 1u64, 0i32)
+    if kind >= 10i32 {
+        jr_to_gpr(mut g.out, RCX, a)
+        jit_bits(mut g.out, kind)
+        jr_from_gpr(mut g.out, RAX, dst)
+        return
+    }
     if kind <= 6i32 {
         let wide = kind == 6i32
         jr_to_gpr(mut g.out, RCX, a)
@@ -696,5 +702,12 @@ fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move 
         patch_rel(mut g.out, f.at, stub.to_u64())
     }
     jit_drop_short_entries(starts.view_of(), mut entries)
+    // A call run in place for compiled code goes on at the next instruction, often a return.
+    for s in starts.view_of() {
+        if code[s] >= 0xacu8 && code[s] <= 0xb1u8 {
+            entries[s] = g.out.len().to_u32() | JIT_RESUME_ONLY
+            jr_entry_stub(mut g, s)
+        }
+    }
     AotBridgeC.jit_install(g.out.view_of(), entries.view_of(), call_entry)
 }

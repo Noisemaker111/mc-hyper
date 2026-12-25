@@ -57,8 +57,31 @@ public class Dispatch {
         }
         return t;
     }
+    // Calls compiled code leaves to the VM, made three compiled frames deep: natives, a lambda, string concatenation,
+    // caller-sensitive lookups, a stack trace, and exceptions caught in the calling frame and in frames below it.
+    static int deepThrows;
+    static String level3(int k) {
+        if (k % 97 == 13) throw new IllegalStateException("x" + k);
+        Object o = (k & 1) == 0 ? (Object) Integer.valueOf(k) : "s" + k;
+        java.util.function.IntUnaryOperator f = v -> v * 3 + k;
+        StackTraceElement[] st = new Throwable().getStackTrace();
+        String who = java.lang.invoke.MethodHandles.lookup().lookupClass().getSimpleName();
+        return o.toString() + f.applyAsInt(k) + (System.identityHashCode(o) != 0) + who + st[0].getMethodName() + st[1].getMethodName() + st[2].getMethodName();
+    }
+    static String level2(int k) {
+        try { return level3(k); } catch (IllegalStateException e) { if (k % 3 == 0) throw e; return "c2" + e.getMessage(); }
+    }
+    static String level1(int k) {
+        try { return level2(k); } catch (IllegalStateException e) { deepThrows++; return "c1"; }
+    }
+    static long deep() {
+        long t = 0;
+        for (int k = 0; k < 2000; k++) t = t * 31 + level1(k).hashCode();
+        return t + deepThrows;
+    }
     public static void main(String[] args) {
         StringBuilder out = new StringBuilder("R:");
+        out.append(deep()).append(' ');
         User leaf = new User() {};
         for (int i = 0; i < 3; i++) new Composite(new Composite(leaf), leaf).visit(out);
         Sub sub = new Sub();

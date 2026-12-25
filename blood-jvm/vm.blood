@@ -289,6 +289,8 @@ pub struct VmState {
     pub leaf_target: (u32, u64)
     /// Linked `invokedynamic` and signature-polymorphic sites, and linked constants, by class and pool index.
     pub linked_sites: Map<u64, LinkedCall>
+    /// `invokedynamic` sites that make lambdas without method handle frames (`lambda_sites.blood`).
+    pub lambda_sites: Map<u64, LambdaSite>
     pub linked_constants: Map<u64, JvmVal>
     pub handle_slots: Option<HandleSlots>
     pub class_domain_of: Map<u32, u32>
@@ -332,6 +334,8 @@ pub struct VmState {
     /// The methods compiled so far, the context compiled code runs on (`jit_calls.blood`), and its frames.
     pub jit_methods: Vec<JitMethod>
     pub jit_context: Vec<u64>
+    /// What a call run in place for compiled frames threw: raised once `jit_unwind` has made them Java frames.
+    pub jit_fault: Option<JvmError>
     /// The compiled code's reference table (`jit_access.blood`), made on first use.
     pub jit_table: u64
     /// Methods the register compiler took, the calls it compiled callees into, and methods compiled again to.
@@ -418,6 +422,7 @@ pub fn Vm.new() -> Vm {
             equals_targets: Map.new(),
             leaf_target: (0u32, 0u64),
             linked_sites: Map.new(),
+            lambda_sites: Map.new(),
             linked_constants: Map.new(),
             handle_slots: .None,
             class_domain_of: Map.new(),
@@ -447,6 +452,7 @@ pub fn Vm.new() -> Vm {
             jit_table: 0u64,
             jit_methods: [],
             jit_context: [],
+            jit_fault: .None,
             jit_registers: 0u64,
             jit_inlined: 0u64,
             jit_recompiled: 0u64,

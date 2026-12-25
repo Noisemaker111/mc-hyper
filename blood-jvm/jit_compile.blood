@@ -521,6 +521,10 @@ fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBrid
         pc += len
     }
     jit_drop_short_entries(starts.view_of(), mut entries)
+    // A call run in place for compiled code goes on at the next instruction, often a return.
+    for s in starts.view_of() {
+        if code[s] >= 0xacu8 && code[s] <= 0xb1u8 { entries[s] = labels.view_of()[s] | JIT_RESUME_ONLY }
+    }
     // The last instruction never falls through in verified code.
     emit_exit(mut out, code_len, epilogue)
     for f in fixes.view_of() {

@@ -35,6 +35,17 @@ public class Conf {
   static class Boom extends RuntimeException { Boom() { super("boom"); } }
   static StackTraceElement[] traced() { try { throwing(); return null; } catch (Boom b) { return b.getStackTrace(); } }
   static void throwing() { throw new Boom(); }
+  // Bit counts compiled code runs itself, edges included, at a warm site.
+  static long bits() {
+    int[] ints = { 0, 1, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, 0x00f0_0000, 12345678 };
+    long[] longs = { 0L, 1L, -1L, Long.MIN_VALUE, Long.MAX_VALUE, 1L << 40, 0x0123_4567_89ab_cdefL };
+    long t = 0;
+    for (int round = 0; round < 200; round++) {
+      for (int v : ints) t = t * 31 + Integer.numberOfTrailingZeros(v ^ round) + 7 * Integer.numberOfLeadingZeros(v + round) + 13 * Integer.bitCount(v - round);
+      for (long v : longs) t = t * 31 + Long.numberOfTrailingZeros(v ^ round) + 7 * Long.numberOfLeadingZeros(v + round) + 13 * Long.bitCount(v - round);
+    }
+    return t;
+  }
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
     var ref = new java.util.concurrent.atomic.AtomicReference<String>();
@@ -135,6 +146,7 @@ public class Conf {
     var here = Thread.currentThread().getStackTrace(); r.append(here[0].getMethodName()).append(here[1].getMethodName()).append(new IllegalStateException().getStackTrace()[0].getMethodName()).append('|');
     r.append(Typed.class.getMethod("items").getGenericReturnType()).append(Typed.class.getDeclaredMethod("put", Map.class).getGenericParameterTypes()[0]).append(Typed.class.getDeclaredField("names").getGenericType()).append('|');
     zipNames(r);
+    r.append(bits()).append('|');
     System.out.println(r);
     throw new RuntimeException(r.toString());
   }
