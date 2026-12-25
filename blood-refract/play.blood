@@ -289,8 +289,6 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         d.set_int(root, "type", if t.proto == 761 && kind >= 0 && kind < 7 { first[kind.to_u64()] } else { kind })
     } else if name == "update_time" {
         d.set_int(root, "tickDayTime", 1)
-    } else if name == "entity_effect" && nbt_slots(t.proto) {
-        d.set_int(root, "hideParticles", 0)
     } else if name == "set_cooldown" {
         let item = d.num(root, "itemID")
         if display_protocol(t.proto) {
@@ -407,6 +405,11 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if answer_for_client(t, mut s, name, d, root) { return }
     s.translated += 1
+    // Before 1.20.5 effects are numbered from one, and their particle flag goes by another name.
+    if t.proto < P_1_20_6 && (name == "entity_effect" || name == "remove_entity_effect") {
+        d.set_int(root, "effectId", d.num(root, "effectId") + 1)
+        if name == "entity_effect" { d.set_int(root, "hideParticles", 0) }
+    }
     if numeric(t.proto) {
         legacy_down(t, mut s, name, mut d, root)?
         // After the first position: 1.12.2 closes whatever screen is open when it gets it.
