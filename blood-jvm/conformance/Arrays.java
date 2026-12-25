@@ -7,6 +7,7 @@ import java.util.List;
 /** A reference array keeps the class it was made with through casts, copies and reflection; the JDK calls
  *  the VM answers at the call site (strings, equality, hashes, arraycopy) keep HotSpot's results. */
 public class Arrays {
+    public interface Nest { interface Item { Object B = "b", C = "c"; } interface Block { Object D = "d"; } }
     static final StringBuilder OUT = new StringBuilder();
     static void note(Object o) { OUT.append(o).append(' '); }
     enum Color { RED, GREEN }
@@ -342,6 +343,9 @@ public class Arrays {
         // `ldc` of an absent class throws where it runs
         try { OUT.append(Gone.class); } catch (NoClassDefFoundError e) { OUT.append(" gone ").append(e.getMessage()); }
         OUT.append(' ').append(Tier.valueOf("HIGH")).append(Enum.valueOf(Tier.class, "LOW").name).append(Tier.LOW.name());
+        // Member classes, as a mod that names its content after nested interfaces lists them.
+        for (Class<?> c : Nest.class.getClasses()) OUT.append(' ').append(c.getSimpleName()).append(c.getFields().length);
+        OUT.append(' ').append(Nest.class.getDeclaredClasses().length);
         throw new RuntimeException("R:" + OUT);
     }
 }

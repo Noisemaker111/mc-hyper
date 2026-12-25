@@ -331,6 +331,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
         || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass"
         || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters"
+        || mname == "getClasses" || mname == "getDeclaredClasses"
 }
 
 /// @derived java/lang/reflect/AnnotatedElement
@@ -393,6 +394,9 @@ priv fn annotation_method(
     if mname == "getEnclosingMethod0" && target.is_class {
         return .Some(.Some(enclosing_method(mut vm, owner)?))
     }
+    if (mname == "getClasses" || mname == "getDeclaredClasses") && target.is_class {
+        return .Some(.Some(member_classes(mut vm, owner, mname == "getClasses")?))
+    }
     if mname == "getRawAnnotations" && target.is_class {
         return .Some(.Some(attr_array(mut vm, owner, "", .Annotations)?))
     }
@@ -443,6 +447,37 @@ priv fn parameter_annotations(
     let args: Vec<JvmVal> = [raw, constant_pool(mut vm, target.owner, sp, base)?, class_mirror(mut vm, target.owner)]
     static_call(mut vm, annotation_parser_class(), "parseParameterAnnotations",
         "([BLjdk/internal/reflect/ConstantPool;Ljava/lang/Class;)[[Ljava/lang/annotation/Annotation;", args.view_of(), sp, base)?
+}
+
+/// `Class.getDeclaredClasses`, or `getClasses`: the public member classes of a class and its superclasses.
+/// @derived java/lang/Class.getClasses
+priv fn member_classes(
+    mut vm: Vm,
+    owner: str,
+    public_only: bool,
+) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let refs: Vec<u32> = []
+    let next: str = owner.clone()
+    while !next.is_empty() {
+        let at: str = move next
+        next = ""
+        let .Some(cid) = annotated_class(mut vm, at.clone())? else { break }
+        let found: Vec<str> = []
+        for own in vm.classes.view_of()[cid.to_u64()].reflect.declared.view_of() {
+            if !public_only || (own.1 & 1u16) != 0u16 { found.push(own.0.clone()) }
+        }
+        if public_only && vm.classes.view_of()[cid.to_u64()].super_id is .Some(up) {
+            next = vm.classes.view_of()[up.to_u64()].handle.clone()
+        }
+        for name in found.view_of() {
+            let handle = member_type_handle(mut vm.state, at, "L$name;")
+            let _loaded = annotated_class(mut vm, handle.clone())?
+            let mirror = class_mirror(mut vm, handle)
+            hold(mut vm, mirror)
+            refs.push(jval_as_ref(mirror)?)
+        }
+    }
+    .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Class;", move refs) }
 }
 
 /// `Executable.getParameters`: names and flags from `MethodParameters`, else `arg0`, `arg1`, ...

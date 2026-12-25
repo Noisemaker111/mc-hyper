@@ -162,6 +162,8 @@ pub struct ReflectAttrs {
     pub member_flags: Option<u16>
     /// The class's own `InnerClasses` entry; `.None` for a top-level class.
     pub inner: Option<InnerSelf>
+    /// The member classes this one declares, with their `InnerClasses` flags, in the order it lists them.
+    pub declared: Vec<(str, u16)>
     /// The class named by `EnclosingMethod`: set for local and anonymous classes.
     pub enclosing: str
     /// The name and descriptor `EnclosingMethod` gives; both empty outside a method or constructor.
@@ -920,6 +922,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let inner_self: Option<InnerSelf> = .None
     let enclosing: str = ""
     let enclosing_method: (str, str) = ("", "")
+    let declared: Vec<(str, u16)> = []
     let c_reflect = empty_member_attrs()
     let c_keep = false
     for _ in 0u64..class_attr_count {
@@ -955,6 +958,9 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 let outer = read_u16(data, mut r)?
                 let name = read_u16(data, mut r)?
                 let flags = read_u16(data, mut r)?
+                if outer != 0u16 && name != 0u16 && cp_class_name(cp_view, outer)? == this_name {
+                    declared.push((cp_class_name(cp_view, inner)?, flags))
+                }
                 if cp_class_name(cp_view, inner)? == this_name {
                     member_flags = .Some(flags)
                     inner_self = .Some(InnerSelf {
@@ -1007,7 +1013,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         bootstrap_methods: move bootstrap_methods,
         annotations: move class_anns,
         inner_class_count,
-        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, enclosing: move enclosing, enclosing_method: move enclosing_method },
+        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, declared: move declared, enclosing: move enclosing, enclosing_method: move enclosing_method },
     }
 }
 
