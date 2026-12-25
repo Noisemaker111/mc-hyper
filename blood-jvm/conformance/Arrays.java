@@ -389,6 +389,24 @@ public class Arrays {
             u.putObjectVolatile(built, u.objectFieldOffset(String.class.getDeclaredField("value")), new byte[] {'h', 'i'});
             OUT.append(' ').append(built).append(built.length()).append(built.equals("hi"));
         } catch (ReflectiveOperationException e) { OUT.append(e); }
+        lettered();
         throw new RuntimeException("R:" + OUT);
     }
+
+    /** A class in no package named like a primitive descriptor (`B` for byte) stays a class. */
+    static void lettered() throws Exception {
+        B b = new B();
+        java.util.function.Supplier<B> make = B::new;
+        OUT.append(' ').append(b.n).append(B.s()).append(make.get().n).append(B.class.getName()).append(byte.class)
+            .append((Object) B.class == byte.class).append(new B[] {b}.getClass().getName()).append(Class.forName("B") == B.class)
+            .append(B.class.getDeclaredMethod("self", B.class).invoke(b, b) == b)
+            .append(B.class.getDeclaredField("next").getType().getSimpleName());
+    }
+}
+
+class B {
+    int n = 3;
+    B next;
+    static String s() { return "s"; }
+    B self(B other) { return other; }
 }

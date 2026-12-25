@@ -132,7 +132,8 @@ priv fn write_field(mut vm: Vm, obj: u32, name: str, value: JvmVal) fails { JvmE
 /// The mirror a descriptor in the running class means.
 /// @derived JVMS §5.4.3.5 method type and method handle resolution
 priv fn mirror_for_desc(mut vm: Vm, desc: str) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let name = handle_for(mut vm, field_desc_to_class_name(desc))?
+    let plain = field_desc_to_class_name(desc)
+    let name = if is_primitive_class_name(desc) { plain } else { handle_for(mut vm, plain)? }
     .Ref { id: vm.state.heap.alloc_class_obj(move name) }
 }
 
@@ -141,7 +142,7 @@ priv fn mirror_desc(heap: JvmHeap, v: JvmVal) -> str fails { JvmError } {
     let .Some(handle) = class_obj_handle(heap, jval_as_ref(v)?) else {
         fail .TypeMismatch { detail: "expected a Class" }
     }
-    class_name_to_field_desc(plain_name(handle))
+    class_name_to_field_desc(handle)
 }
 
 /// The descriptor of a `MemberName.type`: a `MethodType`, `Class`, `String` or `Object[] {rtype, ptypes}`.

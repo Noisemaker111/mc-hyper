@@ -62,7 +62,18 @@ pub fn boot_class(vm: Vm, name: str) -> Option<u32> {
 /// The handle a new class named `name` gets.
 /// @derived JVMS §5.3 creation and loading
 pub fn new_handle(vm: Vm, name: str) -> str {
+    if is_primitive_class_name(name) {
+        let lettered = lettered_handle(name)
+        return if vm.state.class_map.contains(lettered) { "$name;${vm.classes.len()}" } else { lettered }
+    }
     if vm.state.class_map.contains(name) { "$name;${vm.classes.len()}" } else { name.clone() }
+}
+
+/// The handle of a class in no package whose name is a primitive's descriptor letter (`B`, `I`), so it never
+/// stands for `byte.class` or `int.class`.
+/// @derived JVMS §4.3.2 field descriptors
+pub fn lettered_handle(name: str) -> str {
+    "$name;0"
 }
 
 /// @derived JVMS §5.3.4 loading constraints
@@ -213,7 +224,9 @@ pub fn constrain_overrides(mut vm: Vm, cid: u32) fails { JvmError } {
 /// of that name, or none, is what the VM holds.
 /// @derived JVMS §5.4.3.1 class and interface resolution
 pub fn handle_for(mut vm: Vm, name: str) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if vm.state.handle_loader.len() == 0u64 || name.is_empty() || name.starts_with("[") || is_primitive_class_name(name) || is_shadow_handle(name) || is_heap_native_class(name) {
+    // A constant-pool class name is never a primitive: a single letter names a class.
+    if is_primitive_class_name(name) { return lettered_handle(name) }
+    if vm.state.handle_loader.len() == 0u64 || name.is_empty() || name.starts_with("[") || is_shadow_handle(name) || is_heap_native_class(name) {
         return name.clone()
     }
     let loader = requesting_loader(vm.state, name)

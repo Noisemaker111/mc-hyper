@@ -120,7 +120,10 @@ pub fn class_simple_name(classes: [LoadedClass], index: Map<str, u32>, cname: st
     if cname.starts_with("[") {
         return "${class_simple_name(classes, index, field_desc_to_class_name(cname[1u64..cname.len()].clone()))}[]"
     }
-    if is_shadow_handle(cname) { return class_simple_name(classes, index, plain_name(cname)) }
+    if is_shadow_handle(cname) {
+        let plain = plain_name(cname)
+        return if is_primitive_class_name(plain) { plain } else { class_simple_name(classes, index, plain) }
+    }
     if class_nesting(classes, index, cname).simple is .Some(name) { return name }
     format_simple_class_name(cname)
 }
@@ -132,7 +135,10 @@ pub fn class_canonical_name(classes: [LoadedClass], index: Map<str, u32>, cname:
         let elem = class_canonical_name(classes, index, field_desc_to_class_name(cname[1u64..cname.len()].clone()))?
         return .Some("$elem[]")
     }
-    if is_shadow_handle(cname) { return class_canonical_name(classes, index, plain_name(cname)) }
+    if is_shadow_handle(cname) {
+        let plain = plain_name(cname)
+        return if is_primitive_class_name(plain) { .Some(plain) } else { class_canonical_name(classes, index, plain) }
+    }
     let nest = class_nesting(classes, index, cname)
     let .Some(simple) = nest.simple else { return .Some(format_java_class_name(cname)) }
     if nest.declaring.len() == 0u64 || simple.len() == 0u64 { return .None }

@@ -18,6 +18,8 @@ pub fn format_java_class_name(cname: str) -> str {
     if cname == "F" { return "float" }
     if cname == "D" { return "double" }
     if cname == "V" { return "void" }
+    // An array of such a class carries its handle's `;0` inside the descriptor.
+    if cname.starts_with("[") { return cname.replace(";0;", ";").replace("/", ".") }
     let (base, suffix) = split_hidden(plain_name(cname))
     "${base.replace("/", ".")}$suffix"
 }
@@ -38,7 +40,10 @@ pub fn format_simple_class_name(cname: str) -> str {
         let elem = field_desc_to_class_name(cname[1u64..cname.len()].clone())
         return "${format_simple_class_name(elem)}[]"
     }
-    if is_shadow_handle(cname) { return format_simple_class_name(plain_name(cname)) }
+    if is_shadow_handle(cname) {
+        let plain = plain_name(cname)
+        return if is_primitive_class_name(plain) { plain } else { format_simple_class_name(plain) }
+    }
     if is_hidden_handle(cname) {
         // No InnerClasses entry: the simple name is everything after the package.
         let after: u64 = 0u64
@@ -85,7 +90,8 @@ pub fn class_name_to_field_desc(cname: str) -> str {
 
 pub fn field_desc_to_class_name(desc: str) -> str {
     if desc.starts_with("L") && desc.ends_with(";") && desc.len() >= 3u64 {
-        desc[1u64..desc.len() - 1u64].clone()
+        let name = desc[1u64..desc.len() - 1u64].clone()
+        if is_primitive_class_name(name) { lettered_handle(name) } else { name }
     } else {
         desc.clone()
     }
