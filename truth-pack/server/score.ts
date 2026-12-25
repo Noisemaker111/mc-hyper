@@ -5,9 +5,9 @@
 // No game, no client and no Java runs. Built servers are kept by the hash of their sources.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { score, Timeline, whole, type Result } from "./compare.ts";
 import { observe, saved, type Fact, type Names } from "./facts.ts";
@@ -30,19 +30,52 @@ function run(cmd: string[], cwd: string, env: Record<string, string> = {}): Prom
   });
 }
 
+/** A build folder nobody else is using. Its compiler store only ever builds the sources lying beside it. */
+async function claim(): Promise<{ dir: string; free: () => void }> {
+  for (;;) {
+    for (const n of [0, 1, 2]) {
+      const dir = join(CACHE, "build", String(n)), lock = join(dir, "lock");
+      mkdirSync(join(dir, "src"), { recursive: true });
+      try {
+        writeFileSync(lock, String(process.pid), { flag: "wx" });
+        return { dir, free: () => rmSync(lock, { force: true }) };
+      } catch {
+        // Whoever died holding it is not coming back.
+        try { process.kill(Number(readFileSync(lock, "utf8")) || process.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") rmSync(lock, { force: true }); }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
 /** The server built from the sources in `root`; the same sources are never built twice. */
 async function build(root: string): Promise<{ binary: string; key: string }> {
-  const files = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
-    .stdout.split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(root, f))).sort();
-  const key = sha(...files.flatMap((f) => [f, "\0", readFileSync(join(root, f))]));
-  const bin = join(CACHE, "bin"), binary = join(bin, key);
-  if (!existsSync(binary)) {
-    mkdirSync(bin, { recursive: true });
-    const made = `${binary}.${process.pid}`;
-    const r = await run(["blood", "--db", join(CACHE, "build-db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", made], join(root, "blood-server/app"),
+  const list = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 })
+    .stdout.split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f))).sort();
+  const sources = new Map(list(root).map((f) => [f, readFileSync(join(root, f))]));
+  const blood = join(homedir(), ".blood/bin/blood"), real = realpathSync(join(homedir(), ".blood/default/blood")), compiler = statSync(real);
+  const key = sha(`${real} ${compiler.size} ${compiler.mtimeMs}`, ...[...sources].flatMap(([f, text]) => [f, "\0", text]));
+  const bin = join(CACHE, "servers"), binary = join(bin, key);
+  if (existsSync(binary)) return { binary, key };
+  mkdirSync(bin, { recursive: true });
+  const { dir, free } = await claim();
+  try {
+    const src = join(dir, "src"), made = `${binary}.${process.pid}`;
+    if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
+    for (const f of list(src)) if (!sources.has(f)) rmSync(join(src, f));
+    for (const [f, text] of sources) {
+      const to = join(src, f);
+      if (existsSync(to) && readFileSync(to).equals(text)) continue;
+      mkdirSync(dirname(to), { recursive: true });
+      writeFileSync(to, text);
+    }
+    const r = await run([blood, "--db", join(dir, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", made], join(src, "blood-server/app"),
       { PATH: `${join(homedir(), ".blood/bin")}:${process.env.PATH}` });
-    if (r.code !== 0 || !existsSync(made)) throw new Error(`the server does not build:\n${r.text.slice(-3000)}`);
+    // A store that belongs to another checkout builds that checkout's sources, with only a warning.
+    if (r.code !== 0 || !existsSync(made) || r.text.includes("belongs to workspace")) throw new Error(`the server does not build:\n${r.text.slice(-3000)}`);
     renameSync(made, binary);
+  } finally {
+    free();
   }
   return { binary, key };
 }
@@ -129,7 +162,7 @@ async function matchedAt(commit: string): Promise<Set<string>> {
   if (rev.status !== 0) throw new Error(`no commit ${commit}`);
   const id = rev.stdout.trim();
   const code = ["compare.ts", "facts.ts", "pack.ts", "rounds.ts", "score.ts"].map((f) => readFileSync(join(HERE, f)));
-  const kept = join(CACHE, "scores", `${id}-${sha(...code, ...recorded().map((r) => readFileSync(join(PACK, `round-${r}.json.gz`))))}.json`);
+  const kept = join(CACHE, "baselines", `${id}-${sha(...code, ...recorded().map((r) => readFileSync(join(PACK, `round-${r}.json.gz`))))}.json`);
   if (existsSync(kept)) return new Set(JSON.parse(readFileSync(kept, "utf8")));
   const dir = mkdtempSync(join(tmpdir(), "truth-base-"));
   try {
@@ -137,7 +170,7 @@ async function matchedAt(commit: string): Promise<Set<string>> {
     // Before the driver could play these recordings there was nothing to lose.
     if (!existsSync(join(dir, "truth-pack/server/score.ts"))) return new Set();
     const matched = (await results(dir, recorded(), 0)).filter((r) => r.matched).map((r) => r.feature);
-    mkdirSync(join(CACHE, "scores"), { recursive: true });
+    mkdirSync(join(CACHE, "baselines"), { recursive: true });
     writeFileSync(`${kept}.${process.pid}`, JSON.stringify(matched));
     renameSync(`${kept}.${process.pid}`, kept);
     return new Set(matched);
