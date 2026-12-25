@@ -83,9 +83,25 @@ pub struct TrialSpawnerAliases {
     pub small_melee_kind: u8 // 0=slime, 1=cave_spider, 2=silverfish, 3=baby_zombie
 }
 
+pub const MAX_CHUNK_ENTITIES: u64 = 32u64
+
+/// An entity a structure piece places in the chunk: which template entity, where, and how far
+/// the piece's turn swings it round.
+@derive(Copy, Show)
+pub struct ChunkEntity {
+    pub template: u32
+    pub entity: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub turn: f32
+}
+
 /// Pre-allocated scratch buffers for zero-alloc Jigsaw assembly inside `ChunkScratch`.
 pub struct JigsawScratch {
     pub pieces: Vec<PlacedJigsawPiece>
+    /// Entities the chunk's structure pieces place.
+    pub placed: Vec<ChunkEntity>
     priv queue: Vec<OpenJigsawSocket>
     priv cand_order: Vec<u32>
 }
@@ -93,6 +109,7 @@ pub struct JigsawScratch {
 pub fn JigsawScratch.new() -> JigsawScratch {
     JigsawScratch {
         pieces: Vec.with_capacity<PlacedJigsawPiece>(JIGSAW_MAX_PIECES),
+        placed: Vec.with_capacity<ChunkEntity>(MAX_CHUNK_ENTITIES),
         queue: Vec.with_capacity<OpenJigsawSocket>(JIGSAW_MAX_QUEUE),
         cand_order: Vec.with_capacity<u32>(64u64),
     }
@@ -972,27 +989,66 @@ pub fn stamp_jigsaw_pieces_clipped(
     mut scratch: ChunkScratch,
 ) {
     for i in 0u64..pieces.len() {
-        let p = pieces[i]
-        if p.max_x < base_wx || p.min_x >= base_wx + 16i32 || p.max_z < base_wz || p.min_z >= base_wz + 16i32 {
-            continue
+        stamp_piece_clipped(lib, pieces[i], world_seed, min_y, max_y, base_wx, base_wz, mut scratch)
+    }
+}
+
+/// Stamps one piece's blocks and entities where they fall in the chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/PoolElementStructurePiece.place
+pub fn stamp_piece_clipped(
+    lib: StructureLibrary,
+    p: PlacedJigsawPiece,
+    world_seed: i64,
+    min_y: i32,
+    max_y: i32,
+    base_wx: i32,
+    base_wz: i32,
+    mut scratch: ChunkScratch,
+) {
+    if p.max_x < base_wx || p.min_x >= base_wx + 16i32 || p.max_z < base_wz || p.min_z >= base_wz + 16i32 { return }
+    let tmpl = lib.templates[p.template_idx.to_u64()]
+    stamp_structure_template_clipped(
+        tmpl,
+        world_seed,
+        p.ox,
+        p.oy,
+        p.oz,
+        p.rot,
+        p.mir,
+        p.terrain_matching,
+        p.proc_kind,
+        min_y,
+        max_y,
+        base_wx,
+        base_wz,
+        mut scratch,
+    )
+    place_piece_entities(tmpl, p, base_wx, base_wz, mut scratch)
+}
+
+/// Records the piece's entities that stand in this chunk, turned and mirrored as its blocks are.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
+priv fn place_piece_entities(tmpl: StructureTemplate, p: PlacedJigsawPiece, base_wx: i32, base_wz: i32, mut scratch: ChunkScratch) {
+    for k in 0u64..tmpl.entities.len() {
+        let e = tmpl.entities[k]
+        let mx: f64 = if p.mir == .FrontBack { 1.0 - e.px } else { e.px }
+        let mz: f64 = if p.mir == .LeftRight { 1.0 - e.pz } else { e.pz }
+        let (rx, rz, turn): (f64, f64, f32) = match p.rot {
+            .None => (mx, mz, 0.0f32),
+            .Cw90 => (1.0 - mz, mx, 90.0f32),
+            .Cw180 => (1.0 - mx, 1.0 - mz, 180.0f32),
+            .Ccw90 => (mz, 1.0 - mx, 270.0f32),
         }
-        let tmpl = lib.templates[p.template_idx.to_u64()]
-        stamp_structure_template_clipped(
-            tmpl,
-            world_seed,
-            p.ox,
-            p.oy,
-            p.oz,
-            p.rot,
-            p.mir,
-            p.terrain_matching,
-            p.proc_kind,
-            min_y,
-            max_y,
-            base_wx,
-            base_wz,
-            mut scratch,
-        )
+        let x: f64 = p.ox.to_f64() + rx
+        let z: f64 = p.oz.to_f64() + rz
+        let lx: i32 = std.f64.floor(x).to_i32() - base_wx
+        let lz: i32 = std.f64.floor(z).to_i32() - base_wz
+        if lx < 0 || lx >= 16 || lz < 0 || lz >= 16 || scratch.jigsaw.placed.len() >= MAX_CHUNK_ENTITIES { continue }
+        let ground: i32 = scratch.surface_y[lz.to_u64() * 16u64 + lx.to_u64()].to_i32()
+        let base_y: i32 = if p.terrain_matching && ground >= SEA_LEVEL { ground } else { p.oy }
+        scratch.jigsaw.placed.push(ChunkEntity { template: p.template_idx, entity: k.to_u32(), x, y: base_y.to_f64() + e.py, z, turn })
     }
 }
 

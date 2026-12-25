@@ -1659,6 +1659,12 @@ public class StockClient {
                 }
             }
         }
+        // And who lives there: villagers, their golem, cats and livestock.
+        for (Tracked e : entities.values()) {
+            int ex = (int) Math.floor(e.at()[0]) >> 4, ez = (int) Math.floor(e.at()[2]) >> 4;
+            String kind = BuiltInRegistries.ENTITY_TYPE.getKey(e.type()).getPath();
+            if (Math.abs(ex - cx) <= 3 && Math.abs(ez - cz) <= 3 && !kind.equals("item")) found.merge("mob_" + kind, 1, Integer::sum);
+        }
         return found;
     }
 
@@ -1683,6 +1689,7 @@ public class StockClient {
         var found = villageAround(vx, vz);
         System.out.println("     " + found);
         check(found.size() >= 4, "the village has its job sites and beds: " + found);
+        check(found.containsKey("mob_villager"), "villagers live there: " + found);
         found.forEach((name, n) -> dumpLines.add("count " + name + " " + n));
     }
 

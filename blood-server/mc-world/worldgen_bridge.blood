@@ -114,6 +114,8 @@ pub struct OverworldGenEngine {
     pub nbt_buf: Vec<u8>
     pub chunks_generated: u64
     pub total_gen_ns: u64
+    /// The entity chunk NBT of what the last chunk's structures placed, empty when none did.
+    pub placed_entities: Vec<u8>
 }
 
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator
@@ -125,6 +127,7 @@ pub fn OverworldGenEngine.new(seed: i64) -> OverworldGenEngine {
         nbt_buf: Vec.with_capacity_u8(65_536u64),
         chunks_generated: 0u64,
         total_gen_ns: 0u64,
+        placed_entities: [],
     }
 }
 
@@ -150,6 +153,7 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
 pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
     let t0: u64 = std.perf.now_ns()
     worldgen.generate_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
+    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed)
     let dt: u64 = std.perf.now_ns() - t0
     eng.chunks_generated += 1u64
     eng.total_gen_ns += dt
@@ -976,4 +980,45 @@ pub fn generate_end_chunk(pos: ChunkPos, seed: u64) -> Chunk {
         revision: 1u64,
         item_count: 0i64,
     }
+}
+
+/// The template entities placed in a chunk, moved to where they stand, each with an id of its own.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
+priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if scratch.jigsaw.placed.len() == 0u64 { return none }
+    let .Some(lib) = router.structures else { return none }
+    let items: Vec<anvil.NbtTag> = []
+    for i in 0u64..scratch.jigsaw.placed.len() {
+        let at = scratch.jigsaw.placed[i]
+        let e = lib.templates[at.template.to_u64()].entities[at.entity.to_u64()]
+        let .Ok(root) = try anvil.decode_nbt(e.nbt.view_of()) else { continue }
+        let c = move root.value
+        let (yaw, pitch) = read_float_pair(c, "Rotation")
+        c.set("Pos", double_triple_tag(at.x, at.y, at.z))
+        c.set("Rotation", float_pair_tag(yaw + at.turn, pitch))
+        c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, at.x, at.y, at.z) })
+        items.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    let top = anvil.NbtCompound.new()
+    top.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
+    anvil.encode_nbt(anvil.NbtRoot.unnamed(move top))
+}
+
+/// Stock draws a random id; this one is fixed by the world and the spot, so a world builds alike.
+///
+/// @derived net/minecraft/world/entity/Entity.setUUID
+@overflow(wrap)
+priv fn structure_uuid(seed: i64, x: f64, y: f64, z: f64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let h: u64 = (seed & 0x7FFF_FFFF_FFFF_FFFFi64).to_u64()
+    for word in [std.f64.to_bits(x), std.f64.to_bits(y), std.f64.to_bits(z), 0x9E3779B97F4A7C15u64] {
+        h = ((h ^ word) * 0x100000001B3u64) ^ (h >> 29u64)
+    }
+    for k in 0u64..4u64 {
+        h = (h ^ (h >> 33u64)) * 0xFF51AFD7ED558CCDu64
+        out.push(((h >> 32u64) & 0x7FFFFFFFu64).to_i64().to_i32())
+    }
+    out
 }

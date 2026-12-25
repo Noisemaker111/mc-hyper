@@ -76,13 +76,19 @@ pub struct TemplateJigsaw {
     pub final_state_id: u16
 }
 
-/// Parsed entity marker inside a Mojang `.nbt` structure template (`entities` tag).
-@derive(Eq, Show)
+/// An entity a Mojang `.nbt` structure template places (`entities` tag).
+@derive(Show)
 pub struct TemplateEntity {
     pub bx: i32
     pub by: i32
     pub bz: i32
+    /// Where it stands in the template, before the piece is turned.
+    pub px: f64
+    pub py: f64
+    pub pz: f64
     pub id: str
+    /// Its `nbt` compound, as a named root.
+    pub nbt: Vec<u8>
 }
 
 /// Complete immutable Mojang 1.21.1 `.nbt` Structure Template loaded from `server-1.21.1.jar`.
@@ -477,12 +483,20 @@ pub fn parse_structure_template_nbt(id: str, input: [u8]) -> StructureTemplate f
                     let eby: i32 = 0i32
                     let ebz: i32 = 0i32
                     let eid: str = ""
+                    let at: Vec<f64> = []
+                    let kept: Vec<u8> = [10u8, 0u8, 0u8]
                     while pos < n {
                         let ft: u8 = raw[pos]
                         pos += 1u64
                         if ft == 0u8 { break }
                         let .Some(fk) = nbt_read_str_slice(raw, mut pos) else { fail .MalformedNbt }
-                        if ft == 9u8 && fk == "blockPos" {
+                        if ft == 9u8 && fk == "pos" && pos + 29u64 <= n && raw[pos] == 6u8 {
+                            pos += 5u64
+                            for _ in 0u64..3u64 {
+                                at.push(std.f64.from_bits(std.bytes.load_u64_be(raw, pos)))
+                                pos += 8u64
+                            }
+                        } else if ft == 9u8 && fk == "blockPos" {
                             if pos + 5u64 > n { fail .MalformedNbt }
                             let bet: u8 = raw[pos]
                             let bcnt: u64 = std.bytes.load_u32_be(raw, pos + 1u64).to_u64()
@@ -498,6 +512,7 @@ pub fn parse_structure_template_nbt(id: str, input: [u8]) -> StructureTemplate f
                                 }
                             }
                         } else if ft == 10u8 && fk == "nbt" {
+                            let from: u64 = pos
                             while pos < n {
                                 let nt: u8 = raw[pos]
                                 pos += 1u64
@@ -510,12 +525,17 @@ pub fn parse_structure_template_nbt(id: str, input: [u8]) -> StructureTemplate f
                                     if !nbt_skip_payload(raw, nt, mut pos) { fail .MalformedNbt }
                                 }
                             }
+                            for i in from..pos { kept.push(raw[i]) }
                         } else {
                             if !nbt_skip_payload(raw, ft, mut pos) { fail .MalformedNbt }
                         }
                     }
-                    if !eid.is_empty() {
-                        entities.push(TemplateEntity { bx: ebx, by: eby, bz: ebz, id: move eid })
+                    if !eid.is_empty() && at.len() == 3u64 {
+                        entities.push(TemplateEntity {
+                            bx: ebx, by: eby, bz: ebz,
+                            px: at[0u64], py: at[1u64], pz: at[2u64],
+                            id: move eid, nbt: move kept,
+                        })
                     }
                 }
             } else {
