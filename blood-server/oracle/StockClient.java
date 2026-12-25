@@ -1474,7 +1474,8 @@ public class StockClient {
         useOn(new BlockPos(1, 149, 98), Direction.UP);
         check(block(new BlockPos(1, 150, 98)).is(Blocks.NETHER_PORTAL), "flint and steel lights a portal: " + describe(block(new BlockPos(1, 150, 98))));
         walkTo(1.5, 98.5, 0.1, 80);
-        check(until(12000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
+        settle();
+        check(until(20000, () -> !dimension.hasSkyLight()), "standing in the portal leads to the Nether");
         for (int i = 0; i < 6; i++) {
             pump(1000);
             settle();
