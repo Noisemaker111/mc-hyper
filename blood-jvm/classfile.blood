@@ -162,6 +162,8 @@ pub struct ReflectAttrs {
     pub inner: Option<InnerSelf>
     /// The class named by `EnclosingMethod`: set for local and anonymous classes.
     pub enclosing: str
+    /// The name and descriptor `EnclosingMethod` gives; both empty outside a method or constructor.
+    pub enclosing_method: (str, str)
 }
 
 /// @derived JVMS §4.7.6
@@ -913,6 +915,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let member_flags: Option<u16> = .None
     let inner_self: Option<InnerSelf> = .None
     let enclosing: str = ""
+    let enclosing_method: (str, str) = ("", "")
     let c_reflect = empty_member_attrs()
     let c_keep = false
     for _ in 0u64..class_attr_count {
@@ -958,6 +961,8 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             }
         } else if aname == "EnclosingMethod" && alen == 4u64 {
             enclosing = cp_class_name(cp_view, read_u16(data, mut r)?)?
+            let method = read_u16(data, mut r)?
+            if method != 0u16 { enclosing_method = cp_name_and_type(cp_view, method)? }
         } else if aname == "RuntimeVisibleAnnotations" {
             parse_annotations_attr(data, mut r, cp_view, true, mut class_anns)?
         } else if aname == "RuntimeInvisibleAnnotations" {
@@ -998,7 +1003,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         bootstrap_methods: move bootstrap_methods,
         annotations: move class_anns,
         inner_class_count,
-        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, enclosing: move enclosing },
+        reflect: ReflectAttrs { members: move members, utf8: move utf8, member_flags, inner: move inner_self, enclosing: move enclosing, enclosing_method: move enclosing_method },
     }
 }
 

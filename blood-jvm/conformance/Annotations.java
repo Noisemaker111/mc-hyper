@@ -100,7 +100,20 @@ public class Annotations {
         add(read.apply(Base.class) != null);
         add(Annotation.class.isInstance(Base.class.getAnnotation(Kept.class)));
         add(Base.class.getAnnotation(Kept.class).hashCode() != 0);
+        // EnclosingMethod: what local and anonymous classes say about where they were declared
+        class Local {}
+        add(Local.class.isLocalClass() + "," + Local.class.isMemberClass() + "," + Local.class.getSimpleName());
+        add(new Object() {}.getClass().isAnonymousClass());
+        add(new Declared().made.getClass().isAnonymousClass());
+        add(Declared.initial.getClass().isLocalClass());
+        add(Members.class.isLocalClass() + "," + Members.class.isMemberClass());
         throw new RuntimeException(out.toString());
+    }
+
+    static class Declared {
+        static final Object initial = new Object() {};
+        final Object made;
+        Declared() { made = new Object() {}; }
     }
 
     interface Function<A, B> { B apply(A a); }

@@ -94,6 +94,22 @@ priv fn class_mirror(mut vm: Vm, handle: str) -> JvmVal {
     .Ref { id: vm.state.heap.alloc_class_obj(handle.clone()) }
 }
 
+/// `{enclosing class, method name, descriptor}` of a local or anonymous class, the last two null outside a
+/// method; null for any other class.
+/// @derived java/lang/Class.getEnclosingMethod0
+priv fn enclosing_method(mut vm: Vm, handle: str) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let cid = vm.ensure_class_loaded(handle.clone())?
+    let outer: str = vm.classes.view_of()[cid.to_u64()].reflect.enclosing.clone()
+    if outer.is_empty() { return jval_null() }
+    let name: str = vm.classes.view_of()[cid.to_u64()].reflect.enclosing_method.0.clone()
+    let desc: str = vm.classes.view_of()[cid.to_u64()].reflect.enclosing_method.1.clone()
+    let loader = vm.state.handle_loader.lookup(handle) ?? 0u32
+    let owner = vm.state.heap.alloc_class_obj(loaded_handle(vm.state, loader, outer))
+    let name_ref = if name.is_empty() { 0u32 } else { vm.state.heap.intern_string(move name) }
+    let desc_ref = if desc.is_empty() { 0u32 } else { vm.state.heap.intern_string(move desc) }
+    .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", [owner, name_ref, desc_ref]) }
+}
+
 /// `SharedSecrets.getJavaLangAccess().getConstantPool(c)`.
 /// @derived jdk/internal/access/JavaLangAccess.getConstantPool
 priv fn constant_pool(mut vm: Vm, handle: str, sp: u64, base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
@@ -314,7 +330,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getAnnotationType" || mname == "casAnnotationType"
         || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
         || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass"
-        || mname == "getAnnotatedInterfaces"
+        || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0"
 }
 
 /// @derived java/lang/reflect/AnnotatedElement
@@ -370,6 +386,9 @@ priv fn annotation_method(
     }
     if mname == "getDefaultValue" && target.is_method {
         return .Some(.Some(default_value(mut vm, target, sp, base)?))
+    }
+    if mname == "getEnclosingMethod0" && target.is_class {
+        return .Some(.Some(enclosing_method(mut vm, owner)?))
     }
     if mname == "getRawAnnotations" && target.is_class {
         return .Some(.Some(attr_array(mut vm, owner, "", .Annotations)?))
