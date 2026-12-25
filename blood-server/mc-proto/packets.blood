@@ -59,6 +59,7 @@ pub const S2C_LOGIN: i32 = 0x2b
 pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_OPEN_SCREEN: i32 = 0x33
+pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
 pub const S2C_PLAYER_ABILITIES: i32 = 0x38
 pub const S2C_PLAYER_COMBAT_ENTER: i32 = 0x3b
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
@@ -1170,19 +1171,36 @@ pub fn encode_block_entity_data(pos: mc_world.BlockPos, be_type_id: i32, nbt_byt
 }
 
 /// Encodes anonymous network NBT for a 1.21.1 `minecraft:sign` `BlockEntityDataS2C` packet.
+/// Encodes `OpenSignEditorS2C` (`0x34`, Protocol 767).
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundOpenSignEditorPacket.write
+pub fn encode_open_sign_editor(pos: mc_world.BlockPos, is_front: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9u64)
+    write_i64_be(mut out, pack_block_pos_1211(pos.x, pos.y, pos.z).to_i64())
+    write_bool(mut out, is_front)
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn encode_sign_front_nbt(lines: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(128u64)
+    let out = std.bytes.Bytes.with_capacity(192u64)
     let msgs: Vec<str> = Vec.with_capacity<str>(4u64)
     for i in 0u64..4u64 {
         let txt: str = if i < lines.len() { lines[i].clone() } else { "" }
-        msgs.push("{\"text\":\"${txt}\"}")
+        msgs.push("\"${txt}\"")
     }
+    let empty_msgs: Vec<str> = ["\"\"", "\"\"", "\"\"", "\"\""]
     nbt_start_root(mut out)
+    nbt_start_compound(mut out, "back_text")
+    nbt_str(mut out, "color", "black")
+    nbt_bool(mut out, "has_glowing_text", false)
+    nbt_string_list(mut out, "messages", empty_msgs.view_of())
+    nbt_end_compound(mut out)
     nbt_start_compound(mut out, "front_text")
     nbt_str(mut out, "color", "black")
     nbt_bool(mut out, "has_glowing_text", false)
     nbt_string_list(mut out, "messages", msgs.view_of())
     nbt_end_compound(mut out)
+    nbt_bool(mut out, "is_waxed", false)
     nbt_end_compound(mut out)
     std.bytes.Bytes.into_vec(move out)
 }

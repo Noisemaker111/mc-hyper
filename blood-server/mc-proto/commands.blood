@@ -429,14 +429,21 @@ priv fn clear_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<
         if !slots[tidx].conn.hotbar[i].is_empty() { removed += slots[tidx].conn.hotbar[i].count }
         slots[tidx].conn.hotbar[i] = ItemStack.empty()
     }
+    let had_armor: bool = false
     for i in 0u64..ARMOR_SLOTS {
-        if !slots[tidx].conn.armor[i].is_empty() { removed += 1 }
+        if !slots[tidx].conn.armor[i].is_empty() {
+            removed += 1
+            had_armor = true
+        }
         slots[tidx].conn.armor[i] = ItemStack.empty()
     }
     if !slots[tidx].conn.offhand.is_empty() { removed += slots[tidx].conn.offhand.count }
     slots[tidx].conn.offhand = ItemStack.empty()
     stop_using(mut slots[tidx].conn)
     sync_container_window(mut slots[tidx].conn, 0u8, books)
+    if had_armor {
+        sync_armor_attributes(mut slots[tidx].conn)
+    }
     let name = slots[tidx].conn.username.clone()
     if removed > 0 { "Removed ${removed} item(s) from player ${name}" } else { "No items were found on player ${name}" }
 }
@@ -979,11 +986,15 @@ priv fn experience_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
         std.Malformed { .. } => return usage,
         std.Overflow { .. } => return usage,
     }
-    let held: i64 = if tokens[1] == "add" { slots[at].conn.xp_level.to_i64() } else { 0i64 }
+    let prev_level: i32 = slots[at].conn.xp_level
+    let held: i64 = if tokens[1] == "add" { prev_level.to_i64() } else { 0i64 }
     let level: i64 = std.num.max(0i64, std.num.min(held + std.num.max(-1000000i64, std.num.min(amount, 1000000i64)), 1000000i64))
     slots[at].conn.xp_level = level.to_i32()
     let xp = encode_set_experience(slots[at].conn.xp_progress, slots[at].conn.xp_level, slots[at].conn.xp_total)
     send_packet(mut slots[at].conn, S2C_SET_EXPERIENCE, xp.view_of())
+    if tokens[1] == "add" && slots[at].conn.xp_level > prev_level && slots[at].conn.xp_level % 5 == 0 {
+        play_sound(mut slots, slots[at].conn.dimension, SOUND_ENTITY_PLAYER_LEVELUP, SOURCE_PLAYERS, slots[at].conn.x, slots[at].conn.y, slots[at].conn.z, 0.75f32, 1.0f32)
+    }
     let name: str = slots[at].conn.username.clone()
     if tokens[1] == "add" { "Gave $amount experience levels to $name" } else { "Set $amount experience levels on $name" }
 }

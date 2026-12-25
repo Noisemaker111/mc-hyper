@@ -125,6 +125,46 @@ pub fn send_effects(mut conn: ConnState) {
     }
 }
 
+/// Sends `SetEntityData` (`0x58`) index 9 (`DATA_HEALTH_ID`, float) for the player's current health.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setHealth
+pub fn send_player_health_data(mut conn: ConnState) {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, conn.entity_id)
+    out.push_byte(9u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, conn.health)
+    out.push_byte(0xffu8)
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// Sends `UpdateAttributes` (`0x75`) for `generic.movement_speed` (21) matching current speed/slowness.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.onEffectUpdated
+pub fn send_speed_attribute(mut conn: ConnState) {
+    let spd: i32 = effect_level(conn, 0)
+    let slw: i32 = effect_level(conn, 1)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut out, conn.entity_id)
+    write_varint(mut out, 1)
+    write_varint(mut out, 21)
+    write_f64_be(mut out, 0.1)
+    if spd > 0 {
+        write_varint(mut out, 1)
+        write_string(mut out, "minecraft:effect.speed")
+        write_f64_be(mut out, (0.2f32 * spd.to_f32()).to_f64())
+        out.push_byte(2u8)
+    } else if slw > 0 {
+        write_varint(mut out, 1)
+        write_string(mut out, "minecraft:effect.slowness")
+        write_f64_be(mut out, (-0.15f32 * slw.to_f32()).to_f64())
+        out.push_byte(2u8)
+    } else {
+        write_varint(mut out, 0)
+    }
+    send_packet(mut conn, S2C_UPDATE_ATTRIBUTES, out.view_of())
+}
+
 /// Gives a player an effect, or restores health at once for an instant one. A weaker or shorter
 /// effect of the same kind changes nothing.
 ///
@@ -156,6 +196,7 @@ pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     let pdata = encode_player_effect_particles(slots[target].conn.entity_id, slots[target].conn.effects.view_of())
     send_packet(mut slots[target].conn, S2C_SET_ENTITY_DATA, pdata.view_of())
     send_to_watchers(mut slots, slots[target].conn.entity_id, S2C_SET_ENTITY_DATA, pdata.view_of())
+    if e.id == 0 || e.id == 1 { send_speed_attribute(mut slots[target].conn) }
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.heal
@@ -164,6 +205,7 @@ fn heal_player(mut conn: ConnState, amount: f32) {
     conn.health = if conn.health + amount > 20.0f32 { 20.0f32 } else { conn.health + amount }
     let hp = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp.view_of())
+    send_player_health_data(mut conn)
 }
 
 /// Takes one effect off a player.
@@ -181,6 +223,7 @@ fn remove_effect(mut conn: ConnState, id: i32) {
         let _popped = try conn.effects.pop()
         let pdata = encode_player_effect_particles(conn.entity_id, conn.effects.view_of())
         send_packet(mut conn, S2C_SET_ENTITY_DATA, pdata.view_of())
+        if id == 0 || id == 1 { send_speed_attribute(mut conn) }
         return
     }
 }
@@ -190,6 +233,7 @@ fn remove_effect(mut conn: ConnState, id: i32) {
 /// @derived net/minecraft/world/entity/LivingEntity.removeAllEffects
 pub fn clear_effects(mut conn: ConnState) {
     if conn.effects.is_empty() { return }
+    let had_speed: bool = effect_level(conn, 0) > 0 || effect_level(conn, 1) > 0
     for i in 0u64..conn.effects.len() {
         let out = std.bytes.Bytes.with_capacity(8u64)
         write_varint(mut out, conn.entity_id)
@@ -200,6 +244,7 @@ pub fn clear_effects(mut conn: ConnState) {
     conn.effects.clear()
     let pdata = encode_player_effect_particles(conn.entity_id, conn.effects.view_of())
     send_packet(mut conn, S2C_SET_ENTITY_DATA, pdata.view_of())
+    if had_speed { send_speed_attribute(mut conn) }
 }
 
 /// Counts every effect down, heals and harms on their beats, and drops the ones that run out.
@@ -239,6 +284,9 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
                 let _gone: ActiveEffect = slots[si].conn.effects.pop() catch {
                     NotFound { .. } => e,
                 }
+                let pdata = encode_player_effect_particles(slots[si].conn.entity_id, slots[si].conn.effects.view_of())
+                send_packet(mut slots[si].conn, S2C_SET_ENTITY_DATA, pdata.view_of())
+                if e.id == 0 || e.id == 1 { send_speed_attribute(mut slots[si].conn) }
             }
         }
     }

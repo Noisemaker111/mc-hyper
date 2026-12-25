@@ -293,7 +293,8 @@ pub fn BlockEntityStore.hydrate_from_disk(
             }
         }
         be.burn_time = dbe.burn_time
-        be.burn_duration = if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
+        let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { furnace_fuel_burn_ticks(be.slots[1].item_id) } else { 0i16 }
+        be.burn_duration = if fuel_dur > 0i16 { fuel_dur } else if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
         be.cook_time = dbe.cook_time
         be.page = dbe.page
         be.signal = dbe.signal
@@ -616,6 +617,9 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
 
         // Advance smelting progress when lit + smeltable
         if host.block_entities.entries[i].burn_time > 0i16 && can_smelt {
+            if host.block_entities.entries[i].cook_time_total <= 0i16 {
+                host.block_entities.entries[i].cook_time_total = furnace_cook_total_ticks(kind)
+            }
             active_count += 1u64
             host.block_entities.entries[i].cook_time += 1i16
             state_changed = true

@@ -196,6 +196,7 @@ pub fn take_damage(
         slots[target_idx].conn.saturation,
     )
     send_packet(mut slots[target_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+    send_player_health_data(mut slots[target_idx].conn)
 
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
@@ -313,6 +314,24 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
+    let (mob_snd, mob_src): (i32, i32) = if mob_kind == mc_tick.MOB_KIND_COW {
+        (if killed { SOUND_ENTITY_COW_DEATH } else { SOUND_ENTITY_COW_HURT }, 6)
+    } else if mob_kind == mc_tick.MOB_KIND_PIG {
+        (if killed { SOUND_ENTITY_PIG_DEATH } else { SOUND_ENTITY_PIG_HURT }, 6)
+    } else if mob_kind == mc_tick.MOB_KIND_SHEEP {
+        (if killed { SOUND_ENTITY_SHEEP_DEATH } else { SOUND_ENTITY_SHEEP_HURT }, 6)
+    } else if mob_kind == mc_tick.MOB_KIND_ZOMBIE {
+        (if killed { SOUND_ENTITY_ZOMBIE_DEATH } else { SOUND_ENTITY_ZOMBIE_HURT }, 5)
+    } else if mob_kind == mc_tick.MOB_KIND_SKELETON {
+        (if killed { SOUND_ENTITY_SKELETON_DEATH } else { SOUND_ENTITY_SKELETON_HURT }, 5)
+    } else if mob_kind == mc_tick.MOB_KIND_CREEPER {
+        (if killed { SOUND_ENTITY_CREEPER_DEATH } else { SOUND_ENTITY_CREEPER_HURT }, 5)
+    } else {
+        (-1, 6)
+    }
+    if mob_snd >= 0 {
+        play_sound(mut slots, DIM_OVERWORLD, mob_snd, mob_src, mx, my, mz, 1.0f32, 1.0f32)
+    }
 
     if killed {
         let death_ev = encode_entity_event(target_eid, 3u8)
@@ -549,6 +568,10 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
         slots[actor_idx].conn.saturation,
     )
     send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
+    let (ex, ey, ez): (f64, f64, f64) = (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z)
+    let edim: u8 = slots[actor_idx].conn.dimension
+    play_sound(mut slots, edim, sound_id("entity.generic.eat"), SOURCE_NEUTRAL, ex, ey, ez, 0.5f32, 1.0f32)
+    play_sound(mut slots, edim, sound_id("entity.player.burp"), SOURCE_PLAYERS, ex, ey, ez, 0.5f32, 1.0f32)
     true
 }
 
