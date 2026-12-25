@@ -200,6 +200,7 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
 /// @derived net/minecraft/server/MinecraftServer.saveAllChunks
 priv fn save_maps(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
     if !host.world_read_only && !host.block_entities.maps.save() { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save maps") }
+    if !host.world_read_only && !host.loot.save_sequences(host.world_dir) { std.sys.Stdio.eprintln("mchyper-blood: ${reason} could not save random sequences") }
 }
 
 /// What `/save-all` saves beside the dirty chunks its caller writes next.
@@ -208,6 +209,7 @@ priv fn save_maps(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.
 pub fn begin_save_all(mut host: WorldHost) needs { std.sys.Fs } {
     host.entities_dirty = true
     if !host.block_entities.maps.save() { host.plugin_log.push("could not save maps") }
+    if !host.loot.save_sequences(host.world_dir) { host.plugin_log.push("could not save random sequences") }
 }
 
 /// Flushes all dirty chunks & entities to disk via `blood-anvil`, reporting errors cleanly to stderr.
@@ -571,6 +573,7 @@ pub fn serve_live_20tps_with_rcon(
             if autosave {
                 flush_dirty_world_logged(mut host, "autosave")
             }
+            for line in std.mem.replace(mut host.loot.unbuilt, []).view_of() { host.plugin_log.push(line.clone()) }
             for line in host.plugin_log.view_of() {
                 std.sys.Stdio.eprintln("mchyper-blood: ${line}")
             }
@@ -844,8 +847,13 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     if !pack_dir.is_empty() {
         host.playerdata_dir = std.path.join(cfg.world_dir, "playerdata")
         host.operators = read_operators(pack_dir)
-        let templates: str = host.overworld_gen.load_structures(std.path.join(pack_dir, "versions/1.21.1/server-1.21.1.jar"))
+        let jar: str = game_jar(pack_dir)
+        let templates: str = host.overworld_gen.load_structures(jar)
         std.sys.Stdio.eprintln("mchyper-blood: ${templates}")
+        host.loot.world_seed = host.seed
+        host.loot.load_sequences(cfg.world_dir)
+        let tables: u64 = host.loot.read_jar(jar)
+        std.sys.Stdio.eprintln(if tables > 0u64 { "mchyper-blood: ${tables} loot tables" } else { "mchyper-blood: NO LOOT TABLES, so mobs and chests give nothing: cannot read ${jar}" })
     }
     host.local_only = pack_dir.is_empty() && ip == std.sys.Ipv4Addr.LOCALHOST
     host.world_read_only = !read_only_reason.is_empty() && !write_world

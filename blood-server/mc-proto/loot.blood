@@ -1,0 +1,873 @@
+/// Loot as stock rolls it: the tables of the game's own jar, read as they are, and the named random
+/// sequences they draw from, so that a world of one seed gives the same drops in the same order.
+///
+/// @derived net/minecraft/world/level/storage/loot/LootTable
+namespace mc_proto
+
+/// The game's loot tables and the tags they name, and how far each random sequence has been drawn.
+///
+/// @derived net/minecraft/world/RandomSequences
+pub struct LootData {
+    /// JSON by `<namespace>:<kind>/<path>`: `minecraft:loot_table/blocks/wheat`, `minecraft:tags/item/...`.
+    pub files: Map<str, Vec<u8>>
+    pub world_seed: u64
+    pub sequences: Map<str, worldgen.Xoroshiro128PlusPlus>
+    /// What a table asked for that is not built, each once, for the server log.
+    pub unbuilt: Vec<str>
+    pub told: Set<str>
+}
+
+/// What a roll knows of what happened.
+///
+/// @derived net/minecraft/world/level/storage/loot/LootContext
+pub struct LootContext {
+    pub rng: JavaRandom
+    pub luck: f32 = 0.0f32
+    /// The broken block, and the ones over and under it.
+    pub block: u16 = 0u16
+    pub above: u16 = 0u16
+    pub below: u16 = 0u16
+    pub tool: ItemStack = ItemStack { item_id: 0, count: 0 }
+    /// Above 0 when an explosion that wears its drops away did it.
+    pub explosion: f32 = 0.0f32
+    pub by_player: bool = false
+    /// The dead mob burned, and the kind of what killed it and what that held.
+    pub on_fire: bool = false
+    pub attacker: str = ""
+    pub weapon: ItemStack = ItemStack { item_id: 0, count: 0 }
+    /// The attacker struck it itself, with no arrow or potion between.
+    pub direct: bool = false
+    /// The `functions` of what is being rolled, outermost first.
+    pub scopes: Vec<Vec<u8>> = []
+    pub unbuilt: Vec<str> = []
+}
+
+/// One entry a pool may pick.
+///
+/// @derived net/minecraft/world/level/storage/loot/entries/LootPoolEntry
+priv struct LootPick {
+    pub weight: i32
+    /// The item of an expanded tag; 0 for the entry as it stands.
+    pub item: i32
+    pub entry: Vec<u8>
+}
+
+/// No tables read and no sequence drawn yet, as a new world starts.
+///
+/// @derived net/minecraft/world/RandomSequences.<init>
+pub fn LootData.empty() -> LootData {
+    LootData { files: Map.new(), world_seed: 0u64, sequences: Map.new(), unbuilt: [], told: Set.new() }
+}
+
+/// Where a server folder keeps the jar with the game's data: as Mojang's launcher unpacks it, as Paper
+/// patches it, or as the mod loaders fetch it.
+///
+/// @derived net/minecraft/server/packs/VanillaPackResourcesBuilder.pushJarResources
+pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
+    let at: [str; 4] = [
+        "versions/1.21.1/server-1.21.1.jar", "versions/1.21.1/paper-1.21.1.jar",
+        "libraries/net/minecraft/server/1.21.1/server-1.21.1.jar", "server.jar",
+    ]
+    for name in at {
+        let path: str = std.path.join(server_dir, name)
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return path }
+    }
+    std.path.join(server_dir, at[0])
+}
+
+/// Takes the loot tables and tags out of a jar, over any of the same name; returns how many tables it had.
+///
+/// @derived net/minecraft/server/ReloadableServerRegistries.reload
+pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.Fs } {
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
+    let .Some(jar) = opened else { return 0u64 }
+    let tables: u64 = 0u64
+    for name in jar.names.view_of() {
+        if !name.starts_with("data/") || !name.ends_with(".json") { continue }
+        let rest: str = name[5u64..name.len() - 5u64].clone()
+        let cut: u64 = rest.find("/") catch { NotFound => continue }
+        let kind: str = rest[cut + 1u64..rest.len()].clone()
+        let table: bool = kind.starts_with("loot_table/")
+        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") { continue }
+        let read = try jar.read_entry(name)
+        let .Ok(raw) = read else { continue }
+        data.files.insert("${rest[0u64..cut]}:$kind", move raw)
+        if table { tables += 1u64 }
+    }
+    tables
+}
+
+// ---- random sequences -------------------------------------------------------------
+
+/// @derived net/minecraft/world/RandomSequence.createSequence
+@overflow(wrap)
+priv fn new_sequence(seed: u64, id: str) -> worldgen.Xoroshiro128PlusPlus {
+    let (lo, hi) = worldgen.md5_seed_from_hash_of(id)
+    let base: u64 = seed ^ worldgen.SILVER_RATIO_64
+    worldgen.Xoroshiro128PlusPlus.from_pair(worldgen.mix_stafford_13(base ^ lo), worldgen.mix_stafford_13((base + worldgen.GOLDEN_RATIO_64) ^ hi))
+}
+
+/// @derived net/minecraft/world/RandomSequences.load
+pub fn LootData.load_sequences(mut data: LootData, world_dir: str) needs { std.sys.Fs } {
+    if world_dir.is_empty() { return }
+    let .Some(held) = saved_data(std.path.join(world_dir, "data/random_sequences.dat")) else { return }
+    let all = compound_at(held, "sequences")
+    for e in all.entries.view_of() {
+        let .Compound { compound: one } = e.tag else { continue }
+        let .Some(at) = one.find_index("source") else { continue }
+        let .LongArray { items: v } = one.entries[at].tag else { continue }
+        if v.len() == 2u64 { data.sequences.insert(e.name.clone(), worldgen.Xoroshiro128PlusPlus.from_pair(v[0u64].to_u64(), v[1u64].to_u64())) }
+    }
+}
+
+/// False when the file could not be written.
+///
+/// @derived net/minecraft/world/RandomSequences.save
+pub fn LootData.save_sequences(data: LootData, world_dir: str) -> bool needs { std.sys.Fs } {
+    if world_dir.is_empty() || data.sequences.is_empty() { return true }
+    let all = anvil.NbtCompound.new()
+    for id in data.sequences.keys_view() {
+        let .Some(at) = data.sequences.lookup(id) else { continue }
+        let one = anvil.NbtCompound.new()
+        one.push("source", anvil.NbtTag.LongArray { items: [at.seed_lo.to_i64(), at.seed_hi.to_i64()] })
+        all.push(id.clone(), anvil.NbtTag.Compound { compound: move one })
+    }
+    let held = anvil.NbtCompound.new()
+    held.push("salt", anvil.NbtTag.Int { v: 0 })
+    held.push("include_world_seed", anvil.NbtTag.Byte { v: 1i8 })
+    held.push("include_sequence_id", anvil.NbtTag.Byte { v: 1i8 })
+    held.push("sequences", anvil.NbtTag.Compound { compound: move all })
+    let dir: str = std.path.join(world_dir, "data")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return false }
+    write_saved(std.path.join(dir, "random_sequences.dat"), move held)
+}
+
+// ---- numbers ----------------------------------------------------------------------
+
+/// @derived net/minecraft/util/Mth.nextInt
+priv fn between(mut r: JavaRandom, low: i32, high: i32) -> i32 {
+    if low >= high { low } else { java_next_int(mut r, high - low + 1) + low }
+}
+
+/// @derived java/lang/Math.round
+priv fn round_half_up(v: f32) -> i32 { (v.to_f64() + 0.5).floor().to_i64().to_i32() }
+
+/// @derived net/minecraft/resources/ResourceLocation.getPath
+priv fn plain_name(id: str) -> str {
+    if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id }
+}
+
+/// @derived net/minecraft/world/level/storage/loot/providers/number/NumberProvider.getFloat
+priv fn number(c: std.json.Cursor, mut ctx: LootContext) -> f32 fails { std.json.Bad } {
+    if c.kind()? is .Number { return c.as_f64()?.to_f32() }
+    match plain_name(c.str_or("type", "uniform")?) {
+        "constant" => number(c.field("value")?, mut ctx)?,
+        "uniform" => {
+            let low: f32 = number(c.field("min")?, mut ctx)?
+            let high: f32 = number(c.field("max")?, mut ctx)?
+            if low >= high { low } else { next_float(mut ctx.rng) * (high - low) + low }
+        },
+        "binomial" => whole(c, mut ctx)?.to_f32(),
+        other => {
+            ctx.unbuilt.push("number $other")
+            0.0f32
+        },
+    }
+}
+
+/// @derived net/minecraft/world/level/storage/loot/providers/number/NumberProvider.getInt
+priv fn whole(c: std.json.Cursor, mut ctx: LootContext) -> i32 fails { std.json.Bad } {
+    if c.kind()? is .Number { return round_half_up(c.as_f64()?.to_f32()) }
+    match plain_name(c.str_or("type", "uniform")?) {
+        "uniform" => {
+            let low: i32 = whole(c.field("min")?, mut ctx)?
+            let high: i32 = whole(c.field("max")?, mut ctx)?
+            between(mut ctx.rng, low, high)
+        },
+        "binomial" => {
+            let n: i32 = whole(c.field("n")?, mut ctx)?
+            let p: f32 = number(c.field("p")?, mut ctx)?
+            let hits: i32 = 0
+            for _ in 0i32..n {
+                if next_float(mut ctx.rng) < p { hits += 1 }
+            }
+            hits
+        },
+        _ => round_half_up(number(c, mut ctx)?),
+    }
+}
+
+// ---- tags and predicates ----------------------------------------------------------
+
+/// The names in a tag, each once, in the order stock keeps them.
+///
+/// @derived net/minecraft/tags/TagLoader.build
+priv fn tag_names(data: LootData, kind: str, tag: str, mut out: Vec<str>) fails { std.json.Bad } {
+    let cut: u64 = tag.find(":") catch { NotFound => 0u64 }
+    let key: str = if cut == 0u64 { "minecraft:tags/$kind/$tag" } else { "${tag[0u64..cut]}:tags/$kind/${tag[cut + 1u64..tag.len()]}" }
+    let .Some(raw) = data.files.get_view(key) else { return }
+    let values = std.json.Cursor.new(raw.view_of()).field("values")?
+    loop {
+        let .Some(v) = values.next_elem()? else { break }
+        let name: str = if v.kind()? is .Str { v.as_str()? } else { v.str_or("id", "")? }
+        if name.starts_with("#") {
+            tag_names(data, kind, name[1u64..name.len()].clone(), mut out)?
+        } else if !out.contains(name) {
+            out.push(name)
+        }
+    }
+}
+
+/// Whether `name` is the one, in the tag, or in the list `want` holds.
+///
+/// @derived net/minecraft/core/HolderSet.contains
+priv fn is_named(data: LootData, kind: str, want: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    if want.kind()? is .Array {
+        let list = want
+        loop {
+            let .Some(v) = list.next_elem()? else { return false }
+            if is_named(data, kind, v, name)? { return true }
+        }
+    }
+    let id: str = want.as_str()?
+    if !id.starts_with("#") { return plain_name(id) == plain_name(name) }
+    let names: Vec<str> = []
+    tag_names(data, kind, id[1u64..id.len()].clone(), mut names)?
+    names.contains(name)
+}
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Ints.matches
+priv fn in_bounds(want: std.json.Cursor, n: i32) -> bool fails { std.json.Bad } {
+    if want.kind()? is .Number { return want.as_f64()? == n.to_f64() }
+    n.to_f64() >= want.f64_or("min", -2147483648.0)? && n.to_f64() <= want.f64_or("max", 2147483647.0)?
+}
+
+/// @derived net/minecraft/advancements/critereon/ItemPredicate.test
+priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    if item.is_empty() { return false }
+    if want.opt_field("items")? is .Some(items) && !is_named(data, "item", items, "minecraft:${item_name_1211(item.item_id)}")? { return false }
+    let .Some(parts) = want.opt_field("predicates")? else { return true }
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        if part.key_str()? != "minecraft:enchantments" {
+            ctx.unbuilt.push("item predicate ${part.key_str()?}")
+            return false
+        }
+        let asked = part.value
+        loop {
+            let .Some(one) = asked.next_elem()? else { break }
+            let found = false
+            for e in enchant_list(item.data).view_of() {
+                if one.opt_field("enchantments")? is .Some(ids) && !is_named(data, "enchantment", ids, "minecraft:${enchantment_id_to_name(e.id)}")? { continue }
+                if one.opt_field("levels")? is .Some(levels) && !in_bounds(levels, e.level)? { continue }
+                found = true
+            }
+            if !found { return false }
+        }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/StatePropertiesPredicate.matches
+priv fn state_fits(state: u16, want: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let props = want
+    loop {
+        let .Some(p) = props.next_field()? else { return true }
+        let .Some(have) = worldgen.state_get_prop_1211(state, p.key_str()?) else { return false }
+        if p.value.kind()? is .Str {
+            if p.value.as_str()? != have { return false }
+        } else {
+            let n: i64 = std.num.parse_i64(have) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+            let least: str = p.value.str_or("min", "-1")?
+            let most: str = p.value.str_or("max", "99999")?
+            let low: i64 = std.num.parse_i64(least) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+            let high: i64 = std.num.parse_i64(most) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+            if n < low || n > high { return false }
+        }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
+priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let ok: bool = if part.key_str()? == "flags" && who == "this" {
+            part.value.bool_or("is_on_fire", ctx.on_fire)? == ctx.on_fire
+        } else if part.key_str()? == "type" && who != "this" {
+            ctx.attacker != "" && is_named(data, "entity_type", part.value, "minecraft:${ctx.attacker}")?
+        } else if part.key_str()? == "equipment" && who != "this" {
+            let hand = part.value.opt_field("mainhand")?
+            hand is .Some(item) && (who == "attacker" || ctx.direct) && item_fits(data, item, ctx.weapon, mut ctx)?
+        } else {
+            ctx.unbuilt.push("$who's ${part.key_str()?}")
+            false
+        }
+        if !ok { return false }
+    }
+}
+
+/// @derived net/minecraft/world/level/storage/loot/predicates/LootItemCondition.test
+priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    match plain_name(c.field("condition")?.as_str()?) {
+        "survives_explosion" => ctx.explosion <= 0.0f32 || next_float(mut ctx.rng) <= 1.0f32 / ctx.explosion,
+        "killed_by_player" => ctx.by_player,
+        "random_chance" => {
+            let chance: f32 = number(c.field("chance")?, mut ctx)?
+            next_float(mut ctx.rng) < chance
+        },
+        "random_chance_with_enchanted_bonus" => {
+            let level: i32 = level_of(c, ctx.weapon)?
+            let chance: f32 = if level > 0 { by_level(c.field("enchanted_chance")?, level)? } else { c.f64_or("unenchanted_chance", 0.0)?.to_f32() }
+            next_float(mut ctx.rng) < chance
+        },
+        "table_bonus" => {
+            let level: i32 = level_of(c, ctx.tool)?
+            let chances = c.field("chances")?
+            let chance: f32 = 0.0f32
+            for _ in 0i32..=level {
+                let .Some(at) = chances.next_elem()? else { break }
+                chance = at.as_f64()?.to_f32()
+            }
+            next_float(mut ctx.rng) < chance
+        },
+        "match_tool" => {
+            let tool: ItemStack = ctx.tool
+            match c.opt_field("predicate")? {
+                .Some(want) => item_fits(data, want, tool, mut ctx)?,
+                .None => true,
+            }
+        },
+        "block_state_property" => {
+            if !is_block(ctx.block, plain_name(c.field("block")?.as_str()?)) { return false }
+            match c.opt_field("properties")? {
+                .Some(want) => state_fits(ctx.block, want)?,
+                .None => true,
+            }
+        },
+        "location_check" => {
+            let dy: i64 = c.i64_or("offsetY", 0i64)?
+            let there: u16 = if dy > 0i64 { ctx.above } else if dy < 0i64 { ctx.below } else { ctx.block }
+            let .Some(want) = c.field("predicate")?.opt_field("block")? else {
+                ctx.unbuilt.push("location_check without a block")
+                return false
+            }
+            if want.opt_str("blocks")? is .Some(name) && !is_block(there, plain_name(name)) { return false }
+            match want.opt_field("state")? {
+                .Some(props) => state_fits(there, props)?,
+                .None => true,
+            }
+        },
+        "entity_properties" => {
+            match c.opt_field("predicate")? {
+                .Some(want) => entity_fits(data, c.str_or("entity", "this")?, want, mut ctx)?,
+                .None => true,
+            }
+        },
+        "inverted" => !condition_holds(data, c.field("term")?, mut ctx)?,
+        "any_of" => {
+            let terms = c.field("terms")?
+            loop {
+                let .Some(t) = terms.next_elem()? else { return false }
+                if condition_holds(data, t, mut ctx)? { return true }
+            }
+        },
+        "all_of" => each_holds(data, c.field("terms")?, mut ctx)?,
+        other => {
+            ctx.unbuilt.push("condition $other")
+            false
+        },
+    }
+}
+
+/// @derived net/minecraft/Util.allOf
+priv fn each_holds(data: LootData, terms: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let list = terms
+    loop {
+        let .Some(t) = list.next_elem()? else { return true }
+        if !condition_holds(data, t, mut ctx)? { return false }
+    }
+}
+
+/// @derived net/minecraft/world/level/storage/loot/predicates/ConditionUserBuilder.when
+priv fn all_hold(data: LootData, owner: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    match owner.opt_field("conditions")? {
+        .Some(terms) => each_holds(data, terms, mut ctx)?,
+        .None => true,
+    }
+}
+
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getItemEnchantmentLevel
+priv fn level_of(c: std.json.Cursor, item: ItemStack) -> i32 fails { std.json.Bad } {
+    let .Some(id) = enchantment_name_to_id(plain_name(c.field("enchantment")?.as_str()?)) else { return 0 }
+    enchant_level(item.data, id)
+}
+
+/// @derived net/minecraft/world/item/enchantment/LevelBasedValue$Linear.calculate
+priv fn by_level(c: std.json.Cursor, level: i32) -> f32 fails { std.json.Bad } {
+    if c.kind()? is .Number { return c.as_f64()?.to_f32() }
+    c.f64_or("base", 0.0)?.to_f32() + c.f64_or("per_level_above_first", 0.0)?.to_f32() * (level - 1).to_f32()
+}
+
+// ---- functions --------------------------------------------------------------------
+
+/// The enchantments an `options` field names, in its order; all of them without one.
+///
+/// @derived net/minecraft/core/HolderSet.stream
+priv fn enchant_options(data: LootData, f: std.json.Cursor) -> Vec<i32> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    if f.opt_field("options")? is .Some(want) {
+        if want.kind()? is .Array {
+            let list = want
+            loop {
+                let .Some(v) = list.next_elem()? else { break }
+                names.push(v.as_str()?)
+            }
+        } else {
+            let id: str = want.as_str()?
+            if id.starts_with("#") { tag_names(data, "enchantment", id[1u64..id.len()].clone(), mut names)? } else { names.push(id) }
+        }
+    } else {
+        names = ENCHANT_NAMES.split(" ")
+    }
+    let out: Vec<i32> = []
+    for name in names.view_of() {
+        if enchantment_name_to_id(plain_name(name)) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/item/ItemStack.enchant
+priv fn enchant_with(mut st: ItemStack, list: [ItemEnchantment]) {
+    if st.item_id == ITEM_BOOK { st.item_id = ITEM_ENCHANTED_BOOK }
+    let all = enchant_list(st.data)
+    for e in list { all.push(e) }
+    set_enchants(mut st.data, all.view_of())
+}
+
+/// @derived net/minecraft/world/level/storage/loot/functions/ApplyBonusCount$Formula.calculateNewCount
+priv fn bonus_count(f: std.json.Cursor, count: i32, level: i32, mut ctx: LootContext) -> i32 fails { std.json.Bad } {
+    let given = f.opt_field("parameters")?
+    match plain_name(f.field("formula")?.as_str()?) {
+        "binomial_with_bonus_count" => {
+            let .Some(p) = given else { return count }
+            let chance: f32 = p.field("probability")?.as_f64()?.to_f32()
+            let sum: i32 = count
+            for _ in 0i32..level + p.field("extra")?.as_i64()?.to_i32() {
+                if next_float(mut ctx.rng) < chance { sum += 1 }
+            }
+            sum
+        },
+        "ore_drops" => {
+            if level <= 0 { return count }
+            count * (std.num.max(java_next_int(mut ctx.rng, level + 2) - 1, 0) + 1)
+        },
+        "uniform_bonus_count" => {
+            let .Some(p) = given else { return count }
+            count + java_next_int(mut ctx.rng, p.field("bonusMultiplier")?.as_i64()?.to_i32() * level + 1)
+        },
+        other => {
+            ctx.unbuilt.push("formula $other")
+            count
+        },
+    }
+}
+
+/// Does one function to the stack. What a stack here cannot carry (goat horn tunes, treasure maps, item
+/// names, trims) is said in the log once; what a broken container keeps is `drop_block_contents`' to say.
+///
+/// @derived net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction.apply
+priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
+    if !all_hold(data, f, mut ctx)? { return }
+    match plain_name(f.field("function")?.as_str()?) {
+        "set_count" => {
+            let held: i32 = if f.bool_or("add", false)? { st.count } else { 0 }
+            st.count = held + whole(f.field("count")?, mut ctx)?
+        },
+        "enchanted_count_increase" => {
+            let level: i32 = level_of(f, ctx.weapon)?
+            if level == 0 { return }
+            st.count += round_half_up(level.to_f32() * number(f.field("count")?, mut ctx)?)
+            let most: i32 = f.i64_or("limit", 0i64)?.to_i32()
+            if most > 0 && st.count > most { st.count = most }
+        },
+        "explosion_decay" => {
+            if ctx.explosion <= 0.0f32 { return }
+            let kept: i32 = 0
+            for _ in 0i32..st.count {
+                if next_float(mut ctx.rng) <= 1.0f32 / ctx.explosion { kept += 1 }
+            }
+            st.count = kept
+        },
+        "apply_bonus" => {
+            let level: i32 = level_of(f, ctx.tool)?
+            st.count = bonus_count(f, st.count, level, mut ctx)?
+        },
+        "limit_count" => {
+            let bounds = f.field("limit")?
+            if bounds.opt_field("min")? is .Some(low) { st.count = std.num.max(st.count, whole(low, mut ctx)?) }
+            if bounds.opt_field("max")? is .Some(high) { st.count = std.num.min(st.count, whole(high, mut ctx)?) }
+        },
+        "furnace_smelt" => {
+            if furnace_smelt_result(st.item_id, BlockEntityKind.Furnace) is .Some(made) { st.item_id = made }
+        },
+        "set_damage" => {
+            let most: i32 = max_damage(st.item_id)
+            if most <= 0 { return }
+            let whole_left: f32 = if f.bool_or("add", false)? { 1.0f32 - st.data.damage.to_f32() / most.to_f32() } else { 0.0f32 }
+            let left: f32 = std.num.clamp(number(f.field("damage")?, mut ctx)? + whole_left, 0.0f32, 1.0f32)
+            st.data.damage = ((1.0f32 - left) * most.to_f32()).floor().to_i32()
+        },
+        "enchant_randomly" => {
+            let book: bool = st.item_id == ITEM_BOOK
+            let fits: Vec<i32> = []
+            for id in enchant_options(data, f)?.view_of() {
+                if book || !f.bool_or("only_compatible", true)? || supports(id, st.item_id) { fits.push(id) }
+            }
+            if fits.is_empty() { return }
+            let id: i32 = fits[java_next_int(mut ctx.rng, fits.len().to_i64().to_i32()).to_i64().to_u64()]
+            let level: i32 = between(mut ctx.rng, 1, ENCH_MAX_LEVEL[id.to_i64().to_u64()].to_i32())
+            enchant_with(mut st, [ItemEnchantment { id, level }])
+        },
+        "enchant_with_levels" => {
+            let cost: i32 = whole(f.field("levels")?, mut ctx)?
+            let options = enchant_options(data, f)?
+            let list = select_enchantments(mut ctx.rng, st.item_id, cost, options.view_of())
+            enchant_with(mut st, list.view_of())
+        },
+        "set_enchantments" => {
+            let given = f.field("enchantments")?
+            let list: Vec<ItemEnchantment> = []
+            loop {
+                let .Some(e) = given.next_field()? else { break }
+                let level: i32 = whole(e.value, mut ctx)?
+                if enchantment_name_to_id(plain_name(e.key_str()?)) is .Some(id) { list.push(ItemEnchantment { id, level }) }
+            }
+            enchant_with(mut st, list.view_of())
+        },
+        "set_potion" => { st.data.potion = potion_by_name(f.field("id")?.as_str()?) },
+        "set_stew_effect" => {
+            let effects = f.field("effects")?
+            let n: i32 = 0
+            let count_of = effects
+            while count_of.next_elem()?.is_some() { n += 1 }
+            if n == 0 { return }
+            let pick: i32 = java_next_int(mut ctx.rng, n)
+            for i in 0i32..=pick {
+                let .Some(e) = effects.next_elem()? else { break }
+                if i != pick { continue }
+                st.data.stew_ticks = whole(e.field("duration")?, mut ctx)? * 20
+                if effect_by_name(plain_name(e.field("type")?.as_str()?)) is .Some(id) { st.data.stew = id + 1 }
+            }
+        },
+        "copy_components" => {},
+        other => { ctx.unbuilt.push("function $other") },
+    }
+}
+
+/// Hands a stack out through the functions of its entry, pool and table, and of any table around those.
+///
+/// @derived net/minecraft/world/level/storage/loot/functions/LootItemFunction.decorate
+priv fn hand_out(data: LootData, made: ItemStack, mut ctx: LootContext, mut out: Vec<ItemStack>) fails { std.json.Bad } {
+    let st: ItemStack = made
+    let n: u64 = ctx.scopes.len()
+    for i in 0u64..n {
+        let raw: Vec<u8> = ctx.scopes[n - 1u64 - i].clone()
+        if raw.is_empty() { continue }
+        let list = std.json.Cursor.new(raw.view_of())
+        loop {
+            let .Some(f) = list.next_elem()? else { break }
+            apply(data, f, mut st, mut ctx)?
+        }
+    }
+    out.push(st)
+}
+
+/// @derived net/minecraft/world/level/storage/loot/functions/FunctionUserBuilder.apply
+priv fn enter(owner: std.json.Cursor, mut ctx: LootContext) fails { std.json.Bad } {
+    let raw: Vec<u8> = []
+    if owner.opt_field("functions")? is .Some(list) { raw.push_bytes(list.raw()?) }
+    ctx.scopes.push(move raw)
+}
+
+// ---- pools ------------------------------------------------------------------------
+
+/// Adds what an entry offers a pool; whether it offers anything.
+///
+/// @derived net/minecraft/world/level/storage/loot/entries/ComposableEntryContainer.expand
+priv fn expand(data: LootData, entry: std.json.Cursor, mut ctx: LootContext, mut picks: Vec<LootPick>) -> bool fails { std.json.Bad } {
+    if !all_hold(data, entry, mut ctx)? { return false }
+    let kind: str = plain_name(entry.field("type")?.as_str()?)
+    if kind == "alternatives" || kind == "group" || kind == "sequence" {
+        let children = entry.field("children")?
+        loop {
+            let .Some(child) = children.next_elem()? else { return kind != "alternatives" }
+            let gave: bool = expand(data, child, mut ctx, mut picks)?
+            if kind == "alternatives" && gave { return true }
+            if kind == "sequence" && !gave { return false }
+        }
+    }
+    let quality: f32 = entry.f64_or("quality", 0.0)?.to_f32()
+    let weight: i32 = (entry.f64_or("weight", 1.0)?.to_f32() + quality * ctx.luck).floor().to_i32()
+    if weight <= 0 { return true }
+    let raw: Vec<u8> = []
+    raw.push_bytes(entry.raw()?)
+    if kind == "tag" && entry.bool_or("expand", false)? {
+        let names: Vec<str> = []
+        tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
+        for name in names.view_of() {
+            if item_id_1211(name) is .Some(item) { picks.push(LootPick { weight, item, entry: raw.clone() }) }
+        }
+        return true
+    }
+    picks.push(LootPick { weight, item: 0, entry: move raw })
+    true
+}
+
+/// @derived net/minecraft/world/level/storage/loot/LootPool.addRandomItem
+priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, mut out: Vec<ItemStack>) fails { std.json.Bad } {
+    let picks: Vec<LootPick> = []
+    let entries = pool.field("entries")?
+    loop {
+        let .Some(entry) = entries.next_elem()? else { break }
+        let _ = expand(data, entry, mut ctx, mut picks)?
+    }
+    if picks.is_empty() { return }
+    let chosen: u64 = 0u64
+    if picks.len() > 1u64 {
+        let total: i32 = 0
+        for p in picks.view_of() { total += p.weight }
+        let at: i32 = java_next_int(mut ctx.rng, total)
+        for i in 0u64..picks.len() {
+            at -= picks[i].weight
+            if at < 0 {
+                chosen = i
+                break
+            }
+        }
+    }
+    let entry = std.json.Cursor.new(picks[chosen].entry.view_of())
+    enter(entry, mut ctx)?
+    match plain_name(entry.field("type")?.as_str()?) {
+        "item" => {
+            let name: str = entry.field("name")?.as_str()?
+            match item_id_1211(name) {
+                .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
+                .None => { ctx.unbuilt.push("item $name") },
+            }
+        },
+        "tag" => {
+            if picks[chosen].item > 0 {
+                hand_out(data, ItemStack { item_id: picks[chosen].item, count: 1 }, mut ctx, mut out)?
+            } else {
+                let names: Vec<str> = []
+                tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
+                for name in names.view_of() {
+                    if item_id_1211(name) is .Some(item) { hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)? }
+                }
+            }
+        },
+        "loot_table" => {
+            let value = entry.field("value")?
+            if value.kind()? is .Str { roll_table(data, value.as_str()?, mut ctx, mut out)? } else { roll_body(data, value, mut ctx, mut out)? }
+        },
+        "empty" => {},
+        other => { ctx.unbuilt.push("entry $other") },
+    }
+    let _ = ctx.scopes.pop() catch { NotFound => [] }
+}
+
+/// @derived net/minecraft/world/level/storage/loot/LootTable.getRandomItemsRaw
+priv fn roll_body(data: LootData, table: std.json.Cursor, mut ctx: LootContext, mut out: Vec<ItemStack>) fails { std.json.Bad } {
+    // A table inside itself, which stock warns of and leaves.
+    if ctx.scopes.len() > 48u64 { return }
+    enter(table, mut ctx)?
+    if table.opt_field("pools")? is .Some(pools) {
+        loop {
+            let .Some(pool) = pools.next_elem()? else { break }
+            if !all_hold(data, pool, mut ctx)? { continue }
+            enter(pool, mut ctx)?
+            let rolls: i32 = whole(pool.field("rolls")?, mut ctx)?
+            if pool.opt_field("bonus_rolls")? is .Some(more) { rolls += (number(more, mut ctx)? * ctx.luck).floor().to_i32() }
+            for _ in 0i32..rolls { roll_once(data, pool, mut ctx, mut out)? }
+            let _ = ctx.scopes.pop() catch { NotFound => [] }
+        }
+    }
+    let _ = ctx.scopes.pop() catch { NotFound => [] }
+}
+
+/// @derived net/minecraft/resources/FileToIdConverter.idToFile
+priv fn table_file(id: str) -> str {
+    let cut: u64 = id.find(":") catch { NotFound => return "minecraft:loot_table/$id" }
+    "${id[0u64..cut]}:loot_table/${id[cut + 1u64..id.len()]}"
+}
+
+/// @derived net/minecraft/world/level/storage/loot/entries/NestedLootTable.createItemStack
+priv fn roll_table(data: LootData, id: str, mut ctx: LootContext, mut out: Vec<ItemStack>) fails { std.json.Bad } {
+    let .Some(raw) = data.files.get_view(table_file(id)) else {
+        ctx.unbuilt.push("table $id")
+        return
+    }
+    roll_body(data, std.json.Cursor.new(raw.view_of()), mut ctx, mut out)?
+}
+
+/// Rolls a table, from its `seed` when it has one and else from its own random sequence; stacks past an
+/// item's most are split. `ctx` comes back drawn from, for what the caller draws next.
+///
+/// @derived net/minecraft/world/level/storage/loot/LootTable.getRandomItems
+pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContext) -> Vec<ItemStack> {
+    let sequence: str = ""
+    if seed != 0i64 {
+        ctx.rng = JavaRandom.from_long(seed)
+    } else if data.files.get_view(table_file(id)) is .Some(raw) {
+        sequence = std.json.Cursor.new(raw.view_of()).str_or("random_sequence", "") catch { std.json.Bad { .. } => "" }
+    }
+    if sequence != "" {
+        ctx.rng.named = .Some(data.sequences.lookup(sequence) ?? new_sequence(data.world_seed, sequence))
+    }
+    let rolled: Vec<ItemStack> = []
+    let ran = try roll_table(data, id, mut ctx, mut rolled)
+    if ran.is_err() { ctx.unbuilt.push("table $id, which is not as stock writes one") }
+    if sequence != "" && ctx.rng.named is .Some(at) { data.sequences.insert(sequence, at) }
+    for what in ctx.unbuilt.view_of() {
+        if data.told.insert(what.clone()) { data.unbuilt.push("loot table $id asks for $what, which is not built") }
+    }
+    let out: Vec<ItemStack> = []
+    for st in rolled.view_of() {
+        let most: i32 = item_max_stack(st.item_id)
+        let left: ItemStack = st
+        while left.count > most {
+            left.count -= most
+            out.push(ItemStack { item_id: st.item_id, count: most, data: st.data })
+        }
+        out.push(left)
+    }
+    out
+}
+
+// ---- who rolls --------------------------------------------------------------------
+
+/// What a block gives when it breaks. Without the game's data, on a server with no folder, it is the
+/// item the block leaves most often.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
+pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32) -> Vec<ItemStack> {
+    if host.loot.files.is_empty() {
+        return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
+    }
+    let name: str = plain_name(worldgen.state_id_to_block_name_1211(state))
+    let table: str = "minecraft:blocks/$name"
+    if !host.loot.files.contains(table_file(table)) {
+        // On a wall it drops like the one on the ground; the rest without a table drop nothing.
+        if !name.contains("wall_") { return [] }
+        table = "minecraft:blocks/${name.replace("wall_", "")}"
+        if !host.loot.files.contains(table_file(table)) { return [] }
+    }
+    let ctx = LootContext {
+        rng: loot_random(mut host), block: state, above: around.0, below: around.1, tool, explosion,
+    }
+    host.loot.roll(table, 0i64, mut ctx)
+}
+
+/// The blocks over and under one: half of a tall plant asks whether the other is there.
+///
+/// @derived net/minecraft/world/level/storage/loot/predicates/LocationCheck.test
+pub fn over_and_under(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> (u16, u16) {
+    let over: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
+    let under: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
+    (over, under)
+}
+
+/// What the player who did it has in hand; nothing without one.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getMainHandItem
+pub fn weapon_of(slots: [SessionSlot], who: Option<u64>) -> ItemStack {
+    if who is .Some(i) { held_stack(slots[i].conn) } else { ItemStack.empty() }
+}
+
+/// The generator a table without a sequence of its own draws from.
+///
+/// @derived net/minecraft/world/level/Level.getRandom
+priv fn loot_random(mut host: WorldHost) -> JavaRandom {
+    JavaRandom.from_long((mech_next_u64(mut host.mech) >> 1u64).to_i64())
+}
+
+/// What a dead mob leaves: nothing from the young, or with `doMobLoot` off.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by_player: bool) -> Vec<ItemStack> {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let coat: u8 = mv.coat[mi]
+    if mv.age[mi] < 0 || !host.rules.is_on("doMobLoot") || host.loot.files.is_empty() { return [] }
+    let on_fire: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
+    let name: str = mc_tick.mob_kind_name(kind)
+    let attacker: str = if by_player { "player" } else if host.mobs.find_index_by_id(hit.cause_eid) is .Some(ai) {
+        mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ai])
+    } else { "" }
+    let ctx = LootContext { rng: loot_random(mut host), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
+    let table: str = if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { "sheep/${dye_name(coat)}" } else { name }
+    host.loot.roll("minecraft:entities/$table", 0i64, mut ctx)
+}
+
+/// The places `0..n` as a shuffle leaves them.
+///
+/// @derived net/minecraft/Util.shuffle
+priv fn shuffled(n: u64, mut r: JavaRandom) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0u64..n { list.push(i) }
+    let i: u64 = n
+    while i > 1u64 {
+        let j: u64 = java_next_int(mut r, i.to_i64().to_i32()).to_i64().to_u64()
+        i -= 1u64
+        let held: u64 = list[i]
+        list[i] = list[j]
+        list[j] = held
+    }
+    list
+}
+
+/// Fills a container that still owes its loot, as the first player opens it or it breaks; returns how
+/// many stacks it was given. Without the game's data it goes on owing.
+///
+/// @derived net/minecraft/world/level/storage/loot/LootTable.fill
+pub fn fill_owed_loot(mut be: LiveBlockEntity, mut data: LootData) -> u64 {
+    if be.loot_table == "" || data.files.is_empty() || be.slots.is_empty() { return 0u64 }
+    let ctx = LootContext { rng: JavaRandom.from_long(data.world_seed.to_i64()) }
+    let rolled = data.roll(be.loot_table, be.loot_table_seed, mut ctx)
+    let free: Vec<u64> = []
+    for i in 0u64..be.slots.len() {
+        if be.slots[i].is_empty() { free.push(i) }
+    }
+    let order = shuffled(free.len(), mut ctx.rng)
+    // Piles are split over the empty slots while there are any to spare.
+    let single: Vec<ItemStack> = []
+    let piles: Vec<ItemStack> = []
+    for st in rolled.view_of() {
+        if st.is_empty() { continue }
+        if st.count > 1 { piles.push(st) } else { single.push(st) }
+    }
+    while free.len() > single.len() + piles.len() && !piles.is_empty() {
+        let at: u64 = between(mut ctx.rng, 0, piles.len().to_i64().to_i32() - 1).to_i64().to_u64()
+        let rest: ItemStack = piles[at]
+        for i in at + 1u64..piles.len() { piles[i - 1u64] = piles[i] }
+        let _ = piles.pop() catch { NotFound => ItemStack.empty() }
+        let part: ItemStack = rest
+        part.count = between(mut ctx.rng, 1, rest.count / 2)
+        rest.count -= part.count
+        for one in [rest, part] {
+            if one.count > 1 && next_bool(mut ctx.rng) { piles.push(one) } else { single.push(one) }
+        }
+    }
+    for st in piles.view_of() { single.push(st) }
+    let placed: u64 = 0u64
+    for k in shuffled(single.len(), mut ctx.rng).view_of() {
+        // The last of the shuffled slots goes first.
+        if placed >= free.len() { break }
+        be.slots[free[order[free.len() - 1u64 - placed]]] = single[k]
+        placed += 1u64
+    }
+    be.loot_table = ""
+    be.loot_table_seed = 0i64
+    be.dirty_save = true
+    placed
+}

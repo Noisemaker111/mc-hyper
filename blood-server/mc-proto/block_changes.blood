@@ -21,6 +21,9 @@ fn complete_block_break(
     }
     let gm: i32 = slots[actor_idx].conn.game_mode
     let dim: u8 = slots[actor_idx].conn.dimension
+    let around = over_and_under(host, dim, pos)
+    // What the drops ask of the tool, they ask before the block wears it.
+    let tool: ItemStack = held_stack(slots[actor_idx].conn)
     let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
     if res is .Ok(old_state) {
         host.metrics.blocks_broken += 1u64
@@ -36,14 +39,12 @@ fn complete_block_break(
                 let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
                 wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
             }
+            // Rolled whether or not it may fall, as stock does.
+            let loot = block_loot(mut host, old_state, around, tool, 0.0f32)
             if host.rules.is_on("doTileDrops") {
-                let crop: Vec<ItemStack> = crop_yield(mut host, old_state)
-                if crop.is_empty() && block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                    crop.push(ItemStack { item_id: drop_item_id, count: 1 })
-                }
                 // After whatever the block held up.
                 host.swap_dim(dim)
-                for st in crop.view_of() {
+                for st in loot.view_of() {
                     note_drop(mut host, st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
                 }
                 host.swap_dim(dim)
@@ -60,11 +61,11 @@ fn complete_block_break(
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
 fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
     let (rolled, be_drops) = if dim == DIM_NETHER {
-        spill_block_entity(mut host.nether.block_entities, pos, host.seed)
+        spill_block_entity(mut host.nether.block_entities, pos, mut host.loot)
     } else if dim == DIM_END {
-        spill_block_entity(mut host.the_end.block_entities, pos, host.seed)
+        spill_block_entity(mut host.the_end.block_entities, pos, mut host.loot)
     } else {
-        spill_block_entity(mut host.block_entities, pos, host.seed)
+        spill_block_entity(mut host.block_entities, pos, mut host.loot)
     }
     host.loot_chests_resolved += rolled
     for bi in 0u64..be_drops.len() {
@@ -79,9 +80,9 @@ fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8
 /// Takes a broken block's entity out of its store: chests rolled from loot first, then every stack.
 ///
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
-priv fn spill_block_entity(mut store: BlockEntityStore, pos: mc_world.BlockPos, seed: u64) -> (u64, Vec<ItemStack>) {
+priv fn spill_block_entity(mut store: BlockEntityStore, pos: mc_world.BlockPos, mut loot: LootData) -> (u64, Vec<ItemStack>) {
     let rolled: u64 = if store.get_index(pos) is .Some(i) {
-        resolve_chest_loot_table_if_pending(mut store.entries[i], seed)
+        fill_owed_loot(mut store.entries[i], mut loot)
     } else {
         0u64
     }

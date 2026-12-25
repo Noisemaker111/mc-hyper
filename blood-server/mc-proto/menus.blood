@@ -932,11 +932,11 @@ priv fn send_progress(mut conn: ConnState, store: BlockEntityStore, pos: mc_worl
 /// Makes sure every part has its block entity, rolling any loot it still owes.
 ///
 /// @derived net/minecraft/world/level/storage/loot/LootTable.fill
-priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], kind: BlockEntityKind, seed: u64) -> u64 {
+priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], kind: BlockEntityKind, mut loot: LootData) -> u64 {
     let rolled: u64 = 0u64
     for part in parts {
         let at: u64 = store.ensure_at(part, kind)
-        if resolve_chest_loot_table_if_pending(mut store.entries[at], seed) > 0u64 { rolled += 1u64 }
+        if fill_owed_loot(mut store.entries[at], mut loot) > 0u64 { rolled += 1u64 }
     }
     rolled
 }
@@ -970,11 +970,11 @@ pub fn open_block_menu(
     if lid_blocked(host, dim, state, block, parts.view_of()) { return true }
     if menu_block_entity(block) is .Some(kind) {
         let rolled: u64 = if dim == DIM_NETHER {
-            ensure_parts(mut host.nether.block_entities, parts.view_of(), kind, host.seed)
+            ensure_parts(mut host.nether.block_entities, parts.view_of(), kind, mut host.loot)
         } else if dim == DIM_END {
-            ensure_parts(mut host.the_end.block_entities, parts.view_of(), kind, host.seed)
+            ensure_parts(mut host.the_end.block_entities, parts.view_of(), kind, mut host.loot)
         } else {
-            ensure_parts(mut host.block_entities, parts.view_of(), kind, host.seed)
+            ensure_parts(mut host.block_entities, parts.view_of(), kind, mut host.loot)
         }
         host.loot_chests_resolved += rolled
     }

@@ -233,8 +233,11 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
             prime_tnt(mut host, at)
             if host.mech.primed_tnt.len() > lit { host.mech.primed_tnt[lit].fuse_ticks = (10 + java_next_int(mut r, 20)).to_u32().to_u16().to_i16() }
         } else {
-            if host.rules.is_on("doTileDrops") && roll(mut r) < yield_share && block_state_to_drop_item(state) is .Some(item) {
-                host.drops.spawn(item, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
+            let around = over_and_under(host, b.dim, at)
+            let loot = block_loot(mut host, state, around, ItemStack.empty(), if yield_share < 1.0f32 { 1.0f32 / std.num.max(yield_share, 0.000001f32) } else { 0.0f32 })
+            for st in loot.view_of() {
+                if st.is_empty() || !host.rules.is_on("doTileDrops") { continue }
+                host.drops.spawn_stack(st, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
                 broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
             }
             drop_block_contents(mut slots, mut host, b.dim, at)

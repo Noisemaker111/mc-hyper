@@ -56,28 +56,41 @@ priv fn enchant_value(item_id: i32) -> i32 {
 priv const JAVA_MULT: u64 = 0x5DEECE66Du64
 priv const JAVA_MASK: u64 = 0xFFFFFFFFFFFFu64
 
-/// The generator stock seeds with a player's enchantment seed.
+/// A random source: Java's own generator by its seed, or one of the world's named sequences.
 ///
-/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
+/// @derived net/minecraft/util/RandomSource
+@derive(Copy)
 pub struct JavaRandom {
     pub seed: u64
+    pub named: Option<worldgen.Xoroshiro128PlusPlus> = .None
 }
 
 /// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
-@overflow(wrap)
-pub fn JavaRandom.new(seed: i32) -> JavaRandom {
-    JavaRandom { seed: (seed.to_i64().to_u64() ^ JAVA_MULT) & JAVA_MASK }
-}
+pub fn JavaRandom.new(seed: i32) -> JavaRandom { JavaRandom.from_long(seed.to_i64()) }
 
-/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
+@overflow(wrap)
+pub fn JavaRandom.from_long(seed: i64) -> JavaRandom { JavaRandom { seed: (seed.to_u64() ^ JAVA_MULT) & JAVA_MASK } }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.next
 @overflow(wrap)
 priv fn next_bits(mut r: JavaRandom, bits: u64) -> u64 {
+    if r.named is .Some(at) {
+        let drawn: u64 = at.next_bits(bits)
+        r.named = .Some(at)
+        return drawn
+    }
     r.seed = (r.seed * JAVA_MULT + 0xBu64) & JAVA_MASK
     r.seed >> (48u64 - bits)
 }
 
 /// @derived net/minecraft/util/RandomSource.nextInt
 pub fn java_next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    if r.named is .Some(at) {
+        let drawn: u32 = at.next_int_bound(bound.to_u32())
+        r.named = .Some(at)
+        return drawn.to_i32()
+    }
     let wide: u64 = bound.to_i64().to_u64()
     if wide & (wide - 1u64) == 0u64 { return ((wide * next_bits(mut r, 31u64)) >> 31u64).to_u32().to_i32() }
     loop {
@@ -91,6 +104,16 @@ pub fn java_next_int(mut r: JavaRandom, bound: i32) -> i32 {
 /// @derived net/minecraft/util/RandomSource.nextFloat
 priv fn next_float(mut r: JavaRandom) -> f32 {
     next_bits(mut r, 24u64).to_u32().to_i32().to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// @derived net/minecraft/util/RandomSource.nextBoolean
+priv fn next_bool(mut r: JavaRandom) -> bool {
+    if r.named is .Some(at) {
+        let drawn: bool = at.next_bool()
+        r.named = .Some(at)
+        return drawn
+    }
+    next_bits(mut r, 1u64) != 0u64
 }
 
 // ---- the enchanting table --------------------------------------------------------
@@ -145,17 +168,15 @@ priv fn pick_weighted(mut r: JavaRandom, choices: [ItemEnchantment]) -> ItemEnch
     }
 }
 
-/// What an offer of cost `cost` would put on the item. `r` is the table's generator seeded with the
-/// player's seed plus the offer's slot; the clue is drawn from it next.
+/// The enchantments of `options` an item gets for `cost`.
 ///
-/// @derived net/minecraft/world/inventory/EnchantmentMenu.getEnchantmentList
-pub fn table_enchantments(mut r: JavaRandom, item_id: i32, cost: i32) -> Vec<ItemEnchantment> {
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.selectEnchantment
+pub fn select_enchantments(mut r: JavaRandom, item_id: i32, cost: i32, options: [i32]) -> Vec<ItemEnchantment> {
     let out: Vec<ItemEnchantment> = []
     let value: i32 = enchant_value(item_id)
     if value <= 0 { return out }
     let book: bool = item_id == ITEM_BOOK
     let mask: u64 = if ench_row(item_id) is .Some(row) { ENCH_PRIMARY[row] } else { 0u64 }
-    // EnchantmentHelper.selectEnchantment
     let first: i32 = java_next_int(mut r, value / 4 + 1)
     let second: i32 = java_next_int(mut r, value / 4 + 1)
     let level: i32 = cost + 1 + first + second
@@ -164,8 +185,7 @@ pub fn table_enchantments(mut r: JavaRandom, item_id: i32, cost: i32) -> Vec<Ite
     let spread: f32 = (a + b - 1.0f32) * 0.15f32
     level = std.num.max((level.to_f32() + level.to_f32() * spread + 0.5f32).floor().to_i32(), 1)
     let choices: Vec<ItemEnchantment> = []
-    for i in 0u64..ENCH_TABLE.len() {
-        let id: i32 = ENCH_TABLE[i].to_u64().to_i64().to_i32()
+    for id in options {
         if !book && !has_bit(mask, id) { continue }
         let at: i32 = level_at(id, level)
         if at > 0 { choices.push(ItemEnchantment { id, level: at }) }
@@ -183,6 +203,18 @@ pub fn table_enchantments(mut r: JavaRandom, item_id: i32, cost: i32) -> Vec<Ite
         out.push(pick_weighted(mut r, choices.view_of()))
         level /= 2
     }
+    out
+}
+
+/// What an offer of cost `cost` would put on the item. `r` is the table's generator seeded with the
+/// player's seed plus the offer's slot; the clue is drawn from it next.
+///
+/// @derived net/minecraft/world/inventory/EnchantmentMenu.getEnchantmentList
+pub fn table_enchantments(mut r: JavaRandom, item_id: i32, cost: i32) -> Vec<ItemEnchantment> {
+    let options: Vec<i32> = []
+    for id in ENCH_TABLE { options.push(id.to_u64().to_i64().to_i32()) }
+    let out = select_enchantments(mut r, item_id, cost, options.view_of())
+    let book: bool = item_id == ITEM_BOOK
     // A book keeps one fewer than an item would get.
     if book && out.len() > 1u64 {
         let drop: u64 = java_next_int(mut r, out.len().to_u32().to_i32()).to_i64().to_u64()

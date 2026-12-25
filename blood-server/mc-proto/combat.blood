@@ -5,23 +5,6 @@ namespace mc_proto
 pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
 pub const MAX_HOSTILE_MOBS: u64 = 70u64
 
-/// What each kind drops when it dies, before its young, shorn wool or a rule say otherwise.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
-pub fn mob_death_loot(kind: u8) -> (i32, i32) {
-    match kind {
-        0u8 => (ITEM_BEEF, ITEM_LEATHER), // cow
-        1u8 => (ITEM_MUTTON, ITEM_WHITE_WOOL), // sheep
-        2u8 => (ITEM_PORKCHOP, 0), // pig
-        3u8 => (ITEM_ROTTEN_FLESH, 0), // zombie
-        4u8 => (ITEM_BONE, ITEM_ARROW), // skeleton
-        5u8 => (ITEM_GUNPOWDER, 0), // creeper
-        6u8 => (ITEM_CHICKEN, ITEM_FEATHER), // chicken
-        15u8 => (ITEM_ENDER_PEARL, 0), // enderman
-        _ => (0, 0),
-    }
-}
-
 /// Vanilla 1.21.1 food nutrition `(food_points, saturation_gain)` for edible items.
 pub fn food_nutrition(item_id: i32) -> Option<(i32, f32)> {
     match item_id {
@@ -305,14 +288,11 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
         }
         if !own_loot { return true }
-        let (loot1, loot2) = mob_loot(host, mi)
-        if loot1 > 0 {
-            let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
-            broadcast_item_drop_spawn(mut slots, drop1, mut host.mob_pkt_scratch, host.books)
-        }
-        if loot2 > 0 {
-            let drop2 = host.drops.spawn(loot2, 1, mx + 0.25, my + 0.3, mz)
-            broadcast_item_drop_spawn(mut slots, drop2, mut host.mob_pkt_scratch, host.books)
+        let weapon: ItemStack = weapon_of(slots.view_of(), killer)
+        for st in mob_loot(mut host, mi, hit, weapon, killer is .Some(_)).view_of() {
+            if st.is_empty() { continue }
+            host.drops.spawn_stack(st, mx, my + 0.3, mz)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
         }
         if killer is .Some(_) && host.rules.is_on("doMobLoot") {
             let worth: i32 = mob_worth(mut host, mi)
