@@ -53,6 +53,21 @@ Not replaced in block, fluid and random ticks (`fluid-random-tick`, 1.41% of act
 
 Not replaced: `Climate.Sampler.sample` (arbitrary density functions) and `SurfaceSystem.buildSurface` (7.6% of the recording; its time is in surface rules, which are a tree of Java objects holding mods' own rules, plus block reads and writes through the chunk).
 
+Not replaced on the client: chunk meshing and render preparation. Shares are of active samples in the ATM10 recording (Sodium 0.8.13); a leaf frame in LWJGL or a GL binding counts as driver time.
+
+| Recorded family | Share | GL driver / Java |
+| --- | ---: | --- |
+| `chunk-meshing` | 3.54% | 0.1% / 99.9% |
+| `render-draw` | 6.99% | 53% / 47% |
+| `client-tick-input` | 0.94% | 1% / 99% |
+
+No kernel was built, and no client or Sodium code was run or timed. The reasons:
+
+- Most of the section meshing task (5% of active) is `BlockRenderer.renderModel`: mods' models emitting quads one at a time, with each block's own culling methods and per-quad light and color read from Java objects. Blood cannot read the Java heap or call back.
+- The parts that are mostly plain arithmetic are each about half a percent or less: frustum tests 0.5% and smooth light 0.5% (both one object at a time, about the price of a call into Blood), biome slice 0.4%, sky color sampling 0.4%, section unpack 0.3%, vertex encoding 0.13%, occlusion 0.1%, translucent sorting 0.04%.
+- Section unpack is the one that crosses in whole sections. A Java stand-in for Sodium's loop (`SimpleBitStorage.sodium$unpack`, 4, 5 and 8 bits) took 7.0-8.3 us a section, and the copying and palette stores a Blood version would still need took 7.0-8.4 us with a free kernel (thread CPU time, load 19 on 12 threads).
+- The largest single Java cost, `ClonedChunkSectionCache.cleanup` walking its map on the render thread (0.4%), is a loop over Java objects.
+
 ## Adding a family
 
 The families and their share of the time are in [docs/dropin-map.md](../docs/dropin-map.md). That recording holds stack samples and durations, not inputs, so it says where time goes and cannot be replayed with the drop-in; the check below is what proves an outcome.
