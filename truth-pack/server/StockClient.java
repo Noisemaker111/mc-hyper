@@ -2144,7 +2144,10 @@ public class StockClient {
         look(90, 20);
         draw();
         release();
-        check(until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.ARROW)), "the arrow flies");
+        // Its sound comes a moment after it, and belongs to the same step.
+        boolean arrowFlies = until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.ARROW));
+        pump(100);
+        check(arrowFlies, "the arrow flies");
         pump(1500);
         // And a trident beside it, likewise out of the way.
         command("give " + NAME + " minecraft:trident 1");
@@ -2154,7 +2157,9 @@ public class StockClient {
         useMain();
         pump(800);
         release();
-        check(until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.TRIDENT)), "the trident flies");
+        boolean tridentFlies = until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.TRIDENT));
+        pump(100);
+        check(tridentFlies, "the trident flies");
         pump(1500);
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
         command("give " + NAME + " minecraft:lectern 1");
@@ -2191,8 +2196,11 @@ public class StockClient {
             }
         }
 
+        // Its offers are written out: left to itself a farmer draws two of three at random, in any order.
         String summoned = command("summon minecraft:villager " + (origin.getX() + 6.5) + " " + origin.getY() + " " + (origin.getZ() + 3.5)
-                + " {NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"}}");
+                + " {NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"},Offers:{Recipes:["
+                + "{buy:{id:\"minecraft:emerald\",count:1},sell:{id:\"minecraft:pumpkin_pie\",count:4},maxUses:12,xp:5,priceMultiplier:0.05f,rewardExp:1b},"
+                + "{buy:{id:\"minecraft:pumpkin\",count:6},sell:{id:\"minecraft:emerald\",count:1},maxUses:12,xp:10,priceMultiplier:0.05f,rewardExp:1b}]}}");
         pump(1500);
         var villager = entities.entrySet().stream().filter(e -> e.getValue().type() == EntityType.VILLAGER).map(Map.Entry::getKey).findFirst();
         check(villager.isPresent(), "a villager appears (" + summoned.trim() + ")");

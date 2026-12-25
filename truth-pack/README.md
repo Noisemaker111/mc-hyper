@@ -26,7 +26,7 @@ A round is a scripted session (`server/rounds.ts`) of a windowless client made o
 
 Each round was played three times or more. Only what all takes agree on is asked for, and only what no take did counts as extra, so chance is never scored.
 
-When a mob strikes is chance too: a new zombie finds its target on one roll in five and otherwise tries again a second later. Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. Where it acted on seeing its food bar fall, the act waits for yours to have fallen, by half a second at most. A mob's footsteps come at every so many blocks walked, so they are judged over the whole round, not step by step. After the last act it keeps ticking for as long as the client stayed to watch, plus the half second every feature may be late.
+When a mob strikes is chance too: a new zombie finds its target on one roll in five and otherwise tries again a second later. Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, runs on for as long as stock did after its own blow, and then goes on from the recorded moment. Where it acted on seeing its food bar fall, the act waits for yours to have fallen, by half a second at most. A mob's footsteps come at every so many blocks walked, so they are judged over the whole round, not step by step. After the last act it keeps ticking for as long as the client stayed to watch, plus the half second every feature may be late.
 
 A replayed client cannot react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
 
