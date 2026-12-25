@@ -24,7 +24,9 @@ A recording that looks wrong is for the recorder: say so, do not work around it.
 
 A round is a scripted session (`server/rounds.ts`) of a windowless client made of Mojang's own 1.21.1 classes on a stock server. Each thing the script checks ends a step. A step's feature is everything stock showed the player in it: `round/step` for blocks, and `#player` (slots, windows, health, chat), `#entities`, `#effects` (sounds, particles, level events) and `#commands` (what commands answer) for the rest. `round-reopened` is the same world after a server restart, `round-other` the second of two players, and `saved-…` what is on disk after the server stopped. The `join`, `light`, `terrain` and `flat` rounds compare registries, tags, and every chunk's blocks, biomes, heightmaps and light.
 
-Each round was played three times. Only what all three takes agree on is asked for, and only what no take did counts as extra, so chance is never scored.
+Each round was played three times or more. Only what all takes agree on is asked for, and only what no take did counts as extra, so chance is never scored.
+
+When a mob strikes is chance too: a new zombie finds its target on one roll in five and otherwise tries again a second later. Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. After the last act it keeps ticking for as long as the client stayed to watch, plus the half second every feature may be late.
 
 A replayed client cannot react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
 

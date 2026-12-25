@@ -1,6 +1,7 @@
 // The pack on disk and the traces in it. Trace lines are `<ms> <kind> <rest>`: C a packet the first
 // client sent, D one the second did, S and Z what their server sent them, R a command, A its reply,
-// K the end of a step, M where joining ended.
+// K the end of a step, M where joining ended, W where the client began to wait for a mob's blow
+// and F from when a blow counted.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";

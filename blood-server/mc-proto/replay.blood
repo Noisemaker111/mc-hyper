@@ -25,6 +25,25 @@ priv struct ReplayClient {
     /// The window ids stock and this server gave, in the order windows opened.
     pub recorded_windows: Vec<i32>
     pub windows: Vec<i32>
+    /// The health last told, and whether a blow has landed, on the player or the shield, since
+    /// blows began to count.
+    pub health: f32
+    pub hurt: bool
+}
+
+/// A trace line's number of milliseconds, in ticks.
+priv fn replay_ticks(text: str) -> u64 {
+    (std.num.parse_u64(text) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }) / 50u64
+}
+
+/// The `<end> <limit>` of a wait, in ticks.
+priv fn replay_wait(rest: str) -> (u64, u64) {
+    let parts = rest.split(" ")
+    if parts.len() < 2u64 { return (0u64, 0u64) }
+    (replay_ticks(parts[0u64]), replay_ticks(parts[1u64]))
 }
 
 priv fn replay_hex(part: str) -> Vec<u8> {
@@ -126,6 +145,12 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
         if playing && id == 0x40 && (try read_varint(frame.payload.view_of(), 33u64)) is .Ok((tid, _)) { client.teleport = tid }
         if playing && id == 0x01 && replay_added(frame.payload.view_of()) is .Some(e) { client.ours.push(e) }
         if playing && id == 0x33 && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
+        if playing && id == S2C_SET_HEALTH && (try read_f32_be(frame.payload.view_of(), 0u64)) is .Ok((health, _)) {
+            if health < client.health { client.hurt = true }
+            client.health = health
+        }
+        // A player is told of a blow its shield took by entity event 29.
+        if playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { client.hurt = true }
         out.push_str(if lane == 0u64 { "S ${tick} " } else { "Z ${tick} " })
         let head: [u8; 1] = [id.to_u8()]
         replay_push_hex(mut out, head[0u64..1u64])
@@ -136,7 +161,10 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
 
 /// Runs the trace at `trace_path` and writes what the server answered to `out_path`. Lines are
 /// `<milliseconds> C|D <hex packet>` from the first or second client, `S|Z` what stock sent them that
-/// carries an id, and `<milliseconds> R <command>`, in order. With `keep` the world is saved at the
+/// carries an id, and `<milliseconds> R <command>`, in order. `<milliseconds> W <end> <limit>` is where the
+/// first client waited for a mob's blow, which comes by chance: play goes on until a blow has landed since the last `F` line or
+/// the limit the recorded client had is up, and what follows happens at its recorded moment, `end` on. The
+/// last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
 /// end as on a shutdown, so that a second trace can be played on it.
 pub fn run_replay(
     lib: refract.Library,
@@ -164,7 +192,9 @@ pub fn run_replay(
     let clients: Vec<ReplayClient> = []
     let actions: Vec<ClientAction> = []
     let out = std.bytes.Bytes.with_capacity(262_144u64)
+    // `tick` is the recording's clock; `played` counts the ticks run, which differ once a wait did.
     let tick: u64 = 0u64
+    let played: u64 = 0u64
     let lines = text.lines()
     for li in 0u64..lines.len() {
         let line = lines[li]
@@ -176,28 +206,30 @@ pub fn run_replay(
             }
         }
         if first + 3u64 > line.len() { continue }
-        let at: u64 = (std.num.parse_u64(line[0u64..first].clone()) catch {
-            std.Malformed { .. } => 0u64,
-            std.Overflow { .. } => 0u64,
-        }) / 50u64
+        let at: u64 = replay_ticks(line[0u64..first].clone())
         let kind: u8 = line.byte(first + 1u64)
         let rest = line[first + 3u64..line.len()].clone()
         // Time the recording spent waiting is spent ticking.
-        while tick < at {
-            step_server_tick(mut slots, mut host, 50_000_000u64, tick % KEEPALIVE_INTERVAL_TICKS == 0u64)
+        let (end, limit) = if kind == 87u8 { replay_wait(rest) } else { (at, 0u64) }
+        let waited: u64 = 0u64
+        while tick < at || (waited < limit && !clients[0u64].hurt) {
+            if tick >= at { waited += 1u64 }
+            step_server_tick(mut slots, mut host, 50_000_000u64, played % KEEPALIVE_INTERVAL_TICKS == 0u64)
             send_held_maps(mut slots, host.block_entities.maps)
-            tick += 1u64
+            played += 1u64
+            if tick < end { tick += 1u64 }
             for s in 0u64..slots.len() {
                 if slots[s].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, false, mut actions) }
                 replay_drain(mut slots[s], mut clients[s], tick, s, mut out)
                 if slots[s].conn.rx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, true, mut actions) }
             }
         }
+        if tick < end { tick = end }
         let lane: u64 = if kind == 68u8 || kind == 90u8 { 1u64 } else { 0u64 }
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [] })
+            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
@@ -212,6 +244,8 @@ pub fn run_replay(
             } else if packet.len() > 1u64 && packet[0u64] == 0x33u8 {
                 clients[lane].recorded_windows.push(packet[1u64].to_i32())
             }
+        } else if kind == 70u8 { // F
+            clients[lane].hurt = false
         } else if kind == 82u8 { // R
             let (reply, _) = execute_admin_command(.None, rest, local, mut slots, mut host)
             out.push_str("R ${tick} ${reply}\n")
@@ -238,6 +272,6 @@ pub fn run_replay(
     let written: Vec<u8> = std.bytes.Bytes.into_vec(move out)
     let wrote = try std.sys.Fs.write(out_path, written)
     let ms: u64 = (std.perf.now_ns() - began) / 1_000_000u64
-    std.sys.Stdio.eprintln("mchyper-blood: replayed ${tick} ticks in ${ms} ms")
+    std.sys.Stdio.eprintln("mchyper-blood: replayed ${played} ticks in ${ms} ms")
     if wrote is .Ok(_) { 0u8 } else { 1u8 }
 }

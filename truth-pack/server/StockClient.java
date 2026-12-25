@@ -666,6 +666,19 @@ public class StockClient {
         return true;
     }
 
+    /** Waits for a mob's blow. When it comes is chance (a new zombie finds its target on one roll in five, and
+     * otherwise tries again a second later), so the replayed client waits for it too. */
+    static boolean blow(long millis, java.util.function.BooleanSupplier done) throws Exception {
+        trace("W", Long.toString(millis));
+        return until(millis, done);
+    }
+
+    /** Only blows from here on count. */
+    static void awaitBlow() {
+        lastBlow = 0;
+        trace("F", "blow");
+    }
+
     // ---- rcon ------------------------------------------------------------------------------
 
     static Socket rcon;
@@ -1103,8 +1116,9 @@ public class StockClient {
             dumpLines.add("difficulty " + level + " " + said);
             give("instant_health 1 4");
             check(until(3000, () -> health == 20), "healed to " + health);
+            awaitBlow();
             command("summon minecraft:zombie " + at + " {IsBaby:0b}");
-            boolean hit = until(10000, () -> health < 20);
+            boolean hit = blow(10000, () -> lastBlow > 0);
             float blow = 20 - health;
             check(hit, "a zombie hits on " + level + ": " + blow);
             dumpLines.add("hit " + level + " " + blow);
@@ -1263,12 +1277,17 @@ public class StockClient {
         check(until(3000, () -> health == 20), "healed to " + health);
     }
 
-    /** How hard the next blow lands, healed first so that none of them kills. */
+    /** How hard the next blow lands, healed before and after so that none of them kills. */
     static String nextBlow() throws Exception {
+        // Healed right after a blow, a second before the next, so that one is always taken in full health.
+        awaitBlow();
+        check(blow(4000, () -> lastBlow > 0), "the zombie is hitting");
         give("instant_health 1 4");
-        lastBlow = 0;
-        check(until(4000, () -> lastBlow > 0), "a blow lands");
-        return String.format(Locale.ROOT, "%.1f", lastBlow);
+        awaitBlow();
+        check(blow(4000, () -> lastBlow > 0), "a blow lands");
+        String hard = String.format(Locale.ROOT, "%.1f", lastBlow);
+        give("instant_health 1 4");
+        return hard;
     }
 
     /** Potions on mobs: what ticks, what the undead shrug off, and what it does to their blows. */
@@ -1496,22 +1515,23 @@ public class StockClient {
         play(new ServerboundUseItemPacket(InteractionHand.OFF_HAND, ++sequence, (float) yaw, (float) pitch));
         // A shield is not up until it has been held for a moment.
         pump(500);
+        awaitBlow();
         int zombie = summon(EntityType.ZOMBIE, x - 1.5, y, z);
         if (zombie < 0) return;
-        check(until(6000, () -> inventory[45].getDamageValue() > 0), "a blow lands on the shield: " + describe(inventory[45]));
+        check(blow(6000, () -> inventory[45].getDamageValue() > 0), "a blow lands on the shield: " + describe(inventory[45]));
         dumpLines.add("shield wears by-four " + (inventory[45].getDamageValue() % 4 == 0));
         dumpLines.add("shield health kept " + (health == 20));
         // Turned away, the zombie is behind the shield.
-        lastBlow = 0;
+        awaitBlow();
         look(-90, 0);
-        check(until(4000, () -> lastBlow > 0), "a blow from behind gets past");
+        check(blow(4000, () -> lastBlow > 0), "a blow from behind gets past");
         dumpLines.add(String.format(Locale.ROOT, "shield behind blow %.1f", lastBlow));
         // Lowered, it stops nothing from the front either.
         look(90, 0);
         release();
         give("instant_health 1 4");
-        lastBlow = 0;
-        check(until(4000, () -> lastBlow > 0), "a lowered shield stops nothing");
+        awaitBlow();
+        check(blow(4000, () -> lastBlow > 0), "a lowered shield stops nothing");
         dumpLines.add(String.format(Locale.ROOT, "shield lowered blow %.1f", lastBlow));
         swapHands(Items.AIR);
         check(hotbarWith(Items.SHIELD) >= 0, "swapping back puts it in the hotbar");

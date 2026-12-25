@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { agree, Timeline } from "./compare.ts";
+import { agree, GRACE, Timeline } from "./compare.ts";
 import { observe, saved, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, type Line, type Recorded, frames, lines, load, marks, placeWorld, save, stockFolder } from "./pack.ts";
 import { PLAYERS, PROPERTIES, ROUNDS } from "./rounds.ts";
@@ -178,11 +178,13 @@ function merge(texts: string[]): string {
   }).sort((a, b) => a.at - b.at).map((l) => `${l.at} ${l.kind} ${l.rest}`).join("\n");
 }
 
-/** What the replayed client needs: its own packets, the commands, and the ids stock dealt out. */
+/** What the replayed client needs: its own packets, the commands, the ids stock dealt out, where it waited for a blow
+ * (`F` from when one counted, `W <the check that ended the wait> <the longest it would have waited>`), and how long it stayed to watch at the end. */
 function input(all: Line[]): string {
   const configured = { S: false, Z: false };
-  return all.flatMap((l) => {
-    if ("CDR".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
+  const played = all.flatMap((l, i) => {
+    if (l.kind === "W") return [`${l.at} W ${all.slice(i).find((x) => x.kind === "K")!.at} ${l.rest}`];
+    if ("CDRF".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
     if (l.kind !== "S" && l.kind !== "Z") return [];
     if (l.rest === "03") configured[l.kind] = true;
     if (!configured[l.kind]) return [];
@@ -191,7 +193,8 @@ function input(all: Line[]): string {
     if (id === "01") return [`${l.at} ${l.kind} ${l.rest.slice(0, 50)}`];
     if (id === "33") return [`${l.at} ${l.kind} ${l.rest.slice(0, 6)}`];
     return [];
-  }).join("\n");
+  });
+  return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
 }
 
 function derive(round: string) {

@@ -7,7 +7,8 @@ export type Step = { changed: Map<string, string>; happened: Set<string>; touche
 /** One step of the pack: what every take of stock agreed on, and all that any take did. */
 export type Expected = { name: string; from: number; to: number; must: [Facet, string, string | null][]; may: string[] };
 
-const GRACE = 500;
+/** How far from its recorded moment a thing may happen, in milliseconds. */
+export const GRACE = 500;
 
 type Line = { at: number; value: string }[];
 export class Timeline {
