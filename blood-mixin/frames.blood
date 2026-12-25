@@ -251,6 +251,16 @@ priv fn merge_types(a: VerifType, b: VerifType, named: Option<VerifType>, fallba
     vt(0u8)
 }
 
+/// The wider of two classes a local holds where javac's frame has already dropped it but a mod still captures it: only when
+/// an earlier merge in this method widened the one to the other.
+/// @derived org/objectweb/asm/Frame.merge
+priv fn wider_of(widened: [(VerifType, VerifType)], a: VerifType, b: VerifType) -> Option<VerifType> {
+    for (narrow, wide) in widened {
+        if (narrow == a && wide == b) || (narrow == b && wide == a) { return .Some(wide) }
+    }
+    .None
+}
+
 /// @derived org/objectweb/asm/Frame
 priv fn set_slot(mut locals: Vec<VerifType>, i: u64, t: VerifType) {
     if i < locals.len() {
@@ -560,6 +570,7 @@ priv fn flow_into(
     from: FrameState,
     named: Map<u64, u64>,
     frames: [DecodedFrame],
+    mut widened: Vec<(VerifType, VerifType)>,
 ) fails { WeaveError } {
     let object = class_type(mut cf, "java/lang/Object")?
     let slot = at
@@ -581,7 +592,12 @@ priv fn flow_into(
     let count = if known.locals.len() < from.locals.len() { known.locals.len() } else { from.locals.len() }
     for i in 0u64..count {
         let n: Option<VerifType> = if i < hint_locals.len() { .Some(hint_locals.view_of()[i]) } else { .None }
+        let dropped = if n is .Some(t) { t.tag != 7u8 } else { true }
+        if dropped { n = wider_of(widened.view_of(), known.locals.view_of()[i], from.locals.view_of()[i]) }
         let m = merge_types(known.locals.view_of()[i], from.locals.view_of()[i], n, object)
+        if !dropped && m.tag == 7u8 && m != object {
+            for t in [known.locals.view_of()[i], from.locals.view_of()[i]] { if t.tag == 7u8 && t != m { widened.push((t, m)) } }
+        }
         if m != known.locals.view_of()[i] { changed = true }
         locals.push(m)
     }
@@ -673,6 +689,7 @@ priv fn framed_code(mut cf: ClassFile, code: CodeAttr, is_static: bool, is_init:
     let entry = FrameState { locals: by_slot(init.view_of(), slots), stack: [] }
     let _first = nodes.replace(0u64, FlowNode { state: move entry, queued: true }) catch { NotFound => fail .InvalidBytecode { pc: 0u64, opcode: 0u8 } }
     let work: Vec<u64> = [0u64]
+    let widened: Vec<(VerifType, VerifType)> = []
     let reached: Set<u64> = Set.new()
     let max_stack = 0u64
     let max_locals = slots
@@ -702,11 +719,13 @@ priv fn framed_code(mut cf: ClassFile, code: CodeAttr, is_static: bool, is_init:
                             class_type(mut cf, "java/lang/Throwable")?
                         }
                         thrown = [common]
-                        let met = FrameState { locals: clone_verif_vec(nodes.view_of()[ti].state.locals.view_of()), stack: [common] }
-                        let _old = nodes.replace(ti, FlowNode { state: move met, queued: true }) catch { NotFound => fail .InvalidBytecode { pc: at, opcode: 0u8 } }
-                        work.push(target)
+                        if known.view_of()[0u64] != common {
+                            let met = FrameState { locals: clone_verif_vec(nodes.view_of()[ti].state.locals.view_of()), stack: [common] }
+                            let _old = nodes.replace(ti, FlowNode { state: move met, queued: true }) catch { NotFound => fail .InvalidBytecode { pc: at, opcode: 0u8 } }
+                            work.push(target)
+                        }
                     }
-                    flow_into(mut cf, mut nodes, mut work, ti, target, FrameState { locals: clone_verif_vec(s.locals.view_of()), stack: move thrown }, named, frames.view_of())?
+                    flow_into(mut cf, mut nodes, mut work, ti, target, FrameState { locals: clone_verif_vec(s.locals.view_of()), stack: move thrown }, named, frames.view_of(), mut widened)?
                 }
             }
             let next = successors(bc.view_of(), at)?
@@ -716,12 +735,12 @@ priv fn framed_code(mut cf: ClassFile, code: CodeAttr, is_static: bool, is_init:
             for t in s.stack.view_of() { words += if is_wide(t) { 2u64 } else { 1u64 } }
             if words > max_stack { max_stack = words }
             for t in next.0.view_of() {
-                if leader.lookup(t) is .Some(ti) { flow_into(mut cf, mut nodes, mut work, ti, t, s, named, frames.view_of())? }
+                if leader.lookup(t) is .Some(ti) { flow_into(mut cf, mut nodes, mut work, ti, t, s, named, frames.view_of(), mut widened)? }
             }
             if !next.1 { break }
             at += instr_len(bc.view_of(), at)?
             if leader.lookup(at) is .Some(ti) {
-                flow_into(mut cf, mut nodes, mut work, ti, at, s, named, frames.view_of())?
+                flow_into(mut cf, mut nodes, mut work, ti, at, s, named, frames.view_of(), mut widened)?
                 break
             }
         }

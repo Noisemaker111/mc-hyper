@@ -1,18 +1,15 @@
-// Records a player's session on a modded 1.21.1 server run by real Java, then plays the same packets to the same
-// pack with no Java and compares what each server sent back.
-//   bun tools/pack-session.ts record <port> <rcon port> <out.json.gz>              play the script, keep both directions
-//   bun tools/pack-session.ts replay <port> <rcon port> <out.json.gz> <recording>  send the recorded client packets, keep the answers
-//   bun tools/pack-session.ts compare <blood> <java> <java> [java...]              what differs, beyond what the Java runs vary among themselves
+// One player's session on a modded 1.21.1 server: the script, the client that plays or replays it, and the comparison
+// of what two servers answered. `record.ts` plays it against real Java, `score.ts` replays it against the pack with no Java.
 // The server needs `online-mode=false`, RCON on (its port is the last thing a starting server opens) and the player
-// `DoorBot` in `ops.json`. Java runs with `-XX:-FlightRecorder`: `/jfr` drives the JVM's own profiler. A replay sends the recorded bytes and
-// makes up only what a protocol answer must quote: keep-alive and ping ids, teleport ids.
+// `DoorBot` in `ops.json`. A replay sends the recorded bytes and makes up only what a protocol answer must quote:
+// keep-alive and ping ids, teleport ids.
 import { connect, type Socket } from "node:net";
-import { readFileSync, writeFileSync } from "node:fs";
-import { gzipSync, gunzipSync } from "node:zlib";
-import { Framer, Reader, Writer, offlineUuid } from "./bot/proto.ts";
-import table from "./bot/packets.json";
+import { createHash } from "node:crypto";
+import { BUILTIN_CHANNELS, encodeCommonRegister, encodeCommonVersion, encodeDinnerbone, encodeKnownDataMapsReply, encodeModdedQuery, FLOW_SERVERBOUND, parseCommonRegister, parseKnownDataMaps, parseNetworkSetup, parseSetupFailed, PROTO_CONFIGURATION, PROTO_PLAY, type NfChannels } from "../tools/bot/neoforge.ts";
+import { Framer, Reader, Writer, offlineUuid } from "../tools/bot/proto.ts";
+import table from "../tools/bot/packets.json";
 
-const PLAYER = "DoorBot";
+export const PLAYER = "DoorBot";
 const states = table["1.21.1"].states as Record<string, { toClient: Record<string, number>; toServer: Record<string, number> }>;
 const names = (state: string) => new Map(Object.entries(states[state].toClient).map(([n, id]) => [id, n]));
 const incoming: Record<string, Map<number, string>> = { login: names("login"), configuration: names("configuration"), play: names("play") };
@@ -22,9 +19,11 @@ const out = (state: string, name: string) => {
   return id;
 };
 
-type Sent = { name: string; body: string };
+export type Sent = { name: string; body: string };
 type Step = { name: string; sent: Sent[]; ticks: number; got: { state: string; name: string; body: string }[] };
-type Session = { steps: Step[] };
+export type Session = { steps: Step[] };
+/** What a session is recorded for: the client packets, step by step. */
+export type Plan = { name: string; sent: Sent[]; ticks: number }[];
 
 const body = (f: (w: Writer) => Writer) => f(new Writer()).done();
 const command = (text: string): Sent => ({ name: "chat_command", body: body((w) => w.str(text)).toString("hex") });
@@ -39,26 +38,44 @@ const close = (window: number): Sent => ({ name: "close_window", body: Buffer.fr
 
 // Everything happens on a platform in the air at spawn, in a frozen world that runs only the ticks a step asks for,
 // so what both servers do follows from the packets.
-const script: { name: string; send: Sent[]; ticks?: number }[] = [
+const everything: { name: string; needs?: string; send: Sent[]; ticks?: number }[] = [
   { name: "stage", send: ["tick freeze", "time set 6000", "weather clear", "gamemode creative", "tp @s 8.5 200 8.5 0 90", "fill 0 199 0 15 199 15 minecraft:stone", "fill 0 200 0 15 210 15 minecraft:air", "kill @e[type=!player]"].map(command), ticks: 5 },
-  { name: "fabric-api: convention tags and commands", send: ["give @s minecraft:iron_ingot 3", "execute if items entity @s container.* #c:ingots", "execute if items entity @s container.* #c:gems", "clear @s", "fabric_test_unknown"].map(command) },
-  { name: "waystones: take one", send: [command("item replace entity @s hotbar.0 with waystones:waystone"), command("item replace entity @s hotbar.1 with waystones:warp_stone"), command("tp @s 5.5 200 5.5 0 45")] },
-  { name: "waystones: put it down", send: [held(0), useOn(5, 199, 8, 1, 1)], ticks: 5 },
-  { name: "waystones: what it made", send: ["execute if block 5 200 8 waystones:waystone[half=lower]", "execute if block 5 201 8 waystones:waystone[half=upper]", "execute if data block 5 200 8 UUID", "data get block 5 200 8 id"].map(command) },
-  { name: "waystones: use it", send: [close(1), held(2), useOn(5, 200, 8, 2, 2)], ticks: 5 },
-  { name: "waystones: break it", send: [close(1), close(2), command("setblock 5 200 8 minecraft:air"), command("execute if block 5 201 8 minecraft:air")], ticks: 5 },
-  { name: "clumps: orbs of different worth join", send: ["summon minecraft:experience_orb 12.5 200.2 12.5 {Value:3s,UUID:[I;1,1,1,1]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:7s,UUID:[I;1,1,1,2]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:17s,UUID:[I;1,1,1,3]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:37s,UUID:[I;1,1,1,4]}"].map(command), ticks: 60 },
-  { name: "clumps: how many are left", send: ["execute if entity @e[type=minecraft:experience_orb]", "execute as @e[type=minecraft:experience_orb] run data get entity @s clumpedMap", "execute as @e[type=minecraft:experience_orb] run data get entity @s Value"].map(command) },
-  { name: "clumps: one touch gives them all", send: ["gamemode survival", "experience set @s 0 levels", "experience set @s 0 points", "tp @s 12.5 200 12.5"].map(command), ticks: 10 },
-  { name: "clumps: what the player got", send: ["experience query @s levels", "experience query @s points", "execute if entity @e[type=minecraft:experience_orb]", "gamemode creative", "tp @s 5.5 200 5.5"].map(command) },
-  { name: "let me despawn: a zombie picks up a sword", send: ["gamerule mobGriefing true", "summon minecraft:zombie 12.5 200 3.5 {CanPickUpLoot:1b,IsBaby:0b,NoAI:0b,UUID:[I;2,2,2,1],ArmorItems:[{},{},{},{id:\"minecraft:stone\",count:1}]}", "summon minecraft:item 12.5 200 3.5 {Item:{id:\"minecraft:diamond_sword\",count:1},PickupDelay:0s,UUID:[I;2,2,2,2]}"].map(command), ticks: 10 },
-  { name: "let me despawn: it may still despawn", send: ["data get entity 00000002-0000-0002-0000-000200000001 HandItems[0].id", "data get entity 00000002-0000-0002-0000-000200000001 PersistenceRequired", "kill 00000002-0000-0002-0000-000200000001"].map(command), ticks: 25 },
-  { name: "ferritecore: block states", send: ["setblock 2 200 2 minecraft:redstone_wire", "setblock 3 200 2 minecraft:lever[face=floor,facing=north,powered=true]", "setblock 2 200 3 minecraft:oak_stairs[facing=east]", "setblock 2 200 4 minecraft:oak_stairs[facing=north]", "setblock 8 200 2 minecraft:oak_fence", "setblock 9 200 2 minecraft:oak_fence", "execute if block 2 200 2 minecraft:redstone_wire[east=side,power=15]", "execute if block 8 200 2 minecraft:oak_fence[east=true,west=false]"].map(command), ticks: 4 },
+  { needs: "fabric-api", name: "fabric-api: convention tags and commands", send: ["give @s minecraft:iron_ingot 3", "execute if items entity @s container.* #c:ingots", "execute if items entity @s container.* #c:gems", "clear @s", "fabric_test_unknown"].map(command) },
+  { needs: "waystones", name: "waystones: take one", send: [command("item replace entity @s hotbar.0 with waystones:waystone"), command("item replace entity @s hotbar.1 with waystones:warp_stone"), command("tp @s 5.5 200 5.5 0 45")] },
+  { needs: "waystones", name: "waystones: put it down", send: [held(0), useOn(5, 199, 8, 1, 1)], ticks: 5 },
+  { needs: "waystones", name: "waystones: what it made", send: ["execute if block 5 200 8 waystones:waystone[half=lower]", "execute if block 5 201 8 waystones:waystone[half=upper]", "execute if data block 5 200 8 UUID", "data get block 5 200 8 id"].map(command) },
+  { needs: "waystones", name: "waystones: use it", send: [close(1), held(2), useOn(5, 200, 8, 2, 2)], ticks: 5 },
+  { needs: "waystones", name: "waystones: break it", send: [close(1), close(2), command("setblock 5 200 8 minecraft:air"), command("execute if block 5 201 8 minecraft:air")], ticks: 5 },
+  { needs: "clumps", name: "clumps: orbs of different worth join", send: ["summon minecraft:experience_orb 12.5 200.2 12.5 {Value:3s,UUID:[I;1,1,1,1]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:7s,UUID:[I;1,1,1,2]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:17s,UUID:[I;1,1,1,3]}", "summon minecraft:experience_orb 12.5 200.2 12.5 {Value:37s,UUID:[I;1,1,1,4]}"].map(command), ticks: 60 },
+  { needs: "clumps", name: "clumps: how many are left", send: ["execute if entity @e[type=minecraft:experience_orb]", "execute as @e[type=minecraft:experience_orb] run data get entity @s clumpedMap", "execute as @e[type=minecraft:experience_orb] run data get entity @s Value"].map(command) },
+  { needs: "clumps", name: "clumps: one touch gives them all", send: ["gamemode survival", "experience set @s 0 levels", "experience set @s 0 points", "tp @s 12.5 200 12.5"].map(command), ticks: 10 },
+  { needs: "clumps", name: "clumps: what the player got", send: ["experience query @s levels", "experience query @s points", "execute if entity @e[type=minecraft:experience_orb]", "gamemode creative", "tp @s 5.5 200 5.5"].map(command) },
+  { needs: "letmedespawn", name: "let me despawn: a zombie picks up a sword", send: ["gamerule mobGriefing true", "summon minecraft:zombie 12.5 200 3.5 {CanPickUpLoot:1b,IsBaby:0b,NoAI:0b,UUID:[I;2,2,2,1],ArmorItems:[{},{},{},{id:\"minecraft:stone\",count:1}]}", "summon minecraft:item 12.5 200 3.5 {Item:{id:\"minecraft:diamond_sword\",count:1},PickupDelay:0s,UUID:[I;2,2,2,2]}"].map(command), ticks: 10 },
+  { needs: "letmedespawn", name: "let me despawn: it may still despawn", send: ["data get entity 00000002-0000-0002-0000-000200000001 HandItems[0].id", "data get entity 00000002-0000-0002-0000-000200000001 PersistenceRequired", "kill 00000002-0000-0002-0000-000200000001"].map(command), ticks: 25 },
+  { needs: "ferritecore", name: "ferritecore: block states", send: ["setblock 2 200 2 minecraft:redstone_wire", "setblock 3 200 2 minecraft:lever[face=floor,facing=north,powered=true]", "setblock 2 200 3 minecraft:oak_stairs[facing=east]", "setblock 2 200 4 minecraft:oak_stairs[facing=north]", "setblock 8 200 2 minecraft:oak_fence", "setblock 9 200 2 minecraft:oak_fence", "execute if block 2 200 2 minecraft:redstone_wire[east=side,power=15]", "execute if block 8 200 2 minecraft:oak_fence[east=true,west=false]"].map(command), ticks: 4 },
   { name: "vanilla: water flows, sand falls, a chest keeps", send: ["setblock 8 203 12 minecraft:sand", "setblock 11 200 8 minecraft:water", "setblock 14 200 14 minecraft:chest{Items:[{Slot:4b,id:\"waystones:waystone\",count:2}]}", "data get block 14 200 14 Items"].map(command), ticks: 40 },
   { name: "vanilla: what they became", send: ["execute if block 8 200 12 minecraft:sand", "execute if block 12 200 8 minecraft:water", "execute if block 14 200 8 minecraft:water", "data get block 14 200 14 Items[0]"].map(command) },
   { name: "clean up", send: ["fill 0 200 0 15 210 15 minecraft:air"].map(command), ticks: 5 },
+  { name: "vanilla: what is left for the save", send: ["setblock 3 200 3 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:diamond\",count:5},{Slot:9b,id:\"minecraft:enchanted_book\",count:1,components:{\"minecraft:stored_enchantments\":{levels:{\"minecraft:mending\":1}}}}]}", "setblock 4 200 3 minecraft:oak_stairs[facing=west,half=top]", "setblock 5 200 3 minecraft:oak_sign{front_text:{messages:['\"door\"','\"two\"','\"\"','\"\"']}}", "item replace entity @s hotbar.4 with minecraft:diamond_pickaxe[damage=7]", "experience set @s 12 levels"].map(command), ticks: 5 },
+  { needs: "waystones", name: "waystones: one is left for the save", send: ["item replace entity @s hotbar.5 with waystones:warp_stone"].map(command) },
   { name: "thaw", send: ["tick unfreeze"].map(command) },
 ];
+/** The script for a pack with these mods. */
+export const script = (mods: Set<string>): Plan => everything.filter((s) => !s.needs || mods.has(s.needs)).map((s) => ({ name: s.name, sent: s.send, ticks: s.ticks ?? 0 }));
+
+const open = (to: number) => new Promise<Socket | Error>((done) => {
+  const s = connect({ host: "127.0.0.1", port: to }, () => done(s));
+  s.once("error", done);
+});
+
+/** Wait until the server has opened its RCON port, the last thing it does. */
+export async function up(rcon: number) {
+  for (const end = Date.now() + 270_000; ; await Bun.sleep(200)) {
+    const ready = await open(rcon);
+    if (!(ready instanceof Error)) { ready.destroy(); return; }
+    if (Date.now() > end) throw new Error("the server did not start in 270 s");
+  }
+}
 
 class Client {
   private socket?: Socket;
@@ -73,21 +90,15 @@ class Client {
   /** What this client answered while joining, to be recorded; a replay gives the recorded bytes instead. */
   joined: Sent[] = [];
   playing = false;
+  private parts: Buffer[] = [];
 
-  constructor(private replayed?: Sent[]) {
+  /** `channels`: what a NeoForge client with the pack's mods declares; none for Fabric. */
+  constructor(private replayed?: Sent[], private channels?: NfChannels) {
     this.framer = new Framer((id, r) => this.take(id, r.rest()));
   }
 
   async join(port: number, rcon: number) {
-    const open = (to: number) => new Promise<Socket | Error>((done) => {
-      const s = connect({ host: "127.0.0.1", port: to }, () => done(s));
-      s.once("error", done);
-    });
-    for (const end = Date.now() + 255_000; ; await Bun.sleep(200)) {
-      const ready = await open(rcon);
-      if (!(ready instanceof Error)) { ready.destroy(); break; }
-      if (Date.now() > end) throw ready;
-    }
+    await up(rcon);
     const socket = await open(port);
     if (socket instanceof Error) throw socket;
     this.socket = socket;
@@ -145,11 +156,25 @@ class Client {
         if (time) { this.gametime = Number(time[1]); return; }
       }
     }
+    if (name === "custom_payload") {
+      // NeoForge cuts a large packet into pieces: 1 opens, 2 closes.
+      const s = new Reader(data);
+      if (s.str() === "neoforge:split") {
+        const piece = s.bytes(s.varInt());
+        if (piece[0] === 1) this.parts = [];
+        this.parts.push(Buffer.from(piece.subarray(1)));
+        if (piece[0] !== 2) return;
+        const whole = new Reader(Buffer.concat(this.parts));
+        this.parts = [];
+        return this.take(whole.varInt(), whole.rest());
+      }
+    }
     this.got.push({ state, name, body: data.toString("hex") });
     if (state === "configuration") {
       if (name === "custom_payload") {
         const channel = r.str();
-        if (channel === "minecraft:register") {
+        if (this.channels || this.neoforge(channel)) this.negotiate(channel, new Reader(r.rest()));
+        else if (channel === "minecraft:register") {
           this.say("custom_payload", () => body((w) => w.str("minecraft:register").push(Buffer.from(["fabric:registry/sync/direct", ...r.rest().toString("latin1").split("\0")].join("\0"), "latin1"))));
         } else if (channel === "fabric:registry/sync/direct" && r.left === 0) this.say("custom_payload", () => body((w) => w.str("fabric:registry/sync/complete")));
         else if (channel === "c:version") this.say("custom_payload", () => body((w) => w.str("c:version").varInt(1).varInt(1)));
@@ -164,6 +189,27 @@ class Client {
       }
     } else if (name === "chunk_batch_finished") this.raw(out("play", "chunk_batch_received"), body((w) => w.f32(20)));
     else if (name === "login") this.playing = true;
+  }
+
+  /** A server that asks NeoForge's question is one, also in a replay. */
+  private neoforge(channel: string) {
+    if (channel === "neoforge:register") this.channels = new Map();
+    return !!this.channels;
+  }
+
+  /** What a NeoForge client with the pack's mods answers while joining (tools/bot/neoforge.ts has the formats). */
+  private negotiate(channel: string, r: Reader) {
+    const say = (id: string, make: () => Buffer) => this.say("custom_payload", () => body((w) => w.str(id).push(make())));
+    if (channel === "neoforge:register") say(channel, () => encodeModdedQuery(this.channels!));
+    else if (channel === "neoforge:network") say("minecraft:register", () => encodeDinnerbone(new Set([...BUILTIN_CHANNELS, ...(parseNetworkSetup(r).get(PROTO_CONFIGURATION) ?? [])])));
+    else if (channel === "neoforge:modded_network_setup_failed") throw new Error(`the server refuses the channels: ${parseSetupFailed(r).map((f) => `${f.kind} ${f.id}`).join(", ").slice(0, 600)}`);
+    else if (channel === "c:version") say(channel, () => encodeCommonVersion([1]));
+    else if (channel === "c:register") say(channel, () => encodeCommonRegister(parseCommonRegister(r).version, "play", [...(this.channels!.get(PROTO_PLAY)?.values() ?? [])].filter((c) => c.optional && c.flow !== FLOW_SERVERBOUND).map((c) => c.id)));
+    else if (channel === "neoforge:frozen_registry_sync_completed") say(channel, () => Buffer.alloc(0));
+    else if (channel === "neoforge:known_registry_data_maps") say("neoforge:known_registry_data_maps_reply", () => encodeKnownDataMapsReply(parseKnownDataMaps(r)));
+    else if (channel === "neoforge:extensible_enum_data") say("neoforge:extensible_enum_ack", () => Buffer.alloc(0));
+    else if (channel === "neoforge:feature_flags") say("neoforge:feature_flags_ack", () => Buffer.alloc(0));
+    else if (channel === "unrestricted:server_settings") say("unrestricted:account_report", () => Buffer.from([0, 0, 0, 1, 1]));
   }
 
   async until(ok: () => boolean, ms: number, what: string) {
@@ -234,38 +280,48 @@ function words(c: unknown): string {
 }
 const chat = (data: Buffer) => { const r = new Reader(data); return words(tag(r, r.u8())); };
 
-async function play(port: number, rcon: number, recording?: Session): Promise<Session> {
+/** Join, play every step, leave. A replay's first step is what the recorded client said while joining. What came back
+ * before the server failed is kept, with the reason. */
+export async function play(port: number, rcon: number, plan: Plan, replay: boolean, channels: NfChannels | undefined, say: (line: string) => void): Promise<Session & { failed?: string }> {
   const steps: Step[] = [];
-  const c = new Client(recording ? [...recording.steps[0].sent] : undefined);
-  await c.join(port, rcon);
-  await c.run(10, false); // the player's own first updates belong to the join
-  await c.settle();
+  const c = new Client(replay ? [...plan[0].sent] : undefined, channels);
   const finish = (name: string, sent: Sent[], ticks: number) => {
     steps.push({ name, sent, ticks, got: c.got });
     c.got = [];
-    console.log(`  ${name}: ${steps.at(-1)!.got.length} packets back`);
+    say(`  ${name}: ${steps.at(-1)!.got.length} packets back`);
   };
-  finish("join", c.joined, 0);
-  const plan = recording ? recording.steps.slice(1) : script.map((s) => ({ name: s.name, sent: s.send, ticks: s.ticks ?? 0 }));
-  for (const s of plan) {
-    for (const p of s.sent) c.send("play", p);
+  try {
+    await c.join(port, rcon);
+    await c.run(10, false); // the player's own first updates belong to the join
     await c.settle();
-    if (s.ticks) await c.run(s.ticks);
-    await c.settle();
-    finish(s.name, s.sent, s.ticks);
+    finish("join", c.joined, 0);
+    for (const s of replay ? plan.slice(1) : plan) {
+      for (const p of s.sent) c.send("play", p);
+      await c.settle();
+      if (s.ticks) await c.run(s.ticks);
+      await c.settle();
+      finish(s.name, s.sent, s.ticks);
+    }
+  } catch (e) {
+    c.close();
+    return { steps, failed: (e as Error).message };
   }
   c.close();
   return { steps };
 }
 
-const load = (path: string): Session => JSON.parse(gunzipSync(readFileSync(path)).toString());
+/** Facts per step, and each chunk's bytes by position. */
+export type Seen = { steps: { name: string; facts: string[] }[]; chunks: Record<string, string[]> };
+const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+/** A long fact keeps its start and stands for the rest by its hash. */
+const short = (fact: string) => (fact.length > 160 ? `${fact.slice(0, 110)}… ${fact.length} ${hash(fact)}` : fact);
 
 /** What each step showed the player: one line per packet, or per block, tag and entity it tells of. Entity ids become
  * the entity's UUID (or, for an orb, its turn). Left out are the clock, and the animals that wander where the player
  * stands: only the player and what the script summoned count. Nor do blocks away from the script's chunk 0, 0 above
  * y 190: how far leaves had fallen and cave water had run when the world froze differs between Java's runs. Chunks are kept apart, since servers stream them when
  * they get to it. */
-function facts(session: Session) {
+export function facts(session: Session): Seen {
   const who = new Map<number, string>();
   const chunks = new Map<string, Set<string>>();
   let orbs = 0;
@@ -277,7 +333,7 @@ function facts(session: Session) {
       const entity = () => { const id = r.varInt(); return who.get(id) ?? `#${id}`; };
       if (name === "map_chunk") {
         const at = `${r.i32()} ${r.i32()}`;
-        chunks.set(at, (chunks.get(at) ?? new Set()).add(body));
+        chunks.set(at, (chunks.get(at) ?? new Set()).add(hash(body)));
         return [];
       }
       if (name === "login") {
@@ -285,6 +341,7 @@ function facts(session: Session) {
         const hard = r.u8(); // the dimensions come out of a hash set, in no order
         return [`login ${hard} ${Array.from({ length: r.varInt() }, () => r.str()).sort().join(" ")} ${r.rest().toString("hex")}`];
       }
+      if (name === "player_info" && body.startsWith("10")) return []; // the ping, told every 30 seconds
       if (name === "update_time" || name === "bundle_delimiter" || name.startsWith("chunk_batch_")) return [];
       const block = (x: number, y: number, z: number, state: number) =>
         x >= 0 && x < 16 && z >= 0 && z < 16 && y > 190 ? [`block ${x} ${y} ${z} is ${state}`] : [];
@@ -353,25 +410,22 @@ function facts(session: Session) {
     step.facts.forEach((f, i) => { if (block(f)) last.set(block(f), i); });
     step.facts = step.facts.filter((f, i) => !block(f) || last.get(block(f)) === i);
   }
-  return { steps, chunks };
+  for (const step of steps) step.facts = step.facts.map(short);
+  return { steps, chunks: Object.fromEntries([...chunks].map(([at, all]) => [at, [...all]])) };
 }
 
 const count = (list: string[]) => list.reduce((m, f) => m.set(f, (m.get(f) ?? 0) + 1), new Map<string, number>());
-const kind = (fact: string) => fact.split(" ")[0] === "configuration" ? fact.split(" ").slice(0, 2).join(" ") : fact.split(" ")[0];
-const brief = (fact: string) => (fact.length > 190 ? `${fact.slice(0, 190)}… (${fact.length})` : fact);
+export const kind = (fact: string) => fact.split(" ")[0] === "configuration" ? fact.split(" ").slice(0, 2).join(" ") : fact.split(" ")[0];
+
+export type Verdict = { step: string; held: number; missing: string[]; extra: string[]; chance: string[] };
 
 /** Java's runs say what the session decides and what is left to chance: whatever every one of them sent, the server
  * without Java must send too, and of the kinds of packet they all sent alike in a step it may send nothing more. */
-function compare(blood: Session, java: Session[]): boolean {
-  const c = facts(blood);
-  const runs = java.map(facts);
-  const a = runs[0];
-  let held = 0;
-  let wrong = 0;
+export function compare(blood: Seen, java: Seen[]): { steps: Verdict[]; chunks: { alike: number; unlike: string[] }; moved: number } {
   let moved = 0;
   // A packet on the border of two steps counts for either, as long as the whole session has it as often as Java's.
-  const per = (run: typeof c) => run.steps.map((step) => count(step.facts));
-  const [mine, theirs] = [per(c), runs.map(per)];
+  const per = (run: Seen) => java[0].steps.map((_, i) => count(run.steps[i]?.facts ?? []));
+  const [mine, theirs] = [per(blood), java.map(per)];
   const total = (steps: Map<string, number>[], f: string) => steps.reduce((n, m) => n + (m.get(f) ?? 0), 0);
   const beside = (steps: Map<string, number>[], i: number, f: string) => [i - 1, i + 1].some((k) => steps[k]?.has(f));
   const settle = (i: number, f: string, extra: boolean) => {
@@ -379,7 +433,7 @@ function compare(blood: Session, java: Session[]): boolean {
     const unloaded = f.match(/^unload_chunk (.{8})(.{8})$/)?.slice(1).map((n) => parseInt(n, 16) | 0);
     if (unloaded) {
       const [z, x] = unloaded;
-      if (!extra && !c.chunks.has(`${x} ${z}`)) return true;
+      if (!extra && !blood.chunks[`${x} ${z}`]) return true;
     }
     const totals = theirs.map((run) => total(run, f));
     const ok = extra
@@ -388,49 +442,31 @@ function compare(blood: Session, java: Session[]): boolean {
     if (ok) moved++;
     return ok;
   };
-  a.steps.forEach((step, i) => {
-    const z = mine[i];
+  const steps = java[0].steps.map((step, i): Verdict => {
     const seen = theirs.map((run) => run[i]);
-    const missing: string[] = [];
-    const extra: string[] = [];
-    const varies = new Set<string>();
-    let same = 0;
+    const [missing, extra, varies] = [[] as string[], [] as string[], new Set<string>()];
+    let held = 0;
     for (const fact of new Set(seen.flatMap((m) => [...m.keys()]))) {
       const times = seen.map((m) => m.get(fact) ?? 0);
-      const [least, got] = [Math.min(...times), z.get(fact) ?? 0];
+      const [least, got] = [Math.min(...times), mine[i].get(fact) ?? 0];
       if (least !== Math.max(...times)) varies.add(kind(fact));
-      same += Math.min(least, got);
+      held += Math.min(least, got);
       if (got < least && !settle(i, fact, false)) missing.push(fact);
     }
-    for (const [fact, got] of z) if (got > Math.max(...seen.map((m) => m.get(fact) ?? 0)) && !varies.has(kind(fact)) && !settle(i, fact, true)) extra.push(fact);
-    held += same;
-    wrong += missing.length + extra.length;
-    console.log(`${missing.length || extra.length ? "DIFF" : "same"}  ${step.name}: ${same} alike${varies.size ? `, left to chance on Java: ${[...varies].join(" ")}` : ""}`);
-    for (const f of step.facts.filter((f) => f.startsWith("system_chat") && !missing.includes(f) && z.has(f))) console.log(`        ${f.slice(12, 200)}`);
-    for (const f of missing.slice(0, 12)) console.log(`   Java only   ${brief(f)}`);
-    for (const f of extra.slice(0, 12)) console.log(`   Blood only  ${brief(f)}`);
+    for (const [fact, got] of mine[i]) if (got > Math.max(...seen.map((m) => m.get(fact) ?? 0)) && !varies.has(kind(fact)) && !settle(i, fact, true)) extra.push(fact);
+    return { step: step.name, held, missing, extra, chance: [...varies] };
   });
   let alike = 0;
-  let unlike = 0;
-  for (const [at, sent] of a.chunks) {
-    const got = c.chunks.get(at);
-    const sure = [...sent].filter((s) => runs.every((run) => run.chunks.get(at)?.has(s)));
-    if (!got || !sure.length) continue;
-    if (sure.some((s) => got.has(s))) alike++;
-    else { unlike++; console.log(`   chunk ${at} differs`); }
+  const unlike: string[] = [];
+  for (const [at, sent] of Object.entries(java[0].chunks)) {
+    if (!java.every((run) => run.chunks[at])) continue; // how far streaming got is timing
+    const got = blood.chunks[at];
+    const sure = sent.filter((s) => java.every((run) => run.chunks[at].includes(s)));
+    // A chunk every Java run sent has to come, also one whose bytes differ among them.
+    if (!got) unlike.push(`${at} never came`);
+    else if (!sure.length) continue;
+    else if (sure.some((s) => got.includes(s))) alike++;
+    else unlike.push(at);
   }
-  console.log(`${unlike ? "DIFF" : "same"}  chunks: ${alike} alike`);
-  console.log(`RESULT ${wrong + unlike ? "DIFFERENT" : "SAME"}: ${held + alike} answers alike, ${wrong + unlike} not, ${moved} a step apart`);
-  return wrong + unlike === 0;
+  return { steps, chunks: { alike, unlike }, moved };
 }
-
-const [mode, ...rest] = process.argv.slice(2);
-if (mode === "record" || mode === "replay") {
-  const t0 = performance.now();
-  const session = await play(Number(rest[0]), Number(rest[1]), mode === "replay" ? load(rest[3]) : undefined);
-  writeFileSync(rest[2], gzipSync(JSON.stringify(session)));
-  console.log(`${mode}ed ${session.steps.length} steps in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
-  process.exit(0);
-}
-if (mode === "compare" && rest.length >= 3) process.exit(compare(load(rest[0]), rest.slice(1).map(load)) ? 0 : 1);
-throw new Error("usage: pack-session.ts record <port> <rcon port> <out> | replay <port> <rcon port> <out> <recording> | compare <blood> <java> <java> [java...]");

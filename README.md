@@ -23,9 +23,9 @@ And for all of it:
 Mods are Java. There is one Blood engine, and mods reach it two ways. Both are built now; neither is parked and neither waits on the other.
 
 - **Door one, the drop-in.** The pack keeps real Java, so every mod keeps working. The drop-in swaps Minecraft's heavy systems for the Blood engine.
-- **Door two, no Java at all.** The pack's Java is converted to native code once at install, mixins are woven beforehand, and the result is linked onto the same engine. Early, but it runs: a seven-mod Fabric 1.21.1 server starts with no Java and answers a recorded player as Java does ([how it was checked](scoreboard.md#door-two-a-fabric-pack-with-no-java-2026-12-25)). It runs the pack's own Minecraft server code, not yet the systems written in `blood-server/`.
+- **Door two, no Java at all.** The pack's Java is converted to native code once at install, mixins are woven beforehand, and the result is linked onto the same engine. **It does not work yet:** on the Blood server no mod starts and no mixin lands, 10 of 140 recorded features match and those are only starting and stopping ([what is missing](door-two/README.md#what-is-missing)).
 
-The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed work goes into it.
+The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed work goes into it. It can run a small Fabric pack's own Mojang server; that is not door two, and it needs a JDK's class files.
 
 ## Score
 
@@ -33,6 +33,7 @@ A score is what a locked scorer prints after replaying recordings of the real ga
 
 - **Hyper MC drop-in:** no verified score yet
 - **Hyper MC server:** 1418 of 1424 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds, [truth pack](truth-pack/README.md))
+- **Hyper MC door two:** 10 of 140, not locked yet (`bun door-two/score.ts`, [door-two](door-two/README.md))
 - **Hyper MC client:** no verified score yet
 
 Builders' notes on what works and what is missing (not checked) are in [scoreboard.md](scoreboard.md).

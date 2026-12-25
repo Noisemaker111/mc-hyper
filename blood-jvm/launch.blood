@@ -9,6 +9,8 @@ pub struct LaunchOptions {
     /// Replaces the pack's own `main` arguments when not empty.
     pub program_args: Vec<str>
     pub do_weave: bool
+    /// Weave and compile the pack, then stop before the game starts.
+    pub install_only: bool = false
     pub max_steps: u64
     pub trace_loads: bool
     pub trace_exceptions: bool
@@ -26,6 +28,10 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     // classes through its own loader and weaves them with its own Mixin, so nothing woven here would ever load.
     let woven_dir: str = ""
     let image = opts.do_weave && spec.loader is .Fabric && !spec.mod_jars.is_empty()
+    if opts.install_only && !image {
+        write_line("PACK_BLOCKER install: this pack's loader has no native image yet")?
+        return 1u8
+    }
     if opts.do_weave && !image && !(spec.loader is .NeoForge) && !spec.mod_jars.is_empty() && (!spec.server_base_jars.is_empty() || !spec.server_patch_jars.is_empty()) {
         let wres = weave_pack_cached(spec, opts.aot_cache, jvm_cache_root())
         let wms = wres.elapsed_ns.to_f64() / 1_000_000.0f64
@@ -65,6 +71,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     if image {
         // Fabric chooses and remaps its own class path, so the image is woven behind its loader (`pack_image.blood`).
         vm.state.image.on = true
+        vm.state.image.install_only = opts.install_only
         vm.state.image.cache_root = if opts.aot_cache.starts_with("/") { opts.aot_cache.clone() } else { jvm_cache_root() }
         vm.state.image.loader = spec.loader_detail.clone()
     }

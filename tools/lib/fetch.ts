@@ -30,7 +30,7 @@ export function jdk(major: number): string {
   mkdirSync(part, { recursive: true });
   try {
     console.error(`[fetch] JDK ${major}: downloading ${pin.release}`);
-    execSync(["curl", "-fsSL", "--retry", "3", "--limit-rate", "60M", "-A", UA["User-Agent"], "-o", tgz, pin.url]);
+    execSync(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--limit-rate", "60M", "-A", UA["User-Agent"], "-o", tgz, pin.url]);
     const sum = createHash("sha256").update(readFileSync(tgz)).digest("hex");
     if (sum !== pin.sha256) throw new Error(`${pin.url}: sha256 ${sum} != pinned ${pin.sha256}`);
     execSync(["tar", "-xzf", tgz, "-C", part, "--strip-components=1"]);
@@ -61,7 +61,7 @@ export async function download(url: string, dest: string, pin: { sha1?: string; 
   const part = `${dest}.part-${process.pid}`;
   try {
     // curl, not fetch: --limit-rate keeps a 1 GB pack download from starving the live ARK servers on the shared box
-    await exec(["curl", "-fsSL", "--retry", "3", ...(o.rateLimit === false ? [] : ["--limit-rate", "60M"]), "-A", UA["User-Agent"], "-o", part, url]);
+    await exec(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", ...(o.rateLimit === false ? [] : ["--limit-rate", "60M"]), "-A", UA["User-Agent"], "-o", part, url]);
     const [algo, want] = pin.sha256 ? ["sha256", pin.sha256] as const : ["sha1", pin.sha1!] as const;
     const got = await hashFile(part, algo);
     if (got !== want) throw new Error(`${url}: ${algo} ${got} != pinned ${want}`);

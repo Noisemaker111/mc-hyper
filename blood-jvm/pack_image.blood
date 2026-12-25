@@ -7,21 +7,26 @@ const KNOT_DELEGATE: str = "net/fabricmc/loader/impl/launch/knot/KnotClassDelega
 const KNOT_LAUNCHER: str = "net/fabricmc/loader/impl/launch/FabricLauncherBase"
 const KNOT_MIXIN: str = "net/fabricmc/loader/impl/launch/FabricMixinBootstrap"
 /// Bump when the image's layout or what goes into it changes.
-const IMAGE_FORMAT: str = "mc-hyper:pack-image:v1"
+const IMAGE_FORMAT: str = "mc-hyper:pack-image:v2"
 
 const IMAGE_WOVEN: u8 = 1u8
 
 @derive(Copy)
 pub struct ImageClass {
     pub at: u64
+    /// Bytes in the file, deflated, and once inflated.
     pub len: u64
+    pub plain: u64
     /// `IMAGE_WOVEN` when a mixin or access rule changed the class.
     pub flags: u8
+    /// Tells which bytes a loader that reads the class itself would have; 0 when no jar has it.
+    pub raw: u64
 }
 
 pub struct PackImage {
     /// The launcher's own weaving is replaced by the image.
     pub on: bool
+    pub install_only: bool
     pub cache_root: str
     /// Names the loader build in the image's key.
     pub loader: str
@@ -38,7 +43,7 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
+        on: false, install_only: false, cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
 }
@@ -51,12 +56,15 @@ priv fn image_answers(owner: str, key: str) -> bool {
     owner == KNOT_MIXIN && key == "init(Lnet/fabricmc/api/EnvType;Lnet/fabricmc/loader/impl/FabricLoaderImpl;)V"
 }
 
+/// @derived none
+priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNOT_LAUNCHER || owner == KNOT_MIXIN }
+
 /// Hand the loader's mixin steps to the VM as the class that holds them loads.
 /// @derived JNI RegisterNatives
 priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
     let owner = vm.classes.view_of()[c].name.clone()
-    if owner != KNOT_DELEGATE && owner != KNOT_LAUNCHER && owner != KNOT_MIXIN { return }
+    if !image_owner(owner) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
         if !image_answers(owner, "${m.name}${m.descriptor}") { continue }
@@ -68,11 +76,18 @@ priv fn bind_image_methods(mut vm: Vm, cid: u32) {
 }
 
 /// @derived none
+priv fn new_bytes(mut vm: Vm, bytes: [u8]) -> u32 {
+    let raw: Vec<i8> = Vec.with_capacity(bytes.len())
+    for b in bytes { raw.push(b.to_i8()) }
+    vm.state.heap.alloc_byte_array(move raw)
+}
+
+/// @derived none
 priv fn image_error(detail: str) -> JvmError { .TypeMismatch { detail: "pack image: $detail" } }
 
 /// @derived net/fabricmc/loader/impl/launch/knot/KnotClassDelegate.getPostMixinClassByteArray
 priv fn try_image_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if !vm.state.image.on || (owner != KNOT_DELEGATE && owner != KNOT_LAUNCHER && owner != KNOT_MIXIN) { return .None }
+    if !vm.state.image.on || !image_owner(owner) { return .None }
     if name == "init" { return .Some(.None) }
     if name == "finishMixinBootstrapping" {
         let .Some(cid) = vm.state.class_map.lookup(KNOT_LAUNCHER) else { return .None }
@@ -94,30 +109,42 @@ priv fn try_image_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: 
         let scope = gc_enter(mut vm.state.heap, args)
         let made = try open_image(mut vm, delegate, sp, base)
         gc_leave(mut vm.state.heap, scope)
-        vm.state.image.building = false
         made?
-        vm.state.image.ready = true
+        image_opened(mut vm)
     }
     if vm.state.image.ready {
         if vm.state.image.classes.lookup(internal) is .Some(found) {
-            let raw: Vec<i8> = Vec.with_capacity(found.len)
-            for b in vm.state.image.bytes.view_of()[found.at..found.at + found.len] { raw.push(b.to_i8()) }
-            return .Some(.Some(.Ref { id: vm.state.heap.alloc_byte_array(move raw) }))
+            let bytes = image_class(vm.state.image, found)?
+            return .Some(.Some(.Ref { id: new_bytes(mut vm, bytes.view_of()) }))
         }
     }
     .Some(invoke_receiver_dispatch(mut vm, "getPreMixinClassByteArray", "(Ljava/lang/String;Z)[B", args, sp, base)?)
 }
 
+/// @derived none
+priv fn image_opened(mut vm: Vm) needs { AotBridgeC } {
+    vm.state.image.building = false
+    vm.state.image.ready = true
+    if vm.state.image.install_only {
+        say("PACK_INSTALLED ${vm.state.image.dir}")
+        AotBridgeC.posix_exit(0i32)
+    }
+}
+
+/// @derived java/util/Collection.toArray
+priv fn collection_refs(mut vm: Vm, collection: u32, sp: u64, base: u64) -> Vec<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if collection == 0u32 { return [] }
+    let array = invoke_receiver_dispatch(mut vm, "toArray", "()[Ljava/lang/Object;", [.Ref { id: collection }], sp, base)?
+    let .Some(.Ref { id }) = array else { return [] }
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return [] }
+    vm.state.heap.gc.roots.push(id)
+    vm.state.heap.ref_arrays.view_of()[idx.to_u64()].slice(0u64, vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len())
+}
+
 /// @derived java/util/Collection.toArray
 priv fn collection_strings(mut vm: Vm, collection: u32, sp: u64, base: u64) -> Vec<str> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let out: Vec<str> = []
-    if collection == 0u32 { return out }
-    let array = invoke_receiver_dispatch(mut vm, "toArray", "()[Ljava/lang/Object;", [.Ref { id: collection }], sp, base)?
-    let .Some(.Ref { id }) = array else { return out }
-    let .RefArray { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return out }
-    vm.state.heap.gc.roots.push(id)
-    let refs = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].slice(0u64, vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len())
-    for r in refs.view_of() {
+    for r in collection_refs(mut vm, collection, sp, base)?.view_of() {
         if vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] is .StringObj { .. } {
             out.push(heap_read_string(vm.state.heap, r)?)
             continue
@@ -129,6 +156,20 @@ priv fn collection_strings(mut vm: Vm, collection: u32, sp: u64, base: u64) -> V
     out
 }
 
+/// This pack's folder for the image of exactly these jars and this program.
+/// @derived none
+priv fn image_folder(vm: Vm, sources: [str]) -> str needs { std.sys.Fs } fails { JvmError } {
+    let layout = std.bytes.of_str("$IMAGE_FORMAT\n${vm.state.image.loader}\n${running_binary_stamp() ?? "unstable-${std.perf.now_ns()}"}\n")
+    let .Some(key) = archive_content_key(vm.state.image.cache_root, layout.view_of(), sources) else { fail image_error("cannot read every class path jar") }
+    let images = "${vm.state.image.cache_root}/images/${bytes32_to_hex(std.hash.blake3(std.bytes.of_str(vm.state.pack_root).view_of()), 8u64)}"
+    let pack_root = "$images/${key[0u64..32u64]}"
+    // A pack keeps one image: changed mods or a new build of this program replace it.
+    if !fs_exists(pack_root) && fs_exists(images) { std.sys.Fs.remove_tree(images) catch { std.sys.IoError { .. } => fail image_error("cannot remove the old image in $images") } }
+    std.sys.Fs.make_dir_all(pack_root) catch { std.sys.IoError { .. } => fail image_error("cannot create $pack_root") }
+
+    pack_root
+}
+
 /// Find this pack's image, or weave it once. Every boot asks the mods' mixin plugins again, because their answers
 /// follow config files; other answers are another image.
 /// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.prepareConfigs
@@ -138,31 +179,18 @@ priv fn open_image(mut vm: Vm, delegate: u32, sp: u64, base: u64) needs { std.sy
     // A loader's set has no order of its own; a class two jars carry is asked of the loader.
     sources.sort()
     if sources.is_empty() { fail image_error("the loader has no code sources") }
-    let layout = std.bytes.of_str("$IMAGE_FORMAT\n${vm.state.image.loader}\n${running_binary_stamp() ?? "unstable-$t0"}\n")
-    let .Some(key) = archive_content_key(vm.state.image.cache_root, layout.view_of(), sources.view_of()) else { fail image_error("cannot read every class path jar") }
-    let images = "${vm.state.image.cache_root}/images/${bytes32_to_hex(std.hash.blake3(std.bytes.of_str(vm.state.pack_root).view_of()), 8u64)}"
-    let pack_root = "$images/${key[0u64..32u64]}"
-    // A pack keeps one image: changed mods or a new build of this program replace it.
-    if !fs_exists(pack_root) && fs_exists(images) { std.sys.Fs.remove_tree(images) catch { std.sys.IoError { .. } => fail image_error("cannot remove the old image in $images") } }
-    std.sys.Fs.make_dir_all(pack_root) catch { std.sys.IoError { .. } => fail image_error("cannot create $pack_root") }
-
+    let pack_root = image_folder(vm, sources.view_of())?
     let plan: Option<mixin.WeavePlan> = .None
     let raws: Vec<Vec<u8>> = []
     let questions_path = "$pack_root/plugins.txt"
     if !fs_exists(questions_path) {
         read_all(sources.view_of(), mut raws)?
         let loaded = mixin.load_weave_plan(raws.view_of(), sources.view_of(), .Server, true, false, "")
-        let lines = std.bytes.Bytes.new()
-        for q in loaded.plugin_questions().view_of() { lines.push_str("${q.plugin}\t${q.package}\t${q.mixin_class}\t${q.target}\n") }
-        std.sys.Fs.write_atomic(questions_path, lines.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $questions_path") }
+        write_questions(loaded, questions_path)?
         plan = .Some(move loaded)
     }
-    let questions = std.sys.Fs.read_text(questions_path) catch { _ => fail image_error("cannot read $questions_path") }
-    let asked = ask_plugins(mut vm, ref_field(vm, delegate, "classLoader"), questions, sp, base)?
-    let answers = std.bytes.Bytes.new()
-    for r in asked.refused.view_of() { answers.push_str("${r.0}\t${r.1}\n") }
-    let dir = "$pack_root/${bytes32_to_hex(std.hash.blake3(answers.view_of()), 8u64)}"
-    vm.state.image.dir = dir.clone()
+    let asked = ask_plugins(mut vm, ref_field(vm, delegate, "classLoader"), read_questions(questions_path)?, sp, base)?
+    let dir = answers_folder(mut vm, pack_root, asked)
     if fs_exists("$dir/classes.idx") {
         load_image(mut vm, dir)?
         note_image(vm, "CACHE_HIT", t0)
@@ -176,6 +204,29 @@ priv fn open_image(mut vm: Vm, delegate: u32, sp: u64, base: u64) needs { std.sy
     load_image(mut vm, dir)?
     note_image(vm, "WOVEN", t0)
     open_native(mut vm, dir)?
+}
+
+/// What the pack's mixin plugins have to be asked, kept beside the image.
+/// @derived org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.shouldApplyMixin
+priv fn write_questions(plan: mixin.WeavePlan, path: str) needs { std.sys.Fs } fails { JvmError } {
+    let lines = std.bytes.Bytes.new()
+    for q in plan.plugin_questions().view_of() { lines.push_str("${q.plugin}\t${q.package}\t${q.mixin_class}\t${q.target}\n") }
+    std.sys.Fs.write_atomic(path, lines.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $path") }
+}
+
+/// @derived none
+priv fn read_questions(path: str) -> str needs { std.sys.Fs } fails { JvmError } {
+    std.sys.Fs.read_text(path) catch { _ => fail image_error("cannot read $path") }
+}
+
+/// Other answers are another image.
+/// @derived none
+priv fn answers_folder(mut vm: Vm, pack_root: str, asked: PluginAnswers) -> str {
+    let answers = std.bytes.Bytes.new()
+    for r in asked.refused.view_of() { answers.push_str("${r.0}\t${r.1}\n") }
+    let dir = "$pack_root/${bytes32_to_hex(std.hash.blake3(answers.view_of()), 8u64)}"
+    vm.state.image.dir = dir.clone()
+    dir
 }
 
 /// @derived none
@@ -436,38 +487,80 @@ priv fn build_image(mut vm: Vm, delegate: u32, mut plan: mixin.WeavePlan, editor
                 buf.clear()
                 for b in vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of() { buf.push(b.to_u8()) }
             }
-            let edits: Vec<(u32, str)> = []
-            if editors.get_view(name) is .Some(list) { for e in list.view_of() { edits.push((e.0, e.1.clone())) } }
-            let woven: Option<Vec<u8>> = if plan.affects(name) {
-                let before = plugin_edits(mut vm, edits.view_of(), "preApply", name, buf.slice(0u64, buf.len()), sp, base)?
-                let result = plan.weave_class(name, before.view_of())
-                if edits.is_empty() { result } else {
-                    let merged: Vec<u8> = if result is .Some(w) { move w } else { move before }
-                    .Some(plugin_edits(mut vm, edits.view_of(), "postApply", name, move merged, sp, base)?)
-                }
-            } else if plan.owns(name) {
-                try { plan.weave_owned_class(name, buf.view_of())? } catch { _ => fail image_error("cannot rewrite mixin class $name") }
-            } else { .None }
-            let at = blob.len()
-            let flags: u8 = if woven is .Some(bytes) {
-                blob.push_bytes(bytes.view_of())
-                IMAGE_WOVEN
-            } else {
-                blob.push_bytes(buf.view_of())
-                0u8
-            }
-            index.push_str("$name\t$at\t${blob.len() - at}\t$flags\n")
+            weave_into(mut vm, mut plan, editors, name, buf.view_of(), 0u64, mut blob, mut index, sp, base)?
         }
     }
+    finish_image(plan, dir, mut blob, mut index, "loader_rewrites=${rewrites.len()} duplicates=${duplicates.len()} refused_by_loader=$refused")?
+}
+
+/// Weave one class and add it to the image.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+priv fn weave_into(mut vm: Vm, mut plan: mixin.WeavePlan, editors: Map<str, Vec<(u32, str)>>, name: str, bytes: [u8], raw: u64, mut blob: std.bytes.Bytes, mut index: std.bytes.Bytes, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let edits: Vec<(u32, str)> = []
+    if editors.get_view(name) is .Some(list) { for e in list.view_of() { edits.push((e.0, e.1.clone())) } }
+    let woven: Option<Vec<u8>> = if plan.affects(name) {
+        let own: Vec<u8> = Vec.with_capacity(bytes.len())
+        emit(mut own, bytes)
+        let before = plugin_edits(mut vm, edits.view_of(), "preApply", name, move own, sp, base)?
+        let result = plan.weave_class(name, before.view_of())
+        if edits.is_empty() { result } else {
+            let merged: Vec<u8> = if result is .Some(w) { move w } else { move before }
+            .Some(plugin_edits(mut vm, edits.view_of(), "postApply", name, move merged, sp, base)?)
+        }
+    } else if plan.owns(name) {
+        try { plan.weave_owned_class(name, bytes)? } catch { _ => fail image_error("cannot rewrite mixin class $name") }
+    } else { .None }
+    if woven is .Some(made) { add_class(name, made.view_of(), IMAGE_WOVEN, raw, mut blob, mut index)? } else { add_class(name, bytes, 0u8, raw, mut blob, mut index)? }
+}
+
+/// @derived none
+priv fn add_class(name: str, bytes: [u8], flags: u8, raw: u64, mut blob: std.bytes.Bytes, mut index: std.bytes.Bytes) needs { AotBridgeC } fails { JvmError } {
+    let at = blob.len()
+    blob.push_bytes(deflated(bytes)?.view_of())
+    index.push_str("$name\t$at\t${blob.len() - at}\t${bytes.len()}\t$flags\t$raw\n")
+}
+
+/// The image's files are deflated class by class, so that a class is read alone.
+/// @derived java/util/zip/Deflater
+priv fn deflated(bytes: [u8]) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
+    let id = AotBridgeC.zlib_deflate_init(1i32, 0i32, 1i32)
+    if id <= 0i64 { fail image_error("zlib does not start") }
+    let room = bytes.len() + bytes.len() / 1000u64 + 128u64
+    let out = zeroed(room)
+    let told: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    let rc = AotBridgeC.zlib_deflate(id, bytes, mut out.items.slice_mut(0u64, room), 4i32, 0i32, mut told.items.slice_mut(0u64, 4u64))
+    let _ended = AotBridgeC.zlib_end(id)
+    if rc != 0i32 || told.view_of()[2u64] == 0i64 { fail image_error("zlib could not deflate ${bytes.len()} bytes") }
+    out.slice(0u64, told.view_of()[1u64].to_u64())
+}
+
+/// @derived java/util/zip/Inflater
+priv fn inflated(bytes: [u8], plain: u64) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
+    let id = AotBridgeC.zlib_inflate_init(1i32)
+    if id <= 0i64 { fail image_error("zlib does not start") }
+    let out = zeroed(plain)
+    let told: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    let rc = AotBridgeC.zlib_inflate(id, bytes, mut out.items.slice_mut(0u64, plain), mut told.items.slice_mut(0u64, 4u64))
+    let _ended = AotBridgeC.zlib_end(id)
+    if rc != 0i32 || told.view_of()[1u64].to_u64() != plain { fail image_error("an image file is damaged: reinstall the pack") }
+    out
+}
+
+/// @derived none
+priv fn image_class(image: PackImage, c: ImageClass) -> Vec<u8> needs { AotBridgeC } fails { JvmError } {
+    inflated(image.bytes.view_of()[c.at..c.at + c.len], c.plain)?
+}
+
+/// Add the classes the weaver makes itself, report what did not weave, and store the image.
+/// @derived none
+priv fn finish_image(plan: mixin.WeavePlan, dir: str, mut blob: std.bytes.Bytes, mut index: std.bytes.Bytes, counts: str) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     let holders = try { mixin.holder_classes()? } catch { _ => fail image_error("cannot make the LocalRef classes") }
     for h in holders.view_of() {
-        let at = blob.len()
-        blob.push_bytes(h.1.view_of())
-        index.push_str("${h.0}\t$at\t${h.1.len()}\t0\n")
+        add_class(h.0, h.1.view_of(), 0u8, 0u64, mut blob, mut index)?
     }
     for problem in plan.errors.view_of() { say("PACK_WEAVE_WARN $problem") }
     for miss in plan.stats.missed.view_of() { say("PACK_WEAVE_WARN not woven: $miss") }
-    say("PACK_WEAVE mods=${plan.mods_loaded} configs=${plan.configs_loaded} mixin_classes=${plan.mixin_classes_loaded} mixins_applied=${plan.stats.mixins_applied} loader_rewrites=${rewrites.len()} duplicates=${duplicates.len()} refused_by_loader=$refused")
+    say("PACK_WEAVE mods=${plan.mods_loaded} configs=${plan.configs_loaded} mixin_classes=${plan.mixin_classes_loaded} mixins_applied=${plan.stats.mixins_applied} $counts")
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail image_error("cannot create $dir") }
     std.sys.Fs.write_atomic("$dir/classes.bin", blob.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $dir") }
     // Written last: an image with an index is whole.
@@ -481,11 +574,13 @@ priv fn load_image(mut vm: Vm, dir: str) needs { std.sys.Fs } fails { JvmError }
     let classes: Map<str, ImageClass> = Map.new()
     for line in index.split("\n").view_of() {
         let f = line.split("\t")
-        if f.len() != 4u64 { continue }
+        if f.len() != 6u64 { continue }
         let at = std.num.parse_u64(f.view_of()[1u64]) catch { _ => fail image_error("bad index line") }
         let len = std.num.parse_u64(f.view_of()[2u64]) catch { _ => fail image_error("bad index line") }
+        let plain = std.num.parse_u64(f.view_of()[3u64]) catch { _ => fail image_error("bad index line") }
+        let raw = std.num.parse_u64(f.view_of()[5u64]) catch { _ => fail image_error("bad index line") }
         if at + len > vm.state.image.bytes.len() { fail image_error("index past the end of classes.bin") }
-        classes.insert(f.view_of()[0u64].clone(), ImageClass { at, len, flags: if f.view_of()[3u64] == "1" { 1u8 } else { 0u8 } })
+        classes.insert(f.view_of()[0u64].clone(), ImageClass { at, len, plain, flags: if f.view_of()[4u64] == "1" { 1u8 } else { 0u8 }, raw })
     }
     vm.state.image.classes = move classes
 }

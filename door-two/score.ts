@@ -1,0 +1,199 @@
+// Door two's score: how much of a real modpack works when its mods run on the Blood server (`blood-server`). Each pack's
+// session, recorded on real Java, is replayed, and every answer, block and saved value is compared.
+//   bun door-two/score.ts                  every pack: N of M recorded features match
+//   bun door-two/score.ts <pack>           one pack, with what differs
+//   bun door-two/score.ts --json [--fresh] one line for tools; kept by the hash of everything it depends on
+//   bun door-two/score.ts --fallback       the same sessions on the fallback, Mojang's own server run by `blood-jvm`: not door two
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { jdk } from "../tools/lib/fetch.ts";
+import { Rcon } from "../tools/lib/server.ts";
+import { CACHE, freePorts, HERE, packs, RCON_PASSWORD, recordingOf, serverFolder, type Pack, type Ports, type Recorded } from "./pack.ts";
+import { saved } from "./saved.ts";
+import { compare, facts, kind, play, up, type Seen } from "./session.ts";
+
+const ROOT = join(HERE, "..");
+/** A pack that takes longer than this to install, or to start and play its session, fails what it did not reach. */
+const LIMIT_S = 280;
+/** The machine code a host has to keep per pack. */
+const IMAGE_LIMIT = 200 * 1024 * 1024;
+
+type Feature = { id: string; pass: boolean; why: string[] };
+type Scored = { pack: string; features: Feature[]; seconds: number };
+
+const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex").slice(0, 16);
+const sources = (...paths: string[]) => sha(Bun.spawnSync(["git", "ls-files", "-co", "--exclude-standard", "--", ...paths], { cwd: ROOT }).stdout.toString().split("\n")
+  .filter((f) => f && !f.endsWith(".md") && existsSync(join(ROOT, f))).sort().map((f) => `${f} ${sha(readFileSync(join(ROOT, f)))}`).join("\n"));
+
+/** The Blood server from this checkout, or `blood-jvm`. */
+async function program(fallback: boolean): Promise<string> {
+  const [folder, entry] = fallback ? ["blood-jvm-cli", "jvm_cli.main"] : ["blood-server/app", "mchyper_blood.main"];
+  const out = join(CACHE, "programs", sources("blood-*", "workspace.blood", "package.lock") + (fallback ? "-jvm" : ""));
+  if (existsSync(out)) return out;
+  mkdirSync(dirname(out), { recursive: true });
+  const blood = Bun.which("blood", { PATH: `${process.env.HOME}/.blood/bin:${process.env.PATH}` });
+  if (!blood) throw new Error("no `blood` on this machine");
+  const build = Bun.spawn([blood, "build", entry, "--release", "--opt", "1", "-o", out], { cwd: join(ROOT, folder), stdout: "pipe", stderr: "pipe" });
+  const [text, errors] = await Promise.all([new Response(build.stdout).text(), new Response(build.stderr).text()]);
+  if ((await build.exited) !== 0) throw new Error(`${entry} does not build:\n${(text + errors).slice(-3000)}`);
+  return out;
+}
+
+const cpu = (pid: number) => { try { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" "); return (Number(f[11]) + Number(f[12])) / 100; } catch { return Infinity; } };
+
+/** A score that is cut short leaves no server behind. */
+const running = new Set<Bun.Subprocess>();
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => { for (const child of running) child.kill("SIGKILL"); process.exit(1); });
+
+type Installed = { dir: string; aot: string; ok: boolean; log: string };
+const start = (dir: string, name: string, command: string[]) => {
+  const log = join(dir, name);
+  const child = Bun.spawn(command, { cwd: dir, stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log), timeout: LIMIT_S * 1000 });
+  running.add(child);
+  void child.exited.then(() => running.delete(child));
+  return { child, text: () => (existsSync(log) ? readFileSync(log, "utf8") : "") };
+};
+
+const runPack = (program: string, dir: string, aot: string, ...extra: string[]) =>
+  start(dir, extra.length ? "install.log" : "blood.log", [program, "run-pack", "--pack", dir, "--jmods", join(dirname(dirname(jdk(21))), "jmods"), "--aot-cache", aot, ...extra]);
+
+/** The pack as a host has it after installing: once for each program and pack, so a score that was cut short goes on from here. */
+async function install(program: string, pack: Pack, fresh: boolean): Promise<Installed> {
+  const home = join(CACHE, "installed", pack.name), kept = join(home, "installed.json"), key = sha(basename(program) + JSON.stringify(pack));
+  if (!fresh && existsSync(kept)) {
+    const was = JSON.parse(readFileSync(kept, "utf8"));
+    if (was.key === key) return was;
+  }
+  rmSync(home, { recursive: true, force: true });
+  mkdirSync(home, { recursive: true });
+  // Installing leaves the pack folder ready too (Fabric renames the game there), so it is this folder that is then played.
+  const dir = await serverFolder(pack, "install", await freePorts(), false), aot = join(home, "images");
+  const run = start(program, dir, aot, ["--install"]);
+  await run.child.exited;
+  const done = { key, dir, aot, ok: run.child.exitCode === 0, log: run.text() };
+  if (run.child.signalCode === null) writeFileSync(kept, JSON.stringify(done));
+  return done;
+}
+
+/** The fallback: one start of the installed pack, like any later start, played and stopped. */
+async function onFallback(program: string, pack: Pack, recorded: Recorded, fresh: boolean) {
+  const installed = await install(program, pack, fresh), ports = await freePorts(), dir = await serverFolder(pack, "blood", ports, true, installed.dir);
+  const played = await playOn(runPack(program, dir, installed.aot), ports, recorded);
+  return { ...played, dir, aot: installed.aot, installed: installed.ok, installLog: installed.log, mods: "" };
+}
+
+/** Door two: the Blood server on the pack's folder and world. It refuses a folder with `mods/`, so the mods are named to it. */
+async function onServer(program: string, pack: Pack, recorded: Recorded, fresh: boolean) {
+  const ports = await freePorts(), dir = await serverFolder(pack, "server", ports, true);
+  const mods = join(CACHE, "runs", `${pack.name}-server-mods`), aot = join(CACHE, "installed", `${pack.name}-server`);
+  rmSync(mods, { recursive: true, force: true });
+  renameSync(join(dir, "mods"), mods);
+  if (fresh) rmSync(aot, { recursive: true, force: true });
+  const vanilla = ["server.jar", "libraries/net/minecraft/server/1.21.1/server-1.21.1.jar"].map((f) => join(dir, f)).find(existsSync)!;
+  const server = start(dir, "blood.log", [program, "--pack", dir, "--host", "127.0.0.1", "--port", `${ports.game}`, "--rcon-port", `${ports.rcon}`, "--rcon-password", RCON_PASSWORD, "--write-world", "--mods-dir", mods, "--aot-cache", aot, "--target-jar", vanilla]);
+  const played = await playOn(server, ports, recorded, ["mods api", "mods"]);
+  const log = server.text();
+  return { ...played, dir, aot, installed: /^READY /m.test(log) && !/mods warning/.test(log), installLog: log, mods: played.asked.join("\n") };
+}
+
+/** Plays the session on a server that is starting, and stops it. `ask`: what to ask it once it is up. */
+async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: Recorded, ask: string[] = []) {
+  const asked: string[] = [];
+  let startCpu = Infinity, java = ["the server never opened its port"];
+  const watching = up(ports.rcon).then(async () => {
+    startCpu = cpu(server.child.pid);
+    const maps = readFileSync(`/proc/${server.child.pid}/maps`, "utf8");
+    const children = Bun.spawnSync(["pgrep", "-P", String(server.child.pid)]).stdout.toString().trim();
+    java = [...(/libjvm|\/lib\/lib(java|nio|net|zip)\.so/.test(maps) ? ["it maps Java's own libraries"] : []), ...(children ? [`it started processes: ${children}`] : [])];
+    if (ask.length) { const r = await Rcon.connect(ports.rcon, RCON_PASSWORD); for (const a of ask) asked.push(await r.cmd(a)); }
+  }).catch(() => {});
+  const session = await Promise.race([
+    play(ports.game, ports.rcon, recorded.plan, true, undefined, () => {}),
+    server.child.exited.then(() => Bun.sleep(500)).then(() => ({ steps: [], failed: "the server ended" })),
+  ]);
+  if (server.child.exitCode === null) await Rcon.connect(ports.rcon, RCON_PASSWORD).then((r) => r.cmd("stop")).catch(() => {});
+  await server.child.exited;
+  void watching;
+  return { log: server.text(), exit: server.child.exitCode, session, startCpu, java, asked };
+}
+
+const group = (fact: string) => {
+  const k = kind(fact);
+  if (k === "block" || k.startsWith("tile_entity_data") || k === "update_light" || k === "unload_chunk") return "blocks";
+  if (k.startsWith("configuration") || k === "login" || k === "tags" || k === "declare_recipes" || k === "declare_commands") return "joining";
+  if (k === "system_chat") return "answers";
+  if (k.startsWith("custom_payload")) return "mod-packets";
+  if (/^(spawn_|entity_|rel_entity|animation|damage|hurt|collect|set_passengers|remove_entity)/.test(k)) return "entities";
+  return "player";
+};
+
+async function score(bin: string, pack: Pack, fresh: boolean, fallback: boolean): Promise<Scored> {
+  const t0 = performance.now(), features: Feature[] = [];
+  const add = (id: string, pass: boolean, why: string[] = []) => features.push({ id: `${pack.name}.${id}`, pass, why: pass ? [] : why });
+  const recorded: Recorded = JSON.parse(gunzipSync(readFileSync(join(recordingOf(pack.name), "session.json.gz"))).toString());
+  const r = await (fallback ? onFallback : onServer)(bin, pack, recorded, fresh);
+  const line = (tag: string, log = r.log) => log.split("\n").filter((l) => l.startsWith(tag));
+  const stopped = line("PACK_BLOCKER", r.installLog + r.log).concat(line("PACK_SERVER_ERROR")).slice(0, 3).map((l) => l.slice(0, 400));
+
+  add("installs", r.installed, stopped);
+  add("starts", r.startCpu !== Infinity, stopped);
+  add("no-java", !r.java.length, r.java);
+  if (fallback) {
+    const warnings = line("PACK_WEAVE_WARN", r.installLog), interpreted = Number(r.log.match(/PACK_NATIVE_RUN .*interpreted=(\d+)/)?.[1] ?? NaN);
+    add("every-mixin-lands", r.installed && !warnings.length, warnings);
+    add("nothing-interpreted", interpreted === 0, [`${interpreted} methods of the pack started in the interpreter`]);
+  } else {
+    const woven = Number(r.log.match(/^READY .* woven=(\d+)/m)?.[1] ?? 0), [, ran, all] = r.mods.match(/entrypoints=(\d+)\/(\d+)/) ?? [];
+    add("mixins-land", woven > 0, [`${woven} of the game's classes were changed by the mods' mixins`]);
+    add("mods-start", Number(all) > 0 && ran === all, [`${ran ?? 0} of ${all ?? 0} mods' start code ran: ${r.mods.match(/ep_err=\[.*?\](?= items)/)?.[0].slice(0, 400) ?? "none was called"}`]);
+  }
+  add("stops-cleanly", r.exit === 0, [`exit ${r.exit}`]);
+  add("starts-as-fast-as-java", r.startCpu <= recorded.javaCpuSeconds, [`${r.startCpu.toFixed(0)} CPU seconds, Java ${recorded.javaCpuSeconds.toFixed(0)}`]);
+  const size = r.installed ? readdirSync(r.aot, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0) : Infinity;
+  add("image-under-200-MB", size <= IMAGE_LIMIT, [`${Math.round(size / 1024 / 1024)} MB`]);
+
+  const mine: Seen = facts(r.session);
+  const verdict = compare(mine, recorded.runs);
+  verdict.steps.forEach((v, i) => {
+    // A feature is what every Java run agreed on in a step, by what it is about.
+    const sure = new Set(recorded.runs[0].steps[i].facts.filter((f) => recorded.runs.every((run) => run.steps[i].facts.includes(f))).map(group));
+    for (const g of [...sure].sort()) {
+      const missing = v.missing.filter((f) => group(f) === g).map((f) => `Java only   ${f}`), extra = v.extra.filter((f) => group(f) === g).map((f) => `Blood only  ${f}`);
+      const reached = i < r.session.steps.length;
+      add(`${v.step}#${g}`, reached && !missing.length && !extra.length, reached ? [...missing, ...extra].slice(0, 12) : [`not reached: ${r.session.failed ?? ""}`]);
+    }
+  });
+  add("chunks", verdict.chunks.alike > 0 && !verdict.chunks.unlike.length, [`${verdict.chunks.alike} alike, not: ${verdict.chunks.unlike.join("; ")}`]);
+  const disk = saved(join(r.dir, "world")), left = r.exit === 0 && !r.session.failed;
+  for (const g of new Set(recorded.saved.map(([k]) => k.split(" ")[0]))) {
+    const wrong = recorded.saved.filter(([k, v]) => k.startsWith(`${g} `) && disk.get(k) !== v).map(([k, v]) => `${k}: Java ${v.slice(0, 160)}, Blood ${disk.get(k)?.slice(0, 160)}`);
+    add(`saved#${g}`, left && !wrong.length, left ? wrong.slice(0, 12) : ["the session did not end with a clean stop"]);
+  }
+  return { pack: pack.name, features, seconds: Math.round((performance.now() - t0) / 1000) };
+}
+
+const args = process.argv.slice(2), json = args.includes("--json"), fallback = args.includes("--fallback"), only = args.find((a) => !a.startsWith("--"));
+const PRODUCT = fallback ? "Mojang's server on blood-jvm (fallback, not door two)" : "Hyper MC door-two";
+const asked = packs().filter((p) => existsSync(join(recordingOf(p.name), "session.json.gz")) && (!only || p.name === only));
+if (!asked.length) throw new Error(`no recorded pack ${only ?? ""}; packs: ${packs().map((p) => p.name).join(" ")}`);
+const bin = await program(fallback), harness = sources("door-two", "tools/bot", "truth-pack/server/facts.ts");
+const results = await Promise.all(asked.map(async (pack) => {
+  const kept = join(CACHE, "scores", `${pack.name}-${sha(bin + harness)}.json`);
+  if (existsSync(kept) && !args.includes("--fresh")) return JSON.parse(readFileSync(kept, "utf8")) as Scored;
+  const s = await score(bin, pack, args.includes("--fresh"), fallback);
+  mkdirSync(dirname(kept), { recursive: true });
+  writeFileSync(kept, JSON.stringify(s));
+  return s;
+}));
+const all = results.flatMap((r) => r.features), matched = all.filter((f) => f.pass).length;
+if (json) console.log(JSON.stringify({ product: PRODUCT, matched, total: all.length, features: all.map(({ id, pass }) => ({ id, pass })) }));
+else {
+  for (const r of results) {
+    console.log(`${r.pack}: ${r.features.filter((f) => f.pass).length} of ${r.features.length} (${r.seconds} s)`);
+    for (const f of r.features) if (only || !f.pass) console.log(`  ${f.pass ? "ok  " : "FAIL"} ${f.id}${f.pass ? "" : `\n${f.why.slice(0, only ? 12 : 1).map((w) => `         ${w.slice(0, 300)}`).join("\n")}`}`);
+  }
+  console.log(`${PRODUCT}: ${matched} of ${all.length} recorded features match`);
+}
+process.exit(0);

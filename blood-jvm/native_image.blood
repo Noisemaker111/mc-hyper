@@ -17,8 +17,8 @@ const NATIVE_HEAD: u64 = 9u64
 const NATIVE_SITE: u64 = 8u64
 
 pub struct NativeImage {
-    /// Where each class's code is in `native.bin`: offset and length.
-    places: Map<str, (u64, u64)>
+    /// Where each class's code is in `native.bin`: offset, length, and length once inflated.
+    places: Map<str, (u64, u64, u64)>
     /// The code of the classes loaded so far, by class id.
     loaded: Map<u32, Vec<u8>>
 }
@@ -117,13 +117,15 @@ priv fn build_native(vm: Vm, dir: str) needs { std.sys.Fs, AotBridgeC } fails { 
     let scratch = Vm.new()
     let compiled: u64 = 0u64
     let left: u64 = 0u64
+    let plain: u64 = 0u64
     let names: Vec<str> = []
     for name in vm.state.image.classes.keys_view() { names.push(name.clone()) }
     names.sort()
     for name in names.view_of() {
         let .Some(place) = vm.state.image.classes.lookup(name) else { continue }
         if scratch.classes.len() >= NATIVE_BATCH { scratch = Vm.new() }
-        let bytes = vm.state.image.bytes.slice(place.at, place.at + place.len)
+        let made = image_class(vm.state.image, place)?
+        let bytes = made.view_of()
         let cf = try { parse_class(bytes)? } catch { err => fail .ClassFormat { err } }
         let cidx = scratch.load_class(cf)?.to_u64()
         let methods: Vec<u8> = []
@@ -146,13 +148,14 @@ priv fn build_native(vm: Vm, dir: str) needs { std.sys.Fs, AotBridgeC } fails { 
             put_word(mut head, t.0)
             put_word(mut head, t.1)
         }
-        blob.push_bytes(head.view_of())
-        blob.push_bytes(methods.view_of())
-        index.push_str("$name\t$start\t${blob.len() - start}\n")
+        emit(mut head, methods.view_of())
+        plain += head.len()
+        blob.push_bytes(deflated(head.view_of())?.view_of())
+        index.push_str("$name\t$start\t${blob.len() - start}\t${head.len()}\n")
     }
     std.sys.Fs.write_atomic("$dir/native.bin", blob.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $dir/native.bin") }
     std.sys.Fs.write_atomic("$dir/native.idx", index.view_of()) catch { std.sys.IoError { .. } => fail image_error("cannot write $dir/native.idx") }
-    say("PACK_NATIVE status=COMPILED methods=$compiled left=$left bytes=${blob.len()} | ${(std.perf.now_ns() - t0) / 1_000_000u64} ms")
+    say("PACK_NATIVE status=COMPILED methods=$compiled left=$left bytes=${blob.len()} inflated=$plain | ${(std.perf.now_ns() - t0) / 1_000_000u64} ms")
 }
 
 /// @derived none
@@ -160,27 +163,29 @@ priv fn load_native(mut vm: Vm, dir: str) needs { std.sys.Fs } fails { JvmError 
     let index = std.sys.Fs.read_text("$dir/native.idx") catch { _ => fail image_error("cannot read $dir/native.idx") }
     for line in index.split("\n").view_of() {
         let f = line.split("\t")
-        if f.len() != 3u64 { continue }
+        if f.len() != 4u64 { continue }
         let at = std.num.parse_u64(f.view_of()[1u64]) catch { _ => fail image_error("bad native index line") }
         let len = std.num.parse_u64(f.view_of()[2u64]) catch { _ => fail image_error("bad native index line") }
-        vm.state.image.native.places.insert(f.view_of()[0u64].clone(), (at, len))
+        let plain = std.num.parse_u64(f.view_of()[3u64]) catch { _ => fail image_error("bad native index line") }
+        vm.state.image.native.places.insert(f.view_of()[0u64].clone(), (at, len, plain))
     }
 }
 
 /// Class `cid` was just defined from `bytes`: give it its native code when the image compiled these very bytes, and
 /// have its methods run in it from their first call.
 /// @derived none
-priv fn bind_native_class(mut vm: Vm, cid: u32, name: str, bytes: [u8]) needs { std.sys.Fs } fails { JvmError } {
+priv fn bind_native_class(mut vm: Vm, cid: u32, name: str, bytes: [u8]) needs { std.sys.Fs, AotBridgeC } fails { JvmError } {
     if vm.state.jit_after == 0u32 { return }
     let .Some(place) = vm.state.image.native.places.lookup(name) else { return }
     let path = "${vm.state.image.dir}/native.bin"
-    let blob = std.bytes.Bytes.with_capacity(place.1)
+    let packed = std.bytes.Bytes.with_capacity(place.1)
     try {
         let file = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close(move file) catch { _ => {} }
-        let _got = std.sys.Fs.read_at(file, place.0, place.1, mut blob)?
+        let _got = std.sys.Fs.read_at(file, place.0, place.1, mut packed)?
     } catch { std.sys.IoError { .. } => fail image_error("cannot read $path") }
-    if blob.len() != place.1 { fail image_error("$path is cut short") }
+    if packed.len() != place.1 { fail image_error("$path is cut short") }
+    let blob = inflated(packed.view_of(), place.2)?
     let hash = std.hash.blake3(bytes)
     for i in 0u64..32u64 { if hash[i] != blob.view_of()[i] { return } }
     let c = cid.to_u64()
@@ -189,9 +194,7 @@ priv fn bind_native_class(mut vm: Vm, cid: u32, name: str, bytes: [u8]) needs { 
         let midx = word_at(blob.view_of(), 36u64 + k * 8u64).to_u64()
         vm.classes[c].methods[midx].calls = vm.state.jit_after
     }
-    let kept: Vec<u8> = Vec.with_capacity(blob.len())
-    emit(mut kept, blob.view_of())
-    vm.state.image.native.loaded.insert(cid, move kept)
+    vm.state.image.native.loaded.insert(cid, move blob)
 }
 
 /// The image's code for a method, installed: 1 + its index in `jit_methods`, or 0 when the image has none.
