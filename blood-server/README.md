@@ -23,47 +23,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 ### Stock-code client
 
-`bun oracle/stock-client.ts <server folder> <mchyper-blood> <minecraft-1.21.1-named.jar> [suite]` runs a scripted session on stock's server and on `mchyper-blood`, on copies of the same real world. The client is headless and built from the 1.21.1 game classes: stock's packet codecs (leftover bytes fail), registry loading, chunk sections, block entity and entity data checks, window slot counts and block collision. Each suite is one round of its own, run with stock's side and MC Hyper's side at once where the two do not depend on each other; the client is compiled once, both JVMs keep a class archive under `~/.cache/mchyper-stockclient` and stop at Java's quick compiler, which halves stock's start-up. Stock does the same thing every run, so its side of a round is recorded the first time it passes (keyed on the harness, the client, the jars and the world, under the same cache) and replayed after that; only what reads MC Hyper's saved world boots stock again. For these rounds `mchyper-blood` is built with `blood build mchyper_blood.main --dev`, which takes seconds where a release build on a busy host takes more than two minutes. Every line printed with a time (`[12.3s]`) says when a server was ready or a comparison ran. The server copies are deleted when a suite ends.
-
-| Suite | What it does |
-| --- | --- |
-| `play` (default) | Checks reach, breaks, places and picks up, fills the inventory past the hotbar, uses a chest, restarts the server, and has stock's server reopen the saved world |
-| `move` | Joins with random ticks and mob griefing off, waits for the saved water and lava to run, joins again and compares every streamed section of the world, then teleports, walks, sprints and jumps without a correction |
-| `craft` | Uses a chest, sign, crafting table and furnace, then the same restart and reopen |
-| `smith` | Renames and enchants a sword, drops and picks it up and stores it in a chest, then the same restart and reopen |
-| `books` | Shoots an arrow and throws a trident into the floor, reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
-| `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
-| `mobs` | Splashes a penned cow with poison until it is down to half a heart, then with regeneration, on both servers |
-| `blows` | Takes a zombie's blow plain, strengthened and also weakened, and checks poison does nothing to it, on both servers |
-| `shield` | Swaps a shield into the other hand, blocks a zombie with it, takes a blow from behind and one with it lowered, swaps back, on both servers |
-| `hands` | From the other hand: places a torch, lets go of a bite early and then eats it, throws a splash potion, drinks milk and shoots a bow, on both servers |
-| `linger` | Throws lingering poison beside a penned cow: the cloud reaches both, for a quarter of the bottle's time, and goes once used up; then lingering harming, on both servers |
-| `crossbow` | Lets go of a crossbow half wound, winds it, and looses the arrow it holds at a cow on the next use, on both servers |
-| `trident` | Lets a trident go too early, throws it and picks it up, then strikes a cow with a Loyalty trident and takes it back out of the air, on both servers |
-| `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
-| `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world: the same job sites, beds, bell and inhabitants |
-| `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, then, joined a second time once saved water and lava have run, compares every section's sky and block light |
-| `nether`, `end` | Builds, digs, picks up, leaves an item lying and fills a chest in that dimension, restarts (the player logs back in there, the items, clock and rain are still there), and reopens in stock |
-| `portal` | Builds a portal frame, lights it with flint and steel and walks through to the Nether, on both servers |
-| `duo` | Two clients at once: player list, walking, placing, digging, arm swing, held item, sneaking, a shared chest, a punch, an axe against a raised shield, and leaving |
-| `rules` | On a superflat world stock generates: the login, `/tp` with a rotation, gamerules, flint and steel with `doFireTick` off and on, `doTileDrops`, dying with and without `keepInventory` |
-| `flat` | On the same superflat world, MC Hyper streams and builds on ground beyond the stored chunks, restarts, and stock's server reopens it |
-
-The comparisons print every line that differs. Fire and random ticks can make a few world sections differ between runs, so read the list rather than the exit code alone.
-
-`ONLY=stock` records stock's side of a round without running MC Hyper's, and `ONLY=ours` runs MC Hyper's without stock's session: on a loaded host the two do not fit two minutes together.
-
-### Replay one feature
-
-Stock's side of a round is also recorded as a trace: every packet the client sent and command it gave, with the time, and what stock answered. `oracle/replay.ts` indexes the traces by feature (each round, and the sections inside `gear` and `survival`) and replays one into `mchyper-blood --replay` in memory: no client process, no sockets, and waiting is ticked through, not slept.
-
-```
-bun oracle/replay.ts list                       # the recorded features
-bun oracle/replay.ts query damage_event         # or a feature: what stock sent, from the recording
-bun oracle/replay.ts mobs ./mchyper-blood       # MC Hyper's answers to that feature, against stock's
-```
-
-The `mobs` round (796 ticks, 40 s of play) replays in 0.5 s, about 2.4 s with the server's start, on the Linux build host. It compares what the player was shown about itself, what the feature summoned and the blocks around it, ignoring ids and timing. A replayed client cannot react to MC Hyper, and health between two beats can differ by a tick, so it is the loop to edit against; the live round still decides.
+The [truth pack](../truth-pack/README.md) holds recorded sessions of a windowless client, built from the 1.21.1 game's own classes, on a stock server: joining, building, crafting, combat, redstone, water and lava, animals, farming, the Nether and End, two players at once, and restarts with the saved world. `bun truth-pack/server/score.ts` plays them into this server in seconds and prints how many recorded features match; `bun truth-pack/server/score.ts <round>` says what differs. Only its recorder boots the stock server, and `door` refuses a change that loses a matched feature.
 
 It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock) with the villagers, iron golems, cats and animals those templates stand there (no villager takes a job from a job site, all offer the same trades, and golems do not fight), at places and on terrain that are not stock's; another player's digging shows no cracks; a lingering potion's cloud is not saved; a crossbow takes only plain arrows, with Quick Charge but no Multishot, Piercing or rockets; a trident has Loyalty but no Riptide, Channeling or Impaling.
 
@@ -149,7 +109,7 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `effects.blood`, `potions.blood` — status effects (their timers, healing and harm, strength, weakness and resistance, saved with the player), splash potions thrown and burst, lingering ones leaving a shrinking cloud, potions and milk drunk and food eaten after the 1.6 s stock takes; `/give` takes a potion in `potion_contents`, or `enchantments`.
   - `mob_effects.blood` — what a burst leaves on a mob: poison, wither and regeneration on their beats, resistance, strength and weakness in zombie and enderman blows, speed and slowness in the walk, the undead shrugging off poison and regeneration and being harmed by healing, the health and swirls watchers see, and `active_effects` saved with the mob.
   - `login.blood`, `conn_state.blood` — the phases before play, and what is held for each connection.
-  - `replay.blood` — `--replay <trace> --replay-out <file>`: feeds a recorded client's packets and commands to the server in memory and writes what it answers; teleport and entity ids are swapped for this server's, keep-alives are answered as they come, nothing is saved.
+  - `replay.blood` (locked, see the [truth pack](../truth-pack/README.md)) — `--replay <trace> --replay-out <file> [--replay-save]`: feeds a recorded client's packets and commands to the server in memory and writes what it answers; teleport and entity ids are swapped for this server's, keep-alives are answered as they come, nothing is saved without `--replay-save`.
   - `armor.blood` — the four worn slots: putting pieces on, armour and Protection against hits, wear, shift-clicks in the player's own window and `/damage`.
   - `shield.blood` — the other hand: swapping hands (also in the inventory window, shift-clicking a shield in, saved as stock's slot -106, shown to others, arrows there used first), blocks placed, food and potions used and bows drawn from it, and a raised shield stopping melee, arrows and creeper blasts from the front, taking the wear stock does; a player's axe knocks it down for five seconds. Stock pushes no ordinary attacker back off a shield, and neither does this.
   - `lectern.blood` — a book put on a lectern, read a page at a time, taken back and saved with its page.

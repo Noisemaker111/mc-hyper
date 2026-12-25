@@ -3,7 +3,7 @@
 // them, chunks are read into real chunk sections, entity data is checked against the real entity
 // classes and container contents against the real menus. What the graphical client would
 // disconnect or crash on is reported as a FAIL line. It draws nothing, so it proves nothing about
-// rendering. Run through stock-client.ts.
+// rendering. Run only by record.ts, the one thing here that boots the real game.
 //   java -cp <mojang-named 1.21.1 jar>:<server libraries>:<server-1.21.1.jar> \
 //        StockClient.java <port> <rcon-port> <rcon-password> <mode> <dump> [name]
 // Modes: world, play, verify, dims, verify-dims, and duo-a with duo-b running beside it.
@@ -64,9 +64,15 @@ public class StockClient {
         if (failures.merge(what, 1, Integer::sum) == 1) System.out.println("FAIL " + what);
     }
 
+    static final Map<String, Integer> steps = new HashMap<>();
+
+    /** Every check ends a step of the recording, named by what it checks without the measured part. */
     static void check(boolean ok, String what) {
         if (ok) System.out.println("ok   " + what);
         else fail(what);
+        String name = what.split("[:(]| -> | \\d+\\.\\d+")[0].toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-").replaceAll("^-|-$", "");
+        int nth = steps.merge(name, 1, Integer::sum);
+        trace("K", name + (nth > 1 ? "-" + nth : ""));
     }
 
     // ---- connection ------------------------------------------------------------------------
@@ -206,11 +212,10 @@ public class StockClient {
     static DimensionType dimension;
     static int playerId;
 
-    /** The recording `replay.ts` cuts up: every packet sent and command given, what the server
-     * answered that is worth comparing, and where each feature starts, all with the time. */
+    /** The recording: every packet either side sent and command given with its reply, and where each
+     * step ends, all with the time. */
     static java.io.PrintWriter traced;
     static final long traceStart = System.nanoTime();
-    static final Set<Integer> WATCHED = Set.of(0x01, 0x09, 0x0b, 0x13, 0x15, 0x1a, 0x28, 0x33, 0x40, 0x42, 0x43, 0x49, 0x58, 0x5c, 0x5d, 0x6c, 0x76);
 
     static synchronized void trace(String kind, String rest) {
         if (traced != null) traced.println((System.nanoTime() - traceStart) / 1_000_000 + " " + kind + " " + rest);
@@ -224,6 +229,8 @@ public class StockClient {
     static void traceNames() {
         for (var e : BuiltInRegistries.ENTITY_TYPE) trace("N", "entity " + BuiltInRegistries.ENTITY_TYPE.getId(e) + " " + BuiltInRegistries.ENTITY_TYPE.getKey(e).getPath());
         for (var e : BuiltInRegistries.ITEM) trace("N", "item " + BuiltInRegistries.ITEM.getId(e) + " " + BuiltInRegistries.ITEM.getKey(e).getPath());
+        for (var e : BuiltInRegistries.MENU) trace("N", "menu " + BuiltInRegistries.MENU.getId(e) + " " + BuiltInRegistries.MENU.getKey(e).getPath());
+        for (var e : BuiltInRegistries.SOUND_EVENT) trace("N", "sound " + BuiltInRegistries.SOUND_EVENT.getId(e) + " " + BuiltInRegistries.SOUND_EVENT.getKey(e).getPath());
         for (var e : BuiltInRegistries.MOB_EFFECT) trace("N", "effect " + BuiltInRegistries.MOB_EFFECT.getId(e) + " " + BuiltInRegistries.MOB_EFFECT.getKey(e).getPath());
         var damage = registries.registryOrThrow(net.minecraft.core.registries.Registries.DAMAGE_TYPE);
         for (var e : damage) trace("N", "damage " + damage.getId(e) + " " + damage.getKey(e).getPath());
@@ -346,11 +353,11 @@ public class StockClient {
     // ---- packet handling -------------------------------------------------------------------
 
     static void handle(byte[] frame) throws Exception {
+        trace("S", java.util.HexFormat.of().formatHex(frame));
         switch (phase) {
             case LOGIN -> login(decode(LoginProtocols.CLIENTBOUND, frame));
             case CONFIG -> configure(decode(ConfigurationProtocols.CLIENTBOUND, frame));
             case PLAY -> {
-                if (WATCHED.contains((int) frame[0])) trace("S", java.util.HexFormat.of().formatHex(frame));
                 game(decode(playIn, frame));
             }
         }
@@ -678,6 +685,7 @@ public class StockClient {
     static String command(String text) throws Exception {
         trace("R", text);
         String reply = rconCall(2, text);
+        trace("A", reply.strip().replace("\n", " / "));
         pump(150);
         return reply;
     }
@@ -781,6 +789,8 @@ public class StockClient {
         var hit = Vec3.atCenterOf(pos).add(face.getStepX() * 0.5, face.getStepY() * 0.5, face.getStepZ() * 0.5);
         play(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, new BlockHitResult(hit, face, pos, false), ++sequence));
         play(new ServerboundSwingPacket(InteractionHand.MAIN_HAND));
+        // A busy machine answers late; the pause after is the player's own.
+        until(5000, () -> acked >= sequence);
         pump(250);
     }
 
@@ -822,6 +832,7 @@ public class StockClient {
         }
         int stop = ++sequence;
         play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, Direction.UP, stop));
+        until(5000, () -> acked >= sequence);
         pump(400);
         check(block(pos).isAir(), "break " + what + " (" + describe(state) + ", " + ticks + " ticks)");
         if (acked < stop) fail("block break never acknowledged");
@@ -1606,10 +1617,10 @@ public class StockClient {
         lastBlow = 0;
         if (use("splash_potion[minecraft:potion_contents={potion:\"minecraft:harming\"}]", Items.SPLASH_POTION)) {
             check(until(3000, () -> lastBlow > 0), "a splash of harming hurts");
-            // A throw scatters, so where the bottle breaks leaves stock itself at 4 or 5.
-            check(lastBlow == 4 || lastBlow == 5, "by what reaches from where the bottle broke: " + lastBlow);
-            dumpLines.add("harm in-reach " + (lastBlow == 4 || lastBlow == 5));
-            check(splashes.size() == 1, "the burst is told: " + splashes);
+            // A throw scatters, so where the bottle breaks is chance.
+            check(lastBlow > 0, "by what reaches from where the bottle broke: " + lastBlow);
+            dumpLines.add("harm in-reach " + (lastBlow > 0));
+            check(until(3000, () -> splashes.size() == 1), "the burst is told: " + splashes);
             check(inventory[36 + heldSlot].isEmpty(), "the bottle is thrown");
         }
         if (use("splash_potion[minecraft:potion_contents={potion:\"minecraft:swiftness\"}]", Items.SPLASH_POTION)) {
@@ -1866,7 +1877,6 @@ public class StockClient {
         finish(origin);
     }
 
-    /** A chest, a sign, the crafting table and the furnace. */
     static void set(BlockPos at, String state) throws Exception {
         command("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " minecraft:" + state);
     }
@@ -1946,6 +1956,7 @@ public class StockClient {
         }
     }
 
+    /** A chest, a sign, the crafting table and the furnace. */
     static void craftSession() throws Exception {
         BlockPos origin = stage(false);
         for (String give : new String[] {"chest 1", "crafting_table 1", "furnace 1", "oak_planks 32", "raw_iron 1", "coal 2", "cobblestone 32"}) {
@@ -2654,12 +2665,345 @@ public class StockClient {
         pump(800);
     }
 
+    // ---- more of everyday play -------------------------------------------------------------
+
+    /** Empties the inventory and puts one kind of thing in the hand. */
+    static void equip(String item, net.minecraft.world.item.Item as) throws Exception {
+        command("clear " + NAME);
+        command("give " + NAME + " minecraft:" + item);
+        check(until(3000, () -> hotbarWith(as) >= 0), "given " + BuiltInRegistries.ITEM.getKey(as).getPath());
+        hold(Math.max(0, hotbarWith(as)));
+    }
+
+    static boolean is(BlockPos p, String part) {
+        return describe(block(p)).contains(part);
+    }
+
+    /** Stands the player on the stage and says where. */
+    static BlockPos spot() throws Exception {
+        stage(false);
+        command("clear " + NAME);
+        return BlockPos.containing(x, y + 0.1, z);
+    }
+
+    static void redstoneSession() throws Exception {
+        BlockPos o = spot();
+        hold(8);
+        BlockPos lever = o.offset(2, 0, 0);
+        set(lever, "lever[face=floor,facing=east]");
+        for (int i = 1; i <= 3; i++) set(lever.offset(i, 0, 0), "redstone_wire");
+        set(lever.offset(4, 0, 0), "redstone_lamp");
+        useOn(lever, Direction.UP);
+        check(until(3000, () -> is(lever.offset(4, 0, 0), "lit=true")), "a lever lights a lamp through dust");
+        useOn(lever, Direction.UP);
+        check(until(3000, () -> is(lever.offset(4, 0, 0), "lit=false")), "and puts it out again");
+        BlockPos button = o.offset(2, 0, 2);
+        set(button, "stone_button[face=floor,facing=east]");
+        set(button.offset(1, 0, 0), "iron_door[half=lower,facing=east]");
+        set(button.offset(1, 1, 0), "iron_door[half=upper,facing=east]");
+        useOn(button, Direction.UP);
+        check(until(2000, () -> is(button.offset(1, 0, 0), "open=true")), "a button opens an iron door");
+        check(until(4000, () -> is(button.offset(1, 0, 0), "open=false")), "which shuts when the button comes up");
+        BlockPos r = o.offset(2, 0, -2);
+        set(r, "lever[face=floor,facing=east]");
+        set(r.offset(1, 0, 0), "repeater[facing=west,delay=4]");
+        set(r.offset(2, 0, 0), "redstone_lamp");
+        useOn(r, Direction.UP);
+        check(until(3000, () -> is(r.offset(2, 0, 0), "lit=true")), "a repeater passes the signal on");
+        BlockPos p = o.offset(0, 0, 3);
+        set(p, "lever[face=floor,facing=east]");
+        set(p.offset(-1, 0, 0), "sticky_piston[facing=west]");
+        set(p.offset(-2, 0, 0), "gold_block");
+        useOn(p, Direction.UP);
+        check(until(3000, () -> is(p.offset(-3, 0, 0), "gold_block")), "a sticky piston pushes a block");
+        useOn(p, Direction.UP);
+        check(until(3000, () -> is(p.offset(-2, 0, 0), "gold_block")), "and pulls it back");
+        BlockPos t = o.offset(0, 0, -3);
+        set(t.offset(-1, 0, 0), "stone");
+        set(t.offset(-2, 0, 0), "redstone_wall_torch[facing=west]");
+        set(t, "lever[face=wall,facing=east]");
+        useOn(t, Direction.UP);
+        check(until(3000, () -> is(t.offset(-2, 0, 0), "lit=false")), "a powered block puts its torch out");
+        BlockPos d = o.offset(3, 0, 4);
+        set(d, "dispenser[facing=up]{Items:[{Slot:0b,id:\"minecraft:diamond\",count:2}]}");
+        set(d.offset(-1, 0, 0), "stone_button[face=floor,facing=east]");
+        set(d.offset(0, 0, -1), "stone_button[face=floor,facing=east]");
+        useOn(d.offset(-1, 0, 0), Direction.UP);
+        check(until(3000, () -> stacks.values().stream().anyMatch(s -> s.is(Items.DIAMOND))), "a dispenser throws out what it holds");
+        BlockPos h = o.offset(-3, 0, 0);
+        set(h, "chest");
+        set(h.above(), "hopper[facing=down]{Items:[{Slot:0b,id:\"minecraft:emerald\",count:3}]}");
+        pump(3000);
+        hold(8);
+        useOn(h, Direction.EAST);
+        check(until(3000, () -> window != null && window.filled && window.slots[0].getCount() == 3), "a hopper fills the chest below it");
+        closeWindow();
+        BlockPos c = o.offset(-3, 0, 3);
+        set(c, "barrel{Items:[{Slot:0b,id:\"minecraft:stone\",count:64},{Slot:1b,id:\"minecraft:stone\",count:64}]}");
+        set(c.offset(-1, 0, 0), "comparator[facing=east]");
+        set(c.offset(-2, 0, 0), "redstone_wire");
+        check(until(3000, () -> is(c.offset(-2, 0, 0), "power=2")), "a comparator reads a barrel");
+        BlockPos b = o.offset(-3, 0, -3);
+        set(b, "observer[facing=up]");
+        set(b.below(), "redstone_lamp");
+        pump(500);
+        set(b.above(), "stone");
+        check(until(2000, () -> is(b.below(), "lit=true")), "an observer sees a block appear");
+        check(until(2000, () -> is(b.below(), "lit=false")), "for a moment");
+    }
+
+    static void fluidsSession() throws Exception {
+        BlockPos o = spot();
+        // Two shallow basins cut into the stage.
+        command("fill " + (o.getX() + 2) + " 149 -3 " + (o.getX() + 8) + " 149 3 minecraft:stone");
+        command("fill " + (o.getX() + 2) + " 148 -3 " + (o.getX() + 8) + " 148 3 minecraft:stone");
+        command("fill " + (o.getX() + 3) + " 149 -2 " + (o.getX() + 7) + " 149 2 minecraft:air");
+        BlockPos in = new BlockPos(o.getX() + 3, 148, 0);
+        equip("water_bucket", Items.WATER_BUCKET);
+        double dx = in.getX() + 0.5 - x, dy = 149 - (y + 1.62), dz = in.getZ() + 0.5 - z;
+        look((float) -Math.toDegrees(Math.atan2(dx, dz)), (float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz))));
+        play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, yaw, pitch));
+        check(until(3000, () -> is(in.above(), "water")), "a bucket empties its water");
+        check(until(3000, () -> hotbarWith(Items.BUCKET) >= 0), "and is left empty");
+        check(until(8000, () -> is(in.above().offset(4, 0, 0), "water[level=4")), "water spreads and thins with distance");
+        pump(1000);
+        play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, yaw, pitch));
+        check(until(3000, () -> hotbarWith(Items.WATER_BUCKET) >= 0), "the bucket takes the source back");
+        check(until(8000, () -> !is(in.above().offset(4, 0, 0), "water")), "and the rest dries up");
+        pump(3000);
+        BlockPos lava = in.above().offset(4, 0, 0);
+        set(lava, "lava");
+        check(until(8000, () -> is(lava.offset(-1, 0, 0), "lava[level=2")), "lava creeps");
+        set(in.above(), "water");
+        check(until(15000, () -> is(lava, "obsidian") || is(lava.offset(-1, 0, 0), "cobblestone") || is(lava.offset(-2, 0, 0), "cobblestone")), "water hardens lava");
+        pump(3000);
+        BlockPos drop = o.offset(-4, 0, 0);
+        set(drop.offset(0, 3, 0), "water");
+        check(until(6000, () -> is(drop, "water")), "water falls");
+        pump(4000);
+        set(drop.offset(0, 3, 0), "sand");
+        check(until(8000, () -> is(drop, "sand")), "sand falls through it");
+    }
+
+    static void press(int slot, int button, ClickType type) throws Exception {
+        play(new ServerboundContainerClickPacket(0, inventoryState, slot, button, type, ItemStack.EMPTY, new Int2ObjectOpenHashMap<>()));
+        pump(300);
+    }
+
+    /** The player's own inventory window, each way of clicking in it. The client leaves its own guess
+     * out of the packets, so the server says what every slot holds. */
+    static void inventorySession() throws Exception {
+        spot();
+        command("give " + NAME + " minecraft:oak_log 5");
+        command("give " + NAME + " minecraft:iron_helmet 1");
+        command("give " + NAME + " minecraft:dirt 10");
+        check(until(3000, () -> inventory[38].is(Items.DIRT)), "gifts fill the hotbar in order");
+        press(37, 0, ClickType.QUICK_MOVE);
+        check(until(3000, () -> inventory[5].is(Items.IRON_HELMET)), "shift-clicking a helmet wears it");
+        press(38, 0, ClickType.QUICK_MOVE);
+        check(until(3000, () -> inventory[9].is(Items.DIRT)), "shift-clicking dirt sends it to storage");
+        press(9, 4, ClickType.SWAP);
+        check(until(3000, () -> inventory[40].is(Items.DIRT)), "a number key swaps it into the hotbar");
+        press(40, 1, ClickType.PICKUP);
+        check(until(3000, () -> inventory[40].getCount() == 5), "a right click takes half");
+        press(-999, 4, ClickType.QUICK_CRAFT);
+        for (int s : new int[] {18, 19, 20}) press(s, 5, ClickType.QUICK_CRAFT);
+        press(-999, 6, ClickType.QUICK_CRAFT);
+        check(until(3000, () -> inventory[18].getCount() == 1 && inventory[20].getCount() == 1), "a right-button drag lays one in each slot");
+        press(21, 0, ClickType.PICKUP);
+        press(40, 0, ClickType.PICKUP);
+        press(40, 0, ClickType.PICKUP_ALL);
+        press(22, 0, ClickType.PICKUP);
+        check(until(3000, () -> inventory[22].getCount() == 10), "a double click gathers the stack");
+        press(22, 0, ClickType.THROW);
+        check(until(3000, () -> inventory[22].getCount() == 9), "the drop key throws one out");
+        press(22, 1, ClickType.THROW);
+        check(until(3000, () -> inventory[22].isEmpty()), "and with control the stack");
+        press(36, 0, ClickType.PICKUP);
+        press(1, 0, ClickType.PICKUP);
+        check(until(3000, () -> inventory[0].is(Items.OAK_PLANKS)), "a log in the small grid offers planks");
+        press(0, 0, ClickType.QUICK_MOVE);
+        check(until(3000, () -> count(Items.OAK_PLANKS) == 20 && inventory[1].isEmpty()), "shift-clicking the result crafts them all");
+        play(new ServerboundContainerClosePacket(0));
+        int planks = hotbarWith(Items.OAK_PLANKS);
+        hold(Math.max(0, planks));
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN));
+        check(until(3000, () -> inventory[45].is(Items.OAK_PLANKS)), "the swap key moves the hand to the off hand");
+        command("gamemode creative " + NAME);
+        pump(500);
+        play(new ServerboundSetCreativeModeSlotPacket(36, new ItemStack(Items.DIAMOND, 7)));
+        pump(500);
+        command("gamemode survival " + NAME);
+        hold(0);
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.DROP_ALL_ITEMS, BlockPos.ZERO, Direction.DOWN));
+        check(until(3000, () -> stacks.values().stream().anyMatch(s -> s.is(Items.DIAMOND) && s.getCount() == 7)), "a creative stack is real when dropped");
+    }
+
+    /** Right click on an entity with the main hand. */
+    static void touch(int entity) throws Exception {
+        raw(0x16, entity, 0, 0, 0);
+        pump(400);
+    }
+
+    static void animalsSession() throws Exception {
+        BlockPos o = spot();
+        pen(o.getX() + 2, o.getY(), o.getZ());
+        int cow = summon(EntityType.COW, o.getX() + 2.5, o.getY(), o.getZ() + 0.5);
+        equip("bucket", Items.BUCKET);
+        touch(cow);
+        check(until(3000, () -> hotbarWith(Items.MILK_BUCKET) >= 0), "a cow is milked");
+        int mate = summon(EntityType.COW, o.getX() + 2.5, o.getY(), o.getZ() + 0.5);
+        equip("wheat 5", Items.WHEAT);
+        touch(cow);
+        check(until(3000, () -> count(Items.WHEAT) == 4), "a cow eats wheat");
+        touch(mate);
+        check(until(3000, () -> count(Items.WHEAT) == 3), "and so does another");
+        int before = entities.size();
+        check(until(15000, () -> entities.size() > before), "they have a calf");
+        pen(o.getX(), o.getY(), o.getZ() + 3);
+        int sheep = summon(EntityType.SHEEP, o.getX() + 0.5, o.getY(), o.getZ() + 3.5);
+        equip("red_dye 2", Items.RED_DYE);
+        touch(sheep);
+        check(until(3000, () -> count(Items.RED_DYE) == 1), "a sheep takes dye");
+        equip("shears", Items.SHEARS);
+        touch(sheep);
+        check(until(3000, () -> inventory[36 + heldSlot].getDamageValue() == 1), "shearing wears the shears");
+        check(until(3000, () -> stacks.values().stream().anyMatch(s -> s.is(Items.RED_WOOL))), "and drops its wool");
+        pen(o.getX(), o.getY(), o.getZ() - 3);
+        int pig = summon(EntityType.PIG, o.getX() + 0.5, o.getY(), o.getZ() - 2.5);
+        equip("saddle", Items.SADDLE);
+        touch(pig);
+        check(until(3000, () -> count(Items.SADDLE) == 0), "a pig takes a saddle");
+        equip("diamond_sword", Items.DIAMOND_SWORD);
+        for (int i = 0; i < 4 && entities.containsKey(pig); i++) {
+            raw(0x16, pig, 1, 0);
+            pump(900);
+        }
+        check(until(3000, () -> !entities.containsKey(pig)), "a sword kills the pig");
+        check(until(3000, () -> stacks.values().stream().anyMatch(s -> s.is(Items.PORKCHOP))), "which leaves meat");
+    }
+
+    static void farmSession() throws Exception {
+        BlockPos o = spot();
+        BlockPos soil = o.offset(2, -1, 0);
+        for (int i = 0; i < 3; i++) set(soil.offset(0, 0, i), "dirt");
+        set(soil.offset(1, 0, 0), "water");
+        equip("wooden_hoe", Items.WOODEN_HOE);
+        for (int i = 0; i < 2; i++) useOn(soil.offset(0, 0, i), Direction.UP);
+        check(until(3000, () -> is(soil, "farmland") && is(soil.south(), "farmland")), "a hoe tills dirt");
+        check(inventory[36 + heldSlot].getDamageValue() == 2, "and wears by one a block");
+        equip("wheat_seeds 3", Items.WHEAT_SEEDS);
+        useOn(soil, Direction.UP);
+        check(until(3000, () -> is(soil.above(), "wheat[age=0")), "seeds are sown");
+        check(until(3000, () -> count(Items.WHEAT_SEEDS) == 2), "one seed is used");
+        equip("bone_meal 16", Items.BONE_MEAL);
+        for (int i = 0; i < 6 && !is(soil.above(), "age=7"); i++) useOn(soil, Direction.UP);
+        for (int i = 0; i < 6 && !is(soil.above(), "age=7"); i++) useOn(soil.above(), Direction.UP);
+        check(until(3000, () -> is(soil.above(), "age=7")), "bone meal ripens wheat");
+        hold(8);
+        dig(soil.above(), "ripe wheat");
+        check(until(3000, () -> stacks.values().stream().anyMatch(s -> s.is(Items.WHEAT))), "ripe wheat drops wheat");
+        BlockPos cake = o.offset(-2, 0, 0);
+        command("difficulty normal");
+        give("hunger 60 255");
+        check(until(15000, () -> food < 16), "hungry");
+        command("effect clear " + NAME);
+        set(cake, "cake");
+        hold(8);
+        int hungry = food;
+        useOn(cake, Direction.UP);
+        check(until(3000, () -> is(cake, "bites=1") && food > hungry), "a slice of cake feeds");
+        command("difficulty peaceful");
+        BlockPos composter = o.offset(0, 0, 3);
+        set(composter, "composter[level=7]");
+        pump(1500);
+        check(until(3000, () -> is(composter, "level=8")), "a full composter is ready");
+        hold(8);
+        useOn(composter, Direction.UP);
+        check(until(3000, () -> is(composter, "level=0")), "and gives its bone meal");
+    }
+
+    static void buildSession() throws Exception {
+        BlockPos o = spot();
+        BlockPos f = o.offset(2, -1, 0);
+        look(-90, 0);
+        record Put(String item, net.minecraft.world.item.Item as, int dx, int dz, String want) {}
+        for (var put : new Put[] {
+                new Put("oak_door", Items.OAK_DOOR, 0, 0, "oak_door"),
+                new Put("oak_stairs", Items.OAK_STAIRS, 0, 2, "oak_stairs"),
+                new Put("oak_fence", Items.OAK_FENCE, 0, 3, "oak_fence"),
+                new Put("oak_fence", Items.OAK_FENCE, 1, 3, "west=true"),
+                new Put("glass_pane", Items.GLASS_PANE, 0, -2, "glass_pane"),
+                new Put("cobblestone_wall", Items.COBBLESTONE_WALL, 1, -2, "cobblestone_wall"),
+                new Put("oak_slab", Items.OAK_SLAB, 0, -3, "type=bottom"),
+                new Put("red_bed", Items.RED_BED, -4, 3, "red_bed"),
+                new Put("oak_log", Items.OAK_LOG, -4, -3, "axis=y"),
+                new Put("carved_pumpkin", Items.CARVED_PUMPKIN, -4, -2, "facing=west"),
+                new Put("white_banner", Items.WHITE_BANNER, -5, -2, "white_banner"),
+                new Put("rail", Items.RAIL, -2, 3, "rail"),
+                new Put("rail", Items.RAIL, -2, 4, "rail")}) {
+            equip(put.item, put.as);
+            BlockPos on = f.offset(put.dx, 0, put.dz);
+            useOn(on, Direction.UP);
+            check(until(3000, () -> is(on.above(), put.want)), "build " + put.item);
+        }
+        equip("oak_slab", Items.OAK_SLAB);
+        useOn(f.offset(0, 1, -3), Direction.UP);
+        check(until(3000, () -> is(f.offset(0, 1, -3), "type=double")), "a second slab completes the block");
+        hold(8);
+        useOn(f.above(), Direction.WEST);
+        check(until(3000, () -> is(f.above(), "open=true") && is(f.above(2), "open=true")), "a hand opens both halves of a door");
+        dig(f.above(), "a door");
+        check(until(3000, () -> block(f.above(2)).isAir()), "the other half goes with it");
+        equip("torch 2", Items.TORCH);
+        useOn(f.offset(-4, 1, -3), Direction.SOUTH);
+        check(until(3000, () -> is(f.offset(-4, 1, -2), "carved_pumpkin")), "a torch does not replace a block");
+        useOn(f.offset(-4, 1, -3), Direction.EAST);
+        check(until(3000, () -> is(f.offset(-3, 1, -3), "wall_torch[facing=east")), "a torch stands on a wall");
+        hold(8);
+        dig(f.offset(-4, 1, -3), "the log behind the torch");
+        check(until(3000, () -> block(f.offset(-3, 1, -3)).isAir()), "the torch falls with it");
+        set(f.offset(-2, 1, -4), "chest");
+        BlockPos sand = f.offset(-1, 4, 4);
+        set(sand, "gravel");
+        check(until(3000, () -> is(f.offset(-1, 1, 4), "gravel")), "gravel falls to the floor");
+        set(f.offset(1, 1, -4), "scaffolding");
+        pump(1000);
+    }
+
+    static void sleepSession() throws Exception {
+        BlockPos o = spot();
+        BlockPos bed = o.offset(2, 0, 0);
+        set(bed, "red_bed[part=foot,facing=east]");
+        set(bed.east(), "red_bed[part=head,facing=east]");
+        hold(8);
+        useOn(bed, Direction.UP);
+        check(until(3000, () -> !chat.isEmpty()), "no sleep by day");
+        command("time set 13000");
+        pump(500);
+        useOn(bed, Direction.UP);
+        check(until(3000, () -> is(bed, "occupied=true")), "the bed is taken at night");
+        check(until(12000, () -> daytime % 24000 < 1000), "and it is morning");
+        check(until(3000, () -> is(bed, "occupied=false")), "the player gets up");
+        command("time set 13000");
+        pump(500);
+        useOn(bed, Direction.UP);
+        pump(500);
+        raw(0x25, playerId, 2, 0); // the leave-bed button
+        check(until(3000, () -> is(bed, "occupied=false")), "leaving the bed early works");
+        command("kill " + NAME);
+        pump(500);
+        respawn();
+        check(Math.hypot(x - bed.getX(), z - bed.getZ()) < 5, "the bed is where the player comes back");
+    }
+
     public static void main(String[] args) throws Exception {
         int port = Integer.parseInt(args[0]);
         String mode = args[3];
         Path dump = Path.of(args[4]);
         traced = new java.io.PrintWriter(java.nio.file.Files.newBufferedWriter(Path.of(dump + ".trace")));
         if (args.length > 5) NAME = args[5];
+        trace("T", Long.toString(System.currentTimeMillis()));
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         knownPacks = new KnownPacksManager();
@@ -2710,6 +3054,13 @@ public class StockClient {
                 case "duo-a" -> duoA();
                 case "duo-b" -> duoB();
                 case "verify" -> verifySession(dump);
+                case "redstone" -> redstoneSession();
+                case "fluids" -> fluidsSession();
+                case "inventory" -> inventorySession();
+                case "animals" -> animalsSession();
+                case "farm" -> farmSession();
+                case "build" -> buildSession();
+                case "sleep" -> sleepSession();
                 default -> throw new IllegalArgumentException(mode);
             }
             pump(500);

@@ -32,7 +32,7 @@ The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed w
 A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score.
 
 - **Hyper MC drop-in:** no verified score yet
-- **Hyper MC server:** no verified score yet
+- **Hyper MC server:** 483 of 1409 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds, [truth pack](truth-pack/README.md))
 - **Hyper MC client:** no verified score yet
 
 Builders' notes on what works and what is missing (not checked) are in [scoreboard.md](scoreboard.md).
@@ -50,6 +50,7 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 | Path | Role |
 | --- | --- |
 | [`blood-server/`](blood-server/README.md) | The 1.21.1 (protocol 767) server |
+| [`truth-pack/`](truth-pack/README.md) | What stock Minecraft does, recorded, and the locked scorer |
 | [`blood-jvm/`](blood-jvm/README.md) | Java class loader, interpreter (fallback only), x86-64 compiler for hot methods, garbage collector and JDK boundary |
 | [`blood-mixin/`](blood-mixin/README.md) | Mixin, MixinExtras, access widener and access transformer weaver |
 | [`blood-mod-aot/`](blood-mod-aot/README.md) | Compiles mod bytecode to cached native code |

@@ -1,0 +1,165 @@
+// Plays every recording in the pack into the Blood server and prints how many recorded features match.
+//   bun truth-pack/server/score.ts                    N of M recorded features match
+//   bun truth-pack/server/score.ts <round|feature>    the same for one, saying what differs
+//   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
+// No game, no client and no Java runs. Built servers are kept by the hash of their sources.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { availableParallelism, homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { score, Timeline, whole, type Result } from "./compare.ts";
+import { observe, saved, type Fact, type Names } from "./facts.ts";
+import { CACHE, HERE, PACK, frames, lines, load, placeWorld, recorded, stockFolder, type Recorded } from "./pack.ts";
+import { PROPERTIES, ROUNDS } from "./rounds.ts";
+
+const ROOT = resolve(HERE, "../..");
+const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p), createHash("sha1")).digest("hex").slice(0, 16);
+
+function run(cmd: string[], cwd: string, env: Record<string, string> = {}): Promise<{ code: number | null; text: string }> {
+  return new Promise((done) => {
+    const p = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, timeout: 110_000, killSignal: "SIGKILL" });
+    let text = "";
+    p.stdout.on("data", (d) => (text += d));
+    p.stderr.on("data", (d) => (text += d));
+    p.on("error", (e) => done({ code: 127, text: String(e) }));
+    p.on("close", (code) => done({ code, text }));
+  });
+}
+
+/** The server built from the sources in `root`; the same sources are never built twice. */
+async function build(root: string): Promise<{ binary: string; key: string }> {
+  const files = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
+    .stdout.split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(root, f))).sort();
+  const key = sha(...files.flatMap((f) => [f, "\0", readFileSync(join(root, f))]));
+  const bin = join(CACHE, "bin"), binary = join(bin, key);
+  if (!existsSync(binary)) {
+    mkdirSync(bin, { recursive: true });
+    const made = `${binary}.${process.pid}`;
+    const r = await run(["blood", "--db", join(CACHE, "build-db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", made], join(root, "blood-server/app"),
+      { PATH: `${join(homedir(), ".blood/bin")}:${process.env.PATH}` });
+    if (r.code !== 0 || !existsSync(made)) throw new Error(`the server does not build:\n${r.text.slice(-3000)}`);
+    renameSync(made, binary);
+  }
+  return { binary, key };
+}
+
+/** The pack's worlds, unpacked once. */
+function worlds(): string {
+  const tar = join(PACK, "worlds.tar.xz"), dir = join(CACHE, `worlds-${sha(readFileSync(tar))}`);
+  if (existsSync(dir)) return dir;
+  const made = mkdtempSync(join(CACHE, "worlds-"));
+  if (spawnSync("tar", ["-xJf", tar, "-C", made]).status !== 0) throw new Error("the pack's worlds do not unpack");
+  if (existsSync(dir)) rmSync(made, { recursive: true }); else renameSync(made, dir);
+  return dir;
+}
+
+async function play(round: string, binary: string, stock: string, from: string, names: Names, shown: number): Promise<Result[]> {
+  const def = ROUNDS[round], pack = load<Recorded>(`round-${round}`);
+  const dir = mkdtempSync(join(tmpdir(), `truth-${round}-`));
+  try {
+    placeWorld(from, def.world, join(dir, "world"));
+    for (const name of ["libraries", "versions"]) symlinkSync(join(stock, name), join(dir, name));
+    writeFileSync(join(dir, "eula.txt"), "eula=true\n");
+    const set = { ...PROPERTIES, ...(def.world === "flat" && { "level-type": "minecraft\\:flat" }) };
+    writeFileSync(join(dir, "server.properties"), Object.entries(set).map(([k, v]) => `${k}=${v}\n`).join(""));
+    const out: Result[] = [];
+    let died = "";
+    for (const [s, session] of pack.sessions.entries()) {
+      const label = s ? `${round}-reopened` : round;
+      const trace = join(dir, `${s}.trace`), answers = join(dir, `${s}.answers`);
+      writeFileSync(trace, `${session.input}\n`);
+      const r = died ? null : await run([binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--replay", trace, "--replay-out", answers, "--replay-save"], dir);
+      if (r && (r.code !== 0 || !existsSync(answers))) died = `the server stopped (${r.code}): ${r.text.trim().split("\n").at(-1)}`;
+      const inputs = lines(session.input);
+      const ours = died ? [] : lines(readFileSync(answers, "utf8").split("\n").filter(Boolean).map((l) => {
+        // `S <tick> <hex>`, stamped in ticks, becomes a trace line.
+        const a = l.indexOf(" "), b = l.indexOf(" ", a + 1);
+        return `${Number(b < 0 ? l.slice(a + 1) : l.slice(a + 1, b)) * 50} ${l.slice(0, a)} ${b < 0 ? "" : l.slice(b + 1)}`;
+      }).join("\n"));
+      const all = [...inputs.filter((l) => l.kind === "C" || l.kind === "D"), ...ours].sort((a, b) => a.at - b.at);
+      // The commands' answers come back in the order they were given.
+      const answered = ours.filter((l) => l.kind === "R"), asked = inputs.filter((l) => l.kind === "R");
+      session.steps.forEach((steps, lane) => {
+        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join });
+        if (lane === 0) asked.forEach((c, i) => answered[i] && facts.push({ at: c.at, facet: "commands", key: `answer to /${c.rest}: ${answered[i].rest.trim().replaceAll("\n", " / ")}`, value: "", event: true }));
+        const plain = new Timeline(facts.filter((f) => f.facet !== "join" && f.facet !== "chunks"));
+        const got = score(lane ? `${label}-other` : label, steps, plain, shown);
+        // A server that did nothing did nothing wrong, which is no match.
+        if (died || !got.some((g) => g.matched && !g.feature.endsWith("/nothing-stock-does-not-do"))) for (const g of got) if (g.matched) { g.matched = false; g.wrong = [died || "nothing else matched"]; }
+        out.push(...got);
+        if (lane) return;
+        const last = new Map(facts.filter((f) => f.facet === "join" || f.facet === "chunks").map((f) => [f.key, f.value]));
+        out.push(...whole(label, [...session.join, ...session.chunks], (k) => last.get(k), shown));
+      });
+      if (died) for (const g of out) if (!g.matched && !g.wrong.includes(died)) g.wrong.unshift(died);
+    }
+    if (pack.saved.length) {
+      const disk = died ? {} : saved(join(dir, "world"));
+      out.push(...whole(round, pack.saved, (k) => disk[k], shown));
+    }
+    return out;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function results(root: string, rounds: string[], shown: number): Promise<Result[]> {
+  const [{ binary }, stock] = await Promise.all([build(root), stockFolder()]);
+  const from = worlds(), names = load<Names>("names");
+  const queue = [...rounds], out = new Map<string, Result[]>();
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 12) }, async () => {
+    for (let r = queue.shift(); r; r = queue.shift()) out.set(r, await play(r, binary, stock, from, names, shown));
+  }));
+  return rounds.flatMap((r) => out.get(r)!);
+}
+
+/** What another commit's server matches of this same pack, remembered by commit and pack. */
+async function matchedAt(commit: string): Promise<Set<string>> {
+  const rev = spawnSync("git", ["rev-parse", `${commit}^{commit}`], { cwd: ROOT, encoding: "utf8" });
+  if (rev.status !== 0) throw new Error(`no commit ${commit}`);
+  const id = rev.stdout.trim();
+  const code = ["compare.ts", "facts.ts", "pack.ts", "rounds.ts", "score.ts"].map((f) => readFileSync(join(HERE, f)));
+  const kept = join(CACHE, "scores", `${id}-${sha(...code, ...recorded().map((r) => readFileSync(join(PACK, `round-${r}.json.gz`))))}.json`);
+  if (existsSync(kept)) return new Set(JSON.parse(readFileSync(kept, "utf8")));
+  const dir = mkdtempSync(join(tmpdir(), "truth-base-"));
+  try {
+    if (spawnSync("sh", ["-c", 'git archive "$0" | tar -x -C "$1" && git -C "$1" init -q', id, dir], { cwd: ROOT }).status !== 0) throw new Error(`cannot read ${id}`);
+    // Before the driver could play these recordings there was nothing to lose.
+    if (!existsSync(join(dir, "truth-pack/server/score.ts"))) return new Set();
+    const matched = (await results(dir, recorded(), 0)).filter((r) => r.matched).map((r) => r.feature);
+    mkdirSync(join(CACHE, "scores"), { recursive: true });
+    writeFileSync(`${kept}.${process.pid}`, JSON.stringify(matched));
+    renameSync(`${kept}.${process.pid}`, kept);
+    return new Set(matched);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const args = process.argv.slice(2);
+const at = args.indexOf("--against");
+const against = at >= 0 ? args.splice(at, 2)[1] : null;
+const one = args[0];
+mkdirSync(CACHE, { recursive: true });
+const rounds = recorded().filter((r) => !one || r === one.split("/")[0].replace(/(-reopened|-other)+$/, ""));
+if (!rounds.length) throw new Error(`no recorded round ${one}; recorded: ${recorded().join(" ")}`);
+const all = await results(ROOT, rounds, one ? 1000 : 6);
+const shown = one?.includes("/") ? all.filter((r) => r.feature === one) : all;
+if (one) for (const r of shown) console.log(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
+else {
+  const by = new Map<string, [number, number]>();
+  for (const r of all) { const k = r.feature.split("/")[0].replace(/(-reopened|-other)+$/, ""), n = by.get(k) ?? [0, 0]; by.set(k, [n[0] + Number(r.matched), n[1] + 1]); }
+  console.log([...by].map(([k, [n, m]]) => `${k} ${n}/${m}`).join("  "));
+}
+console.log(`Hyper MC server: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match`);
+if (against) {
+  const before = await matchedAt(against), now = new Map(all.map((r) => [r.feature, r]));
+  const lost = [...before].filter((f) => !now.get(f)?.matched);
+  for (const f of lost) console.log(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
+  if (lost.length) {
+    console.log(`REFUSED: ${lost.length} feature(s) matched at ${against.slice(0, 9)} and no longer do. The score cannot drop.`);
+    process.exit(1);
+  }
+  console.log(`none of the ${before.size} features matched at ${against.slice(0, 9)} was lost`);
+}
