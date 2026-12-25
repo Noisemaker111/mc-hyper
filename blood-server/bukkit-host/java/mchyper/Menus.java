@@ -73,13 +73,24 @@ public final class Menus {
     static String wire(ItemStack item) { return hex(org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(item)); }
 
     /** What the server holds for one of a player's slots, or for slot -1 the data plugins keep on them. */
-    static byte[] fetch(int entity, int slot) {
-        byte[] bytes = new byte[(int) Bridge.ask(Bridge.SLOT, entity, slot, -1, 0, 0)];
+    static byte[] fetch(int entity, int slot) { return fetch(Bridge.SLOT, entity, slot); }
+
+    /** Bytes the server answers seven to a reply, their length first. */
+    static byte[] fetch(int op, int a, int b) {
+        byte[] bytes = new byte[(int) Bridge.ask(op, a, b, -1, 0, 0)];
         for (int at = 0; at < bytes.length; at += 7) {
-            long chunk = Bridge.ask(Bridge.SLOT, entity, slot, at, 0, 0);
+            long chunk = Bridge.ask(op, a, b, at, 0, 0);
             for (int i = 0; i < 7 && at + i < bytes.length; i++) bytes[at + i] = (byte) (chunk >>> (8 * (6 - i)));
         }
         return bytes;
+    }
+
+    /** A stack from the bytes {@link #wire} writes. */
+    static net.minecraft.world.item.ItemStack stack(byte[] bytes) {
+        if (bytes.length == 0) return net.minecraft.world.item.ItemStack.EMPTY;
+        RegistryFriendlyByteBuf buf = buffer();
+        buf.writeBytes(bytes);
+        return net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
     }
 
     // ---- the player's own items ----------------------------------------------------------
@@ -111,11 +122,7 @@ public final class Menus {
         }
 
         private static net.minecraft.world.item.ItemStack fetch(int entity, int slot) {
-            byte[] bytes = Menus.fetch(entity, slot);
-            if (bytes.length == 0) return net.minecraft.world.item.ItemStack.EMPTY;
-            RegistryFriendlyByteBuf buf = buffer();
-            buf.writeBytes(bytes);
-            return net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
+            return stack(Menus.fetch(entity, slot));
         }
 
         private void send() {

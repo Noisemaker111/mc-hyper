@@ -144,7 +144,18 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 let dy: f64 = (slots[si].conn.y + 0.5) - drop.y
                 let dz: f64 = slots[si].conn.z - drop.z
                 if dx * dx + dy * dy + dz * dz <= ITEM_PICKUP_RANGE_SQ {
-                    let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data })
+                    let stack = ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }
+                    if plugins_hear(host, PLUGIN_EVENT_PICKUP) {
+                        // Listeners decide on the next plugin tick whether what fits is picked up.
+                        let room = slots[si].conn.hotbar.clone()
+                        let (fits, _at) = hotbar_add_stack(mut room, stack)
+                        if fits > 0 {
+                            host.plugin_vm.held_pickups.push((drop.entity_id, slots[si].conn.entity_id))
+                            break
+                        }
+                        continue
+                    }
+                    let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, stack)
                     if added > 0 {
                         sync_inventory(mut slots[si].conn, host)
                         remove_drop = true
@@ -155,18 +166,23 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
 
         if remove_drop {
-            host.entities_dirty = true
-            let rem = encode_remove_entity(drop.entity_id)
-            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
-            let last: u64 = host.drops.items.len() - 1u64
-            if i != last {
-                host.drops.items[i] = host.drops.items[last]
-            }
-            let _popped: DroppedItem = host.drops.items.pop() catch {
-                NotFound { .. } => drop,
-            }
+            remove_drop_at(mut slots, mut host, i)
         } else {
             host.drops.items[i] = drop
         }
     }
+}
+
+/// Takes drop `i` out of the world.
+///
+/// @derived net/minecraft/world/entity/Entity.discard
+pub fn remove_drop_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) {
+    host.entities_dirty = true
+    let rem = encode_remove_entity(host.drops.items[i].entity_id)
+    broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+    let last: u64 = host.drops.items.len() - 1u64
+    if i != last {
+        host.drops.items[i] = host.drops.items[last]
+    }
+    let _popped = try host.drops.items.pop()
 }

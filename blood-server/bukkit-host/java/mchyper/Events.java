@@ -77,7 +77,11 @@ public final class Events {
                 | (heard(PlayerInteractEntityEvent.getHandlerList(), PlayerInteractAtEntityEvent.getHandlerList()) ? 2048 : 0)
                 | (heard(org.bukkit.event.block.SignChangeEvent.getHandlerList()) ? 4096 : 0)
                 | (heard(org.bukkit.event.world.ChunkLoadEvent.getHandlerList(),
-                        org.bukkit.event.world.ChunkUnloadEvent.getHandlerList()) ? 8192 : 0);
+                        org.bukkit.event.world.ChunkUnloadEvent.getHandlerList()) ? 8192 : 0)
+                | (heard(org.bukkit.event.player.PlayerDropItemEvent.getHandlerList()) ? 16384 : 0)
+                | (heard(org.bukkit.event.player.PlayerPickupItemEvent.getHandlerList(),
+                        org.bukkit.event.entity.EntityPickupItemEvent.getHandlerList()) ? 32768 : 0)
+                | (heard(org.bukkit.event.entity.ItemSpawnEvent.getHandlerList()) ? 65536 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -274,6 +278,34 @@ public final class Events {
     public static void chunk(int dim, int x, int z, boolean loaded) {
         org.bukkit.Chunk chunk = Host.server.getWorlds().get(dim).getChunkAt(x, z, false);
         call(loaded ? new org.bukkit.event.world.ChunkLoadEvent(chunk, false) : new org.bukkit.event.world.ChunkUnloadEvent(chunk));
+    }
+
+    /** A player throwing a stack from their hand; whether a listener cancelled it. */
+    public static boolean drop(String name, int item) {
+        org.bukkit.event.player.PlayerDropItemEvent event =
+                new org.bukkit.event.player.PlayerDropItemEvent(player(name), Drops.of(item));
+        call(event);
+        return event.isCancelled();
+    }
+
+    /** A player walking onto an item; whether a listener of either pickup event cancelled it. */
+    @SuppressWarnings("deprecation")
+    public static boolean pickup(String name, int item) {
+        org.bukkit.event.player.PlayerPickupItemEvent old =
+                new org.bukkit.event.player.PlayerPickupItemEvent(player(name), Drops.of(item), 0);
+        call(old);
+        org.bukkit.event.entity.EntityPickupItemEvent event =
+                new org.bukkit.event.entity.EntityPickupItemEvent(player(name), Drops.of(item), 0);
+        event.setCancelled(old.isCancelled());
+        call(event);
+        return event.isCancelled();
+    }
+
+    /** An item new to the world; whether a listener cancelled it. */
+    public static boolean itemSpawn(int item) {
+        org.bukkit.event.entity.ItemSpawnEvent event = new org.bukkit.event.entity.ItemSpawnEvent(Drops.of(item));
+        call(event);
+        return event.isCancelled();
     }
 
     /** A right click on a player ({@code target}) or a mob; whether a listener cancelled it. */

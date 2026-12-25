@@ -1,0 +1,176 @@
+/// Items lying on the ground as plugins see them: their Bukkit `Item` entities, the drop, pickup and
+/// spawn events, and blocks a plugin breaks with their drops.
+namespace mc_proto
+
+
+/// @derived org/bukkit/entity/Item
+priv fn drop_index(host: WorldHost, eid: i32) -> Option<u64> {
+    for i in 0u64..host.drops.items.len() {
+        if host.drops.items[i].entity_id == eid { return .Some(i) }
+    }
+    .None
+}
+
+/// Shows every client nearby the drop as it now is, taking away the one they had.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn show_drop(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) {
+    let drop = host.drops.items[i]
+    let rem = encode_remove_entity(drop.entity_id)
+    broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch, host.books)
+}
+
+/// `Item` questions from `mchyper/Drops`: `q.a` is the entity, `q.b` the field. Field 11 lists the drops
+/// by index, and 12 reserves one at (`c`, `d`, `e`) thirty-seconds of a block in dimension `a`.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftItem.getItemStack
+fn plugin_item(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostRequest) -> i64 needs { std.sys.Fs } {
+    if q.b == 11i32 {
+        let at: u64 = q.c.to_u64()
+        return if at < host.drops.items.len() { host.drops.items[at].entity_id.to_i64() } else { -1i64 }
+    }
+    if q.b == 12i32 {
+        let dim: u8 = q.a.to_u8()
+        let made = host.drops.spawn(0, 0, q.c.to_f64() / 32.0, q.d.to_f64() / 32.0, q.e.to_f64() / 32.0)
+        let i: u64 = host.drops.items.len() - 1u64
+        host.drops.items[i].dimension = dim
+        host.drops.items[i].vy = 0.0
+        host.drops.items[i].pickup_delay = 10u16
+        host.entities_dirty = true
+        return made.entity_id.to_i64()
+    }
+    let .Some(i) = drop_index(host, q.a) else { return 0i64 }
+    let drop = host.drops.items[i]
+    match q.b {
+        0 => 1i64,
+        1 => double_reply(drop.x),
+        2 => double_reply(drop.y),
+        3 => double_reply(drop.z),
+        4 => drop.dimension.to_i64(),
+        5 => drop.pickup_delay.to_i64(),
+        6 => drop.age_ticks.to_i64(),
+        7 => {
+            remove_drop_at(mut slots, mut host, i)
+            0i64
+        },
+        8 => {
+            host.drops.items[i].pickup_delay = plugin_delay(q.c)
+            0i64
+        },
+        // The upward part of a velocity, in thousandths; drops here only move up and down.
+        14 => {
+            host.drops.items[i].vy = q.c.to_f64() / 1000.0
+            0i64
+        },
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(16u64)
+            write_wire_slot(mut out, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }, host.books)
+            plugin_bytes_reply(out.view_of(), q.c)
+        },
+    }
+}
+
+/// @derived net/minecraft/world/entity/item/ItemEntity.setPickUpDelay
+priv fn plugin_delay(ticks: i32) -> u16 {
+    if ticks <= 0 { 0u16 } else if ticks >= 32767 { 32767u16 } else { ticks.to_u64().to_u16() }
+}
+
+/// What a plugin put in a drop, as `item <entity> <hex>`; an empty stack takes it away.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftItem.setItemStack
+fn plugin_load_drop(mut host: WorldHost, mut slots: Vec<SessionSlot>, eid: i32, data: [u8]) {
+    let .Some(i) = drop_index(host, eid) else { return }
+    let .Ok(taken) = try read_wire_slot_full(data, 0u64, mut host.books) else {
+        host.plugin_log.push("a plugin dropped an item this server cannot read; it is lost")
+        remove_drop_at(mut slots, mut host, i)
+        return
+    }
+    if taken.0.is_empty() {
+        remove_drop_at(mut slots, mut host, i)
+        return
+    }
+    host.drops.items[i].item_id = taken.0.item_id
+    host.drops.items[i].count = taken.0.count
+    host.drops.items[i].data = taken.0.data
+    host.entities_dirty = true
+    show_drop(mut slots, mut host, i)
+}
+
+/// `PlayerDropItemEvent` for the stack just thrown from hotbar slot `hs`: a cancelled one goes back.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.drop
+fn plugin_player_drop(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, eid: i32, hs: u64, held: ItemStack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username), jvm.jval_int(eid)]
+    let ran = plugin_fire(mut host, mut slots, "drop", "(Ljava/lang/String;I)Z", args.view_of())
+    let refused: bool = ran is .Some(.Int { v }) && v != 0i32
+    let found = drop_index(host, eid)
+    if refused {
+        if found is .Some(i) { remove_drop_at(mut slots, mut host, i) }
+        slots[actor_idx].conn.hotbar[hs] = held
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+    } else if found is .Some(i) {
+        show_drop(mut slots, mut host, i)
+    }
+}
+
+/// `ItemSpawnEvent` for drops new since the last tick, then `EntityPickupItemEvent` for the ones players
+/// walked onto, which are picked up here unless cancelled.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.playerTouch
+fn plugin_item_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if plugins_hear(host, PLUGIN_EVENT_ITEM_SPAWN) {
+        let born: Vec<i32> = []
+        if host.plugin_vm.item_mark != 0 {
+            for i in 0u64..host.drops.items.len() {
+                if host.drops.items[i].entity_id >= host.plugin_vm.item_mark { born.push(host.drops.items[i].entity_id) }
+            }
+        }
+        host.plugin_vm.item_mark = host.drops.next_entity_id
+        for eid in born.view_of() {
+            let args: Vec<jvm.JvmVal> = [jvm.jval_int(eid)]
+            let ran = plugin_fire(mut host, mut slots, "itemSpawn", "(I)Z", args.view_of())
+            if ran is .Some(.Int { v }) && v != 0i32 {
+                if drop_index(host, eid) is .Some(i) { remove_drop_at(mut slots, mut host, i) }
+            }
+        }
+    }
+    let held = std.mem.replace(mut host.plugin_vm.held_pickups, [])
+    for one in held.view_of() {
+        let who: u64 = for si in 0u64..slots.len() {
+            if slots[si].active && slots[si].conn.entity_id == one.1 { break si }
+        } else { slots.len() }
+        if who == slots.len() || drop_index(host, one.0).is_none() { continue }
+        plugin_sync_online(mut host, mut slots)
+        let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[who].conn.username), jvm.jval_int(one.0)]
+        let ran = plugin_fire(mut host, mut slots, "pickup", "(Ljava/lang/String;I)Z", args.view_of())
+        if ran is .Some(.Int { v }) && v != 0i32 { continue }
+        // The listener may have taken or changed it.
+        let .Some(i) = drop_index(host, one.0) else { continue }
+        let drop = host.drops.items[i]
+        let (added, _touched) = hotbar_add_stack(mut slots[who].conn.hotbar, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data })
+        if added > 0 {
+            sync_inventory(mut slots[who].conn, host)
+            remove_drop_at(mut slots, mut host, i)
+        }
+    }
+}
+
+/// `Block.breakNaturally`: the block, what it held and, when the tool suits it or none is named, its drop.
+///
+/// @derived org/bukkit/craftbukkit/block/CraftBlock.breakNaturally
+fn plugin_break_naturally(mut host: WorldHost, mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, tool: i32) -> i64 needs { std.sys.Fs } {
+    let _idx = host.ensure_chunk_loaded_in_dim(dim, pos.chunk_pos())
+    let read = try host.get_block_in_dim(dim, pos)
+    let .Ok(old_state) = read else { return 0i64 }
+    if old_state == mc_world.AIR_STATE { return 0i64 }
+    drop_block_contents(mut slots, mut host, dim, pos)
+    let _set = plugin_set_block(mut host, mut slots, dim, pos, mc_world.AIR_STATE)
+    if (tool < 0 || can_harvest_block(old_state, tool)) && block_state_to_drop_item(old_state) is .Some(item) {
+        host.drops.spawn(item, 1, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+        host.entities_dirty = true
+    }
+    1i64
+}

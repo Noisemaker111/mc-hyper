@@ -19,6 +19,7 @@ priv const ASK_SLOT: i32 = 8i32
 priv const ASK_ACT: i32 = 9i32
 priv const ASK_MOB: i32 = 10i32
 priv const ASK_BLOCK_ENTITY: i32 = 11i32
+priv const ASK_ITEM: i32 = 12i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -30,6 +31,9 @@ const PLUGIN_EVENT_BREAK: i32 = 4i32
 const PLUGIN_EVENT_PLACE: i32 = 8i32
 const PLUGIN_EVENT_INTERACT: i32 = 16i32
 const PLUGIN_EVENT_MOVE: i32 = 32i32
+const PLUGIN_EVENT_DROP: i32 = 16384i32
+const PLUGIN_EVENT_PICKUP: i32 = 32768i32
+const PLUGIN_EVENT_ITEM_SPAWN: i32 = 65536i32
 
 /// `interact`'s answer: leave the clicked block alone, and the held item.
 const PLUGIN_DENY_BLOCK: i32 = 1i32
@@ -110,6 +114,12 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
     }
     if q.op == ASK_BLOCK_ENTITY { return plugin_block_entity(mut host, q) }
     if q.op == ASK_MOB { return plugin_mob(mut host, mut slots, q) }
+    if q.op == ASK_ITEM {
+        // Field 13 names a block: `a` is its dimension in the low byte and the tool's item above, or -1.
+        if q.b != 13i32 { return plugin_item(mut host, mut slots, q) }
+        let dim: u8 = (q.a & 255).to_u8()
+        return plugin_break_naturally(mut host, mut slots, dim, mc_world.BlockPos { x: q.c, y: q.d, z: q.e }, (q.a >> 8) - 1)
+    }
     if q.op == ASK_ACT {
         // Plugin code wants what it asked of players done before it goes on.
         plugin_deliver(mut host, mut slots)
@@ -494,7 +504,7 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
     host.plugin_vm.enabled.insert(name.clone())
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
     match plugin_call(mut host, mut slots, "mchyper/Host", "listeners", "(Ljava/lang/String;)I", args.view_of(), PLUGIN_COMMAND_OPS).0 {
-        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move, inventory, player damage, death, respawn and hotbar switch events only",
+        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move, inventory, player damage, death, respawn, hotbar switch, sign, chunk and dropped item events only",
         _ => "enabled",
     }
 }

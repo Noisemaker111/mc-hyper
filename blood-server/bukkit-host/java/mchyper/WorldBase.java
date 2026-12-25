@@ -190,12 +190,51 @@ public abstract class WorldBase implements World {
                 }
             }
         }
-        if (Bridge.world(Bridge.ENTITIES, dim, 0, 0) != 0) throw Log.missing("World.getEntities over dropped items");
+        if (wanted.test(org.bukkit.entity.Item.class)) {
+            for (org.bukkit.entity.Item item : Drops.all(dim)) {
+                @SuppressWarnings("unchecked") T one = (T) item;
+                found.add(one);
+            }
+        }
         return found;
     }
 
     public List<org.bukkit.entity.Entity> getEntities() { return entities(c -> true); }
-    public List<org.bukkit.entity.LivingEntity> getLivingEntities() { return entities(c -> true); }
+    public List<org.bukkit.entity.LivingEntity> getLivingEntities() {
+        return entities(org.bukkit.entity.LivingEntity.class::isAssignableFrom);
+    }
+
+    public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(Location at, double dx, double dy, double dz) {
+        return getNearbyEntities(org.bukkit.util.BoundingBox.of(at, dx, dy, dz), null);
+    }
+
+    public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(Location at, double dx, double dy, double dz,
+            java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
+        return getNearbyEntities(org.bukkit.util.BoundingBox.of(at, dx, dy, dz), filter);
+    }
+
+    public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox box,
+            java.util.function.Predicate<? super org.bukkit.entity.Entity> filter) {
+        return getEntities().stream().filter(e -> box.contains(e.getLocation().toVector()) && (filter == null || filter.test(e))).toList();
+    }
+
+    public org.bukkit.entity.Item dropItem(Location at, org.bukkit.inventory.ItemStack item) {
+        return Drops.drop(this, at, item, null, false);
+    }
+
+    public org.bukkit.entity.Item dropItem(Location at, org.bukkit.inventory.ItemStack item,
+            java.util.function.Consumer<? super org.bukkit.entity.Item> before) {
+        return Drops.drop(this, at, item, before, false);
+    }
+
+    public org.bukkit.entity.Item dropItemNaturally(Location at, org.bukkit.inventory.ItemStack item) {
+        return Drops.drop(this, at, item, null, true);
+    }
+
+    public org.bukkit.entity.Item dropItemNaturally(Location at, org.bukkit.inventory.ItemStack item,
+            java.util.function.Consumer<? super org.bukkit.entity.Item> before) {
+        return Drops.drop(this, at, item, before, true);
+    }
 
     public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T> type) {
         if (org.bukkit.entity.Player.class.isAssignableFrom(type)) {

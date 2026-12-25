@@ -27,22 +27,7 @@ fn complete_block_break(
         let _mod_brk = host.mods.fire_block_break(pos, old_state)
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
         broadcast_block_broken(mut slots, actor_idx, pos, old_state)
-        // Drop stored block entity contents (chest, furnace, hopper...) from this dimension's store.
-        let (rolled, be_drops) = if dim == DIM_NETHER {
-            spill_block_entity(mut host.nether.block_entities, pos, host.seed)
-        } else if dim == DIM_END {
-            spill_block_entity(mut host.the_end.block_entities, pos, host.seed)
-        } else {
-            spill_block_entity(mut host.block_entities, pos, host.seed)
-        }
-        host.loot_chests_resolved += rolled
-        for bi in 0u64..be_drops.len() {
-            let st = be_drops[bi]
-            if !st.is_empty() {
-                host.drops.spawn_stack(st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
-            }
-        }
+        drop_block_contents(mut slots, mut host, dim, pos)
         // Trigger neighbor fluid & redstone ticks
         host.schedule_updates_in(dim, pos)
         settle_and_announce(mut slots, mut host, dim, [pos])
@@ -56,6 +41,27 @@ fn complete_block_break(
     } else {
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    }
+}
+
+/// Spills a broken block entity's contents (chest, furnace, hopper...) from this dimension's store.
+///
+/// @derived net/minecraft/world/Containers.dropContentsOnDestroy
+fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    let (rolled, be_drops) = if dim == DIM_NETHER {
+        spill_block_entity(mut host.nether.block_entities, pos, host.seed)
+    } else if dim == DIM_END {
+        spill_block_entity(mut host.the_end.block_entities, pos, host.seed)
+    } else {
+        spill_block_entity(mut host.block_entities, pos, host.seed)
+    }
+    host.loot_chests_resolved += rolled
+    for bi in 0u64..be_drops.len() {
+        let st = be_drops[bi]
+        if !st.is_empty() {
+            host.drops.spawn_stack(st, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+        }
     }
 }
 

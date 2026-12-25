@@ -80,5 +80,17 @@ public abstract class BlockBase implements Block {
     public int hashCode() { return (y * 31 + z) * 31 + x ^ world.getUID().hashCode(); }
 
     @Override
+    public boolean breakNaturally() { return breakWith(-1); }
+
+    public boolean breakNaturally(org.bukkit.inventory.ItemStack tool) {
+        if (tool == null) return breakWith(-1);
+        return breakWith(net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(
+                org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(tool).getItem()));
+    }
+
+    private boolean breakWith(int tool) {
+        return Bridge.ask(Bridge.ITEM, world.dim | (tool + 1) << 8, 13, x, y, z) != 0;
+    }
+
     public String toString() { return "CraftBlock{pos=BlockPos{x=" + x + ", y=" + y + ", z=" + z + "},type=" + getType() + '}'; }
 }

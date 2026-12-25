@@ -92,8 +92,14 @@ fn plugin_slot_bytes(conn: ConnState, slot: i32, offset: i32, books: BookStore) 
     } else {
         write_wire_slot(mut out, plugin_slot(conn, slot.to_u64()), books)
     }
-    if offset < 0i32 { return out.len().to_i64() }
-    let bytes = out.view_of()
+    plugin_bytes_reply(out.view_of(), offset)
+}
+
+/// Bytes for the plugins' VM, seven to a reply: `offset` -1 answers the length.
+///
+/// @derived mchyper/Menus.fetch
+fn plugin_bytes_reply(bytes: [u8], offset: i32) -> i64 {
+    if offset < 0i32 { return bytes.len().to_i64() }
     let packed: i64 = 0i64
     for i in 0u64..7u64 {
         let at: u64 = offset.to_u64() + i
@@ -224,6 +230,11 @@ fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, wh
     if words.len() == 3u64 && words[0u64] == "data" {
         let uuid = bytes_of_hex(words[1u64])
         plugin_data(mut host, mut slots, uuid.view_of(), bytes_of_hex(words[2u64]))
+        return
+    }
+    if words.len() == 3u64 && words[0u64] == "item" {
+        let data = bytes_of_hex(words[2u64])
+        plugin_load_drop(mut host, mut slots, plugin_number(words[1u64]), data.view_of())
         return
     }
     if words.len() == 6u64 && words[0u64] == "be" {

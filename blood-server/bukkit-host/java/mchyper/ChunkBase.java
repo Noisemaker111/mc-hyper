@@ -20,6 +20,13 @@ public abstract class ChunkBase implements Chunk {
     public int getZ() { return z; }
     public World getWorld() { return world; }
     /** Whether the chunk has been generated, in memory or in the world's region files. */
+    public org.bukkit.entity.Entity[] getEntities() {
+        return world.getEntities().stream().filter(e -> {
+            org.bukkit.Location at = e.getLocation();
+            return at.getBlockX() >> 4 == x && at.getBlockZ() >> 4 == z;
+        }).toArray(org.bukkit.entity.Entity[]::new);
+    }
+
     public boolean isGenerated() { return world.isChunkGenerated(x, z); }
     public boolean load(boolean generate) { return Bridge.chunk(world.dim, x, z, generate); }
     public boolean load() { return load(true); }

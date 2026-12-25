@@ -13,6 +13,13 @@ public final class Log {
         log("\u0001" + target + "\u0001" + message);
     }
 
+    private static final java.util.Set<String> warned = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Something done only in part, said the first time. */
+    static void once(String warning) {
+        if (warned.add(warning)) log("[warning/MC Hyper] " + warning);
+    }
+
     /** An API call a plugin made that MC Hyper does not serve yet: fail loudly, by name. */
     public static UnsupportedOperationException missing(String method) {
         log("[severe/MC Hyper] not implemented: " + method);
