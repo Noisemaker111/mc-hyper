@@ -1,26 +1,17 @@
 package mchyper;
 
-import java.util.Set;
 import java.util.UUID;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Server;
 import org.bukkit.command.ConsoleCommandSender;
-import org.bukkit.permissions.PermissibleBase;
-import org.bukkit.permissions.Permission;
-import org.bukkit.permissions.PermissionAttachment;
-import org.bukkit.permissions.PermissionAttachmentInfo;
-import org.bukkit.plugin.Plugin;
+import org.bukkit.craftbukkit.command.ServerCommandSender;
 
-/** The server console as a command sender: an operator. */
-public abstract class ConsoleBase implements ConsoleCommandSender {
-    private PermissibleBase permissions;
-
-    private PermissibleBase perms() {
-        if (permissions == null) permissions = new PermissibleBase(this);
-        return permissions;
-    }
-
+/**
+ * The server console as a command sender: an operator. Its permissions are CraftBukkit's own
+ * {@code ServerCommandSender}, whose {@code perm} permission plugins replace with theirs.
+ */
+public abstract class ConsoleBase extends ServerCommandSender implements ConsoleCommandSender {
     public String getName() { return "CONSOLE"; }
     public Component name() { return Component.text("CONSOLE"); }
     public Server getServer() { return Bukkit.getServer(); }
@@ -33,15 +24,4 @@ public abstract class ConsoleBase implements ConsoleCommandSender {
 
     public boolean isOp() { return true; }
     public void setOp(boolean value) { throw Log.missing("ConsoleCommandSender.setOp"); }
-    public boolean isPermissionSet(String p) { return perms().isPermissionSet(p); }
-    public boolean isPermissionSet(Permission p) { return perms().isPermissionSet(p); }
-    public boolean hasPermission(String p) { return perms().hasPermission(p); }
-    public boolean hasPermission(Permission p) { return perms().hasPermission(p); }
-    public PermissionAttachment addAttachment(Plugin plugin, String n, boolean v) { return perms().addAttachment(plugin, n, v); }
-    public PermissionAttachment addAttachment(Plugin plugin) { return perms().addAttachment(plugin); }
-    public PermissionAttachment addAttachment(Plugin plugin, String n, boolean v, int ticks) { return perms().addAttachment(plugin, n, v, ticks); }
-    public PermissionAttachment addAttachment(Plugin plugin, int ticks) { return perms().addAttachment(plugin, ticks); }
-    public void removeAttachment(PermissionAttachment a) { perms().removeAttachment(a); }
-    public void recalculatePermissions() { perms().recalculatePermissions(); }
-    public Set<PermissionAttachmentInfo> getEffectivePermissions() { return perms().getEffectivePermissions(); }
 }

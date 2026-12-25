@@ -12,6 +12,10 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftServer;
+import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.craftbukkit.block.CraftBlock;
+import org.bukkit.craftbukkit.block.CraftBlockState;
+import org.bukkit.craftbukkit.block.data.CraftBlockData;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommandYamlParser;
@@ -24,7 +28,6 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.plugin.Plugin;
-import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -35,11 +38,12 @@ import org.bukkit.plugin.java.PluginClassLoader;
  * events and permissions are the server folder's own Paper classes; this is only the server side.
  */
 public final class Host {
-    private static ServerBase server;
-    private static HostPluginManager manager;
+    static ServerBase server;
+    static HostPluginManager manager;
     private static File pluginsDir;
 
-    public static void start(String pluginsFolder) throws ReflectiveOperationException {
+    /** The three dimensions, named as CraftBukkit names them after `level-name`. */
+    public static void start(String pluginsFolder, String level, long seed) throws ReflectiveOperationException {
         Log.install();
         pluginsDir = new File(pluginsFolder);
         server = new CraftServer(pluginsDir);
@@ -58,6 +62,14 @@ public final class Host {
         server.asyncScheduler = new Regions.Async((SchedulerBase) server.scheduler);
         server.globalScheduler = new Regions.Global((SchedulerBase) server.scheduler);
         server.console = new HostConsole();
+        Blocks.blocks = (dim, at) -> new CraftBlock((WorldBase) server.worlds.get(dim), at[0], at[1], at[2]);
+        Blocks.data = CraftBlockData::new;
+        Blocks.snapshots = CraftBlockState::new;
+        File folder = pluginsDir.getAbsoluteFile().getParentFile();
+        String[] names = {level, level + "_nether", level + "_the_end"};
+        for (int dim = 0; dim < names.length; dim++) {
+            server.worlds.add(new CraftWorld(dim, names[dim], seed, new File(folder, names[dim])));
+        }
     }
 
     public static void op(String name) { Log.ops.add(name); }
@@ -112,8 +124,8 @@ public final class Host {
         return HandlerList.getRegisteredListeners(manager.getPlugin(name)).size();
     }
 
-    public static void join(String name, long high, long low) {
-        HostPlayer player = new HostPlayer(name, new UUID(high, low));
+    public static void join(String name, long high, long low, int entity) {
+        HostPlayer player = new HostPlayer(name, new UUID(high, low), entity);
         server.online.add(player);
         event(new PlayerJoinEvent(player, Component.translatable("multiplayer.player.joined", NamedTextColor.YELLOW, player.name())));
     }
@@ -169,9 +181,13 @@ public final class Host {
         }
     }
 
-    public static void tick() { ((SchedulerBase) server.getScheduler()).tick(); }
+    /** Runs what is due and answers {@link Events#listening()}, which the server asks events by. */
+    public static int tick() {
+        ((SchedulerBase) server.getScheduler()).tick();
+        return Events.listening();
+    }
 
-    private static String report(Throwable t) {
+    static String report(Throwable t) {
         while (t.getCause() != null && t.getCause() != t) {
             Log.log("  " + t);
             t = t.getCause();

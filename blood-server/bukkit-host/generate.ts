@@ -4,12 +4,15 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
+import { blockTable } from "./blocks";
 
 const here = import.meta.dir;
 const paper = process.env.MC_PAPER_1211_DIR ?? join(homedir(), ".mmt/mc-hyper/paper/1.21.1");
 const jdk = process.env.JAVA_HOME;
 const tool = (name: string) => (jdk ? join(jdk, "bin", name) : name);
 const out = mkdtempSync(join(tmpdir(), "bukkit-host-"));
+// A failed step exits from `run`; its scratch must not outlive it.
+process.on("exit", () => rmSync(out, { recursive: true, force: true }));
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)],
@@ -26,10 +29,17 @@ const javac = (dir: string, sources: string[], extra: string[] = []) => {
   run([tool("javac"), "--release", "21", "-g:none", "-nowarn", "-d", dir, "-cp", [...extra, ...api].join(delimiter), ...sources]);
 };
 
-const sources = walk(join(here, "java")).sort();
-// Stubs.java reads the compiled *Base classes, so they are built first, without Host.
+const java = (args: string[]) => {
+  const p = Bun.spawnSync([tool("java"), ...args], { cwd: out, stdout: "ignore", stderr: "inherit" });
+  if (p.exitCode !== 0) process.exit(p.exitCode ?? 1);
+};
+const table = join(out, "table", "BlockTable.java");
+mkdirSync(join(out, "table"));
+writeFileSync(table, blockTable(java, join(paper, "cache/mojang_1.21.1.jar"), join(out, "data")));
+const sources = [...walk(join(here, "java")).sort(), table];
+// Stubs.java reads the compiled *Base classes, so they are built first, without Host and Events.
 const bases = join(out, "bases");
-javac(bases, sources.filter((f) => !f.endsWith("Host.java")));
+javac(bases, sources.filter((f) => !f.endsWith("Host.java") && !f.endsWith("Events.java")));
 const stubsOut = join(out, "stubs");
 const generated = join(out, "generated");
 mkdirSync(generated);
@@ -57,5 +67,4 @@ const lines = [
   "",
 ];
 writeFileSync(join(here, "..", "mc-proto", "bukkit_host_classes.blood"), lines.join("\n"));
-rmSync(out, { recursive: true });
 console.log(`embedded ${classes.length} classes`);

@@ -5,12 +5,17 @@ import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.UUID;
 import java.util.logging.Logger;
+import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.UnsafeValues;
+import org.bukkit.World;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
@@ -32,6 +37,7 @@ public abstract class ServerBase implements Server {
     SimpleCommandMap commandMap;
     PluginManager pluginManager;
     ConsoleCommandSender console;
+    final ArrayList<World> worlds = new ArrayList<>();
     BukkitScheduler scheduler;
     UnsafeValues unsafe;
     AsyncScheduler asyncScheduler;
@@ -56,6 +62,24 @@ public abstract class ServerBase implements Server {
     }
 
     public String getName() { return "MC Hyper"; }
+
+    private String property(String key, String fallback) {
+        java.util.Properties properties = new java.util.Properties();
+        File file = new File(pluginsDir.getAbsoluteFile().getParentFile(), "server.properties");
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            properties.load(in);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return properties.getProperty(key, fallback);
+    }
+
+    /** bukkit.yml's {@code settings.deprecated-verbose}: whether registering a deprecated event warns. */
+    public org.bukkit.Warning.WarningState getWarningState() {
+        return org.bukkit.Warning.WarningState.value(yaml("bukkit.yml").getString("settings.deprecated-verbose", "default"));
+    }
+
+    public boolean getOnlineMode() { return !property("online-mode", "true").equals("false"); }
     public String getVersion() { return "MC Hyper (MC: 1.21.1)"; }
     public String getBukkitVersion() { return "1.21.1-R0.1-SNAPSHOT"; }
     public String getMinecraftVersion() { return "1.21.1"; }
@@ -73,6 +97,33 @@ public abstract class ServerBase implements Server {
     public ConsoleCommandSender getConsoleSender() { return console; }
     public SimpleCommandMap getCommandMap() { return commandMap; }
     public Collection<? extends Player> getOnlinePlayers() { return online; }
+    public List<World> getWorlds() { return new ArrayList<>(worlds); }
+
+    public World getWorld(String name) {
+        for (World w : worlds) if (w.getName().equalsIgnoreCase(name)) return w;
+        return null;
+    }
+
+    public World getWorld(UUID id) {
+        for (World w : worlds) if (w.getUID().equals(id)) return w;
+        return null;
+    }
+
+    public World getWorld(Key key) {
+        for (World w : worlds) if (w.getKey().asString().equals(key.asString())) return w;
+        return null;
+    }
+
+    public BlockData createBlockData(Material type) { return Blocks.data(Blocks.state(type)); }
+    public BlockData createBlockData(String data) { return Blocks.data(BlockTable.parse(data)); }
+
+    public BlockData createBlockData(Material type, String data) {
+        if (data == null) return createBlockData(type);
+        String text = data.startsWith("[") ? type.getKey() + data : data;
+        BlockData made = createBlockData(text);
+        if (made.getMaterial() != type) throw new IllegalArgumentException(data + " is not a state of " + type);
+        return made;
+    }
     public AsyncScheduler getAsyncScheduler() { return asyncScheduler; }
     public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }
     public Server.Spigot spigot() { return spigot; }

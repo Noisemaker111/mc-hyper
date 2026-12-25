@@ -329,20 +329,33 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     let hit_z: f32 = cursor_z + (clicked.z - target_pos.z).to_f32()
     let shaped: u16 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
     let origins: Vec<mc_world.BlockPos> = [target_pos]
+    // What the placed cells held, to put back if a plugin refuses the placement.
+    let replaced: Vec<(mc_world.BlockPos, u16)> = []
     if merged is .None {
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
             // A second half copies what the first became (a door's hinge).
             let part: u16 = companion_state(shaped, place_state, blocks[k].state)
             let set_res = try host.set_block_in_dim(dim, at, part)
-            if set_res is .Ok(_) {
+            if set_res is .Ok(was) {
+                replaced.push((at, was))
                 origins.push(at)
                 broadcast_block_update(mut slots, actor_idx, at, part, sequence)
             }
         }
     }
     let res = try host.set_block_in_dim(dim, target_pos, shaped)
-    if res is .Ok(_) {
+    if res is .Ok(was) {
+        if plugins_hear(host, PLUGIN_EVENT_PLACE) && !plugin_block_place(mut host, mut slots, actor_idx, target_pos, clicked, was, held_stack) {
+            replaced.push((target_pos, was))
+            for (at, old) in replaced.view_of() {
+                if (try host.set_block_in_dim(dim, at, old)) is .Ok(_) {
+                    broadcast_block_update(mut slots, actor_idx, at, old, sequence)
+                }
+            }
+            sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+            return
+        }
         host.metrics.blocks_placed += 1u64
         if block_entity_kind_for_state(shaped) is .Some(be_kind) {
             if dim == DIM_NETHER {
@@ -366,7 +379,9 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             }
             sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
         }
-        broadcast_block_update(mut slots, actor_idx, target_pos, shaped, sequence)
+        // A listener may have changed the block it was told of.
+        let now = try host.get_block_in_dim(dim, target_pos)
+        broadcast_block_update(mut slots, actor_idx, target_pos, match now { .Ok(state) => state, .Err(_) => shaped }, sequence)
         if dim == DIM_OVERWORLD {
             schedule_updates_around(mut host, target_pos, host.world_age)
         }

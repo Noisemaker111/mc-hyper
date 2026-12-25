@@ -20,7 +20,14 @@ public final class Stubs {
         // Libraries read the CraftBukkit package and version out of the server class's name, so it
         // carries CraftServer's.
         write(out, "org.bukkit.craftbukkit.CraftServer", "ServerBase", "java.io.File pluginsDir", "pluginsDir", "Server", null);
-        write(out, "HostPlayer", "PlayerBase", "String name, java.util.UUID id", "name, id", "Player", null);
+        write(out, "org.bukkit.craftbukkit.CraftWorld", "WorldBase", "int dim, String name, long seed, java.io.File folder",
+                "dim, name, seed, folder", "World", null);
+        write(out, "org.bukkit.craftbukkit.block.CraftBlock", "BlockBase", "mchyper.WorldBase world, int x, int y, int z",
+                "world, x, y, z", "Block", null);
+        write(out, "org.bukkit.craftbukkit.block.CraftBlockState", "StateBase", "mchyper.BlockBase block, Integer state",
+                "block, state", "BlockState", null);
+        write(out, "org.bukkit.craftbukkit.block.data.CraftBlockData", "DataBase", "Integer state", "state", "BlockData", null);
+        write(out, "HostPlayer", "PlayerBase", "String name, java.util.UUID id, Integer entity", "name, id, entity", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
         write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", null);

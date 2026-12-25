@@ -341,7 +341,7 @@ priv fn find_player_slot_by_name(slots: [SessionSlot], name: str) -> Option<u64>
     .None
 }
 
-priv fn teleport_player_slot(
+fn teleport_player_slot(
     mut slots: Vec<SessionSlot>,
     target_idx: u64,
     tx: f64,
@@ -1090,7 +1090,7 @@ priv fn run_any_plugin_command(
     if host.plugins.find_command(head) is .Some(found) {
         return .Some(run_plugin_command(found, line, actor_idx, mut slots, mut host))
     }
-    if host.plugin_vm.has_command(head) {
+    if plugins_have_command(mut host, mut slots, head) {
         return .Some(dispatch_plugin_line(line, actor_idx, mut slots, mut host))
     }
     .None
@@ -1129,21 +1129,17 @@ priv fn dispatch_plugin_line(
         .Some(i) => slots[i].conn.username.clone(),
         .None => "",
     }
-    let said = host.plugin_vm.dispatch(sender, line, plugin_online(slots).view_of())
-    for log in said.1.view_of() {
-        host.plugin_log.push(log.clone())
-    }
-    std.text.join(deliver_plugin_messages(said.0.view_of(), sender, mut slots), "\n")
+    std.text.join(plugins_dispatch(mut host, mut slots, sender, line), "\n")
 }
 
 /// The joined players as the plugin VM sees them.
 ///
 /// @derived org/bukkit/Server.getOnlinePlayers
-pub fn plugin_online(slots: Vec<SessionSlot>) -> Vec<(str, Vec<u8>)> {
-    let online: Vec<(str, Vec<u8>)> = []
+pub fn plugin_online(slots: Vec<SessionSlot>) -> Vec<(str, Vec<u8>, i32)> {
+    let online: Vec<(str, Vec<u8>, i32)> = []
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
-            online.push((slots[i].conn.username.clone(), slots[i].conn.uuid.clone()))
+            online.push((slots[i].conn.username.clone(), slots[i].conn.uuid.clone(), slots[i].conn.entity_id))
         }
     }
     online

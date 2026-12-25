@@ -1,5 +1,7 @@
 // Stack-copying green threads for blood-jvm (`green.blood`). Every Java thread runs on this native stack below
 // one base address; a suspended thread's frames are copied aside and later copied back to the same addresses.
+// A VM whose threads outlive the host call that started them (a "sunk" thread) puts their frames below a floor
+// that every later call stays above, so another call's frames are never overwritten.
 // Blood cannot enter a new stack without a C callback that would lose the VM's services, so nothing does.
 //
 // Each switch takes a slice inside the VM so the Blood compiler reloads VM fields after the call.
@@ -16,10 +18,23 @@ typedef struct {
     unsigned char *copy;
     size_t len, cap;
     uintptr_t low;
+    int sunk;
 } JvmGreen;
 
-static __thread JvmGreen **g_slots;
-static __thread size_t g_count;
+// One per VM: its threads by slot, and where its sunk threads' frames start.
+typedef struct {
+    JvmGreen **slots;
+    size_t count;
+    uintptr_t floor;
+} JvmGreenSpace;
+
+// How far under the first call's frames sunk threads start, and how far a frame must be under that to count.
+#define JVM_GREEN_HEADROOM ((uintptr_t)1 << 20)
+#define JVM_GREEN_MARGIN ((uintptr_t)16 << 10)
+// Above any one frame of the thread body, which the compiler may inline into the function that sinks it.
+#define JVM_GREEN_DEPTH ((uintptr_t)192 << 10)
+
+static __thread JvmGreenSpace *g_space;
 static __thread uintptr_t g_base;
 static __thread ucontext_t g_copier;
 static __thread unsigned char *g_copier_stack;
@@ -34,16 +49,17 @@ static void g_fail(const char *what) {
 }
 
 static JvmGreen *g_slot(uint32_t id) {
-    if (id >= g_count) {
+    JvmGreenSpace *s = g_space;
+    if (id >= s->count) {
         size_t count = (size_t)id * 2 + 8;
-        g_slots = realloc(g_slots, count * sizeof *g_slots);
-        if (!g_slots) g_fail("out of memory");
-        memset(g_slots + g_count, 0, (count - g_count) * sizeof *g_slots);
-        g_count = count;
+        s->slots = realloc(s->slots, count * sizeof *s->slots);
+        if (!s->slots) g_fail("out of memory");
+        memset(s->slots + s->count, 0, (count - s->count) * sizeof *s->slots);
+        s->count = count;
     }
-    if (!g_slots[id]) g_slots[id] = calloc(1, sizeof(JvmGreen));
-    if (!g_slots[id]) g_fail("out of memory");
-    return g_slots[id];
+    if (!s->slots[id]) s->slots[id] = calloc(1, sizeof(JvmGreen));
+    if (!s->slots[id]) g_fail("out of memory");
+    return s->slots[id];
 }
 
 // Runs on its own stack, so it can overwrite the thread stack.
@@ -51,7 +67,7 @@ static void g_copy_loop(void) {
     for (;;) {
         if (g_from != UINT32_MAX) {
             JvmGreen *from = g_slot(g_from);
-            from->len = g_base - from->low;
+            from->len = (from->sunk ? g_space->floor : g_base) - from->low;
             if (from->len > from->cap) {
                 free(from->copy);
                 from->cap = from->len + from->len / 2;
@@ -76,11 +92,20 @@ static __attribute__((noinline)) void g_transfer(uint32_t from, uint32_t to) {
     swapcontext(&f->ctx, &g_copier);
 }
 
+uint64_t jvm_green_space(void) {
+    JvmGreenSpace *s = calloc(1, sizeof *s);
+    if (!s) g_fail("out of memory");
+    return (uint64_t)(uintptr_t)s;
+}
+
 // Frames below the caller's stack pointer belong to threads; the caller's frame and above are shared.
-__attribute__((noinline)) void jvm_green_base(uint64_t *vm, size_t n) {
+__attribute__((noinline)) void jvm_green_base(uint64_t *vm, size_t n, uint64_t space) {
     (void)n;
     ++*vm;
+    g_space = (JvmGreenSpace *)(uintptr_t)space;
     g_base = (uintptr_t)__builtin_frame_address(0) + 2 * sizeof(void *);
+    if (g_space->floor && g_base < g_space->floor + 4 * JVM_GREEN_MARGIN)
+        g_fail("a host call is too deep in the stack to run beside the threads of an earlier one");
     if (!g_copier_stack) {
         g_copier_stack = malloc(JVM_GREEN_COPIER_STACK);
         if (!g_copier_stack) g_fail("out of memory");
@@ -98,6 +123,16 @@ __attribute__((noinline)) void jvm_green_switch(uint64_t *vm, size_t n, uint32_t
     ++*vm;
     g_first = 0;
     g_transfer(from, to);
+}
+
+// Whether the caller, the body of new thread `self`, is far enough down for its frames to outlive this call.
+__attribute__((noinline)) uint32_t jvm_green_sunk(uint64_t *vm, size_t n, uint32_t self) {
+    (void)n;
+    ++*vm;
+    if (!g_space->floor) g_space->floor = (g_base - JVM_GREEN_HEADROOM) & ~(uintptr_t)15;
+    if ((uintptr_t)__builtin_frame_address(0) >= g_space->floor - JVM_GREEN_DEPTH) return 0;
+    g_slot(self)->sunk = 1;
+    return 1;
 }
 
 // Record the caller as `self`, then return 1 to run a new thread's body. Returns 0 when a later switch
@@ -126,11 +161,12 @@ void jvm_green_exit(uint64_t *vm, size_t n, uint32_t to) {
 }
 
 // Free a finished or abandoned thread's saved stack.
-void jvm_green_drop(uint32_t id) {
-    if (id < g_count && g_slots[id]) {
-        free(g_slots[id]->copy);
-        free(g_slots[id]);
-        g_slots[id] = NULL;
+void jvm_green_drop(uint64_t space, uint32_t id) {
+    JvmGreenSpace *s = (JvmGreenSpace *)(uintptr_t)space;
+    if (id < s->count && s->slots[id]) {
+        free(s->slots[id]->copy);
+        free(s->slots[id]);
+        s->slots[id] = NULL;
     }
 }
 

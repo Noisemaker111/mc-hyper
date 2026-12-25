@@ -551,16 +551,7 @@ pub fn serve_live_20tps_with_rcon(
             let interval_ns: u64 = tick_now - last_tick_ns
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
-            if host.plugin_vm.started {
-                let said = host.plugin_vm.tick(plugin_online(slots).view_of())
-                // What a scheduled task says to the console goes to the server log.
-                for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
-                    host.plugin_log.push(text.clone())
-                }
-                for log in said.1.view_of() {
-                    host.plugin_log.push(log.clone())
-                }
-            }
+            plugins_tick(mut host, mut slots)
             send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64
@@ -592,7 +583,7 @@ pub fn serve_live_20tps_with_rcon(
 
     // Graceful shutdown: close all client & RCON sockets, flush dirty chunks atomically to .mca,
     // release linear WorldRegions, and close watchers. Plugins go first, as on Paper.
-    for line in host.plugin_vm.stop().view_of() {
+    for line in plugins_stop(mut host, mut slots).view_of() {
         std.sys.Stdio.eprintln("mchyper-blood: ${line}")
     }
     for j in 0u64..slots.len() {
@@ -817,7 +808,7 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
     host.block_entities.maps.load(cfg.world_dir)
     host.plugins = move plugins
     if !pack_dir.is_empty() {
-        for line in host.plugin_vm.start(mut host.plugins, pack_dir).view_of() {
+        for line in plugins_start(mut host, pack_dir).view_of() {
             std.sys.Stdio.eprintln("mchyper-blood: ${line}")
         }
     }

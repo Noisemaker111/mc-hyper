@@ -10,8 +10,18 @@
 /// @derived org/bukkit/command/PluginCommand.execute
 namespace mc_proto
 
-priv const PLUGIN_ENABLE_OPS: u64 = 4000000000u64
-priv const PLUGIN_COMMAND_OPS: u64 = 400000000u64
+const PLUGIN_ENABLE_OPS: u64 = 4000000000u64
+const PLUGIN_COMMAND_OPS: u64 = 400000000u64
+
+/// @derived org/bukkit/Location
+@derive(Copy)
+pub struct PlayerPlace {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+}
 
 /// One line a plugin sent. `target` is a player name, `"*"` for everyone, `""` for the sender
 /// on the console.
@@ -21,25 +31,31 @@ pub struct PluginMessage {
 }
 
 pub struct PluginRuntime {
-    pub vm: jvm.Vm
+    /// The one VM, on the heap (a `Vec` of one): its suspended threads' frames point at it, and the world
+    /// host that holds this moves. `Box` cannot lend it mutably.
+    pub vm: Vec<jvm.Vm>
     pub started: bool
     /// Names of the plugins that are enabled.
-    priv enabled: Set<str>
+    pub enabled: Set<str>
     /// The joined players the VM was last told about.
-    priv online: Vec<str>
+    pub online: Vec<str>
+    /// Which events some plugin listens to: `PLUGIN_EVENT_*`.
+    pub events: i32
+    /// Where each player, by entity id, was at the last move event.
+    pub places: Map<i32, PlayerPlace>
     priv event_cursor: u64
 }
 
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
 pub fn PluginRuntime.empty() -> PluginRuntime {
-    PluginRuntime { vm: jvm.Vm.new(), started: false, enabled: Set.new(), online: [], event_cursor: 0u64 }
+    PluginRuntime { vm: [jvm.Vm.new()], started: false, enabled: Set.new(), online: [], events: 0i32, places: Map.new(), event_cursor: 0u64 }
 }
 
 /// Eight big-endian bytes as a Java `long` (two's complement).
 ///
 /// @derived java/util/UUID.getMostSignificantBits
 @overflow(wrap)
-priv fn java_long(bytes: [u8], at: u64) -> i64 {
+fn java_long(bytes: [u8], at: u64) -> i64 {
     let v: i64 = 0i64
     for i in at..at + 8u64 {
         v = v * 256i64 + bytes[i].to_i64()
@@ -78,8 +94,8 @@ priv fn jar_paths_under(dir: str, depth: u32, mut out: Vec<str>) needs { std.sys
 }
 
 /// @derived java/lang/String.valueOf
-priv fn jvm_heap_string(mut rt: PluginRuntime, s: str) -> jvm.JvmVal {
-    let id = rt.vm.state.heap.alloc_string(s.clone())
+fn jvm_heap_string(mut rt: PluginRuntime, s: str) -> jvm.JvmVal {
+    let id = rt.vm[0u64].state.heap.alloc_string(s.clone())
     .Ref { id }
 }
 
@@ -87,17 +103,17 @@ priv fn jvm_heap_string(mut rt: PluginRuntime, s: str) -> jvm.JvmVal {
 ///
 /// @derived java/lang/Throwable.toString
 priv fn describe_throw(rt: PluginRuntime, ref_id: u32) -> str {
-    let heap_kind = rt.vm.state.heap.kinds.view_of()[ref_id.to_u64() - 1u64]
+    let heap_kind = rt.vm[0u64].state.heap.kinds.view_of()[ref_id.to_u64() - 1u64]
     match heap_kind {
         .HostExceptionObj { idx } => {
-            let ex = rt.vm.state.heap.exceptions.view_of()[idx.to_u64()]
+            let ex = rt.vm[0u64].state.heap.exceptions.view_of()[idx.to_u64()]
             if ex.message.is_empty() { ex.class_name.clone() } else { "${ex.class_name}: ${ex.message}" }
         },
         .Instance { idx } => {
-            let inst = rt.vm.state.heap.instances.view_of()[idx.to_u64()]
+            let inst = rt.vm[0u64].state.heap.instances.view_of()[idx.to_u64()]
             let cid = inst.class_id.to_u64()
-            let name: str = rt.vm.classes[cid].name.clone()
-            let message: str = if rt.vm.classes[cid].instance_field_slots.lookup("detailMessage") is .Some(slot) {
+            let name: str = rt.vm[0u64].classes[cid].name.clone()
+            let message: str = if rt.vm[0u64].classes[cid].instance_field_slots.lookup("detailMessage") is .Some(slot) {
                 match inst.fields.view_of()[slot] {
                     .Ref { id } if id != 0u32 => heap_string_or_empty(rt, id),
                     _ => "",
@@ -112,9 +128,9 @@ priv fn describe_throw(rt: PluginRuntime, ref_id: u32) -> str {
 }
 
 /// @derived java/lang/Throwable.getMessage
-priv fn heap_string_or_empty(rt: PluginRuntime, id: u32) -> str {
-    match rt.vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
-        .StringObj { idx } => rt.vm.state.heap.strings.view_of()[idx.to_u64()].clone(),
+fn heap_string_or_empty(rt: PluginRuntime, id: u32) -> str {
+    match rt.vm[0u64].state.heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .StringObj { idx } => rt.vm[0u64].state.heap.strings.view_of()[idx.to_u64()].clone(),
         _ => "",
     }
 }
@@ -128,36 +144,39 @@ priv fn plugin_error(rt: PluginRuntime, err: jvm.JvmError) -> str {
     }
 }
 
-/// One static call into `mchyper/Host`, with its own step budget.
+/// One static call into the host classes, with its own step budget. It may stop at a question for the server
+/// (`request`), which `plugin_run` answers.
 ///
 /// @derived java/lang/reflect/Method.invoke
-priv fn PluginRuntime.call(
+pub fn PluginRuntime.call(
     mut rt: PluginRuntime,
+    class: str,
     method: str,
     descriptor: str,
     args: [jvm.JvmVal],
     ops: u64,
 ) -> (Option<jvm.JvmVal>, str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    rt.vm.state.max_steps = rt.vm.state.ops_executed + ops
-    let res = try rt.vm.invoke_static("mchyper/Host", method, descriptor, args)
+    rt.vm[0u64].state.max_steps = rt.vm[0u64].state.ops_executed + ops
+    let res = try rt.vm[0u64].invoke_static(class, method, descriptor, args)
     match res {
         .Ok(value) => (value, ""),
         .Err(e) => (.None, plugin_error(rt, e)),
     }
 }
 
-/// A `Host` method answering `String`: "" for success, else why not.
+/// What the VM stopped to ask the server.
 ///
-/// @derived java/lang/String.valueOf
-priv fn PluginRuntime.ask(mut rt: PluginRuntime, method: str, arg: str) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, arg)]
-    let said = rt.call(method, "(Ljava/lang/String;)Ljava/lang/String;", args.view_of(), PLUGIN_ENABLE_OPS)
-    if !said.1.is_empty() {
-        return said.1.clone()
-    }
-    match said.0 {
-        .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(rt, id),
-        _ => "",
+/// @derived mchyper/Bridge.ask
+pub fn PluginRuntime.request(rt: PluginRuntime) -> Option<jvm.HostRequest> {
+    rt.vm[0u64].state.green.request
+}
+
+/// @derived mchyper/Bridge.ask
+pub fn PluginRuntime.resume(mut rt: PluginRuntime, reply: i64) -> (Option<jvm.JvmVal>, str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let res = try rt.vm[0u64].resume(reply)
+    match res {
+        .Ok(value) => (value, ""),
+        .Err(e) => (.None, plugin_error(rt, e)),
     }
 }
 
@@ -167,9 +186,9 @@ priv fn PluginRuntime.ask(mut rt: PluginRuntime, method: str, arg: str) -> str n
 pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<str>) {
     let messages: Vec<PluginMessage> = []
     let logs: Vec<str> = []
-    let total = rt.vm.state.world.event_log.len()
+    let total = rt.vm[0u64].state.world.event_log.len()
     for i in rt.event_cursor..total {
-        let line = rt.vm.state.world.event_log[i].clone()
+        let line = rt.vm[0u64].state.world.event_log[i].clone()
         if line.starts_with("\u{1}") {
             let rest: str = line[1u64..line.len()].clone()
             let cut: u64 = rest.find("\u{1}") catch { NotFound => rest.len() }
@@ -190,7 +209,7 @@ pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<st
 /// Starts the JDK on the server folder's Paper jars and loads our side of the API.
 ///
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
-priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, world_dir: str, seed: i64) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     let spec = jvm.discover_pack(server_dir, "")
     if spec.jmod_files.is_empty() {
         return "no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)"
@@ -231,37 +250,43 @@ priv fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str)
     for jmod in spec.jmod_files.view_of() {
         cp.add_archive(jmod, .JdkJmod, mut stats)
     }
-    rt.vm.set_pack_root(server_dir)
+    rt.vm[0u64].set_pack_root(server_dir)
     for sp in spec.sys_props.view_of() {
-        rt.vm.set_sys_prop(sp.0, sp.1)
+        rt.vm[0u64].set_sys_prop(sp.0, sp.1)
     }
     // The application class loader reads `META-INF/services` and resources from `java.class.path`.
-    rt.vm.set_sys_prop("java.class.path", std.text.join(jars, ":"))
-    rt.vm.set_classpath(move cp)
+    rt.vm[0u64].set_sys_prop("java.class.path", std.text.join(jars, ":"))
+    rt.vm[0u64].set_classpath(move cp)
     // The server is what keeps running: a plugin's background thread must not hold a host call open.
-    rt.vm.state.green.embedded = true
-    let booted = try jvm.boot_jdk(mut rt.vm)
+    rt.vm[0u64].state.green.embedded = true
+    let booted = try jvm.boot_jdk(mut rt.vm[0u64])
     if booted is .Err(err) {
         return "the JDK did not start: ${jvm.fmt_jvm_err(err)}"
     }
     let host_ids: Vec<u32> = []
     for class in bukkit_host_classes().view_of() {
         let data = bytes_of_hex(class.1)
-        let loaded = try rt.vm.load_class_bytes(data.view_of())
+        let loaded = try rt.vm[0u64].load_class_bytes(data.view_of())
         let .Ok(id) = loaded else { return "cannot load host class ${class.0}" }
         host_ids.push(id)
     }
-    let linked = try rt.vm.link_with_superclasses(host_ids.view_of())
+    let linked = try rt.vm[0u64].link_with_superclasses(host_ids.view_of())
     if linked is .Err(e) { return "cannot load the superclasses of the host classes: ${plugin_error(rt, e)}" }
-    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, jar_dir)]
-    let started = rt.call("start", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_ENABLE_OPS)
+    let cut: str = std.path.normalize(world_dir)
+    let level = cut.split("/")
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut rt, jar_dir),
+        jvm_heap_string(mut rt, level[level.len() - 1u64]),
+        jvm.jval_long(seed),
+    ]
+    let started = rt.call("mchyper/Host", "start", "(Ljava/lang/String;Ljava/lang/String;J)V", args.view_of(), PLUGIN_ENABLE_OPS)
     started.1.clone()
 }
 
 /// Operator names, so `isOp` and `op` permission defaults answer as Bukkit would.
 ///
 /// @derived org/bukkit/permissions/PermissibleBase.hasPermission
-priv fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let read = try std.sys.Fs.read(std.path.join(server_dir, "ops.json"))
     let .Ok(raw) = read else { return }
     let arr = std.json.Cursor.new(raw.view_of())
@@ -271,7 +296,7 @@ priv fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { s
         let name: str = entry.str_or("name", "") catch { std.json.Bad { .. } => "" }
         if !name.is_empty() {
             let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, name)]
-            let _e = rt.call("op", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+            let _e = rt.call("mchyper/Host", "op", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
         }
     }
 }
@@ -279,7 +304,7 @@ priv fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { s
 /// Prints what the VM logged since the last call, then `last`.
 ///
 /// @derived org/bukkit/craftbukkit/CraftServer.enablePlugins
-priv fn PluginRuntime.report(mut rt: PluginRuntime, mut out: Vec<str>, last: str) {
+pub fn PluginRuntime.report(mut rt: PluginRuntime, mut out: Vec<str>, last: str) {
     let drained = rt.drain()
     for line in drained.1.view_of() {
         out.push(line.clone())
@@ -287,168 +312,7 @@ priv fn PluginRuntime.report(mut rt: PluginRuntime, mut out: Vec<str>, last: str
     out.push(last.clone())
 }
 
-/// Loads every loadable plugin (constructor and `onLoad`), then enables them in order, and
-/// records the outcome in `PluginInfo.state`. Returns what to print on the server console.
-///
-/// @derived org/bukkit/craftbukkit/CraftServer.enablePlugins
-pub fn PluginRuntime.start(
-    mut rt: PluginRuntime,
-    mut host: PluginHost,
-    server_dir: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
-    let out: Vec<str> = []
-    if host.plugins.is_empty() {
-        return out
-    }
-    let jar_dir = host.dir.clone()
-    let boot_error = rt.boot(server_dir, jar_dir)
-    rt.started = true
-    if !boot_error.is_empty() {
-        rt.report(mut out, "plugins cannot run: ${boot_error}")
-        for i in 0u64..host.plugins.len() {
-            host.plugins[i].state = boot_error.clone()
-        }
-        return out
-    }
-    rt.load_ops(server_dir)
-    for i in 0u64..host.plugins.len() {
-        if !host.plugins[i].problem.is_empty() {
-            continue
-        }
-        let why = rt.ask("load", std.path.join(jar_dir, host.plugins[i].jar_file))
-        if !why.is_empty() {
-            host.plugins[i].state = why.clone()
-            rt.report(mut out, "plugin ${host.plugins[i].name} v${host.plugins[i].version} did not load: ${why}")
-        }
-    }
-    for i in 0u64..host.plugins.len() {
-        if !host.plugins[i].problem.is_empty() || !host.plugins[i].state.is_empty() {
-            continue
-        }
-        let missing: str = for d in host.plugins[i].depend.view_of() {
-            if !rt.enabled.contains(d) {
-                break d.clone()
-            }
-        } else { "" }
-        let state: str = if !missing.is_empty() {
-            "dependency ${missing} did not enable"
-        } else {
-            let why = rt.ask("enable", host.plugins[i].name)
-            if why.is_empty() {
-                rt.enabled.insert(host.plugins[i].name.clone())
-                let name: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, host.plugins[i].name)]
-                match rt.call("listeners", "(Ljava/lang/String;)I", name.view_of(), PLUGIN_COMMAND_OPS).0 {
-                    .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) get join and quit events only",
-                    _ => "enabled",
-                }
-            } else {
-                why
-            }
-        }
-        rt.report(mut out, "plugin ${host.plugins[i].name} v${host.plugins[i].version}: ${state}")
-        host.plugins[i].state = move state
-    }
-    out
-}
-
 /// @derived org/bukkit/plugin/Plugin.isEnabled
 pub fn PluginRuntime.is_enabled(rt: PluginRuntime, plugin: str) -> bool {
     rt.enabled.contains(plugin)
-}
-
-/// Disables every enabled plugin, so each `onDisable` can save what it holds; returns what to log.
-///
-/// @derived org/bukkit/craftbukkit/CraftServer.disablePlugins
-pub fn PluginRuntime.stop(mut rt: PluginRuntime) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    if rt.enabled.is_empty() { return [] }
-    let args: Vec<jvm.JvmVal> = []
-    let ran = rt.call("stop", "()V", args.view_of(), PLUGIN_ENABLE_OPS)
-    let drained = rt.drain()
-    for message in drained.0.view_of() {
-        drained.1.push(message.text.clone())
-    }
-    if !ran.1.is_empty() {
-        drained.1.push("disabling plugins failed: ${ran.1}")
-    }
-    rt.enabled.clear()
-    move drained.1
-}
-
-/// Whether an enabled plugin's VM answers to this command label: `plugin.yml` commands, ones a plugin
-/// registered on the command map while running, and Bukkit's own.
-///
-/// @derived org/bukkit/command/SimpleCommandMap.getCommand
-pub fn PluginRuntime.has_command(mut rt: PluginRuntime, label: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    if rt.enabled.is_empty() { return false }
-    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, label)]
-    match rt.call("knows", "(Ljava/lang/String;)Z", args.view_of(), PLUGIN_COMMAND_OPS).0 {
-        .Some(.Int { v }) => v != 0i32
-        _ => false
-    }
-}
-
-/// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
-///
-/// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent
-priv fn PluginRuntime.sync_online(mut rt: PluginRuntime, online: [(str, Vec<u8>)]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    let names: Vec<str> = []
-    for player in online {
-        names.push(player.0.clone())
-    }
-    let known = std.mem.replace(mut rt.online, [])
-    for name in known.view_of() {
-        if !names.contains(name.clone()) {
-            let left: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, name.clone())]
-            let quit = rt.call("quit", "(Ljava/lang/String;)V", left.view_of(), PLUGIN_COMMAND_OPS)
-            if !quit.1.is_empty() {
-                rt.vm.state.world.event_log.push("plugin quit event for $name failed: ${quit.1}")
-            }
-        }
-    }
-    for player in online {
-        if !known.contains(player.0.clone()) {
-            let high = java_long(player.1, 0u64)
-            let low = java_long(player.1, 8u64)
-            let join_args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, player.0), .Long { v: high }, .Long { v: low }]
-            let joined = rt.call("join", "(Ljava/lang/String;JJ)V", join_args.view_of(), PLUGIN_COMMAND_OPS)
-            if !joined.1.is_empty() {
-                rt.vm.state.world.event_log.push("plugin join event for ${player.0} failed: ${joined.1}")
-            }
-        }
-    }
-    rt.online = move names
-}
-
-/// One server tick of the plugin scheduler.
-///
-/// @derived org/bukkit/craftbukkit/scheduler/CraftScheduler.mainThreadHeartbeat
-pub fn PluginRuntime.tick(mut rt: PluginRuntime, online: [(str, Vec<u8>)]) -> (Vec<PluginMessage>, Vec<str>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    rt.sync_online(online)
-    let ran = rt.call("tick", "()V", [], PLUGIN_COMMAND_OPS)
-    let drained = rt.drain()
-    if !ran.1.is_empty() {
-        drained.1.push("plugin scheduler failed: ${ran.1}")
-    }
-    (move drained.0, move drained.1)
-}
-
-/// Runs one command line through Bukkit's command map. `sender` is `""` for the console; `online`
-/// lists the joined players and their UUIDs.
-///
-/// @derived org/bukkit/command/PluginCommand.execute
-pub fn PluginRuntime.dispatch(
-    mut rt: PluginRuntime,
-    sender: str,
-    line: str,
-    online: [(str, Vec<u8>)],
-) -> (Vec<PluginMessage>, Vec<str>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    rt.sync_online(online)
-    let call_args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, sender), jvm_heap_string(mut rt, line)]
-    let ran = rt.call("dispatch", "(Ljava/lang/String;Ljava/lang/String;)V", call_args.view_of(), PLUGIN_COMMAND_OPS)
-    let drained = rt.drain()
-    if !ran.1.is_empty() {
-        drained.0.push(PluginMessage { target: sender.clone(), text: "An internal error occurred while attempting to perform this command" })
-        drained.1.push("plugin command /${line} failed: ${ran.1}")
-    }
-    (move drained.0, move drained.1)
 }

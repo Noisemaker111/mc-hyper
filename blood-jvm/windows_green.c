@@ -20,10 +20,23 @@ typedef struct {
     size_t len, cap;
     uintptr_t low;
     volatile int resumed;
+    int sunk;
 } JvmGreen;
 
-static __declspec(thread) JvmGreen **g_slots;
-static __declspec(thread) size_t g_count;
+// One per VM: its threads by slot, and where its sunk threads' frames start (`green_bridge.c`).
+typedef struct {
+    JvmGreen **slots;
+    size_t count;
+    uintptr_t floor;
+} JvmGreenSpace;
+
+// Under Windows' 1 MB default main stack.
+#define JVM_GREEN_HEADROOM ((uintptr_t)256 << 10)
+#define JVM_GREEN_MARGIN ((uintptr_t)8 << 10)
+// Above any one frame of the thread body, which the compiler may inline into the function that sinks it.
+#define JVM_GREEN_DEPTH ((uintptr_t)48 << 10)
+
+static __declspec(thread) JvmGreenSpace *g_space;
 static __declspec(thread) uintptr_t g_base;
 static __declspec(thread) volatile uint32_t g_first;
 
@@ -33,20 +46,21 @@ static void g_fail(const char *what) {
 }
 
 static JvmGreen *g_slot(uint32_t id) {
-    if (id >= g_count) {
+    JvmGreenSpace *s = g_space;
+    if (id >= s->count) {
         size_t count = (size_t)id * 2 + 8;
-        g_slots = realloc(g_slots, count * sizeof *g_slots);
-        if (!g_slots) g_fail("out of memory");
-        memset(g_slots + g_count, 0, (count - g_count) * sizeof *g_slots);
-        g_count = count;
+        s->slots = realloc(s->slots, count * sizeof *s->slots);
+        if (!s->slots) g_fail("out of memory");
+        memset(s->slots + s->count, 0, (count - s->count) * sizeof *s->slots);
+        s->count = count;
     }
-    if (!g_slots[id]) {
+    if (!s->slots[id]) {
         // CONTEXT must be 16-byte aligned.
-        g_slots[id] = _aligned_malloc(sizeof(JvmGreen), 16);
-        if (!g_slots[id]) g_fail("out of memory");
-        memset(g_slots[id], 0, sizeof(JvmGreen));
+        s->slots[id] = _aligned_malloc(sizeof(JvmGreen), 16);
+        if (!s->slots[id]) g_fail("out of memory");
+        memset(s->slots[id], 0, sizeof(JvmGreen));
     }
-    return g_slots[id];
+    return s->slots[id];
 }
 
 // Runs below every byte it writes.
@@ -76,7 +90,7 @@ static __declspec(noinline) __attribute__((optnone)) void g_transfer(uint32_t fr
     RtlCaptureContext(&f->ctx);
     if (f->resumed) return;
     f->resumed = 1;
-    f->len = g_base - f->low;
+    f->len = (f->sunk ? g_space->floor : g_base) - f->low;
     if (f->len > f->cap) {
         free(f->copy);
         f->cap = f->len + f->len / 2;
@@ -88,10 +102,29 @@ static __declspec(noinline) __attribute__((optnone)) void g_transfer(uint32_t fr
 }
 
 // Frames below the caller's stack pointer belong to threads; the caller's frame and above are shared.
-__declspec(noinline) void jvm_green_base(uint64_t *vm, size_t n) {
+uint64_t jvm_green_space(void) {
+    JvmGreenSpace *s = calloc(1, sizeof *s);
+    if (!s) g_fail("out of memory");
+    return (uint64_t)(uintptr_t)s;
+}
+
+__declspec(noinline) void jvm_green_base(uint64_t *vm, size_t n, uint64_t space) {
     (void)n;
     ++*vm;
+    g_space = (JvmGreenSpace *)(uintptr_t)space;
     g_base = (uintptr_t)_AddressOfReturnAddress() + sizeof(void *);
+    if (g_space->floor && g_base < g_space->floor + 4 * JVM_GREEN_MARGIN)
+        g_fail("a host call is too deep in the stack to run beside the threads of an earlier one");
+}
+
+// Whether the caller, the body of new thread `self`, is far enough down for its frames to outlive this call.
+__declspec(noinline) uint32_t jvm_green_sunk(uint64_t *vm, size_t n, uint32_t self) {
+    (void)n;
+    ++*vm;
+    if (!g_space->floor) g_space->floor = (g_base - JVM_GREEN_HEADROOM) & ~(uintptr_t)15;
+    if ((uintptr_t)_AddressOfReturnAddress() >= g_space->floor - JVM_GREEN_DEPTH) return 0;
+    g_slot(self)->sunk = 1;
+    return 1;
 }
 
 // Save the running code as `from` and resume `to`.
@@ -126,11 +159,12 @@ void jvm_green_exit(uint64_t *vm, size_t n, uint32_t to) {
 }
 
 // Free a finished or abandoned thread's saved stack.
-void jvm_green_drop(uint32_t id) {
-    if (id < g_count && g_slots[id]) {
-        free(g_slots[id]->copy);
-        _aligned_free(g_slots[id]);
-        g_slots[id] = NULL;
+void jvm_green_drop(uint64_t space, uint32_t id) {
+    JvmGreenSpace *s = (JvmGreenSpace *)(uintptr_t)space;
+    if (id < s->count && s->slots[id]) {
+        free(s->slots[id]->copy);
+        _aligned_free(s->slots[id]);
+        s->slots[id] = NULL;
     }
 }
 

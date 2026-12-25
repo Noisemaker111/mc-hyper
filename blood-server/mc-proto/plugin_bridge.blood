@@ -1,0 +1,512 @@
+/// The server's side of the plugin VM: the calls that run plugin code, the answers to what that code asks
+/// about the world and its players while it runs, and the game events it hears.
+///
+/// A call into the VM can stop at a question (`mchyper/Bridge.ask`). `plugin_call` answers it from the
+/// world and lets the call run on, so every call that may reach plugin code goes through it.
+///
+/// @derived org/bukkit/craftbukkit/CraftWorld, org/bukkit/plugin/SimplePluginManager.callEvent
+namespace mc_proto
+
+// `mchyper.Bridge`'s ops.
+priv const ASK_BLOCK: i32 = 1i32
+priv const ASK_SET_BLOCK: i32 = 2i32
+priv const ASK_HIGHEST: i32 = 3i32
+priv const ASK_PLAYER: i32 = 4i32
+priv const ASK_SPAWN: i32 = 5i32
+
+// `mchyper.Events.listening()`'s bits.
+const PLUGIN_EVENT_CHAT: i32 = 1i32
+const PLUGIN_EVENT_COMMAND: i32 = 2i32
+const PLUGIN_EVENT_BREAK: i32 = 4i32
+const PLUGIN_EVENT_PLACE: i32 = 8i32
+const PLUGIN_EVENT_INTERACT: i32 = 16i32
+const PLUGIN_EVENT_MOVE: i32 = 32i32
+
+/// `interact`'s answer: leave the clicked block alone, and the held item.
+const PLUGIN_DENY_BLOCK: i32 = 1i32
+const PLUGIN_DENY_ITEM: i32 = 2i32
+
+/// Whether an enabled plugin listens to this kind of event, so the server only asks when one does.
+///
+/// @derived org/bukkit/event/HandlerList.getRegisteredListeners
+fn plugins_hear(host: WorldHost, event: i32) -> bool {
+    host.plugin_vm.started && (host.plugin_vm.events & event) != 0i32
+}
+
+/// A `double` as the reply's `long`, bit for bit.
+///
+/// @derived java/lang/Double.doubleToRawLongBits
+priv fn double_reply(v: f64) -> i64 {
+    let bits: u64 = std.f64.to_bits(v)
+    if bits <= std.i64.MAX.to_u64() { bits.to_i64() } else { -((std.u64.MAX - bits).to_i64()) - 1i64 }
+}
+
+/// @derived mchyper/Bridge.ask
+priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostRequest) -> i64 needs { std.sys.Fs } {
+    if q.op == ASK_BLOCK || q.op == ASK_SET_BLOCK || q.op == ASK_HIGHEST {
+        let dim: u8 = q.a.to_u8()
+        let pos = mc_world.BlockPos { x: q.b, y: q.c, z: q.d }
+        let _idx = host.ensure_chunk_loaded_in_dim(dim, pos.chunk_pos())
+        if q.op == ASK_HIGHEST {
+            return host.surface_y_in_dim(dim, pos.x, pos.z).to_i64()
+        }
+        if q.op == ASK_BLOCK {
+            let read = try host.get_block_in_dim(dim, pos)
+            return match read {
+                .Ok(state) => state.to_i64(),
+                .Err(_) => -1i64,
+            }
+        }
+        return plugin_set_block(mut host, mut slots, dim, pos, q.e.to_u16())
+    }
+    if q.op == ASK_PLAYER {
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].conn.entity_id != q.a { continue }
+            return match q.b {
+                0 => double_reply(slots[i].conn.x),
+                1 => double_reply(slots[i].conn.y),
+                2 => double_reply(slots[i].conn.z),
+                3 => double_reply(slots[i].conn.yaw.to_f64()),
+                4 => double_reply(slots[i].conn.pitch.to_f64()),
+                _ => slots[i].conn.dimension.to_i64(),
+            }
+        }
+        return 0i64
+    }
+    if q.op == ASK_SPAWN {
+        return double_reply(match q.a { 0 => host.spawn_x, 1 => host.spawn_y, _ => host.spawn_z })
+    }
+    host.plugin_log.push("plugin asked the server an unknown question ${q.op}")
+    -1i64
+}
+
+/// @derived org/bukkit/craftbukkit/block/CraftBlock.setTypeAndData
+priv fn plugin_set_block(
+    mut host: WorldHost,
+    mut slots: Vec<SessionSlot>,
+    dim: u8,
+    pos: mc_world.BlockPos,
+    state: u16,
+) -> i64 {
+    let set = try host.set_block_in_dim(dim, pos, state)
+    let .Ok(was) = set else { return -1i64 }
+    broadcast_block_update_in_dim(mut slots, dim, pos, state)
+    if dim == DIM_OVERWORLD {
+        // A block that stays itself (a chest turned round) keeps what it holds.
+        if worldgen.state_id_to_block_name_1211(was) != worldgen.state_id_to_block_name_1211(state) {
+            let _gone = host.block_entities.remove_at(pos)
+        }
+        schedule_updates_around(mut host, pos, host.world_age)
+    }
+    settle_and_announce(mut slots, mut host, dim, [pos])
+    0i64
+}
+
+/// One static call into the VM, answering what it asks until it returns.
+///
+/// @derived java/lang/reflect/Method.invoke
+priv fn plugin_call(
+    mut host: WorldHost,
+    mut slots: Vec<SessionSlot>,
+    class: str,
+    method: str,
+    descriptor: str,
+    args: [jvm.JvmVal],
+    ops: u64,
+) -> (Option<jvm.JvmVal>, str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let out = host.plugin_vm.call(class, method, descriptor, args, ops)
+    loop {
+        let .Some(question) = host.plugin_vm.request() else { break }
+        let reply = serve_plugin_request(mut host, mut slots, question)
+        out = host.plugin_vm.resume(reply)
+    }
+    out
+}
+
+/// Delivers what plugins said since the last call; console lines go to the server log.
+///
+/// @derived org/bukkit/command/CommandSender.sendMessage
+priv fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+    let said = host.plugin_vm.drain()
+    for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
+        host.plugin_log.push(text.clone())
+    }
+    for log in said.1.view_of() {
+        host.plugin_log.push(log.clone())
+    }
+}
+
+/// A `Host` method answering `String`: "" for success, else why not.
+///
+/// @derived java/lang/String.valueOf
+priv fn plugin_ask(mut host: WorldHost, mut slots: Vec<SessionSlot>, method: str, arg: str) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, arg)]
+    let said = plugin_call(mut host, mut slots, "mchyper/Host", method, "(Ljava/lang/String;)Ljava/lang/String;", args.view_of(), PLUGIN_ENABLE_OPS)
+    if !said.1.is_empty() {
+        return said.1.clone()
+    }
+    match said.0 {
+        .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(host.plugin_vm, id),
+        _ => "",
+    }
+}
+
+/// Loads every loadable plugin (constructor and `onLoad`), then enables them in order, and
+/// records the outcome in `PluginInfo.state`. Returns what to print on the server console.
+///
+/// @derived org/bukkit/craftbukkit/CraftServer.enablePlugins
+pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+    let out: Vec<str> = []
+    if host.plugins.plugins.is_empty() {
+        return out
+    }
+    let jar_dir = host.plugins.dir.clone()
+    let world_dir = host.world_dir.clone()
+    let boot_error = host.plugin_vm.boot(server_dir, jar_dir, world_dir, host.seed.to_i64())
+    host.plugin_vm.started = true
+    if !boot_error.is_empty() {
+        host.plugin_vm.report(mut out, "plugins cannot run: ${boot_error}")
+        for i in 0u64..host.plugins.plugins.len() {
+            host.plugins.plugins[i].state = boot_error.clone()
+        }
+        return out
+    }
+    host.plugin_vm.load_ops(server_dir)
+    // Nobody has joined yet; a plugin may still read and change the world while it enables.
+    let slots: Vec<SessionSlot> = []
+    for i in 0u64..host.plugins.plugins.len() {
+        if !host.plugins.plugins[i].problem.is_empty() {
+            continue
+        }
+        let jar: str = std.path.join(jar_dir, host.plugins.plugins[i].jar_file)
+        let why = plugin_ask(mut host, mut slots, "load", jar)
+        if !why.is_empty() {
+            host.plugins.plugins[i].state = why.clone()
+            let said: str = "plugin ${host.plugins.plugins[i].name} v${host.plugins.plugins[i].version} did not load: ${why}"
+            host.plugin_vm.report(mut out, said)
+        }
+    }
+    for i in 0u64..host.plugins.plugins.len() {
+        if !host.plugins.plugins[i].problem.is_empty() || !host.plugins.plugins[i].state.is_empty() {
+            continue
+        }
+        let name: str = host.plugins.plugins[i].name.clone()
+        let missing: str = for d in host.plugins.plugins[i].depend.view_of() {
+            if !host.plugin_vm.enabled.contains(d) {
+                break d.clone()
+            }
+        } else { "" }
+        let state: str = if !missing.is_empty() {
+            "dependency ${missing} did not enable"
+        } else {
+            enable_plugin(mut host, mut slots, name)
+        }
+        let said: str = "plugin $name v${host.plugins.plugins[i].version}: $state"
+        host.plugin_vm.report(mut out, said)
+        host.plugins.plugins[i].state = move state
+    }
+    out
+}
+
+/// Enables one plugin and says how it went.
+///
+/// @derived org/bukkit/plugin/SimplePluginManager.enablePlugin
+priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let why = plugin_ask(mut host, mut slots, "enable", name)
+    if !why.is_empty() {
+        return why
+    }
+    host.plugin_vm.enabled.insert(name.clone())
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
+    match plugin_call(mut host, mut slots, "mchyper/Host", "listeners", "(Ljava/lang/String;)I", args.view_of(), PLUGIN_COMMAND_OPS).0 {
+        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact and move events only",
+        _ => "enabled",
+    }
+}
+
+/// Disables every enabled plugin, so each `onDisable` can save what it holds; returns what to log.
+///
+/// @derived org/bukkit/craftbukkit/CraftServer.disablePlugins
+pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return [] }
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "stop", "()V", [], PLUGIN_ENABLE_OPS)
+    let drained = host.plugin_vm.drain()
+    for message in drained.0.view_of() {
+        drained.1.push(message.text.clone())
+    }
+    if !ran.1.is_empty() {
+        drained.1.push("disabling plugins failed: ${ran.1}")
+    }
+    host.plugin_vm.enabled.clear()
+    host.plugin_vm.events = 0i32
+    move drained.1
+}
+
+/// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
+///
+/// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent
+priv fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let online = plugin_online(slots)
+    let names: Vec<str> = []
+    for player in online.view_of() {
+        names.push(player.0.clone())
+    }
+    let known = std.mem.replace(mut host.plugin_vm.online, [])
+    for name in known.view_of() {
+        if !names.contains(name.clone()) {
+            let left: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name.clone())]
+            let quit = plugin_call(mut host, mut slots, "mchyper/Host", "quit", "(Ljava/lang/String;)V", left.view_of(), PLUGIN_COMMAND_OPS)
+            if !quit.1.is_empty() {
+                host.plugin_log.push("plugin quit event for $name failed: ${quit.1}")
+            }
+        }
+    }
+    for player in online.view_of() {
+        if !known.contains(player.0.clone()) {
+            let high = java_long(player.1.view_of(), 0u64)
+            let low = java_long(player.1.view_of(), 8u64)
+            let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, player.0), jvm.jval_long(high), jvm.jval_long(low), jvm.jval_int(player.2)]
+            // Known before the event runs, so a listener's own questions find the player.
+            host.plugin_vm.online.push(player.0.clone())
+            let joined = plugin_call(mut host, mut slots, "mchyper/Host", "join", "(Ljava/lang/String;JJI)V", args.view_of(), PLUGIN_COMMAND_OPS)
+            if !joined.1.is_empty() {
+                host.plugin_log.push("plugin join event for ${player.0} failed: ${joined.1}")
+            }
+        }
+    }
+    host.plugin_vm.online = move names
+}
+
+/// One server tick of the plugin scheduler.
+///
+/// @derived org/bukkit/craftbukkit/scheduler/CraftScheduler.mainThreadHeartbeat
+pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.plugin_vm.started { return }
+    plugin_sync_online(mut host, mut slots)
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
+    if ran.0 is .Some(.Int { v }) {
+        host.plugin_vm.events = v
+    }
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() {
+        host.plugin_log.push("plugin scheduler failed: ${ran.1}")
+    }
+}
+
+/// Runs one command line through Bukkit's command map and returns the lines for `sender`, which is `""`
+/// for the console.
+///
+/// @derived org/bukkit/command/PluginCommand.execute
+pub fn plugins_dispatch(mut host: WorldHost, mut slots: Vec<SessionSlot>, sender: str, line: str) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, sender), jvm_heap_string(mut host.plugin_vm, line)]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "dispatch", "(Ljava/lang/String;Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    let drained = host.plugin_vm.drain()
+    if !ran.1.is_empty() {
+        drained.0.push(PluginMessage { target: sender.clone(), text: "An internal error occurred while attempting to perform this command" })
+        drained.1.push("plugin command /${line} failed: ${ran.1}")
+    }
+    for log in drained.1.view_of() {
+        host.plugin_log.push(log.clone())
+    }
+    deliver_plugin_messages(drained.0.view_of(), sender, mut slots)
+}
+
+/// Whether an enabled plugin's VM answers to this command label: `plugin.yml` commands, ones a plugin
+/// registered on the command map while running, and Bukkit's own.
+///
+/// @derived org/bukkit/command/SimpleCommandMap.getCommand
+pub fn plugins_have_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, label: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return false }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, label)]
+    match plugin_call(mut host, mut slots, "mchyper/Host", "knows", "(Ljava/lang/String;)Z", args.view_of(), PLUGIN_COMMAND_OPS).0 {
+        .Some(.Int { v }) => v != 0i32
+        _ => false
+    }
+}
+
+/// Raises one `mchyper/Events` call and delivers what the listeners said. `.None` when it failed, which
+/// is logged.
+///
+/// @derived org/bukkit/plugin/SimplePluginManager.callEvent
+priv fn plugin_fire(
+    mut host: WorldHost,
+    mut slots: Vec<SessionSlot>,
+    method: str,
+    descriptor: str,
+    args: [jvm.JvmVal],
+) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let ran = plugin_call(mut host, mut slots, "mchyper/Events", method, descriptor, args, PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() {
+        host.plugin_log.push("plugin $method event failed: ${ran.1}")
+    }
+    ran.0
+}
+
+/// The chat events; the VM sends the message to whoever the listeners left as viewers.
+///
+/// @derived io/papermc/paper/adventure/ChatProcessor.process
+fn plugin_chat(mut host: WorldHost, mut slots: Vec<SessionSlot>, sender: str, message: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, sender), jvm_heap_string(mut host.plugin_vm, message)]
+    let _void = plugin_fire(mut host, mut slots, "chat", "(Ljava/lang/String;Ljava/lang/String;)V", args.view_of())
+}
+
+/// `PlayerCommandPreprocessEvent`: the line to run, or `.None` when a listener cancelled it.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftPlayer.chat
+fn plugin_command_line(mut host: WorldHost, mut slots: Vec<SessionSlot>, sender: str, line: str) -> Option<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, sender), jvm_heap_string(mut host.plugin_vm, line)]
+    match plugin_fire(mut host, mut slots, "command", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", args.view_of()) {
+        .Some(.Ref { id }) if id != 0u32 => .Some(heap_string_or_empty(host.plugin_vm, id)),
+        .Some(_) => .None,
+        .None => .Some(line.clone()),
+    }
+}
+
+/// `BlockBreakEvent`; false when a listener cancelled it.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+fn plugin_block_break(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm.jval_int(slots[actor_idx].conn.dimension.to_i32()),
+        jvm.jval_int(pos.x),
+        jvm.jval_int(pos.y),
+        jvm.jval_int(pos.z),
+    ]
+    match plugin_fire(mut host, mut slots, "blockBreak", "(Ljava/lang/String;IIII)Z", args.view_of()) {
+        .Some(.Int { v }) => v != 0i32
+        _ => true
+    }
+}
+
+/// `BlockPlaceEvent`, raised with the block in the world; false when it must be taken back.
+///
+/// @derived net/minecraft/world/item/BlockItem.place
+fn plugin_block_place(
+    mut host: WorldHost,
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    against: mc_world.BlockPos,
+    replaced: u16,
+    held: ItemStack,
+) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm.jval_int(slots[actor_idx].conn.dimension.to_i32()),
+        jvm.jval_int(pos.x),
+        jvm.jval_int(pos.y),
+        jvm.jval_int(pos.z),
+        jvm.jval_int(against.x),
+        jvm.jval_int(against.y),
+        jvm.jval_int(against.z),
+        jvm.jval_int(replaced.to_i32()),
+        jvm_heap_string(mut host.plugin_vm, held_key(held)),
+        jvm.jval_int(held.count),
+    ]
+    match plugin_fire(mut host, mut slots, "blockPlace", "(Ljava/lang/String;IIIIIIIILjava/lang/String;I)Z", args.view_of()) {
+        .Some(.Int { v }) => v != 0i32
+        _ => true
+    }
+}
+
+/// The held item's name, `""` for an empty hand.
+///
+/// @derived org/bukkit/inventory/PlayerInventory.getItemInMainHand
+priv fn held_key(held: ItemStack) -> str {
+    if held.is_empty() { "" } else { item_name_1211(held.item_id) }
+}
+
+/// `PlayerInteractEvent` (`action` 0 left-click, 1 right-click block, 2 right-click air). Answers the
+/// `PLUGIN_DENY_*` bits the listeners set.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+fn plugin_interact(
+    mut host: WorldHost,
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    action: i32,
+    pos: mc_world.BlockPos,
+    face: i32,
+) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    let held: ItemStack = if at < slots[actor_idx].conn.hotbar.len() { slots[actor_idx].conn.hotbar[at] } else { ItemStack.empty() }
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm.jval_int(action),
+        jvm.jval_int(slots[actor_idx].conn.dimension.to_i32()),
+        jvm.jval_int(pos.x),
+        jvm.jval_int(pos.y),
+        jvm.jval_int(pos.z),
+        jvm.jval_int(if face >= 0i32 && face < 6i32 { face } else { 1i32 }),
+        jvm_heap_string(mut host.plugin_vm, held_key(held)),
+        jvm.jval_int(held.count),
+    ]
+    match plugin_fire(mut host, mut slots, "interact", "(Ljava/lang/String;IIIIIILjava/lang/String;I)I", args.view_of()) {
+        .Some(.Int { v }) => v
+        _ => 0i32
+    }
+}
+
+/// `PlayerMoveEvent` from where the plugins last saw the player; a cancelled or redirected move is
+/// sent back to the client.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
+fn plugin_move(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let entity: i32 = slots[actor_idx].conn.entity_id
+    let to = PlayerPlace {
+        x: slots[actor_idx].conn.x,
+        y: slots[actor_idx].conn.y,
+        z: slots[actor_idx].conn.z,
+        yaw: slots[actor_idx].conn.yaw,
+        pitch: slots[actor_idx].conn.pitch,
+    }
+    let seen = host.plugin_vm.places.lookup(entity)
+    host.plugin_vm.places.insert(entity, to)
+    let .Some(from) = seen else { return }
+    if from.x == to.x && from.y == to.y && from.z == to.z && from.yaw == to.yaw && from.pitch == to.pitch { return }
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm.jval_double(from.x),
+        jvm.jval_double(from.y),
+        jvm.jval_double(from.z),
+        jvm.jval_float(from.yaw),
+        jvm.jval_float(from.pitch),
+        jvm.jval_double(to.x),
+        jvm.jval_double(to.y),
+        jvm.jval_double(to.z),
+        jvm.jval_float(to.yaw),
+        jvm.jval_float(to.pitch),
+    ]
+    let answer = plugin_fire(mut host, mut slots, "move", "(Ljava/lang/String;DDDFFDDDFF)Ljava/lang/String;", args.view_of())
+    let .Some(.Ref { id }) = answer else { return }
+    if id == 0u32 { return }
+    let said: str = heap_string_or_empty(host.plugin_vm, id)
+    let words = said.split(" ")
+    if words.len() != 5u64 { return }
+    let back = try {
+        PlayerPlace {
+            x: std.num.parse_f64(words[0u64])?,
+            y: std.num.parse_f64(words[1u64])?,
+            z: std.num.parse_f64(words[2u64])?,
+            yaw: std.num.parse_f64(words[3u64])?.to_f32(),
+            pitch: std.num.parse_f64(words[4u64])?.to_f32(),
+        }
+    }
+    let .Ok(end) = back else {
+        host.plugin_log.push("plugin move event answered $said")
+        return
+    }
+    host.plugin_vm.places.insert(entity, end)
+    slots[actor_idx].conn.yaw = end.yaw
+    slots[actor_idx].conn.pitch = end.pitch
+    teleport_player_slot(mut slots, actor_idx, end.x, end.y, end.z, mut host)
+}

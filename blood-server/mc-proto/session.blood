@@ -47,6 +47,8 @@ pub enum ClientAction {
 pub struct ConnState {
     pub id: u64
     pub entity_id: i32
+    /// The face of the last block the player started to dig.
+    pub clicked_face: i32 = 1
     pub phase: ConnPhase
     pub protocol_version: i32
     pub compression_threshold: i32
@@ -838,7 +840,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
         let (packed, p2) = read_u64_be(payload, p1)?
-        let (_face, p3) = read_u8(payload, p2)?
+        let (face, p3) = read_u8(payload, p2)?
+        conn.clicked_face = face.to_i32()
         let (sequence, _p4) = read_varint(payload, p3)?
         let pos = unpack_block_pos_1211(packed)
         if status == 0 {
@@ -1025,6 +1028,39 @@ pub fn split_cmd_tokens(cmd: str) -> Vec<str> {
     out
 }
 
+/// What a right click does to the block itself: its menu, or its own use.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+priv fn use_clicked_block(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    clicked: mc_world.BlockPos,
+    state: u16,
+    sequence: i32,
+    mut host: WorldHost,
+) -> bool needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    open_block_menu(mut slots, actor_idx, clicked, state, sequence, mut host) || try_use_block(mut slots, actor_idx, clicked, state, sequence, mut host) || use_block(mut slots, actor_idx, clicked, state, sequence, mut host)
+}
+
+/// Undoes what the client showed for a use a plugin denied.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+priv fn refuse_item_use(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    clicked: mc_world.BlockPos,
+    face: i32,
+    sequence: i32,
+    host: WorldHost,
+) {
+    reject_block_change(mut slots, actor_idx, clicked, sequence, host)
+    reject_block_change(mut slots, actor_idx, offset_by_face(clicked, face), sequence, host)
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at < slots[actor_idx].conn.hotbar.len() {
+        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    }
+}
+
 /// Executes a player slash command via the unified operator/player command dispatcher.
 /// Returns `true` if visibility sync is needed.
 priv fn handle_slash_command(
@@ -1035,7 +1071,13 @@ priv fn handle_slash_command(
 ) -> bool needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let cfg = ServerConfig.default()
     cfg.max_players = host.max_players
-    let (reply, need_vis) = execute_admin_command(.Some(actor_idx), cmd, cfg, mut slots, mut host)
+    let line: str = cmd.clone()
+    if plugins_hear(host, PLUGIN_EVENT_COMMAND) {
+        let sender: str = slots[actor_idx].conn.username.clone()
+        let .Some(said) = plugin_command_line(mut host, mut slots, sender, cmd) else { return false }
+        line = said
+    }
+    let (reply, need_vis) = execute_admin_command(.Some(actor_idx), line, cfg, mut slots, mut host)
     if reply != "" {
         let pkt = encode_system_chat(reply)
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
@@ -1082,6 +1124,7 @@ pub fn dispatch_client_actions(
                 }
             },
             ClientAction.CheckPortal => {
+                if plugins_hear(host, PLUGIN_EVENT_MOVE) { plugin_move(mut host, mut slots, actor_idx) }
                 if check_player_portal_entry(mut slots, actor_idx, mut host) {
                     need_vis_sync = true
                 }
@@ -1101,6 +1144,10 @@ pub fn dispatch_client_actions(
             ClientAction.ChatMessage { msg } => {
                 let sender: str = slots[actor_idx].conn.username.clone()
                 let _mod_chat = host.mods.fire_chat(sender, msg)
+                if plugins_hear(host, PLUGIN_EVENT_CHAT) {
+                    plugin_chat(mut host, mut slots, sender, msg)
+                    continue
+                }
                 let pkt = encode_system_chat("<$sender> $msg")
                 broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, pkt.view_of())
             },
@@ -1122,6 +1169,10 @@ pub fn dispatch_client_actions(
                 let .Ok(prev_state) = prev_res else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                    continue
+                }
+                if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 0i32, pos, slots[actor_idx].conn.clicked_face) & PLUGIN_DENY_BLOCK) != 0i32 {
+                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
                     continue
                 }
                 if gm == 1 {
@@ -1243,6 +1294,12 @@ pub fn dispatch_client_actions(
                 } else {
                     0
                 }
+                let denied: i32 = if plugins_hear(host, PLUGIN_EVENT_INTERACT) { plugin_interact(mut host, mut slots, actor_idx, 1i32, clicked, face) } else { 0i32 }
+                if (denied & PLUGIN_DENY_ITEM) != 0i32 {
+                    if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && use_clicked_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
+                    refuse_item_use(mut slots, actor_idx, clicked, face, sequence, host)
+                    continue
+                }
                 if held_id0 == ITEM_ENDER_EYE && existing_res is .Ok(ex_st) && mc_world.is_end_portal_frame_state(ex_st) {
                     if try_place_eye_of_ender(mut slots, actor_idx, clicked, sequence, mut host) {
                         continue
@@ -1278,10 +1335,8 @@ pub fn dispatch_client_actions(
                 }
 
                 // A click goes to the block first, unless the player sneaks with something in hand.
-                if existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
-                    if open_block_menu(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
-                    if try_use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
-                    if use_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
+                if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
+                    if use_clicked_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                 }
 
                 place_held_block(mut slots, actor_idx, clicked, face, cursor, sequence, existing_res, mut host)
@@ -1372,6 +1427,12 @@ pub fn dispatch_client_actions(
                 handle_select_trade(mut slots[actor_idx].conn, slot, host)
             },
             ClientAction.UseHeldItem => {
+                let nowhere = mc_world.BlockPos { x: 0, y: 0, z: 0 }
+                if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 2i32, nowhere, 1i32) & PLUGIN_DENY_ITEM) != 0i32 {
+                    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                    if at < slots[actor_idx].conn.hotbar.len() { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
+                    continue
+                }
                 if !open_held_book(mut slots[actor_idx].conn) {
                     let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
                 }
