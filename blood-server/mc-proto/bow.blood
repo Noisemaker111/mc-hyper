@@ -133,6 +133,66 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
     send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_MOTION, motion.view_of())
 }
 
+/// The arrows already in chunk `cp` of the dimension this client has just been sent.
+///
+/// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
+priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+    for i in 0u64..host.mech.arrows.len() {
+        let a: ArrowEntity = host.mech.arrows[i]
+        if a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
+        encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, ENTITY_TYPE_ARROW, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
+        send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    }
+}
+
+/// What `entities/r.x.z.mca` holds for an arrow besides where it is.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.addAdditionalSaveData
+priv fn arrow_tags(a: ArrowEntity) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.with_capacity(8u64)
+    out.push("life", anvil.NbtTag.Short { v: if a.stuck { a.age_ticks.to_i16() } else { 0i16 } })
+    out.push("shake", anvil.NbtTag.Byte { v: 0i8 })
+    out.push("inGround", anvil.NbtTag.Byte { v: if a.stuck { 1i8 } else { 0i8 } })
+    out.push("pickup", anvil.NbtTag.Byte { v: a.pickup.to_i8() })
+    out.push("damage", anvil.NbtTag.Double { v: a.base })
+    out.push("crit", anvil.NbtTag.Byte { v: if a.crit { 1i8 } else { 0i8 } })
+    out.push("PierceLevel", anvil.NbtTag.Byte { v: 0i8 })
+    let item = anvil.NbtCompound.with_capacity(2u64)
+    item.push("id", anvil.NbtTag.String { v: "minecraft:arrow" })
+    item.push("count", anvil.NbtTag.Int { v: 1 })
+    out.push("item", anvil.NbtTag.Compound { compound: move item })
+    out
+}
+
+/// An arrow read back from disk; the block it rests in is just ahead of it.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.readAdditionalSaveData
+priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8) -> ArrowEntity {
+    let yaw: f64 = e.yaw.to_f64() * DEG
+    let pitch: f64 = e.pitch.to_f64() * DEG
+    ArrowEntity {
+        entity_id: id,
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        vx: e.vx,
+        vy: e.vy,
+        vz: e.vz,
+        age_ticks: (pd_int(tags, "life") ?? 0i64).to_u32().to_u16(),
+        active: true,
+        dim,
+        base: pd_float(tags, "damage") ?? 2.0,
+        crit: (pd_int(tags, "crit") ?? 0i64) != 0i64,
+        pickup: (pd_int(tags, "pickup") ?? 0i64).to_u32().to_u8(),
+        stuck: (pd_int(tags, "inGround") ?? 0i64) != 0i64,
+        yaw: e.yaw,
+        pitch: e.pitch,
+        in_x: floor_f64_i32(e.x + std.f64.sin(yaw) * std.f64.cos(pitch) * 0.1),
+        in_y: floor_f64_i32(e.y + std.f64.sin(pitch) * 0.1),
+        in_z: floor_f64_i32(e.z + std.f64.cos(yaw) * std.f64.cos(pitch) * 0.1),
+    }
+}
+
 /// @derived net/minecraft/world/level/ClipContext
 priv fn open_air(host: WorldHost, x: f64, y: f64, z: f64) -> bool {
     let pos = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
@@ -259,6 +319,20 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             }
             a.stuck = true
             a.age_ticks = 0u16
+            // Stock leaves an arrow just short of what it struck.
+            let lo: f64 = 0.0
+            let hi: f64 = 1.0
+            for _ in 0i64..10i64 {
+                let mid: f64 = (lo + hi) / 2.0
+                if open_air(host, a.x + sx * mid, a.y + sy * mid, a.z + sz * mid) { lo = mid } else { hi = mid }
+            }
+            let step: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+            let along: f64 = lo - (if step > 0.0001 { 0.05 / step } else { 0.0 })
+            a.x += sx * along
+            a.y += sy * along
+            a.z += sz * along
+            a.yaw = (std.f64.atan2(a.vx, a.vz) / DEG).to_f32()
+            a.pitch = (std.f64.atan2(a.vy, std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)) / DEG).to_f32()
             a.in_x = floor_f64_i32(nx)
             a.in_y = floor_f64_i32(ny)
             a.in_z = floor_f64_i32(nz)
@@ -267,7 +341,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             a.vz = 0.0
             let stop = encode_set_entity_motion(a.entity_id, 0.0, 0.0, 0.0)
             send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_MOTION, stop.view_of())
-            let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, 0.0f32, 0.0f32, true)
+            let place = encode_teleport_entity(a.entity_id, a.x, a.y, a.z, a.yaw, a.pitch, true)
             send_in_dim(mut slots, a.dim, S2C_TELEPORT_ENTITY, place.view_of())
             return false
         }

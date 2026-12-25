@@ -1330,6 +1330,11 @@ public class StockClient {
     }
 
     static void dumpContainers(BlockPos origin) throws Exception {
+        for (var e : entities.values()) {
+            if (e.type() != EntityType.ARROW) continue;
+            var at = e.at();
+            dumpLines.add(String.format(Locale.ROOT, "arrow %.1f %.1f %.1f", at[0] - origin.getX(), at[1] - origin.getY(), at[2] - origin.getZ()));
+        }
         BlockPos chest = floorAt(origin, 2, 0), furnace = floorAt(origin, 4, 0);
         if (block(chest).is(Blocks.CHEST) && open(chest, MenuType.GENERIC_9x3)) {
             dumpWindow("chest", 27);
@@ -1553,6 +1558,17 @@ public class StockClient {
     /** A lectern, a villager's trade and a torch. */
     static void booksSession() throws Exception {
         BlockPos origin = stage(false);
+        // One arrow into the floor, which has to still be there after the restart.
+        command("give " + NAME + " minecraft:bow 1");
+        command("give " + NAME + " minecraft:arrow 1");
+        pump(500);
+        hold(Math.max(0, hotbarWith(Items.BOW)));
+        // Behind the player, who then walks the other way and never steps on it.
+        look(90, 20);
+        draw();
+        release();
+        check(until(3000, () -> entities.values().stream().anyMatch(e -> e.type() == EntityType.ARROW)), "the arrow flies");
+        pump(1500);
         // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
         command("give " + NAME + " minecraft:lectern 1");
         command("give " + NAME + " minecraft:writable_book 1");

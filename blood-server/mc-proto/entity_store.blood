@@ -25,6 +25,7 @@ priv fn hydrate_disk_entities_into(
     mut drops: ItemDropPool,
     mut preserved_nbt: Map<i32, Vec<u8>>,
     mut books: BookStore,
+    mut mech: MechanicalState,
 ) -> u64 {
     let items_loaded: u64 = 0u64
     for i in 0u64..entities.len() {
@@ -39,6 +40,12 @@ priv fn hydrate_disk_entities_into(
                 preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
             }
             items_loaded += 1u64
+        } else if e.entity_id_str == "minecraft:arrow" {
+            let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
+            let id: i32 = mech.next_entity_id
+            mech.next_entity_id += 1
+            mech.arrows.push(arrow_from_disk(e, root.value, id, dim))
+            preserved_nbt.insert(id, e.raw_compound_nbt.clone())
         } else if dim == DIM_OVERWORLD && mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
             let eid: i32 = mobs.spawn_full(
                 kind,
@@ -95,6 +102,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
                 mut host.drops,
                 mut host.preserved_entity_nbt,
                 mut host.books,
+                mut host.mech,
             )
         }
     }
@@ -110,7 +118,7 @@ pub fn WorldHost.save_entities_mca(
     if host.world_dir == "" {
         return 0u64
     }
-    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 {
+    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 {
         return 0u64
     }
     let saved: u64 = save_entities_in(mut host, DIM_OVERWORLD)?
@@ -151,6 +159,12 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
         let d = host.drops.items[i]
         if d.dimension != dim { continue }
         let cp = entity_chunk(d.x, d.z)
+        if seen.insert(cp) { touched.push(cp) }
+    }
+    for i in 0u64..host.mech.arrows.len() {
+        let a: ArrowEntity = host.mech.arrows[i]
+        if a.dim != dim || a.potion > 0 { continue }
+        let cp = entity_chunk(a.x, a.z)
         if seen.insert(cp) { touched.push(cp) }
     }
     touched
@@ -220,6 +234,32 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             item_id_str: "minecraft:${iname}",
             item_count: d.count,
             item_components: move held,
+            preserved_nbt: move pres,
+        })
+    }
+    for ai in 0u64..host.mech.arrows.len() {
+        let a: ArrowEntity = host.mech.arrows[ai]
+        if a.dim != dim || a.potion > 0 || entity_chunk(a.x, a.z) != cp { continue }
+        let pres: Vec<u8> = []
+        if host.preserved_entity_nbt.get_view(a.entity_id) is .Some(pb) {
+            pres.push_bytes(pb.view_of())
+        }
+        recs.push(mc_world.SaveEntityRecord {
+            entity_id_str: "minecraft:arrow",
+            entity_num: a.entity_id,
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            vx: a.vx,
+            vy: a.vy,
+            vz: a.vz,
+            yaw: a.yaw,
+            pitch: a.pitch,
+            health: 0.0f32,
+            on_ground: a.stuck,
+            item_id_str: "",
+            item_count: 0,
+            extra: arrow_tags(a),
             preserved_nbt: move pres,
         })
     }

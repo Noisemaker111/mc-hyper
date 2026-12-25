@@ -31,7 +31,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `move` | Joins, compares every streamed section of the untouched world, then teleports, walks, sprints and jumps without a correction |
 | `craft` | Uses a chest, sign, crafting table and furnace, then the same restart and reopen |
 | `smith` | Renames and enchants a sword, drops and picks it up and stores it in a chest, then the same restart and reopen |
-| `books` | Reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
+| `books` | Shoots an arrow into the floor, reads a book on a lectern, trades with a villager and places a torch, then the same restart and reopen |
 | `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
 | `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
 | `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
@@ -44,7 +44,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 The comparisons print every line that differs. Fire and random ticks can make a few world sections differ between runs, so read the list rather than the exit code alone.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; arrows are not saved when the server stops; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks.
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks.
 
 ### Books
 
@@ -114,7 +114,7 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `random_ticks.blood` — deterministic zero-alloc Vanilla random block ticks (`randomTickSpeed`, default `3` blocks/section/tick + `/gamerule randomTickSpeed`) driving crop growth (`wheat`, `carrots`, `potatoes`, `beetroots`), farmland hydration, sapling-to-tree growth, grass/mycelium spread & opaque decay, leaf decay (no log within 6 steps through leaves), ice melt near warm light, plus zero-alloc natural `clear`/`rain`/`thunder` weather transitions (`GameEvent 0x22`).
   - `trading_and_stations.blood` — Protocol-767 Villager trading (`Interact` -> `OpenScreen` merchant `type=19` + `MerchantOffers 0x2D` + `SelectTrade 0x2D` + trade execution/XP).
   - `anvil_enchant.blood` — stock anvil combining and enchanting-table offers, seeded like `java.util.Random`.
-  - `bow.blood` — drawing a bow, the arrow's flight in any dimension, what it hurts, sticking in blocks and picking it back up; dispensers shoot the same arrow.
+  - `bow.blood` — drawing a bow, the arrow's flight in any dimension, what it hurts, sticking in blocks and picking it back up; dispensers shoot the same arrow. Arrows in flight and in blocks are saved in `entities/r.x.z.mca` in stock's form and are shown to whoever comes near.
   - `hunger.blood` — the difficulty from `server.properties` and `/difficulty` (sent to clients, saved in `level.dat`; monsters hit harder or softer by it, peaceful removes them), food spent by sprinting, jumping, mining, fighting, taking hits and the hunger effect, healing and starving as stock's `FoodData` does, and `/effect give|clear`.
   - `burning.blood` — fire, soul fire and lava hurt and set a player alight as in stock, the flames are shown to everyone, water puts them out, and fire resistance and `fireDamage` stop the damage.
   - `effects.blood`, `potions.blood` — status effects (their timers, healing and harm, strength, weakness and resistance, saved with the player), splash potions thrown and burst, potions and milk drunk; `/give` takes a potion in `potion_contents`.
