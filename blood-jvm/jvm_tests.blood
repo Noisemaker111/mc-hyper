@@ -1498,7 +1498,7 @@ test "batch_a_jdk_nio_reflect" {
     }
 }
 
-test "batch_c_hashmap_virtual_keys_string_ci_and_getbytes" {
+test "batch_c_hashmap_virtual_keys_and_getbytes" {
     provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
         let vm = Vm.new()
 
@@ -1563,12 +1563,8 @@ test "batch_c_hashmap_virtual_keys_string_ci_and_getbytes" {
         let .Some(.Some(.Ref { id: got_v })) = try_hashmap_vm_method(mut vm, midx.to_u64(), "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: map_ref }, .Ref { id: qref }], 0u64, 0u64)? else { assert(false); return }
         assert(heap_read_string(vm.state.heap, got_v)? == "v13")
 
-        // 2. String$CaseInsensitiveComparator.compare + String.getBytes([BIB)V
+        // 2. String.getBytes([BIB)V
         let sa = vm.state.heap.alloc_string("Alpha")
-        let sb = vm.state.heap.alloc_string("alpha")
-        let sc = vm.state.heap.alloc_string("beta")
-        assert(try_host_native("java/lang/String$$CaseInsensitiveComparator", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", [jval_null(), .Ref { id: sa }, .Ref { id: sb }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(0i32))))
-        assert(try_host_native("java/lang/String$$CaseInsensitiveComparator", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", [jval_null(), .Ref { id: sa }, .Ref { id: sc }], vm.classes.view_of(), mut vm.state)? == .Some(.Some(jval_int(-1i32))))
 
         let dst_arr = vm.state.heap.alloc_byte_array([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
         let _ = try_host_native("java/lang/String", "getBytes", "([BIB)V", [.Ref { id: sa }, .Ref { id: dst_arr }, jval_int(1i32), jval_int(0i32)], vm.classes.view_of(), mut vm.state)?

@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { ACC_NATIVE, parseClass, zipEntries } from "./lib/jvm-gaps-class";
 import { hostBodies, matcher } from "./lib/jvm-gaps-host";
+import { resolvePack } from "./lib/pack";
 
 /** `boot` is each `invokedynamic` or dynamic-constant bootstrap method a jar's classes hold a handle to. */
 interface Scan { refs: string[]; boot: string[]; natives: number; classes: number }
@@ -56,16 +57,17 @@ if (!isMainThread) {
   });
 }
 
-function corpus(): string[] {
+async function corpus(): Promise<string[]> {
   const exposure = "/srv/t3/.mmt/exposure/jars";
   const popular = existsSync(exposure) ? readdirSync(exposure).map((d) => join(exposure, d)) : [];
-  return [join(homedir(), ".mmt/packs/atm10-8.7/server/mods"), ...popular].filter((d) => existsSync(d));
+  const pack = join(await resolvePack("atm10-8.7"), "mods"); // pinned in tools/manifest.toml
+  return [pack, ...popular].filter((d) => existsSync(d));
 }
 
 async function main() {
   const started = performance.now();
   const root = resolve(import.meta.dirname, "..");
-  const dirs = process.argv.length > 2 ? process.argv.slice(2) : corpus();
+  const dirs = process.argv.length > 2 ? process.argv.slice(2) : await corpus();
   // The same file name in two folders is the same build of a mod.
   const jars = new Map<string, string>();
   for (const d of dirs) for (const f of readdirSync(d)) if (f.endsWith(".jar")) jars.set(f, join(d, f));
@@ -103,7 +105,7 @@ async function main() {
   })));
 
   const jvm = join(root, "blood-jvm");
-  const host = hostBodies(readdirSync(jvm).filter((f) => f.endsWith(".blood") && !f.endsWith("_tests.blood")).sort()
+  const host = hostBodies(readdirSync(jvm).filter((f) => f.endsWith(".blood") && f !== ".blood" && !f.endsWith("_tests.blood")).sort()
     .map((f) => ({ file: f, text: readFileSync(join(jvm, f), "utf8") })));
   const answers = matcher(host.methods);
   const counts = new Map<string, number>();
