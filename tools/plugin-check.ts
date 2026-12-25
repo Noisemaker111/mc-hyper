@@ -58,10 +58,15 @@ try {
   const chat = (joined.systemChat ?? []).join("\n");
   if (!chat.includes("Welcome to the server ")) throw new Error(`the join event sent no welcome: ${JSON.stringify(chat)}`);
   if (!chat.includes("do not have permission")) throw new Error(`a non-op player's vault-info said ${JSON.stringify(chat)}`);
+  // The tick after the player leaves delivers the quit event.
+  for (let i = 0; i < 200 && !(await rcon.cmd("list")).startsWith("There are 0"); i++);
+  await rcon.cmd("list");
   await rcon.cmd("stop");
   rcon.close();
   const code = await child.exited;
   if (code !== 0) throw new Error(`server stopped with ${code}`);
+  const failed = log.split("\n").find((line) => /plugin (join|quit) event for .* failed|Could not pass event/.test(line));
+  if (failed) throw new Error(failed);
   console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op got Welcome Message's greeting and was refused (server ready in ${readyS} s)`);
 } catch (error) {
   console.error(log.slice(-4000));
