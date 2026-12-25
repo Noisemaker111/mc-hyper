@@ -296,6 +296,11 @@ priv fn try_callback_host_native_c(
         let cr = jval_as_ref(call_args[0u64])?
         if cr != 0u32 && vm.state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ClassObj { idx: ci } {
             let cn = vm.state.heap.class_objs.view_of()[ci.to_u64()].clone()
+            // Off a module path, a class a Java loader defined is in that loader's unnamed module, and
+            // `ResourceBundle` and friends ask the module for the loader.
+            if !vm.classpath.module_launch && vm.state.handle_loader.lookup(cn) is .Some(loader) && is_custom_loader(vm, loader) {
+                return .Some(invoke_receiver_dispatch(mut vm, "getUnnamedModule", "()Ljava/lang/Module;", [.Ref { id: loader }], sp + call_args.len(), next_local_base)?)
+            }
             if vm.pack_module_of(cn) is .Some(mref) {
                 vm.state.native_calls += 1u64
                 return .Some(.Some(.Ref { id: mref }))

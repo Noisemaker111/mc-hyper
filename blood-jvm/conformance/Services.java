@@ -33,15 +33,31 @@ public class Services {
         }
     }
 
+    /** A class its own loader defined, asking for that loader's resources as `ResourceBundle` does: by module. */
+    public static class Bundled implements java.util.function.Supplier<String> {
+        public String get() {
+            var module = getClass().getModule();
+            return (module.getClassLoader() == getClass().getClassLoader()) + " " + module.isNamed()
+                    + " " + java.util.ResourceBundle.getBundle("own", java.util.Locale.ROOT).getString("word");
+        }
+    }
+
     /** What a plugin's loader does with its own jar, which the class path does not hold. */
     static String ownResource() throws Exception {
         Path jar = Files.createTempFile("own", ".jar");
         try (var out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))) {
             out.putNextEntry(new java.util.zip.ZipEntry("own.txt"));
             out.write("own".getBytes());
+            out.putNextEntry(new java.util.zip.ZipEntry("own.properties"));
+            out.write("word=bundled".getBytes());
+            out.putNextEntry(new java.util.zip.ZipEntry("Services$Bundled.class"));
+            try (var bytes = Services.class.getResourceAsStream("Services$Bundled.class")) {
+                out.write(bytes.readAllBytes());
+            }
         }
-        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}); InputStream in = loader.getResourceAsStream("own.txt")) {
-            return in == null ? "missing" : new String(in.readAllBytes());
+        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}, null); InputStream in = loader.getResourceAsStream("own.txt")) {
+            var bundled = (java.util.function.Supplier<?>) loader.loadClass("Services$Bundled").getDeclaredConstructor().newInstance();
+            return (in == null ? "missing" : new String(in.readAllBytes())) + " " + bundled.get();
         } finally {
             Files.delete(jar);
         }
