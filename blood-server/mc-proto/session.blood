@@ -330,8 +330,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let offhand = false
         if payload.len() > 0u64 {
             let (hand, p1) = read_varint(payload, 0u64)?
-            let (_seq, _end) = read_varint(payload, p1)?
+            let (_seq, p2) = read_varint(payload, p1)?
             offhand = hand == 1
+            // The use carries where the player looks as they make it.
+            let (yaw, p3) = read_f32_be(payload, p2)?
+            let (pitch, _end) = read_f32_be(payload, p3)?
+            conn.yaw = yaw
+            conn.pitch = pitch
         }
         actions.push(ClientAction.UseHeldItem { offhand })
     } else if packet_id == C2S_KEEP_ALIVE {
@@ -930,6 +935,7 @@ pub fn dispatch_client_actions(
                     continue
                 }
                 slots[actor_idx].conn.using_offhand = offhand
+                if use_bucket(mut slots, actor_idx, mut host) { continue }
                 if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !use_crossbow(mut slots, actor_idx, mut host) && !start_trident(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
                     if !start_consume(mut slots[actor_idx].conn) {
                         let _ = throw_potion(mut slots, actor_idx, mut host)

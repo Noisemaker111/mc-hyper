@@ -1,0 +1,122 @@
+/// Buckets used on what the player looks at: filled from a source or a waterlogged block, emptied
+/// onto the face clicked. The client sends only "use item"; the server finds the block itself.
+namespace mc_proto
+
+/// Where a player's look first meets a block, and the cell before it.
+///
+/// @derived net/minecraft/world/level/ClipContext
+@derive(Copy)
+priv struct Looked {
+    priv at: mc_world.BlockPos
+    priv before: mc_world.BlockPos
+}
+
+/// Walks the line of sight cell by cell to the first block that stops it: anything but air and
+/// flowing fluid, and source fluid too when `sources` asks.
+///
+/// @derived net/minecraft/world/item/Item.getPlayerPOVHitResult
+priv fn looked_at(conn: ConnState, host: WorldHost, dim: u8, sources: bool) -> Option<Looked> {
+    let reach: f64 = if conn.game_mode == 1 { 5.0 } else { 4.5 }
+    let eye: f64 = conn.y + if conn.sneaking { 1.27 } else { 1.62 }
+    let yaw: f64 = conn.yaw.to_f64() * 0.017453292519943295
+    let pitch: f64 = conn.pitch.to_f64() * 0.017453292519943295
+    let level: f64 = std.f64.cos(pitch)
+    let (dx, dy, dz): (f64, f64, f64) = (0.0 - std.f64.sin(yaw) * level, 0.0 - std.f64.sin(pitch), std.f64.cos(yaw) * level)
+    let before = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(eye), z: floor_f64_i32(conn.z) }
+    // Short steps: a corner cut finer than this is not a cell anyone aims at.
+    let gone: f64 = 0.0
+    while gone <= reach {
+        let at = mc_world.BlockPos { x: floor_f64_i32(conn.x + dx * gone), y: floor_f64_i32(eye + dy * gone), z: floor_f64_i32(conn.z + dz * gone) }
+        let state: u16 = block_or_air_in(host, dim, at)
+        let stops: bool = if mc_world.is_fluid_state(state) { sources && is_source(state) } else { !mc_world.is_air_state(state) }
+        if stops { return .Some(Looked { at, before }) }
+        if at != before {
+            // A diagonal step goes through a face: the cell before shares one with the hit.
+            before = at
+        }
+        gone += 0.01
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/BlockGetter.getBlockState
+priv fn block_or_air_in(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
+    if (try host.get_block_in_dim(dim, pos)) is .Ok(state) { state } else { mc_world.AIR_STATE }
+}
+
+/// @derived net/minecraft/world/level/material/FluidState.isSource
+priv fn is_source(state: u16) -> bool {
+    state == mc_world.WATER_STATE || state == mc_world.LAVA_STATE
+}
+
+/// Puts `state` at `pos` for everyone and wakes what is around it.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn change_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
+    let .Ok(old) = try host.set_block_in_dim(dim, pos, state) else { return false }
+    broadcast_block_update_in_dim(mut slots, dim, pos, state)
+    settle_change(mut host, dim, pos, old, state)
+    true
+}
+
+/// Swaps the bucket in hand for `made`, keeping the rest of a stack of empty ones.
+///
+/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
+priv fn fill_hand(mut slots: Vec<SessionSlot>, who: u64, at: u64, made: i32, mut host: WorldHost) {
+    if slots[who].conn.game_mode == 1 { return }
+    if slots[who].conn.hotbar[at].count > 1 {
+        slots[who].conn.hotbar[at].count -= 1
+        let _ = hotbar_add_stack(mut slots[who].conn.hotbar, ItemStack { item_id: made, count: 1 })
+        sync_inventory(mut slots[who].conn, host)
+    } else {
+        slots[who].conn.hotbar[at] = ItemStack { item_id: made, count: 1 }
+        sync_hotbar_slot(mut slots[who].conn, at, host.books)
+    }
+}
+
+/// Uses the bucket in hand on what the player looks at; false when the hand holds none.
+///
+/// @derived net/minecraft/world/item/BucketItem.use
+pub fn use_bucket(mut slots: Vec<SessionSlot>, who: u64, mut host: WorldHost) -> bool {
+    let at: u64 = slots[who].conn.held_slot.to_u64()
+    if at >= slots[who].conn.hotbar.len() || slots[who].conn.game_mode == 3 || slots[who].conn.hotbar[at].is_empty() { return false }
+    let held: i32 = slots[who].conn.hotbar[at].item_id
+    if held != ITEM_BUCKET && held != ITEM_WATER_BUCKET && held != ITEM_LAVA_BUCKET { return false }
+    let dim: u8 = slots[who].conn.dimension
+    let .Some(hit) = looked_at(slots[who].conn, host, dim, held == ITEM_BUCKET) else { return true }
+    let state: u16 = block_or_air_in(host, dim, hit.at)
+    let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
+    if held == ITEM_BUCKET {
+        if is_source(state) {
+            let made: i32 = if state == mc_world.WATER_STATE { ITEM_WATER_BUCKET } else { ITEM_LAVA_BUCKET }
+            if change_block(mut slots, mut host, dim, hit.at, mc_world.AIR_STATE) { fill_hand(mut slots, who, at, made, mut host) }
+        } else if wet {
+            let dried: u16 = worldgen.state_with_prop_1211(state, "waterlogged", "false")
+            if change_block(mut slots, mut host, dim, hit.at, dried) { fill_hand(mut slots, who, at, ITEM_WATER_BUCKET, mut host) }
+        }
+        return true
+    }
+    let water: bool = held == ITEM_WATER_BUCKET
+    // Water soaks into a block that can hold it; otherwise it goes where the face clicked looks.
+    let soaks: bool = water && worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "false"
+    let target: mc_world.BlockPos = if soaks || is_replaceable_state(state) { hit.at } else { hit.before }
+    let there: u16 = block_or_air_in(host, dim, target)
+    let made: u16 = if soaks {
+        worldgen.state_with_prop_1211(state, "waterlogged", "true")
+    } else if water && dim == DIM_NETHER {
+        mc_world.AIR_STATE // water boils away
+    } else if water {
+        mc_world.WATER_STATE
+    } else {
+        mc_world.LAVA_STATE
+    }
+    if !soaks && !is_replaceable_state(there) { return true }
+    // A plant or the like in the way breaks and drops first.
+    if !soaks && !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) {
+        host.swap_dim(dim)
+        break_block(mut host, target, there, true)
+        host.swap_dim(dim)
+    }
+    if change_block(mut slots, mut host, dim, target, made) { fill_hand(mut slots, who, at, ITEM_BUCKET, mut host) }
+    true
+}
