@@ -29,7 +29,7 @@ priv const PUSH_BLOCK: u16 = 2
 priv const PUSH_ONLY: u16 = 4
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getPistonPushReaction
-priv fn push_reaction(state: u16) -> u16 { (update_facts(state) >> 6u16) & 7u16 }
+priv fn push_reaction(host: WorldHost, state: u16) -> u16 { (state_acts(host.books.pack.facts, state) >> 6u16) & 7u16 }
 
 /// @derived net/minecraft/world/level/Level.getBlockEntity
 priv fn moving_at(host: WorldHost, pos: mc_world.BlockPos) -> Option<u64> {
@@ -102,16 +102,16 @@ priv fn check_piston(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isPushable
-priv fn can_push(state: u16, pos: mc_world.BlockPos, way: u64, breaks_too: bool, facing: u64) -> bool {
+priv fn can_push(host: WorldHost, state: u16, pos: mc_world.BlockPos, way: u64, breaks_too: bool, facing: u64) -> bool {
     if pos.y < mc_world.CHUNK_MIN_Y || pos.y > mc_world.CHUNK_MAX_Y { return false }
     if mc_world.is_air_state(state) { return true }
     if way == DOWN && pos.y == mc_world.CHUNK_MIN_Y || way == UP && pos.y == mc_world.CHUNK_MAX_Y { return false }
-    let facts: u16 = update_facts(state)
+    let facts: u16 = state_acts(host.books.pack.facts, state)
     if update_kind(state) == ACTS_PISTON { return !is_on(state, "extended") }
     let name: str = worldgen.state_id_to_block_name_1211(state)
     if name == "minecraft:obsidian" || name == "minecraft:crying_obsidian" || name == "minecraft:respawn_anchor" || name == "minecraft:reinforced_deepslate" { return false }
     if facts & 512u16 != 0u16 { return false }
-    let reaction: u16 = push_reaction(state)
+    let reaction: u16 = push_reaction(host, state)
     if reaction == PUSH_BLOCK { return false }
     if reaction == PUSH_DESTROY { return breaks_too }
     if reaction == PUSH_ONLY { return way == facing }
@@ -134,8 +134,8 @@ priv fn resolve_push(host: WorldHost, mut push: Push, extending: bool) -> bool {
     let start: mc_world.BlockPos = step(push.pos, push.facing)
     if !extending { start = step(start, push.facing) }
     let state: u16 = get_block_or_air(host, start)
-    if !can_push(state, start, push.way, false, push.facing) {
-        if !extending || push_reaction(state) != PUSH_DESTROY { return false }
+    if !can_push(host, state, start, push.way, false, push.facing) {
+        if !extending || push_reaction(host, state) != PUSH_DESTROY { return false }
         push.breaks.push(start)
         return true
     }
@@ -157,7 +157,7 @@ priv fn sticks(a: u16, b: u16) -> bool { (is_sticky(a) || is_sticky(b)) && !(is_
 /// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.addBlockLine
 priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, toward: u64) -> bool {
     let state: u16 = get_block_or_air(host, start)
-    if mc_world.is_air_state(state) || !can_push(state, start, push.way, false, toward) || start == push.pos || push.moves.contains(start) { return true }
+    if mc_world.is_air_state(state) || !can_push(host, state, start, push.way, false, toward) || start == push.pos || push.moves.contains(start) { return true }
     if push.moves.len() + 1u64 > PISTON_PUSH_LIMIT { return false }
     // What sticks along behind it comes too.
     let back: u64 = opposite(push.way)
@@ -166,7 +166,7 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
         let at: mc_world.BlockPos = step(line[line.len() - 1u64], back)
         let before: u16 = state
         state = get_block_or_air(host, at)
-        if mc_world.is_air_state(state) || !sticks(before, state) || !can_push(state, at, push.way, false, back) || at == push.pos { break }
+        if mc_world.is_air_state(state) || !sticks(before, state) || !can_push(host, state, at, push.way, false, back) || at == push.pos { break }
         line.push(at)
         if line.len() + push.moves.len() > PISTON_PUSH_LIMIT { return false }
     }
@@ -193,8 +193,8 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
         }
         let ahead: u16 = get_block_or_air(host, at)
         if mc_world.is_air_state(ahead) { return true }
-        if !can_push(ahead, at, push.way, true, push.way) || at == push.pos { return false }
-        if push_reaction(ahead) == PUSH_DESTROY {
+        if !can_push(host, ahead, at, push.way, true, push.way) || at == push.pos { return false }
+        if push_reaction(host, ahead) == PUSH_DESTROY {
             push.breaks.push(at)
             return true
         }
@@ -267,8 +267,8 @@ priv fn piston_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, wh
         dropped = true
     }
     if !dropped {
-        if sticky && what == 1 && !mc_world.is_air_state(pulled) && can_push(pulled, far, opposite(facing), false, facing)
-            && (push_reaction(pulled) == 0u16 || update_kind(pulled) == ACTS_PISTON) {
+        if sticky && what == 1 && !mc_world.is_air_state(pulled) && can_push(host, pulled, far, opposite(facing), false, facing)
+            && (push_reaction(host, pulled) == 0u16 || update_kind(pulled) == ACTS_PISTON) {
             let _ = move_blocks(mut host, pos, facing, sticky, false)
         } else {
             let _ = put_state(mut host, front, fluid_left(host, front), 3u32)

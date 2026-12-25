@@ -136,13 +136,13 @@ fn peek(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 {
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
-fn sturdy(state: u16, face: u64) -> bool { fact(state, face) }
+fn sturdy(host: WorldHost, state: u16, face: u64) -> bool { fact(host, state, face) }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
-priv fn fact(state: u16, bit: u64) -> bool { (shape_facts_1211(state) >> bit) & 1u64 == 1u64 }
+priv fn fact(host: WorldHost, state: u16, bit: u64) -> bool { (state_links(host.books.pack.facts, state) >> bit) & 1u64 == 1u64 }
 
 /// @derived net/minecraft/world/level/block/Block
-priv fn kind_of(state: u16) -> u64 { (shape_facts_1211(state) >> FACT_KIND) & 15u64 }
+priv fn kind_of(state: u16) -> u64 { if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { (shape_facts_1211(state) >> FACT_KIND) & 15u64 } else { 0u64 } }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
 priv fn shape_prop(state: u16, key: str) -> str { worldgen.state_get_prop_1211(state, key) ?? "" }
@@ -165,7 +165,7 @@ priv fn cross_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
     let out: u16 = state
     for dir in NORTH..(EAST + 1u64) {
         if from == NO_SIDE || from == dir {
-            out = with_flag(out, side_name(dir), fact(peek(host, dim, step(pos, dir)), group + dir - NORTH))
+            out = with_flag(out, side_name(dir), fact(host, peek(host, dim, step(pos, dir)), group + dir - NORTH))
         }
     }
     out
@@ -181,18 +181,18 @@ priv fn wall_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16,
     for i in 0u64..4u64 {
         let dir: u64 = NORTH + i
         linked[i] = if from == NO_SIDE || from == dir {
-            fact(peek(host, dim, step(pos, dir)), FACT_WALL + i)
+            fact(host, peek(host, dim, step(pos, dir)), FACT_WALL + i)
         } else {
             shape_prop(state, side_name(dir)) != "none"
         }
-        tall[i] = linked[i] && fact(above, FACT_COVERS_SIDE + i)
+        tall[i] = linked[i] && fact(host, above, FACT_COVERS_SIDE + i)
         out = shape_with(out, side_name(dir), if !linked[i] { "none" } else if tall[i] { "tall" } else { "low" })
     }
-    with_flag(out, "up", wall_post(above, linked, tall))
+    with_flag(out, "up", wall_post(host, above, linked, tall))
 }
 
 /// @derived net/minecraft/world/level/block/WallBlock.shouldRaisePost
-priv fn wall_post(above: u16, linked: [bool; 4], tall: [bool; 4]) -> bool {
+priv fn wall_post(host: WorldHost, above: u16, linked: [bool; 4], tall: [bool; 4]) -> bool {
     if kind_of(above) == KIND_WALL && shape_prop(above, "up") == "true" { return true }
     let n: bool = !linked[0u64]
     let s: bool = !linked[1u64]
@@ -200,7 +200,7 @@ priv fn wall_post(above: u16, linked: [bool; 4], tall: [bool; 4]) -> bool {
     let e: bool = !linked[3u64]
     if (n && s && w && e) || n != s || w != e { return true }
     if (tall[0u64] && tall[1u64]) || (tall[2u64] && tall[3u64]) { return false }
-    fact(above, FACT_POST_OVERRIDE) || fact(above, FACT_COVERS_POST)
+    fact(host, above, FACT_POST_OVERRIDE) || fact(host, above, FACT_COVERS_POST)
 }
 
 /// @derived net/minecraft/world/level/block/StairBlock.canTakeShape
@@ -234,13 +234,13 @@ priv fn stair_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
 priv fn wire_side(host: WorldHost, dim: u8, pos: mc_world.BlockPos, dir: u64, open_above: bool) -> str {
     let at: mc_world.BlockPos = step(pos, dir)
     let state: u16 = peek(host, dim, at)
-    if open_above && (fact(state, FACT_TRAPDOOR) || fact(state, FACT_WIRE_FLOOR))
-        && fact(peek(host, dim, step(at, UP)), FACT_WIRE_ABOVE) {
+    if open_above && (fact(host, state, FACT_TRAPDOOR) || fact(host, state, FACT_WIRE_FLOOR))
+        && fact(host, peek(host, dim, step(at, UP)), FACT_WIRE_ABOVE) {
         // Bits 2..5 are the neighbour's side faces; the one facing the wire is the opposite one.
-        return if fact(state, opposite(dir)) { "up" } else { "side" }
+        return if fact(host, state, opposite(dir)) { "up" } else { "side" }
     }
-    if fact(state, FACT_WIRE + dir - NORTH) { return "side" }
-    if !fact(state, FACT_CONDUCTOR) && fact(peek(host, dim, step(at, DOWN)), FACT_WIRE_ABOVE) { return "side" }
+    if fact(host, state, FACT_WIRE + dir - NORTH) { return "side" }
+    if !fact(host, state, FACT_CONDUCTOR) && fact(host, peek(host, dim, step(at, DOWN)), FACT_WIRE_ABOVE) { return "side" }
     "none"
 }
 
@@ -252,7 +252,7 @@ priv fn wire_is_dot(state: u16) -> bool {
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.getConnectionState
 priv fn wire_connections(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> u16 {
     let was_dot: bool = wire_is_dot(state)
-    let open_above: bool = !fact(peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
+    let open_above: bool = !fact(host, peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
     let out: u16 = state
     for dir in NORTH..(EAST + 1u64) {
         out = shape_with(out, side_name(dir), wire_side(host, dim, pos, dir, open_above))
@@ -279,7 +279,7 @@ priv fn wire_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16,
     if from == DOWN { return state }
     if from == NO_SIDE { return wire_connections(host, dim, pos, wire_cross(state)) }
     if from == UP { return wire_connections(host, dim, pos, state) }
-    let open_above: bool = !fact(peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
+    let open_above: bool = !fact(host, peek(host, dim, step(pos, UP)), FACT_CONDUCTOR)
     let side: str = wire_side(host, dim, pos, from, open_above)
     let was: str = shape_prop(state, side_name(from))
     let cross: bool = shape_prop(state, "north") != "none" && shape_prop(state, "south") != "none"
@@ -343,10 +343,10 @@ priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64
     let low_left: u16 = peek(host, dim, step(pos, left))
     let low_right: u16 = peek(host, dim, step(pos, right))
     let weight: i32 = 0i32
-    if fact(low_left, FACT_FULL) { weight -= 1i32 }
-    if fact(peek(host, dim, step(above, left)), FACT_FULL) { weight -= 1i32 }
-    if fact(low_right, FACT_FULL) { weight += 1i32 }
-    if fact(peek(host, dim, step(above, right)), FACT_FULL) { weight += 1i32 }
+    if fact(host, low_left, FACT_FULL) { weight -= 1i32 }
+    if fact(host, peek(host, dim, step(above, left)), FACT_FULL) { weight -= 1i32 }
+    if fact(host, low_right, FACT_FULL) { weight += 1i32 }
+    if fact(host, peek(host, dim, step(above, right)), FACT_FULL) { weight += 1i32 }
     let door_left: bool = kind_of(low_left) == KIND_DOOR && shape_prop(low_left, "half") == "lower"
     let door_right: bool = kind_of(low_right) == KIND_DOOR && shape_prop(low_right, "half") == "lower"
     if (door_left && !door_right) || weight > 0i32 { return "right" }
@@ -361,8 +361,8 @@ priv fn gate_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16,
     let across: u64 = clockwise(side_of(shape_prop(state, "facing")))
     if from != NO_SIDE && (from < NORTH || !same_axis(across, from)) { return state }
     let side: u64 = if from == NO_SIDE { across } else { from }
-    let walled: bool = fact(peek(host, dim, step(pos, side)), FACT_WALL_TAG)
-        || fact(peek(host, dim, step(pos, opposite(side))), FACT_WALL_TAG)
+    let walled: bool = fact(host, peek(host, dim, step(pos, side)), FACT_WALL_TAG)
+        || fact(host, peek(host, dim, step(pos, opposite(side))), FACT_WALL_TAG)
     with_flag(state, "in_wall", walled)
 }
 
@@ -438,7 +438,7 @@ pub fn placed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
 /// @derived net/minecraft/world/level/block/DoorBlock.useWithoutItem
 pub fn try_use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
     let kind: u64 = kind_of(state)
-    let opens: bool = fact(state, FACT_HAND_OPENS)
+    let opens: bool = fact(host, state, FACT_HAND_OPENS)
     if !opens && kind != KIND_BED && kind != KIND_EMPTY_POT { return false }
     let dim: u8 = slots[actor_idx].conn.dimension
     if opens {

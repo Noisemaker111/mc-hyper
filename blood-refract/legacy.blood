@@ -247,12 +247,30 @@ pub fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     emit(t.client, mut s, true, "play", "open_window", d, root)
 }
 
+/// The numeric block an event of a 1.21.1 block belongs to, or 0 where the old game has no such block.
+priv fn legacy_event_block(registry: i64) -> i64 {
+    if registry == 102 { return 25 } // note block
+    if registry == 121 { return 29 } // sticky piston
+    if registry == 128 { return 33 } // piston
+    if registry == 175 { return 52 } // spawner
+    if registry == 177 { return 54 } // chest
+    if registry == 344 { return 130 } // ender chest
+    if registry == 411 { return 146 } // trapped chest
+    if registry == 603 { return 209 } // end gateway
+    if registry == 613 { return 229 } // the plain shulker box is the old purple one
+    if registry >= 614 && registry <= 629 { return registry - 395 } // the dyed ones, white to black
+    0
+}
+
+/// Packets these releases read as the server writes them.
 priv fn plain(name: str) -> bool {
     let list = [
         "keep_alive", "position", "unload_chunk", "entity_destroy", "rel_entity_move", "entity_move_look",
         "entity_look", "entity_teleport", "entity_head_rotation", "entity_velocity", "entity_status",
         "collect", "close_window", "kick_disconnect", "update_health", "experience", "abilities",
         "held_item_slot", "update_time", "spawn_position", "spawn_entity_experience_orb", "playerlist_header",
+        "entity_effect", "remove_entity_effect", "animation", "block_break_animation", "set_passengers",
+        "camera", "vehicle_move",
     ]
     for i in 0..list.len() {
         if list[i] == name { return true }
@@ -372,7 +390,13 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "world_event" {
         if d.num(root, "effectId") == 2001 { d.set_int(root, "data", block_data(t.block(d.num(root, "data")))) }
         emit(t.client, mut s, true, "play", name, d, root)
-    } else if name == "block_action" || name == "tile_entity_data" {
+    } else if name == "block_action" {
+        // The old game hands the event to whatever block stands there, if it is the block named.
+        let block = legacy_event_block(d.num(root, "blockId"))
+        if block == 0 { s.drop_packet(name); return }
+        d.set_int(root, "blockId", block)
+        emit(t.client, mut s, true, "play", name, d, root)
+    } else if name == "tile_entity_data" {
         s.drop_packet(name)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {

@@ -47,7 +47,7 @@ writeFileSync(tagFile, [...new Bun.Glob("**/*.json").scanSync({ cwd: tagRoot })]
 const java = Bun.spawnSync(["java", "-cp", classpath, join(import.meta.dir, "Items.java"), tagFile], { cwd: s.dir });
 if (java.exitCode !== 0) throw new Error(`Items.java failed:\n${java.stderr}`);
 const facts = new Map<string, number[][]>();
-for (const [, what, rest] of java.stdout.toString().matchAll(/(?:^|STDOUT\]: )(fuel|remainder|enchantability|dye|banner|banner_pattern|brew|conductor|lid|wear|repair|potion_mix|container_mix|color|banner_color|shulker|stew) ([\d ]+)$/gm)) {
+for (const [, what, rest] of java.stdout.toString().matchAll(/(?:^|STDOUT\]: )(fuel|remainder|enchantability|dye|banner|banner_pattern|brew|lid|wear|repair|potion_mix|container_mix|color|banner_color|shulker|stew) ([\d ]+)$/gm)) {
   if (!facts.has(what)) facts.set(what, []);
   facts.get(what)!.push(rest.split(" ").map(Number));
 }
@@ -249,8 +249,6 @@ out += itemLists("BANNER_PATTERN_ITEMS", fact("banner_pattern").map((x) => x[0])
 out += itemLists("DAMAGEABLE_ITEMS", [...items].filter(([name]) => report("items.json")[name].components["minecraft:max_damage"] !== undefined).map((x) => x[1]), "net/minecraft/world/inventory/GrindstoneMenu.mayPlace");
 out += itemLists("BREW_INGREDIENT_ITEMS", fact("brew").map((x) => x[0]), "net/minecraft/world/inventory/BrewingStandMenu.quickMoveStack");
 out += itemLists("BEACON_PAYMENT_ITEMS", tag("minecraft:beacon_payment_items"), "net/minecraft/world/inventory/BeaconMenu.quickMoveStack");
-const conductor = "net/minecraft/world/level/block/ChestBlock.isChestBlockedAt";
-out += array("CONDUCTOR_LO", "u16", fact("conductor").map((x) => x[0]), conductor) + array("CONDUCTOR_HI", "u16", fact("conductor").map((x) => x[1]), conductor);
 const lid = "net/minecraft/world/level/block/ShulkerBoxBlock.canOpen";
 out += array("LID_LO", "u16", fact("lid").map((x) => x[0]), lid) + array("LID_HI", "u16", fact("lid").map((x) => x[1]), lid);
 out += array("LID_STOPS", "u8", fact("lid").map((x) => x[2]), lid);

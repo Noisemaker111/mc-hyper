@@ -103,19 +103,6 @@ public class Items {
                 }
             }
         }
-        // ChestBlock.isChestBlockedAt: a full block that conducts redstone keeps a lid shut.
-        int lo = -1, last = -1;
-        for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
-            int at = Block.getId(state);
-            if (state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
-                if (lo < 0) lo = at;
-                last = at;
-            } else if (lo >= 0) {
-                System.out.println("conductor " + lo + " " + last);
-                lo = -1;
-            }
-        }
-        if (lo >= 0) System.out.println("conductor " + lo + " " + last);
         // ShulkerBoxBlock.canOpen: the lid sweeps the near half of the cell it opens into. One bit
         // per facing that the state there would stop, in the block report's order.
         Direction[] facings = { Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST, Direction.UP, Direction.DOWN };

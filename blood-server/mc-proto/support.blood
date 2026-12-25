@@ -5,6 +5,15 @@
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
 namespace mc_proto
 
+/// Whether `beside` will do. A mod's block does where any sturdy face would, which plain stone shows; what only grows on
+/// some blocks is not asked of it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
+priv fn side_supports(host: WorldHost, at: u64, side: u64, beside: u16) -> bool {
+    if beside.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return support_allows_1211(at, beside) }
+    support_allows_1211(at, mc_world.STONE_STATE) && sturdy(host, beside, side ^ 1u64)
+}
+
 /// Whether `state` can stay at `pos` with the neighbours it has.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
@@ -12,7 +21,8 @@ pub fn supported_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
     if reach_survives(host, dim, pos, state) is .Some(stays) { return stays }
     let (first, end) = support_rule_1211(state)
     for at in first..end {
-        if !support_allows_1211(at, peek(host, dim, step(pos, support_side_1211(at)))) { return false }
+        let side: u64 = support_side_1211(at)
+        if !side_supports(host, at, side, peek(host, dim, step(pos, side))) { return false }
     }
     true
 }
@@ -55,7 +65,7 @@ priv fn can_hang(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -
         if wall_hanging(other) {
             let theirs: str = worldgen.state_get_prop_1211(other, "facing") ?? ""
             if (theirs == "north" || theirs == "south") == along_x { return true }
-        } else if sturdy(other, side ^ 1u64) {
+        } else if sturdy(host, other, side ^ 1u64) {
             return true
         }
     }

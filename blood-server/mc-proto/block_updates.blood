@@ -231,7 +231,7 @@ pub fn update_readers(mut host: WorldHost, pos: mc_world.BlockPos, block: u16) {
         let state: u16 = get_block_or_air(host, at)
         if update_kind(state) == ACTS_COMPARATOR {
             update_neighbor(mut host, at, block, pos)
-        } else if conducts(state) {
+        } else if conducts(host, state) {
             let past: mc_world.BlockPos = step(at, side)
             if update_kind(get_block_or_air(host, past)) == ACTS_COMPARATOR { update_neighbor(mut host, past, block, pos) }
         }
@@ -245,7 +245,7 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags:
     if leave_to_pack(mut host, pos, state, flags) { return get_block_or_air(host, pos) != state }
     let .Ok(old) = try host.set_block(pos, state) else { return false }
     if old == state { return false }
-    if update_facts(old) & 1024u16 != 0u16 && !same_kind(old, state) {
+    if state_acts(host.books.pack.facts, old) & 1024u16 != 0u16 && !same_kind(old, state) {
         for held in host.block_entities.remove_at(pos).view_of() {
             pop_out(mut host, pos, held)
         }
@@ -275,7 +275,7 @@ pub fn after_change(mut host: WorldHost, pos: mc_world.BlockPos, old: u16, new: 
     if flags & SET_CLIENTS != 0u32 { host.updates.changed.push((host.tick_sched.dim, pos)) }
     if flags & SET_NEIGHBORS != 0u32 {
         update_neighbors_at(mut host, pos, old, NO_SIDE)
-        if read_by_comparators(new) { update_readers(mut host, pos, new) }
+        if read_by_comparators(host, new) { update_readers(mut host, pos, new) }
     }
     if flags & SET_KNOWN_SHAPE == 0u32 {
         let next: u32 = flags & 4294967262u32

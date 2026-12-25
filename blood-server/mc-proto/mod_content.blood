@@ -18,6 +18,7 @@ pub struct PackItem {
 
 pub struct PackContent {
     pub blocks: mc_world.ModBlocks = mc_world.ModBlocks {}
+    pub facts: ModFacts = ModFacts {}
     /// By item id, from the first a mod added.
     pub items: Vec<PackItem> = []
     /// Every tag of the pack, as its server sends them to a client.
@@ -112,6 +113,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
     pack.game_class("net/minecraft/class_2682")?
     let nowhere: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2682", "field_12294") }
     let origin: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2338", "field_10980") }
+    let ask = pack.questions()?
     let next: i32 = worldgen.VANILLA_1211_STATE_COUNT.to_i64().to_i32()
     for id in VANILLA_BLOCKS..pack.blocks {
         let block = pack.object(blocks, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
@@ -126,6 +128,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
             let gives = pack.number(state, "method_26213", "()I", [])?
             let stops = pack.number(state, "method_26193", "(Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;)I", [nowhere, origin])?
             out.blocks.light.push((gives & 15i32).to_i64().to_u64() | ((stops & 15i32).to_i64().to_u64() << 4u64))
+            pack.read_state(mut ask, block, state, mut out.facts)?
         }
         let first = next
         next += states.len().to_i64().to_i32()
@@ -141,6 +144,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let most = pack.number(item, "method_7882", "()I", [])?
         out.items.push(PackItem { name, key: called, shown, most })
     }
+    pack.let_go()
     pack.content = move out
 }
 

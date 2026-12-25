@@ -20,9 +20,9 @@ The mods talk to Minecraft's own classes, extend them and rewrite them, so those
 Every score prints how much ran where, so Mojang's code cannot pass as ours. On the Fabric pack, 2026-12-25:
 
 - **Starting:** 55 processor seconds (Java: 81), nearly all in the layer. It was 77 until Blood worked out what the game keeps about each block state's shape (`blood-jvm/pack_shapes.blood`), once a shape instead of twice a state.
-- **Playing:** a third of about 7 processor seconds on the Blood engine; 4.7 s in the layer (562 calls), for one player's join and four deeds with a mod's block. The join was 2.7 s of it until the layer stopped writing what the Blood server tells a client itself; it is now 0.6 s, two thirds of that the list of commands, which is made once and kept. Most of what is left runs for the first time and pays for loading its classes.
+- **Playing:** 0.4% of the processor time is the Blood server's own, 14.2% compiled Java, 85.4% the Blood JVM on its behalf (the locked scorer's sampler, small Fabric pack). On the larger pack here, 4.7 s in the layer (562 calls), for one player's join and four deeds with a mod's block. The join was 2.7 s of it until the layer stopped writing what the Blood server tells a client itself; it is now 0.6 s, two thirds of that the list of commands, which is made once and kept. Most of what is left runs for the first time and pays for loading its classes.
 
-The share is the process's own processor time against the time the server spent inside the layer. The layer's figure is wall time, so on a busy machine it makes our share look smaller, never larger. The layer is to shrink, family by family, as the Blood engine takes over.
+The layer is to shrink, family by family, as the Blood engine takes over.
 
 ## What works and what is missing
 
@@ -37,7 +37,7 @@ The Blood world holds the mods' blocks and items: they are placed, given, named,
 
 1. **Time does not pass for the mods.** No tick or random tick reaches them, so a mod that changes what the game does by itself (Clumps, Let Me Despawn) does nothing.
 2. **Mobs, dropped items, orbs and other players of the Blood world are not in the layer**, so a mod does not find them.
-3. **To the Blood engine every mod's block has one shape and hardness**, the last vanilla block's; how it burns, pushes or holds water is not read from the mod.
+3. **Fire and flowing water do not know a mod's block.** Its boxes, hardness, tools, blast resistance, friction, water, and what connects to it, stands on it or pushes it are read from the mod (`blood-server/mc-proto/mod_facts.blood`), but water does not flow out of it and fire takes it for a block that does not burn.
 4. **A mod's block does not hear that a vanilla block beside it changed**, and what it adds to a player is not saved.
 5. **Recipes of a kind only a mod's code can work do not craft.** All others do: the mods' recipes are read once at start, and the Blood server crafts, cooks, cuts and smiths by them and sends them. A command only a mod knows goes to the mod.
 6. **At most 32,768 block states work.** Chunks are sent with fifteen bits a block; above 65,536, which ATM10 is expected to pass, a pack is refused at start because the world keeps sixteen.
