@@ -9,7 +9,7 @@ pub const WAYS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0
 /// The four level ways in the order the game goes round them: north, east, south, west.
 ///
 /// @derived net/minecraft/core/Direction$Plane
-const ROUND: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+pub const ROUND: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
 
 /// Which bit of a clinging plant's state each way is.
 ///
@@ -28,7 +28,7 @@ priv fn across(way: u64) -> u64 { way ^ 1u64 }
 
 /// @derived net/minecraft/util/Mth.floor
 @inline(always)
-priv fn floor_of(v: f64) -> i32 { std.f64.floor(v).to_i32() }
+fn floor_of(v: f64) -> i32 { std.f64.floor(v).to_i32() }
 
 /// @derived net/minecraft/util/Mth.ceil
 @inline(always)
@@ -59,6 +59,20 @@ pub fn Land.build(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
             }
             l.place(f_at(at + 1u64), 0u64, x, y, z)
         },
+        16 => l.tree(at, x, y, z),
+        17 => {
+            let which: u64 = l.dice.under(f_num(at + 1u64)).to_i64().to_u64()
+            l.place(f_at(at + 2u64 + which), 0u64, x, y, z)
+        },
+        18 => {
+            let yes = l.dice.flip()
+            l.place(f_at(at + (if yes { 1u64 } else { 2u64 })), 0u64, x, y, z)
+        },
+        19 => l.huge_mushroom(at, x, y, z),
+        20 => l.huge_mushroom(at, x, y, z),
+        21 => l.vines(x, y, z),
+        22 => l.bamboo(at, x, y, z),
+        23 => l.root_system(at, x, y, z),
         _ => false,
     }
 }
@@ -351,7 +365,7 @@ priv fn Land.magma(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
 }
 
 /// @derived net/minecraft/Util.shuffle
-priv fn Land.shuffle(mut l: Land, mut ways: Vec<u64>) {
+fn Land.shuffle(mut l: Land, mut ways: Vec<u64>) {
     let n: u64 = ways.len()
     while n > 1u64 {
         let j: u64 = l.dice.under(n.cast_signed().to_i32()).to_i64().to_u64()
@@ -509,7 +523,10 @@ priv fn Land.lake(mut l: Land, at: u64, x0: i32, y0: i32, z0: i32) -> bool {
             for y in 0i32..8 {
                 if !hole[hole_at(x, y, z)] || l.has(x0 + x, y1 + y, z0 + z, SET_KEPT) { continue }
                 l.put(x0 + x, y1 + y, z0 + z, if y >= 4 { CAVE_AIR } else { fluid })
-                if y >= 4 { l.settle_above(x0 + x, y1 + y, z0 + z) }
+                if y >= 4 {
+                    l.look_again(x0 + x, y1 + y, z0 + z, CAVE_AIR)
+                    l.settle_above(x0 + x, y1 + y, z0 + z)
+                }
             }
         }
     }
@@ -596,7 +613,16 @@ priv fn Land.monster_room(mut l: Land, x: i32, y: i32, z: i32) -> bool {
 fn Land.keep(mut l: Land, x: i32, y: i32, z: i32, spawner: bool, seed: i64, mob: u32) {
     let .Some(s) = l.spot(x, z) else { return }
     if spawner != (l.block(x, y, z) == SPAWNER) { return }
-    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner, seed, mob })
+    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner, seed, mob, bees: 0u32 })
+}
+
+/// Remembers the bees of a nest just hung up.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.storeBee
+fn Land.keep_bees(mut l: Land, x: i32, y: i32, z: i32, bees: u32) {
+    let .Some(s) = l.spot(x, z) else { return }
+    if l.block(x, y, z) != BEE_NEST { return }
+    l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: false, seed: 0i64, mob: 0u32, bees })
 }
 
 /// A chest with its back to the one wall beside it.
@@ -624,20 +650,24 @@ priv fn Land.chest_facing(l: Land, x: i32, y: i32, z: i32) -> u16 {
     CHESTS[to]
 }
 
-/// The noise that roughens a geode, the same for all of a world's.
-struct GeodeNoise {
+/// A noise of one octave, from the older generator: the one that roughens a world's geodes, and those that pick flowers.
+struct PickNoise {
+    /// How much a block is of the noise.
+    by: f64
     one: worldgen.ImprovedNoise
     two: worldgen.ImprovedNoise
 }
 
 /// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.create
 /// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory.fromHashOf
-fn GeodeNoise.new(seed: i64) -> GeodeNoise {
+fn PickNoise.new(seed: i64, octave: i32) -> PickNoise {
     let r = worldgen.LegacyRandomSource.from_seed(seed)
     let a: i64 = r.next_long()
     let b: i64 = r.next_long()
-    let name: i64 = java_hash("octave_-4")
-    GeodeNoise { one: perlin_of(name ^ a), two: perlin_of(name ^ b) }
+    let name: i64 = java_hash("octave_${octave}")
+    let by: f64 = 1.0
+    for _ in octave..0 { by *= 0.5 }
+    PickNoise { by, one: perlin_of(name ^ a), two: perlin_of(name ^ b) }
 }
 
 /// @derived java/lang/String.hashCode
@@ -656,10 +686,10 @@ priv fn perlin_of(seed: i64) -> worldgen.ImprovedNoise {
 }
 
 /// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.getValue
-priv fn GeodeNoise.at(g: GeodeNoise, x: f64, y: f64, z: f64) -> f64 {
+fn PickNoise.at(g: PickNoise, x: f64, y: f64, z: f64) -> f64 {
     let k: f64 = 1.0181268882175227
-    let a = g.one.noise(x * 0.0625, y * 0.0625, z * 0.0625)
-    let b = g.two.noise(x * k * 0.0625, y * k * 0.0625, z * k * 0.0625)
+    let a = g.one.noise(x * g.by, y * g.by, z * g.by)
+    let b = g.two.noise(x * k * g.by, y * k * g.by, z * k * g.by)
     (a + b) * (0.16666666666666666 / 0.2)
 }
 

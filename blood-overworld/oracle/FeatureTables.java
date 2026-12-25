@@ -37,7 +37,8 @@ public final class FeatureTables {
     static final List<BlockState> states = new ArrayList<>();
     static final Map<String, String> skipped = new TreeMap<>();
     static final Set<String> survivors = new TreeSet<>();
-    static final Set<BlockState> plain = new HashSet<>(), mushroom = new HashSet<>(), cane = new HashSet<>(), seagrass = new HashSet<>(), tallSeagrass = new HashSet<>();
+    static final Set<BlockState> plain = new HashSet<>(), mushroom = new HashSet<>(), cane = new HashSet<>(), seagrass = new HashSet<>(), tallSeagrass = new HashSet<>(), dead = new HashSet<>(), lily = new HashSet<>(), cactus = new HashSet<>(), blossom = new HashSet<>(), propagule = new HashSet<>(), roots = new HashSet<>();
+    static final List<Integer> noises = new ArrayList<>();
 
     static Object get(Object o, String f) { return TerrainGraph.get(o, f); }
     static int num(Object o, String f) { return (Integer) get(o, f); }
@@ -109,6 +110,12 @@ public final class FeatureTables {
         if (b instanceof TallSeagrassBlock) tallSeagrass.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof SeagrassBlock) seagrass.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof MushroomBlock) mushroom.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof DeadBushBlock) dead.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof WaterlilyBlock) lily.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof CactusBlock) cactus.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof SporeBlossomBlock) blossom.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof MangrovePropaguleBlock) propagule.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof HangingRootsBlock) roots.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof SugarCaneBlock) cane.addAll(b.getStateDefinition().getPossibleStates());
         else if (may == BushBlock.class && (can == BushBlock.class || can == DoublePlantBlock.class)) plain.addAll(b.getStateDefinition().getPossibleStates());
         else if (may == null && can.getSimpleName().equals("BlockBehaviour")) { /* stands anywhere */ }
@@ -174,8 +181,112 @@ public final class FeatureTables {
                 l.add(0, l.size() / 2); l.add(0, provider(get(p, "fallback"), check)); l.add(0, 2);
                 return put(l);
             }
+            case "RandomizedIntStateProvider": {
+                // how far apart the states of two values are; the source gives the lowest one
+                Object from = get(p, "source"); String q = (String) get(p, "propertyName"); int apart = 0, low = 0;
+                List<BlockState> of = new ArrayList<>();
+                if (from.getClass().getSimpleName().startsWith("Weighted")) for (var w : weighted(get(from, "weightedList"))) of.add((BlockState) w.data()); else of.add((BlockState) get(from, "state"));
+                for (BlockState s : of) {
+                    IntegerProperty i = (IntegerProperty) s.getProperties().stream().filter(x -> x.getName().equals(q)).findFirst().get();
+                    low = i.getPossibleValues().stream().min(Integer::compare).get(); apart = id(s.setValue(i, low + 1)) - id(s.setValue(i, low));
+                    if (s.getValue(i) != low) throw new Unported("first " + q + " of " + s);
+                    for (int v : i.getPossibleValues()) { if (id(s.setValue(i, v)) != id(s) + (v - low) * apart) throw new Unported("steps of " + s); if (check) survives(s.setValue(i, v)); }
+                }
+                return put(3, provider(from, check), number(get(p, "values")), apart, low);
+            }
+            case "NoiseProvider": {
+                List<Integer> l = new ArrayList<>(List.of(4, noise(p, "parameters"), real((double) (Float) get(p, "scale"))));
+                listed(l, (List<?>) get(p, "states"), check);
+                return put(l);
+            }
+            case "DualNoiseProvider": {
+                Object v = get(p, "variety");
+                List<Integer> l = new ArrayList<>(List.of(5, noise(p, "parameters"), real((double) (Float) get(p, "scale")), noise(p, "slowNoiseParameters"), real((double) (Float) get(p, "slowScale")), num(v, "minInclusive"), num(v, "maxInclusive")));
+                listed(l, (List<?>) get(p, "states"), check);
+                return put(l);
+            }
+            case "NoiseThresholdProvider": {
+                BlockState s = (BlockState) get(p, "defaultState"); if (check) survives(s);
+                List<Integer> l = new ArrayList<>(List.of(6, noise(p, "parameters"), real((double) (Float) get(p, "scale")), real((double) (Float) get(p, "threshold")), real((Float) get(p, "highChance")), id(s)));
+                listed(l, (List<?>) get(p, "lowStates"), check); listed(l, (List<?>) get(p, "highStates"), check);
+                return put(l);
+            }
             default: throw new Unported("provider " + n);
         }
+    }
+
+    static void listed(List<Integer> l, List<?> from, boolean check) { l.add(from.size()); for (Object o : from) { if (check) survives((BlockState) o); l.add(id((BlockState) o)); } }
+    /** A noise blocks are picked by: which of `PICK_OCTAVES` it is. All have the seed 2345 and one octave. */
+    static int noise(Object p, String f) {
+        Object q = get(p, f);
+        if ((Long) get(p, "seed") != 2345L || ((List<?>) get(q, "amplitudes")).size() != 1 || (Double) ((List<?>) get(q, "amplitudes")).get(0) != 1.0) throw new Unported("noise " + q);
+        int o = num(q, "firstOctave");
+        if (!noises.contains(o)) noises.add(o);
+        return noises.indexOf(o);
+    }
+
+    static final List<String> TRUNKS = List.of("StraightTrunkPlacer", "FancyTrunkPlacer", "ForkingTrunkPlacer", "GiantTrunkPlacer", "MegaJungleTrunkPlacer", "DarkOakTrunkPlacer", "BendingTrunkPlacer", "CherryTrunkPlacer", "UpwardsBranchingTrunkPlacer");
+    static final List<String> CROWNS = List.of("BlobFoliagePlacer", "FancyFoliagePlacer", "BushFoliagePlacer", "SpruceFoliagePlacer", "PineFoliagePlacer", "AcaciaFoliagePlacer", "DarkOakFoliagePlacer", "MegaJungleFoliagePlacer", "MegaPineFoliagePlacer", "CherryFoliagePlacer", "RandomSpreadFoliagePlacer");
+    static int kind(List<String> of, Object p) { int k = of.indexOf(p.getClass().getSimpleName()); if (k < 0) throw new Unported("tree part " + p.getClass().getSimpleName()); return k; }
+
+    /** A trunk: its kind, three numbers of its height, and its own. */
+    static int trunk(Object t) {
+        int k = kind(TRUNKS, t);
+        List<Integer> l = new ArrayList<>(List.of(k, num(t, "baseHeight"), num(t, "heightRandA"), num(t, "heightRandB")));
+        if (k == 6) { l.add(num(t, "minHeightForLeaves")); l.add(number(get(t, "bendLength"))); }
+        if (k == 7) for (String f : new String[]{"branchCount", "branchHorizontalLength", "branchStartOffsetFromTop", "secondBranchStartOffsetFromTop", "branchEndOffsetFromTop"}) l.add(number(get(t, f)));
+        if (k == 8) { l.add(number(get(t, "extraBranchSteps"))); l.add(real((Float) get(t, "placeBranchPerLogProbability"))); l.add(number(get(t, "extraBranchLength"))); l.add(set(held(t, "canGrowThrough"))); }
+        return put(l);
+    }
+    /** A crown: its kind, radius and offset, and its own. */
+    static int crown(Object t) {
+        int k = kind(CROWNS, t);
+        List<Integer> l = new ArrayList<>(List.of(k, number(get(t, "radius")), number(get(t, "offset"))));
+        if (k <= 2 || k == 7) l.add(num(t, "height"));
+        if (k == 3) l.add(number(get(t, "trunkHeight")));
+        if (k == 4 || k == 9) l.add(number(get(t, "height")));
+        if (k == 8) l.add(number(get(t, "crownHeight")));
+        if (k == 9) for (String f : new String[]{"wideBottomLayerHoleChance", "cornerHoleChance", "hangingLeavesChance", "hangingLeavesExtensionChance"}) l.add(real((Float) get(t, f)));
+        if (k == 10) { l.add(number(get(t, "foliageHeight"))); l.add(num(t, "leafPlacementAttempts")); }
+        return put(l);
+    }
+    @SuppressWarnings("unchecked") static HolderSet<Block> held(Object o, String f) { return (HolderSet<Block>) get(o, f); }
+    /** What a tree wears. */
+    static int worn(Object d) {
+        String n = d.getClass().getSimpleName();
+        switch (n) {
+            case "TrunkVineDecorator": return put(0);
+            case "LeaveVineDecorator": return put(1, real((Float) get(d, "probability")));
+            case "CocoaDecorator": return put(2, real((Float) get(d, "probability")));
+            case "BeehiveDecorator": return put(3, real((Float) get(d, "probability")));
+            case "AlterGroundDecorator": return put(4, provider(get(d, "provider"), false));
+            case "AttachedToLeavesDecorator": {
+                List<Integer> l = new ArrayList<>(List.of(5, real((Float) get(d, "probability")), num(d, "exclusionRadiusXZ"), num(d, "exclusionRadiusY"), provider(get(d, "blockProvider"), false), num(d, "requiredEmptyBlocks")));
+                List<?> w = (List<?>) get(d, "directions");
+                l.add(w.size()); for (Object x : w) l.add(((Direction) x).get3DDataValue());
+                return put(l);
+            }
+            default: throw new Unported("tree wears " + n);
+        }
+    }
+    static int tree(Object c) {
+        Object size = get(c, "minimumSize"); OptionalInt least = (OptionalInt) get(size, "minClippedHeight");
+        boolean three = size.getClass().getSimpleName().startsWith("Three");
+        int sized = three ? put(1, num(size, "limit"), num(size, "upperLimit"), num(size, "lowerSize"), num(size, "middleSize"), num(size, "upperSize")) : put(0, num(size, "limit"), num(size, "lowerSize"), num(size, "upperSize"));
+        int root = 0;
+        Optional<?> r = (Optional<?>) get(c, "rootPlacer");
+        if (r.isPresent()) {
+            Object q = r.get(), m = get(q, "mangroveRootPlacement"); Optional<?> above = (Optional<?>) get(q, "aboveRootPlacement");
+            BlockState w = (BlockState) get(get(q, "rootProvider"), "state");
+            if (id(w) - 1 != id(w.setValue(BlockStateProperties.WATERLOGGED, true))) throw new Unported("wet roots");
+            root = put(number(get(q, "trunkOffsetY")), id(w), real((Float) get(above.get(), "aboveRootPlacementChance")), provider(get(above.get(), "aboveRootProvider"), false), set(held(m, "canGrowThrough")), set(held(m, "muddyRootsIn")),
+                provider(get(m, "muddyRootsProvider"), false), num(m, "maxRootWidth"), num(m, "maxRootLength"), real((Float) get(m, "randomSkewChance")));
+        }
+        List<Integer> l = new ArrayList<>(List.of(16, provider(get(c, "trunkProvider"), false), provider(get(c, "dirtProvider"), false), provider(get(c, "foliageProvider"), false), (Boolean) get(c, "forceDirt") ? 1 : 0, (Boolean) get(c, "ignoreVines") ? 1 : 0,
+            trunk(get(c, "trunkPlacer")), crown(get(c, "foliagePlacer")), root, least.orElse(-1), sized));
+        List<?> d = (List<?>) get(c, "decorators");
+        l.add(d.size()); for (Object x : d) l.add(worn(x));
+        return put(l);
     }
 
     static int map(Object type) { return List.of("OCEAN_FLOOR", "WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR_WG", "WORLD_SURFACE_WG").indexOf(type.toString()); }
@@ -281,6 +392,31 @@ public final class FeatureTables {
                 l.add(0, l.size() / 2); l.add(0, placed((Holder<PlacedFeature>) get(c, "defaultFeature"))); l.add(0, 15);
                 return put(l);
             }
+            case "tree": return tree(c);
+            case "simple_random_selector": {
+                List<Integer> l = new ArrayList<>(); HolderSet<PlacedFeature> of = (HolderSet<PlacedFeature>) get(c, "features");
+                l.add(17); l.add(of.size()); for (Holder<PlacedFeature> x : of) l.add(placed(x));
+                return put(l);
+            }
+            case "random_boolean_selector": return put(18, placed((Holder<PlacedFeature>) get(c, "featureTrue")), placed((Holder<PlacedFeature>) get(c, "featureFalse")));
+            case "huge_brown_mushroom", "huge_red_mushroom": {
+                BlockState cap = (BlockState) get(get(c, "capProvider"), "state");
+                int first = id(cap.getBlock().getStateDefinition().getPossibleStates().get(0));
+                // trees.blood reads the sides from the number: down, east, north, south, up, west, a set bit for a missing one
+                for (BlockState s : cap.getBlock().getStateDefinition().getPossibleStates()) {
+                    int bits = 0;
+                    for (BooleanProperty q : List.of(BlockStateProperties.DOWN, BlockStateProperties.EAST, BlockStateProperties.NORTH, BlockStateProperties.SOUTH, BlockStateProperties.UP, BlockStateProperties.WEST)) bits = bits * 2 + (s.getValue(q) ? 0 : 1);
+                    if (id(s) != first + bits) throw new Unported("sides of " + cap);
+                }
+                return put(n.contains("red") ? 20 : 19, first, id(cap) - first, id((BlockState) get(get(c, "stemProvider"), "state")), num(c, "foliageRadius"));
+            }
+            case "vines": return put(21);
+            case "bamboo": return put(22, real((Float) get(c, "probability")));
+            case "root_system": {
+                BlockState hang = (BlockState) get(get(c, "hangingRootStateProvider"), "state"); survives(hang);
+                return put(23, placed((Holder<PlacedFeature>) get(c, "treeFeature")), num(c, "requiredVerticalSpaceForTree"), num(c, "rootRadius"), set((TagKey<Block>) get(c, "rootReplaceable")), provider(get(c, "rootStateProvider"), false), num(c, "rootPlacementAttempts"),
+                    num(c, "rootColumnMaxHeight"), num(c, "hangingRootRadius"), num(c, "hangingRootsVerticalSpan"), id(hang), num(c, "hangingRootPlacementAttempts"), num(c, "allowedVerticalWaterForTree"), predicate(get(c, "allowedTreePosition")));
+            }
             default: throw new Unported(n);
         }
     }
@@ -320,6 +456,8 @@ public final class FeatureTables {
         List<String> starts = new ArrayList<>(), places = new ArrayList<>(), said = new ArrayList<>();
         List<PlacedFeature> flat = new ArrayList<>();
         put(-1, 0);
+        // the height maps look at these alone, so they are in the first word
+        set(BlockState::isAir); set(BlockState::blocksMotion); set(x -> !x.getFluidState().isEmpty()); set(x -> x.getBlock() instanceof LeavesBlock);
         for (var s : steps) {
             starts.add("" + flat.size());
             for (PlacedFeature p : s.features()) {
@@ -376,6 +514,31 @@ public final class FeatureTables {
         Set<Block> loose = tag(net.minecraft.tags.BlockTags.UNSTABLE_BOTTOM_CENTER);
         set("SET_HANGS", "What a chain can hang from.", set(s -> !loose.contains(s.getBlock()) && !(s.getBlock() instanceof FallingBlock) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
         set("SET_GIVES_WAY", "What the posts of structures pass through.", set(s -> s.isAir() || s.liquid() || s.is(Blocks.GLOW_LICHEN) || s.is(Blocks.SEAGRASS) || s.is(Blocks.TALL_SEAGRASS)));
+        Set<Block> room = tag(net.minecraft.tags.BlockTags.REPLACEABLE_BY_TREES), logs = tag(net.minecraft.tags.BlockTags.LOGS), dry = tag(net.minecraft.tags.BlockTags.DEAD_BUSH_MAY_PLACE_ON), shoots = tag(net.minecraft.tags.BlockTags.BAMBOO_PLANTABLE_ON);
+        set("SET_TREE_ROOM", "What a tree grows through.", set(s -> s.isAir() || room.contains(s.getBlock())));
+        set("SET_TALL", "Plants of two blocks on land, both halves.", set(s -> s.getBlock() instanceof DoublePlantBlock && !(s.getBlock() instanceof TallSeagrassBlock)));
+        set("SET_LOG", "Logs.", set(s -> logs.contains(s.getBlock())));
+        set("SET_DIRT", "Dirt of any kind.", set(s -> dirt.contains(s.getBlock())));
+        set("SET_VINE", "Vines.", set(s -> s.is(Blocks.VINE)));
+        set("SET_WET", "Blocks with water in them, still or running.", set(s -> s.getFluidState().is(Fluids.WATER) || s.getFluidState().is(Fluids.FLOWING_WATER)));
+        set("SET_LAVA", "Blocks with lava in them.", set(s -> s.getFluidState().is(Fluids.LAVA) || s.getFluidState().is(Fluids.FLOWING_LAVA)));
+        set("SET_SOURCE", "Blocks with a source of a fluid.", set(s -> s.getFluidState().isSource()));
+        set("SET_FALLS", "Blocks that fall when nothing holds them.", set(s -> s.getBlock() instanceof FallingBlock));
+        set("SET_CARPET", "Carpets.", set(s -> s.getBlock() instanceof CarpetBlock));
+        set("SET_SNOWS", "What turns the ground under it snowy.", set(s -> s.is(Blocks.SNOW) || s.is(Blocks.SNOW_BLOCK) || s.is(Blocks.POWDER_SNOW)));
+        set("SET_WATERED", "Leaves, roots and the like that hold water.", set(s -> s.hasProperty(BlockStateProperties.WATERLOGGED) && s.getValue(BlockStateProperties.WATERLOGGED)));
+        set("SET_BAMBOO_SOIL", "What bamboo stands on.", set(s -> shoots.contains(s.getBlock())));
+        set("SET_DEAD_BUSH", "Dead bushes.", set(dead::contains));
+        set("SET_DEAD_BUSH_SOIL", "What they stand on.", set(s -> dry.contains(s.getBlock())));
+        set("SET_LILY", "Lily pads.", set(lily::contains));
+        set("SET_LILY_HOLDS", "What they lie on.", set(s -> s.getFluidState().is(Fluids.WATER) || s.getBlock() instanceof IceBlock));
+        set("SET_CACTUS", "Cactus.", set(cactus::contains));
+        set("SET_CACTUS_SOIL", "What cactus stands on.", set(s -> s.is(Blocks.CACTUS) || sand.contains(s.getBlock())));
+        set("SET_BLOSSOM", "Spore blossoms.", set(blossom::contains));
+        set("SET_BLOSSOM_HOLDS", "What they hang from.", set(s -> !loose.contains(s.getBlock()) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
+        set("SET_PROPAGULE", "Mangrove propagules that stand.", set(s -> propagule.contains(s) && !s.getValue(BlockStateProperties.HANGING)));
+        set("SET_PROPAGULE_SOIL", "What they stand on.", set(s -> dirt.contains(s.getBlock()) || s.is(Blocks.FARMLAND) || s.is(Blocks.CLAY)));
+        set("SET_ROOTS", "Hanging roots.", set(roots::contains));
         List<String> hold = new ArrayList<>(), firm = new ArrayList<>();
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);
@@ -396,6 +559,27 @@ public final class FeatureTables {
         state("COBBLE", "Cobblestone.", Blocks.COBBLESTONE.defaultBlockState());
         state("MOSSY_COBBLE", "Mossy cobblestone.", Blocks.MOSSY_COBBLESTONE.defaultBlockState());
         state("SPAWNER", "A spawner.", Blocks.SPAWNER.defaultBlockState());
+        List<Block> leafy = List.of(Blocks.OAK_LEAVES, Blocks.SPRUCE_LEAVES, Blocks.BIRCH_LEAVES, Blocks.JUNGLE_LEAVES, Blocks.ACACIA_LEAVES, Blocks.CHERRY_LEAVES, Blocks.DARK_OAK_LEAVES, Blocks.MANGROVE_LEAVES, Blocks.AZALEA_LEAVES, Blocks.FLOWERING_AZALEA_LEAVES);
+        int leaf = id(Blocks.OAK_LEAVES.getStateDefinition().getPossibleStates().get(0));
+        for (Block b : leafy) for (BlockState s : b.getStateDefinition().getPossibleStates())
+            if (id(s) != leaf + leafy.indexOf(b) * 28 + (s.getValue(LeavesBlock.DISTANCE) - 1) * 4 + (s.getValue(LeavesBlock.PERSISTENT) ? 0 : 2) + (s.getValue(LeavesBlock.WATERLOGGED) ? 0 : 1)) throw new IllegalStateException("leaves " + s);
+        state("LEAVES", "The first of the leaves: 28 of each kind, four a step from the log, and the wet one before the dry.", Blocks.OAK_LEAVES.getStateDefinition().getPossibleStates().get(0));
+        for (Block b : BuiltInRegistries.BLOCK) if (logs.contains(b)) for (Direction.Axis x : Direction.Axis.values()) if (id(b.defaultBlockState().setValue(RotatedPillarBlock.AXIS, x)) != id(b.defaultBlockState()) + x.ordinal() - 1) throw new IllegalStateException("log " + b);
+        BlockState vine = Blocks.VINE.getStateDefinition().getPossibleStates().get(0);
+        for (BlockState s : Blocks.VINE.getStateDefinition().getPossibleStates()) {
+            int bits = 0;
+            for (BooleanProperty q : List.of(VineBlock.EAST, VineBlock.NORTH, VineBlock.SOUTH, VineBlock.UP, VineBlock.WEST)) bits = bits * 2 + (s.getValue(q) ? 0 : 1);
+            if (id(s) != id(vine) + bits) throw new IllegalStateException("vine " + s);
+        }
+        state("VINE", "A vine on every side; a set bit for a missing one: east, north, south, up, west.", vine);
+        BlockState cocoa = Blocks.COCOA.getStateDefinition().getPossibleStates().get(0); int turn = 0;
+        for (Direction d : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST}) { for (int g = 0; g < 3; g++) if (id(cocoa.setValue(CocoaBlock.AGE, g).setValue(CocoaBlock.FACING, d)) != id(cocoa) + g * 4 + turn) throw new IllegalStateException("cocoa"); turn++; }
+        state("COCOA", "Cocoa of age 0 facing north; south, west and east follow, then the older.", cocoa);
+        state("BEE_NEST", "A bee nest facing south.", Blocks.BEE_NEST.defaultBlockState().setValue(BeehiveBlock.FACING, Direction.SOUTH));
+        state("PODZOL", "Podzol.", Blocks.PODZOL.defaultBlockState());
+        for (Block b : List.of(Blocks.GRASS_BLOCK, Blocks.MYCELIUM)) if (id(b.defaultBlockState()) - 1 != id(b.defaultBlockState().setValue(BlockStateProperties.SNOWY, true))) throw new IllegalStateException("snowy " + b);
+        BlockState shoot = Blocks.BAMBOO.defaultBlockState().setValue(BambooStalkBlock.AGE, 1).setValue(BambooStalkBlock.LEAVES, BambooLeaves.NONE).setValue(BambooStalkBlock.STAGE, 0), broad = shoot.setValue(BambooStalkBlock.LEAVES, BambooLeaves.LARGE);
+        ClimateTables.array("BAMBOO", "u16", "Bamboo: its stalk, its last piece, the one under it and the one under that.", List.of("" + id(shoot), "" + id(broad.setValue(BambooStalkBlock.STAGE, 1)), "" + id(broad), "" + id(shoot.setValue(BambooStalkBlock.LEAVES, BambooLeaves.SMALL))));
         List<String> chests = new ArrayList<>();
         for (Direction d : new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST}) chests.add("" + id(Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, d)));
         ClimateTables.array("CHESTS", "u16", "A chest facing north, east, south, west.", chests);
@@ -409,22 +593,25 @@ public final class FeatureTables {
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";
         ClimateTables.array("FEATURES", "i32", "Features, their rules of placement, numbers, tests and blocks (layout: `features.blood`).", pool.stream().map(String::valueOf).toList());
         ClimateTables.array("FEATURE_REALS", "f64", "Their fractions.", reals.stream().map(ClimateTables::real).toList());
+        ClimateTables.source = "levelgen/feature/stateproviders/NoiseBasedStateProvider.<init>";
+        ClimateTables.array("PICK_OCTAVES", "i32", "The octaves of the noises flowers are picked by.", noises.stream().map(String::valueOf).toList());
         ClimateTables.source = "block/state/BlockBehaviour$BlockStateBase.is";
-        if (sets.size() > 64) throw new IllegalStateException("more sets than bits");
-        long[] mask = new long[states.size()];
+        if (sets.size() > 128) throw new IllegalStateException("more sets than bits");
+        java.math.BigInteger[] mask = new java.math.BigInteger[states.size()]; Arrays.fill(mask, java.math.BigInteger.ZERO);
         int bit = 0;
-        for (BitSet b : sets.keySet()) { for (int i = b.nextSetBit(0); i >= 0; i = b.nextSetBit(i + 1)) mask[i] |= 1L << bit; bit++; }
-        List<Long> kinds = new ArrayList<>();
+        for (BitSet b : sets.keySet()) { for (int i = b.nextSetBit(0); i >= 0; i = b.nextSetBit(i + 1)) mask[i] = mask[i].setBit(bit); bit++; }
+        List<java.math.BigInteger> kinds = new ArrayList<>();
+        var low = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
         List<String> runs = new ArrayList<>();
         for (int i = 0; i < mask.length; ) {
             int e = i;
-            while (e < mask.length && mask[e] == mask[i]) e++;
+            while (e < mask.length && mask[e].equals(mask[i])) e++;
             if (!kinds.contains(mask[i])) kinds.add(mask[i]);
             runs.add("" + (e - i)); runs.add("" + kinds.indexOf(mask[i]));
             i = e;
         }
         GroundTables.one("STATES", "u64", "How many block states there are.", states.size());
-        ClimateTables.array("STATE_KINDS", "u64", "The sets of blocks a state can be in, a bit each.", kinds.stream().map(Long::toUnsignedString).toList());
+        ClimateTables.array("STATE_KINDS", "u64", "The sets of blocks a state can be in, a bit each, two words a kind.", kinds.stream().flatMap(k -> java.util.stream.Stream.of(k.and(low), k.shiftRight(64))).map(String::valueOf).toList());
         ClimateTables.array("STATE_RUNS", "u16", "The states in order: how many alike, and which of `STATE_KINDS`.", runs);
         Files.writeString(Path.of(a[0]), out.toString().stripTrailing() + "\n");
         System.out.println(flat.size() + " features, " + pool.size() + " numbers, " + sets.size() + " sets, " + states.size() + " states, " + skipped.size() + " skipped");

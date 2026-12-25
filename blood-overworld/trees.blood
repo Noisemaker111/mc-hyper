@@ -1,0 +1,1252 @@
+/// Trees: a trunk of one of nine kinds, a crown of one of eleven, mangrove's roots, and what a tree wears. Their numbers are in
+/// `FEATURES`, written by `oracle/FeatureTables.java` (`tree`, `trunk`, `crown`, `worn`).
+namespace overworld
+
+/// The places of one part of a tree, in the order the game's hash set gives them back.
+struct Spots {
+    at: Vec<(i32, i32, i32)>
+    /// The first place of each bucket and the next after each place, plus one; 0 for none.
+    heads: Vec<u32>
+    next: Vec<u32>
+    left: u64
+}
+
+/// @derived java/util/HashMap.<init>
+fn Spots.new() -> Spots { Spots { at: [], heads: Vec.filled<u32>(16u64, 0u32), next: [], left: 0u64 } }
+
+/// @derived net/minecraft/core/Vec3i.hashCode
+/// @derived java/util/HashMap.hash
+@overflow(wrap)
+priv fn bucket_of(p: (i32, i32, i32), buckets: u64) -> u64 {
+    let h: u32 = ((p.1 + p.2 * 31) * 31 + p.0).cast_unsigned()
+    (h ^ (h >> 16u32)).to_u64() & (buckets - 1u64)
+}
+
+/// @derived java/util/HashMap.getNode
+fn Spots.has(s: Spots, x: i32, y: i32, z: i32) -> bool {
+    let i: u32 = s.heads[bucket_of((x, y, z), s.heads.len())]
+    while i != 0u32 {
+        if s.at[i.to_u64() - 1u64] == (x, y, z) { return true }
+        i = s.next[i.to_u64() - 1u64]
+    }
+    false
+}
+
+/// Puts a place in, unless it is there. A bucket the game would make a tree of keeps its order here.
+///
+/// @derived java/util/HashMap.putVal
+fn Spots.add(mut s: Spots, x: i32, y: i32, z: i32) {
+    if s.has(x, y, z) { return }
+    s.at.push((x, y, z))
+    s.next.push(0u32)
+    s.left += 1u64
+    let long = s.hang(s.at.len() - 1u64)
+    if s.left > s.heads.len() / 4u64 * 3u64 || long > 8u64 && s.heads.len() < 64u64 { s.widen() }
+}
+
+/// Hangs a place at the end of its bucket, and says how many are in it.
+///
+/// @derived java/util/HashMap.putVal
+priv fn Spots.hang(mut s: Spots, i: u64) -> u64 {
+    let b = bucket_of(s.at[i], s.heads.len())
+    s.next[i] = 0u32
+    let me: u32 = i.to_u32() + 1u32
+    if s.heads[b] == 0u32 {
+        s.heads[b] = me
+        return 1u64
+    }
+    let last: u64 = s.heads[b].to_u64() - 1u64
+    let n: u64 = 2u64
+    while s.next[last] != 0u32 {
+        last = s.next[last].to_u64() - 1u64
+        n += 1u64
+    }
+    s.next[last] = me
+    n
+}
+
+/// @derived java/util/HashMap.resize
+priv fn Spots.widen(mut s: Spots) {
+    let order: Vec<u64> = []
+    for b in 0u64..s.heads.len() {
+        let i: u32 = s.heads[b]
+        while i != 0u32 {
+            order.push(i.to_u64() - 1u64)
+            i = s.next[i.to_u64() - 1u64]
+        }
+    }
+    s.heads = Vec.filled<u32>(s.heads.len() * 2u64, 0u32)
+    for k in 0u64..order.len() { let _ = s.hang(order[k]) }
+}
+
+/// Takes the first place out.
+///
+/// @derived java/util/HashMap$HashIterator.remove
+priv fn Spots.take(mut s: Spots) -> Option<(i32, i32, i32)> {
+    if s.left == 0u64 { return .None }
+    for b in 0u64..s.heads.len() {
+        if s.heads[b] == 0u32 { continue }
+        let i: u64 = s.heads[b].to_u64() - 1u64
+        s.heads[b] = s.next[i]
+        s.left -= 1u64
+        return .Some(s.at[i])
+    }
+    .None
+}
+
+/// The places as the game goes through them.
+///
+/// @derived java/util/HashMap$HashIterator.nextNode
+fn Spots.order(s: Spots) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(s.left)
+    for b in 0u64..s.heads.len() {
+        let i: u32 = s.heads[b]
+        while i != 0u32 {
+            out.push(s.at[i.to_u64() - 1u64])
+            i = s.next[i.to_u64() - 1u64]
+        }
+    }
+    out
+}
+
+/// The same, lowest first.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator$Context.<init>
+priv fn Spots.rising(s: Spots) -> Vec<(i32, i32, i32)> {
+    let from = s.order()
+    if from.len() == 0u64 { return from }
+    let low: i32 = from[0].1
+    let high: i32 = low
+    for i in 0u64..from.len() {
+        low = std.num.min(low, from[i].1)
+        high = std.num.max(high, from[i].1)
+    }
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(from.len())
+    for y in low..high + 1 {
+        for i in 0u64..from.len() { if from[i].1 == y { out.push(from[i]) } }
+    }
+    out
+}
+
+/// A tree being put up: where its numbers are, and the places of its parts.
+pub struct Tree {
+    at: u64
+    roots: Spots
+    logs: Spots
+    leaves: Spots
+    worn: Spots
+    /// Where crowns go: a place, how much wider, and whether over a trunk of two by two.
+    crowns: Vec<((i32, i32, i32), i32, bool)>
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.place
+pub fn Land.tree(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let t = Tree { at, roots: Spots.new(), logs: Spots.new(), leaves: Spots.new(), worn: Spots.new(), crowns: [] }
+    if !l.raise_tree(mut t, (x, y, z)) || t.logs.left == 0u64 && t.leaves.left == 0u64 { return false }
+    let wears = f_at(at + 11u64)
+    if wears > 0u64 {
+        let roots = t.roots.rising()
+        let logs = t.logs.rising()
+        let leaves = t.leaves.rising()
+        for i in 0u64..wears { l.wear(mut t, f_at(at + 12u64 + i), roots, logs, leaves) }
+    }
+    l.finish_tree(t)
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.doPlace
+priv fn Land.raise_tree(mut l: Land, mut t: Tree, from: (i32, i32, i32)) -> bool {
+    let trunk = f_at(t.at + 6u64)
+    let crown = f_at(t.at + 7u64)
+    let root = f_at(t.at + 8u64)
+    let first = l.dice.under(f_num(trunk + 2u64) + 1)
+    let tall: i32 = f_num(trunk + 1u64) + first + l.dice.under(f_num(trunk + 3u64) + 1)
+    let deep = l.crown_height(crown, tall)
+    let bare: i32 = tall - deep
+    let wide = l.dice.number(f_at(crown + 1u64))
+    if f_num(crown) == 4 { wide += l.dice.under(std.num.max(bare + 1, 1)) }
+    let foot = from
+    if root != 0u64 { foot.1 += l.dice.number(f_at(root)) }
+    if std.num.min(from.1, foot.1) < -63 || std.num.max(from.1, foot.1) + tall + 1 > 320 { return false }
+    let least = f_num(t.at + 9u64)
+    let free = l.free_height(t.at, trunk, tall, foot)
+    if free < tall && (least < 0 || free < least) { return false }
+    if root != 0u64 && !l.place_roots(mut t, root, from, foot) { return false }
+    match f_num(trunk) {
+        0 => l.trunk_straight(mut t, free, foot),
+        1 => l.trunk_fancy(mut t, free, foot),
+        2 => l.trunk_forking(mut t, free, foot),
+        3 => l.trunk_giant(mut t, free, foot),
+        4 => l.trunk_jungle(mut t, free, foot),
+        5 => l.trunk_dark_oak(mut t, free, foot),
+        6 => l.trunk_bending(mut t, trunk, free, foot),
+        7 => l.trunk_cherry(mut t, trunk, free, foot),
+        _ => l.trunk_branching(mut t, trunk, free, foot),
+    }
+    for i in 0u64..t.crowns.len() {
+        let (on, wider, double) = t.crowns[i]
+        l.crown(mut t, crown, on, wider, double, deep, wide)
+    }
+    true
+}
+
+/// Whether a trunk can go through a place: air, plants, leaves, and for mangroves what they grow through.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.validTreePos
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/UpwardsBranchingTrunkPlacer.validTreePos
+priv fn Land.trunk_room(l: Land, trunk: u64, x: i32, y: i32, z: i32) -> bool {
+    let here = l.block(x, y, z)
+    l.is(here, SET_TREE_ROOM) || f_num(trunk) == 8 && l.is(here, f_at(trunk + 7u64))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.getMaxFreeTreeHeight
+/// @derived net/minecraft/world/level/levelgen/feature/featuresize/TwoLayersFeatureSize.getSizeAtHeight
+/// @derived net/minecraft/world/level/levelgen/feature/featuresize/ThreeLayersFeatureSize.getSizeAtHeight
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer.isFree
+priv fn Land.free_height(l: Land, at: u64, trunk: u64, tall: i32, foot: (i32, i32, i32)) -> i32 {
+    let size = f_at(at + 10u64)
+    let vines_stop: bool = f_num(at + 5u64) == 0
+    for up in 0..tall + 2 {
+        let r: i32 = if up < f_num(size + 1u64) { f_num(size + (if f_num(size) == 0 { 2u64 } else { 3u64 })) }
+            else if f_num(size) == 0 { f_num(size + 3u64) }
+            else if up >= tall - f_num(size + 2u64) { f_num(size + 5u64) }
+            else { f_num(size + 4u64) }
+        for dx in -r..r + 1 {
+            for dz in -r..r + 1 {
+                let (x, y, z) = (foot.0 + dx, foot.1 + up, foot.2 + dz)
+                if !l.trunk_room(trunk, x, y, z) && !l.has(x, y, z, SET_LOG) || vines_stop && l.has(x, y, z, SET_VINE) { return up - 2 }
+            }
+        }
+    }
+    tall
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer.setDirtAt
+priv fn Land.tree_dirt(mut l: Land, mut t: Tree, x: i32, y: i32, z: i32) {
+    let here = l.block(x, y, z)
+    let grassy: bool = here == GRASS_BLOCK || here == GRASS_BLOCK - 1u16 || here == MYCELIUM || here == MYCELIUM - 1u16
+    if f_num(t.at + 4u64) == 0 && l.is(here, SET_DIRT) && !grassy { return }
+    let state = l.pick(f_at(t.at + 2u64), x, y, z)
+    t.logs.add(x, y, z)
+    l.put(x, y, z, state)
+}
+
+/// Puts a log down where there is room. `lie` is 0 for one that stands, or which way it lies: 1 west to east, 2 north to south.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/TrunkPlacer.placeLog
+priv fn Land.log(mut l: Land, mut t: Tree, x: i32, y: i32, z: i32, lie: i32) -> bool {
+    if !l.trunk_room(f_at(t.at + 6u64), x, y, z) { return false }
+    let state = l.pick(f_at(t.at + 1u64), x, y, z)
+    t.logs.add(x, y, z)
+    l.put(x, y, z, if lie == 0 { state } else if lie == 1 { state - 1u16 } else { state + 1u16 })
+    true
+}
+
+/// @derived net/minecraft/core/Direction$Plane.getRandomDirection
+@inline(always)
+priv fn Land.any_way(mut l: Land) -> u64 { l.dice.under(4).to_i64().to_u64() }
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/StraightTrunkPlacer.placeTrunk
+priv fn Land.trunk_straight(mut l: Land, mut t: Tree, tall: i32, foot: (i32, i32, i32)) {
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2)
+    for up in 0..tall { let _ = l.log(mut t, foot.0, foot.1 + up, foot.2, 0) }
+    t.crowns.push(((foot.0, foot.1 + tall, foot.2), 0, false))
+}
+
+/// Goes from one place to another, looking or putting logs down.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.makeLimb
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.getLogAxis
+priv fn Land.limb(mut l: Land, mut t: Tree, from: (i32, i32, i32), to: (i32, i32, i32), build: bool) -> bool {
+    if !build && from == to { return true }
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    let steps: i32 = std.num.max(std.i32.abs(dx), std.num.max(std.i32.abs(dy), std.i32.abs(dz)))
+    let by: f32 = if steps == 0 { 1.0f32 } else { steps.to_f32() }
+    let (sx, sy, sz): (f32, f32, f32) = (dx.to_f32() / by, dy.to_f32() / by, dz.to_f32() / by)
+    for i in 0..steps + 1 {
+        let n: f32 = i.to_f32()
+        let x: i32 = from.0 + floor_of((0.5f32 + n * sx).to_f64())
+        let y: i32 = from.1 + floor_of((0.5f32 + n * sy).to_f64())
+        let z: i32 = from.2 + floor_of((0.5f32 + n * sz).to_f64())
+        if build {
+            let ax: i32 = std.i32.abs(x - from.0)
+            let az: i32 = std.i32.abs(z - from.2)
+            let _ = l.log(mut t, x, y, z, if ax == 0 && az == 0 { 0 } else if ax >= az { 1 } else { 2 })
+        } else if !l.has(x, y, z, SET_TREE_ROOM) && !l.has(x, y, z, SET_LOG) { return false }
+    }
+    true
+}
+
+/// How far branches reach at a height; under 0 for none.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.treeShape
+priv fn branch_reach(tall: i32, up: i32) -> f32 {
+    if up.to_f32() < tall.to_f32() * 0.3f32 { return -1.0f32 }
+    let half: f32 = tall.to_f32() / 2.0f32
+    let off: f32 = half - up.to_f32()
+    if off == 0.0f32 { return half * 0.5f32 }
+    if off >= half || -off >= half { return 0.0f32 }
+    std.f64.sqrt((half * half - off * off).to_f64()).to_f32() * 0.5f32
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.placeTrunk
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.makeBranches
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/FancyTrunkPlacer.trimBranches
+priv fn Land.trunk_fancy(mut l: Land, mut t: Tree, free: i32, foot: (i32, i32, i32)) {
+    let tall: i32 = free + 2
+    let stem: i32 = floor_of(tall.to_f64() * 0.618)
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2)
+    let top: i32 = foot.1 + stem
+    // Each branch: where its leaves are, and how high it leaves the trunk.
+    let ends: Vec<((i32, i32, i32), i32)> = [((foot.0, foot.1 + tall - 5, foot.2), top)]
+    for down in 0..tall - 4 {
+        let up: i32 = tall - 5 - down
+        let reach = branch_reach(tall, up)
+        if reach < 0.0f32 { continue }
+        let far: f64 = reach.to_f64() * (l.dice.float().to_f64() + 0.328)
+        let turn: f64 = (l.dice.float() * 2.0f32).to_f64() * 3.141592653589793
+        let end: (i32, i32, i32) = (foot.0 + floor_of(far * std.f64.sin(turn) + 0.5), foot.1 + up - 1, foot.2 + floor_of(far * std.f64.cos(turn) + 0.5))
+        if !l.limb(mut t, end, (end.0, end.1 + 5, end.2), false) { continue }
+        let dx: i32 = foot.0 - end.0
+        let dz: i32 = foot.2 - end.2
+        let slope: f64 = end.1.to_f64() - std.f64.sqrt((dx * dx + dz * dz).to_f64()) * 0.381
+        let base: i32 = if slope > top.to_f64() { top } else { slope.to_i32() }
+        if l.limb(mut t, (foot.0, base, foot.2), end, false) { ends.push((end, base)) }
+    }
+    let _ = l.limb(mut t, foot, (foot.0, top, foot.2), true)
+    for i in 0u64..ends.len() {
+        let (end, base) = ends[i]
+        if end != (foot.0, base, foot.2) && (base - foot.1).to_f64() >= tall.to_f64() * 0.2 { let _ = l.limb(mut t, (foot.0, base, foot.2), end, true) }
+    }
+    for i in 0u64..ends.len() {
+        if (ends[i].1 - foot.1).to_f64() >= tall.to_f64() * 0.2 { t.crowns.push((ends[i].0, 0, false)) }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/ForkingTrunkPlacer.placeTrunk
+priv fn Land.trunk_forking(mut l: Land, mut t: Tree, tall: i32, foot: (i32, i32, i32)) {
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2)
+    let way = l.any_way()
+    let bend: i32 = tall - l.dice.under(4) - 1
+    let left: i32 = 3 - l.dice.under(3)
+    let (x, z): (i32, i32) = (foot.0, foot.2)
+    let top: Option<i32> = .None
+    for up in 0..tall {
+        if up >= bend && left > 0 {
+            x += ROUND[way].0
+            z += ROUND[way].1
+            left -= 1
+        }
+        if l.log(mut t, x, foot.1 + up, z, 0) { top = .Some(foot.1 + up + 1) }
+    }
+    if top is .Some(y) { t.crowns.push(((x, y, z), 1, false)) }
+    x = foot.0
+    z = foot.2
+    let other = l.any_way()
+    if other == way { return }
+    let up: i32 = bend - l.dice.under(2) - 1
+    let more: i32 = 1 + l.dice.under(3)
+    top = .None
+    while up < tall && more > 0 {
+        if up >= 1 {
+            x += ROUND[other].0
+            z += ROUND[other].1
+            if l.log(mut t, x, foot.1 + up, z, 0) { top = .Some(foot.1 + up + 1) }
+        }
+        up += 1
+        more -= 1
+    }
+    if top is .Some(y) { t.crowns.push(((x, y, z), 0, false)) }
+}
+
+/// The dirt under a trunk of two by two.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/GiantTrunkPlacer.placeTrunk
+priv fn Land.wide_dirt(mut l: Land, mut t: Tree, foot: (i32, i32, i32)) {
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2)
+    l.tree_dirt(mut t, foot.0 + 1, foot.1 - 1, foot.2)
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2 + 1)
+    l.tree_dirt(mut t, foot.0 + 1, foot.1 - 1, foot.2 + 1)
+}
+
+/// A log where there is room or a log already, which then stays.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/GiantTrunkPlacer.placeTrunk
+priv fn Land.trunk_giant(mut l: Land, mut t: Tree, tall: i32, foot: (i32, i32, i32)) {
+    l.wide_dirt(mut t, foot)
+    for up in 0..tall {
+        let _ = l.log(mut t, foot.0, foot.1 + up, foot.2, 0)
+        if up < tall - 1 {
+            let _ = l.log(mut t, foot.0 + 1, foot.1 + up, foot.2, 0)
+            let _ = l.log(mut t, foot.0 + 1, foot.1 + up, foot.2 + 1, 0)
+            let _ = l.log(mut t, foot.0, foot.1 + up, foot.2 + 1, 0)
+        }
+    }
+    t.crowns.push(((foot.0, foot.1 + tall, foot.2), 0, true))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/MegaJungleTrunkPlacer.placeTrunk
+priv fn Land.trunk_jungle(mut l: Land, mut t: Tree, tall: i32, foot: (i32, i32, i32)) {
+    l.trunk_giant(mut t, tall, foot)
+    let up: i32 = tall - 2 - l.dice.under(4)
+    while up > tall / 2 {
+        let turn: f32 = l.dice.float() * 6.2831855f32
+        let (dx, dz): (i32, i32) = (0, 0)
+        for i in 0i32..5 {
+            dx = (1.5f32 + l.ground.cos(turn) * i.to_f32()).to_i32()
+            dz = (1.5f32 + l.ground.sin(turn) * i.to_f32()).to_i32()
+            let _ = l.log(mut t, foot.0 + dx, foot.1 + up - 3 + i / 2, foot.2 + dz, 0)
+        }
+        t.crowns.push(((foot.0 + dx, foot.1 + up, foot.2 + dz), -2, false))
+        up -= 2 + l.dice.under(4)
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/DarkOakTrunkPlacer.placeTrunk
+priv fn Land.trunk_dark_oak(mut l: Land, mut t: Tree, tall: i32, foot: (i32, i32, i32)) {
+    l.wide_dirt(mut t, foot)
+    let way = l.any_way()
+    let bend: i32 = tall - l.dice.under(4)
+    let left: i32 = 2 - l.dice.under(3)
+    let (x, z): (i32, i32) = (foot.0, foot.2)
+    let top: i32 = foot.1 + tall - 1
+    for up in 0..tall {
+        if up >= bend && left > 0 {
+            x += ROUND[way].0
+            z += ROUND[way].1
+            left -= 1
+        }
+        let y: i32 = foot.1 + up
+        if !l.has(x, y, z, SET_AIR) && !l.has(x, y, z, SET_LEAVES) { continue }
+        let _ = l.log(mut t, x, y, z, 0)
+        let _ = l.log(mut t, x + 1, y, z, 0)
+        let _ = l.log(mut t, x, y, z + 1, 0)
+        let _ = l.log(mut t, x + 1, y, z + 1, 0)
+    }
+    t.crowns.push(((x, top, z), 0, true))
+    for dx in -1i32..3 {
+        for dz in -1i32..3 {
+            if dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1 || l.dice.under(3) > 0 { continue }
+            let long = l.dice.under(3) + 2
+            for i in 0..long { let _ = l.log(mut t, foot.0 + dx, top - i - 1, foot.2 + dz, 0) }
+            t.crowns.push(((x + dx, top, z + dz), 0, false))
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/BendingTrunkPlacer.placeTrunk
+priv fn Land.trunk_bending(mut l: Land, mut t: Tree, trunk: u64, tall: i32, foot: (i32, i32, i32)) {
+    let way = l.any_way()
+    let (x, y, z) = foot
+    l.tree_dirt(mut t, x, y - 1, z)
+    for up in 0..tall {
+        if up + 1 >= tall - 1 + l.dice.under(2) {
+            x += ROUND[way].0
+            z += ROUND[way].1
+        }
+        let _ = l.log(mut t, x, y, z, 0)
+        if up >= f_num(trunk + 4u64) { t.crowns.push(((x, y, z), 0, false)) }
+        y += 1
+    }
+    for _ in 0..l.dice.number(f_at(trunk + 5u64)) + 1 {
+        let _ = l.log(mut t, x, y, z, 0)
+        t.crowns.push(((x, y, z), 0, false))
+        x += ROUND[way].0
+        z += ROUND[way].1
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/CherryTrunkPlacer.placeTrunk
+priv fn Land.trunk_cherry(mut l: Land, mut t: Tree, trunk: u64, tall: i32, foot: (i32, i32, i32)) {
+    l.tree_dirt(mut t, foot.0, foot.1 - 1, foot.2)
+    let one: i32 = std.num.max(0, tall - 1 + l.dice.number(f_at(trunk + 6u64)))
+    let two: i32 = std.num.max(0, tall - 1 + l.dice.number(f_at(trunk + 7u64)))
+    if two >= one { two += 1 }
+    let branches = l.dice.number(f_at(trunk + 4u64))
+    let stem: i32 = if branches == 3 { tall } else if branches >= 2 { std.num.max(one, two) + 1 } else { one + 1 }
+    for up in 0..stem { let _ = l.log(mut t, foot.0, foot.1 + up, foot.2, 0) }
+    if branches == 3 { t.crowns.push(((foot.0, foot.1 + stem, foot.2), 0, false)) }
+    let way = l.any_way()
+    l.cherry_branch(mut t, trunk, tall, foot, way, one, one < stem - 1)
+    if branches >= 2 { l.cherry_branch(mut t, trunk, tall, foot, (way + 2u64) & 3u64, two, two < stem - 1) }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/CherryTrunkPlacer.generateBranch
+priv fn Land.cherry_branch(mut l: Land, mut t: Tree, trunk: u64, tall: i32, foot: (i32, i32, i32), way: u64, from: i32, inside: bool) {
+    let (dx, dz) = ROUND[way]
+    let lie: i32 = if dx != 0 { 1 } else { 2 }
+    let to: i32 = tall - 1 + l.dice.number(f_at(trunk + 8u64))
+    let longer: bool = inside || to < from
+    let out: i32 = l.dice.number(f_at(trunk + 5u64)) + (if longer { 1 } else { 0 })
+    let end: (i32, i32, i32) = (foot.0 + dx * out, foot.1 + to, foot.2 + dz * out)
+    let (x, y, z): (i32, i32, i32) = (foot.0, foot.1 + from, foot.2)
+    for _ in 0i32..(if longer { 2 } else { 1 }) {
+        x += dx
+        z += dz
+        let _ = l.log(mut t, x, y, z, lie)
+    }
+    let rise: i32 = if end.1 > y { 1 } else { -1 }
+    while true {
+        let far: i32 = std.i32.abs(end.0 - x) + std.i32.abs(end.1 - y) + std.i32.abs(end.2 - z)
+        if far == 0 { break }
+        let steep: f32 = std.i32.abs(end.1 - y).to_f32() / far.to_f32()
+        let climb: bool = l.dice.float() < steep
+        if climb { y += rise } else {
+            x += dx
+            z += dz
+        }
+        let _ = l.log(mut t, x, y, z, if climb { 0 } else { lie })
+    }
+    t.crowns.push(((end.0, end.1 + 1, end.2), 0, false))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/UpwardsBranchingTrunkPlacer.placeTrunk
+/// @derived net/minecraft/world/level/levelgen/feature/trunkplacers/UpwardsBranchingTrunkPlacer.placeBranch
+priv fn Land.trunk_branching(mut l: Land, mut t: Tree, trunk: u64, tall: i32, foot: (i32, i32, i32)) {
+    for up in 0..tall {
+        let y: i32 = foot.1 + up
+        if l.log(mut t, foot.0, y, foot.2, 0) && up < tall - 1 && l.dice.float() < f_real(trunk + 5u64).to_f32() {
+            let way = l.any_way()
+            let long = l.dice.number(f_at(trunk + 6u64))
+            let first: i32 = std.num.max(0, long - l.dice.number(f_at(trunk + 6u64)) - 1)
+            let left = l.dice.number(f_at(trunk + 4u64))
+            let top: i32 = y + first
+            let (x, z): (i32, i32) = (foot.0, foot.2)
+            let at: i32 = first
+            while at < tall && left > 0 {
+                if at >= 1 {
+                    x += ROUND[way].0
+                    z += ROUND[way].1
+                    top = y + at
+                    if l.log(mut t, x, y + at, z, 0) { top = y + at + 1 }
+                    t.crowns.push(((x, y + at, z), 0, false))
+                }
+                at += 1
+                left -= 1
+            }
+            if top - y > 1 {
+                t.crowns.push(((x, top, z), 0, false))
+                t.crowns.push(((x, top - 2, z), 0, false))
+            }
+        }
+        if up == tall - 1 { t.crowns.push(((foot.0, y + 1, foot.2), 0, false)) }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.foliageHeight
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/SpruceFoliagePlacer.foliageHeight
+priv fn Land.crown_height(mut l: Land, crown: u64, tall: i32) -> i32 {
+    match f_num(crown) {
+        0 => f_num(crown + 3u64),
+        1 => f_num(crown + 3u64),
+        2 => f_num(crown + 3u64),
+        7 => f_num(crown + 3u64),
+        3 => std.num.max(4, tall - l.dice.number(f_at(crown + 3u64))),
+        5 => 0,
+        6 => 4,
+        _ => l.dice.number(f_at(crown + 3u64)),
+    }
+}
+
+/// Puts one crown's leaves on.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/BlobFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/SpruceFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/PineFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/AcaciaFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/DarkOakFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/MegaJungleFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/MegaPineFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.createFoliage
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/RandomSpreadFoliagePlacer.createFoliage
+priv fn Land.crown(mut l: Land, mut t: Tree, crown: u64, on: (i32, i32, i32), wider: i32, double: bool, deep: i32, wide: i32) {
+    let off = l.dice.number(f_at(crown + 2u64))
+    let kind = f_num(crown)
+    let r: i32 = wide + wider
+    if kind == 3 {
+        let now = l.dice.under(2)
+        let most: i32 = 1
+        let back: i32 = 0
+        for down in 0..off + deep + 1 {
+            l.leaf_row(mut t, crown, on, now, off - down, double)
+            if now >= most {
+                now = back
+                back = 1
+                most = std.num.min(most + 1, r)
+            } else { now += 1 }
+        }
+    } else if kind == 4 {
+        let now: i32 = 0
+        for down in 0..deep + 1 {
+            l.leaf_row(mut t, crown, on, now, off - down, double)
+            if now >= 1 && down == deep - 1 { now -= 1 } else if now < r { now += 1 }
+        }
+    } else if kind == 5 {
+        let up: (i32, i32, i32) = (on.0, on.1 + off, on.2)
+        l.leaf_row(mut t, crown, up, r, -1 - deep, double)
+        l.leaf_row(mut t, crown, up, wide - 1, -deep, double)
+        l.leaf_row(mut t, crown, up, r - 1, 0, double)
+    } else if kind == 6 {
+        let up: (i32, i32, i32) = (on.0, on.1 + off, on.2)
+        l.leaf_row(mut t, crown, up, wide + 2, -1, double)
+        l.leaf_row(mut t, crown, up, wide + (if double { 3 } else { 1 }), 0, double)
+        if double {
+            l.leaf_row(mut t, crown, up, wide + 2, 1, double)
+            if l.dice.flip() { l.leaf_row(mut t, crown, up, wide, 2, double) }
+        }
+    } else if kind == 7 {
+        let rows: i32 = if double { deep } else { 1 + l.dice.under(2) }
+        for down in 0..rows + 1 { l.leaf_row(mut t, crown, on, r + 1 - (off - down), off - down, double) }
+    } else if kind == 8 {
+        let last: i32 = 0
+        for y in on.1 - deep + off..on.1 + off + 1 {
+            let under: i32 = on.1 - y
+            let now: i32 = r + floor_of((under.to_f32() / deep.to_f32() * 3.5f32).to_f64())
+            l.leaf_row(mut t, crown, (on.0, y, on.2), if under > 0 && now == last && y & 1 == 0 { now + 1 } else { now }, 0, double)
+            last = now
+        }
+    } else if kind == 9 {
+        let up: (i32, i32, i32) = (on.0, on.1 + off, on.2)
+        l.leaf_row(mut t, crown, up, r - 3, deep - 3, double)
+        l.leaf_row(mut t, crown, up, r - 2, deep - 4, double)
+        for down in 0..deep - 4 { l.leaf_row(mut t, crown, up, r - 1, deep - 5 - down, double) }
+        l.leaf_fringe(mut t, crown, up, r - 1, -1, double)
+        l.leaf_fringe(mut t, crown, up, r - 2, -2, double)
+    } else if kind == 10 {
+        for _ in 0..f_num(crown + 4u64) {
+            let ax = l.dice.under(wide)
+            let bx = l.dice.under(wide)
+            let ay = l.dice.under(deep)
+            let by = l.dice.under(deep)
+            let az = l.dice.under(wide)
+            let bz = l.dice.under(wide)
+            let _ = l.leaf(mut t, on.0 + ax - bx, on.1 + ay - by, on.2 + az - bz)
+        }
+    } else {
+        for down in 0..deep + 1 {
+            let y: i32 = off - down
+            let row: i32 = if kind == 0 { std.num.max(r - 1 - y / 2, 0) } else if kind == 1 { wide + (if down != 0 && down != deep { 1 } else { 0 }) } else { r - 1 - y }
+            l.leaf_row(mut t, crown, on, row, y, double)
+        }
+    }
+}
+
+/// Whether a row leaves a place out. `ax` and `az` are how far it is from the trunk.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/BlobFoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FancyFoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/AcaciaFoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/DarkOakFoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/MegaPineFoliagePlacer.shouldSkipLocation
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/CherryFoliagePlacer.shouldSkipLocation
+priv fn Land.leaf_gap(mut l: Land, crown: u64, ax: i32, y: i32, az: i32, r: i32, double: bool) -> bool {
+    let corner: bool = ax == r && az == r
+    match f_num(crown) {
+        0 => corner && (l.dice.under(2) == 0 || y == 0),
+        1 => {
+            let fx: f32 = ax.to_f32() + 0.5f32
+            let fz: f32 = az.to_f32() + 0.5f32
+            fx * fx + fz * fz > (r * r).to_f32()
+        },
+        2 => corner && l.dice.under(2) == 0,
+        3 => corner && r > 0,
+        4 => corner && r > 0,
+        5 => if y == 0 { (ax > 1 || az > 1) && ax != 0 && az != 0 } else { corner && r > 0 },
+        6 => if y == -1 && !double { corner } else { y == 1 && ax + az > r * 2 - 2 },
+        9 => {
+            if y == -1 && (ax == r || az == r) && l.dice.float() < f_real(crown + 4u64).to_f32() { return true }
+            if r > 2 { corner || ax + az > r * 2 - 2 && l.dice.float() < f_real(crown + 5u64).to_f32() } else { corner && l.dice.float() < f_real(crown + 5u64).to_f32() }
+        },
+        10 => false,
+        _ => ax + az >= 7 || ax * ax + az * az > r * r,
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.placeLeavesRow
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.shouldSkipLocationSigned
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/DarkOakFoliagePlacer.shouldSkipLocationSigned
+priv fn Land.leaf_row(mut l: Land, mut t: Tree, crown: u64, on: (i32, i32, i32), r: i32, y: i32, double: bool) {
+    let more: i32 = if double { 1 } else { 0 }
+    for dx in -r..r + more + 1 {
+        for dz in -r..r + more + 1 {
+            if f_num(crown) == 6 && y == 0 && double && (dx == -r || dx >= r) && (dz == -r || dz >= r) { continue }
+            let ax: i32 = if double { std.num.min(std.i32.abs(dx), std.i32.abs(dx - 1)) } else { std.i32.abs(dx) }
+            let az: i32 = if double { std.num.min(std.i32.abs(dz), std.i32.abs(dz - 1)) } else { std.i32.abs(dz) }
+            if !l.leaf_gap(crown, ax, y, az, r, double) { let _ = l.leaf(mut t, on.0 + dx, on.1 + y, on.2 + dz) }
+        }
+    }
+}
+
+/// A row with leaves hanging from its rim.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.placeLeavesRowWithHangingLeavesBelow
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.tryPlaceExtension
+priv fn Land.leaf_fringe(mut l: Land, mut t: Tree, crown: u64, on: (i32, i32, i32), r: i32, y: i32, double: bool) {
+    l.leaf_row(mut t, crown, on, r, y, double)
+    let more: i32 = if double { 1 } else { 0 }
+    for way in 0u64..4u64 {
+        let (dx, dz) = ROUND[way]
+        let side: u64 = (way + 1u64) & 3u64
+        let out: i32 = if side == 1u64 || side == 2u64 { r + more } else { r }
+        for i in -r..r + more {
+            let x: i32 = on.0 + ROUND[side].0 * out + dx * i
+            let z: i32 = on.2 + ROUND[side].1 * out + dz * i
+            if !t.leaves.has(x, on.1 + y, z) { continue }
+            for down in 1i32..3 {
+                let to: i32 = on.1 + y - down
+                if std.i32.abs(x - on.0) + std.i32.abs(to - on.1 + 1) + std.i32.abs(z - on.2) >= 7 { break }
+                if l.dice.float() > f_real(crown + 5u64 + down.to_i64().to_u64()).to_f32() || !l.leaf(mut t, x, to, z) { break }
+            }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/foliageplacers/FoliagePlacer.tryPlaceLeaf
+priv fn Land.leaf(mut l: Land, mut t: Tree, x: i32, y: i32, z: i32) -> bool {
+    if !l.has(x, y, z, SET_TREE_ROOM) { return false }
+    let state = l.pick(f_at(t.at + 3u64), x, y, z)
+    if l.has(x, y, z, SET_WATER_SOURCE) && l.is(state, SET_LEAVES) { state -= 1u16 }
+    t.leaves.add(x, y, z)
+    l.put(x, y, z, state)
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/rootplacers/MangroveRootPlacer.canPlaceRoot
+priv fn Land.root_room(l: Land, root: u64, p: (i32, i32, i32)) -> bool {
+    let here = l.block(p.0, p.1, p.2)
+    l.is(here, SET_TREE_ROOM) || l.is(here, f_at(root + 4u64))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/rootplacers/MangroveRootPlacer.placeRoots
+/// @derived net/minecraft/world/level/levelgen/feature/rootplacers/RootPlacer.placeRoot
+priv fn Land.place_roots(mut l: Land, mut t: Tree, root: u64, from: (i32, i32, i32), foot: (i32, i32, i32)) -> bool {
+    for y in from.1..foot.1 { if !l.root_room(root, (from.0, y, from.2)) { return false } }
+    let all: Vec<(i32, i32, i32)> = [(foot.0, foot.1 - 1, foot.2)]
+    for way in 0u64..4u64 {
+        let beside: (i32, i32, i32) = (foot.0 + ROUND[way].0, foot.1, foot.2 + ROUND[way].1)
+        let own: Vec<(i32, i32, i32)> = []
+        if !l.root_walk(root, beside, way, foot, mut own, 0) { return false }
+        for i in 0u64..own.len() { all.push(own[i]) }
+        all.push(beside)
+    }
+    for i in 0u64..all.len() {
+        let p = all[i]
+        if l.has(p.0, p.1, p.2, f_at(root + 5u64)) {
+            let mud = l.pick(f_at(root + 6u64), p.0, p.1, p.2)
+            t.roots.add(p.0, p.1, p.2)
+            l.put(p.0, p.1, p.2, mud)
+            continue
+        }
+        if !l.root_room(root, p) { continue }
+        t.roots.add(p.0, p.1, p.2)
+        l.put(p.0, p.1, p.2, f_state(root + 1u64) - (if l.has(p.0, p.1, p.2, SET_WET) { 1u16 } else { 0u16 }))
+        if l.dice.float() < f_real(root + 2u64).to_f32() && l.has(p.0, p.1 + 1, p.2, SET_AIR) {
+            let over = l.pick(f_at(root + 3u64), p.0, p.1 + 1, p.2)
+            t.roots.add(p.0, p.1 + 1, p.2)
+            l.put(p.0, p.1 + 1, p.2, over)
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/rootplacers/MangroveRootPlacer.simulateRoots
+/// @derived net/minecraft/world/level/levelgen/feature/rootplacers/MangroveRootPlacer.potentialRootPositions
+priv fn Land.root_walk(mut l: Land, root: u64, at: (i32, i32, i32), way: u64, foot: (i32, i32, i32), mut own: Vec<(i32, i32, i32)>, n: i32) -> bool {
+    let long = f_num(root + 8u64)
+    if n == long || own.len().cast_signed().to_i32() > long { return false }
+    let under: (i32, i32, i32) = (at.0, at.1 - 1, at.2)
+    let out: (i32, i32, i32) = (at.0 + ROUND[way].0, at.1, at.2 + ROUND[way].1)
+    let far: i32 = std.i32.abs(at.0 - foot.0) + std.i32.abs(at.1 - foot.1) + std.i32.abs(at.2 - foot.2)
+    let wide = f_num(root + 7u64)
+    let skew: f32 = f_real(root + 9u64).to_f32()
+    let to: Vec<(i32, i32, i32)> = [under]
+    if far > wide - 3 && far <= wide {
+        if l.dice.float() < skew { to.push((out.0, out.1 - 1, out.2)) }
+    } else if far <= wide && l.dice.float() >= skew && l.dice.flip() { to[0] = out }
+    for i in 0u64..to.len() {
+        if !l.root_room(root, to[i]) { continue }
+        own.push(to[i])
+        if !l.root_walk(root, to[i], way, foot, mut own, n + 1) { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator$Context.setBlock
+priv fn Land.put_on(mut l: Land, mut t: Tree, x: i32, y: i32, z: i32, state: u16) {
+    t.worn.add(x, y, z)
+    l.put(x, y, z, state)
+}
+
+/// The sides of a trunk in the order vines try them, as `WAYS`, each with a vine that holds on to the trunk from there.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/TrunkVineDecorator.place
+const VINE_SIDES: [(i32, i32, u16); 4] = [(-1, 0, 15), (1, 0, 30), (0, -1, 27), (0, 1, 23)]
+
+/// Puts one thing on a tree: vines on its trunk or leaves, cocoa, a bee nest, podzol round it, or propagules under it.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/TrunkVineDecorator.place
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/LeaveVineDecorator.place
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/CocoaDecorator.place
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/AttachedToLeavesDecorator.place
+priv fn Land.wear(mut l: Land, mut t: Tree, at: u64, roots: Vec<(i32, i32, i32)>, logs: Vec<(i32, i32, i32)>, leaves: Vec<(i32, i32, i32)>) {
+    let kind = f_num(at)
+    if kind == 0 {
+        for i in 0u64..logs.len() {
+            for k in 0u64..4u64 {
+                let (dx, dz, face) = VINE_SIDES[k]
+                if l.dice.under(3) > 0 && l.has(logs[i].0 + dx, logs[i].1, logs[i].2 + dz, SET_AIR) { l.put_on(mut t, logs[i].0 + dx, logs[i].1, logs[i].2 + dz, VINE + face) }
+            }
+        }
+    } else if kind == 1 {
+        let chance: f32 = f_real(at + 1u64).to_f32()
+        for i in 0u64..leaves.len() {
+            for k in 0u64..4u64 {
+                let (dx, dz, face) = VINE_SIDES[k]
+                if l.dice.float() >= chance { continue }
+                for down in 0i32..5 {
+                    if !l.has(leaves[i].0 + dx, leaves[i].1 - down, leaves[i].2 + dz, SET_AIR) { break }
+                    l.put_on(mut t, leaves[i].0 + dx, leaves[i].1 - down, leaves[i].2 + dz, VINE + face)
+                }
+            }
+        }
+    } else if kind == 2 {
+        if l.dice.float() >= f_real(at + 1u64).to_f32() { return }
+        for i in 0u64..logs.len() {
+            if logs[i].1 - logs[0].1 > 2 { continue }
+            for way in 0u64..4u64 {
+                if l.dice.float() > 0.25f32 { continue }
+                let (x, z): (i32, i32) = (logs[i].0 - ROUND[way].0, logs[i].2 - ROUND[way].1)
+                if !l.has(x, logs[i].1, z, SET_AIR) { continue }
+                let age: u16 = l.dice.under(3).to_i64().to_u16()
+                l.put_on(mut t, x, logs[i].1, z, COCOA + age * 4u16 + [0u16, 3u16, 1u16, 2u16][way])
+            }
+        }
+    } else if kind == 3 { l.bee_nest(mut t, at, logs, leaves) } else if kind == 4 { l.podzol(mut t, at, roots, logs) } else {
+        let shut: Vec<(i32, i32, i32)> = []
+        let order: Vec<u64> = []
+        for i in 0u64..leaves.len() { order.push(i) }
+        l.shuffle(mut order)
+        for i in 0u64..order.len() {
+            let from = leaves[order[i]]
+            let (dx, dy, dz) = WAYS[f_at(at + 7u64 + l.dice.under(f_num(at + 6u64)).to_i64().to_u64())]
+            let (x, y, z): (i32, i32, i32) = (from.0 + dx, from.1 + dy, from.2 + dz)
+            let near = false
+            for k in 0u64..shut.len() {
+                if std.i32.abs(shut[k].0 - x) <= f_num(at + 2u64) && std.i32.abs(shut[k].1 - y) <= f_num(at + 3u64) && std.i32.abs(shut[k].2 - z) <= f_num(at + 2u64) { near = true }
+            }
+            if near || l.dice.float() >= f_real(at + 1u64).to_f32() { continue }
+            let clear = true
+            for n in 1..f_num(at + 5u64) + 1 { if !l.has(from.0 + dx * n, from.1 + dy * n, from.2 + dz * n, SET_AIR) { clear = false } }
+            if !clear { continue }
+            shut.push((x, y, z))
+            let state = l.pick(f_at(at + 4u64), x, y, z)
+            l.put_on(mut t, x, y, z, state)
+        }
+    }
+}
+
+/// Hangs a bee nest on the trunk. The game tries its sides in an order nobody seeds; here it is as they come.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/BeehiveDecorator.place
+priv fn Land.bee_nest(mut l: Land, mut t: Tree, at: u64, logs: Vec<(i32, i32, i32)>, leaves: Vec<(i32, i32, i32)>) {
+    if l.dice.float() >= f_real(at + 1u64).to_f32() { return }
+    let y: i32 = if leaves.len() > 0u64 { std.num.max(leaves[0].1 - 1, logs[0].1 + 1) } else { std.num.min(logs[0].1 + 1 + l.dice.under(3), logs[logs.len() - 1u64].1) }
+    for i in 0u64..logs.len() {
+        if logs[i].1 != y { continue }
+        for way in 1u64..4u64 {
+            let (x, z): (i32, i32) = (logs[i].0 + ROUND[way].0, logs[i].2 + ROUND[way].1)
+            if !l.has(x, y, z, SET_AIR) || !l.has(x, y, z + 1, SET_AIR) { continue }
+            l.put_on(mut t, x, y, z, BEE_NEST)
+            // Two or three bees, each with how long it has been in, below 599 ticks: ten bits a bee, and their count above them.
+            let bees = 2 + l.dice.under(2)
+            let kept: u32 = bees.cast_unsigned() << 30u32
+            for b in 0u32..bees.cast_unsigned() { kept |= l.dice.under(599).cast_unsigned() << (b * 10u32) }
+            l.keep_bees(x, y, z, kept)
+            return
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator.place
+priv fn Land.podzol(mut l: Land, mut t: Tree, at: u64, roots: Vec<(i32, i32, i32)>, logs: Vec<(i32, i32, i32)>) {
+    let on: Vec<(i32, i32, i32)> = []
+    if roots.len() == 0u64 || logs.len() > 0u64 && roots[0].1 == logs[0].1 { for i in 0u64..logs.len() { on.push(logs[i]) } }
+    for i in 0u64..roots.len() { on.push(roots[i]) }
+    for i in 0u64..on.len() {
+        let (x, y, z) = on[i]
+        if y != on[0].1 { continue }
+        l.podzol_ring(mut t, at, x - 1, y, z - 1)
+        l.podzol_ring(mut t, at, x + 2, y, z - 1)
+        l.podzol_ring(mut t, at, x - 1, y, z + 2)
+        l.podzol_ring(mut t, at, x + 2, y, z + 2)
+        for _ in 0i32..5 {
+            let n = l.dice.under(64)
+            let a: i32 = n % 8
+            let b: i32 = n / 8
+            if a == 0 || a == 7 || b == 0 || b == 7 { l.podzol_ring(mut t, at, x - 3 + a, y, z - 3 + b) }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator.placeCircle
+/// @derived net/minecraft/world/level/levelgen/feature/treedecorators/AlterGroundDecorator.placeBlockAt
+priv fn Land.podzol_ring(mut l: Land, mut t: Tree, at: u64, x: i32, y: i32, z: i32) {
+    for dx in -2i32..3 {
+        for dz in -2i32..3 {
+            if std.i32.abs(dx) == 2 && std.i32.abs(dz) == 2 { continue }
+            for down in 0i32..6 {
+                let to: i32 = y + 2 - down
+                if l.has(x + dx, to, z + dz, SET_DIRT) {
+                    let state = l.pick(f_at(at + 1u64), x + dx, y, z + dz)
+                    l.put_on(mut t, x + dx, to, z + dz, state)
+                    break
+                }
+                if down > 2 && !l.has(x + dx, to, z + dz, SET_AIR) { break }
+            }
+        }
+    }
+}
+
+/// How far a block is from a log as leaves count it: 0 for a log, 1 to 7 for leaves; `.None` for anything else.
+///
+/// @derived net/minecraft/world/level/block/LeavesBlock.getOptionalDistanceAt
+@inline(always)
+fn Land.log_distance(l: Land, state: u16) -> Option<i32> {
+    if l.is(state, SET_LOG) { return .Some(0) }
+    if !l.is(state, SET_LEAVES) { return .None }
+    .Some(((state - LEAVES) % 28u16 / 4u16).to_i32() + 1)
+}
+
+/// Tells leaves how far they are from the trunk, then has everything on the tree's outside, and what it touches, take its shape.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.updateLeaves
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
+/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.forAllFaces
+priv fn Land.finish_tree(mut l: Land, t: Tree) {
+    let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
+    let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
+    for part in [t.roots.at.view_of(), t.logs.at.view_of(), t.leaves.at.view_of(), t.worn.at.view_of()] {
+        for i in 0u64..part.len() {
+            low = (std.num.min(low.0, part[i].0), std.num.min(low.1, part[i].1), std.num.min(low.2, part[i].2))
+            high = (std.num.max(high.0, part[i].0), std.num.max(high.1, part[i].1), std.num.max(high.2, part[i].2))
+        }
+    }
+    let full = Shape { low, size: (high.0 - low.0 + 1, high.1 - low.1 + 1, high.2 - low.2 + 1), cells: [] }
+    full.cells = Vec.filled<bool>((full.size.0 * full.size.1 * full.size.2).to_i64().to_u64(), false)
+    for i in 0u64..t.worn.at.len() { full.fill(t.worn.at[i]) }
+    for i in 0u64..t.roots.at.len() { full.fill(t.roots.at[i]) }
+    let far: Vec<Spots> = []
+    for _ in 0u64..7u64 { far.push(Spots.new()) }
+    let logs = t.logs.order()
+    for i in 0u64..logs.len() { far[0].add(logs[i].0, logs[i].1, logs[i].2) }
+    let n: u64 = 0u64
+    while n < 7u64 {
+        let .Some(p) = far[n].take() else {
+            n += 1u64
+            continue
+        }
+        if n != 0u64 {
+            let here = l.block(p.0, p.1, p.2)
+            if l.is(here, SET_LEAVES) {
+                let from: u16 = here - LEAVES
+                l.put(p.0, p.1, p.2, LEAVES + from / 28u16 * 28u16 + (n.to_u16() - 1u16) * 4u16 + from % 4u16)
+            }
+        }
+        full.fill(p)
+        for way in 0u64..6u64 {
+            let q: (i32, i32, i32) = (p.0 + WAYS[way].0, p.1 + WAYS[way].1, p.2 + WAYS[way].2)
+            if !full.holds(q) || full.is_full(q) { continue }
+            let .Some(d) = l.log_distance(l.block(q.0, q.1, q.2)) else { continue }
+            let to: u64 = std.num.min(d, n.cast_signed().to_i32() + 1).to_i64().to_u64()
+            if to < 7u64 {
+                far[to].add(q.0, q.1, q.2)
+                n = std.num.min(n, to)
+            }
+        }
+    }
+    let (sx, sy, sz) = full.size
+    for x in 0..sx { for y in 0..sy { l.edges(full, (low.0 + x, low.1 + y, low.2), 2u64, sz) } }
+    for z in 0..sz { for x in 0..sx { l.edges(full, (low.0 + x, low.1, low.2 + z), 0u64, sy) } }
+    for y in 0..sy { for z in 0..sz { l.edges(full, (low.0, low.1 + y, low.2 + z), 4u64, sx) } }
+}
+
+/// The room a tree takes, and which of it is the tree.
+struct Shape {
+    low: (i32, i32, i32)
+    size: (i32, i32, i32)
+    cells: Vec<bool>
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.isInside
+@inline(always)
+priv fn Shape.holds(s: Shape, p: (i32, i32, i32)) -> bool {
+    p.0 >= s.low.0 && p.1 >= s.low.1 && p.2 >= s.low.2 && p.0 < s.low.0 + s.size.0 && p.1 < s.low.1 + s.size.1 && p.2 < s.low.2 + s.size.2
+}
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.getIndex
+@inline(always)
+priv fn Shape.cell(s: Shape, p: (i32, i32, i32)) -> u64 { (((p.0 - s.low.0) * s.size.1 + p.1 - s.low.1) * s.size.2 + p.2 - s.low.2).to_i64().to_u64() }
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.isFull
+@inline(always)
+priv fn Shape.is_full(s: Shape, p: (i32, i32, i32)) -> bool { s.cells[s.cell(p)] }
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.fill
+@inline(always)
+priv fn Shape.fill(mut s: Shape, p: (i32, i32, i32)) {
+    let at = s.cell(p)
+    s.cells[at] = true
+}
+
+/// Goes along one line through a tree, and where it goes in or comes out, has both sides take their shape. `back` is the way it comes from.
+///
+/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.forAllAxisFaces
+priv fn Land.edges(mut l: Land, full: Shape, from: (i32, i32, i32), back: u64, long: i32) {
+    let (dx, dy, dz) = WAYS[back + 1u64]
+    let was = false
+    for i in 0..long + 1 {
+        let p: (i32, i32, i32) = (from.0 + dx * i, from.1 + dy * i, from.2 + dz * i)
+        let now: bool = i < long && full.is_full(p)
+        if now && !was { l.touch(p.0, p.1, p.2, back) }
+        if was && !now { l.touch(p.0 - dx, p.1 - dy, p.2 - dz, back + 1u64) }
+        was = now
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
+priv fn Land.touch(mut l: Land, x: i32, y: i32, z: i32, way: u64) {
+    let (bx, by, bz): (i32, i32, i32) = (x + WAYS[way].0, y + WAYS[way].1, z + WAYS[way].2)
+    let here = l.block(x, y, z)
+    let there = l.block(bx, by, bz)
+    let one = l.reshape(here, x, y, z, way, there)
+    if one != here { l.put(x, y, z, one) }
+    let two = l.reshape(there, bx, by, bz, way ^ 1u64, one)
+    if two != there { l.put(bx, by, bz, two) }
+}
+
+/// The shape a block takes from the one beside it, of the blocks that can be about when trees are planted. Some ask to be looked at
+/// again when the chunk is first used.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+/// @derived net/minecraft/world/level/block/LeavesBlock.updateShape
+/// @derived net/minecraft/world/level/block/VineBlock.updateShape
+/// @derived net/minecraft/world/level/block/BushBlock.updateShape
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.updateShape
+/// @derived net/minecraft/world/level/block/SnowyDirtBlock.updateShape
+/// @derived net/minecraft/world/level/block/LiquidBlock.updateShape
+/// @derived net/minecraft/world/level/block/FallingBlock.updateShape
+/// @derived net/minecraft/world/level/block/CactusBlock.updateShape
+/// @derived net/minecraft/world/level/block/SugarCaneBlock.updateShape
+/// @derived net/minecraft/world/level/block/CarpetBlock.updateShape
+/// @derived net/minecraft/world/level/block/SeagrassBlock.updateShape
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
+/// @derived net/minecraft/world/level/block/CocoaBlock.updateShape
+pub fn Land.reshape(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, there: u16) -> u16 {
+    if l.is(state, SET_AIR) { return state }
+    if l.is(state, SET_LEAVES) {
+        if l.is(state, SET_WATERED) { l.run_fluid(x, y, z) }
+        let d: i32 = (l.log_distance(there) ?? 7) + 1
+        if d != 1 || (l.log_distance(state) ?? 7) != d { l.look_again(x, y, z, state) }
+        return state
+    }
+    if l.is(state, SET_LIQUID) {
+        if l.is(state, SET_SOURCE) || l.is(there, SET_SOURCE) { l.run_fluid(x, y, z) }
+        return state
+    }
+    if l.is(state, SET_VINE) { return if way == 0u64 { state } else { l.vine_shape(state, x, y, z) } }
+    if state == GRASS_BLOCK || state == GRASS_BLOCK - 1u16 || state == MYCELIUM || state == MYCELIUM - 1u16 || state == PODZOL || state == PODZOL - 1u16 {
+        if way != 1u64 { return state }
+        let bare: u16 = if l.is(state, SET_BARE) { state } else { state + 1u16 }
+        return if l.is(there, SET_SNOWS) { bare - 1u16 } else { bare }
+    }
+    if l.is(state, SET_FALLS) {
+        l.look_again(x, y, z, state)
+        return state
+    }
+    if l.is(state, SET_TALL) {
+        let lower: bool = l.is(state, SET_TWO_HIGH)
+        // One half without the other goes, and the lower half with its ground.
+        if way <= 1u64 && lower == (way == 1u64) && there != (if lower { state - 1u16 } else { state + 1u16 }) { return 0u16 }
+        return if lower && !l.survives(state, x, y, z) || !lower && !l.has(x, y - 1, z, SET_TWO_HIGH) { 0u16 } else { state }
+    }
+    if l.is(state, SET_PLANT) || l.is(state, SET_MUSHROOM) || l.is(state, SET_DEAD_BUSH) || l.is(state, SET_LILY) || l.is(state, SET_PROPAGULE) || l.is(state, SET_BLOSSOM) { return if l.survives(state, x, y, z) { state } else { 0u16 } }
+    if l.is(state, SET_SEAGRASS) || state == TALL_SEAGRASS || l.is(state, SET_KELP) {
+        l.run_fluid(x, y, z)
+        return state
+    }
+    if l.is(state, SET_CARPET) { return if l.has(x, y - 1, z, SET_AIR) { 0u16 } else { state } }
+    if l.is(state, SET_CANE) || l.is(state, SET_CACTUS) || state == BAMBOO[0] || state == BAMBOO[1] || state == BAMBOO[2] || state == BAMBOO[3] {
+        if !l.survives(state, x, y, z) { l.look_again(x, y, z, state) }
+        return state
+    }
+    if state >= COCOA && state < COCOA + 12u16 {
+        let side: u64 = [2u64, 3u64, 4u64, 5u64][((state - COCOA) & 3u16).to_u64()]
+        return if way == side && !l.is(there, SET_LOG) { 0u16 } else { state }
+    }
+    if l.is(state, SET_WATERED) { l.run_fluid(x, y, z) }
+    state
+}
+
+/// A vine with the sides it can still hold on by.
+///
+/// @derived net/minecraft/world/level/block/VineBlock.getUpdatedState
+/// @derived net/minecraft/world/level/block/VineBlock.canSupportAtFace
+priv fn Land.vine_shape(l: Land, state: u16, x: i32, y: i32, z: i32) -> u16 {
+    let bits: u16 = state - VINE
+    // The game asks after the upper face of the block over it.
+    if bits & 2u16 == 0u16 && !l.has(x, y + 1, z, SET_HOLDS[1]) { bits |= 2u16 }
+    let over = l.block(x, y + 1, z)
+    let above: u16 = if l.is(over, SET_VINE) { over - VINE } else { 31u16 }
+    // North, east, south, west: the side's bit, and where the block it holds on to is.
+    for (bit, way) in [(8u16, 2u64), (16u16, 5u64), (4u16, 3u64), (1u16, 4u64)] {
+        if bits & bit != 0u16 { continue }
+        let (dx, _, dz) = WAYS[way]
+        if !l.has(x + dx, y, z + dz, SET_HOLDS[way ^ 1u64]) && above & bit != 0u16 { bits |= bit }
+    }
+    if bits == 31u16 { 0u16 } else { VINE + bits }
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/AbstractHugeMushroomFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/AbstractHugeMushroomFeature.isValidPosition
+/// @derived net/minecraft/world/level/levelgen/feature/HugeRedMushroomFeature.makeCap
+/// @derived net/minecraft/world/level/levelgen/feature/HugeBrownMushroomFeature.makeCap
+pub fn Land.huge_mushroom(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    let red: bool = f_num(at) == 20
+    let tall = l.dice.under(3) + 4
+    if l.dice.under(12) == 0 { tall *= 2 }
+    if y < -63 || y + tall + 1 >= 320 { return false }
+    if !l.has(x, y - 1, z, SET_DIRT) && !l.has(x, y - 1, z, SET_MUSHROOM_SOIL) { return false }
+    let r = f_num(at + 4u64)
+    for up in 0..tall + 1 {
+        // The game asks how wide a red one is at a height of -1, so it only looks at the stem's own places.
+        let w: i32 = if red || up <= 3 { 0 } else { r }
+        for dx in -w..w + 1 {
+            for dz in -w..w + 1 { if !l.has(x + dx, y + up, z + dz, SET_AIR) && !l.has(x + dx, y + up, z + dz, SET_LEAVES) { return false } }
+        }
+    }
+    let base = f_state(at + 1u64)
+    let given = f_state(at + 2u64)
+    for up in (if red { tall - 3 } else { tall })..tall + 1 {
+        let w: i32 = if red && up == tall { r - 1 } else { r }
+        for dx in -w..w + 1 {
+            for dz in -w..w + 1 {
+                let side_x: bool = dx == -w || dx == w
+                let side_z: bool = dz == -w || dz == w
+                if (if red { up < tall && side_x == side_z } else { side_x && side_z }) || l.has(x + dx, y + up, z + dz, SET_FULL) { continue }
+                // Which sides are cap: down, east, north, south, up, west, a set bit for one that is not.
+                let bits: u16 = given & 32u16
+                if red {
+                    if up < tall - 1 { bits |= 2u16 }
+                    if dx >= -(r - 2) { bits |= 1u16 }
+                    if dx <= r - 2 { bits |= 16u16 }
+                    if dz >= -(r - 2) { bits |= 8u16 }
+                    if dz <= r - 2 { bits |= 4u16 }
+                } else {
+                    bits |= given & 2u16
+                    if !(dx == -w || side_z && dx == 1 - w) { bits |= 1u16 }
+                    if !(dx == w || side_z && dx == w - 1) { bits |= 16u16 }
+                    if !(dz == -w || side_x && dz == 1 - w) { bits |= 8u16 }
+                    if !(dz == w || side_x && dz == w - 1) { bits |= 4u16 }
+                }
+                l.put(x + dx, y + up, z + dz, base + bits)
+            }
+        }
+    }
+    for up in 0..tall { if !l.has(x, y + up, z, SET_FULL) { l.put(x, y + up, z, f_state(at + 3u64)) } }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/VinesFeature.place
+pub fn Land.vines(mut l: Land, x: i32, y: i32, z: i32) -> bool {
+    if !l.has(x, y, z, SET_AIR) { return false }
+    for (way, face) in [(1u64, 29u16), (2u64, 23u16), (3u64, 27u16), (4u64, 30u16), (5u64, 15u16)] {
+        let (dx, dy, dz) = WAYS[way]
+        if l.has(x + dx, y + dy, z + dz, SET_HOLDS[way ^ 1u64]) {
+            l.put(x, y, z, VINE + face)
+            return true
+        }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/BambooFeature.place
+pub fn Land.bamboo(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if !l.has(x, y, z, SET_AIR) { return false }
+    if !l.has(x, y - 1, z, SET_BAMBOO_SOIL) { return true }
+    let tall = l.dice.under(12) + 5
+    if l.dice.float() < f_real(at + 1u64).to_f32() {
+        let r = l.dice.under(4) + 1
+        for bx in x - r..x + r + 1 {
+            for bz in z - r..z + r + 1 {
+                if (bx - x) * (bx - x) + (bz - z) * (bz - z) > r * r { continue }
+                let by: i32 = l.height(SURFACE, bx, bz) - 1
+                if l.has(bx, by, bz, SET_DIRT) { l.put(bx, by, bz, PODZOL) }
+            }
+        }
+    }
+    let to: i32 = y
+    while to - y < tall && l.has(x, to, z, SET_AIR) {
+        l.put(x, to, z, BAMBOO[0])
+        to += 1
+    }
+    if to - y >= 3 {
+        l.put(x, to, z, BAMBOO[1])
+        l.put(x, to - 1, z, BAMBOO[2])
+        l.put(x, to - 2, z, BAMBOO[3])
+    }
+    true
+}
+
+/// A tree over a cave, with rooted dirt down to it and roots hanging in it.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/RootSystemFeature.place
+pub fn Land.root_system(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if !l.has(x, y, z, SET_AIR) { return false }
+    if !l.rooted_tree(at, x, y, z) { return true }
+    let r = f_num(at + 8u64)
+    let deep = f_num(at + 9u64)
+    for _ in 0..f_num(at + 11u64) {
+        let ax = l.dice.under(r)
+        let bx = l.dice.under(r)
+        let ay = l.dice.under(deep)
+        let by = l.dice.under(deep)
+        let az = l.dice.under(r)
+        let bz = l.dice.under(r)
+        let (tx, ty, tz): (i32, i32, i32) = (x + ax - bx, y + ay - by, z + az - bz)
+        if l.has(tx, ty, tz, SET_AIR) && l.has(tx, ty + 1, tz, SET_STURDY[0]) { l.put(tx, ty, tz, f_state(at + 10u64)) }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/RootSystemFeature.placeDirtAndTree
+/// @derived net/minecraft/world/level/levelgen/feature/RootSystemFeature.spaceForTree
+/// @derived net/minecraft/world/level/levelgen/feature/RootSystemFeature.placeRootedDirt
+priv fn Land.rooted_tree(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    for n in 0..f_num(at + 7u64) {
+        let to: i32 = y + n + 1
+        if !l.test(f_at(at + 13u64), x, to, z) { continue }
+        let room = true
+        for up in 1..f_num(at + 2u64) + 1 {
+            if !l.has(x, to + up, z, SET_AIR) && !(up + 1 <= f_num(at + 12u64) && l.has(x, to + up, z, SET_WET)) { room = false }
+        }
+        if !room { continue }
+        if l.has(x, to - 1, z, SET_LAVA) || !l.has(x, to - 1, z, SET_SOLID) { return false }
+        if !l.place(f_at(at + 1u64), 0u64, x, to, z) { continue }
+        let r = f_num(at + 3u64)
+        for by in y..y + n {
+            for _ in 0..f_num(at + 6u64) {
+                let ax = l.dice.under(r)
+                let bx = l.dice.under(r)
+                let az = l.dice.under(r)
+                let bz = l.dice.under(r)
+                if !l.has(x + ax - bx, by, z + az - bz, f_at(at + 4u64)) { continue }
+                let state = l.pick(f_at(at + 5u64), x + ax - bx, by, z + az - bz)
+                l.put(x + ax - bx, by, z + az - bz, state)
+            }
+        }
+        return true
+    }
+    false
+}

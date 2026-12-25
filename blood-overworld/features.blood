@@ -195,10 +195,54 @@ pub fn Land.pick(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> u16 {
         }
         return 0u16
     }
+    if kind == 3 {
+        let from = l.pick(f_at(at + 1u64), x, y, z)
+        let v: i32 = l.dice.number(f_at(at + 2u64)) - f_num(at + 4u64)
+        return (from.to_i32() + v * f_num(at + 3u64)).to_i64().to_u16()
+    }
+    if kind == 4 {
+        let by = f_real(at + 2u64)
+        return f_state(at + 4u64 + share_of(l.picks[f_at(at + 1u64)].at(x.to_f64() * by, y.to_f64() * by, z.to_f64() * by), f_at(at + 3u64)))
+    }
+    if kind == 5 { return l.pick_of_few(at, x, y, z) }
+    if kind == 6 {
+        let by = f_real(at + 2u64)
+        let low: u64 = at + 6u64
+        let high: u64 = low + 1u64 + f_at(low)
+        if l.picks[f_at(at + 1u64)].at(x.to_f64() * by, y.to_f64() * by, z.to_f64() * by) < f_real(at + 3u64) { return f_state(low + 1u64 + l.dice.under(f_num(low)).to_i64().to_u64()) }
+        return if l.dice.float() < f_real(at + 4u64).to_f32() { f_state(high + 1u64 + l.dice.under(f_num(high)).to_i64().to_u64()) } else { f_state(at + 5u64) }
+    }
     for i in 0u64..f_at(at + 2u64) {
         if l.test(f_at(at + 3u64 + i * 2u64), x, y, z) { return l.pick(f_at(at + 4u64 + i * 2u64), x, y, z) }
     }
     l.pick(f_at(at + 1u64), x, y, z)
+}
+
+/// Which of `n` things a noise stands for.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/stateproviders/NoiseProvider.getRandomState
+priv fn share_of(noise: f64, n: u64) -> u64 {
+    let v: f64 = (1.0 + noise) / 2.0
+    ((if v < 0.0 { 0.0 } else if v > 0.9999 { 0.9999 } else { v }) * n.to_f64()).to_u64()
+}
+
+/// One of the few flowers a meadow has thereabouts.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.getState
+priv fn Land.pick_of_few(l: Land, at: u64, x: i32, y: i32, z: i32) -> u16 {
+    let slow: f32 = f_real(at + 4u64).to_f32()
+    let least: f64 = f_num(at + 5u64).to_f64()
+    let part: f64 = (l.slow_pick(at, slow, x, y, z) + 1.0) / 2.0
+    let few: i32 = (least + (if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }) * (f_num(at + 6u64).to_f64() + 1.0 - least)).to_i32()
+    let by = f_real(at + 2u64)
+    let which = share_of(l.picks[f_at(at + 1u64)].at(x.to_f64() * by, y.to_f64() * by, z.to_f64() * by), few.to_i64().to_u64())
+    let n: i32 = which.cast_signed().to_i32()
+    f_state(at + 8u64 + share_of(l.slow_pick(at, slow, x + n * 54545, y, z + n * 34234), f_at(at + 7u64)))
+}
+
+/// @derived net/minecraft/world/level/levelgen/feature/stateproviders/DualNoiseProvider.getSlowNoiseValue
+priv fn Land.slow_pick(l: Land, at: u64, by: f32, x: i32, y: i32, z: i32) -> f64 {
+    l.picks[f_at(at + 3u64)].at((x.to_f32() * by).to_f64(), (y.to_f32() * by).to_f64(), (z.to_f32() * by).to_f64())
 }
 
 /// Whether a block can stand at a place.
@@ -209,6 +253,13 @@ pub fn Land.pick(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> u16 {
 /// @derived net/minecraft/world/level/block/MushroomBlock.canSurvive
 /// @derived net/minecraft/world/level/block/SugarCaneBlock.canSurvive
 /// @derived net/minecraft/world/level/block/GrowingPlantBlock.canSurvive
+/// @derived net/minecraft/world/level/block/CactusBlock.canSurvive
+/// @derived net/minecraft/world/level/block/DeadBushBlock.mayPlaceOn
+/// @derived net/minecraft/world/level/block/WaterlilyBlock.mayPlaceOn
+/// @derived net/minecraft/world/level/block/MangrovePropaguleBlock.mayPlaceOn
+/// @derived net/minecraft/world/level/block/SporeBlossomBlock.canSurvive
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.canSurvive
+/// @derived net/minecraft/world/level/block/HangingRootsBlock.canSurvive
 pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
     let under = l.block(x, y - 1, z)
     if l.is(state, SET_PLANT) { return l.is(under, SET_SOIL) }
@@ -221,6 +272,16 @@ pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
         if l.is(under, SET_CANE) { return true }
         return l.is(under, SET_CANE_SOIL) && (l.has(x, y - 1, z - 1, SET_CANE_DRINK) || l.has(x + 1, y - 1, z, SET_CANE_DRINK) || l.has(x, y - 1, z + 1, SET_CANE_DRINK) || l.has(x - 1, y - 1, z, SET_CANE_DRINK))
     }
+    if l.is(state, SET_CACTUS) {
+        for i in 0u64..4u64 { if l.has(x + ROUND[i].0, y, z + ROUND[i].1, SET_SOLID) || l.has(x + ROUND[i].0, y, z + ROUND[i].1, SET_LAVA) { return false } }
+        return l.is(under, SET_CACTUS_SOIL) && !l.has(x, y + 1, z, SET_LIQUID)
+    }
+    if l.is(state, SET_DEAD_BUSH) { return l.is(under, SET_DEAD_BUSH_SOIL) }
+    if l.is(state, SET_LILY) { return l.is(under, SET_LILY_HOLDS) && !l.has(x, y, z, SET_FLUID) }
+    if l.is(state, SET_PROPAGULE) { return l.is(under, SET_PROPAGULE_SOIL) }
+    if l.is(state, SET_BLOSSOM) { return l.has(x, y + 1, z, SET_BLOSSOM_HOLDS) && !l.has(x, y, z, SET_WET) }
+    if l.is(state, SET_ROOTS) { return l.has(x, y + 1, z, SET_STURDY[0]) }
+    if state == BAMBOO[0] || state == BAMBOO[1] || state == BAMBOO[2] || state == BAMBOO[3] { return l.is(under, SET_BAMBOO_SOIL) }
     true
 }
 

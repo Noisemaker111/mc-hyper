@@ -1,0 +1,208 @@
+package net.minecraft.world.level.levelgen;
+
+import com.mojang.serialization.Lifecycle;
+import java.io.*;
+import java.lang.reflect.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.*;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.*;
+import net.minecraft.core.registries.*;
+import net.minecraft.data.registries.VanillaRegistries;
+import net.minecraft.resources.*;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.*;
+import net.minecraft.world.level.biome.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.*;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.material.*;
+
+/**
+ * Chunks with the game's own features in them, written to a file. No server and no structures. Arguments: file, seed, features_1211.blood,
+ * chunks a biome. Of each biome it takes that many chunks, gives each and its eight neighbours the features the table has ported, x then z,
+ * and writes the middle one: blocks, what is to settle, and the ticks asked for.
+ */
+public class FeatureCheck {
+    static final class Made { ProtoChunk c; boolean grown; final List<int[]> ticks = new ArrayList<>(); final Set<Long> asked = new HashSet<>(); }
+
+    static HolderLookup.Provider all; static long seed; static RandomState rs; static Holder<NoiseGeneratorSettings> settings; static NoiseBasedChunkGenerator gen; static BiomeSource src;
+    static MappedRegistry<Biome> reg; static LevelHeightAccessor h = LevelHeightAccessor.create(-64, 384); static BiomeManager zoom;
+    /** The chunks of the sample a thread is at. */
+    static final ThreadLocal<Map<ChunkPos, Made>> made = ThreadLocal.withInitial(HashMap::new); static final ThreadLocal<Set<ChunkPos>> done = ThreadLocal.withInitial(HashSet::new);
+    static final List<net.minecraft.world.level.levelgen.carver.ConfiguredWorldCarver<?>> carvers = new ArrayList<>(); static Method fill; static Field pick;
+
+    /** The game's block and fluid tags, which a server binds when it loads its data. */
+    static <T> void bind(Registry<T> r, String dir) throws Exception {
+        Map<TagKey<T>, List<Holder<T>>> m = new HashMap<>();
+        try (var fs = FileSystems.newFileSystem(Path.of(java.net.URI.create(Block.class.getResource("/data/minecraft/tags/" + dir + (dir.equals("fluid") ? "/water.json" : "/logs.json")).toString().replaceAll("^jar:|!.*", ""))))) {
+            Path root = fs.getPath("/data/minecraft/tags/" + dir);
+            for (Path p : (Iterable<Path>) Files.walk(root).filter(q -> q.toString().endsWith(".json"))::iterator) {
+                String n = root.relativize(p).toString().replace(".json", "");
+                Set<Holder<T>> l = new LinkedHashSet<>(); read(r, root, n, l);
+                m.put(TagKey.create(r.key(), ResourceLocation.withDefaultNamespace(n)), List.copyOf(l));
+            }
+        }
+        r.bindTags(m);
+    }
+    static <T> void read(Registry<T> r, Path root, String n, Set<Holder<T>> into) throws Exception {
+        for (var v : com.google.gson.JsonParser.parseString(Files.readString(root.resolve(n + ".json"))).getAsJsonObject().getAsJsonArray("values")) {
+            String s = v.getAsString();
+            if (s.startsWith("#")) read(r, root, s.substring(s.indexOf(':') + 1), into); else into.add(r.getHolder(ResourceLocation.parse(s)).get());
+        }
+    }
+
+    static Made carved(ChunkPos p) {
+        return made.get().computeIfAbsent(p, q -> { try {
+            Made m = new Made(); ProtoChunk c = m.c = new ProtoChunk(p, UpgradeData.EMPTY, h, reg, null);
+            Thread t = new Thread(() -> c.fillBiomesFromNoise(src, rs.sampler())); t.start(); t.join();
+            c.setPersistedStatus(ChunkStatus.BIOMES);
+            return m;
+        } catch (Exception e) { throw new RuntimeException(e); } });
+    }
+    static Made ground(ChunkPos p) {
+        Made m = carved(p);
+        if (!done.get().add(p)) return m;
+        ProtoChunk c = m.c;
+        try {
+            c.getOrCreateNoiseChunk(k -> { try { return NoiseChunk.forChunk(k, rs, DensityFunctions.BeardifierMarker.INSTANCE, settings.value(), ((java.util.function.Supplier<Aquifer.FluidPicker>) pick.get(gen)).get(), Blender.empty()); } catch (Exception e) { throw new RuntimeException(e); } });
+            fill.invoke(gen, Blender.empty(), null, rs, c, -8, 48);
+        } catch (Exception e) { throw new RuntimeException(e); }
+        gen.buildSurface(c, new WorldGenerationContext(gen, h), rs, null, zoom, reg, Blender.empty());
+        var random = new WorldgenRandom(new LegacyRandomSource(0L)); NoiseChunk nc = c.getOrCreateNoiseChunk(null);
+        var ctx = new net.minecraft.world.level.levelgen.carver.CarvingContext(gen, new RegistryAccess.ImmutableRegistryAccess(List.of(reg)), h, nc, rs, settings.value().surfaceRule());
+        CarvingMask mask = c.getOrCreateCarvingMask(GenerationStep.Carving.AIR);
+        for (int dx = -8; dx <= 8; dx++) for (int dz = -8; dz <= 8; dz++) { ChunkPos q = new ChunkPos(p.x + dx, p.z + dz);
+            for (int i = 0; i < 3; i++) { random.setLargeFeatureSeed(seed + i, q.x, q.z); if (carvers.get(i).isStartChunk(random)) carvers.get(i).carve(ctx, c, zoom::getBiome, random, nc.aquifer(), q, mask); } }
+        c.setPersistedStatus(ChunkStatus.CARVERS);
+        Heightmap.primeHeightmaps(c, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
+        return m;
+    }
+
+    /** What the game's region of chunks does for the one at `mid`. */
+    static WorldGenLevel level(ChunkPos mid) {
+        RandomSource loose = RandomSource.create(0L);
+        InvocationHandler on = (me, m, v) -> {
+            BlockPos at = v != null && v.length > 0 && v[0] instanceof BlockPos b ? b : null;
+            switch (m.getName()) {
+                case "getBlockState": return near(mid, at).c.getBlockState(at);
+                case "getFluidState": return near(mid, at).c.getFluidState(at);
+                case "isStateAtPosition": return ((java.util.function.Predicate<BlockState>) v[1]).test(near(mid, at).c.getBlockState(at));
+                case "isFluidAtPosition": return ((java.util.function.Predicate<FluidState>) v[1]).test(near(mid, at).c.getFluidState(at));
+                case "ensureCanWrite": return writes(mid, at);
+                case "setBlock": {
+                    if (!writes(mid, at)) return false;
+                    ProtoChunk c = near(mid, at).c; BlockState s = (BlockState) v[1], old = c.setBlockState(at, s, false);
+                    if (s.hasBlockEntity()) c.setBlockEntity(((EntityBlock) s.getBlock()).newBlockEntity(at.immutable(), s)); else if (old != null && old.hasBlockEntity()) c.removeBlockEntity(at);
+                    if (s.hasPostProcess((BlockGetter) me, at)) c.markPosForPostprocessing(at);
+                    return true;
+                }
+                case "scheduleTick": {
+                    Made in = near(mid, at); boolean fluid = v[1] instanceof Fluid; int what = fluid ? Block.getId(((Fluid) v[1]).defaultFluidState().createLegacyBlock()) : Block.getId(((Block) v[1]).defaultBlockState());
+                    if (in.asked.add(at.asLong() * 31 + what * 2 + (fluid ? 1 : 0))) in.ticks.add(new int[]{at.getY() + 64 << 8 | (at.getZ() & 15) << 4 | at.getX() & 15, fluid ? -what : what});
+                    return null;
+                }
+                case "getBlockEntity": { BlockEntity e = near(mid, at).c.getBlockEntity(at); return v.length == 1 ? e : Optional.ofNullable(e).filter(x -> x.getType() == v[1]); }
+                case "getBiome": return zoom.getBiome(at);
+                case "getHeight": return v == null ? 384 : near(mid, new BlockPos((Integer) v[1], 0, (Integer) v[2])).c.getHeight((Heightmap.Types) v[0], (Integer) v[1], (Integer) v[2]) + 1;
+                case "getMinBuildHeight": return -64;
+                case "getSeed": return seed;
+                case "getSeaLevel": return 63;
+                case "getRandom": return loose;
+                case "getChunk": return at != null ? near(mid, at).c : ground(new ChunkPos((Integer) v[0], (Integer) v[1])).c;
+                case "getLevel": return null;
+                case "getBrightness": return v[0] == LightLayer.SKY ? 15 : 0;
+                case "getRawBrightness": return 15;
+                case "levelEvent", "gameEvent": return null;
+                case "isClientSide": return false;
+                default:
+                    if (m.isDefault()) return InvocationHandler.invokeDefault(me, m, v);
+                    throw new IllegalStateException(m.toString());
+            }
+        };
+        return (WorldGenLevel) Proxy.newProxyInstance(FeatureCheck.class.getClassLoader(), new Class<?>[]{WorldGenLevel.class}, on);
+    }
+    static boolean writes(ChunkPos mid, BlockPos at) { return Math.abs((at.getX() >> 4) - mid.x) <= 1 && Math.abs((at.getZ() >> 4) - mid.z) <= 1; }
+    static Made near(ChunkPos mid, BlockPos at) {
+        if (!writes(mid, at)) throw new IllegalStateException("too far: " + at + " from " + mid);
+        return ground(new ChunkPos(at.getX() >> 4, at.getZ() >> 4));
+    }
+
+    public static void main(String[] a) throws Exception {
+        SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
+        bind(BuiltInRegistries.BLOCK, "block"); bind(BuiltInRegistries.FLUID, "fluid");
+        // a bees' nest hangs on whichever side a random nobody seeded says; here on the first
+        Field loose = Collections.class.getDeclaredField("r"); loose.setAccessible(true);
+        loose.set(null, new Random() { @Override public int nextInt(int n) { return n - 1; } });
+        all = VanillaRegistries.createLookup(); seed = Long.parseLong(a[1]);
+        rs = RandomState.create(all.asGetterLookup(), NoiseGeneratorSettings.OVERWORLD, seed);
+        settings = all.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD);
+        reg = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+        all.lookupOrThrow(Registries.BIOME).listElements().forEach(x -> reg.register(x.key(), x.value(), RegistrationInfo.BUILT_IN));
+        reg.freeze();
+        src = MultiNoiseBiomeSource.createFromPreset(all.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+        gen = new NoiseBasedChunkGenerator(src, settings);
+        pick = NoiseBasedChunkGenerator.class.getDeclaredField("globalFluidPicker"); pick.setAccessible(true);
+        fill = NoiseBasedChunkGenerator.class.getDeclaredMethod("doFill", Blender.class, StructureManager.class, RandomState.class, ChunkAccess.class, int.class, int.class); fill.setAccessible(true);
+        for (var k : List.of(net.minecraft.data.worldgen.Carvers.CAVE, net.minecraft.data.worldgen.Carvers.CAVE_EXTRA_UNDERGROUND, net.minecraft.data.worldgen.Carvers.CANYON)) carvers.add(all.lookupOrThrow(Registries.CONFIGURED_CARVER).getOrThrow(k).value());
+        zoom = new BiomeManager((x, y, z) -> carved(new ChunkPos(x >> 2, z >> 2)).c.getNoiseBiome(x, y, z), BiomeManager.obfuscateSeed(seed));
+
+        String table = Files.readString(Path.of(a[2])); int each = Integer.parseInt(a[3]);
+        String[] names = list(table, "FEATURE_NAMES"), at = list(table, "FEATURE_AT");
+        Set<PlacedFeature> ported = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < names.length; i++) if (!at[i].equals("0")) ported.add(all.lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(ResourceKey.create(Registries.PLACED_FEATURE, ResourceLocation.parse(names[i].replace("\"", "")))).value());
+        List<FeatureSorter.StepFeatureData> steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(src.possibleBiomes()), b -> b.value().getGenerationSettings().features(), true);
+
+        Map<String, List<ChunkPos>> want = new LinkedHashMap<>();
+        int kinds = src.possibleBiomes().size(); long began = System.nanoTime();
+        for (int r = 0; r < 260 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() == each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r)
+            for (int y : new int[]{16, 0, -12}) { int bx = x * 20, bz = z * 20; var l = want.computeIfAbsent(src.getNoiseBiome(bx + 2, y, bz + 2, rs.sampler()).unwrapKey().get().location().getPath(), k -> new ArrayList<>()); if (l.size() < each) l.add(new ChunkPos(bx >> 2, bz >> 2)); }
+        long found = System.nanoTime();
+        record One(String biome, ChunkPos at) { }
+        List<One> todo = new ArrayList<>(); want.forEach((b, l) -> l.forEach(q -> todo.add(new One(b, q))));
+        int count = todo.size();
+        List<byte[]> parts = todo.parallelStream().map(t -> { try { return sample(t.biome, t.at, steps, ported); } catch (IOException e) { throw new RuntimeException(e); } }).toList();
+        try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(Path.of(a[0]))))) { o.writeInt(count); for (byte[] b : parts) o.write(b); }
+        System.out.println("found in " + (found - began) / 1000000 + " ms, made in " + (System.nanoTime() - found) / 1000000 + " ms");
+        System.out.println(count + " chunks of " + want.size() + " biomes, " + ported.size() + " of " + names.length + " features");
+        System.exit(0);
+    }
+    static byte[] sample(String biome, ChunkPos p, List<FeatureSorter.StepFeatureData> steps, Set<PlacedFeature> ported) throws IOException {
+        made.get().clear(); done.get().clear();
+        for (int x = p.x - 1; x <= p.x + 1; x++) for (int z = p.z - 1; z <= p.z + 1; z++) grow(new ChunkPos(x, z), steps, ported);
+        Made m = ground(p); ProtoChunk c = m.c; var kept = new ByteArrayOutputStream(); var o = new DataOutputStream(kept);
+        byte[] n = biome.getBytes(); o.writeInt(n.length); o.write(n); o.writeInt(p.x); o.writeInt(p.z);
+        for (int y = -64; y < 320; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) o.writeShort(Block.getId(c.getSection((y + 64) >> 4).getBlockState(x, y & 15, z)));
+        TreeSet<Integer> u = new TreeSet<>();
+        for (int s = 0; s < 24; s++) if (c.getPostProcessing()[s] != null) for (short q : c.getPostProcessing()[s]) u.add(s << 12 | (q >> 4 & 15) << 8 | (q >> 8 & 15) << 4 | q & 15);
+        o.writeInt(u.size()); for (int i : u) o.writeInt(i);
+        o.writeInt(m.ticks.size()); for (int[] t : m.ticks) { o.writeInt(t[0]); o.writeInt(t[1]); }
+        return kept.toByteArray();
+    }
+    static String[] list(String table, String name) {
+        Matcher m = Pattern.compile("const " + name + ": \\[\\w+; \\d+\\] = \\[(.*?)\\]", Pattern.DOTALL).matcher(table);
+        if (!m.find()) throw new IllegalStateException(name);
+        return Arrays.stream(m.group(1).split(",")).map(String::trim).filter(s -> !s.isEmpty()).toArray(String[]::new);
+    }
+
+    /** `ChunkGenerator.applyBiomeDecoration` without its structures, for the features in `ported`. */
+    static void grow(ChunkPos p, List<FeatureSorter.StepFeatureData> steps, Set<PlacedFeature> ported) {
+        WorldGenLevel level = level(p); BlockPos corner = new BlockPos(p.getMinBlockX(), -64, p.getMinBlockZ());
+        Set<Holder<Biome>> has = new LinkedHashSet<>();
+        for (int x = p.x - 1; x <= p.x + 1; x++) for (int z = p.z - 1; z <= p.z + 1; z++) for (LevelChunkSection s : ground(new ChunkPos(x, z)).c.getSections()) s.getBiomes().getAll(has::add);
+        WorldgenRandom r = new WorldgenRandom(new XoroshiroRandomSource(0L));
+        long own = r.setDecorationSeed(seed, corner.getX(), corner.getZ());
+        for (int step = 0; step < steps.size(); step++) {
+            Set<Integer> in = new TreeSet<>();
+            for (var b : has) { var f = b.value().getGenerationSettings().features(); if (step < f.size()) for (var x : f.get(step)) in.add(steps.get(step).indexMapping().applyAsInt(x.value())); }
+            for (int i : in) { PlacedFeature f = steps.get(step).features().get(i); if (!ported.contains(f)) continue; r.setFeatureSeed(own, i, step); f.placeWithBiomeCheck(level, gen, r, corner); }
+        }
+    }
+}

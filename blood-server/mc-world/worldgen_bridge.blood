@@ -234,7 +234,7 @@ priv fn OverworldGenEngine.shape_chunk(mut eng: OverworldGenEngine, pos: ChunkPo
     let biomes = eng.land.climate.chunk_biomes(pos.x, pos.z)
     for i in 0u64..biomes.len() { eng.scratch.biomes[i] = eng.decor_ids[biomes[i].to_u64()] }
     for i in 0u64..256u64 {
-        let y: i32 = eng.land.protos[at].maps[overworld.FLOOR * 256u64 + i] - 1
+        let y: i32 = eng.land.protos[at].maps[overworld.FLOOR_BEFORE * 256u64 + i] - 1
         let up: u64 = ((y + 64) >> 2).to_i64().to_u64()
         eng.scratch.col_biomes[i] = eng.scratch.biomes[up * 16u64 + (i >> 6u32) * 4u64 + ((i & 15u64) >> 2u32)]
         eng.scratch.surface_y[i] = y.to_i16()
@@ -249,7 +249,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     let out: Vec<DiskBlockEntity> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        if k.spawner { continue }
+        if k.spawner || k.bees != 0u32 { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
             id: "minecraft:chest",
@@ -270,20 +270,36 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
     out
 }
 
-/// Puts the dungeon spawners of a chunk in its NBT, each with the mob it was given.
+/// Puts the spawners of a chunk in its NBT, each with the mob it was given, and the bee nests with their bees.
 ///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.saveAdditional
 /// @derived net/minecraft/world/level/BaseSpawner.save
 priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
     let found: Vec<anvil.NbtTag> = []
     for i in 0u64..p.keepers.len() {
         let k = p.keepers[i]
-        if !k.spawner { continue }
+        if !k.spawner && k.bees == 0u32 { continue }
         let place: i32 = k.place.to_i64().to_i32()
         let c = anvil.NbtCompound.with_capacity(13u64)
-        c.push("id", anvil.NbtTag.String { v: "minecraft:mob_spawner" })
+        c.push("id", anvil.NbtTag.String { v: if k.spawner { "minecraft:mob_spawner" } else { "minecraft:beehive" } })
         c.push("x", anvil.NbtTag.Int { v: p.cx * 16 + (place & 15) })
         c.push("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
         c.push("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
+        if !k.spawner {
+            let bees = anvil.NbtList.empty(anvil.TAG_COMPOUND)
+            for b in 0u32..k.bees >> 30u32 {
+                let kind = anvil.NbtCompound.with_capacity(1u64)
+                kind.push("id", anvil.NbtTag.String { v: "minecraft:bee" })
+                let bee = anvil.NbtCompound.with_capacity(3u64)
+                bee.push("entity_data", anvil.NbtTag.Compound { compound: move kind })
+                bee.push("ticks_in_hive", anvil.NbtTag.Int { v: ((k.bees >> (b * 10u32)) & 1023u32).to_i32() })
+                bee.push("min_ticks_in_hive", anvil.NbtTag.Int { v: 600 })
+                bees.items.push(anvil.NbtTag.Compound { compound: move bee })
+            }
+            c.push("bees", anvil.NbtTag.List { list: move bees })
+            found.push(anvil.NbtTag.Compound { compound: move c })
+            continue
+        }
         c.push("Delay", anvil.NbtTag.Short { v: 20i16 })
         c.push("MinSpawnDelay", anvil.NbtTag.Short { v: 200i16 })
         c.push("MaxSpawnDelay", anvil.NbtTag.Short { v: 800i16 })
@@ -308,18 +324,18 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
     }
 }
 
-/// The fluids of a new chunk that begin to run when it is first used.
+/// The fluids of a new chunk that begin to run when it is first used, and the blocks that are looked at again.
 ///
 /// @derived net/minecraft/world/level/chunk/ProtoChunk.getTicksForSerialization
 priv fn feature_ticks(p: overworld.Proto) -> Vec<SavedTick> {
     let out: Vec<SavedTick> = []
     for i in 0u64..p.ticks.len() {
-        let (at, lava) = p.ticks[i]
+        let (at, fluid, state) = p.ticks[i]
         let place: i32 = at.to_i64().to_i32()
         out.push(SavedTick {
             pos: BlockPos { x: p.cx * 16 + (place & 15), y: (place >> 8) - 64, z: p.cz * 16 + ((place >> 4) & 15) },
-            what: if lava { "minecraft:lava" } else { "minecraft:water" },
-            fluid: true,
+            what: worldgen.state_id_to_block_name_1211(state).clone(),
+            fluid,
             delay: 0,
             priority: 0,
         })

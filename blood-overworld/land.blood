@@ -33,6 +33,8 @@ pub struct Keeper {
     pub seed: i64
     /// A spawner's mob, by its place in `ROOM_MOBS`.
     pub mob: u32
+    /// A bee nest's bees: ten bits each for how long it has been in, and over those how many; 0 for what is no nest.
+    pub bees: u32
 }
 
 /// A cart with a chest a structure left, and its loot seed.
@@ -59,8 +61,10 @@ pub struct Proto {
     present: u64
     /// Places that settle when the chunk is first used.
     pub unsettled: Vec<u32>
-    /// Fluids that run then: places, and whether it is lava.
-    pub ticks: Vec<(u32, bool)>
+    /// Fluids that run then and blocks that are looked at again: places, whether it is a fluid, and the state.
+    pub ticks: Vec<(u32, bool, u16)>
+    /// The places in `ticks`, a bit each, blocks and then fluids; empty while there are none.
+    asked: Vec<u64>
     pub keepers: Vec<Keeper>
     pub carts: Vec<Cart>
     /// Whether its own features are in, and whether it was handed out.
@@ -79,10 +83,12 @@ pub struct Land {
     /// The structures found so far, and which chunks were looked at for them.
     pub starts: Vec<Start>
     searched: Vec<i64>
-    /// The sets of blocks each state is in.
+    /// The sets of blocks each state is in, two words a state.
     pub kinds: Vec<u64>
     pub dice: Dice
-    geode_noise: GeodeNoise
+    geode_noise: PickNoise
+    /// The noises flowers are picked by, as `PICK_OCTAVES`.
+    picks: Vec<PickNoise>
     /// The chunk whose features are being placed, where it and its neighbours are in `protos`, and the feature.
     cx: i32
     cz: i32
@@ -95,10 +101,16 @@ pub struct Land {
 
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.<init>
 pub fn Land.new(seed: i64) -> Land {
-    let kinds: Vec<u64> = Vec.with_capacity<u64>(STATES)
+    let kinds: Vec<u64> = Vec.with_capacity<u64>(STATES * 2u64)
     for i in 0u64..STATE_RUNS.len() / 2u64 {
-        for _ in 0u16..STATE_RUNS[i * 2u64] { kinds.push(STATE_KINDS[STATE_RUNS[i * 2u64 + 1u64].to_u64()]) }
+        let of: u64 = STATE_RUNS[i * 2u64 + 1u64].to_u64()
+        for _ in 0u16..STATE_RUNS[i * 2u64] {
+            kinds.push(STATE_KINDS[of * 2u64])
+            kinds.push(STATE_KINDS[of * 2u64 + 1u64])
+        }
     }
+    let picks: Vec<PickNoise> = []
+    for i in 0u64..PICK_OCTAVES.len() { picks.push(PickNoise.new(2345i64, PICK_OCTAVES[i])) }
     Land {
         seed,
         climate: Climate.new(seed),
@@ -109,7 +121,8 @@ pub fn Land.new(seed: i64) -> Land {
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
         kinds,
         dice: Dice.new(),
-        geode_noise: GeodeNoise.new(seed),
+        geode_noise: PickNoise.new(seed, -4),
+        picks,
         cx: 0,
         cz: 0,
         near: [0u64; 9],
@@ -127,7 +140,7 @@ fn chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xf
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
 @inline(always)
-pub fn Land.is(l: Land, state: u16, set: u64) -> bool { (l.kinds[state.to_u64()] >> set.to_u32()) & 1u64 == 1u64 }
+pub fn Land.is(l: Land, state: u16, set: u64) -> bool { (l.kinds[state.to_u64() * 2u64 + (set >> 6u32)] >> (set & 63u64).to_u32()) & 1u64 == 1u64 }
 
 /// Whether a height map counts a block, given the sets it is in.
 ///
@@ -146,7 +159,7 @@ priv fn counts(map: u64, kinds: u64) -> bool {
 /// @derived net/minecraft/world/level/levelgen/Heightmap.primeHeightmaps
 priv fn top_of(blocks: Vec<u16>, kinds: Vec<u64>, map: u64, at: u64, y: i32) -> i32 {
     let top: i32 = y
-    while top >= -64 && !counts(map, kinds[blocks[block_place(at, top)].to_u64()]) { top -= 1 }
+    while top >= -64 && !counts(map, kinds[blocks[block_place(at, top)].to_u64() * 2u64]) { top -= 1 }
     top + 1
 }
 
@@ -163,7 +176,7 @@ priv fn Land.find(l: Land, cx: i32, cz: i32) -> Option<u64> {
 /// Makes a chunk's ground, with its surface, caves and ravines, unless it is there already.
 ///
 /// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
-priv fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
+fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
     if l.find(cx, cz) is .Some(at) { return at }
     let field = l.climate.field(cx, cz)
     l.ground.fill(mut l.climate, cx, cz)
@@ -187,7 +200,7 @@ priv fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
             for x in 1u64..5u64 { present |= 1u64 << field.cells[y * 36u64 + z * 6u64 + x].to_u32() }
         }
     }
-    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], keepers: [], carts: [], grown: false, given: false })
+    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], asked: [], keepers: [], carts: [], grown: false, given: false })
     l.protos.len() - 1u64
 }
 
@@ -314,7 +327,7 @@ pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
     let place = block_place(column, y)
     let old: u16 = l.protos[s].blocks[place]
     l.protos[s].blocks[place] = state
-    let kinds: u64 = l.kinds[state.to_u64()]
+    let kinds: u64 = l.kinds[state.to_u64() * 2u64]
     for map in 0u64..4u64 {
         let top: i32 = l.protos[s].maps[map * 256u64 + column]
         if y <= top - 2 { continue }
@@ -325,13 +338,13 @@ pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
             l.protos[s].maps[map * 256u64 + column] = lower
         }
     }
-    if l.is(old, SET_CHEST) || old == SPAWNER {
+    if l.is(old, SET_CHEST) || old == SPAWNER || old == BEE_NEST {
         let i: u64 = 0u64
         while i < l.protos[s].keepers.len() {
             if l.protos[s].keepers[i].place.to_u64() == place { let _ = try l.protos[s].keepers.swap_remove(i) } else { i += 1u64 }
         }
     }
-    if (kinds >> SET_SETTLES.to_u32()) & 1u64 == 1u64 { l.protos[s].unsettled.push(place.to_u32()) }
+    if l.is(state, SET_SETTLES) { l.protos[s].unsettled.push(place.to_u32()) }
 }
 
 /// Puts a block in place of one features may replace.
@@ -364,8 +377,29 @@ pub fn Land.settle_above(mut l: Land, x: i32, y: i32, z: i32) {
 ///
 /// @derived net/minecraft/world/ticks/WorldGenTickAccess.schedule
 pub fn Land.run_fluid(mut l: Land, x: i32, y: i32, z: i32) {
+    l.ask(x, y, z, true, if l.has(x, y, z, SET_WET) { GROUND_STATES[9] } else { GROUND_STATES[8] })
+}
+
+/// Has the block at a place looked at again when the chunk is first used.
+///
+/// @derived net/minecraft/world/ticks/WorldGenTickAccess.schedule
+pub fn Land.look_again(mut l: Land, x: i32, y: i32, z: i32, state: u16) { l.ask(x, y, z, false, state) }
+
+/// @derived net/minecraft/world/ticks/ProtoChunkTicks.schedule
+priv fn Land.ask(mut l: Land, x: i32, y: i32, z: i32, fluid: bool, state: u16) {
     let .Some(s) = l.spot(x, z) else { return }
     if y < -64 || y > 319 { return }
-    let lava: bool = !l.has(x, y, z, SET_CANE_DRINK)
-    l.protos[s].ticks.push((block_place(column_of(x, z), y).to_u32(), lava))
+    let place = block_place(column_of(x, z), y)
+    let bit: u64 = if fluid { place + 98304u64 } else { place }
+    if l.protos[s].asked.len() == 0u64 { l.protos[s].asked = Vec.filled<u64>(3072u64, 0u64) }
+    let mark: u64 = 1u64 << (bit & 63u64).to_u32()
+    if l.protos[s].asked[bit >> 6u32] & mark != 0u64 {
+        // Once for a place, but leaves of one kind over those of another ask again.
+        for i in 0u64..l.protos[s].ticks.len() {
+            let (at, wet, was) = l.protos[s].ticks[i]
+            if at.to_u64() == place && wet == fluid && (was == state || l.is(was, SET_LEAVES) && l.is(state, SET_LEAVES) && (was - LEAVES) / 28u16 == (state - LEAVES) / 28u16) { return }
+        }
+    }
+    l.protos[s].asked[bit >> 6u32] |= mark
+    l.protos[s].ticks.push((place.to_u32(), fluid, state))
 }
