@@ -267,12 +267,13 @@ priv fn check_chunk_crossing(conn: ConnState, mut actions: Vec<ClientAction>) {
 /// One that names the very place the teleport led to shows they have heard.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
-priv fn moved_before_teleport(mut conn: ConnState, x: f64, y: f64, z: f64) -> bool {
-    if conn.teleport_id <= 1 || conn.confirmed_teleport == conn.teleport_id { return false }
+priv fn moved_before_teleport(mut conn: ConnState, now: i64, x: f64, y: f64, z: f64) -> bool {
+    if !teleport_unanswered(conn) { return false }
     if x == conn.x && y == conn.y && z == conn.z {
         conn.confirmed_teleport = conn.teleport_id
         return false
     }
+    ask_teleport_again(mut conn, now)
     true
 }
 
@@ -349,7 +350,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        if moved_before_teleport(mut conn, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
+        if moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_POS_ROT {
@@ -359,7 +360,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
-        if moved_before_teleport(mut conn, x, y, z) || !take_move(mut conn, host, (x, y, z), (yaw, pitch), on_ground) { return }
+        if moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (yaw, pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_ROT {
@@ -1384,9 +1385,8 @@ pub fn step_server_tick(
     step_orbs(mut slots, mut host)
     step_level_rings(mut slots)
     step_lids(mut slots, mut host)
-    if host.ticking { pack_tick(mut slots, mut host) }
     tell_edge_light(mut slots, mut host)
-    send_world_notes(mut slots, mut host)
+    if host.ticking { pack_tick(mut slots, mut host) } else { send_world_notes(mut slots, mut host) }
 
     if (host.world_age.to_u64() % TIME_SYNC_INTERVAL_TICKS) == 0u64 {
         let tpkt = host.time_packet()

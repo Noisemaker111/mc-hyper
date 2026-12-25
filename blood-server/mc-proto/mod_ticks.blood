@@ -155,6 +155,12 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
         let level: u32 = host.pack.side.levels[dim.to_u64()]
         pack_tick_event(mut host, "START_WORLD_TICK", "onStartTick", world_event, level)?
         for t in due.view_of() { if t.dim == dim { pack_run_due(mut host, t)? } }
+    }
+    pack_take_world(mut slots, mut host)?
+    // Clients hear of a block before its block entity has its turn, and of what that changes a tick later.
+    send_world_notes(mut slots, mut host)
+    for dim in 0u8..3u8 {
+        let level: u32 = host.pack.side.levels[dim.to_u64()]
         if has_tickers(host, level) { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
         pack_tick_event(mut host, "END_WORLD_TICK", "onEndTick", world_event, level)?
     }
@@ -170,11 +176,15 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
 ///
 /// @derived net/minecraft/server/MinecraftServer.tickServer
 pub fn pack_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if host.pack.side.levels.is_empty() { return }
+    if host.pack.side.levels.is_empty() {
+        send_world_notes(mut slots, mut host)
+        return
+    }
     pack_settle(mut slots, mut host)
     let ran = try pack_run_tick(mut slots, mut host)
     host.pack.let_go()
     if ran is .Err(.Stopped { why }) {
+        send_world_notes(mut slots, mut host)
         host.pack.error = why.clone()
         if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed in a tick: $why") }
     }
