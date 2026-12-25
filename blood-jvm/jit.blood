@@ -79,7 +79,11 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
                 .Long { v } => { site.kind = SITE_CONST; site.tag = 1i32; site.bits = std.i64.cast_unsigned(v) }
                 .Float { bits } => { site.kind = SITE_CONST; site.tag = 2i32; site.bits = bits.to_u64() }
                 .Double { bits } => { site.kind = SITE_CONST; site.tag = 3i32; site.bits = bits }
-                _ => {}
+                _ => {
+                    // A string or class literal the class has resolved is one object for good (a root, `gc.blood`).
+                    let id = jit_literal_id(vm.state, cidx, idx)
+                    if id != 0u32 { site.kind = SITE_CONST; site.tag = 4i32; site.bits = id.to_u64() }
+                }
             }
         } else if op >= 0xb2u8 && op <= 0xb5u8 {
             site.kind = if op >= 0xb4u8 { SITE_FIELD } else { SITE_STATIC }
@@ -95,7 +99,7 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
                     if math != 0i32 {
                         site.kind = SITE_MATH
                         site.tag = math
-                    } else if known != LEAF_SITE && argc <= 60u64 {
+                    } else if (known != LEAF_SITE || jit_leaf_calls(site_get(vm.state, cidx, idx).cid)) && argc <= 60u64 {
                         site.kind = SITE_CALL
                         site.argc = argc
                         site.wide = jit_wide_mask(descriptor, receivers)
@@ -135,9 +139,16 @@ priv fn jit_inlinable(vm: Vm, cidx: u64, midx: u64, depth: u64) -> bool {
         if len == 0u64 { return false }
         let op = code[pc]
         if op == 0xbau8 || op == 0xc2u8 || op == 0xc3u8 { return false }
-        // What compiled code leaves for (allocation, object array stores, literals, throws) would take the callee's
+        // What compiled code leaves for (allocation, literals, throws) would take the callee's
         // frame apart each time when inlined: such a callee is called instead.
-        if op == 0xbbu8 || op == 0xbcu8 || op == 0xbdu8 || op == 0xc5u8 || op == 0x53u8 || op == 0xbfu8 || op == 0x12u8 || op == 0x13u8 { return false }
+        if op == 0xbbu8 || op == 0xbcu8 || op == 0xbdu8 || op == 0xc5u8 || op == 0xbfu8 { return false }
+        // A literal is a constant once resolved (`jit_sites`); one that is not yet would leave.
+        if op == 0x12u8 || op == 0x13u8 {
+            let idx = if op == 0x12u8 { code[pc + 1u64].to_u64() } else { read_be_u16(code, pc + 1u64) }
+            if idx >= pool.len() { return false }
+            let numeric = pool[idx] is .Int { .. } || pool[idx] is .Float { .. }
+            if !numeric && jit_literal_id(vm.state, cidx, idx) == 0u32 { return false }
+        }
         if op >= 0xb6u8 && op <= 0xb9u8 {
             let idx = read_be_u16(code, pc + 1u64)
             if idx >= pool.len() { return false }
@@ -232,6 +243,7 @@ priv fn jit_force(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBridgeC } 
         vm.classes[cidx].methods[midx].jit = JIT_NOT_NATIVE
         return 0u64
     }
+    AotBridgeC.jit_name(handle, std.bytes.of_str(vm.classes.view_of()[cidx].methods.view_of()[midx].full_key).view_of())
     vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32 })
     let number = vm.state.jit_methods.len()
     vm.classes[cidx].methods[midx].jit = number.to_u32()
@@ -267,7 +279,7 @@ priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64) -> J
 /// @derived JVMS §2.6 frames
 @inline
 priv fn jit_may_run(op: u8) -> bool {
-    op <= 0x52u8 || (op >= 0x54u8 && op <= 0xabu8) || (op >= 0xb2u8 && op <= 0xb9u8) || (op >= 0xbeu8 && op <= 0xc1u8 && op != 0xbfu8) || (op >= 0xc6u8 && op <= 0xc8u8)
+    op <= 0xabu8 || (op >= 0xb2u8 && op <= 0xb9u8) || (op >= 0xbeu8 && op <= 0xc1u8 && op != 0xbfu8) || (op >= 0xc6u8 && op <= 0xc8u8)
 }
 
 /// Put `value` in cell `word` of a site; false when it was there already.
@@ -322,7 +334,8 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
         return jit_set_cell(site.cell, 0u64, values + cache.slot.to_u64() * 16u64)
     }
     if cache.key == OBJECT_INIT_SITE { return op == 0xb7u8 && jit_set_cell(site.cell, CELL_OBJECT_INIT, 1u64) }
-    if cache.key == LEAF_SITE || cache.key == POLY_SITE { return false }
+    if cache.key == POLY_SITE { return false }
+    if cache.key == LEAF_SITE { return jit_link_leaf(mut vm, site, op, cidx, idx, sp) }
     let receiver_class: u32 = 0u32
     let target: (u32, u64) = if op == 0xb8u8 || op == 0xb7u8 {
         if cache.key != 1u32 { return false }
@@ -339,12 +352,8 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
             (other.cid, other.slot.to_u64())
         }
     }
-    let way: u64 = 0u64
-    while way < CALL_WAYS && AotBridgeC.jit_peek(site.cell + way * 24u64) != 0u64 {
-        if op == 0xb8u8 || op == 0xb7u8 { return false }
-        if (AotBridgeC.jit_peek(site.cell + way * 24u64 + 8u64) & 0xffffffffu64) == receiver_class.to_u64() { return false }
-        way += 1u64
-    }
+    let way = jit_free_way(site.cell, op, receiver_class)
+    if way > CALL_WAYS { return false }
     if !runs_inline(vm, target.0, target.1) { return false }
     // A fifth receiver class and more: the ways every site shares.
     let shared = way == CALL_WAYS
@@ -354,17 +363,41 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     let compiled = jit_force(mut vm, callee, target.1)
     if compiled == 0u64 { return false }
     if !shared && !vm.state.jit_methods.view_of()[number].inlined.contains(pc) && jit_call_target(vm, cidx, idx, op) is .Some(_) && jit_inlinable(vm, callee, target.1, 0u64) { jit_recompile(mut vm, number) }
-    let handle = vm.state.jit_methods.view_of()[compiled - 1u64].handle
-    let max_locals = vm.state.jit_methods.view_of()[compiled - 1u64].max_locals
-    let max_stack = vm.state.jit_methods.view_of()[compiled - 1u64].max_stack
-    if shared {
-        AotBridgeC.jit_mega(vm.state.jit_table, site.cell, receiver_class, AotBridgeC.jit_entry(handle), receiver_class.to_u64() | ((compiled - 1u64) << 32u64), max_locals | (max_stack << 32u64))
-        return true
-    }
-    AotBridgeC.jit_poke(site.cell + way * 24u64 + 8u64, receiver_class.to_u64() | ((compiled - 1u64) << 32u64))
-    AotBridgeC.jit_poke(site.cell + way * 24u64 + 16u64, max_locals | (max_stack << 32u64))
-    AotBridgeC.jit_poke(site.cell + way * 24u64, AotBridgeC.jit_entry(handle))
+    jit_put_compiled_way(vm, site.cell, way, receiver_class, compiled - 1u64)
     true
+}
+
+/// The first of a call site's ways free for `receiver_class`: `CALL_WAYS` when the shared ways are to take it, past
+/// that when the site has it or (a direct call) is linked already.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_free_way(cell: u64, op: u8, receiver_class: u32) -> u64 needs { AotBridgeC } {
+    let way: u64 = 0u64
+    while way < CALL_WAYS && AotBridgeC.jit_peek(cell + way * 24u64) != 0u64 {
+        if op == 0xb8u8 || op == 0xb7u8 { return CALL_WAYS + 1u64 }
+        if (AotBridgeC.jit_peek(cell + way * 24u64 + 8u64) & 0xffffffffu64) == receiver_class.to_u64() { return CALL_WAYS + 1u64 }
+        way += 1u64
+    }
+    way
+}
+
+/// Write a way to compiled method `m` (its index in `jit_methods`): entry, who, room, the entry last.
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_put_compiled_way(vm: Vm, cell: u64, way: u64, receiver_class: u32, m: u64) needs { AotBridgeC } {
+    let handle = vm.state.jit_methods.view_of()[m].handle
+    let max_locals = vm.state.jit_methods.view_of()[m].max_locals
+    let max_stack = vm.state.jit_methods.view_of()[m].max_stack
+    jit_put_way(vm, cell, way, AotBridgeC.jit_entry(handle), receiver_class.to_u64() | (m << 32u64), max_locals | (max_stack << 32u64))
+}
+
+/// @derived JVMS §5.4.6 method selection
+priv fn jit_put_way(vm: Vm, cell: u64, way: u64, entry: u64, who: u64, room: u64) needs { AotBridgeC } {
+    if way == CALL_WAYS {
+        AotBridgeC.jit_mega(vm.state.jit_table, cell, (who & 0xffffffffu64).to_u32(), entry, who, room)
+        return
+    }
+    AotBridgeC.jit_poke(cell + way * 24u64 + 8u64, who)
+    AotBridgeC.jit_poke(cell + way * 24u64 + 16u64, room)
+    AotBridgeC.jit_poke(cell + way * 24u64, entry)
 }
 
 /// Compile method `number` again, now that a callee of one of its calls can be compiled into it. Its old code stays
@@ -439,13 +472,22 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         let miss = vm.state.jit_context.view_of()[CTX_MISS]
         // Fill the entry and carry on, once per instruction and reference.
         let key = (pc << 32u64) | miss
-        let done = if miss != 0u64 { key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32()) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
+        let left_at = pc
+        let left_m = vm.state.jit_context.view_of()[CTX_METHOD]
+        if vm.state.jit_census_on {
+            jit_census_exit(mut vm.state, if miss != 0u64 { CENSUS_MISS } else if vm.state.jit_context.view_of()[CTX_LINK] != 0u64 { CENSUS_LINK } else { CENSUS_EXIT }, left_m, pc)
+            vm.state.jit_census_count += 1u64
+            if vm.state.jit_census_count % 10000000u64 == 0u64 { jit_census_report(vm) }
+        }
+        // A reference the table cannot hold (a string, a box) misses again: the VM runs the instruction for it.
+        let done = if miss != 0u64 { (key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32())) || jit_in_place(mut vm, mut pc, mut sp) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
         if done {
             if miss != 0u64 { missed_at = key }
         } else {
             let at = pc
             let ran = try jit_call_in_place(mut vm, base_sp, mut pc, mut sp)
             let outcome = if ran is .Ok(r) { r } else { JIT_RAN }
+            if vm.state.jit_census_on { jit_census_exit(mut vm.state, if outcome == JIT_NOT_RUN { CENSUS_LEFT } else if outcome == JIT_ENTERED { CENSUS_ENTERED } else { CENSUS_RAN }, left_m, left_at) }
             if outcome == JIT_NOT_RUN { break }
             if outcome == JIT_ENTERED {
                 handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle

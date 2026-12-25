@@ -1,0 +1,51 @@
+/// Calls the interpreter answers with a leaf body (`leaf.blood`) that compiled code makes as ordinary calls: once a
+/// site is a leaf one, compiled code would otherwise leave at it every time. Its way goes to the method the call
+/// selects, compiled; a call that selects the native identity `hashCode` (`Object.hashCode`,
+/// `System.identityHashCode`) gets a way compiled code answers in place (`JIT_IDENTITY_WAY`, `jit_calls.blood`).
+/// Bodies over strings, boxes and arrays stay leaves: their receivers are not instances compiled code can see.
+namespace jvm
+
+/// The way whose entry tells compiled code to put the identity hash of the call's first value in its place.
+const JIT_IDENTITY_WAY: u64 = 1u64
+
+/// Leaf bodies whose method compiled code calls instead.
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn jit_leaf_calls(leaf: u32) -> bool {
+    leaf == LEAF_OBJECT_HASH || leaf == LEAF_OBJECT_EQUALS || leaf == LEAF_OBJECTS_EQUALS || leaf == LEAF_OBJECTS_HASH
+        || leaf == LEAF_REQUIRE_NON_NULL || leaf == LEAF_IDENTITY_HASH || leaf == LEAF_ROTATE_LEFT || leaf == LEAF_BYTE_UNSIGNED
+        || leaf == LEAF_SHORT_REVERSE || leaf == LEAF_MIN_INT || leaf == LEAF_MAX_INT || leaf == LEAF_FLOOR_MOD
+}
+
+/// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
+/// (or names, for a static or special call), compiled. False when nothing changed.
+/// @derived JVMS §5.4.3.3 method resolution, §5.4.6 method selection
+priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp: u64) -> bool needs { AotBridgeC } {
+    if !jit_leaf_calls(site_get(vm.state, cidx, idx).cid) || sp < site.argc { return false }
+    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let key = "$name$descriptor"
+    let receiver_class: u32 = 0u32
+    let start: u32 = if op == 0xb6u8 || op == 0xb9u8 {
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - site.argc] else { return false }
+        if id == 0u32 { return false }
+        let .Instance { idx: ri } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+        receiver_class = vm.state.heap.instances.view_of()[ri.to_u64()].class_id
+        receiver_class
+    } else {
+        let .Some(c) = vm.state.class_map.lookup(owner) else { return false }
+        if op == 0xb8u8 && !(vm.state.class_init_state.view_of()[c.to_u64()] == .Initialized) { return false }
+        c
+    }
+    let .Some(target) = resolve_method_walk(vm.classes.view_of(), start, key) else { return false }
+    let way = jit_free_way(site.cell, op, receiver_class)
+    if way > CALL_WAYS { return false }
+    let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()
+    if (owner_name == "java/lang/Object" && key == "hashCode()I") || (owner_name == "java/lang/System" && key == "identityHashCode(Ljava/lang/Object;)I") {
+        jit_put_way(vm, site.cell, way, JIT_IDENTITY_WAY, receiver_class.to_u64(), 0u64)
+        return true
+    }
+    if !runs_inline(vm, target.0, target.1) { return false }
+    let compiled = jit_force(mut vm, target.0.to_u64(), target.1)
+    if compiled == 0u64 { return false }
+    jit_put_compiled_way(vm, site.cell, way, receiver_class, compiled - 1u64)
+    true
+}

@@ -338,6 +338,12 @@ priv fn jr_math(mut g: JitRegs, pc: u64, next: u64, kind: i32) {
     }
     let a = jr_stack(g, pc, d - 1u64, 0i32)
     let dst = jr_stack(g, next, d - 1u64, 0i32)
+    if kind == 16i32 {
+        jr_to_xmm(mut g.out, 0u8, a)
+        jit_round_double(mut g.out)
+        jr_from_gpr(mut g.out, RAX, dst)
+        return
+    }
     if kind >= 10i32 {
         jr_to_gpr(mut g.out, RCX, a)
         jit_bits(mut g.out, kind)
@@ -631,7 +637,7 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
         return true
     }
     if jr_native(mut g, code, pc, next) { return true }
-    if (op >= 0x2eu8 && op <= 0x35u8) || (op >= 0x4fu8 && op <= 0x56u8 && op != 0x53u8) || op == 0xbeu8 {
+    if (op >= 0x2eu8 && op <= 0x35u8) || (op >= 0x4fu8 && op <= 0x56u8) || op == 0xbeu8 {
         let pops: u64 = if op == 0xbeu8 { 1u64 } else if op <= 0x35u8 { 2u64 } else { 3u64 }
         jr_template(mut g, code, pc, next, pops, site, 0u8)
         return true

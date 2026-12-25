@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -90,6 +91,8 @@ typedef struct {
     uint32_t *offsets;
     size_t count;
     uint32_t call_entry;
+    uint32_t size;
+    char *name; /* only while profiling (`sampler.c`) */
 } jit_method;
 
 /* Blocks of the method table never move, and each thread fills its own code chunk, so parallel VMs (the test
@@ -156,8 +159,43 @@ uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets,
         else
             free(fresh);
     }
-    block[slot % BLOCK] = (jit_method){at, copy, count, call_entry};
+    block[slot % BLOCK] = (jit_method){at, copy, count, call_entry, (uint32_t)n, NULL};
     return slot + 1;
+}
+
+/* 1 when `BLOOD_JVM_PROFILE` is set: the VM then also counts why compiled code leaves (`jit_census.blood`). */
+uint32_t jvm_jit_profiling(void) { return getenv("BLOOD_JVM_PROFILE") != NULL; }
+
+/* Names compiled code for the profiler: `BLOOD_JVM_PROFILE` set, `name` is kept for `jvm_jit_write_map`. */
+void jvm_jit_name(uint32_t handle, const uint8_t *name, size_t len) {
+    static int profiling = -1;
+    if (profiling < 0) profiling = getenv("BLOOD_JVM_PROFILE") != NULL;
+    if (!profiling || handle == 0) return;
+    jit_method *m = method_of(handle);
+    free(m->name);
+    m->name = malloc(len + 1);
+    if (m->name == NULL) return;
+    memcpy(m->name, name, len);
+    m->name[len] = 0;
+}
+
+/* One line per compiled method: start, size, name, then `pc:offset` for each instruction compiled code enters. */
+void jvm_jit_write_map(void (*put)(const char *text, size_t len)) {
+    char line[256];
+    uint32_t count = __atomic_load_n(&method_count, __ATOMIC_ACQUIRE);
+    for (uint32_t slot = 0; slot < count; slot++) {
+        jit_method *m = &blocks[slot / BLOCK][slot % BLOCK];
+        if (m->code == NULL) continue;
+        int k = snprintf(line, sizeof line, "%llx %x ", (unsigned long long)(uintptr_t)m->code, m->size);
+        put(line, (size_t)k);
+        put(m->name ? m->name : "?", m->name ? strlen(m->name) : 1);
+        for (size_t pc = 0; pc < m->count; pc++) {
+            if (m->offsets[pc] == JIT_NONE) continue;
+            k = snprintf(line, sizeof line, " %zu:%x", pc, m->offsets[pc] & 0x7fffffffu);
+            put(line, (size_t)k);
+        }
+        put("\n", 1);
+    }
 }
 
 /* Where a compiled caller jumps to enter `handle`. */
@@ -196,6 +234,12 @@ uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, 
                                         base + sp * 16, context);
 }
 #else
+uint32_t jvm_jit_profiling(void) { return 0; }
+
+void jvm_jit_name(uint32_t handle, const uint8_t *name, size_t len) { (void)handle, (void)name, (void)len; }
+
+void jvm_jit_write_map(void (*put)(const char *text, size_t len)) { (void)put; }
+
 uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count, uint32_t call_entry) {
     (void)code, (void)n, (void)offsets, (void)count, (void)call_entry;
     return 0;

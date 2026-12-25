@@ -142,6 +142,14 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
         jit_ask_link(mut out, pc, epilogue)
         patch_rel(mut out, linked, out.len())
     }
+    // An identity hash way (`jit_leaf_calls.blood`): the hash of the first value, in its place.
+    mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, 0i32) // cmp qword entry, JIT_IDENTITY_WAY
+    out.push(JIT_IDENTITY_WAY.to_u8())
+    let ordinary = jcc_fwd(mut out, CC_NE)
+    jit_identity_hash(mut out, 0i32 - receiver)
+    if site.argc > 1u64 { bump(mut out, 1i32 - site.argc.to_i32()) }
+    done.push(jmp_fwd(mut out))
+    patch_rel(mut out, ordinary, out.len())
     // Room in both arenas, with the interpreter's own margins.
     load32(mut out, RAX, RDX, 16i32)
     emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4
@@ -180,6 +188,20 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     emit(mut out, [0xffu8, 0x22u8]) // jmp [rdx]
     patch_rel(mut out, back, out.len())
     for at in done.view_of() { patch_rel(mut out, at, out.len()) }
+}
+
+/// The value at `[TOP + at]`, a reference, becomes its identity hash (`identity_hash`, `shims.blood`), an `int`.
+/// @derived MurmurHash3 fmix32; Intel SDM vol. 2
+priv fn jit_identity_hash(mut out: Vec<u8>, at: i32) {
+    load32(mut out, RAX, TOP, at + 8i32)
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x10u8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 16; xor eax, ecx
+    emit(mut out, [0x69u8, 0xc0u8, 0x6bu8, 0xcau8, 0xebu8, 0x85u8]) // imul eax, eax, 0x85ebca6b
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x0du8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 13; xor eax, ecx
+    emit(mut out, [0x69u8, 0xc0u8, 0x35u8, 0xaeu8, 0xb2u8, 0xc2u8]) // imul eax, eax, 0xc2b2ae35
+    emit(mut out, [0x89u8, 0xc1u8, 0xc1u8, 0xe9u8, 0x10u8, 0x31u8, 0xc8u8]) // mov ecx, eax; shr ecx, 16; xor eax, ecx
+    emit(mut out, [0x25u8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8]) // and eax, 0x7fffffff
+    store64(mut out, RAX, TOP, at + 8i32)
+    store_imm(mut out, true, TOP, at, 0i32)
 }
 
 /// After a site's own ways: `rdx` = the shared way (`jit_bridge.c`) for the site's cells in `rdx` and the receiver
@@ -330,7 +352,39 @@ priv fn jit_math_kind(owner: str, name: str, desc: str) -> i32 {
     if name == "min" { return if desc == "(II)I" { 3i32 } else if desc == "(JJ)J" { 4i32 } else { 0i32 } }
     if name == "abs" { return if desc == "(I)I" { 5i32 } else if desc == "(J)J" { 6i32 } else if desc == "(F)F" { 7i32 } else if desc == "(D)D" { 8i32 } else { 0i32 } }
     if name == "sqrt" && desc == "(D)D" { return 9i32 }
+    if name == "round" && desc == "(D)J" { return 16i32 }
     0i32
+}
+
+/// `Math.round(double)` of `xmm0` into `rax`: the floor, plus one when the fraction (exact below 2^52, zero above)
+/// is at least one half, then Java's saturating conversion (NaN is 0). Uses `xmm0`, `xmm1`, `rax` and `rcx`.
+/// @derived java/lang/Math.round(D)J, JLS §5.1.3; Intel SDM vol. 2 (ROUNDSD, CVTTSD2SI)
+priv fn jit_round_double(mut out: Vec<u8>) {
+    emit(mut out, [0x66u8, 0x0fu8, 0x3au8, 0x0bu8, 0xc8u8, 0x01u8]) // roundsd xmm1, xmm0, floor
+    emit(mut out, [0xf2u8, 0x0fu8, 0x5cu8, 0xc1u8]) // subsd xmm0, xmm1: the fraction
+    emit(mut out, [0x66u8, 0x48u8, 0x0fu8, 0x7eu8, 0xc0u8]) // movq rax, xmm0
+    mov_imm64(mut out, RCX, 0x3fe0000000000000u64) // 0.5
+    emit(mut out, [0x48u8, 0x39u8, 0xc8u8]) // cmp rax, rcx
+    let below = jcc_fwd(mut out, CC_L)
+    mov_imm64(mut out, RAX, 0x3ff0000000000000u64) // 1.0
+    emit(mut out, [0x66u8, 0x48u8, 0x0fu8, 0x6eu8, 0xc0u8]) // movq xmm0, rax
+    emit(mut out, [0xf2u8, 0x0fu8, 0x58u8, 0xc8u8]) // addsd xmm1, xmm0
+    patch_rel(mut out, below, out.len())
+    emit(mut out, [0xf2u8, 0x48u8, 0x0fu8, 0x2cu8, 0xc1u8]) // cvttsd2si rax, xmm1
+    mov_imm64(mut out, RCX, 0x8000000000000000u64)
+    emit(mut out, [0x48u8, 0x39u8, 0xc8u8]) // cmp rax, rcx: x86's value for NaN and overflow
+    let fits = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x66u8, 0x0fu8, 0x2eu8, 0xc9u8]) // ucomisd xmm1, xmm1
+    let nan = jcc_fwd(mut out, CC_P)
+    emit(mut out, [0x66u8, 0x0fu8, 0x57u8, 0xc0u8, 0x66u8, 0x0fu8, 0x2eu8, 0xc8u8]) // xorpd xmm0, xmm0; ucomisd xmm1, xmm0
+    let negative = jcc_fwd(mut out, CC_BE)
+    mov_imm64(mut out, RAX, 0x7fffffffffffffffu64)
+    let done = jmp_fwd(mut out)
+    patch_rel(mut out, nan, out.len())
+    emit(mut out, [0x31u8, 0xc0u8]) // xor eax, eax
+    patch_rel(mut out, fits, out.len())
+    patch_rel(mut out, negative, out.len())
+    patch_rel(mut out, done, out.len())
 }
 
 /// `Integer`/`Long` `numberOfTrailingZeros` (kinds 10, 11), `numberOfLeadingZeros` (12, 13) and `bitCount` (14, 15)
@@ -360,6 +414,13 @@ priv fn jit_bits(mut out: Vec<u8>, kind: i32) {
 /// One of `jit_math_kind`'s methods, on the operands where the call would have taken them.
 /// @derived java/lang/Math; Intel SDM vol. 2
 priv fn jit_math_call(mut out: Vec<u8>, kind: i32) {
+    if kind == 16i32 {
+        mem(mut out, 0xf3u8, false, true, 0x7eu8, 0u8, TOP, -8i32) // movq xmm0, the double
+        jit_round_double(mut out)
+        store64(mut out, RAX, TOP, -8i32)
+        store_imm(mut out, true, TOP, -16i32, 1i32)
+        return
+    }
     if kind >= 10i32 {
         load64(mut out, RCX, TOP, -8i32)
         jit_bits(mut out, kind)

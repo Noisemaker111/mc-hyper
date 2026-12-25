@@ -162,6 +162,19 @@ HotSpot on the same probe: all states cached by 16.5 CPU seconds (with its compi
 
 Still leaving compiled code most: returns into frames the interpreter runs (callers that are cold, natives' callbacks), `checkcast` and calls on the VM's own objects (classes, strings, host collections are not in the compiled code's reference table), virtual sites bound to a host body whose receiver overrides it (`HashMap.hash` on enum keys), var handle guards, and natives answered by name matching. In a sampled profile of trunk, compiled code itself was about a third of `rebuildCache`'s time and the VM handling exits the rest.
 
+## Blood JVM: leaf calls, object array stores and literals in compiled code (2026-12-25, OVH 8-core, load 9-11)
+
+Profiled first (`BLOOD_JVM_PROFILE`, `tools/jvm-profile.ts`, new): in the Blocks probe 39% of CPU was compiled code itself, spread over thousands of methods with none above 1%, and most of the rest the VM handling exits from it. The exit census (`PACK_JIT_EXITS`, new) counted 60.8 million exits in the first 58 CPU seconds: allocation (`new`), `aastore` (compiled code always left there), calls the interpreter answers with a leaf body (`Object.hashCode`/`equals`, `Objects.equals`, `System.identityHashCode`, `Integer.rotateLeft`, `requireNonNull`), string literals and `Math.round`. Those leaf sites are now ordinary compiled calls (identity `hashCode` answered in the code), `aastore` and resolved literals are compiled, and `Math.round(double)` runs in place. A later census counted 21.4 million exits in the first 34 CPU seconds; allocation is now the largest group, then strings and boxes, which compiled code cannot see.
+
+| `Blocks` init, CPU s until all 26,684 states are cached | Trunk `d0998c2` | This change |
+|---|---:|---:|
+| round 1 (both at once) | 69.5 | 62.5 |
+| round 2 (both at once) | over 67 (24,576 states at 64.7 s, cut off at 100 s wall) | 64.2 |
+
+HotSpot on the same probe: about 16 CPU s. The interpreter's own `Math.round` was `floor(x + 0.5)`, which is wrong for 0.49999999999999994 and 2^52 + 1; it now matches HotSpot. 14/14 conformance runs (a new case calls these leaf methods, rounds edge values and stores into object arrays at warm sites) with every method compiled on its first call, which `conformance/run.sh` now does itself (`BLOOD_JVM_JIT_AFTER=1`). 23/23 unit tests with `JIT_AFTER_CALLS` at 1; `batch_c_hashmap_virtual_keys_and_getbytes` passes.
+
+Build loop: a release build after changing `VmState` or an `extern service` rechecks the whole package, 40-100 s on this host; body-only changes rebuild in 4-8 s and C-only changes relink in about 2 s.
+
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
 | What | Exact input | Before | After |

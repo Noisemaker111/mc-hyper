@@ -75,7 +75,8 @@ priv fn jit_array_load(mut out: Vec<u8>, op: u8, pc: u64, epilogue: u64) {
     bump(mut out, -1i32)
 }
 
-/// `iastore` .. `sastore`; `aastore` needs the element's type checked, so it stays interpreted.
+/// `iastore` .. `sastore`. `aastore` stores the id as the interpreter does, which does not check the element's type
+/// against the array's either.
 /// @derived JVMS §6.5.iastore
 priv fn jit_array_store(mut out: Vec<u8>, op: u8, pc: u64, epilogue: u64) {
     let kind = match op {
@@ -83,6 +84,7 @@ priv fn jit_array_store(mut out: Vec<u8>, op: u8, pc: u64, epilogue: u64) {
         0x50u8 => JIT_LONGS
         0x51u8 => JIT_FLOATS
         0x52u8 => JIT_DOUBLES
+        0x53u8 => JIT_REFS
         0x54u8 => JIT_BYTES
         0x55u8 => JIT_CHARS
         _ => JIT_SHORTS
@@ -113,7 +115,7 @@ priv fn jit_heap_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64) -> boo
     let op = code[pc]
     if op >= 0x2eu8 && op <= 0x35u8 {
         jit_array_load(mut out, op, pc, epilogue)
-    } else if op >= 0x4fu8 && op <= 0x56u8 && op != 0x53u8 {
+    } else if op >= 0x4fu8 && op <= 0x56u8 {
         jit_array_store(mut out, op, pc, epilogue)
     } else if op == 0xbeu8 {
         jit_array_length(mut out, pc, epilogue)

@@ -1,0 +1,66 @@
+/// Why compiled code leaves, counted while profiling (`BLOOD_JVM_PROFILE`, `sampler.c`): every return from
+/// `jvm_jit_run` by what happened next (a reference-table miss, a site to link, an instruction the VM ran in
+/// place) and, for those `jit_call_in_place` took, whether it ran there, entered a compiled callee, or left compiled
+/// code for good. Each is keyed by compiled method and instruction; `run-pack` prints the busiest, with the member
+/// or class the instruction names, at the end (`PACK_JIT_EXITS`) and every few seconds while it runs.
+namespace jvm
+
+/// The kinds of exit, as `PACK_JIT_EXITS` prints them.
+/// @derived JVMS §2.6 frames
+priv const CENSUS_KINDS: [str; 6] = ["miss", "link", "exit", "left", "entered", "ran"]
+pub const CENSUS_MISS: u64 = 0u64
+pub const CENSUS_LINK: u64 = 1u64
+pub const CENSUS_EXIT: u64 = 2u64
+pub const CENSUS_LEFT: u64 = 3u64
+pub const CENSUS_ENTERED: u64 = 4u64
+pub const CENSUS_RAN: u64 = 5u64
+
+/// Count one exit of `kind` at `pc` of compiled method `m`.
+/// @derived JVMS §2.6 frames
+priv fn jit_census_exit(mut state: VmState, kind: u64, m: u64, pc: u64) {
+    let key = (kind << 56u64) | ((m & 0xffffffu64) << 32u64) | (pc & 0xffffffffu64)
+    let prev = state.jit_census.lookup(key) ?? 0u64
+    state.jit_census.insert(key, prev + 1u64)
+}
+
+/// What the instruction at `pc` of compiled method `m` is, for a person.
+/// @derived JVMS §6.5 instructions, §4.4 constant pool
+priv fn jit_census_name(vm: Vm, m: u64, pc: u64) -> str {
+    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
+    let midx = vm.state.jit_methods.view_of()[m].midx
+    let (op, _, idx) = jit_insn_at(vm, m, pc)
+    let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let what: str = if op == 0x12u8 || op == 0xc2u8 || op == 0xc3u8 || op < 0xb2u8 || idx >= pool.len() { "" } else {
+        match pool[idx] {
+            .MemberRef { owner, name, descriptor, .. } => " $owner.$name$descriptor"
+            .ClassRef { name } => " ${name}"
+            _ => ""
+        }
+    }
+    "op=$op$what at ${vm.classes.view_of()[cidx].methods.view_of()[midx].full_key} pc=$pc"
+}
+
+/// Print the busiest exits on stderr: count, kind, instruction.
+/// @derived JVMS §2.6 frames
+priv fn jit_census_report(vm: Vm) needs { AotBridgeC } {
+    if !vm.state.jit_census_on || vm.state.jit_census.is_empty() { return }
+    let rows: Vec<(u64, u64)> = []
+    let total = 0u64
+    let by_kind: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for k in vm.state.jit_census.keys_view() {
+        let n = vm.state.jit_census.lookup(k) ?? 0u64
+        total += n
+        by_kind[std.num.min(k >> 56u64, 5u64)] += n
+        rows.push((n, k))
+    }
+    rows.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let kinds = "miss=${by_kind.view_of()[0u64]} link=${by_kind.view_of()[1u64]} exit=${by_kind.view_of()[2u64]} left=${by_kind.view_of()[3u64]} entered=${by_kind.view_of()[4u64]} ran=${by_kind.view_of()[5u64]}"
+    AotBridgeC.trace_line(std.bytes.of_str("PACK_JIT_EXITS counted=$total sites=${rows.len()} $kinds").view_of())
+    for i in 0u64..std.num.min(rows.len(), 60u64) {
+        let (n, k) = rows.view_of()[i]
+        let name = jit_census_name(vm, (k >> 32u64) & 0xffffffu64, k & 0xffffffffu64)
+        AotBridgeC.trace_line(std.bytes.of_str("  $n ${CENSUS_KINDS[std.num.min(k >> 56u64, 5u64)]} $name").view_of())
+    }
+}

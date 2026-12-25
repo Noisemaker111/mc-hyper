@@ -46,8 +46,29 @@ public class Conf {
     }
     return t;
   }
+  // Calls the interpreter answers itself, which compiled code calls or runs in place, at warm sites.
+  enum Shade { DARK, LIGHT }
+  static final class HashKey { final int k; HashKey(int k) { this.k = k; } public int hashCode() { return k * 7; } public boolean equals(Object o) { return o instanceof HashKey other && other.k == k; } }
+  static String leafCalls() {
+    double[] ds = { 0.5, -0.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1e19, -1e19, 9.223372036854775807E18, -9.223372036854775808E18, 4503599627370497.0, -4503599627370497.0, -0.0, 1.5, -1.5, 123456.75 };
+    long rounds = 0; int same = 0, equal = 0, nulls = 0, mixed = 0;
+    Object plain = new Object(); Object[] slots = new Object[8]; String[] names = new String[8];
+    for (int round = 0; round < 300; round++) {
+      for (double d : ds) rounds = rounds * 31 + Math.round(d + round * 0.25);
+      if (System.identityHashCode(plain) == plain.hashCode() && Objects.hashCode(plain) == plain.hashCode() && Shade.DARK.hashCode() == System.identityHashCode(Shade.DARK)) same++;
+      Object a = round % 3 == 0 ? new HashKey(round % 5) : round % 3 == 1 ? Shade.values()[round % 2] : plain;
+      if (Objects.equals(a, new HashKey(round % 5)) || a.equals(plain) || Objects.equals(null, null)) equal++;
+      if (new HashKey(round).hashCode() == round * 7 && Objects.hashCode(null) == 0) equal++;
+      try { Objects.requireNonNull(round % 50 == 0 ? null : a); } catch (NullPointerException e) { nulls++; }
+      mixed = mixed * 31 + Integer.rotateLeft(round * 0x9e3779b1, round) + Byte.toUnsignedInt((byte) round) + Math.floorMod(-round, 7);
+      slots[round & 7] = round % 2 == 0 ? a : "s"; names[round & 7] = "lit" + (round & 1);
+      if ("abc" == "abc" && slots[round & 7] != null) same++;
+    }
+    return rounds + "," + same + "," + equal + "," + nulls + "," + mixed + "," + names[3] + slots[2].getClass().getSimpleName();
+  }
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
+    r.append(leafCalls()).append('|');
     var ref = new java.util.concurrent.atomic.AtomicReference<String>();
     ref.setPlain("a"); ref.setRelease(ref.getPlain() + "b"); ref.setOpaque(ref.getAcquire() + "c");
     r.append(ref.getOpaque()).append(ref.compareAndExchange("x", "y")).append(ref.weakCompareAndSetVolatile(ref.get(), "z")).append(ref.get()).append('|');

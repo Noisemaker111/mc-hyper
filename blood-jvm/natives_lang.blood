@@ -490,12 +490,12 @@ priv fn try_extended_host_native_c(
         if name == "round" && desc == "(F)I" {
             state.native_calls += 1u64
             let x = jval_as_float(args[0u64])?
-            return .Some(.Some(jval_int(f64_to_jint(std.f64.floor(x.to_f64() + 0.5f64)))))
+            return .Some(.Some(jval_int(f64_to_jint(java_round_half_up(x.to_f64())))))
         }
         if name == "round" && desc == "(D)J" {
             state.native_calls += 1u64
             let x = jval_as_double(args[0u64])?
-            return .Some(.Some(jval_long(f64_to_jlong(std.f64.floor(x + 0.5f64)))))
+            return .Some(.Some(jval_long(f64_to_jlong(java_round_half_up(x)))))
         }
         if name == "clamp" && desc == "(III)I" {
             state.native_calls += 1u64
@@ -978,4 +978,13 @@ priv fn try_extended_host_native_d(
         }
     }
     .None
+}
+
+/// `Math.round`'s value before the conversion: the floor, plus one when the fraction (exact: a `float` widened, or a
+/// `double` below 2^52; zero above) is at least one half. `floor(x + 0.5)` is wrong where the sum rounds up
+/// (0.49999999999999994, 2^52 + 1).
+/// @derived java/lang/Math.round
+priv fn java_round_half_up(x: f64) -> f64 {
+    let down = std.f64.floor(x)
+    if x - down >= 0.5f64 { down + 1.0f64 } else { down }
 }

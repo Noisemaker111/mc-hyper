@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java, Generics.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
-# match. Gc.java also runs with the collector forced every 500 safepoints.
+# match. Gc.java also runs with the collector forced every 500 safepoints. Every method is compiled on its first call
+# (`BLOOD_JVM_JIT_AFTER=1`), so compiled code runs every case.
 # The cases run side by side, so the suite costs about as long as its slowest one.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
 set -eu
@@ -10,7 +11,7 @@ typed() { sleep 4; echo typed; } # the line Threads.java's console thread waits 
 check() { # <class> <label> [run-pack flags]
     class=$1 label=$2 work=$work/$3; shift 3
     mkdir -p "$work/classes" "$work/pack"
-    "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java"
+    "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java" || { echo "conformance $label: MISMATCH (javac failed)"; exit 1; }
     rm -f "$work/classes/$class"'$Gone.class' # a class named `Gone` is one the program probes for and lacks
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
@@ -20,7 +21,7 @@ check() { # <class> <label> [run-pack flags]
         typed | "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
             | sed -n 's/^Exception in thread "main" java.lang.RuntimeException: \(R:.*\)$/\1/p' > "$work/expected" || true
     fi
-    typed | "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
+    typed | BLOOD_JVM_JIT_AFTER=1 "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
     sed -n 's/^PACK_BLOCKER .*RuntimeException: \(R:.*\) at pc=[0-9]*)$/\1/p' "$work/out" > "$work/got"
     if [ -s "$work/expected" ] && cmp -s "$work/expected" "$work/got"; then
         echo "conformance $label: match"

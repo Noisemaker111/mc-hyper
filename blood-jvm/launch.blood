@@ -48,6 +48,11 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     vm.state.max_steps = opts.max_steps
     vm.state.trace_exceptions = opts.trace_exceptions
     vm.state.profile_ops = opts.profile_ops
+    vm.state.jit_census_on = AotBridgeC.jit_profiling() != 0u32
+    // `conformance/run.sh` compiles every method on its first call (`BLOOD_JVM_JIT_AFTER=1`).
+    if std.sys.Env.var("BLOOD_JVM_JIT_AFTER") is .Some(after) {
+        vm.state.jit_after = (std.num.parse_u64(after) catch { _ => JIT_AFTER_CALLS.to_u64() }).to_u32()
+    }
     vm.state.heap.gc.stress = opts.gc_stress
     vm.set_pack_root(pack_dir)
     for sp in spec.sys_props.view_of() {
@@ -91,6 +96,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod},defined=${vm.classpath.defined}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
     let gc = vm.state.heap.gc
     write_line("PACK_JIT methods=${vm.state.jit_methods.len()} registers=${vm.state.jit_registers} inlined_calls=${vm.state.jit_inlined} recompiled=${vm.state.jit_recompiled}")?
+    jit_census_report(vm)
     write_line("PACK_GC collections=${gc.collections} freed=${gc.freed_objects} live=${gc.live_objects} pause_total=${gc.pause_ns / 1000000u64} ms pause_max=${gc.max_pause_ns / 1000000u64} ms")?
     if !vm.state.clinit_order.is_empty() {
         let cl_chain = std.text.join(vm.state.clinit_order, " -> ")
