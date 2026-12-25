@@ -9,6 +9,7 @@ public abstract class FamilyPatch {
         new ClimatePatch(),
         new CollidePatch(),
         new LightPatch(),
+        new MovePatch(),
         new NbtPatch(),
         new RidersPatch(),
         new SweepPatch(),

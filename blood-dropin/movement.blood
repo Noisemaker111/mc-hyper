@@ -1,0 +1,238 @@
+/// One entity's whole movement step against the blocks around it: how far it gets, stepping up included, and which block it stands on.
+/// Blocks are read from the bit maps in collision.blood. Only whole cubes and blocks nothing collides with are answered here; a box that
+/// can touch any other block is the game's.
+namespace dropin
+
+/// Planes of a section's map after the three `collide` reads: whole cubes, and blocks whose shape only the game can say.
+const WHOLE: u64 = 3
+const OTHER: u64 = 4
+
+/// Most cubes one box may touch, and the numbers each takes (x, y, z).
+pub const CUBES: u64 = 192
+
+const EPS: f64 = 1.0e-7
+
+struct Bounds {
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+}
+
+struct Step {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// @derived net/minecraft/world/phys/AABB.expandTowards
+priv fn expand(b: Bounds, x: f64, y: f64, z: f64) -> Bounds {
+    Bounds {
+        ax: if x < 0.0 { b.ax + x } else { b.ax },
+        ay: if y < 0.0 { b.ay + y } else { b.ay },
+        az: if z < 0.0 { b.az + z } else { b.az },
+        bx: if x > 0.0 { b.bx + x } else { b.bx },
+        by: if y > 0.0 { b.by + y } else { b.by },
+        bz: if z > 0.0 { b.bz + z } else { b.bz },
+    }
+}
+
+/// Writes the cubes the box touches to `out` in the game's order and answers how many; -1 when a block near it is the game's to answer.
+/// `at`: section x, y, z of the first of the 2 x 2 x 2 sections, then their slots (y, z, x order).
+/// @derived net/minecraft/world/level/BlockCollisions.computeNext
+/// @derived net/minecraft/world/level/BlockCollisions.<init>
+priv fn cubes(maps: [u64], at: [i32], b: Bounds, mut out: [i32]) -> i64 {
+    let x0 = floor_int(b.ax - EPS) - 1
+    let y0 = floor_int(b.ay - EPS) - 1
+    let z0 = floor_int(b.az - EPS) - 1
+    let w: u64 = (floor_int(b.bx + EPS) + 2 - x0).to_u64()
+    let h: u64 = (floor_int(b.by + EPS) + 2 - y0).to_u64()
+    let d: u64 = (floor_int(b.bz + EPS) + 2 - z0).to_u64()
+    let bx: u64 = (x0 - at[0] * 16).to_u64()
+    let by: u64 = (y0 - at[1] * 16).to_u64()
+    let bz: u64 = (z0 - at[2] * 16).to_u64()
+    if w > 16 || bx + w > 32 || by + h > 32 || bz + d > 32 { return -1 }
+    let all: u64 = (1u64 << w) - 1
+    let ends: u64 = 1u64 | (1u64 << (w - 1))
+    let n: u64 = 0
+    for k in 0u64..d {
+        let z: u64 = bz + k
+        for j in 0u64..h {
+            let y: u64 = by + j
+            let edge: u64 = (if j == 0 || j == h - 1 { 1u64 } else { 0u64 }) + (if k == 0 || k == d - 1 { 1u64 } else { 0u64 })
+            let s: u64 = 3 + y / 16 * 4 + z / 16 * 2
+            let p: u64 = at[s].to_u64()
+            let q: u64 = at[s + 1].to_u64()
+            if p + q == 0 { continue }
+            let row: u64 = y % 16 * 16 + z % 16
+            let inside: u64 = if edge == 0 { OTHER } else { edge }
+            let odd = ((plane_row(maps, p, inside, row) | (plane_row(maps, q, inside, row) << 16)) >> bx) & all & ~ends
+            let far = if edge == 2 { 0u64 } else { ((plane_row(maps, p, edge + 1, row) | (plane_row(maps, q, edge + 1, row) << 16)) >> bx) & ends }
+            if odd | far != 0 { return -1 }
+            if edge != 0 { continue }
+            let hit = ((plane_row(maps, p, WHOLE, row) | (plane_row(maps, q, WHOLE, row) << 16)) >> bx) & all & ~ends
+            while hit != 0 {
+                let x = x0 + hit.trailing_zeros().to_i32()
+                let cy = y0 + j.to_i32()
+                let cz = z0 + k.to_i32()
+                hit = hit & (hit - 1)
+                if b.ax < x.to_f64() + 1.0 && b.bx > x.to_f64() && b.ay < cy.to_f64() + 1.0 && b.by > cy.to_f64() && b.az < cz.to_f64() + 1.0 && b.bz > cz.to_f64() {
+                    if n == CUBES { return -1 }
+                    out[n * 3] = x
+                    out[n * 3 + 1] = cy
+                    out[n * 3 + 2] = cz
+                    n += 1
+                }
+            }
+        }
+    }
+    n.to_i64()
+}
+
+/// Whether a span lies within one block's width at `c`, seen as the game's shape grid sees it.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.findIndex
+@inline(always)
+priv fn beside(lo: f64, hi: f64, c: f64) -> bool { lo + EPS < c + 1.0 && !(hi - EPS < c) }
+
+/// How far of `d` a box gets along one axis (0 x, 1 y, 2 z) past the cubes, taken in order.
+/// @derived net/minecraft/world/phys/shapes/Shapes.collide
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.collideX
+priv fn slide(axis: u64, b: Bounds, cubes: [i32], n: u64, want: f64) -> f64 {
+    let d = want
+    let lo = if axis == 0 { b.ax } else if axis == 1 { b.ay } else { b.az }
+    let hi = if axis == 0 { b.bx } else if axis == 1 { b.by } else { b.bz }
+    for i in 0u64..n {
+        if d.abs() < EPS { return 0.0 }
+        let x = cubes[i * 3].to_f64()
+        let y = cubes[i * 3 + 1].to_f64()
+        let z = cubes[i * 3 + 2].to_f64()
+        let faces = (axis == 0 || beside(b.ax, b.bx, x)) && (axis == 1 || beside(b.ay, b.by, y)) && (axis == 2 || beside(b.az, b.bz, z))
+        if faces {
+            let c = if axis == 0 { x } else if axis == 1 { y } else { z }
+            if d > 0.0 {
+                if hi - EPS < c {
+                    let gap = c - hi
+                    if gap >= 0.0 - EPS && gap < d { d = gap }
+                }
+            } else if d < 0.0 {
+                if !(lo + EPS < c + 1.0) {
+                    let gap = c + 1.0 - lo
+                    if gap <= EPS && gap > d { d = gap }
+                }
+            }
+        }
+    }
+    d
+}
+
+/// @derived net/minecraft/world/entity/Entity.collideWithShapes
+priv fn through(v: Step, from: Bounds, cubes: [i32], n: u64) -> Step {
+    if n == 0 { return v }
+    let b = from
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    if y != 0.0 {
+        y = slide(1, b, cubes, n, y)
+        if y != 0.0 { b = Bounds { ax: b.ax, ay: b.ay + y, az: b.az, bx: b.bx, by: b.by + y, bz: b.bz } }
+    }
+    let z_first = x.abs() < z.abs()
+    if z_first && z != 0.0 {
+        z = slide(2, b, cubes, n, z)
+        if z != 0.0 { b = Bounds { ax: b.ax, ay: b.ay, az: b.az + z, bx: b.bx, by: b.by, bz: b.bz + z } }
+    }
+    if x != 0.0 {
+        x = slide(0, b, cubes, n, x)
+        if !z_first && x != 0.0 { b = Bounds { ax: b.ax + x, ay: b.ay, az: b.az, bx: b.bx + x, by: b.by, bz: b.bz } }
+    }
+    if !z_first && z != 0.0 { z = slide(2, b, cubes, n, z) }
+    Step { x: x, y: y, z: z }
+}
+
+/// `q`: the entity's box (low x, y, z, high x, y, z), the step it wants (x, y, z), and how high it can step up. Writes how far it gets to
+/// `out`. Answers 0 when nothing is in the way at all, 1 when `out` holds the step, -1 when the game must answer.
+/// @derived net/minecraft/world/entity/Entity.collide
+/// @derived net/minecraft/world/entity/Entity.collectCandidateStepUpHeights
+pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64], mut found: [i32]) -> i64 {
+    let box = Bounds { ax: q[0], ay: q[1], az: q[2], bx: q[3], by: q[4], bz: q[5] }
+    let v = Step { x: q[6], y: q[7], z: q[8] }
+    let up = q[9]
+    let n = cubes(maps, at, expand(box, v.x, v.y, v.z), mut found)
+    if n < 0 { return -1 }
+    if n == 0 { return 0 }
+    let got = through(v, box, found, n.to_u64())
+    out[0] = got.x
+    out[1] = got.y
+    out[2] = got.z
+    let landed = v.y != got.y && v.y < 0.0
+    if !(up > 0.0) || !(landed || ground) || (v.x == got.x && v.z == got.z) { return 1 }
+    let base = if landed { Bounds { ax: box.ax, ay: box.ay + got.y, az: box.az, bx: box.bx, by: box.by + got.y, bz: box.bz } } else { box }
+    let reach = expand(base, v.x, up, v.z)
+    if !landed { reach = expand(reach, 0.0, 0.0 - 9.999999747378752e-6, 0.0) }
+    let m = cubes(maps, at, reach, mut found)
+    if m < 0 { return -1 }
+    let flat = got.x * got.x + got.z * got.z
+    let limit = up.to_f32()
+    let same = got.y.to_f32()
+    // the heights to try, lowest first: each cube's bottom and top, a cube's later ones not looked at once one is too high
+    let last: f32 = 0.0
+    let any = false
+    loop {
+        let best: f32 = 0.0
+        let have = false
+        for i in 0u64..m.to_u64() {
+            for t in 0i32..2i32 {
+                let f = ((found[i * 3 + 1] + t).to_f64() - base.ay).to_f32()
+                if f < 0.0 || f == same { continue }
+                if f > limit { break }
+                if (!any || f > last) && (!have || f < best) {
+                    best = f
+                    have = true
+                }
+            }
+        }
+        if !have { return 1 }
+        any = true
+        last = best
+        let s = through(Step { x: v.x, y: best.to_f64(), z: v.z }, base, found, m.to_u64())
+        if s.x * s.x + s.z * s.z > flat {
+            out[0] = s.x + 0.0
+            out[1] = s.y - (box.ay - base.ay)
+            out[2] = s.z + 0.0
+            return 1
+        }
+    }
+    1
+}
+
+/// The block an entity at (q[6], q[7], q[8]) stands on: of the cubes its thin box touches, the nearest, and of equals the highest, then the furthest along z, then x. Writes x, y, z
+/// to `found`. Answers 0 for none, 1 for one, -1 when the game must answer.
+/// @derived net/minecraft/world/level/CollisionGetter.findSupportingBlock
+/// @derived net/minecraft/core/Vec3i.compareTo
+/// @derived net/minecraft/core/Vec3i.distToCenterSqr
+pub fn stands_on(maps: [u64], at: [i32], q: [f64], mut found: [i32]) -> i64 {
+    let n = cubes(maps, at, Bounds { ax: q[0], ay: q[1], az: q[2], bx: q[3], by: q[4], bz: q[5] }, mut found)
+    if n <= 0 { return n }
+    let best: u64 = 0
+    let near: f64 = 0.0
+    for i in 0u64..n.to_u64() {
+        let x = found[i * 3].to_f64() + 0.5 - q[6]
+        let y = found[i * 3 + 1].to_f64() + 0.5 - q[7]
+        let z = found[i * 3 + 2].to_f64() + 0.5 - q[8]
+        let far = x * x + y * y + z * z
+        let dy = found[best * 3 + 1] - found[i * 3 + 1]
+        let dz = found[best * 3 + 2] - found[i * 3 + 2]
+        let dx = found[best * 3] - found[i * 3]
+        let before = if dy != 0 { dy < 0 } else if dz != 0 { dz < 0 } else { dx < 0 }
+        if i == 0 || far < near || (far == near && before) {
+            best = i
+            near = far
+        }
+    }
+    found[0] = found[best * 3]
+    found[1] = found[best * 3 + 1]
+    found[2] = found[best * 3 + 2]
+    1
+}
