@@ -21,3 +21,94 @@ test "tools wear out and keep their wear on disk" {
         assert read_slot(saved, mut books) == stack
     }
 }
+
+priv fn nbt_of(pairs: Vec<(str, anvil.NbtTag)>) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.new()
+    for p in pairs.view_of() { c.push(p.0.clone(), p.1.clone()) }
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// The block entities stored for chunk (10, 0) of the world in `w`, or `put` stored there.
+priv fn stored_block_entities(put: Vec<anvil.NbtTag>) -> Vec<anvil.NbtTag> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mca = std.sys.Fs.read("w/region/r.0.0.mca")?
+    let .Ok(header) = try anvil.parse_region_header(mca.view_of()) else { return [] }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    let read = try anvil.decompress_chunk_loc_into(mca.view_of(), 10u64, header.locations[10u64], mut scratch, mut raw)
+    assert(read is .Ok(_))
+    let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return [] }
+    if put.len() > 0u64 {
+        root.value.set("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, put.clone()) })
+        let next = anvil.encode_nbt(root)
+        let .Ok(out) = try anvil.patch_region_chunk_raw(mca.view_of(), 10u64, 1u32, anvil.COMPRESSION_ZLIB, next.view_of(), anvil.DEFAULT_ZLIB_LEVEL) else { return [] }
+        std.sys.Fs.write("w/region/r.0.0.mca", out)?
+        return []
+    }
+    let .Some(at) = root.value.find_index("block_entities") else { return [] }
+    if root.value.entries[at].tag is .List { list } { return list.items.clone() }
+    []
+}
+
+priv fn holds(tags: Vec<anvil.NbtTag>, needle: str) -> bool {
+    let c = anvil.NbtCompound.new()
+    c.push("l", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, tags.clone()) })
+    let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: move c })
+    let want = std.bytes.of_str(needle)
+    for i in 0u64..raw.len() {
+        if i + want.len() <= raw.len() && raw[i..(i + want.len())] == want.view_of() { return true }
+    }
+    false
+}
+
+test "saving_a_changed_chest_or_sign_keeps_the_tags_the_server_does_not_model" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.MemFs } {
+        let chest = mc_world.BlockPos { x: 161, y: 64, z: 1 }
+        let sign = mc_world.BlockPos { x: 163, y: 64, z: 1 }
+        let cp = chest.chunk_pos()
+        let host = WorldHost.generate(0, 1u64)
+        host.world_dir = "w"
+        let _a = host.ensure_chunk_loaded(cp)
+        let _b = try host.set_block(chest, STATE_CHEST)
+        let _c = try host.set_block(sign, STATE_OAK_SIGN)
+        let first = try host.save_dirty_chunks()
+        host.release()
+        assert(first.is_ok())
+
+        let lore = nbt_of([("minecraft:lore", anvil.NbtTag.String { v: "mine" })])
+        let held: Vec<anvil.NbtTag> = [
+            nbt_of([("Slot", anvil.NbtTag.Byte { v: 0i8 }), ("id", anvil.NbtTag.String { v: "minecraft:cobblestone" }), ("count", anvil.NbtTag.Int { v: 3 }), ("components", move lore)]),
+            nbt_of([("Slot", anvil.NbtTag.Byte { v: 1i8 }), ("id", anvil.NbtTag.String { v: "somemod:widget" }), ("count", anvil.NbtTag.Int { v: 5 })])]
+        let line: Vec<anvil.NbtTag> = [anvil.NbtTag.String { v: "\"a\"" }]
+        let text = nbt_of([("color", anvil.NbtTag.String { v: "red" }), ("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move line) })])
+        let _w = stored_block_entities([
+            nbt_of([("id", anvil.NbtTag.String { v: "minecraft:chest" }), ("x", anvil.NbtTag.Int { v: 161 }), ("y", anvil.NbtTag.Int { v: 64 }), ("z", anvil.NbtTag.Int { v: 1 }),
+                ("CustomName", anvil.NbtTag.String { v: "\"Loot\"" }), ("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })]),
+            nbt_of([("id", anvil.NbtTag.String { v: "minecraft:sign" }), ("x", anvil.NbtTag.Int { v: 163 }), ("y", anvil.NbtTag.Int { v: 64 }), ("z", anvil.NbtTag.Int { v: 1 }),
+                ("front_text", move text), ("back_text", nbt_of([("color", anvil.NbtTag.String { v: "blue" })])), ("is_waxed", anvil.NbtTag.Byte { v: 1i8 })])])?
+
+        let host2 = WorldHost.generate(0, 1u64)
+        host2.world_dir = "w"
+        let _d = host2.ensure_chunk_loaded(cp)
+        let ci: u64 = host2.block_entities.get_index(chest) ?? 99u64
+        let si: u64 = host2.block_entities.get_index(sign) ?? 99u64
+        host2.block_entities.entries[ci].slots[5] = ItemStack { item_id: ITEM_DIRT, count: 3 }
+        host2.block_entities.entries[si].front_lines[0] = "b"
+        host2.mark_chunk_dirty_save(cp)
+        let second = try host2.save_dirty_chunks()
+        let read = try stored_block_entities([])
+        // A new chest where the old one stood takes none of its tags.
+        let _gone = host2.block_entities.remove_at(chest)
+        let _new = host2.block_entities.ensure_at(chest, BlockEntityKind.Chest)
+        host2.mark_chunk_dirty_save(cp)
+        let third = try host2.save_dirty_chunks()
+        host2.release()
+        let after = read.ok() ?? []
+        assert(second.is_ok() && third.is_ok() && after.len() == 2u64)
+
+        assert(holds(after, "Loot") && holds(after, "mine") && holds(after, "somemod:widget") && holds(after, "minecraft:dirt"))
+        assert(holds(after, "back_text") && holds(after, "is_waxed") && holds(after, "red"))
+        assert(!holds(stored_block_entities([])?, "Loot"))
+    }
+    }
+}

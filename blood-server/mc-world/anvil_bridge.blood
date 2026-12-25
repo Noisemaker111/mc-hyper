@@ -993,6 +993,10 @@ pub struct DiskBlockEntity {
     pub page: i32 = 0
     /// The strength a comparator last put out.
     pub signal: i32 = 0
+    /// This block was read from the chunk, so it is written over its stored compound.
+    pub over_stored: bool = false
+    /// Entries worked out from the stored ones (`Items`, `Book`), written in place of this record's.
+    pub kept: Vec<anvil.NbtEntry> = []
 }
 
 priv fn compound_short_or(c: anvil.NbtCompound, key: str, fallback: i16) -> i16 {
@@ -1255,6 +1259,60 @@ pub fn decode_block_entity_nbt(raw: [u8]) -> Vec<DiskBlockEntity> fails { anvil.
     decode_chunk_block_entities_nbt(anvil.encode_nbt(anvil.NbtRoot { name: "", value: move chunk }).view_of())?
 }
 
+/// The four lines a sign side shows.
+///
+/// @derived net/minecraft/world/level/block/entity/SignText.DIRECT_CODEC
+priv fn sign_lines(side: anvil.NbtCompound) -> str {
+    let out = ""
+    let .Some(at) = side.find_index("messages") else { return out }
+    let .List { list } = side.entries[at].tag else { return out }
+    for i in 0u64..list.items.len() {
+        if list.items[i] is .String { v: s } {
+            out.push(extract_sign_line_text(s))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// `built` written over `stored`, the compound the same block had: names, locks, a sign's back,
+/// wax and dye, and every other tag this server does not model stay as they were.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
+priv fn over_stored_block_entity(stored: anvil.NbtCompound, built: anvil.NbtCompound, kept: [anvil.NbtEntry]) -> anvil.NbtTag {
+    let out = anvil.NbtCompound.with_capacity(stored.entries.len() + built.entries.len())
+    for e in stored.entries.view_of() {
+        // These go away when the block no longer has them.
+        let gone: bool = (e.name == "Items" || e.name == "Book" || e.name == "Page" || e.name == "LootTable" || e.name == "LootTableSeed") && !built.contains(e.name)
+        if !gone { out.push(e.name.clone(), e.tag.clone()) }
+    }
+    for e in built.entries.view_of() {
+        if e.name == "front_text" && e.tag is .Compound { compound: side } && out.find_index("front_text") is .Some(at) && out.entries[at].tag is .Compound { compound: was } {
+            if sign_lines(was) != sign_lines(side) && side.find_index("messages") is .Some(m) {
+                let next = was.clone()
+                next.set("messages", side.entries[m].tag.clone())
+                out.set("front_text", anvil.NbtTag.Compound { compound: move next })
+            }
+        } else {
+            out.set(e.name.clone(), e.tag.clone())
+        }
+    }
+    for e in kept { out.set(e.name.clone(), e.tag.clone()) }
+    anvil.NbtTag.Compound { compound: move out }
+}
+
+/// The stored compound of the block `be` records, if the chunk holds one of the same kind.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.getBlockEntityNbt
+pub fn stored_block_entity(stored: [anvil.NbtTag], be: DiskBlockEntity) -> Option<u64> {
+    for i in 0u64..stored.len() {
+        if stored[i] is .Compound { compound: c } && compound_int_or(c, "x", 0) == be.x && compound_int_or(c, "y", 0) == be.y && compound_int_or(c, "z", 0) == be.z && compound_str_or(c, "id", "") == be.id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Applies block entity updates/insertions/removals onto an existing chunk `anvil.NbtRoot`,
 /// preserving all untouched or modded block entities at other coordinates.
 pub fn apply_block_entities_to_nbt(
@@ -1302,8 +1360,13 @@ pub fn apply_block_entities_to_nbt(
 
     // Append all non-removed updated block entities.
     for ui in 0u64..updates.len() {
-        if !updates[ui].removed {
-            merged.push(build_block_entity_nbt_tag(updates[ui]))
+        if updates[ui].removed { continue }
+        let built = build_block_entity_nbt_tag(updates[ui])
+        // Replaced entries were left in `existing`.
+        if updates[ui].over_stored && stored_block_entity(existing.view_of(), updates[ui]) is .Some(at) && existing[at] is .Compound { compound: was } && built is .Compound { compound: now } {
+            merged.push(over_stored_block_entity(was, now, updates[ui].kept.view_of()))
+        } else {
+            merged.push(move built)
         }
     }
 

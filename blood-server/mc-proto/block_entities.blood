@@ -357,6 +357,7 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         removed: be.removed,
         page: be.page,
         signal: be.signal,
+        over_stored: !be.loaded_as.is_empty(),
     }
 }
 
@@ -396,6 +397,35 @@ pub fn BlockEntityStore.collect_for_chunk(
         out.push(move record)
     }
     out
+}
+
+/// Before `records` are written into `root`: the items of each container the chunk already holds
+/// keep the components and the unreadable entries stored for them.
+///
+/// @derived net/minecraft/world/ContainerHelper.saveAllItems
+pub fn BlockEntityStore.keep_stored_items(
+    store: BlockEntityStore,
+    mut records: Vec<mc_world.DiskBlockEntity>,
+    root: anvil.NbtRoot,
+    mut books: BookStore,
+) {
+    let .Some(at) = root.value.find_index("block_entities") else { return }
+    let .List { list } = root.value.entries[at].tag else { return }
+    for r in 0u64..records.len() {
+        if !records[r].over_stored || records[r].removed || records[r].loot_table != "" { continue }
+        let pos = mc_world.BlockPos { x: records[r].x, y: records[r].y, z: records[r].z }
+        let .Some(i) = store.get_index(pos) else { continue }
+        let .Some(n) = mc_world.stored_block_entity(list.items.view_of(), records[r]) else { continue }
+        let .Compound { compound: was } = list.items[n] else { continue }
+        if was.find_index("Book") is .Some(b) && was.entries[b].tag is .Compound { compound: book } {
+            if store.entries[i].slots.len() > 0u64 && slot_print(read_slot(book, mut books)) == slot_print(store.entries[i].slots[0]) {
+                records[r].kept.push(anvil.NbtEntry { name: "Book", tag: was.entries[b].tag.clone() })
+            }
+        } else if was.find_index("Items") is .Some(it) && was.entries[it].tag is .List { list: items } {
+            let next = merge_slots(store.entries[i].slots.view_of(), items.items.view_of(), mut books)
+            records[r].kept.push(anvil.NbtEntry { name: "Items", tag: anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move next) } })
+        }
+    }
 }
 
 pub fn BlockEntityStore.mark_chunk_saved(mut store: BlockEntityStore, cp: mc_world.ChunkPos, books: BookStore) {

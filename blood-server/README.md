@@ -21,6 +21,10 @@ On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, 
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 
+### Containers and signs
+
+Saving a changed chest, furnace, other container, lectern or sign writes over the stored record: custom names, locks, a sign's back text, wax and dye, item components and unreadable items stay. A block broken and replaced starts clean. A stack carried from one block to another still keeps only the components the server models.
+
 ### Unreadable chunks
 
 A stored chunk or entity record that cannot be read (damaged, or a format not read yet such as LZ4) is generated again, as stock does. Before the save writes over it, its stored bytes are copied to `c.<x>.<z>.unreadable-<n>` beside the region file (with its `.mcc` file, if it has one) and the server logs where. Stock keeps no such copy.
