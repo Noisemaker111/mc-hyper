@@ -165,6 +165,13 @@ pub fn decode_classpath_index(raw: [u8], key: str) -> (ClassPathIndex, ClassPath
     (move cp, ClassPathStats { archives_indexed, classes_indexed, woven_indexed: 0u64, server_indexed, lib_indexed, mod_indexed, jmod_indexed, services_indexed, elapsed_ns: 0u64 })
 }
 
+/// Identity of the program that is running, for caches holding what it computed.
+/// @derived POSIX stat(2) of /proc/self/exe
+pub fn running_binary_stamp() -> Option<str> needs { std.sys.Fs } {
+    let exe: Option<str> = try std.sys.Fs.read_link("/proc/self/exe")
+    if exe is .Some(binary) { archive_stamps([binary.clone()]) } else { .None }
+}
+
 /// Shared server/client entry point. Supply archives in the actual launch priority order.
 /// @derived jdk/internal/loader/URLClassPath
 pub fn build_cached_classpath(entries: [(str, PackSourceKind)], module_launch: bool, woven_dir: str, root: str) -> (ClassPathIndex, ClassPathStats, bool) needs { std.sys.Fs } {
@@ -173,8 +180,7 @@ pub fn build_cached_classpath(entries: [(str, PackSourceKind)], module_launch: b
     layout.push_str(INDEX_FORMAT)
     layout.push_u32_le(BLOOD_JVM_JAVA_RELEASE)
     // A rebuilt indexer may index differently, so the running binary is part of the identity.
-    let exe: Option<str> = try std.sys.Fs.read_link("/proc/self/exe")
-    let builder: Option<str> = if exe is .Some(binary) { archive_stamps([binary.clone()]) } else { .None }
+    let builder = running_binary_stamp()
     if builder is .Some(stamp) { archive_key_string(mut layout, stamp) }
     let paths: Vec<str> = Vec.with_capacity(entries.len())
     for entry in entries {

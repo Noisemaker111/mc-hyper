@@ -866,6 +866,10 @@ pub struct PackWeaveResult {
     pub refmap_remaps: u64
     pub stackmaps_synthesized: u64
     pub elapsed_ns: u64
+    /// Why there is no complete woven output; empty when there is nothing wrong.
+    pub failure: str = ""
+    /// What the weaver could not load while weaving this output.
+    pub warnings: Vec<str> = []
 }
 
 priv fn pack_bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
@@ -883,6 +887,8 @@ priv fn pack_bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
 pub fn compute_pack_hash(spec: PackSpec, identity_root: str) -> str needs { std.sys.Fs } {
     let layout = std.bytes.Bytes.with_capacity(4096u64)
     layout.push_str("mc-hyper:pack-weave:v2\n")
+    // A rebuilt weaver weaves differently, so what an earlier build wove is not this one's output.
+    layout.push_str("${running_binary_stamp() ?? "unstable-${std.perf.now_ns()}"}\n")
     layout.push_str("${spec.loader_detail}:${spec.main_class}\n")
     let paths: Vec<str> = []
     for sj in spec.server_patch_jars.view_of() {
@@ -903,15 +909,33 @@ pub fn compute_pack_hash(spec: PackSpec, identity_root: str) -> str needs { std.
     key[0u64..32u64].clone()
 }
 
-priv fn write_woven_bytes_to_dir(woven_dir: str, internal_name: str, bytes: [u8]) needs { std.sys.Fs } {
+priv fn write_woven_bytes_to_dir(woven_dir: str, internal_name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let full = "$woven_dir/$internal_name.class"
     let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { NotFound => .None }
     if parent_opt is .Some(p) {
-        std.sys.Fs.make_dir_all(p) catch { std.sys.IoError { .. } => return }
+        std.sys.Fs.make_dir_all(p) catch { std.sys.IoError { .. } => return false }
     }
     let copy: Vec<u8> = Vec.with_capacity(bytes.len())
     for b in bytes { copy.push(b) }
-    std.sys.Fs.write(full, copy) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.write(full, copy) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Class names a patch jar replaces whole. The base jar's copy of one must never reach the woven directory: the
+/// woven directory shadows every jar, so it would take the patch's place.
+priv fn patched_class_names(jars: [str]) -> Option<Set<str>> needs { std.sys.Fs } {
+    let names: Set<str> = Set.new()
+    for jar in jars {
+        let raw = std.sys.Fs.read(jar) catch { std.sys.IoError { .. } => return .None }
+        let archive = try { JarArchive.open(raw.view_of(), jar_zip_options())? } catch { _ => return .None }
+        for i in 0u64..archive.len() {
+            let path = archive.entry_path(i)
+            if path.ends_with(".class") {
+                let _ins = names.insert(path[0u64..path.len() - 6u64].clone())
+            }
+        }
+    }
+    .Some(move names)
 }
 
 /// Weave ALL discovered pack `@Mixin`s + Access Wideners / Access Transformers onto the pack's real
@@ -968,16 +992,28 @@ pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) ->
         }
     }
 
+    let failure: str = ""
+    let warnings: Vec<str> = []
     // Read all mod JAR bytes + labels once for in-memory weaving
     let mod_raws: Vec<Vec<u8>> = Vec.with_capacity(spec.mod_jars.len())
     let mod_labels: Vec<str> = Vec.with_capacity(spec.mod_jars.len())
     for mj in spec.mod_jars.view_of() {
-        let raw = std.sys.Fs.read(mj) catch { std.sys.IoError { .. } => continue }
+        let raw = std.sys.Fs.read(mj) catch {
+            std.sys.IoError { .. } => {
+                failure = "cannot read mod jar $mj"
+                continue
+            }
+        }
         mod_labels.push(path_basename(mj))
         mod_raws.push(move raw)
     }
 
-    let _mk_ok = (try std.sys.Fs.make_dir_all(woven_dir)).is_ok()
+    std.sys.Fs.make_dir_all(woven_dir) catch { std.sys.IoError { .. } => { failure = "cannot create $woven_dir" } }
+    let replaced: Set<str> = Set.new()
+    match patched_class_names(spec.server_patch_jars.view_of()) {
+        .Some(names) => { replaced = move names }
+        .None => { failure = "cannot list the classes of the patch jars" }
+    }
 
     let total_emitted: u64 = 0u64
     let total_mixins: u64 = 0u64
@@ -987,8 +1023,15 @@ pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) ->
     let targets_woven: u64 = 0u64
     let empty_exact: Vec<str> = []
 
-    for tj in target_jars.view_of() {
-        let traw = std.sys.Fs.read(tj) catch { std.sys.IoError { .. } => continue }
+    for ti in 0u64..target_jars.len() {
+        let tj = target_jars.view_of()[ti].clone()
+        let is_base = ti < spec.server_base_jars.len()
+        let traw = std.sys.Fs.read(tj) catch {
+            std.sys.IoError { .. } => {
+                failure = "cannot read server jar $tj"
+                continue
+            }
+        }
         let wres_opt: Option<mixin.InMemoryWeaveResult> = try {
             Option.Some(mixin.weave_jar_bytes_in_memory(
                 traw.view_of(),
@@ -1000,13 +1043,21 @@ pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) ->
                 false,
             )?)
         } catch {
-            mixin.MetaError.Zip { .. } | mixin.MetaError.Class { .. } | mixin.MetaError.Json { .. } | mixin.MetaError.Toml { .. } | mixin.MetaError.Parse { .. } | mixin.MetaError.Io { .. } => .None
+            mixin.MetaError.Zip { .. } | mixin.MetaError.Class { .. } | mixin.MetaError.Json { .. } | mixin.MetaError.Toml { .. } | mixin.MetaError.Parse { .. } | mixin.MetaError.Io { .. } => {
+                failure = "cannot weave $tj"
+                .None
+            }
         }
         if wres_opt is .Some(wres) {
             targets_woven += 1u64
+            for problem in wres.errors.view_of() {
+                warnings.push(problem.clone())
+            }
             for wc in wres.classes.view_of() {
-                if wc.modified {
-                    write_woven_bytes_to_dir(woven_dir, wc.internal_name, wc.bytes.view_of())
+                if wc.modified && !(is_base && replaced.contains(wc.internal_name)) {
+                    if !write_woven_bytes_to_dir(woven_dir, wc.internal_name, wc.bytes.view_of()) {
+                        failure = "cannot write woven class ${wc.internal_name}"
+                    }
                     total_emitted += 1u64
                 }
             }
@@ -1018,7 +1069,10 @@ pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) ->
     }
 
     let stamp_json = "{\"pack_hash\":\"$pack_hash\",\"targets_woven\":$targets_woven,\"classes_emitted\":$total_emitted,\"mixins_applied\":$total_mixins,\"access_rules\":$total_access,\"refmap_remaps\":$total_refmaps,\"stackmaps_synthesized\":$total_stackmaps}\n"
-    let _wr_ok = (try std.sys.write_text(stamp_path, stamp_json)).is_ok()
+    // Only a complete output is stamped; a failed one is woven again next time.
+    if failure.is_empty() {
+        let _wr_ok = (try std.sys.write_text(stamp_path, stamp_json)).is_ok()
+    }
 
     PackWeaveResult {
         pack_hash: move pack_hash,
@@ -1032,5 +1086,7 @@ pub fn weave_pack_cached(spec: PackSpec, cache_root: str, identity_root: str) ->
         refmap_remaps: total_refmaps,
         stackmaps_synthesized: total_stackmaps,
         elapsed_ns: std.perf.now_ns() - t0,
+        failure: move failure,
+        warnings: move warnings,
     }
 }
