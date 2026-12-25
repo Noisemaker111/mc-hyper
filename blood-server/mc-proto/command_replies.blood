@@ -1,0 +1,156 @@
+/// The words a command answers with, in the forms stock's English table gives them, and the
+/// translatable components stock sends where the client does the wording itself.
+namespace mc_proto
+
+/// `diamond_sword` as `Diamond Sword`.
+///
+/// @derived net/minecraft/world/item/Item.getName
+pub fn title_case(id: str) -> str {
+    let words = id.split("_")
+    let out: str = ""
+    for i in 0u64..words.len() {
+        let word = words[i]
+        if i > 0u64 { out.push(" ") }
+        if word.is_empty() { continue }
+        let first: u8 = word.byte(0u64)
+        let lower_a: u8 = 'a'
+        let lower_z: u8 = 'z'
+        if first >= lower_a && first <= lower_z {
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            let at: u64 = (first - lower_a).to_u64()
+            out.push(letters[at..at + 1u64])
+            out.push(word[1u64..word.len()])
+        } else {
+            out.push(word)
+        }
+    }
+    move out
+}
+
+/// `key=value` out of a `|`-separated table.
+///
+/// @derived net/minecraft/locale/Language.getOrDefault
+priv fn table_value(table: str, key: str) -> Option<str> {
+    for row in table.split("|") {
+        let cut: u64 = row.find("=") catch { NotFound => continue }
+        if row[0u64..cut] == key { return .Some(row[cut + 1u64..row.len()].clone()) }
+    }
+    .None
+}
+
+/// The English name a command reply puts in brackets.
+///
+/// @derived net/minecraft/world/item/ItemStack.getDisplayName
+pub fn item_display_name(item_id: i32, data: ItemData) -> str {
+    let id: str = item_name_1211(item_id)
+    if data.potion > 0 && table_value(POTION_NAMES_1211, "$id/${data.potion - 1}") is .Some(name) { return move name }
+    if table_value(ITEM_NAME_EXCEPTIONS_1211, id) is .Some(name) { return move name }
+    title_case(id)
+}
+
+/// A number as Java's `%f` writes it: six places.
+///
+/// @derived net/minecraft/server/commands/TeleportCommand.formatDouble
+pub fn six_places(v: f64) -> str {
+    let below: bool = v < 0.0
+    let size: f64 = if below { 0.0 - v } else { v }
+    let millionths: u64 = (size * 1000000.0 + 0.5).to_u64()
+    let digits: str = "${1000000u64 + millionths % 1000000u64}"
+    let sign: str = if below { "-" } else { "" }
+    "$sign${millionths / 1000000u64}.${digits[1u64..7u64]}"
+}
+
+/// A float as Java's `String.valueOf` writes the small ones: always with a point.
+///
+/// @derived net/minecraft/server/commands/DamageCommand.damage
+pub fn java_float(v: f64) -> str {
+    let text: str = "$v"
+    if text.contains(".") { move text } else { "$text.0" }
+}
+
+/// An `x` or `z` written as a whole number means the middle of that block.
+///
+/// @derived net/minecraft/commands/arguments/coordinates/WorldCoordinate.parseDouble
+pub fn centered(token: str, v: f64) -> f64 {
+    if token.contains(".") { v } else { v + 0.5 }
+}
+
+/// The villager's name in a `/summon` with its profession, or the mob's own.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.getTypeName
+pub fn summoned_name(kind: str, command: str) -> str {
+    if kind == "villager" {
+        let parts = command.split("profession:\"minecraft:")
+        if parts.len() > 1u64 {
+            let job: str = parts[1].split("\"")[0].clone()
+            if job != "none" { return title_case(job) }
+        }
+    }
+    title_case(kind)
+}
+
+/// `{translate: key}`, which the client words in its own language.
+///
+/// @derived net/minecraft/network/chat/Component.translatable
+pub fn nbt_translated(key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 16u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", key)
+    nbt_end_compound(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The system chat that tells a player somebody else changed their game mode.
+///
+/// @derived net/minecraft/server/commands/GameModeCommand.logGamemodeChange
+pub fn encode_game_mode_changed(mode: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", "gameMode.changed")
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(10u8)
+    write_i32_be(mut out, 1)
+    nbt_str(mut out, "translate", "gameMode.${game_mode_name(mode)}")
+    nbt_end_compound(mut out)
+    nbt_end_compound(mut out)
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The blocks' contents a `/setblock` gives: `{Items:[{Slot:0b,id:"minecraft:stone",count:64}]}`.
+///
+/// @derived net/minecraft/world/ContainerHelper.loadAllItems
+pub fn put_command_items(spec: str, mut slots: Vec<ItemStack>) -> bool {
+    let at: u64 = spec.find("Items:[") catch { NotFound => return false }
+    let rest: str = spec[at + 7u64..spec.len()].clone()
+    let entries = rest.split("{")
+    let put = false
+    for i in 1u64..entries.len() {
+        let entry: str = entries[i].split("}")[0].clone()
+        let slot: i64 = -1i64
+        let count: i64 = 1i64
+        let item: str = ""
+        for field in entry.split(",") {
+            let cut: u64 = field.find(":") catch { NotFound => continue }
+            let key: str = field[0u64..cut].trim().clone()
+            let value: str = field[cut + 1u64..field.len()].trim().replace("\"", "")
+            if key == "id" {
+                item = move value
+                continue
+            }
+            let digits: str = value.replace("b", "")
+            let number: i64 = std.num.parse_i64(digits) catch {
+                std.Malformed { .. } => -1i64,
+                std.Overflow { .. } => -1i64,
+            }
+            if key == "Slot" { slot = number }
+            if key == "count" || key == "Count" { count = number }
+        }
+        if slot < 0i64 || slot.to_u64() >= slots.len() || count < 1i64 || count > 99i64 { continue }
+        if parse_item_name_1211(item) is .Some(id) {
+            slots[slot.to_u64()] = ItemStack { item_id: id, count: count.to_i32() }
+            put = true
+        }
+    }
+    put
+}
