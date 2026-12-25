@@ -82,6 +82,19 @@ public class Arrays {
         long types = 0;
         for (int k = 0; k < 40000; k++) types = types * 31 + kind(mixed[k % mixed.length]) + kind(mixed[(k / 64) % mixed.length]);
         note(types);
+        // Math methods compiled code runs in place, over signs, extremes, NaN and -0.0.
+        long[] edges = {0, 1, -1, 77, -90210, Integer.MIN_VALUE, Integer.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE};
+        double[] reals = {0.0, -0.0, 2.5, -2.5, 1e300, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.MIN_VALUE};
+        long math = 0;
+        for (int k = 0; k < 40000; k++) {
+            long x = edges[k % edges.length], y = edges[(k / 9) % edges.length];
+            int xi = (int) x, yi = (int) y;
+            double real = reals[k % reals.length];
+            math = math * 31 + Math.max(x, y) + 3 * Math.min(x, y) + 5L * Math.max(xi, yi) + 7L * Math.min(xi, yi) + 11 * Math.abs(x) + 13L * Math.abs(xi)
+                + Double.doubleToRawLongBits(Math.abs(real)) + Float.floatToRawIntBits(Math.abs((float) real))
+                + Double.doubleToRawLongBits(Math.sqrt(real)) + StrictMath.max(x, -y);
+        }
+        note(math);
         note(thrown(() -> cast(mixed, 3000)) + thrown(() -> cast(new Object[] {new T1(), null}, 3000)));
     }
 

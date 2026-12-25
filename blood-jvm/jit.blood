@@ -76,11 +76,15 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             site.kind = SITE_TYPE
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
-            if known != LEAF_SITE && known != POLY_SITE {
-                if pool[idx] is .MemberRef { descriptor, .. } {
+            if known != POLY_SITE {
+                if pool[idx] is .MemberRef { owner, name, descriptor, .. } {
+                    let math: i32 = if op == 0xb8u8 { jit_math_kind(owner, name, descriptor) } else { 0i32 }
                     let receivers: u64 = if op == 0xb8u8 { 0u64 } else { 1u64 }
                     let argc = count_method_args(descriptor) + receivers
-                    if argc <= 60u64 {
+                    if math != 0i32 {
+                        site.kind = SITE_MATH
+                        site.tag = math
+                    } else if known != LEAF_SITE && argc <= 60u64 {
                         site.kind = SITE_CALL
                         site.argc = argc
                         site.wide = jit_wide_mask(descriptor, receivers)
@@ -89,7 +93,7 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
             }
         }
         if site.kind != 0u8 {
-            if site.kind != SITE_CONST { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
+            if site.kind != SITE_CONST && site.kind != SITE_MATH { site.cell = AotBridgeC.jit_cells(JIT_CELLS) }
             sites.push(site)
         }
         pc += len

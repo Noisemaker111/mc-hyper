@@ -93,7 +93,9 @@ Known gap: a class in the default package named like a primitive descriptor (`B`
 
 Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the first 400M ops of the same boot took 16.5 / 15.3 CPU seconds against 17.6 / 17.3 before, two alternating runs each.
 
-Compiled type checks (`checkcast`/`instanceof`) followed: 13/13 conformance and 23/23 unit tests compiling from the first call. A boot with compiled calls but without them had not reached `Preparing level` after 8.5 minutes at load 14–19, where the build without compiled calls did at 4m09s under another load, so compiled calls have not yet shortened startup.
+Compiled type checks (`checkcast`/`instanceof`) followed: 13/13 conformance and 23/23 unit tests compiling from the first call.
+
+Vanilla 1.21.1 boot, compiled calls and type checks against compiled code off, side by side on one host (load 15–20), CPU seconds: advancements loaded 171 vs 281; `Preparing level` 226 vs 391 (8m14 vs 13m06 wall). The compiled run was stopped at 20 minutes (648 CPU s) still preparing the world, with no `Done`. Sampling that phase, 81% of exits from compiled code were one `Math.max(long, long)` call in the biome search; `Math` `max`/`min`/`abs`/`sqrt` now run in place (13/13, 23/23), not yet timed on a boot.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
