@@ -1,0 +1,114 @@
+/// What a player's own client is told about its player: stance, the hand in use and the attack speed
+/// its held item gives.
+namespace mc_proto
+
+/// What the client was last told. A fresh client assumes these.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.packDirty
+@derive(Copy)
+pub struct ToldSelf {
+    pub flags: u8 = 0u8
+    pub pose: i32 = 0
+    pub hands: u8 = 0u8
+    /// The held item's change to attack speed; 0 is none.
+    pub attack_speed: f32 = 0.0f32
+}
+
+/// The shared-flags byte of a player.
+///
+/// @derived net/minecraft/world/entity/Entity.setSharedFlag
+priv fn shared_flags(conn: ConnState) -> u8 {
+    let flags: u8 = 0u8
+    if conn.fire_ticks > 0 { flags |= 0x01u8 }
+    if conn.sneaking { flags |= 0x02u8 }
+    if conn.sprinting { flags |= 0x08u8 }
+    if conn.gliding { flags |= 0x80u8 }
+    for i in 0u64..conn.effects.len() {
+        if conn.effects[i].id == 13 { flags |= 0x20u8 }
+        if conn.effects[i].id == 23 { flags |= 0x40u8 }
+    }
+    flags
+}
+
+/// The change the held item makes to attack speed; 0 for none.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.collectEquipmentChanges
+priv fn held_attack_speed(conn: ConnState) -> f32 {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return 0.0f32 }
+    let item: i32 = conn.hotbar[at].item_id
+    for i in 0u64..32u64 {
+        if ATTACK_SPEED_ITEMS_1211[i] == item { return ATTACK_SPEED_AMOUNTS_1211[i] }
+    }
+    0.0f32
+}
+
+/// `ClientboundUpdateAttributesPacket` with attack speed alone.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.write
+priv fn attack_speed_packet(eid: i32, amount: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut out, eid)
+    write_varint(mut out, 1)
+    write_varint(mut out, ATTRIBUTE_ATTACK_SPEED)
+    write_f64_be(mut out, 4.0)
+    if amount == 0.0f32 {
+        write_varint(mut out, 0)
+    } else {
+        write_varint(mut out, 1)
+        write_string(mut out, "minecraft:base_attack_speed")
+        write_f64_be(mut out, amount.to_f64())
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tells each player what changed about their own player since they were last told.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn step_self_data(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        tell_self(mut slots[i].conn)
+    }
+}
+
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn tell_self(mut conn: ConnState) {
+    let was: ToldSelf = conn.told
+    let using: bool = conn.draw_ticks >= 0
+    let now = ToldSelf {
+        flags: shared_flags(conn),
+        pose: if conn.gliding { 1 } else if conn.sneaking { 5 } else { 0 },
+        // The hand bit stays as it was once the item is let go.
+        hands: if using { if conn.using_offhand { 3u8 } else { 1u8 } } else { was.hands & 2u8 },
+        attack_speed: held_attack_speed(conn),
+    }
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    write_varint(mut out, conn.entity_id)
+    let empty: u64 = out.len()
+    if now.flags != was.flags {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(now.flags)
+    }
+    if now.pose != was.pose {
+        out.push_byte(6u8)
+        write_varint(mut out, 21)
+        write_varint(mut out, now.pose)
+    }
+    if now.hands != was.hands {
+        out.push_byte(8u8)
+        write_varint(mut out, 0)
+        out.push_byte(now.hands)
+    }
+    let changed: bool = out.len() > empty
+    conn.told = now
+    if changed {
+        out.push_byte(0xffu8)
+        send_packet(mut conn, S2C_SET_ENTITY_DATA, out.view_of())
+    }
+    if now.attack_speed != was.attack_speed {
+        send_packet(mut conn, S2C_UPDATE_ATTRIBUTES, attack_speed_packet(conn.entity_id, now.attack_speed).view_of())
+    }
+}
