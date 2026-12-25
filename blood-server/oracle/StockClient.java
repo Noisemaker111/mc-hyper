@@ -1206,10 +1206,10 @@ public class StockClient {
             play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, 0));
             check(until(3000, () -> inventory[6].is(Items.IRON_CHESTPLATE) && inventory[36 + heldSlot].isEmpty()), "using it puts it on");
             pump(1000);
-            float before = health;
+            float whole = health;
             command("damage " + NAME + " 10 minecraft:mob_attack");
-            check(until(3000, () -> health < before), "the blow lands");
-            check(Math.abs(before - health - 9.52f) < 0.01f, "the plate takes its share: " + before + " -> " + health);
+            check(until(3000, () -> health < whole), "the blow lands");
+            check(Math.abs(whole - health - 9.52f) < 0.01f, "the plate takes its share: " + whole + " -> " + health);
             check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
         }
 
