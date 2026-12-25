@@ -36,7 +36,7 @@ Run by [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper/blob/m
 - **Reached:** the real title screen and Create New World on both, and the integrated server starts. No world was generated: 26.3 was still placing stronghold rings after about 30 minutes; the 1.21.1 run was stopped after about 6.
 - **Boot:** first menu about 700 s (1.21.1) and 376 s (26.3) at `5d5c6e311`, two clients side by side under load. Upper bounds, not a benchmark.
 - **VM gaps it shows:** every Java thread shares one OS thread, so world generation runs on one core; `Class.getSigners()` does not return the client jar's signers, so the title screen reads "(Modded)".
-- **Fixed:** `String(ascii, hibyte[, offset, count])` returned an empty string, which emptied LWJGL's `memASCII`.
+- **Fixed:** `String(ascii, hibyte[, offset, count])` returned an empty string, which emptied LWJGL's `memASCII`. Multicast sockets (`Net.getInterface6` and its family), which the server list uses to find LAN games, stopped the client; they now match HotSpot on Linux (Windows: compiled, not run).
 
 ## Refract and workstation windows (2026-12-24, headless bots, no graphical client)
 

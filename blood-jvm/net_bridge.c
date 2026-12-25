@@ -236,6 +236,66 @@ int64_t jvm_net_set_option(int32_t fd, int32_t level, int32_t opt, int32_t value
     return rc_of(setsockopt(fd, level, opt, &value, sizeof value));
 }
 
+#define MC_RC(call) rc_of(call)
+
+// Multicast (`sun/nio/ch/Net`). `op`: 0/1 set and get the IPv4 outgoing interface, 2/3 the IPv6 one; 4-7 join, leave,
+// block and unblock an IPv4 group (`a` group, `b` interface, `c` source, host order); 8-11 the same for IPv6 (`a`
+// interface index, `addrs` the group, then the source if any).
+int64_t jvm_net_multicast(int32_t fd, int32_t op, int32_t a, int32_t b, int32_t c, const uint8_t *addrs, size_t n) {
+    if (op == 0) {
+        struct in_addr at;
+        at.s_addr = htonl((uint32_t)a);
+        return MC_RC(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &at, sizeof at));
+    }
+    if (op == 1) {
+        struct in_addr at;
+        socklen_t len = sizeof at;
+        if (getsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (char *)&at, &len) != 0) return -(int64_t)errno;
+        return (int32_t)ntohl(at.s_addr);
+    }
+    if (op == 2) return MC_RC(setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &a, sizeof a));
+    if (op == 3) {
+        int index = 0;
+        socklen_t len = sizeof index;
+        if (getsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (char *)&index, &len) != 0) return -(int64_t)errno;
+        return index;
+    }
+    if (op >= 4 && op <= 7) {
+        if (op <= 5 && c == 0) {
+            struct ip_mreq member;
+            member.imr_multiaddr.s_addr = htonl((uint32_t)a);
+            member.imr_interface.s_addr = htonl((uint32_t)b);
+            return MC_RC(setsockopt(fd, IPPROTO_IP, op == 4 ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &member, sizeof member));
+        }
+        static const int options[4] = {IP_ADD_SOURCE_MEMBERSHIP, IP_DROP_SOURCE_MEMBERSHIP, IP_BLOCK_SOURCE, IP_UNBLOCK_SOURCE};
+        struct ip_mreq_source member;
+        member.imr_multiaddr.s_addr = htonl((uint32_t)a);
+        member.imr_interface.s_addr = htonl((uint32_t)b);
+        member.imr_sourceaddr.s_addr = htonl((uint32_t)c);
+        return MC_RC(setsockopt(fd, IPPROTO_IP, options[op - 4], &member, sizeof member));
+    }
+    if (op >= 8 && op <= 11 && (n == 16 || n == 32)) {
+        struct sockaddr_in6 group = {0}, source = {0};
+        group.sin6_family = source.sin6_family = AF_INET6;
+        memcpy(&group.sin6_addr, addrs, 16);
+        if (op <= 9 && n == 16) {
+            struct group_req member = {0};
+            member.gr_interface = (uint32_t)a;
+            memcpy(&member.gr_group, &group, sizeof group);
+            return MC_RC(setsockopt(fd, IPPROTO_IPV6, op == 8 ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &member, sizeof member));
+        }
+        if (n != 32) return -EINVAL;
+        memcpy(&source.sin6_addr, addrs + 16, 16);
+        static const int options[4] = {MCAST_JOIN_SOURCE_GROUP, MCAST_LEAVE_SOURCE_GROUP, MCAST_BLOCK_SOURCE, MCAST_UNBLOCK_SOURCE};
+        struct group_source_req member = {0};
+        member.gsr_interface = (uint32_t)a;
+        memcpy(&member.gsr_group, &group, sizeof group);
+        memcpy(&member.gsr_source, &source, sizeof source);
+        return MC_RC(setsockopt(fd, IPPROTO_IPV6, options[op - 8], &member, sizeof member));
+    }
+    return -EINVAL;
+}
+
 // Events of `fd` that are ready within `timeout_ms` (-1: no limit). POLLNVAL reports a closed descriptor.
 int64_t jvm_net_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
     struct pollfd p = {fd, (short)events, 0};

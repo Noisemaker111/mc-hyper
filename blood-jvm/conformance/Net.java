@@ -123,6 +123,26 @@ public class Net {
         pipe.source().close();
     }
 
+    /** Multicast interface and membership, as LAN discovery uses them (Minecraft's server list joins 224.0.2.60). */
+    static void multicast() throws Exception {
+        try (java.net.MulticastSocket socket = new java.net.MulticastSocket(0)) {
+            var group = new java.net.InetSocketAddress(InetAddress.getByName("224.0.2.60"), 0);
+            socket.joinGroup(group, null);
+            socket.leaveGroup(group, null);
+            note("joined");
+            try { socket.leaveGroup(group, null); note("left-twice"); } catch (java.io.IOException e) { note("not-member"); }
+        }
+        try (DatagramChannel channel = DatagramChannel.open(java.net.StandardProtocolFamily.INET)) {
+            var loopback = java.net.NetworkInterface.getByName("lo");
+            channel.setOption(java.net.StandardSocketOptions.IP_MULTICAST_IF, loopback);
+            note(channel.getOption(java.net.StandardSocketOptions.IP_MULTICAST_IF).getName());
+            var key = channel.join(InetAddress.getByName("225.4.5.6"), loopback);
+            key.block(InetAddress.getByName("127.0.0.9")).unblock(InetAddress.getByName("127.0.0.9"));
+            key.drop();
+            note(key.isValid());
+        }
+    }
+
     /** UDP through both APIs, over loopback. */
     static void datagrams() throws Exception {
         InetAddress local = InetAddress.getByName("127.0.0.1");
@@ -173,6 +193,7 @@ public class Net {
         sockets();
         selector();
         datagrams();
+        multicast();
         names();
         throw new RuntimeException(out.toString());
     }

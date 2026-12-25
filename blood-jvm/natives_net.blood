@@ -318,6 +318,52 @@ priv fn watched(mut vm: Vm, rc: i64) -> i64 fails { JvmError } {
 
 // ── sun/nio/ch/Net ──────────────────────────────────────────────────────────
 
+/// Interface selection and group membership, as `jvm_net_multicast` numbers them.
+/// @derived sun/nio/ch/Net
+priv fn multicast_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let interface: Option<i32> = match name {
+        "setInterface4" => .Some(0i32)
+        "getInterface4" => .Some(1i32)
+        "setInterface6" => .Some(2i32)
+        "getInterface6" => .Some(3i32)
+        _ => .None
+    }
+    if interface is .Some(op) {
+        let get = op == 1i32 || op == 3i32
+        let value = if get { 0i32 } else { jval_as_int(args[1u64])? }
+        let none: Vec<u8> = []
+        let rc = AotBridgeC.net_multicast(descriptor_of(vm, args[0u64])?, op, value, 0i32, 0i32, none.view_of())
+        // An IPv4 address is any 32 bits, so only the other calls report errors through the sign.
+        if op == 1i32 && (rc >= -2147483648i64) && (rc < -4096i64 || rc >= 0i64) { return .Some(.Some(jval_int(rc.to_i32()))) }
+        let result = checked(mut vm, rc, at)?
+        return .Some(if get { .Some(jval_int(result.to_i32())) } else { .None })
+    }
+    let joins = name.starts_with("joinOrDrop")
+    if !joins && !name.starts_with("blockOrUnblock") { return .None }
+    // The first argument: join rather than drop, or block rather than unblock.
+    let action = (if joins { 0i32 } else { 2i32 }) + (if jval_as_int(args[0u64])? != 0i32 { 0i32 } else { 1i32 })
+    let fd = descriptor_of(vm, args[1u64])?
+    let rc = if name.ends_with("4") {
+        let none: Vec<u8> = []
+        AotBridgeC.net_multicast(fd, 4i32 + action, jval_as_int(args[2u64])?, jval_as_int(args[3u64])?, jval_as_int(args[4u64])?, none.view_of())
+    } else {
+        let addresses = java_byte_array(vm, args[2u64])?
+        if jval_as_ref(args[4u64])? != 0u32 {
+            for byte in java_byte_array(vm, args[4u64])?.view_of() { addresses.push(byte) }
+        }
+        AotBridgeC.net_multicast(fd, 8i32 + action, jval_as_int(args[3u64])?, 0i32, 0i32, addresses.view_of())
+    }
+    // ENOPROTOOPT: the kernel has no source filtering, which `Net` turns into UnsupportedOperationException.
+    if rc == -92i64 { return .Some(.Some(jval_int(IOS_UNAVAILABLE.to_i32()))) }
+    let _ok = checked(mut vm, rc, at)?
+    .Some(.Some(jval_int(0i32)))
+}
+
 /// @derived sun/nio/ch/Net
 priv fn net_native(
     mut vm: Vm,
@@ -334,7 +380,7 @@ priv fn net_native(
         "shouldShutdownWriteBeforeClose0" => return .Some(.Some(jval_int(0i32)))
         "shouldSetBothIPv4AndIPv6Options0" => return .Some(.Some(jval_int(1i32)))
         "canIPv6SocketJoinIPv4Group0" => return .Some(.Some(jval_int(1i32)))
-        "canJoin6WithIPv4Group0" => return .Some(.Some(jval_int(1i32)))
+        "canJoin6WithIPv4Group0" => return .Some(.Some(jval_int(0i32)))
         "canUseIPv6OptionsWithIPv4LocalAddress0" => return .Some(.Some(jval_int(1i32)))
         "pollinValue" => return .Some(.Some(jval_int(POLL_IN)))
         "polloutValue" => return .Some(.Some(jval_int(POLL_OUT)))
@@ -344,6 +390,7 @@ priv fn net_native(
         "pollnvalValue" => return .Some(.Some(jval_int(32i32)))
         _ => {}
     }
+    if multicast_native(mut vm, name, args, at)? is .Some(done) { return .Some(done) }
     if name == "socket0" {
         let rc = AotBridgeC.net_socket(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?)
         return .Some(.Some(jval_int(checked(mut vm, rc, at)?.to_i32())))
