@@ -1013,8 +1013,8 @@ pub fn execute_admin_command(
         } else {
             reply = "Usage: /spawnmob <cow|sheep|pig|zombie|skeleton|creeper|enderman|villager|mixed> [count]"
         }
-    } else if host.plugins.find_command(head) is .Some(found) {
-        reply = run_plugin_command(found, clean, actor_idx_opt, mut slots, mut host)
+    } else if run_any_plugin_command(head, clean, actor_idx_opt, mut slots, mut host) is .Some(said) {
+        reply = said
     } else if host.mods.api.has_command(head) {
         let rest_args: str = if clean.len() > head.len() + 1u64 {
             clean[head.len() + 1u64..clean.len()].clone()
@@ -1023,8 +1023,6 @@ pub fn execute_admin_command(
         }
         let mod_res = execute_mod_registered_command(mut host.mods.vm, mut host.mods.api, head, rest_args, mut host.mods.hook_errors)
         reply = mod_res ?? "Executed /${head}"
-    } else if host.plugin_vm.has_command(head) {
-        reply = dispatch_plugin_line(clean, actor_idx_opt, mut slots, mut host)
     } else {
         let tps_line = host.metrics.format_tps_report(
             online,
@@ -1038,6 +1036,26 @@ pub fn execute_admin_command(
     }
 
     (move reply, need_vis)
+}
+
+/// A `plugin.yml` command, or else one the plugin VM's command map holds (Cloud, ACF and the like register
+/// there while running); `.None` when no plugin answers to it.
+///
+/// @derived org/bukkit/command/SimpleCommandMap.dispatch
+priv fn run_any_plugin_command(
+    head: str,
+    line: str,
+    actor_idx: Option<u64>,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> Option<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugins.find_command(head) is .Some(found) {
+        return .Some(run_plugin_command(found, line, actor_idx, mut slots, mut host))
+    }
+    if host.plugin_vm.has_command(head) {
+        return .Some(dispatch_plugin_line(line, actor_idx, mut slots, mut host))
+    }
+    .None
 }
 
 /// Runs a plugin command and delivers what it said; returns the lines for the sender.
