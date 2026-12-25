@@ -640,8 +640,21 @@ int64_t jvm_posix_system(int32_t what) {
         default: return -L_ENOSYS;
     }
 }
-int64_t jvm_posix_dump_wanted(void) { return 0; }
-int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { (void)text; (void)len; return -L_ENOSYS; }
+// A window on a hidden desktop takes no Ctrl+Break, so `BLOOD_JVM_DUMP_EVERY=<seconds>` asks for the dump instead.
+int64_t jvm_posix_dump_wanted(void) {
+    static ULONGLONG every, next;
+    static int read;
+    if (!read) {
+        read = 1;
+        const char *text = getenv("BLOOD_JVM_DUMP_EVERY");
+        every = text ? 1000ULL * strtoull(text, NULL, 10) : 0;
+        next = GetTickCount64() + every;
+    }
+    if (every == 0 || GetTickCount64() < next) return 0;
+    next = GetTickCount64() + every;
+    return 1;
+}
+int64_t jvm_posix_dump_line(const uint8_t *text, size_t len) { return fprintf(stderr, "%.*s\n", (int)len, (const char *)text); }
 
 // File watching is Linux's (`posix_bridge.c`); the Windows JDK has its own service.
 int64_t jvm_posix_inotify_init(void) { return -ENOSYS; }
