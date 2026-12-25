@@ -176,7 +176,7 @@ pub fn take_damage(
 
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
     broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
-    if attacker_eid > 0 {
+    if (NO_KNOCKBACK_1211 >> source_type_id.to_u64()) & 1u64 == 0u64 {
         let hurt = encode_hurt_animation(target_eid, 0.0f32)
         broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
         if taken > 0.0f32 {
@@ -200,13 +200,7 @@ pub fn take_damage(
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
         slots[target_idx].conn.in_combat = false
-        let pname: str = slots[target_idx].conn.username.clone()
-        // A death listener may have worded it, or left it unsaid.
-        let msg: str = std.mem.replace(mut slots[target_idx].conn.death_said, .None) ?? "${pname} ${death_reason}"
-        let kill_pkt = encode_player_combat_kill(target_eid, msg)
-        send_packet(mut slots[target_idx].conn, S2C_PLAYER_COMBAT_KILL, kill_pkt.view_of())
-        let chat_pkt = encode_system_chat(msg)
-        if !msg.is_empty() { broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat_pkt.view_of()) }
+        tell_death(mut slots, target_idx, source_type_id, attacker_eid, death_reason)
         return true
     }
     false
@@ -556,85 +550,6 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     true
 }
 
-/// Handles `ClientCommandC2S (0x09)` with `action == 0` (`PerformRespawn`), resetting health/food
-/// and respawning the player back at the real `level.dat` world spawn point.
-pub fn handle_player_perform_respawn(
-    mut slots: Vec<SessionSlot>,
-    actor_idx: u64,
-    mut host: WorldHost,
-) needs { std.sys.Fs } {
-    if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
-        return
-    }
-    slots[actor_idx].conn.is_dead = false
-    // The client builds its player afresh.
-    slots[actor_idx].conn.told = ToldSelf {}
-    slots[actor_idx].conn.death_keeps = .None
-    slots[actor_idx].conn.health = 20.0f32
-    slots[actor_idx].conn.food = 20
-    slots[actor_idx].conn.saturation = 5.0f32
-    slots[actor_idx].conn.hurt_cooldown = 20u8
-    slots[actor_idx].conn.food_ticks = 0u16
-    slots[actor_idx].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
-    slots[actor_idx].conn.air = MAX_AIR
-    slots[actor_idx].conn.fall_distance = 0.0f32
-    slots[actor_idx].conn.landed_fall = 0.0f32
-    slots[actor_idx].conn.exhaustion = 0.0f32
-    slots[actor_idx].conn.yaw = 0.0f32
-    slots[actor_idx].conn.pitch = 0.0f32
-
-    if slots[actor_idx].conn.dimension != DIM_OVERWORLD {
-        transition_player_dimension(
-            mut slots,
-            actor_idx,
-            DIM_OVERWORLD,
-            host.spawn_x,
-            host.spawn_y,
-            host.spawn_z,
-            mut host,
-        )
-        return
-    }
-
-    slots[actor_idx].conn.x = host.spawn_x
-    slots[actor_idx].conn.y = host.spawn_y
-    slots[actor_idx].conn.z = host.spawn_z
-    slots[actor_idx].conn.pos_dirty = true
-    slots[actor_idx].conn.teleport_id += 1
-    let tid: i32 = slots[actor_idx].conn.teleport_id
-
-    let resp = encode_respawn(slots[actor_idx].conn.game_mode.to_u8(), host.rules.flat)
-    send_packet(mut slots[actor_idx].conn, S2C_RESPAWN, resp.view_of())
-    send_weather(mut slots[actor_idx].conn, host)
-
-    let hp = encode_set_health(20.0f32, 20, 5.0f32)
-    send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp.view_of())
-
-    let xp_pkt = encode_set_experience(
-        slots[actor_idx].conn.xp_progress,
-        slots[actor_idx].conn.xp_level,
-        slots[actor_idx].conn.xp_total,
-    )
-    send_packet(mut slots[actor_idx].conn, S2C_SET_EXPERIENCE, xp_pkt.view_of())
-
-    let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_x))
-    let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_z))
-    if spawn_cx != slots[actor_idx].conn.current_chunk_x || spawn_cz != slots[actor_idx].conn.current_chunk_z {
-        slots[actor_idx].conn.unacked_chunk_batches = 0u64
-        stream_chunks_for_player(mut slots, actor_idx, spawn_cx, spawn_cz, mut host)
-    }
-
-    let pos = std.bytes.Bytes.with_capacity(40u64)
-    write_f64_be(mut pos, host.spawn_x)
-    write_f64_be(mut pos, host.spawn_y)
-    write_f64_be(mut pos, host.spawn_z)
-    write_f32_be(mut pos, 0.0f32)
-    write_f32_be(mut pos, 0.0f32)
-    pos.push_byte(0u8)
-    write_varint(mut pos, tid)
-    send_packet(mut slots[actor_idx].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
-}
-
 /// Steps survival player hurt cooldowns, natural hunger regeneration, and hostile mob-vs-player attacks.
 pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     // 1. Player hurt cooldowns & survival hunger regen
@@ -715,49 +630,32 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             }
         } else if mkind == mc_tick.MOB_KIND_SKELETON {
             let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
-            if !shield_stops(mut slots, best_si, mx, mz, shot, host.books) {
-                let _ = apply_damage_to_player(mut slots, best_si, shot, DAMAGE_TYPE_MOB_ATTACK, meid, "was shot by Skeleton")
-            }
-            let mv_mut = host.mobs.mobs.view_of_mut()
-            mv_mut.attack_cooldown[mi] = 40u8
-        } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
-            let swing = std.bytes.Bytes.with_capacity(8u64)
-            write_varint(mut swing, meid)
-            swing.push_byte(0u8)
-            send_in_dim(mut slots, slots[best_si].conn.dimension, S2C_ANIMATE, swing.view_of())
-            let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 7.0f32)
-            if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
-                let _ = apply_damage_to_player(
-                    mut slots,
-                    best_si,
-                    scaled_damage(host.rules.difficulty, blow),
-                    DAMAGE_TYPE_MOB_ATTACK,
-                    meid,
-                    "was slain by Enderman",
-                )
-            }
-            let mv_mut = host.mobs.mobs.view_of_mut()
-            mv_mut.attack_cooldown[mi] = 20u8
+            mob_strikes(mut slots, best_si, host, mi, shot, DAMAGE_TYPE_ARROW)
+            let mobs = host.mobs.mobs.view_of_mut()
+            mobs.attack_cooldown[mi] = 40u8
         } else {
             let swing = std.bytes.Bytes.with_capacity(8u64)
             write_varint(mut swing, meid)
             swing.push_byte(0u8)
             send_in_dim(mut slots, slots[best_si].conn.dimension, S2C_ANIMATE, swing.view_of())
-            let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 3.0f32)
-            if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
-                let _ = apply_damage_to_player(
-                    mut slots,
-                    best_si,
-                    scaled_damage(host.rules.difficulty, blow),
-                    DAMAGE_TYPE_MOB_ATTACK,
-                    meid,
-                    "was slain by Zombie",
-                )
-            }
-            let mv_mut = host.mobs.mobs.view_of_mut()
-            mv_mut.attack_cooldown[mi] = 20u8
+            let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, if mkind == mc_tick.MOB_KIND_ENDERMAN { 7.0f32 } else { 3.0f32 })
+            if blow > 0.0f32 { mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK) }
+            let mobs = host.mobs.mobs.view_of_mut()
+            mobs.attack_cooldown[mi] = 20u8
         }
     }
+}
+
+/// The mob in slot `mi` hits a player, whose shield may stop it.
+///
+/// @derived net/minecraft/world/entity/Mob.doHurtTarget
+priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64, damage: f32, kind: i32) {
+    let mv = host.mobs.mobs.view_of()
+    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, host.books) { return }
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    let how: str = if kind == DAMAGE_TYPE_ARROW { "was shot by" } else { "was slain by" }
+    slots[si].conn.striker = name.clone()
+    let _died: bool = apply_damage_to_player(mut slots, si, damage, kind, mv.id[mi], "$how ${title_case(name)}")
 }
 
 /// Computes local block light level (`0..=15`) at `pos` by scanning nearby light-emitting blocks

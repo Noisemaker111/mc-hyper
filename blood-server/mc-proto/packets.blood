@@ -131,6 +131,7 @@ pub const DAMAGE_TYPE_GENERIC_KILL: i32 = 18
 pub const DAMAGE_TYPE_LAVA: i32 = 23
 pub const DAMAGE_TYPE_MOB_ATTACK: i32 = 26
 pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 32
+pub const DAMAGE_TYPE_PLAYER_EXPLOSION: i32 = 33
 pub const DAMAGE_TYPE_STARVE: i32 = 37
 
 // GameEventS2C (0x22) event IDs
@@ -1243,15 +1244,6 @@ pub fn encode_set_experience(bar: f32, level: i32, total_xp: i32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `PlayerCombatKillS2C` (`0x3C`): player entity ID + anonymous NBT death message.
-pub fn encode_player_combat_kill(player_eid: i32, death_msg: str) -> Vec<u8> {
-    let nbt = nbt_plain_text(death_msg)
-    let out = std.bytes.Bytes.with_capacity(16u64 + nbt.len())
-    write_varint(mut out, player_eid)
-    out.push_bytes(nbt.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Encodes `RespawnS2C` (`0x47`) in exact Vanilla 1.21.1 `CommonPlayerSpawnInfo` + `data_kept`
 /// layout for any dimension (`overworld`, `the_nether`, `the_end`).
 pub fn encode_respawn_for_dim(
@@ -1274,11 +1266,6 @@ pub fn encode_respawn_for_dim(
     write_varint(mut out, 0) // portal_cooldown
     out.push_byte(data_kept)
     std.bytes.Bytes.into_vec(move out)
-}
-
-/// Encodes Overworld `RespawnS2C` (`0x47`) keeping attributes & metadata.
-pub fn encode_respawn(game_mode: u8, flat: bool) -> Vec<u8> {
-    encode_respawn_for_dim(0, "minecraft:overworld", 0i64, game_mode, 0x03u8, flat)
 }
 
 /// Decoded `InteractC2S` (`0x16`, protocol 767): `action_type` `0 = interact`, `1 = attack`, `2 = interact_at`.

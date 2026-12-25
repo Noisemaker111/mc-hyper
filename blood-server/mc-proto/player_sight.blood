@@ -160,6 +160,19 @@ priv fn dirty_entity_data_packet(
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Index 9, `FLOAT`: the health a client draws and lays the dead down by.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setHealth
+priv fn health_packet(eid: i32, health: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, eid)
+    out.push_byte(9u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, health)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Tells watchers when a player's held item or stance changes.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
@@ -214,6 +227,11 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         if !eq_slots.is_empty() {
             let pkt = encode_equipment_pairs(eid, eq_slots.view_of(), eq_stacks.view_of(), books)
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
+        }
+        if slots[i].conn.health != slots[i].conn.shown_health {
+            slots[i].conn.shown_health = slots[i].conn.health
+            let pkt = health_packet(eid, slots[i].conn.health)
+            send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
         }
         let sneaking: bool = slots[i].conn.sneaking
         let burning: bool = slots[i].conn.fire_ticks > 0
@@ -303,6 +321,8 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
         )
         send_packet(mut slots[viewer].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
     }
+    let health = health_packet(slots[target].conn.entity_id, slots[target].conn.health)
+    send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, health.view_of())
     if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_sprinting || slots[target].conn.shown_using != 0u8 {
         let flags: u8 = (if slots[target].conn.shown_burning { 1u8 } else { 0u8 })
             | (if slots[target].conn.sneaking { 2u8 } else { 0u8 })

@@ -1171,24 +1171,13 @@ pub fn transition_player_dimension(
     )
     send_packet(mut slots[actor_idx].conn, S2C_RESPAWN, resp.view_of())
 
-    // 4. Emit GameEvent(13 = StartWaitingForLevelChunks) (0x22)
-    let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
-    send_packet(mut slots[actor_idx].conn, S2C_GAME_EVENT, ge.view_of())
-    send_weather(mut slots[actor_idx].conn, host)
+    // 4. What stock tells anybody new to a level
+    send_level_info(mut slots[actor_idx].conn, host)
     if target_dim == DIM_NETHER && !slots[actor_idx].conn.nether_advancement {
         slots[actor_idx].conn.nether_advancement = true
         let adv = encode_advancement_chat(slots[actor_idx].conn.username.clone(), "advancements.story.enter_the_nether.title")
         broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, adv.view_of())
     }
-
-    // 5. Sync spawn, time, health, XP, held slot
-    let spawn = std.bytes.Bytes.with_capacity(16u64)
-    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32_d(tx), ty.to_i32(), floor_f64_i32_d(tz)))
-    write_f32_be(mut spawn, 0.0f32)
-    send_packet(mut slots[actor_idx].conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
-
-    let tpkt = host.time_packet()
-    send_packet(mut slots[actor_idx].conn, S2C_SET_TIME, tpkt.view_of())
 
     let hp_pkt = encode_set_health(
         slots[actor_idx].conn.health,

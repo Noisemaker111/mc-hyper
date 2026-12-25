@@ -92,7 +92,12 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     // From the first moment, so no hit slips past before the join event.
     conn.damage_heard = plugin_watches_damage(host)
     if !host.playerdata_dir.is_empty() {
-        let _had_file = load_playerdata(mut conn, host.playerdata_dir, mut host.books)
+        if !load_playerdata(mut conn, host.playerdata_dir, mut host.books) {
+            let (x, y, z) = host.spawn_place(conn.entity_id)
+            conn.x = x
+            conn.y = y
+            conn.z = z
+        }
         if !host.world_read_only {
             conn.playerdata_dir = host.playerdata_dir.clone()
         }
@@ -104,6 +109,8 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let login = encode_play_login_in(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat, conn.dimension)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     send_difficulty(mut conn, host.rules.difficulty)
+    send_own_abilities(mut conn)
+    send_permission_level(mut conn, host)
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
         let labels = host.plugins.command_labels()
@@ -120,14 +127,9 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
             })
         }
     }
-    let cmd_tree = encode_commands_packet(host.playerdata_dir.is_empty() || host.operators.contains(conn.username), mod_cmds.view_of())
+    let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
     send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
 
-    // 2. SetDefaultSpawnPositionS2C (0x56)
-    let spawn = std.bytes.Bytes.with_capacity(16u64)
-    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
-    write_f32_be(mut spawn, 0.0f32)
-    send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
     send_recipes(mut conn)
 
     // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
@@ -142,15 +144,9 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
 
-    // 4. SetTimeS2C (0x64) + Weather state (GameEvent 0x22)
-    let time_pkt = host.time_packet()
-    send_packet(mut conn, S2C_SET_TIME, time_pkt.view_of())
-    send_weather(mut conn, host)
+    // 4. The level's border, clock, spawn and weather
+    send_level_info(mut conn, host)
     send_effects(mut conn)
-
-    // 5. GameEventS2C(13 = StartWaitingForLevelChunks) (0x22)
-    let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
-    send_packet(mut conn, S2C_GAME_EVENT, ge.view_of())
 
     // 6. SetCenterChunk (0x54)
     conn.current_chunk_x = join_cx

@@ -100,18 +100,29 @@ pub fn nbt_translated(key: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// The fields of `{translate: key, with: [...]}` inside an open compound. An argument starting with
+/// `#` is itself a translation key; any other is plain text.
+///
+/// @derived net/minecraft/network/chat/Component.translatable
+pub fn nbt_worded(mut out: std.bytes.Bytes, key: str, args: [str]) {
+    nbt_str(mut out, "translate", key)
+    if args.len() == 0u64 { return }
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(10u8)
+    write_i32_be(mut out, args.len().to_i32())
+    for arg in args {
+        if arg.starts_with("#") { nbt_str(mut out, "translate", arg[1u64..arg.len()].clone()) } else { nbt_str(mut out, "text", arg) }
+        nbt_end_compound(mut out)
+    }
+}
+
 /// The system chat that tells a player somebody else changed their game mode.
 ///
 /// @derived net/minecraft/server/commands/GameModeCommand.logGamemodeChange
 pub fn encode_game_mode_changed(mode: i32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(96u64)
     nbt_start_root(mut out)
-    nbt_str(mut out, "translate", "gameMode.changed")
-    nbt_write_key(mut out, 9u8, "with")
-    out.push_byte(10u8)
-    write_i32_be(mut out, 1)
-    nbt_str(mut out, "translate", "gameMode.${game_mode_name(mode)}")
-    nbt_end_compound(mut out)
+    nbt_worded(mut out, "gameMode.changed", ["#gameMode.${game_mode_name(mode)}"])
     nbt_end_compound(mut out)
     write_bool(mut out, false)
     std.bytes.Bytes.into_vec(move out)

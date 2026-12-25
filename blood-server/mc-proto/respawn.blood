@@ -1,0 +1,265 @@
+/// Dying and coming back: the message a death is told with, where a player comes back, and what
+/// anybody new to a level is told about it.
+///
+/// @derived net/minecraft/server/players/PlayerList.respawn
+namespace mc_proto
+
+const S2C_INITIALIZE_BORDER: i32 = 0x25
+const S2C_TICKING_STATE: i32 = 0x71
+const S2C_TICKING_STEP: i32 = 0x72
+/// The entity event that lays the dead down; 24 to 28 tell a player their permission level.
+const EVENT_DEATH: u8 = 3u8
+const EVENT_PERMISSION_0: u8 = 24u8
+/// "You have no home bed".
+const GAME_EVENT_NO_RESPAWN_BLOCK: u8 = 0u8
+
+/// The two answers to "how did they die": what a client words itself, and the key it does it by.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource.getLocalizedDeathMessage
+priv fn death_message(who: str, kind: i32, killer: str, reason: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    nbt_start_root(mut out)
+    let key: str = "death.attack.${DEATH_KEYS_1211.split(" ")[kind.to_u64()]}"
+    if kind == DAMAGE_TYPE_FALL && reason == "fell from a high place" {
+        nbt_worded(mut out, "death.fell.accident.generic", [who.clone()])
+    } else if killer.is_empty() {
+        nbt_worded(mut out, key, [who.clone()])
+    } else {
+        nbt_worded(mut out, key, [who.clone(), killer.clone()])
+    }
+    nbt_end_compound(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tells the dead player and everybody else. A death listener may have worded it, or left it unsaid.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.die
+fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, reason: str) {
+    let eid: i32 = slots[si].conn.entity_id
+    let killer: str = ""
+    if attacker != 0 {
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.entity_id == attacker { killer = slots[i].conn.username.clone() }
+        }
+        if killer.is_empty() && !slots[si].conn.striker.is_empty() { killer = "#entity.minecraft.${slots[si].conn.striker}" }
+    }
+    let worded: Option<str> = std.mem.replace(mut slots[si].conn.death_said, .None)
+    let silent = false
+    let message: Vec<u8> = match worded {
+        .Some(said) => {
+            silent = said.is_empty()
+            nbt_plain_text(said)
+        },
+        .None => death_message(slots[si].conn.username, kind, killer, reason),
+    }
+    let kill = std.bytes.Bytes.with_capacity(message.len() + 8u64)
+    write_varint(mut kill, eid)
+    kill.push_bytes(message.view_of())
+    send_packet(mut slots[si].conn, S2C_PLAYER_COMBAT_KILL, kill.view_of())
+    if !silent {
+        message.push(0u8)
+        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, message.view_of())
+    }
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_DEATH).view_of())
+}
+
+/// Whether this player may run every command. A server with no player files has no list either.
+///
+/// @derived net/minecraft/server/players/PlayerList.isOp
+fn WorldHost.is_operator(host: WorldHost, conn: ConnState) -> bool {
+    host.playerdata_dir.is_empty() || host.operators.contains(conn.username)
+}
+
+/// @derived net/minecraft/server/players/PlayerList.sendPlayerPermissionLevel
+fn send_permission_level(mut conn: ConnState, host: WorldHost) {
+    let level: u8 = if host.is_operator(conn) { 4u8 } else { 0u8 }
+    let pkt = encode_entity_event(conn.entity_id, EVENT_PERMISSION_0 + level)
+    send_packet(mut conn, S2C_ENTITY_EVENT, pkt.view_of())
+}
+
+/// What the player's game mode lets them do, and how fast.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onUpdateAbilities
+fn send_own_abilities(mut conn: ConnState) {
+    let out = encode_player_abilities(conn.game_mode, conn.flying)
+    send_packet(mut conn, S2C_PLAYER_ABILITIES, out.view_of())
+}
+
+/// The border, clock, spawn point and weather, that chunks are coming, and how fast the level ticks.
+///
+/// @derived net/minecraft/server/players/PlayerList.sendLevelInfo
+fn send_level_info(mut conn: ConnState, host: WorldHost) {
+    let border = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut border, 0.0)
+    write_f64_be(mut border, 0.0)
+    write_f64_be(mut border, 59_999_968.0)
+    write_f64_be(mut border, 59_999_968.0)
+    write_varint(mut border, 0)
+    write_varint(mut border, 29_999_984)
+    write_varint(mut border, 5)
+    write_varint(mut border, 15)
+    send_packet(mut conn, S2C_INITIALIZE_BORDER, border.view_of())
+    send_packet(mut conn, S2C_SET_TIME, host.time_packet().view_of())
+    let spawn = std.bytes.Bytes.with_capacity(12u64)
+    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
+    write_f32_be(mut spawn, 0.0f32)
+    send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+    send_weather(mut conn, host)
+    send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32).view_of())
+    let rate = std.bytes.Bytes.with_capacity(5u64)
+    write_f32_be(mut rate, 20.0f32)
+    write_bool(mut rate, false)
+    send_packet(mut conn, S2C_TICKING_STATE, rate.view_of())
+    let no_steps: [u8] = [0u8]
+    send_packet(mut conn, S2C_TICKING_STEP, no_steps)
+}
+
+/// The height to stand at in column `x`, `z`, or none where the top is water or missing.
+///
+/// @derived net/minecraft/server/level/PlayerRespawnLogic.getOverworldRespawnPos
+priv fn WorldHost.standing_height(host: WorldHost, x: i32, z: i32) -> Option<i32> {
+    let y: i32 = mc_world.CHUNK_MAX_Y
+    while y >= mc_world.CHUNK_MIN_Y {
+        let state: u16 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x, y, z })
+        if mc_world.is_fluid_state(state) { return .None }
+        if sturdy(state, 1u64) { return .Some(y + 1) }
+        y -= 1
+    }
+    .None
+}
+
+/// Where someone without a bed appears: a random dry column within `spawnRadius` of the world's
+/// spawn, or the spawn itself.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.adjustSpawnLocation
+fn WorldHost.spawn_place(mut host: WorldHost, salt: i32) -> (f64, f64, f64) needs { std.sys.Fs } {
+    let sx: i32 = floor_f64_i32(host.spawn_x)
+    let sz: i32 = floor_f64_i32(host.spawn_z)
+    let radius: i32 = std.num.min(host.rules.number("spawnRadius"), 64u64).to_i32()
+    let wide: i32 = radius * 2 + 1
+    let cells: i32 = wide * wide
+    let stride: i32 = if cells <= 16 { std.num.max(cells - 1, 1) } else { 17 }
+    let first: i32 = ((host.world_age + salt.to_i64() * 7919i64) % cells.to_i64()).to_i32()
+    for n in 0i32..cells {
+        let cell: i32 = (first + stride * n) % cells
+        let x: i32 = sx + cell % wide - radius
+        let z: i32 = sz + cell / wide - radius
+        let _ = host.ensure_chunk_loaded_in_dim(DIM_OVERWORLD, mc_world.ChunkPos { x: mc_world.floor_div_16(x), z: mc_world.floor_div_16(z) })
+        if host.standing_height(x, z) is .Some(y) { return (x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5) }
+    }
+    (host.spawn_x, host.spawn_y, host.spawn_z)
+}
+
+/// Beside the bed this player last slept in, while it still stands.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.findRespawnAndUseSpawnBlock
+priv fn own_bed(host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64)> {
+    let .Some(pos) = conn.respawn_pos else { return .None }
+    if conn.respawn_dim != DIM_OVERWORLD || kind_of(peek(host, DIM_OVERWORLD, pos)) != KIND_BED { return .None }
+    .Some(find_bed_stand_up(host, DIM_OVERWORLD, pos))
+}
+
+/// Takes every entity out of this client's view, and this player out of everybody else's, as a body
+/// leaving the level does.
+///
+/// @derived net/minecraft/server/level/ChunkMap.removeEntity
+priv fn leave_view(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    let eid: i32 = slots[si].conn.entity_id
+    let own = encode_remove_entity(eid)
+    for i in 0u64..slots.len() {
+        if i == si || !slots[i].active || !vec_contains_i32(slots[i].conn.known_peers.view_of(), eid) { continue }
+        send_packet(mut slots[i].conn, S2C_REMOVE_ENTITIES, own.view_of())
+        vec_remove_i32(mut slots[i].conn.known_peers, eid)
+    }
+    let gone: Vec<i32> = slots[si].conn.known_peers.clone()
+    slots[si].conn.known_peers.clear()
+    for w in 0u64..slots[si].conn.known_mobs.len() {
+        let bits: u64 = slots[si].conn.known_mobs[w]
+        slots[si].conn.known_mobs[w] = 0u64
+        while bits != 0u64 {
+            let mi: u64 = (w << 6u64) + std.u64.trailing_zeros(bits)
+            bits = std.u64.clear_lowest(bits)
+            if mi < host.mobs.len() { gone.push(host.mobs.mobs.view_of().id[mi]) }
+        }
+    }
+    for i in 0u64..host.drops.items.len() {
+        let drop = host.drops.items[i]
+        if drop.dimension == slots[si].conn.dimension && vec_contains_chunk(slots[si].conn.sent_chunks.view_of(), entity_chunk(drop.x, drop.z)) { gone.push(drop.entity_id) }
+    }
+    for id in gone.view_of() { send_packet(mut slots[si].conn, S2C_REMOVE_ENTITIES, encode_remove_entity(id).view_of()) }
+}
+
+/// `ClientCommandC2S` 0: the dead player comes back whole at the spawn.
+///
+/// @derived net/minecraft/server/players/PlayerList.respawn
+pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) needs { std.sys.Fs } {
+    if si >= slots.len() || !slots[si].active || slots[si].conn.phase != ConnPhase.Play { return }
+    slots[si].conn.is_dead = false
+    // The client builds its player afresh.
+    slots[si].conn.told = ToldSelf {}
+    slots[si].conn.death_keeps = .None
+    slots[si].conn.striker = ""
+    slots[si].conn.health = 20.0f32
+    slots[si].conn.shown_health = -1.0f32
+    slots[si].conn.food = 20
+    slots[si].conn.saturation = 5.0f32
+    slots[si].conn.hurt_cooldown = 20u8
+    slots[si].conn.food_ticks = 0u16
+    slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+    slots[si].conn.air = MAX_AIR
+    slots[si].conn.fall_distance = 0.0f32
+    slots[si].conn.landed_fall = 0.0f32
+    slots[si].conn.exhaustion = 0.0f32
+    slots[si].conn.yaw = 0.0f32
+    slots[si].conn.pitch = 0.0f32
+    let bed: Option<(f64, f64, f64)> = own_bed(host, slots[si].conn)
+    if bed.is_none() && slots[si].conn.respawn_pos.is_some() {
+        slots[si].conn.respawn_pos = .None
+        send_packet(mut slots[si].conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_NO_RESPAWN_BLOCK, 0.0f32).view_of())
+    }
+    let (x, y, z) = bed ?? host.spawn_place(slots[si].conn.entity_id)
+    if slots[si].conn.dimension != DIM_OVERWORLD {
+        transition_player_dimension(mut slots, si, DIM_OVERWORLD, x, y, z, mut host)
+        send_own_abilities(mut slots[si].conn)
+        return
+    }
+
+    leave_view(mut slots, si, host)
+    let resp = encode_respawn_for_dim(0, "minecraft:overworld", 0i64, slots[si].conn.game_mode.to_u8(), 0u8, host.rules.flat)
+    send_packet(mut slots[si].conn, S2C_RESPAWN, resp.view_of())
+    slots[si].conn.x = x
+    slots[si].conn.y = y
+    slots[si].conn.z = z
+    slots[si].conn.pos_dirty = true
+    slots[si].conn.teleport_id += 1
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, x)
+    write_f64_be(mut pos, y)
+    write_f64_be(mut pos, z)
+    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, 0.0f32)
+    pos.push_byte(0u8)
+    write_varint(mut pos, slots[si].conn.teleport_id)
+    send_packet(mut slots[si].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+    send_difficulty(mut slots[si].conn, host.rules.difficulty)
+    let xp = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
+    send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, xp.view_of())
+    send_level_info(mut slots[si].conn, host)
+    send_permission_level(mut slots[si].conn, host)
+    send_own_abilities(mut slots[si].conn)
+    let hp = encode_set_health(20.0f32, 20, 5.0f32)
+    send_packet(mut slots[si].conn, S2C_SET_HEALTH, hp.view_of())
+    // The client forgot what everything holds.
+    sync_container_window(mut slots[si].conn, 0u8, host.books)
+
+    let cx: i32 = mc_world.floor_div_16(floor_f64_i32(x))
+    let cz: i32 = mc_world.floor_div_16(floor_f64_i32(z))
+    let known: Vec<mc_world.ChunkPos> = slots[si].conn.sent_chunks.clone()
+    if cx != slots[si].conn.current_chunk_x || cz != slots[si].conn.current_chunk_z {
+        slots[si].conn.unacked_chunk_batches = 0u64
+        stream_chunks_for_player(mut slots, si, cx, cz, mut host)
+    }
+    for cp in known.view_of() {
+        if vec_contains_chunk(slots[si].conn.sent_chunks.view_of(), cp) { send_drops_in(mut slots[si].conn, mut host, cp) }
+    }
+}
