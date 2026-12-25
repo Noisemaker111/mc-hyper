@@ -55,6 +55,21 @@ pub fn play_sound(mut slots: Vec<SessionSlot>, dim: u8, sound: i32, source: i32,
     send_near(mut slots, dim, x, z, 16.0 * loud, S2C_SOUND, encode_sound(sound, source, x, y, z, volume, pitch).view_of())
 }
 
+/// A sound at a point heard by every nearby player except `except_idx` (`Level.playSound(Player except, ...)`).
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+pub fn play_sound_except(mut slots: Vec<SessionSlot>, except_idx: u64, dim: u8, sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+    let loud: f64 = if volume > 1.0f32 { volume.to_f64() } else { 1.0 }
+    let reach: f64 = 16.0 * loud
+    let pkt = encode_sound(sound, source, x, y, z, volume, pitch)
+    for i in 0u64..slots.len() {
+        if i == except_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
+        let dx: f64 = slots[i].conn.x - x
+        let dz: f64 = slots[i].conn.z - z
+        if dx * dx + dz * dz <= reach * reach { send_packet(mut slots[i].conn, S2C_SOUND, pkt.view_of()) }
+    }
+}
+
 /// The item flying into whoever took it; their client makes the pop.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.take

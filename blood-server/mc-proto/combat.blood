@@ -179,6 +179,15 @@ pub fn take_damage(
     if attacker_eid > 0 {
         let hurt = encode_hurt_animation(target_eid, 0.0f32)
         broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+        if taken > 0.0f32 {
+            let (tdim, tx, ty, tz): (u8, f64, f64, f64) = (
+                slots[target_idx].conn.dimension,
+                slots[target_idx].conn.x,
+                slots[target_idx].conn.y,
+                slots[target_idx].conn.z,
+            )
+            play_sound_except(mut slots, target_idx, tdim, SOUND_ENTITY_PLAYER_HURT, SOURCE_PLAYERS, tx, ty, tz, 1.0f32, 1.0f32)
+        }
     }
 
     let hp_pkt = encode_set_health(
@@ -453,15 +462,18 @@ pub fn handle_player_attack_entity(
         let dy: f64 = slots[ti].conn.y - ay
         let dz: f64 = slots[ti].conn.z - az
         if dx * dx + dy * dy + dz * dz <= reach_sq {
+            let adim: u8 = slots[actor_idx].conn.dimension
             if shield_stops(mut slots, ti, ax, az, dmg, host.books) {
+                play_sound(mut slots, adim, SOUND_ENTITY_PLAYER_ATTACK_NODAMAGE, SOURCE_PLAYERS, ax, ay, az, 1.0f32, 1.0f32)
                 // Stock pushes nobody back here; an axe takes the shield down.
                 let held: u64 = slots[actor_idx].conn.held_slot.to_u64()
                 if held < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[held].is_empty()
                     && item_name_1211(slots[actor_idx].conn.hotbar[held].item_id).ends_with("_axe") {
-                    disable_shield(mut slots[ti].conn)
+                    disable_shield(mut slots, ti)
                 }
                 return
             }
+            play_sound(mut slots, adim, SOUND_ENTITY_PLAYER_ATTACK_STRONG, SOURCE_PLAYERS, ax, ay, az, 1.0f32, 1.0f32)
             let aname: str = slots[actor_idx].conn.username.clone()
             let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
             let _ = apply_damage_to_player(

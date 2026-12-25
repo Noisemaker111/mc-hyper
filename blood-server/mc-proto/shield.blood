@@ -24,15 +24,28 @@ pub fn sync_offhand(mut conn: ConnState, books: BookStore) {
 /// The swap-hands key.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePlayerAction
-pub fn swap_hands(mut conn: ConnState, books: BookStore) {
-    let at: u64 = conn.held_slot.to_u64()
-    if at >= conn.hotbar.len() || conn.game_mode == 3 { return }
-    let held: ItemStack = conn.hotbar[at]
-    conn.hotbar[at] = conn.offhand
-    conn.offhand = held
-    stop_using(mut conn)
-    sync_hotbar_slot(mut conn, at, books)
-    sync_offhand(mut conn, books)
+pub fn swap_hands(mut slots: Vec<SessionSlot>, actor_idx: u64, books: BookStore) {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.game_mode == 3 { return }
+    let held: ItemStack = slots[actor_idx].conn.hotbar[at]
+    let had_off: ItemStack = slots[actor_idx].conn.offhand
+    slots[actor_idx].conn.hotbar[at] = had_off
+    slots[actor_idx].conn.offhand = held
+    stop_using(mut slots[actor_idx].conn)
+    sync_hotbar_slot(mut slots[actor_idx].conn, at, books)
+    sync_offhand(mut slots[actor_idx].conn, books)
+    let eid: i32 = slots[actor_idx].conn.entity_id
+    let ev = encode_entity_event(eid, 55u8)
+    send_to_watchers(mut slots, eid, S2C_ENTITY_EVENT, ev.view_of())
+    if is_shield(held) || is_shield(had_off) {
+        let (dim, x, y, z): (u8, f64, f64, f64) = (
+            slots[actor_idx].conn.dimension,
+            slots[actor_idx].conn.x,
+            slots[actor_idx].conn.y,
+            slots[actor_idx].conn.z,
+        )
+        play_sound(mut slots, dim, SOUND_ITEM_ARMOR_EQUIP_GENERIC, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32)
+    }
 }
 
 /// Raises a shield held in the hand being used; false when that hand holds none.
@@ -115,16 +128,16 @@ priv const S2C_COOLDOWN: i32 = 0x17
 /// An axe through a raised shield knocks it down for five seconds.
 ///
 /// @derived net/minecraft/world/entity/player/Player.disableShield
-pub fn disable_shield(mut conn: ConnState) {
-    conn.shield_cooldown = SHIELD_DISABLE_TICKS
-    stop_using(mut conn)
+pub fn disable_shield(mut slots: Vec<SessionSlot>, ti: u64) {
+    slots[ti].conn.shield_cooldown = SHIELD_DISABLE_TICKS
+    stop_using(mut slots[ti].conn)
     let out = std.bytes.Bytes.with_capacity(8u64)
     write_varint(mut out, parse_item_name_1211("shield") ?? 0)
     write_varint(mut out, SHIELD_DISABLE_TICKS)
     let pkt = std.bytes.Bytes.into_vec(move out)
-    send_packet(mut conn, S2C_COOLDOWN, pkt.view_of())
-    let down = encode_entity_event(conn.entity_id, 30u8)
-    send_packet(mut conn, S2C_ENTITY_EVENT, down.view_of())
+    send_packet(mut slots[ti].conn, S2C_COOLDOWN, pkt.view_of())
+    let down = encode_entity_event(slots[ti].conn.entity_id, 30u8)
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, down.view_of())
 }
 
 /// The clicks of the player's own window that concern the other hand: its slot, the swap key over
