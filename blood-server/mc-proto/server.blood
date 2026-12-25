@@ -107,6 +107,7 @@ priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>,
         return
     }
     let _saved = save_playerdata(slots[idx].conn, slots[idx].conn.playerdata_dir, mut books)
+    save_advancements(mut slots[idx].conn)
     slots[idx].conn.loaded_slots.clear()
     announce_player_disconnect(mut slots, idx)
     if slots[idx].raw_fd >= 0 {
@@ -553,6 +554,7 @@ pub fn serve_live_20tps_with_rcon(
         if !stopping && tick_now >= tick_due {
             let interval_ns: u64 = tick_now - last_tick_ns
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
+            host.wall_s = std.time.wall_ns() / 1_000_000_000i64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
             plugins_tick(mut host, mut slots)
             send_held_maps(mut slots, host.block_entities.maps)
@@ -570,6 +572,7 @@ pub fn serve_live_20tps_with_rcon(
                 for s in 0u64..slots.len() {
                     if slots[s].active {
                         let _saved = save_playerdata(slots[s].conn, slots[s].conn.playerdata_dir, mut host.books)
+                        save_advancements(mut slots[s].conn)
                     }
                 }
             }

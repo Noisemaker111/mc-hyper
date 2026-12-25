@@ -227,6 +227,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         return true
     }
     slots[actor_idx].conn.hotbar[at].data.loaded = 0
+    did(mut slots[actor_idx].conn, "shot_crossbow", "crossbow")
     sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
@@ -442,6 +443,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
                 if slots[si].active && slots[si].conn.entity_id == a.owner { killer = .Some(si) }
             }
             let target: i32 = host.mobs.mobs.view_of().id[mi]
+            if killer is .Some(who) { did(mut slots[who].conn, "player_hurt_entity", if a.trident { "trident" } else { "arrow" }) }
             hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, 0.36, a.vz * push, DAMAGE_TYPE_ARROW, a.owner, a.entity_id, 0.0f32, killer)
             return true
         }
@@ -493,8 +495,9 @@ priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != a.dim { continue }
         if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
-        if std.f64.abs(slots[si].conn.x - a.x) > 1.3 || std.f64.abs(slots[si].conn.z - a.z) > 1.3 { continue }
-        if a.y < slots[si].conn.y - 0.6 || a.y > slots[si].conn.y + 2.3 { continue }
+        // The player's box, a block wider and half a block taller, against the arrow's half-block one.
+        if std.f64.abs(slots[si].conn.x - a.x) >= 1.55 || std.f64.abs(slots[si].conn.z - a.z) >= 1.55 { continue }
+        if a.y <= slots[si].conn.y - 1.0 || a.y >= slots[si].conn.y + 2.3 { continue }
         if a.pickup == ARROW_PICKUP_CREATIVE && slots[si].conn.game_mode != 1 { continue }
         // A trident is its thrower's while they are here.
         if a.trident && slots[si].conn.entity_id != a.owner && slot_of(slots, a.owner) is .Some(_) { continue }
@@ -504,6 +507,7 @@ priv fn take_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             if added == 0 { continue }
             sync_inventory(mut slots[si].conn, host)
         }
+        show_pickup(mut slots, si, a.entity_id, 1)
         return true
     }
     false

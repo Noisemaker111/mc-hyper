@@ -1160,6 +1160,7 @@ pub fn transition_player_dimension(
     slots[actor_idx].conn.teleport_id += 1
     let tid: i32 = slots[actor_idx].conn.teleport_id
     host.dimension_switches += 1u64
+    if prev_dim != target_dim { did(mut slots[actor_idx].conn, "changed_dimension", dim_resource_name(target_dim).replace("minecraft:", "")) }
 
     // 3. Emit RespawnS2C (0x47)
     let resp = encode_respawn_for_dim(
@@ -1173,11 +1174,6 @@ pub fn transition_player_dimension(
 
     // 4. What stock tells anybody new to a level
     send_level_info(mut slots[actor_idx].conn, host)
-    if target_dim == DIM_NETHER && !slots[actor_idx].conn.nether_advancement {
-        slots[actor_idx].conn.nether_advancement = true
-        let adv = encode_advancement_chat(slots[actor_idx].conn.username.clone(), "advancements.story.enter_the_nether.title")
-        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, adv.view_of())
-    }
 
     let hp_pkt = encode_set_health(
         slots[actor_idx].conn.health,

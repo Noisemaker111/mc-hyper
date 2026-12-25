@@ -16,33 +16,6 @@ pub fn encode_system_translated(key: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `SystemChatS2C` (`0x6c`) for an advancement task announcement:
-/// `chat.type.advancement.task(player_name, chat.square_brackets(title_key))`.
-///
-/// @derived net/minecraft/server/PlayerAdvancements.award
-pub fn encode_advancement_chat(player_name: str, title_key: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(player_name.len() + title_key.len() + 96u64)
-    nbt_start_root(mut out)
-    nbt_str(mut out, "translate", "chat.type.advancement.task")
-    nbt_write_key(mut out, 9u8, "with")
-    out.push_byte(10u8)
-    write_i32_be(mut out, 2)
-    // arg 0: { text: player_name }
-    nbt_str(mut out, "text", player_name)
-    nbt_end_compound(mut out)
-    // arg 1: { translate: "chat.square_brackets", with: [ { translate: title_key } ] }
-    nbt_str(mut out, "translate", "chat.square_brackets")
-    nbt_write_key(mut out, 9u8, "with")
-    out.push_byte(10u8)
-    write_i32_be(mut out, 1)
-    nbt_str(mut out, "translate", title_key)
-    nbt_end_compound(mut out)
-    nbt_end_compound(mut out)
-    nbt_end_compound(mut out)
-    write_bool(mut out, false)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Encodes `SystemChatS2C` (`0x6c`) with a translatable component and `overlay = true` (above hotbar).
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.displayClientMessage
@@ -280,11 +253,7 @@ pub fn try_use_bed(
     send_packet(mut slots[actor_idx].conn, S2C_SET_ENTITY_DATA, meta.view_of())
     send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, meta.view_of())
 
-    if !slots[actor_idx].conn.slept_advancement {
-        slots[actor_idx].conn.slept_advancement = true
-        let adv = encode_advancement_chat(slots[actor_idx].conn.username.clone(), "advancements.adventure.sleep_in_bed.title")
-        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, adv.view_of())
-    }
+    did(mut slots[actor_idx].conn, "slept_in_bed", "")
     announce_sleep_status(mut slots)
     true
 }
